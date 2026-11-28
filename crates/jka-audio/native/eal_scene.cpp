@@ -27,6 +27,10 @@ static_assert(sizeof(DjkEalStats)==72);
 static_assert(sizeof(DjkEchoSlot)==104);
 static_assert(sizeof(DjkEchoVoice)==64);
 static_assert(sizeof(DjkEchoFrame)==6568);
+static_assert(sizeof(DjkEalDebugVoice)==72);
+static_assert(sizeof(DjkEalDebugRoom)==76);
+static_assert(sizeof(DjkEalDebugAperture)==28);
+static_assert(sizeof(DjkEalDebug)==10816);
 
 namespace {
 const GUID slots[4] = {
@@ -239,8 +243,57 @@ struct Scene {
             for(int i=0;i<3;++i) live_pos[i]=echo_listener[i]+value.position[i]*distance;
         }
         const auto pos=openal(live_pos.data());p_alSource3f(s.source,AL_POSITION,relative?0.0f:pos[0],relative?0.0f:pos[1],relative?0.0f:pos[2]);
+        if(debug_enabled) {
+            auto& d=debug_voices[index];
+            d.id=voice.id; d.environment=-1; d.room=-1;
+            d.direct_mb=gain_millibels(value.direct_gain); d.direct_hf_mb=gain_millibels(value.direct_cutoff);
+            d.diffracted=value.redirected?1u:0u;
+            std::copy(live_pos.begin(),live_pos.end(),d.virtual_position);
+            d.send_gain=*std::max_element(value.send_gain,value.send_gain+4);
+        }
     }
     std::array<Source,DJK_EAL_VOICES> sources{};
+    // s_positionalAudioDebug: written only while debug_enabled.
+    bool debug_enabled=false;
+    std::array<DjkEalDebugVoice,DJK_EAL_VOICES> debug_voices{};
+    std::array<EMPoint,4> debug_room_aperture{};
+    std::array<bool,4> debug_room_has_aperture{};
+    static void jka(const EMPoint& p,float* out) { out[0]=p.fX; out[1]=p.fZ; out[2]=p.fY; }
+    void debug(DjkEalDebug& out) {
+        out={};
+        out.listener_environment=listener_environment;
+        out.echo_mode=echo_mode?1u:0u;
+        const auto primary=std::find(environments.begin(),environments.end(),listener_environment)-environments.begin();
+        for(size_t i=0;i<4;++i) {
+            auto& r=out.rooms[i];
+            r.environment=echo_mode?int32_t(i):environments[i];
+            r.active=echo_mode?(echo_slots_valid?1u:0u):(room_active[i]?1u:0u);
+            r.primary=(!echo_mode && ptrdiff_t(i)==primary)?1u:0u;
+            r.has_aperture=debug_room_has_aperture[i]?1u:0u;
+            jka(debug_room_aperture[i],r.aperture);
+            if(last_pan_valid[i]) { r.pan[0]=last_pan[i].x; r.pan[1]=last_pan[i].y; r.pan[2]=last_pan[i].z; }
+            if(echo_mode) {
+                const auto& e=echo_last_slots[i];
+                r.decay_time=e.decay_time; r.decay_hf_ratio=e.decay_hf_ratio;
+                r.reflections_delay=e.reflections_delay; r.reverb_delay=e.late_delay;
+                r.room_mb=gain_millibels(e.gain); r.room_hf_mb=gain_millibels(e.gain_hf);
+                r.reflections_mb=gain_millibels(std::min(e.reflections_gain,1.0f)); r.reverb_mb=gain_millibels(std::min(e.late_gain,1.0f));
+            } else if(r.active && environments[i]>=-1) {
+                EAXListenerProperties p{};
+                if(manager.GetEnvironmentAttributes(environments[i],p)==0) {
+                    r.size=p.flEnvironmentSize; r.decay_time=p.flDecayTime; r.decay_hf_ratio=p.flDecayHFRatio;
+                    r.reflections_delay=p.flReflectionsDelay; r.reverb_delay=p.flReverbDelay;
+                    r.room_mb=p.lRoom; r.room_hf_mb=p.lRoomHF; r.reflections_mb=p.lReflections; r.reverb_mb=p.lReverb;
+                }
+            }
+        }
+        std::copy(debug_voices.begin(),debug_voices.end(),out.voices);
+        for(const auto& [env,list]:apertures) for(const auto& a:list) {
+            if(out.aperture_count==DJK_EAL_DEBUG_APERTURES) break;
+            auto& d=out.apertures[out.aperture_count++];
+            d.environment=env; jka(a.a,d.a); jka(a.b,d.b);
+        }
+    }
     std::array<int,4> environments{{-999,-998,-999,-999}};
     std::map<int,std::vector<Aperture>> apertures;
     SourceAttributes default_model{};
@@ -481,10 +534,12 @@ struct Scene {
                 last_volume[i]=volume;
             }
             room_active[i]=active;
+            if(debug_enabled) debug_room_has_aperture[i]=false;
             if(!active) continue;
             ++stats.rooms;
             auto aperture=nearest_aperture(env,listener);
             if(!aperture) continue; // Retain the authored preset pan in rooms without apertures.
+            if(debug_enabled) { debug_room_has_aperture[i]=true; debug_room_aperture[i]=aperture->center; }
             const float p1[3]={aperture->a.fX-listener.fX,aperture->a.fZ-listener.fZ,aperture->a.fY-listener.fY};
             const float p2[3]={aperture->b.fX-listener.fX,aperture->b.fZ-listener.fZ,aperture->b.fY-listener.fY};
             const float l1=std::sqrt(p1[0]*p1[0]+p1[1]*p1[1]+p1[2]*p1[2]);
@@ -644,6 +699,17 @@ struct Scene {
                 eax(source_id,EAXSOURCE_ALLSENDPARAMETERS,s.source,send);s.send=send;s.send_valid=true;
             }
         }
+        if(debug_enabled) {
+            auto& d=debug_voices[size_t(&s-sources.data())];
+            const auto primary=int(std::find(environments.begin(),environments.end(),listener_environment)-environments.begin());
+            d.id=voice.id; d.environment=env; d.room=routed<0?primary:routed;
+            d.direct_mb=props.lDirect; d.direct_hf_mb=props.lDirectHF;
+            d.obstruction_mb=props.lObstruction; d.obstruction_lf=props.flObstructionLFRatio;
+            d.occlusion_mb=props.lOcclusion; d.occlusion_lf=props.flOcclusionLFRatio; d.occlusion_room=props.flOcclusionRoomRatio;
+            d.exclusion_mb=props.lExclusion;
+            d.diffracted=authored_diffraction?1u:0u;
+            if(authored_diffraction) jka(virtual_position,d.virtual_position);
+        }
         props.lOcclusion=0;props.lExclusion=0;
         if(!s.properties_valid || std::memcmp(&props,&s.properties,sizeof(props))) {
             eax(source_id,EAXSOURCE_ALLPARAMETERS,s.source,props); s.properties=props; s.properties_valid=true;
@@ -764,6 +830,7 @@ struct Scene {
             }
         }
         stats={}; stats.hrtf=hrtf; stats.hrtf_status=uint32_t(hrtf_status);
+        if(debug_enabled) debug_voices.fill(DjkEalDebugVoice{});
         stats.transport=callback_reference()?1u:2u;
         std::copy_n(frame.listener,3,echo_listener.begin());
         const auto pos=openal(frame.listener);p_alListenerfv(AL_POSITION,pos.data());
@@ -838,3 +905,7 @@ extern "C" int djk_echo_render(void* scene,const DjkEalFrame* frame,const DjkEch
     int ok=djk_eal_render(scene,frame,stereo,stats,error,capacity);s->echo_frame=nullptr;return ok;
 }
 extern "C" void djk_eal_destroy(void* scene) { delete static_cast<Scene*>(scene); }
+extern "C" void djk_eal_set_debug(void* scene,uint32_t enabled) { static_cast<Scene*>(scene)->debug_enabled=enabled!=0; }
+extern "C" void djk_eal_debug(void* scene,DjkEalDebug* out) {
+    try { static_cast<Scene*>(scene)->debug(*out); } catch(...) { *out={}; }
+}

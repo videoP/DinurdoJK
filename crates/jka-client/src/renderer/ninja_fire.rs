@@ -13,6 +13,7 @@ use crate::renderer::{Camera, CloudForegroundBlade, Renderer, textures::GpuImage
 mod brush_collision;
 mod demo_bloom;
 mod embers;
+pub(in crate::renderer) mod lava_embers;
 mod heat_haze;
 mod local_post;
 mod volume;
@@ -127,6 +128,49 @@ fn authored_fire_plane(
 
 const PLAYER_FIRE_IGNITE_SECONDS: f32 = 3.0;
 
+/// Lava bubble fire pops use the Burning Man 3 surface flame, fed at one joint.
+const LAVA_BURST_PRESET: FlamePreset = FlamePreset::BurningMan3;
+
+/// A Ninja fire pop at a lava bubble rupture (r_lavaBubbles, `ninja_lava`): a
+/// body-driven flame field emitting from one joint on the lava surface, fuel 1 for
+/// the burst and 0 while it drains; dropped once the lava side releases it.
+#[derive(Clone, Copy)]
+pub(in crate::renderer) struct LavaBurst {
+    pub(in crate::renderer) id: u64,
+    /// Undisplaced lava surface, renderer space.
+    pub(in crate::renderer) origin: Vec3,
+    pub(in crate::renderer) fuel: f32,
+    /// Flame field body scale.
+    pub(in crate::renderer) scale: f32,
+    /// Fuelled share of the burst elapsed, 0..1.
+    pub(in crate::renderer) progress: f32,
+    /// Bubble footprint radius, UE cm.
+    pub(in crate::renderer) radius_cm: f32,
+    pub(in crate::renderer) seed: u32,
+}
+
+/// The pop's tracker joints: the Burning Man 3 field paints one brush per body joint
+/// (17 make a whole-body flame), so a single point is invisible. Jets spread over the
+/// inner bubble rise with `progress`; their motion gives the brushes upward velocity.
+fn lava_burst_joints(burst: &LavaBurst) -> [Option<[f32; 3]>; jka_ninja::FLAME_BODY_JOINTS] {
+    let hash = |i: usize, salt: u32| {
+        let mut x = (i as u32).wrapping_mul(0x9E37_79B1) ^ burst.seed ^ salt;
+        x ^= x >> 15;
+        x = x.wrapping_mul(0x2C1B_3C6D);
+        x ^= x >> 12;
+        (x >> 8) as f32 / 16_777_216.0
+    };
+    let base = burst.origin * CM_PER_MAP_UNIT;
+    // Ease-out rise: fast eruption, slowing at the top.
+    let rise = 1.0 - (1.0 - burst.progress).powi(2);
+    std::array::from_fn(|i| {
+        let angle = hash(i, 0x68E3_1DA4) * std::f32::consts::TAU;
+        let distance = burst.radius_cm * 0.45 * hash(i, 0xB529_7A4D).sqrt();
+        let height = (25.0 + 140.0 * hash(i, 0x1B56_C4E9)) * burst.scale * rise;
+        Some((base + Vec3::new(angle.cos() * distance, height, angle.sin() * distance)).to_array())
+    })
+}
+
 #[derive(Default)]
 pub(in crate::renderer) struct NinjaFireState {
     scene: Option<FireScene>,
@@ -163,6 +207,10 @@ pub(in crate::renderer) struct NinjaFireState {
     /// GPU MeshField brush capture, created when brush collision is first used.
     capture_pipeline: Option<CapturePipeline>,
     capture_failed: bool,
+    /// Current lava fire pops, set by the lava encode each frame.
+    lava_bursts: Vec<LavaBurst>,
+    /// r_lavaBubbles is on: keep the pop preset's GPU slot between pops.
+    lava_bursts_armed: bool,
 }
 
 #[derive(Default)]
@@ -344,20 +392,31 @@ fn player_light_position(pose: &PlayerPose, light: &PlayerLight) -> Vec3 {
     pose.origin + (pose.forward * forward + Vec3::Y * up + pose.forward.cross(Vec3::Y) * side) / CM_PER_MAP_UNIT
 }
 
-fn sources(
-    scene: &FireScene,
+fn sources<'a>(
+    scene: Option<&'a FireScene>,
+    lava: &'a [LavaBurst],
     preset: FlamePreset,
-) -> impl Iterator<Item = (Emitter, Option<&PlayerPose>)> {
+) -> impl Iterator<Item = (Emitter, Option<&'a PlayerPose>)> + 'a {
     let placed = scene
-        .placed
-        .iter()
+        .into_iter()
+        .flat_map(|scene| scene.placed.iter())
         .flat_map(|emitters| emitters.iter())
         .filter(move |emitter| emitter.preset == preset)
         .map(|emitter| (*emitter, None));
-    let player = scene
-        .player
+    let lava = lava
         .iter()
-        .filter(move |_| scene.player_effect.presets().contains(&preset))
+        .filter(move |_| preset == LAVA_BURST_PRESET)
+        .map(move |burst| (Emitter {
+            id: burst.id,
+            origin: burst.origin,
+            preset,
+            source: EmitterSource::LavaBurst,
+            fit: None,
+        }, None));
+    let player = scene
+        .into_iter()
+        .filter(move |scene| scene.player_effect.presets().contains(&preset))
+        .flat_map(|scene| scene.player.iter())
         .map(move |pose| {
             (
                 Emitter {
@@ -370,7 +429,7 @@ fn sources(
                 Some(pose),
             )
         });
-    placed.chain(player)
+    placed.chain(lava).chain(player)
 }
 
 impl NinjaFireState {
@@ -414,20 +473,50 @@ impl NinjaFireState {
             self.player_ignition = 0.0;
             self.player_light_level = 0.0;
         }
+        // Lava fire pops run without a CGame fire scene: keep their clock and local post.
+        if scene.is_none() && !self.lava_bursts_armed {
+            self.previous_ms = None;
+            self.time = 0.0;
+            self.local_post = None;
+            self.local_post_ready = false;
+            self.local_post_failed = false;
+        }
+        self.scene = scene;
+        self.clock_ms = time_ms;
+        self.sync_slots();
+    }
+
+    /// Lava bubble fire pops for this frame (`armed`: r_lavaBubbles is on).
+    pub(in crate::renderer) fn set_lava_bursts(&mut self, bursts: &[Option<LavaBurst>], armed: bool) {
+        let same = self.lava_bursts_armed == armed
+            && self.lava_bursts.len() == bursts.iter().flatten().count()
+            && self.lava_bursts.iter().zip(bursts.iter().flatten()).all(|(a, b)| a.id == b.id);
+        self.lava_bursts.clear();
+        self.lava_bursts.extend(bursts.iter().flatten().copied());
+        self.lava_bursts_armed = armed;
+        if !same {
+            self.sync_slots();
+        }
+    }
+
+    /// Drops fields whose source is gone and (re)starts preset slots from the current
+    /// scene and lava pops.
+    fn sync_slots(&mut self) {
+        let scene = self.scene.as_ref();
+        let lava = &self.lava_bursts;
+        let armed = self.lava_bursts_armed;
         for (preset, slot) in FlamePreset::ALL.into_iter().zip(&mut self.slots) {
             // Dynamic map FX can leave the current snapshot/PVS or turn off.
             // Their simulation fields must not remain drawing after their
             // source disappears while some other source keeps the preset live.
             if let Some(gpu) = slot.gpu.as_mut() {
-                gpu.fields.retain(|field| scene.as_ref().is_some_and(|scene| {
-                    sources(scene, preset).any(|(emitter, _)| emitter.id == field.id)
-                }));
+                gpu.fields.retain(|field| sources(scene, lava, preset).any(|(emitter, _)| emitter.id == field.id));
             }
-            let first_id = scene
-                .as_ref()
-                .and_then(|scene| sources(scene, preset).next())
-                .map(|(emitter, _)| emitter.id);
-            if slot.first_id.is_some() != first_id.is_some() {
+            let first_id = sources(scene, lava, preset).next().map(|(emitter, _)| emitter.id);
+            // Between lava pops the pop preset keeps its GPU (pipeline, images): only
+            // the per-pop fields come and go.
+            let keep_gpu = armed && preset == LAVA_BURST_PRESET;
+            if slot.first_id.is_some() != first_id.is_some() && !keep_gpu {
                 // The preset just started or stopped being used.
                 *slot = FlameSlot {
                     first_id,
@@ -440,15 +529,6 @@ impl NinjaFireState {
                 slot.first_id = first_id;
             }
         }
-        if scene.is_none() {
-            self.previous_ms = None;
-            self.time = 0.0;
-            self.local_post = None;
-            self.local_post_ready = false;
-            self.local_post_failed = false;
-        }
-        self.scene = scene;
-        self.clock_ms = time_ms;
     }
 
     /// A volume-presented field will march this frame: the froxel lighting
@@ -495,7 +575,7 @@ impl NinjaFireState {
     }
 
     pub(in crate::renderer) fn wants_frame(&self) -> bool {
-        self.scene.is_some()
+        (self.scene.is_some() || !self.lava_bursts.is_empty())
             && FlamePreset::ALL.into_iter().zip(&self.slots).any(|(preset, slot)| {
                 slot.first_id.is_some() && !slot.failed && self.draining_or_emitting(preset)
             })
@@ -503,6 +583,7 @@ impl NinjaFireState {
 
     fn draining_or_emitting(&self, preset: FlamePreset) -> bool {
         !preset.body_driven() || self.fuel_off_seconds < PLAYER_FIRE_DRAIN_SECONDS
+            || (preset == LAVA_BURST_PRESET && !self.lava_bursts.is_empty())
             || (preset == PROMOTED_SMOKE_PRESET
                 && self.scene.as_ref().is_some_and(|scene| !scene.promoted_smoke.is_empty()))
     }
@@ -709,9 +790,14 @@ impl Renderer {
         format: wgpu::TextureFormat,
         frame_delta: f32,
     ) {
-        let Some(scene) = self.ninja_fire.scene.clone() else {
-            return;
+        let scene = match self.ninja_fire.scene.clone() {
+            Some(scene) => scene,
+            // Lava fire pops alone: an empty CGame scene.
+            None if !self.ninja_fire.lava_bursts.is_empty() => FireScene::default(),
+            None => return,
         };
+        // At most three Copy entries; empty (no allocation) without pops.
+        let lava_bursts = self.ninja_fire.lava_bursts.clone();
         self.ninja_fire.last_format = Some(format);
         let delta = self.ninja_fire.delta(frame_delta);
         let wind_time = self.scene_time.or_else(|| self.weather_server_time_ms.map(|ms| ms as f32 * 0.001))
@@ -830,7 +916,7 @@ impl Renderer {
                 let ember_scale = embers_enabled.then(|| embers::ember_scale(preset, &gpu.desc)).flatten();
                 let particles = self.ninja_fire.ember_compute.as_ref();
                 let has_spark_sources = preset == FlamePreset::BurningMan
-                    || sources(&scene, preset).any(|(emitter, _)| emitter.source == EmitterSource::Promoted);
+                    || sources(Some(&scene), &lava_bursts, preset).any(|(emitter, _)| emitter.source == EmitterSource::Promoted);
                 let spark_curl = self.ninja_fire.spark_curl.as_ref().filter(|_| has_spark_sources);
                 let spark_compute = particles.filter(|_| spark_curl.is_some());
                 let ember_compute = particles.filter(|_| ember_scale.is_some());
@@ -840,7 +926,10 @@ impl Renderer {
                 let capture_pipeline = self.ninja_fire.capture_pipeline.as_ref();
                 let depth = &self.targets.linear_depth_view;
                 let [width_cm, height_cm, _] = gpu.desc.extent_cm;
-                for (emitter, pose) in sources(&scene, preset) {
+                for (emitter, pose) in sources(Some(&scene), &lava_bursts, preset) {
+                    let lava = (emitter.source == EmitterSource::LavaBurst)
+                        .then(|| lava_bursts.iter().find(|burst| burst.id == emitter.id).copied())
+                        .flatten();
                     // Promoted map fire is deliberately isolated from ambient
                     // wind (including material airflow response); manual and
                     // Burning Man flames retain their existing wind behavior.
@@ -952,7 +1041,8 @@ impl Renderer {
                                 embers.encode(&self.device, &self.queue, encoder, compute, &EmberFrame {
                                     anchor,
                                     camera: camera.position,
-                                    fuel: pose.map_or(1.0, |pose| if pose.emitting { body_fuel } else { 0.0 }),
+                                    fuel: pose.map_or(lava.map_or(1.0, |burst| burst.fuel),
+                                        |pose| if pose.emitting { body_fuel } else { 0.0 }),
                                     time: self.ninja_fire.time,
                                     dt: delta as f32,
                                     wind_cm_s: emitter_wind_cm_s,
@@ -969,6 +1059,8 @@ impl Renderer {
                             Some(joints)
                         }
                         Some((false, _)) => None,
+                        // Lava pop: one joint on the lava surface while fuelled, then drain.
+                        None if lava.is_some() => lava.filter(|burst| burst.fuel > 0.0).map(|burst| lava_burst_joints(&burst)),
                         None => pose.filter(|pose| pose.emitting).map(|pose| {
                             pose.joints.map(|joint| joint.map(|p| (p * CM_PER_MAP_UNIT).to_array()))
                         }),
@@ -1009,11 +1101,13 @@ impl Renderer {
                             game_delta: delta,
                             body_joints_cm: joints.as_ref(),
                             motion_strokes: &draw.motion_strokes,
-                            body_scale: plume.map_or_else(|| pose.map_or(1.0, |pose| pose.scale), |plume| plume.body_scale),
-                            body_fuel: promoted_smoke.as_ref().map_or(body_fuel, |(emitting, _)| {
+                            body_scale: plume.map_or_else(
+                                || lava.map_or_else(|| pose.map_or(1.0, |pose| pose.scale), |burst| burst.scale),
+                                |plume| plume.body_scale),
+                            body_fuel: promoted_smoke.as_ref().map_or(lava.map_or(body_fuel, |burst| burst.fuel), |(emitting, _)| {
                                 f32::from(u8::from(*emitting))
                             }),
-                            emit_at_rest: promoted_smoke.is_some() || matches!(scene.player_effect,
+                            emit_at_rest: promoted_smoke.is_some() || lava.is_some() || matches!(scene.player_effect,
                                 PlayerEffect::SmokingManConstant | PlayerEffect::BurningMan3Constant),
                             smoke_lifetime: plume.map_or(1.0, |plume| plume.lifetime_scale),
                             world_brush_mask,

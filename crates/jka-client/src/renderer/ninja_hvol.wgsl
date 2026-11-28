@@ -24,6 +24,12 @@ struct HvSample {
 @group(2) @binding(4) var hv_cache: texture_3d<f32>;
 @group(2) @binding(5) var hv_radiance: texture_storage_2d<rgba16float, write>;
 @group(2) @binding(6) var hv_cache_sampler: sampler;
+// Host temporal accumulation (ninja_hvol.rs): last frame's radiance/transmittance.
+@group(2) @binding(7) var hv_history: texture_2d<f32>;
+
+// UE VolumetricFog HistoryWeight.
+const HV_HISTORY_WEIGHT: f32 = 0.9;
+var<workgroup> hv_tile: array<vec4<f32>, 64>;
 
 const HV_ISOTROPIC_PHASE: f32 = 1.0 / (4.0 * 3.141592653589793);
 const HV_CM_PER_MAP_UNIT: f32 = 2.54;
@@ -129,12 +135,11 @@ fn hv_build_lighting_cache(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(8, 8, 1)
-fn hv_render(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn hv_render(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let size = textureDimensions(hv_radiance);
-    if (any(gid.xy >= size)) {
-        return;
-    }
-    let pixel = gid.xy * nv.frame.y;
+    // No early return: the temporal clamp below needs every invocation at its barrier.
+    let inside = all(gid.xy < size);
+    let pixel = min(gid.xy, size - 1u) * nv.frame.y;
     let uv = (vec2<f32>(pixel) + 0.5) / nv.misc.xy;
     let depth_size = textureDimensions(hv_depth);
     let depth_pixel = min(vec2<u32>(uv * vec2<f32>(depth_size)), depth_size - 1u);
@@ -149,7 +154,11 @@ fn hv_render(@builtin(global_invocation_id) gid: vec3<u32>) {
     let end = min(bounds.y, limit);
     var radiance = vec3<f32>(0.0);
     var transmittance = vec3<f32>(1.0);
-    if (end > entry) {
+    // Contribution-weighted distance along the ray: where this pixel's volume sits, for
+    // reprojecting its history (the scene depth when nothing was hit).
+    var depth_sum = 0.0;
+    var depth_weight = 0.0;
+    if (inside && end > entry) {
         // CalcStepSize, RecalculateStepSize and CalcStepCount.
         let local_ray = ray * hv_box_axes();
         let candidates = half / (hv_box_resolution() * max(abs(local_ray), vec3<f32>(1.0e-8)));
@@ -158,6 +167,8 @@ fn hv_render(@builtin(global_invocation_id) gid: vec3<u32>) {
         if u32(diagonal / step) > u32(hv_max_steps()) {
             step = diagonal / hv_max_steps();
         }
+        // Temporal instances march coarser; the per-frame start jitter fills in over frames.
+        step *= f32(max(nv.frame.w, 1u));
         let span = end - entry;
         let count = max(u32(ceil(span / step)), 1u);
         let blue_coord = vec2<u32>(pixel.x & 127u, (nv.frame.x & 7u) * 128u + (pixel.y & 127u));
@@ -177,6 +188,10 @@ fn hv_render(@builtin(global_invocation_id) gid: vec3<u32>) {
             let step_cm = select(step, span - step * f32(i), i == count - 1u) * HV_CM_PER_MAP_UNIT;
             radiance += (sample.emission + light * sample.albedo * sample.extinction * HV_ISOTROPIC_PHASE)
                 * (step_cm * transmittance);
+            let absorbed = dot(transmittance * (vec3<f32>(1.0) - exp(-sample.extinction * step_cm)),
+                vec3<f32>(0.212639, 0.715169, 0.0721923));
+            depth_sum += hit * absorbed;
+            depth_weight += absorbed;
             transmittance *= exp(-sample.extinction * step_cm);
             if (all(transmittance < vec3<f32>(1.0e-7))) {
                 transmittance = vec3<f32>(0.0);
@@ -186,5 +201,42 @@ fn hv_render(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     // HeterogeneousVolumesLiveShadingPipeline writes Common.ush Luminance.
     let luminance = dot(transmittance, vec3<f32>(0.212639, 0.715169, 0.0721923));
-    textureStore(hv_radiance, gid.xy, vec4<f32>(radiance, luminance));
+    var result = vec4<f32>(radiance, luminance);
+    // nv.frame.z: bit 0 temporal instance, bit 1 history valid (uniform: the barrier is
+    // in uniform control flow).
+    if ((nv.frame.z & 1u) != 0u) {
+        let local = lid.y * 8u + lid.x;
+        hv_tile[local] = result;
+        workgroupBarrier();
+        if (inside && (nv.frame.z & 2u) != 0u) {
+            // This frame's 3x3 neighbourhood bounds the history (within the 8x8 tile).
+            var low = result;
+            var high = result;
+            for (var dy = -1; dy <= 1; dy++) {
+                for (var dx = -1; dx <= 1; dx++) {
+                    let x = clamp(i32(lid.x) + dx, 0, 7);
+                    let y = clamp(i32(lid.y) + dy, 0, 7);
+                    // Tile slots past the target edge hold no march; skip them.
+                    if (any(vec2<u32>(gid.xy) - lid.xy + vec2<u32>(u32(x), u32(y)) >= size)) {
+                        continue;
+                    }
+                    let neighbour = hv_tile[u32(y) * 8u + u32(x)];
+                    low = min(low, neighbour);
+                    high = max(high, neighbour);
+                }
+            }
+            let history_distance = select(min(limit, end), depth_sum / depth_weight, depth_weight > 1.0e-4);
+            let previous = nv.prev_view_proj * vec4<f32>(eye + ray * max(history_distance, 0.0), 1.0);
+            if (previous.w > 0.0) {
+                let previous_uv = previous.xy / previous.w * vec2<f32>(0.5, -0.5) + 0.5;
+                if (all(previous_uv >= vec2<f32>(0.0)) && all(previous_uv <= vec2<f32>(1.0))) {
+                    let history = textureSampleLevel(hv_history, hv_cache_sampler, previous_uv, 0.0);
+                    result = mix(result, clamp(history, low, high), HV_HISTORY_WEIGHT);
+                }
+            }
+        }
+    }
+    if (inside) {
+        textureStore(hv_radiance, gid.xy, result);
+    }
 }

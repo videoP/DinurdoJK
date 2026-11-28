@@ -25,6 +25,70 @@ impl App {
         }
     }
 
+    /// "3D Sound": presets of the room acoustics. Low is direction and
+    /// muffling behind walls without a ray pass; High is the defaults. The
+    /// row says Custom when the cvars are none of them.
+    fn egui_steam_audio_preset(&mut self, ui: &mut egui::Ui) {
+        use jka_audio::audio::steam_room as room;
+        // (reflections, rays, bounces, paths, sources)
+        const PRESETS: [(&str, bool, u32, u32, bool, u32); 4] = [
+            ("Low", false, 2048, 16, false, 8),
+            ("Medium", true, 1024, 8, false, 4),
+            ("High", true, 2048, 16, true, 8),
+            ("Very High", true, 8192, 32, true, 16),
+        ];
+        let current = PRESETS.iter().position(|&(_, reflections, rays, bounces, paths, sources)| {
+            room::reflections() == reflections && room::paths() == paths
+                && (!reflections || (room::rays() == rays && room::bounces() == bounces && room::sources() == sources))
+        });
+        let mut picked = None;
+        theme::row(
+            ui,
+            "3D Sound",
+            "A preset of Steam Audio's room acoustics. Low: direction and muffling behind walls, no ray passes. Medium: 1024 rays, 8 bounces, 4 echoes of their own, no paths. High (the defaults): 2048 rays, 16 bounces, 8 echoes of their own, sound round corners. Very High: 8192 rays, 32 bounces, 16 echoes of their own. Custom: the cvars are none of these.",
+            theme::Reset::None,
+            |ui| {
+                for (index, (name, ..)) in PRESETS.iter().enumerate() {
+                    if theme::chip(ui, name, current == Some(index)).clicked() && current != Some(index) { picked = Some(index); }
+                    ui.add_space(3.0);
+                }
+                if current.is_none() { let _ = theme::chip(ui, "Custom", true); }
+            },
+        );
+        let Some(index) = picked else { return };
+        let (_, reflections, rays, bounces, paths, sources) = PRESETS[index];
+        let _ = self.set_console_cvar("s_steamAudioReflections", if reflections { "1" } else { "0" });
+        let _ = self.set_console_cvar("s_steamAudioPaths", if paths { "1" } else { "0" });
+        if reflections {
+            let _ = self.set_console_cvar("s_steamAudioRays", &rays.to_string());
+            let _ = self.set_console_cvar("s_steamAudioBounces", &bounces.to_string());
+            let _ = self.set_console_cvar("s_steamAudioSources", &sources.to_string());
+        }
+    }
+
+    /// The room acoustics settings that are a matter of taste, not part of a
+    /// preset, and the parts of the presets one by one.
+    fn egui_steam_audio_room_rows(&mut self, ui: &mut egui::Ui) {
+        use jka_audio::audio::steam_room as room;
+        let toggle = |this: &mut Self, ui: &mut egui::Ui, label: &str, tip: &str, cvar: &str, value: bool| {
+            theme::row(ui, label, tip, theme::Reset::None, |ui| {
+                if let Some(on) = theme::switch(ui, value) { let _ = this.set_console_cvar(cvar, if on { "1" } else { "0" }); }
+            });
+        };
+        toggle(self, ui, "Room reflections", "s_steamAudioReflections. The room around you rings: rays from where you stand are traced through the level and every sound goes through that reverb.", "s_steamAudioReflections", room::reflections());
+        self.audio_choice_row(ui, "Echo", "s_steamAudioEcho. Real Time: worked out as you go, with echoes of their own for the loudest sounds. Precalculated: worked out once per level in the background (kept in the level cache) and looked up where you stand: steadier, no echoes of their own. Until it is ready the echo stays real time.",
+            "s_steamAudioEcho", u8::from(room::echo()), &[(0, "Real Time"), (1, "Precalculated")]);
+        self.audio_choice_row(ui, "Echoes of their own", "s_steamAudioSources. How many of the loudest sounds also ring off the walls round themselves, in their own room as well as yours.",
+            "s_steamAudioSources", room::sources() as u8, &[(0, "Off"), (4, "4"), (8, "8"), (12, "12"), (16, "16")]);
+        toggle(self, ui, "Sound around corners", "s_steamAudioPaths. A sound the walls hide arrives along the level's baked paths, from the direction of the last corner.", "s_steamAudioPaths", room::paths());
+        let mut reverb = room::reverb_gain();
+        let mut changed = false;
+        theme::row(ui, "Reverb", "s_steamAudioReverb. How loud the room reverb is.", theme::Reset::None, |ui| {
+            changed = ui.add(egui::Slider::new(&mut reverb, 0.0..=2.0).fixed_decimals(2)).changed();
+        });
+        if changed { let _ = self.set_console_cvar("s_steamAudioReverb", &format!("{reverb:.2}")); }
+    }
+
     pub(in crate::app::egui_menu) fn egui_audio_page(&mut self, ui: &mut egui::Ui) {
         let section = selected_setup_section(ui.ctx(), SETUP_TAB_AUDIO);
         let (title, description) = match section {
@@ -42,7 +106,13 @@ impl App {
     pub(in crate::app::egui_menu) fn egui_audio_page_contents(&mut self, ui: &mut egui::Ui) {
         let section = selected_setup_section(ui.ctx(), SETUP_TAB_AUDIO);
         if section == Some(SetupSection::AudioGeneral) {
-        theme::section(ui, "MIX", "Changes are live and archived to DinurdoJK.cfg.");
+        theme::section(ui, "MIX", "Changes are live and archived to DinurdoJK.cfg, except mixer rate (snd_restart).");
+        self.audio_choice_row(
+            ui, "Mixer rate",
+            "s_khz. Internal software mixer rate, independent of the CPAL device. Auto selects 44.1 kHz for JKA and 22.05 kHz for JK2. Apply with snd_restart or by opening a new game session.",
+            "s_khz", self.audio.mix_khz,
+            &[(0, "Auto"), (11, "11.025"), (22, "22.05"), (44, "44.1"), (48, "48 kHz")],
+        );
         macro_rules! audio_slider {
             ($label:literal, $tip:literal, $field:ident, $cvar:literal) => {
                 theme::row(ui, $label, $tip, theme::Reset::None, |ui| {
@@ -235,6 +305,12 @@ impl App {
                 }
             },
         );
+        let mut ambient_volume = self.audio.ambient_volume;
+        let mut ambient_changed = false;
+        theme::row(ui, "Ambience volume", "s_ambientVolume. Level of the map's ambient sound sets, on top of the effects volume. Not in stock JKA.", theme::Reset::None, |ui| {
+            ambient_changed = ui.add(egui::Slider::new(&mut ambient_volume, 0.0..=1.0).fixed_decimals(2)).changed();
+        });
+        if ambient_changed { let _ = self.set_console_cvar("s_ambientVolume", &format!("{ambient_volume:.2}")); }
         theme::row(
             ui,
             "Duel music",
@@ -294,22 +370,40 @@ impl App {
 
         }
         if section == Some(SetupSection::AudioPositional) {
-        theme::section(ui, "ECHOFIELD AUDIO", "Authored EAGLE acoustics and experimental static BSP acoustics.");
-        theme::row(
+        theme::section(ui, "POSITIONAL AUDIO", "One engine places world sounds and gives them the room: two reverbs never stack.");
+        let positional = self.audio.positional_audio;
+        self.audio_choice_row(
             ui,
-            "Echofield Audio",
-            "s_echoField. Enables the positional soundscape and map acoustics. Uses authored EAGLE reverb, filtering and diffraction on maps with .eal data, and geometry-based occlusion and reverb on other BSP maps. Changes apply live.",
-            theme::Reset::None,
-            |ui| {
-                if let Some(enabled) = theme::switch(ui, self.audio.echofield) {
-                    let _ = self.set_console_cvar("s_echoField", if enabled { "1" } else { "0" });
-                }
-            },
+            "Positional audio",
+            "s_positionalAudio. Off: OpenJK panning. EAL: the map's authored .eal reverb, as in TaystJK (maps without one use the row below). Steam: Steam Audio HRTF, walls, sound round corners and room reflections. Echofield: reverb worked out from the map's walls, on every map. Changes apply live.",
+            "s_positionalAudio",
+            positional.index(),
+            &[(0, "Off"), (1, "EAL"), (2, "Steam"), (3, "Echofield")],
         );
+        let mut doppler = jka_audio::audio::steam_room::doppler_scale();
+        let mut doppler_changed = false;
+        theme::row(ui, "Doppler", "s_doppler. In every mode: a sound rises in pitch as it and you close in and falls as you part. 0 none, 1 full. Your speed is the player's, so a third-person camera swinging round shifts no pitch.", theme::Reset::None, |ui| {
+            doppler_changed = ui.add(egui::Slider::new(&mut doppler, 0.0..=1.0).fixed_decimals(2)).changed();
+        });
+        if doppler_changed { let _ = self.set_console_cvar("s_doppler", &format!("{doppler:.2}")); }
+        let physical = jka_audio::audio::steam_room::physical();
+        theme::row(ui, "Real sound travel", "s_positionalAudioPhysical. In every mode: a sound fades with the distance as a real one does (full volume as far as the game has it, then 1/r, so a loud sound carries far past the game's ~38 m) and arrives at the speed of sound. With Steam it also loses its highs in the air (Echofield has its own air absorption). Off: the game's linear fade.", theme::Reset::None, |ui| {
+            if let Some(on) = theme::switch(ui, physical) { let _ = self.set_console_cvar("s_positionalAudioPhysical", if on { "1" } else { "0" }); }
+        });
+        ui.add_enabled_ui(positional == jka_audio::audio::PositionalAudio::Eal, |ui| {
+            self.audio_choice_row(
+                ui,
+                "Maps without .eal",
+                "s_ealFallback. With EAL, what a map without an authored .eal file gets: no reverb, Echofield (from its walls), or Steam Audio (its scene is prepared only on such maps).",
+                "s_ealFallback",
+                self.audio.eal_fallback.index(),
+                &[(0, "No reverb"), (1, "Echofield"), (2, "Steam")],
+            );
+        });
         theme::row(
             ui,
             "OpenAL headphone HRTF",
-            "s_ealHrtf. Headphone binaural positioning for Echofield sources. Changing it live reconfigures OpenAL Soft.",
+            "s_ealHrtf. Headphone binaural positioning for EAL / Echofield sources. Changing it live reconfigures OpenAL Soft.",
             theme::Reset::None,
             |ui| {
                 if let Some(enabled) = theme::switch(ui, self.audio.eal_hrtf) {
@@ -328,10 +422,12 @@ impl App {
             "Shows which acoustics the current map is using.",
             theme::Reset::None,
             |ui| {
-                let (state, color) = if !self.audio.echofield {
-                    ("Off".to_owned(), theme::TEXT_FAINT())
+                let (state, color) = if !self.audio.positional_audio.may_use_echofield() {
+                    (format!("{} (no EAL / Echofield reverb)", self.audio.positional_audio.name()), theme::TEXT_FAINT())
                 } else if let Some(info) = &info {
-                    if let Some(error) = &info.eal_effects_error {
+                    if !info.echofield_reverb {
+                        ("This map has no .eal: Maps without .eal applies".to_owned(), theme::TEXT_DIM())
+                    } else if let Some(error) = &info.eal_effects_error {
                         (format!("Unavailable: {error}"), theme::WARNING())
                     } else if info.echo_field_selected {
                         if info.eal_rooms > 0 {
@@ -358,8 +454,8 @@ impl App {
             "Actual headphone positioning state as reported by the OpenAL effects worker.",
             theme::Reset::None,
             |ui| {
-                let (state, color) = if !self.audio.echofield {
-                    ("Echofield disabled", theme::TEXT_FAINT())
+                let (state, color) = if !self.audio.positional_audio.may_use_echofield() {
+                    ("EAL / Echofield not selected", theme::TEXT_FAINT())
                 } else if let Some(info) = &info {
                     if info.eal_effects_error.is_some() {
                         ("Unavailable", theme::WARNING())
@@ -383,24 +479,30 @@ impl App {
             },
         );
 
+        theme::section(
+            ui,
+            "ECHOFIELD EFFECTS",
+            "The Echofield soundscape (world emitters, terrain, wind): an add-on under any positional audio engine.",
+        );
+        theme::row(
+            ui,
+            "Echofield effects",
+            "s_echoFieldEnhancements. Plays the soundscape of the level around you. With EAL or Echofield it also goes through the reverb; otherwise it plays dry. Changes apply live.",
+            theme::Reset::None,
+            |ui| {
+                if let Some(enabled) = theme::switch(ui, self.audio.echofield_settings.enhancements) {
+                    let _ = self.set_console_cvar("s_echoFieldEnhancements", if enabled { "1" } else { "0" });
+                }
+            },
+        );
         self.egui_echofield_controls(ui);
         theme::section(
             ui,
             "STEAM AUDIO",
-            "Optional headphone spatialization, material occlusion and transmission for supported world sounds. When off, no Steam Audio acoustic geometry or bake work is prepared on subsequent map loads.",
+            "Settings of the Steam Audio engine (s_positionalAudio 2, or the EAL fallback). Its acoustic scene is only prepared on levels it owns.",
         );
-        theme::row(
-            ui,
-            "Steam Audio",
-            "s_steamAudio. Master gate for Steam Audio HRTF/occlusion/reflections/pathing. Turning this off prevents the Steam Audio runtime from being used and prevents acoustic geometry/bake work on subsequent map loads. If you enable it on an already-loaded map, run snd_restart to prepare and attach that map's acoustics immediately (otherwise the next map load will do it).",
-            theme::Reset::None,
-            |ui| {
-                if let Some(enabled) = theme::switch(ui, self.audio.steam_audio) {
-                    let _ = self.set_console_cvar("s_steamAudio", if enabled { "1" } else { "0" });
-                }
-            },
-        );
-        let steam_audio_enabled = self.audio.steam_audio;
+        let steam_audio_enabled = self.audio.may_use_steam();
+        ui.add_enabled_ui(steam_audio_enabled, |ui| self.egui_steam_audio_preset(ui));
         let binaural_enabled = steam_audio_enabled && self.audio.steam_audio_binaural;
         ui.add_enabled_ui(steam_audio_enabled, |ui| {
             theme::row(
@@ -442,6 +544,8 @@ impl App {
             );
         });
 
+        ui.add_enabled_ui(steam_audio_enabled, |ui| self.egui_steam_audio_room_rows(ui));
+
         let info = self
             .game_session
             .as_ref()
@@ -456,7 +560,7 @@ impl App {
             theme::row(
                 ui,
                 "Device format",
-                "Actual CPAL output format. Source WAV/MP3 sample rates are retained and Rodio resamples them to this device rate.",
+                "Actual CPAL output format. The completed internal mix is converted to the device rate.",
                 theme::Reset::None,
                 |ui| {
                     theme::hint(
@@ -469,7 +573,7 @@ impl App {
             theme::row(
                 ui,
                 "Buffer",
-                "CPAL/Rodio output buffer selected for the current device.",
+                "CPAL output buffer selected for the current device.",
                 theme::Reset::None,
                 |ui| theme::hint(ui, &info.buffer_size, theme::TEXT_DIM()),
             );
@@ -633,11 +737,9 @@ impl App {
         let settings = self.audio.echofield_settings;
         egui::CollapsingHeader::new("Echofield controls").show(ui, |ui| {
             for (label, description, cvar, enabled) in [
-                ("Enhancements", "Enable the soundscape and live acoustic supplements.", "s_echoFieldEnhancements", settings.enhancements),
                 ("World emitters", "Play sounds from nearby world features.", "s_echoFieldEmitters", settings.emitters),
                 ("Terrain audio", "Play sounds at terrain transitions, surfaces, and passages.", "s_echoFieldTerrain", settings.terrain),
                 ("Diffraction", "Allow sound to take paths around obstacles.", "s_echoFieldDiffraction", settings.diffraction),
-                ("Doppler effect", "Shift pitch according to listener and sound source motion.", "s_echoFieldDoppler", settings.doppler),
                 ("Material transmission", "Filter sound traveling through walls and movers.", "s_echoFieldTransmission", settings.transmission),
                 ("Air absorption", "Apply frequency-dependent atmospheric absorption.", "s_echoFieldAirAbsorption", settings.air_absorption),
                 ("Per-source reverb balance", "Use critical distance to adjust reverb for each source.", "s_echoFieldDirectReverb", settings.per_source_dr),

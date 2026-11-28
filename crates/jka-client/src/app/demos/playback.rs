@@ -2276,7 +2276,7 @@ impl App {
             // Vanilla/TaystJK water wake: collision sampling is rate-limited
             // per player, while the rendered quad follows interpolation at full FPS.
             // Godot-promoted surfaces are excluded so mode 2 never double-draws.
-            if self.video.water_wake != 0 && crate::fx::render_enabled() {
+            if self.video.water_wake == 2 || (self.video.water_wake == 1 && crate::fx::render_enabled()) {
                 playback.water_wake.append_draws(
                     self.video.water_wake,
                     sample.presentation_time_ms as i32,
@@ -2290,7 +2290,7 @@ impl App {
                     } else { &[] },
                     playback.fx_draws.local_mut(),
                 );
-            }
+            } else { playback.water_wake.clear(); }
             playback.client_perf.fx_draws =
                 u32::try_from(playback.fx_draws.len()).unwrap_or(u32::MAX);
             playback.client_perf.fx_sprites = 0;

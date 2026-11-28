@@ -167,6 +167,7 @@ impl GameSession {
             ninja_fire_river_wet: None,
             ocean_actors: Arc::new(Vec::new()),
             ninja_entities: None,
+            water_impacts: Default::default(),
             ocean_interaction_enabled: false,
             ocean_ninja_enabled: false,
             lake_wakes_enabled: false,

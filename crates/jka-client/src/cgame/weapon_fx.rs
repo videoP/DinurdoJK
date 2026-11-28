@@ -1758,6 +1758,12 @@ impl WeaponFx {
     }
 
     /// Presentation-only collision clone used by the saber/world contact pass.
+    /// The map's collision world and surface index, for the session's
+    /// liquid queries (presentation thread).
+    pub(crate) fn liquid_queries(&mut self) -> (Option<&mut CollisionWorld>, Option<&jka_assets::bsp::MarkSurfaces>) {
+        (self.collision_world.as_mut(), self.mark_surfaces.as_deref())
+    }
+
     pub fn set_collision_world(&mut self, world: Option<CollisionWorld>) {
         // The FX thread traces `fx_physics` particles against its own clone.
         let _ = self.worker_tx.send(FxWorkerCommand::SetCollision(world.clone()));

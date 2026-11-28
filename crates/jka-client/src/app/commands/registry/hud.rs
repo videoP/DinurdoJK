@@ -38,6 +38,11 @@ video_cvars! {
     CvarType::Bool, Bool, draw_2d, |value| value,
     |app| { app.mark_config_dirty(); app.publish_ui(); };
 
+    DRAW_SCREEN_TINTS, APP_DRAW_SCREEN_TINTS, "cg_drawScreenTints", "1", "0|1",
+    "Enable legacy CGame underwater screen tint on unpromoted BSP water.",
+    CvarType::Bool, Bool, draw_screen_tints, |value| value,
+    |app| { app.mark_config_dirty(); app.publish_ui(); };
+
     DRAW_HUD, APP_DRAW_HUD, "cg_drawHud", "1", "0|1",
     "0 hides the main health/shield/ammo/force status HUD; crosshair, movement tools, chat, timer and scoreboard remain.",
     CvarType::Bool, Bool, draw_hud, |value| value,

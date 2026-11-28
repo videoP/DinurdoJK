@@ -951,7 +951,7 @@ app_cvars! {
 
     APP_CG_WATERWAKE {
         runtime: CvarDef::new("cg_waterwake", "1", "0|1|2",
-            "Global player water wake (Effects > Water wake): 0 off everywhere, including the Fluid Ninja river/ocean wake; 1 regular JKA shader on unpromoted water plus the shared Fluid Ninja river/ocean wake; 2 enhanced JKA wake plus configured Godot and lake player interaction. Independent of r_oceanType.",
+            "Global player water wake (Effects > Water wake): 0 off everywhere, including the Fluid Ninja river/ocean wake; 1 animated legacy JKA wake on unpromoted water plus the shared Fluid Ninja river/ocean wake; 2 localized vanilla water ripple normals (no wake shader or mesh changes) plus configured Godot and lake player interaction. Independent of r_oceanType.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.water_wake.to_string()),
             |app, value| App::cvar_set_water_wake(app, APP_CG_WATERWAKE.entry.name, &value.to_string()))
@@ -977,6 +977,33 @@ app_cvars! {
                 // Keep saved Godot/lake preferences untouched. Only the
                 // renderer-facing copies are gated by the global wake mode.
                 self.commit_ocean_settings();
+                Ok(())
+            }
+        }]
+    }
+    APP_CG_WATERIMPACTSTRENGTH {
+        runtime: CvarDef::new("cg_waterImpactStrength", "1", "0..4",
+            "Bullet and explosion ripples on water and lava (Effects > Water wake), through the same wake as players: 1 = the japro sailing strengths, 0 off, up to 4x. Needs cg_waterwake.",
+            CvarType::Float { min: 0.0, max: 4.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.water_impact_strength),
+            |app, value| App::cvar_set_water_impact_strength(app, APP_CG_WATERIMPACTSTRENGTH.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_water_impact_strength, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Some(scale) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) {
+                    settings.water_impact_strength = scale.clamp(0.0, 4.0);
+                }
+            }),
+            archive: Some((25008, |state| format!("{:.3}", state.video.water_impact_strength))),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_water_impact_strength(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let scale = Self::parse_cvar_finite(name, value)?.clamp(0.0, 4.0);
+                self.video.water_impact_strength = scale;
+                jka_river::river_ninja::set_impact_strength(scale);
+                self.mark_config_dirty();
+                self.publish_ui();
                 Ok(())
             }
         }]

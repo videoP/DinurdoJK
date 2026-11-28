@@ -123,6 +123,7 @@ fn scene_hash(scene: &str, mod_name: &str, video: &crate::ui::VideoSettings) -> 
     normalized.draw_fps = defaults.draw_fps;
     normalized.draw_timer = defaults.draw_timer;
     normalized.draw_2d = defaults.draw_2d;
+    normalized.draw_screen_tints = defaults.draw_screen_tints;
     normalized.draw_hud = defaults.draw_hud;
     normalized.skip_ui = defaults.skip_ui;
     normalized.perf_thread_page = defaults.perf_thread_page;

@@ -12,6 +12,9 @@ use wgpu::util::DeviceExt;
 
 #[path = "river_ninja_debug.rs"]
 mod wake_debug;
+#[path = "river_ninja_impacts.rs"]
+mod wake_impacts;
+pub use wake_impacts::{impact_strength, projectile_wake_velocity, set_impact_strength, WakeImpacts, IMPACT_TRACKS, PROJECTILE_RADIUS};
 
 /// The Fluid Ninja river presentation is always on when it is built in; there
 /// is no native fallback and no runtime toggle. This extends the actor
@@ -378,15 +381,23 @@ pub struct Snapshot<'a> {
 /// Actual source categories; never treat a missile or mover as a skeletal player.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ActorKind { Player = 0, Mover = 1, Missile = 2, FogMover = 3, FogMissile = 4 }
+pub enum ActorKind { Player = 0, Mover = 1, Missile = 2, FogMover = 3, FogMissile = 4,
+    /// One point of a weapon ripple (`WakeImpacts`); ids after `MAX_TRACKS`.
+    Impact = 5,
+    /// A missile's swept box this frame, for river solver bodies only (the
+    /// river stamps it where its own water surface lies inside). Not a wake
+    /// point: river water height exists only in the river sim.
+    ImpactProbe = 6 }
 
 impl ActorKind {
     pub fn has_river_contact_shape(self) -> bool {
-        matches!(self, Self::Player | Self::Mover | Self::Missile)
+        matches!(self, Self::Player | Self::Mover | Self::Missile | Self::Impact)
     }
 }
 /// JKA's protocol entity namespace (MAX_GENTITIES in net.rs).
 pub const MAX_TRACKS: usize = 1024;
+/// Tracked ids: the entity namespace, then the weapon-impact ring points.
+const HISTORY_IDS: usize = MAX_TRACKS + IMPACT_TRACKS;
 /// Stable source slots for the humanoid joints selected by the river reference.
 const RIVER_TRACKED_BONE_COUNT: usize = 12;
 pub const RIVER_BONE_COUNT: usize = RIVER_TRACKED_BONE_COUNT + 2;
@@ -437,12 +448,12 @@ impl ActorHistory {
         self.scratch.clear();
         // Index by actual entity number, not a guessed brush priority or the
         // order of an unrelated rendering pass. Preserve incoming list order.
-        let mut old = [None; MAX_TRACKS];
-        let mut seen = [false; MAX_TRACKS];
+        let mut old = [None; HISTORY_IDS];
+        let mut seen = [false; HISTORY_IDS];
         for (i, t) in self.tracks.iter().enumerate() { old[usize::from(t.current.id)] = Some(i); }
         for mut sample in samples.into_iter() {
             let id = usize::from(sample.id);
-            if id >= MAX_TRACKS || seen[id] { continue; }
+            if id >= HISTORY_IDS || seen[id] { continue; }
             if sample.velocity_map_s.is_some_and(|v| v.iter().any(|x| !x.is_finite())) { sample.velocity_map_s = None; }
             if sample.origin_map.iter().chain(&sample.mins_map).chain(&sample.maxs_map).any(|v| !v.is_finite())
                 || (0..3).any(|i| sample.mins_map[i] > sample.maxs_map[i]) { continue; }
@@ -548,6 +559,14 @@ pub fn wake_points(t: &Track, out: &mut Vec<WakePoint>) {
     let base = WakePoint { actor_id: cur.id, slot: 0, continuity: cur.continuity, time_ms: cur.time_ms,
         position_map: cur.origin_map, previous_map: t.previous.map(|p| p.origin_map),
         mins_map: cur.mins_map, maxs_map: cur.maxs_map, source: WakeTrackSource::Primitive { bounds_radius_cm: 0.0 } };
+    if cur.kind == ActorKind::Impact {
+        // Brush radius is the xy half-extent; z is only the contact band.
+        let radius = 0.5 * (cur.maxs_map[0] - cur.mins_map[0]) * CENTIMETRES_PER_MAP_UNIT;
+        if radius.is_finite() && radius > 0.0 {
+            out.push(WakePoint { source: WakeTrackSource::Primitive { bounds_radius_cm: radius }, ..base });
+        }
+        return;
+    }
     if let Some(bones) = cur.river_bones {
         let start = out.len();
         let half = jka_ninja::wake_contact_half_height_cm() / CENTIMETRES_PER_MAP_UNIT;

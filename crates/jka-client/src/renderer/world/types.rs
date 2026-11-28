@@ -215,6 +215,16 @@ pub(in crate::renderer) struct WorldBatchAnimation {
     pub(in crate::renderer) selected: usize,
 }
 
+impl WorldBatch {
+    /// Authored stage replaced by a promotion this frame: a ready live river or
+    /// r_lavaPromotion. Colour passes skip it; depth prepasses keep the sheet.
+    #[inline]
+    pub(in crate::renderer) fn promotion_replaced(&self) -> bool {
+        self.river_replaced || (self.lava_owned && crate::renderer::ninja_lava::replaces_authored())
+            || (self.slime_owned && crate::renderer::ninja_lava::replaces_slime())
+    }
+}
+
 #[derive(Clone)]
 pub(in crate::renderer) struct WorldBatch {
     pub(in crate::renderer) full_indexed_range: std::ops::Range<u32>,
@@ -252,6 +262,11 @@ pub(in crate::renderer) struct WorldBatch {
     /// Cold exact draw ownership; active only with a ready native river body.
     pub(in crate::renderer) river_owner: Option<u64>,
     pub(in crate::renderer) river_replaced: bool,
+    /// Upward sheet of a world `surfaceparm lava` surface (any stage). Fixed at
+    /// upload; skipped in colour passes while r_lavaPromotion draws the lava
+    /// (`WorldBatch::promotion_replaced`).
+    pub(in crate::renderer) lava_owned: bool,
+    pub(in crate::renderer) slime_owned: bool,
     pub(in crate::renderer) bind_group: wgpu::BindGroup,
     /// Fixed at upload from the material uniform (r_fragmentShaderMode 1).
     pub(in crate::renderer) fragment_key: MaterialFragmentKey,
@@ -610,6 +625,7 @@ pub(in crate::renderer) struct WorldGpu {
 
     pub(in crate::renderer) bsp_model_lod: super::bsp_model_lod::BspModelLod,
     pub(in crate::renderer) patch_lod: super::patch_lod::WorldPatchLod,
+    pub(in crate::renderer) vanilla_wakes: crate::ocean::lake_wakes::LakeWakes,
     /// Any batch carries a promoted glass primary stage. Fixed at upload so the
     /// frame path does not scan every batch to decide whether post is needed.
     pub(in crate::renderer) has_glass_primary: bool,
@@ -626,6 +642,9 @@ pub(in crate::renderer) struct WorldGpu {
     /// Direct source-.map worlds have no compiled BSP/PVS. They therefore use
     /// conservative per-batch frustum rejection on their 1024-unit spatial batches.
     pub(in crate::renderer) source_map: bool,
+    /// Native BSP contents queries at the actual presentation eye.
+    pub(in crate::renderer) view_contents_collision: Option<jka_movement::CollisionWorld>,
+    pub(in crate::renderer) river_tint_plans: Arc<Vec<jka_river::river_promotion::Plan>>,
     pub(in crate::renderer) source_map_lighting: scene::SourceMapLighting,
     /// Linear average of this map's skybox faces. Cloud ambient is tinted with
     /// it so a desert, sunset or night sky does not leave the clouds lit by the
@@ -820,6 +839,12 @@ pub(in crate::renderer) struct WorldGpu {
     /// snow contact. The source list retains the original (coarse) BSP snow
     /// triangles so the rest of the map never becomes a high-density mesh.
     pub(in crate::renderer) snow_shell: SnowShellGpu,
+    /// r_lavaPromotion source sheets (empty on maps without lava).
+    pub(in crate::renderer) lava_faces: Arc<[crate::renderer::ninja_lava::LavaFace]>,
+    /// Open-air mask over `lava_faces` (empty on maps without lava).
+    pub(in crate::renderer) lava_exposure: Arc<crate::renderer::ninja_lava::exposure::LavaExposure>,
+    pub(in crate::renderer) slime_faces: Arc<[crate::renderer::ninja_lava::LavaFace]>,
+    pub(in crate::renderer) slime_exposure: Arc<crate::renderer::ninja_lava::exposure::LavaExposure>,
 }
 
 // Lightmap-space AO should emphasize true contact/corner occlusion. A small

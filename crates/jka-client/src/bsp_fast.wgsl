@@ -510,15 +510,16 @@ fn implicit_lightmap_rgb(diffuse: vec3<f32>, lightmap: vec3<f32>) -> vec3<f32> {
 }
 
 fn classic_three_stage_rgb(input: VertexOut) -> vec4<f32> {
+    let wake_uv = vanilla_wake_uv(input.uv, vanilla_wake_slope(input.world_position, material.header.w, material.header.z, material.header.x));
     // 0: base diffuse; 2: baked lightmap; 5: stage-three overlay (non-sky).
-    var diffuse = textureSample(base_texture, base_sampler, input.uv).rgb;
+    var diffuse = textureSample(base_texture, base_sampler, wake_uv).rgb;
     if (ninja_snow_composite_mode() && ((input.shell_kind >> 1u) & CLASSIC_LIGHTMAP_ONLY) == 0u &&
         ninja_snow_receiver_active(input.shell_kind & 1u, material.header.w, material.header.x, material.header.z)) {
         let snow = ninja_snow_material(input.world_position, input.world_normal, camera.camera_pos_time.xyz, camera.camera_forward.xyz);
         diffuse *= snow.color_scale;
     }
     let lightmap = textureSample(lightmap_texture, lightmap_sampler, input.lightmap_uv).rgb;
-    let overlay_sample = textureSample(sky_rt, sky_sampler, input.uv);
+    let overlay_sample = textureSample(sky_rt, sky_sampler, wake_uv);
     // alphaGen vertex multiplies the authored image alpha, not replaces it.
     let vertex_alpha = clamp(input.color.a * overlay_sample.a, 0.0, 1.0);
     let encoded = mix(
@@ -675,20 +676,20 @@ fn additive_weighted_sample(texel: vec4<f32>, m: Material, vertex_color: vec4<f3
     return vec4<f32>(sample.rgb * weight, sample.a * weight);
 }
 fn additive_fused_contributions(input: AdditiveVertexOut, count: u32) -> vec4<f32> {
-    let base = textureSample(base_texture, base_sampler, input.uv);
+    let base = textureSample(base_texture, base_sampler, vanilla_wake_uv(input.uv, vanilla_wake_slope(input.world_position, material.header.w, material.header.z, material.header.x)));
     var total = additive_weighted_sample(base, material, input.color);
     // Every companion shares the same primary inverse tcMods. Evaluate that
     // inverse once per fragment, then apply independent authored sibling tcMods.
     // Three-stage fusion previously recomputed the inverse twice; no sampling,
     // stage ordering, blending or shader permutation changes.
-    let uv1 = input.additive_uv1;
+    let uv1 = vanilla_wake_uv(input.additive_uv1, vanilla_wake_slope(input.world_position, additive_stage1.header.w, additive_stage1.header.z, additive_stage1.header.x));
     if ((additive_stage1.header.w & MATERIAL_FLAG_ADDITIVE_CLAMP) != 0u) {
         total += additive_weighted_sample(textureSample(sky_rt, additive_clamp_sampler, uv1), additive_stage1, input.color);
     } else {
         total += additive_weighted_sample(textureSample(sky_rt, additive_repeat_sampler, uv1), additive_stage1, input.color);
     }
     if (count >= 3u) {
-        let uv2 = input.additive_uv2;
+        let uv2 = vanilla_wake_uv(input.additive_uv2, vanilla_wake_slope(input.world_position, additive_stage2.header.w, additive_stage2.header.z, additive_stage2.header.x));
         if ((additive_stage2.header.w & MATERIAL_FLAG_ADDITIVE_CLAMP) != 0u) {
             total += additive_weighted_sample(textureSample(sky_bk, additive_clamp_sampler, uv2), additive_stage2, input.color);
         } else {
@@ -776,7 +777,8 @@ fn competitive_one_stage_lit(input: VertexOut, classic: u32) -> vec4<f32> {
     stage_color = apply_wave_gens(stage_color);
     if ((material.header.w & MATERIAL_FLAG_BAKED_ADDITIVE) != 0u) { stage_color = vec4<f32>(stage_color.rgb * input.color.rgb, stage_color.a); }
 
-    var source_sample = textureSample(base_texture, base_sampler, input.uv);
+    let wake_slope = vanilla_wake_slope(input.world_position, material.header.w, material.header.z, material.header.x);
+    var source_sample = textureSample(base_texture, base_sampler, vanilla_wake_uv(input.uv, wake_slope));
 
     if (explicit_lightmap_stage) {
         if (classic_fullbright || (classic_vertex_light && classic_lightmap_only)) {

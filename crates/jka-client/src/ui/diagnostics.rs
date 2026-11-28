@@ -49,8 +49,8 @@ pub(in crate::ui) fn build_fps_simple(out: &mut Vec<UiVertex>, ui: &UiSnapshot, 
     let label = format!("{:.0} FPS", ui.perf.fps);
     let scale = 1.55;
     let glyph_w = 6.0 * scale;
-    // Fixed x origin: 99 -> 100 -> 1000 FPS must not shake the label.
-    let x = (w as f32 - 12.0 - 8.0 * glyph_w).max(12.0);
+    // Anchor the right edge, not the first digit, as the FPS count changes.
+    let x = (w as f32 - 12.0 - label.chars().count() as f32 * glyph_w).max(12.0);
     // Keep the simple FPS counter readable like the chat text, but with a
     // tight screen-space shadow instead of a resolution-scaled offset.
     text(
@@ -862,6 +862,33 @@ fn build_perf_contents(out: &mut Vec<UiVertex>, ui: &UiSnapshot, w: u32, h: u32)
 #[cfg(test)]
 mod thread_hud_tests {
     use super::*;
+
+    #[test]
+    fn simple_fps_and_timer_share_a_stable_right_edge() {
+        let (w, h) = (1280, 720);
+        let mut ui = UiSnapshot::default();
+        ui.video.draw_fps = 1;
+        let right_edge = |vertices: &[UiVertex]| {
+            vertices.iter().map(|v| v.position[0]).fold(f32::NEG_INFINITY, f32::max)
+        };
+        let mut expected = None;
+        for fps in [9.0, 99.0, 100.0, 1000.0, 10000.0] {
+            ui.perf.fps = fps;
+            let mut vertices = Vec::new();
+            crate::ui::draw_placed(&mut vertices, &ui, crate::ui::HudElementId::Fps, w, h,
+                |out| build_fps_simple(out, &ui, w, h));
+            let edge = right_edge(&vertices);
+            let reference = *expected.get_or_insert(edge);
+            assert!((edge - reference).abs() < 0.00001);
+        }
+        for label in ["0:00", "12:34", "123:45"] {
+            ui.game_timer = Some(label.to_owned());
+            let mut vertices = Vec::new();
+            crate::ui::draw_placed(&mut vertices, &ui, crate::ui::HudElementId::Fps, w, h,
+                |out| crate::ui::build_game_timer(out, &ui, w, h));
+            assert!((right_edge(&vertices) - expected.unwrap()).abs() < 0.00001);
+        }
+    }
 
     #[test]
     fn every_live_thread_is_reachable_once_at_multiple_resolutions() {

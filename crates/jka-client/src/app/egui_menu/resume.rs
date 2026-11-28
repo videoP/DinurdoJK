@@ -98,14 +98,26 @@ impl App {
                 .game_session
                 .as_ref()
                 .is_some_and(|session| session.client_game.gametype() >= crate::cgame::GT_TEAM);
+        // TaystJK UI_UpdateCurrentServerInfo: expose race actions only when
+        // jaPRO advertises JAPRO_CINFO2_RACEMODE (jcinfo2 bit 0).
+        // japro_cinfo2 already rejects non-jaPRO serverinfo.
+        let race_available = self.live_connected()
+            && self.game_session.as_ref().is_some_and(|session| {
+                session.live && session.client_game.japro_cinfo2() & (1 << 0) != 0
+            });
         if team_gametype {
+            // TaystJK ingame_join_japro.menu: Race joins TEAM_FREE in team modes.
+            if race_available && menu_action(ui, "Join Race", "Join the server's race team.", true) {
+                self.join_as(JoinMode::Player);
+                return;
+            }
             if menu_action(
                 ui,
                 "Auto join team",
                 "Let the server automatically select your team.",
                 true,
             ) {
-                self.join_live_team("auto", "AUTO JOIN REQUEST SENT");
+                self.join_live_team("f", "AUTO JOIN REQUEST SENT");
                 return;
             }
             if menu_action(ui, "Join red", "Ask the server to join the red team.", true) {
@@ -149,6 +161,20 @@ impl App {
             self.join_as(JoinMode::Spectator);
             return;
         }
+        // TaystJK ingame_race.menu: RACE! executes `cmd race`. Do not
+        // toggle a local cvar or infer the connected client's state from a
+        // followed player's snapshot. The server decides whether to allow it.
+        if race_available && menu_action(
+            ui,
+            "Toggle Racemode",
+            "Toggle server-side racemode (if allowed by the server).",
+            true,
+        ) {
+            self.forward_command_to_server("race");
+            self.console_status = "RACEMODE TOGGLE REQUEST SENT".into();
+            self.set_overlay(OverlayMode::None);
+            return;
+        }
         self.egui_companion_window_selector(ui);
         self.egui_spectator_actions(ui);
 
@@ -185,7 +211,7 @@ impl App {
     }
 
     pub(in crate::app::egui_menu) fn join_live_team(&mut self, team: &str, status: &str) {
-        debug_assert!(matches!(team, "red" | "blue" | "auto"));
+        debug_assert!(matches!(team, "red" | "blue" | "f"));
         self.forward_command_to_server(&format!("team {team}"));
         self.console_status = status.into();
         self.set_overlay(OverlayMode::None);

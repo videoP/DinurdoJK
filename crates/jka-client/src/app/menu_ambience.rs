@@ -140,7 +140,7 @@ mod tests {
         let sound = SoundAssets::new(assets()).register_ambient_loop(RAIN_LOOPS[0]).unwrap();
         let (mut backend, mut output) = AudioBackend::offline();
         MenuAmbience::start_loop(&mut backend, 0.17, RAIN_LOOPS[0], sound);
-        let peak = |output: &mut rodio::mixer::MixerSource| {
+        let peak = |output: &mut jka_audio::audio::OfflineOutput| {
             output.take(96_000).fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
         };
         assert!(peak(&mut output) > 0.001, "rain must produce audible PCM");

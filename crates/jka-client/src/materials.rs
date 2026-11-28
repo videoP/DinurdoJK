@@ -312,6 +312,8 @@ pub struct SurfaceMaterial {
     pub force_sight_only: bool,
     /// Authored surfaceparm lava (also augmented with compiled BSP CONTENTS_LAVA).
     pub thermal_lava: bool,
+    /// Authored surfaceparm slime or compiled CONTENTS_SLIME.
+    pub acid_slime: bool,
     /// Thermal evidence, independent from ordinary JKA Dynamic Glow:
     /// 0 = none, 1 = additive/screen stage, 2 = strong authored glow stage,
     /// 3 = explicit q3map_surfacelight. Levels 1/2 are *stage-local* and
@@ -396,6 +398,23 @@ pub struct SurfaceMaterial {
     pub authored_detail: bool,
 }
 
+impl SurfaceMaterial {
+    /// One liquid per surface, priority slime > lava > water. Shaders such as
+    /// textures/common/water2_water1_vjun1 declare both `surfaceparm slime` and
+    /// `surfaceparm water`; only the winner may be promoted (acid, Ninja lava or
+    /// ocean/river), so a sheet is never replaced or drawn twice. Collision and
+    /// contents come from the BSP and are unaffected.
+    pub fn resolve_exclusive_liquid(&mut self) {
+        if self.acid_slime {
+            self.thermal_lava = false;
+        }
+        if self.acid_slime || self.thermal_lava {
+            self.water = false;
+            self.water_deformed = false;
+        }
+    }
+}
+
 impl Default for SurfaceMaterial {
     fn default() -> Self {
         Self {
@@ -405,6 +424,7 @@ impl Default for SurfaceMaterial {
             surface_material: 0,
             force_sight_only: false,
             thermal_lava: false,
+            acid_slime: false,
             thermal_emission: 0,
             glass_promotion: false,
             glass_tint: [1.0; 3],
@@ -3538,6 +3558,7 @@ pub fn describe(
         // A model shader (and an uncompiled source-map preview) has no BSP
         // material bits. Prefer its explicit Glass declaration when present.
         thermal_lava: definition.lava,
+        acid_slime: definition.slime,
         thermal_emission: if definition.surface_light > 0.0 {
             3 // explicit authored area emitter; unlike glow, affects the whole material
         } else {

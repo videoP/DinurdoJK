@@ -4356,6 +4356,8 @@ fn shade_surface(vertex: VertexOut, front: bool) -> vec4<f32> {
     let needs_pbr_surface = ENABLE_PBR
         && (static_pbr_path || reflection_pbr_path || gi_pbr_path || irradiance_pbr_path || dynamic_pbr_path);
 
+    let wake_slope = vanilla_wake_slope(input.world_position, material_flags_w(), material_flags(), material_tc_gen());
+    input.world_normal = vanilla_wake_normal(input.world_normal, wake_slope);
     var shared_frame = mat3x3<f32>(
         vec3<f32>(1.0, 0.0, 0.0),
         vec3<f32>(0.0, 1.0, 0.0),
@@ -4366,7 +4368,7 @@ fn shade_surface(vertex: VertexOut, front: bool) -> vec4<f32> {
     if (PBR_SHARED_TANGENT_FRAME && needs_shared_frame) {
         shared_frame = cotangent_frame(input);
     }
-    let surface_uv = parallax_uv(input, shared_frame);
+    let surface_uv = vanilla_wake_uv(parallax_uv(input, shared_frame), wake_slope);
     var source_sample = textureSample(base_texture, base_sampler, surface_uv);
     if (ENABLE_DETAIL_TEXTURES && (material_flags_w() & MATERIAL_FLAG_DETAIL) != 0u) {
         // Synthetic neutral 2x fallback only, at authored-style tcMod scale 8 8.
@@ -4900,10 +4902,11 @@ fn implicit_lightmap_rgb(diffuse: vec3<f32>, lightmap: vec3<f32>) -> vec3<f32> {
 }
 
 fn classic_three_stage_rgb(input: VertexOut, shaded_base: vec4<f32>) -> vec4<f32> {
+    let wake_uv = vanilla_wake_uv(input.uv, vanilla_wake_slope(input.world_position, material.header.w, material.header.z, material.header.x));
     // 0: base diffuse; 2: baked lightmap; 5: stage-three overlay (non-sky).
-    let diffuse = textureSample(base_texture, base_sampler, input.uv).rgb;
+    let diffuse = textureSample(base_texture, base_sampler, wake_uv).rgb;
     let lightmap = textureSample(lightmap_texture, lightmap_sampler, input.lightmap_uv).rgb;
-    let overlay_sample = textureSample(sky_rt, sky_sampler, input.uv);
+    let overlay_sample = textureSample(sky_rt, sky_sampler, wake_uv);
     // alphaGen vertex multiplies the authored image alpha, not replaces it.
     let vertex_alpha = clamp(input.color.a * overlay_sample.a, 0.0, 1.0);
     let encoded = mix(
@@ -5092,20 +5095,20 @@ fn additive_fused_contributions(input: AdditiveVertexOut, count: u32) -> vec4<f3
         && ((material.header.w | additive_stage1.header.w | additive_stage2.header.w) & MATERIAL_FLAG_SKY_OVERLAY) != 0u) {
         overlay_sky_gain = baked_sky_overlay_gain(input.lightmap_uv);
     }
-    let base = textureSample(base_texture, base_sampler, input.uv);
+    let base = textureSample(base_texture, base_sampler, vanilla_wake_uv(input.uv, vanilla_wake_slope(input.world_position, material.header.w, material.header.z, material.header.x)));
     var total = additive_weighted_sample(base, material, input.color, overlay_sky_gain);
     // Every companion shares the same primary inverse tcMods. Evaluate that
     // inverse once per fragment, then apply independent authored sibling tcMods.
     // Three-stage fusion previously recomputed the inverse twice; no sampling,
     // stage ordering, blending or shader permutation changes.
-    let uv1 = input.additive_uv1;
+    let uv1 = vanilla_wake_uv(input.additive_uv1, vanilla_wake_slope(input.world_position, additive_stage1.header.w, additive_stage1.header.z, additive_stage1.header.x));
     if ((additive_stage1.header.w & MATERIAL_FLAG_ADDITIVE_CLAMP) != 0u) {
         total += additive_weighted_sample(textureSample(sky_rt, additive_clamp_sampler, uv1), additive_stage1, input.color, overlay_sky_gain);
     } else {
         total += additive_weighted_sample(textureSample(sky_rt, detail_sampler, uv1), additive_stage1, input.color, overlay_sky_gain);
     }
     if (count >= 3u) {
-        let uv2 = input.additive_uv2;
+        let uv2 = vanilla_wake_uv(input.additive_uv2, vanilla_wake_slope(input.world_position, additive_stage2.header.w, additive_stage2.header.z, additive_stage2.header.x));
         if ((additive_stage2.header.w & MATERIAL_FLAG_ADDITIVE_CLAMP) != 0u) {
             total += additive_weighted_sample(textureSample(sky_bk, additive_clamp_sampler, uv2), additive_stage2, input.color, overlay_sky_gain);
         } else {

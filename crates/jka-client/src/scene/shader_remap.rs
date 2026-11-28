@@ -201,6 +201,8 @@ fn copy_geometry_specialization(source: &DrawBatch, replacement: &mut DrawBatch)
     replacement.reflection_cache_flags = source.reflection_cache_flags;
     replacement.reflection_roughness_hint = source.reflection_roughness_hint;
     replacement.authored_ocean = source.authored_ocean;
+    replacement.acid_slime |= source.acid_slime;
+    replacement.resolve_exclusive_liquid();
 }
 
 fn rebuild_batches(

@@ -1,8 +1,7 @@
 use audionimbus::{
     BakedDataIdentifier, BakedDataVariation, Context, DefaultRayTracer, Material, Matrix4,
     PathBakeParams, PathBaker, Point, ProbeArray, ProbeBatch, ProbeGenerationParams,
-    ProgressCallback, ReflectionsBakeFlags, ReflectionsBakeParams, ReflectionsBaker, Scene,
-    SerializedObject, StaticMesh, StaticMeshSettings, Triangle,
+    ProgressCallback, Scene, SerializedObject, StaticMesh, StaticMeshSettings, Triangle,
 };
 use jka_assets::bsp::AcousticMesh;
 use serde_json::{json, Value};
@@ -10,69 +9,57 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicU64, AtomicU8, Ordering},
         Arc,
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 
-/// Steam Audio works in meters. JKA does not define a canonical physical meter,
-/// so keep the conversion explicit, versioned, and easy to tune. 32 units/m puts
-/// the common 56-unit JKA player height at roughly 1.75 m.
-pub const JKA_UNITS_PER_METER: f32 = 32.0;
+/// Steam Audio works in meters. A Quake/JKA unit is taken as one inch
+/// (0.0254 m), the convention of the idTech community and its tools; probe
+/// spacing, occlusion radius and path ranges are all in these meters.
+pub const JKA_UNITS_PER_METER: f32 = 1.0 / 0.0254;
 
 const CACHE_SCHEMA_VERSION: u32 = 1;
-// Acoustic topology changed: never load the older serialized Steam Audio scene.
-const BAKE_PROFILE_VERSION: u32 = 2;
+// p3: centered probe volume, probe-count cap, paths-only bake. Older caches
+// covered one corner of the map. p4: inch units, clip-map scene with the
+// absorbing sky, unpadded probe box.
+const BAKE_PROFILE_VERSION: u32 = 4;
 const PROBE_SPACING_M: f32 = 3.0;
 const PROBE_HEIGHT_M: f32 = 1.5;
-const PROBE_BOUNDS_PADDING_M: f32 = 1.0;
-const MAX_PROBES: usize = 65_536;
-/// Process private-memory growth allowed while a bake runs. Huge race maps
-/// (racepack4: 32k probes) grew the process to 17 GB, mostly after the
-/// reflections stage. Past this the bake is cancelled and the map is marked so
-/// later loads skip it; direct acoustics stay active either way.
-/// `JKA_STEAM_AUDIO_BAKE_BUDGET_MIB` overrides it (testing, big-RAM machines).
-const DEFAULT_BAKE_MEMORY_BUDGET_MIB: u64 = 2048;
-const BAKE_MEMORY_POLL: Duration = Duration::from_millis(100);
-/// The bake is queued while the map's own upload is still allocating (racepack4:
-/// 1.2 -> 5.4 GB in the same seconds), so growth is measured from the first
-/// second-long window that grows less than this, or from the timeout below.
-const BAKE_MEMORY_SETTLE_WINDOW: Duration = Duration::from_secs(1);
-const BAKE_MEMORY_SETTLE_BYTES: u64 = 32 * 1024 * 1024;
-const BAKE_MEMORY_SETTLE_TIMEOUT: Duration = Duration::from_secs(20);
-/// Bumped when the map that queued a bake is no longer current; its result is
-/// discarded anyway, so the running bake is cancelled without a marker.
+/// A large level gets its probes further apart
+/// (spacing x1.5 per retry) until no more than this many remain. Path-bake
+/// work and memory grow with the square of the probe count: racepack4 had
+/// 32k probes at 3 m (~1e9 probe pairs, the 17 GB bake); capped it is ~3k.
+const MAX_PROBES: usize = 4_000;
+const PROBE_SPACING_GROWTH: f32 = 1.5;
+/// Stop growing past this; a level that still has too many is refused.
+const MAX_PROBE_SPACING_M: f32 = 100.0;
+const PROBE_POINTS_FILE: &str = "probe_points.bin";
+// Bake memory is bounded by MAX_PROBES, not by a budget. PathBaker
+// (path_data.cpp) holds an n x n Array<ProbePath> (~40 bytes plus a node
+// vector each) and n x n SoundPathRefs while it runs: ~2 GB transient at
+// 3.8k probes, so a process-memory budget below that discards legitimate
+// bakes, while racepack4's former 32k probes (64x the pairs) reached 17 GB.
+
+/// Bumped when the map that queued a bake is no longer current. Its result is
+/// discarded when the bake ends; Steam Audio's own cancel is not used.
 static BAKE_CANCEL_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 pub fn cancel_background_bake() {
     BAKE_CANCEL_GENERATION.fetch_add(1, Ordering::AcqRel);
 }
-const OVER_BUDGET_MARKER: &str = "over_budget.json";
 
-fn bake_memory_budget_mib() -> u64 {
-    std::env::var("JKA_STEAM_AUDIO_BAKE_BUDGET_MIB")
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(DEFAULT_BAKE_MEMORY_BUDGET_MIB)
-}
-
-// Initial offline-quality profile. The expensive work is cached per BSP hash.
-const REFLECTION_RAYS: u32 = 4_096;
-const REFLECTION_DIFFUSE_SAMPLES: u32 = 128;
-const REFLECTION_BOUNCES: u32 = 32;
-const REFLECTION_SIMULATED_DURATION_S: f32 = 2.0;
-const REFLECTION_SAVED_DURATION_S: f32 = 0.75;
-const REFLECTION_AMBISONIC_ORDER: u32 = 1;
-const REFLECTION_IRRADIANCE_MIN_DISTANCE_M: f32 = 1.0;
-const REFLECTION_BAKE_BATCH_SIZE: u32 = 16;
-
-// Valve/AudioNimbus' pathing example uses this basic dynamic-path profile.
-const PATH_NUM_SAMPLES: u32 = 1;
+// Only the paths are baked. No runtime consumer of baked reflections exists
+// yet, so the former 4096x128x32 reflections bake bought nothing audible; a
+// baked echo returns with the reverb path.
+//
+// Valve's Unity plugin path-bake numbers (Baker.cs).
+const PATH_NUM_SAMPLES: u32 = 4;
 const PATH_RADIUS_M: f32 = 1.0;
-const PATH_VISIBILITY_THRESHOLD: f32 = 0.5;
-const PATH_VISIBILITY_RANGE_M: f32 = 50.0;
-const PATH_RANGE_M: f32 = 100.0;
+const PATH_VISIBILITY_THRESHOLD: f32 = 0.1;
+const PATH_VISIBILITY_RANGE_M: f32 = 1000.0;
+const PATH_RANGE_M: f32 = 1000.0;
 
 pub type SteamAudioBakeProgress = Arc<dyn Fn(f32) + Send + Sync + 'static>;
 
@@ -95,8 +82,14 @@ pub struct SteamAudioBakeData {
     pub scene_bytes: Arc<[u8]>,
     pub probe_batch_bytes: Arc<[u8]>,
     pub probe_count: usize,
+    /// Probe spacing the bake settled on after the probe-count cap.
+    pub probe_spacing_m: f32,
+    /// Probe centers in JKA world units, for `s_steamAudioDebug` only.
+    pub probe_points: Arc<[[f32; 3]]>,
     pub reflection_data_bytes: usize,
     pub pathing_data_bytes: usize,
+    /// The level's cache folder: the precalculated echo is kept there too.
+    pub cache_dir: PathBuf,
     pub cache_hit: bool,
     /// The serialized scene and probe batch were deserialized through Steam
     /// Audio successfully after loading/baking. This is deliberately stronger
@@ -178,11 +171,10 @@ pub fn load_or_bake(
             eprintln!("{}: Steam Audio cache ignored: {error}", cache.map_name);
         }
     }
-    if let Some(reason) = over_budget_skip(cache) {
-        return Err(reason);
-    }
 
-    let threads = num_threads.clamp(1, 8) as u32;
+    // A bake gets at most half the logical cores (Valve's plugins: 50 %).
+    let half_cores = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1));
+    let threads = num_threads.clamp(1, half_cores) as u32;
     let started = Instant::now();
     let cancel_generation = BAKE_CANCEL_GENERATION.load(Ordering::Acquire);
     let context = Context::default();
@@ -195,25 +187,43 @@ pub fn load_or_bake(
         .collect::<Vec<_>>();
     let (min, max) = point_bounds(&vertices)?;
     let transform = probe_volume_transform(min, max);
-    let mut probe_array = ProbeArray::try_new(&context)
-        .map_err(|error| format!("could not create Steam Audio probe array: {error}"))?;
-    probe_array.generate_probes(
-        &scene,
-        &ProbeGenerationParams::UniformFloor {
-            spacing: PROBE_SPACING_M,
-            height: PROBE_HEIGHT_M,
-            transform,
-        },
-    );
+
+    // Regenerate with the spacing grown by half until the level has no more
+    // than MAX_PROBES. Generation is cheap next to the O(n^2) path bake it bounds.
+    let mut spacing = PROBE_SPACING_M;
+    let probe_array = loop {
+        let mut array = ProbeArray::try_new(&context)
+            .map_err(|error| format!("could not create Steam Audio probe array: {error}"))?;
+        array.generate_probes(
+            &scene,
+            &ProbeGenerationParams::UniformFloor { spacing, height: PROBE_HEIGHT_M, transform },
+        );
+        let count = array.num_probes();
+        if count <= MAX_PROBES {
+            break array;
+        }
+        if spacing * PROBE_SPACING_GROWTH > MAX_PROBE_SPACING_M {
+            return Err(format!(
+                "Steam Audio generated {count} probes even at {spacing:.1} m spacing, over the limit of {MAX_PROBES}"
+            ));
+        }
+        devprintln!(
+            1,
+            "{}: Steam Audio {count} probes at {spacing:.1} m is over {MAX_PROBES}; spacing x{PROBE_SPACING_GROWTH}",
+            cache.map_name,
+        );
+        spacing *= PROBE_SPACING_GROWTH;
+    };
     let probe_count = probe_array.num_probes();
-    if probe_count == 0 {
-        return Err("Steam Audio generated zero floor probes for this BSP".into());
+    // A simulator given a batch of fewer than two probes crashes on lookup
+    // (SimulationManager::lookupBakedReflections has no tree to ask).
+    if probe_count < 2 {
+        return Err(format!("Steam Audio generated {probe_count} floor probes for this BSP; no paths"));
     }
-    if probe_count > MAX_PROBES {
-        return Err(format!(
-            "Steam Audio generated {probe_count} probes, over the safety limit of {MAX_PROBES}"
-        ));
-    }
+    let probe_points: Arc<[[f32; 3]]> = probe_array
+        .probes()
+        .map(|sphere| steam_to_jka_point(sphere.center))
+        .collect();
 
     let mut probe_batch = ProbeBatch::try_new(&context)
         .map_err(|error| format!("could not create Steam Audio probe batch: {error}"))?;
@@ -223,104 +233,35 @@ pub fn load_or_bake(
     devprintln!(
         1,
         "{}: Steam Audio probes ready: {} floor probes @ {:.1} m spacing / {:.1} m height; {} bake thread(s)",
-        cache.map_name, probe_count, PROBE_SPACING_M, PROBE_HEIGHT_M, threads,
+        cache.map_name, probe_count, spacing, PROBE_HEIGHT_M, threads,
     );
 
-    // A cancelled Steam Audio bake returns normally, so the watchdog's flag is
-    // what tells a budget cancel apart from a finished stage.
-    let watchdog = BakeMemoryWatchdog::default();
-    let bake_result = std::thread::scope(|scope| {
-        let (watch_context, watchdog) = (context.clone(), &watchdog);
-        let spawned = std::thread::Builder::new()
-            .name("jka-steam-audio-memory".into())
-            .spawn_scoped(scope, move || watchdog.run(&watch_context, cancel_generation));
-        if let Err(error) = spawned {
-            eprintln!("{}: Steam Audio bake memory watchdog unavailable: {error}", cache.map_name);
-        }
-        let result = (|| -> Result<(), String> {
-            let reverb_id = reverb_identifier();
-            devprintln!(
-                1,
-                "{}: Steam Audio reflections bake starting ({} rays, {} diffuse samples, {} bounces)",
-                cache.map_name, REFLECTION_RAYS, REFLECTION_DIFFUSE_SAMPLES, REFLECTION_BOUNCES
-            );
-            ReflectionsBaker::<DefaultRayTracer>::new()
-                .bake_with_progress_callback(
-                    &context,
-                    &mut probe_batch,
-                    &scene,
-                    ReflectionsBakeParams {
-                        identifier: reverb_id,
-                        bake_flags: ReflectionsBakeFlags::BAKE_CONVOLUTION
-                            | ReflectionsBakeFlags::BAKE_PARAMETRIC,
-                        num_rays: REFLECTION_RAYS,
-                        num_diffuse_samples: REFLECTION_DIFFUSE_SAMPLES,
-                        num_bounces: REFLECTION_BOUNCES,
-                        simulated_duration: REFLECTION_SIMULATED_DURATION_S,
-                        saved_duration: REFLECTION_SAVED_DURATION_S,
-                        order: REFLECTION_AMBISONIC_ORDER,
-                        num_threads: threads,
-                        irradiance_min_distance: REFLECTION_IRRADIANCE_MIN_DISTANCE_M,
-                        bake_batch_size: REFLECTION_BAKE_BATCH_SIZE,
-                    },
-                    bake_progress_callback(
-                        cache.map_name.clone(),
-                        "reflections",
-                        0.0,
-                        0.85,
-                        progress.clone(),
-                    ),
-                )
-                .map_err(|error| format!("Steam Audio reflections bake failed: {error}"))?;
-            if watchdog.cancelled() {
-                return Ok(());
-            }
-
-            let path_id = path_identifier();
-            devprintln!(1, "{}: Steam Audio pathing bake starting", cache.map_name);
-            PathBaker::<DefaultRayTracer>::new()
-                .bake_with_progress_callback(
-                    &context,
-                    &mut probe_batch,
-                    &scene,
-                    PathBakeParams {
-                        identifier: path_id,
-                        num_samples: PATH_NUM_SAMPLES,
-                        radius: PATH_RADIUS_M,
-                        threshold: PATH_VISIBILITY_THRESHOLD,
-                        visibility_range: PATH_VISIBILITY_RANGE_M,
-                        path_range: PATH_RANGE_M,
-                        num_threads: threads,
-                    },
-                    bake_progress_callback(
-                        cache.map_name.clone(),
-                        "pathing",
-                        0.85,
-                        0.15,
-                        progress.clone(),
-                    ),
-                )
-                .map_err(|error| format!("Steam Audio pathing bake failed: {error}"))?;
-            Ok(())
-        })();
-        watchdog.done.store(true, Ordering::Release);
-        result
-    });
-    if watchdog.stale.load(Ordering::Acquire) {
-        return Err("Steam Audio bake cancelled: its map is no longer current".into());
+    // iplPathBakerCancelBake of Steam Audio 4.8.1 can leave the bake threads
+    // waiting on each other forever or crash them, and PathBaker::bake keeps
+    // half-made paths when stopped. So nothing here cancels inside Steam
+    // Audio: a stale bake runs to its end (bounded by MAX_PROBES) and its
+    // result is thrown away.
+    devprintln!(1, "{}: Steam Audio pathing bake starting", cache.map_name);
+    PathBaker::<DefaultRayTracer>::new()
+        .bake_with_progress_callback(
+            &context,
+            &mut probe_batch,
+            &scene,
+            PathBakeParams {
+                identifier: path_identifier(),
+                num_samples: PATH_NUM_SAMPLES,
+                radius: PATH_RADIUS_M,
+                threshold: PATH_VISIBILITY_THRESHOLD,
+                visibility_range: PATH_VISIBILITY_RANGE_M,
+                path_range: PATH_RANGE_M,
+                num_threads: threads,
+            },
+            bake_progress_callback(cache.map_name.clone(), "pathing", 0.0, 1.0, progress.clone()),
+        )
+        .map_err(|error| format!("Steam Audio pathing bake failed: {error}"))?;
+    if BAKE_CANCEL_GENERATION.load(Ordering::Acquire) != cancel_generation {
+        return Err("Steam Audio bake discarded: its map is no longer current".into());
     }
-    if watchdog.exceeded.load(Ordering::Acquire) {
-        let growth_mib = watchdog.peak_growth_bytes.load(Ordering::Relaxed) / (1024 * 1024);
-        let reason = format!(
-            "Steam Audio bake cancelled: process memory grew {growth_mib} MiB, over the {} MiB bake budget ({probe_count} probes); this map will skip the bake",
-            bake_memory_budget_mib(),
-        );
-        if let Err(error) = write_over_budget_marker(cache, probe_count, growth_mib) {
-            eprintln!("{}: {error}", cache.map_name);
-        }
-        return Err(reason);
-    }
-    bake_result?;
 
     let reflection_data_bytes = probe_batch.data_size(reverb_identifier());
     let pathing_data_bytes = probe_batch.data_size(path_identifier());
@@ -340,6 +281,9 @@ pub fn load_or_bake(
         scene_bytes: Arc::from(scene_bytes),
         probe_batch_bytes: Arc::from(probe_batch_bytes),
         probe_count,
+        probe_spacing_m: spacing,
+        probe_points,
+        cache_dir: cache.directory.clone(),
         reflection_data_bytes,
         pathing_data_bytes,
         cache_hit: false,
@@ -366,10 +310,11 @@ pub fn load_or_bake(
     }
     devprintln!(
         1,
-        "{}: Steam Audio bake complete in {:.1} s: reflections {:.2} MiB, pathing {:.2} MiB, serialized {:.2} MiB",
+        "{}: Steam Audio bake complete in {:.1} s: {} probes @ {:.1} m, pathing {:.2} MiB, serialized {:.2} MiB",
         cache.map_name,
         started.elapsed().as_secs_f64(),
-        reflection_data_bytes as f64 / (1024.0 * 1024.0),
+        probe_count,
+        spacing,
         pathing_data_bytes as f64 / (1024.0 * 1024.0),
         data.serialized_bytes() as f64 / (1024.0 * 1024.0),
     );
@@ -413,9 +358,6 @@ fn validate_serialized_bake(data: &SteamAudioBakeData) -> Result<RuntimeValidati
 
     let reflection_data_bytes = probe_batch.data_size(reverb_identifier());
     let pathing_data_bytes = probe_batch.data_size(path_identifier());
-    if reflection_data_bytes == 0 {
-        return Err("deserialized probe batch has no baked reflection/reverb data".into());
-    }
     if pathing_data_bytes == 0 {
         return Err("deserialized probe batch has no baked pathing data".into());
     }
@@ -465,123 +407,6 @@ fn bake_progress_callback(
     })
 }
 
-#[derive(Default)]
-struct BakeMemoryWatchdog {
-    done: AtomicBool,
-    exceeded: AtomicBool,
-    stale: AtomicBool,
-    peak_growth_bytes: AtomicU64,
-}
-
-impl BakeMemoryWatchdog {
-    fn cancelled(&self) -> bool {
-        self.exceeded.load(Ordering::Acquire) || self.stale.load(Ordering::Acquire)
-    }
-
-    fn run(&self, context: &Context, cancel_generation: u64) {
-        let budget = bake_memory_budget_mib() * 1024 * 1024;
-        let started = Instant::now();
-        let mut baseline = None;
-        let mut window = (Instant::now(), process_private_bytes().unwrap_or(0));
-        while !self.done.load(Ordering::Acquire) {
-            if BAKE_CANCEL_GENERATION.load(Ordering::Acquire) != cancel_generation {
-                self.stale.store(true, Ordering::Release);
-            }
-            if let Some(now_bytes) = process_private_bytes() {
-                match baseline {
-                    Some(baseline) => {
-                        let growth = now_bytes.saturating_sub(baseline);
-                        self.peak_growth_bytes.fetch_max(growth, Ordering::Relaxed);
-                        if growth > budget {
-                            self.exceeded.store(true, Ordering::Release);
-                        }
-                    }
-                    None if window.0.elapsed() >= BAKE_MEMORY_SETTLE_WINDOW => {
-                        let settled = now_bytes.saturating_sub(window.1) < BAKE_MEMORY_SETTLE_BYTES;
-                        if settled || started.elapsed() >= BAKE_MEMORY_SETTLE_TIMEOUT {
-                            baseline = Some(now_bytes);
-                        }
-                        window = (Instant::now(), now_bytes);
-                    }
-                    None => {}
-                }
-            }
-            // Re-sent every poll: a cancel that lands between the two stages
-            // must still stop whichever baker starts next.
-            if self.cancelled() {
-                ReflectionsBaker::<DefaultRayTracer>::new().cancel_bake(context);
-                PathBaker::<DefaultRayTracer>::new().cancel_bake(context);
-            }
-            std::thread::sleep(BAKE_MEMORY_POLL);
-        }
-    }
-}
-
-#[cfg(windows)]
-fn process_private_bytes() -> Option<u64> {
-    use windows_sys::Win32::System::{
-        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX},
-        Threading::GetCurrentProcess,
-    };
-    // SAFETY: plain-old-data out struct sized by `cb`; the pseudo-handle needs no close.
-    let mut counters: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
-    counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-    let ok = unsafe {
-        GetProcessMemoryInfo(
-            GetCurrentProcess(),
-            (&raw mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
-            counters.cb,
-        )
-    };
-    (ok != 0).then_some(counters.PrivateUsage as u64)
-}
-
-#[cfg(not(windows))]
-fn process_private_bytes() -> Option<u64> {
-    None
-}
-
-/// `Some(reason)` when an earlier bake of this exact map/profile was cancelled
-/// for exceeding a budget at least as large as the current one.
-pub fn over_budget_skip(cache: &SteamAudioBakeCacheInfo) -> Option<String> {
-    let path = cache.directory.join(OVER_BUDGET_MARKER);
-    let marker: Value = serde_json::from_str(&fs::read_to_string(&path).ok()?).ok()?;
-    if marker.get("bake_signature").and_then(Value::as_str) != Some(bake_signature()) {
-        return None;
-    }
-    let budget = marker.get("budget_mib").and_then(Value::as_u64)?;
-    if budget < bake_memory_budget_mib() {
-        return None;
-    }
-    Some(format!(
-        "Steam Audio bake skipped: an earlier bake of this map grew {} MiB with {} probes, over the {budget} MiB budget; delete {} to retry",
-        marker.get("growth_mib").and_then(Value::as_u64).unwrap_or(0),
-        marker.get("probe_count").and_then(Value::as_u64).unwrap_or(0),
-        path.display(),
-    ))
-}
-
-fn write_over_budget_marker(
-    cache: &SteamAudioBakeCacheInfo,
-    probe_count: usize,
-    growth_mib: u64,
-) -> Result<(), String> {
-    fs::create_dir_all(&cache.directory).map_err(|error| {
-        format!("could not create Steam Audio cache {}: {error}", cache.directory.display())
-    })?;
-    let marker = json!({
-        "map_name": &cache.map_name,
-        "map_hash": format!("{:016x}", cache.map_hash),
-        "bake_signature": bake_signature(),
-        "budget_mib": bake_memory_budget_mib(),
-        "growth_mib": growth_mib,
-        "probe_count": probe_count,
-    });
-    let bytes = serde_json::to_vec_pretty(&marker)
-        .map_err(|error| format!("could not serialize Steam Audio over-budget marker: {error}"))?;
-    atomic_write(&cache.directory.join(OVER_BUDGET_MARKER), &bytes)
-}
-
 /// Builds the runtime Steam Audio scene directly from the already-prepared BSP
 /// acoustic mesh. Direct occlusion/transmission can use this immediately; it
 /// does not need to wait for the slower reflections/pathing probe bake to finish.
@@ -608,8 +433,11 @@ pub fn build_scene_from_acoustic_mesh(
         .copied()
         .map(jka_to_steam_point)
         .collect::<Vec<_>>();
+    // The world alone: brush models are instanced on top (SteamMovers), so
+    // they can move, and the path bake never sees them.
+    let world = mesh.world_triangles();
     let triangles = mesh
-        .triangles
+        .triangles[..world]
         .iter()
         .map(|triangle| {
             let a = i32::try_from(triangle[0]).map_err(|_| "acoustic vertex index overflow")?;
@@ -620,9 +448,13 @@ pub fn build_scene_from_acoustic_mesh(
         .collect::<Result<Vec<_>, String>>()?;
     let materials = steam_material_table();
     let material_indices = mesh
-        .materials
+        .materials[..world]
         .iter()
-        .map(|&material| usize::from(material.min(31)))
+        .enumerate()
+        .map(|(index, &material)| {
+            let flags = mesh.acoustic_flags.get(index).copied().unwrap_or(0);
+            usize::from(steam_material_index(material, flags))
+        })
         .collect::<Vec<_>>();
     let static_mesh = StaticMesh::try_new(
         &scene,
@@ -637,6 +469,192 @@ pub fn build_scene_from_acoustic_mesh(
     scene.add_static_mesh(static_mesh);
     scene.commit();
     Ok(scene)
+}
+
+/// A brush model's place this frame: its entity's origin and axis (forward,
+/// left, up), as CM_TransformedBoxTrace places it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SteamMover {
+    pub model: u32,
+    pub origin: [f32; 3],
+    pub axis: [[f32; 3]; 3],
+}
+
+/// Below this (units, or the same in axis components) a brush model has not
+/// moved and its place in the scene is left alone.
+const MOVER_EPSILON: f32 = 0.01;
+
+/// The brush models of a level in a Steam Audio scene: each a scene of its
+/// own, instanced into the world's and moved where its entity is. A model the
+/// game never placed stays where the map has it, which for a door is shut.
+pub struct SteamMovers {
+    instances: std::collections::HashMap<u32, MoverInstance>,
+}
+
+struct MoverInstance {
+    sub_scene: Scene<DefaultRayTracer>,
+    /// None while the model is out of the scene (gone from the game).
+    handle: Option<audionimbus::InstancedMeshHandle>,
+    rows: [f32; 12],
+    /// The game has placed it at least once: from then on, a frame without it
+    /// means it is gone (broken, switched off) and it leaves the scene.
+    placed: bool,
+}
+
+fn rows_matrix(rows: &[f32; 12]) -> Matrix4 {
+    Matrix4::new([
+        [rows[0], rows[1], rows[2], rows[3]],
+        [rows[4], rows[5], rows[6], rows[7]],
+        [rows[8], rows[9], rows[10], rows[11]],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+}
+
+impl SteamMovers {
+    pub fn build(context: &Context, scene: &mut Scene<DefaultRayTracer>, mesh: &AcousticMesh) -> Result<Self, String> {
+        let mut instances = std::collections::HashMap::new();
+        let materials = steam_material_table();
+        for submodel in &mesh.submodels {
+            let (first, count) = (submodel.first as usize, submodel.count as usize);
+            let Some(triangles) = mesh.triangles.get(first..first + count) else { continue };
+            if triangles.is_empty() { continue; }
+            let mut vertices = Vec::with_capacity(count * 3);
+            let mut local = Vec::with_capacity(count);
+            let mut material_indices = Vec::with_capacity(count);
+            for (offset, triangle) in triangles.iter().enumerate() {
+                let base = vertices.len() as i32;
+                for &index in triangle {
+                    let Some(&vertex) = mesh.vertices.get(index as usize) else { continue };
+                    vertices.push(jka_to_steam_point(vertex));
+                }
+                if vertices.len() as i32 != base + 3 { vertices.truncate(base as usize); continue; }
+                local.push(Triangle::new(base, base + 1, base + 2));
+                let at = first + offset;
+                material_indices.push(usize::from(steam_material_index(
+                    mesh.materials.get(at).copied().unwrap_or(0),
+                    mesh.acoustic_flags.get(at).copied().unwrap_or(0),
+                )));
+            }
+            if local.is_empty() { continue; }
+            let mut sub_scene = Scene::<DefaultRayTracer>::try_new(context)
+                .map_err(|error| format!("could not create a brush model scene: {error}"))?;
+            let static_mesh = StaticMesh::try_new(&sub_scene, &StaticMeshSettings {
+                vertices: &vertices,
+                triangles: &local,
+                material_indices: &material_indices,
+                materials: &materials,
+            }).map_err(|error| format!("could not create a brush model mesh: {error}"))?;
+            sub_scene.add_static_mesh(static_mesh);
+            sub_scene.commit();
+            let rows = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+            let instance = audionimbus::InstancedMesh::try_new(scene, &audionimbus::InstancedMeshSettings {
+                sub_scene: sub_scene.clone(),
+                transform: rows_matrix(&rows),
+            }).map_err(|error| format!("could not instance a brush model: {error}"))?;
+            let handle = scene.add_instanced_mesh(instance);
+            instances.insert(submodel.model, MoverInstance { sub_scene, handle: Some(handle), rows, placed: false });
+        }
+        if !instances.is_empty() { scene.commit(); }
+        Ok(Self { instances })
+    }
+
+    pub fn len(&self) -> usize { self.instances.len() }
+    pub fn is_empty(&self) -> bool { self.instances.is_empty() }
+
+    /// Moves the instances to where `movers` say; true when the scene changed
+    /// and has to be committed (only while no simulation of it runs).
+    pub fn update(&mut self, scene: &mut Scene<DefaultRayTracer>, movers: &[SteamMover]) -> bool {
+        let mut changed = false;
+        let present: std::collections::HashSet<u32> = movers.iter().map(|mover| mover.model).collect();
+        // Gone from the game (broken, switched off): out of the scene.
+        for instance in self.instances.iter_mut().filter(|(model, _)| !present.contains(model)).map(|(_, instance)| instance) {
+            if instance.placed {
+                if let Some(handle) = instance.handle.take() {
+                    scene.remove_instanced_mesh(handle);
+                    changed = true;
+                }
+            }
+        }
+        for mover in movers {
+            let Some(instance) = self.instances.get_mut(&mover.model) else { continue };
+            instance.placed = true;
+            let rows = mover_rows(mover);
+            if instance.handle.is_none() {
+                // Back in the game: back in the scene, where it is now.
+                match audionimbus::InstancedMesh::try_new(scene, &audionimbus::InstancedMeshSettings {
+                    sub_scene: instance.sub_scene.clone(),
+                    transform: rows_matrix(&rows),
+                }) {
+                    Ok(mesh) => {
+                        instance.handle = Some(scene.add_instanced_mesh(mesh));
+                        instance.rows = rows;
+                        changed = true;
+                    }
+                    Err(error) => eprintln!("STEAM AUDIO MOVER WARNING: {error}"),
+                }
+                continue;
+            }
+            if rows.iter().zip(instance.rows.iter()).all(|(a, b)| (a - b).abs() <= MOVER_EPSILON) { continue; }
+            instance.rows = rows;
+            if let Some(handle) = instance.handle {
+                scene.update_instanced_mesh_transform(handle, rows_matrix(&rows));
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Brush models in the scene now.
+    pub fn in_scene(&self) -> usize { self.instances.values().filter(|instance| instance.handle.is_some()).count() }
+}
+
+/// The three top rows of a brush model's transform in Steam Audio space.
+/// In the game a point of the model goes to origin + R p, R's columns its
+/// axis; Steam Audio's space is P (game) / units with P = (x, z, -y), so the
+/// rotation is P R P^T and the translation the origin in Steam Audio space.
+fn mover_rows(mover: &SteamMover) -> [f32; 12] {
+    // R[r][c] = axis[c][r]
+    let r = |row: usize, column: usize| mover.axis[column][row];
+    // P maps game (x, y, z) to (x, z, -y); P^T maps back.
+    let p = [[1.0_f32, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]];
+    let mut m = [[0.0_f32; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            let mut sum = 0.0;
+            for a in 0..3 {
+                for b in 0..3 {
+                    sum += p[i][a] * r(a, b) * p[j][b];
+                }
+            }
+            m[i][j] = sum;
+        }
+    }
+    let t = jka_to_steam_point(mover.origin);
+    [m[0][0], m[0][1], m[0][2], t.x, m[1][0], m[1][1], m[1][2], t.y, m[2][0], m[2][1], m[2][2], t.z]
+}
+
+/// `s_steamAudioSaveScene`: the walls Steam Audio has, the brush models where
+/// they are now, as a Wavefront OBJ (Steam Audio's own writer).
+pub fn save_scene_obj(mesh: &AcousticMesh, movers: &[SteamMover], path: &Path) -> Result<(), String> {
+    let context = Context::default();
+    let mut scene = build_scene_from_acoustic_mesh(&context, mesh)?;
+    let mut instances = SteamMovers::build(&context, &mut scene, mesh)?;
+    instances.update(&mut scene, movers);
+    scene.commit();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("could not create {}: {error}", parent.display()))?;
+    }
+    scene.save_obj(path.to_string_lossy().into_owned());
+    if path.is_file() { Ok(()) } else { Err(format!("Steam Audio wrote no {}", path.display())) }
+}
+
+/// Inverse of [`jka_to_steam_point`].
+pub fn steam_to_jka_point(point: Point) -> [f32; 3] {
+    [
+        point.x * JKA_UNITS_PER_METER,
+        -point.z * JKA_UNITS_PER_METER,
+        point.y * JKA_UNITS_PER_METER,
+    ]
 }
 
 pub fn jka_to_steam_point(position: [f32; 3]) -> Point {
@@ -668,66 +686,203 @@ fn point_bounds(points: &[Point]) -> Result<([f32; 3], [f32; 3]), String> {
     Ok((min, max))
 }
 
+/// The probe box is the bounds of the scene's triangles, unpadded: probes go
+/// on every floor a downward ray from its top meets.
 fn probe_volume_transform(min: [f32; 3], max: [f32; 3]) -> Matrix4 {
-    let mut padded_min = min;
+    let padded_min = min;
     let mut padded_max = max;
     for axis in 0..3 {
-        padded_min[axis] -= PROBE_BOUNDS_PADDING_M;
-        padded_max[axis] += PROBE_BOUNDS_PADDING_M;
         if padded_max[axis] - padded_min[axis] < 1.0 {
             padded_max[axis] = padded_min[axis] + 1.0;
         }
     }
+    // generateUniformFloorProbes spreads probes over the cube -0.5..0.5 as the
+    // matrix places it, so the translation is the box center. Translating to
+    // the minimum corner covered only the quarter of the floor around it.
+    let center = |axis: usize| (padded_min[axis] + padded_max[axis]) * 0.5;
     Matrix4::new([
-        [padded_max[0] - padded_min[0], 0.0, 0.0, padded_min[0]],
-        [0.0, padded_max[1] - padded_min[1], 0.0, padded_min[1]],
-        [0.0, 0.0, padded_max[2] - padded_min[2], padded_min[2]],
+        [padded_max[0] - padded_min[0], 0.0, 0.0, center(0)],
+        [0.0, padded_max[1] - padded_min[1], 0.0, center(1)],
+        [0.0, 0.0, padded_max[2] - padded_min[2], center(2)],
         [0.0, 0.0, 0.0, 1.0],
     ])
 }
 
-/// Mapping uses Valve/AudioNimbus' built-in material presets only. JKA
-/// materials without a direct preset intentionally fall back to GENERIC until
-/// we have measured/source-backed coefficients instead of inventing values.
-fn steam_material_table() -> [Material; 32] {
+/// Steam Audio's acoustic materials. Valve's presets (`Material::*`, the
+/// table of their Unity plugin) plus a sky that absorbs everything and lets
+/// nothing through, so rays leaving the level do not come back.
+pub const STEAM_MATERIAL_NAMES: [&str; 12] = [
+    "generic", "brick", "concrete", "ceramic", "gravel", "carpet", "glass", "plaster", "wood",
+    "metal", "rock", "sky",
+];
+const STEAM_GENERIC: u8 = 0;
+const STEAM_CONCRETE: u8 = 2;
+const STEAM_CERAMIC: u8 = 3;
+const STEAM_GRAVEL: u8 = 4;
+const STEAM_CARPET: u8 = 5;
+const STEAM_GLASS: u8 = 6;
+const STEAM_PLASTER: u8 = 7;
+const STEAM_WOOD: u8 = 8;
+const STEAM_METAL: u8 = 9;
+const STEAM_ROCK: u8 = 10;
+const STEAM_SKY: u8 = 11;
+
+fn steam_material_table() -> [Material; 12] {
     [
-        Material::GENERIC,  // 0 none
-        Material::WOOD,     // 1 solid wood
-        Material::WOOD,     // 2 hollow wood
-        Material::METAL,    // 3 solid metal
-        Material::METAL,    // 4 hollow metal
-        Material::GENERIC,  // 5 short grass
-        Material::GENERIC,  // 6 long grass
-        Material::GENERIC,  // 7 dirt
-        Material::GENERIC,  // 8 sand
-        Material::GRAVEL,   // 9 gravel
-        Material::GLASS,    // 10 glass
-        Material::CONCRETE, // 11 concrete
-        Material::CERAMIC,  // 12 marble
-        Material::GENERIC,  // 13 water
-        Material::GENERIC,  // 14 snow
-        Material::GENERIC,  // 15 ice
-        Material::GENERIC,  // 16 flesh
-        Material::GENERIC,  // 17 mud
-        Material::GLASS,    // 18 bulletproof glass
-        Material::GENERIC,  // 19 dry leaves
-        Material::GENERIC,  // 20 green leaves
-        Material::CARPET,   // 21 fabric
-        Material::CARPET,   // 22 canvas
-        Material::ROCK,     // 23 rock
-        Material::GENERIC,  // 24 rubber
-        Material::GENERIC,  // 25 plastic
-        Material::CERAMIC,  // 26 tiles
-        Material::CARPET,   // 27 carpet
-        Material::PLASTER,  // 28 plaster
-        Material::GLASS,    // 29 shatter glass
-        Material::METAL,    // 30 armor
-        Material::METAL,    // 31 computer
+        Material::GENERIC,
+        Material::BRICK,
+        Material::CONCRETE,
+        Material::CERAMIC,
+        Material::GRAVEL,
+        Material::CARPET,
+        Material::GLASS,
+        Material::PLASTER,
+        Material::WOOD,
+        Material::METAL,
+        Material::ROCK,
+        Material { absorption: [1.0; 3], scattering: 0.0, transmission: [0.0; 3] },
     ]
 }
 
+/// The game's surface material (surfaceflags.h MATERIAL_*) as a Steam Audio
+/// material: the nearest acoustic preset of each.
+const STEAM_MATERIAL_OF: [u8; 32] = [
+    STEAM_GENERIC,  // none
+    STEAM_WOOD,     // solidwood
+    STEAM_WOOD,     // hollowwood
+    STEAM_METAL,    // solidmetal
+    STEAM_METAL,    // hollowmetal
+    STEAM_CARPET,   // shortgrass
+    STEAM_CARPET,   // longgrass
+    STEAM_GENERIC,  // dirt
+    STEAM_GRAVEL,   // sand
+    STEAM_GRAVEL,   // gravel
+    STEAM_GLASS,    // glass
+    STEAM_CONCRETE, // concrete
+    STEAM_CERAMIC,  // marble
+    STEAM_CERAMIC,  // water
+    STEAM_CARPET,   // snow
+    STEAM_CERAMIC,  // ice
+    STEAM_GENERIC,  // flesh
+    STEAM_GENERIC,  // mud
+    STEAM_GLASS,    // bpglass
+    STEAM_CARPET,   // dryleaves
+    STEAM_CARPET,   // greenleaves
+    STEAM_CARPET,   // fabric
+    STEAM_CARPET,   // canvas
+    STEAM_ROCK,     // rock
+    STEAM_GENERIC,  // rubber
+    STEAM_GENERIC,  // plastic
+    STEAM_CERAMIC,  // tiles
+    STEAM_CARPET,   // carpet
+    STEAM_PLASTER,  // plaster
+    STEAM_GLASS,    // shatterglass
+    STEAM_METAL,    // armor
+    STEAM_METAL,    // computer
+];
+
+/// `AcousticMesh::acoustic_flags` bit set by the Steam Audio mesh builder when
+/// a triangle's material came from `steamaudio/materials.txt`, not the BSP.
+pub const ACOUSTIC_MATERIAL_BY_TABLE: u8 = 0x80;
+
+/// Steam Audio material index of one acoustic-mesh triangle: the sky first,
+/// then the (already table-resolved) game material.
+pub fn steam_material_index(jka_material: u8, acoustic_flags: u8) -> u8 {
+    if acoustic_flags & jka_assets::bsp::ACOUSTIC_SKY != 0 {
+        STEAM_SKY
+    } else {
+        STEAM_MATERIAL_OF[usize::from(jka_material.min(31))]
+    }
+}
+
+/// Fraction of low/mid/high energy a Steam Audio material (by index, as
+/// `steam_material_index` gives it) swallows on a bounce. Diagnostics.
+pub fn steam_material_absorption(index: u8) -> [f32; 3] {
+    steam_material_table()[usize::from(index.min(11))].absorption
+}
+
+/// surfaceflags.h MATERIALS, the tokens `steamaudio/materials.txt` uses.
+pub const JKA_MATERIAL_TOKENS: [&str; 32] = [
+    "none", "solidwood", "hollowwood", "solidmetal", "hollowmetal", "shortgrass", "longgrass",
+    "dirt", "sand", "gravel", "glass", "concrete", "marble", "water", "snow", "ice", "flesh",
+    "mud", "bpglass", "dryleaves", "greenleaves", "fabric", "canvas", "rock", "rubber",
+    "plastic", "tiles", "carpet", "plaster", "shatterglass", "armor", "computer",
+];
+
+/// `steamaudio/materials.txt`: a shader name and a game material per line,
+/// `//` comments. Shader names are lowercased; `none` and unknown materials
+/// are skipped. Returns (table, lines naming no known material).
+pub fn parse_material_table(text: &str) -> (std::collections::HashMap<String, u8>, usize) {
+    let mut table = std::collections::HashMap::new();
+    let mut unknown = 0;
+    for line in text.lines() {
+        let line = line.split("//").next().unwrap_or("");
+        let mut words = line.split_whitespace();
+        let (Some(shader), Some(material)) = (words.next(), words.next()) else { continue };
+        match JKA_MATERIAL_TOKENS.iter().position(|token| token.eq_ignore_ascii_case(material)) {
+            Some(index) if index > 0 => { table.insert(shader.to_ascii_lowercase(), index as u8); }
+            _ => unknown += 1,
+        }
+    }
+    (table, unknown)
+}
+
+/// (game material, Steam Audio material) names of one acoustic-mesh triangle.
+pub fn material_debug_names(jka_material: u8, acoustic_flags: u8) -> (&'static str, &'static str) {
+    (
+        JKA_MATERIAL_TOKENS[usize::from(jka_material.min(31))],
+        STEAM_MATERIAL_NAMES[usize::from(steam_material_index(jka_material, acoustic_flags))],
+    )
+}
+
+/// Brute-force closest hit of a ray against the acoustic mesh, in JKA units:
+/// (distance, triangle index). Diagnostics only (`s_steamAudioDebug`, test
+/// sound placement): it shows what Steam Audio's scene has, not the BSP's
+/// collision model. Linear in the triangle count; callers throttle it.
+pub fn raycast_acoustic_mesh(
+    mesh: &AcousticMesh,
+    origin: [f32; 3],
+    direction: [f32; 3],
+    max_distance: f32,
+) -> Option<(f32, usize)> {
+    let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    };
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let mut best: Option<(f32, usize)> = None;
+    for (index, triangle) in mesh.triangles[..mesh.world_triangles()].iter().enumerate() {
+        let Some(&v0) = mesh.vertices.get(triangle[0] as usize) else { continue };
+        let Some(&v1) = mesh.vertices.get(triangle[1] as usize) else { continue };
+        let Some(&v2) = mesh.vertices.get(triangle[2] as usize) else { continue };
+        // Moller-Trumbore, two-sided (brush sides face either way).
+        let (e1, e2) = (sub(v1, v0), sub(v2, v0));
+        let p = cross(direction, e2);
+        let det = dot(e1, p);
+        if det.abs() < 1e-8 {
+            continue;
+        }
+        let inv = 1.0 / det;
+        let s = sub(origin, v0);
+        let u = dot(s, p) * inv;
+        if !(0.0..=1.0).contains(&u) {
+            continue;
+        }
+        let q = cross(s, e1);
+        let v = dot(direction, q) * inv;
+        if v < 0.0 || u + v > 1.0 {
+            continue;
+        }
+        let t = dot(e2, q) * inv;
+        if t > 0.01 && t <= max_distance && best.is_none_or(|(closest, _)| t < closest) {
+            best = Some((t, index));
+        }
+    }
+    best
+}
+
 fn bake_signature() -> &'static str {
-    "jka32m-probe3.0x1.5-ref4096x128x32-2.0s-0.75s-o1-path1-r1-v50-p100-t0.5"
+    "inch-cm-sky-probe3.0x1.5-cap4000g1.5-centered-unpadded-path4-r1-v1000-p1000-t0.1"
 }
 
 fn load_cache(cache: &SteamAudioBakeCacheInfo) -> Result<Option<SteamAudioBakeData>, String> {
@@ -789,10 +944,32 @@ fn load_cache(cache: &SteamAudioBakeCacheInfo) -> Result<Option<SteamAudioBakeDa
         .and_then(|value| usize::try_from(value).ok())
         .unwrap_or(0);
 
+    let probe_spacing_m = manifest
+        .get("probe_spacing_m")
+        .and_then(Value::as_f64)
+        .unwrap_or(f64::from(PROBE_SPACING_M)) as f32;
+    // Debug-only sidecar: a missing or short file just shows no probes.
+    let probe_points: Arc<[[f32; 3]]> = fs::read(cache.directory.join(PROBE_POINTS_FILE))
+        .map(|bytes| {
+            bytes
+                .chunks_exact(12)
+                .map(|chunk| {
+                    std::array::from_fn(|axis| {
+                        let at = axis * 4;
+                        f32::from_le_bytes([chunk[at], chunk[at + 1], chunk[at + 2], chunk[at + 3]])
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_else(|_| Arc::from(Vec::new()));
+
     Ok(Some(SteamAudioBakeData {
         scene_bytes: Arc::from(scene_bytes),
         probe_batch_bytes: Arc::from(probe_batch_bytes),
         probe_count,
+        probe_spacing_m,
+        probe_points,
+        cache_dir: cache.directory.clone(),
         reflection_data_bytes,
         pathing_data_bytes,
         cache_hit: true,
@@ -812,6 +989,12 @@ fn write_cache(cache: &SteamAudioBakeCacheInfo, data: &SteamAudioBakeData) -> Re
         &cache.directory.join("probes.bin"),
         data.probe_batch_bytes.as_ref(),
     )?;
+    let points: Vec<u8> = data
+        .probe_points
+        .iter()
+        .flat_map(|point| point.iter().flat_map(|value| value.to_le_bytes()))
+        .collect();
+    atomic_write(&cache.directory.join(PROBE_POINTS_FILE), &points)?;
     let manifest = json!({
         "schema_version": CACHE_SCHEMA_VERSION,
         "bake_profile_version": BAKE_PROFILE_VERSION,
@@ -821,7 +1004,7 @@ fn write_cache(cache: &SteamAudioBakeCacheInfo, data: &SteamAudioBakeData) -> Re
         "map_hash": format!("{:016x}", cache.map_hash),
         "bake_signature": bake_signature(),
         "jka_units_per_meter": JKA_UNITS_PER_METER,
-        "probe_spacing_m": PROBE_SPACING_M,
+        "probe_spacing_m": data.probe_spacing_m,
         "probe_height_m": PROBE_HEIGHT_M,
         "probe_count": data.probe_count,
         "reflection_data_bytes": data.reflection_data_bytes,
@@ -834,7 +1017,7 @@ fn write_cache(cache: &SteamAudioBakeCacheInfo, data: &SteamAudioBakeData) -> Re
     atomic_write(&cache.directory.join("manifest.json"), &manifest_bytes)
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension(format!(
         "{}.tmp",
         path.extension()
@@ -878,7 +1061,12 @@ mod tests {
 
     #[test]
     fn jka_basis_is_meter_scaled_and_y_up() {
-        let point = jka_to_steam_point([32.0, 64.0, 96.0]);
-        assert_eq!([point.x, point.y, point.z], [1.0, 3.0, -2.0]);
+        let point = jka_to_steam_point([100.0, 200.0, 300.0]);
+        let expected = [2.54, 7.62, -5.08];
+        for (got, want) in [point.x, point.y, point.z].into_iter().zip(expected) {
+            assert!((got - want).abs() < 1e-4, "{got} vs {want}");
+        }
+        let back = steam_to_jka_point(point);
+        assert!((back[1] - 200.0).abs() < 1e-3);
     }
 }

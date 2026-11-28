@@ -143,6 +143,7 @@ fn compatible_live_stage_layout(
             || old.source.legacy_additive_only != next.source.legacy_additive_only
             || old.source.thermal_source_stage != next.source.thermal_source_stage
             || old.source.thermal_lava != next.source.thermal_lava
+            || old.source.acid_slime != next.source.acid_slime
             || old.source.thermal_emission != next.source.thermal_emission
             || old.source.planar_reflection != next.source.planar_reflection
             || old.source.planar_environment_candidate != next.source.planar_environment_candidate

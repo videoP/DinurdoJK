@@ -278,15 +278,9 @@ impl Renderer {
                         contents: bytemuck::bytes_of(&uniform),
                         usage: wgpu::BufferUsages::UNIFORM,
                     });
-                let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("Rend2 capture camera"),
-                    layout: &self.camera_layout,
-                    entries: &crate::foliage::camera_entries(
-                        &buffer,
+                let group = crate::foliage::scene_camera_group(&self.device, Some("Rend2 capture camera"), &self.camera_layout, &buffer,
                         &self.weather.rain.gpu.wind_noise_view,
-                        &self.weather.rain.gpu.wind_noise_sampler,
-                    ),
-                });
+                        &self.weather.rain.gpu.wind_noise_sampler, Some(self.vanilla_wake_gpu.bindings()));
                 faces.push((matrix, group));
             }
             cameras.push(faces);

@@ -111,7 +111,7 @@ impl App {
                 && !self.video.skip_ui
                 && self.window.is_some()
                 && self.render.is_some())
-            || (self.video.draw_entities
+            || ((self.video.draw_entities || crate::app::positional_audio_debug::debug_level() != 0)
                 && self.video_confirmation.is_none()
                 && self.loading.is_none()
                 && !self.video.skip_ui
@@ -600,6 +600,7 @@ impl App {
         if self.video.draw_entities {
             self.egui_entity_labels(ui);
         }
+        self.egui_positional_audio_debug(ui);
         self.egui_console_chat_menu(ui.ctx());
         self.egui_chat_emoji_picker(ui.ctx());
         if !self.egui_menu_active() {

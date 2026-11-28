@@ -12,7 +12,7 @@ pub(crate) fn shader() -> &'static str {
 /// World shader composition also includes the existing snow/footprint module.
 /// Models consume shader() directly without binding any world-only resources.
 pub(crate) fn surface_shader() -> String {
-    let deformation = include_str!("surface_deformation.wgsl");
+    let deformation = format!("{}\n{}", include_str!("surface_deformation.wgsl"), include_str!("vanilla_water_wake.wgsl"));
     if let Some(snow) = jka_ninja::snow_material_wgsl(jka_ninja::SnowProfile::Minimal) {
         let deformation = deformation
             .replace("fn ninja_snow_vertex_offset(", "fn ninja_snow_vertex_offset_stub(")
@@ -24,7 +24,7 @@ pub(crate) fn surface_shader() -> String {
 
 /// All scene cameras share the existing grass wind texture. Vertex-stage
 /// consumers can sample it without extending each material's bind group.
-pub(crate) fn camera_layout_entries() -> [wgpu::BindGroupLayoutEntry; 3] {
+pub(crate) fn camera_layout_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
     [
         wgpu::BindGroupLayoutEntry {
             binding: 0,
@@ -52,6 +52,16 @@ pub(crate) fn camera_layout_entries() -> [wgpu::BindGroupLayoutEntry; 3] {
             ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
             count: None,
         },
+        wgpu::BindGroupLayoutEntry {
+            binding: 3, visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }, count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 4, visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false, min_binding_size: None }, count: None,
+        },
     ]
 }
 
@@ -74,6 +84,37 @@ pub(crate) fn camera_entries<'a>(
             resource: wgpu::BindingResource::Sampler(sampler),
         },
     ]
+}
+
+/// Full scene layout. Non-world cameras get a tiny inert resource, not a second atlas.
+pub(crate) fn scene_camera_group(device: &wgpu::Device, label: Option<&str>,
+    layout: &wgpu::BindGroupLayout, buffer: &wgpu::Buffer, noise: &wgpu::TextureView,
+    sampler: &wgpu::Sampler, wake: Option<(&wgpu::TextureView, &wgpu::Buffer)>) -> wgpu::BindGroup {
+    let dummy_texture;
+    let dummy_view;
+    let dummy_buffer;
+    let (atlas, params) = match wake {
+        Some(bindings) => bindings,
+        None => {
+            dummy_texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("inactive vanilla ripple atlas"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
+            });
+            dummy_view = dummy_texture.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default()
+            });
+            dummy_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("inactive vanilla wake planes"), size: 16*(1+blue_water_gpu::lake_ripples::LAYERS as u64),
+                usage: wgpu::BufferUsages::UNIFORM, mapped_at_creation: false,
+            });
+            (&dummy_view, &dummy_buffer)
+        }
+    };
+    let mut entries = camera_entries(buffer, noise, sampler).to_vec();
+    entries.push(wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(atlas) });
+    entries.push(wgpu::BindGroupEntry { binding: 4, resource: params.as_entire_binding() });
+    device.create_bind_group(&wgpu::BindGroupDescriptor { label, layout, entries: &entries })
 }
 
 /// Zero means ineligible; [1, 2) carries a stable per-model variation seed.

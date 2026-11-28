@@ -54,7 +54,6 @@ encoding_rs = "=0.8.41"
 sha2 = "=0.10.9"
 ed25519-dalek = "=2.2.0"
 zip = { version = "=8.6.0", default-features = false, features = ["deflate"] }
-rodio = { version = "=0.22.2", default-features = false, features = ["playback", "wav", "mp3", "flac", "vorbis"] }
 rayon = "=1.12.0"
 rhai = "=1.26.1"
 serde = { version = "=1.0.228", features = ["derive"] }

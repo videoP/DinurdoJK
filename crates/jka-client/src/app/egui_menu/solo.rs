@@ -34,7 +34,7 @@ impl App {
             &self.base,
             self.game.as_deref(),
             jk2,
-            ui_catalog::CatalogRequest::SoloMaps { jk2 },
+            ui_catalog::CatalogRequest::SoloMaps { jk2, console: false },
         );
     }
 

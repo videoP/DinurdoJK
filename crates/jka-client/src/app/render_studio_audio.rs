@@ -2,13 +2,12 @@
 //! mixing, and asynchronous external-file decoding. No dependence on render FPS.
 //! DM26 is an event log, NOT an embedded PCM track; it requires a separate
 //! deterministic CGame event replay and is deliberately not silently substituted.
-use rodio::Source;
+use jka_audio::audio::{MediaDecoder, PreviewOutput};
 use std::{
     collections::{HashMap, VecDeque},
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
         mpsc, Arc,
     },
     thread,
@@ -51,10 +50,7 @@ impl StudioDecodedAudio {
 
 fn decode(path: &Path) -> Result<StudioDecodedAudio, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut decoder = rodio::Decoder::builder()
-        .with_data(std::io::BufReader::new(file))
-        .with_gapless(true)
-        .build()
+    let mut decoder = MediaDecoder::open(file, path.extension().and_then(|e| e.to_str()), true)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let rate = decoder.sample_rate().get();
     let channels = usize::from(decoder.channels().get());
@@ -67,11 +63,11 @@ fn decode(path: &Path) -> Result<StudioDecodedAudio, String> {
     let mut high = -1.0f32;
     let mut frames = 0usize;
     loop {
-        let Some(left) = decoder.next() else {
+        let Some(left) = decoder.next_sample()? else {
             break;
         };
         let right = if channels == 2 {
-            decoder.next().unwrap_or(left)
+            decoder.next_sample()?.ok_or("incomplete stereo frame")?
         } else {
             left
         };
@@ -513,49 +509,22 @@ mod tests {
 /// Imported audio has its own output bus. Demo sounds belong to each Studio
 /// session and are weighted by the demo transition, never the gameplay session.
 pub(super) struct StudioAudioPreview {
-    _device: rodio::MixerDeviceSink,
-    player: rodio::Player,
-    played: Arc<AtomicU64>,
+    output: PreviewOutput,
     start: f64,
     enqueued_until: f64,
     last_clock: f64,
 }
 impl StudioAudioPreview {
-    fn append(&mut self, samples: Vec<f32>) {
-        let offset = ((self.enqueued_until - self.start) * RATE as f64).round() as u64;
-        self.enqueued_until += samples.len() as f64 / (2.0 * RATE as f64);
-        let played = Arc::clone(&self.played);
-        let source = rodio::buffer::SamplesBuffer::new(
-            rodio::nz!(2),
-            std::num::NonZeroU32::new(RATE).unwrap(),
-            samples,
-        )
-        .track_position()
-        .periodic_access(std::time::Duration::from_millis(5), move |source| {
-            played.store(
-                offset + (source.get_pos().as_secs_f64() * RATE as f64) as u64,
-                Ordering::Relaxed,
-            );
-        });
-        self.player.append(source);
+    fn append(&mut self, samples: Vec<f32>) -> bool {
+        let duration = samples.len() as f64 / (2.0 * RATE as f64);
+        if !self.output.append(samples) { return false; }
+        self.enqueued_until += duration;
+        true
     }
-    fn new(start: f64, samples: Vec<f32>) -> Result<Self, String> {
-        let mut device =
-            rodio::DeviceSinkBuilder::open_default_sink().map_err(|e| e.to_string())?;
-        device.log_on_drop(false);
-        let (player, output) = rodio::Player::new();
-        let mut preview = Self {
-            _device: device,
-            player,
-            played: Arc::new(AtomicU64::new(0)),
-            start,
-            enqueued_until: start,
-            last_clock: start,
-        };
-        // Attach with real stereo samples already queued; no silent lead-in.
-        preview.append(samples);
-        preview._device.mixer().add(output);
-        Ok(preview)
+    fn new(start: f64, samples: Vec<f32>, volume: f32) -> Result<Self, String> {
+        let duration = samples.len() as f64 / (2.0 * RATE as f64);
+        let output = PreviewOutput::new(RATE, samples, volume)?;
+        Ok(Self { output, start, enqueued_until: start + duration, last_clock: start })
     }
 }
 impl StudioAudioRuntime {
@@ -577,11 +546,11 @@ impl StudioAudioRuntime {
         let reset = self.preview.as_ref().is_none_or(|p| {
             time < p.last_clock - 0.002
                 || time > p.enqueued_until + 0.025
-                || (time - (p.start + p.played.load(Ordering::Relaxed) as f64 / RATE as f64)).abs()
+                || (time - (p.start + p.output.played_frames() as f64 / RATE as f64)).abs()
                     > 0.12
         });
         if reset {
-            match StudioAudioPreview::new(time, self.mix(tracks, time, 2400)) {
+            match StudioAudioPreview::new(time, self.mix(tracks, time, 2400), volume) {
                 Ok(preview) => self.preview = Some(preview),
                 Err(error) => {
                     self.preview = None;
@@ -597,11 +566,11 @@ impl StudioAudioRuntime {
         {
             let begin = self.preview.as_ref().unwrap().enqueued_until;
             let samples = self.mix(tracks, begin, 2400);
-            self.preview.as_mut().unwrap().append(samples);
+            if !self.preview.as_mut().unwrap().append(samples) { break; }
         }
         if let Some(preview) = self.preview.as_mut() {
             preview.last_clock = time;
-            preview.player.set_volume(volume);
+            preview.output.set_volume(volume);
         }
     }
 }

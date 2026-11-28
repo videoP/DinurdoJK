@@ -356,38 +356,38 @@ pub(in crate::ui) const HUD_UNMOVED: HudElementLayout = HudElementLayout {
 impl Default for HudLayout {
     fn default() -> Self {
         Self {
-            score: HUD_UNMOVED,
-            mini_scores: HUD_UNMOVED,
+            score: HudElementLayout { offset: [-0.49, 37.91], scale: 0.991, ..HUD_UNMOVED },
+            mini_scores: HudElementLayout { offset: [2.825, 1.946], scale: 0.996, ..HUD_UNMOVED },
             flag_status: HUD_UNMOVED,
-            enemy_info: HUD_UNMOVED,
-            movement_keys: HUD_UNMOVED,
-            fps: HUD_UNMOVED,
-            chat: HUD_UNMOVED,
+            enemy_info: HudElementLayout { offset: [-3.937, 0.0], scale: 1.007, ..HUD_UNMOVED },
+            movement_keys: HudElementLayout { offset: [-2.0, 0.0], ..HUD_UNMOVED },
+            fps: HudElementLayout { offset: [-2.232, 3.89], scale: 0.983, ..HUD_UNMOVED },
+            chat: HudElementLayout { offset: [30.0, -213.176], scale: 1.599, extent: [0.408, 1.15], ..HUD_UNMOVED },
             center_print: HUD_UNMOVED,
-            crosshair_name: HUD_UNMOVED,
-            follow: HUD_UNMOVED,
-            vote: HUD_UNMOVED,
-            race_timer: HUD_UNMOVED,
+            crosshair_name: HudElementLayout { offset: [0.1, -2.099], scale: 0.996, ..HUD_UNMOVED },
+            follow: HudElementLayout { offset: [4.0, 0.5], ..HUD_UNMOVED },
+            vote: HudElementLayout { offset: [-2.47, -3.365], scale: 1.004, ..HUD_UNMOVED },
+            race_timer: HudElementLayout { offset: [-7.0, -150.0], ..HUD_UNMOVED },
             race_start: HUD_UNMOVED,
-            lagometer: HUD_UNMOVED,
+            lagometer: HudElementLayout { offset: [-1.364, -31.528], scale: 1.007, ..HUD_UNMOVED },
             surface_inspector: HUD_UNMOVED,
-            speedometer: HUD_UNMOVED,
-            speedometer_jumps: HUD_UNMOVED,
-            speed_graph: HUD_UNMOVED,
-            strafe_guide: HUD_UNMOVED,
-            accel_meter: HUD_UNMOVED,
+            speedometer: HudElementLayout { offset: [-72.0, 25.833], ..HUD_UNMOVED },
+            speedometer_jumps: HudElementLayout { offset: [-1.537, -2.775], scale: 1.005, ..HUD_UNMOVED },
+            speed_graph: HudElementLayout { offset: [0.325, 3.901], scale: 0.996, ..HUD_UNMOVED },
+            strafe_guide: HudElementLayout { offset: [0.0, 4.0], ..HUD_UNMOVED },
+            accel_meter: HudElementLayout { offset: [-388.0, 183.0], ..HUD_UNMOVED },
             velocity_compass: HUD_UNMOVED,
-            ground_speed: HUD_UNMOVED,
-            jump_height: HUD_UNMOVED,
+            ground_speed: HudElementLayout { offset: [-209.333, 204.333], ..HUD_UNMOVED },
+            jump_height: HudElementLayout { offset: [-121.333, 174.333], ..HUD_UNMOVED },
             jump_distance: HUD_UNMOVED,
-            vertical_speed: HUD_UNMOVED,
-            yaw_speed: HUD_UNMOVED,
-            kill_feed: HUD_UNMOVED,
+            vertical_speed: HudElementLayout { offset: [-3.05, -2.725], scale: 0.99, ..HUD_UNMOVED },
+            yaw_speed: HudElementLayout { offset: [2.95, -2.725], scale: 0.99, ..HUD_UNMOVED },
+            kill_feed: HudElementLayout { offset: [0.0, -3.0], ..HUD_UNMOVED },
 
-            // These resolve to the exact pre-editor positions at scale 1.0.
+            // Authored default placements, taken from Bucky.cfg.
             health: HudElementLayout {
                 anchor: HudAnchor::BottomLeft,
-                offset: [24.0, -56.0],
+                offset: [24.0, -52.0],
                 scale: 1.0,
                 extent: [1.0, 1.0],
             },
@@ -399,7 +399,7 @@ impl Default for HudLayout {
             },
             ammo: HudElementLayout {
                 anchor: HudAnchor::BottomRight,
-                offset: [-24.0, -56.0],
+                offset: [-20.0, -52.0],
                 scale: 1.0,
                 extent: [1.0, 1.0],
             },
@@ -666,7 +666,7 @@ pub(crate) fn hud_stock_rect(
             }
         }
         HudElementId::Fps => {
-            // Eight fixed columns match the live FPS readout's left anchor.
+            // Stable editor bounds; the live text is right-aligned within them.
             let width = 8.0 * 6.0 * 1.55;
             HudRect {
                 x: (w as f32 - 12.0 - width).max(12.0),
@@ -1107,15 +1107,19 @@ pub fn hud_element_rect(
         };
     }
     // In classic mode Health and Ammo are *clusters*, not four separate bars.
-    // Place the default clusters exactly at the retail bottom corners; any
-    // customised anchor/offset moves them relative to that stable baseline.
+    // Use the fixed retail reference, not the configurable default layout.
+    // Otherwise changing defaults would cancel their movement in classic mode.
     if ctx.hud_style == 1 && matches!(id, HudElementId::Health | HudElementId::Ammo) {
         let unit = hud_art_scale(w, h);
         // Uniform size for both native games; anchoring, not artwork, takes
         // care of widescreen extra width. HUD Edit must match drawn bounds.
         let width = (if ctx.jk2_mode { 80.0 } else { 128.0 }) * unit * scale;
         let height = if ctx.jk2_mode { 80.0 } else { 124.0 } * unit * scale;
-        let reference = HudLayout::default().element(id);
+        let reference = if id == HudElementId::Health {
+            HudElementLayout { anchor: HudAnchor::BottomLeft, offset: [24.0, -56.0], ..HUD_UNMOVED }
+        } else {
+            HudElementLayout { anchor: HudAnchor::BottomRight, offset: [-24.0, -56.0], ..HUD_UNMOVED }
+        };
         let place = |entry: HudElementLayout| {
             let screen = entry.anchor.screen_fraction();
             let align = entry.anchor.element_fraction();
@@ -1183,6 +1187,51 @@ mod neighbor_resize_tests {
 
 
     #[test]
+    fn bucky_hud_defaults_and_reset_match_saved_layout() {
+        use super::{HudElementId, HudElementLayout, HudLayout};
+        let defaults = HudLayout::default();
+        let mut edited = defaults;
+        for (name, value) in [
+            ("cg_hudHealth", "bl 24.000 -52.000 1.000 1.000 1.000"),
+            ("cg_hudShield", "bl 24.000 -24.000 1.000 1.000 1.000"),
+            ("cg_hudAmmo", "br -20.000 -52.000 1.000 1.000 1.000"),
+            ("cg_hudForce", "br -24.000 -24.000 1.000 1.000 1.000"),
+            ("cg_hudMovementKeys", "tl -2.000 0.000 1.000 1.000 1.000"),
+            ("cg_hudFps", "tl -2.232 3.890 0.983 1.000 1.000"),
+            ("cg_hudChat", "tl 30.000 -213.176 1.599 0.408 1.150"),
+            ("cg_hudCenterPrint", "tl 0.000 0.000 1.000 1.000 1.000"),
+            ("cg_hudCrosshairName", "tl 0.100 -2.099 0.996 1.000 1.000"),
+            ("cg_hudFollow", "tl 4.000 0.500 1.000 1.000 1.000"),
+            ("cg_hudVote", "tl -2.470 -3.365 1.004 1.000 1.000"),
+            ("cg_hudRaceTimer", "tl -7.000 -150.000 1.000 1.000 1.000"),
+            ("cg_hudRaceStart", "tl 0.000 0.000 1.000 1.000 1.000"),
+            ("cg_hudLagometer", "tl -1.364 -31.528 1.007 1.000 1.000"),
+            ("cg_hudSpeedometer", "tl -72.000 25.833 1.000 1.000 1.000"),
+            ("cg_hudSpeedometerJumps", "tl -1.537 -2.775 1.005 1.000 1.000"),
+            ("cg_hudSpeedGraph", "tl 0.325 3.901 0.996 1.000 1.000"),
+            ("cg_hudStrafeGuide", "tl 0.000 4.000 1.000 1.000 1.000"),
+            ("cg_hudAccelMeter", "tl -388.000 183.000 1.000 1.000 1.000"),
+            ("cg_hudVelocityCompass", "tl 0.000 0.000 1.000 1.000 1.000"),
+            ("cg_hudGroundSpeed", "tl -209.333 204.333 1.000 1.000 1.000"),
+            ("cg_hudJumpHeight", "tl -121.333 174.333 1.000 1.000 1.000"),
+            ("cg_hudJumpDistance", "tl 0.000 0.000 1.000 1.000 1.000"),
+            ("cg_hudVerticalSpeed", "tl -3.050 -2.725 0.990 1.000 1.000"),
+            ("cg_hudYawSpeed", "tl 2.950 -2.725 0.990 1.000 1.000"),
+            ("cg_hudScore", "tl -0.490 37.910 0.991 1.000 1.000"),
+            ("cg_hudEnemyInfo", "tl -3.937 0.000 1.007 1.000 1.000"),
+            ("cg_hudMiniScores", "tl 2.825 1.946 0.996 1.000 1.000"),
+            ("cg_hudKillFeed", "tl 0.000 -3.000 1.000 1.000 1.000"),
+            ("cg_hudFlagStatus", "tl 0.000 0.000 1.000 1.000 1.000"),
+        ] {
+            let id = HudElementId::from_cvar(name).unwrap();
+            assert_eq!(defaults.element(id).to_config(), value, "{name}");
+            *edited.element_mut(id) = HudElementLayout::from_config("tl 10 20 1").unwrap();
+            edited.reset_element(id);
+            assert_eq!(edited.element(id), defaults.element(id), "{name}");
+        }
+    }
+
+    #[test]
     fn hud_cvar_offset_is_resolution_independent() {
         use super::{hud_element_rect, HudElementId, HudElementLayout, HudLayout, HudRectContext};
         let ctx = HudRectContext::new(
@@ -1243,7 +1292,7 @@ mod neighbor_resize_tests {
         let id = HudElementId::from_cvar("CG_HUDFLAGSTATUS").unwrap();
         assert_eq!(id, HudElementId::FlagStatus);
         let mut layout = HudLayout::default();
-        assert_eq!(layout.element(id), super::HUD_UNMOVED);
+        assert_eq!(layout.element(id).to_config(), "tl 0.000 0.000 1.000 1.000 1.000");
         let saved = HudElementLayout::from_config("tl 28 16 1.25").unwrap();
         *layout.element_mut(id) = saved;
         assert_eq!(layout.element(id).to_config(), saved.to_config());

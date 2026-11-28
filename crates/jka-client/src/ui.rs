@@ -152,6 +152,8 @@ use hud::movement::{
 };
 pub use hud::movement::{icon_name, ICON_NAMES, TEAM_ICON_CELL, TEAM_ICON_COLUMNS};
 pub(in crate::ui) use hud::movement::{ICON_TEXTURE_SOURCE, ICON_WEAPON_BASE};
+/// Native-resolution enemy model icon; resolved at its HUD painter position.
+pub(crate) const ENEMY_INFO_SHADER_SOURCE: f32 = 512.0;
 pub(crate) const ICON_SHADER_SOURCE_BASE: f32 = hud::movement::ICON_SHADER_SOURCE_BASE;
 pub(crate) use hud::movement::{ICON_WEAPON_NO_AMMO_BASE, ICON_WEAPON_STAFF, ICON_INVENTORY_BASE};
 use hud::notices::{build_center_print, build_follow_indicator, build_vote};
@@ -252,7 +254,9 @@ pub mod wireframe {
     pub const OCEAN: u32 = 1 << 5;
     pub const DEFORMATION: u32 = 1 << 6;
     pub const RIVER: u32 = 1 << 7;
-    pub const ALL: u32 = MAP | PLAYERS | ENTITIES | EFFECTS | GRASS | OCEAN | DEFORMATION | RIVER;
+    /// r_lavaPromotion mesh (the chunks drawn this frame, after WPO).
+    pub const LAVA: u32 = 1 << 8;
+    pub const ALL: u32 = MAP | PLAYERS | ENTITIES | EFFECTS | GRASS | OCEAN | DEFORMATION | RIVER | LAVA;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

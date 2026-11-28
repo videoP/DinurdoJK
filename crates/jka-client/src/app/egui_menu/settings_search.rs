@@ -42,6 +42,8 @@ fn category(item: SearchItem) -> &'static str {
             VideoSection::Sun => "Sky",
             VideoSection::BlueWater | VideoSection::Water => "Ocean",
             VideoSection::River => "River",
+            VideoSection::Lava => "Lava",
+            VideoSection::Slime => "Slime",
             VideoSection::Clouds => "Clouds",
             VideoSection::Weather => "Weather",
             VideoSection::Surface => "Surface interaction",
@@ -211,7 +213,7 @@ mod tests {
             && item.subsection == Some(SetupSection::InterfaceChat)));
         assert!(items.iter().any(|item| item.label == "Effects / game"
             && item.subsection == Some(SetupSection::AudioGeneral)));
-        assert!(items.iter().any(|item| item.label == "Echofield Audio"
+        assert!(items.iter().any(|item| item.label == "Positional audio"
             && item.subsection == Some(SetupSection::AudioPositional)));
         assert!(items.iter().any(|item| item.label == "Steam binaural HRTF"
             && item.subsection == Some(SetupSection::AudioPositional)));

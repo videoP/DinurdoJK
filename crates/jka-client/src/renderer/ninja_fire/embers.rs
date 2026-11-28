@@ -283,6 +283,8 @@ pub(super) struct ParticlePool {
     params: wgpu::Buffer,
     brushes: BrushBuffer,
     brush_count: u32,
+    /// Sprite draw uniform (frame, scale, sprite size, units).
+    draw: wgpu::Buffer,
     sim_groups: [wgpu::BindGroup; 2],
     args_group: wgpu::BindGroup,
     draw_groups: [wgpu::BindGroup; 2],
@@ -357,13 +359,26 @@ impl ParticlePool {
         validation.and(memory)?;
         Ok(Self {
             kind, frame_cm, scale, seed, capacity, curl: curl.clone(), buffers, counters, args, params, brushes,
-            brush_count: 0, sim_groups, args_group, draw_groups, current: 0, ticked: false, awake: false,
+            brush_count: 0, draw, sim_groups, args_group, draw_groups, current: 0, ticked: false, awake: false,
             previous_anchor: None, history: VecDeque::new(), gathered: None, ticks: 0,
         })
     }
 
     pub(super) fn scale(&self) -> f32 {
         self.scale
+    }
+
+    /// The next encode spawns at its anchor only, without the sweep from the previous
+    /// anchor: for emitters that jump between unrelated spots. Live particles keep their
+    /// positions (they are stored in the pool's fixed frame).
+    pub(super) fn teleport(&mut self) {
+        self.previous_anchor = None;
+    }
+
+    /// Host multiplier on the drawn sprite size (default 1: sqrt(s) of the authored size).
+    pub(super) fn set_sprite_multiplier(&self, queue: &wgpu::Queue, multiplier: f32) {
+        let size = self.scale.sqrt() * multiplier / CM_PER_MAP_UNIT;
+        queue.write_buffer(&self.draw, 16, bytemuck::bytes_of(&size));
     }
 
     pub(super) fn encode(

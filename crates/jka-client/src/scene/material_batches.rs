@@ -431,6 +431,7 @@ pub(in crate::scene) fn stage_batch(
         surface_material: material.surface_material,
         force_sight_only: material.force_sight_only,
         thermal_lava: material.thermal_lava,
+        acid_slime: material.acid_slime,
         thermal_emission: material.thermal_emission,
         thermal_source_stage: !material.water && !material.light_filter
             && !material_is_authored_environment_composite(material)
@@ -615,6 +616,17 @@ pub(in crate::scene) fn prepared_stages(
             base.rgb_gen = RgbGen::ExactVertex;
             base.alpha_gen = AlphaGen::Identity;
         }
+    }
+    // Rend2 PBR packs also author `rgbGen lightingDiffuse` on the opaque base of
+    // BSP surfaces. Rend2 lights that pass; our world path follows vanilla,
+    // where it is black, so it would cover every earlier stage. Use the baked
+    // vertex light instead. Stages without PBR companions keep vanilla black.
+    for stage in stages.iter_mut().filter(|stage| {
+        stage.rgb_gen == RgbGen::LightingDiffuse
+            && stage.blend.is_none()
+            && has_stage_enhancements(stage)
+    }) {
+        stage.rgb_gen = RgbGen::ExactVertex;
     }
     stages
 }

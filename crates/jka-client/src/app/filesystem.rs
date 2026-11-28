@@ -253,6 +253,7 @@ impl App {
         self.solo_catalog_loaded = false;
         self.solo_catalog_error = None;
         self.solo_maps.clear();
+        self.jk2_console_maps.clear();
         self.solo_levelshot_texture = None;
         self.solo_levelshot_texture_map = None;
         self.source_map_catalog_loaded = false;

@@ -2,6 +2,38 @@
 use super::cvar_prelude::*;
 
 app_cvars! {
+    APP_S_KHZ {
+        runtime: CvarDef::new("s_khz", "0", "0, 11, 22, 44, 48",
+            "Internal software mixer rate: 0 auto (JKA 44.1 / JK2 22.05 kHz), 11, 22, 44 or 48 kHz. Applied on snd_restart or new audio session; device rate remains independent.",
+            CvarType::Enum(&["0", "11", "22", "44", "48"]), CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.audio.mix_khz.to_string()),
+            |app, value| App::cvar_set_s_khz(app, APP_S_KHZ.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_s_khz, None),
+        config: CvarBinding {
+            load_audio: Some(|settings, _, value| {
+                if let Ok(khz @ (0 | 11 | 22 | 44 | 48)) = value.parse::<u8>() {
+                    settings.mix_khz = khz;
+                }
+            }),
+            archive: Some((27359, |state| state.audio.mix_khz.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_s_khz(&mut self, _name: &str, value: &str) -> Result<(), String> {
+                let khz = value.parse::<u8>().map_err(|_| "s_khz expects 0, 11, 22, 44 or 48".to_owned())?;
+                if !matches!(khz, 0 | 11 | 22 | 44 | 48) {
+                    return Err("s_khz expects 0, 11, 22, 44 or 48".to_owned());
+                }
+                if self.audio.mix_khz != khz {
+                    self.audio.mix_khz = khz;
+                    self.mark_config_dirty();
+                    self.push_console_line("^3s_khz:^7 run snd_restart to apply to the current game mixer".to_owned());
+                    self.publish_ui();
+                }
+                Ok(())
+            }
+        }]
+    }
     APP_S_RIVERVOLUME {
         runtime: CvarDef::new("s_riverVolume", "1", "0..1", "Simulation-driven river ambience; scaled by s_volume. Zero disables acoustic sampling and playback.", CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Float(app.audio.river_volume),
@@ -21,6 +53,32 @@ app_cvars! {
                 self.audio.river_volume = Self::parse_cvar_finite(name, value)?.clamp(0.0, 1.0);
                 if let Some(sound) = self.game_session.as_mut().and_then(|session| session.sound_presenter.as_mut()) {
                     sound.set_river_volume(self.audio.river_volume);
+                }
+                self.mark_config_dirty();
+                self.publish_ui();
+                Ok(())
+            }
+        }]
+    }
+    APP_S_AMBIENTVOLUME {
+        runtime: CvarDef::new("s_ambientVolume", "1", "0..1", "Level of the map's ambient sound sets (cg_ambientSounds: the worldspawn soundSet around you and local ambient emitters), scaled by s_volume. 0 silences them. Not in stock JKA.", CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.audio.ambient_volume),
+            |app, value| App::cvar_set_s_ambientvolume(app, APP_S_AMBIENTVOLUME.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_s_ambientvolume, None),
+        config: CvarBinding {
+            load_audio: Some(|settings, _, value| {
+                if let Some(level) = value.parse::<f32>().ok().filter(|n| n.is_finite()) {
+                    settings.ambient_volume = level.clamp(0.0, 1.0);
+                }
+            }),
+            archive: Some((27357, |state| format!("{:.3}", state.audio.ambient_volume))),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_s_ambientvolume(&mut self, name: &str, value: &str) -> Result<(), String> {
+                self.audio.ambient_volume = Self::parse_cvar_finite(name, value)?.clamp(0.0, 1.0);
+                if let Some(sound) = self.game_session.as_mut().and_then(|session| session.sound_presenter.as_mut()) {
+                    sound.set_ambient_volume(self.audio.ambient_volume);
                 }
                 self.mark_config_dirty();
                 self.publish_ui();
@@ -1145,53 +1203,70 @@ app_cvars! {
         ]
     }
 
-    APP_S_ECHOFIELD {
+    APP_S_POSITIONALAUDIO {
         runtime: CvarDef::new(
-            "s_echoField", "0", "0..1",
-            "Enable Echofield Audio, including positional ambience and either authored EAGLE or static BSP acoustics.",
-            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
-            |app: &App| CvarValue::String(bool_value(app.audio.echofield)),
-            |app, value| App::cvar_set_s_echofield(app, APP_S_ECHOFIELD.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_s_echofield, None),
+            "s_positionalAudio", "0", "0..3",
+            "The one acoustics engine for positional sounds: 0 Off (OpenJK panning), 1 EAL (the map's authored .eal reverb; maps without one use s_ealFallback), 2 Steam Audio (HRTF, walls, paths, room reflections), 3 Echofield (reverb worked out from the map's walls on every map). The Echofield soundscape (s_echoFieldEnhancements) is an add-on under any of them. Changes apply live.",
+            CvarType::Int { min: 0, max: 3 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Int(i32::from(app.audio.positional_audio.index())),
+            |app, value| App::cvar_set_s_positionalaudio(app, APP_S_POSITIONALAUDIO.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_s_positionalaudio, None),
         config: CvarBinding {
             load_audio: Some(|settings, _, value| {
-                settings.echofield = parse_bool(value).unwrap_or(settings.echofield);
+                if let Some(mode) = value.trim().parse::<i64>().ok().and_then(jka_audio::audio::PositionalAudio::from_index) {
+                    settings.positional_audio = mode;
+                }
             }),
-            archive: Some((430, |state| bool_value(state.audio.echofield))),
+            archive: Some((392, |state| state.audio.positional_audio.index().to_string())),
             ..CvarBinding::NONE
         },
         implementations: [
             impl App {
-                fn cvar_set_s_echofield(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let enabled = Self::parse_cvar_bool(name, value)?;
-                    self.audio.echofield = enabled;
-                    if let Some(sound) = self.game_session.as_mut()
-                        .and_then(|session| session.sound_presenter.as_mut()) {
-                        sound.set_eal_enabled(enabled);
-                    }
-                    self.mark_config_dirty();
-                    self.publish_ui();
+                fn cvar_set_s_positionalaudio(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    let index = Self::parse_cvar_finite(name, value)?;
+                    let mode = (index.fract() == 0.0)
+                        .then(|| jka_audio::audio::PositionalAudio::from_index(index as i64))
+                        .flatten()
+                        .ok_or_else(|| format!("{name} must be 0 (off), 1 (EAL), 2 (Steam) or 3 (Echofield)"))?;
+                    self.audio.positional_audio = mode;
+                    self.apply_positional_audio();
                     Ok(())
                 }
             }
         ]
     }
 
-    APP_S_EAL {
+    APP_S_EALFALLBACK {
         runtime: CvarDef::new(
-            "s_eal", "0", "0..1",
-            "Legacy name for s_echoField. Echofield Audio is saved as s_echoField.",
-            CvarType::String, CvarFlags::NONE, LatchScope::None,
-            |app: &App| CvarValue::String(bool_value(app.audio.echofield)),
-            |app, value| App::cvar_set_s_echofield(app, APP_S_EAL.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_s_echofield, None),
+            "s_ealFallback", "1", "0..2",
+            "With s_positionalAudio 1 (EAL), what a map without an authored .eal file gets: 0 no reverb, 1 Echofield (reverb from the map's walls), 2 Steam Audio (its scene is prepared only on such maps). Changes apply live.",
+            CvarType::Int { min: 0, max: 2 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Int(i32::from(app.audio.eal_fallback.index())),
+            |app, value| App::cvar_set_s_ealfallback(app, APP_S_EALFALLBACK.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_s_ealfallback, None),
         config: CvarBinding {
             load_audio: Some(|settings, _, value| {
-                settings.echofield = parse_bool(value).unwrap_or(settings.echofield);
+                if let Some(fallback) = value.trim().parse::<i64>().ok().and_then(jka_audio::audio::EalFallback::from_index) {
+                    settings.eal_fallback = fallback;
+                }
             }),
+            archive: Some((430, |state| state.audio.eal_fallback.index().to_string())),
             ..CvarBinding::NONE
         },
-        implementations: []
+        implementations: [
+            impl App {
+                fn cvar_set_s_ealfallback(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    let index = Self::parse_cvar_finite(name, value)?;
+                    let fallback = (index.fract() == 0.0)
+                        .then(|| jka_audio::audio::EalFallback::from_index(index as i64))
+                        .flatten()
+                        .ok_or_else(|| format!("{name} must be 0 (off), 1 (Echofield) or 2 (Steam)"))?;
+                    self.audio.eal_fallback = fallback;
+                    self.apply_positional_audio();
+                    Ok(())
+                }
+            }
+        ]
     }
 
     APP_S_EALDEBUG {
@@ -1249,75 +1324,6 @@ app_cvars! {
                     }
                     self.mark_config_dirty();
                     self.publish_ui();
-                    Ok(())
-                }
-            }
-        ]
-    }
-
-    APP_S_STEAMAUDIO {
-        runtime: CvarDef::new(
-                "s_steamAudio",
-                "",
-                "custom",
-                "Controls s_steamAudio.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_s_steamaudio(app)),
-                |app, value| {
-                    App::cvar_set_s_steamaudio(app, APP_S_STEAMAUDIO.entry.name, &value.to_string())
-                },
-            )
-            .with_text_setter(App::cvar_set_s_steamaudio, None),
-        config: CvarBinding {
-                load_audio: Some(|settings, _name, value| {
-                    {
-                        settings.steam_audio = parse_bool(value).unwrap_or(settings.steam_audio)
-                    }
-                }),
-                archive: Some((392, |state| {
-                    let audio = state.audio;
-                    format!("{}", u8::from(audio.steam_audio))
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_s_steamaudio(&self) -> String {
-                    bool_value(self.audio.steam_audio)
-                }
-                fn cvar_set_s_steamaudio(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    {
-                        let enabled = Self::parse_cvar_bool(name, value)?;
-                        self.audio.steam_audio = enabled;
-                        if !enabled {
-                            self.steam_audio_bake = None;
-                            self.steam_audio_bake_progress = None;
-                            self.steam_audio_bake_error = None;
-                        }
-                        let acoustic_mesh = self.steam_audio_acoustic_mesh.clone();
-                        let bake = self.steam_audio_bake.clone();
-                        if let Some(sound) = self
-                            .game_session
-                            .as_mut()
-                            .and_then(|session| session.sound_presenter.as_mut())
-                        {
-                            sound.set_steam_audio_enabled(enabled);
-                            sound.set_steam_audio_map(acoustic_mesh, bake);
-                        }
-                        println!(
-                            "Steam Audio: {} ({})",
-                            if enabled { "enabled" } else { "disabled" },
-                            if enabled {
-                                "signal DSP applies live; run snd_restart to prepare/attach current-map acoustics immediately, otherwise they will be prepared on the next map load"
-                            } else {
-                                "runtime use and future acoustic BSP/bake preparation gated off"
-                            }
-                        );
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
                     Ok(())
                 }
             }
@@ -1620,5 +1626,147 @@ app_cvars! {
                 }
             }
         ]
+    }
+    APP_S_STEAMAUDIO_REFLECTIONS {
+        runtime: CvarDef::new("s_steamAudioReflections", "1", "0|1", "Steam Audio room reverb: rays from the listener are traced through the level each pass and every positional sound rings with the room it is heard in.", CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app: &App| CvarValue::Bool(jka_audio::audio::steam_room::reflections()),
+            |app, value| App::cvar_set_steam_room(app, APP_S_STEAMAUDIO_REFLECTIONS.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_steam_room, None),
+        config: CvarBinding {
+            load_audio: Some(|_settings, name, value| { let _ = App::apply_steam_room_cvar(name, value); }),
+            archive: Some((37201, |_state| u8::from(jka_audio::audio::steam_room::reflections()).to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_S_STEAMAUDIO_REVERB {
+        runtime: CvarDef::new("s_steamAudioReverb", "1", "0..4", "How loud the Steam Audio room reverb is.", CvarType::Float { min: 0.0, max: 4.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app: &App| CvarValue::Float(jka_audio::audio::steam_room::reverb_gain()),
+            |app, value| App::cvar_set_steam_room(app, APP_S_STEAMAUDIO_REVERB.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_steam_room, None),
+        config: CvarBinding {
+            load_audio: Some(|_settings, name, value| { let _ = App::apply_steam_room_cvar(name, value); }),
+            archive: Some((37202, |_state| format!("{:.2}", jka_audio::audio::steam_room::reverb_gain()))),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_S_STEAMAUDIO_RAYS {
+        runtime: CvarDef::new("s_steamAudioRays", "2048", "256..8192", "Rays of a Steam Audio reflection pass. The simulator is made for exactly this many (fewer would cover one side of the listener only), so a change restarts the room acoustics.", CvarType::Int { min: 256, max: 8192 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app: &App| CvarValue::Int(jka_audio::audio::steam_room::rays() as i32),
+            |app, value| App::cvar_set_steam_room(app, APP_S_STEAMAUDIO_RAYS.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_steam_room, None),
+        config: CvarBinding {
+            load_audio: Some(|_settings, name, value| { let _ = App::apply_steam_room_cvar(name, value); }),
+            archive: Some((37203, |_state| jka_audio::audio::steam_room::rays().to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_S_STEAMAUDIO_BOUNCES {
+        runtime: CvarDef::new("s_steamAudioBounces", "16", "1..32", "How often a Steam Audio reflection ray is followed off a wall. Fewer cut the tail of a large room.", CvarType::Int { min: 1, max: 32 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app: &App| CvarValue::Int(jka_audio::audio::steam_room::bounces() as i32),
+            |app, value| App::cvar_set_steam_room(app, APP_S_STEAMAUDIO_BOUNCES.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_steam_room, None),
+        config: CvarBinding {
+            load_audio: Some(|_settings, name, value| { let _ = App::apply_steam_room_cvar(name, value); }),
+            archive: Some((37204, |_state| jka_audio::audio::steam_room::bounces().to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_S_STEAMAUDIO_PATHS {
+        runtime: CvarDef::new("s_steamAudioPaths", "1", "0|1", "Steam Audio sound round corners: a sound the walls hide arrives along the baked probe paths of the level, from the direction of the last corner. Needs the map's path bake.", CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app: &App| CvarValue::Bool(jka_audio::audio::steam_room::paths()),
+            |app, value| App::cvar_set_steam_room(app, APP_S_STEAMAUDIO_PATHS.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_steam_room, None),
+        config: CvarBinding {
+            load_audio: Some(|_settings, name, value| { let _ = App::apply_steam_room_cvar(name, value); }),
+            archive: Some((37205, |_state| u8::from(jka_audio::audio::steam_room::paths()).to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_S_STEAMAUDIO_PATHLOSS {
+        runtime: CvarDef::new("s_steamAudioPathLoss", "1", "0|1", "1: a sound round a corner loses what bending costs. 0: it only gets duller (path EQ normalized).", CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app: &App| CvarValue::Bool(jka_audio::audio::steam_room::path_loss()),
+            |app, value| App::cvar_set_steam_room(app, APP_S_STEAMAUDIO_PATHLOSS.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_steam_room, None),
+        config: CvarBinding {
+            load_audio: Some(|_settings, name, value| { let _ = App::apply_steam_room_cvar(name, value); }),
+            archive: Some((37206, |_state| u8::from(jka_audio::audio::steam_room::path_loss()).to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_S_STEAMAUDIO_SOURCES {
+        runtime: CvarDef::new("s_steamAudioSources", "8", "0..16", "How many of the loudest Steam Audio sounds have reflections of their own (off the walls round them); the rest ring with the room of the listener. A slot is about 7 MB. A change restarts the room acoustics.", CvarType::Int { min: 0, max: 16 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app: &App| CvarValue::Int(jka_audio::audio::steam_room::sources() as i32),
+            |app, value| App::cvar_set_steam_room(app, APP_S_STEAMAUDIO_SOURCES.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_steam_room, None),
+        config: CvarBinding {
+            load_audio: Some(|_settings, name, value| { let _ = App::apply_steam_room_cvar(name, value); }),
+            archive: Some((37207, |_state| jka_audio::audio::steam_room::sources().to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_S_STEAMAUDIO_ECHO {
+        runtime: CvarDef::new("s_steamAudioEcho", "0", "0|1", "Steam Audio echo: 0 worked out as you go (rays every pass, echoes of their own for the loudest sounds); 1 precalculated once per level in the background after the paths (16384 rays, 1024 diffuse samples, half the cores), kept in the level cache and looked up at the probes where you stand. Until that bake is done the echo stays live.", CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app: &App| CvarValue::Bool(jka_audio::audio::steam_room::echo()),
+            |app, value| App::cvar_set_steam_room(app, APP_S_STEAMAUDIO_ECHO.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_steam_room, None),
+        config: CvarBinding {
+            load_audio: Some(|_settings, name, value| { let _ = App::apply_steam_room_cvar(name, value); }),
+            archive: Some((37208, |_state| u8::from(jka_audio::audio::steam_room::echo()).to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_S_STEAMAUDIO_SHOCK {
+        runtime: CvarDef::new("s_steamAudioShock", "1", "0..2", "How strong the thump of an explosion is with Steam Audio: its lows (below 120 Hz) once more in both ears, which HRTF data cannot place. 0 none, 2 twice as much.", CvarType::Float { min: 0.0, max: 2.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app: &App| CvarValue::Float(jka_audio::audio::steam_room::shock()),
+            |app, value| App::cvar_set_steam_room(app, APP_S_STEAMAUDIO_SHOCK.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_steam_room, None),
+        config: CvarBinding {
+            load_audio: Some(|_settings, name, value| { let _ = App::apply_steam_room_cvar(name, value); }),
+            archive: Some((37209, |_state| format!("{:.2}", jka_audio::audio::steam_room::shock()))),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_S_POSITIONALAUDIO_PHYSICAL {
+        runtime: CvarDef::new("s_positionalAudioPhysical", "0", "0|1", "1: in every s_positionalAudio mode a sound fades with distance as a real one does (full volume as far as the game has it, then 1/r, silent below -50 dB) and a sound that starts arrives at the speed of sound. The reverb sends follow that range. With Steam Audio it also loses its highs in the air (Steam Audio's model; Echofield's is s_echoFieldAirAbsorption). The Echofield soundscape keeps its own ranges. 0: the game's linear fade (silent at about 38 m).", CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app: &App| CvarValue::Bool(jka_audio::audio::steam_room::physical()),
+            |app, value| App::cvar_set_steam_room(app, APP_S_POSITIONALAUDIO_PHYSICAL.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_steam_room, None),
+        config: CvarBinding {
+            load_audio: Some(|_settings, name, value| { let _ = App::apply_steam_room_cvar(name, value); }),
+            archive: Some((37210, |_state| u8::from(jka_audio::audio::steam_room::physical()).to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_S_DOPPLER {
+        runtime: CvarDef::new("s_doppler", "1", "0..1", "Doppler for every positional sound, in every s_positionalAudio mode: 0 none, 1 full, in between that share of it. A sound rises in pitch as it and you close in and falls as you part (343 m/s, 0.5 to 2 times). Your speed is the player's, not the camera's: a third-person camera swinging round shifts no pitch. Teleports are no speed.", CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app: &App| CvarValue::Float(jka_audio::audio::steam_room::doppler_scale()),
+            |app, value| App::cvar_set_steam_room(app, APP_S_DOPPLER.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_steam_room, None),
+        config: CvarBinding {
+            load_audio: Some(|_settings, name, value| { let _ = App::apply_steam_room_cvar(name, value); }),
+            archive: Some((37211, |_state| format!("{}", jka_audio::audio::steam_room::doppler_scale()))),
+            ..CvarBinding::NONE
+        },
+        implementations: []
     }
 }

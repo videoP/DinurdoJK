@@ -51,7 +51,6 @@ dependencies = [
  "rapier3d",
  "rayon",
  "rhai",
- "rodio",
  "serde",
  "serde_json",
  "sha2",
@@ -2076,12 +2075,14 @@ name = "jka-audio"
 version = "0.1.0"
 dependencies = [
  "audionimbus",
+ "audionimbus-sys",
  "cc",
+ "cpal",
  "jka-assets",
  "jka-echofield",
  "jka-emotes",
- "rodio",
  "serde_json",
+ "symphonia",
  "windows-sys 0.61.2",
 ]
 
@@ -3828,19 +3829,6 @@ name = "robust"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e27ee8bb91ca0adcf0ecb116293afa12d393f9c2b9b9cd54d33e8078fe19839"
-
-[[package]]
-name = "rodio"
-version = "0.22.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0a536bb79db59098ef71a4dd4246c02eb87b316deceb1b68e0cde7167ec01eb"
-dependencies = [
- "cpal",
- "dasp_sample",
- "num-rational",
- "symphonia",
- "thiserror 2.0.20",
-]
 
 [[package]]
 name = "rstar"

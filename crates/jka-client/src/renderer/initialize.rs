@@ -979,38 +979,23 @@ impl Renderer {
             msaa_samples,
             grass_renderer.wind_noise_texture(),
         );
-        let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("camera bind group"),
-            layout: &camera_layout,
-            entries: &crate::foliage::camera_entries(&camera_buffer,
-                        &weather.rain.gpu.wind_noise_view, &weather.rain.gpu.wind_noise_sampler),
-        });
+        let vanilla_wake_gpu = super::world::vanilla_wake::VanillaWakeGpu::new(&device);
+        let camera_bind_group = crate::foliage::scene_camera_group(&device, Some("camera bind group"), &camera_layout, &camera_buffer,
+                        &weather.rain.gpu.wind_noise_view, &weather.rain.gpu.wind_noise_sampler, Some(vanilla_wake_gpu.bindings()));
         let entity_shadow = EntityShadowState::new(&device, &camera_layout,
             &weather.rain.gpu.wind_noise_view, &weather.rain.gpu.wind_noise_sampler);
-        let fast_camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("JKA fast camera bind group"),
-            layout: &fast_camera_layout,
-            entries: &crate::foliage::camera_entries(&camera_buffer,
-                        &weather.rain.gpu.wind_noise_view, &weather.rain.gpu.wind_noise_sampler),
-        });
+        let fast_camera_bind_group = crate::foliage::scene_camera_group(&device, Some("JKA fast camera bind group"), &fast_camera_layout, &camera_buffer,
+                        &weather.rain.gpu.wind_noise_view, &weather.rain.gpu.wind_noise_sampler, Some(vanilla_wake_gpu.bindings()));
         let planar_camera_bind_groups: Vec<wgpu::BindGroup> = planar_camera_buffers
             .iter()
             .enumerate()
             .map(|(slot, buffer)| {
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some(&format!("JKA planar reflection camera bind group {slot}")),
-                    layout: &camera_layout,
-                    entries: &crate::foliage::camera_entries(&buffer,
-                        &weather.rain.gpu.wind_noise_view, &weather.rain.gpu.wind_noise_sampler),
-                })
+                crate::foliage::scene_camera_group(&device, Some(&format!("JKA planar reflection camera bind group {slot}")), &camera_layout, buffer,
+                        &weather.rain.gpu.wind_noise_view, &weather.rain.gpu.wind_noise_sampler, Some(vanilla_wake_gpu.bindings()))
             })
             .collect();
-        let sky_portal_camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("JKA sky portal camera bind group"),
-            layout: &camera_layout,
-            entries: &crate::foliage::camera_entries(&sky_portal_camera_buffer,
-                        &weather.rain.gpu.wind_noise_view, &weather.rain.gpu.wind_noise_sampler),
-        });
+        let sky_portal_camera_bind_group = crate::foliage::scene_camera_group(&device, Some("JKA sky portal camera bind group"), &camera_layout, &sky_portal_camera_buffer,
+                        &weather.rain.gpu.wind_noise_view, &weather.rain.gpu.wind_noise_sampler, Some(vanilla_wake_gpu.bindings()));
         init_mark!("sprites+weather");
         let shadow_resources = create_shadow_resources(
             &device,
@@ -1314,19 +1299,11 @@ impl Renderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        // Standalone native-resolution cg_drawEnemyInfo quad(s). Prepared only
-        // when the panel exists; no texture atlas and no per-frame allocations.
         // Lazy rendering: no per-frame work until authored HUD shaders are
         // actually visible; the shared 2D FX PSOs are still compiled on demand.
         let ui_icon_shader_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("JKA standalone HUD shader stages"),
-            size: (16_384 * std::mem::size_of::<crate::ui::UiVertex>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let enemy_icon_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("JKA enemy-info authored shader vertices"),
-            size: (64 * 6 * std::mem::size_of::<crate::ui::UiVertex>()) as u64,
+            size: (crate::renderer::UI_SHADER_MAX_VERTICES * std::mem::size_of::<crate::ui::UiVertex>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -2485,6 +2462,7 @@ impl Renderer {
             scene_time: None,
             photo_capture_active: false,
             weather_server_time_ms: None,
+            vanilla_water_tint_time_ms: None,
             river_wake_debug_subject: None,
             studio_settings_signature: String::new(),
             scene_depth_capture: false,
@@ -2558,7 +2536,14 @@ impl Renderer {
             ninja_fog: Default::default(),
             ninja_snow_drift: Default::default(),
             ninja_snow_berms: Default::default(),
+            ninja_lava: Default::default(),
+            ninja_slime: Default::default(),
+            ninja_lava_steam: Default::default(),
+            ninja_lava_embers: Default::default(),
             river_drains: Vec::new(),
+            vanilla_wake_gpu,
+            vanilla_wake_mode: 0,
+            vanilla_wake_contacts: Arc::new(Vec::new()),
             river_actors: Arc::new(Vec::new()),
             river_ninja_history: None,
             river_ninja_entities: None,
@@ -2634,14 +2619,12 @@ impl Renderer {
             screen_fx_textures: HashMap::new(),
             screen_fx_vertex_buffer,
             screen_fx_vertex_count: 0,
+            screen_fx_source: Vec::new(),
+            vanilla_water_tint: None,
             screen_fx_batches: Vec::new(),
             enemy_icon_resolver: None,
             enemy_icon_key: None,
             enemy_icon_materials: Vec::new(),
-            enemy_icon_vertex_buffer,
-            enemy_icon_batches: Vec::new(),
-            enemy_icon_vertices: Vec::new(),
-            enemy_icon_vertex_count: 0,
             ui_icon_shader_resolver: None,
             ui_icon_shader_materials: HashMap::new(),
             ui_icon_shader_buffer,

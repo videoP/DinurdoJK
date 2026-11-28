@@ -231,3 +231,43 @@ impl LakeField {
     pub fn encode(&mut self, _device: &wgpu::Device, _queue: &wgpu::Queue, _encoder: &mut wgpu::CommandEncoder, _frame: &crate::LakeFrame<'_>) -> Result<bool, String> { match self.0 {} }
     pub fn outputs(&self) -> crate::LakeOutputs<'_> { match self.0 {} }
 }
+
+pub fn lava_images() -> Option<crate::lava_api::LavaImages> { None }
+pub fn lava_material_wgsl() -> Option<String> { None }
+pub fn lava_steam_wgsl() -> Option<&'static str> { None }
+
+pub struct LavaTrailField(std::convert::Infallible);
+impl LavaTrailField {
+    pub fn new(_device: &wgpu::Device, _desc: &crate::LavaTrailDesc,
+        _images: [&wgpu::TextureView; crate::lava_api::LAVA_TRAIL_IMAGES]) -> Result<Self, String> { Err(NOT_INCLUDED.into()) }
+    pub fn cell_cm(&self) -> f32 { match self.0 {} }
+    pub fn shift(&mut self, _cells: [i32; 2]) { match self.0 {} }
+    pub fn pending_shift(&self) -> [i32; 2] { match self.0 {} }
+    pub fn set_field_noise(&mut self, _enabled: bool) { match self.0 {} }
+    pub fn encode(&mut self, _queue: &wgpu::Queue, _encoder: &mut wgpu::CommandEncoder,
+        _frame: &crate::LavaTrailFrame<'_>) -> Result<bool, String> { match self.0 {} }
+    pub fn velocity_density(&self) -> Option<&wgpu::TextureView> { match self.0 {} }
+}
+
+pub struct LavaField(std::convert::Infallible);
+impl LavaField {
+    pub fn set_acid_preset(&mut self, _acid: bool) { match self.0 {} }
+    pub fn set_crust_viscosity(&mut self, _value: f32) { match self.0 {} }
+    pub fn new(
+        _device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        _images: [&wgpu::TextureView; crate::lava_api::LAVA_SIM_IMAGES],
+    ) -> Result<Self, String> {
+        Err(NOT_INCLUDED.into())
+    }
+    pub fn encode(
+        &mut self,
+        _queue: &wgpu::Queue,
+        _encoder: &mut wgpu::CommandEncoder,
+        _game_delta: f64,
+    ) -> Result<bool, String> {
+        match self.0 {}
+    }
+    pub fn tile_view(&self) -> &wgpu::TextureView { match self.0 {} }
+    pub fn tile_texture(&self) -> &wgpu::Texture { match self.0 {} }
+}

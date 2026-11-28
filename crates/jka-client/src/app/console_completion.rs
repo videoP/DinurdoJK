@@ -32,7 +32,7 @@ impl ConsoleHit {
         match self {
             Self::Registered(hit) => hit.entry.description,
             Self::Map { source: true, .. } => "Source .map asset in the active game; loads source geometry directly.",
-            Self::Map { source: false, .. } => "Compiled .bsp map in the active game; loads as a local map.",
+            Self::Map { source: false, .. } => "Compiled .bsp map in the selected game; loads as a local map.",
             Self::Argument { description, .. } => description,
         }
     }
@@ -137,36 +137,19 @@ impl App {
         self.console_scroll = 0;
     }
 
-    /// Return the editable map argument, but only while the caret is in the
-    /// first argument of /map or /devmap (not in the command or later arguments).
-    pub(in crate::app) fn console_map_argument_span(input: &str, cursor: usize) -> Option<(usize, usize)> {
-        let (verb_start, verb_end) = Self::console_first_token_span(input)?;
-        let verb = input[verb_start..verb_end].trim_start_matches(['/', '\\']);
-        if !verb.eq_ignore_ascii_case("map") && !verb.eq_ignore_ascii_case("devmap") {
-            return None;
-        }
-        let rest = input.get(verb_end..)?;
-        if !rest.starts_with(char::is_whitespace) || cursor <= verb_end {
-            return None;
-        }
-        let arg_start = verb_end + rest.len() - rest.trim_start_matches(char::is_whitespace).len();
-        if cursor < arg_start {
-            return None;
-        }
-        let arg_end = input[arg_start..]
-            .find(char::is_whitespace)
-            .map_or(input.len(), |offset| arg_start + offset);
-        (cursor <= arg_end).then_some((arg_start, arg_end))
-    }
-
     /// Map names come from the existing worker-populated VFS catalogs, so no
     /// PK3 scan or filesystem walk happens on a keystroke or a rendered frame.
-    fn console_map_hits(&self, query: &str, limit: usize) -> (Vec<ConsoleHit>, usize) {
-        if let Some((previous, bsp_count, map_count, cached_limit, hits, total)) =
+    fn console_map_hits(&self, source: Source, query: &str, limit: usize) -> (Vec<ConsoleHit>, usize) {
+        let (bsp_maps, source_maps): (&[crate::app::frontend::SoloMapEntry], &[crate::app::frontend::SoloMapEntry]) = match source {
+            Source::Maps => (&self.solo_maps, &self.source_maps),
+            Source::Jk2Maps(version) => (self.jk2_console_maps.get(&version).map(Vec::as_slice).unwrap_or_default(), &[]),
+            _ => unreachable!(),
+        };
+        if let Some((previous, cached_source, bsp_count, map_count, cached_limit, hits, total)) =
             self.console_map_suggest_cache.borrow().as_ref()
         {
-            if previous == query && *bsp_count == self.solo_maps.len()
-                && *map_count == self.source_maps.len() && *cached_limit == limit
+            if previous == query && *cached_source == source && *bsp_count == bsp_maps.len()
+                && *map_count == source_maps.len() && *cached_limit == limit
             {
                 return (hits.clone(), *total);
             }
@@ -188,7 +171,7 @@ impl App {
         let query_lower = query.to_ascii_lowercase();
         let maps_prefix = query_lower.starts_with("maps/");
         let bsp_extension = query_lower.contains(".b");
-        for entry in &self.solo_maps {
+        for entry in bsp_maps {
             if crate::scene::MapSource::from_map_argument(&entry.map_name).is_ok() {
                 let name = if maps_prefix {
                     format!("maps/{}", entry.map_name)
@@ -202,7 +185,7 @@ impl App {
                 }
             }
         }
-        for entry in &self.source_maps {
+        for entry in source_maps {
             // Explicit .map is required here; an extensionless name resolves to BSP.
             let name = if maps_prefix {
                 format!("maps/{}.map", entry.map_name)
@@ -220,7 +203,7 @@ impl App {
         let total = hits.len();
         hits.truncate(limit);
         *self.console_map_suggest_cache.borrow_mut() = Some((
-            query.to_owned(), self.solo_maps.len(), self.source_maps.len(), limit,
+            query.to_owned(), source, bsp_maps.len(), source_maps.len(), limit,
             hits.clone(), total,
         ));
         (hits, total)
@@ -230,7 +213,7 @@ impl App {
     /// popup label. A player, for example, inserts its stable client slot but
     /// displays the slot together with the live player name.
     fn console_argument_hits(&self, source: Source, query: &str, limit: usize) -> (Vec<ConsoleHit>, usize) {
-        if source == Source::Maps { return self.console_map_hits(query, limit); }
+        if matches!(source, Source::Maps | Source::Jk2Maps(_)) { return self.console_map_hits(source, query, limit); }
         if !matches!(source, Source::Players | Source::TrailPlayers | Source::Entities | Source::Targets) {
             if let Some((cached_query, cached_source, hits, total)) =
                 self.console_arg_suggest_cache.borrow().as_ref()
@@ -256,7 +239,7 @@ impl App {
             }
         };
         match source {
-            Source::Maps => unreachable!(),
+            Source::Maps | Source::Jk2Maps(_) => unreachable!(),
             Source::VoteMaps => for entry in &self.solo_maps {
                 add(&entry.map_name, &entry.map_name,
                     "Locally installed BSP; the server must also support this map.");
@@ -340,7 +323,7 @@ impl App {
                     }
                 }
             },
-            Source::Teams | Source::Give | Source::Vote | Source::Callvote | Source::Duelteam => {
+            Source::Jk2Version | Source::Teams | Source::Give | Source::Vote | Source::Callvote | Source::Duelteam => {
                 for &name in arguments::static_values(source) {
                     add(name, name, "Accepted command argument from the command registry.");
                 }
@@ -388,6 +371,7 @@ impl App {
         let Some(context) = self.argument_context() else { return; };
         match context.source {
             Source::Maps => { self.ensure_solo_map_catalog(); self.ensure_source_map_catalog(); },
+            Source::Jk2Maps(version) => self.ensure_jk2_console_map_catalog(version),
             Source::VoteMaps => self.ensure_solo_map_catalog(),
             Source::Demos | Source::GhostDemos | Source::Configs | Source::Trails => self.ensure_console_file_catalog(),
             Source::Shaders => self.ensure_asset_viewer_catalog(),
@@ -547,7 +531,7 @@ impl App {
                     description: if *source {
                         "Source .map asset in the active game; loads source geometry directly."
                     } else {
-                        "Compiled .bsp map in the active game; loads as a local map."
+                        "Compiled .bsp map in the selected game; loads as a local map."
                     },
                 },
                 ConsoleHit::Argument { label, mask, description, .. } => ui::ConsoleSuggestion {
@@ -805,7 +789,7 @@ impl App {
 
 #[cfg(test)]
 mod map_completion_tests {
-    use super::{common_map_prefix, preview_console_input, stepped_suggestion_index, App};
+    use super::{arguments, common_map_prefix, preview_console_input, stepped_suggestion_index, Source};
 
     #[test]
     fn suggestion_arrows_wrap_from_first_to_last_and_back() {
@@ -825,12 +809,18 @@ mod map_completion_tests {
             Some(("condump".to_owned(), 7)));
         assert_eq!(preview_console_input("/map mp/ff", 10, "mp/ffa3"),
             Some(("/map mp/ffa3".to_owned(), 12)));
+        assert_eq!(preview_console_input("/jk2_devmap 1.04 ffa", "/jk2_devmap 1.04 ffa".len(), "ffa_bespin"),
+            Some(("/jk2_devmap 1.04 ffa_bespin".to_owned(), "/jk2_devmap 1.04 ffa_bespin".len())));
         assert_eq!(preview_console_input("/say Привет", 4, "say_team"),
             Some(("/say_team Привет".to_owned(), 9)));
     }
 
     #[test]
     fn console_only_completes_the_map_argument() {
+        let map_span = |input: &str, cursor: usize| {
+            let ctx = arguments::context(input, cursor)?;
+            matches!(ctx.source, Source::Maps | Source::Jk2Maps(_)).then_some((ctx.start, ctx.end))
+        };
         for (input, expected) in [
             ("/map ", Some((5, 5))),
             ("/devmap mp/ffa", Some((8, 14))),
@@ -839,12 +829,15 @@ mod map_completion_tests {
             ("MAP mp/ffa3", Some((4, 11))),
             ("/connect mp/ffa3", None),
             ("/map", None),
+            ("/jk2_devmap 1.02 ffa", Some((17, 20))),
+            ("/jk2_devmap 1.04 ", Some((17, 17))),
+            ("/jk2_devmap 1.04", None),
             ("mapname test", None),
         ] {
-            assert_eq!(App::console_map_argument_span(input, input.len()), expected, "{input}");
+            assert_eq!(map_span(input, input.len()), expected, "{input}");
         }
-        assert_eq!(App::console_map_argument_span("/map mp/ffa3", 2), None);
-        assert_eq!(App::console_map_argument_span("/map mp/ffa3 more", 17), None);
+        assert_eq!(map_span("/map mp/ffa3", 2), None);
+        assert_eq!(map_span("/map mp/ffa3 more", 17), None);
     }
 
     #[test]

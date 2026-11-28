@@ -11,7 +11,7 @@ pub use sailing::{
     sailing_apply_ocean_state, sailing_apply_weather_state, sailing_load, sailing_reset, sailing_sea,
     sailing_wave_height, SailingSea, SailingSeaWave, SailingSpawn, SAILING_SEA_MAX_WAVES,
 };
-pub use collision::{collision_merge_enabled, set_collision_merge_enabled, CollisionWorld, EntityClip, PlacedInlineCollision, SourceCollisionBrush, SourceCollisionPlane};
+pub use collision::{collision_merge_enabled, set_collision_merge_enabled, CollisionWorld, EntityClip, PlacedInlineCollision, SolidTriangle, SourceCollisionBrush, SourceCollisionPlane};
 use std::{
     ffi::{c_void, CStr},
     ptr::NonNull,

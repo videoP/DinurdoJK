@@ -174,6 +174,8 @@ pub(crate) fn draw_batches_share_state(a: &DrawBatch, b: &DrawBatch) -> bool {
     }
     a.authored_sort_priority == b.authored_sort_priority
         && a.force_sight_only == b.force_sight_only
+        && a.acid_slime == b.acid_slime
+        && a.thermal_lava == b.thermal_lava
         && a.pipeline == b.pipeline
         && a.foliage_wind == b.foliage_wind
         && a.texture == b.texture

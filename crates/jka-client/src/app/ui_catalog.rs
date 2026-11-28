@@ -42,7 +42,7 @@ pub(super) enum CatalogRequest {
     ChatLogDetail { path: PathBuf },
     Profile,
     /// Tagged with the asset game it was listed for (`None` = JKA).
-    SoloMaps { jk2: Option<u8> },
+    SoloMaps { jk2: Option<u8>, console: bool },
     SourceMaps,
     Levelshot { source: bool, map_name: String },
     ProfileBackground { map_name: String },
@@ -73,7 +73,7 @@ pub(super) enum CatalogPayload {
     ChatLogs(Result<Vec<ChatLogIndexEntry>, String>),
     ChatLogDetail { path: PathBuf, detail: Result<ChatLogDetail, String> },
     Profile(Result<ProfileCatalog, String>),
-    SoloMaps { jk2: Option<u8>, maps: Result<Vec<SoloMapEntry>, String> },
+    SoloMaps { jk2: Option<u8>, console: bool, maps: Result<Vec<SoloMapEntry>, String> },
     SourceMaps(Result<Vec<SoloMapEntry>, String>),
     Levelshot { source: bool, map_name: String, image: Option<DecodedImage> },
     ProfileBackground { map_name: String, image: Option<DecodedImage> },
@@ -334,7 +334,7 @@ fn worker_main(jobs: Receiver<Job>, results: Sender<CatalogResult>) {
                         // Handled before VFS open above.
                         CatalogRequest::ChatLogs | CatalogRequest::ChatLogDetail { .. } => None,
                         CatalogRequest::Profile => Some(CatalogPayload::Profile(Err(error))),
-                        CatalogRequest::SoloMaps { jk2 } => Some(CatalogPayload::SoloMaps { jk2, maps: Err(error) }),
+                        CatalogRequest::SoloMaps { jk2, console } => Some(CatalogPayload::SoloMaps { jk2, console, maps: Err(error) }),
                         CatalogRequest::SourceMaps => Some(CatalogPayload::SourceMaps(Err(error))),
                         CatalogRequest::Levelshot { source, map_name } => {
                             Some(CatalogPayload::Levelshot { source, map_name, image: None })
@@ -418,9 +418,9 @@ fn worker_main(jobs: Receiver<Job>, results: Sender<CatalogResult>) {
                 let mut reader=assets.fork();reader.set_allow_asset_overrides(allow_overrides);
                 ("studio cinematics",CatalogPayload::StudioCinematics {token,catalog:super::render_studio_cinematics::scan(&mut reader)})
             }
-            CatalogRequest::SoloMaps { jk2 } => (
+            CatalogRequest::SoloMaps { jk2, console } => (
                 "solo maps",
-                CatalogPayload::SoloMaps { jk2, maps: Ok(frontend::scan_solo_maps(assets)) },
+                CatalogPayload::SoloMaps { jk2, console, maps: Ok(frontend::scan_solo_maps(assets)) },
             ),
             CatalogRequest::SourceMaps => (
                 "source maps",

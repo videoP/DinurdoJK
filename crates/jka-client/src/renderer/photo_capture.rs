@@ -659,6 +659,7 @@ fn capture(source: &mut Renderer, request: &mut PhotoCaptureRequest, plan: Optio
     source.apply_pending_scene_rebuild();
     let snap = &request.snapshot;
     source.weather_server_time_ms = snap.weather_server_time_ms;
+    source.vanilla_water_tint_time_ms = snap.vanilla_water_tint_time_ms;
     source.update_inline_models(snap.inline_models.as_deref().map(Vec::as_slice));
     source.set_screen_fx(if video.skip_ui { &[] } else { snap.screen_fx.as_slice() });
     source.set_cloud_foreground(&snap.cloud_foreground);
@@ -668,6 +669,8 @@ fn capture(source: &mut Renderer, request: &mut PhotoCaptureRequest, plan: Optio
     source.install_ninja_fire_capture_state(scene.fire);
     source.set_ninja_blood_scene(snap.ninja_blood.clone());
     source.ninja_fog.set_scene(snap.ninja_fog.as_ref());
+    source.vanilla_wake_mode = snap.vanilla_wake_mode;
+    source.vanilla_wake_contacts = Arc::clone(&snap.vanilla_wake_contacts);
     source.river_actors = Arc::clone(&snap.ocean_actors);
     source.river_ninja_entities = snap.ninja_entities.clone();
     source.dynamic_model_renderer.entity_water = Arc::clone(&snap.player_water);

@@ -127,6 +127,8 @@ material_word! { HEADER_W, WGSL_W;
     MATERIAL_FLAG_ADDITIVE_CLAMP = 0x01000000;
     /// Diffuse stage of a source-classified reverse lightmap modulation pair.
     MATERIAL_FLAG_REVERSE_LIGHTMAP_DIFFUSE = 0x02000000;
+    /// Authored water stage accepts the existing lake ripple normal atlas.
+    MATERIAL_FLAG_VANILLA_WATER_WAKE = 0x04000000;
 }
 
 pub(crate) const MATERIAL_SURFACE_KIND_SHIFT: u32 = 8;

@@ -142,6 +142,7 @@ impl App {
         &self, session: &mut GameSession, game: Option<&Path>, inherit_map: bool,
     ) {
         session.water_wake_mode = self.video.water_wake;
+        jka_river::river_ninja::set_impact_strength(self.video.water_impact_strength);
         session.ocean_ninja_enabled = jka_ninja::INCLUDED && self.video.ocean && self.video.ocean_settings.ninja_wake_requested();
         session.lake_wakes_enabled = self.video.water_wake == 2 && self.video.ocean && self.video.ocean_settings.backend == 3 && self.video.ocean_settings.interaction && self.video.ocean_settings.interaction_strength > 0.0;
         session.ocean_interaction_enabled = self.video.ocean && self.video.ocean_settings.interaction && self.video.water_wake == 2;
@@ -216,14 +217,15 @@ impl App {
             Ok(assets) => {
                 let mut sound = crate::cgame::sound_presenter::SoundPresenter::new(
                     assets,
-                    self.audio.steam_audio,
+                    self.audio.mix_khz,
+                    self.audio.may_use_steam(),
                     self.audio.steam_audio_binaural,
                     self.audio.steam_audio_environmental,
                 );
                 sound.set_steam_audio_hrtf_interpolation(self.audio.steam_audio_hrtf_interpolation);
                 sound.set_eal_hrtf_enabled(self.audio.eal_hrtf);
                 sound.set_echofield_settings(self.audio.echofield_settings);
-                sound.set_eal_enabled(self.audio.echofield);
+                sound.set_positional_audio(self.audio.positional_audio, self.audio.eal_fallback);
                 sound.set_eal_debug_mode(self.audio.eal_debug_mode);
                 let (effects, voice, separation) = self.effective_audio_mix();
                 sound.set_mix(effects, voice, separation);
@@ -232,6 +234,7 @@ impl App {
                 sound.set_emote_music_volume(self.effective_emote_music_volume());
                 sound.set_underwater_mode(self.audio.underwater);
                 sound.set_river_volume(self.audio.river_volume);
+                sound.set_ambient_volume(self.audio.ambient_volume);
                 sound.set_underwater_oceans(&self.authored_oceans);
                 if inherit_map { sound.set_steam_audio_map(
                     self.steam_audio_acoustic_mesh.clone(),
@@ -367,14 +370,15 @@ impl App {
             Ok(assets) => {
                 let mut sound = crate::cgame::sound_presenter::SoundPresenter::new(
                     assets,
-                    self.audio.steam_audio,
+                    self.audio.mix_khz,
+                    self.audio.may_use_steam(),
                     self.audio.steam_audio_binaural,
                     self.audio.steam_audio_environmental,
                 );
                 sound.set_steam_audio_hrtf_interpolation(self.audio.steam_audio_hrtf_interpolation);
                 sound.set_eal_hrtf_enabled(self.audio.eal_hrtf);
                 sound.set_echofield_settings(self.audio.echofield_settings);
-                sound.set_eal_enabled(self.audio.echofield);
+                sound.set_positional_audio(self.audio.positional_audio, self.audio.eal_fallback);
                 sound.set_eal_debug_mode(self.audio.eal_debug_mode);
                 let (effects, voice, separation) = self.effective_audio_mix();
                 sound.set_mix(effects, voice, separation);
@@ -383,6 +387,7 @@ impl App {
                 sound.set_emote_music_volume(self.effective_emote_music_volume());
                 sound.set_underwater_mode(self.audio.underwater);
                 sound.set_river_volume(self.audio.river_volume);
+                sound.set_ambient_volume(self.audio.ambient_volume);
                 sound.set_underwater_oceans(&self.authored_oceans);
                 sound.set_steam_audio_map(
                     self.steam_audio_acoustic_mesh.clone(),

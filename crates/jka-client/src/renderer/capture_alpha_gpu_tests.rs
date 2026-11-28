@@ -19,8 +19,7 @@ fn studio_alpha_gpu_preserves_light_coverage_and_normal_rendering() {
             camera_pos_time:[0.0,0.0,1.0,0.0],clip_plane:[0.0;4],render_flags:[0;4],camera_forward:[0.0,0.0,-1.0,0.0],
             unjittered_view_proj:glam::Mat4::IDENTITY.to_cols_array_2d(),previous_unjittered_view_proj:glam::Mat4::IDENTITY.to_cols_array_2d(),jump_shade:[0.0;4],foliage_wind:[0.0;4]};
         let camera_buffer=device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:None,contents:bytemuck::bytes_of(&uniform),usage:wgpu::BufferUsages::UNIFORM});
-        let camera=device.create_bind_group(&wgpu::BindGroupDescriptor {label:None,layout:&camera_layout,
-            entries:&crate::foliage::camera_entries(&camera_buffer,&foliage_noise,&foliage_sampler)});
+        let camera=crate::foliage::scene_camera_group(&device,None,&camera_layout,&camera_buffer,&foliage_noise,&foliage_sampler,None);
         let white=device.create_texture_with_data(&queue,&wgpu::TextureDescriptor {label:None,
             size:wgpu::Extent3d {width:1,height:1,depth_or_array_layers:1},mip_level_count:1,sample_count:1,
             dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::Rgba8UnormSrgb,

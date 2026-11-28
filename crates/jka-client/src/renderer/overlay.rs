@@ -7,7 +7,7 @@ use crate::renderer::{
     AssetSearchPath, EguiRenderData, FxBlend, GpuImage, HashMap, Instant, Mat4,
     MenuBackdropResources, Path, PathBuf, PipelineJobKey, Renderer, TextureData, UiSnapshot,
     UiVertex, Vec3, SCREEN_FX_BUFFER_BYTES, UI_BUFFER_BYTES, UI_DYNAMIC_BUFFER_BYTES,
-    UI_TRANSIENT_BUFFER_BYTES,
+    UI_TRANSIENT_BUFFER_BYTES, UI_ICON_SHADER_MAX_VERTICES, ENEMY_ICON_SHADER_MAX_VERTICES,
 };
 
 /// Shader source tags are sent through the existing UiVertex without adding
@@ -22,6 +22,8 @@ fn ui_shader_icon_index(source: f32) -> Option<usize> {
 /// Unified shader cache key: native icon indices first, then extension slots.
 const MAX_UI_HUD_ATLAS_IMAGE_SLOTS: usize = 128; // script APIs remain capped at 32
 const USER_SHADER_INDEX_BASE: usize = ui::ICON_NAMES.len() + MAX_UI_HUD_ATLAS_IMAGE_SLOTS;
+// A changing player icon is not an atlas slot or extension command index.
+const ENEMY_INFO_SHADER_INDEX: usize = usize::MAX;
 
 fn ui_user_shader_draw_index(source: f32) -> Option<usize> {
     let index = source - ui::EXT_USER_SHADER_SOURCE_BASE;
@@ -30,6 +32,7 @@ fn ui_user_shader_draw_index(source: f32) -> Option<usize> {
 }
 
 fn ui_shader_material_index(source: f32) -> Option<usize> {
+    if source == ui::ENEMY_INFO_SHADER_SOURCE { return Some(ENEMY_INFO_SHADER_INDEX); }
     if let Some(index) = ui_user_shader_draw_index(source) {
         return Some(USER_SHADER_INDEX_BASE + index);
     }
@@ -679,74 +682,6 @@ impl Renderer {
         }
     }
 
-    /// Builds only a handful of screen-space shader quads. This is evaluated
-    /// on every PRESENT, not only upon receiving a new UI snapshot, so `animMap`
-    /// and `rgbGen wave` animate even if the enemy/scoreboard never changes.
-    pub(in crate::renderer) fn prepare_enemy_icon_shader(&mut self) {
-        self.enemy_icon_batches.clear();
-        self.enemy_icon_vertex_count = 0;
-        let (w, h) = (self.config.width, self.config.height);
-        if self.enemy_icon_materials.is_empty()
-            || !ui::gameplay_hud_visible(&self.ui_state, w, h)
-            || self.ui_state.enemy_info.is_none()
-        { return; }
-        let icon = ui::enemy_info_icon_rect(self.ui_state.video.draw_fps,
-            self.ui_state.game_timer.is_some(), w, h);
-        let (x0, y0) = (icon.x, icon.y);
-        let (x1, y1) = (x0 + icon.width, y0 + icon.height);
-        let seconds = self.frame_time();
-        let make_vertex = |x: f32, y: f32, uv: [f32; 2], color: [f32; 4], cut: f32| UiVertex {
-            position: [x / w as f32 * 2.0 - 1.0, 1.0 - y / h as f32 * 2.0],
-            uv, color: UiVertex::pack_color(color),
-            // The shared screen-FX fragment shader applies alphaFunc only
-            // to specially tagged icon vertices (normal FX always uses 1).
-            textured: if cut >= 0.74 { 3.0 } else if cut >= 0.49 { 2.0 }
-                else if cut > 0.0 { 4.0 } else if cut < 0.0 { 5.0 } else { 1.0 },
-        };
-        // Reuse the vertex allocation and the cached stage list: a 2000-FPS
-        // icon must not clone all of its animation-frame Arcs every present.
-        let mut vertices = std::mem::take(&mut self.enemy_icon_vertices);
-        vertices.clear();
-        let materials = std::mem::take(&mut self.enemy_icon_materials);
-        for stage in materials.iter().take(64) {
-            self.ensure_screen_fx_pipeline(stage.blend);
-            let texture_key = stage.texture_at_time(seconds)
-                .map(|texture| self.ensure_screen_fx_texture(&texture));
-            let stage_time = jka_assets::shader::shader_time(
-                seconds, stage.shader_time_offset, stage.shader_clamp_time,
-            );
-            let color = stage.float_vertex_color_at_time([1.0; 4], seconds);
-            let uv_for = |uv| stage.tc_mods.iter().fold(uv, |uv, &modifier|
-                crate::fx::draw::modified_uv(uv, [0.0; 3], modifier, stage_time));
-            let start = vertices.len() as u32;
-            vertices.extend_from_slice(&[
-                make_vertex(x0, y0, uv_for([0.0, 0.0]), color, stage.alpha_test),
-                make_vertex(x0, y1, uv_for([0.0, 1.0]), color, stage.alpha_test),
-                make_vertex(x1, y1, uv_for([1.0, 1.0]), color, stage.alpha_test),
-                make_vertex(x0, y0, uv_for([0.0, 0.0]), color, stage.alpha_test),
-                make_vertex(x1, y1, uv_for([1.0, 1.0]), color, stage.alpha_test),
-                make_vertex(x1, y0, uv_for([1.0, 0.0]), color, stage.alpha_test),
-            ]);
-            self.enemy_icon_batches.push(ScreenFxBatch {
-                range: start..start + 6,
-                blend: stage.blend,
-                texture_key,
-            });
-        }
-        // Same editor element transform as the text, regardless of custom HUD
-        // offset/scale. This is intentionally done after shader UV processing.
-        let rect_ctx = ui::HudRectContext::from_snapshot(&self.ui_state);
-        ui::apply_hud_layout(&mut vertices, ui::HudElementId::EnemyInfo,
-            self.ui_state.hud_layout.element(ui::HudElementId::EnemyInfo),
-            &rect_ctx, w, h);
-        self.enemy_icon_vertex_count = vertices.len() as u32;
-        if !vertices.is_empty() {
-            self.queue.write_buffer(&self.enemy_icon_vertex_buffer, 0, bytemuck::cast_slice(&vertices));
-        }
-        self.enemy_icon_vertices = vertices;
-        self.enemy_icon_materials = materials;
-    }
-
     /// Scoreboard and cg_specHud card avatars: on the first board (or
     /// broadcast HUD), pack every model's
     /// `icon_default` into one atlas on a worker thread; when it lands, upload
@@ -1137,7 +1072,7 @@ impl Renderer {
                 }
             }
             let mut needed = [None; 32];
-            for batch in self.screen_fx_batches.iter().chain(self.enemy_icon_batches.iter()) {
+            for batch in self.screen_fx_batches.iter() {
                 if let Some(slot) = needed.get_mut(batch.blend as usize) { *slot = Some(batch.blend); }
             }
             for batch in self.ui_icon_shader_batches.iter().chain(extra_batches) {
@@ -1179,7 +1114,7 @@ impl Renderer {
         // every blend variant requested by the authored materials, including
         // variants added by future shader parsers (e.g. SCREEN blending).
         let mut needed = [None; 32];
-        for batch in self.screen_fx_batches.iter().chain(self.enemy_icon_batches.iter()) {
+        for batch in self.screen_fx_batches.iter() {
             if let Some(slot) = needed.get_mut(batch.blend as usize) { *slot = Some(batch.blend); }
         }
         for batch in self.ui_icon_shader_batches.iter().chain(extra_batches) {
@@ -1269,15 +1204,95 @@ impl Renderer {
     }
 
     pub(in crate::renderer) fn set_screen_fx(&mut self, draws: &[crate::fx::draw::ScreenFxDraw]) {
+        self.screen_fx_source.clear();
+        self.screen_fx_source.extend_from_slice(draws);
+        self.rebuild_screen_fx();
+    }
+
+    /// TaystJK CG_Draw2DScreenTints: sample contents at refdef.vieworg, not
+    /// at the player origin or waterlevel. Promoted renderers own their optics.
+    pub(in crate::renderer) fn refresh_vanilla_water_tint(&mut self, eye: [f32; 3], ocean_owners: u8) {
+        use jka_movement::TraceWorld;
+        let tint = self.vanilla_water_tint_time_ms.filter(|_| {
+            self.ui_state.video.draw_2d && self.ui_state.video.draw_screen_tints
+                && !self.ui_state.video.skip_ui
+        }).and_then(|time| {
+            let map_eye = crate::scene::jka_position(eye);
+            let world = self.world.as_mut()?;
+            if world.source_map { return None; }
+            let contents = world.view_contents_collision.as_mut()?.point_contents(map_eye, jka_movement::ENTITY_NONE);
+            // Lava and slime have their own upstream tint branches. This change
+            // is deliberately scoped to water, not a second tint on those media.
+            if contents & 0x4 == 0 || contents & (0x2 | 0x8) != 0 { return None; }
+            let promoted = world.ocean_surfaces.iter().enumerate().any(|(slot, surface)| {
+                slot < 8 && ocean_owners & (1u8 << slot) != 0
+                    && eye[1] <= surface.plane_height
+                    && world.ocean_bottoms.get(slot).is_some_and(|bottom| eye[1] >= *bottom)
+                    && eye[0] >= surface.minimum[0] && eye[0] <= surface.maximum[0]
+                    && eye[2] >= surface.minimum[1] && eye[2] <= surface.maximum[1]
+                    && world.ocean_masks.contains(slot, [eye[0], eye[2]])
+            });
+            if promoted || self.authored_oceans.iter().any(|(body, _)| {
+                map_eye[0] >= body.mins[0] && map_eye[0] <= body.maxs[0]
+                    && map_eye[1] >= body.mins[1] && map_eye[1] <= body.maxs[1]
+                    && map_eye[2] >= body.mins[2] && map_eye[2] <= body.height
+            }) { return None; }
+            let promoted_river = world.river_tint_plans.iter().any(|plan| {
+                if !plan.replace || !self.live_rivers.iter().any(|r| r.id == plan.id && r.promotion_active)
+                    || plan.dx <= 0.0 { return false; }
+                let x = ((map_eye[0] - plan.corner[0]) / plan.dx).floor();
+                let y = ((map_eye[1] - plan.corner[1]) / plan.dx).floor();
+                if x < 0.0 || y < 0.0 || x >= plan.dims[0] as f32 || y >= plan.dims[1] as f32 {
+                    return false;
+                }
+                plan.cells.get(y as usize * plan.dims[0] as usize + x as usize)
+                    .is_some_and(|cell| cell.wet && map_eye[2] >= cell.bed && map_eye[2] <= cell.level)
+            });
+            if promoted_river { return None; }
+            // WAVE_FREQUENCY = 0.4 Hz, water alpha = .1 + .025 * sin(...).
+            let phase = time as f32 * 0.001 * 0.4 * std::f32::consts::TAU;
+            Some([0.0, 0.2, 0.4, 0.1 + 0.025 * phase.sin()])
+        });
+        if tint != self.vanilla_water_tint {
+            self.vanilla_water_tint = tint;
+            self.rebuild_screen_fx();
+        }
+    }
+
+    fn rebuild_screen_fx(&mut self) {
+        use crate::fx::draw::{FxBlend, FxMaterial, ScreenFxAnchor, ScreenFxDraw};
+        let tint = self.vanilla_water_tint.map(|color| ScreenFxDraw {
+            rect: [0.0, 0.0, 640.0, 480.0],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            color,
+            anchor: ScreenFxAnchor::Stretch,
+            material: FxMaterial {
+                texture: None, animation: None, blend: FxBlend::Alpha,
+                rgb_vertex: true, rgb_identity_light: false, alpha_vertex: true,
+                rgb_const: [1.0; 3], alpha_const: 1.0,
+                rgb_wave: None, alpha_wave: None, rgb_one_minus_vertex: false,
+                alpha_one_minus_vertex: false, tc_mods: Vec::new(), shader_time_offset: 0.0,
+                shader_clamp_time: None, authored_glow: false, alpha_test: 0.0,
+            },
+        });
+        // Take the list out temporarily so pipeline/texture creation can mutably
+        // borrow the renderer without cloning the authored draws on every tint update.
+        let draws = std::mem::take(&mut self.screen_fx_source);
+        self.rebuild_screen_fx_from(&draws, tint.as_ref());
+        self.screen_fx_source = draws;
+    }
+
+    fn rebuild_screen_fx_from(&mut self, draws: &[crate::fx::draw::ScreenFxDraw], tint: Option<&crate::fx::draw::ScreenFxDraw>) {
         self.screen_fx_batches.clear();
         self.screen_fx_vertex_count = 0;
-        if draws.is_empty() {
+        if draws.is_empty() && tint.is_none() {
             return;
         }
 
         let max_vertices = SCREEN_FX_BUFFER_BYTES as usize / std::mem::size_of::<UiVertex>();
-        let mut vertices = Vec::with_capacity((draws.len() * 6).min(max_vertices));
-        for draw in draws {
+        let mut vertices = Vec::with_capacity(((draws.len() + usize::from(tint.is_some())) * 6).min(max_vertices));
+        // Screen tint precedes gameplay HUD art, never tints the UI itself.
+        for draw in tint.into_iter().chain(draws) {
             if vertices.len().saturating_add(6) > max_vertices {
                 break;
             }
@@ -1711,7 +1726,8 @@ impl Renderer {
         if self.ui_state.video.skip_ui ||
             !(self.ui_icons_loaded && self.ui_state.icon_shader_flags.iter().any(|&flag| flag)
               || self.ui_state.extension_shader_flags.iter().any(|&flag| flag)
-              || !self.hud_shader_sources.is_empty())
+              || !self.hud_shader_sources.is_empty()
+              || self.ui_state.enemy_info.is_some())
         { return; }
         let segments = Self::collect_ui_shader_segments(&[
             self.ui_dynamic_vertices.as_slice(),
@@ -1740,7 +1756,8 @@ impl Renderer {
         if snapshot.video.skip_ui || vertices.is_empty() ||
             !(self.ui_icons_loaded && snapshot.icon_shader_flags.iter().any(|&flag| flag)
               || snapshot.extension_shader_flags.iter().any(|&flag| flag)
-              || !self.hud_shader_sources.is_empty())
+              || !self.hud_shader_sources.is_empty()
+              || snapshot.enemy_info.is_some())
         { return (Vec::new(), Vec::new()); }
         let segments = Self::collect_ui_shader_segments(&[vertices]);
         let mut shader_vertices = Vec::new();
@@ -1787,9 +1804,13 @@ impl Renderer {
         let seconds = self.frame_time();
         let gamma_active = self.ui_gamma_active();
         let srgb_output = self.config.format.is_srgb();
+        // Fold the old dedicated icon capacity into the shared buffer without
+        // allowing either workload to consume the other's vertex budget.
+        let mut enemy_stage_vertices = 0;
         for (layer, original_start, index, quad) in segments {
             let original_end = original_start + quad.len() as u32;
-            if index >= USER_SHADER_INDEX_BASE {
+            let is_enemy = index == ENEMY_INFO_SHADER_INDEX;
+            if !is_enemy && index >= USER_SHADER_INDEX_BASE {
                 let command_index = index - USER_SHADER_INDEX_BASE;
                 let widget_index = command_index / crate::extensions::MAX_HUD_COMMANDS;
                 let command_index = command_index % crate::extensions::MAX_HUD_COMMANDS;
@@ -1812,7 +1833,7 @@ impl Renderer {
                                     if srgb_output { 1.0 } else { 0.0 }],
                             };
                             if let Some(offset) = gpu.append(uniform) {
-                                if shader_vertices.len() + quad.len() <= 16_384 {
+                                if shader_vertices.len() - enemy_stage_vertices + quad.len() <= UI_ICON_SHADER_MAX_VERTICES {
                                     let start = shader_vertices.len() as u32;
                                     shader_vertices.extend(quad.iter().map(|v| {
                                         let mut v = *v;
@@ -1846,7 +1867,7 @@ impl Renderer {
                 },
                 user: None,
             });
-            if !self.ui_icon_shader_materials.contains_key(&index) {
+            if !is_enemy && !self.ui_icon_shader_materials.contains_key(&index) {
                 if self.ui_icon_shader_resolver.is_none() {
                     let Ok(assets) = AssetSearchPath::open_game(
                         &self.base, self.detail_texture_game.as_deref(),
@@ -1888,10 +1909,25 @@ impl Renderer {
             }
             // Temporarily move the cached stage list to avoid borrowing self
             // while lazy-created FX pipelines and texture bind groups are built.
-            let Some(stages) = self.ui_icon_shader_materials.remove(&index) else { continue; };
+            let stages = if is_enemy {
+                // The stream builds its own geometry from a redacted snapshot;
+                // never use a local material if its icon identity differs.
+                let wanted = stream_snapshot.unwrap_or(&self.ui_state).enemy_info.as_ref()
+                    .and_then(|enemy| enemy.icon_paths.first());
+                if wanted != self.enemy_icon_key.as_ref() { continue; }
+                std::mem::take(&mut self.enemy_icon_materials)
+            } else {
+                let Some(stages) = self.ui_icon_shader_materials.remove(&index) else { continue; };
+                stages
+            };
             let shader_start = shader_vertices.len();
             for stage in stages.iter().take(64) {
-                if shader_vertices.len() + quad.len() > 16_384 { break; }
+                let (used, limit) = if is_enemy {
+                    (enemy_stage_vertices, ENEMY_ICON_SHADER_MAX_VERTICES)
+                } else {
+                    (shader_vertices.len() - enemy_stage_vertices, UI_ICON_SHADER_MAX_VERTICES)
+                };
+                if used + quad.len() > limit { break; }
                 self.ensure_screen_fx_pipeline(stage.blend);
                 let texture_key = stage.texture_at_time(seconds)
                     .map(|texture| self.ensure_screen_fx_texture(&texture));
@@ -1903,7 +1939,7 @@ impl Renderer {
                     // The extension's atlas UVs encode clipping and mirroring.
                     // Remap them into the original image's 0..1 UV domain
                     // before applying authored tcMods and sampling stage maps.
-                    if index >= ui::ICON_NAMES.len() {
+                    if !is_enemy && index >= ui::ICON_NAMES.len() {
                         let (uv0, uv1) = stream_snapshot.unwrap_or(&self.ui_state)
                             .extension_uv(index - ui::ICON_NAMES.len());
                         v.uv = [
@@ -1932,10 +1968,15 @@ impl Renderer {
                     user: None,
                 });
             }
-            if shader_start == shader_vertices.len() {
+            if !is_enemy && shader_start == shader_vertices.len() {
                 rverbose!(1, "HUD shader icon {index}: no renderable stages");
             }
-            self.ui_icon_shader_materials.insert(index, stages);
+            if is_enemy {
+                enemy_stage_vertices += shader_vertices.len() - shader_start;
+                self.enemy_icon_materials = stages;
+            } else {
+                self.ui_icon_shader_materials.insert(index, stages);
+            }
         }
         if let Some(gpu) = self.hud_shader_gpu.as_ref() {
             if !gpu.pending.is_empty() {
@@ -2132,8 +2173,7 @@ impl Renderer {
     /// the menu instead of being covered by it: these are status displays the
     /// player is usually watching while changing a setting.
     pub(in crate::renderer) fn submit_ui_overlay(&mut self, frame_view: &wgpu::TextureView, encoded_surface: Option<&wgpu::TextureView>) {
-        self.prepare_enemy_icon_shader();
-        if self.enemy_icon_vertex_count == 0 && self.screen_fx_vertex_count == 0
+        if self.screen_fx_vertex_count == 0
             && self.ui_vertex_count == 0
             && self.ui_dynamic_vertex_count == 0
             && self.ui_transient_vertex_count == 0
@@ -2224,17 +2264,6 @@ impl Renderer {
                 },
                 self.hud_shader_gpu.as_ref(),
             );
-            // The single enemy-info icon is a standalone authored multi-stage
-            // shader. It never samples the 64x64 UI icon atlas.
-            Self::draw_screen_fx_batches(
-                &mut pass,
-                &self.enemy_icon_vertex_buffer,
-                self.enemy_icon_vertex_count,
-                &self.enemy_icon_batches,
-                ui_pipelines,
-                &self.screen_fx_textures,
-                &self.screen_fx_white_bind_group, encoded, encoded_gamma_group,
-            );
             if !self.egui_active {
                 self.frame_time_graph.draw(&mut pass, ui_pipeline, ui_group);
             }
@@ -2254,6 +2283,7 @@ impl Renderer {
         let trace_started = self.ui_trace.then(Instant::now);
         if self.ui_state.video.skip_ui {
             self.ui_vertex_count = 0;
+            self.ui_retained_vertices.clear();
             return;
         }
         let mut vertices = ui::build_vertices(
@@ -3682,6 +3712,24 @@ mod streamed_ui_shader_span_tests {
         assert_eq!(stream_spans.len(), 1);
         assert_eq!((local_spans[0].0, local_spans[0].1, local_spans[0].3.len()), (0, 3, 6));
         assert_eq!((stream_spans[0].0, stream_spans[0].1, stream_spans[0].3.len()), (0, 0, 6));
+    }
+
+    #[test]
+    fn enemy_icon_is_a_tagged_transient_span_not_a_foreground_layer() {
+        let plain = UiVertex { position: [0.0; 2], uv: [0.0; 2],
+            color: [255; 4], textured: 1.0 };
+        let enemy = UiVertex { textured: ui::ENEMY_INFO_SHADER_SOURCE, ..plain };
+        let dynamic = vec![plain; 6];
+        let transient = [vec![plain; 3], vec![enemy; 6], vec![plain; 3]].concat();
+        let retained = vec![plain; 6];
+        let spans = Renderer::collect_ui_shader_segments(&[&dynamic, &transient, &retained]);
+        assert_eq!(spans.len(), 1);
+        assert_eq!((spans[0].0, spans[0].1, spans[0].2, spans[0].3.len()),
+            (1, 3, ENEMY_INFO_SHADER_INDEX, 6));
+        let stream = [dynamic, transient, retained].concat();
+        let spans = Renderer::collect_ui_shader_segments(&[&stream]);
+        assert_eq!((spans[0].0, spans[0].1, spans[0].2, spans[0].3.len()),
+            (0, 9, ENEMY_INFO_SHADER_INDEX, 6));
     }
 
     #[test]

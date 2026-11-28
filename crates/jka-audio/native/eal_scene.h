@@ -51,6 +51,39 @@ struct DjkEchoFrame {
     uint32_t disable_authored_diffraction;
     uint32_t reserved;
 };
+// s_positionalAudioDebug only. The scene records nothing of this unless
+// djk_eal_set_debug(scene,1); djk_eal_debug copies its latest block. JKA coords.
+#define DJK_EAL_DEBUG_APERTURES 128
+struct DjkEalDebugVoice {
+    uint64_t id;
+    int32_t environment;      // preset ID of the zone the sound is in (-1 default)
+    int32_t room;             // room slot (0..3) whose reverb it feeds
+    int32_t direct_mb, direct_hf_mb;
+    int32_t obstruction_mb, occlusion_mb, exclusion_mb;
+    float obstruction_lf, occlusion_lf, occlusion_room;
+    uint32_t diffracted;      // EalMan (or Echofield) hears it from elsewhere
+    float virtual_position[3];// where it is heard from when diffracted
+    float send_gain;          // Echofield: strongest reverb send, 0..1
+    uint32_t reserved;
+};
+struct DjkEalDebugRoom {
+    int32_t environment;      // preset ID; -999/-998 unused slot
+    uint32_t active, primary, has_aperture;
+    float aperture[3];        // centre of the opening its reverb is panned from
+    float pan[3];             // reverb pan applied (listener space: right, up, behind)
+    float size, decay_time, decay_hf_ratio, reflections_delay, reverb_delay;
+    int32_t room_mb, room_hf_mb, reflections_mb, reverb_mb;
+};
+struct DjkEalDebugAperture { int32_t environment; float a[3], b[3]; };
+struct DjkEalDebug {
+    int32_t listener_environment;
+    uint32_t echo_mode;
+    uint32_t aperture_count;
+    uint32_t reserved;
+    struct DjkEalDebugRoom rooms[4];
+    struct DjkEalDebugVoice voices[DJK_EAL_VOICES];
+    struct DjkEalDebugAperture apertures[DJK_EAL_DEBUG_APERTURES];
+};
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -58,6 +91,8 @@ void* djk_eal_create(const uint16_t* dll, const uint8_t* data, uint32_t bytes, u
 int djk_eal_render(void* scene, const struct DjkEalFrame* frame, float* stereo, struct DjkEalStats* stats, char* error, uint32_t capacity);
 int djk_echo_render(void* scene, const struct DjkEalFrame* frame, const struct DjkEchoFrame* echo, float* stereo, struct DjkEalStats* stats, char* error, uint32_t capacity);
 void djk_eal_destroy(void* scene);
+void djk_eal_set_debug(void* scene, uint32_t enabled);
+void djk_eal_debug(void* scene, struct DjkEalDebug* out);
 #ifdef __cplusplus
 }
 #endif

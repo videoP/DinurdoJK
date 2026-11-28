@@ -3,8 +3,9 @@
 //! Ocean2 and Coast fields; the private side converts every track with the
 //! same stroke builder. Plain data only.
 
-/// Maximum host records: the JKA entity namespace plus 64 players' extra joints.
-pub const WAKE_MAX_TRACKS: usize = 1024 + 64 * 12;
+/// Maximum host records: the JKA entity namespace plus 64 players' extra
+/// joints, plus jka-river's weapon-ripple points (`IMPACT_TRACKS`).
+pub const WAKE_MAX_TRACKS: usize = 1024 + 64 * 12 + 72;
 
 /// Geometry supplied by the host; source-specific brush sizing stays private.
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -321,9 +321,19 @@ pub struct SoundPresenter {
     emote_warmup: Option<std::sync::mpsc::Receiver<SoundDecodeResult>>,
     assets: SoundAssets,
     backend: Option<AudioBackend>,
+    /// Selected at construction/restart; also used if device-less capture is needed.
+    mix_rate: u32,
     eal_map: Option<Arc<crate::eal::EalMap>>,
     eal_file: Option<String>,
-    eal_enabled: bool,
+    /// `s_positionalAudio` / `s_ealFallback`, and what they resolve to on
+    /// this level (whether it has an authored `.eal` decides the fallback).
+    positional: jka_audio::audio::PositionalAudio,
+    eal_fallback: jka_audio::audio::EalFallback,
+    engines: jka_audio::audio::AcousticEngines,
+    /// The level's Steam Audio scene, kept while another engine owns the
+    /// level, so switching to Steam attaches it again.
+    steam_mesh: Option<Arc<AcousticMesh>>,
+    steam_bake: Option<Arc<SteamAudioBakeData>>,
     echo_bsp: Option<jka_audio::EchoGeometryInput>,
     echofield_settings: jka_audio::EchoSettings,
     eal_hrtf_enabled: bool,
@@ -359,6 +369,8 @@ pub struct SoundPresenter {
     /// The `CS_MUSIC` value the level track was last started from.
     map_music: Option<String>,
     ambient: AmbientRuntime,
+    /// `s_ambientVolume`.
+    ambient_volume: f32,
     epoch: std::time::Instant,
     /// `s_musicMult`: 1 normally, dipped by `MusicDip` and recovering 0.1 per 200 ms.
     music_mult: f32,
@@ -405,18 +417,20 @@ fn thunder_sample_index(value: u64) -> usize {
 }
 
 impl SoundPresenter {
-    pub fn new(mut assets: AssetSearchPath, steam_audio_enabled: bool, steam_audio_binaural_enabled: bool, steam_audio_environmental_enabled: bool) -> Self {
+    pub fn new(mut assets: AssetSearchPath, mix_khz: u8, steam_audio_enabled: bool, steam_audio_binaural_enabled: bool, steam_audio_environmental_enabled: bool) -> Self {
         let saber_definitions = load_saber_definitions(&mut assets).unwrap_or_else(|error| {
             eprintln!("AUDIO SABER DEFINITIONS UNAVAILABLE (default hum only): {error}");
             SaberDefinitions::default()
         });
-        let backend = match AudioBackend::open(steam_audio_enabled, steam_audio_binaural_enabled, steam_audio_environmental_enabled) {
+        let jk2 = jka_assets::pk3::active_jk2().is_some();
+        let mix_rate = jka_audio::audio::mix_rate_for_khz(mix_khz, jk2);
+        let backend = match AudioBackend::open_at_rate(mix_rate, steam_audio_enabled, steam_audio_binaural_enabled, steam_audio_environmental_enabled) {
             Ok(mut backend) => {
-                backend.set_jk2_mode(jka_assets::pk3::active_jk2().is_some());
+                backend.set_jk2_mode(jk2);
                 let info = backend.info();
                 // Always logged: the first thing to check when a player hears nothing.
                 eprintln!(
-                    "AUDIO READY: default output device {}ch {}Hz {} buffer={} | 32 voices | output limiter",
+                    "AUDIO READY: {}ch device | {} Hz internal mixer | {} | buffer={} | legacy output saturation",
                     info.channels, info.sample_rate, info.sample_format, info.buffer_size
                 );
                 Some(backend)
@@ -424,14 +438,20 @@ impl SoundPresenter {
             Err(error) => { eprintln!("AUDIO DISABLED: {error}"); None }
         };
         let mut assets = SoundAssets::new(assets);
+        assets.set_mixer_rate(mix_rate);
         let ambient_sets = load_ambient_sets(&mut assets);
         Self {
             assets,
             emote_warmup: None,
             backend,
+            mix_rate,
             eal_map: None,
             eal_file: None,
-            eal_enabled: false,
+            positional: Default::default(),
+            eal_fallback: Default::default(),
+            engines: Default::default(),
+            steam_mesh: None,
+            steam_bake: None,
             echo_bsp: None,
             echofield_settings: jka_audio::EchoSettings::default(),
             eal_hrtf_enabled: false,
@@ -460,6 +480,7 @@ impl SoundPresenter {
             announcer: Announcer::default(),
             map_music: None,
             ambient: AmbientRuntime::default(),
+            ambient_volume: 1.0,
             epoch: std::time::Instant::now(),
             music_mult: 1.0,
             music_mult_time: 0,
@@ -683,7 +704,7 @@ impl SoundPresenter {
         requests.extend(ambient.loops.into_iter().map(|looped| LoopRequest { emitter: looped.emitter,
             qpath: looped.qpath,
             origin: SoundOrigin::Fixed(looped.origin),
-            volume: f32::from(looped.volume) / 255.0,
+            volume: f32::from(looped.volume) / 255.0 * self.ambient_volume,
         }));
         for shot in ambient.shots {
             match self.assets.register(&shot.qpath) {
@@ -697,7 +718,7 @@ impl SoundPresenter {
                                 origin: SoundOrigin::Fixed(shot.origin),
                             },
                             sound,
-                            f32::from(shot.volume) / 255.0,
+                            f32::from(shot.volume) / 255.0 * self.ambient_volume,
                         );
                     }
                 }
@@ -993,6 +1014,42 @@ impl SoundPresenter {
         false
     }
 
+    /// `s_steamAudioTest`: a VFS sound of any supported format, uncached.
+    pub fn register_test_sound(&mut self, qpath: &str) -> Result<Arc<crate::audio::RegisteredSound>, String> {
+        self.assets.read_test_sound(qpath)
+    }
+
+    pub fn play_steam_audio_test(&mut self, name: &str, sound: Arc<crate::audio::RegisteredSound>, origin: [f32; 3], volume: f32, looping: bool) -> bool {
+        let Some(backend) = &mut self.backend else { return false };
+        backend.play_steam_audio_test(name, sound, origin, volume, looping);
+        true
+    }
+
+    pub fn clear_steam_audio_tests(&mut self) -> usize {
+        self.backend.as_mut().map_or(0, crate::audio::AudioBackend::clear_steam_audio_tests)
+    }
+
+    pub fn start_mix_capture(&mut self, seconds: f32, path: std::path::PathBuf) -> bool {
+        let Some(backend) = self.backend.as_mut() else { return false };
+        backend.start_mix_capture(seconds, path);
+        true
+    }
+
+    pub fn start_steam_audio_capture(&mut self, seconds: f32, path: std::path::PathBuf) -> Result<(), String> {
+        self.backend.as_mut().ok_or_else(|| "no game sound system".to_owned())?.start_steam_audio_capture(seconds, path)
+    }
+
+    pub fn steam_audio_scene(&self) -> Option<(Arc<jka_assets::bsp::AcousticMesh>, Arc<[crate::steam_audio::SteamMover]>)> {
+        self.backend.as_ref()?.steam_audio_scene()
+    }
+
+    /// The level's authored `.eal` (zones, presets, obstacles), if it has one.
+    pub fn eal_map(&self) -> Option<&Arc<crate::eal::EalMap>> { self.eal_map.as_ref() }
+
+    pub fn audio_debug(&self) -> Option<crate::audio::AudioDebugSnapshot> {
+        self.backend.as_ref().map(crate::audio::AudioBackend::audio_debug)
+    }
+
     /// `S_StartLocalSound(sfx, CHAN_ANNOUNCER)`: head-locked reward/announcer
     /// audio. The first registered candidate wins, matching the existing local
     /// UI-sound fallback behavior without bypassing SoundPresenter.
@@ -1052,6 +1109,10 @@ impl SoundPresenter {
     }
 
     /// Set the independent river ambience level without restarting audio.
+    pub fn set_ambient_volume(&mut self, volume: f32) {
+        self.ambient_volume = volume.clamp(0.0, 1.0);
+    }
+
     pub fn set_river_volume(&mut self, volume: f32) {
         self.river_ambience.set_volume(volume, self.backend.as_mut());
     }
@@ -1064,7 +1125,7 @@ impl SoundPresenter {
         }
     }
 
-    pub fn underwater_enabled(&self) -> bool { self.underwater_mode != 0 || self.eal_enabled }
+    pub fn underwater_enabled(&self) -> bool { self.underwater_mode != 0 || self.engines.echofield_reverb }
 
     pub fn set_echofield_weather(&mut self, hour: f32, rains: bool, storm: bool, wind: f32, temperature: f32) {
         if let Some(backend) = &mut self.backend {
@@ -1170,10 +1231,13 @@ impl SoundPresenter {
                     axis: crate::cgame::weapon_fx::angles_to_axis(entity.angles),
                 })
             }));
+            // CG_SetEntitySoundPosition: a brush model (door, lift) sounds
+            // from its middle, not its origin (the map origin for most).
+            let midpoints = &self.inline_model_midpoints;
             backend.frame(
                 listener,
                 audio_entities(entities, followed_entity)
-                    .map(|entity| (entity.number, entity.origin)),
+                    .map(|entity| (entity.number, loop_origin(entity, midpoints))),
             );
         }
     }
@@ -1313,7 +1377,7 @@ impl SoundPresenter {
     pub(crate) fn begin_offline_capture(
         &mut self,
         game: &ClientGameState,
-    ) -> Result<rodio::mixer::MixerSource, String> {
+    ) -> Result<jka_audio::audio::OfflineOutput, String> {
         if self.offline_capture_active {
             return Err("offline audio capture is already active".into());
         }
@@ -1321,7 +1385,7 @@ impl SoundPresenter {
         let (offline, output) = if let Some(backend) = live.as_ref() {
             backend.offline_like()
         } else {
-            AudioBackend::offline()
+            AudioBackend::offline_at_rate(self.mix_rate)
         };
         if let Some(backend) = live.as_mut() {
             backend.clear();
@@ -1336,11 +1400,12 @@ impl SoundPresenter {
                 backend.set_eal_hrtf_enabled(self.eal_hrtf_enabled);
                 backend.set_echofield_settings(self.echofield_settings);
                 backend.set_echo_ambience_assets(self.assets.echo_ambience_reader());
-                backend.set_acoustic_map_enabled(
+                backend.set_acoustic_map_routed(
                     self.eal_file.clone(),
                     self.eal_map.clone(),
                     self.echo_bsp.clone(),
-                    self.eal_enabled,
+                    self.engines.echofield_reverb,
+                    self.engines.bsp_only,
                 );
             }
         }
@@ -1376,11 +1441,12 @@ impl SoundPresenter {
         if let Some(backend) = self.backend.as_mut() {
             backend.set_eal_hrtf_enabled(self.eal_hrtf_enabled);
             backend.set_echo_ambience_assets(self.assets.echo_ambience_reader());
-            backend.set_acoustic_map_enabled(
+            backend.set_acoustic_map_routed(
                 self.eal_file.clone(),
                 self.eal_map.clone(),
                 self.echo_bsp.clone(),
-                self.eal_enabled,
+                self.engines.echofield_reverb,
+                self.engines.bsp_only,
             );
             backend.set_eal_debug_mode(self.eal_debug_mode);
         }
@@ -1421,11 +1487,25 @@ impl SoundPresenter {
             backend.set_mix(effects_volume, voice_volume, separation);
         }
     }
-    pub fn set_steam_audio_enabled(&mut self, enabled: bool) {
+    /// `s_positionalAudio` / `s_ealFallback`: resolve which engine owns this
+    /// level and switch the backend to it.
+    pub fn set_positional_audio(&mut self, mode: jka_audio::audio::PositionalAudio, fallback: jka_audio::audio::EalFallback) {
+        self.positional = mode;
+        self.eal_fallback = fallback;
+        self.apply_positional_audio();
+    }
+
+    fn apply_positional_audio(&mut self) {
+        self.engines = self.positional.engines(self.eal_fallback, self.eal_map.is_some());
         if let Some(backend) = &mut self.backend {
-            backend.set_steam_audio_enabled(enabled);
+            backend.set_steam_audio_enabled(self.engines.steam);
+            backend.set_steam_audio_map(self.steam_mesh.clone(), self.steam_bake.clone());
+            backend.set_echofield_route(self.engines.echofield_reverb, self.engines.bsp_only);
         }
     }
+
+    /// Steam Audio owns this level (its scene is needed).
+    pub fn steam_engine_active(&self) -> bool { self.engines.steam }
 
     pub fn set_steam_audio_binaural_enabled(&mut self, enabled: bool) {
         if let Some(backend) = &mut self.backend {
@@ -1455,12 +1535,6 @@ impl SoundPresenter {
         self.eal_hrtf_enabled = enabled;
         if let Some(backend) = &mut self.backend {
             backend.set_eal_hrtf_enabled(enabled);
-        }
-    }
-    pub fn set_eal_enabled(&mut self, enabled: bool) {
-        self.eal_enabled = enabled;
-        if let Some(backend) = &mut self.backend {
-            backend.set_eal_enabled(enabled);
         }
     }
 
@@ -1496,14 +1570,19 @@ impl SoundPresenter {
             Err(error) => eprintln!("EAL ZONES: {error}; disabled for this map"),
         }
         self.echo_bsp = prepared.or_else(|| self.assets.echo_geometry_input(name));
+        // Whether the level has an `.eal` decides the EAL fallback engine.
+        self.engines = self.positional.engines(self.eal_fallback, self.eal_map.is_some());
         if let Some(backend) = &mut self.backend {
+            backend.set_steam_audio_enabled(self.engines.steam);
+            backend.set_steam_audio_map(self.steam_mesh.clone(), self.steam_bake.clone());
             backend.set_eal_hrtf_enabled(self.eal_hrtf_enabled);
             backend.set_echo_ambience_assets(self.assets.echo_ambience_reader());
-            backend.set_acoustic_map_enabled(
+            backend.set_acoustic_map_routed(
                 self.eal_file.clone(),
                 self.eal_map.clone(),
                 self.echo_bsp.clone(),
-                self.eal_enabled,
+                self.engines.echofield_reverb,
+                self.engines.bsp_only,
             );
             backend.set_eal_debug_mode(self.eal_debug_mode);
         }
@@ -1514,6 +1593,8 @@ impl SoundPresenter {
         mesh: Option<Arc<AcousticMesh>>,
         bake: Option<Arc<SteamAudioBakeData>>,
     ) {
+        self.steam_mesh = mesh.clone();
+        self.steam_bake = bake.clone();
         if let Some(backend) = &mut self.backend {
             backend.set_steam_audio_map(mesh, bake);
         }
@@ -1526,7 +1607,7 @@ impl SoundPresenter {
     /// engine does after S_Shutdown/S_Init.
     pub fn restart_backend(
         &mut self,
-        steam_audio_enabled: bool,
+        mix_khz: u8,
         steam_audio_binaural_enabled: bool,
         steam_audio_environmental_enabled: bool,
         steam_audio_hrtf_interpolation: u8,
@@ -1546,30 +1627,38 @@ impl SoundPresenter {
             old.clear();
         }
 
-        let mut backend = AudioBackend::open(
-            steam_audio_enabled,
+        let jk2 = jka_assets::pk3::active_jk2().is_some();
+        let mix_rate = jka_audio::audio::mix_rate_for_khz(mix_khz, jk2);
+        let mut backend = AudioBackend::open_at_rate(
+            mix_rate,
+            self.engines.steam,
             steam_audio_binaural_enabled,
             steam_audio_environmental_enabled,
         )?;
         backend.set_steam_audio_hrtf_interpolation(steam_audio_hrtf_interpolation);
-        backend.set_jk2_mode(jka_assets::pk3::active_jk2().is_some());
+        backend.set_jk2_mode(jk2);
         backend.set_mix(effects_volume, voice_volume, separation);
         backend.set_music_level((music_volume * self.music_mult).clamp(0.0, 1.0));
         backend.set_rate(rate);
         backend.set_underwater(self.underwater_mode, self.listener_submerged);
+        self.steam_mesh = acoustic_mesh.clone();
+        self.steam_bake = bake.clone();
         backend.set_steam_audio_map(acoustic_mesh, bake);
         backend.set_eal_hrtf_enabled(self.eal_hrtf_enabled);
         backend.set_echofield_settings(self.echofield_settings);
         backend.set_echo_ambience_assets(self.assets.echo_ambience_reader());
-        backend.set_acoustic_map_enabled(
+        backend.set_acoustic_map_routed(
             self.eal_file.clone(),
             self.eal_map.clone(),
             self.echo_bsp.clone(),
-            self.eal_enabled,
+            self.engines.echofield_reverb,
+            self.engines.bsp_only,
         );
         backend.set_eal_debug_mode(self.eal_debug_mode);
         let info = backend.info();
         self.backend = Some(backend);
+        self.mix_rate = mix_rate;
+        self.assets.set_mixer_rate(mix_rate);
         self.music_base = music_volume;
 
         // S_RestartMusic equivalent, but retain the exact CS_MUSIC string we
@@ -3131,7 +3220,7 @@ fn saber_hum_loops(
 
     let mut first = None;
     if state.field_i32("saberInFlight").unwrap_or(0) == 0 {
-        let qpath = sound_loop(&info.saber_name);
+        let qpath = base_hilt_hum(sound_loop(&info.saber_name), &info.saber_name);
         out.push(LoopRequest { emitter: (u64::from(entity.number) << 8) | 7, qpath: qpath.clone(), origin, volume: 1.0 });
         first = Some(qpath);
     }
@@ -3142,6 +3231,21 @@ fn saber_hum_loops(
             out.push(LoopRequest { emitter: (u64::from(entity.number) << 8) | 8, qpath, origin, volume: 1.0 });
         }
     }
+}
+
+/// Based on TaystJK/jaPRO `CG_NewClientInfo`, which swaps a first saber's
+/// base-hilt `saberhum4` for `saberhum{clientNum % 5 + 1}` so merged loops of
+/// one sfx don't stack. Deliberate divergence: the variant is picked from a
+/// hilt name's last character instead, so a hilt always hums the same. Only
+/// saber[0] is swapped, as upstream. `S_RegisterSound` matches
+/// case-insensitively without the extension.
+fn base_hilt_hum(qpath: String, saber_name: &str) -> String {
+    let stem = qpath.strip_suffix(".wav").or_else(|| qpath.strip_suffix(".WAV")).unwrap_or(&qpath);
+    if !stem.eq_ignore_ascii_case("sound/weapons/saber/saberhum4") {
+        return qpath;
+    }
+    let last = saber_name.bytes().last().map_or(0, |byte| byte.to_ascii_lowercase());
+    format!("sound/weapons/saber/saberhum{}.wav", last % 5 + 1)
 }
 
 #[cfg(test)]

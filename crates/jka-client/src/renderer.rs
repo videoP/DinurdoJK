@@ -207,6 +207,8 @@ mod ninja_fog;
 mod ninja_hvol;
 mod ninja_snow_drift;
 mod ninja_snow_berm;
+mod ninja_lava;
+mod ninja_lava_steam;
 mod frame;
 mod frametime_graph;
 mod glass;
@@ -247,6 +249,21 @@ mod textures;
 mod image_cache;
 mod studio_lens;
 pub use studio_lens::StudioLens;
+pub(crate) use ninja_lava::{slime_source_hints, set_slime_source_hints, slime_color, set_slime_color};
+pub(crate) use ninja_lava::{slime_enabled, set_slime_enabled, slime_bubbles, set_slime_bubbles, slime_emission, set_slime_emission};
+pub(crate) use ninja_lava::{upwelling as lava_upwelling, set_upwelling as set_lava_upwelling,
+    bubbles as lava_bubbles, set_bubbles as set_lava_bubbles,
+    crust_flow as lava_crust_flow, set_crust_flow as set_lava_crust_flow,
+    crust_viscosity as lava_crust_viscosity, set_crust_viscosity as set_lava_crust_viscosity};
+pub(crate) use ninja_lava::lod::{clipmap_enabled as lava_clipmap_enabled, set_clipmap_enabled as set_lava_clipmap_enabled,
+    dynamic_updates as lava_dynamic_updates, set_dynamic_updates as set_lava_dynamic_updates};
+pub(crate) use ninja_lava::lights::{mode as lava_lights_mode, set_mode as set_lava_lights_mode,
+    scale as lava_light_scale, set_scale as set_lava_light_scale};
+pub(crate) use ninja_lava_steam::{enabled as lava_steam_enabled, set_enabled as set_lava_steam_enabled};
+pub(crate) use ninja_lava::trail::{mode as lava_wake_mode, set_mode as set_lava_wake_mode,
+    noise as lava_wake_noise, set_noise as set_lava_wake_noise};
+pub(crate) use ninja_hvol::{temporal_enabled as hvol_temporal_enabled, set_temporal_enabled as set_hvol_temporal_enabled};
+pub(crate) use ninja_fire::lava_embers::{mode as lava_embers_mode, set_mode as set_lava_embers_mode};
 mod brightness;
 mod brightness_settings;
 mod uniforms;
@@ -632,6 +649,9 @@ const UI_BUFFER_BYTES: u64 = 4 * 1024 * 1024;
 const UI_DYNAMIC_BUFFER_BYTES: u64 = 512 * 1024;
 const UI_TRANSIENT_BUFFER_BYTES: u64 = 1024 * 1024;
 const SCREEN_FX_BUFFER_BYTES: u64 = 64 * 1024;
+const UI_ICON_SHADER_MAX_VERTICES: usize = 16_384;
+const ENEMY_ICON_SHADER_MAX_VERTICES: usize = 64 * 6;
+const UI_SHADER_MAX_VERTICES: usize = UI_ICON_SHADER_MAX_VERTICES + ENEMY_ICON_SHADER_MAX_VERTICES;
 // AUTO physically collapses non-contiguous per-cluster recipes lazily. The GPU
 // index buffer reserves at most this much extra space; LRU eviction keeps custom
 // maps with thousands of clusters from multiplying index memory without bound.
@@ -886,6 +906,7 @@ struct Renderer {
     photo_capture_active: bool,
     /// CGame's multiplayer/demo serverTime for deterministic native lightning.
     weather_server_time_ms: Option<i32>,
+    vanilla_water_tint_time_ms: Option<i32>,
     river_wake_debug_subject: Option<jka_river::river_ninja::WakeDebugSubject>,
     studio_settings_signature: String,
     scene_depth_capture: bool,
@@ -980,10 +1001,17 @@ struct Renderer {
     ninja_fog: ninja_fog::NinjaFogState,
     ninja_snow_drift: ninja_snow_drift::NinjaSnowDustState,
     ninja_snow_berms: ninja_snow_berm::NinjaSnowBermState,
+    ninja_lava: ninja_lava::NinjaLavaState,
+    ninja_slime: ninja_lava::NinjaLavaState,
+    ninja_lava_steam: ninja_lava_steam::NinjaLavaSteamState,
+    ninja_lava_embers: ninja_fire::lava_embers::LavaEmbers,
     /// Developer drains, applied to every live river and to new ones.
     river_drains: Vec<crate::river_runtime::LocalDrain>,
     /// Presented players for river PreSim collisions (same records the
     /// ocean interaction reads), refreshed every render frame.
+    vanilla_wake_gpu: world::vanilla_wake::VanillaWakeGpu,
+    vanilla_wake_mode: u8,
+    vanilla_wake_contacts: Arc<Vec<crate::ocean::interaction::VanillaWakeContact>>,
     river_actors: Arc<Vec<crate::ocean::interaction::ActorSample>>,
     // Lazy: no vector capacity or GPU work until the Ninja path is requested.
     river_ninja_history: Option<jka_river::river_ninja::ActorHistory>,
@@ -1088,15 +1116,13 @@ struct Renderer {
     screen_fx_textures: HashMap<String, ScreenFxTexture>,
     screen_fx_vertex_buffer: wgpu::Buffer,
     screen_fx_vertex_count: u32,
+    screen_fx_source: Vec<crate::fx::draw::ScreenFxDraw>,
+    vanilla_water_tint: Option<[f32; 4]>,
     screen_fx_batches: Vec<ScreenFxBatch>,
-    /// One standalone, full-resolution, multi-stage cg_drawEnemyInfo shader.
+    /// Resolved native-resolution cg_drawEnemyInfo material (shared HUD stage renderer).
     enemy_icon_resolver: Option<crate::cgame::entity_presenter::EntityPresenter>,
     enemy_icon_key: Option<String>,
     enemy_icon_materials: Vec<crate::fx::draw::FxMaterial>,
-    enemy_icon_vertex_buffer: wgpu::Buffer,
-    enemy_icon_batches: Vec<ScreenFxBatch>,
-    enemy_icon_vertices: Vec<UiVertex>,
-    enemy_icon_vertex_count: u32,
     /// Shader-backed native UI icons share the existing screen FX PSOs and
     /// textures. Only currently visible icons are resolved and submitted.
     ui_icon_shader_resolver: Option<crate::cgame::entity_presenter::EntityPresenter>,

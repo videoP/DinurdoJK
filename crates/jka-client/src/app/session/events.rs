@@ -572,6 +572,38 @@ impl GameSession {
         self.event_presenter.add_camera_shake(intensity, ms);
     }
 
+    /// japro sailing CG_SailingExplosionEvent call sites (cg_event.c):
+    /// missile hit/miss with the event position, conc alt as WP_CONCUSSION
+    /// alt, and EV_PLAY_EFFECT with es->origin and its effect type.
+    pub(in crate::app) fn note_water_impact(&mut self, event: &crate::cgame::PresentationEvent, time: i32) {
+        use super::water_impacts::EFFECT_NONE;
+        use EntityEvent as E;
+        const EF_ALT_FIRING: i32 = 1 << 10;
+        const WP_CONCUSSION: i32 = 15;
+        let state = &event.state;
+        let (origin, weapon, alt, effect) = match event.event {
+            E::EV_MISSILE_HIT | E::EV_MISSILE_MISS | E::EV_MISSILE_MISS_METAL => (event.position,
+                state.field_i32("weapon").unwrap_or(0),
+                state.field_i32("eFlags").unwrap_or(0) & EF_ALT_FIRING != 0, EFFECT_NONE),
+            E::EV_CONC_ALT_IMPACT => (event.position, WP_CONCUSSION, true, EFFECT_NONE),
+            E::EV_PLAY_EFFECT => {
+                let origin = match [state.field_f32("origin[0]"), state.field_f32("origin[1]"), state.field_f32("origin[2]")] {
+                    [Some(x), Some(y), Some(z)] => [x, y, z],
+                    _ => event.position,
+                };
+                (origin, 0, false, event.parm)
+            }
+            _ => return,
+        };
+        if matches!(event.event, E::EV_MISSILE_HIT | E::EV_MISSILE_MISS | E::EV_MISSILE_MISS_METAL) {
+            let (world, sheets) = self.weapon_fx.liquid_queries();
+            self.water_impacts.missile_impact_entry(super::water_impacts::Liquid { world, sheets }, event.entity_num,
+                weapon, event.position, time);
+        }
+        let (world, sheets) = self.weapon_fx.liquid_queries();
+        self.water_impacts.explosion_event(super::water_impacts::Liquid { world, sheets }, origin, weapon, alt, effect, time);
+    }
+
     /// EV_FALL / EV_ROLL landings and EV_STEP_* smoothing for the viewer.
     pub(in crate::app) fn note_view_kick(&mut self, event: &crate::cgame::PresentationEvent) {
         use EntityEvent as E;
@@ -630,6 +662,7 @@ impl GameSession {
         self.note_out_of_ammo(&event);
         self.note_view_kick(&event);
         self.note_weapon_shake(&event);
+        self.note_water_impact(&event, target_server_time);
         if self.live && !self.seeking_demo
             && matches!(event.event, EntityEvent::EV_FIRE_WEAPON | EntityEvent::EV_ALT_FIRE)
         {

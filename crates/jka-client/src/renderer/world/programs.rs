@@ -217,7 +217,8 @@ pub(in crate::renderer) fn program_key(
     // baked sky gain in the vertex shader. Generated/shared entries can
     // remove vertex colours when rgbGen is Const/Wave, so keep fs_main.
     let baked_additive = m.flags_w & MATERIAL_FLAG_BAKED_ADDITIVE != 0;
-    let ordinary = !(p.auto_sprite || p.auto_sprite2 || p.deform_move) && !p.legacy_srgb_three_stage && m.tc_gen <= 3 && !glass;
+    let water = m.flags_w & MATERIAL_FLAG_VANILLA_WATER_WAKE != 0;
+    let ordinary = !water && !(p.auto_sprite || p.auto_sprite2 || p.deform_move) && !p.legacy_srgb_three_stage && m.tc_gen <= 3 && !glass;
     // A uniform-driven shared relight measured 4-13% slower than mode-1
     // specialization (RTX 3060, costadelsol/ffa3): keep it specialized in mode 3.
     let shared_relight = v.program_mode == WorldProgramMode::Shared

@@ -1,14 +1,15 @@
-//! Underwater gameplay bus, after Steam Audio/EAL and before the master limiter.
+//! Underwater gameplay bus, after Steam Audio/EAL and before the master saturation stage.
 //!
 //! The low-pass is the LOWPASS biquad coefficient calculation from Godot's
 //! `servers/audio/audio_filter_sw.cpp` (MIT license; Godot Engine contributors):
 //! https://github.com/godotengine/godot/blob/master/servers/audio/audio_filter_sw.cpp
 //! The per-channel transposed-direct-form-II state and coefficient glide are
-//! the corresponding stereo streaming implementation for Rodio's f32 Source.
+//! the corresponding stereo streaming implementation for the native f32 Source.
 //! Music lives on a different mixer and never passes through this stage.
 use std::sync::{atomic::{AtomicU8, Ordering}, Arc};
 use std::time::Duration;
-use rodio::{mixer::MixerSource, Source};
+use super::Source;
+use super::native_mixer::MixerSource;
 
 /// One byte communicates both the saved preset and the listener's wet state.
 /// 0 means dry/off, 1/2/3 mean submerged with subtle/normal/heavy filtering.
@@ -113,7 +114,7 @@ impl UnderwaterFilter {
 }
 
 /// Music is on an unfiltered bus, but it still must stay attached when the
-/// mixer temporarily has no track. Rodio detaches exhausted MixerSources.
+/// mixer temporarily has no track. the native mixer remains live while empty.
 pub(super) struct DryMusicSource(MixerSource);
 impl DryMusicSource {
     pub(super) fn new(inner: MixerSource) -> Self { Self(inner) }
@@ -124,8 +125,8 @@ impl Iterator for DryMusicSource {
 }
 impl Source for DryMusicSource {
     fn current_span_len(&self) -> Option<usize> { None }
-    fn channels(&self) -> rodio::ChannelCount { self.0.channels() }
-    fn sample_rate(&self) -> rodio::SampleRate { self.0.sample_rate() }
+    fn channels(&self) -> crate::audio::source::ChannelCount { self.0.channels() }
+    fn sample_rate(&self) -> crate::audio::source::SampleRate { self.0.sample_rate() }
     fn total_duration(&self) -> Option<Duration> { None }
 }
 
@@ -143,15 +144,14 @@ impl UnderwaterSource {
 impl Iterator for UnderwaterSource {
     type Item = f32;
     fn next(&mut self) -> Option<f32> {
-        // Keep the bus alive even while all 32 game voices are empty. A Rodio
-        // MixerSource otherwise ends and future one-shots become inaudible.
+        // The native bus produces silence while no voices are active.
         Some(self.filter.process(self.inner.next().unwrap_or(0.0), self.sample_rate))
     }
 }
 impl Source for UnderwaterSource {
     fn current_span_len(&self) -> Option<usize> { None }
-    fn channels(&self) -> rodio::ChannelCount { rodio::nz!(2) }
-    fn sample_rate(&self) -> rodio::SampleRate { self.inner.sample_rate() }
+    fn channels(&self) -> crate::audio::source::ChannelCount { std::num::NonZero::new(2).unwrap() }
+    fn sample_rate(&self) -> crate::audio::source::SampleRate { self.inner.sample_rate() }
     fn total_duration(&self) -> Option<Duration> { None }
 }
 

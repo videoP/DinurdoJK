@@ -115,6 +115,8 @@ pub(in crate::app) struct GameSession {
     pub(in crate::app) ocean_actors: Arc<Vec<crate::ocean::interaction::ActorSample>>,
     // Non-player native collider sources exclusively for the Ninja painter.
     pub(in crate::app) ninja_entities: Option<Arc<Vec<jka_river::river_ninja::ActorSample>>>,
+    /// japro sailing weapon ripples, emitted into `ninja_entities` as shared-wake points.
+    pub(in crate::app) water_impacts: super::water_impacts::WaterImpacts,
     pub(in crate::app) ocean_interaction_enabled: bool,
     pub(in crate::app) ocean_ninja_enabled: bool,
     pub(in crate::app) lake_wakes_enabled: bool,

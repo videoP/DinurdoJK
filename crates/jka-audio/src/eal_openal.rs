@@ -1,5 +1,5 @@
 //! Optional OpenAL Soft loopback EAX wet renderer. This never opens an output device;
-//! Rodio/CPAL remains the ONLY system audio output. The OpenAL direct path is
+//! CPAL remains the ONLY system audio output. The OpenAL direct path is
 //! muted using an EFX low-pass direct filter, leaving only authored reverb.
 //! The library is loaded on demand, and absence never prevents the game loading.
 use crate::eal::EalPreset;

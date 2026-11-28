@@ -164,7 +164,7 @@ impl Variometer {
 
 struct ToneSource {
     control: Arc<ToneControl>,
-    rate: rodio::SampleRate,
+    rate: crate::audio::source::SampleRate,
     phase: f32,
     pulse: f32,
     frequency: f32,
@@ -181,7 +181,7 @@ impl ToneSource {
     fn new(control: Arc<ToneControl>, sample_rate: u32) -> Self {
         Self {
             control,
-            rate: rodio::SampleRate::new(sample_rate).expect("valid output rate"),
+            rate: crate::audio::source::SampleRate::new(sample_rate).expect("valid output rate"),
             phase: 0.0,
             pulse: 0.0,
             frequency: 650.0,
@@ -285,10 +285,10 @@ impl Source for ToneSource {
     fn current_span_len(&self) -> Option<usize> {
         None
     }
-    fn channels(&self) -> rodio::ChannelCount {
-        rodio::nz!(1)
+    fn channels(&self) -> crate::audio::source::ChannelCount {
+        std::num::NonZero::new(1).unwrap()
     }
-    fn sample_rate(&self) -> rodio::SampleRate {
+    fn sample_rate(&self) -> crate::audio::source::SampleRate {
         self.rate
     }
     fn total_duration(&self) -> Option<Duration> {

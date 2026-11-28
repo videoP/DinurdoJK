@@ -64,7 +64,7 @@ pub(in crate::app) struct StudioDemoSource {
     /// Full-precision server clock for exact race phase sampling (never f32).
     pub last_presentation_server_ms: Option<i32>,
     /// One native CGame mixer per demo source during offline Studio export.
-    pub audio_capture: Option<rodio::mixer::MixerSource>,
+    pub audio_capture: Option<jka_audio::audio::OfflineOutput>,
     pub race_audio_state: Option<(usize,bool,f64)>,
     /// Per-recording jaPRO speedometer history, never shared across demos.
     pub studio_speedometer: crate::speedometer::Speedometer,
@@ -753,6 +753,8 @@ impl StudioDemoSource {
             lights: if crate::fx::render_enabled() { session.fx_lights.clone() } else { Arc::new(Vec::new()) },
             screen_fx: session.screen_fx.clone(),
             cloud_foreground: if crate::fx::render_enabled() { session.fx_blades.clone() } else { Arc::new(Vec::new()) },
+            vanilla_wake_mode: video.water_wake,
+            vanilla_wake_contacts: session.water_wake.normal_contacts(),
             ocean_actors: session.ocean_actors.clone(),
             ninja_entities: session.ninja_entities.clone(),
             hud: None,
@@ -2422,7 +2424,7 @@ mod scene_observer_tests {
         let shot=crate::camera::Camera::new_with_fov([10.0,20.0,30.0],0.0,80.0);
         let original=StudioSourceFrame{shot_camera:shot,camera:shot,lens:crate::renderer::StudioLens{aperture:Some(2.8),focus_distance:64.0},environment:None,
             id:1,revision:0,time:0.0,player_position:None,area_mask:None,dynamic_models:Arc::new(vec![]),inline_models:Arc::new(vec![]),
-            lights:Arc::new(vec![]),screen_fx:Arc::new(vec![]),cloud_foreground:Arc::new(vec![]),ocean_actors:Arc::new(vec![]),ninja_entities:None,hud:None};
+            lights:Arc::new(vec![]),screen_fx:Arc::new(vec![]),cloud_foreground:Arc::new(vec![]),vanilla_wake_mode:0,vanilla_wake_contacts:Arc::new(vec![]),ocean_actors:Arc::new(vec![]),ninja_entities:None,hud:None};
         let observer=StudioCameraKey{position:[200.0,80.0,100.0],..Default::default()};
         let mut preview=original.clone();apply_scene_observer(&mut preview,Some(observer),false);
         assert_eq!(preview.camera.position.to_array(),scene::render_position(observer.position));assert!(preview.lens.aperture.is_none());

@@ -16,6 +16,18 @@ app_cvars! {
         implementations: []
     }
 
+    APP_CG_DRAWSCREENTINTS {
+        runtime: super::hud::APP_DRAW_SCREEN_TINTS.copy(),
+        config: CvarBinding {
+            load_video: Some(|settings, _, value, _| {
+                settings.draw_screen_tints = parse_bool(value).unwrap_or(settings.draw_screen_tints);
+            }),
+            archive: Some((459, |state| format!("{}", u8::from(state.video.draw_screen_tints)))),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
     APP_CG_DRAWHUD {
         runtime: super::hud::APP_DRAW_HUD.copy(),
         config: CvarBinding {

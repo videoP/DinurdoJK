@@ -1,4 +1,4 @@
-//! Game audio: rodio mixer, EAX/EAL reverb and Steam Audio. Kept out of the
+//! Game audio: native CPAL mixer, EAX/EAL reverb and Steam Audio. Kept out of the
 //! client crate so audio edits and client edits don't recompile each other.
 //! The client wires logging and emote bundle lookups in through [`host`].
 
@@ -34,5 +34,6 @@ pub mod steam_audio;
 mod echo_runtime;
 pub use echo_runtime::GeometryInput as EchoGeometryInput;
 pub use echo_runtime::Diagnostics as EchoDiagnostics;
+pub use echo_runtime::{EchoDebug, EchoDebugSlot, EchoDebugTap, EchoDebugVoice};
 pub use jka_echofield::geometry::Mover as EchoMover;
 pub use jka_echofield::settings::Settings as EchoSettings;

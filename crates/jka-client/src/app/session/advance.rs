@@ -483,7 +483,6 @@ impl GameSession {
         let cut_fire_wind = fire_id.is_some() && (fire_submerged || bsp_foot_wet
             || fire_river.is_some_and(|water| water.foot || water.camera));
         if !self.suppress_audio {
-            let river_submerged = river_contact.is_some_and(|water| water.eye);
             if let Some(sound) = &mut self.sound_presenter {
                 sound.update_river_foot_contact(river_contact.map(|water| water.foot), river_contact.is_some() && bsp_foot_wet,
                     sample.native_origin, sample.client_num as u16,
@@ -499,24 +498,12 @@ impl GameSession {
                     self.presented_player_state.as_ref(),
                     sample.teleported || self.seeking_demo,
                 );
-                let yaw = sample.view_angles[1].to_radians();
-                sound.frame(
-                    crate::audio::Listener {
-                        entity: sample.client_num as u16,
-                        origin: audio_eye,
-                        ahead: [yaw.cos(), yaw.sin(), 0.0],
-                        up: [0.0, 0.0, 1.0],
-                        left: [-yaw.sin(), yaw.cos(), 0.0],
-                    },
-                    &self.presented_entities,
-                    followed_entity.as_ref(),
-                    (bsp_audio_enabled && bsp_eye_wet) || river_submerged,
-                );
-                // TaystJK CG_Init invokes CG_StartMusic(qfalse) from the
-                // initial CS_MUSIC gamestate. Live sessions previously never
-                // called our update_announcer, so only a later `cs 2` update
-                // could start music. This also restores normal announcer ticks.
-                sound.update_announcer(&self.client_game, &self.siege_classes, target_server_time);
+                // The listener, sound positions and announcer are placed once
+                // a frame after the camera is final (App::tick_demo_playback, live and demo:
+                // OpenJK S_Respatialize at cg.refdef.vieworg/viewaxis). Placing
+                // them here too, at the eye, moved the listener between eye
+                // and third-person camera on every call: each voice's pan
+                // flipped every frame, heard as crackle at low s_separation.
             }
         }
         self.client_perf.audio_ms += audio_started.elapsed().as_secs_f64() * 1000.0;
@@ -786,8 +773,19 @@ impl GameSession {
                     mins_map, maxs_map,
                     velocity_map_s: velocity, river_bones: None });
             }
+            // japro sailing weapon ripples ride the same records.
+            if jka_river::river_ninja::wake_enabled() {
+                let (world, sheets) = self.weapon_fx.liquid_queries();
+                self.water_impacts.track_projectiles(super::water_impacts::Liquid { world, sheets },
+                    &self.presented_entities, target_server_time);
+                self.water_impacts.ripples.append_samples(target_server_time, records);
+                records.extend_from_slice(&self.water_impacts.probes);
+            } else {
+                self.water_impacts.clear();
+            }
         } else {
             self.ninja_entities = None;
+            self.water_impacts.clear();
         }
         // Ninja-only capture must not activate native ocean or river wakes.
         if !native_actors { actors.clear(); }

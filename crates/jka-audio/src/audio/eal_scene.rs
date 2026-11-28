@@ -7,7 +7,7 @@ use crate::{
     eal_native::{SceneFrame, MAX_SOURCES, PREROLL_BLOCKS},
     eal_worker::{EalWorker, BLOCK_FRAMES, LATENCY_BLOCKS},
 };
-use rodio::Source;
+use super::Source;
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -427,6 +427,10 @@ impl Iterator for EalSceneSource {
     fn next(&mut self) -> Option<f32> {
         if self.cursor == self.output.len() {
             self.fill();
+            let peak = self.output.iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+            let level = &self.worker.status.output_level;
+            let held = f32::from_bits(level.load(Ordering::Relaxed)) * 0.97;
+            level.store(peak.max(held).to_bits(), Ordering::Relaxed);
         }
         let value = self.output[self.cursor];
         self.cursor += 1;
@@ -437,11 +441,11 @@ impl Source for EalSceneSource {
     fn current_span_len(&self) -> Option<usize> {
         None
     }
-    fn channels(&self) -> rodio::ChannelCount {
-        rodio::nz!(2)
+    fn channels(&self) -> crate::audio::source::ChannelCount {
+        std::num::NonZero::new(2).unwrap()
     }
-    fn sample_rate(&self) -> rodio::SampleRate {
-        rodio::SampleRate::new(self.rate).unwrap()
+    fn sample_rate(&self) -> crate::audio::source::SampleRate {
+        crate::audio::source::SampleRate::new(self.rate).unwrap()
     }
     fn total_duration(&self) -> Option<Duration> {
         None
@@ -462,8 +466,9 @@ mod tests {
     }
     fn sound(count: usize) -> Arc<RegisteredSound> {
         Arc::new(RegisteredSound {
+            legacy_asset: false, legacy_pcm: Default::default(),
             samples: vec![0.2; count].into(),
-            sample_rate: rodio::nz!(48000),
+            sample_rate: std::num::NonZero::new(48000).unwrap(),
         })
     }
     fn gains() -> Arc<Gains> {

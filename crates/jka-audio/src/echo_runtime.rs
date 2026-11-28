@@ -30,6 +30,67 @@ struct Voice {
     position: [f32; 3],
     max_distance: f32,
 }
+/// `s_positionalAudioDebug` in Echofield mode, in JKA units: what the
+/// runtime traced for the room around the listener and for each source.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EchoDebugTap {
+    pub position: [f32; 3],
+    pub energy: f32,
+    /// Bounce: 1 the first wall a ray from the listener met.
+    pub order: i32,
+    /// 0 hard, 1 soft, 2 foliage, 3 wood, 4 default.
+    pub material: u8,
+}
+#[derive(Clone, Debug, Default)]
+pub struct EchoDebugVoice {
+    pub id: u64,
+    /// Wall it went through on the straight way (blocks, upstream units).
+    pub occlusion: f32,
+    /// Where it is heard from when rerouted round a corner.
+    pub heard_from: Option<[f32; 3]>,
+    /// Where the straight way to the listener meets walls, with material.
+    pub walls: Vec<([f32; 3], u8)>,
+    /// What OpenAL Soft gets for it: direct gain and highs, and its send to
+    /// each of the four reverb slots.
+    pub direct_gain: f32,
+    pub direct_cutoff: f32,
+    pub send_gain: [f32; 4],
+}
+/// One of Echofield's four reverb slots.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EchoDebugSlot {
+    pub gain: f32,
+    pub decay_time: f32,
+    pub reflections_gain: f32,
+    pub late_gain: f32,
+}
+#[derive(Clone, Debug, Default)]
+pub struct EchoDebug {
+    pub listener: [f32; 3],
+    pub taps: Vec<EchoDebugTap>,
+    pub voices: Vec<EchoDebugVoice>,
+    pub rays: usize,
+    pub enclosure: f32,
+    pub average_return_m: f32,
+    pub scatter: f32,
+    pub rt60: f32,
+    pub absorption: f32,
+    pub spectral: [f32; 3],
+    pub balance: f32,
+    pub wind_exposure: f32,
+    pub canopy: f32,
+    /// JKA direction of the most open sky.
+    pub open_sky: [f32; 3],
+    pub critical_distance_m: f32,
+    pub volume_m3: f32,
+    pub slots: [EchoDebugSlot; 4],
+}
+fn debug_material(category: jka_echofield::profile::SpectralCategory) -> u8 {
+    use jka_echofield::profile::SpectralCategory as C;
+    match category { C::Hard => 0, C::Soft => 1, C::Foliage => 2, C::Wood => 3, C::Default => 4 }
+}
+fn debug_point(v: [f64; 3]) -> [f32; 3] { from_upstream(v).map(|x| x as f32) }
+
 #[derive(Clone, Copy)]
 struct Request {
     tick: u64,
@@ -253,6 +314,7 @@ impl EchoRuntime {
                 let mut previous_software_underwater = false;
                 let mut path_listener = None;
                 let mut previous_listener = None;
+                let mut previous_motion = None;
                 let mut previous_tick = None;
                 let mut motion = [(0_u64, [0.0; 3], 1.0_f32); MAX_SOURCES];
                 let mut previous_hrtf = false;
@@ -281,12 +343,24 @@ impl EchoRuntime {
                         .echo_settings
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
+                    // The player's position: the listener's doppler speed.
+                    // The camera (`listener`) only gives the direction to each
+                    // sound, so a third-person camera swinging round or
+                    // zooming shifts no pitch.
+                    let motion_now = status
+                        .listener_motion
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .map_or(listener, |motion| to_upstream(motion.map(f64::from)));
                     if settings.enhancements && settings.doppler {
                         let mut pitch = HashMap::new();
-                        if let Some((last_listener, last_tick)) =
-                            previous_listener.zip(previous_tick)
+                        if let Some((last_motion, last_tick)) =
+                            previous_motion.zip(previous_tick)
                         {
                             let seconds = req.tick.saturating_sub(last_tick) as f64 / 20.0;
+                            // The camera as if it had moved only as the player did.
+                            let moved = profile::sub(motion_now, last_motion);
+                            let last_listener = profile::sub(listener, moved);
                             for (voice, sample) in req.voices.iter().zip(&mut motion) {
                                 let position = to_upstream(voice.position.map(f64::from));
                                 let ratio = if voice.id != 0 && voice.id == sample.0 {
@@ -319,6 +393,7 @@ impl EchoRuntime {
                         motion.fill((0, [0.0; 3], 1.0));
                     }
                     previous_tick = Some(req.tick);
+                    previous_motion = Some(motion_now);
                     if settings != previous_settings {
                         previous_settings = settings;
                         geometry_revision = geometry_revision.wrapping_add(1);
@@ -578,6 +653,80 @@ impl EchoRuntime {
                             send_gain: env.send_gain,
                             send_cutoff: env.send_cutoff,
                         };
+                    }
+                    // s_positionalAudioDebug only: off, this is one atomic load.
+                    if static_reverb && crate::eal_worker::debug_enabled() {
+                        use jka_echofield::profile::AcousticWorld as _;
+                        let latest = profiler.latest();
+                        let mut debug = EchoDebug {
+                            listener: debug_point(listener),
+                            rays: latest.taps.iter().filter(|tap| tap.order == 1).count(),
+                            enclosure: latest.enclosure,
+                            average_return_m: latest.average_return_distance,
+                            scatter: latest.scatter,
+                            rt60: latest.rt60,
+                            absorption: latest.absorption,
+                            spectral: latest.spectral,
+                            balance: latest.balance,
+                            wind_exposure: latest.wind_exposure,
+                            canopy: latest.canopy,
+                            open_sky: {
+                                let d = from_upstream(latest.most_open_sky);
+                                let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-9);
+                                d.map(|x| (x / l) as f32)
+                            },
+                            critical_distance_m: latest.critical_distance(),
+                            volume_m3: latest.volume(),
+                            slots: result.slots.map(|slot| EchoDebugSlot {
+                                gain: slot.gain,
+                                decay_time: slot.decay_time,
+                                reflections_gain: slot.reflections_gain,
+                                late_gain: slot.late_gain,
+                            }),
+                            ..EchoDebug::default()
+                        };
+                        debug.taps = latest.taps.iter().map(|tap| EchoDebugTap {
+                            position: debug_point(tap.position),
+                            energy: tap.energy as f32,
+                            order: tap.order,
+                            material: debug_material(tap.material.spectral),
+                        }).collect();
+                        for (i, v) in req.voices.iter().enumerate() {
+                            if v.id == 0 || cache[i].0 != v.id {
+                                continue;
+                            }
+                            let env = cache[i].1;
+                            let pos = to_upstream(v.position.map(f64::from));
+                            let distance = profile::length(profile::sub(pos, listener));
+                            let heard_from = env.redirected_position.map(|dir| {
+                                debug_point(std::array::from_fn(|k| listener[k] + dir[k] * distance))
+                            });
+                            // Where the straight way meets walls (bounded).
+                            let mut walls = Vec::new();
+                            let mut from = pos;
+                            for _ in 0..6 {
+                                let Some(hit) = world.cast(from, listener) else { break };
+                                walls.push((debug_point(hit.position), debug_material(hit.material.spectral)));
+                                let rest = profile::sub(listener, hit.position);
+                                let left = profile::length(rest);
+                                if left < 0.1 {
+                                    break;
+                                }
+                                from = std::array::from_fn(|k| hit.position[k] + rest[k] / left * 0.05);
+                            }
+                            debug.voices.push(EchoDebugVoice {
+                                id: v.id,
+                                occlusion: env.occlusion as f32,
+                                heard_from,
+                                walls,
+                                direct_gain: result.voices[i].direct_gain,
+                                direct_cutoff: result.voices[i].direct_cutoff,
+                                send_gain: result.voices[i].send_gain,
+                            });
+                        }
+                        if let Ok(mut slot) = status.echo_debug.try_lock() {
+                            *slot = Some(Arc::new(debug));
+                        }
                     }
                     if !cancelled() {
                         status

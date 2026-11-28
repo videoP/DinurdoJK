@@ -39,6 +39,8 @@ const SOURCES: &[(&str, usize, &str)] = &[
     ("src/app/egui_settings/blue_water.rs", 3, "Water"),
     ("src/app/egui_settings/river.rs", 3, "River"),
     ("src/app/egui_settings/river_sources.rs", 3, "River"),
+    ("src/app/egui_settings/lava.rs", 3, "Lava"),
+    ("src/app/egui_settings/slime.rs", 3, "Slime"),
     ("src/app/egui_settings/fog.rs", 3, "Weather"),
     ("src/app/egui_settings/glass.rs", 3, "Glass"),
     ("src/app/egui_settings/optimizations.rs", 3, "Optimizations"),

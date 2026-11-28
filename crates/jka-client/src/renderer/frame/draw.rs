@@ -24,6 +24,7 @@ use crate::renderer::{
 };
 use bytemuck::Zeroable;
 use crate::renderer::ninja_snow_berm::draw_ninja_snow_berms;
+use crate::renderer::ninja_lava::draw_ninja_lava;
 use crate::renderer::world::inline_models::sky_portal_inline_eligible;
 use crate::renderer::lighting::local_shadows::ClipFrustum;
 use crate::renderer::reflections::planar::{append_planar_mask_triangles, planar_mask_scissor};
@@ -252,11 +253,9 @@ impl Renderer {
         let force_sight_on = self.ui_state.hud.as_ref().is_some_and(|hud|
             hud.force_powers_active & (1 << 14) != 0);
 
-        // Late-latch authored HUD icon animation at presentation rate (including
-        // the ordinary in-main UI pass and the streamer composition path).
+        // Authored HUD stages are evaluated together after late-latching the
+        // transient vertex stream in rebuild_player_name_tail.
         prepare_laps.lap("frame entry + early state");
-        self.prepare_enemy_icon_shader();
-        prepare_laps.lap("enemy icon shader");
         if competitive_mask & probe::SUN_BAKE_SYNC == 0 {
             self.sync_sun_bake();
             prepare_laps.lap("sun bake sync");
@@ -493,6 +492,7 @@ impl Renderer {
         } else { Vec::new() };
         if self.runtime_transient_lights_enabled() {
             self.ninja_fire.append_lights(&mut impact_lights);
+            self.ninja_lava.append_lights(&mut impact_lights);
         }
         if impact_lights.is_empty() {
             self.set_transient_lights(transient_lights);
@@ -609,6 +609,12 @@ impl Renderer {
         let ninja_snow_berms_active = self.prepare_ninja_snow_berms(
             !collision_world_only && !competitive_no_world,
         );
+        let ninja_lava_wanted = self.prepare_ninja_lava(!collision_world_only && !competitive_no_world, false);
+        let ninja_slime_wanted = self.prepare_ninja_lava(!collision_world_only && !competitive_no_world, true);
+        // Steam is selected per view here, before frame planning: with no visible body it
+        // forces neither the post path nor linear depth.
+        let ninja_lava_steam_active = self.prepare_ninja_lava_steam(ninja_lava_wanted, camera.position,
+            camera.view_projection(render_width, render_height), area_mask);
         let ninja_fire_active = self.ninja_fire.wants_frame() && self.world.is_some()
             && !collision_world_only && !competitive_no_world;
         let ninja_fire_volume_active = ninja_fire_active && self.ninja_fire.volume_wanted();
@@ -619,7 +625,7 @@ impl Renderer {
             self.ninja_fire.hvol_cluster_lights = hvol_cluster_lights;
             self.update_lighting_settings();
         }
-        if ninja_fog_active || ninja_snow_dust_active || ninja_fire_volume_active {
+        if ninja_fog_active || ninja_snow_dust_active || ninja_fire_volume_active || ninja_lava_steam_active {
             plan.use_post = true;
             plan.lut_post = false;
             plan.gamma_only_post = false;
@@ -683,6 +689,7 @@ impl Renderer {
         let late_view_sample = latest_view
             .and_then(|state| sample_view_rotation(&mut render_camera, state, view_latch));
         let camera = &render_camera;
+        self.refresh_vanilla_water_tint(camera.position.to_array(), ocean_owners);
         // Underwater mode 5 (Fluid Ninja) reads the river host's sun and its
         // textures later, under target borrows.
         let ninja_underwater = self.ocean_settings.blue_water_underwater_mode == crate::ocean::NINJA_UNDERWATER_MODE;
@@ -1295,8 +1302,8 @@ impl Renderer {
             None
         };
         prepare_laps.lap("shadow matrices");
-        // The Ninja flame smoke volume's lighting cache reads the same uniform.
-        if self.weather_froxels_needed() || ninja_fire_volume_active {
+        // The Ninja flame smoke and lava steam volumes' lighting caches read the same uniform.
+        if self.weather_froxels_needed() || ninja_fire_volume_active || ninja_lava_steam_active {
             self.write_froxel_uniform(inv_view_proj, camera_pos_time, shadow_matrices.as_ref());
         }
 
@@ -2031,6 +2038,15 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("JKA frame encoder"),
             });
+        // Same bounded normal-atlas rasterization as Source lakes. No BSP buffer writes.
+        if let Some(world) = self.world.as_mut() {
+            self.vanilla_wake_gpu.encode(&self.queue, &mut encoder, &mut world.vanilla_wakes,
+                if collision_world_only || competitive_no_world { 0 } else { self.vanilla_wake_mode },
+                &self.vanilla_wake_contacts, frame_time, camera.position.to_array(),
+                self.ocean_settings.interaction_strength);
+        } else {
+            self.vanilla_wake_gpu.disable(&self.queue);
+        }
         let mut river_eyes_classified = false;
         if let Some(started) = perf_setup_started {
             info.perf_encode_setup_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -2937,6 +2953,22 @@ impl Renderer {
                 .write_encoder_timestamp(&mut encoder, GpuPass::Depth, true);
         }
 
+        // Before the colour passes: decides whether lava replaces the authored sheets.
+        let ninja_lava_active = ninja_lava_wanted && {
+            let lava_format = if plan.use_post { self.scene_format() } else { self.config.format };
+            let active = self.encode_ninja_lava(&mut encoder, camera.position, camera.forward(), view_proj, area_mask,
+                lava_format, frame_delta, false);
+            if active {
+                self.prepare_lava_spark_curl();
+                self.ninja_lava_embers.encode(&self.device, &self.queue, &mut encoder, &self.ninja_lava,
+                    camera.position, camera.forward(), view_proj, (lava_format, self.msaa_samples), frame_delta);
+            }
+            active
+        };
+        let ninja_slime_active = ninja_slime_wanted && {
+            let format = if plan.use_post { self.scene_format() } else { self.config.format };
+            self.encode_ninja_lava(&mut encoder, camera.position, camera.forward(), view_proj, area_mask, format, frame_delta, true)
+        };
         if ninja_fire_active {
             let flame_format = if plan.use_post { self.scene_format() } else { self.config.format };
             self.encode_ninja_fire(&mut encoder, camera, view_proj, unjittered_view_proj, flame_format, frame_delta);
@@ -4824,6 +4856,7 @@ impl Renderer {
             let mut snow_shell_pending = world.active_pipeline_variant.surface_deformation
                 && self.surface_deformation.shell_enabled();
             let mut ninja_berms_pending = ninja_snow_berms_active;
+            let mut ninja_lava_pending = ninja_lava_active || ninja_slime_active;
             // A separate OpenJK-style fog redraw must occur after the final
             // material stage of each surface. GPU compaction can merge/reorder
             // those stages, so keep it only when this frame needs no fog pass.
@@ -4998,7 +5031,7 @@ impl Renderer {
                 if !batch_area_visible(batch, effective_area_mask) {
                     continue;
                 }
-                if batch.river_replaced || ocean_suppresses_batch(ocean_owners, batch) {
+                if batch.promotion_replaced() || ocean_suppresses_batch(ocean_owners, batch) {
                     continue;
                 }
                 // The sky portal view already filled the background.
@@ -5096,6 +5129,13 @@ impl Renderer {
                         &mut current_pipeline,
                     );
                     ninja_berms_pending = false;
+                }
+                if ninja_lava_pending && batch.source.pipeline.class == DrawClass::Transparent {
+                    world_encoding!(false);
+                    draw_ninja_lava(&mut pass, &self.ninja_lava, &self.camera_bind_group, world, view_proj, false);
+                    draw_ninja_lava(&mut pass, &self.ninja_slime, &self.camera_bind_group, world, view_proj, false);
+                    current_pipeline = None;
+                    ninja_lava_pending = false;
                 }
                 if matches!(
                     self.planar_reflection_debug_mode,
@@ -5459,6 +5499,11 @@ impl Renderer {
                 );
             }
             world_encoding!(false);
+            if ninja_lava_pending {
+                draw_ninja_lava(&mut pass, &self.ninja_lava, &self.camera_bind_group, world, view_proj, false);
+                draw_ninja_lava(&mut pass, &self.ninja_slime, &self.camera_bind_group, world, view_proj, false);
+                current_pipeline = None;
+            }
             if ninja_berms_pending {
                 draw_ninja_snow_berms(
                     &mut pass, &self.ninja_snow_berms, world,
@@ -5819,7 +5864,7 @@ impl Renderer {
                         let mut bind_batch = |pass: &mut wgpu::RenderPass<'_>, info: &mut FrameInfo, batch: &WorldBatch| -> bool {
                             if (batch.source.force_sight_only && !force_sight_on || hidden_bsp_model_surface(self.draw_bsp_model_surfaces, batch, &world.material_debug))
                                 || !batch_area_visible(batch, effective_area_mask)
-                                || batch.river_replaced || ocean_suppresses_batch(ocean_owners, batch)
+                                || batch.promotion_replaced() || ocean_suppresses_batch(ocean_owners, batch)
                             {
                                 return false;
                             }
@@ -7346,7 +7391,8 @@ impl Renderer {
 
             let ninja_fire_drawn = ninja_fire_active && self.ninja_fire.draw(&mut pass);
             let ninja_blood_drawn = ninja_blood_active && self.ninja_blood.draw(&mut pass);
-            if ninja_fire_drawn || ninja_blood_drawn {
+            let lava_embers_drawn = ninja_lava_active && self.ninja_lava_embers.draw(&mut pass);
+            if ninja_fire_drawn || ninja_blood_drawn || lava_embers_drawn {
                 pass.set_bind_group(0,&self.camera_bind_group,&[]);
                 pass.set_bind_group(2,if enhanced_world_shader {&world.lighting_bind_group}else{&world.lighting_bind_group_lean},&[]);
                 pass.set_bind_group(3,world_shadow_receiver_bind_group,&[]);
@@ -7706,7 +7752,7 @@ impl Renderer {
                                 && !(batch.source.force_sight_only && !force_sight_on || hidden_bsp_model_surface(self.draw_bsp_model_surfaces, batch, &world.material_debug))
                                 // Replacement ownership includes sibling stages and overlays,
                                 // even when they do not carry the primary face's clipmap.
-                                && !batch.river_replaced && !ocean_suppresses_batch(ocean_owners, batch)
+                                && !batch.promotion_replaced() && !ocean_suppresses_batch(ocean_owners, batch)
                                 && batch.source.pipeline.class != DrawClass::Sky
                                 && batch_area_visible(batch, effective_area_mask)
                                 && main_view_aabb_visible(batch.bounds_min, batch.bounds_max)
@@ -8029,6 +8075,13 @@ impl Renderer {
                         mask,
                     );
                 }
+                // Promoted lava: the chunks the colour pass drew (own bit, like ocean).
+                if mask & ui::wireframe::LAVA != 0 {
+                    crate::renderer::ninja_lava::draw_ninja_lava_wire(
+                        &mut pass, &self.ninja_lava, &self.camera_bind_group, world, view_proj);
+                    crate::renderer::ninja_lava::draw_ninja_lava_wire(
+                        &mut pass, &self.ninja_slime, &self.camera_bind_group, world, view_proj);
+                }
 
                 if capture_api_calls { info.perf_encode_calls.set_vertex_buffer = info.perf_encode_calls.set_vertex_buffer.saturating_add(1); }
                 pass.set_vertex_buffer(0, world.vertex_buffer.slice(..));
@@ -8177,7 +8230,7 @@ impl Renderer {
                             || (self.fast_sky != 0 && batch.source.pipeline.class == DrawClass::Sky)
                             || batch.is_inline_entity
                             || !batch_area_visible(batch, effective_area_mask)
-                            || batch.river_replaced || ocean_suppresses_batch(ocean_owners, batch)
+                            || batch.promotion_replaced() || ocean_suppresses_batch(ocean_owners, batch)
                         {
                             continue;
                         }
@@ -8351,6 +8404,13 @@ impl Renderer {
                         }
                     }
 
+                    // Promoted lava replaces the authored glow stages it skipped above.
+                    if ninja_lava_active || ninja_slime_active {
+                        if let Some(world) = self.world.as_ref() {
+                            draw_ninja_lava(&mut glow_pass, &self.ninja_lava, &self.camera_bind_group, world, view_proj, true);
+                            draw_ninja_lava(&mut glow_pass, &self.ninja_slime, &self.camera_bind_group, world, view_proj, true);
+                        }
+                    }
                     self.dynamic_model_renderer
                         .draw_authored_glow(&mut glow_pass, &self.camera_bind_group);
                 }
@@ -8393,7 +8453,7 @@ impl Renderer {
                         for &batch_index in active.indices {
                             let batch = &active.batches[batch_index];
                             if (batch.source.force_sight_only && !force_sight_on || hidden_bsp_model_surface(self.draw_bsp_model_surfaces, batch, &world.material_debug)) { continue; }
-                            if batch.river_replaced || ocean_suppresses_batch(ocean_owners, batch)
+                            if batch.promotion_replaced() || ocean_suppresses_batch(ocean_owners, batch)
                                 || world_stage_probe_excludes(self.world_stage_probe, batch.source.pipeline, batch.source.water)
                                 || batch.source.pipeline.class == DrawClass::Sky
                                 || batch.ocean_clipmap.is_some()
@@ -8681,6 +8741,14 @@ impl Renderer {
                 &self.targets.scene_view,
                 &self.targets.linear_depth_view,
                 self.world.as_ref().and_then(|world| world.froxel_bind_group.as_ref()),
+            );
+        }
+        if ninja_lava_steam_active && plan.use_post {
+            self.ninja_lava_steam.encode(
+                &self.device, &self.queue, &mut encoder,
+                self.world.as_ref().and_then(|world| world.froxel_bind_group.as_ref()),
+                &self.targets._scene_texture, &self.targets.scene_view, &self.targets.linear_depth_view,
+                unjittered_view_proj, camera.position,
             );
         }
         if ninja_fire_active {
@@ -9391,7 +9459,7 @@ impl Renderer {
         }
         let tile_cost_overlay_ready = !self.egui_active
             && self.tile_cost_overlay.as_ref().is_some_and(|overlay| overlay.draw_ready());
-        let has_native_2d_batches = self.enemy_icon_vertex_count != 0 || self.screen_fx_vertex_count != 0
+        let has_native_2d_batches = self.screen_fx_vertex_count != 0
             || self.ui_vertex_count != 0 || self.ui_dynamic_vertex_count != 0
             || self.ui_transient_vertex_count != 0;
         let native_ui_main_drawn = native_ui_in_main && (has_native_2d_batches
@@ -9399,7 +9467,7 @@ impl Renderer {
             || tile_cost_overlay_ready);
         let perf_native_ui_started = (perf_timing && native_ui_main_drawn).then(Instant::now);
         if native_ui_in_main
-            && (self.enemy_icon_vertex_count != 0 || self.screen_fx_vertex_count != 0
+            && (self.screen_fx_vertex_count != 0
                 || self.ui_vertex_count != 0
                 || self.ui_dynamic_vertex_count != 0
                 || self.ui_transient_vertex_count != 0
@@ -9476,12 +9544,6 @@ impl Renderer {
                     self.config.format
                 },
                 self.hud_shader_gpu.as_ref(),
-            );
-            Self::draw_screen_fx_batches(
-                &mut pass, &self.enemy_icon_vertex_buffer,
-                self.enemy_icon_vertex_count, &self.enemy_icon_batches,
-                fx_pipelines, &self.screen_fx_textures,
-                &self.screen_fx_white_bind_group, encoded, encoded_gamma_group,
             );
             if !self.egui_active {
                 self.frame_time_graph.draw(&mut pass, ui_pipeline, ui_group);

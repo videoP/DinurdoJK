@@ -105,7 +105,7 @@ pub(in crate::app) struct DemoVideoExport {
     depth_stdin: Option<ChildStdin>,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
-    audio: Option<rodio::mixer::MixerSource>,
+    audio: Option<jka_audio::audio::OfflineOutput>,
     audio_file: Option<File>,
     audio_frames_written: u64,
     audio_frames_target: u64,

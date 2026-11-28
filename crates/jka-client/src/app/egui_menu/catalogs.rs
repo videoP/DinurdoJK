@@ -2,6 +2,32 @@
 use crate::app::egui_menu::{frontend, theme, ui_catalog, App, CatalogPayload, PathBuf};
 
 impl App {
+    pub(in crate::app) fn ensure_jk2_console_map_catalog(&mut self, version: u8) {
+        if self.jk2_console_maps.contains_key(&version) { return; }
+        self.jk2_console_maps.insert(version, Vec::new());
+        // Same retail asset check as Solo Game and jk2_devmap launch.
+        if jka_assets::pk3::missing_jk2_stock_archive(&self.base, &self.fs_roots, version).is_some() {
+            return;
+        }
+        // Resolve the requested mod in the same namespace as launch_jk2_local_map.
+        let mut roots = self.fs_roots.clone();
+        roots.active_jk2 = Some(version);
+        roots.jk2_pure = None;
+        let game = match jka_assets::pk3::resolve_fs_game_directory_for_roots(
+            &self.base, self.network.fs_game.as_bytes(), &roots,
+        ) {
+            Ok(game) => game,
+            Err(error) => {
+                eprintln!("Could not resolve JK2 map catalog game: {error}");
+                return;
+            }
+        };
+        self.ui_catalog.request_as(
+            &self.base, game.as_deref(), Some(version),
+            ui_catalog::CatalogRequest::SoloMaps { jk2: Some(version), console: true },
+        );
+    }
+
     pub(in crate::app) fn ensure_console_file_catalog(&mut self) {
         if self.console_file_catalog_loaded { return; }
         self.console_file_catalog_loaded = true;
@@ -268,6 +294,15 @@ impl App {
                     self.ui_catalog.pending.profile = false;
                     self.apply_profile_catalog(result);
                 }
+                CatalogPayload::SoloMaps { jk2, console: true, maps } => {
+                    if let Some(version) = jk2 {
+                        map_catalog_changed = true;
+                        match maps {
+                            Ok(maps) => { self.jk2_console_maps.insert(version, maps); }
+                            Err(error) => eprintln!("Could not build JK2 map catalog: {error}"),
+                        }
+                    }
+                }
                 // A list for the previously picked game; its replacement is queued.
                 CatalogPayload::SoloMaps { jk2, .. } if jk2 != self.solo_catalog_for => {}
                 CatalogPayload::SoloMaps { maps: result, .. } => {
@@ -401,6 +436,9 @@ impl App {
             }
         }
         *self.console_arg_suggest_cache.borrow_mut() = None;
+        if map_catalog_changed {
+            *self.console_map_suggest_cache.borrow_mut() = None;
+        }
         if self.overlay == crate::app::OverlayMode::Console
             && crate::app::console_completion::arguments::context(&self.console_input, self.console_cursor).is_some()
         {
@@ -409,16 +447,6 @@ impl App {
             self.publish_ui();
         }
         self.egui_repaint_requested = true;
-        if map_catalog_changed {
-            *self.console_map_suggest_cache.borrow_mut() = None;
-            if self.overlay == crate::app::OverlayMode::Console
-                && App::console_map_argument_span(&self.console_input, self.console_cursor).is_some()
-            {
-                self.console_suggest_index = 0;
-                self.console_suggest_picked = false;
-                self.publish_ui();
-            }
-        }
     }
 
     pub(in crate::app::egui_menu) fn ensure_chat_log_browser_catalog(&mut self) {
