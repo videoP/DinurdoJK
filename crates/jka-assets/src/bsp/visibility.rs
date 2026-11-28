@@ -325,6 +325,63 @@ impl Visibility {
         visit(self, 0, from, mins, maxs, area_mask, 0, &mut budget).unwrap_or(true)
     }
 
+    /// Distinct `(cluster, area)` pairs of the non-solid leaves a world-space box
+    /// touches, for map-load precomputation of `leaves_visible` queries (the
+    /// frame-path cost then is bit tests, not a tree walk). `None` for invalid
+    /// bounds or an exhausted traversal budget: callers fail open.
+    pub fn box_leaves(&self, mins: [f32; 3], maxs: [f32; 3]) -> Option<Vec<(usize, Option<usize>)>> {
+        if (0..3).any(|i| !mins[i].is_finite() || !maxs[i].is_finite() || mins[i] > maxs[i]) {
+            return None;
+        }
+        let mut found = Vec::new();
+        let mut stack = vec![0i32];
+        let mut budget = self.nodes.len().saturating_mul(2).saturating_add(8);
+        while let Some(node) = stack.pop() {
+            budget = budget.checked_sub(1)?;
+            if node < 0 {
+                let leaf = -(node + 1) as usize;
+                let Some(cluster) = self.leaves.get(leaf).and_then(|&c| usize::try_from(c).ok()) else { continue };
+                let area = self.leaf_areas.get(leaf).and_then(|&a| usize::try_from(a).ok());
+                found.push((cluster, area));
+                continue;
+            }
+            let record = &self.nodes[node as usize];
+            let plane = self.planes[record.plane];
+            let (mut near, mut far) = (0.0f32, 0.0f32);
+            for i in 0..3 {
+                let (a, b) = (plane.normal[i] * mins[i], plane.normal[i] * maxs[i]);
+                near += a.min(b);
+                far += a.max(b);
+            }
+            // Same split tolerance as `box_visible`.
+            if near > plane.distance + 0.01 {
+                stack.push(record.children[0]);
+            } else if far < plane.distance - 0.01 {
+                stack.push(record.children[1]);
+            } else {
+                stack.push(record.children[1]);
+                stack.push(record.children[0]);
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        Some(found)
+    }
+
+    /// `box_visible` over leaves precomputed by `box_leaves`. An empty list, an
+    /// unknown view cluster or a leaf without an area fails open, as there.
+    pub fn leaves_visible(
+        &self, from: Option<usize>, leaves: &[(usize, Option<usize>)], area_mask: Option<&[u8; 32]>,
+    ) -> bool {
+        if leaves.is_empty() || from.is_none_or(|c| c >= self.clusters) {
+            return true;
+        }
+        leaves.iter().any(|&(cluster, area)| {
+            area_mask.is_none_or(|mask| area.filter(|&a| a < 256).is_none_or(|a| mask[a / 8] & (1 << (a % 8)) == 0))
+                && self.visible(from, &[cluster])
+        })
+    }
+
     /// Missing/invalid source or unassigned surfaces conservatively remain visible.
     pub fn visible(&self, from: Option<usize>, targets: &[usize]) -> bool {
         let Some(from) = from.filter(|&v| v < self.clusters) else {

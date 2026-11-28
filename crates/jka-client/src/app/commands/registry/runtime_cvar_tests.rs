@@ -178,7 +178,7 @@ fn local_game_loads_eal_before_live_toggles_and_sound_restart() {
     fs::create_dir_all(fixture.0.join("models/players/_humanoid")).unwrap();
     fs::write(fixture.0.join("models/players/_humanoid/animation.cfg"), "BOTH_STAND1 0 1 -1 20\n").unwrap();
     fs::copy(std::env::var_os("EAL_TEST_MAP").expect("EAL_TEST_MAP"), fixture.0.join("eagle/ffa3.eal")).unwrap();
-    fs::write(fixture.0.join("DinurdoJK.cfg"), "seta s_steamAudio 0\nseta s_eal 0\n").unwrap();
+    fs::write(fixture.0.join("DinurdoJK.cfg"), "seta s_positionalAudio 0\n").unwrap();
     let mut app = App::new(fixture.0.clone(), None, crate::scene::MapSource::Bsp("mp/ffa3".into()),
         false, event_loop.create_proxy()).unwrap();
     let server = crate::local_server::LocalServer::new(
@@ -192,13 +192,13 @@ fn local_game_loads_eal_before_live_toggles_and_sound_restart() {
     assert!(!info.eal_effects_active);
     app.game_session = Some(session);
     for enabled in [true, false, true] {
-        app.set_console_cvar("s_eal", if enabled { "1" } else { "0" }).unwrap();
+        app.set_console_cvar("s_positionalAudio", if enabled { "1" } else { "0" }).unwrap();
         let info = app.game_session.as_ref().unwrap().sound_presenter.as_ref().unwrap().info().unwrap();
         assert_eq!(info.eal_effects_active, enabled, "{:?}", info.eal_effects_error);
         assert_eq!(info.eal_file.as_deref(), Some("eagle/ffa3.eal"));
     }
     app.set_console_cvar("s_ealHrtf", "1").unwrap();
-    assert!(!app.audio.steam_audio);
+    assert!(!app.audio.may_use_steam());
     let wait_for_hrtf = |app:&App| {
         let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);
         loop {

@@ -254,6 +254,7 @@ pub(in crate::renderer) fn build_world(
         inline_models: inline_model_sources,
         mark_surfaces,
         water_brush_bounds,
+        collision,
         thermal_liquids,
         ..
     } = map;
@@ -610,6 +611,13 @@ pub(in crate::renderer) fn build_world(
     segments.lap("weather anchor");
     let snow_started = Instant::now();
     let snow_shell = create_snow_shell_gpu(device, &vertices, &coarse_sources);
+    let lava_faces = crate::renderer::ninja_lava::collect_lava_faces(&vertices, &coarse_sources, false, &texture_data);
+    // Maps without lava return at once; the build logs its own time and counts.
+    let lava_exposure = Arc::new(crate::renderer::ninja_lava::exposure::build(
+        &lava_faces, &vertices, &coarse_sources, visibility.as_ref()));
+    let slime_faces = crate::renderer::ninja_lava::collect_lava_faces(&vertices, &coarse_sources, true, &texture_data);
+    let slime_exposure = Arc::new(crate::renderer::ninja_lava::exposure::build(
+        &slime_faces, &vertices, &coarse_sources, visibility.as_ref()));
     let snow_shell_ms = snow_started.elapsed().as_secs_f64() * 1000.0;
     segments.lap("snow shell");
     let prelude_started = Instant::now();
@@ -1846,6 +1854,8 @@ pub(in crate::renderer) fn build_world(
                 ocean_owners,
                 river_owner,
                 river_replaced: false,
+                lava_owned: crate::renderer::ninja_lava::owns_batch(&source, source_vertices, inline_sources, false),
+                slime_owned: crate::renderer::ninja_lava::owns_batch(&source, source_vertices, inline_sources, true),
                 source,
                 bind_group,
                 fragment_key,
@@ -2878,8 +2888,11 @@ pub(in crate::renderer) fn build_world(
                 .any(|batch| batch.source.glass_primary),
             animated_batches: None,
             patch_lod,
+            vanilla_wakes: Default::default(),
             bsp_model_lod,
             mark_surfaces,
+            view_contents_collision: collision,
+            river_tint_plans: river_plans,
             source_map,
             source_map_lighting,
             sky_average,
@@ -3011,6 +3024,10 @@ pub(in crate::renderer) fn build_world(
             inspector_textures,
             inspector_lightmaps,
             snow_shell,
+            lava_faces,
+            lava_exposure,
+            slime_faces,
+            slime_exposure,
         },
         upload_timings,
     )

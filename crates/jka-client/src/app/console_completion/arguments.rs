@@ -6,7 +6,7 @@
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::app) enum Source {
-    Maps, VoteMaps, Demos, GhostDemos, Configs, Shaders, Players, TrailPlayers, Trails, Models, Sabers,
+    Maps, Jk2Maps(u8), Jk2Version, VoteMaps, Demos, GhostDemos, Configs, Shaders, Players, TrailPlayers, Trails, Models, Sabers,
     Cvars, Commands, Registered, Keys, Entities, Targets,
     Teams, Give, Vote, Callvote, Duelteam, LoadTrailSlots,
 }
@@ -14,7 +14,7 @@ pub(in crate::app) enum Source {
 impl Source {
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::Maps | Self::VoteMaps => "Map", Self::Demos | Self::GhostDemos => "Demo", Self::Configs => "Config",
+            Self::Maps | Self::Jk2Maps(_) | Self::VoteMaps => "Map", Self::Jk2Version => "JK2 version", Self::Demos | Self::GhostDemos => "Demo", Self::Configs => "Config",
             Self::Shaders => "Shader", Self::Players | Self::TrailPlayers => "Player", Self::Trails => "Trail",
             Self::Models => "Model", Self::Sabers => "Saber", Self::Cvars => "Cvar",
             Self::Commands => "Command", Self::Registered => "Command / CVAR", Self::Keys => "Key", Self::Entities => "Entity",
@@ -68,6 +68,12 @@ pub(super) fn source_for(command: &str, index: usize, previous: Option<&str>) ->
     let previous = previous.unwrap_or("");
     Some(match (command.as_str(), index) {
         ("map" | "devmap", 0) => Source::Maps,
+        ("jk2_devmap", 0) => Source::Jk2Version,
+        ("jk2_devmap", 1) => Source::Jk2Maps(match previous {
+            "1.02" => 2,
+            "1.04" => 4,
+            _ => return None,
+        }),
         ("ammap", 0) => Source::VoteMaps,
         ("demo", 0) => Source::Demos,
         ("rghost", 0) => Source::GhostDemos,
@@ -99,6 +105,7 @@ pub(super) fn source_for(command: &str, index: usize, previous: Option<&str>) ->
 
 pub(super) fn static_values(source: Source) -> &'static [&'static str] {
     match source {
+        Source::Jk2Version => &["1.02", "1.04"],
         Source::Teams => &["free", "f", "red", "r", "blue", "b", "spectator", "spectate", "spec", "s", "follow1", "follow2", "scoreboard"],
         Source::Give => &["all", "health", "armor", "ammo", "weapons", "force"],
         Source::Vote => &["yes", "no"],
@@ -120,6 +127,10 @@ mod tests {
     fn routes_arguments_and_nested_arguments() {
         check("/devmap co", Source::Maps, "co");
         check("/map ", Source::Maps, "");
+        check("/jk2_devmap 1.0", Source::Jk2Version, "1.0");
+        check("/JK2_DEVMAP 1.02 ", Source::Jk2Maps(2), "");
+        check("/jk2_devmap 1.04 ffa_be", Source::Jk2Maps(4), "ffa_be");
+        assert!(context("/jk2_devmap 1.03 ", "/jk2_devmap 1.03 ".len()).is_none());
         check("/callvote map mp/f", Source::VoteMaps, "mp/f");
         check("/bind MOUSE3 +att", Source::Commands, "+att");
         check("/remapShader old textures/", Source::Shaders, "textures/");

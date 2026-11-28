@@ -692,8 +692,10 @@ impl App {
             pbr_materials: self.video.pbr,
             glass_promotion: crate::materials::glass_promotion_enabled(),
             allow_asset_overrides: self.video.allow_asset_overrides,
-            steam_audio: self.audio.steam_audio,
-            echo_acoustics: self.audio.echofield,
+            steam_audio: self.audio.may_use_steam(),
+            // EAL with the Steam fallback: only levels without a `.eal`.
+            steam_audio_unless_eal: self.audio.positional_audio == jka_audio::audio::PositionalAudio::Eal,
+            echo_acoustics: self.audio.may_use_echofield(),
             // `menudevmap`: the stage look (water, retextures, fx) without props.
             menu_look: self.menu_look_play,
             menu_props: false,

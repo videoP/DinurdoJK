@@ -448,6 +448,8 @@ impl FogGpu {
             |velocity| crate::scene::render_position(velocity).map(|v| v * CM_PER_MAP_UNIT);
         for track in self.actors.update(actors.iter().copied()) {
             let current = track.current;
+            // Weapon-impact ring points are a water wake source only.
+            if matches!(current.kind, ActorKind::Impact | ActorKind::ImpactProbe) { continue; }
             let Some(previous) = track.previous else {
                 self.bone_velocities.remove(&current.id);
                 continue;

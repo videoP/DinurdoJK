@@ -35,6 +35,13 @@ pub struct ActorSample {
     pub velocity: Option<[f32; 3]>,
 }
 
+/// Collision-confirmed contact with an unpromoted BSP liquid surface.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VanillaWakeContact {
+    pub actor: ActorSample,
+    pub plane: f32,
+}
+
 impl ActorSample {
     /// Same presentation sample as the hydraulic wake; preserve identity,
     /// timestamp, and missing velocity instead of reconstructing a brush here.

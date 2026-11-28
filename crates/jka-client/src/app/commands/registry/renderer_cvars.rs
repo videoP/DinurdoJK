@@ -51,6 +51,29 @@ app_cvars! {
         }]
     }
 
+    APP_R_LAVAPROMOTION {
+        runtime: CvarDef::new("r_lavaPromotion", "0", "0|1", "Fluid Ninja lava: the top sheet of every surfaceparm lava surface is drawn with the private Fluid Ninja Lava_Sparse lava (world-space tile-generator sim, crumple flow map, emissive glow and surface displacement) instead of its authored shader, the way water promotion replaces water. Collision and lava damage are unchanged. Needs the local lava textures (t_crumple_multilevel_inv_normalinv). Applies immediately.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app| CvarValue::String(bool_value(app.video.lava_promotion)),
+            |app, value| App::cvar_set_r_lavapromotion(app, APP_R_LAVAPROMOTION.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_lavapromotion, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                settings.lava_promotion = parse_bool(value).unwrap_or(settings.lava_promotion);
+            }),
+            archive: Some((70, |state| bool_value(state.video.lava_promotion))),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_r_lavapromotion(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let enabled = Self::parse_cvar_bool(name, value)?;
+                self.video.lava_promotion = enabled;
+                self.render_command(RenderCommand::SetLavaPromotion(enabled));
+                self.mark_config_dirty();
+                self.publish_ui();
+                Ok(())
+            }
+        }]
+    }
+
     APP_R_RELIGHTMAP {
         runtime: CvarDef::new("r_relightMap", "", "0|1|2|3", "0 Off: authored illumination. 1 Baked: existing cached relighting and saved nearby world shadows. 2 Realtime additive: live Sky world lighting and world CSM over the authored lightmap. 3 Fully realtime: the authored lightmap is ignored; flat ambient (r_bakedIndirectScale) plus live sun/moon CSM and map lights. Sun and moon positions are on Sky; r_sunOverride is a legacy alias.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app| CvarValue::String(app.video.active_relighting_mode().to_string()),
@@ -6326,7 +6349,7 @@ app_cvars! {
     }
 
     APP_R_SHOWTRIS {
-        runtime: CvarDef::new("r_showtris", "", "0..255", "Wireframe category bitmask: 1 map, 2 players, 4 entities, 8 effects, 16 grass, 32 ocean, 64 deformation, 128 river.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_r_showtris(app)), |app, value| App::cvar_set_r_showtris(app, APP_R_SHOWTRIS.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_showtris, None),
+        runtime: CvarDef::new("r_showtris", "", "0..511", "Wireframe category bitmask: 1 map, 2 players, 4 entities, 8 effects, 16 grass, 32 ocean, 64 deformation, 128 river, 256 lava.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_r_showtris(app)), |app, value| App::cvar_set_r_showtris(app, APP_R_SHOWTRIS.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_showtris, None),
         config: CvarBinding {
                 load_video: Some(|settings, _name, value, _context| {
                     if let Ok(mask) = value.trim().parse::<u32>() {

@@ -58,12 +58,12 @@ pub mod coastal;
 pub mod upstream_coast;
 mod lake_noise;
 mod lakes;
-mod lake_wakes;
+pub(crate) mod lake_wakes;
 mod ninja_lake;
 pub use lakes::LakeSettings;
 pub mod sky_extend;
 pub mod volume;
-mod footprint_index;
+pub(crate) mod footprint_index;
 #[cfg(test)]
 #[path = "ocean/footprint_perf_tests.rs"]
 mod footprint_perf_tests;
@@ -2453,8 +2453,13 @@ struct OceanLodSnapshot {
     size: u32,
 }
 
+/// Shared temporal mesh LOD policy; the simulation itself remains independent.
+pub(crate) fn mesh_lod_update_hz(base_hz: f32, level: usize) -> f32 {
+    if level == 0 { base_hz * (2.0 / 3.0) } else { base_hz * 0.5 }
+}
+
 /// Preserve the fractional 32/24 Hz deadlines instead of quantizing to FPS.
-fn ocean_lod_deadline(next: &mut f32, now: f32, hz: f32) -> bool {
+pub(crate) fn ocean_lod_deadline(next: &mut f32, now: f32, hz: f32) -> bool {
     if now + 1e-6 < *next { return false; }
     let period = 1.0 / hz;
     let skipped = ((now - *next) / period).max(0.0).floor() + 1.0;
@@ -3759,7 +3764,7 @@ impl OceanGpu {
         let mut updated_lod = [false;2];
         if self.settings.dynamic_update_rates && completed_cycle {
             for i in 0..2 {
-                let hz=if i==0 { updates*(2.0/3.0) } else { updates*0.5 };
+                let hz=mesh_lod_update_hz(updates, i);
                 if hz <= 0.0 || ocean_lod_deadline(&mut self.lod_due[i],self.elapsed,hz) {
                     let snapshot=&self.lod_snapshots[i];
                     let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {

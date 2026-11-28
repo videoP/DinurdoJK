@@ -90,7 +90,8 @@ impl App {
                     self.menu_emote_sound =
                         Some(crate::cgame::sound_presenter::SoundPresenter::new(
                             assets,
-                            self.audio.steam_audio,
+                            self.audio.mix_khz,
+                            self.audio.may_use_steam(),
                             self.audio.steam_audio_binaural,
                             self.audio.steam_audio_environmental,
                         ))

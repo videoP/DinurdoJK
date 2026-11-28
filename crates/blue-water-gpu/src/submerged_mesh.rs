@@ -202,6 +202,27 @@ pub fn submerged_indices(
     indices
 }
 
+/// World position of an upstream lattice index with the full outer-row seam
+/// collapse. Shared by CPU-clipped finite material meshes and the seam tests.
+/// Coordinates use the same units as `Clipmap::frames`; no wave displacement.
+pub fn snapped_vertex_position(clipmap: Clipmap, frames: &[[f32; 4]; 10], vertex: u32) -> [f32; 2] {
+    let segments = clipmap.segments as i32;
+    let side = clipmap.segments + 1;
+    let level = (vertex / (side * side)) as usize;
+    let local = vertex % (side * side);
+    let x = (local % side) as i32 - segments / 2;
+    let y = (local / side) as i32 - segments / 2;
+    let frame = frames[level];
+    let inner = level > 0 && x.abs().max(y.abs()) <= segments / 4;
+    let centre = if inner { frames[level - 1] } else { frame };
+    let cell = frame[2];
+    let mut index = [x as f32 + (centre[0] - frame[0]) / cell, y as f32 + (centre[1] - frame[1]) / cell];
+    if x.abs().max(y.abs()) == segments / 2 {
+        index = index.map(|v| v - v.rem_euclid(2.0));
+    }
+    [0, 1].map(|axis| frame[axis] + index[axis] * cell)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,22 +231,7 @@ mod tests {
     /// The shader's placement with its full outer-row geomorph, and no partial
     /// morph: a test eye at a frame centre keeps sparse blocks clear of it.
     fn placed(clipmap: Clipmap, frames: &[[f32; 4]; 10], vertex: u32) -> [i64; 2] {
-        let segments = clipmap.segments as i32;
-        let side = clipmap.segments + 1;
-        let level = (vertex / (side * side)) as usize;
-        let local = vertex % (side * side);
-        let x = (local % side) as i32 - segments / 2;
-        let y = (local / side) as i32 - segments / 2;
-        let frame = frames[level];
-        let inner = level > 0 && x.abs().max(y.abs()) <= segments / 4;
-        let centre = if inner { frames[level - 1] } else { frame };
-        let cell = frame[2];
-        let mut index = [x as f32 + (centre[0] - frame[0]) / cell, y as f32 + (centre[1] - frame[1]) / cell];
-        if x.abs().max(y.abs()) == segments / 2 {
-            index = index.map(|v| v - v.rem_euclid(2.0));
-        }
-        // Exact in quarter-metre units for these power-of-two cells.
-        [0, 1].map(|axis| ((frame[axis] + index[axis] * cell) * 4.0).round() as i64)
+        snapped_vertex_position(clipmap, frames, vertex).map(|v| (v * 4.0).round() as i64)
     }
 
     fn check_watertight(clipmap: Clipmap, frames: &[[f32; 4]; 10], first: usize, outer: usize, indices: &[u32]) {

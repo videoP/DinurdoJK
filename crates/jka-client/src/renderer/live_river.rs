@@ -118,7 +118,7 @@ impl super::Renderer {
         Ok(NinjaInputTextures { images })
     }
 
-    fn ninja_asset_path(&self) -> Result<super::AssetSearchPath, String> {
+    pub(in crate::renderer) fn ninja_asset_path(&self) -> Result<super::AssetSearchPath, String> {
         super::AssetSearchPath::open_game(&self.base, self.detail_texture_game.as_deref())
             .map_err(|error| error.to_string())
     }
@@ -983,8 +983,14 @@ impl super::Renderer {
         {
             let (interaction, strength) = self.river_interaction;
             let enabled = interaction || jka_river::river_ninja::actor_capture_requested();
+            // Weapon ripples (japro sailing route) push the river as bodies too,
+            // after the players: the solver stamps a body only where its own
+            // water surface lies inside the box.
+            let impacts = self.river_ninja_entities.as_deref().map(Vec::as_slice).unwrap_or(&[]).iter()
+                .filter(|a| matches!(a.kind, jka_river::river_ninja::ActorKind::Impact | jka_river::river_ninja::ActorKind::ImpactProbe))
+                .map(|a| crate::river_runtime::MapBody { mins: a.mins_map, maxs: a.maxs_map, velocity: a.velocity_map_s.unwrap_or([0.0; 3]) });
             let bodies: Vec<crate::river_runtime::MapBody> = if enabled {
-                self.river_actors.iter().map(river_body).collect()
+                self.river_actors.iter().map(river_body).chain(impacts).collect()
             } else {
                 Vec::new()
             };

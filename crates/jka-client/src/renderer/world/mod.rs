@@ -5,6 +5,7 @@ pub(in crate::renderer) mod deferred_bundles;
 pub(in crate::renderer) mod draw;
 pub(in crate::renderer) mod geometry;
 pub(in crate::renderer) mod patch_lod;
+pub(in crate::renderer) mod vanilla_wake;
 pub(in crate::renderer) mod bsp_model_lod;
 pub(in crate::renderer) mod inline_models;
 pub(in crate::renderer) mod inline_transform;

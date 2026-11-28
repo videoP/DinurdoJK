@@ -18,8 +18,8 @@ pub(in crate::ui) fn build_game_timer(out: &mut Vec<UiVertex>, ui: &UiSnapshot, 
     // exposed: cg_drawTimer is just the classic M:SS readout here.
     let scale = 1.55;
     let glyph_w = 6.0 * scale;
-    // Stable origin for the classic M:SS / MM:SS game timer.
-    let x = (w as f32 - 12.0 - 6.0 * glyph_w).max(12.0);
+    // Share the simple FPS readout's right edge for every timer length.
+    let x = (w as f32 - 12.0 - label.chars().count() as f32 * glyph_w).max(12.0);
     let y = if ui.video.draw_fps == 1 { 34.0 } else { 12.0 };
     text(
         out,
@@ -82,6 +82,13 @@ pub(in crate::ui) fn build_enemy_info(out: &mut Vec<UiVertex>, ui: &UiSnapshot, 
     let ratio = crate::lagometer::width_ratio_coef(w, h);
     let sx = (w as f32 / 640.0) * ratio;
     let icon = crate::ui::enemy_info_icon_rect(ui.video.draw_fps, ui.game_timer.is_some(), w, h);
+    // This tagged quad is replaced by native-resolution authored shader stages
+    // at this exact position in the transient HUD stream. draw_placed applies
+    // the same editor transform to the icon and its labels.
+    if !enemy.icon_paths.is_empty() {
+        crate::ui::textured_rect_with_source(out, icon.x, icon.y, icon.width, icon.height,
+            [0.0, 0.0], [1.0, 1.0], [1.0; 4], crate::ui::ENEMY_INFO_SHADER_SOURCE, w, h);
+    }
     let mut y = icon.y + icon.height;
     let paint_right = |out: &mut Vec<UiVertex>, label: &str, ypos: f32| {
         if let Some(font) = ui.enemy_info_font.as_deref() {

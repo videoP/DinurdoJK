@@ -477,6 +477,8 @@ pub(in crate::renderer) fn instantiate_portal_draw_plans(
         let owner = members.first().and_then(|&i| full_batches.get(i)).and_then(|b| b.river_owner);
         batch.river_owner = owner.filter(|&id| members.iter().all(|&i| full_batches.get(i).is_some_and(|b| b.river_owner == Some(id))));
         batch.river_replaced = false;
+        batch.lava_owned = !members.is_empty() && members.iter().all(|&i| full_batches.get(i).is_some_and(|b| b.lava_owned));
+        batch.slime_owned = !members.is_empty() && members.iter().all(|&i| full_batches.get(i).is_some_and(|b| b.slime_owned));
         batch.compact_group = None;
         batch.bounds_min = variant.bounds_min;
         batch.bounds_max = variant.bounds_max;

@@ -64,6 +64,92 @@ CvarDef::new("r_ninjaFireHeatHaze", "0", "0|1", "Heat haze: the scene behind Nin
     crate::ninja_fire_debug::set_heat_haze(enabled);
     Ok(())
 }),
+CvarDef::new("r_slimePromotion", "0", "0|1", "Promote authored slime top sheets to autonomously bubbling Ninja acid. Requires the existing lava texture assets and private Ninja provider. Collision and contents unchanged. Session only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::renderer::slime_enabled()), |_app, value| {
+    let CvarValue::Bool(enabled) = value else { unreachable!() };
+    crate::renderer::set_slime_enabled(enabled);
+    Ok(())
+}),
+CvarDef::new("r_slimeBubbles", "1", "0..1", "Acid bubble and upwell amplitude (0 disables local boiling; autonomous tile keeps moving). Session only.", CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Float(crate::renderer::slime_bubbles()), |_app, value| {
+    let CvarValue::Float(v) = value else { unreachable!() };
+    crate::renderer::set_slime_bubbles(v);
+    Ok(())
+}),
+CvarDef::new("r_slimeEmission", "0.35", "0..1", "Acid emissive gain (not a dynamic light). Session only.", CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Float(crate::renderer::slime_emission()), |_app, value| {
+    let CvarValue::Float(v) = value else { unreachable!() };
+    crate::renderer::set_slime_emission(v);
+    Ok(())
+}),
+CvarDef::new("r_slimeSourceHints", "1", "0|1", "Acid takes each slime shader's authored source hue (most saturated colour stage), keeping r_slimeColor's brightness. 0 uses r_slimeColor on every pool. Session only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::renderer::slime_source_hints()), |_app, value| {
+    let CvarValue::Bool(enabled) = value else { unreachable!() };
+    crate::renderer::set_slime_source_hints(enabled);
+    Ok(())
+}),
+CvarDef::new("r_slimeColor", "0.34 0.66 0.03", "r g b (0..1)", "Acid bright chemical colour; the dark mix is derived from it. With r_slimeSourceHints 1 only its brightness is used on pools whose shader has a colour cue. The original first-pass colour was 0.48 0.92 0.035. Session only.", CvarType::String, CvarFlags::NONE, LatchScope::None, |_app| { let c = crate::renderer::slime_color(); CvarValue::String(format!("{} {} {}", c[0], c[1], c[2])) }, |app, value| set_slime_color_text(app, "r_slimeColor", &value.to_string())).with_text_setter(set_slime_color_text, None),
+CvarDef::new("r_lavaClipmap", "1", "0|1", "Native Blue Water lava/slime clipmap: 1 retains full near mesh density and doubles cell spacing per distant ring; 0 uses the original full mesh everywhere. Session only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::renderer::lava_clipmap_enabled()), |_app, value| {
+    let CvarValue::Bool(enabled) = value else { unreachable!() };
+    crate::renderer::set_lava_clipmap_enabled(enabled);
+    Ok(())
+}),
+CvarDef::new("r_lavaDynamicUpdates", "0", "0|1", "Ocean-style dynamic mesh LOD rates: near lava/slime uses the live tile, distant WPO uses half/quarter-resolution snapshots at 32/24 Hz. The fluid solver and fragment shading remain live. Requires r_lavaClipmap. Session only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::renderer::lava_dynamic_updates()), |_app, value| {
+    let CvarValue::Bool(enabled) = value else { unreachable!() };
+    crate::renderer::set_lava_dynamic_updates(enabled);
+    Ok(())
+}),
+CvarDef::new("r_lavaUpwelling", "0", "0..1", "Localized procedural lava upwelling amplitude on promoted lava (r_lavaPromotion): 0 off, 1 full. Session only.", CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Float(crate::renderer::lava_upwelling()), |_app, value| {
+    let CvarValue::Float(strength) = value else { unreachable!() };
+    crate::renderer::set_lava_upwelling(strength);
+    Ok(())
+}),
+CvarDef::new("r_lavaBubbles", "1", "0..1", "Localized procedural lava bubbles of varying size (dome, rupture, ragged cooling) on promoted lava: 0 off, 1 full amplitude. Each rupture pops a draining Ninja fire flame (Burning Man 3 field) and, with r_lavaEmbers on, a burst from its own ember vent. Session only.", CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Float(crate::renderer::lava_bubbles()), |_app, value| {
+    let CvarValue::Float(strength) = value else { unreachable!() };
+    crate::renderer::set_lava_bubbles(strength);
+    Ok(())
+}),
+CvarDef::new("r_lavaLights", "1", "0|1|2", "Dynamic lights from promoted lava (r_lavaPromotion; needs dynamic lights on): 0 off, 1 bubble ruptures, their fire pops and upwelling, 2 also up to four area lights over the nearby lava whose colour and strength follow its live molten level (black/red/yellow). Session only.", CvarType::Int { min: 0, max: 2 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(i32::from(crate::renderer::lava_lights_mode())), |_app, value| {
+    let CvarValue::Int(mode) = value else { unreachable!() };
+    crate::renderer::set_lava_lights_mode(mode as u8);
+    Ok(())
+}),
+CvarDef::new("r_lavaLightScale", "1", "0..10", "Intensity multiplier for every r_lavaLights light. Session only.", CvarType::Float { min: 0.0, max: 10.0 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Float(crate::renderer::lava_light_scale()), |_app, value| {
+    let CvarValue::Float(scale) = value else { unreachable!() };
+    crate::renderer::set_lava_light_scale(scale);
+    Ok(())
+}),
+CvarDef::new("r_lavaCrustFlow", "0", "0..1", "Reduce flow-map displacement in crust-like density regions (0 upstream, 1 maximum reduction); material only. Session only.", CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Float(crate::renderer::lava_crust_flow()), |_app, value| {
+    let CvarValue::Float(strength) = value else { unreachable!() };
+    crate::renderer::set_lava_crust_flow(strength);
+    Ok(())
+}),
+CvarDef::new("r_lavaCrustViscosity", "0", "0..1", "Variable-coefficient velocity diffusion in crust-like density regions of the lava tile sim (0 upstream, 1 maximum stable per-tick stencil). Not SI viscosity; changes retained sim state. Session only.", CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Float(crate::renderer::lava_crust_viscosity()), |_app, value| {
+    let CvarValue::Float(strength) = value else { unreachable!() };
+    crate::renderer::set_lava_crust_viscosity(strength);
+    Ok(())
+}),
+CvarDef::new("r_lavaEmbers", "1", "0|1|2|3", "Ninja fire turret embers (glowing streaks and soft dots) and sparks on promoted lava (r_lavaPromotion): 0 off, 1 scattered sparsely over the visible open lava, 2 diagnostic continuous emission from three fixed vents, 3 infrequent bursts from three spouts. Session only.", CvarType::Int { min: 0, max: 3 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(i32::from(crate::renderer::lava_embers_mode())), |_app, value| {
+    let CvarValue::Int(mode) = value else { unreachable!() };
+    crate::renderer::set_lava_embers_mode(mode as u8);
+    Ok(())
+}),
+CvarDef::new("r_hvolTemporal", "1", "0|1", "Temporal accumulation for the Ninja heterogeneous volumes (lava steam, fire and player smoke): 1 reprojects last frame's half-resolution march (3x3 neighbourhood clamp, 0.9 history) and marches at twice the step; 0 marches every frame from scratch (A/B). Ninja fog is unaffected. Session only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::renderer::hvol_temporal_enabled()), |_app, value| {
+    let CvarValue::Bool(enabled) = value else { unreachable!() };
+    crate::renderer::set_hvol_temporal_enabled(enabled);
+    Ok(())
+}),
+CvarDef::new("r_lavaSteam", "1", "0|1", "Fluid Ninja LavaSteam over promoted lava (r_lavaPromotion): glowing volumetric steam driven by the lava tile sim, drawn through the froxel volumetric fog. Session only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::renderer::lava_steam_enabled()), |_app, value| {
+    let CvarValue::Bool(enabled) = value else { unreachable!() };
+    crate::renderer::set_lava_steam_enabled(enabled);
+    Ok(())
+}),
+CvarDef::new("r_lavaWake", "1", "0..2", "Fluid Ninja NinjaLive_PawnTrail on promoted lava (r_lavaPromotion): players' calves wading through lava carve slow, closing glowing furrows (60 m window around the view). 0 off, 1 reduced 800-cell window, 2 authored 1600 cells. Needs cg_waterwake (shared wake joints). Session only.", CvarType::Int { min: 0, max: 2 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(i32::from(crate::renderer::lava_wake_mode())), |_app, value| {
+    let CvarValue::Int(mode) = value else { unreachable!() };
+    crate::renderer::set_lava_wake_mode(mode as u8);
+    Ok(())
+}),
+CvarDef::new("r_lavaWakeNoise", "1", "0|1", "Authored PawnTrail noise on promoted lava while r_lavaWake runs: VeloDirNoise (a small field-wide background velocity) and DensityNoise (texture variation inside painted furrows only). Subtle on lava. 0 leaves only wade/impact disturbance, for A/B. Acid never uses it. Session only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::renderer::lava_wake_noise()), |_app, value| {
+    let CvarValue::Bool(enabled) = value else { unreachable!() };
+    crate::renderer::set_lava_wake_noise(enabled);
+    Ok(())
+}),
 CvarDef::new("r_ninjaFireFlicker", "1", "0|1", "Animate the ninjafireon point light with the existing two-octave smooth flicker curve. 0 restores the authored steady intensity. Session only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::ninja_fire_debug::flicker()), |_app, value| {
     let CvarValue::Bool(enabled) = value else { unreachable!() };
     crate::ninja_fire_debug::set_flicker(enabled);
@@ -131,6 +217,11 @@ CvarDef::new("cg_specCamDebug", "0", "0..20000", "Live spectator-camera jitter l
 CvarDef::new("cg_footstepDebug", "0", "0..3", "JK2 footstep pipeline diagnostics, session only: 0 off; 1 a two-second counter summary (legs-frame advances, due footfalls, ground/cg_footsteps gates, probe misses and SURF_NOSTEPS, queued, submitted to audio, voice pool, replacements); 2 also one rate-limited line per candidate (entity, animation, frames, groundEntityNum, bolt, trace fraction/entity/flags); 3 as 2 with the JK2 ground probe restricted to the world BSP (A/B against the entity-aware CG_Trace). Output goes to the log.", CvarType::Int { min: 0, max: 3 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(crate::cgame::footsteps::debug_level() as i32), |_app, value| {
     let CvarValue::Int(level) = value else { unreachable!() };
     crate::cgame::footsteps::set_debug_level(level as u8);
+    Ok(())
+}),
+CvarDef::new("s_positionalAudioDebug", "0", "0..127", "What the positional-audio engine (s_positionalAudio) does in the level, session only: 0 off, 1 all, or the sum of bits. Steam Audio: 2 each sound (marker, line to the ears, what the walls let through, the way round the corner), 4 the ways round the corners (probe to probe, green clear, red blocked), 8 rays from the listener off the walls in the colour of their material, 16 the panel (passes, echo, paths, slots, doors, levels, the wall under the crosshair), 32 the baked probes, 64 sound particles (rays from the loudest sounds bouncing off the walls: a dot where each lands, bright where that wall is heard from here). EAL / Echofield: 2 each sound (marker, line to the ears, whether it holds an EAL source with the reverb; with EAL its zone and obstruction), 4 the EAL zones near the floor round you (lines where zones meet, each zone's preset name), 16 the panel (zone under the listener, worker, rooms, sources, latency), 64 the Echofield soundscape sources. Off: 2 each sound and 16 the mixer panel. Test with s_steamAudioTest.", CvarType::Int { min: 0, max: 127 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(i32::from(crate::app::positional_audio_debug::debug_level())), |_app, value| {
+    let CvarValue::Int(level) = value else { unreachable!() };
+    crate::app::positional_audio_debug::set_debug_level(level.clamp(0, 127) as u8);
     Ok(())
 }),
 CvarDef::new("cg_remoteSmoothStats", "0", "0|1", "Write 1 to print an immediate remote visual history/jitter/underrun report (modes 1-4), or the native mode-5 status, to the in-game console. Read-back remains 0 (one-shot command cvar).", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(false), |app, value| {
@@ -409,3 +500,8 @@ let CvarValue::Bool(enabled) = value else { unreachable!() };
 Ok(())
 }),
 ];
+
+fn set_slime_color_text(_app: &mut App, name: &str, value: &str) -> Result<(), String> {
+    crate::renderer::set_slime_color(App::parse_cvar_floats::<3>(name, value)?);
+    Ok(())
+}

@@ -1501,6 +1501,26 @@ pub struct AcousticMesh {
     pub materials: Vec<u8>,
     /// Parallel triangle flags for EchoField; Steam Audio ignores these.
     pub acoustic_flags: Vec<u8>,
+    /// Brush models (doors, lifts) appended after the world's triangles, each
+    /// a range of them where the map has the model. Steam Audio instances
+    /// each into its scene and moves it as its entity moves; empty for meshes
+    /// of the world alone.
+    pub submodels: Vec<AcousticSubmodel>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AcousticSubmodel {
+    /// BSP inline model number (entityState modelindex of a SOLID_BMODEL).
+    pub model: u32,
+    pub first: u32,
+    pub count: u32,
+}
+
+impl AcousticMesh {
+    /// Triangles of the world itself: those before the first brush model.
+    pub fn world_triangles(&self) -> usize {
+        self.submodels.first().map_or(self.triangles.len(), |submodel| submodel.first as usize)
+    }
 }
 
 impl AcousticMesh {

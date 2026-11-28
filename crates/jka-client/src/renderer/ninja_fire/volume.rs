@@ -139,6 +139,9 @@ pub(super) struct SmokeDraw {
     target: Option<([u32; 2], hvol::Target)>,
     frame: u32,
     pending: bool,
+    /// Temporal accumulation (r_hvolTemporal) and the view of the pending march.
+    history: hvol::History,
+    pending_view: (Mat4, Vec3),
 }
 
 impl SmokeVolume {
@@ -217,6 +220,8 @@ impl SmokeDraw {
             target: None,
             frame: 0,
             pending: false,
+            history: hvol::History::default(),
+            pending_view: (Mat4::IDENTITY, Vec3::ZERO),
         }
     }
 
@@ -268,22 +273,25 @@ impl SmokeDraw {
             plume_flow: placement.plume_flow,
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
+        if self.target.as_ref().is_none_or(|(size, _)| *size != view.viewport) {
+            self.target = Some((view.viewport, volume.hv.create_target(device, &self.params, view.viewport)));
+            self.history.reset();
+        }
+        let (prev_view_proj, temporal) = self.history.frame_params(view.unjittered_view_proj, view.camera);
         let params = VolumeParams {
             unjittered_inv_view_proj: view.unjittered_view_proj.inverse().to_cols_array_2d(),
-            prev_view_proj: view.unjittered_view_proj.to_cols_array_2d(),
+            prev_view_proj,
             view_proj: view.unjittered_view_proj.to_cols_array_2d(),
             jitter: [[0.0; 4]; 4],
             grid: [0; 4],
             grid_z: [0.0; 4],
             view: view.camera.extend(0.0).to_array(),
             misc: [view.viewport[0] as f32, view.viewport[1] as f32, 0.0, 0.0],
-            frame: [self.frame, hvol::DOWNSAMPLE, 0, 0],
+            frame: [self.frame, hvol::DOWNSAMPLE, temporal[0], temporal[1]],
         };
         self.frame = self.frame.wrapping_add(1);
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
-        if self.target.as_ref().is_none_or(|(size, _)| *size != view.viewport) {
-            self.target = Some((view.viewport, volume.hv.create_target(device, &self.params, view.viewport)));
-        }
+        self.pending_view = (view.unjittered_view_proj, view.camera);
         self.pending = true;
     }
 
@@ -302,6 +310,7 @@ impl SmokeDraw {
         }
         let (Some((_, group)), Some((_, target))) = (&self.group, &self.target) else { return false; };
         volume.hv.encode(device, encoder, &self.params, target, lights, group, depth, scene);
+        self.history.encoded(self.pending_view.0, self.pending_view.1);
         true
     }
 }

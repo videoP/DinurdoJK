@@ -1293,7 +1293,7 @@ commands! {
         }
     }
 
-    cmd_soundinfo ["soundinfo", ] ("soundinfo", "Show active output format, device buffer, voice count and pre-limiter overload diagnostics.", CommandScope::Always) |self, command| {
+    cmd_soundinfo ["soundinfo", ] ("soundinfo", "Show active output format, device buffer, voice count and pre-clip overload diagnostics.", CommandScope::Always) |self, command| {
         let words: Vec<_> = command.split_whitespace().collect();
         match words.as_slice() {
             [_verb] => {
@@ -1305,12 +1305,18 @@ commands! {
                     .or_else(|| self.menu_ambience.info().map(|info| (info, "menu rain (SFX volume)".to_owned())));
                 if let Some((info, source_rates)) = sound_state {
                     self.push_console_line(format!(
-                        "^3AUDIO OUTPUT:^7 {} ch | {} Hz | {} | buffer {}",
+                        "^3AUDIO OUTPUT:^7 {} device ch | {} Hz internal mixer | {} | buffer {}",
                         info.channels, info.sample_rate, info.sample_format, info.buffer_size
                     ));
                     self.push_console_line(format!(
-                        "^3AUDIO MIX:^7 voices {} / {} | loops {} ({} requests) | pre-limit peak {:.3} | overload samples {}",
+                        "^3AUDIO MIX:^7 voices {} / {} | loops {} ({} requests) | pre-clip peak {:.3} | overload samples {}",
                         info.active_voices, info.max_voices, info.active_loops, info.loop_requests, info.peak_before_limiter, info.overload_samples
+                    ));
+                    let timing = jka_audio::audio::take_callback_timing();
+                    self.push_console_line(format!(
+                        "^3AUDIO DEVICE:^7 {} mixes of {:.2} ms since last soundinfo | late {} | longest gap {:.2} ms | slowest mix {:.2} ms{}",
+                        timing.callbacks, timing.period_ms, timing.late, timing.max_gap_ms, timing.max_work_ms,
+                        if timing.late > 0 || timing.max_work_ms > timing.period_ms { " ^1(the device ran short: dropouts)^7" } else { "" }
                     ));
                     self.push_console_line(format!(
                         "^3AUDIO ALLOCATOR:^7 channel replacements {} | full-pool kicks {} (since level/seek reset)",
@@ -1320,7 +1326,7 @@ commands! {
                         self.push_console_line(format!("^3AUDIO LAST KICK:^7 {last}"));
                     }
                     self.push_console_line(format!(
-                        "^3AUDIO SOURCES:^7 {} (each retains its decoded rate; mixer converts to {} Hz output)",
+                        "^3AUDIO SOURCES:^7 {} (each retains its decoded rate; mixer converts to {} Hz internal rate)",
                         source_rates, info.sample_rate
                     ));
                     self.push_console_line(format!(
@@ -1395,7 +1401,7 @@ commands! {
                     }
                     if info.overload_samples > 0 {
                         self.push_console_line(
-                            "^3AUDIO NOTE:^7 the game mix exceeded full scale before the output limiter; this is a likely crackle/clipping source.",
+                            "^3AUDIO NOTE:^7 the game mix exceeded full scale before legacy output saturation; this is a likely crackle/clipping source.",
                         );
                     }
                 } else {

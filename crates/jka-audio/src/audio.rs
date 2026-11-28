@@ -4,6 +4,8 @@ mod underwater;
 use underwater::{DryMusicSource, UnderwaterControl, UnderwaterSource};
 mod eal_scene;
 mod echofield;
+mod positional;
+pub use positional::{eal_map_candidates, map_has_eal, AcousticEngines, EalFallback, PositionalAudio};
 use eal_scene::{EalBus, EalVoiceHandle};
 use std::{
     collections::{HashMap, HashSet},
@@ -30,11 +32,60 @@ use jka_assets::bsp::AcousticMesh;
 use crate::steam_audio::{build_scene_from_acoustic_mesh, jka_to_steam_point, SteamAudioBakeData};
 use crate::eal::EalMap;
 use crate::eal_worker::{EalWorker, WorkerStatus, LATENCY_BLOCKS, BLOCK_FRAMES};
-use rodio::{
-    mixer::{Mixer, MixerSource},
-    source::LimitSettings,
-    Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source,
-};
+mod source;
+use source::Source;
+mod decoder;
+use decoder::PcmDecoder;
+pub use decoder::PcmDecoder as MediaDecoder;
+pub use native_mixer::PreviewOutput;
+mod native_mixer;
+use native_mixer::{DeviceConfig, DeviceOutput, Mixer, MixerSource, Player};
+pub mod steam_room;
+use steam_room::{ListenerAtomics, ReverbBus, RoomFrame, RoomLink, RoomLinkCell, RoomPathSource, SteamReverbSource, SteamRoomRuntime, VoicePath};
+pub use steam_room::{RoomDebug, RoomSegment};
+pub use native_mixer::OfflineOutput;
+pub use native_mixer::{take_callback_timing, CallbackTiming};
+
+/// `s_captureMix`: the final game mix as the device gets it, stereo.
+static MIX_CAPTURING: AtomicBool = AtomicBool::new(false);
+static MIX_CAPTURE: Mutex<Option<(Vec<f32>, usize, u32, std::path::PathBuf)>> = Mutex::new(None);
+
+/// 16-bit stereo PCM WAV of interleaved samples.
+pub(crate) fn write_wav_stereo(path: &std::path::Path, rate: u32, data: &[f32]) -> Result<(), String> {
+    let bytes = (data.len() / 2 * 4) as u32;
+    let mut out = Vec::with_capacity(44 + bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + bytes).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16_u32.to_le_bytes());
+    out.extend_from_slice(&1_u16.to_le_bytes());
+    out.extend_from_slice(&2_u16.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 4).to_le_bytes());
+    out.extend_from_slice(&4_u16.to_le_bytes());
+    out.extend_from_slice(&16_u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&bytes.to_le_bytes());
+    for sample in &data[..data.len() / 2 * 2] {
+        out.extend_from_slice(&((sample.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes());
+    }
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|error| error.to_string())?; }
+    std::fs::write(path, out).map_err(|error| format!("could not write {}: {error}", path.display()))
+}
+
+/// Resolve the archived s_khz choice before opening any game buses.
+/// 0 is DinurdoJK's dual-game extension: TaystJK defaults to 44, JK2MV to 22.
+/// 48 is an explicit modern option; the physical device is independent.
+pub const fn mix_rate_for_khz(khz: u8, jk2: bool) -> u32 {
+    match khz {
+        11 => 11_025,
+        22 => 22_050,
+        44 => 44_100,
+        48 => 48_000,
+        _ if jk2 => 22_050,
+        _ => 44_100,
+    }
+}
 
 const MAX_SOUND_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MUSIC_BYTES: usize = 64 * 1024 * 1024;
@@ -59,29 +110,34 @@ const EAL_ONESHOT_SOURCES: usize = 32;
 // Glide toward each frame's target instead; 10 ms is shorter than a 60 Hz
 // frame, so localisation still follows OpenJK's per-frame spatialization.
 const GAIN_GLIDE_SECONDS: f32 = 0.010;
-// OpenJK cuts stomped/stolen channels mid-waveform. A 4 ms fade is inaudible
-// as a semantic change but removes the step discontinuity of a hard stop.
+// Optional acoustic/enhancement voices retain the anti-click release.
+// Plain legacy channels are stopped immediately instead.
 const STOP_FADE_SECONDS: f32 = 0.004;
 // S_AddLoopSounds merges every loop of one sfx into a single channel. OpenJK
 // and TaystJK take those channels from the one-shot pool; merged loops
 // get their own ceiling here so a hum never steals an event sound mid-play.
 const MAX_LOOP_VOICES: usize = 32;
+/// Loop emitters with a Steam Audio voice of their own (nearest first) when
+/// EAL does not split them; the rest merge per asset as in OpenJK.
+const STEAM_AUDIO_LOOP_EMITTERS: usize = 24;
 // Dedicated dry river budget: never displace a legacy loop or one-shot.
 pub const MAX_RIVER_LOOP_VOICES: usize = 16;
 /// EchoField's CC0 recordings, grouped by hydraulic role (not filename order).
 /// Each loop belongs to exactly one layer: the mixer keys a river voice by
 /// (emitter, qpath), so overlapping layer banks would collapse two voices.
-pub const RIVER_LOOP_BANKS: [&[&str]; 6] = [
+pub const RIVER_LOOP_BANKS: [&[&str]; 7] = [
     // Quiet broad water: small waves (upstream still_01..03).
     &["sound/japro/still/still_01.ogg", "sound/japro/still/still_02.ogg", "sound/japro/still/still_03.ogg"],
     // Gentle current: small streams.
     &["sound/japro/flow/flow_01.ogg", "sound/japro/flow/flow_02.ogg"],
     // Riffles / moderate flow: brooklet.
     &["sound/japro/flow/flow_04.ogg"],
-    // Fast / turbulent current: louder watercourse recordings.
-    &["sound/japro/flow/flow_07.ogg", "sound/japro/flow/flow_08.ogg"],
-    // Drop arrivals: small cascade and the quieter waterfall recordings.
-    &["sound/japro/flow/flow_03.ogg", "sound/japro/flow/flow_05.ogg", "sound/japro/flow/flow_06.ogg"],
+    // Fast but relatively smooth current.
+    &["sound/japro/flow/flow_07.ogg"],
+    // Violent whitewater and crashing falls: both strong recordings.
+    &["sound/japro/flow/flow_03.ogg", "sound/japro/flow/flow_08.ogg"],
+    // Gentle drop arrivals / small cascades, not major waterfalls.
+    &["sound/japro/flow/flow_05.ogg", "sound/japro/flow/flow_06.ogg"],
     // Aeration / eddies: original still_06 and still_07, renumbered in PK3.
     &["sound/japro/still/still_04.ogg", "sound/japro/still/still_05.ogg"],
 ];
@@ -100,6 +156,7 @@ fn is_river_drip(request: &SoundRequest) -> bool {
 }
 const RIVER_LOOP_PREFIX: &str = "\u{1e}river:";
 const CHAN_AUTO: i32 = 0;
+const CHAN_VOICE_GLOBAL: i32 = 12;
 // 256 samples is ~5.3 ms at 48 kHz: short enough for responsive head rotation,
 // while still giving Steam Audio a fixed block size as required by its HRTF DSP.
 const STEAM_AUDIO_HRTF_FRAME_SIZE: u32 = 256;
@@ -116,7 +173,15 @@ const STEAM_AUDIO_DIRECT_CROSSFADE_SECONDS: f32 = 0.010;
 // AudioNimbus retains Steam Audio's historical `num_transmission_rays` field
 // name, but the value is the maximum number of occluding surfaces whose
 // material transmission coefficients are accumulated along the direct path.
-const STEAM_AUDIO_TRANSMISSION_RAYS: u32 = 8;
+const STEAM_AUDIO_TRANSMISSION_RAYS: u32 = 4;
+// Volumetric occlusion: a source is a sphere of this radius (meters), and this
+// many points of it are tested against the listener. Partial occlusion fades
+// a sound round a wall edge instead of switching it.
+const STEAM_AUDIO_OCCLUSION_RADIUS_M: f32 = 0.5;
+const STEAM_AUDIO_OCCLUSION_SAMPLES: u32 = 16;
+// A wall that comes between takes effect over this time constant, so a step
+// behind it is a quick fade, not a cut. A new source takes its first result.
+const STEAM_AUDIO_WALL_SECONDS: f32 = 0.050;
 
 #[derive(Clone, Copy, Debug)]
 pub enum SoundOrigin {
@@ -164,27 +229,67 @@ pub struct Listener {
 #[derive(Clone)]
 pub struct RegisteredSound {
     samples: Arc<[f32]>, // mono SFX, as in the legacy software sound path
-    sample_rate: rodio::SampleRate,
+    sample_rate: source::SampleRate,
+    // WAV/MP3 game assets are eligible for the legacy PCM path. Generated,
+    // compressed modern recordings and explicitly prepared ambience are not.
+    legacy_asset: bool,
+    // One cached rate per registered asset; never locked by the audio callback.
+    legacy_pcm: Arc<Mutex<Option<Arc<LegacyPcm>>>>,
+}
+
+struct LegacyPcm {
+    rate: u32,
+    step: u64,
+    samples: Box<[i16]>,
+}
+impl LegacyPcm {
+    fn source_index(&self, frame: usize, source_len: usize) -> usize {
+        (((frame as u64 * self.step) >> 8) as usize).min(source_len - 1)
+    }
+}
+
+fn legacy_sample_count(samples: usize, source_rate: u32, mix_rate: u32) -> usize {
+    (samples as f32 / (source_rate as f32 / mix_rate as f32)) as usize
+}
+
+fn legacy_paint_sample(pcm: i16, coefficient: u32) -> f32 {
+    ((i64::from(pcm) * i64::from(coefficient)) >> 8) as f32 / 8388608.0
 }
 
 impl RegisteredSound {
+    fn prepare_legacy_pcm(&self, rate: u32) -> Arc<LegacyPcm> {
+        let mut cache = self.legacy_pcm.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pcm) = cache.as_ref().filter(|pcm| pcm.rate == rate) {
+            return Arc::clone(pcm);
+        }
+        let step = (self.sample_rate.get() as f32 / rate as f32 * 256.0) as u64;
+        let count = legacy_sample_count(self.samples.len(), self.sample_rate.get(), rate);
+        let samples = (0..count).map(|frame| {
+            let index = (((frame as u64 * step) >> 8) as usize).min(self.samples.len() - 1);
+            (self.samples[index] * 32768.0).round().clamp(-32768.0, 32767.0) as i16
+        }).collect::<Vec<_>>().into_boxed_slice();
+        let pcm = Arc::new(LegacyPcm { rate, step, samples });
+        *cache = Some(Arc::clone(&pcm));
+        pcm
+    }
+
+    fn cache_cost(&self) -> usize {
+        let extra = if self.legacy_asset {
+            legacy_sample_count(self.samples.len(), self.sample_rate.get(), 48_000).div_ceil(2)
+        } else { 0 };
+        self.samples.len().saturating_add(extra)
+    }
+
     pub(crate) fn from_mono(samples: Vec<f32>, rate: u32) -> Option<Self> {
         if samples.is_empty() { return None; }
-        Some(Self { samples: samples.into(), sample_rate: rodio::SampleRate::new(rate)? })
-    }
-    /// RMS of the decoded mono recording, evaluated once when a river clip
-    /// enters its bank. Keep source PCM shared with the normal SFX cache.
-    pub fn rms(&self) -> f32 {
-        if self.samples.is_empty() { return 0.0; }
-        (self.samples.iter().map(|&sample| f64::from(sample).powi(2)).sum::<f64>()
-            / self.samples.len() as f64).sqrt() as f32
+        Some(Self { samples: samples.into(), sample_rate: source::SampleRate::new(rate)?, legacy_asset: false, legacy_pcm: Default::default() })
     }
     /// Scale to the given absolute peak; silent input is returned unchanged.
     pub(crate) fn normalized(self, peak: f32) -> Self {
         let max = self.samples.iter().fold(0.0f32, |max, sample| max.max(sample.abs()));
         if max <= 0.0 { return self; }
         let scale = peak / max;
-        Self { samples: self.samples.iter().map(|sample| sample * scale).collect(), sample_rate: self.sample_rate }
+        Self { samples: self.samples.iter().map(|sample| sample * scale).collect(), sample_rate: self.sample_rate, legacy_asset: self.legacy_asset, legacy_pcm: Default::default() }
     }
 }
 
@@ -223,6 +328,7 @@ pub struct SoundAssets {
     predecode_errors: HashMap<String, String>,
     failed: HashSet<String>,
     cached_samples: usize,
+    mixer_rate: u32,
     sample_rate_counts: HashMap<u32, usize>,
     emote_usage: HashMap<String, u64>,
     cache_clock: u64,
@@ -252,10 +358,25 @@ impl SoundAssets {
             predecode_errors: HashMap::new(),
             failed: HashSet::new(),
             cached_samples: 0,
+            mixer_rate: 44_100,
             sample_rate_counts: HashMap::new(),
             emote_usage: HashMap::new(),
             cache_clock: 0,
         }
+    }
+
+    /// Registration and decoding workers keep original PCM; prepare the
+    /// selected legacy mix rate on the owner thread before voice admission.
+    pub fn set_mixer_rate(&mut self, rate: u32) {
+        if self.mixer_rate == rate { return; }
+        self.mixer_rate = rate;
+        for sound in self.cache.values() {
+            *sound.legacy_pcm.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    fn prepare_registered(&self, sound: &RegisteredSound) {
+        if sound.legacy_asset { sound.prepare_legacy_pcm(self.mixer_rate); }
     }
 
     /// Long ambience needs MP3 padding removed and a short overlap at its seam.
@@ -276,7 +397,10 @@ impl SoundAssets {
                 self.commit_decode(result)?;
             }
         }
-        if let Some(sound) = self.cache.get(&key) { return Ok(Arc::clone(sound)); }
+        if let Some(sound) = self.cache.get(&key) {
+            self.prepare_registered(sound);
+            return Ok(Arc::clone(sound));
+        }
         if !self.predecode_errors.is_empty() {
             if let Some(error) = self.predecode_errors.remove(&key) {
                 if self.failed.len() < 4096 { self.failed.insert(key); }
@@ -287,8 +411,9 @@ impl SoundAssets {
         let result = self.load(&key);
         match result {
             Ok(sound) => {
+                self.prepare_registered(&sound);
                 let sound = Arc::new(sound);
-                self.cached_samples += sound.samples.len();
+                self.cached_samples += sound.cache_cost();
                 *self.sample_rate_counts.entry(sound.sample_rate.get()).or_insert(0) += 1;
                 self.cache.insert(key, Arc::clone(&sound));
                 Ok(sound)
@@ -325,22 +450,7 @@ impl SoundAssets {
     /// Load an authored EAGLE map, following the usual PK3/loose-file search
     /// priority. Absence is normal (many custom maps have no EAL dataset).
     pub fn read_eal_map(&mut self, map: &str) -> Result<Option<(String, Arc<EalMap>)>, String> {
-        let map = map.replace('\\', "/").to_ascii_lowercase();
-        if map.is_empty() || map.contains("..") ||
-           !map.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.')) {
-            return Err("unsafe EAL map name".into());
-        }
-        let basename = map.rsplit('/').next().unwrap_or(&map);
-        let candidates = [
-            // Retail Jedi Academy PK3 archives store EAGLE data here.
-            format!("eagle/{basename}.eal"),
-            format!("eagle/{map}.eal"),
-            // Also allow mods using the other common conventions.
-            format!("eal/{basename}.eal"),
-            format!("maps/{basename}.eal"),
-            format!("{basename}.eal"),
-        ];
-        for candidate in &candidates {
+        for candidate in &eal_map_candidates(map)? {
             if let Some(asset) = self.assets.read(candidate, 16 * 1024 * 1024).map_err(|e| e.to_string())? {
                 let parsed = EalMap::decode(&asset.bytes)
                     .map_err(|error| format!("{candidate}: {error}"))?;
@@ -463,15 +573,16 @@ impl SoundAssets {
         }
         match result.decoded {
             Ok(sound) => {
-                self.reserve_sound_cache(sound.samples.len())?;
-                if self.cached_samples + sound.samples.len() > MAX_CACHE_SAMPLES {
+                self.reserve_sound_cache(sound.cache_cost())?;
+                if self.cached_samples.saturating_add(sound.cache_cost()) > MAX_CACHE_SAMPLES {
                     if self.failed.len() < 4096 {
                         self.failed.insert(result.key);
                     }
                     return Err("SFX cache limit reached (128 MiB)".into());
                 }
+                self.prepare_registered(&sound);
                 let sound = Arc::new(sound);
-                self.cached_samples += sound.samples.len();
+                self.cached_samples += sound.cache_cost();
                 *self.sample_rate_counts.entry(sound.sample_rate.get()).or_insert(0) += 1;
                 self.cache.insert(result.key, sound);
                 Ok(())
@@ -506,27 +617,46 @@ impl SoundAssets {
         Err(format!("missing sound {qpath}"))
     }
 
+    /// `s_steamAudioTest`: any wav/mp3/ogg/flac in the VFS (loose folders and
+    /// PK3s), read verbatim. Without an extension, `/play`'s `.wav` first and
+    /// then the other formats. Music-size limit; never enters the SFX cache.
+    pub fn read_test_sound(&mut self, qpath: &str) -> Result<Arc<RegisteredSound>, String> {
+        let qpath = qpath.trim_start_matches(['/', '\\']).replace('\\', "/");
+        let has_extension = qpath.rsplit('/').next().is_some_and(|name| name.contains('.'));
+        let candidates = if has_extension {
+            vec![qpath.clone()]
+        } else {
+            ["wav", "mp3", "ogg", "flac"].iter().map(|ext| format!("{qpath}.{ext}")).collect()
+        };
+        for candidate in &candidates {
+            if let Some(asset) = self.assets.read(candidate, MAX_MUSIC_BYTES).map_err(|e| e.to_string())? {
+                return decode_test_sound(asset.bytes);
+            }
+        }
+        Err(format!("not found in the game folders/PK3s: {}", candidates.join(", ")))
+    }
+
     fn load(&mut self, qpath: &str) -> Result<RegisteredSound, String> {
         let bytes = self.load_bytes(qpath)?;
         let sound = decode_asset(qpath, bytes)?;
-        self.reserve_sound_cache(sound.samples.len())?;
-        if self.cached_samples + sound.samples.len() > MAX_CACHE_SAMPLES {
+        self.reserve_sound_cache(sound.cache_cost())?;
+        if self.cached_samples.saturating_add(sound.cache_cost()) > MAX_CACHE_SAMPLES {
             return Err("SFX cache limit reached (128 MiB)".into());
         }
         Ok(sound)
     }
     fn reserve_sound_cache(&mut self, incoming: usize) -> Result<(), String> {
-        let emote_samples: usize = self.emote_usage.keys().filter_map(|key| self.cache.get(key)).map(|s| s.samples.len()).sum();
-        let mut excess = (self.cached_samples + incoming).saturating_sub(MAX_CACHE_SAMPLES)
-            .max((emote_samples + incoming).saturating_sub(MAX_CACHE_SAMPLES / 2));
+        let emote_samples: usize = self.emote_usage.keys().filter_map(|key| self.cache.get(key)).map(|s| s.cache_cost()).sum();
+        let mut excess = (self.cached_samples.saturating_add(incoming)).saturating_sub(MAX_CACHE_SAMPLES)
+            .max((emote_samples.saturating_add(incoming)).saturating_sub(MAX_CACHE_SAMPLES / 2));
         let mut candidates: Vec<_> = self.emote_usage.iter().filter(|(key, _)| self.cache.get(*key).is_some_and(|s| Arc::strong_count(s) == 1))
             .map(|(key, age)| (crate::host::favorite_emote_asset(key), *age, key.clone())).collect();
         candidates.sort_unstable(); // Ordinary emotes age out before favorites.
         for (_, _, key) in candidates {
             if excess == 0 { break; }
             if let Some(sound) = self.cache.remove(&key) {
-                self.cached_samples -= sound.samples.len();
-                excess = excess.saturating_sub(sound.samples.len());
+                self.cached_samples -= sound.cache_cost();
+                excess = excess.saturating_sub(sound.cache_cost());
                 if let Some(count) = self.sample_rate_counts.get_mut(&sound.sample_rate.get()) {
                     *count -= 1;
                     if *count == 0 { self.sample_rate_counts.remove(&sound.sample_rate.get()); }
@@ -534,7 +664,7 @@ impl SoundAssets {
             }
             self.emote_usage.remove(&key);
         }
-        if self.cached_samples + incoming > MAX_CACHE_SAMPLES { return Err("SFX cache limit reached (128 MiB)".into()); }
+        if self.cached_samples.saturating_add(incoming) > MAX_CACHE_SAMPLES { return Err("SFX cache limit reached (128 MiB)".into()); }
         Ok(())
     }
 }
@@ -543,6 +673,7 @@ impl SoundAssets {
 /// once, before they enter the shared PCM cache. This is identical for the
 /// software, Steam Audio and native acoustic playback routes.
 fn prepare_ambient_loop(mut sound: RegisteredSound) -> RegisteredSound {
+    sound.legacy_asset = false;
     let overlap = (sound.sample_rate.get() as usize / 20).min(sound.samples.len() / 4);
     if overlap > 1 {
         let mut samples = sound.samples[overlap..].to_vec();
@@ -558,7 +689,8 @@ fn prepare_ambient_loop(mut sound: RegisteredSound) -> RegisteredSound {
 }
 
 fn decode_asset(qpath: &str, bytes: Vec<u8>) -> Result<RegisteredSound, String> {
-    let sound = decode_sound(bytes)?;
+    let mut sound = decode_sound(bytes)?;
+    if qpath.starts_with("emotes/") { sound.legacy_asset = false; }
     Ok(if is_river_loop_qpath(qpath) { prepare_ambient_loop(sound) } else { sound })
 }
 
@@ -567,36 +699,39 @@ pub(crate) fn decode_sound(bytes: Vec<u8>) -> Result<RegisteredSound, String> {
 }
 
 fn decode_sound_with_gapless(bytes: Vec<u8>, gapless_mp3: bool) -> Result<RegisteredSound, String> {
+    decode_sound_limited(bytes, gapless_mp3, MAX_DECODED_SAMPLES)
+}
+
+fn decode_sound_limited(bytes: Vec<u8>, gapless_mp3: bool, max_samples: usize) -> Result<RegisteredSound, String> {
     if bytes.starts_with(b"fLaC") || bytes.starts_with(b"OggS") { jka_emotes::validate_audio(&bytes)?; }
     let expected_frames = if bytes.starts_with(b"fLaC") || bytes.starts_with(b"OggS") { Some(jka_emotes::audio_frame_count(&bytes)?) } else { None };
-    // Gapless playback (rodio's default) trims the encoder delay/padding a
+    // Gapless playback trims the encoder delay/padding a
     // LAME/Xing header claims. JKA's short voice/SFX clips carry headers whose
     // claimed delay+padding exceeds the clip, so a gapless decode returns zero
     // samples ("empty sound") and every such sound - character voices, force
     // powers, weapon selects - was silent. The original engine (mpg123/minimp3)
     // ignores that trim, so decode the whole stream.
+    // A requested .wav can actually resolve to MP3 in the VFS. Classify
+    // from the loaded bytes, not the requested extension. TaystJK also
+    // passes fully decoded MP3 effects through ResampleSfx; streamed MP3
+    // music/voices are a different path, not emulated by this cache.
+    let wav = bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(&b"WAVE"[..]);
+    let mp3 = bytes.starts_with(b"ID3") || bytes.first() == Some(&0xff)
+        && bytes.get(1).is_some_and(|b| b & 0xe0 == 0xe0);
     let flac = bytes.starts_with(b"fLaC");
     let vorbis = bytes.starts_with(b"OggS");
-    let byte_len = bytes.len() as u64;
-    let builder = Decoder::builder()
-        .with_data(Cursor::new(bytes))
-        .with_byte_len(byte_len)
-        .with_seekable(true)
-        .with_gapless(vorbis || gapless_mp3);
-    let builder = if flac { builder.with_hint("flac") } else if vorbis { builder.with_hint("ogg") } else { builder };
-    let mut decoder = builder
-        .build()
-        .map_err(|e| format!("{e:?}"))?;
+    let hint = if flac { Some("flac") } else if vorbis { Some("ogg") } else if wav { Some("wav") } else if mp3 { Some("mp3") } else { None };
+    let mut decoder = PcmDecoder::open(Cursor::new(bytes), hint, vorbis || gapless_mp3)?;
     let sample_rate = decoder.sample_rate();
     let channels = usize::from(decoder.channels().get());
     if channels > 2 { return Err("SFX must be mono or stereo".into()); }
     let mut samples = Vec::new();
-    while let Some(first) = decoder.next() {
-        let sample = if channels == 2 { (first + decoder.next().unwrap_or(0.0)) * 0.5 } else { first };
+    while let Some(first) = decoder.next_sample()? {
+        let sample = if channels == 2 { (first + decoder.next_sample()?.ok_or("incomplete stereo frame")?) * 0.5 } else { first };
         if !sample.is_finite() { return Err("non-finite sound sample".into()); }
-        if samples.len() == MAX_DECODED_SAMPLES + if vorbis { 8192 } else { 0 } { return Err("decoded SFX size limit".into()); }
+        if samples.len() == max_samples + if vorbis { 8192 } else { 0 } { return Err("decoded SFX size limit".into()); }
         samples.push(sample);
-        if samples.len() > MAX_SOUND_BYTES / 2 + if vorbis { 8192 } else { 0 } {
+        if samples.len() > max_samples.max(MAX_SOUND_BYTES / 2) + if vorbis { 8192 } else { 0 } {
             return Err("decoded sound exceeds sample limit".into());
         }
     }
@@ -609,7 +744,7 @@ fn decode_sound_with_gapless(bytes: Vec<u8>, gapless_mp3: bool) -> Result<Regist
         if samples.len() >= frames && samples.len() - frames <= 8192 { samples.truncate(frames); }
     }
     if expected_frames.is_some_and(|n| n != samples.len() as u64) { return Err(format!("decoded compressed sound length mismatch: expected {expected_frames:?}, got {}", samples.len())); }
-    Ok(RegisteredSound { samples: samples.into(), sample_rate })
+    Ok(RegisteredSound { samples: samples.into(), sample_rate, legacy_asset: wav || mp3, legacy_pcm: Default::default() })
 }
 
 /// Per-frame spatialization targets written by the game thread. The audio
@@ -618,6 +753,7 @@ struct Gains {
     eal_native_mix: AtomicU32,
     eal_owner: AtomicU64,
     target: [AtomicU32; 2],
+    legacy_paint: AtomicU64, // packed left/right integer paint coefficients
     mono_target: AtomicU32,
     eal_track_position: AtomicBool,
     echo_max_distance: AtomicU32,
@@ -636,14 +772,39 @@ struct Gains {
     /// 0 = none, 1 = frequency independent, 2 = frequency dependent.
     environment_transmission_mode: AtomicU32,
     environment_result_valid: AtomicBool,
+    /// Latest baked-path result for this source from the room worker: first
+    /// order ambisonic direction (world space) and 3-band EQ of the way round
+    /// the corners. Valid only while the source is hidden by walls.
+    path_sh: [AtomicU32; 4],
+    path_eq: [AtomicU32; 3],
+    path_valid: AtomicBool,
+    /// The level the path effect gets: the voice's mono level without the
+    /// straight-line distance fade (the path's own length is faded instead).
+    path_level: AtomicU32,
+    /// The sound's own signal right now (peak envelope of what it plays,
+    /// before distance and walls), for the debug view.
+    signal: AtomicU32,
+    /// Slot of reflections of its own the game thread gave this voice (-1: none).
+    room_slot: std::sync::atomic::AtomicI32,
+    /// How much faster the voice reads its sound (doppler), and what the air
+    /// takes of its low/mid/high on its way (physical fades).
+    doppler: AtomicU32,
+    air: [AtomicU32; 3],
+    air_valid: AtomicBool,
+    /// A speaker playing a song (test source): box levelling, air absorption
+    /// always, and `room_wet` times as much of it for the room.
+    room_box: AtomicBool,
+    room_wet: AtomicU32,
     stopping: AtomicBool,
 }
+fn pack_paint(value: [u32; 2]) -> u64 { u64::from(value[0]) | (u64::from(value[1]) << 32) }
 impl Gains {
     fn new(value: [f32; 2]) -> Self {
         Self {
             eal_native_mix: AtomicU32::new(0.0f32.to_bits()),
             eal_owner: AtomicU64::new(0),
             target: value.map(|v| AtomicU32::new(v.to_bits())),
+            legacy_paint: AtomicU64::new(pack_paint(value.map(|v| (v.clamp(0.0, 1.0) * 65536.0) as u32))),
             mono_target: AtomicU32::new(value[0].max(value[1]).to_bits()),
             eal_track_position: AtomicBool::new(false),
             echo_max_distance: AtomicU32::new(1506.0_f32.to_bits()),
@@ -659,6 +820,17 @@ impl Gains {
             environment_transmission: [1.0_f32; 3].map(|v| AtomicU32::new(v.to_bits())),
             environment_transmission_mode: AtomicU32::new(0),
             environment_result_valid: AtomicBool::new(false),
+            path_sh: [0.0_f32; 4].map(|v| AtomicU32::new(v.to_bits())),
+            path_eq: [0.0_f32; 3].map(|v| AtomicU32::new(v.to_bits())),
+            path_valid: AtomicBool::new(false),
+            path_level: AtomicU32::new(0.0_f32.to_bits()),
+            signal: AtomicU32::new(0.0_f32.to_bits()),
+            room_slot: std::sync::atomic::AtomicI32::new(-1),
+            doppler: AtomicU32::new(1.0_f32.to_bits()),
+            air: [1.0_f32; 3].map(|v| AtomicU32::new(v.to_bits())),
+            air_valid: AtomicBool::new(false),
+            room_box: AtomicBool::new(false),
+            room_wet: AtomicU32::new(1.0_f32.to_bits()),
             stopping: AtomicBool::new(false),
         }
     }
@@ -667,6 +839,14 @@ impl Gains {
     }
     fn set(&self, value: [f32; 2]) {
         for (gain, value) in self.target.iter().zip(value) { gain.store(value.to_bits(), Ordering::Relaxed); }
+    }
+    fn set_legacy_paint(&self, channel: [u32; 2], master: f32) {
+        let master = (master.clamp(0.0, 1.0) * 256.0) as u32;
+        self.legacy_paint.store(pack_paint(channel.map(|v| v * master)), Ordering::Release);
+    }
+    fn legacy_paint(&self) -> [u32; 2] {
+        let packed = self.legacy_paint.load(Ordering::Acquire);
+        [packed as u32, (packed >> 32) as u32]
     }
     fn set_hrtf(&self, mono_gain: f32, direction: [f32; 3], spatializable: bool) {
         self.mono_target.store(mono_gain.to_bits(), Ordering::Relaxed);
@@ -714,7 +894,21 @@ impl Gains {
             .store(transmission_mode.min(2), Ordering::Relaxed);
         self.environment_result_valid.store(true, Ordering::Release);
     }
+    fn set_path(&self, sh: [f32; 4], eq: [f32; 3]) {
+        let finite = |value: f32| if value.is_finite() { value } else { 0.0 };
+        for (slot, value) in self.path_sh.iter().zip(sh) { slot.store(finite(value).to_bits(), Ordering::Relaxed); }
+        for (slot, value) in self.path_eq.iter().zip(eq) { slot.store(finite(value).clamp(0.0, 1.0).to_bits(), Ordering::Relaxed); }
+        self.path_valid.store(true, Ordering::Release);
+    }
+    fn clear_path(&self) { self.path_valid.store(false, Ordering::Release); }
+    fn path(&self) -> Option<([f32; 4], [f32; 3])> {
+        self.path_valid.load(Ordering::Acquire).then(|| (
+            std::array::from_fn(|i| f32::from_bits(self.path_sh[i].load(Ordering::Relaxed))),
+            std::array::from_fn(|i| f32::from_bits(self.path_eq[i].load(Ordering::Relaxed))),
+        ))
+    }
     fn reset_environment_result(&self) {
+        self.clear_path();
         self.environment_result_valid.store(false, Ordering::Release);
         self.environment_occlusion.store(1.0_f32.to_bits(), Ordering::Relaxed);
         for slot in &self.environment_transmission {
@@ -738,17 +932,199 @@ impl Gains {
             // OpenJK's established distance/channel attenuation remains the
             // gameplay authority. Steam Audio contributes only wall effects.
             distance_attenuation: None,
-            air_absorption: None,
             directivity: None,
             occlusion: Some(f32::from_bits(
                 self.environment_occlusion.load(Ordering::Relaxed),
             )),
+            air_absorption: ((steam_room::physical() || self.room_box.load(Ordering::Relaxed)) && self.air_valid.load(Ordering::Acquire))
+                .then(|| Equalizer(std::array::from_fn(|i| f32::from_bits(self.air[i].load(Ordering::Relaxed))))),
             transmission,
         })
     }
+    /// Latest published direct result for diagnostics: (occlusion, low/mid/high
+    /// transmission). Transmission is 1 when the simulator returned none.
+    fn environment_debug(&self) -> Option<(f32, [f32; 3])> {
+        if !self.environment_result_valid.load(Ordering::Acquire) {
+            return None;
+        }
+        let mode = self.environment_transmission_mode.load(Ordering::Relaxed);
+        let transmission = std::array::from_fn(|i| {
+            if mode == 0 { 1.0 } else { f32::from_bits(self.environment_transmission[i].load(Ordering::Relaxed)) }
+        });
+        Some((f32::from_bits(self.environment_occlusion.load(Ordering::Relaxed)), transmission))
+    }
 }
 
-// A gain adapter, not a mixer: Rodio supplies mixing, resampling and playback.
+/// The direction a way round the corners arrives from: the first-order terms
+/// of its spherical harmonics are proportional to (y, z, x) in Steam Audio
+/// space (ACN order), turned back into JKA axes.
+fn path_arrival(gains: &Gains) -> Option<([f32; 3], [f32; 3])> {
+    let (sh, eq) = gains.path()?;
+    let steam = [sh[3], sh[1], sh[2]];
+    let length = steam.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if length < 1e-6 { return None; }
+    let steam = steam.map(|v| v / length);
+    Some(([steam[0], -steam[2], steam[1]], eq))
+}
+
+/// Bounds of each brush model where the map has it, from its triangles.
+fn mover_bounds(mesh: &AcousticMesh) -> HashMap<u32, ([f32; 3], [f32; 3])> {
+    let mut out = HashMap::new();
+    for submodel in &mesh.submodels {
+        let (first, count) = (submodel.first as usize, submodel.count as usize);
+        let mut min = [f32::INFINITY; 3];
+        let mut max = [f32::NEG_INFINITY; 3];
+        for triangle in mesh.triangles.get(first..first + count).unwrap_or(&[]) {
+            for &index in triangle {
+                let Some(v) = mesh.vertices.get(index as usize) else { continue };
+                for axis in 0..3 { min[axis] = min[axis].min(v[axis]); max[axis] = max[axis].max(v[axis]); }
+            }
+        }
+        if min[0].is_finite() { out.insert(submodel.model, (min, max)); }
+    }
+    out
+}
+
+/// A place inside the bounds of a brush model goes out of them along the line
+/// to the listener: to where that line leaves them and 0.5 m on, but no
+/// further than halfway to him. Not when the listener is inside them too.
+fn out_of_brushes(origin: [f32; 3], listener: [f32; 3], movers: &[crate::steam_audio::SteamMover], bounds: &HashMap<u32, ([f32; 3], [f32; 3])>) -> [f32; 3] {
+    const RADIUS_UNITS: f32 = STEAM_AUDIO_OCCLUSION_RADIUS_M * crate::steam_audio::JKA_UNITS_PER_METER;
+    let mut out = origin;
+    for mover in movers {
+        let Some(&(min, max)) = bounds.get(&mover.model) else { continue };
+        // Into the model's own space: p_local = R^T (p - origin).
+        let local = |p: [f32; 3]| {
+            let d = [p[0] - mover.origin[0], p[1] - mover.origin[1], p[2] - mover.origin[2]];
+            std::array::from_fn::<f32, 3, _>(|c| mover.axis[c][0] * d[0] + mover.axis[c][1] * d[1] + mover.axis[c][2] * d[2])
+        };
+        let inside = |p: [f32; 3]| (0..3).all(|axis| p[axis] >= min[axis] && p[axis] <= max[axis]);
+        let (from, to) = (local(out), local(listener));
+        if !inside(from) || inside(to) { continue; }
+        let delta = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+        let length = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+        if length < 1e-3 { continue; }
+        let dir = delta.map(|c| c / length);
+        let mut exit = f32::INFINITY;
+        for axis in 0..3 {
+            if dir[axis] > 1e-6 { exit = exit.min((max[axis] - from[axis]) / dir[axis]); }
+            else if dir[axis] < -1e-6 { exit = exit.min((min[axis] - from[axis]) / dir[axis]); }
+        }
+        if !exit.is_finite() { continue; }
+        let step = exit + RADIUS_UNITS.min((length - exit).max(0.0) * 0.5);
+        let world_delta = [listener[0] - out[0], listener[1] - out[1], listener[2] - out[2]];
+        let world_length = (world_delta.iter().map(|c| c * c).sum::<f32>()).sqrt().max(1e-3);
+        out = std::array::from_fn(|axis| out[axis] + world_delta[axis] / world_length * step);
+    }
+    out
+}
+
+/// Reserved entity number of `s_steamAudioTest` sources (real entities are
+/// below MAX_GENTITIES; river drips use u16::MAX).
+pub const STEAM_AUDIO_TEST_ENTITY: u16 = u16::MAX - 1;
+
+/// `AudioDebugVoice::flags`.
+pub const STEAM_AUDIO_DEBUG_LOOP: u8 = 1;
+/// Rendered by the Steam Audio source (HRTF/direct capable).
+pub const STEAM_AUDIO_DEBUG_STEAM: u8 = 2;
+/// HRTF currently has a direction for it.
+pub const STEAM_AUDIO_DEBUG_HRTF: u8 = 4;
+/// Submitted to the direct simulator (has one well-defined position).
+pub const STEAM_AUDIO_DEBUG_DIRECT: u8 = 8;
+/// A merged loop whose emitters have no single position: no occlusion.
+pub const STEAM_AUDIO_DEBUG_MERGED: u8 = 16;
+/// An `s_steamAudioTest` source.
+pub const STEAM_AUDIO_DEBUG_TEST: u8 = 32;
+/// The last room pass found a way round the corners for it.
+pub const STEAM_AUDIO_DEBUG_PATHING: u8 = 64;
+/// It holds a slot of reflections of its own.
+pub const STEAM_AUDIO_DEBUG_OWN: u8 = 128;
+
+#[derive(Clone, Debug)]
+pub struct AudioDebugVoice {
+    /// JKA world position of the emitter.
+    pub origin: [f32; 3],
+    pub name: String,
+    /// Mono level fed to Steam Audio, with the game's distance fade.
+    pub gain: f32,
+    /// What the sound plays right now (peak envelope, 0..1 of full scale),
+    /// before distance and walls.
+    pub signal: f32,
+    /// What the walls leave of it: 1 nothing in the way. None: no result yet.
+    pub occlusion: Option<f32>,
+    /// Of what is hidden, what comes through: low, mid, high.
+    pub transmission: [f32; 3],
+    pub flags: u8,
+    /// Where the way round the corners arrives from, as a JKA direction
+    /// from the listener (from the path's first-order ambisonics), and its
+    /// 3-band level.
+    pub path_arrival: Option<([f32; 3], [f32; 3])>,
+    /// EAL/Echofield source: None none (dry), Some(false) held but still
+    /// pre-rolling (dry), Some(true) rendered by OpenAL Soft with the reverb.
+    pub eal_source: Option<bool>,
+    /// Its EAL stream ID ([`crate::eal_native::EalDebugVoice::id`]); 0 none.
+    pub eal_id: u64,
+}
+
+/// Which engine owns the positional sounds (`s_positionalAudio`, resolved for the level).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AudioDebugEngine {
+    #[default]
+    Off,
+    Steam,
+    /// Authored `.eal` reverb.
+    Eal,
+    /// Reverb from the map's walls.
+    Echofield,
+}
+
+/// One Echofield soundscape source.
+#[derive(Clone, Debug)]
+pub struct AudioDebugSoundscape {
+    pub origin: [f32; 3],
+    pub kind: String,
+    /// Level at the listener (distance fade, panning, volume), 0..1.
+    pub gain: f32,
+    /// The source's own level before distance, 0..1 of full scale.
+    pub source_gain: f32,
+    /// Audible range in JKA units.
+    pub range: f32,
+    pub looping: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AudioDebugSnapshot {
+    pub listener: [f32; 3],
+    pub voices: Vec<AudioDebugVoice>,
+    /// Reflections and paths; None while the room does not run.
+    pub room: Option<steam_room::RoomDebug>,
+    pub room_error: Option<String>,
+    /// Brush models (doors, lifts) in the acoustic scene, and how many the
+    /// game placed this frame.
+    pub movers_total: usize,
+    pub movers_placed: usize,
+    pub engine: AudioDebugEngine,
+    pub soundscape: Vec<AudioDebugSoundscape>,
+    /// What the native EAL/Echofield scene did in its latest block (only
+    /// while `s_positionalAudioDebug` is on).
+    pub eal: Option<Box<crate::eal_native::EalDebug>>,
+    /// Echofield mode: the runtime's room profile and per-source traces.
+    pub echo: Option<Arc<crate::EchoDebug>>,
+}
+
+/// `s_steamAudioTest` decodes up to 10 minutes at 48 kHz (mono f32, ~110 MiB).
+const MAX_TEST_SOUND_SAMPLES: usize = 10 * 60 * 48_000;
+
+/// Decodes a sound for `s_steamAudioTest`: any wav/mp3/ogg/flac the mixer
+/// accepts (mono or stereo, downmixed), song-length.
+pub fn decode_test_sound(bytes: Vec<u8>) -> Result<Arc<RegisteredSound>, String> {
+    let mut sound = decode_sound_limited(bytes, false, MAX_TEST_SOUND_SAMPLES)?;
+    // A test source always takes the float Steam Audio path, never legacy PCM.
+    sound.legacy_asset = false;
+    Ok(Arc::new(sound))
+}
+
+// Gain/DSP adapters consumed by the owned software mixer.
 fn loop_seam_sample(samples: &[f32], index: usize, start: usize, seam: usize) -> f32 {
     let sample = samples[index];
     if seam > 1 && index >= samples.len() - seam {
@@ -756,13 +1132,122 @@ fn loop_seam_sample(samples: &[f32], index: usize, start: usize, seam: usize) ->
         sample + (samples[start] - sample) * (t * t * (3.0 - 2.0 * t))
     } else { sample }
 }
+/// Virtual form of Raven's registration-time ResampleSfx table. The fixed
+/// 8-bit fractional step and truncated output count are the same as TaystJK
+/// and JK2MV; retaining the original PCM avoids a second cache and preserves
+/// sample indices for the optional acoustic worker. MP3 PCM still comes from
+/// the existing decoder, not Raven's MP3 stream implementation.
+/// The live level of a voice for `s_positionalAudioDebug`: the same peak
+/// envelope the Steam Audio source publishes (rises at once, falls ~60 ms a
+/// step of 256 frames), read-only.
+#[derive(Default)]
+struct SignalMeter {
+    peak: f32,
+    frames: u32,
+}
+impl SignalMeter {
+    fn push(&mut self, sample: f32, gains: &Gains) {
+        self.peak = self.peak.max(sample.abs());
+        self.frames += 1;
+        if self.frames >= 256 {
+            let held = f32::from_bits(gains.signal.load(Ordering::Relaxed)) * 0.985;
+            gains.signal.store(self.peak.max(held).to_bits(), Ordering::Relaxed);
+            self.peak = 0.0;
+            self.frames = 0;
+        }
+    }
+}
+
+struct LegacySource {
+    sound: Arc<RegisteredSound>,
+    gains: Arc<Gains>,
+    clock: Arc<AtomicU64>,
+    mix_rate: source::SampleRate,
+    pcm: Arc<LegacyPcm>,
+    cursor: usize,
+    looping: bool,
+    started: bool,
+    right: Option<f32>,
+    native_dry: f32,
+    dry_glide: f32,
+    signal: SignalMeter,
+    /// Frames of silence before it starts (sound travel, physical fades).
+    delay: usize,
+}
+impl LegacySource {
+    fn new(sound: Arc<RegisteredSound>, gains: Arc<Gains>, mixer: &Mixer, mix_rate: u32, looping: bool) -> Self {
+        let pcm = sound.prepare_legacy_pcm(mix_rate);
+        Self {
+            pcm,
+            clock: mixer.clock(),
+            mix_rate: source::SampleRate::new(mix_rate).unwrap(),
+            sound, gains, cursor: 0, looping, started: false, right: None,
+            native_dry: 1.0, dry_glide: 1.0 - (-1.0 / (GAIN_GLIDE_SECONDS * mix_rate as f32)).exp(),
+            signal: SignalMeter::default(),
+            delay: 0,
+        }
+    }
+    fn frames(&self) -> usize { self.pcm.samples.len() }
+}
+impl Iterator for LegacySource {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        if let Some(right) = self.right.take() { return Some(right); }
+        if self.frames() == 0 { return None; }
+        if self.delay > 0 {
+            if self.gains.stopping.load(Ordering::Acquire) { return None; }
+            self.delay -= 1;
+            self.right = Some(0.0);
+            return Some(0.0);
+        }
+        if !self.started {
+            self.started = true;
+            if self.looping { self.cursor = (self.clock.load(Ordering::Acquire) % self.frames() as u64) as usize; }
+        }
+        if self.gains.stopping.load(Ordering::Acquire) { return None; }
+        if self.cursor >= self.frames() {
+            if !self.looping { return None; }
+            self.cursor %= self.frames();
+        }
+        let pcm = self.pcm.samples[self.cursor];
+        self.signal.push(pcm as f32 / 32768.0, &self.gains);
+        if self.gains.eal_track_position.load(Ordering::Relaxed) {
+            let index = self.pcm.source_index(self.cursor, self.sound.samples.len());
+            self.gains.eal_position.store((index as f64).to_bits(), Ordering::Release);
+        }
+        self.cursor += 1;
+        let dry = 1.0 - f32::from_bits(self.gains.eal_native_mix.load(Ordering::Acquire));
+        self.native_dry += (dry - self.native_dry) * self.dry_glide;
+        let [left, right] = self.gains.legacy_paint().map(|coefficient| {
+            legacy_paint_sample(pcm, coefficient) * self.native_dry
+        });
+        self.right = Some(right);
+        Some(left)
+    }
+}
+impl Source for LegacySource {
+    fn current_span_len(&self) -> Option<usize> { None }
+    fn channels(&self) -> source::ChannelCount { std::num::NonZero::new(2).unwrap() }
+    fn sample_rate(&self) -> source::SampleRate { self.mix_rate }
+    fn total_duration(&self) -> Option<Duration> {
+        (!self.looping).then(|| Duration::from_secs_f64((self.frames() + self.delay) as f64 / self.mix_rate.get() as f64))
+    }
+}
+
 // Its callback only reads immutable PCM and atomics, never VFS or CGame state.
 struct StereoSource {
     native_dry: f32,
     sound: Arc<RegisteredSound>,
     gains: Arc<Gains>,
+    low_pass_alpha: f32,
+    low_pass_state: [f32; 2],
+    duration_frames: Option<usize>,
+    frames_emitted: usize,
+    delay_samples_total: usize,
+    delay_samples_remaining: usize,
     cursor: usize,
     current: [f32; 2],
+    signal: SignalMeter,
     glide: f32,
     fade: f32,
     fade_step: f32,
@@ -776,7 +1261,14 @@ impl StereoSource {
         let rate = sound.sample_rate.get() as f32;
         Self {
             native_dry: 1.0,
+            low_pass_alpha: 1.0,
+            low_pass_state: [0.0; 2],
+            duration_frames: None,
+            frames_emitted: 0,
+            delay_samples_total: 0,
+            delay_samples_remaining: 0,
             current: gains.get(), // start at the spatialized level, no fade-in
+            signal: SignalMeter::default(),
             glide: 1.0 - (-1.0 / (GAIN_GLIDE_SECONDS * rate)).exp(),
             fade: 1.0,
             fade_step: 1.0 / (STOP_FADE_SECONDS * rate).max(1.0),
@@ -800,12 +1292,44 @@ impl StereoSource {
         source.cursor = (start_frame % source.sound.samples.len()) * 2;
         source
     }
+
+    /// Apply a per-channel one-pole low-pass for EchoField's dry ambience.
+    /// Normal game sounds keep the unity coefficient and remain unchanged.
+    fn low_pass(mut self, cutoff_hz: u32) -> Self {
+        let rate = self.sound.sample_rate.get() as f32;
+        let cutoff = (cutoff_hz as f32).clamp(1.0, (rate * 0.49).max(1.0));
+        self.low_pass_alpha = 1.0 - (-std::f32::consts::TAU * cutoff / rate).exp();
+        self
+    }
+
+    /// Stop after at most `duration`, retaining complete stereo frames.
+    fn take_duration(mut self, duration: Duration) -> Self {
+        let rate = self.sound.sample_rate.get() as f64;
+        self.duration_frames = Some((duration.as_secs_f64() * rate) as usize);
+        self
+    }
+
+    /// Emit silence before playback without advancing the source cursor.
+    fn delay(mut self, duration: Duration) -> Self {
+        let samples = duration.as_secs_f64() * self.sound.sample_rate.get() as f64 * 2.0;
+        self.delay_samples_total = samples.min(usize::MAX as f64) as usize;
+        self.delay_samples_remaining = self.delay_samples_total;
+        self
+    }
 }
 impl Iterator for StereoSource {
     type Item = f32;
     fn next(&mut self) -> Option<f32> {
+        if self.delay_samples_remaining > 0 {
+            self.delay_samples_remaining -= 1;
+            return Some(0.0);
+        }
         if self.finished { return None; }
         if self.cursor % 2 == 0 {
+            if self.duration_frames.is_some_and(|limit| self.frames_emitted >= limit) {
+                self.finished = true;
+                return None;
+            }
             if self.cursor / 2 >= self.sound.samples.len() {
                 if !self.looping {
                     self.finished = true;
@@ -829,12 +1353,16 @@ impl Iterator for StereoSource {
             }
         }
         let sample = loop_seam_sample(&self.sound.samples, self.cursor / 2, self.loop_start, self.seam_frames);
+        let channel = self.cursor % 2;
+        if channel == 0 { self.signal.push(sample, &self.gains); }
+        self.low_pass_state[channel] += self.low_pass_alpha * (sample - self.low_pass_state[channel]);
         if self.cursor % 2 == 0 && self.gains.eal_track_position.load(Ordering::Relaxed) {
             self.gains.eal_position.store((self.cursor as f64 / 2.0).to_bits(), Ordering::Release);
         }
-        let gain = self.current[self.cursor % 2] * self.fade;
+        let gain = self.current[channel] * self.fade;
+        if channel == 1 { self.frames_emitted += 1; }
         self.cursor += 1;
-        Some(sample * gain * self.native_dry)
+        Some(self.low_pass_state[channel] * gain * self.native_dry)
     }
 }
 fn emote_stereo_source(sound: Arc<RegisteredSound>, gains: Arc<Gains>, start: Option<usize>) -> StereoSource {
@@ -849,13 +1377,21 @@ fn emote_stereo_source(sound: Arc<RegisteredSound>, gains: Arc<Gains>, start: Op
 impl Source for StereoSource {
     fn current_span_len(&self) -> Option<usize> {
         let ended = !self.looping && self.cursor / 2 >= self.sound.samples.len();
-        if self.finished || ended { Some(0) } else { None }
+        let duration_ended = self.duration_frames.is_some_and(|limit| self.frames_emitted >= limit);
+        if self.delay_samples_remaining == 0 && (self.finished || ended || duration_ended) { Some(0) } else { None }
     }
-    fn channels(&self) -> rodio::ChannelCount { rodio::nz!(2) }
-    fn sample_rate(&self) -> rodio::SampleRate { self.sound.sample_rate }
+    fn channels(&self) -> source::ChannelCount { std::num::NonZero::new(2).unwrap() }
+    fn sample_rate(&self) -> source::SampleRate { self.sound.sample_rate }
     fn total_duration(&self) -> Option<Duration> {
-        if self.looping { return None; }
-        Some(Duration::from_secs_f64(self.sound.samples.len() as f64 / self.sound.sample_rate.get() as f64))
+        let frames = match (self.looping, self.duration_frames) {
+            (true, None) => return None,
+            (true, Some(limit)) => limit,
+            (false, Some(limit)) => limit.min(self.sound.samples.len()),
+            (false, None) => self.sound.samples.len(),
+        };
+        let playback = frames as f64 / self.sound.sample_rate.get() as f64;
+        let delay = self.delay_samples_total as f64 / (2.0 * self.sound.sample_rate.get() as f64);
+        Some(Duration::from_secs_f64(playback + delay))
     }
 }
 
@@ -907,12 +1443,19 @@ impl SteamAudioSignalRuntime {
 struct EnvironmentalSourceFrame {
     id: u64,
     origin: [f32; 3],
+    channel: i32,
     gains: Arc<Gains>,
+}
+impl EnvironmentalSourceFrame {
+    /// A far sound loses its highs in the air: with physical fades, and a box always.
+    fn air(&self) -> bool { steam_room::physical() || self.gains.room_box.load(Ordering::Relaxed) }
 }
 
 struct EnvironmentalFrame {
     listener: [f32; 3],
     sources: Vec<EnvironmentalSourceFrame>,
+    /// Where the doors, lifts and other brush models are this frame.
+    movers: Arc<[crate::steam_audio::SteamMover]>,
 }
 
 /// Direct occlusion/transmission scene queries are deliberately kept off both
@@ -1001,7 +1544,7 @@ fn run_steam_audio_environment_thread(
     last_micros: &AtomicU64,
 ) -> Result<(), String> {
     let context = SteamAudioContext::default();
-    let (scene, scene_source) = if let Some(bake) = bake.filter(|bake| bake.runtime_validated) {
+    let (mut scene, scene_source) = if let Some(bake) = bake.filter(|bake| bake.runtime_validated) {
         let serialized_scene = SerializedObject::try_with_buffer(&context, bake.scene_bytes.to_vec())
             .map_err(|error| format!("could not wrap baked Steam Audio scene: {error}"))?;
         let scene = Scene::<DefaultRayTracer>::load(&context, &serialized_scene)
@@ -1018,20 +1561,28 @@ fn run_steam_audio_environment_thread(
         frame_size: STEAM_AUDIO_HRTF_FRAME_SIZE,
     };
     let simulation_settings = SimulationSettings::new(&audio_settings).with_direct(
-        DirectSimulationSettings { max_num_occlusion_samples: 1 },
+        DirectSimulationSettings { max_num_occlusion_samples: STEAM_AUDIO_OCCLUSION_SAMPLES },
     );
+    // Doors and lifts: instanced on top of the world, moved every frame, so a
+    // shut door muffles a sound like a wall and an open one lets it through.
+    let mut movers = crate::steam_audio::SteamMovers::build(&context, &mut scene, &mesh)?;
     let mut simulator = Simulator::try_new(&context, &simulation_settings)
         .map_err(|error| format!("could not create direct simulator: {error}"))?;
     simulator.set_scene(&scene);
     simulator.commit();
 
     let mut sources: HashMap<u64, SteamAudioSimulationSource<Direct>> = HashMap::new();
+    // Smoothed (occlusion, low/mid/high transmission) per source; absent = fresh.
+    let mut smoothed: HashMap<u64, (f32, [f32; 3])> = HashMap::new();
+    let mut last_run: Option<Instant> = None;
     ready.store(true, Ordering::Release);
     devprintln!(
         1,
-        "STEAM AUDIO DIRECT SIM: ready from {scene_source}: {} acoustic tris; {} Hz; raycast occlusion + material transmission (up to {} occluding surfaces); {} Hz updates",
+        "STEAM AUDIO DIRECT SIM: ready from {scene_source}: {} acoustic tris; {} Hz; volumetric occlusion ({} samples, {} m) + frequency-dependent transmission (up to {} surfaces); {} Hz updates",
         mesh.triangles.len(),
         sample_rate,
+        STEAM_AUDIO_OCCLUSION_SAMPLES,
+        STEAM_AUDIO_OCCLUSION_RADIUS_M,
         STEAM_AUDIO_TRANSMISSION_RAYS,
         STEAM_AUDIO_DIRECT_HZ,
     );
@@ -1040,6 +1591,8 @@ fn run_steam_audio_environment_thread(
         // If the game thread got ahead while we were tracing, discard stale
         // positions and process only the newest available frame.
         while let Ok(newer) = receiver.try_recv() { frame = newer; }
+        // A change goes into the scene only between runs of this simulator.
+        if movers.update(&mut scene, &frame.movers) { scene.commit(); }
         let started = Instant::now();
         let wanted: HashSet<u64> = frame.sources.iter().map(|source| source.id).collect();
         let stale: Vec<u64> = sources.keys().copied().filter(|id| !wanted.contains(id)).collect();
@@ -1049,6 +1602,7 @@ fn run_steam_audio_environment_thread(
                 simulator.remove_source(&source);
                 membership_changed = true;
             }
+            smoothed.remove(&id);
         }
         for source in &frame.sources {
             if !sources.contains_key(&source.id) {
@@ -1078,8 +1632,15 @@ fn run_steam_audio_environment_thread(
                     ..CoordinateSystem::default()
                 },
                 parameters: SimulationParameters::new().with_direct(
-                    DirectSimulationParameters::new().with_occlusion(
-                        Occlusion::new(OcclusionAlgorithm::Raycast).with_transmission(
+                    if source.air() {
+                        DirectSimulationParameters::new().with_air_absorption(audionimbus::AirAbsorptionModel::default())
+                    } else {
+                        DirectSimulationParameters::new()
+                    }.with_occlusion(
+                        Occlusion::new(OcclusionAlgorithm::Volumetric {
+                            radius: STEAM_AUDIO_OCCLUSION_RADIUS_M,
+                            num_occlusion_samples: STEAM_AUDIO_OCCLUSION_SAMPLES,
+                        }).with_transmission(
                             TransmissionParameters {
                                 num_transmission_rays: STEAM_AUDIO_TRANSMISSION_RAYS,
                             },
@@ -1097,18 +1658,35 @@ fn run_steam_audio_environment_thread(
         }
 
         simulator.run_direct();
+        let elapsed = last_run.map_or(0.0, |at| at.elapsed().as_secs_f32());
+        last_run = Some(started);
+        let wall_step = 1.0 - (-elapsed / STEAM_AUDIO_WALL_SECONDS).exp();
         for source in &frame.sources {
             if !configured_sources.contains(&source.id) { continue; }
             let Some(sim_source) = sources.get(&source.id) else { continue; };
             match sim_source.get_direct_outputs() {
                 Ok(params) => {
                     let occlusion = params.occlusion.unwrap_or(1.0);
-                    let (mode, transmission) = match params.transmission {
-                        Some(Transmission::FrequencyIndependent(values)) => (1, values.0),
-                        Some(Transmission::FrequencyDependent(values)) => (2, values.0),
-                        None => (0, [1.0; 3]),
+                    // The simulator fills the three bands but leaves the type at
+                    // its zero value (frequency independent); apply them per band
+                    // so a wall muffles as well as attenuates.
+                    let transmission = match params.transmission {
+                        Some(Transmission::FrequencyIndependent(values) | Transmission::FrequencyDependent(values)) => values.0,
+                        None => [1.0; 3],
                     };
-                    source.gains.set_environment_result(occlusion, mode, transmission);
+                    match params.air_absorption {
+                        Some(air) => {
+                            for (slot, value) in source.gains.air.iter().zip(air.0) { slot.store(value.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed); }
+                            source.gains.air_valid.store(true, Ordering::Release);
+                        }
+                        None => source.gains.air_valid.store(false, Ordering::Release),
+                    }
+                    let state = smoothed.entry(source.id).or_insert((occlusion, transmission));
+                    state.0 += (occlusion - state.0) * wall_step;
+                    for band in 0..3 {
+                        state.1[band] += (transmission[band] - state.1[band]) * wall_step;
+                    }
+                    source.gains.set_environment_result(state.0, 2, state.1);
                 }
                 Err(error) => {
                     source.gains.reset_environment_result();
@@ -1133,6 +1711,10 @@ fn run_steam_audio_environment_thread(
 /// reload or a voice rebuild.
 struct SteamAudioSource {
     native_dry: f32,
+    legacy_pcm: Option<Arc<LegacyPcm>>,
+    legacy_cursor: usize,
+    legacy_block_start: usize,
+    legacy_clock: Option<Arc<AtomicU64>>,
     sound: Arc<RegisteredSound>,
     gains: Arc<Gains>,
     runtime: Arc<SteamAudioSignalRuntime>,
@@ -1141,7 +1723,7 @@ struct SteamAudioSource {
     binaural_enabled: Arc<AtomicBool>,
     hrtf_interpolation: Arc<AtomicU8>,
     environmental_enabled: Arc<AtomicBool>,
-    output_rate: rodio::SampleRate,
+    output_rate: source::SampleRate,
     source_position: f64,
     current_stereo: [f32; 2],
     current_mono: f32,
@@ -1169,6 +1751,24 @@ struct SteamAudioSource {
     deinterleaved: Vec<f32>,
     output: Vec<f32>,
     output_cursor: usize,
+    output_valid: usize,
+    /// The room (reverb send, way round the corners), when it runs; taken
+    /// from `room_cell` each block, so a restarted room is followed.
+    room: Option<Arc<RoomLink>>,
+    room_cell: Option<Arc<RoomLinkCell>>,
+    path: Option<VoicePath>,
+    bus_pos: Option<u64>,
+    send: Vec<f32>,
+    /// Reflections of its own: the share of the voice that goes to its slot
+    /// instead of the room of the listener, and that block.
+    own_mix: f32,
+    own: Vec<f32>,
+    /// The thump of an explosion.
+    shock: Option<steam_room::Shock>,
+    /// Frames of silence before a sound that starts is heard (physical fades:
+    /// the time it takes to get here).
+    delay: usize,
+    doppler: f64,
 }
 
 fn crossfade_direct_sample(dry: f32, wet: f32, mix: &mut f32, target: f32, step: f32) -> f32 {
@@ -1191,7 +1791,7 @@ impl SteamAudioSource {
         binaural_enabled: Arc<AtomicBool>,
         hrtf_interpolation: Arc<AtomicU8>,
         environmental_enabled: Arc<AtomicBool>,
-        output_rate: rodio::SampleRate,
+        output_rate: source::SampleRate,
     ) -> Result<Self, String> {
         let binaural_effect = runtime.new_binaural_effect()?;
         let direct_effect = runtime.new_direct_effect()?;
@@ -1200,6 +1800,10 @@ impl SteamAudioSource {
         let rate = output_rate.get() as f32;
         Ok(Self {
             native_dry: 1.0,
+            legacy_pcm: None,
+            legacy_cursor: 0,
+            legacy_block_start: 0,
+            legacy_clock: None,
             current_stereo: gains.get(),
             current_mono: mono,
             glide: 1.0 - (-1.0 / (GAIN_GLIDE_SECONDS * rate)).exp(),
@@ -1226,6 +1830,17 @@ impl SteamAudioSource {
             deinterleaved: vec![0.0; frame_size * 2],
             output: vec![0.0; frame_size * 2],
             output_cursor: frame_size * 2,
+            output_valid: frame_size * 2,
+            room: None,
+            room_cell: None,
+            path: None,
+            bus_pos: None,
+            send: vec![0.0; frame_size],
+            own_mix: 0.0,
+            own: vec![0.0; frame_size],
+            shock: None,
+            delay: 0,
+            doppler: 1.0,
             sound,
             gains,
             runtime,
@@ -1246,7 +1861,7 @@ impl SteamAudioSource {
         binaural_enabled: Arc<AtomicBool>,
         hrtf_interpolation: Arc<AtomicU8>,
         environmental_enabled: Arc<AtomicBool>,
-        output_rate: rodio::SampleRate,
+        output_rate: source::SampleRate,
         start_frame: usize,
     ) -> Result<Self, String> {
         let mut source = Self::new(
@@ -1265,7 +1880,58 @@ impl SteamAudioSource {
         Ok(source)
     }
 
+    /// Sends into the room's reverb and renders the hidden part of the voice
+    /// round the corners.
+    fn attach_room(&mut self, cell: Arc<RoomLinkCell>) {
+        if let Some(hrtf) = self.runtime.hrtf.as_ref() {
+            match VoicePath::try_new(&self.runtime.context, &self.runtime.settings, hrtf) {
+                Ok(path) => self.path = Some(path),
+                Err(error) => eprintln!("STEAM AUDIO PATH EFFECT: {error}"),
+            }
+        }
+        self.room = cell.current().flatten();
+        self.room_cell = Some(cell);
+    }
+
+    /// Follows the room that runs now; a new one starts this voice's send and
+    /// way round the corners afresh.
+    fn follow_room(&mut self) {
+        let Some(current) = self.room_cell.as_ref().and_then(|cell| cell.current()) else { return };
+        let same = match (&self.room, &current) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if same { return; }
+        self.room = current;
+        self.bus_pos = None;
+        self.own_mix = 0.0;
+        if let Some(path) = self.path.as_mut() { path.reset(); }
+    }
+
+    /// An explosion gets its lows once more, to both ears alike.
+    fn enable_shock(&mut self, qpath: &str) {
+        if steam_room::is_shock_sound(qpath) { self.shock = Some(steam_room::Shock::new(self.output_rate.get())); }
+    }
+
+    fn use_legacy_pcm(&mut self, mixer: &Mixer) {
+        self.legacy_pcm = Some(self.sound.prepare_legacy_pcm(self.output_rate.get()));
+        if self.looping { self.legacy_clock = Some(mixer.clock()); }
+    }
+
     fn next_source_sample(&mut self) -> Option<f32> {
+        if self.delay > 0 {
+            self.delay -= 1;
+            return Some(0.0);
+        }
+        if let Some(pcm) = &self.legacy_pcm {
+            let count = pcm.samples.len();
+            if count == 0 { return None; }
+            if self.legacy_cursor >= count && !self.looping { return None; }
+            let sample = pcm.samples[self.legacy_cursor % count];
+            self.legacy_cursor += 1;
+            return Some(f32::from(sample) / 32768.0);
+        }
         if self.sound.samples.is_empty() { return None; }
         let len = self.sound.samples.len();
         if !self.looping && self.source_position >= len as f64 { return None; }
@@ -1276,7 +1942,7 @@ impl SteamAudioSource {
         let a = loop_seam_sample(&self.sound.samples, i0.min(len - 1), self.loop_start, self.seam_frames);
         let b = loop_seam_sample(&self.sound.samples, i1.min(len - 1), self.loop_start, self.seam_frames);
         let sample = a + (b - a) * frac;
-        self.source_position += self.sound.sample_rate.get() as f64 / self.output_rate.get() as f64;
+        self.source_position += self.sound.sample_rate.get() as f64 / self.output_rate.get() as f64 * self.doppler;
         Some(sample)
     }
 
@@ -1305,6 +1971,7 @@ impl SteamAudioSource {
             self.output[i * 2 + 1] = self.deinterleaved[n + i];
         }
         self.output_cursor = 0;
+        self.output_valid = self.output.len();
         self.finish_after_block = state == AudioEffectState::TailComplete;
         true
     }
@@ -1321,9 +1988,13 @@ impl SteamAudioSource {
             return false;
         }
 
+        self.follow_room();
         self.input.fill(0.0);
         self.direct.fill(0.0);
         self.output.fill(0.0);
+        // The doppler is read with the sound, before every effect, so what
+        // the voice sends to the room stays on the mixer's time.
+        self.doppler = f64::from(f32::from_bits(self.gains.doppler.load(Ordering::Relaxed))).clamp(0.5, 2.0);
         let (target_mono, direction, spatializable) = self.gains.hrtf();
         let direction_length = direction.iter().map(|value| value * value).sum::<f32>().sqrt();
         let direction = if direction_length > 0.0001 {
@@ -1332,6 +2003,12 @@ impl SteamAudioSource {
             [0.0, 0.0, -1.0]
         };
         let target_stereo = self.gains.get();
+        let legacy_paint = self.legacy_pcm.as_ref().map(|_| self.gains.legacy_paint());
+        if let Some(clock) = self.legacy_clock.take() {
+            let count = self.legacy_pcm.as_ref().map_or(0, |pcm| pcm.samples.len());
+            if count > 0 { self.legacy_cursor = (clock.load(Ordering::Acquire) % count as u64) as usize; }
+        }
+        self.legacy_block_start = self.legacy_cursor;
 
         for i in 0..self.input.len() {
             for (current, target) in self.current_stereo.iter_mut().zip(target_stereo) {
@@ -1351,10 +2028,15 @@ impl SteamAudioSource {
                 0.0
             };
             self.input[i] = sample * self.fade;
-            self.left_gain[i] = self.current_stereo[0];
-            self.right_gain[i] = self.current_stereo[1];
+            let stereo = legacy_paint.map_or(self.current_stereo, |paint| paint.map(|v| v as f32 / 65536.0));
+            self.left_gain[i] = stereo[0];
+            self.right_gain[i] = stereo[1];
             self.mono_gain[i] = self.current_mono;
         }
+        // Peak envelope of the signal: rises at once, falls ~60 ms a step.
+        let peak = self.input.iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        let held = f32::from_bits(self.gains.signal.load(Ordering::Relaxed)) * 0.985;
+        self.gains.signal.store(peak.max(held).to_bits(), Ordering::Relaxed);
 
         let environment_params = if self.environmental_enabled.load(Ordering::Relaxed) && spatializable {
             self.gains.environment_params()
@@ -1407,8 +2089,14 @@ impl SteamAudioSource {
         // mono block. Environmental acoustics therefore work even when HRTF is off.
         for i in 0..self.input.len() {
             let processed = self.direct[i];
-            self.output[i * 2] = processed * self.left_gain[i];
-            self.output[i * 2 + 1] = processed * self.right_gain[i];
+            if let Some(paint) = legacy_paint.filter(|_| !should_process_direct) {
+                let pcm = (self.input[i] * 32768.0) as i16;
+                self.output[i * 2] = legacy_paint_sample(pcm, paint[0]);
+                self.output[i * 2 + 1] = legacy_paint_sample(pcm, paint[1]);
+            } else {
+                self.output[i * 2] = processed * self.left_gain[i];
+                self.output[i * 2 + 1] = processed * self.right_gain[i];
+            }
         }
 
         self.last_block_hrtf = false;
@@ -1454,14 +2142,98 @@ impl SteamAudioSource {
                 self.last_block_hrtf = true;
             }
         }
+        if let Some(shock) = self.shock.as_mut() {
+            // What the walls take from the lows of any sound behind them.
+            let through = match self.last_direct_params.as_ref().filter(|_| direct_active) {
+                Some(params) => {
+                    let open = params.occlusion.unwrap_or(1.0);
+                    let low = match &params.transmission {
+                        Some(Transmission::FrequencyIndependent(values) | Transmission::FrequencyDependent(values)) => values.0[0],
+                        None => 1.0,
+                    };
+                    open + (1.0 - open) * low
+                }
+                None => 1.0,
+            };
+            shock.add(&self.input, &self.mono_gain, through, &mut self.output);
+        }
+        if let Some(room) = self.room.as_ref() {
+            let n = self.input.len();
+            // The way round the corners, for as much of the sound as the walls
+            // hide: what is in sight needs none. It arrives from the last
+            // corner, faded by the game over the length of the way.
+            let hidden = if direct_active {
+                self.last_direct_params.as_ref().and_then(|params| params.occlusion).map_or(0.0, |open| (1.0 - open).clamp(0.0, 1.0))
+            } else { 0.0 };
+            let mut pathed = false;
+            if let Some(path) = self.path.as_mut() {
+                let result = self.gains.path().filter(|_| steam_room::paths() && spatializable && direct_active);
+                match result {
+                    Some(result) => {
+                        let level = f32::from_bits(self.gains.path_level.load(Ordering::Relaxed));
+                        if path.render(&self.input, level, result, use_hrtf, room.listener.load()) {
+                            let from = path.last_hidden;
+                            for i in 0..n {
+                                let through = from + (hidden - from) * i as f32 / n as f32;
+                                path.left[i] *= through;
+                                path.right[i] *= through;
+                                self.output[i * 2] += path.left[i];
+                                self.output[i * 2 + 1] += path.right[i];
+                            }
+                            path.last_hidden = hidden;
+                            pathed = true;
+                        }
+                    }
+                    None => if path.last_hidden != 0.0 { path.reset(); },
+                }
+            }
+            // What got past the walls, and what came round them, is what the
+            // room around the listener hears of this sound. A sound with
+            // reflections of its own gives them the sound as it leaves it
+            // instead: their impulse response has the walls in it. From the
+            // one to the other within a block: a jump would click.
+            let id = Arc::as_ptr(&self.gains) as usize as u64;
+            let slot = self.gains.room_slot.load(Ordering::Relaxed);
+            let own_target = if slot >= 0 && steam_room::reflections() && room.shared.slot_ready_for(slot as usize, id) { 1.0 } else { 0.0 };
+            let own_from = self.own_mix;
+            self.own_mix = own_target;
+            // A box far away is heard as music across a hall: the room keeps
+            // ringing from it as its straight way fades.
+            let wet = f32::from_bits(self.gains.room_wet.load(Ordering::Relaxed));
+            for i in 0..n {
+                let mix = own_from + (own_target - own_from) * i as f32 / n as f32;
+                let around = match (&self.path, pathed) {
+                    (Some(path), true) => (path.left[i] + path.right[i]) * 0.5,
+                    _ => 0.0,
+                };
+                self.send[i] = (self.direct[i] * self.mono_gain[i] + around) * (1.0 - mix) * wet;
+                self.own[i] = self.input[i] * self.mono_gain[i] * mix * wet;
+            }
+            let clock = room.clock.load(Ordering::Acquire);
+            let start = match self.bus_pos {
+                Some(position) if position.abs_diff(clock) <= 4096 => position,
+                _ => clock,
+            };
+            room.bus.add(start, &self.send);
+            room.shared.capture_add(start, &self.output);
+            if slot >= 0 && (own_from > 0.0 || own_target > 0.0) {
+                if let Some(bus) = room.slot_buses.get(slot as usize) { bus.add(start, &self.own); }
+            }
+            self.bus_pos = Some(start + n as u64);
+            room.shared.add_energy(&self.output, false);
+        }
         self.output_cursor = 0;
+        self.output_valid = if self.legacy_pcm.is_some() && !should_process_direct && !self.last_block_hrtf {
+            (self.legacy_cursor - self.legacy_block_start).min(self.input.len()) * 2
+        } else { self.output.len() };
+        if self.output_valid == 0 { self.finished = true; return false; }
         true
     }
 }
 impl Iterator for SteamAudioSource {
     type Item = f32;
     fn next(&mut self) -> Option<f32> {
-        if self.output_cursor >= self.output.len() && !self.fill_block() { return None; }
+        if self.output_cursor >= self.output_valid && !self.fill_block() { return None; }
         if self.output_cursor % 2 == 0 {
             let dry = 1.0-f32::from_bits(self.gains.eal_native_mix.load(Ordering::Acquire));
             self.native_dry += (dry-self.native_dry)*self.glide;
@@ -1469,7 +2241,12 @@ impl Iterator for SteamAudioSource {
         let sample = self.output[self.output_cursor]*self.native_dry;
         if self.output_cursor % 2 == 0 && self.gains.eal_track_position.load(Ordering::Relaxed) {
             let remaining = (self.output.len() - self.output_cursor) as f64 / 2.0;
-            let mut position = self.source_position - remaining * self.sound.sample_rate.get() as f64 / self.output_rate.get() as f64;
+            let mut position = if let Some(pcm) = &self.legacy_pcm {
+                if pcm.samples.is_empty() { 0.0 } else {
+                    let frame = self.legacy_block_start.saturating_add(self.output_cursor / 2);
+                    pcm.source_index(if self.looping { frame % pcm.samples.len() } else { frame.min(pcm.samples.len() - 1) }, self.sound.samples.len()) as f64
+                }
+            } else { self.source_position - remaining * self.sound.sample_rate.get() as f64 / self.output_rate.get() as f64 };
             if self.looping && !self.sound.samples.is_empty() { position = position.rem_euclid(self.sound.samples.len() as f64); }
             self.gains.eal_position.store(position.max(0.0).to_bits(), Ordering::Release);
         }
@@ -1479,8 +2256,8 @@ impl Iterator for SteamAudioSource {
 }
 impl Source for SteamAudioSource {
     fn current_span_len(&self) -> Option<usize> { if self.finished { Some(0) } else { None } }
-    fn channels(&self) -> rodio::ChannelCount { rodio::nz!(2) }
-    fn sample_rate(&self) -> rodio::SampleRate { self.output_rate }
+    fn channels(&self) -> source::ChannelCount { std::num::NonZero::new(2).unwrap() }
+    fn sample_rate(&self) -> source::SampleRate { self.output_rate }
     fn total_duration(&self) -> Option<Duration> {
         if self.looping { return None; }
         Some(Duration::from_secs_f64(
@@ -1507,15 +2284,11 @@ impl MusicControl {
     }
 }
 
-type MusicDecoder = Decoder<Cursor<Arc<[u8]>>>;
+type MusicDecoder = PcmDecoder;
 
 fn open_music_decoder(bytes: &Arc<[u8]>) -> Result<MusicDecoder, String> {
-    // Not gapless: see `decode_sound`; also keeps loop seams as the encoder wrote them.
-    Decoder::builder()
-        .with_data(Cursor::new(Arc::clone(bytes)))
-        .with_gapless(false)
-        .build()
-        .map_err(|error| error.to_string())
+    // Not gapless: see `decode_sound`; preserve authored loop timing.
+    PcmDecoder::open(Cursor::new(Arc::clone(bytes)), None, false)
 }
 
 /// A streamed, optionally looping music track: decodes lazily as the mixer pulls
@@ -1525,7 +2298,7 @@ struct MusicSource {
     decoder: MusicDecoder,
     looping: bool,
     channels: usize,
-    rate: rodio::SampleRate,
+    rate: source::SampleRate,
     /// Right sample of a mono frame, waiting to be emitted after the left.
     pending: Option<f32>,
     control: Arc<MusicControl>,
@@ -1557,15 +2330,17 @@ impl MusicSource {
     }
 
     fn pull(&mut self) -> Option<f32> {
-        if let Some(sample) = self.decoder.next() {
-            return Some(sample);
+        match self.decoder.next_sample() {
+            Ok(Some(sample)) => return Some(sample),
+            Ok(None) => {},
+            Err(_) => return None,
         }
         if !self.looping {
             return None;
         }
         // Restart the same file; an empty/broken stream ends the track instead of spinning.
         self.decoder = open_music_decoder(&self.bytes).ok()?;
-        self.decoder.next()
+        self.decoder.next_sample().ok().flatten()
     }
 }
 
@@ -1613,8 +2388,8 @@ impl Source for MusicSource {
     fn current_span_len(&self) -> Option<usize> {
         if self.finished { Some(0) } else { None }
     }
-    fn channels(&self) -> rodio::ChannelCount { rodio::nz!(2) }
-    fn sample_rate(&self) -> rodio::SampleRate { self.rate }
+    fn channels(&self) -> source::ChannelCount { std::num::NonZero::new(2).unwrap() }
+    fn sample_rate(&self) -> source::SampleRate { self.rate }
     fn total_duration(&self) -> Option<Duration> { None }
 }
 
@@ -1628,21 +2403,9 @@ struct MusicVoice {
 struct Voice { loop_start: Option<usize>, player: Player, wet_player: Option<EalVoiceHandle>, sound: Arc<RegisteredSound>, gains: Arc<Gains>, request: SoundRequest, steam_audio_capable: bool, volume: f32, doppler: f32 }
 struct LoopVoice { qpath: String, player: Player, wet_player: Option<EalVoiceHandle>, sound: Arc<RegisteredSound>, gains: Arc<Gains>, steam_audio_capable: bool, doppler: f32 }
 
-/// Queue `source` on a new Player *before* handing the Player's output to the
-/// mixer. `Mixer::add` builds its channel/rate converter from the metadata the
-/// queue reports at that instant; `Player::connect_new` + `append` lets it see
-/// the empty queue (1 channel, 512-sample span), so the first 512 samples of
-/// every stereo voice were read as mono: time-stretched 2x with left and right
-/// gains alternating per sample. With s_separation < 1 that is a buzz/crackle
-/// on every sound onset; at 1.0 (equal gains) it was nearly inaudible.
-fn connect_player<S>(mixer: &Mixer, source: S) -> Player
-where
-    S: Source + Send + 'static,
-{
-    let (player, output) = Player::new();
-    player.append(source);
-    mixer.add(output);
-    player
+/// Attach an already-constructed PCM/DSP source to the native transport.
+fn connect_player<S: Source + Send + 'static>(mixer: &Mixer, source: S) -> Player {
+    mixer.connect(source, false)
 }
 
 #[derive(Clone, Debug)]
@@ -1720,23 +2483,40 @@ pub struct AudioInfo {
     pub eal_directional_rooms: u64,
     pub eal_hrtf: bool,
     pub eal_fallback_loops: usize,
+    /// Game voices go to the EAL/Echofield reverb (else the worker, if it
+    /// runs, plays the Echofield soundscape alone).
+    pub echofield_reverb: bool,
+    /// Peak envelope of what OpenAL Soft (EAL/Echofield) gives the mixer, 0..1.
+    pub eal_output_level: f32,
 }
 
-/// Final game-mix tap. Rodio's dynamic mixer sums floating-point sources and
-/// intentionally allows the result to exceed +/-1.0. OpenJK's software mixer,
-/// by contrast, clamps the completed paint buffer before it reaches the DMA
-/// device. Keep this source alive even while the game mixer is temporarily
-/// empty, measure overloads for `soundinfo`, then feed it through Rodio's
-/// final safety limiter before the physical device mixer.
+/// Measure the pre-saturation mix, then perform Raven's final signed-16-bit
+/// transfer. No compressor, soft knee, lookahead or gain recovery.
 struct MasterTap {
     inner: MixerSource,
     overload_samples: Arc<AtomicU64>,
     peak_bits: Arc<AtomicU32>,
+    /// Samples for a running `s_captureMix`, handed over in batches.
+    capture: Vec<f32>,
 }
 impl Iterator for MasterTap {
     type Item = f32;
     fn next(&mut self) -> Option<f32> {
         let sample = self.inner.next().unwrap_or(0.0);
+        if MIX_CAPTURING.load(Ordering::Relaxed) {
+            self.capture.push(sample);
+            if self.capture.len() >= 4096 {
+                if let Ok(mut slot) = MIX_CAPTURE.try_lock() {
+                    if let Some((data, target, _, _)) = slot.as_mut() {
+                        let room = target.saturating_sub(data.len());
+                        data.extend(self.capture.drain(..).take(room));
+                    }
+                    self.capture.clear();
+                }
+            }
+        } else if !self.capture.is_empty() {
+            self.capture.clear();
+        }
         let magnitude = sample.abs();
         if magnitude > 1.0 {
             self.overload_samples.fetch_add(1, Ordering::Relaxed);
@@ -1754,13 +2534,17 @@ impl Iterator for MasterTap {
                 Err(actual) => current = actual,
             }
         }
-        Some(sample)
+        Some(legacy_transfer(sample))
     }
+}
+fn legacy_transfer(sample: f32) -> f32 {
+    if !sample.is_finite() { return 0.0; }
+    (sample * 32768.0).floor().clamp(-32768.0, 32767.0) / 32768.0
 }
 impl Source for MasterTap {
     fn current_span_len(&self) -> Option<usize> { None }
-    fn channels(&self) -> rodio::ChannelCount { self.inner.channels() }
-    fn sample_rate(&self) -> rodio::SampleRate { self.inner.sample_rate() }
+    fn channels(&self) -> source::ChannelCount { self.inner.channels() }
+    fn sample_rate(&self) -> source::SampleRate { self.inner.sample_rate() }
     fn total_duration(&self) -> Option<Duration> { None }
 }
 
@@ -1773,15 +2557,12 @@ pub struct AudioBackend {
     loops: Vec<LoopRequest>,
     river_loops: Vec<(LoopRequest, Arc<RegisteredSound>)>,
     loop_voices: HashMap<String, LoopVoice>,
-    // OpenJK paints loops at `s_paintedtime % length`: every loop of one sfx
-    // shares a cycle, and a loop that restarts resumes at that clock's phase.
-    loop_epoch: Instant,
+    // The game bus owns the sample clock used to synchronize legacy loops.
     mixer: Mixer,
     music_mixer: Mixer,
     underwater_control: UnderwaterControl,
     underwater_mode: u8,
-    _master_player: Option<Player>,
-    _device: Option<MixerDeviceSink>,
+    _device: Option<DeviceOutput>,
     listener: Listener,
     origins: HashMap<u16, [f32; 3]>,
     effects_volume: f32,
@@ -1798,6 +2579,8 @@ pub struct AudioBackend {
     overload_samples: Arc<AtomicU64>,
     peak_bits: Arc<AtomicU32>,
     largest_gain_step: f32,
+    /// `s_captureMix`: one line per voice per frame while it records.
+    mix_log: Vec<String>,
     steam_audio_enabled: bool,
     steam_audio_binaural_enabled: bool,
     steam_audio_environmental_enabled: bool,
@@ -1811,6 +2594,26 @@ pub struct AudioBackend {
     last_environment_submit: Instant,
     steam_audio_acoustic_mesh: Option<Arc<AcousticMesh>>,
     steam_audio_bake: Option<Arc<SteamAudioBakeData>>,
+    /// Reflections (the reverb every sound goes through) and baked paths round
+    /// corners, with the reverb source in the gameplay mixer and what voices
+    /// need to send to it.
+    steam_audio_room: Option<SteamRoomRuntime>,
+    steam_audio_room_link: Option<Arc<RoomLink>>,
+    /// What every Steam Audio voice reads its room from.
+    steam_audio_room_cell: Arc<RoomLinkCell>,
+    steam_audio_reverb_player: Option<Player>,
+    steam_audio_room_error: Option<String>,
+    steam_audio_listener: Arc<ListenerAtomics>,
+    /// Which voice holds each slot of reflections of its own, and since when.
+    steam_audio_room_slots: Vec<Option<(u64, Instant)>>,
+    /// Brush models this frame, and their bounds where the map has them.
+    steam_movers: Arc<[crate::steam_audio::SteamMover]>,
+    steam_mover_bounds: HashMap<u32, ([f32; 3], [f32; 3])>,
+    /// Doppler per voice: (distance, mixer frame, factor) of the last measure.
+    /// Per voice: source position, player position, mixer frame, ratio.
+    steam_doppler: HashMap<u64, ([f32; 3], [f32; 3], u64, f32)>,
+    /// Player position of the last doppler update (jump detection).
+    steam_doppler_listener: Option<[f32; 3]>,
     eal_map: Option<Arc<EalMap>>,
     echo_bsp: Option<crate::EchoGeometryInput>,
     echo_ambience_assets: Option<AssetSearchPath>,
@@ -1826,6 +2629,12 @@ pub struct AudioBackend {
     eal_zone_switch: Arc<AtomicI32>,
     eal_effects_error: Option<String>,
     eal_enabled: Arc<AtomicBool>,
+    /// Game voices, soundscape and early reflections go to the EAL/Echofield
+    /// reverb (`s_positionalAudio`). Off with the worker running: the Echofield
+    /// soundscape add-on alone.
+    eal_reverb: bool,
+    /// Echofield reverb from the walls even when the map has an authored `.eal`.
+    eal_bsp_only: bool,
     eal_hrtf_enabled: bool,
     eal_debug_mode: Arc<AtomicU32>,
     eal_worker_status: Option<Arc<WorkerStatus>>,
@@ -1842,19 +2651,28 @@ impl AudioBackend {
         steam_audio_binaural_enabled: bool,
         steam_audio_environmental_enabled: bool,
     ) -> Result<Self, String> {
-        let mut device = DeviceSinkBuilder::open_default_sink().map_err(|e| e.to_string())?;
-        device.log_on_drop(false);
-        let output_channels = device.config().channel_count().get();
-        let output_sample_rate = device.config().sample_rate();
-        let output_sample_format = format!("{:?}", device.config().sample_format());
-        let output_buffer_size = format!("{:?}", device.config().buffer_size());
+        Self::open_at_rate(mix_rate_for_khz(0, false), steam_audio_enabled,
+            steam_audio_binaural_enabled, steam_audio_environmental_enabled)
+    }
 
-        // Use the physical device's native rate. Each RegisteredSound advertises
-        // its real source rate, so Rodio resamples 11/22/44 kHz JKA assets to this
-        // rate rather than treating them as if they were already 48 kHz.
-        let (master_mixer, mixed) = rodio::mixer::mixer(rodio::nz!(2), output_sample_rate);
-        let (mixer, game_output) = rodio::mixer::mixer(rodio::nz!(2), output_sample_rate);
-        let (music_mixer, music_output) = rodio::mixer::mixer(rodio::nz!(2), output_sample_rate);
+    /// A fresh device, game clock, music bus and DSP state at the selected rate.
+    pub fn open_at_rate(
+        mix_rate: u32,
+        steam_audio_enabled: bool,
+        steam_audio_binaural_enabled: bool,
+        steam_audio_environmental_enabled: bool,
+    ) -> Result<Self, String> {
+        let output_sample_rate = source::SampleRate::new(mix_rate)
+            .ok_or_else(|| "audio mixer rate must be nonzero".to_owned())?;
+        let device = DeviceConfig::default_output()?;
+        let output_channels = device.channels();
+        // The gameplay mix is independent of the OS format; only the final
+        // already-mixed stereo stream is adapted to the device's native rate.
+        let output_sample_format = format!("CPAL {} @ {} Hz device", device.format(), device.rate());
+        let output_buffer_size = device.buffer_size();
+        let (master_mixer, mixed) = native_mixer::live_mixer(output_sample_rate);
+        let (mixer, game_output) = native_mixer::live_mixer(output_sample_rate);
+        let (music_mixer, music_output) = native_mixer::live_mixer(output_sample_rate);
         let underwater_control = Arc::new(AtomicU8::new(0));
         master_mixer.add(UnderwaterSource::new(game_output, Arc::clone(&underwater_control)));
         master_mixer.add(DryMusicSource::new(music_output));
@@ -1864,8 +2682,9 @@ impl AudioBackend {
             inner: mixed,
             overload_samples: Arc::clone(&overload_samples),
             peak_bits: Arc::clone(&peak_bits),
+            capture: Vec::with_capacity(4096),
         };
-        let master_player = connect_player(device.mixer(), tap.limit(LimitSettings::default()));
+        let device = device.start(tap)?;
 
         // Build the fixed-block Steam Audio signal runtime whenever the master
         // feature is enabled. HRTF is optional inside this runtime; direct wall
@@ -1901,12 +2720,10 @@ impl AudioBackend {
             loops: Vec::new(),
             river_loops: Vec::new(),
             loop_voices: HashMap::new(),
-            loop_epoch: Instant::now(),
             mixer,
             music_mixer,
             underwater_control,
             underwater_mode: 0,
-            _master_player: Some(master_player),
             _device: Some(device),
             origins: HashMap::new(),
             listener: Listener { entity: 0, origin: [0.0; 3], ahead: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], left: [0.0, 1.0, 0.0] },
@@ -1923,6 +2740,7 @@ impl AudioBackend {
             overload_samples,
             peak_bits,
             largest_gain_step: 0.0,
+            mix_log: Vec::new(),
             steam_audio_enabled,
             steam_audio_binaural_enabled,
             steam_audio_environmental_enabled,
@@ -1936,6 +2754,17 @@ impl AudioBackend {
             last_environment_submit: Instant::now(),
             steam_audio_acoustic_mesh: None,
             steam_audio_bake: None,
+            steam_audio_room: None,
+            steam_audio_room_link: None,
+            steam_audio_room_cell: Arc::new(RoomLinkCell::default()),
+            steam_audio_reverb_player: None,
+            steam_audio_room_error: None,
+            steam_audio_listener: Arc::new(ListenerAtomics::default()),
+            steam_audio_room_slots: Vec::new(),
+            steam_movers: Arc::from(Vec::new()),
+            steam_mover_bounds: HashMap::new(),
+            steam_doppler: HashMap::new(),
+            steam_doppler_listener: None,
             eal_map: None,
             echo_bsp: None,
             echo_ambience_assets: None,
@@ -1951,6 +2780,8 @@ impl AudioBackend {
             eal_zone_switch: Arc::new(AtomicI32::new(-1)),
             eal_effects_error: None,
             eal_enabled: Arc::new(AtomicBool::new(false)),
+            eal_reverb: false,
+            eal_bsp_only: false,
             eal_hrtf_enabled: false,
             eal_debug_mode: Arc::new(AtomicU32::new(0)),
             eal_worker_status: None,
@@ -1960,10 +2791,9 @@ impl AudioBackend {
         })
     }
 
-    fn from_mixer(master_mixer: Mixer) -> Self {
-        let rate = rodio::nz!(48000);
-        let (mixer, game_output) = rodio::mixer::mixer(rodio::nz!(2), rate);
-        let (music_mixer, music_output) = rodio::mixer::mixer(rodio::nz!(2), rate);
+    fn from_mixer(master_mixer: Mixer, rate: source::SampleRate) -> Self {
+        let (mixer, game_output) = native_mixer::mixer(rate);
+        let (music_mixer, music_output) = native_mixer::mixer(rate);
         let underwater_control = Arc::new(AtomicU8::new(0));
         master_mixer.add(UnderwaterSource::new(game_output, Arc::clone(&underwater_control)));
         master_mixer.add(DryMusicSource::new(music_output));
@@ -1976,12 +2806,10 @@ impl AudioBackend {
             loops: Vec::new(),
             river_loops: Vec::new(),
             loop_voices: HashMap::new(),
-            loop_epoch: Instant::now(),
             mixer,
             music_mixer,
             underwater_control,
             underwater_mode: 0,
-            _master_player: None,
             _device: None,
             origins: HashMap::new(),
             listener: Listener { entity: 0, origin: [0.0; 3], ahead: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], left: [0.0, 1.0, 0.0] },
@@ -1992,12 +2820,13 @@ impl AudioBackend {
             jk2_mode: false,
             rate: 1.0,
             output_channels: 2,
-            output_sample_rate: 48_000,
-            output_sample_format: "offline f32".into(),
+            output_sample_rate: rate.get(),
+            output_sample_format: "offline f32 (48 kHz capture)".into(),
             output_buffer_size: "offline".into(),
             overload_samples: Arc::new(AtomicU64::new(0)),
             peak_bits: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
             largest_gain_step: 0.0,
+            mix_log: Vec::new(),
             steam_audio_enabled: false,
             steam_audio_binaural_enabled: true,
             steam_audio_environmental_enabled: true,
@@ -2011,6 +2840,17 @@ impl AudioBackend {
             last_environment_submit: Instant::now(),
             steam_audio_acoustic_mesh: None,
             steam_audio_bake: None,
+            steam_audio_room: None,
+            steam_audio_room_link: None,
+            steam_audio_room_cell: Arc::new(RoomLinkCell::default()),
+            steam_audio_reverb_player: None,
+            steam_audio_room_error: None,
+            steam_audio_listener: Arc::new(ListenerAtomics::default()),
+            steam_audio_room_slots: Vec::new(),
+            steam_movers: Arc::from(Vec::new()),
+            steam_mover_bounds: HashMap::new(),
+            steam_doppler: HashMap::new(),
+            steam_doppler_listener: None,
             eal_map: None,
             echo_bsp: None,
             echo_ambience_assets: None,
@@ -2026,6 +2866,8 @@ impl AudioBackend {
             eal_zone_switch: Arc::new(AtomicI32::new(-1)),
             eal_effects_error: None,
             eal_enabled: Arc::new(AtomicBool::new(false)),
+            eal_reverb: false,
+            eal_bsp_only: false,
             eal_hrtf_enabled: false,
             eal_debug_mode: Arc::new(AtomicU32::new(0)),
             eal_worker_status: None,
@@ -2038,16 +2880,28 @@ impl AudioBackend {
     /// Fixed-format software mixer used by deterministic demo/movie export.
     /// It deliberately bypasses the physical output device: the caller advances
     /// the source explicitly, so wall-clock render/encode speed cannot affect A/V time.
-    pub fn offline() -> (Self, rodio::mixer::MixerSource) {
-        let (mixer, output) = rodio::mixer::mixer(rodio::nz!(2), rodio::nz!(48000));
-        (Self::from_mixer(mixer), output)
+    pub fn offline() -> (Self, OfflineOutput) {
+        Self::offline_at_rate(mix_rate_for_khz(0, false))
+    }
+
+    pub fn offline_at_rate(rate: u32) -> (Self, OfflineOutput) {
+        let rate = source::SampleRate::new(rate).unwrap();
+        let (mixer, output) = native_mixer::mixer(rate);
+        let backend = Self::from_mixer(mixer, rate);
+        let output = OfflineOutput::new(MasterTap {
+            inner: output,
+            overload_samples: Arc::clone(&backend.overload_samples),
+            peak_bits: Arc::clone(&backend.peak_bits),
+            capture: Vec::with_capacity(4096),
+        });
+        (backend, output)
     }
 
     /// Build the offline mixer with the audible mix controls of the current backend.
     /// Runtime Steam Audio/device state is intentionally not copied: export is a pure
-    /// software 48 kHz stereo path.
-    pub fn offline_like(&self) -> (Self, rodio::mixer::MixerSource) {
-        let (mut backend, output) = Self::offline();
+    /// software mixer at the live rate, converted to 48 kHz stereo at the capture boundary.
+    pub fn offline_like(&self) -> (Self, OfflineOutput) {
+        let (mut backend, output) = Self::offline_at_rate(self.output_sample_rate);
         backend.effects_volume = self.effects_volume;
         backend.emote_music_volume = self.emote_music_volume;
         backend.voice_volume = self.voice_volume;
@@ -2059,9 +2913,9 @@ impl AudioBackend {
         backend.echo_settings = self.echo_settings;
         backend.ambience.weather = self.ambience.weather;
         backend.set_eal_hrtf_enabled(self.eal_hrtf_enabled);
-        backend.set_acoustic_map_enabled(
+        backend.set_acoustic_map_routed(
             self.eal_file.clone(), self.eal_map.clone(), self.echo_bsp.clone(),
-            self.eal_enabled.load(Ordering::Relaxed),
+            self.eal_reverb, self.eal_bsp_only,
         );
         (backend, output)
     }
@@ -2150,7 +3004,10 @@ impl AudioBackend {
             eal_filtered_sources: self.eal_worker_status.as_ref().map_or(0, |status| status.filtered_sources.load(Ordering::Relaxed)),
             eal_diffracted_sources: self.eal_worker_status.as_ref().map_or(0, |status| status.diffracted_sources.load(Ordering::Relaxed)),
             eal_directional_rooms: self.eal_worker_status.as_ref().map_or(0, |status| status.directional_rooms.load(Ordering::Relaxed)),
-            eal_fallback_loops: if (self.eal_map.is_some() || self.echo_bsp.is_some()) && self.eal_bus.is_some() { self.loop_voices.iter().filter(|(key,v)| **key == v.qpath).count() } else { 0 },
+            eal_fallback_loops: if self.eal_reverb && (self.eal_map.is_some() || self.echo_bsp.is_some()) && self.eal_bus.is_some() && self.eal_enabled.load(Ordering::Relaxed) { self.loop_voices.iter().filter(|(key,v)| **key == v.qpath).count() } else { 0 },
+            echofield_reverb: self.eal_reverb,
+            eal_output_level: self.eal_worker_status.as_ref()
+                .map_or(0.0, |status| f32::from_bits(status.output_level.load(Ordering::Relaxed))),
             eal_hrtf: self.eal_worker_status.as_ref().is_some_and(|status| status.hrtf.load(Ordering::Relaxed)),
             eal_latency_ms: (LATENCY_BLOCKS + crate::eal_native::PREROLL_BLOCKS) as f32 * BLOCK_FRAMES as f32 * 1000.0 / self.output_sample_rate as f32,
         }
@@ -2230,12 +3087,14 @@ impl AudioBackend {
             self.steam_audio_environmental_runtime = None;
             self.steam_audio_environmental_error = None;
             self.reset_environment_results();
+            self.stop_steam_audio_room();
             return;
         }
         let Some(mesh) = self.steam_audio_acoustic_mesh.as_ref().cloned() else {
             self.steam_audio_environmental_switch.store(false, Ordering::Relaxed);
             self.steam_audio_environmental_runtime = None;
             self.reset_environment_results();
+            self.stop_steam_audio_room();
             return;
         };
         if self.steam_audio_environmental_runtime.is_none() {
@@ -2250,6 +3109,203 @@ impl AudioBackend {
         }
         let ready = self.steam_audio_environmental_runtime.as_ref().is_some_and(SteamAudioEnvironmentalRuntime::ready);
         self.steam_audio_environmental_switch.store(ready, Ordering::Relaxed);
+        self.refresh_steam_audio_room();
+    }
+
+    /// Which sounds have reflections of their own:
+    /// a sound that has them keeps them while it plays and gives them up only
+    /// to one `REFLECT_KEEP` times as loud, never in its first `REFLECT_HOLD`;
+    /// priority sounds get them first and keep them; free slots go to the
+    /// loudest. Steam Audio sums a slot's passes while nothing moves and
+    /// starts anew when it gets another sound, so slots must not flicker.
+    fn choose_room_slots(&mut self, sources: &[EnvironmentalSourceFrame], priority: &std::collections::HashSet<u64>) -> Vec<Option<steam_room::RoomSlot>> {
+        let count = self.steam_audio_room.as_ref().map_or(0, |room| room.slots as usize);
+        self.steam_audio_room_slots.resize(count, None);
+        // With the precalculated echo all sounds ring with the room of the listener.
+        let echo_baked = self.steam_audio_room.as_ref().is_some_and(|room| room.shared().echo_baked());
+        let want = if steam_room::reflections() && !echo_baked { count } else { 0 };
+        let present: HashMap<u64, (f32, [f32; 3])> = sources.iter()
+            .map(|source| (source.id, (source.gains.hrtf().0, source.origin)))
+            .collect();
+        let slots = &mut self.steam_audio_room_slots;
+        for (i, slot) in slots.iter_mut().enumerate() {
+            if i >= want || slot.is_some_and(|(id, _)| !present.contains_key(&id)) { *slot = None; }
+        }
+        let held = |slots: &[Option<(u64, Instant)>], id: u64| slots.iter().flatten().any(|(holder, _)| *holder == id);
+        let now = Instant::now();
+        // Free slots: priority sounds first, then the loudest.
+        let mut order: Vec<(u64, f32, bool)> = present.iter().map(|(id, (gain, _))| (*id, *gain, priority.contains(id))).collect();
+        order.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.total_cmp(&a.1)).then(a.0.cmp(&b.0)));
+        for (id, gain, first) in &order {
+            if !*first && *gain <= 0.0 { break; }
+            if held(slots, *id) { continue; }
+            let Some(free) = slots.iter().take(want).position(Option::is_none) else { break };
+            slots[free] = Some((*id, now));
+        }
+        // One much louder takes them from the quietest that had them long enough.
+        for _ in 0..want {
+            let Some(&(loud, loud_gain, _)) = order.iter().find(|(id, _, _)| !held(slots, *id)) else { break };
+            let quiet = slots.iter().enumerate().take(want)
+                .filter_map(|(i, slot)| slot.map(|(id, since)| (i, id, since)))
+                .filter(|(_, id, since)| now.duration_since(*since) >= steam_room::REFLECT_HOLD && !priority.contains(id))
+                .min_by(|a, b| present[&a.1].0.total_cmp(&present[&b.1].0));
+            let Some((index, quiet_id, _)) = quiet else { break };
+            if loud_gain <= steam_room::REFLECT_KEEP * present[&quiet_id].0 { break; }
+            slots[index] = Some((loud, now));
+        }
+        for source in sources {
+            let slot = slots.iter().position(|slot| slot.is_some_and(|(id, _)| id == source.id));
+            source.gains.room_slot.store(slot.map_or(-1, |i| i as i32), Ordering::Relaxed);
+        }
+        slots.iter().map(|slot| slot.map(|(id, _)| steam_room::RoomSlot { id, origin: present[&id].1 })).collect()
+    }
+
+    /// Each Steam Audio voice measures how fast its distance to the listener
+    /// shrinks, from frames at least `DOPPLER_FRAMES` of the mixer apart,
+    /// smoothed, and reads its sound 1 + that speed / 343 m/s as fast (0.5 to
+    /// 2). A jump of the listener (teleporter, view to another player) is no
+    /// speed. Test sources and emote music have none, nor the own player.
+    /// `s_doppler`, for every positional sound in every mode. `listener` is
+    /// the ears (the camera: the direction to each sound); `motion` is where
+    /// the player is. The listener's speed is the player's, so a third-person
+    /// camera swinging round or zooming shifts no pitch. A Steam Audio voice
+    /// reads its doppler from its gains; every other voice (and its EAL send)
+    /// plays faster or slower.
+    fn update_doppler(&mut self, listener: [f32; 3], motion: [f32; 3]) {
+        const DOPPLER_FRAMES: u64 = 1024;
+        const DOPPLER_SMOOTH: f32 = 0.5;
+        const LISTENER_JUMP: f32 = 64.0;
+        let scale = steam_room::doppler_scale();
+        let jumped = self.steam_doppler_listener.is_some_and(|last| {
+            (0..3).map(|i| (last[i] - motion[i]).powi(2)).sum::<f32>() > LISTENER_JUMP * LISTENER_JUMP
+        });
+        self.steam_doppler_listener = Some(motion);
+        let now = self.mixer.frames();
+        let rate = self.output_sample_rate.max(1) as f32;
+        let game_rate = self.rate;
+        let own_entity = self.listener.entity;
+        let mut states = std::mem::take(&mut self.steam_doppler);
+        let mut seen = std::collections::HashSet::new();
+        // The ratio of one voice: 1 with no single place, or when excluded.
+        let mut measure = |gains: &Arc<Gains>, excluded: bool| -> f32 {
+            let id = Arc::as_ptr(gains) as usize as u64;
+            let Some(origin) = gains.environment_source().filter(|_| !excluded && scale > 0.0) else { return 1.0 };
+            seen.insert(id);
+            let state = states.entry(id).or_insert((origin, motion, now, 1.0));
+            if jumped { *state = (origin, motion, now, state.3); return state.3; }
+            if now.saturating_sub(state.2) < DOPPLER_FRAMES { return state.3; }
+            let seconds = (now - state.2) as f32 / rate;
+            let to_source: [f32; 3] = std::array::from_fn(|i| origin[i] - listener[i]);
+            let distance = to_source.iter().map(|v| v * v).sum::<f32>().sqrt();
+            // Closing speed along the line from the ears to the sound: the
+            // player's motion toward it less the sound's motion away.
+            let approach = if distance > 1.0 {
+                (0..3).map(|i| ((motion[i] - state.1[i]) - (origin[i] - state.0[i])) * to_source[i] / distance).sum::<f32>()
+                    / crate::steam_audio::JKA_UNITS_PER_METER / seconds
+            } else { 0.0 };
+            let full = (1.0 + approach / steam_room::SPEED_OF_SOUND).clamp(0.5, 2.0);
+            let target = 1.0 + (full - 1.0) * scale;
+            let ratio = state.3 + (target - state.3) * DOPPLER_SMOOTH;
+            *state = (origin, motion, now, ratio);
+            ratio
+        };
+        for voice in &mut self.voices {
+            // Music and test speakers keep their pitch; the player's own
+            // sounds move with him.
+            let excluded = voice.request.entity == STEAM_AUDIO_TEST_ENTITY || voice.request.channel == 14
+                || voice.request.entity == own_entity;
+            let ratio = measure(&voice.gains, excluded);
+            if voice.steam_audio_capable {
+                voice.gains.doppler.store(ratio.to_bits(), Ordering::Relaxed);
+            } else if (voice.doppler - ratio).abs() > 1e-4 {
+                voice.doppler = ratio;
+                if game_rate > 0.0 {
+                    voice.player.set_speed(game_rate * ratio);
+                    if let Some(wet) = &voice.wet_player { wet.set_speed(game_rate * ratio); }
+                }
+            }
+        }
+        for voice in self.loop_voices.values_mut() {
+            let ratio = measure(&voice.gains, false);
+            if voice.steam_audio_capable {
+                voice.gains.doppler.store(ratio.to_bits(), Ordering::Relaxed);
+            } else if (voice.doppler - ratio).abs() > 1e-4 {
+                voice.doppler = ratio;
+                if game_rate > 0.0 {
+                    voice.player.set_speed(ratio);
+                    if let Some(wet) = &voice.wet_player { wet.set_speed(ratio); }
+                }
+            }
+        }
+        states.retain(|id, _| seen.contains(id));
+        self.steam_doppler = states;
+    }
+
+    fn stop_steam_audio_room(&mut self) {
+        if let Some(player) = self.steam_audio_reverb_player.take() { player.stop(); }
+        self.steam_audio_room_link = None;
+        self.steam_audio_room_cell.set(None);
+        self.steam_audio_room_slots.clear();
+        // Voices read the room from the cell every block: nothing to rebuild.
+        self.steam_audio_room = None;
+    }
+
+    /// The room acoustics run whenever the direct simulation does: the
+    /// reflections and paths read their own switches live, the ray count is
+    /// the simulator's and restarts it.
+    fn refresh_steam_audio_room(&mut self) {
+        let wanted = self.steam_audio_enabled && self.steam_audio_environmental_enabled
+            && self.steam_audio_acoustic_mesh.is_some()
+            && self.steam_audio_signal_runtime.as_ref().is_some_and(|runtime| runtime.hrtf.is_some());
+        if !wanted {
+            if self.steam_audio_room.is_some() { self.stop_steam_audio_room(); }
+            return;
+        }
+        let bake = self.steam_audio_bake.as_ref().filter(|bake| bake.runtime_validated).cloned();
+        if let Some(room) = &self.steam_audio_room {
+            if room.rays == steam_room::rays() && room.slots == steam_room::sources() && room.same_bake(&bake) { return; }
+            self.stop_steam_audio_room();
+        }
+        if self.steam_audio_room_error.is_some() { return; }
+        let (Some(mesh), Some(runtime)) = (self.steam_audio_acoustic_mesh.clone(), self.steam_audio_signal_runtime.clone()) else { return };
+        let Some(hrtf) = runtime.hrtf.as_ref() else { return };
+        let room = match SteamRoomRuntime::try_start(mesh, bake, self.output_sample_rate) {
+            Ok(room) => room,
+            Err(error) => {
+                eprintln!("STEAM AUDIO ROOM: {error}");
+                self.steam_audio_room_error = Some(error);
+                return;
+            }
+        };
+        let link = Arc::new(RoomLink {
+            bus: Arc::new(ReverbBus::new()),
+            slot_buses: (0..room.slots).map(|_| ReverbBus::new()).collect(),
+            clock: self.mixer.clock(),
+            listener: Arc::clone(&self.steam_audio_listener),
+            shared: room.shared(),
+        });
+        match SteamReverbSource::try_new(
+            Arc::clone(&link),
+            &runtime.context,
+            &runtime.settings,
+            hrtf,
+            Arc::clone(&self.steam_audio_binaural_switch),
+            Arc::new(AtomicBool::new(false)),
+        ) {
+            Ok(reverb) => {
+                let player = self.mixer.connect(reverb, false);
+                if self.rate == 0.0 { player.pause(); }
+                self.steam_audio_reverb_player = Some(player);
+            }
+            Err(error) => {
+                eprintln!("STEAM AUDIO ROOM: {error}");
+                self.steam_audio_room_error = Some(error);
+                return;
+            }
+        }
+        self.steam_audio_room = Some(room);
+        self.steam_audio_room_cell.set(Some(Arc::clone(&link)));
+        self.steam_audio_room_link = Some(link);
     }
 
     fn drop_loop_players_for_steam_rebuild(&mut self) {
@@ -2270,8 +3326,12 @@ impl AudioBackend {
             self.steam_audio_environmental_switch.store(false, Ordering::Relaxed);
             self.steam_audio_environmental_runtime = None;
             self.reset_environment_results();
+            self.stop_steam_audio_room();
+            self.steam_audio_room_error = None;
         }
         if self.steam_audio_enabled {
+            self.steam_mover_bounds = mesh.as_ref().map(|mesh| mover_bounds(mesh)).unwrap_or_default();
+            if !same_scene { self.steam_movers = Arc::from(Vec::new()); }
             self.steam_audio_acoustic_mesh = mesh;
             self.steam_audio_bake = bake;
             if let Some(bake) = &self.steam_audio_bake {
@@ -2296,29 +3356,61 @@ impl AudioBackend {
         {
             return;
         }
+        let listener = self.listener;
+        let jk2 = self.jk2_mode;
         let mut sources = Vec::with_capacity(self.voices.len() + self.loop_voices.len());
+        let mut priority = std::collections::HashSet::new();
+        let movers = Arc::clone(&self.steam_movers);
+        let bounds = &self.steam_mover_bounds;
+        let mut push = |gains: &Arc<Gains>, channel: i32, sources: &mut Vec<EnvironmentalSourceFrame>| {
+            let Some(origin) = gains.environment_source() else { return };
+            // The cgame puts the sounds of a door or a lift in its middle,
+            // inside its own walls: the simulation takes them out of its bounds
+            // toward the listener. Direction and distance fade stay the game's.
+            let origin = out_of_brushes(origin, listener.origin, &movers, bounds);
+            // The path effect gets the voice without its straight-line fade:
+            // the length of the way round the corners is faded instead.
+            let distance = (0..3).map(|i| (origin[i] - listener.origin[i]).powi(2)).sum::<f32>().sqrt();
+            let fade = steam_room::game_fade(distance, channel, jk2).max(0.02);
+            let level = (gains.hrtf().0 / fade).min(4.0);
+            gains.path_level.store(level.to_bits(), Ordering::Relaxed);
+            let wet = if gains.room_box.load(Ordering::Relaxed) { steam_room::box_wet(distance) } else { 1.0 };
+            gains.room_wet.store(wet.to_bits(), Ordering::Relaxed);
+            sources.push(EnvironmentalSourceFrame {
+                id: Arc::as_ptr(gains) as usize as u64,
+                origin,
+                channel,
+                gains: Arc::clone(gains),
+            });
+        };
         for voice in &self.voices {
-            if !voice.steam_audio_capable { continue; }
-            if let Some(origin) = voice.gains.environment_source() {
-                sources.push(EnvironmentalSourceFrame {
-                    id: Arc::as_ptr(&voice.gains) as usize as u64,
-                    origin,
-                    gains: Arc::clone(&voice.gains),
-                });
+            if voice.steam_audio_capable {
+                push(&voice.gains, voice.request.channel, &mut sources);
+                // A test source is like a speaker playing a song: it gets
+                // reflections of its own first and never loses them.
+                if voice.request.entity == STEAM_AUDIO_TEST_ENTITY || voice.request.channel == 14 { priority.insert(Arc::as_ptr(&voice.gains) as usize as u64); }
             }
         }
         for voice in self.loop_voices.values() {
-            if !voice.steam_audio_capable { continue; }
-            if let Some(origin) = voice.gains.environment_source() {
-                sources.push(EnvironmentalSourceFrame {
-                    id: Arc::as_ptr(&voice.gains) as usize as u64,
-                    origin,
-                    gains: Arc::clone(&voice.gains),
-                });
-            }
+            if voice.steam_audio_capable { push(&voice.gains, CHAN_AUTO, &mut sources); }
+        }
+        let slots = self.choose_room_slots(&sources, &priority);
+        if let Some(room) = &self.steam_audio_room {
+            room.submit(RoomFrame {
+                listener,
+                jk2,
+                slots,
+                movers: Arc::clone(&self.steam_movers),
+                sources: sources.iter().map(|source| RoomPathSource {
+                    id: source.id,
+                    origin: source.origin,
+                    channel: source.channel,
+                    gains: Arc::clone(&source.gains),
+                }).collect(),
+            });
         }
         if let Some(runtime) = &self.steam_audio_environmental_runtime {
-            runtime.submit(EnvironmentalFrame { listener: self.listener.origin, sources });
+            runtime.submit(EnvironmentalFrame { listener: self.listener.origin, sources, movers: Arc::clone(&self.steam_movers) });
             self.last_environment_submit = Instant::now();
         }
     }
@@ -2335,13 +3427,38 @@ impl AudioBackend {
         }
         self.echo_ambience_assets = Some(reader);
     }
-    pub fn set_acoustic_map_enabled(&mut self,file:Option<String>,map:Option<Arc<EalMap>>,echo_bsp:Option<crate::EchoGeometryInput>,enabled:bool){
-        self.eal_enabled.store(enabled,Ordering::Release);
-        self.set_acoustic_map(file,map,echo_bsp);
+    /// Attach a level's acoustics with the routing `s_positionalAudio` resolved
+    /// for it (see [`PositionalAudio::engines`]).
+    pub fn set_acoustic_map_routed(&mut self, file: Option<String>, map: Option<Arc<EalMap>>, echo_bsp: Option<crate::EchoGeometryInput>, reverb: bool, bsp_only: bool) {
+        self.eal_reverb = reverb;
+        self.eal_bsp_only = bsp_only;
+        let run = reverb || (self.echo_settings.enhancements && echo_bsp.is_some());
+        self.eal_enabled.store(run, Ordering::Release);
+        self.set_acoustic_map(file, map, echo_bsp);
+    }
+
+    /// The EAL/Echofield worker runs for the reverb, or for the soundscape
+    /// add-on alone (which needs the map's walls).
+    fn echofield_worker_wanted(&self) -> bool {
+        self.eal_reverb || (self.echo_settings.enhancements && self.echo_bsp.is_some())
+    }
+
+    /// Change the reverb routing live. A different worker (authored, walls,
+    /// soundscape only) is rebuilt from the attached level data.
+    pub fn set_echofield_route(&mut self, reverb: bool, bsp_only: bool) {
+        let changed = (self.eal_reverb, self.eal_bsp_only) != (reverb, bsp_only);
+        self.eal_reverb = reverb;
+        self.eal_bsp_only = bsp_only;
+        let run = self.echofield_worker_wanted();
+        if changed && self.eal_worker_status.is_some() {
+            self.eal_enabled.store(run, Ordering::Release);
+            self.set_acoustic_map(self.eal_file.clone(), self.eal_map.clone(), self.echo_bsp.clone());
+        } else {
+            self.set_eal_running(run);
+        }
     }
     pub fn set_acoustic_map(&mut self,file:Option<String>,map:Option<Arc<EalMap>>,echo_bsp:Option<crate::EchoGeometryInput>){
         self.clear_echofield_ambience();
-        self.apply_echofield_pitch(None);
         // The old wet processor must be removed before replacing its input bus.
         for voice in &mut self.voices {
             if let Some(player) = voice.wet_player.take() { player.stop(); }
@@ -2386,10 +3503,15 @@ impl AudioBackend {
     /// Preserve the transport and source clocks while muted. First activation
     /// attaches continuing sounds at their actual PCM position, including loops.
     pub fn set_eal_enabled(&mut self, enabled: bool) {
+        self.eal_reverb = enabled;
+        let run = self.echofield_worker_wanted();
+        self.set_eal_running(run);
+    }
+
+    fn set_eal_running(&mut self, enabled: bool) {
         self.eal_enabled.store(enabled, Ordering::Release);
         if !enabled {
             self.clear_echofield_ambience();
-            self.apply_echofield_pitch(None);
         }
         if enabled && self.eal_worker_status.as_ref().is_some_and(|status| !status.running.load(Ordering::Acquire)) {
             self.set_acoustic_map(self.eal_file.clone(),self.eal_map.clone(),self.echo_bsp.clone());
@@ -2403,7 +3525,9 @@ impl AudioBackend {
         if self.eal_bus.is_some() { return; }
         let bsp = self.echo_bsp.clone();
         let offline = self._device.is_none();
-        let authored = self.eal_map.clone().map(|map| {
+        // The soundscape alone, or reverb from the walls: the Echofield worker.
+        let authored_map = self.eal_map.clone().filter(|_| self.eal_reverb && !self.eal_bsp_only);
+        let authored = authored_map.map(|map| {
             if bsp.is_some() {
                 EalWorker::new_authored(self.output_sample_rate, map, bsp.clone(), offline)
             } else {
@@ -2498,11 +3622,27 @@ impl AudioBackend {
                 if let Some(current) = self.origins.get(&voice.request.entity) { *origin = *current; }
             }
         }
+        self.steam_audio_listener.store(&steam_room::listener_space(&listener));
+        // Doppler moves with the player, not the camera (third person).
+        let motion = self.origins.get(&listener.entity).copied().unwrap_or(listener.origin);
+        if let Some(status) = &self.eal_worker_status {
+            *status.listener_motion.lock().unwrap_or_else(|error| error.into_inner()) = Some(motion);
+        }
+        self.update_doppler(listener.origin, motion);
+        self.finish_mix_capture();
+        if let Some(room) = &self.steam_audio_room {
+            if let Some(capture) = room.shared().finished_capture(self.mixer.frames()) {
+                match capture.write_wav() {
+                    Ok(()) => println!("s_steamAudioCapture: wrote {}", capture.path.display()),
+                    Err(error) => eprintln!("s_steamAudioCapture: {error}"),
+                }
+            }
+        }
         // Direct simulator initialization is asynchronous; this promotes its
         // live switch the first frame after the worker reports ready.
         self.refresh_steam_audio_environmental_runtime();
         self.refresh_voice_gains();
-        self.update_echofield_pitch();
+        self.log_mix_frame();
         let mut ambience = std::mem::take(&mut self.ambience);
         ambience.frame(self);
         self.ambience = ambience;
@@ -2511,6 +3651,8 @@ impl AudioBackend {
     }
 
     fn reap_finished_voices(&mut self) {
+        self.mixer.reap_retired();
+        self.music_mixer.reap_retired();
         for voice in &mut self.voices {
             if voice.player.empty() {
                 // Native output is delayed. Let natural one-shots finish and
@@ -2628,60 +3770,20 @@ impl AudioBackend {
     }
 
     pub fn set_echofield_settings(&mut self, settings: crate::EchoSettings) {
+        // Doppler is `s_doppler`'s, for every mode (`update_doppler`): the
+        // worker does not work out one of its own.
+        let settings = crate::EchoSettings { doppler: false, ..settings };
         if self.echo_settings == settings { return; }
         self.echo_settings = settings;
         if !settings.enhancements {
             self.clear_echofield_ambience();
         }
-        if !settings.enhancements || !settings.doppler {
-            self.apply_echofield_pitch(None);
-        }
         if let Some(status) = &self.eal_worker_status {
             *status.echo_settings.lock().unwrap_or_else(|error| error.into_inner()) = settings;
         }
-    }
-
-    fn update_echofield_pitch(&mut self) {
-        if !self.eal_enabled.load(Ordering::Relaxed)
-            || !self.echo_settings.enhancements || !self.echo_settings.doppler
-        {
-            return;
-        }
-        let Some(status) = &self.eal_worker_status else { return; };
-        if !status.running.load(Ordering::Acquire) {
-            self.apply_echofield_pitch(None);
-            return;
-        }
-        let pending = status.doppler.try_lock().ok().and_then(|mut pending| pending.take());
-        if let Some(pitch) = pending {
-            self.apply_echofield_pitch(Some(&pitch));
-        }
-    }
-
-    fn apply_echofield_pitch(&mut self, pitches: Option<&HashMap<u64, f32>>) {
-        let pitch = |gains: &Gains| {
-            pitches.and_then(|map| map.get(&gains.eal_owner.load(Ordering::Acquire)).copied()).unwrap_or(1.0)
-        };
-        for voice in &mut self.voices {
-            let next = pitch(&voice.gains);
-            if voice.doppler != next {
-                voice.doppler = next;
-                if self.rate > 0.0 {
-                    voice.player.set_speed(self.rate * next);
-                    if let Some(wet) = &voice.wet_player { wet.set_speed(self.rate * next); }
-                }
-            }
-        }
-        for voice in self.loop_voices.values_mut() {
-            let next = pitch(&voice.gains);
-            if voice.doppler != next {
-                voice.doppler = next;
-                if self.rate > 0.0 {
-                    voice.player.set_speed(next);
-                    if let Some(wet) = &voice.wet_player { wet.set_speed(next); }
-                }
-            }
-        }
+        // The soundscape add-on may be all that keeps the worker running.
+        let run = self.echofield_worker_wanted();
+        if run != self.eal_enabled.load(Ordering::Relaxed) { self.set_eal_running(run); }
     }
 
     fn publish_echofield_weather(&self) {
@@ -2691,6 +3793,16 @@ impl AudioBackend {
     }
 
     pub fn set_echofield_movers(&mut self, movers: impl Iterator<Item = crate::EchoMover>) {
+        let movers: Vec<crate::EchoMover> = movers.collect();
+        if self.steam_audio_enabled {
+            let steam: Vec<crate::steam_audio::SteamMover> = movers.iter().map(|mover| crate::steam_audio::SteamMover {
+                model: mover.model as u32,
+                origin: mover.origin,
+                axis: mover.axis,
+            }).collect();
+            if steam[..] != self.steam_movers[..] { self.steam_movers = steam.into(); }
+        }
+        let movers = movers.into_iter();
         if !self.eal_enabled.load(Ordering::Relaxed) || self.echo_bsp.is_none() {
             return;
         }
@@ -2758,10 +3870,18 @@ impl AudioBackend {
             let mut spatial = sound_spatialization_mode(&item.request, listener, bus, voice, separation, jk2);
             spatial.stereo = spatial.stereo.map(|gain| gain * item.volume);
             spatial.mono *= item.volume;
+            if item.request.entity == STEAM_AUDIO_TEST_ENTITY {
+                let scale = self.steam_box_scale(&item.request);
+                spatial.stereo = spatial.stereo.map(|gain| gain * scale);
+                spatial.mono *= scale;
+            }
             for (previous, next) in item.gains.get().into_iter().zip(spatial.stereo) {
                 self.largest_gain_step = self.largest_gain_step.max((previous - next).abs());
             }
             item.gains.set(spatial.stereo);
+            if item.player.is_legacy() {
+                set_legacy_oneshot_gain(&item.gains, &item.request, listener, effects, voice, separation, jk2, item.volume);
+            }
             item.gains.set_hrtf(spatial.mono, spatial.direction, spatial.hrtf_spatializable);
             let environment_origin = match item.request.origin {
                 SoundOrigin::Entity(origin) | SoundOrigin::Fixed(origin) => Some(origin),
@@ -2771,7 +3891,7 @@ impl AudioBackend {
                 environment_origin.unwrap_or([0.0; 3]),
                 environment_origin.is_some(),
             );
-
+            item.gains.echo_max_distance.store(echo_max_distance(item.request.channel, jk2).to_bits(), Ordering::Relaxed);
         }
         self.refresh_loop_gains();
     }
@@ -2790,6 +3910,7 @@ impl AudioBackend {
         #[derive(Default)]
         struct LoopTotal {
             stereo: [f32; 2],
+            legacy_channel: [u32; 2],
             mono: f32,
             direction_sum: [f32; 3],
             has_spatial: bool,
@@ -2799,8 +3920,11 @@ impl AudioBackend {
             source_origin: Option<[f32; 3]>,
         }
 
-        let split = (self.eal_map.is_some() || self.echo_bsp.is_some()) && self.eal_bus.is_some();
+        // Per-emitter loop voices (EAL routes or Steam Audio) keep OpenJK's
+        // per-asset level cap.
+        let split = self.per_emitter_loops();
         let mut asset_totals: HashMap<&str,[f32;2]> = HashMap::new();
+        let mut asset_paint: HashMap<&str,[u32;2]> = HashMap::new();
         let mut totals: HashMap<String, LoopTotal> = HashMap::with_capacity(self.loop_voices.len());
         for request in &self.loops {
             let spatial = match request.origin {
@@ -2827,6 +3951,17 @@ impl AudioBackend {
             total.source_origin = Some(match request.origin { SoundOrigin::Local => self.listener.origin, SoundOrigin::Entity(p) | SoundOrigin::Fixed(p) => p });
             total.stereo[0] += spatial.stereo[0] * request.volume;
             total.stereo[1] += spatial.stereo[1] * request.volume;
+            // Ordinary JK2MV loop emitters use 240; its distinct ambient
+            // sphere (180) is not represented in the current LoopRequest.
+            let full = if self.jk2_mode { 240.0 } else { 255.0 };
+            for i in 0..2 {
+                let channel = (spatial.stereo[i] * request.volume * full).clamp(0.0, 255.0) as u32;
+                total.legacy_channel[i] = total.legacy_channel[i].saturating_add(channel);
+                if split && !request.is_river() {
+                    let asset = asset_paint.entry(&request.qpath).or_default();
+                    asset[i] = asset[i].saturating_add(channel);
+                }
+            }
             total.mono += spatial.mono * request.volume;
             if spatial.hrtf_spatializable {
                 total.has_spatial = true;
@@ -2858,6 +3993,14 @@ impl AudioBackend {
                 self.largest_gain_step = self.largest_gain_step.max((previous - next).abs());
             }
             voice.gains.set(next);
+            if voice.player.is_legacy() {
+                let channel = total.map_or([0; 2], |t| std::array::from_fn(|i| {
+                    let sum = asset_paint.get(voice.qpath.as_str()).map_or(0, |v| v[i]);
+                    if sum > 255 { (u64::from(t.legacy_channel[i]) * 255 / u64::from(sum)) as u32 }
+                    else { t.legacy_channel[i].min(255) }
+                }));
+                voice.gains.set_legacy_paint(channel, self.effects_volume);
+            }
 
             let (mono, direction, spatializable) = if let Some(total) = total {
                 let length = total.direction_sum.iter().map(|v| v * v).sum::<f32>().sqrt();
@@ -2891,6 +4034,7 @@ impl AudioBackend {
                 environment_origin.unwrap_or([0.0; 3]),
                 environment_origin.is_some(),
             );
+            voice.gains.echo_max_distance.store(echo_max_distance(CHAN_AUTO, self.jk2_mode).to_bits(), Ordering::Relaxed);
         }
     }
 
@@ -2898,8 +4042,16 @@ impl AudioBackend {
     /// its S_AddLoopingSound calls). Each request carries its registered sfx.
     fn loop_key(&self, request: &LoopRequest) -> String {
         if request.is_river() { format!("{RIVER_LOOP_PREFIX}{}\u{1f}{:016x}",request.qpath,request.emitter) }
-        else if (self.eal_map.is_some() || self.echo_bsp.is_some()) && self.eal_bus.is_some() { format!("{}\u{1f}{:016x}",request.qpath,request.emitter) }
+        else if self.per_emitter_loops() { format!("{}\u{1f}{:016x}",request.qpath,request.emitter) }
         else { request.qpath.clone() }
+    }
+
+    /// Native EAL routes need one voice per emitter, and so does Steam Audio:
+    /// a merged loop has no single place to be hidden from or to come round
+    /// a corner from.
+    fn per_emitter_loops(&self) -> bool {
+        (self.eal_reverb && (self.eal_map.is_some() || self.echo_bsp.is_some()) && self.eal_bus.is_some() && self.eal_enabled.load(Ordering::Relaxed))
+            || (self.steam_audio_enabled && self.steam_audio_signal_runtime.is_some())
     }
 
     pub fn set_loops(&mut self, mut requests: Vec<(LoopRequest, Arc<RegisteredSound>)>) {
@@ -2943,9 +4095,13 @@ impl AudioBackend {
             let p = f64::from_bits(v.gains.eal_position.load(Ordering::Acquire));
             p.is_finite().then(|| (v.qpath.clone(),p.max(0.0) as usize))
         }).collect();
-        let split = (self.eal_map.is_some() || self.echo_bsp.is_some()) && self.eal_bus.is_some();
+        let split = self.eal_reverb && (self.eal_map.is_some() || self.echo_bsp.is_some()) && self.eal_bus.is_some() && self.eal_enabled.load(Ordering::Relaxed);
         let native_limit = crate::eal_native::MAX_SOURCES - EAL_ONESHOT_SOURCES;
-        if split {
+        let per_emitter = self.per_emitter_loops();
+        // Without EAL, Steam Audio's own emitters: the nearest, leaving room in
+        // the loop pool for the merged overflow.
+        let emitter_limit = if split { native_limit } else { STEAM_AUDIO_LOOP_EMITTERS };
+        if per_emitter {
             let distance = |r:&LoopRequest| match r.origin {
                 SoundOrigin::Local => 0.0,
                 SoundOrigin::Entity(p) | SoundOrigin::Fixed(p) => p.iter().zip(self.listener.origin).map(|(a,b)|(a-b).powi(2)).sum::<f32>(),
@@ -2956,8 +4112,8 @@ impl AudioBackend {
         let mut wanted: HashMap<String, (String, Arc<RegisteredSound>, u64)> = HashMap::new();
         for (request, sound) in requests {
             let mut key = self.loop_key(&request);
-            if split && !selected.contains(&key) {
-                if selected.len() < native_limit { selected.insert(key.clone()); }
+            if per_emitter && !selected.contains(&key) {
+                if selected.len() < emitter_limit { selected.insert(key.clone()); }
                 else if !request.is_river() { key=request.qpath.clone(); }
             }
             // Legacy overflow merges by asset; river overflow stays spatial
@@ -2992,17 +4148,18 @@ impl AudioBackend {
         wanted.sort_by(|(a, _), (b, _)| {
             a.starts_with(RIVER_LOOP_PREFIX).cmp(&b.starts_with(RIVER_LOOP_PREFIX)).then(a.cmp(b))
         });
-        let elapsed = self.loop_epoch.elapsed().as_secs_f64();
+        let mixed_frames = self.mixer.frames();
         for (key, (qpath, sound, emitter)) in wanted {
             let river = key.starts_with(RIVER_LOOP_PREFIX);
             let native = split && selected.contains(&key);
-            if self.loop_voices.contains_key(&key) { continue; }
+            if self.loop_voices.get(&key).is_some_and(|v| !v.player.empty()) { continue; }
+            if let Some(old) = self.loop_voices.remove(&key) { self.retire(old.player, old.wet_player, &old.gains); }
             let count = self.loop_voices.iter().filter(|(k,v)| {
                 if river { k.starts_with(RIVER_LOOP_PREFIX) }
                 else { !k.starts_with(RIVER_LOOP_PREFIX) && (split && **k != v.qpath) == native }
             }).count();
             if count >= if river { MAX_RIVER_LOOP_VOICES } else if native { native_limit } else { MAX_LOOP_VOICES } { continue; }
-            let clock = (elapsed * f64::from(sound.sample_rate.get())) as usize;
+            let clock = (u128::from(mixed_frames) * u128::from(sound.sample_rate.get()) / u128::from(self.output_sample_rate)) as usize;
             let phase = if river {
                 // Stable decorrelated phase for a spatial region; all acoustic
                 // backends receive exactly the same PCM start position.
@@ -3019,6 +4176,10 @@ impl AudioBackend {
                 self.eal_send(&qpath, Arc::clone(&sound), Arc::clone(&gains), true, 0, Some(phase))
             };
             let retained_sound = Arc::clone(&sound);
+            let legacy = sound.legacy_asset && !river;
+            let fallback = || if legacy {
+                self.mixer.connect(LegacySource::new(Arc::clone(&sound), Arc::clone(&gains), &self.mixer, self.output_sample_rate, true), true)
+            } else { connect_player(&self.mixer, StereoSource::looping(Arc::clone(&sound), Arc::clone(&gains), phase)) };
             let (player, steam_audio_capable) = if self.steam_audio_enabled {
                 if let Some(runtime) = self.steam_audio_signal_runtime.clone() {
                     match SteamAudioSource::looping(
@@ -3028,20 +4189,24 @@ impl AudioBackend {
                         Arc::clone(&self.steam_audio_binaural_switch),
                         Arc::clone(&self.steam_audio_hrtf_interpolation),
                         Arc::clone(&self.steam_audio_environmental_switch),
-                        rodio::SampleRate::new(self.output_sample_rate).expect("audio sample rate is non-zero"),
+                        source::SampleRate::new(self.output_sample_rate).expect("audio sample rate is non-zero"),
                         phase,
                     ) {
-                        Ok(source) => (connect_player(&self.mixer, source), true),
+                        Ok(mut source) => {
+                            if legacy && !steam_room::doppler() { source.use_legacy_pcm(&self.mixer); }
+                            source.attach_room(Arc::clone(&self.steam_audio_room_cell));
+                            (self.mixer.connect(source, legacy), true)
+                        },
                         Err(error) => {
                             eprintln!("STEAM AUDIO LOOP FALLBACK: {error}");
-                            (connect_player(&self.mixer, StereoSource::looping(sound, Arc::clone(&gains), phase)), false)
+                            (fallback(), false)
                         }
                     }
                 } else {
-                    (connect_player(&self.mixer, StereoSource::looping(sound, Arc::clone(&gains), phase)), false)
+                    (fallback(), false)
                 }
             } else {
-                (connect_player(&self.mixer, StereoSource::looping(sound, Arc::clone(&gains), phase)), false)
+                (fallback(), false)
             };
             if self.rate == 0.0 { player.pause(); }
             self.loop_voices.insert(key, LoopVoice { qpath: qpath.clone(), player, wet_player, sound: retained_sound, gains, steam_audio_capable, doppler: 1.0 });
@@ -3057,10 +4222,11 @@ impl AudioBackend {
         self.refresh_loop_gains();
     }
 
-    /// Stop a voice without a hard waveform cut. A paused Rodio player emits
-    /// silence forever, so a paused voice is stopped outright (it is silent).
+    /// Reference channel replacement is a hard stop for legacy voices.
+    /// Optional acoustic/modern voices keep their existing short release.
     fn retire(&self, player: Player, wet: Option<EalVoiceHandle>, gains: &Gains) {
-        if self.rate == 0.0 {
+        if self.rate == 0.0 || player.is_legacy() {
+            gains.stopping.store(true, Ordering::Release);
             player.stop();
             if let Some(wet) = wet { wet.stop(); }
         } else {
@@ -3102,6 +4268,9 @@ impl AudioBackend {
         if let Some(music) = &self.music {
             if rate == 0.0 { music.player.pause(); } else { music.player.play(); }
         }
+        if let Some(reverb) = &self.steam_audio_reverb_player {
+            if rate == 0.0 { reverb.pause(); } else { reverb.play(); }
+        }
     }
 
     /// Current presentation rate. `snd_restart` uses this to rebuild the
@@ -3124,7 +4293,8 @@ impl AudioBackend {
         // JK2MV's default software path replaces only the same channel.
         // TaystJK additionally merges the three voice variants and exempts
         // CHAN_LESS_ATTEN from replacement; preserve that JKA distinction.
-        if request.channel != CHAN_AUTO && (self.jk2_mode || request.channel != 10) {
+        // Test sources (speakers) never replace each other.
+        if request.channel != CHAN_AUTO && (self.jk2_mode || request.channel != 10) && request.entity != STEAM_AUDIO_TEST_ENTITY {
             // The common case replaces one voice. Remove it in place instead
             // of allocating two vectors and rebuilding the whole pool.
             while let Some(index) = self.voices.iter().position(|voice| {
@@ -3161,7 +4331,14 @@ impl AudioBackend {
         );
         spatial.stereo = spatial.stereo.map(|gain| gain * volume);
         spatial.mono *= volume;
+        let is_box = request.entity == STEAM_AUDIO_TEST_ENTITY;
+        if is_box {
+            let scale = self.steam_box_scale(&request);
+            spatial.stereo = spatial.stereo.map(|gain| gain * scale);
+            spatial.mono *= scale;
+        }
         let gains = Arc::new(Gains::new(spatial.stereo));
+        gains.room_box.store(is_box, Ordering::Relaxed);
         gains.echo_max_distance.store(echo_max_distance(request.channel,self.jk2_mode).to_bits(),Ordering::Relaxed);
         gains.set_hrtf(spatial.mono, spatial.direction, spatial.hrtf_spatializable);
 
@@ -3182,6 +4359,16 @@ impl AudioBackend {
         // the listener or an entity moves while the voice is still playing.
         let world_positional = matches!(request.origin, SoundOrigin::Entity(_) | SoundOrigin::Fixed(_))
             && request.entity != self.listener.entity;
+        // Physical fades: a sound that starts is heard when it got here.
+        let travel = match request.origin {
+            SoundOrigin::Entity(origin) | SoundOrigin::Fixed(origin) if steam_room::physical() && loop_start.is_none() && world_positional =>
+                (0..3).map(|i| (origin[i] - self.listener.origin[i]).powi(2)).sum::<f32>().sqrt()
+                    / crate::steam_audio::JKA_UNITS_PER_METER / steam_room::SPEED_OF_SOUND,
+            _ => 0.0,
+        };
+        // A delayed one-shot's EAL stream starts where the dry source is,
+        // once that has waited out its travel.
+        let eal_phase = (travel <= 0.0).then_some(0);
         // A local UI/chat notification (8), legacy menu sound (11), or emote
         // music (14) must stay intelligible even when the camera is submerged.
         // Preserve Steam Audio's spatial treatment of positional emote music;
@@ -3192,10 +4379,23 @@ impl AudioBackend {
             && matches!(request.origin, SoundOrigin::Entity(_) | SoundOrigin::Fixed(_))
             && self.eal_oneshot_budget_left()
         {
-            self.eal_send(&request.qpath, Arc::clone(&sound), Arc::clone(&gains), loop_start.is_some(), loop_start.unwrap_or(0), Some(0))
+            self.eal_send(&request.qpath, Arc::clone(&sound), Arc::clone(&gains), loop_start.is_some(), loop_start.unwrap_or(0), eal_phase)
         } else { None };
         if let Some(send) = &wet_player { send.set_speed(self.rate.max(0.0)); }
         let retained_sound = Arc::clone(&sound);
+        let legacy = sound.legacy_asset && loop_start.is_none() && request.channel != 14
+            && !request.qpath.starts_with("emotes/");
+        if legacy {
+            set_legacy_oneshot_gain(&gains, &request, self.listener, self.effects_volume, self.voice_volume, self.separation, self.jk2_mode, volume);
+        }
+        let fallback = || if legacy {
+            let mut source = LegacySource::new(Arc::clone(&sound), Arc::clone(&gains), voice_mixer, self.output_sample_rate, false);
+            source.delay = (travel * self.output_sample_rate as f32) as usize;
+            voice_mixer.connect(source, true)
+        } else {
+            let source = emote_stereo_source(Arc::clone(&sound), Arc::clone(&gains), loop_start);
+            connect_player(voice_mixer, if travel > 0.0 { source.delay(Duration::from_secs_f32(travel)) } else { source })
+        };
         let (player, steam_audio_capable) = if world_positional && self.steam_audio_enabled {
             if let Some(runtime) = self.steam_audio_signal_runtime.clone() {
                 match SteamAudioSource::new(
@@ -3205,24 +4405,43 @@ impl AudioBackend {
                     Arc::clone(&self.steam_audio_binaural_switch),
                     Arc::clone(&self.steam_audio_hrtf_interpolation),
                     Arc::clone(&self.steam_audio_environmental_switch),
-                    rodio::SampleRate::new(self.output_sample_rate).expect("audio sample rate is non-zero"),
+                    source::SampleRate::new(self.output_sample_rate).expect("audio sample rate is non-zero"),
                 ) {
                     Ok(mut source) => {
                         if let Some(start) = loop_start { source.looping = true; source.loop_start = start; source.seam_frames = (source.sound.sample_rate.get() as usize / 200).min((source.sound.samples.len() - start) / 8); }
-                        (connect_player(voice_mixer, source), true)
+                        // OpenJK's integer paint cannot follow a doppler.
+                        if legacy && !steam_room::doppler() { source.use_legacy_pcm(voice_mixer); }
+                        source.delay = (travel * self.output_sample_rate as f32) as usize;
+                        // The room bus runs on the gameplay mixer's clock.
+                        // Emote music, like a speaker playing a song, rings with the
+                        // room too; local UI channels never get here (not positional).
+                        if !is_dry_voice || request.channel == 14 { source.attach_room(Arc::clone(&self.steam_audio_room_cell)); }
+                        source.enable_shock(&request.qpath);
+                        (voice_mixer.connect(source, legacy), true)
                     },
                     Err(error) => {
                         eprintln!("STEAM AUDIO VOICE FALLBACK: {error}");
-                        (connect_player(voice_mixer, emote_stereo_source(sound, Arc::clone(&gains), loop_start)), false)
+                        (fallback(), false)
                     }
                 }
             } else {
-                (connect_player(voice_mixer, emote_stereo_source(sound, Arc::clone(&gains), loop_start)), false)
+                (fallback(), false)
             }
         } else {
-            (connect_player(voice_mixer, emote_stereo_source(sound, Arc::clone(&gains), loop_start)), false)
+            (fallback(), false)
         };
         if self.rate == 0.0 { player.pause(); } else { player.set_speed(self.rate); }
+        // The own player's sounds also ring with the room around him. Left
+        // dry: the HUD (local sound), the announcer, the menus, music.
+        let own_send = !world_positional && !matches!(request.channel, 8 | 9 | 11 | 13 | 14)
+            && matches!(request.origin, SoundOrigin::Local | SoundOrigin::Entity(_) | SoundOrigin::Fixed(_));
+        if own_send && self.rate != 0.0 {
+            if let Some(link) = &self.steam_audio_room_link {
+                let send = steam_room::RoomSendSource::new(Arc::clone(&sound), Arc::clone(&gains), Arc::clone(link), self.output_sample_rate, loop_start);
+                // Detached: it ends with its sound or its fade (gains.stopping).
+                self.mixer.connect(send, false).detach();
+            }
+        }
         if world_positional && !is_dry_voice && loop_start.is_none() {
             let mut ambience = std::mem::take(&mut self.ambience);
             ambience.reflect(self, &retained_sound, spatial.mono);
@@ -3252,12 +4471,217 @@ impl AudioBackend {
         }
     }
 
+    /// How loud a box is at its distance from the listener, of its set
+    /// volume, and how much louder a stream is than a sound in the same
+    /// HRTF/panning (CHAN_VOICE_GLOBAL itself has no fade).
+    fn steam_box_scale(&self, request: &SoundRequest) -> f32 {
+        let origin = match request.origin { SoundOrigin::Entity(p) | SoundOrigin::Fixed(p) => p, SoundOrigin::Local => return 1.0 };
+        let distance = (0..3).map(|i| (origin[i] - self.listener.origin[i]).powi(2)).sum::<f32>().sqrt();
+        let stream = if self.steam_audio_binaural_active() { steam_room::BOX_GAIN_HRTF } else { steam_room::BOX_GAIN_PANNING };
+        // With physical fades (s_positionalAudioPhysical) the speaker falls off as a
+        // real one does, like every other sound: full volume as far as the
+        // game has it for a sound (256 units), then 1/r, silent below -50 dB.
+        // The reference never does this for a box: its range cut-off is where
+        // its server stops sending it, which a local speaker does not have.
+        let fade = if steam_room::physical() {
+            let (full, attenuation) = attenuation_parameters(CHAN_AUTO, self.jk2_mode);
+            steam_room::distance_fade(distance, full, attenuation)
+        } else {
+            steam_room::box_fade(distance)
+        };
+        fade * stream
+    }
+
+    /// `s_steamAudioTest`: an arbitrary sound at a fixed world point, played as
+    /// a box of the boombox is: on CHAN_VOICE_GLOBAL (the game does not fade
+    /// it), as loud as set times (1 - distance / 1536)^2, so its way round a
+    /// corner arrives at that level whatever its length; the room gets more of
+    /// it the farther it is; the air takes its highs; no doppler.
+    /// It lives in the one-shot pool, so a full pool or a seek can evict it.
+    pub fn play_steam_audio_test(&mut self, name: &str, sound: Arc<RegisteredSound>, origin: [f32; 3], volume: f32, looping: bool) {
+        self.play_with_loop(
+            SoundRequest {
+                qpath: name.to_owned(),
+                entity: STEAM_AUDIO_TEST_ENTITY,
+                channel: CHAN_VOICE_GLOBAL,
+                origin: SoundOrigin::Fixed(origin),
+            },
+            sound,
+            volume.clamp(0.0, 1.0),
+            looping.then_some(0),
+        );
+    }
+
+    /// `s_captureMix`: record `seconds` of the final game mix (everything the
+    /// device plays: sounds, loops, music, Steam Audio) to a 16-bit stereo
+    /// WAV at `path`, written by `frame` when it is complete.
+    pub fn start_mix_capture(&mut self, seconds: f32, path: std::path::PathBuf) {
+        let samples = (seconds.clamp(0.1, 120.0) * self.output_sample_rate as f32) as usize * 2;
+        if let Ok(mut slot) = MIX_CAPTURE.lock() {
+            *slot = Some((Vec::with_capacity(samples), samples, self.output_sample_rate, path));
+            self.mix_log.clear();
+            self.mix_log.push("mix_frame,kind,qpath,entity,channel,x,y,z,paint_left,paint_right,listener_x,listener_y,listener_z,listener_left_x,listener_left_y".to_owned());
+            MIX_CAPTURING.store(true, Ordering::Release);
+        }
+    }
+
+    fn finish_mix_capture(&mut self) {
+        if !MIX_CAPTURING.load(Ordering::Relaxed) { return; }
+        let Ok(mut slot) = MIX_CAPTURE.try_lock() else { return };
+        if !slot.as_ref().is_some_and(|(data, target, _, _)| data.len() >= *target) { return; }
+        MIX_CAPTURING.store(false, Ordering::Release);
+        if let Some((data, _, rate, path)) = slot.take() {
+            match write_wav_stereo(&path, rate, &data) {
+                Ok(()) => println!("s_captureMix: wrote {}", path.display()),
+                Err(error) => eprintln!("s_captureMix: {error}"),
+            }
+            let log = path.with_extension("csv");
+            match std::fs::write(&log, std::mem::take(&mut self.mix_log).join("
+")) {
+                Ok(()) => println!("s_captureMix: wrote {}", log.display()),
+                Err(error) => eprintln!("s_captureMix: could not write {}: {error}", log.display()),
+            }
+        }
+    }
+
+    /// While `s_captureMix` records: every voice's paint volumes, where it
+    /// is and where the listener is, this frame, at the mixer clock.
+    fn log_mix_frame(&mut self) {
+        if !MIX_CAPTURING.load(Ordering::Relaxed) { return; }
+        let clock = self.mixer.frames();
+        let l = self.listener;
+        let tail = format!("{:.2},{:.2},{:.2},{:.4},{:.4}", l.origin[0], l.origin[1], l.origin[2], l.left[0], l.left[1]);
+        let at = |origin: &SoundOrigin| match origin {
+            SoundOrigin::Entity(p) | SoundOrigin::Fixed(p) => format!("{:.2},{:.2},{:.2}", p[0], p[1], p[2]),
+            SoundOrigin::Local => "local,,".to_owned(),
+        };
+        for voice in &self.voices {
+            let [left, right] = voice.gains.legacy_paint();
+            self.mix_log.push(format!("{clock},voice,{},{},{},{},{left},{right},{tail}",
+                voice.request.qpath, voice.request.entity, voice.request.channel, at(&voice.request.origin)));
+        }
+        for request in &self.loops {
+            let [left, right] = self.loop_voices.get(&request.qpath).map_or([0, 0], |voice| voice.gains.legacy_paint());
+            self.mix_log.push(format!("{clock},loop,{},{},-1,{},{left},{right},{tail}",
+                request.qpath, request.emitter, at(&request.origin)));
+        }
+    }
+
+    /// `s_steamAudioCapture`: record `seconds` of what the Steam Audio voices
+    /// and the reverb give the mixer, from now on, to a 16-bit stereo WAV at
+    /// `path` (the own player's dry sounds, menus and music are not in it).
+    pub fn start_steam_audio_capture(&mut self, seconds: f32, path: std::path::PathBuf) -> Result<(), String> {
+        let Some(room) = &self.steam_audio_room else { return Err("Steam Audio's room acoustics are not running".into()) };
+        let frames = (seconds.clamp(0.1, 120.0) * self.output_sample_rate as f32) as usize;
+        room.shared().start_capture(self.mixer.frames(), frames, self.output_sample_rate, path);
+        Ok(())
+    }
+
+    /// The acoustic mesh and where its brush models are now, for
+    /// `s_steamAudioSaveScene`.
+    pub fn steam_audio_scene(&self) -> Option<(Arc<AcousticMesh>, Arc<[crate::steam_audio::SteamMover]>)> {
+        Some((Arc::clone(self.steam_audio_acoustic_mesh.as_ref()?), Arc::clone(&self.steam_movers)))
+    }
+
+    /// Removes every `s_steamAudioTest` source; returns how many played.
+    pub fn clear_steam_audio_tests(&mut self) -> usize {
+        let before = self.voices.len();
+        self.mute(STEAM_AUDIO_TEST_ENTITY, -1);
+        before.saturating_sub(self.voices.len())
+    }
+
+    /// What `s_positionalAudioDebug` draws: every positional voice and loop
+    /// emitter with the latest result its engine published for it.
+    pub fn audio_debug(&self) -> AudioDebugSnapshot {
+        let flags_of = |gains: &Gains, capable: bool| {
+            let mut flags = 0;
+            if capable { flags |= STEAM_AUDIO_DEBUG_STEAM; }
+            if capable && gains.hrtf().2 { flags |= STEAM_AUDIO_DEBUG_HRTF; }
+            if capable && gains.environment_source().is_some() { flags |= STEAM_AUDIO_DEBUG_DIRECT; }
+            if capable && gains.path().is_some() { flags |= STEAM_AUDIO_DEBUG_PATHING; }
+            if capable && gains.room_slot.load(Ordering::Relaxed) >= 0 { flags |= STEAM_AUDIO_DEBUG_OWN; }
+            flags
+        };
+        let mut voices = Vec::with_capacity(self.voices.len() + self.loops.len());
+        for voice in &self.voices {
+            let origin = match voice.request.origin {
+                SoundOrigin::Entity(p) | SoundOrigin::Fixed(p) => p,
+                SoundOrigin::Local => continue,
+            };
+            if voice.request.entity == self.listener.entity || voice.player.empty() { continue; }
+            let mut flags = flags_of(&voice.gains, voice.steam_audio_capable);
+            if voice.loop_start.is_some() { flags |= STEAM_AUDIO_DEBUG_LOOP; }
+            if voice.request.entity == STEAM_AUDIO_TEST_ENTITY { flags |= STEAM_AUDIO_DEBUG_TEST; }
+            let environment = voice.gains.environment_debug();
+            voices.push(AudioDebugVoice {
+                path_arrival: path_arrival(&voice.gains),
+                eal_source: voice.wet_player.as_ref().map(|_| f32::from_bits(voice.gains.eal_native_mix.load(Ordering::Acquire)) > 0.5),
+                eal_id: voice.wet_player.as_ref().map_or(0, |_| voice.gains.eal_owner.load(Ordering::Acquire)),
+                origin,
+                name: voice.request.qpath.clone(),
+                gain: voice.gains.hrtf().0,
+                signal: f32::from_bits(voice.gains.signal.load(Ordering::Relaxed)),
+                occlusion: environment.map(|(occlusion, _)| occlusion),
+                transmission: environment.map_or([1.0; 3], |(_, transmission)| transmission),
+                flags,
+            });
+        }
+        // One label per emitter request, even when OpenJK's per-sfx merge put
+        // several emitters on one voice: that is what MERGED shows.
+        for request in &self.loops {
+            let origin = match request.origin {
+                SoundOrigin::Entity(p) | SoundOrigin::Fixed(p) => p,
+                SoundOrigin::Local => continue,
+            };
+            let Some(voice) = self.loop_voices.get(&self.loop_key(request))
+                .or_else(|| self.loop_voices.get(&request.qpath)) else { continue };
+            let mut flags = flags_of(&voice.gains, voice.steam_audio_capable) | STEAM_AUDIO_DEBUG_LOOP;
+            if voice.steam_audio_capable && flags & STEAM_AUDIO_DEBUG_DIRECT == 0 { flags |= STEAM_AUDIO_DEBUG_MERGED; }
+            let environment = voice.gains.environment_debug();
+            voices.push(AudioDebugVoice {
+                path_arrival: path_arrival(&voice.gains),
+                eal_source: voice.wet_player.as_ref().map(|_| f32::from_bits(voice.gains.eal_native_mix.load(Ordering::Acquire)) > 0.5),
+                eal_id: voice.wet_player.as_ref().map_or(0, |_| voice.gains.eal_owner.load(Ordering::Acquire)),
+                origin,
+                name: request.qpath.trim_start_matches(RIVER_LOOP_PREFIX).to_owned(),
+                gain: voice.gains.hrtf().0,
+                signal: f32::from_bits(voice.gains.signal.load(Ordering::Relaxed)),
+                occlusion: environment.map(|(occlusion, _)| occlusion),
+                transmission: environment.map_or([1.0; 3], |(_, transmission)| transmission),
+                flags,
+            });
+        }
+        AudioDebugSnapshot {
+            listener: self.listener.origin,
+            voices,
+            room: self.steam_audio_room.as_ref().map(SteamRoomRuntime::debug),
+            room_error: self.steam_audio_room_error.clone(),
+            movers_total: self.steam_audio_acoustic_mesh.as_ref().map_or(0, |mesh| mesh.submodels.len()),
+            movers_placed: self.steam_movers.iter().filter(|mover| self.steam_mover_bounds.contains_key(&mover.model)).count(),
+            engine: if self.steam_audio_enabled {
+                AudioDebugEngine::Steam
+            } else if self.eal_reverb && self.eal_enabled.load(Ordering::Relaxed) {
+                if self.echo_active || (self.eal_bsp_only || self.eal_map.is_none()) { AudioDebugEngine::Echofield } else { AudioDebugEngine::Eal }
+            } else {
+                AudioDebugEngine::Off
+            },
+            soundscape: self.ambience.debug_voices(),
+            eal: self.eal_worker_status.as_ref()
+                .filter(|_| self.eal_reverb)
+                .and_then(|status| status.debug.try_lock().ok().and_then(|slot| slot.clone())),
+            echo: self.eal_worker_status.as_ref()
+                .filter(|_| self.eal_reverb && self.echo_active)
+                .and_then(|status| status.echo_debug.try_lock().ok().and_then(|slot| slot.clone())),
+        }
+    }
+
     /// `S_StartAmbientSound`: a one-shot at `volume` (0..=1 of full).
     pub fn play_ambient(&mut self, request: SoundRequest, sound: Arc<RegisteredSound>, volume: f32) {
         self.play_scaled(request, sound, volume.clamp(0.0, 1.0));
     }
 
     fn eal_send(&self, name: &str, sound: Arc<RegisteredSound>, gains: Arc<Gains>, looping: bool, loop_start: usize, phase: Option<usize>) -> Option<EalVoiceHandle> {
+        if !self.eal_reverb || !self.eal_enabled.load(Ordering::Relaxed) { return None; }
         let bus = self.eal_bus.as_ref()?;
         gains.eal_track_position.store(true, Ordering::Release);
         let handle = bus.add(name, sound, gains, looping, loop_start, phase)?;
@@ -3367,6 +4791,25 @@ fn stereo_rms_gain(stereo: [f32; 2]) -> f32 {
 /// later in OpenJK's ChannelPaint; multiplying it here is algebraically the
 /// same for our normalized floating-point samples. HRTF keeps the legacy
 /// stereo RMS as its mono input level and replaces only the localization.
+/// Separate channel and master gain exactly at the paint boundary, rather
+/// than quantizing their already-multiplied float product. Retain the existing
+/// listener classification/attenuation policy and the user's volume controls.
+fn set_legacy_oneshot_gain(gains: &Gains, request: &SoundRequest, listener: Listener,
+    effects: f32, voice: f32, separation: f32, jk2: bool, volume: f32) {
+    let local = matches!(request.origin, SoundOrigin::Local) || request.entity == listener.entity;
+    let full = if jk2 { 240.0 } else { 255.0 };
+    let channel_master = (full * volume.clamp(0.0, 1.0) * if local && !jk2 && request.channel < 7 { 0.75 } else { 1.0 }) as u32;
+    let channel = if local { [channel_master; 2] } else {
+        let origin = match request.origin { SoundOrigin::Entity(p) | SoundOrigin::Fixed(p) => p, SoundOrigin::Local => unreachable!() };
+        spatialize_detail_mode(origin, listener, request.channel, separation, jk2).stereo
+            .map(|g| (g * channel_master as f32).max(0.0) as u32)
+    };
+    // JK2MV has a single effects master. Preserve DinurdoJK's voice slider
+    // as an optional multiplier (1.0 is the reference behavior).
+    let master = if is_voice_channel(request.channel) { if jk2 { effects * voice } else { voice } } else { effects };
+    gains.set_legacy_paint(channel, master);
+}
+
 fn sound_spatialization_mode(
     request: &SoundRequest,
     listener: Listener,
@@ -3375,7 +4818,11 @@ fn sound_spatialization_mode(
     separation: f32,
     jk2: bool,
 ) -> Spatialization {
-    let volume = if is_voice_channel(request.channel) { voice_volume } else { effects_volume };
+    // A test speaker sits on CHAN_VOICE_GLOBAL for its fade, but it is music,
+    // not a voice: it follows the effects volume (the reference's boombox has
+    // a volume of its own, never the voice chat's).
+    let voice = is_voice_channel(request.channel) && request.entity != STEAM_AUDIO_TEST_ENTITY;
+    let volume = if voice { voice_volume } else { effects_volume };
     if matches!(request.origin, SoundOrigin::Local) || request.entity == listener.entity {
         // JK2MV has the old 0.75 local sound reduction commented out.
         // Preserve JKA's existing local-player gain for JKA sessions.
@@ -3431,9 +4878,11 @@ fn attenuation_parameters(channel:i32,jk2:bool)->(f32,f32){
         _ => (256.0, 0.0008),
     } }
 }
+/// Where the reverb send of a sound ends: where its fade does, linear or
+/// physical (s_positionalAudioPhysical).
 fn echo_max_distance(channel:i32,jk2:bool)->f32{
     let (full,atten)=attenuation_parameters(channel,jk2);
-    full+1.0/atten
+    if steam_room::physical() { steam_room::physical_range(full) } else { full+1.0/atten }
 }
 
 /// S_SpatializeOrigin with master_vol = 1 plus the listener-local direction
@@ -3442,12 +4891,14 @@ fn echo_max_distance(channel:i32,jk2:bool)->f32{
 /// `direction`, avoiding the previous pre-pan gain boost for close sounds.
 fn spatialize_detail_mode(origin: [f32; 3], listener: Listener, channel: i32, separation: f32, jk2: bool) -> Spatialization {
     let (full, attenuation) = attenuation_parameters(channel, jk2);
-    spatialize_with_attenuation(origin, listener, separation, jk2, full, attenuation)
+    spatialize_with_attenuation(origin, listener, separation, jk2, full, attenuation, true)
 }
 
+/// `game_fade`: a game sound (physical with s_positionalAudioPhysical); false
+/// keeps the linear fade of an authored range (the soundscape).
 fn spatialize_with_attenuation(
     origin: [f32; 3], listener: Listener, separation: f32, jk2: bool,
-    full_volume_distance: f32, attenuation: f32,
+    full_volume_distance: f32, attenuation: f32, game_fade: bool,
 ) -> Spatialization {
     let delta = std::array::from_fn::<_, 3, _>(|i| origin[i] - listener.origin[i]);
     let distance = delta.iter().map(|v| v * v).sum::<f32>().sqrt();
@@ -3457,8 +4908,12 @@ fn spatialize_with_attenuation(
         [0.0; 3]
     };
 
-    let distance_loss = ((distance - full_volume_distance).max(0.0) * attenuation).max(0.0);
-    let distance_gain = (1.0 - distance_loss).max(0.0);
+    // The game's linear fade, or with physical fades 1/r.
+    let distance_gain = if game_fade {
+        steam_room::distance_fade(distance, full_volume_distance, attenuation)
+    } else {
+        steam_room::linear_fade(distance, full_volume_distance, attenuation)
+    };
 
     // OpenJK: dot = -DotProduct(listener_axis[1], source_vec). The App listener
     // stores that same left axis, and s_separation defaults to 0.5.
@@ -3512,7 +4967,7 @@ mod tests {
         }
         assert!(!is_river_loop_qpath("sound/japro/still.wav"));
         assert!(!is_river_loop_qpath("sound/japro/rain/rain_03.ogg"));
-        let (backend, _output) = AudioBackend::offline();
+        let (backend, _output) = AudioBackend::offline_at_rate(48_000);
         let request = |emitter| LoopRequest {
             emitter, qpath: RIVER_LOOP_BANKS[1][0].into(),
             origin: SoundOrigin::Fixed([0.0; 3]), volume: 0.2,
@@ -3616,7 +5071,7 @@ mod tests {
     }
     #[test]
     fn emote_loop_runs_on_samples_skips_intro_and_keeps_exact_period() {
-        let sound = Arc::new(RegisteredSound { samples: vec![0.7,0.8,0.1,0.2,0.3,0.4].into(), sample_rate: rodio::SampleRate::new(8000).unwrap() });
+        let sound = Arc::new(RegisteredSound { legacy_asset: false, legacy_pcm: Default::default(), samples: vec![0.7,0.8,0.1,0.2,0.3,0.4].into(), sample_rate: source::SampleRate::new(8000).unwrap() });
         let gains = Arc::new(Gains::new([1.0;2]));
         let mut source = emote_stereo_source(sound, gains, Some(2));
         assert!(source.total_duration().is_none());
@@ -3629,7 +5084,7 @@ mod tests {
     }
     #[test]
     fn emote_music_bus_is_independent_and_updates_playing_voices() {
-        let (mut backend,_output)=AudioBackend::offline();
+        let (mut backend,_output)=AudioBackend::offline_at_rate(48_000);
         backend.set_mix(0.,0.5,0.5);backend.set_emote_music_volume(0.8);
         let mut song=request(14);song.origin=SoundOrigin::Local;
         backend.play_emote(song,fixture(),None);
@@ -3652,7 +5107,7 @@ mod tests {
             favorite_emote_asset: |key| key.starts_with("emotes/.bundles/favorite/"),
             ..crate::host::Host::STANDALONE
         });
-        let make = || Arc::new(RegisteredSound { samples: vec![0.0; 1024].into(), sample_rate: rodio::SampleRate::new(22050).unwrap() });
+        let make = || Arc::new(RegisteredSound { legacy_asset: false, legacy_pcm: Default::default(), samples: vec![0.0; 1024].into(), sample_rate: source::SampleRate::new(22050).unwrap() });
         let favorite = format!("{prefix}a.flac");
         let ordinary = "emotes/.bundles/ordinary/a.flac".to_owned();
         let active = "emotes/.bundles/active/a.flac".to_owned();
@@ -3674,10 +5129,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn eal_identical_loop_assets_keep_independent_emitters() {
-        let (mut backend,_output)=AudioBackend::offline();
+        let (mut backend,_output)=AudioBackend::offline_at_rate(48_000);
         let (bus,_scene)=EalBus::mock(backend.listener,Arc::clone(&backend.eal_enabled));backend.eal_bus=Some(bus);
         backend.eal_map=Some(Arc::new(crate::eal_native::tests::fixture(false,0,0.,false,false,true)));
-        let pcm=Arc::new(RegisteredSound{samples:vec![0.2;1000].into(),sample_rate:rodio::nz!(48000)});
+        let pcm=Arc::new(RegisteredSound {legacy_asset: false, legacy_pcm: Default::default(), samples:vec![0.2;1000].into(),sample_rate:std::num::NonZero::new(48000).unwrap()});
         backend.set_loops(vec![
             (LoopRequest{emitter:1,qpath:"loop.wav".into(),origin:SoundOrigin::Fixed([10.,0.,0.]),volume:1.},pcm.clone()),
             (LoopRequest{emitter:2,qpath:"loop.wav".into(),origin:SoundOrigin::Fixed([-10.,0.,0.]),volume:1.},pcm)]);
@@ -3689,10 +5144,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn eal_overflow_emitters_keep_merged_audio_instead_of_disappearing() {
-        let (mut backend,_output)=AudioBackend::offline();
+        let (mut backend,_output)=AudioBackend::offline_at_rate(48_000);
         let (bus,_scene)=EalBus::mock(backend.listener,Arc::clone(&backend.eal_enabled));backend.eal_bus=Some(bus);
         backend.eal_map=Some(Arc::new(crate::eal_native::tests::fixture(false,0,0.,false,false,true)));
-        let pcm=Arc::new(RegisteredSound{samples:vec![0.2;1000].into(),sample_rate:rodio::nz!(48000)});
+        let pcm=Arc::new(RegisteredSound {legacy_asset: false, legacy_pcm: Default::default(), samples:vec![0.2;1000].into(),sample_rate:std::num::NonZero::new(48000).unwrap()});
         backend.set_loops((0..66).map(|i|(LoopRequest{emitter:i,qpath:"loop.wav".into(),origin:SoundOrigin::Fixed([10.+i as f32,0.,0.]),volume:1.},pcm.clone())).collect());
         assert_eq!(backend.loop_voices.len(),65);
         assert_eq!(backend.loop_voices.values().filter(|v|v.wet_player.is_some()).count(),64);
@@ -3705,12 +5160,12 @@ mod tests {
 
     #[test]
     fn eal_loop_sends_keep_normal_pitch_through_timescale_and_pause() {
-        let (mut backend, _output) = AudioBackend::offline();
+        let (mut backend, _output) = AudioBackend::offline_at_rate(48_000);
         let (bus, _wet_output) = EalBus::mock(backend.listener, Arc::clone(&backend.eal_enabled));
         backend.eal_bus = Some(bus);
         backend.set_rate(0.25);
         backend.set_eal_enabled(true);
-        let sound = Arc::new(RegisteredSound { samples: vec![0.2; 1000].into(), sample_rate: rodio::nz!(48000) });
+        let sound = Arc::new(RegisteredSound { legacy_asset: false, legacy_pcm: Default::default(), samples: vec![0.2; 1000].into(), sample_rate: std::num::NonZero::new(48000).unwrap() });
         backend.set_loops(vec![(LoopRequest { emitter: 0, qpath: "loop.wav".into(),
             origin: SoundOrigin::Fixed([100.0, 0.0, 0.0]), volume: 1.0 }, sound)]);
         let voice = &backend.loop_voices["loop.wav"];
@@ -3727,8 +5182,8 @@ mod tests {
 
     #[test]
     fn eal_first_activation_reconnects_loop_and_toggle_preserves_its_clock() {
-        let (mut backend, mut output) = AudioBackend::offline();
-        let sound = Arc::new(RegisteredSound { samples: vec![0.2; 1000].into(), sample_rate: rodio::nz!(48000) });
+        let (mut backend, mut output) = AudioBackend::offline_at_rate(48_000);
+        let sound = Arc::new(RegisteredSound { legacy_asset: false, legacy_pcm: Default::default(), samples: vec![0.2; 1000].into(), sample_rate: std::num::NonZero::new(48000).unwrap() });
         backend.set_loops(vec![(LoopRequest { emitter: 0, qpath: "loop.wav".into(),
             origin: SoundOrigin::Fixed([100.0, 0.0, 0.0]), volume: 1.0 }, sound)]);
         assert!(backend.loop_voices["loop.wav"].wet_player.is_none());
@@ -3749,8 +5204,8 @@ mod tests {
 
     #[test]
     fn eal_late_send_waits_for_actual_pcm_position_and_local_sounds_have_no_send() {
-        let sound = Arc::new(RegisteredSound { samples: (0..1000).map(|i| i as f32 / 1000.0).collect::<Vec<_>>().into(), sample_rate: rodio::nz!(48000) });
-        let (mut backend, _output) = AudioBackend::offline();
+        let sound = Arc::new(RegisteredSound { legacy_asset: false, legacy_pcm: Default::default(), samples: (0..1000).map(|i| i as f32 / 1000.0).collect::<Vec<_>>().into(), sample_rate: std::num::NonZero::new(48000).unwrap() });
+        let (mut backend, _output) = AudioBackend::offline_at_rate(48_000);
         let (bus, _wet_output) = EalBus::mock(backend.listener, Arc::clone(&backend.eal_enabled));
         backend.eal_bus = Some(bus);
         backend.set_eal_enabled(true);
@@ -3926,7 +5381,7 @@ mod tests {
 
     #[test]
     fn music_plays_its_intro_then_loops_and_fades_when_replaced() {
-        let (mut backend, mut output) = AudioBackend::offline();
+        let (mut backend, mut output) = AudioBackend::offline_at_rate(48_000);
         backend.set_music_level(1.0);
         backend.start_music(Some(wav_bytes(16384, 400)), wav_bytes(-16384, 400)).unwrap();
         assert!(backend.music_playing());
@@ -3947,11 +5402,11 @@ mod tests {
 
     #[test]
     fn offline_mixer_outputs_pcm_and_tracks_entity_movement() {
-        let (mut backend, mut output) = AudioBackend::offline();
+        let (mut backend, mut output) = AudioBackend::offline_at_rate(48_000);
         backend.set_mix(1.0, 1.0, 0.5);
         backend.play(request(0), fixture());
         let mixed: Vec<_> = output.by_ref().take(4).collect();
-        assert_eq!(mixed, vec![0.0, 0.5, 0.0, -0.5]);
+        assert_eq!(mixed, vec![0.0, 255.0 / 512.0, 0.0, -255.0 / 512.0]);
         backend.play(request(0), fixture());
         backend.frame(backend.listener, [(2, [0.0, 100.0, 0.0])].into_iter());
         assert_eq!(backend.voices.last().unwrap().gains.get(), [1.0, 0.0]);
@@ -3960,9 +5415,9 @@ mod tests {
 
     #[test]
     fn full_listener_pool_still_accepts_remote_sound_like_reference() {
-        let (mut backend, _output) = AudioBackend::offline();
+        let (mut backend, _output) = AudioBackend::offline_at_rate(48_000);
         let sound = Arc::new(RegisteredSound {
-            samples: vec![0.05; 48_000].into(), sample_rate: rodio::nz!(48_000),
+            legacy_asset: false, legacy_pcm: Default::default(), samples: vec![0.05; 48_000].into(), sample_rate: std::num::NonZero::new(48_000).unwrap(),
         });
         // Every voice is the listener's: the oldest is a SoundOrigin::Local
         // notification on the 1023 sentinel, the rest are on listener.entity.
@@ -3987,9 +5442,9 @@ mod tests {
 
     #[test]
     fn full_pool_listener_sound_kicks_oldest_of_any_owner() {
-        let (mut backend, _output) = AudioBackend::offline();
+        let (mut backend, _output) = AudioBackend::offline_at_rate(48_000);
         let sound = Arc::new(RegisteredSound {
-            samples: vec![0.05; 48_000].into(), sample_rate: rodio::nz!(48_000),
+            legacy_asset: false, legacy_pcm: Default::default(), samples: vec![0.05; 48_000].into(), sample_rate: std::num::NonZero::new(48_000).unwrap(),
         });
         for i in 0..MAX_VOICES {
             let mut voice = request(0);
@@ -4011,9 +5466,9 @@ mod tests {
 
     #[test]
     fn full_voice_pool_kicks_oldest_remote_before_any_local_voice() {
-        let (mut backend, _output) = AudioBackend::offline();
+        let (mut backend, _output) = AudioBackend::offline_at_rate(48_000);
         let sound = Arc::new(RegisteredSound {
-            samples: vec![0.05; 48_000].into(), sample_rate: rodio::nz!(48_000),
+            legacy_asset: false, legacy_pcm: Default::default(), samples: vec![0.05; 48_000].into(), sample_rate: std::num::NonZero::new(48_000).unwrap(),
         });
         let mut local = request(0);
         local.entity = 1023;
@@ -4044,9 +5499,9 @@ mod tests {
     fn saber_wall_hits_share_one_weapon_channel() {
         // S_StartSound(endpos, -1, CHAN_WEAPON) from every player's blade:
         // each wall hit stomps the previous one instead of stacking.
-        let (mut backend, _output) = AudioBackend::offline();
+        let (mut backend, _output) = AudioBackend::offline_at_rate(48_000);
         let sound = Arc::new(RegisteredSound {
-            samples: vec![0.05; 48_000].into(), sample_rate: rodio::nz!(48_000),
+            legacy_asset: false, legacy_pcm: Default::default(), samples: vec![0.05; 48_000].into(), sample_rate: std::num::NonZero::new(48_000).unwrap(),
         });
         for jk2 in [true, false] {
             backend.set_jk2_mode(jk2);
@@ -4067,9 +5522,9 @@ mod tests {
 
     #[test]
     fn channel_replacement_and_chan_auto_overlap_remain_legacy_compatible() {
-        let (mut backend, _output) = AudioBackend::offline();
+        let (mut backend, _output) = AudioBackend::offline_at_rate(48_000);
         let sound = Arc::new(RegisteredSound {
-            samples: vec![0.05; 48_000].into(), sample_rate: rodio::nz!(48_000),
+            legacy_asset: false, legacy_pcm: Default::default(), samples: vec![0.05; 48_000].into(), sample_rate: std::num::NonZero::new(48_000).unwrap(),
         });
         backend.set_jk2_mode(true);
         backend.play(request(2), Arc::clone(&sound));
@@ -4085,7 +5540,7 @@ mod tests {
 
     #[test]
     fn channels_pause_speed_and_stop_have_explicit_lifetimes() {
-        let (mut backend, _output) = AudioBackend::offline();
+        let (mut backend, _output) = AudioBackend::offline_at_rate(48_000);
         backend.play(request(2), fixture());
         backend.play(request(2), fixture());
         assert_eq!(backend.voices.len(), 1);
@@ -4102,12 +5557,74 @@ mod tests {
     }
 
     #[test]
+    fn selected_mixer_rate_is_the_legacy_pcm_clock() {
+        assert_eq!(mix_rate_for_khz(0, false), 44_100);
+        assert_eq!(mix_rate_for_khz(0, true), 22_050);
+        for (khz, rate) in [(11, 11_025), (22, 22_050), (44, 44_100), (48, 48_000)] {
+            for jk2 in [false, true] {
+                assert_eq!(mix_rate_for_khz(khz, jk2), rate);
+            }
+        }
+        // A real 22 kHz game bus consumes 22 kHz PCM once per frame,
+        // with no intermediate 44 kHz duplicate-sample stage.
+        let (mixer, mut output) = native_mixer::mixer(std::num::NonZero::new(22050).unwrap());
+        let sound = Arc::new(RegisteredSound { legacy_asset: true, legacy_pcm: Default::default(),
+            samples: vec![0.25, -0.25].into(), sample_rate: std::num::NonZero::new(22050).unwrap() });
+        let _player = mixer.connect(LegacySource::new(sound, Arc::new(Gains::new([1.0, 0.0])),
+            &mixer, 22_050, false), true);
+        assert_eq!(output.by_ref().take(4).collect::<Vec<_>>(), [0.25, 0.0, -0.25, 0.0]);
+        assert_eq!(mixer.frames(), 2);
+        let (backend, _) = AudioBackend::offline_at_rate(22_050);
+        assert_eq!(backend.info().sample_rate, 22_050);
+        let (capture, _) = backend.offline_like();
+        assert_eq!(capture.info().sample_rate, 22_050);
+    }
+
+    #[test]
+    fn legacy_voice_eligibility_does_not_depend_on_acoustic_flags() {
+        let (mut backend, _output) = AudioBackend::offline_at_rate(44_100);
+        backend.steam_audio_enabled = true; // runtime deliberately unavailable
+        backend.eal_enabled.store(true, Ordering::Relaxed);
+        let sound = Arc::new(RegisteredSound { legacy_asset: true, legacy_pcm: Default::default(),
+            samples: vec![0.25; 256].into(), sample_rate: std::num::NonZero::new(22050).unwrap() });
+        backend.play(request(0), sound);
+        assert!(backend.voices[0].player.is_legacy());
+        assert!(!backend.voices[0].steam_audio_capable);
+    }
+
+    #[test]
+    fn registered_legacy_pcm_is_shared_and_rebuilt_on_rate_change() {
+        let sound = RegisteredSound { legacy_asset: true, legacy_pcm: Default::default(),
+            samples: vec![0.25, -0.25, 0.5].into(), sample_rate: std::num::NonZero::new(22050).unwrap() };
+        let a = sound.prepare_legacy_pcm(44_100);
+        assert_eq!(&*a.samples, &[8192, 8192, -8192, -8192, 16384, 16384]);
+        assert!(Arc::ptr_eq(&a, &sound.prepare_legacy_pcm(44_100)));
+        let b = sound.prepare_legacy_pcm(22_050);
+        assert_eq!(&*b.samples, &[8192, -8192, 16384]);
+        assert!(!Arc::ptr_eq(&a, &b));
+    }
+
+    #[test]
+    fn legacy_source_uses_fixed_point_wav_selection_and_hard_transfer() {
+        let (mixer, mut output) = native_mixer::mixer(std::num::NonZero::new(44100).unwrap());
+        let sound = Arc::new(RegisteredSound { legacy_asset: true, legacy_pcm: Default::default(), samples: vec![0.25, -0.25].into(), sample_rate: std::num::NonZero::new(22050).unwrap() });
+        let gains = Arc::new(Gains::new([1.0, 0.0]));
+        let player = mixer.connect(LegacySource::new(sound, gains, &mixer, 44100, false), true);
+        let frames: Vec<_> = output.by_ref().take(8).collect();
+        assert_eq!(frames, [0.25, 0.0, 0.25, 0.0, -0.25, 0.0, -0.25, 0.0]);
+        player.stop();
+        assert_eq!(output.next(), Some(0.0));
+        assert_eq!(legacy_transfer(1.5), 32767.0 / 32768.0);
+        assert_eq!(legacy_transfer(-1.5), -1.0);
+    }
+
+    #[test]
     fn hard_panned_voice_onset_is_not_read_as_mono_by_the_mixer() {
         // Regression: connect-then-append let the mixer size its converter from
         // the empty queue (mono), smearing the first 512 samples across L/R.
-        let (mut backend, mut output) = AudioBackend::offline();
+        let (mut backend, mut output) = AudioBackend::offline_at_rate(48_000);
         backend.set_mix(1.0, 1.0, 0.5);
-        let sound = Arc::new(RegisteredSound { samples: vec![0.25; 2048].into(), sample_rate: rodio::nz!(48000) });
+        let sound = Arc::new(RegisteredSound { legacy_asset: false, legacy_pcm: Default::default(), samples: vec![0.25; 2048].into(), sample_rate: std::num::NonZero::new(48000).unwrap() });
         backend.play(request(0), sound); // entity at -Y: fully right at separation 0.5
         let mixed: Vec<f32> = output.by_ref().take(2048).collect();
         assert!(mixed.chunks(2).all(|frame| frame == [0.0, 0.25]), "onset leaked into left channel");
@@ -4115,9 +5632,9 @@ mod tests {
 
     #[test]
     fn loops_merge_per_sfx_share_a_cycle_and_fade_when_dropped() {
-        let (mut backend, _output) = AudioBackend::offline();
+        let (mut backend, _output) = AudioBackend::offline_at_rate(48_000);
         backend.set_mix(0.5, 1.0, 0.5);
-        let hum = Arc::new(RegisteredSound { samples: vec![0.1; 4410].into(), sample_rate: rodio::nz!(44100) });
+        let hum = Arc::new(RegisteredSound { legacy_asset: false, legacy_pcm: Default::default(), samples: vec![0.1; 4410].into(), sample_rate: std::num::NonZero::new(44100).unwrap() });
         let at = |qpath: &str, origin| (LoopRequest { emitter: 0, qpath: qpath.into(), origin, volume: 1.0 }, Arc::clone(&hum));
         // Two sabers humming at the listener plus one hard right: one channel.
         backend.set_loops(vec![
@@ -4146,7 +5663,7 @@ mod tests {
 
     #[test]
     fn looping_source_wraps_on_frame_boundaries_and_glides_in() {
-        let sound = Arc::new(RegisteredSound { samples: vec![1.0, 0.5, 0.25].into(), sample_rate: rodio::nz!(48000) });
+        let sound = Arc::new(RegisteredSound { legacy_asset: false, legacy_pcm: Default::default(), samples: vec![1.0, 0.5, 0.25].into(), sample_rate: std::num::NonZero::new(48000).unwrap() });
         let gains = Arc::new(Gains::new([1.0, 1.0]));
         let mut source = StereoSource::looping(Arc::clone(&sound), Arc::clone(&gains), 4); // 4 % 3 = frame 1
         assert_eq!(source.current_span_len(), None);
@@ -4160,7 +5677,7 @@ mod tests {
 
     #[test]
     fn gain_changes_glide_and_stops_fade_instead_of_stepping() {
-        let sound = Arc::new(RegisteredSound { samples: vec![1.0; 4800].into(), sample_rate: rodio::nz!(48000) });
+        let sound = Arc::new(RegisteredSound { legacy_asset: false, legacy_pcm: Default::default(), samples: vec![1.0; 4800].into(), sample_rate: std::num::NonZero::new(48000).unwrap() });
         let gains = Arc::new(Gains::new([1.0, 1.0]));
         let mut source = StereoSource::new(Arc::clone(&sound), Arc::clone(&gains));
         assert_eq!(source.by_ref().take(2).collect::<Vec<_>>(), vec![1.0, 1.0]);
@@ -4181,7 +5698,7 @@ mod tests {
     }
 
     /// Every stock `sound/` file must decode to at least one sample (regression
-    /// for rodio's gapless trimming emptying short MP3s). Slow; ignored by default.
+    /// for gapless trimming emptying short MP3s). Slow; ignored by default.
     #[test]
     #[ignore = "requires JKA_TEST_BASE with stock assets"]
     fn every_stock_sound_decodes_to_samples() {
@@ -4222,7 +5739,7 @@ mod tests {
         assert!(Arc::ptr_eq(&wav, &again));
         let mp3 = cache.register("sound/weapons/force/jump.mp3").unwrap();
         assert!(!mp3.samples.is_empty());
-        let (mut backend, mut output) = AudioBackend::offline();
+        let (mut backend, mut output) = AudioBackend::offline_at_rate(48_000);
         backend.play(SoundRequest { origin: SoundOrigin::Local, ..request(0) }, mp3);
         assert!(output.by_ref().take(48000).any(|sample| sample.abs() > 0.0001));
     }

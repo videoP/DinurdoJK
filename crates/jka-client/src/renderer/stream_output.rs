@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 const STREAM_FPS: u32 = 60;
 const STREAM_NAME: &str = "DinurdoJK Stream";
-const STREAM_SHADER_MAX_VERTICES: u64 = 16_384;
+const STREAM_SHADER_MAX_VERTICES: u64 = crate::renderer::UI_SHADER_MAX_VERTICES as u64;
 
 struct FrameResources {
     width: u32,
@@ -485,7 +485,7 @@ impl StreamOutput {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("JKA streamer filtered 2D + transport state"),
             });
-        if!vertices.is_empty() || renderer.screen_fx_vertex_count != 0 || renderer.enemy_icon_vertex_count != 0 {
+        if !vertices.is_empty() || renderer.screen_fx_vertex_count != 0 {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("JKA streamer filtered 2D only"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -521,12 +521,6 @@ impl StreamOutput {
                 &renderer.screen_fx_batches,
                 screen_fx_pipelines,
                 &renderer.screen_fx_textures,
-                &renderer.screen_fx_white_bind_group, encoded, encoded_gamma_group,
-            );
-            Renderer::draw_screen_fx_batches(
-                &mut pass, &renderer.enemy_icon_vertex_buffer,
-                renderer.enemy_icon_vertex_count, &renderer.enemy_icon_batches,
-                screen_fx_pipelines, &renderer.screen_fx_textures,
                 &renderer.screen_fx_white_bind_group, encoded, encoded_gamma_group,
             );
             if !vertices.is_empty() {

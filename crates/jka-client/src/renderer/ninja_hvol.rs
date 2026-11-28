@@ -4,7 +4,59 @@
 //! Each instance supplies a shader module built from the froxel lighting
 //! library (group 0), its material bindings (group 1), the instance hooks
 //! documented in `ninja_hvol.wgsl`, and that stage (`STAGE_WGSL`).
+//!
+//! Host addition (not UE live shading): optional temporal accumulation per instance
+//! (`History`, NinjaVolumeParams frame.z/w). The march target ping-pongs; each pixel
+//! reprojects last frame's radiance/transmittance through the depth its volume
+//! contribution was centred at, clamps it to this frame's 3x3 neighbourhood and blends at
+//! UE VolumetricFog's 0.9 history weight, while marching with `TEMPORAL_STEP_SCALE` x the
+//! step (the 8-frame blue-noise start jitter fills the gaps over frames). r_hvolTemporal 0
+//! restores the per-frame march. Instances that leave frame.z at 0 are unchanged.
 use super::ninja_fog::{VolumeParams, VOLUME_FORMAT};
+use glam::{Mat4, Vec3};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+static TEMPORAL: AtomicBool = AtomicBool::new(true);
+pub(crate) fn temporal_enabled() -> bool { TEMPORAL.load(Ordering::Relaxed) }
+pub(crate) fn set_temporal_enabled(value: bool) { TEMPORAL.store(value, Ordering::Relaxed) }
+
+/// March step multiplier while history accumulates.
+const TEMPORAL_STEP_SCALE: u32 = 2;
+/// History older than this (instance skipped frames, or a very low frame rate) is dropped.
+const HISTORY_MAX_GAP: Duration = Duration::from_millis(100);
+/// A camera jump past this (teleport, spectator switch, respawn) drops the history.
+const HISTORY_MAX_JUMP_UNITS: f32 = 96.0;
+
+/// Per-instance temporal state: the view last frame's radiance was rendered with.
+#[derive(Default)]
+pub(in crate::renderer) struct History {
+    last: Option<(Instant, Mat4, Vec3)>,
+}
+
+impl History {
+    pub(in crate::renderer) fn reset(&mut self) {
+        self.last = None;
+    }
+
+    /// `prev_view_proj` and NinjaVolumeParams frame.z (bit 0 temporal, bit 1 history valid)
+    /// and frame.w (step scale) for this frame; zero (per-frame march) with r_hvolTemporal 0.
+    pub(in crate::renderer) fn frame_params(&self, view_proj: Mat4, camera: Vec3) -> ([[f32; 4]; 4], [u32; 2]) {
+        if !temporal_enabled() {
+            return (view_proj.to_cols_array_2d(), [0, 0]);
+        }
+        let valid = self.last.filter(|&(time, _, eye)| {
+            time.elapsed() <= HISTORY_MAX_GAP && eye.distance(camera) <= HISTORY_MAX_JUMP_UNITS
+        });
+        let previous = valid.map_or(view_proj, |(_, previous, _)| previous);
+        (previous.to_cols_array_2d(), [1 | (u32::from(valid.is_some()) << 1), TEMPORAL_STEP_SCALE])
+    }
+
+    /// After the march was encoded with this view.
+    pub(in crate::renderer) fn encoded(&mut self, view_proj: Mat4, camera: Vec3) {
+        self.last = temporal_enabled().then(|| (Instant::now(), view_proj, camera));
+    }
+}
 
 /// The selected EffectsQuality@3 downsample (UE LightingDownsampleFactor 2).
 pub(in crate::renderer) const DOWNSAMPLE: u32 = 2;
@@ -28,9 +80,11 @@ pub(in crate::renderer) struct Pipeline {
 pub(in crate::renderer) struct Target {
     size: [u32; 2],
     cache: wgpu::TextureView,
-    radiance: wgpu::TextureView,
+    /// Ping-pong: `current` is written next, the other one is its history.
+    radiance: [wgpu::TextureView; 2],
+    current: std::cell::Cell<usize>,
     cache_group: wgpu::BindGroup,
-    composite_group: wgpu::BindGroup,
+    composite_groups: [wgpu::BindGroup; 2],
 }
 
 impl Pipeline {
@@ -96,6 +150,8 @@ impl Pipeline {
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
+            // Last frame's radiance/transmittance (temporal instances).
+            read(7, compute, d2, true),
         ]);
         let composite_layout = layout("Ninja HVOL composite", &[
             read(0, fragment, d2, true),
@@ -188,7 +244,10 @@ impl Pipeline {
             }).create_view(&Default::default())
         };
         let cache = texture("Ninja HVOL lighting cache", self.cache_size, wgpu::TextureDimension::D3);
-        let radiance = texture("Ninja HVOL radiance and transmittance", [size[0], size[1], 1], wgpu::TextureDimension::D2);
+        let radiance = [
+            texture("Ninja HVOL radiance and transmittance A", [size[0], size[1], 1], wgpu::TextureDimension::D2),
+            texture("Ninja HVOL radiance and transmittance B", [size[0], size[1], 1], wgpu::TextureDimension::D2),
+        ];
         let cache_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Ninja HVOL lighting cache"),
             layout: &self.cache_layout,
@@ -197,15 +256,16 @@ impl Pipeline {
                 view_entry(3, &cache),
             ],
         });
-        let composite_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let composite_group = |view: &wgpu::TextureView| device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Ninja HVOL composite"),
             layout: &self.composite_layout,
             entries: &[
-                view_entry(0, &radiance),
+                view_entry(0, view),
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.upsample) },
             ],
         });
-        Target { size, cache, radiance, cache_group, composite_group }
+        let composite_groups = [composite_group(&radiance[0]), composite_group(&radiance[1])];
+        Target { size, cache, radiance, current: std::cell::Cell::new(0), cache_group, composite_groups }
     }
 
     pub(in crate::renderer) fn encode(
@@ -219,6 +279,8 @@ impl Pipeline {
         depth: &wgpu::TextureView,
         scene: &wgpu::TextureView,
     ) {
+        let current = target.current.get();
+        target.current.set(1 - current);
         let march_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Ninja HVOL ray march"),
             layout: &self.march_layout,
@@ -227,8 +289,9 @@ impl Pipeline {
                 view_entry(1, depth),
                 view_entry(2, &self.blue_noise),
                 view_entry(4, &target.cache),
-                view_entry(5, &target.radiance),
+                view_entry(5, &target.radiance[current]),
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.cache_sampler) },
+                view_entry(7, &target.radiance[1 - current]),
             ],
         });
         {
@@ -266,7 +329,7 @@ impl Pipeline {
             ..Default::default()
         });
         pass.set_pipeline(&self.composite);
-        pass.set_bind_group(0, &target.composite_group, &[]);
+        pass.set_bind_group(0, &target.composite_groups[current], &[]);
         pass.draw(0..3, 0..1);
     }
 }

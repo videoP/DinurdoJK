@@ -155,6 +155,18 @@ unsafe extern "C" {
     ) -> i32;
     pub fn jka_world_new(data: *const u8, length: i32) -> *mut c_void;
     pub fn jka_world_free(world: *mut c_void);
+    pub fn jka_world_export_model_triangles(
+        world: *mut c_void,
+        model: i32,
+        out: *mut crate::collision::SolidTriangle,
+        capacity: i32,
+    ) -> i32;
+    pub fn jka_world_model_count(world: *mut c_void) -> i32;
+    pub fn jka_world_export_solid_triangles(
+        world: *mut c_void,
+        out: *mut crate::collision::SolidTriangle,
+        capacity: i32,
+    ) -> i32;
     pub fn jka_world_prepare_merge(world: *mut c_void) -> i32;
     pub fn jka_collision_merge_get() -> i32;
     pub fn jka_collision_merge_set(enabled: i32);

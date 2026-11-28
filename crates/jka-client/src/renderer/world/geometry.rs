@@ -153,6 +153,13 @@ pub(in crate::renderer) fn build_draw_compaction_groups(
             ) {
                 continue;
             }
+            // r_lavaPromotion skips these per batch (`promotion_replaced`). A group's
+            // multi-draw (CPU- or GPU-compacted) would still draw them through another
+            // member with the same draw state (mp/ffa5: the lava sheet beside the
+            // ore_lightemitting pillars), so they stay on the per-batch path.
+            if batch.lava_owned || batch.slime_owned {
+                continue;
+            }
             if let Some(group) = candidates.iter_mut().find(|group| {
                 if group.representative_set != set {
                     return false;

@@ -45,7 +45,6 @@ const TARGET_VOICES: usize = MAX_RIVER_LOOP_VOICES - 4; // leave room for outgoi
 struct Clip {
     path: String,
     sound: Arc<RegisteredSound>,
-    level: f32,
 }
 #[derive(Clone)]
 struct Voice {
@@ -105,33 +104,45 @@ fn emitter(r: &Region) -> u64 {
 fn distance2(a: [f32; 3], b: [f32; 3]) -> f32 {
     a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum()
 }
-// Keep the original speed thresholds and hydraulic power budget. Fold
-// specialist layers into the closest real recording family, not a synthetic
-// rapids/eddy loop. A cascade requires drop evidence; bubbles require agitation.
+// Hydraulic roles share power, not recording loudness. The source PCM keeps
+// its authored level: an intense recording is not made as quiet as a trickle.
 fn powers(r: &Region) -> [f32; LAYERS] {
     let v = r.speed.max(0.0);
     let t = r.turbulence.clamp(0.0, 1.0);
     let curl = r.curl.clamp(0.0, 1.0);
     let fall = r.drop.clamp(0.0, 1.0);
+    let coverage = r.coverage.clamp(0.0, 1.0);
+    // Probe turbulence is averaged over a wet bin. Drop is also aggregated,
+    // with only half of the peak preserved for a localized strong arrival.
+    // Do not require near-1.0 readings before playing real whitewater.
+    let rapids = smooth(0.10, 0.42, t) * smooth(0.45, 1.45, v);
+    let crashing = smooth(0.12, 0.40, fall);
+    let violent = rapids.max(crashing);
+    // Small drops get the quiet cascade bank. Once a fall is strong, all of
+    // its power transfers to 03/08 instead of suppressing the violent layer.
+    let cascade = (1.0 - violent) * smooth(0.015, 0.15, fall);
+    let remaining = (1.0 - violent - cascade).max(0.0);
+    let eddy = remaining * t * curl * 0.45;
+    let flow = remaining - eddy;
     let a = smooth(0.04, 0.35, v);
-    let b = smooth(0.35, 1.25, v);
+    let b = smooth(0.35, 1.25, v).max(a * smooth(0.08, 0.45, t));
     let c = smooth(1.25, 3.0, v);
-    let base = (1.0 - t * 0.85) * (1.0 - fall * 0.85);
-    let fast = smooth(0.5, 2.5, v);
-    // Wave recordings are a poor fit for a narrow, motionless trickle.
-    let broad = 0.15 + 0.85 * smooth(0.15, 0.8, r.coverage);
+    let broad = 0.15 + 0.85 * smooth(0.15, 0.8, coverage);
     let mut p = [
-        (1.0 - a) * base * broad,
-        a * (1.0 - b) * base,
-        b * (1.0 - c) * base + t * (1.0 - fast) * 0.65,
-        c * base + t * fast * (1.0 - fall * 0.6),
-        fall * 1.5,
-        t * curl * (1.0 - fall) * 0.55 + t * curl * smooth(0.55, 0.95, t) * fast * 0.8,
+        (1.0 - a) * flow * broad, // still 01..03
+        (a - b) * flow,          // flow 01/02
+        (b - c) * flow,          // flow 04
+        c * flow,                // flow 07: smooth fast current
+        violent,                 // flow 03/08: rapids AND crashing falls
+        cascade,                 // flow 05/06: small cascades only
+        eddy,                    // still 04/05: bubbles
     ];
-    let sum = p.iter().sum::<f32>().max(1.0);
-    let intensity = 0.10 + 0.22 * smooth(0.08, 2.5, v) + 0.25 * t + 0.40 * fall;
+    // Preserve gentle pools while allowing an intense local drop/rapid to
+    // reach nearly full playback gain even if its mean horizontal speed is low.
+    let intensity = (0.10 + 0.22 * smooth(0.08, 2.5, v) + 0.25 * t + 0.40 * fall)
+        .max(0.10 + 0.85 * violent);
     for x in &mut p {
-        *x *= r.coverage.clamp(0.0, 1.0) * intensity * intensity / sum;
+        *x *= coverage * intensity * intensity;
     }
     p
 }
@@ -176,15 +187,7 @@ impl RiverAmbience {
     }
     fn accept_clip(&mut self, layer: usize, path: String, assets: &mut SoundAssets) {
         match assets.register(&path) {
-            Ok(sound) => {
-                // The field recordings share a peak target, not an RMS target.
-                // Equalize average loop loudness to -24 dBFS, within +/-12 dB,
-                // without copying PCM or flattening the waveform's dynamics.
-                let level = if layer == DRIPS { 1.0 } else {
-                    (0.0631 / sound.rms().max(0.0001)).clamp(0.25, 4.0)
-                };
-                self.clips[layer].push(Clip { path, sound, level });
-            }
+            Ok(sound) => self.clips[layer].push(Clip { path, sound }),
             Err(e) => eprintln!("RIVER AUDIO: {path}: {e}"),
         }
     }
@@ -286,10 +289,9 @@ impl RiverAmbience {
                     }
                     let id = emitter(r);
                     let mut p = powers(r);
-                    // Missing optional recordings degrade only to a compatible
-                    // current texture. Never substitute still surf for drops,
-                    // or bubbles for a calm pool. No legacy placeholder reads.
-                    for (layer, fallback) in [(1, 2), (2, 1), (3, 2), (4, 3), (5, 2)] {
+                    // Compatible quiet/steady roles may fall back while loading.
+                    // Do not substitute 07 or quiet cascades for violent 03/08.
+                    for (layer, fallback) in [(1, 2), (2, 1), (3, 2), (6, 2)] {
                         if self.clips[layer].is_empty() && !self.clips[fallback].is_empty() {
                             p[fallback] += p[layer];
                             p[layer] = 0.0;
@@ -354,22 +356,13 @@ impl RiverAmbience {
                     .then(a.clip.path.cmp(&b.clip.path))
             });
             candidates.truncate(TARGET_VOICES);
-            // Normalize only unusually loud nearby mixtures, retaining quiet pools.
-            let energy = candidates
-                .iter()
-                .map(|v| {
-                    let a = (1.0 - (distance2(v.origin, eye).sqrt() - 256.0).max(0.0) * 0.0008)
-                        .max(0.0);
-                    (v.target * a).powi(2)
-                })
-                .sum::<f32>()
-                .sqrt();
-            let scale = 0.85 / energy.max(0.85);
+            // Keep independent positional gains. A wide, violent river must
+            // not be turned down as more nearby regions become audible. The
+            // existing final game-mix limiter remains the overload safeguard.
             for voice in &mut self.voices {
                 voice.target = 0.0;
             }
-            for mut next in candidates {
-                next.target *= scale;
+            for next in candidates {
                 if let Some(v) = self
                     .voices
                     .iter_mut()
@@ -406,7 +399,7 @@ impl RiverAmbience {
                             emitter: v.emitter,
                             qpath: v.clip.path.clone(),
                             origin: SoundOrigin::Fixed(v.origin),
-                            volume: (v.gain * v.clip.level).clamp(0.0, 1.0),
+                            volume: v.gain.clamp(0.0, 1.0),
                         },
                         Arc::clone(&v.clip.sound),
                     )
@@ -441,14 +434,30 @@ mod tests {
         let still = powers(&region(0.0, 1.0, 0.0, 0.0, 0.0));
         assert!(still[0] > 0.0 && still[1..].iter().all(|p| *p == 0.0));
         let calm = powers(&region(0.35, 1.0, 0.0, 0.0, 0.0));
-        assert!(calm[1] > 0.0 && calm[4] == 0.0 && calm[5] == 0.0);
-        let fast = powers(&region(3.0, 1.0, 1.0, 0.0, 0.0));
-        assert!(fast[3] > fast[2] && fast[4] == 0.0 && fast[5] == 0.0);
-        let falls = powers(&region(1.0, 1.0, 0.8, 0.0, 1.0));
-        assert!(falls[4] > falls[3]);
-        let eddy = powers(&region(0.5, 1.0, 0.8, 0.9, 0.0));
-        assert!(eddy[5] > 0.0 && eddy[4] == 0.0);
+        assert!(calm[1] > 0.0 && calm[4..].iter().all(|p| *p == 0.0));
+        let fast = powers(&region(3.0, 1.0, 0.0, 0.0, 0.0));
+        assert!(fast[3] > 0.0 && fast[4..].iter().all(|p| *p == 0.0));
+        let rapid = powers(&region(2.0, 1.0, 0.35, 0.0, 0.0));
+        assert!(rapid[4] > rapid[3] && rapid[4] > rapid[2]);
+        let violent = powers(&region(3.0, 1.0, 0.6, 0.9, 0.0));
+        assert!(violent[4] > 0.8 && violent[0..4].iter().all(|p| *p == 0.0));
+        // The probe can report only 0.5 for a localized maximum drop;
+        // a nearly stationary landing pool must still play a crashing fall.
+        let falls = powers(&region(0.1, 1.0, 0.0, 0.0, 0.5));
+        assert!(falls[4] > 0.8 && falls[5] == 0.0);
+        let small = powers(&region(0.4, 0.2, 0.0, 0.0, 0.08));
+        assert!(small[5] > 0.0 && small[4] == 0.0);
+        let eddy = powers(&region(0.2, 1.0, 0.4, 0.9, 0.0));
+        assert!(eddy[6] > 0.0 && eddy[4] == 0.0);
         assert_eq!(powers(&region(3.0, 0.0, 1.0, 1.0, 1.0)), [0.0; LAYERS]);
+    }
+
+    #[test]
+    fn violent_bank_has_only_03_and_08() {
+        assert_eq!(RIVER_LOOP_BANKS[3], &["sound/japro/flow/flow_07.ogg"]);
+        assert_eq!(RIVER_LOOP_BANKS[4], &[
+            "sound/japro/flow/flow_03.ogg", "sound/japro/flow/flow_08.ogg",
+        ]);
     }
 
     #[test]

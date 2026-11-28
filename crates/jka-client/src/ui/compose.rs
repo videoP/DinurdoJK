@@ -406,6 +406,25 @@ mod draw2d_tests {
     }
 
     #[test]
+    fn enemy_info_emits_one_native_shader_quad_in_transient_ui_only() {
+        let mut ui = UiSnapshot::default();
+        ui.enemy_info = Some(crate::ui::UiEnemyInfo {
+            icon_paths: vec!["models/players/kyle/icon_default".into()],
+            title: "Kyle".into(), name: None, detail: None, health: None,
+        });
+        let count = |vertices: &[UiVertex]| vertices.iter()
+            .filter(|v| v.textured == crate::ui::ENEMY_INFO_SHADER_SOURCE).count();
+        let mut vertices = Vec::new();
+        build_transient_vertices(&mut vertices, &ui, None, 1280, 720);
+        assert_eq!(count(&vertices), 6);
+        assert_eq!(count(&build_vertices(&ui, 1280, 720, None, None)), 0);
+        ui.video.draw_2d = false;
+        vertices.clear();
+        build_transient_vertices(&mut vertices, &ui, None, 1280, 720);
+        assert_eq!(count(&vertices), 0);
+    }
+
+    #[test]
     fn draw2d_gates_gameplay_but_not_engine_console_and_chat_entry() {
         let mut ui = UiSnapshot::default();
         assert!(gameplay_hud_visible(&ui, 1920, 1080));

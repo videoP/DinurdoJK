@@ -756,7 +756,7 @@ impl ApplicationHandler<UserEvent> for App {
                 map_name,
                 result,
             } => {
-                if request_id != self.latest_request_id || !self.audio.steam_audio {
+                if request_id != self.latest_request_id || !self.audio.may_use_steam() {
                     return;
                 }
                 match result {
@@ -819,21 +819,24 @@ impl ApplicationHandler<UserEvent> for App {
                 progress,
             } => {
                 if request_id != self.latest_request_id {
-                    // Its result would be discarded; stop burning cores on it.
+                    // Its result is discarded when it finishes (Steam Audio's
+                    // own cancel is unsafe; see steam_audio::load_or_bake).
                     crate::steam_audio::cancel_background_bake();
                     return;
                 }
-                if !self.audio.steam_audio {
+                if !self.audio.may_use_steam() {
                     return;
                 }
                 let progress = progress.clamp(0.0, 1.0);
+                let first_report = self.steam_audio_bake_progress.is_none();
                 self.steam_audio_bake_progress = if progress >= 1.0 {
                     None
                 } else {
                     Some(progress)
                 };
                 self.steam_audio_bake_error = None;
-                if progress <= f32::EPSILON {
+                // Steam Audio reports 0 % more than once; say it once.
+                if progress <= f32::EPSILON && first_report {
                     println!(
                         "{map_name}: Steam Audio background bake started; direct current-map acoustics remain active while cached probe data is prepared"
                     );
@@ -859,7 +862,7 @@ impl ApplicationHandler<UserEvent> for App {
                             data.serialized_bytes() as f64 / (1024.0 * 1024.0),
                             if data.runtime_validated { "validated" } else { "NOT validated" },
                         );
-                        if self.audio.steam_audio {
+                        if self.audio.may_use_steam() {
                             let data = Arc::new(data);
                             self.steam_audio_bake = Some(Arc::clone(&data));
                             self.steam_audio_bake_error = None;
@@ -880,13 +883,13 @@ impl ApplicationHandler<UserEvent> for App {
                             }
                         } else {
                             println!(
-                                "{map_name}: Steam Audio bake was cached, but s_steamAudio is now off; runtime attachment skipped"
+                                "{map_name}: Steam Audio bake was cached, but Steam Audio is no longer selected (s_positionalAudio); runtime attachment skipped"
                             );
                         }
                     }
                     Err(error) => {
                         eprintln!("{map_name}: Steam Audio background bake failed: {error}");
-                        if self.audio.steam_audio {
+                        if self.audio.may_use_steam() {
                             self.steam_audio_bake = None;
                             self.steam_audio_bake_error = Some(error);
                         }

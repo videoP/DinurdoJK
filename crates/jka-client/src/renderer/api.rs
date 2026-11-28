@@ -981,6 +981,8 @@ pub struct RenderSnapshot {
     pub frontend_scene: Option<FrontendSceneToken>,
     /// Presented JKA serverTime, absent outside a live/demo game session.
     pub weather_server_time_ms: Option<i32>,
+    /// CGame screen tint time; None outside active gameplay/demo views.
+    pub vanilla_water_tint_time_ms: Option<i32>,
     pub river_wake_debug_subject: Option<jka_river::river_ninja::WakeDebugSubject>,
     pub studio_lens: Option<StudioLens>,
     pub studio_environment: Option<StudioSceneLighting>,
@@ -997,6 +999,8 @@ pub struct RenderSnapshot {
     /// High-rate subframe updates mirror this into `LatestViewState`.
     pub dynamic_crosshair_world: Option<[f32; 3]>,
     pub player_position: Option<Vec3>,
+    pub vanilla_wake_mode: u8,
+    pub vanilla_wake_contacts: Arc<Vec<crate::ocean::interaction::VanillaWakeContact>>,
     pub ocean_actors: Arc<Vec<crate::ocean::interaction::ActorSample>>,
     pub ninja_entities: Option<Arc<Vec<jka_river::river_ninja::ActorSample>>>,
     /// Current server snapshot portal-area mask. Set bits are areas closed off
@@ -1060,6 +1064,8 @@ pub struct StudioSourceFrame {
     pub lights: Arc<Vec<TransientLight>>,
     pub screen_fx: Arc<Vec<crate::fx::draw::ScreenFxDraw>>,
     pub cloud_foreground: Arc<Vec<CloudForegroundBlade>>,
+    pub vanilla_wake_mode: u8,
+    pub vanilla_wake_contacts: Arc<Vec<crate::ocean::interaction::VanillaWakeContact>>,
     pub ocean_actors: Arc<Vec<crate::ocean::interaction::ActorSample>>,
     pub ninja_entities: Option<Arc<Vec<jka_river::river_ninja::ActorSample>>>,
     /// Source-owned native HUD; rendered into source color before transitions.
@@ -1510,6 +1516,7 @@ pub enum RenderCommand {
     SetOceanTime(f32),
     SetPerfTrace(bool),
     SetFoliageWind(bool),
+    SetLavaPromotion(bool),
     SetPom(bool),
     SetGpuTimings(bool),
     /// Blue Water diagnosis: 1 skip sky pixels, 2 skip aerial build/composite,

@@ -288,6 +288,13 @@ impl App {
                     session.current_snapshot.as_ref().map(|_| session.cgame_time)
                 })
             }).flatten(),
+            vanilla_water_tint_time_ms: if !isolated_preview && !self.front_end && self.loading.is_none() {
+                self.game_session.as_ref().filter(|session| {
+                    session.phase == SessionPhase::Playing && session.current_snapshot.is_some()
+                        && session.presented_player_state().and_then(|ps| ps.field_i32("pm_type"))
+                            != Some(crate::cgame::PM_INTERMISSION)
+                }).map(|session| session.cgame_time)
+            } else { None },
             studio_lens: (self.front_end&&self.frontend_page==FrontendPage::RenderStudio)
                 .then(|| {
                     let key=self.render_studio.camera_rig_runtime.camera.filter(|_|self.render_studio.timeline.camera_rig.active())
@@ -318,6 +325,7 @@ impl App {
                         inline_models:Arc::clone(&world.inline_models),
                         lights:Arc::new(timeline.lights_at(time)),
                         screen_fx:Arc::new(Vec::new()),cloud_foreground:Arc::new(Vec::new()),
+                        vanilla_wake_mode:0,vanilla_wake_contacts:Arc::new(Vec::new()),
                         ocean_actors:Arc::new(Vec::new()),ninja_entities:None,hud:None,
                     },
                     incoming:None,effect:0,progress:0.0,video:self.video,
@@ -370,6 +378,9 @@ impl App {
                 .flatten(),
             player_position: demo_player_position
                 .or_else(|| self.local_server.as_ref().map(LocalServer::world_position)),
+            vanilla_wake_mode: if isolated_preview || self.front_end || self.loading.is_some() { 0 } else { self.video.water_wake },
+            vanilla_wake_contacts: self.game_session.as_ref().map_or_else(
+                || Arc::new(Vec::new()), |s| s.water_wake.normal_contacts()),
             ocean_actors: self.game_session.as_ref().map_or_else(
                 || Arc::new(Vec::new()), |s| Arc::clone(&s.ocean_actors)),
             ninja_entities: self.game_session.as_ref().and_then(|s| s.ninja_entities.clone()),

@@ -62,6 +62,7 @@ use jka_studio::render_studio_profile;
 mod render_studio_lights;
 mod render_studio_audio;
 mod restrictions;
+mod positional_audio_debug;
 mod render_studio_demo;
 mod render_studio_dm26;
 mod session;
@@ -296,6 +297,9 @@ pub struct App {
     /// Confirmation for QUIT in the shared frontend footer.
     frontend_quit_confirmation: bool,
     solo_maps: Vec<SoloMapEntry>,
+    /// Version-keyed BSP lists requested by jk2_devmap, separate from the Solo page selection.
+    /// An empty entry also marks a pending or unavailable catalog until FS refresh.
+    jk2_console_maps: std::collections::HashMap<u8, Vec<SoloMapEntry>>,
     solo_map_selected: usize,
     solo_catalog_loaded: bool,
     solo_catalog_error: Option<String>,
@@ -935,7 +939,7 @@ pub struct App {
     console_suggest_hidden: bool,
     /// Last filtered map results. Indexed VFS names are matched only on edits,
     /// not on every UI snapshot/frame in an uncapped renderer.
-    console_map_suggest_cache: RefCell<Option<(String, usize, usize, usize, Vec<console_completion::ConsoleHit>, usize)>>,
+    console_map_suggest_cache: RefCell<Option<(String, console_completion::arguments::Source, usize, usize, usize, Vec<console_completion::ConsoleHit>, usize)>>,
     /// Typed completion results cached for this edit; invalidated by every edit
     /// and by relevant background catalog changes.
     console_arg_suggest_cache: RefCell<Option<(String, console_completion::arguments::Source, Vec<console_completion::ConsoleHit>, usize)>>,

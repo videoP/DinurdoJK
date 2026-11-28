@@ -246,6 +246,20 @@ pub struct PipelineKey {
 }
 
 impl DrawBatch {
+    /// Batch form of `SurfaceMaterial::resolve_exclusive_liquid` (slime > lava > water),
+    /// for flags merged after stage batching (shader remaps).
+    pub(crate) fn resolve_exclusive_liquid(&mut self) {
+        if self.acid_slime {
+            self.thermal_lava = false;
+        }
+        if self.acid_slime || self.thermal_lava {
+            self.water = false;
+            self.water_deformed = false;
+            self.water_primary = false;
+            self.water_overlay = false;
+        }
+    }
+
     /// Cutouts replace covered pixels just like opaque surfaces. Their alpha
     /// test must not disable authored normal/material maps at uniform upload.
     pub(crate) fn pbr_eligible(&self) -> bool {
@@ -346,6 +360,7 @@ pub struct DrawBatch {
     /// Only render with Force Seeing; also isolates AUTO/PVS merged batches.
     pub force_sight_only: bool,
     pub thermal_lava: bool,
+    pub acid_slime: bool,
     pub thermal_emission: u8,
     /// This *stage*, not the whole surface, has additive/screen emission.
     /// Distinct from authored_glow: regular JKA bloom never picks it up.
@@ -1035,6 +1050,9 @@ pub struct MapPrepareOptions {
     /// offline probe/reflection/pathing bake. When false there is no acoustic
     /// geometry work during map preparation.
     pub steam_audio: bool,
+    /// With `steam_audio`: skip it on a level that has an authored `.eal`
+    /// (`s_positionalAudio 1` with `s_ealFallback 2`).
+    pub steam_audio_unless_eal: bool,
     pub echo_acoustics: bool,
     /// Apply the built-in main-menu presentation edits (see `scene::menu_look`):
     /// prepare-time material substitution and synthesized water. Only the
@@ -1070,6 +1088,7 @@ impl Default for MapPrepareOptions {
             glass_promotion: false,
             allow_asset_overrides: true,
             steam_audio: false,
+            steam_audio_unless_eal: false,
             echo_acoustics: false,
             menu_look: false,
             menu_props: false,

@@ -56,6 +56,8 @@ impl Renderer {
             self.river_ninja_history = None;
         }
         self.scene_time = Some(sample.time);
+        self.vanilla_wake_mode = sample.vanilla_wake_mode;
+        self.vanilla_wake_contacts = std::sync::Arc::clone(&sample.vanilla_wake_contacts);
         if jka_river::river_ninja::actor_capture_requested() || self.ocean_settings.ninja_wake_requested() {
             self.river_ninja_entities = sample.ninja_entities.clone();
         } else {

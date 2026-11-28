@@ -32,6 +32,37 @@ struct Zone {
     environment_index: i32,
 }
 
+/// One EalMan diffraction box (`DiffractionBox`), in JKA coordinates.
+#[derive(Clone, Copy, Debug)]
+pub struct EalDiffractionBox {
+    /// The zone (environment index) it bends sound within.
+    pub zone: i32,
+    pub mins: [f32; 3],
+    pub maxs: [f32; 3],
+}
+
+/// One face of a cell of the .eal tree, in JKA coordinates: a convex polygon
+/// on one of its split planes, with the normal pointing out of the cell.
+#[derive(Clone, Debug)]
+pub struct EalFace {
+    pub points: Vec<[f32; 3]>,
+    pub outward: [f32; 3],
+}
+
+/// One leaf of the .eal tree as the shape it covers: the space every split
+/// plane on the way to it leaves on its side (EalMan's front/back rule,
+/// including its 1-unit tolerance), clipped to EalMan's +-32768 range.
+#[derive(Clone, Debug)]
+pub struct EalCell {
+    pub cell: usize,
+    /// The zone the obstacle table is indexed by (the environment index):
+    /// -1 the default zone, -2 none.
+    pub zone: i32,
+    /// Its reverb preset (-1: the default).
+    pub preset: i32,
+    pub faces: Vec<EalFace>,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EalObstruction {
     pub level_mb: i32,
@@ -73,6 +104,7 @@ pub struct EalMap {
     matrix: Vec<i32>,
     obstacles: Vec<EalObstruction>,
     default_obstacle: EalObstruction,
+    pub diffraction_boxes: Vec<EalDiffractionBox>,
 }
 
 /// A zone result is a reference to the actual EAX preset, not an approximation
@@ -80,7 +112,10 @@ pub struct EalMap {
 #[derive(Clone, Copy, Debug)]
 pub struct EnvironmentAt<'a> {
     pub id: i32,
+    /// The leaf (cell) of the tree.
     pub zone_index: usize,
+    /// The zone the obstacle table is indexed by: -1 default, -2 none.
+    pub environment: i32,
     pub preset: &'a EalPreset,
 }
 
@@ -223,9 +258,8 @@ fn parse_presets(payload: &[u8], count: usize, stride: usize) -> Result<Vec<Vec<
         .collect())
 }
 
-fn parse_geometry(
-    payload: &[u8],
-) -> Result<(Vec<i32>, Vec<Split>, Vec<Zone>, u32, Vec<i32>), String> {
+type Geometry = (Vec<i32>, Vec<Split>, Vec<Zone>, u32, Vec<i32>, Vec<EalDiffractionBox>);
+fn parse_geometry(payload: &[u8]) -> Result<Geometry, String> {
     if payload.len() < 24 {
         return Err("short EAL gema".into());
     }
@@ -297,7 +331,18 @@ fn parse_geometry(
     }
     let boxes_start = take(4)?;
     let boxes = limit_count(number(payload, boxes_start)? as usize, MAX_ITEMS)?;
-    take(boxes.checked_mul(28).ok_or("EAL boxes size overflow")?)?;
+    let boxes_at = take(boxes.checked_mul(28).ok_or("EAL boxes size overflow")?)?;
+    // EalMan DiffractionBox: subspace (zone) id, then min and max in EAGLE
+    // space (X right, Y up, Z depth), stored here in JKA space.
+    let diffraction_boxes = (0..boxes)
+        .map(|i| {
+            let at = boxes_at + i * 28;
+            let point = |at: usize| -> Result<[f32; 3], String> {
+                Ok([scalar(payload, at)?, scalar(payload, at + 8)?, scalar(payload, at + 4)?])
+            };
+            Ok(EalDiffractionBox { zone: signed(payload, at)?, mins: point(at + 4)?, maxs: point(at + 16)? })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     if at != payload.len() {
         // EalMan accepts malformed geometry-size declarations in historical
         // files. We accept trailing bytes, but never read beyond the buffer.
@@ -343,7 +388,50 @@ fn parse_geometry(
         pending.push((nodes[index].back, false, depth + 1));
         pending.push((nodes[index].front, false, depth + 1));
     }
-    Ok((mapped_ids, nodes, zones, start, matrix))
+    Ok((mapped_ids, nodes, zones, start, matrix, diffraction_boxes))
+}
+
+/// The polygon of plane `i` (keep `n . p >= d`) inside every other half
+/// space, in f64; empty when the plane does not bound the cell.
+fn cell_face(planes: &[([f64; 3], f64)], i: usize) -> Vec<[f64; 3]> {
+    let (n, d) = planes[i];
+    let origin = n.map(|c| c * d);
+    let helper = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let unit = |v: [f64; 3]| { let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt(); v.map(|c| c / l) };
+    let u = unit(cross(n, helper));
+    let v = cross(n, u);
+    const SIZE: f64 = 1.0e6;
+    let mut polygon: Vec<[f64; 3]> = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+        .iter()
+        .map(|&(a, b)| std::array::from_fn(|k| origin[k] + (u[k] * a + v[k] * b) * SIZE))
+        .collect();
+    for (j, &(m, e)) in planes.iter().enumerate() {
+        if j == i || polygon.len() < 3 { continue; }
+        let side = |p: &[f64; 3]| m[0] * p[0] + m[1] * p[1] + m[2] * p[2] - e;
+        let mut clipped = Vec::with_capacity(polygon.len() + 1);
+        for k in 0..polygon.len() {
+            let (a, b) = (polygon[k], polygon[(k + 1) % polygon.len()]);
+            let (sa, sb) = (side(&a), side(&b));
+            if sa >= 0.0 { clipped.push(a); }
+            if (sa >= 0.0) != (sb >= 0.0) {
+                let t = sa / (sa - sb);
+                clipped.push(std::array::from_fn(|c| a[c] + (b[c] - a[c]) * t));
+            }
+        }
+        polygon = clipped;
+    }
+    if polygon.len() < 3 { return Vec::new(); }
+    // Drop a sliver (a plane touching the cell only along an edge).
+    let mut area = [0.0f64; 3];
+    for k in 1..polygon.len() - 1 {
+        let a: [f64; 3] = std::array::from_fn(|c| polygon[k][c] - polygon[0][c]);
+        let b: [f64; 3] = std::array::from_fn(|c| polygon[k + 1][c] - polygon[0][c]);
+        let x = cross(a, b);
+        for c in 0..3 { area[c] += x[c]; }
+    }
+    if (area[0] * area[0] + area[1] * area[1] + area[2] * area[2]).sqrt() < 1.0 { return Vec::new(); }
+    polygon
 }
 
 impl EalMap {
@@ -481,7 +569,7 @@ impl EalMap {
             .zip(environment_words.drain(..))
             .map(|(name, eax_words)| EalPreset { name, eax_words })
             .collect();
-        let (mapped_ids, nodes, zones, start, matrix) = geometry.ok_or("EAL missing geometry")?;
+        let (mapped_ids, nodes, zones, start, matrix, diffraction_boxes) = geometry.ok_or("EAL missing geometry")?;
         if mapped_ids
             .iter()
             .any(|&id| id < -1 || (id >= 0 && id as usize >= environments.len()))
@@ -513,6 +601,7 @@ impl EalMap {
             matrix,
             obstacles,
             default_obstacle,
+            diffraction_boxes,
         })
     }
 
@@ -563,6 +652,7 @@ impl EalMap {
                 return Some(EnvironmentAt {
                     id,
                     zone_index,
+                    environment: zone.environment_index,
                     preset,
                 });
             }
@@ -604,6 +694,78 @@ impl EalMap {
             obstruction,
             index: obstacle_index,
         })
+    }
+
+    /// How many zones (environment indices) the obstacle table covers.
+    pub fn zone_count(&self) -> usize { self.mapped_ids.len() }
+
+    /// The reverb preset id of zone `zone` (-1: the default).
+    pub fn zone_preset(&self, zone: i32) -> i32 {
+        usize::try_from(zone).ok().and_then(|z| self.mapped_ids.get(z).copied()).unwrap_or(-1)
+    }
+
+    /// EalMan's obstacle table: what a sound in `source` zone gets heard
+    /// from `listener` zone (-1 the default zone), and the table entry
+    /// (-2 nothing, -1 the default obstacle, else the obstacle index).
+    pub fn obstacle_between(&self, listener: i32, source: i32) -> Option<(i32, EalObstruction)> {
+        let n = self.mapped_ids.len() + 1;
+        let index = *self.matrix.get((listener.max(-1) + 1) as usize * n + (source.max(-1) + 1) as usize)?;
+        let obstruction = match index {
+            -2 => EalObstruction::default(),
+            -1 => self.default_obstacle,
+            x => *self.obstacles.get(usize::try_from(x).ok()?)?,
+        };
+        Some((index, obstruction))
+    }
+
+    /// Every leaf of the tree as the shape it covers, in JKA coordinates.
+    /// Faces on EalMan's +-32768 range bounds are left out.
+    pub fn cells_jka(&self) -> Vec<EalCell> {
+        const RANGE: f64 = 32768.0;
+        let jka = |p: [f64; 3]| [p[0] as f32, p[2] as f32, p[1] as f32];
+        let bounds: Vec<([f64; 3], f64)> = (0..3)
+            .flat_map(|axis| {
+                let n = |s: f64| std::array::from_fn::<f64, 3, _>(|c| if c == axis { s } else { 0.0 });
+                [(n(1.0), -RANGE), (n(-1.0), -RANGE)]
+            })
+            .collect();
+        let mut cells = Vec::new();
+        let mut pending = vec![(self.start, bounds.clone())];
+        while let Some((child, planes)) = pending.pop() {
+            if child & 0x8000_0000 != 0 {
+                let cell = (child & 0x7fff_ffff) as usize;
+                let Some(zone) = self.zones.get(cell) else { continue };
+                let faces = (bounds.len()..planes.len())
+                    .filter_map(|i| {
+                        let polygon = cell_face(&planes, i);
+                        (!polygon.is_empty()).then(|| EalFace {
+                            points: polygon.into_iter().map(jka).collect(),
+                            outward: jka(planes[i].0.map(|c| -c)),
+                        })
+                    })
+                    .collect();
+                let preset = if zone.environment_index < 0 { -1 } else { self.zone_preset(zone.environment_index) };
+                cells.push(EalCell { cell, zone: zone.environment_index, preset, faces });
+                continue;
+            }
+            let Some(node) = self.nodes.get(child as usize) else { continue };
+            let n = node.normal.map(f64::from);
+            let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            if length < 1e-9 { continue; }
+            let n = n.map(|c| c / length);
+            let base = node.base.map(f64::from);
+            // Front: (p - base) . normal >= -1 (in the file's units of the
+            // unnormalized normal, as EalMan tests it).
+            let d = (n[0] * base[0] + n[1] * base[1] + n[2] * base[2]) - 1.0 / length;
+            let mut front = planes.clone();
+            front.push((n, d));
+            let mut back = planes;
+            back.push((n.map(|c| -c), -d));
+            pending.push((node.back, back));
+            pending.push((node.front, front));
+        }
+        cells.sort_by_key(|cell| cell.cell);
+        cells
     }
 
     pub fn preset_by_id(&self, id: i32) -> Option<&EalPreset> {

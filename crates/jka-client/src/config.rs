@@ -278,6 +278,8 @@ impl Default for GameOptions {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AudioSettings {
+    /// s_khz: 0 selects the current game default; otherwise an explicit mixer rate.
+    pub mix_khz: u8,
     pub effects_volume: f32,
     pub voice_volume: f32,
     pub music_volume: f32,
@@ -285,6 +287,8 @@ pub struct AudioSettings {
     /// Listener-based gameplay sound muffling: 0 off, 1 subtle, 2 normal, 3 heavy.
     pub underwater: u8,
     pub river_volume: f32,
+    /// `s_ambientVolume`: level of the map's ambient sound sets (not in stock JKA).
+    pub ambient_volume: f32,
     pub variometer: bool,
     pub variometer_style: u8,
     pub variometer_input: u8,
@@ -295,11 +299,11 @@ pub struct AudioSettings {
     pub variometer_volume: f32,
     pub separation: f32,
     pub mute_when_unfocused: bool,
-    /// Master gate for Valve Steam Audio integration. Off preserves the legacy
-    /// OpenJK-compatible mixer and skips all acoustic scene/bake preparation.
-    pub steam_audio: bool,
-    /// Opt-in map acoustics using authored EAGLE data or static BSP geometry.
-    pub echofield: bool,
+    /// `s_positionalAudio`: the one acoustics engine (Off keeps the OpenJK
+    /// mixer and skips all acoustic scene/bake preparation).
+    pub positional_audio: jka_audio::audio::PositionalAudio,
+    /// `s_ealFallback`: the engine of an EAL level without a `.eal` file.
+    pub eal_fallback: jka_audio::audio::EalFallback,
     pub echofield_settings: jka_audio::EchoSettings,
     /// Independent OpenAL Soft HRTF preference for EAL-owned sources.
     pub eal_hrtf: bool,
@@ -314,16 +318,28 @@ pub struct AudioSettings {
     pub game: GameOptions,
 }
 
+impl AudioSettings {
+    /// Steam Audio may own a level: its acoustic scene is prepared.
+    pub fn may_use_steam(&self) -> bool { self.positional_audio.may_use_steam(self.eal_fallback) }
+    /// The EAL/Echofield worker may run: the map's wall geometry is prepared
+    /// (for the reverb, or for the soundscape add-on alone).
+    pub fn may_use_echofield(&self) -> bool {
+        self.positional_audio.may_use_echofield() || self.echofield_settings.enhancements
+    }
+}
+
 impl Default for AudioSettings {
     fn default() -> Self {
         // OpenJK codemp/client/snd_dma.cpp defaults.
         Self {
+            mix_khz: 0,
             effects_volume: 0.5,
             voice_volume: 1.0,
             music_volume: 0.25,
             emote_music_volume: 0.5,
             underwater: 2,
             river_volume: 1.0,
+            ambient_volume: 1.0,
             variometer: false,
             variometer_style: 0,
             variometer_input: 0,
@@ -332,8 +348,8 @@ impl Default for AudioSettings {
             variometer_volume: 0.35,
             separation: 0.5,
             mute_when_unfocused: true,
-            steam_audio: false,
-            echofield: false,
+            positional_audio: jka_audio::audio::PositionalAudio::Off,
+            eal_fallback: jka_audio::audio::EalFallback::Echofield,
             echofield_settings: jka_audio::EchoSettings::default(),
             eal_hrtf: false,
             eal_debug_mode: 0,
@@ -1633,6 +1649,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("temp dir");
         let path = dir.join("test.cfg");
         let audio = AudioSettings {
+            mix_khz: 22,
             effects_volume: 0.375,
             variometer: true,
             variometer_style: 1,
@@ -1642,7 +1659,7 @@ mod tests {
             music_volume: 0.125,
             separation: 0.75,
             mute_when_unfocused: false,
-            steam_audio: true,
+            positional_audio: jka_audio::audio::PositionalAudio::Steam,
             eal_hrtf: true,
             game: GameOptions {
                 jump: 3,
@@ -1679,6 +1696,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(loaded, audio);
+        assert!(text.contains("seta s_khz \"22\""));
         assert!(text.contains("seta s_ealHrtf \"1\""));
         assert!(text.contains("seta s_volume \"0.375\""));
         assert!(text.contains("seta s_variometer \"1\""));
@@ -1689,7 +1707,7 @@ mod tests {
         assert!(text.contains("seta s_musicvolume \"0.125\""));
         assert!(text.contains("seta s_separation \"0.750\""));
         assert!(text.contains("seta s_muteWhenUnfocused \"0\""));
-        assert!(text.contains("seta s_steamAudio \"1\""));
+        assert!(text.contains("seta s_positionalAudio \"2\""));
         assert!(text.contains("seta s_steamAudioEnvironmental \"1\""));
         assert!(text.contains("seta cg_jumpSounds \"3\""));
         assert!(text.contains("seta cg_noTaunt \"1\""));
@@ -2108,7 +2126,7 @@ mod tests {
         assert!(text.contains("seta cg_crosshairColor \"20 140 255 210\""));
         assert!(text.contains("seta cg_hudHealth \"tl 48.000 64.000 1.250 1.000 1.000\""));
         assert!(text.contains("seta cg_hudFps \"tl -20.000 10.000 0.750 1.000 1.000\""));
-        assert!(text.contains("seta cg_hudChat \"tl 0.000 0.000 1.000 1.000 1.000\""));
+        assert!(text.contains("seta cg_hudChat \"tl 30.000 -213.176 1.599 0.408 1.150\""));
         assert!(text.contains("seta cg_hudSnap \"0\""));
         assert!(text.contains("seta cg_hudGridSize \"16.000\""));
 

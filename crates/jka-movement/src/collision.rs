@@ -74,6 +74,20 @@ impl Drop for NativeWorld {
     }
 }
 
+/// One triangle of [`CollisionWorld::export_solid_triangles`]; layout shared
+/// with `jka_solid_triangle` in native/collision.cpp.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SolidTriangle {
+    /// Three JKA world points, wound counter-clockwise seen from the front.
+    pub points: [f32; 9],
+    /// BSP shader index after caulk inheritance; -1 for curve facets.
+    pub shader: i32,
+    /// BSP surface index of a curve facet; -1 for brush sides.
+    pub surface: i32,
+    pub surface_flags: i32,
+}
+
 #[derive(Debug, Clone)]
 pub struct SourceCollisionPlane {
     /// JKA/map-space plane normal. Brush interior is `dot(normal, point) <= distance`.
@@ -381,6 +395,45 @@ impl CollisionWorld {
             contents |= self.inline_model_contents(point, m.index, m.origin, m.angles);
         }
         contents
+    }
+
+    /// The solid world without brush models, as the clip map has it: every
+    /// CONTENTS_SOLID brush side cut down by its brush (hidden caulk/clip
+    /// sides take the brush's first drawn shader) and every solid curve's
+    /// collision facets. JKA clip maps only; None for JK2 and Source maps.
+    pub fn export_solid_triangles(&self) -> Option<Result<Vec<SolidTriangle>, String>> {
+        let CollisionBackend::Native(native) = &*self.backend else { return None };
+        if native.jk2 { return None; }
+        let handle = native.handle.as_ptr();
+        let count = unsafe { ffi::jka_world_export_solid_triangles(handle, std::ptr::null_mut(), 0) };
+        if count < 0 { return Some(Err(error())); }
+        let mut triangles = vec![SolidTriangle::default(); count as usize];
+        let written = unsafe { ffi::jka_world_export_solid_triangles(handle, triangles.as_mut_ptr(), count) };
+        if written < 0 { return Some(Err(error())); }
+        triangles.truncate(written.min(count) as usize);
+        Some(Ok(triangles))
+    }
+
+    /// Each brush model's solid brushes and curves (doors, lifts,
+    /// func_statics), where the map has them, by model number (1..). JKA clip
+    /// maps only.
+    pub fn export_model_triangles(&self) -> Option<Result<Vec<(usize, Vec<SolidTriangle>)>, String>> {
+        let CollisionBackend::Native(native) = &*self.backend else { return None };
+        if native.jk2 { return None; }
+        let handle = native.handle.as_ptr();
+        let models = unsafe { ffi::jka_world_model_count(handle) }.max(0) as usize;
+        let mut out = Vec::new();
+        for model in 1..models {
+            let count = unsafe { ffi::jka_world_export_model_triangles(handle, model as i32, std::ptr::null_mut(), 0) };
+            if count < 0 { return Some(Err(error())); }
+            if count == 0 { continue; }
+            let mut triangles = vec![SolidTriangle::default(); count as usize];
+            let written = unsafe { ffi::jka_world_export_model_triangles(handle, model as i32, triangles.as_mut_ptr(), count) };
+            if written < 0 { return Some(Err(error())); }
+            triangles.truncate(written.min(count) as usize);
+            out.push((model, triangles));
+        }
+        Some(Ok(out))
     }
 
     pub fn is_source_map(&self) -> bool {

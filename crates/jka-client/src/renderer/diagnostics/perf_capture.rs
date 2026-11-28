@@ -634,7 +634,7 @@ impl PerfRow {
                 (renderer.ui_vertex_count as u64 + renderer.ui_dynamic_vertex_count as u64
                     + renderer.ui_transient_vertex_count as u64) as f64,
                 (renderer.screen_fx_vertex_count as u64
-                    + renderer.enemy_icon_vertex_count as u64) as f64,
+                    + renderer.ui_icon_shader_vertices.len() as u64) as f64,
                 renderer.egui_paint_jobs.len() as f64,
                 f64::from(u8::from(renderer.collision_world_pipeline.as_ref()
                     .is_some_and(|pipeline| pipeline.textured.is_some()))),

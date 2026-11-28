@@ -87,6 +87,92 @@ pub struct EchoFrame {
 const _: [(); 104] = [(); std::mem::size_of::<jka_echofield::reverb::ReverbSlot>()];
 const _: [(); 64] = [(); std::mem::size_of::<EchoVoice>()];
 const _: [(); 6568] = [(); std::mem::size_of::<EchoFrame>()];
+/// `s_positionalAudioDebug`: what the native scene did with each source in
+/// its latest block (native/eal_scene.h `DjkEalDebug*`). JKA coordinates.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EalDebugVoice {
+    pub id: u64,
+    /// Preset ID of the zone the sound is in (-1 the default).
+    pub environment: i32,
+    /// Room slot (0..3) whose reverb it feeds.
+    pub room: i32,
+    pub direct_mb: i32,
+    pub direct_hf_mb: i32,
+    pub obstruction_mb: i32,
+    pub occlusion_mb: i32,
+    pub exclusion_mb: i32,
+    pub obstruction_lf: f32,
+    pub occlusion_lf: f32,
+    pub occlusion_room: f32,
+    /// EalMan (or Echofield) hears it from `virtual_position`, round a corner.
+    pub diffracted: u32,
+    pub virtual_position: [f32; 3],
+    /// Echofield: strongest reverb send, 0..1.
+    pub send_gain: f32,
+    pub reserved: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EalDebugRoom {
+    /// Preset ID; -999/-998 an unused slot.
+    pub environment: i32,
+    pub active: u32,
+    pub primary: u32,
+    pub has_aperture: u32,
+    /// Centre of the opening this room's reverb is panned from.
+    pub aperture: [f32; 3],
+    /// Reverb pan applied (listener space: right, up, behind).
+    pub pan: [f32; 3],
+    pub size: f32,
+    pub decay_time: f32,
+    pub decay_hf_ratio: f32,
+    pub reflections_delay: f32,
+    pub reverb_delay: f32,
+    pub room_mb: i32,
+    pub room_hf_mb: i32,
+    pub reflections_mb: i32,
+    pub reverb_mb: i32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EalDebugAperture {
+    pub environment: i32,
+    pub a: [f32; 3],
+    pub b: [f32; 3],
+}
+pub const EAL_DEBUG_APERTURES: usize = 128;
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct EalDebug {
+    pub listener_environment: i32,
+    pub echo_mode: u32,
+    pub aperture_count: u32,
+    pub reserved: u32,
+    pub rooms: [EalDebugRoom; 4],
+    pub voices: [EalDebugVoice; MAX_SOURCES],
+    pub apertures: [EalDebugAperture; EAL_DEBUG_APERTURES],
+}
+const _: [(); 72] = [(); std::mem::size_of::<EalDebugVoice>()];
+const _: [(); 76] = [(); std::mem::size_of::<EalDebugRoom>()];
+const _: [(); 28] = [(); std::mem::size_of::<EalDebugAperture>()];
+const _: [(); 10816] = [(); std::mem::size_of::<EalDebug>()];
+impl EalDebug {
+    pub fn zeroed() -> Box<Self> {
+        // All fields are numeric; zero is valid.
+        Box::new(unsafe { std::mem::zeroed() })
+    }
+    pub fn apertures(&self) -> &[EalDebugAperture] {
+        &self.apertures[..(self.aperture_count as usize).min(EAL_DEBUG_APERTURES)]
+    }
+}
+impl std::fmt::Debug for EalDebug {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EalDebug").field("listener_environment", &self.listener_environment)
+            .field("echo_mode", &self.echo_mode).field("aperture_count", &self.aperture_count).finish_non_exhaustive()
+    }
+}
+
 pub struct NativeScene {
     #[cfg(windows)]
     scene: *mut std::ffi::c_void,
@@ -119,6 +205,8 @@ unsafe extern "C" {
         capacity: u32,
     ) -> i32;
     fn djk_eal_destroy(scene: *mut std::ffi::c_void);
+    fn djk_eal_set_debug(scene: *mut std::ffi::c_void, enabled: u32);
+    fn djk_eal_debug(scene: *mut std::ffi::c_void, out: *mut EalDebug);
 }
 impl NativeScene {
     #[cfg(windows)]
@@ -167,6 +255,21 @@ impl NativeScene {
     #[cfg(not(windows))]
     pub fn new(_: u32, _: &crate::eal::EalMap) -> Result<Self, String> {
         Err("Native EAL scene currently requires Windows".into())
+    }
+
+    /// Record per-source results for `debug` (off: the scene records nothing).
+    pub fn set_debug(&mut self, enabled: bool) {
+        #[cfg(windows)]
+        unsafe { djk_eal_set_debug(self.scene, u32::from(enabled)) };
+        #[cfg(not(windows))]
+        let _ = enabled;
+    }
+    /// The latest block's per-source results, rooms and openings.
+    pub fn debug(&mut self, out: &mut EalDebug) {
+        #[cfg(windows)]
+        unsafe { djk_eal_debug(self.scene, out) };
+        #[cfg(not(windows))]
+        let _ = out;
     }
 
     pub fn render_echo(

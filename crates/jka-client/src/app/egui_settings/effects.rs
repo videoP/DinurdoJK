@@ -384,15 +384,24 @@ impl App {
         // Ninja river/ocean wake.
         theme::section(ui, "WATER WAKE", "Player wakes on every water type. Console: cg_waterwake.");
         theme::row(ui, "Water wake",
-            "Off disables all player wakes, including the Fluid Ninja river and Ninja ocean wake. Regular uses the original JKA wake on unpromoted water and the shared Fluid Ninja wake on Ninja rivers and the Ninja ocean. Enhanced also animates the JKA wake and enables the promoted-water deformation below (Godot, Blue Water, Hybrid and lakes). This does not change ship wakes or ambient wave foam.",
+            "Off disables all player wakes, including the Fluid Ninja river and Ninja ocean wake. Legacy uses the animated JKA wake on unpromoted water and the shared Fluid Ninja wake on Ninja rivers and the Ninja ocean. Enhanced applies the existing lake ripple normals to vanilla water instead of drawing the wake shader and enables the promoted-water deformation below (Godot, Blue Water, Hybrid and lakes). This does not change ship wakes or ambient wave foam.",
             theme::Reset::None, |ui| {
-                for (mode, label) in [(0u8, "Off"), (1, "Regular"), (2, "Enhanced")] {
+                for (mode, label) in [(0u8, "Off"), (1, "Legacy"), (2, "Enhanced")] {
                     if theme::chip(ui, label, self.video.water_wake == mode).clicked()
                         && self.video.water_wake != mode
                     {
                         let _ = self.set_console_cvar("cg_waterwake", &mode.to_string());
                     }
                     ui.add_space(3.0);
+                }
+            });
+        theme::row(ui, "Bullet / explosion ripples",
+            "Strength of the ripples bullets and explosions make in water and lava, through the same wake as players (japro sailing route). 1 = japro's strengths, 0 off. Needs Water wake on.",
+            theme::Reset::None, |ui| {
+                let mut scale = self.video.water_impact_strength;
+                let readout = format!("{scale:.2}x");
+                if theme::slider_default(ui, &mut scale, 0.0..=4.0, &readout, 1.0) {
+                    let _ = self.set_console_cvar("cg_waterImpactStrength", &format!("{scale:.3}"));
                 }
             });
 
@@ -532,6 +541,7 @@ impl App {
                     }
                 });
             });
+
         });
         theme::section(ui, "SNOW", "The existing footprint modes; Ninja composite selects the Fluid Ninja painter and composite presentation when available.");
         const FOOTPRINTS: [(FootprintMode, &str); 5] = [

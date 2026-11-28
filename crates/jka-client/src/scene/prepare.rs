@@ -38,6 +38,99 @@ fn map_collision_world(bytes: &[u8], jk2: bool) -> Result<jka_movement::Collisio
     }
 }
 
+const STEAM_AUDIO_MATERIAL_TABLE: &str = "steamaudio/materials.txt";
+
+/// Optional `steamaudio/materials.txt` from the game's VFS (loose or pk3):
+/// shader -> game material for shaders whose BSP names none.
+fn steam_audio_material_table(assets: &mut AssetSearchPath) -> std::collections::HashMap<String, u8> {
+    match assets.read(STEAM_AUDIO_MATERIAL_TABLE, 4 * 1024 * 1024) {
+        Ok(Some(asset)) => {
+            let (table, unknown) = crate::steam_audio::parse_material_table(&String::from_utf8_lossy(&asset.bytes));
+            devprintln!(1, "Steam Audio: {STEAM_AUDIO_MATERIAL_TABLE}: {} shaders{}", table.len(),
+                if unknown > 0 { format!(", {unknown} lines name no game material") } else { String::new() });
+            table
+        }
+        _ => std::collections::HashMap::new(),
+    }
+}
+
+/// Steam Audio's scene, as the clip map has the solid world: every solid
+/// brush side cut down by its brush, hidden caulk/clip sides taking the
+/// brush's drawn shader, and solid curves as their collision facets; no brush
+/// models. A material comes from the table first, then the BSP surface flags;
+/// sky surfaces get the absorbing sky. None when the clip map cannot export
+/// (JK2/Source maps): callers keep the BSP acoustic mesh.
+fn steam_audio_scene_mesh(
+    collision: &jka_movement::CollisionWorld,
+    bsp: &Bsp,
+    table: &std::collections::HashMap<String, u8>,
+) -> Option<Result<jka_assets::bsp::AcousticMesh, String>> {
+    const MATERIAL_MASK: i32 = 0x1f;
+    const SURF_SKY: i32 = 0x2000;
+    let triangles = match collision.export_solid_triangles()? {
+        Ok(triangles) => triangles,
+        Err(error) => return Some(Err(error)),
+    };
+    if triangles.is_empty() {
+        return Some(Err("clip map exported no solid triangles".into()));
+    }
+    let mut mesh = jka_assets::bsp::AcousticMesh {
+        vertices: Vec::with_capacity(triangles.len() * 3),
+        triangles: Vec::with_capacity(triangles.len()),
+        materials: Vec::with_capacity(triangles.len()),
+        acoustic_flags: Vec::with_capacity(triangles.len()),
+        submodels: Vec::new(),
+    };
+    // The world first, then each brush model (a door, a lift) as a range of
+    // its own, where the map has it; Steam Audio moves those as their
+    // entities move, and its path bake uses the world alone.
+    let models = match collision.export_model_triangles() {
+        Some(Ok(models)) => models,
+        Some(Err(error)) => {
+            eprintln!("Steam Audio: brush models left out of the acoustic scene: {error}");
+            Vec::new()
+        }
+        None => Vec::new(),
+    };
+    let mut by_table = 0_usize;
+    let world_count = triangles.len();
+    let mut ranges = Vec::with_capacity(models.len());
+    let mut all = triangles;
+    for (model, model_triangles) in models {
+        ranges.push(jka_assets::bsp::AcousticSubmodel { model: model as u32, first: all.len() as u32, count: model_triangles.len() as u32 });
+        all.extend(model_triangles);
+    }
+    let triangles = all;
+    for triangle in &triangles {
+        let Ok(base) = u32::try_from(mesh.vertices.len()) else {
+            return Some(Err("Steam Audio scene vertex index overflow".into()));
+        };
+        mesh.vertices.extend(triangle.points.chunks_exact(3).map(|p| [p[0], p[1], p[2]]));
+        mesh.triangles.push([base, base + 1, base + 2]);
+        let shader = usize::try_from(triangle.shader).ok()
+            .or_else(|| usize::try_from(triangle.surface).ok().and_then(|surface| bsp.surfaces.get(surface)).map(|surface| surface.shader))
+            .and_then(|shader| bsp.shaders.get(shader));
+        let mut flags = if triangle.surface_flags & SURF_SKY != 0 { jka_assets::bsp::ACOUSTIC_SKY } else { 0 };
+        let tabled = (flags == 0).then(|| shader)
+            .flatten()
+            .and_then(|shader| table.get(&String::from_utf8_lossy(&shader.name).to_ascii_lowercase()).copied());
+        let material = match tabled {
+            Some(material) => {
+                flags |= crate::steam_audio::ACOUSTIC_MATERIAL_BY_TABLE;
+                by_table += 1;
+                material
+            }
+            None => (triangle.surface_flags & MATERIAL_MASK) as u8,
+        };
+        mesh.materials.push(material);
+        mesh.acoustic_flags.push(flags);
+    }
+    mesh.submodels = ranges;
+    devprintln!(1, "Steam Audio scene from the clip map: {world_count} world triangles, {} brush models with {} more, {by_table} with a material from {STEAM_AUDIO_MATERIAL_TABLE}",
+        mesh.submodels.len(), mesh.triangles.len() - world_count);
+    Some(Ok(mesh))
+}
+
 /// A shading normal is not a geometric face plane: q3map phong terrain can
 /// have varying heights even when its RBSP surface kind is Planar. Reject by
 /// a plane only when every vertex actually lies on it; otherwise use bounds.
@@ -110,10 +203,22 @@ pub fn prepare_steam_audio_scene(
         .ok_or_else(|| format!("Map {asset_name} not found on the game/base asset search path"))?;
     let map_hash = map_content_hash(asset.bytes.as_slice());
     let bsp = Bsp::parse(asset.bytes.as_slice()).map_err(|error| error.to_string())?;
-    let acoustic_mesh = Arc::new(
-        bsp.world_acoustic_mesh(4)
-            .map_err(|error| error.to_string())?,
-    );
+    // As in a full map preparation: the clip map's solid world, else the BSP
+    // acoustic mesh (JK2 maps, or an export failure).
+    let clip_map = map_collision_world(asset.bytes.as_slice(), assets.jk2_version().is_some())
+        .ok()
+        .and_then(|collision| {
+            let table = steam_audio_material_table(&mut assets);
+            steam_audio_scene_mesh(&collision, &bsp, &table)
+        });
+    let acoustic_mesh = Arc::new(match clip_map {
+        Some(Ok(mesh)) => mesh,
+        Some(Err(error)) => {
+            eprintln!("{name}: Steam Audio clip-map scene unavailable, using the BSP mesh: {error}");
+            bsp.world_acoustic_mesh(4).map_err(|error| error.to_string())?
+        }
+        None => bsp.world_acoustic_mesh(4).map_err(|error| error.to_string())?,
+    });
     let cache = crate::steam_audio::cache_info(root, game, name, map_hash);
 
     let (bake, bake_request) = match crate::steam_audio::load_cached_bake(&cache) {
@@ -182,6 +287,11 @@ pub(in crate::scene) fn prepare_internal(
     let mut assets = AssetSearchPath::open_game(root, game).map_err(|error| error.to_string())?;
     assets.set_allow_asset_overrides(options.allow_asset_overrides);
     load_timings.asset_index_ms = stage.elapsed().as_secs_f64() * 1000.0;
+    // EAL with the Steam fallback: a level with its own `.eal` needs no Steam scene.
+    let mut options = options;
+    if options.steam_audio && options.steam_audio_unless_eal && jka_audio::audio::map_has_eal(&assets, name) {
+        options.steam_audio = false;
+    }
 
     let stage = Instant::now();
     let asset = assets
@@ -218,7 +328,9 @@ pub(in crate::scene) fn prepare_internal(
     let seed_collision = seed
         .filter(|_| !options.visual_only)
         .and_then(|seed| seed.collision.clone());
-    let seed_acoustic = seed.and_then(|seed| seed.steam_audio_acoustic_mesh.clone().or_else(|| match &seed.echo_geometry { Some(jka_audio::EchoGeometryInput::Prepared(_,mesh))=>Some(Arc::clone(mesh)),_=>None }));
+    // Only EchoField's BSP acoustic mesh is reusable as the base mesh: the
+    // Steam Audio mesh is the clip map's solid world, derived again below.
+    let seed_acoustic = seed.and_then(|seed| match &seed.echo_geometry { Some(jka_audio::EchoGeometryInput::Prepared(_,mesh))=>Some(Arc::clone(mesh)),_=>None });
     if seed_collision.is_some() {
         note_reused_stage(jobs, &mut reused, "collision", Task::MapCollision);
     }
@@ -801,6 +913,8 @@ pub(in crate::scene) fn prepare_internal(
             // A compiled BSP may preserve lava contents when the runtime
             // shader was remapped or its script is unavailable.
             material.thermal_lava |= shader.contents & 0x0000_0002 != 0;
+            material.acid_slime |= shader.contents & 0x0002_0000 != 0;
+            material.resolve_exclusive_liquid();
             material
         })
         .collect();
@@ -2003,18 +2117,29 @@ pub(in crate::scene) fn prepare_internal(
             Err(error) => {warnings.push(format!("EchoField collision unavailable: {error}")); None}
         })
     } else {None};
-    let steam_audio_acoustic_mesh = if options.steam_audio {steam_audio_acoustic_mesh} else {None};
+    let steam_audio_acoustic_mesh = if options.steam_audio {
+        // EchoField keeps the BSP acoustic mesh above; Steam Audio traces the
+        // clip map's solid world. Fall back to the BSP mesh where it cannot.
+        let clip_map = collision.as_ref().and_then(|collision| {
+            let table = steam_audio_material_table(&mut assets);
+            steam_audio_scene_mesh(collision, &bsp, &table)
+        });
+        match clip_map {
+            Some(Ok(mesh)) => Some(Arc::new(mesh)),
+            Some(Err(error)) => {
+                warnings.push(format!("{name}: Steam Audio clip-map scene unavailable, using the BSP mesh: {error}"));
+                steam_audio_acoustic_mesh
+            }
+            None => steam_audio_acoustic_mesh,
+        }
+    } else {None};
     let mut steam_audio_bake = None;
     let mut steam_audio_bake_request = None;
     if let (Some(acoustic_mesh), Some(cache)) = (&steam_audio_acoustic_mesh, steam_audio_bake_cache)
     {
-        let over_budget = crate::steam_audio::over_budget_skip(&cache);
         match crate::steam_audio::load_cached_bake(&cache) {
             Ok(Some(data)) => {
                 steam_audio_bake = Some(Arc::new(data));
-            }
-            Ok(None) | Err(_) if over_budget.is_some() => {
-                println!("{name}: {}", over_budget.unwrap_or_default());
             }
             Ok(None) => {
                 let num_threads = jobs

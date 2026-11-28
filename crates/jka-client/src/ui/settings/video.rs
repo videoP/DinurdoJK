@@ -73,6 +73,7 @@ pub struct VideoSettings {
     /// TaystJK cg_draw2D: main gameplay 2D (HUD, scoreboards, overlays).
     /// Engine console, chat input and menus remain usable when disabled.
     pub draw_2d: bool,
+    pub draw_screen_tints: bool,
     /// TaystJK cg_drawHud: core health/shield/ammo/force HUD, not movement tools.
     pub draw_hud: bool,
     /// TaystJK cg_tintHud: tint native status-HUD chrome red/blue in team games.
@@ -210,6 +211,8 @@ pub struct VideoSettings {
     pub surface_sprites: bool,
     /// Shared-wind sway for automatically promoted world foliage cards.
     pub foliage_wind: bool,
+    /// r_lavaPromotion: Fluid Ninja lava replaces authored `surfaceparm lava` sheets.
+    pub lava_promotion: bool,
     /// Use authored MD3 variants (always); optionally generate missing LODs in background.
     pub md3_auto_lod: bool,
     /// Developer A/B override for baked models. The shared r_md3AutoLod gate
@@ -549,8 +552,10 @@ pub struct VideoSettings {
     /// `r_ssrDebug`: isolates the screen-space reflection pass. Runtime only.
     pub ssr_debug: u8,
     pub ocean: bool,
-    /// cg_waterwake: 0 off, 1 TaystJK/JKA quad, 2 enhanced quad plus Godot interaction.
+    /// cg_waterwake: 0 off, 1 animated legacy quad, 2 normal-only vanilla wake plus promoted interaction.
     pub water_wake: u8,
+    /// cg_waterImpactStrength: scale on bullet/explosion water and lava ripples (1 = japro).
+    pub water_impact_strength: f32,
     pub ocean_settings: crate::ocean::OceanSettings,
     pub river_settings: crate::river_settings::Settings,
     pub cloud_render_resolution: CloudRenderResolution,
@@ -862,6 +867,7 @@ impl Default for VideoSettings {
             shader_complexity: false,
             skip_ui: false,
             draw_2d: true,
+            draw_screen_tints: true,
             draw_hud: true,
             tint_hud: true,
             jk2_draw_inventory: true,
@@ -932,6 +938,7 @@ impl Default for VideoSettings {
             surface_sprites_gpu: true,
             surface_sprites: true,
             foliage_wind: true,
+            lava_promotion: false,
             md3_auto_lod: false,
             bsp_model_lod: true,
             md3_lod_debug: false,
@@ -1149,6 +1156,7 @@ impl Default for VideoSettings {
             ssr_debug: 0,
             ocean: true,
             water_wake: 1,
+            water_impact_strength: 1.0,
             river_settings: crate::river_settings::Settings::default(),
             ocean_settings: crate::ocean::OceanSettings {
                 // New promoted water uses lakes; keep the unused FFT

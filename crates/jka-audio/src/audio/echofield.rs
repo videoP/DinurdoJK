@@ -59,7 +59,8 @@ impl Playing {
     }
 
     fn attach(&mut self, backend: &AudioBackend, looping: bool, phase: usize) {
-        self.wet = backend.eal_bus.as_ref().and_then(|bus| {
+        // Soundscape alone (no reverb owner): dry only.
+        self.wet = backend.eal_bus.as_ref().filter(|_| backend.eal_reverb).and_then(|bus| {
             let name = match self.target.clip {
                 Clip::Excitation(kind) => kind.name(),
                 Clip::Emitter(..) => "echofield_emitter",
@@ -92,6 +93,7 @@ impl Playing {
             backend.jk2_mode,
             full,
             attenuation,
+            false,
         );
         let volume = self.target.gain * backend.effects_volume;
         self.gains.set(spatial.stereo.map(|gain| gain * volume));
@@ -150,6 +152,7 @@ impl Reflection {
             backend.jk2_mode,
             0.0,
             1.0 / (32.0 * JKA_UNITS_PER_METER as f32),
+            false,
         );
         self.gains.set(spatial.stereo.map(|gain| gain * self.gain));
     }
@@ -167,6 +170,25 @@ pub(super) struct Ambience {
 impl Ambience {
     pub fn active(&self) -> usize {
         self.loops.len() + self.events.len()
+    }
+
+    /// `s_positionalAudioDebug`: where each soundscape source plays from.
+    pub fn debug_voices(&self) -> Vec<super::AudioDebugSoundscape> {
+        let describe = |playing: &Playing, looping: bool| super::AudioDebugSoundscape {
+            origin: from_upstream(playing.target.origin).map(|v| v as f32),
+            kind: match &playing.target.clip {
+                Clip::Excitation(kind) => kind.name().to_owned(),
+                Clip::Emitter(category, variant) => format!("emitter {category:?} {variant}"),
+                Clip::Terrain(family, variant) => format!("terrain {family:?} {variant}"),
+            },
+            gain: playing.gains.hrtf().0,
+            source_gain: playing.target.gain,
+            range: playing.target.range * JKA_UNITS_PER_METER as f32,
+            looping,
+        };
+        self.loops.values().map(|playing| describe(playing, true))
+            .chain(self.events.iter().map(|playing| describe(playing, false)))
+            .collect()
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -199,6 +221,7 @@ impl Ambience {
         if level <= 0.0
             || backend.rate == 0.0
             || !backend.echo_active
+            || !backend.eal_reverb
             || !backend.eal_enabled.load(Ordering::Relaxed)
             || self.weather.submerged
         {

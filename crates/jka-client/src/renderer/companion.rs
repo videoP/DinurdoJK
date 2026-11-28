@@ -685,18 +685,10 @@ impl Renderer {
                 contents: bytemuck::bytes_of(&CameraUniform::zeroed()),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
-        let camera_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("JKA companion camera bind group"),
-            layout: &self.camera_layout,
-            entries: &crate::foliage::camera_entries(&camera_buffer,
-                &self.weather.rain.gpu.wind_noise_view, &self.weather.rain.gpu.wind_noise_sampler),
-        });
-        let fast_camera_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("JKA companion fast camera bind group"),
-            layout: &self.fast_camera_layout,
-            entries: &crate::foliage::camera_entries(&camera_buffer,
-                &self.weather.rain.gpu.wind_noise_view, &self.weather.rain.gpu.wind_noise_sampler),
-        });
+        let camera_bind_group = crate::foliage::scene_camera_group(&self.device, Some("JKA companion camera bind group"), &self.camera_layout, &camera_buffer,
+                &self.weather.rain.gpu.wind_noise_view, &self.weather.rain.gpu.wind_noise_sampler, Some(self.vanilla_wake_gpu.bindings()));
+        let fast_camera_bind_group = crate::foliage::scene_camera_group(&self.device, Some("JKA companion fast camera bind group"), &self.fast_camera_layout, &camera_buffer,
+                &self.weather.rain.gpu.wind_noise_view, &self.weather.rain.gpu.wind_noise_sampler, Some(self.vanilla_wake_gpu.bindings()));
 
         let mut slots = Vec::with_capacity(COMPANION_SCENE_RING_SIZE);
         let mut source_views = Vec::with_capacity(COMPANION_SCENE_RING_SIZE);

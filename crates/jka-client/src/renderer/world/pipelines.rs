@@ -622,6 +622,9 @@ pub(in crate::renderer) fn material_uniform(
     if pbr_eligible && source.height_from_alpha {
         out.header[2] |= MATERIAL_FLAG_HEIGHT_FROM_ALPHA;
     }
+    if source.water || source.water_overlay {
+        out.header[3] |= crate::material_flags::MATERIAL_FLAG_VANILLA_WATER_WAKE;
+    }
     if source.water && source.authored_ocean.is_none() {
         out.ocean_waves = [1.0, source.water_amplitude, 0.0, 0.0];
     }

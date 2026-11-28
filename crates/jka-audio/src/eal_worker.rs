@@ -84,6 +84,12 @@ struct OutputBlock {
     samples: [f32; BLOCK_FRAMES * 2],
 }
 
+/// `s_positionalAudioDebug` is on: the native scene records what it does with
+/// each source. Off (the default), the worker checks this once per block.
+static DEBUG: AtomicBool = AtomicBool::new(false);
+pub fn set_debug(enabled: bool) { DEBUG.store(enabled, Ordering::Relaxed); }
+pub(crate) fn debug_enabled() -> bool { DEBUG.load(Ordering::Relaxed) }
+
 #[derive(Default)]
 pub struct WorkerStatus {
     pub running: AtomicBool,
@@ -116,6 +122,17 @@ pub struct WorkerStatus {
     pub(crate) software_underwater: AtomicBool,
     pub(crate) echo_settings: Mutex<crate::EchoSettings>,
     pub(crate) doppler: Mutex<Option<std::collections::HashMap<u64, f32>>>,
+    /// Where the player is (JKA space): the listener's doppler speed comes
+    /// from it, not from the camera, which a third-person view swings round.
+    pub(crate) listener_motion: Mutex<Option<[f32; 3]>>,
+    /// Peak envelope of the scene output (f32 bits), for the debug panel.
+    pub(crate) output_level: std::sync::atomic::AtomicU32,
+    /// `s_positionalAudioDebug`: the native scene's latest per-source results,
+    /// written by the worker only while [`set_debug`] is on.
+    pub(crate) debug: Mutex<Option<Box<crate::eal_native::EalDebug>>>,
+    /// `s_positionalAudioDebug`: the Echofield runtime's latest room profile
+    /// and per-source results (only while [`set_debug`] is on).
+    pub(crate) echo_debug: Mutex<Option<Arc<crate::echo_runtime::EchoDebug>>>,
     error: Mutex<Option<String>>,
 }
 impl WorkerStatus {
@@ -164,9 +181,15 @@ impl EalWorker {
                 crate::echo_runtime::EchoRuntime::new(rate, bsp, static_reverb, offline, Arc::clone(&status))
             }).transpose()?;
             let mut previous_sequence: Option<u64> = None;
+            let mut debug_applied = false;
             Ok(
                 move |job: InputBlock| -> Result<[f32; BLOCK_FRAMES * 2], String> {
                     let mut output = [0.0; BLOCK_FRAMES * 2];
+                    let debug = DEBUG.load(Ordering::Relaxed);
+                    if debug != debug_applied {
+                        scene.set_debug(debug);
+                        debug_applied = debug;
+                    }
                     let mut frame = job.frame;
                     if !job.enabled {
                         for voice in &mut frame.voices {
@@ -195,7 +218,7 @@ impl EalWorker {
                     previous_sequence = Some(job.sequence);
                     // PCM reference bypasses OpenAL, EAX and EalMan, but keeps
                     // the EAL per-source sample clocks, worker queue and
-                    // Rodio playback/crossfade entirely unchanged. Test this
+                    // Native playback/crossfade entirely unchanged. Test this
                     // before changing EAX or audio-device buffering.
                     let mut stats = if frame.debug_mode == 1 {
                         let mut stats = crate::eal_native::SceneStats::default();
@@ -237,6 +260,12 @@ impl EalWorker {
                         }
                         stats
                     };
+                    if debug {
+                        // Skipped when the game thread is reading it.
+                        if let Ok(mut slot) = status.debug.try_lock() {
+                            scene.debug(slot.get_or_insert_with(crate::eal_native::EalDebug::zeroed));
+                        }
+                    }
                     status
                         .sources
                         .store(stats.sources as u64, Ordering::Relaxed);

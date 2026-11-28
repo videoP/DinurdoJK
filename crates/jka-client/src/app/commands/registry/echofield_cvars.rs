@@ -64,6 +64,4 @@ audio_cvars! {
         "Relative humidity in percent. Zero derives humidity from weather and local liquid.";
     ECHO_MOVING, resample_moving_sources, "s_echoFieldUpdateMoving", "0..1", CvarType::Bool, 43018,
         "Refresh acoustic results when a sound source moves.";
-    ECHO_DOPPLER, doppler, "s_echoFieldDoppler", "0..1", CvarType::Bool, 43019,
-        "Shift positional sound pitch with listener and source motion.";
 }

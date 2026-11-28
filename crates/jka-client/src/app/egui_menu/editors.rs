@@ -24,6 +24,58 @@ fn snap_gameplay_hud_position(
     (layout, matched)
 }
 
+/// A sliver smaller than eight physical pixels is not a usable drag handle.
+/// Leave other partially visible panels alone; they may be intentionally clipped.
+fn hud_rect_offscreen(rect: ui::HudRect, w: u32, h: u32) -> bool {
+    if w == 0 || h == 0 || rect.width <= 0.0 || rect.height <= 0.0
+        || ![rect.x, rect.y, rect.width, rect.height].iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    let visible_w = (rect.x + rect.width).min(w as f32) - rect.x.max(0.0);
+    let visible_h = (rect.y + rect.height).min(h as f32) - rect.y.max(0.0);
+    visible_w < rect.width.min(8.0) || visible_h < rect.height.min(8.0)
+}
+
+/// Fit the recovered default inside the viewport where possible. If the
+/// default panel itself is larger than the screen, expose its top-left rather
+/// than silently changing its scale or extent.
+fn hud_rect_recovery_delta(rect: ui::HudRect, w: u32, h: u32) -> [f32; 2] {
+    if w == 0 || h == 0 || rect.width <= 0.0 || rect.height <= 0.0
+        || ![rect.x, rect.y, rect.width, rect.height].iter().all(|v| v.is_finite()) {
+        return [0.0; 2];
+    }
+    [
+        rect.x.clamp(0.0, (w as f32 - rect.width).max(0.0)) - rect.x,
+        rect.y.clamp(0.0, (h as f32 - rect.height).max(0.0)) - rect.y,
+    ]
+}
+
+fn reset_offscreen_native_hud(
+    layout: &mut HudLayout, ctx: &ui::HudRectContext, w: u32, h: u32,
+) -> bool {
+    let defaults = HudLayout::default();
+    let mut changed = false;
+    for id in HudElementId::ALL {
+        let original = layout.element(id);
+        if !hud_rect_offscreen(ui::hud_element_rect(id, original, ctx, w, h), w, h) {
+            continue;
+        }
+        let mut recovered = defaults.element(id);
+        let rect = ui::hud_element_rect(id, recovered, ctx, w, h);
+        // A configured default (including an imported default) may itself be
+        // offscreen. Recover it using the same physical-pixel/reference-unit
+        // conversion as normal dragging, without applying grid snapping.
+        let delta = ui::hud_pixel_delta_to_offset(hud_rect_recovery_delta(rect, w, h), w, h);
+        recovered.offset[0] += delta[0];
+        recovered.offset[1] += delta[1];
+        if recovered != original {
+            *layout.element_mut(id) = recovered;
+            changed = true;
+        }
+    }
+    changed
+}
+
 impl App {
     pub(in crate::app::egui_menu) fn egui_hud_editor(&mut self, root: &mut egui::Ui) {
         let Some(window) = self.window.as_ref() else {
@@ -585,6 +637,7 @@ impl App {
         let mut close_editor = false;
         let mut reset_selected = false;
         let mut reset_all = false;
+        let mut reset_offscreen = false;
         let mut snap = self.hud_layout.snap_to_grid;
         let mut grid = self.hud_layout.grid_size;
         let mut selected_scale = self
@@ -638,6 +691,11 @@ impl App {
                             });
                             if ui.button("RESET ALL").clicked() {
                                 reset_all = true;
+                            }
+                            if ui.button("RESET OFFSCREEN")
+                                .on_hover_text("Reset lost HUD elements only (less than 8 pixels visible). Keeps other placements; Ctrl+Z to undo.")
+                                .clicked() {
+                                reset_offscreen = true;
                             }
                             if ui.button("DONE").clicked() {
                                 close_editor = true;
@@ -754,7 +812,6 @@ impl App {
         if reset_selected {
             if let Some(selected) = self.hud_edit_selected {
                 self.hud_layout.reset_element(selected);
-                self.hud_layout.align_reset_element_to_grid(selected, &rect_ctx, size.width, size.height);
                 layout_changed = true;
             } else if let Some(key) = self.hud_edit_extension_selected.as_deref() {
                 // Removing the override restores even a nonzero default offset
@@ -767,17 +824,24 @@ impl App {
             self.hud_edit_chat_resize_corner = None;
         }
         if reset_all {
-            // Reset must normalize the on-screen bounds of *every* element;
-            // old cvar positions must not survive because they were not exact
-            // `Default` values when the first pass ran.
+            // Restore authored defaults exactly; grid snapping is for edits,
+            // not for changing the saved default layout at each resolution.
             self.hud_layout = HudLayout::default();
-            self.hud_layout.align_default_elements_to_grid(&rect_ctx, size.width, size.height);
             extension_layout_changed |= self.extensions.reset_all_widget_placements();
             self.hud_edit_drag_origin = None;
             self.hud_edit_drag_delta = [0.0, 0.0];
             self.hud_edit_chat_resize_origin = None;
             self.hud_edit_chat_resize_corner = None;
             layout_changed = true;
+        }
+        if reset_offscreen {
+            layout_changed |= reset_offscreen_native_hud(
+                &mut self.hud_layout, &rect_ctx, size.width, size.height);
+            extension_layout_changed |= self.reset_offscreen_extension_hud(size.width, size.height);
+            self.hud_edit_drag_origin = None;
+            self.hud_edit_drag_delta = [0.0, 0.0];
+            self.hud_edit_chat_resize_origin = None;
+            self.hud_edit_chat_resize_corner = None;
         }
         if extension_layout_changed {
             self.extensions.save_widget_layouts();
@@ -1176,6 +1240,34 @@ impl App {
         if visual_changed { self.publish_extension_hud_editor_state(); }
     }
 
+    /// Recover registered extension widgets using their own pixel-space anchors.
+    /// Keep hidden widgets hidden and leave unloaded extension layouts alone.
+    fn reset_offscreen_extension_hud(&mut self, w: u32, h: u32) -> bool {
+        let mut changed = false;
+        for widget in self.extensions.hud_widgets.clone() {
+            let rect_for = |placement: crate::extensions::HudPlacement| {
+                let (x, y) = crate::extensions::hud_widget_origin(
+                    widget.anchor, placement, widget.width, widget.height, w as f32, h as f32);
+                ui::HudRect { x, y, width: widget.width * placement.scale,
+                    height: widget.height * placement.scale }
+            };
+            let original = self.extensions.widget_placement(&widget.key);
+            if !hud_rect_offscreen(rect_for(original), w, h) { continue; }
+            let mut recovered = crate::extensions::HudPlacement::for_anchor(widget.anchor);
+            recovered.x += widget.default_offset[0];
+            recovered.y += widget.default_offset[1];
+            recovered.visible = original.visible;
+            let delta = hud_rect_recovery_delta(rect_for(recovered), w, h);
+            recovered.x += delta[0];
+            recovered.y += delta[1];
+            if recovered != original {
+                self.extensions.set_widget_placement(&widget.key, recovered);
+                changed |= self.extensions.widget_placement(&widget.key) != original;
+            }
+        }
+        changed
+    }
+
     /// Send a placement-only update without reloading HUD art or shaders.
     fn publish_extension_hud_editor_state(&mut self) {
         self.render_command(crate::app::RenderCommand::SetExtensionHud(
@@ -1196,5 +1288,54 @@ impl App {
             }, self.extensions.hud_shaders.clone(),
         ));
         self.egui_repaint_requested = true;
+    }
+}
+
+#[cfg(test)]
+mod offscreen_hud_tests {
+    use super::*;
+
+    #[test]
+    fn detect_lost_handles_on_all_edges_without_touching_visible_panels() {
+        let rect = |x, y| ui::HudRect { x, y, width: 100.0, height: 50.0 };
+        for (x, y) in [(-100.0, 20.0), (1280.0, 20.0), (20.0, -50.0), (20.0, 720.0),
+                       (1277.0, 20.0), (20.0, 717.0)] {
+            assert!(hud_rect_offscreen(rect(x, y), 1280, 720));
+        }
+        for (x, y) in [(0.0, 0.0), (1180.0, 670.0), (-20.0, 20.0), (20.0, 700.0)] {
+            assert!(!hud_rect_offscreen(rect(x, y), 1280, 720));
+        }
+        assert!(!hud_rect_offscreen(ui::HudRect { width: 0.0, ..rect(-500.0, 0.0) }, 1280, 720));
+    }
+
+    #[test]
+    fn recover_even_when_default_bounds_are_offscreen_or_oversized() {
+        let rect = ui::HudRect { x: -100.0, y: 800.0, width: 100.0, height: 50.0 };
+        assert_eq!(hud_rect_recovery_delta(rect, 1280, 720), [100.0, -130.0]);
+        let rect = ui::HudRect { x: 10.0, y: -50.0, width: 1600.0, height: 800.0 };
+        assert_eq!(hud_rect_recovery_delta(rect, 1280, 720), [-10.0, 50.0]);
+    }
+
+    #[test]
+    fn recover_native_layout_without_grid_snapping_or_resetting_other_elements() {
+        let ctx = ui::HudRectContext::new(
+            Default::default(), &Default::default(), &Default::default(),
+            1, &Default::default(), Default::default(), false, [0.0; 2], 0,
+        );
+        for (w, h) in [(1280, 720), (1920, 1080)] {
+            let mut layout = HudLayout::default();
+            layout.snap_to_grid = true;
+            layout.grid_size = 37.0;
+            layout.center_print.offset = [12.345, 7.891];
+            let before = layout.center_print;
+            layout.fps.offset = [4000.0, -4000.0];
+            assert!(reset_offscreen_native_hud(&mut layout, &ctx, w, h));
+            assert_eq!(layout.fps, HudLayout::default().fps);
+            assert_eq!(layout.center_print, before);
+            assert_eq!(layout.grid_size, 37.0);
+            assert!(layout.snap_to_grid);
+            let rect = ui::hud_element_rect(HudElementId::Fps, layout.fps, &ctx, w, h);
+            assert!(!hud_rect_offscreen(rect, w, h));
+        }
     }
 }

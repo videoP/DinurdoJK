@@ -32,7 +32,11 @@ pub(crate) struct FlameFit {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EmitterSource { Manual, Promoted, PromotedSmoke { emitting: bool } }
+pub(crate) enum EmitterSource {
+    Manual, Promoted, PromotedSmoke { emitting: bool },
+    /// Renderer-side fire pop at a lava bubble rupture (r_lavaBubbles).
+    LavaBurst,
+}
 
 /// Which Fire_Smoke_Explosive pawn setup `ninjafireon` applies to the player.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

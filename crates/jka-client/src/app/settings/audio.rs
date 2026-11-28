@@ -10,6 +10,37 @@ impl App {
         self.mark_config_dirty();
         self.publish_ui();
     }
+    /// `s_positionalAudio` / `s_ealFallback` changed: switch the current
+    /// level to the engine they resolve to, preparing its Steam scene if
+    /// Steam now owns a level that was loaded without one.
+    pub(in crate::app) fn apply_positional_audio(&mut self) {
+        let (mode, fallback) = (self.audio.positional_audio, self.audio.eal_fallback);
+        if !self.audio.may_use_steam() {
+            self.steam_audio_bake = None;
+            self.steam_audio_bake_progress = None;
+            self.steam_audio_bake_error = None;
+        }
+        if let Some(sound) = self.game_session.as_mut().and_then(|session| session.sound_presenter.as_mut()) {
+            sound.set_positional_audio(mode, fallback);
+        }
+        println!("Positional audio: {}{}", mode.name(),
+            if mode == jka_audio::audio::PositionalAudio::Eal {
+                format!(" (maps without .eal: {})", jka_audio::audio::EalFallback::NAMES[usize::from(fallback.index())])
+            } else { String::new() });
+        if self.steam_engine_active() && self.steam_audio_acoustic_mesh.is_none() {
+            self.prepare_current_steam_audio_scene_for_restart();
+        }
+        self.mark_config_dirty();
+        self.publish_ui();
+    }
+
+    /// Steam Audio owns the current level.
+    pub(in crate::app) fn steam_engine_active(&self) -> bool {
+        self.game_session.as_ref()
+            .and_then(|session| session.sound_presenter.as_ref())
+            .is_some_and(|sound| sound.steam_engine_active())
+    }
+
     pub(in crate::app) fn update_variometer(&mut self) {
         use crate::audio::variometer::MotionSample;
         use crate::app::{playerstate_vec3, OverlayMode, SessionPhase};
@@ -146,7 +177,7 @@ impl App {
             .ok_or_else(|| "no active sound presenter".to_owned())
             .and_then(|sound| {
                 sound.restart_backend(
-                    settings.steam_audio,
+                    settings.mix_khz,
                     settings.steam_audio_binaural,
                     settings.steam_audio_environmental,
                     settings.steam_audio_hrtf_interpolation,
@@ -162,10 +193,12 @@ impl App {
         match result {
             Ok(info) => {
                 self.push_console_line(format!(
-                    "^2Sound restarted:^7 {}ch {} Hz {}",
+                    "^2Sound restarted:^7 {}ch device | {} Hz mixer | {}",
                     info.channels, info.sample_rate, info.sample_format
                 ));
-                if settings.steam_audio && self.steam_audio_acoustic_mesh.is_none() {
+                self.apply_audio_mix();
+                self.menu_emote_sound = None;
+                if self.steam_engine_active() && self.steam_audio_acoustic_mesh.is_none() {
                     self.prepare_current_steam_audio_scene_for_restart();
                 }
             }
@@ -179,7 +212,7 @@ impl App {
     /// If Steam Audio was disabled when this BSP was loaded, normal map prep
     /// intentionally skipped its acoustic mesh. `snd_restart` fills only that
     /// missing piece on a worker and leaves the already-uploaded world alone.
-    fn prepare_current_steam_audio_scene_for_restart(&mut self) {
+    pub(in crate::app) fn prepare_current_steam_audio_scene_for_restart(&mut self) {
         if self.steam_audio_bake_progress.is_some() {
             self.push_console_line(
                 "^3Steam Audio:^7 current-map acoustic preparation is already running".to_owned(),

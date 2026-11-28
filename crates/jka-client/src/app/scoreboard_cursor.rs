@@ -568,7 +568,7 @@ impl App {
             scroll: self.scoreboard_cursor.scroll,
             avatars: self.scoreboard_settings.avatars,
             head_to_head: self.scoreboard_settings.head_to_head && !spectating,
-            stats: Some({
+            stats: (!spectating).then(|| {
                 let mut stats = self.match_stats_ui();
                 let me = self.stats_viewer();
                 if let Some(row) = board.entries.iter().find(|entry| Some(entry.client) == me) {
@@ -578,8 +578,10 @@ impl App {
                 }
                 stats
             }),
-            // The match breakdown takes over the board at intermission.
-            stats_open: self.scoreboard_cursor.stats_open || self.scoreboard_intermission(),
+            // Only participants have a personal match breakdown. A spectator
+            // (including a follow camera) always sees the player scoreboard.
+            stats_open: !spectating
+                && (self.scoreboard_cursor.stats_open || self.scoreboard_intermission()),
         };
     }
 }

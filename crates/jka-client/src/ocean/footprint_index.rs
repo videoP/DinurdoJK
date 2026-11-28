@@ -126,6 +126,25 @@ impl FootprintIndex {
     pub fn rect_may_contain(&self, lo: [f32; 2], hi: [f32; 2]) -> bool {
         self.tile_tree.intersects(Bounds { lo, hi })
     }
+    /// Visit exact triangle candidates for a rectangle, without allocating a
+    /// list or scanning the whole footprint. The caller performs exact clipping.
+    pub(crate) fn visit_triangles(&self, lo: [f32; 2], hi: [f32; 2], mut visit: impl FnMut(&MaskTriangle)) {
+        fn walk(tree: &Tree, node: usize, bounds: Bounds, visit: &mut impl FnMut(usize)) {
+            let n = &tree.nodes[node];
+            if !n.bounds.intersects(bounds) { return; }
+            if n.len != 0 {
+                for &i in &tree.order[n.start..n.start + n.len] {
+                    if tree.bounds[i].intersects(bounds) { visit(i); }
+                }
+            } else {
+                for child in n.children { walk(tree, child, bounds, visit); }
+            }
+        }
+        if !self.triangle_tree.nodes.is_empty() {
+            walk(&self.triangle_tree, 0, Bounds { lo, hi }, &mut |i| visit(&self.triangles[i]));
+        }
+    }
+
     pub fn closest_point(&self, p: [f32; 2]) -> Option<[f32; 2]> {
         if self.triangle_tree.nodes.is_empty() {
             return None;

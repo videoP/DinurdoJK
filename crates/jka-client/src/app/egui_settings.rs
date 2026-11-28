@@ -38,6 +38,8 @@ mod shadows;
 mod sun;
 mod water;
 mod river;
+mod lava;
+mod slime;
 mod river_sources;
 mod weather;
 mod widgets;

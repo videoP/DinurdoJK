@@ -129,6 +129,33 @@ commands! {
         CommandResult::Handled
     }
 
+    cmd_steam_audio_test ["s_steamAudioTest", ] ("s_steamAudioTest <file> [aim|here] [volume] [once] | clear", "Spawn a looping test sound (game asset path or any wav/mp3/ogg/flac on disk; quote paths with spaces) at the wall under the crosshair (aim, default) or at the eye (here), to hear and inspect it with s_positionalAudioDebug. `clear` removes them.", CommandScope::Always) |self, command| {
+        self.steam_audio_test_command(command);
+        CommandResult::Handled
+    }
+
+    cmd_steam_audio_info ["s_steamAudioInfo", ] ("s_steamAudioInfo", "Print what Steam Audio does: walls, room reflections and echo, paths, slots, doors, and every sound with what the walls leave of it and whether it comes round a corner.", CommandScope::Always) |self, command| {
+        let _ = command;
+        self.steam_audio_info_command();
+        CommandResult::Handled
+    }
+
+    cmd_capture_mix ["s_captureMix", ] ("s_captureMix <seconds>", "Record the final game mix (every sound, loop, music and Steam Audio, as the device gets it) to DinurdoJK/captures/mix-<time>.wav (a new file each time) as 16-bit stereo, to measure crackle, clipping and dropouts.", CommandScope::Always) |self, command| {
+        self.capture_mix_command(command);
+        CommandResult::Handled
+    }
+
+    cmd_steam_audio_capture ["s_steamAudioCapture", ] ("s_steamAudioCapture <seconds>", "Record what the Steam Audio voices and the room reverb give the mixer, from now on, to a 16-bit stereo WAV in the level's Steam Audio cache folder (the own player's dry sounds, menus and music are not in it).", CommandScope::Always) |self, command| {
+        self.steam_audio_capture_command(command);
+        CommandResult::Handled
+    }
+
+    cmd_steam_audio_save_scene ["s_steamAudioSaveScene", ] ("s_steamAudioSaveScene", "Write the walls Steam Audio has, with doors and lifts where they are now, as scene.obj in the level's Steam Audio cache folder.", CommandScope::Always) |self, command| {
+        let _ = command;
+        self.steam_audio_save_scene_command();
+        CommandResult::Handled
+    }
+
     cmd_clear ["clear", ] ("clear", "Clear the console output.", CommandScope::Always) |self, command| {
         let words: Vec<_> = command.split_whitespace().collect();
         match words.as_slice() {

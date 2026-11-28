@@ -263,6 +263,7 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::SetCsmCoverageAB(..) => "SetCsmCoverageAB",
         RenderCommand::SetCullDebug(..) => "SetCullDebug",
         RenderCommand::SetFoliageWind(..) => "SetFoliageWind",
+        RenderCommand::SetLavaPromotion(..) => "SetLavaPromotion",
         RenderCommand::SetPom(..) => "SetPom",
         RenderCommand::SetPlanarReflectionDebug(..) => "SetPlanarReflectionDebug",
         RenderCommand::SetPuddleDebug(..) => "SetPuddleDebug",
@@ -896,6 +897,7 @@ pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, v
     renderer.set_cascaded_shadows(video.effective_shadow_mode());
     renderer.set_cull_debug(video.cull_debug);
     renderer.foliage_wind_enabled = video.foliage_wind;
+    renderer.set_lava_promotion(video.lava_promotion);
     renderer.set_pom_enabled(video.pom);
     renderer.set_planar_reflection_debug(video.planar_reflection_debug);
 }
@@ -1994,6 +1996,9 @@ pub(in crate::renderer) fn render_thread_main(
                     Ok(RenderCommand::SetFoliageWind(enabled)) => {
                         renderer.foliage_wind_enabled = enabled;
                     }
+                    Ok(RenderCommand::SetLavaPromotion(enabled)) => {
+                        renderer.set_lava_promotion(enabled);
+                    }
                     Ok(RenderCommand::SetPom(enabled)) => {
                         renderer.set_pom_enabled(enabled);
                     }
@@ -2598,9 +2603,12 @@ pub(in crate::renderer) fn render_thread_main(
             }
             renderer.model_frame_log.set_source(model_source);
             renderer.weather_server_time_ms = snapshot.weather_server_time_ms;
+            renderer.vanilla_water_tint_time_ms = snapshot.vanilla_water_tint_time_ms;
             renderer.river_wake_debug_subject = snapshot.river_wake_debug_subject;
             renderer.studio_lens=snapshot.studio_lens;
             renderer.ocean_interaction.set_sources(&snapshot.ocean_actors);
+            renderer.vanilla_wake_mode = snapshot.vanilla_wake_mode;
+            renderer.vanilla_wake_contacts = Arc::clone(&snapshot.vanilla_wake_contacts);
             renderer.river_actors = Arc::clone(&snapshot.ocean_actors);
             renderer.river_ninja_entities = snapshot.ninja_entities.clone();
             if let Some(ocean) = renderer.ocean.as_mut() {

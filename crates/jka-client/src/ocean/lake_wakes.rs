@@ -18,9 +18,10 @@ struct History {
     sample: ActorSample,
     emitted_ms: i32,
     seen: f32,
+    vanilla_plane: Option<i32>,
 }
 #[derive(Default)]
-pub(super) struct LakeWakes {
+pub(crate) struct LakeWakes {
     actors: HashMap<u16, History>,
     events: VecDeque<Event>,
     clock: f32,
@@ -91,6 +92,7 @@ impl LakeWakes {
                         sample,
                         emitted_ms: sample.time_ms - 100,
                         seen: now,
+                        vanilla_plane: None,
                     },
                 );
                 continue;
@@ -157,6 +159,59 @@ impl LakeWakes {
             }
         }
     }
+    /// The same stamp timing/strength used by promoted lakes, fed by the
+    /// existing CG_PlayerSplash collision contact rather than lake masks.
+    pub(crate) fn update_vanilla(&mut self, contacts: &[super::interaction::VanillaWakeContact], now: f32) {
+        if now < self.clock || contacts.iter().any(|c| self.actors.get(&c.actor.id)
+            .is_some_and(|h| c.actor.time_ms < h.sample.time_ms || c.actor.continuity != h.sample.continuity)) {
+            self.clear();
+        }
+        self.clock = now;
+        self.events.retain(|e| now - e.born < LIFETIME);
+        self.actors.retain(|id, _| contacts.iter().any(|c| c.actor.id == *id));
+        for contact in contacts.iter().take(64) {
+            let sample = contact.actor;
+            // Trace endpoints include collision epsilon. Integer plane keys
+            // keep consecutive contacts on the same authored horizontal sheet.
+            let plane = contact.plane.round() as i32;
+            let history = self.actors.entry(sample.id).or_insert(History {
+                sample, emitted_ms: sample.time_ms.saturating_sub(100), seen: now, vanilla_plane: None,
+            });
+            let entry = history.vanilla_plane != Some(plane);
+            let previous = history.sample;
+            history.sample = sample;
+            history.seen = now;
+            history.vanilla_plane = Some(plane);
+            let velocity = super::interaction::movement(previous, sample)
+                .or_else(|| sample.velocity.map(glam::Vec3::from_array)).unwrap_or(glam::Vec3::ZERO);
+            let horizontal = velocity.x.hypot(velocity.z);
+            let moving = horizontal > 25.0 && sample.time_ms.saturating_sub(history.emitted_ms) >= 100;
+            if !(entry || moving) { continue; }
+            let impact = sample.velocity.map_or(velocity.y.abs(), |v| v[1].abs().max(velocity.y.abs()));
+            let strength = if entry { 0.8 + (impact / 400.0).min(1.5) }
+                else { (horizontal / 240.0).clamp(0.15, 1.5) };
+            if self.events.len() == MAX_STAMPS { self.events.pop_front(); }
+            self.events.push_back(Event {
+                slot: plane as u32 as usize,
+                position: [sample.origin[0] / OCEAN_UNITS_PER_METER, sample.origin[2] / OCEAN_UNITS_PER_METER],
+                born: now, strength,
+            });
+            history.emitted_ms = sample.time_ms;
+        }
+    }
+
+    /// Distinct nearby authored surface planes; the atlas keeps stacked pools separate.
+    pub(crate) fn vanilla_slots(&self, camera: [f32; 3], origin: [f32; 2]) -> Vec<usize> {
+        let mut slots: Vec<(usize, f32)> = Vec::new();
+        for event in &self.events {
+            if event.position.iter().zip(origin).any(|(p,o)| *p < o-3.0 || *p > o+SPAN+3.0) { continue; }
+            let distance = (event.slot as u32 as i32 as f32-camera[1]).abs();
+            if !slots.iter().any(|(slot,_)| *slot == event.slot) { slots.push((event.slot,distance)); }
+        }
+        slots.sort_by(|a,b| a.1.total_cmp(&b.1));
+        slots.into_iter().take(blue_water_gpu::lake_ripples::LAYERS as usize).map(|(slot,_)| slot).collect()
+    }
+
     pub fn origin(camera: [f32; 3]) -> [f32; 2] {
         let cell = SPAN / SIZE as f32;
         [camera[0], camera[2]]
@@ -167,35 +222,25 @@ impl LakeWakes {
             .iter()
             .filter(|e| e.slot == slot)
             .filter_map(|e| {
-                let age = (now - e.born).max(0.0);
-                if age >= LIFETIME {
-                    return None;
-                }
-                let radius = 0.25 + age * 0.85;
-                let width = 0.22 + age * 0.04;
-                let outer = radius + width;
-                let uv = [
-                    (e.position[0] - origin[0]) / SPAN,
-                    (e.position[1] - origin[1]) / SPAN,
-                ];
-                if uv
-                    .iter()
-                    .any(|v| *v < -outer / SPAN || *v > 1.0 + outer / SPAN)
-                {
-                    return None;
-                }
-                Some(Stamp {
-                    position: [uv[0], uv[1], outer / SPAN, radius],
-                    shape: [
-                        outer,
-                        width,
-                        0.015 * strength * e.strength * (1.0 - age / LIFETIME).powi(2),
-                        0.0,
-                    ],
-                })
+                let stamp = event_stamp(e, now, origin, strength)?;
+                let outer = stamp.position[2];
+                if stamp.position[..2].iter().any(|v| *v < -outer || *v > 1.0 + outer) { return None; }
+                Some(stamp)
             })
             .collect()
     }
+}
+
+fn event_stamp(e: &Event, now: f32, origin: [f32; 2], strength: f32) -> Option<Stamp> {
+    let age = (now - e.born).max(0.0);
+    if age >= LIFETIME { return None; }
+    let radius = 0.25 + age * 0.85;
+    let width = 0.22 + age * 0.04;
+    let outer = radius + width;
+    Some(Stamp {
+        position: [(e.position[0] - origin[0]) / SPAN, (e.position[1] - origin[1]) / SPAN, outer / SPAN, radius],
+        shape: [outer, width, 0.015 * strength * e.strength * (1.0 - age / LIFETIME).powi(2), 0.0],
+    })
 }
 
 #[cfg(test)]

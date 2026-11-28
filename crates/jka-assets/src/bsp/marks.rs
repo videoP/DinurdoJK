@@ -61,6 +61,44 @@ pub struct MarkSurfaces {
     /// Small immutable CPU-side linear-albedo thumbnails, indexed by BSP shader.
     /// Built once during map preparation after material resolution. No GPU reads.
     color_textures: Vec<Option<MarkColorTexture>>,
+    /// Upward planar faces whose shader has lava, water or slime contents. Kept
+    /// regardless of NOMARKS: a drawn liquid sheet need not have a liquid
+    /// brush volume under it (mp/ffa5's lava is a face on a nodraw brush).
+    liquid: Vec<LiquidSheet>,
+}
+
+/// CONTENTS_LAVA | CONTENTS_WATER | CONTENTS_SLIME.
+const LIQUID_CONTENTS: u32 = 0x2 | 0x4 | 0x0002_0000;
+
+#[derive(Debug, Clone, Copy)]
+struct LiquidSheet {
+    points: [[f32; 3]; 3],
+    mins: [f32; 2],
+    maxs: [f32; 2],
+    normal: [f32; 3],
+    distance: f32,
+}
+
+impl LiquidSheet {
+    fn new(points: [[f32; 3]; 3]) -> Option<Self> {
+        let mut normal = normalize(cross(sub(points[1], points[0]), sub(points[2], points[0])));
+        if normal[2] < 0.0 { normal = normal.map(|v| -v); }
+        if !(normal[2] > 0.7) { return None; }
+        let mins = [0, 1].map(|a| points.iter().map(|p| p[a]).fold(f32::INFINITY, f32::min));
+        let maxs = [0, 1].map(|a| points.iter().map(|p| p[a]).fold(f32::NEG_INFINITY, f32::max));
+        Some(Self { points, mins, maxs, normal, distance: dot(normal, points[0]) })
+    }
+    fn height(&self, x: f32, y: f32) -> f32 {
+        (self.distance - self.normal[0] * x - self.normal[1] * y) / self.normal[2]
+    }
+    /// Point-in-triangle in the xy projection (edges inclusive).
+    fn covers(&self, x: f32, y: f32) -> bool {
+        if x < self.mins[0] || x > self.maxs[0] || y < self.mins[1] || y > self.maxs[1] { return false; }
+        let [a, b, c] = self.points;
+        let edge = |p: [f32; 3], q: [f32; 3]| (q[0] - p[0]) * (y - p[1]) - (q[1] - p[1]) * (x - p[0]);
+        let (d0, d1, d2) = (edge(a, b), edge(b, c), edge(c, a));
+        (d0 >= 0.0 && d1 >= 0.0 && d2 >= 0.0) || (d0 <= 0.0 && d1 <= 0.0 && d2 <= 0.0)
+    }
 }
 
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -246,6 +284,7 @@ impl MarkSurfaces {
     /// the script's `surfaceparm`s win over the compiled lump when a script exists.
     pub fn from_bsp(bsp: &Bsp, mesh: &Mesh, shader_flags: &[(u32, u32)]) -> Self {
         let mut triangles = Vec::new();
+        let mut liquid = Vec::new();
         for batch in &mesh.batches {
             let Some(surface) = bsp.surfaces.get(batch.surface) else { continue };
             let (surface_flags, contents) = shader_flags
@@ -253,6 +292,16 @@ impl MarkSurfaces {
                 .copied()
                 .or_else(|| bsp.shaders.get(batch.shader).map(|s| (s.surface_flags, s.contents)))
                 .unwrap_or((0, 0));
+            if contents & LIQUID_CONTENTS != 0 && surface.kind == SurfaceKind::Planar {
+                if let Some(indices) = mesh.indices.get(batch.indices.clone()) {
+                    for tri in indices.chunks_exact(3) {
+                        let points = [0, 1, 2].map(|i| mesh.vertices.get(tri[i] as usize).map(|v| v.position));
+                        if let [Some(a), Some(b), Some(c)] = points {
+                            liquid.extend(LiquidSheet::new([a, b, c]));
+                        }
+                    }
+                }
+            }
             if surface_flags & (SURF_NOIMPACT | SURF_NOMARKS) != 0 || contents & CONTENTS_FOG != 0 {
                 continue;
             }
@@ -304,7 +353,34 @@ impl MarkSurfaces {
                 }
             }
         }
-        Self::from_triangles(triangles)
+        let mut surfaces = Self::from_triangles(triangles);
+        surfaces.liquid = liquid;
+        surfaces
+    }
+
+    /// First downward crossing of a liquid sheet by the segment `from -> to`:
+    /// (fraction along the segment, crossing point on the sheet).
+    pub fn liquid_crossing(&self, from: [f32; 3], to: [f32; 3]) -> Option<(f32, [f32; 3])> {
+        let lo = [from[0].min(to[0]), from[1].min(to[1])];
+        let hi = [from[0].max(to[0]), from[1].max(to[1])];
+        let mut best: Option<(f32, [f32; 3])> = None;
+        for sheet in &self.liquid {
+            if hi[0] < sheet.mins[0] || lo[0] > sheet.maxs[0] || hi[1] < sheet.mins[1] || lo[1] > sheet.maxs[1] { continue; }
+            let (a, b) = (dot(sheet.normal, from) - sheet.distance, dot(sheet.normal, to) - sheet.distance);
+            if !(a >= 0.0 && b < 0.0) { continue; }
+            let t = a / (a - b);
+            if best.is_some_and(|(f, _)| f <= t) { continue; }
+            let p = std::array::from_fn(|i| from[i] + (to[i] - from[i]) * t);
+            if sheet.covers(p[0], p[1]) { best = Some((t, p)); }
+        }
+        best
+    }
+
+    /// Height of the liquid sheet nearest `z` in the column (x, y), within `reach`.
+    pub fn liquid_height_near(&self, x: f32, y: f32, z: f32, reach: f32) -> Option<f32> {
+        self.liquid.iter().filter(|s| s.covers(x, y)).map(|s| s.height(x, y))
+            .filter(|h| (h - z).abs() < reach)
+            .min_by(|a, b| (a - z).abs().total_cmp(&(b - z).abs()))
     }
 
     fn from_triangles(triangles: Vec<MarkTriangle>) -> Self {
@@ -329,7 +405,7 @@ impl MarkSurfaces {
             }
         }
         cells.sort_unstable();
-        Self { triangles, cells, large, color_textures: Vec::new() }
+        Self { triangles, cells, large, color_textures: Vec::new(), liquid: Vec::new() }
     }
 
     pub fn is_empty(&self) -> bool {

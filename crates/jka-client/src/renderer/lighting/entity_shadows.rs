@@ -135,11 +135,7 @@ impl EntityShadowState {
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
-                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("JKA entity shadow light camera bind group"),
-                    layout: camera_layout,
-                    entries: &crate::foliage::camera_entries(&buffer, wind_noise, wind_sampler),
-                });
+                let bind_group = crate::foliage::scene_camera_group(device, Some("JKA entity shadow light camera bind group"), camera_layout, &buffer, wind_noise, wind_sampler, None);
                 (buffer, bind_group)
             })
             .collect();

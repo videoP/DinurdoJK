@@ -8,7 +8,7 @@ use crate::{
 
 impl App {
     pub(in crate::app) fn sync_echofield_weather(&mut self) {
-        if !self.audio.echofield { return; }
+        if !self.audio.may_use_echofield() { return; }
         let weather = self.effective_weather_type();
         let wind = self.world_effects.wind_override().unwrap_or(self.video.weather_wind);
         let temperature = match weather {

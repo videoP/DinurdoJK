@@ -368,7 +368,7 @@ fn studio_project_isolated_transition_and_gameplay_handoff() {
     jka_assets::pk3::configure_filesystem_roots(&base, roots);
     std::fs::create_dir_all(fixture.0.join("base")).unwrap();
     std::fs::write(fixture.0.join("base/DinurdoJK.cfg"),
-        "seta r_fullscreen 0\nseta r_customwidth 800\nseta r_customheight 600\nseta s_volume 0\nseta s_steamAudio 0\nseta r_maxfps 60\n").unwrap();
+        "seta r_fullscreen 0\nseta r_customwidth 800\nseta r_customheight 600\nseta s_volume 0\nseta s_positionalAudio 0\nseta r_maxfps 60\n").unwrap();
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .with_any_thread(true)
         .build()
@@ -763,7 +763,7 @@ fn ventara_ghost_comparison_gpu_all_runners_and_clock_phases() {
     jka_assets::pk3::configure_filesystem_roots(&base,roots);
     std::fs::create_dir_all(fixture.0.join("base")).unwrap();
     std::fs::write(fixture.0.join("base/DinurdoJK.cfg"),
-        "seta r_fullscreen 0\nseta r_customwidth 1280\nseta r_customheight 720\nseta s_volume 0\nseta s_steamAudio 0\nseta r_maxfps 30\n").unwrap();
+        "seta r_fullscreen 0\nseta r_customwidth 1280\nseta r_customheight 720\nseta s_volume 0\nseta s_positionalAudio 0\nseta r_maxfps 30\n").unwrap();
     let event_loop=EventLoop::<UserEvent>::with_user_event().with_any_thread(true).build().unwrap();
     let mut harness=GhostRaceRun {app:App::new(base,None,scene::MapSource::Bsp("mp/ffa3".into()),false,event_loop.create_proxy()).unwrap(),
         clip,shots:plan.shots,times,stage:0,stage_at:Instant::now(),started:Instant::now(),initialized:false,stage_set:false,pending:false,captures:0,shutdown:false,ghost_pixel_rois:Vec::new(),combat:false,combat_errors:Vec::new()};
@@ -788,7 +788,7 @@ fn combat_director_gpu_reported_frames_keep_real_actors_visible() {
     jka_assets::pk3::configure_filesystem_roots(&base,roots);
     std::fs::create_dir_all(fixture.0.join("base")).unwrap();
     std::fs::write(fixture.0.join("base/DinurdoJK.cfg"),
-        "seta r_fullscreen 0\nseta r_customwidth 1280\nseta r_customheight 720\nseta s_volume 0\nseta s_steamAudio 0\nseta r_maxfps 30\n").unwrap();
+        "seta r_fullscreen 0\nseta r_customwidth 1280\nseta r_customheight 720\nseta s_volume 0\nseta s_positionalAudio 0\nseta r_maxfps 30\n").unwrap();
     let event_loop=EventLoop::<UserEvent>::with_user_event().with_any_thread(true).build().unwrap();
     let combat_clip:StudioDemoClip=serde_json::from_value(json["demos"][0].clone()).unwrap();
     let combat_times=std::fs::read("artifacts/studio-combat-source-times.json").ok()

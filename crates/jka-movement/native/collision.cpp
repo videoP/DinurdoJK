@@ -441,3 +441,208 @@ extern "C" int jka_world_trace_box_entity(void *handle, jka_trace *out, const fl
         return 1;
     } catch (const std::exception &e) { last_error = e.what(); return 0; }
 }
+
+/* ---- Solid world as triangles (Steam Audio acoustic scene) ----------------
+ * The world without its brush models: every side of a CONTENTS_SOLID brush
+ * cut down by the brush's other planes, and every facet of a solid curve,
+ * exactly as the clip map has them. Same polylib chopping as CM's own debug
+ * surfaces; nothing here touches checkcounts or trace state. */
+#include "qcommon/cm_patch.h"
+
+#define EXPORT_EPSILON  0.1f
+#define EXPORT_MIN_AREA 0.01f /* squared doubled area of the smallest kept triangle */
+
+struct jka_solid_triangle {
+    float points[9];
+    int shader;        /* clip-map shader index after caulk inheritance, -1 for curves */
+    int surface;       /* BSP surface index of a curve, -1 for brush sides */
+    int surface_flags;
+};
+
+struct ExportSink {
+    jka_solid_triangle *out;
+    int capacity;
+    int count;
+};
+
+static void export_emit(ExportSink &sink, const vec3_t a, const vec3_t b, const vec3_t c,
+                        int shader, int surface, int surface_flags) {
+    if (sink.out && sink.count < sink.capacity) {
+        jka_solid_triangle &t = sink.out[sink.count];
+        VectorCopy(a, t.points); VectorCopy(b, t.points + 3); VectorCopy(c, t.points + 6);
+        t.shader = shader; t.surface = surface; t.surface_flags = surface_flags;
+    }
+    sink.count++;
+}
+
+/* A polygon as a fan, wound counter-clockwise seen from where the normal points. */
+static int export_winding(const winding_t *w, const vec3_t normal, int shader, int surface,
+                          int surface_flags, ExportSink *sink) {
+    int count = 0;
+    for (int i = 1; i + 1 < w->numpoints; i++) {
+        vec3_t d1, d2, cross;
+        VectorSubtract(w->p[i], w->p[0], d1);
+        VectorSubtract(w->p[i + 1], w->p[0], d2);
+        CrossProduct(d1, d2, cross);
+        if (VectorLengthSquared(cross) < EXPORT_MIN_AREA) continue;
+        if (sink) {
+            if (DotProduct(cross, normal) >= 0.0f)
+                export_emit(*sink, w->p[0], w->p[i], w->p[i + 1], shader, surface, surface_flags);
+            else
+                export_emit(*sink, w->p[0], w->p[i + 1], w->p[i], shader, surface, surface_flags);
+        }
+        count++;
+    }
+    return count;
+}
+
+/* A side is its plane cut by the other sides' planes. Bevel planes only touch
+ * the brush at an edge or corner, so nothing of them survives the cuts. */
+static winding_t *export_side(const cbrush_t *b, int side) {
+    const cplane_t *plane = b->sides[side].plane;
+    vec3_t normal;
+    VectorCopy(plane->normal, normal);
+    winding_t *w = BaseWindingForPlane(normal, plane->dist);
+    for (int j = 0; j < b->numsides && w; j++) {
+        if (j == side || b->sides[j].plane == plane) continue;
+        vec3_t other;
+        VectorNegate(b->sides[j].plane->normal, other);
+        ChopWindingInPlace(&w, other, -b->sides[j].plane->dist, EXPORT_EPSILON);
+    }
+    return w;
+}
+
+/* Not drawn and naming no material of its own: caulk, clip. */
+static bool export_hidden(const CCMShader &shader) {
+    return (shader.surfaceFlags & SURF_NODRAW) && !(shader.surfaceFlags & (SURF_SKY | MATERIAL_MASK));
+}
+
+/* The first side of a brush that is seen, -1 if none (a clip brush). */
+static int export_drawn_shader(const cbrush_t *b) {
+    for (int i = 0; i < b->numsides; i++) {
+        const int shader = b->sides[i].shaderNum;
+        if (export_hidden(cmg.shaders[shader])) continue;
+        winding_t *w = export_side(b, i);
+        if (!w) continue;
+        const int left = export_winding(w, b->sides[i].plane->normal, shader, -1, 0, nullptr);
+        FreeWinding(w);
+        if (left) return shader;
+    }
+    return -1;
+}
+
+/* A wall is textured on the side that is seen and caulked on the others; for
+ * what it is made of it is one thing, so hidden sides take the shader of the
+ * first drawn side. A brush with no drawn side keeps its own shaders. */
+static void export_brush(const cbrush_t *b, ExportSink &sink) {
+    int drawn = -1;
+    bool looked = false;
+    for (int i = 0; i < b->numsides; i++) {
+        int shader = b->sides[i].shaderNum;
+        winding_t *w = export_side(b, i);
+        if (!w) continue;
+        if (export_hidden(cmg.shaders[shader])) {
+            if (!looked) { drawn = export_drawn_shader(b); looked = true; }
+            if (drawn >= 0) shader = drawn;
+        }
+        export_winding(w, b->sides[i].plane->normal, shader, -1, cmg.shaders[shader].surfaceFlags, &sink);
+        FreeWinding(w);
+    }
+}
+
+/* A curve's collision facets: a surface plane each, cut by its border planes. */
+static void export_patch(const cPatch_t *patch, int surface, ExportSink &sink) {
+    const patchCollide_t *pc = patch->pc;
+    for (int i = 0; i < pc->numFacets; i++) {
+        const facet_t *facet = &pc->facets[i];
+        if (facet->surfacePlane < 0) continue;
+        vec3_t normal;
+        VectorCopy(pc->planes[facet->surfacePlane].plane, normal);
+        winding_t *w = BaseWindingForPlane(normal, pc->planes[facet->surfacePlane].plane[3]);
+        for (int j = 0; j < facet->numBorders && w; j++) {
+            if (facet->borderPlanes[j] == facet->surfacePlane) continue;
+            float border[4];
+            for (int k = 0; k < 4; k++) border[k] = pc->planes[facet->borderPlanes[j]].plane[k];
+            if (!facet->borderInward[j]) {
+                VectorNegate(border, border);
+                border[3] = -border[3];
+            }
+            ChopWindingInPlace(&w, border, border[3], EXPORT_EPSILON);
+        }
+        if (w) {
+            export_winding(w, normal, -1, surface, patch->surfaceFlags, &sink);
+            FreeWinding(w);
+        }
+    }
+}
+
+/* Writes up to `capacity` triangles to `out` (may be null) and returns how
+ * many the world has; -1 on error. Call once with null to size the buffer. */
+extern "C" int jka_world_export_solid_triangles(void *handle, jka_solid_triangle *out, int capacity) {
+    std::lock_guard<std::recursive_mutex> lock(engine_mutex);
+    World *world = static_cast<World *>(handle);
+    if (!world) return -1;
+    activate_world(world);
+    try {
+        ExportSink sink{out, capacity, 0};
+        if (cmg.numBrushes <= 0 || cmg.numSubModels <= 0) return 0;
+        /* What belongs to a brush model other than the world (doors, lifts). */
+        std::vector<unsigned char> moving(static_cast<size_t>(cmg.numBrushes + cmg.numSurfaces) + 1, 0);
+        for (int i = 1; i < cmg.numSubModels; i++) {
+            const cLeaf_t *leaf = &cmg.cmodels[i].leaf;
+            for (int k = 0; k < leaf->numLeafBrushes; k++) {
+                const int n = cmg.leafbrushes[leaf->firstLeafBrush + k];
+                if (n >= 0 && n < cmg.numBrushes) moving[n] = 1;
+            }
+            for (int k = 0; k < leaf->numLeafSurfaces; k++) {
+                const int n = cmg.leafsurfaces[leaf->firstLeafSurface + k];
+                if (n >= 0 && n < cmg.numSurfaces) moving[cmg.numBrushes + n] = 1;
+            }
+        }
+        for (int i = 0; i < cmg.numBrushes; i++) {
+            if (!moving[i] && (cmg.brushes[i].contents & CONTENTS_SOLID)) export_brush(&cmg.brushes[i], sink);
+        }
+        for (int i = 0; i < cmg.numSurfaces; i++) {
+            const cPatch_t *patch = cmg.surfaces[i];
+            if (patch && patch->pc && !moving[cmg.numBrushes + i] && (patch->contents & CONTENTS_SOLID))
+                export_patch(patch, i, sink);
+        }
+        capture_world(world);
+        return sink.count;
+    } catch (const std::exception &e) { last_error = e.what(); return -1; }
+}
+
+/* One brush model (a door, a lift, a func_static) on its own, where the map
+ * has it: an entity places it with its origin and angles, as
+ * CM_TransformedBoxTrace does. Same contract as the world export. */
+extern "C" int jka_world_export_model_triangles(void *handle, int model, jka_solid_triangle *out, int capacity) {
+    std::lock_guard<std::recursive_mutex> lock(engine_mutex);
+    World *world = static_cast<World *>(handle);
+    if (!world) return -1;
+    activate_world(world);
+    try {
+        ExportSink sink{out, capacity, 0};
+        if (model <= 0 || model >= cmg.numSubModels) return 0;
+        const cLeaf_t *leaf = &cmg.cmodels[model].leaf;
+        for (int k = 0; k < leaf->numLeafBrushes; k++) {
+            const int n = cmg.leafbrushes[leaf->firstLeafBrush + k];
+            if (n >= 0 && n < cmg.numBrushes && (cmg.brushes[n].contents & CONTENTS_SOLID)) export_brush(&cmg.brushes[n], sink);
+        }
+        for (int k = 0; k < leaf->numLeafSurfaces; k++) {
+            const int n = cmg.leafsurfaces[leaf->firstLeafSurface + k];
+            const cPatch_t *patch = (n >= 0 && n < cmg.numSurfaces) ? cmg.surfaces[n] : nullptr;
+            if (patch && patch->pc && (patch->contents & CONTENTS_SOLID)) export_patch(patch, n, sink);
+        }
+        capture_world(world);
+        return sink.count;
+    } catch (const std::exception &e) { last_error = e.what(); return -1; }
+}
+
+/* How many models the clip map has, the world (0) with them. */
+extern "C" int jka_world_model_count(void *handle) {
+    std::lock_guard<std::recursive_mutex> lock(engine_mutex);
+    World *world = static_cast<World *>(handle);
+    if (!world) return 0;
+    activate_world(world);
+    return cmg.numSubModels;
+}

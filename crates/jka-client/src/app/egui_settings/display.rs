@@ -36,6 +36,8 @@ fn video_section_label(section: VideoSection) -> &'static str {
         VideoSection::Surface => "Surface interaction",
         VideoSection::Water => "Ocean",
         VideoSection::River => "River",
+        VideoSection::Lava => "Lava",
+        VideoSection::Slime => "Slime",
         VideoSection::Glass => "Glass",
         VideoSection::Optimizations => "Optimizations",
     }
@@ -115,6 +117,8 @@ impl App {
                 "Footprints and procedural ground detail.",
             ),
             VideoSection::River => ("RIVER", "Select a river to edit its appearance and rebuild its water source."),
+            VideoSection::Lava => ("LAVA", "Fluid Ninja lava mesh, material, lighting and activity."),
+            VideoSection::Slime => ("SLIME", "Fluid Ninja acid replacement for surfaceparm slime: bubbles and emission."),
             VideoSection::Water => ("OCEAN", "Stock JKA, Godot, Blue Water or Hybrid promoted water."),
             VideoSection::Glass => ("GLASS", "Glass promotion, transmission, frosting and refractive edges."),
             VideoSection::Optimizations => (
@@ -181,6 +185,8 @@ impl App {
                 VideoSection::Surface => self.egui_surface(ui),
                 VideoSection::Water => self.egui_water(ui),
                 VideoSection::River => self.egui_river(ui),
+                VideoSection::Lava => self.egui_lava(ui),
+                VideoSection::Slime => self.egui_slime(ui),
                 VideoSection::Glass => self.egui_glass(ui),
                 VideoSection::Optimizations => self.egui_optimizations(ui),
             });
