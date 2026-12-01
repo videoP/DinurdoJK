@@ -282,6 +282,7 @@ impl App {
             settings_page: self.settings_page_snapshot(),
             profile_page: self.profile_page_snapshot(),
             menu_bar: self.menu_bar_snapshot(),
+            server_browser: self.server_browser_snapshot(),
             demo_browser: if self.front_end && self.frontend_page == crate::app::FrontendPage::PlayDemo
                 && self.overlay == OverlayMode::Game { Some(self.native_demo_browser_ui()) } else { None },
             prediction_debug,

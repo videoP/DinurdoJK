@@ -1174,7 +1174,7 @@ app_cvars! {
     }
 
     APP_R_SHADERINPUTMODE {
-        runtime: CvarDef::new("r_shaderInputMode", "3", "0..4", "BSP shader input: 0 WGSL; 1 Khronos + WGPU validated SPIR-V; 2 experimental native Vulkan; 3 experimental native optimized (default); 4 WGPU validated optimized SPIR-V. Native requires JKA_EXPERIMENTAL_NATIVE_SPIRV=1 before launch and supports only common lean world entries. Session only; independent of fragment mode.", CvarType::String, CvarFlags::NONE, LatchScope::None,
+        runtime: CvarDef::new("r_shaderInputMode", "3", "0..4", "BSP shader input: 0 WGSL, 1 Khronos + WGPU validated SPIR-V, 2 experimental native Vulkan, 3 experimental native optimized (default), 4 WGPU validated optimized SPIR-V. Native modes use WGSL fallback outside eligible lean BSP entries on Vulkan. Session only and independent of fragment mode.", CvarType::String, CvarFlags::NONE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.shader_input_mode.to_string()),
             |app, value| App::cvar_set_r_shaderinputmode(app, APP_R_SHADERINPUTMODE.entry.name, &value.to_string()),
         ).with_text_setter(App::cvar_set_r_shaderinputmode, None),

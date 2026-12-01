@@ -2,7 +2,6 @@
 mod assets;
 mod catalogs;
 mod chat_logs;
-mod controls;
 mod demos;
 mod dialogs;
 mod editors;
@@ -26,21 +25,21 @@ mod render_studio_spatial;
 mod render_studio_layout;
 mod render_studio_ui;
 mod screenshots;
-mod servers;
-mod server_browser_layout;
 pub(in crate::app) mod settings_search;
 mod shell;
 mod hl2_console;
 pub(super) mod emoji;
 mod solo;
 
-// The whole in-game menu, drawn with egui.
+// Menu routing and the pages that are still drawn with egui.
 //
-// Everything the player sees once ESC is pressed lives here: the global top
-// bar, the Setup tab strip, the Video section rail, the non-Video pages and
-// the modal video confirmation. Laying the chrome out with real egui panels
-// (rather than free-floating areas over renderer-drawn text) is what keeps
-// the tab strip clickable instead of buried under the settings panel.
+// The in-game menu bar and every in-game page (Join, Servers, Profile,
+// Controls, Setup, Vote, Screenshot) are native Taffy/WGPU pages
+// (`ui::menu_bar`, `app::settings_page`, `app::server_browser_page`,
+// `app::profile_page`); this module still owns their routing, the in-game
+// Profile footer strip, the modal video confirmation and the remaining egui
+// tool pages (Render Studio, asset/map/screenshot/chat-log browsers, solo
+// map list, editors and radials).
 //
 // The renderer-drawn overlay still owns the HUD, chat, console, crosshair and
 // loading screen, which are in-world surfaces rather than menu chrome.
@@ -57,10 +56,11 @@ const SETUP_TABS: [&str; 10] = [
 ];
 
 pub(in crate::app) const TOP_RESUME: usize = 0;
+pub(in crate::app) const TOP_SERVERS: usize = 1;
 pub(in crate::app) const TOP_PROFILE: usize = 2;
-const TOP_CONTROLS: usize = 3;
+pub(in crate::app) const TOP_CONTROLS: usize = 3;
 pub(super) const TOP_SETUP: usize = 4;
-const TOP_VOTE: usize = 5;
+pub(in crate::app) const TOP_VOTE: usize = 5;
 pub(in crate::app) const TOP_SCREENSHOT: usize = 6;
 
 pub(in crate::app) const SETUP_TAB_GAME: usize = 0;
@@ -271,36 +271,6 @@ pub(super) fn title_case(text: &str) -> String {
     out
 }
 
-/// Group heading in the rail. Deliberately unlike a rail item: larger, bold,
-/// bright, and closed off with a rule, because at the same weight as the
-/// entries beneath it people read it as one more thing to click.
-fn rail_group(ui: &mut egui::Ui, title: &str) {
-    let (rect, _) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::hover());
-    let painter = ui.painter().clone();
-    let left = rect.left() + GUTTER - 12.0;
-    let galley = painter.layout_no_wrap(title.to_owned(), egui::FontId::proportional(12.0), theme::ACCENT());
-    let text_w = galley.size().x;
-    painter.galley(egui::pos2(left, rect.center().y - galley.size().y * 0.5 + 2.0), galley, theme::ACCENT());
-    // A hairline that fades out to the right of the caption.
-    let start = left + text_w + 10.0;
-    let end = rect.right() - 12.0;
-    if end > start {
-        let y = rect.center().y + 2.0;
-        let mut mesh = egui::Mesh::default();
-        let solid = theme::LINE_STRONG();
-        let clear = egui::Color32::TRANSPARENT;
-        mesh.colored_vertex(egui::pos2(start, y), solid);
-        mesh.colored_vertex(egui::pos2(end, y), clear);
-        mesh.colored_vertex(egui::pos2(start, y + 1.0), solid);
-        mesh.colored_vertex(egui::pos2(end, y + 1.0), clear);
-        mesh.add_triangle(0, 1, 2);
-        mesh.add_triangle(1, 3, 2);
-        painter.add(egui::Shape::mesh(mesh));
-    }
-    ui.add_space(2.0);
-}
-
 fn refresh_icon(ui: &mut egui::Ui, tooltip: &str) -> bool {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
     let painter = ui.painter().clone();
@@ -485,44 +455,6 @@ fn menu_action(ui: &mut egui::Ui, label: &str, detail: &str, enabled: bool) -> b
     );
     ui.add_space(6.0);
     enabled && response.clicked()
-}
-
-pub(super) fn binding_slot(
-    ui: &mut egui::Ui,
-    text: &str,
-    color: egui::Color32,
-    waiting: bool,
-) -> egui::Response {
-    // Inherited bindings include the source command AND resolved key. Give
-    // those slots their own width rather than clipping the useful information.
-    let width = if text.starts_with("Inherit ") {
-        ui.available_width().min(455.0).max(190.0)
-    } else { 190.0 };
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(width, 24.0), egui::Sense::click_and_drag());
-    let painter = ui.painter().clone();
-    let fill = if waiting {
-        theme::CONTROL_SELECTED()
-    } else if response.hovered() {
-        theme::CONTROL_HOVER()
-    } else {
-        theme::CONTROL()
-    };
-    painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);
-    painter.rect_stroke(
-        rect,
-        egui::CornerRadius::ZERO,
-        egui::Stroke::new(1.0_f32, if waiting { theme::WARNING() } else { theme::LINE() }),
-        egui::StrokeKind::Inside,
-    );
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        text,
-        egui::FontId::proportional(12.5),
-        color,
-    );
-    response
 }
 
 fn confirmation_dialog(ctx: &egui::Context, seconds: u32) -> Option<bool> {

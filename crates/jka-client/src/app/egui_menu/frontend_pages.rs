@@ -59,18 +59,12 @@ impl App {
             self.egui_frontend_2d_fade(ui);
             return;
         }
-        // Native Setup pages letter their own header sign.
-        if !self.native_settings_visible() {
+        // Native pages (Setup, Controls, Servers) letter their own header sign.
+        let native = self.native_settings_visible() || self.native_server_browser_visible();
+        if !native {
             self.egui_frontend_header(ui);
         }
-        if self.egui_display_overlay() == OverlayMode::Video {
-            // Native Setup pages draw their own tabs, rail and body.
-            if !self.native_settings_visible() {
-                self.egui_setup_tabs(ui);
-                self.egui_footer(ui);
-                self.egui_body(ui);
-            }
-        } else {
+        if self.egui_display_overlay() != OverlayMode::Video && !native {
             self.egui_frontend_footer(ui);
             self.egui_frontend_body(ui);
         }
@@ -488,12 +482,14 @@ impl App {
         match self.frontend_page {
             FrontendPage::Main => self.egui_frontend_main_page(ui),
             FrontendPage::Play => self.draw_neon_frontend_submenu(ui, crate::neon_menu::MenuPage::Play),
-            FrontendPage::ServerBrowser => self.egui_server_browser_page(ui),
+            // Native (`app::server_browser_page`).
+            FrontendPage::ServerBrowser => {}
             FrontendPage::SoloGame => self.egui_solo_game_page(ui),
             FrontendPage::PlayDemo => {},
             // Native (`app::profile_page`).
             FrontendPage::Profile => {}
-            FrontendPage::Controls => self.egui_controls_page(ui),
+            // Native (`settings_page::controls`).
+            FrontendPage::Controls => {}
             FrontendPage::ChatLogs => self.egui_chat_log_browser_page(ui),
             FrontendPage::DeveloperTools => self.draw_neon_frontend_submenu(ui, crate::neon_menu::MenuPage::DeveloperTools),
             FrontendPage::AssetViewer => self.egui_asset_viewer_page(ui),

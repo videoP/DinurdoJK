@@ -1,7 +1,7 @@
 //! Helpers left from the egui Interface page, which is now native
 //! (`app::settings_page::interface`): the ocean cascade reset and the
 //! catalog key of image crosshairs.
-use crate::app::egui_settings::App;
+use super::*;
 
 // ---------------------------------------------------------------- resets --
 

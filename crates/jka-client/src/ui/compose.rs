@@ -83,6 +83,9 @@ pub fn build_vertices(
     if ui.profile_page.is_some() {
         super::profile_page::build(&mut out, ui, width, height);
     }
+    if ui.server_browser.is_some() {
+        super::servers::build(&mut out, ui, width, height);
+    }
     if ui.menu_bar.is_some() {
         super::menu_bar::build(&mut out, ui, width, height);
     }

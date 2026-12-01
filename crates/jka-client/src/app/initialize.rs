@@ -1,6 +1,6 @@
 //! Initialize.
 use crate::app::{
-    config, egui_pages, hitch, mpsc, normalize_anti_aliasing, quality, scene, server_browser,
+    config, hitch, mpsc, normalize_anti_aliasing, quality, scene, server_browser,
     spawn_map_loader, ui, ui_catalog, App, Arc, AssetFilter, BTreeMap, BindKey, Bindings,
     BrowserUiState, Camera, ChatLogRangeFilter, ChatMode, ClientInfo, ConsoleSize,
     DemoConsoleFilter, DemoInspectorTab, DemoViewMode, EntityGraphUi, ShaderRemapUi, SettingsPageUi, EventLoopProxy, ForcedPlayerModels,
@@ -460,7 +460,8 @@ impl App {
             show_other_accounts: false,
             japro_cg: presentation.japro,
             camera_edit: None,
-            vote_menu: egui_pages::VoteMenuState::default(),
+            vote_menu: Default::default(),
+            server_page: Default::default(),
             live_input: crate::net::LiveInput::default(),
             jk2_forcepowers: None,
             emote_net_rx: crate::emote_net::Receiver::default(),

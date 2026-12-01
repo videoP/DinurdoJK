@@ -130,6 +130,7 @@ mod map_mod_ent;
 mod egui_emote_radial;
 mod shader_remap_editor;
 mod settings_page;
+mod server_browser_page;
 mod profile_page;
 mod profile_force;
 mod profile_scene;
@@ -629,7 +630,9 @@ pub struct App {
     /// The camera editor's undo state while `OverlayMode::CameraEdit` is open.
     camera_edit: Option<egui_pages::CameraEditState>,
     /// The Vote page's forms.
-    vote_menu: egui_pages::VoteMenuState,
+    vote_menu: settings_page::VoteMenuState,
+    /// Native Servers page state (scroll, popups, focused field).
+    server_page: server_browser_page::ServerBrowserPage,
     live_input: crate::net::LiveInput,
     /// JK2 connection only: `forcepowers` legalized for the server's `nfr`
     /// rank, paired with the `forcepowers` value it was derived from. Sent in

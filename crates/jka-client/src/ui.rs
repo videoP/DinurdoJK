@@ -80,6 +80,7 @@ pub(crate) use studio_race_map::{StudioRaceMap, MAX_MAP_TRIANGLES};
 mod console;
 mod demo;
 pub mod demo_browser;
+pub(crate) mod servers;
 pub(crate) mod kit;
 pub(crate) mod shader_remap;
 pub(crate) mod settings_page;
@@ -1909,6 +1910,8 @@ pub struct UiSnapshot {
     pub profile_page: Option<profile_page::ProfileView>,
     /// Native in-game menu bar (`ui::menu_bar`); egui draws no top bar while set.
     pub menu_bar: Option<menu_bar::MenuBarView>,
+    /// Native Servers page (`ui::servers`), main menu or in game.
+    pub server_browser: Option<servers::ServerBrowserView>,
     /// Taffy/WGPU asset path recovery, independent of mounted game archives.
     pub asset_mapping: Option<asset_mapping::AssetMappingUi>,
     pub prediction_debug: Option<PredictionDebugUi>,
@@ -2065,6 +2068,7 @@ impl Default for UiSnapshot {
             settings_page: None,
             profile_page: None,
             menu_bar: None,
+            server_browser: None,
             asset_mapping: None,
             prediction_debug: None,
             hud: None,

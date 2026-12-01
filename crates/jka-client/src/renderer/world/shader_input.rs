@@ -2,7 +2,7 @@
 //!
 //! Mode 0 uses the existing WGSL modules and pipeline overrides unchanged.
 //! Modes 1 and 4 use wgpu's SPIR-V importer after Khronos validation.
-//! Modes 2 and 3 are opt-in Vulkan passthrough for common lean BSP entry pairs
+//! Modes 2 and 3 use Vulkan passthrough for common lean BSP entry pairs
 //! on the registered layout. Modes 3 and 4 also run Khronos optimization.
 //! The disk cache separates logical and native bindings and keys each stage
 //! on its source, entry point, mode, layout mapping, and reachable overrides.
@@ -29,11 +29,6 @@ static CACHE_WRITES: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
 // Hold only the most recently registered lean layout and its physical bindings.
 static NATIVE_LAYOUT: Mutex<Option<(wgpu::PipelineLayout, Arc<naga::back::spv::BindingMap>)>> =
     Mutex::new(None);
-
-pub(in crate::renderer) fn native_opt_in() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("JKA_EXPERIMENTAL_NATIVE_SPIRV").as_deref() == Ok("1"))
-}
 
 fn native_binding_map(groups: &[&[wgpu::BindGroupLayoutEntry]]) -> Result<naga::back::spv::BindingMap, String> {
     let mut map = naga::back::spv::BindingMap::default();
@@ -412,7 +407,7 @@ fn module(device: &wgpu::Device, words: Vec<u32>, entry: &str, mode: u8) -> Resu
     let module = if is_native(mode) {
         // prepare checked the device, layout and entry pair, and stage_words
         // validated the bytecode. Native mode trusts the game-owned cache and
-        // remains an opt-in experiment because driver faults are unrecoverable.
+        // can still encounter unrecoverable driver faults.
         unsafe { device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
             label: Some("DinurdoJK BSP Khronos-validated native SPIR-V"),
             entry_points: Cow::Owned(vec![wgpu::PassthroughShaderEntryPoint {
@@ -452,10 +447,6 @@ pub(in crate::renderer) fn prepare(
         return None;
     }
     let native_map = if is_native(mode) {
-        if !native_opt_in() {
-            log_fallback("native SPIR-V requires JKA_EXPERIMENTAL_NATIVE_SPIRV=1 before launch");
-            return None;
-        }
         if device.adapter_info().backend != wgpu::Backend::Vulkan
             || !device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS)
         {

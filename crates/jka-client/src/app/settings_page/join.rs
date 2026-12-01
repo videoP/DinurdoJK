@@ -39,8 +39,6 @@ pub(in crate::app) enum JoinId {
     EditPassword,
     EditSave,
     EditCancel,
-    QuitMenu,
-    QuitDesktop,
 }
 
 impl From<JoinId> for Id {
@@ -106,12 +104,6 @@ impl App {
 
         self.join_team_rows(rows);
         self.join_spectator_actions(rows);
-
-        rows.section("Leave");
-        rows.buttons("", &[
-            (JoinId::QuitMenu.into(), "Quit to main menu", false),
-            (JoinId::QuitDesktop.into(), "Quit to desktop", false),
-        ]);
 
         self.join_companion_row(rows);
         if self.map_editor.is_some() {
@@ -395,8 +387,6 @@ impl App {
                 self.account_editor = None;
                 self.account_credential_error = None;
             }
-            (JoinId::QuitMenu, Value::Press) => self.disconnect_to_main_menu(),
-            (JoinId::QuitDesktop, Value::Press) => self.request_quit(),
             _ => {}
         }
         self.publish_ui();

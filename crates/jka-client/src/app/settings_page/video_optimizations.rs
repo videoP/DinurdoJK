@@ -50,7 +50,7 @@ impl App {
             "World shaders: 0 general; 1 material specialization; 2 material + minimal entries; 3 shared families; 4 generated stage recipes; 5 hybrid (default): compact common stages, generated complex operations, specialized compatibility fallback. Mode changes compile in the background and preserve quality settings.",
             "r_fragmentShaderMode", &[("0", "General"), ("1", "Material"), ("2", "Material + minimal"), ("3", "Shared families"), ("4", "Generated pairs"), ("5", "Hybrid")], &self.cv("r_fragmentShaderMode"));
         rows.cvar_choice("Shader input (A/B)",
-            "Native Vulkan modes require JKA_EXPERIMENTAL_NATIVE_SPIRV=1 before launch and an eligible lean BSP shader. Ineligible shaders and recoverable compilation errors use WGSL. This setting applies to the current session.",
+            "Native modes use Vulkan passthrough for eligible lean BSP shaders. Unsupported devices, other shaders, and recoverable compilation errors use WGSL. This setting applies to the current session.",
             "r_shaderInputMode", &[("0", "WGSL"), ("1", "SPIR-V"), ("2", "Native (experimental)"),
                 ("3", "Native optimized (default)"), ("4", "SPIR-V optimized")], &self.cv("r_shaderInputMode"));
         rows.cvar_choice("World colour clear",
