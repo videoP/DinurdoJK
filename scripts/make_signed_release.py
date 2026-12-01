@@ -57,6 +57,7 @@ NOTICE_FILES = (
     "DXC-ThirdPartyNotices.txt",
     "FFmpeg-GPL-3.0.txt",
     "FFmpeg-SOURCE-NOTICE.txt",
+    "PresentMon-MIT.txt",  # PresentData is statically linked into DinurdoJK.exe
 )
 REQUIRED_NOTICES = (
     "Jura-OFL.txt",
@@ -70,6 +71,7 @@ REQUIRED_NOTICES = (
     "DXC-ThirdPartyNotices.txt",
     "FFmpeg-GPL-3.0.txt",
     "FFmpeg-SOURCE-NOTICE.txt",
+    "PresentMon-MIT.txt",
 )
 MAX_BYTES = 1024 * 1024 * 1024
 MAX_MANIFEST = 16 * 1024

@@ -313,6 +313,16 @@ pub fn golden_direction(i: usize, n: usize, centered: bool) -> Vec3 {
         [lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin()]
     }
 }
+/// One actual EAP ray, including its historical origin and escaped segment.
+#[derive(Clone, Copy, Debug)]
+pub struct ProbeRay {
+    pub origin: Vec3,
+    pub direction: Vec3,
+    pub hits: [Option<Hit>; 3],
+    pub escaped_to: Option<Vec3>,
+    pub tick: u64,
+    pub revision: u64,
+}
 /// Geometry snapshot lifetime belongs to the worker, not the audio callback.
 pub struct Profiler {
     total: usize,
@@ -325,6 +335,10 @@ pub struct Profiler {
     latest: EnvironmentProfile,
     previous: Option<EnvironmentProfile>,
     crossfade_tick: u64,
+    probes: Vec<ProbeRay>,
+    latest_probes: Vec<ProbeRay>,
+    probe_revision: u64,
+    last_tick: u64,
 }
 impl Default for Profiler {
     fn default() -> Self {
@@ -345,6 +359,10 @@ impl Profiler {
             latest: EnvironmentProfile::default(),
             previous: None,
             crossfade_tick: 0,
+            probes: Vec::with_capacity(total),
+            latest_probes: Vec::with_capacity(total),
+            probe_revision: 0,
+            last_tick: 0,
         }
     }
     pub fn configure(&mut self, total: usize, per_tick: usize) {
@@ -358,6 +376,9 @@ impl Profiler {
         self.returned.clear();
         self.latest = EnvironmentProfile::default();
         self.previous = None;
+        self.probes.clear();
+        self.latest_probes.clear();
+        self.geometry_changed();
     }
     pub fn current(&self, tick: u64) -> EnvironmentProfile {
         match &self.previous {
@@ -371,18 +392,42 @@ impl Profiler {
     pub fn latest(&self) -> &EnvironmentProfile {
         &self.latest
     }
+    /// Keep historical traces for diagnostics, but never reuse old geometry.
+    pub fn geometry_changed(&mut self) { self.probe_revision = self.probe_revision.wrapping_add(1); }
+    pub fn completed_probes(&self) -> &[ProbeRay] { &self.latest_probes }
+    pub fn accumulating_probes(&self) -> &[ProbeRay] { &self.probes }
+    pub fn last_probe_tick(&self) -> u64 { self.last_tick }
+    pub fn progress(&self) -> (usize, usize) { (self.index, self.total) }
+    /// A full same-origin cycle makes bridge reuse possible; do not leave
+    /// already-cached sources stuck on the initial partial guide batch.
+    pub fn has_complete_probe_cycle(&self, listener: Vec3) -> bool {
+        !self.latest_probes.is_empty() && self.latest_probes.len() == self.total
+            && self.latest_probes.iter().all(|p| p.revision == self.probe_revision
+                && length(sub(p.origin, listener)) < 1e-6)
+    }
+    pub fn reusable_probes(&self) -> impl Iterator<Item = &ProbeRay> {
+        self.latest_probes.iter().chain(self.probes.iter()).filter(|p| p.revision == self.probe_revision)
+    }
     pub fn tick(&mut self, world: &mut impl AcousticWorld, camera: Vec3, tick: u64) -> bool {
+        self.last_tick = tick;
         let end = (self.index + self.per_tick).min(self.total);
         for i in self.index..end {
             let ray = golden_direction(i, self.total, true);
             self.directions.push(ray);
             let hit = world.cast(camera, add(camera, scale(ray, MAX_DISTANCE)));
             self.returned.push(hit.is_some());
-            let Some(mut hit) = hit else { continue };
+            let mut probe = ProbeRay { origin: camera, direction: ray, hits: [None; 3],
+                escaped_to: None, tick, revision: self.probe_revision };
+            let Some(mut hit) = hit else {
+                probe.escaped_to = Some(add(camera, scale(ray, MAX_DISTANCE)));
+                self.probes.push(probe);
+                continue;
+            };
             let mut direction = ray;
             let mut distance = length(sub(hit.position, camera));
             let mut energy = 1_f32;
             for bounce in 0..3 {
+                probe.hits[bounce] = Some(hit);
                 energy *= hit.material.reflectivity.clamp(0., 1.);
                 self.taps.push(Tap::new(
                     hit.position,
@@ -390,21 +435,27 @@ impl Profiler {
                     f64::from(energy),
                     hit.material,
                     ray,
-                    bounce + 1,
+                    bounce as i32 + 1,
                 ));
+                // The old fourth cast was discarded by the profile; do not trace it.
+                if bounce == 2 { break; }
                 direction = reflect(direction, hit.normal);
                 let start = add(hit.position, scale(hit.normal, 0.001));
                 let Some(next) =
                     world.cast(start, add(hit.position, scale(direction, MAX_DISTANCE)))
                 else {
+                    probe.escaped_to = Some(add(hit.position, scale(direction, MAX_DISTANCE)));
                     break;
                 };
                 distance += length(sub(next.position, hit.position));
                 hit = next;
             }
+            self.probes.push(probe);
         }
         self.index = end;
         if end == self.total {
+            std::mem::swap(&mut self.probes, &mut self.latest_probes);
+            self.probes.clear();
             let new = EnvironmentProfile::from_taps(
                 std::mem::take(&mut self.taps),
                 &self.directions,

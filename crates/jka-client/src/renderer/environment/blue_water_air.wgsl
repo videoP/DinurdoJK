@@ -23,8 +23,13 @@ struct HostAir { inverse_view_projection: mat4x4<f32>, eye: vec4<f32>, viewport:
  let midpoint = (world + host.eye.xyz) * (0.5 * 40.0) + vec3<f32>(0.0, host.eye.w, 0.0);
  let roof_uv = (midpoint.xz - host.roof_uv.xy) * host.roof_uv.zw;
  if host.roof_uv.z > 0.0 && all(roof_uv >= vec2<f32>(0.0)) && all(roof_uv < vec2<f32>(1.0)) {
-     let roof = textureLoad(roof_field, vec2<i32>(roof_uv * vec2<f32>(textureDimensions(roof_field))), 0).r;
-     if roof > midpoint.y + 8.0 { return color; }
+     // Cover field: two lowest drawn undersides (client weather/field.rs). The
+     // nearest one above the midpoint shelters it within the water's reach
+     // (surface_boundary.wgsl JKA_WATER_COVER_REACH); a stacked arena far above does not.
+     let cover = textureLoad(roof_field, vec2<i32>(roof_uv * vec2<f32>(textureDimensions(roof_field))), 0).xy;
+     let height = midpoint.y + 8.0;
+     let above = select(cover.y, cover.x, cover.x > height);
+     if above > height && above < height + 2048.0 { return color; }
  }
  let air=aerial_sample(air_volume,air_sampler,uv,distance(world,host.eye.xyz));
  return vec4<f32>(color.rgb*air.transmittance+air.inscatter,color.a);

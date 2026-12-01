@@ -611,6 +611,37 @@ pub fn offset_third_person_view<W: TraceWorld>(
     }
 }
 
+/// TaystJK cg_view.c `CG_OffsetFighterView`, used instead of the first- and
+/// third-person views while `BG_UnrestrainedPitchRoll` holds (a fighter with
+/// `bg_fighterAltControl`). `view_origin` is `cg.refdef.vieworg` at that
+/// point (the predicted origin plus prediction-error decay, no viewheight)
+/// and `view_angles` the vehicle's predicted viewangles, roll included.
+/// `settings` carries the cg_thirdPerson* values or the vehicle's
+/// cameraOverride (range/offsets, hackingTime widening applied by the caller).
+/// There is no damping: "FIXME: do we need to smooth the org?"
+pub fn offset_fighter_view<W: TraceWorld>(
+    world: &mut W,
+    settings: ThirdPersonSettings,
+    view_origin: [f32; 3],
+    view_angles: [f32; 3],
+    client_num: i32,
+) -> ThirdPersonViewOutput {
+    let (_, right, up) = angle_vectors(view_angles);
+    // Set camera viewing position, traced from the view origin.
+    let mut camera = add(view_origin, scale(right, settings.horz_offset));
+    camera = add(camera, scale(up, settings.vert_offset));
+    camera = camera_trace(world, view_origin, camera, client_num);
+    // Set camera viewing direction (yaw and pitch offsets; roll is kept).
+    let mut angles = view_angles;
+    angles[1] += settings.angle;
+    angles[0] += settings.pitch_offset;
+    // Now bring the cam back from that pos and angles at range.
+    let (forward, _, _) = angle_vectors(angles);
+    let back = add(camera, scale(forward, -settings.range));
+    let origin = camera_trace(world, camera, back, client_num);
+    ThirdPersonViewOutput { origin, angles, late_latch: None }
+}
+
 /// Rebuild only the angle-dependent, no-collision portion of the ordinary
 /// OpenJK third-person camera. The authoritative camera call above has already
 /// resolved target damping/target clipping for this presentation frame. This

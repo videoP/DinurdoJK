@@ -24,13 +24,14 @@
 static_assert(sizeof(DjkEalVoice)==1152);
 static_assert(sizeof(DjkEalFrame)==110640);
 static_assert(sizeof(DjkEalStats)==72);
-static_assert(sizeof(DjkEchoSlot)==104);
-static_assert(sizeof(DjkEchoVoice)==64);
-static_assert(sizeof(DjkEchoFrame)==6568);
-static_assert(sizeof(DjkEalDebugVoice)==72);
+static_assert(sizeof(DjkEchoSlot)==108);
+static_assert(sizeof(DjkEchoVoice)==80);
+static_assert(sizeof(DjkEchoPath)==24);
+static_assert(sizeof(DjkEchoFrame)==11216);
+static_assert(sizeof(DjkEalDebugVoice)==80);
 static_assert(sizeof(DjkEalDebugRoom)==76);
 static_assert(sizeof(DjkEalDebugAperture)==28);
-static_assert(sizeof(DjkEalDebug)==10816);
+static_assert(sizeof(DjkEalDebug)==11584);
 
 namespace {
 const GUID slots[4] = {
@@ -96,8 +97,62 @@ struct Source {
     bool active_sends_valid=false;
     SourceAttributes model{};
     EAXSOURCEPROPERTIES base{};
+    // Echofield: the direction it is heard from, gliding toward the target
+    // (s_echoFieldDirectionSmoothing). A satellite's last direct gain, so it
+    // is faded to silence for one block before it stops.
+    std::array<float,3> heard{};
+    bool heard_valid=false;
+    bool heard_redirected=false;
+    float satellite_gain=0.0f;
+    size_t reflection_delay=0;
 };
 
+// Keep in sync with the Echofield setting.
+constexpr uint32_t MAX_EARLY_REFLECTION_MS=250;
+// One PCM history per game voice, shared by all its reflected directions.
+struct ReflectionHistory {
+    std::vector<float> samples;
+    uint64_t id=0;
+    size_t next=0, valid=0, silent=0;
+
+    void ensure_capacity(size_t capacity) {
+        if(samples.size()>=capacity) return;
+        std::vector<float> expanded(capacity);
+        if(valid) {
+            const auto start=(next+samples.size()-valid)%samples.size();
+            const auto first=std::min(valid,samples.size()-start);
+            std::copy_n(samples.data()+start,first,expanded.data());
+            std::copy_n(samples.data(),valid-first,expanded.data()+first);
+        }
+        samples.swap(expanded);
+        next=valid;
+    }
+
+    void push(const float* pcm) {
+        const auto first=std::min<size_t>(DJK_EAL_FRAMES,samples.size()-next);
+        const auto rest=DJK_EAL_FRAMES-first;
+        if(pcm) {
+            std::copy_n(pcm,first,samples.data()+next);
+            std::copy_n(pcm+first,rest,samples.data());
+        } else {
+            std::fill_n(samples.data()+next,first,0.0f);
+            std::fill_n(samples.data(),rest,0.0f);
+        }
+        next=(next+DJK_EAL_FRAMES)%samples.size();
+        valid=std::min(valid+DJK_EAL_FRAMES,samples.size());
+        silent=pcm?0:silent+DJK_EAL_FRAMES;
+    }
+    void read(size_t delay,float* out) const {
+        const auto count=std::min<size_t>(DJK_EAL_FRAMES,valid>delay?valid-delay:0);
+        const auto missing=DJK_EAL_FRAMES-count;
+        std::fill_n(out,missing,0.0f);
+        if(!count) return;
+        const auto start=(next+samples.size()-delay-count)%samples.size();
+        const auto first=std::min(count,samples.size()-start);
+        std::copy_n(samples.data()+start,first,out+missing);
+        std::copy_n(samples.data(),count-first,out+missing+first);
+    }
+};
 // Called only while Scene::process is synchronously rendering its loopback
 // block. Full-sized reads keep the AL source alive through brief FIFO gaps.
 ALsizei AL_APIENTRY source_pcm_callback(ALvoid* user, ALvoid* samples, ALsizei bytes) noexcept {
@@ -173,7 +228,8 @@ struct Scene {
     Gen gen_effects=nullptr,gen_slots=nullptr,gen_filters=nullptr;
     Delete delete_effects=nullptr,delete_slots=nullptr,delete_filters=nullptr;
     Int effect_i=nullptr,slot_i=nullptr,filter_i=nullptr;
-    Float effect_f=nullptr,filter_f=nullptr;
+    Float effect_f=nullptr,filter_f=nullptr,slot_f=nullptr;
+    std::array<float,4> echo_last_slot_gain{{-1,-1,-1,-1}};
     Floats effect_fv=nullptr;
     Source3i source_3i=nullptr;
     template<class T> T al_extension(const char* name) {
@@ -184,7 +240,7 @@ struct Scene {
         gen_slots=al_extension<Gen>("alGenAuxiliaryEffectSlots");delete_slots=al_extension<Delete>("alDeleteAuxiliaryEffectSlots");
         gen_filters=al_extension<Gen>("alGenFilters");delete_filters=al_extension<Delete>("alDeleteFilters");
         effect_i=al_extension<Int>("alEffecti");effect_f=al_extension<Float>("alEffectf");effect_fv=al_extension<Floats>("alEffectfv");
-        slot_i=al_extension<Int>("alAuxiliaryEffectSloti");filter_i=al_extension<Int>("alFilteri");filter_f=al_extension<Float>("alFilterf");
+        slot_f=al_extension<Float>("alAuxiliaryEffectSlotf");slot_i=al_extension<Int>("alAuxiliaryEffectSloti");filter_i=al_extension<Int>("alFilteri");filter_f=al_extension<Float>("alFilterf");
         source_3i=symbol<Source3i>("alSource3i");
         gen_effects(4,echo_effects.data());gen_slots(4,echo_slots.data());
         for(auto id:echo_effects) effect_i(id,0x8001,0x8000); // AL_EFFECT_TYPE / AL_EFFECT_EAXREVERB
@@ -209,7 +265,13 @@ struct Scene {
                 f(12,r.late_gain,0,10);f(13,r.late_delay,0,0.1f);effect_fv(id,14,r.late_pan);
                 f(15,r.echo_time,0.075f,0.25f);f(16,r.echo_depth,0,1);f(17,r.modulation_time,0.04f,4);f(18,r.modulation_depth,0,1);
                 f(19,r.air_absorption_gain_hf,0.892f,1);f(20,r.hf_reference,1000,20000);f(21,r.lf_reference,20,1000);f(22,r.room_rolloff,0,10);
+                effect_i(id,AL_EAXREVERB_DECAY_HFLIMIT,r.decay_hf_limit ? AL_TRUE : AL_FALSE);
                 slot_i(echo_slots[i],1,ALint(id));echo_last_slots[i]=r;
+            }
+            const float gain=acoustic_stem==1?0.0f:bounded(echo_frame->slot_gain[i],0,1);
+            if(!echo_slots_valid || gain!=echo_last_slot_gain[i]) {
+                slot_f(echo_slots[i],0x0002,gain); // AL_EFFECTSLOT_GAIN
+                echo_last_slot_gain[i]=gain;
             }
             ++stats.rooms;
         }
@@ -220,8 +282,11 @@ struct Scene {
         std::fill_n(value.send_cutoff,4,1.0f);
         const auto index=size_t(&s-sources.data());
         if(!dry_reference() && echo_frame && echo_frame->voices[index].id==voice.id) value=echo_frame->voices[index];
+        if(voice.active==3 || acoustic_stem==2) value.direct_gain=0.0f; // dry remains on gameplay mixer
         if(!dry_reference() && voice.ambience_gain_hf > 0.0f) {
-            value.direct_cutoff *= bounded(voice.ambience_gain_hf,0.0f,1.0f);
+            const float hf=bounded(voice.ambience_gain_hf,0.0f,1.0f);
+            value.direct_cutoff *= hf;
+            for(float& cutoff:value.send_cutoff) cutoff *= hf;
         }
         if(!s.echo_filters[0]) {p_alSourcei(s.source,0x2000A,AL_FALSE);p_alSourcei(s.source,0x2000B,AL_FALSE);p_alSourcei(s.source,0x2000C,AL_FALSE);gen_filters(5,s.echo_filters.data());for(auto f:s.echo_filters) filter_i(f,0x8001,1);s.echo_valid=false;}
         if(!s.echo_valid || value.id!=s.echo_last.id || std::memcmp(&value.direct_gain,&s.echo_last.direct_gain,10*sizeof(float))) {
@@ -234,13 +299,23 @@ struct Scene {
             s.echo_last=value;s.echo_valid=true;
         }
         if(value.direct_gain<0.999f || value.direct_cutoff<0.999f) ++stats.filtered_sources;
-        bool relative=current_debug_mode==4 || current_debug_mode==8;
+        bool relative=voice.active==3 || current_debug_mode==4 || current_debug_mode==8;
         if(relative!=s.relative_mode){p_alSourcei(s.source,AL_SOURCE_RELATIVE,relative?AL_TRUE:AL_FALSE);s.relative_mode=relative;}
         std::array<float,3> live_pos{voice.position[0],voice.position[1],voice.position[2]};
-        if(value.redirected) {
+        {
             float distance=0; for(int i=0;i<3;++i){const auto d=voice.position[i]-echo_listener[i]; distance+=d*d;}
             distance=std::sqrt(distance);
-            for(int i=0;i<3;++i) live_pos[i]=echo_listener[i]+value.position[i]*distance;
+            if(distance>1e-3f) {
+                std::array<float,3> target{};
+                for(int i=0;i<3;++i) target[i]=value.redirected?value.position[i]:(voice.position[i]-echo_listener[i])/distance;
+                // A sound heard from where it is follows it at once; a
+                // rerouted one (and the change to or from it) glides.
+                const bool smooth=value.redirected!=0 || s.heard_redirected;
+                s.heard_redirected=value.redirected!=0;
+                std::array<float,3> dir=target;
+                if(smooth) dir=glide(s,target); else {s.heard=target;s.heard_valid=true;}
+                for(int i=0;i<3;++i) live_pos[i]=echo_listener[i]+dir[i]*distance;
+            }
         }
         const auto pos=openal(live_pos.data());p_alSource3f(s.source,AL_POSITION,relative?0.0f:pos[0],relative?0.0f:pos[1],relative?0.0f:pos[2]);
         if(debug_enabled) {
@@ -248,11 +323,146 @@ struct Scene {
             d.id=voice.id; d.environment=-1; d.room=-1;
             d.direct_mb=gain_millibels(value.direct_gain); d.direct_hf_mb=gain_millibels(value.direct_cutoff);
             d.diffracted=value.redirected?1u:0u;
+            d.echo_source_rays=value.source_rays;
             std::copy(live_pos.begin(),live_pos.end(),d.virtual_position);
-            d.send_gain=*std::max_element(value.send_gain,value.send_gain+4);
+            const auto* send=std::max_element(value.send_gain,value.send_gain+4);
+            d.send_gain=*send;
+            if(d.send_gain>0.0f) d.room=int32_t(send-value.send_gain);
         }
     }
+    /// The heard-from direction of `s` moved toward `target` (unit vectors).
+    std::array<float,3> glide(Source& s,const std::array<float,3>& target) {
+        const float seconds=echo_frame?echo_frame->direction_smoothing:0.0f;
+        if(!s.heard_valid || !(seconds>0.0f)) { s.heard=target; s.heard_valid=true; return target; }
+        const float a=1.0f-std::exp(-float(DJK_EAL_FRAMES)/float(rate)/seconds);
+        std::array<float,3> next{};float length=0;
+        for(int i=0;i<3;++i){next[i]=s.heard[i]+(target[i]-s.heard[i])*a;length+=next[i]*next[i];}
+        length=std::sqrt(length);
+        // Turning right round passes near the listener: take the target then.
+        if(length<0.05f) next=target; else for(auto& c:next) c/=length;
+        s.heard=next;
+        return next;
+    }
+    /// Stop a source at once and forget its stream (its gain is already 0).
+    void hard_stop(Source& s) {
+        if(!s.source) return;
+        p_alSourceStop(s.source);p_alSourcei(s.source,AL_BUFFER,0);
+        s.id=0;s.queued=0;s.next=0;s.buffer_queued.fill(false);
+        s.callback_mode=false;s.callback_draining=false;s.callback_read=s.callback_used=0;
+        s.ever_started=false;s.pcm_previous_valid=false;s.heard_valid=false;s.satellite_gain=0.0f;s.reflection_delay=0;
+    }
+    /// A satellite of voice `index`: the same PCM heard from one more
+    /// direction, through its own direct filter and no reverb send.
+    void satellite(Source& t,const DjkEalVoice& voice,const DjkEchoPath& path,float cutoff,const ReflectionHistory& history) {
+        if(!t.source) {
+            p_alGenSources(1,&t.source);p_alGenBuffers(3,t.buffers.data());p_alSourcef(t.source,AL_ROLLOFF_FACTOR,0.0f);
+            gen_filters(1,t.echo_filters.data());filter_i(t.echo_filters[0],0x8001,1);
+            for(int i=0;i<4;++i) source_3i(t.source,0x20006,0,i,0); // AL_AUXILIARY_SEND_FILTER: no slot
+            p_alSourcei(t.source,0x2000A,AL_FALSE);p_alSourcei(t.source,0x2000B,AL_FALSE);p_alSourcei(t.source,0x2000C,AL_FALSE);
+            p_alSourcef(t.source,0x20007,0.0f);
+        }
+        if(t.callback_draining) hard_stop(t);
+        if(t.id!=voice.id) {
+            begin_transport(t,voice.id);
+            t.reflection_delay=0;
+            t.heard_valid=false;
+        }
+        filter_f(t.echo_filters[0],1,bounded(path.gain,0,1));filter_f(t.echo_filters[0],2,bounded(cutoff,0,1));
+        p_alSourcei(t.source,0x20005,ALint(t.echo_filters[0]));
+        t.satellite_gain=path.gain;
+        float distance=0; for(int i=0;i<3;++i){const auto d=voice.position[i]-echo_listener[i]; distance+=d*d;}
+        distance=std::max(std::sqrt(distance),1.0f);
+        const auto heard=glide(t,{path.direction[0],path.direction[1],path.direction[2]});
+        std::array<float,3> at{};for(int i=0;i<3;++i) at[i]=echo_listener[i]+heard[i]*distance;
+        const auto pos=openal(at.data());p_alSource3f(t.source,AL_POSITION,pos[0],pos[1],pos[2]);
+        const auto delay=size_t(std::round(bounded(path.delay,0.0f,float(MAX_EARLY_REFLECTION_MS)/1000.0f)*float(rate)));
+        if(delay || t.reflection_delay) {
+            std::array<float,DJK_EAL_FRAMES> delayed;
+            if(delay) history.read(delay,delayed.data());
+            else std::copy_n(voice.pcm,DJK_EAL_FRAMES,delayed.data());
+            // A moving path can change its delay between geometry snapshots.
+            if(t.reflection_delay && delay!=t.reflection_delay) {
+                std::array<float,DJK_EAL_FRAMES> old;
+                history.read(t.reflection_delay,old.data());
+                for(size_t i=0;i<delayed.size();++i) {
+                    const float blend=float(i+1)/float(delayed.size());
+                    delayed[i]=old[i]+(delayed[i]-old[i])*blend;
+                }
+            }
+            feed(t,delayed.data(),nullptr);
+        } else {
+            feed(t,voice.pcm,nullptr);
+        }
+        t.reflection_delay=delay;
+    }
+    /// Release a stopped satellite for reuse, retaining its OpenAL resources.
+    void recycle_satellite(std::vector<std::unique_ptr<Source>>& voice) {
+        hard_stop(*voice.back());
+        free_satellites.push_back(std::move(voice.back()));
+        voice.pop_back();
+    }
+    void stop_satellites() {
+        for(auto& voice:satellite_sources) while(!voice.empty()) recycle_satellite(voice);
+        for(auto& history:reflection_history) history.id=0;
+    }
+    /// Feed extra directions from the shared pool and fade obsolete ones.
+    void satellites_for(size_t index,const DjkEalVoice* voice) {
+        const DjkEchoVoice* value=(voice && echo_frame && !dry_reference() && echo_frame->voices[index].id==voice->id)?&echo_frame->voices[index]:nullptr;
+        const size_t start=value?std::min<size_t>(value->path_start,DJK_ECHO_PATHS):0;
+        const size_t wanted=value?std::min<size_t>(value->paths,DJK_ECHO_PATHS-start):0;
+        auto& satellites=satellite_sources[index];
+        auto& history=reflection_history[index];
+        const auto window=echo_frame?std::min(echo_frame->early_reflection_window_ms,MAX_EARLY_REFLECTION_MS):0u;
+        const bool record=voice && window && !dry_reference();
+        if(record) {
+            if(history.id!=voice->id) {
+                history.id=voice->id;
+                history.next=history.valid=0;
+            }
+            history.ensure_capacity((size_t(rate)*window+999)/1000+DJK_EAL_FRAMES+1);
+            history.push(voice->pcm);
+        } else if(!voice && history.id && !satellites.empty() && history.silent<history.samples.size()+2*DJK_EAL_FRAMES) {
+            history.push(nullptr);
+        }
+        while(satellites.size()>wanted && satellites.back()->satellite_gain==0.0f) recycle_satellite(satellites);
+        while(satellites.size()<wanted) {
+            if(satellites_allocated-free_satellites.size()>=satellite_limit) break;
+            if(!free_satellites.empty()) {
+                satellites.push_back(std::move(free_satellites.back()));
+                free_satellites.pop_back();
+            } else {
+                satellites.push_back(std::make_unique<Source>());
+                ++satellites_allocated;
+            }
+        }
+        static const std::array<float,DJK_EAL_FRAMES> silence{};
+        for(size_t k=0;k<satellites.size();++k) {
+            auto& t=*satellites[k];
+            if(k<wanted) {
+                const auto& path=echo_frame->paths[start+k];
+                float cutoff=path.cutoff;
+                if(voice->ambience_gain_hf>0.0f) cutoff*=bounded(voice->ambience_gain_hf,0.0f,1.0f);
+                satellite(t,*voice,path,cutoff,history);
+            } else if(!voice && t.reflection_delay && history.id==t.id && history.silent<=t.reflection_delay+2*DJK_EAL_FRAMES) {
+                std::array<float,DJK_EAL_FRAMES> delayed;
+                history.read(t.reflection_delay,delayed.data());
+                feed(t,delayed.data(),nullptr);
+            } else if(t.satellite_gain>0.0f) {
+                filter_f(t.echo_filters[0],1,0.0f);p_alSourcei(t.source,0x20005,ALint(t.echo_filters[0]));
+                t.satellite_gain=0.0f;
+                feed(t,voice?voice->pcm:silence.data(),nullptr);
+            }
+        }
+        if(voice && !record) history.id=0;
+        if(debug_enabled) debug_voices[index].echo_paths=uint32_t(std::min(wanted,satellites.size()));
+    }
     std::array<Source,DJK_EAL_VOICES> sources{};
+    // OpenAL's PCM callback retains the Source address while it plays.
+    std::array<std::vector<std::unique_ptr<Source>>,DJK_EAL_VOICES> satellite_sources{};
+    std::array<ReflectionHistory,DJK_EAL_VOICES> reflection_history{};
+    std::vector<std::unique_ptr<Source>> free_satellites;
+    size_t satellites_allocated=0;
+    size_t satellite_limit=0;
     // s_positionalAudioDebug: written only while debug_enabled.
     bool debug_enabled=false;
     std::array<DjkEalDebugVoice,DJK_EAL_VOICES> debug_voices{};
@@ -310,6 +520,7 @@ struct Scene {
     float max_output_edge=0.0f;
     std::array<float,2> previous_output{};
     bool previous_output_valid=false;
+    uint32_t acoustic_stem=0;
     uint32_t current_debug_mode=0;
     uint32_t last_debug_mode=UINT32_MAX;
     int last_primary=-1;
@@ -359,12 +570,31 @@ struct Scene {
                 p_alDeleteBuffers(3,s.buffers.data());
                 if(echo_mode && delete_filters && s.echo_filters[0]) delete_filters(5,s.echo_filters.data());
             }
+            const auto delete_satellite=[&](const Source& t) {
+                if(!t.source) return;
+                p_alSourceStop(t.source); p_alDeleteSources(1,&t.source);
+                p_alDeleteBuffers(3,t.buffers.data());
+                if(delete_filters && t.echo_filters[0]) delete_filters(1,t.echo_filters.data());
+            };
+            for(const auto& voice:satellite_sources) for(const auto& t:voice) delete_satellite(*t);
+            for(const auto& t:free_satellites) delete_satellite(*t);
             if(echo_mode && delete_slots && echo_slots[0]) delete_slots(4,echo_slots.data());
             if(echo_mode && delete_effects && echo_effects[0]) delete_effects(4,echo_effects.data());
             make(nullptr); p_alcDestroyContext(context);
         }
         if(device && p_alcCloseDevice) p_alcCloseDevice(device);
         if(module) FreeLibrary(module);
+    }
+    std::array<ALCint,13> context_attributes(bool hrtf_enabled) const {
+        return {ALC_FORMAT_CHANNELS_SOFT,ALC_STEREO_SOFT,ALC_FORMAT_TYPE_SOFT,ALC_FLOAT_SOFT,
+            ALC_FREQUENCY,static_cast<ALCint>(rate),ALC_MAX_AUXILIARY_SENDS,4,ALC_HRTF_SOFT,hrtf_enabled?ALC_TRUE:ALC_FALSE,
+            echo_mode?ALC_MONO_SOURCES:0,DJK_EAL_VOICES+DJK_ECHO_PATHS,0};
+    }
+    void update_satellite_limit() {
+        if(!echo_mode) return;
+        ALCint mono_sources=0;
+        p_alcGetIntegerv(device,ALC_MONO_SOURCES,1,&mono_sources);
+        satellite_limit=std::clamp(mono_sources-DJK_EAL_VOICES,0,DJK_ECHO_PATHS);
     }
     void initialize(const uint16_t* path,const uint8_t* bytes,uint32_t size,uint32_t sample_rate) {
         rate=sample_rate;
@@ -384,14 +614,18 @@ struct Scene {
         make=extension<PFNALCSETTHREADCONTEXTPROC>("alcSetThreadContext");
         render=extension<LPALCRENDERSAMPLESSOFT>("alcRenderSamplesSOFT");
         reset=extension<LPALCRESETDEVICESOFT>("alcResetDeviceSOFT");
-        const ALCint attributes[]={ALC_FORMAT_CHANNELS_SOFT,ALC_STEREO_SOFT,ALC_FORMAT_TYPE_SOFT,ALC_FLOAT_SOFT,
-            ALC_FREQUENCY,static_cast<ALCint>(rate),ALC_MAX_AUXILIARY_SENDS,4,ALC_HRTF_SOFT,ALC_FALSE,0};
-        context=p_alcCreateContext(device,attributes);
+        echo_mode=size==0 && bytes==nullptr;
+        const auto attributes=context_attributes(false);
+        context=p_alcCreateContext(device,attributes.data());
         if(!context || !make(context)) throw std::runtime_error("OpenAL EAL context unavailable");
         if(p_alIsExtensionPresent("AL_SOFT_callback_buffer"))
             callback_buffer=reinterpret_cast<LPALBUFFERCALLBACKSOFT>(p_alGetProcAddress("alBufferCallbackSOFT"));
-        echo_mode=size==0 && bytes==nullptr;
-        if(echo_mode){echo_init();return;}
+        if(echo_mode) {
+            free_satellites.reserve(DJK_ECHO_PATHS);
+            update_satellite_limit();
+            echo_init();
+            return;
+        }
         if(!p_alIsExtensionPresent("EAX4.0")) throw std::runtime_error("OpenAL runtime lacks EAX 4.0");
         get=reinterpret_cast<EAXGet>(p_alGetProcAddress("EAXGet"));
         set=reinterpret_cast<EAXSet>(p_alGetProcAddress("EAXSet"));
@@ -576,10 +810,10 @@ struct Scene {
         }
         throw std::runtime_error("EAL received unknown OpenAL buffer ID");
     }
-    void stream(Source& s,const DjkEalVoice& voice,DjkEalStats& stats) {
-        if(!s.source) { p_alGenSources(1,&s.source); p_alGenBuffers(3,s.buffers.data()); p_alSourcef(s.source,AL_ROLLOFF_FACTOR,0.0f); }
-        if(s.id!=voice.id) {
-            p_alSourceStop(s.source); p_alSourcei(s.source,AL_BUFFER,0); s.queued=0; s.next=0; s.id=voice.id;
+    /// A new stream on `s`: its OpenAL queue (or callback FIFO) starts over
+    /// with one block of silence ahead of the game PCM.
+    void begin_transport(Source& s,uint64_t id) {
+            p_alSourceStop(s.source); p_alSourcei(s.source,AL_BUFFER,0); s.queued=0; s.next=0; s.id=id;
             s.buffer_queued.fill(false); s.ever_started=false; s.pcm_previous_valid=false; s.tone_sample_index=0;
             s.callback_mode=callback_reference();
             s.callback_draining=false;
@@ -611,6 +845,12 @@ struct Scene {
                 }
                 s.next=preroll;
             }
+            s.heard_valid=false;
+    }
+    void stream(Source& s,const DjkEalVoice& voice,DjkEalStats& stats) {
+        if(!s.source) { p_alGenSources(1,&s.source); p_alGenBuffers(3,s.buffers.data()); p_alSourcef(s.source,AL_ROLLOFF_FACTOR,0.0f); }
+        if(s.id!=voice.id) {
+            begin_transport(s,voice.id);
             s.properties_valid=false; s.send_valid=false; s.active_sends_valid=false; s.model={}; s.model.ulInsideConeAngle=360; s.model.ulOutsideConeAngle=360; s.model.fConeZdir=-1; s.base=default_properties;
             s.echo_valid=false;
             if(!echo_mode) {
@@ -726,8 +966,12 @@ struct Scene {
         p_alSourcef(s.source,AL_CONE_OUTER_GAIN,dry_reference()?1.0f:std::clamp(std::pow(10.0f,s.model.lConeOutsideVolume/2000.0f),0.0f,1.0f));
         p_alSource3f(s.source,AL_DIRECTION,s.model.fConeXdir,s.model.fConeYdir,-s.model.fConeZdir);
         }
+        feed(s,voice.pcm,&stats);
+    }
+    /// One block of PCM into the source's queue or callback FIFO; starts it.
+    void feed(Source& s,const float* input,DjkEalStats* stats) {
         if(s.callback_mode) {
-            const float* pcm=voice.pcm;
+            const float* pcm=input;
             std::array<float,DJK_EAL_FRAMES> tone{};
             if(current_debug_mode==8) {
                 constexpr double pi=3.14159265358979323846;
@@ -746,7 +990,7 @@ struct Scene {
                 p_alSourcePlay(s.source);
                 s.ever_started=true;
             }
-            ++stats.sources;
+            if(stats) ++stats->sources;
             return;
         }
         ALint processed=0;p_alGetSourcei(s.source,AL_BUFFERS_PROCESSED,&processed);
@@ -762,7 +1006,7 @@ struct Scene {
         const auto index=s.next;
         const auto buffer=s.buffers[index];s.next=(s.next+1)%3;
         if(s.buffer_queued[index]) ++buffer_reuse;
-        const float* pcm=voice.pcm;
+        const float* pcm=input;
         std::array<float,DJK_EAL_FRAMES> tone{};
         if(current_debug_mode==5) {
             // A phase-continuous, deliberately low-amplitude source eliminates
@@ -776,7 +1020,7 @@ struct Scene {
         if(s.pcm_previous_valid) max_pcm_edge=std::max(max_pcm_edge,std::abs(pcm[0]-s.last_pcm));
         s.last_pcm=pcm[DJK_EAL_FRAMES-1];
         s.pcm_previous_valid=true;
-        p_alBufferData(buffer,AL_FORMAT_MONO_FLOAT32,pcm,sizeof(voice.pcm),rate);
+        p_alBufferData(buffer,AL_FORMAT_MONO_FLOAT32,pcm,DJK_EAL_FRAMES*sizeof(float),rate);
         p_alSourceQueueBuffers(s.source,1,&buffer);s.buffer_queued[index]=true;++s.queued;
         ALint state=0;p_alGetSourcei(s.source,AL_SOURCE_STATE,&state);
         if(state!=AL_PLAYING) {
@@ -784,17 +1028,18 @@ struct Scene {
             p_alSourcePlay(s.source);
             s.ever_started=true;
         }
-        ++stats.sources;
+        if(stats) ++stats->sources;
     }
     void process(const DjkEalFrame& frame,float* out,DjkEalStats& stats) {
         if(!make(context)) throw std::runtime_error("Cannot activate EAX scene context");
         if(requested_hrtf!=int(frame.hrtf)) {
-            const ALCint attributes[]={ALC_FORMAT_CHANNELS_SOFT,ALC_STEREO_SOFT,ALC_FORMAT_TYPE_SOFT,ALC_FLOAT_SOFT,
-                ALC_FREQUENCY,static_cast<ALCint>(rate),ALC_MAX_AUXILIARY_SENDS,4,ALC_HRTF_SOFT,frame.hrtf?ALC_TRUE:ALC_FALSE,0};
-            if(!reset(device,attributes)) throw std::runtime_error("OpenAL could not apply EAL headphone positioning");
+            const auto attributes=context_attributes(frame.hrtf!=0);
+            if(!reset(device,attributes.data())) throw std::runtime_error("OpenAL could not apply EAL headphone positioning");
+            update_satellite_limit();
             requested_hrtf=frame.hrtf?1:0;
             echo_slots_valid=false;
             for(auto& s:sources) s.echo_valid=false;
+            stop_satellites();
             ALCint active=ALC_FALSE;
             p_alcGetIntegerv(device,ALC_HRTF_SOFT,1,&active);
             p_alcGetIntegerv(device,ALC_HRTF_STATUS_SOFT,1,&hrtf_status);
@@ -813,6 +1058,7 @@ struct Scene {
                 s.telemetry=&telemetry;
                 s.ever_started=false; s.pcm_previous_valid=false;
             }
+            stop_satellites();
             telemetry={};
             queue_starves=unexpected_restarts=multiple_processed=buffer_reuse=0;
             max_pcm_edge=max_output_edge=0.0f;
@@ -829,6 +1075,7 @@ struct Scene {
                 src.properties_valid=false;
             }
         }
+        acoustic_stem=echo_mode?std::min(frame.acoustic_stem,2u):0u;
         stats={}; stats.hrtf=hrtf; stats.hrtf_status=uint32_t(hrtf_status);
         if(debug_enabled) debug_voices.fill(DjkEalDebugVoice{});
         stats.transport=callback_reference()?1u:2u;
@@ -838,8 +1085,15 @@ struct Scene {
         const float orientation[]={ahead[0],ahead[1],ahead[2],up[0],up[1],up[2]};p_alListenerfv(AL_ORIENTATION,orientation);
         if(!dry_reference()) {if(echo_mode) echo_rooms(stats);else rooms(frame,stats);}
         for(size_t i=0;i<sources.size();++i) {
+            if(echo_mode) satellites_for(i,frame.voices[i].active?&frame.voices[i]:nullptr);
             if(frame.voices[i].active) stream(sources[i],frame.voices[i],stats);
             else if(sources[i].id) {
+                // Keep the final queued PCM eligible for Vercidium reverb
+                // when the first acoustic result arrives during drain.
+                if(echo_mode && echo_frame && echo_frame->update_draining_sources
+                    && frame.voices[i].id==sources[i].id && echo_frame->voices[i].id==sources[i].id) {
+                    echo_source(sources[i],frame.voices[i],stats);
+                }
                 if(sources[i].callback_mode) {
                     // Let the final submitted samples drain before disposing
                     // this native source, just as the legacy queue path does.

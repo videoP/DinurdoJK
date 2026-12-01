@@ -10,6 +10,7 @@ struct GrassGlobals {
     sss_color: vec4<f32>,
     params: vec4<f32>,
     weather_wind: vec4<f32>,
+    relight: vec4<f32>,
 };
 
 @group(0) @binding(0) var clump_noise: texture_2d<f32>;

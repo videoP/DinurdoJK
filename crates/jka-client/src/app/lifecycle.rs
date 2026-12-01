@@ -562,6 +562,9 @@ impl ApplicationHandler<UserEvent> for App {
                     .as_ref()
                     .map_or_else(ClientFramePerf::default, |playback| playback.client_perf);
                 self.perf = PerfStats {
+                    history: stats.history,
+                    early_submit: stats.early_submit,
+                    presentmon: stats.presentmon,
                     fps: stats.fps,
                     frame_ms: stats.frame_ms,
                     cpu_prepare_ms: stats.cpu_prepare_ms,
@@ -647,7 +650,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // Perf/thread counters refresh at 2 Hz. Share the thread array
                 // instead of cloning the entire retained UI/console snapshot, and
                 // do not send anything when the renderer HUD is not displaying it.
-                if self.video.draw_fps != 0 {
+                if crate::performance::overlay::corner(self.video.draw_fps) != 0 {
                     self.publish_telemetry_ui();
                 }
             }
@@ -770,8 +773,10 @@ impl ApplicationHandler<UserEvent> for App {
                             self.steam_audio_bake_progress = None;
                         }
                         self.latest_prepare_options.steam_audio = true;
+                        self.latest_prepare_options.steam_audio_eal_probes = prepared.eal_probes;
                         if let Some(cache) = &mut self.prepared_map_cache {
                             cache.prepare_options.steam_audio = true;
+                            cache.prepare_options.steam_audio_eal_probes = prepared.eal_probes;
                             let cached = Arc::make_mut(&mut cache.map);
                             cached.steam_audio_acoustic_mesh =
                                 Some(Arc::clone(&prepared.acoustic_mesh));
@@ -1393,7 +1398,7 @@ impl ApplicationHandler<UserEvent> for App {
                     session.weapon_fx.set_saber_marks(self.video.saber_marks);
                     if let Some(sound) = session.sound_presenter.as_mut() {
                         sound.set_steam_audio_map(acoustic_mesh, bake);
-                        sound.set_prepared_eal_map(&name, map.echo_geometry.clone());
+                        sound.set_prepared_eal_map(&name, map.echo_geometry.clone(), map.collision.as_ref());
                     }
                 }
                 prepared_laps.lap("session collision/physics/audio");
@@ -3618,8 +3623,9 @@ impl ApplicationHandler<UserEvent> for App {
                 // first person or the safe no-trace third-person latch path.
                 let simulation_at = Instant::now();
                 let (mx, my) = self.mouse_input.scale_mouse(delta, elapsed);
-                self.live_input
-                    .apply_mouse(self.mouse_input.yaw * mx, self.mouse_input.pitch * my);
+                // CL_MouseMove: cl_bUseFighterPitch ? m_pitchVeh : m_pitch.
+                let pitch = if self.fighter_pitch_controls { self.mouse_input.pitch_veh } else { self.mouse_input.pitch };
+                self.live_input.apply_mouse(self.mouse_input.yaw * mx, pitch * my);
                 let sample = InputLatencySample {
                     sequence: self.mouse_input_sequence,
                     event_at,

@@ -1,24 +1,20 @@
 //! Soundscape playback shares the game mixer and native room transport.
 use super::{
     connect_player, spatialize_with_attenuation, AudioBackend, EalVoiceHandle, Gains, Player,
-    RegisteredSound, Source, StereoSource,
+    RegisteredSound, StereoSource, SteamAudioSource, source,
 };
 use crate::echo_runtime::AmbienceVoice;
 use jka_echofield::{
     geometry::{from_upstream, JKA_UNITS_PER_METER},
-    profile::Tap,
-    reverb::reflection_filter,
     soundscape::{Clip, Voice, Weather},
 };
 use std::{
     collections::HashMap,
     sync::{atomic::Ordering, Arc},
-    time::Duration,
 };
 
 const MAX_LOOPS: usize = 32;
 const MAX_TRIGGERED: usize = 8;
-const MAX_REFLECTIONS: usize = 8;
 
 struct Playing {
     target: Voice,
@@ -26,6 +22,7 @@ struct Playing {
     dry: Player,
     wet: Option<EalVoiceHandle>,
     gains: Arc<Gains>,
+    steam_audio_capable: bool,
 }
 
 impl Playing {
@@ -33,24 +30,48 @@ impl Playing {
         let AmbienceVoice { voice, sound } = voice;
         let gains = Arc::new(Gains::new([0.0; 2]));
         gains.eal_track_position.store(true, Ordering::Release);
+        gains.ambience_gain_hf.store(voice.gain_hf.max(1e-5).to_bits(), Ordering::Relaxed);
         let phase = if looping {
             (voice.id as usize) % sound.samples.len()
         } else {
             0
         };
-        let source = if looping {
-            StereoSource::looping(Arc::clone(&sound), Arc::clone(&gains), phase)
-        } else {
-            StereoSource::new(Arc::clone(&sound), Arc::clone(&gains))
+        let fallback = || {
+            let source = if looping {
+                StereoSource::looping(Arc::clone(&sound), Arc::clone(&gains), phase)
+            } else {
+                StereoSource::new(Arc::clone(&sound), Arc::clone(&gains))
+            };
+            connect_player(&backend.mixer, source)
         };
-        let cutoff = spectral_cutoff(voice.gain_hf, sound.sample_rate.get());
-        let dry = connect_player(&backend.mixer, source.low_pass(cutoff));
+        let (dry, steam_audio_capable) = if backend.steam_audio_enabled {
+            if let Some(runtime) = backend.steam_audio_signal_runtime.clone() {
+                let args = (Arc::clone(&sound), Arc::clone(&gains), runtime,
+                    Arc::clone(&backend.steam_audio_binaural_switch),
+                    Arc::clone(&backend.steam_audio_hrtf_interpolation),
+                    Arc::clone(&backend.steam_audio_environmental_switch),
+                    source::SampleRate::new(backend.output_sample_rate).expect("nonzero audio rate"));
+                let result = if looping {
+                    SteamAudioSource::looping(args.0, args.1, args.2, args.3, args.4, args.5, args.6, phase)
+                } else {
+                    SteamAudioSource::new(args.0, args.1, args.2, args.3, args.4, args.5, args.6)
+                };
+                match result {
+                    Ok(mut source) => {
+                        source.attach_room(Arc::clone(&backend.steam_audio_room_cell));
+                        (backend.mixer.connect(source, false), true)
+                    }
+                    Err(error) => { eprintln!("STEAM AUDIO SOUNDSCAPE FALLBACK: {error}"); (fallback(), false) }
+                }
+            } else { (fallback(), false) }
+        } else { (fallback(), false) };
         let mut playing = Self {
             target: voice,
             sound,
             dry,
             wet: None,
             gains,
+            steam_audio_capable,
         };
         playing.respatialize(backend);
         playing.attach(backend, looping, phase);
@@ -60,7 +81,7 @@ impl Playing {
 
     fn attach(&mut self, backend: &AudioBackend, looping: bool, phase: usize) {
         // Soundscape alone (no reverb owner): dry only.
-        self.wet = backend.eal_bus.as_ref().filter(|_| backend.eal_reverb).and_then(|bus| {
+        self.wet = backend.eal_bus.as_ref().filter(|_| (backend.eal_reverb || backend.vercidium) && !self.steam_audio_capable).and_then(|bus| {
             let name = match self.target.clip {
                 Clip::Excitation(kind) => kind.name(),
                 Clip::Emitter(..) => "echofield_emitter",
@@ -81,7 +102,7 @@ impl Playing {
 
     fn respatialize(&self, backend: &AudioBackend) {
         let origin = from_upstream(self.target.origin).map(|v| v as f32);
-        let max_distance = self.target.range * JKA_UNITS_PER_METER as f32;
+        let max_distance = (self.target.range * JKA_UNITS_PER_METER as f32).max(1.0);
         let (full, attenuation) = match self.target.clip {
             Clip::Excitation(_) => (8.0 * JKA_UNITS_PER_METER as f32, 1.0 / max_distance),
             _ => (0.0, 1.0 / max_distance),
@@ -106,13 +127,14 @@ impl Playing {
         self.gains
             .ambience_gain_hf
             .store(self.target.gain_hf.max(1e-5).to_bits(), Ordering::Relaxed);
+        self.gains.ambience_full.store(full.to_bits(), Ordering::Relaxed);
         self.gains
             .echo_max_distance
             .store(max_distance.to_bits(), Ordering::Relaxed);
     }
 
     fn set_paused(&self, paused: bool) {
-        self.dry.set_speed(self.target.speed);
+        self.update_speed();
         if paused {
             self.dry.pause();
         } else {
@@ -127,34 +149,16 @@ impl Playing {
         }
     }
 
+    fn update_speed(&self) {
+        if self.steam_audio_capable {
+            // Keep direct and convolution sends on the same mixer clock.
+            self.gains.doppler.store(self.target.speed.to_bits(), Ordering::Relaxed);
+        } else { self.dry.set_speed(self.target.speed); }
+        if let Some(wet) = &self.wet { wet.set_speed(self.target.speed); }
+    }
+
     fn retire(self, backend: &AudioBackend) {
         backend.retire(self.dry, self.wet, &self.gains);
-    }
-}
-
-fn spectral_cutoff(gain_hf: f32, rate: u32) -> u32 {
-    (700.0 + 18_000.0 * gain_hf.clamp(0.0, 1.0)).min(rate as f32 * 0.45) as u32
-}
-
-struct Reflection {
-    voice: Player,
-    gains: Arc<Gains>,
-    origin: [f32; 3],
-    gain: f32,
-}
-
-impl Reflection {
-    fn respatialize(&self, backend: &AudioBackend) {
-        let spatial = spatialize_with_attenuation(
-            self.origin,
-            backend.listener,
-            backend.separation,
-            backend.jk2_mode,
-            0.0,
-            1.0 / (32.0 * JKA_UNITS_PER_METER as f32),
-            false,
-        );
-        self.gains.set(spatial.stereo.map(|gain| gain * self.gain));
     }
 }
 
@@ -162,12 +166,14 @@ impl Reflection {
 pub(super) struct Ambience {
     loops: HashMap<u64, Playing>,
     events: Vec<Playing>,
-    reflections: Vec<Reflection>,
-    taps: Arc<[Tap]>,
     pub weather: Weather,
 }
 
 impl Ambience {
+    pub(super) fn steam_gains(&self) -> impl Iterator<Item = &Arc<Gains>> {
+        self.loops.values().chain(&self.events).filter(|v| v.steam_audio_capable).map(|v| &v.gains)
+    }
+
     pub fn active(&self) -> usize {
         self.loops.len() + self.events.len()
     }
@@ -195,13 +201,6 @@ impl Ambience {
         for voice in self.loops.values().chain(&self.events) {
             voice.set_paused(paused);
         }
-        for reflection in &self.reflections {
-            if paused {
-                reflection.voice.pause();
-            } else {
-                reflection.voice.play();
-            }
-        }
     }
 
     pub fn clear(&mut self, backend: &AudioBackend) {
@@ -210,66 +209,6 @@ impl Ambience {
         }
         for voice in self.events.drain(..) {
             voice.retire(backend);
-        }
-        for reflection in self.reflections.drain(..) {
-            backend.retire(reflection.voice, None, &reflection.gains);
-        }
-        self.taps = Arc::from([]);
-    }
-
-    pub fn reflect(&mut self, backend: &AudioBackend, sound: &Arc<RegisteredSound>, level: f32) {
-        if level <= 0.0
-            || backend.rate == 0.0
-            || !backend.echo_active
-            || !backend.eal_reverb
-            || !backend.eal_enabled.load(Ordering::Relaxed)
-            || self.weather.submerged
-        {
-            return;
-        }
-        self.reflections
-            .retain(|reflection| !reflection.voice.empty());
-        for tap in self.taps.iter() {
-            let [gain, gain_hf] = reflection_filter(tap);
-            let gain = (gain
-                * tap.energy as f32
-                * level
-                * backend.echo_settings.reflection_intensity
-                * backend.echo_settings.master_volume)
-                .clamp(0.0, 1.0);
-            if gain < 0.001 {
-                continue;
-            }
-            if self.reflections.len() == MAX_REFLECTIONS {
-                let Some((weakest, previous)) = self
-                    .reflections
-                    .iter()
-                    .enumerate()
-                    .min_by(|(_, a), (_, b)| a.gain.total_cmp(&b.gain))
-                else {
-                    continue;
-                };
-                if previous.gain >= gain {
-                    continue;
-                }
-                let retired = self.reflections.swap_remove(weakest);
-                backend.retire(retired.voice, None, &retired.gains);
-            }
-            let gain_state = Arc::new(Gains::new([0.0; 2]));
-            let source = StereoSource::new(Arc::clone(sound), Arc::clone(&gain_state))
-                .low_pass(spectral_cutoff(gain_hf, sound.sample_rate.get()))
-                .take_duration(Duration::from_secs(5))
-                .delay(Duration::from_secs_f64(tap.delay));
-            let player = connect_player(&backend.mixer, source);
-            player.set_speed(backend.rate);
-            let reflection = Reflection {
-                voice: player,
-                gains: gain_state,
-                origin: from_upstream(tap.position).map(|v| v as f32),
-                gain,
-            };
-            reflection.respatialize(backend);
-            self.reflections.push(reflection);
         }
     }
 
@@ -287,7 +226,6 @@ impl Ambience {
             if let Ok(mut scene) = status.ambience.try_lock() {
                 scene.loops = None;
                 scene.triggered.clear();
-                scene.reflections = Arc::from([]);
             }
             return;
         }
@@ -295,7 +233,6 @@ impl Ambience {
             return;
         }
         let (loops, events) = if let Ok(mut latest) = status.ambience.try_lock() {
-            self.taps = Arc::clone(&latest.reflections);
             (latest.loops.take(), std::mem::take(&mut latest.triggered))
         } else {
             (None, Default::default())
@@ -323,6 +260,10 @@ impl Ambience {
                 }
             }
         }
+        // Do not stop a native one-shot whose final PCM is still queued.
+        for voice in &mut self.events {
+            if voice.dry.empty() { if let Some(wet) = voice.wet.take() { wet.detach(); } }
+        }
         self.events.retain(|voice| !voice.dry.empty());
         for request in events
             .into_iter()
@@ -332,11 +273,7 @@ impl Ambience {
         }
         for voice in self.loops.values().chain(&self.events) {
             voice.respatialize(backend);
-        }
-        self.reflections
-            .retain(|reflection| !reflection.voice.empty());
-        for reflection in &self.reflections {
-            reflection.respatialize(backend);
+            voice.update_speed();
         }
     }
 }

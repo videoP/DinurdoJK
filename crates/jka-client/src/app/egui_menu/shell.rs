@@ -156,6 +156,9 @@ impl App {
         }
         if self.native_connection_loading_event(event) { return true; }
         if self.native_demo_browser_event(event) { return true; }
+        if self.native_menu_bar_event(event) { return true; }
+        if self.native_settings_event(event) { return true; }
+        if self.native_profile_event(event) { return true; }
         let confirmation = self.egui_confirmation_active();
         // A missing-map/password decision suspends the join handshake. Even
         // with the console open, its buttons must receive pointer/keyboard
@@ -426,10 +429,12 @@ impl App {
             self.render_command(RenderCommand::SetRelightBakeDeferred(false));
         }
         if !self.front_end { self.release_neon_chrome(); }
+        self.tick_settings_page();
         self.poll_server_browser_events();
         self.poll_ui_catalog();
         self.poll_chat_emoji_picker();
         self.tick_shader_remap();
+        self.tick_profile_page();
         if self.front_end && self.frontend_page == FrontendPage::PlayDemo {
             self.update_native_demo_browser();
         }
@@ -681,7 +686,14 @@ impl App {
             self.build_egui_frontend_menu(ui);
             return;
         }
-        self.egui_top_bar(ui);
+        // The native menu bar (`ui::menu_bar`) replaces the egui one.
+        if !self.native_menu_bar_visible() {
+            self.egui_top_bar(ui);
+        }
+        // Native Setup pages draw their own tabs, rail, body and footer.
+        if self.native_settings_visible() {
+            return;
+        }
         if painted_overlay == OverlayMode::Video {
             self.egui_setup_tabs(ui);
         }
@@ -780,7 +792,10 @@ impl App {
         }
     }
 
-    pub(in crate::app::egui_menu) fn select_top_menu(&mut self, index: usize) {
+    pub(in crate::app) fn select_top_menu(&mut self, index: usize) {
+        if index != TOP_SETUP && self.hold_setup_exit(crate::app::settings_page::SetupExit::TopMenu(index)) {
+            return;
+        }
         self.controls_waiting_for_key = false;
         if index != TOP_SETUP {
             super::settings_search::clear_query(&self.egui_ctx);
@@ -864,7 +879,12 @@ impl App {
                 Some("chatlogs") | Some("chatlog") => FrontendPage::ChatLogs,
                 Some("devtools") => FrontendPage::DeveloperTools,
                 Some("assets") => FrontendPage::AssetViewer,
-                Some("pk3") | Some("packages") => FrontendPage::Pk3Manager,
+                Some("pk3") | Some("packages") => {
+                    self.pk3_manager_loaded = false;
+                    self.setup_selected = SETUP_TAB_PK3;
+                    self.set_overlay(OverlayMode::Video);
+                    return;
+                }
                 Some("screenshots") | Some("shots") => FrontendPage::Screenshots,
                 Some("maps") => FrontendPage::MapViewer,
                 Some("renderstudio") => {
@@ -981,7 +1001,7 @@ impl App {
                     // label on GUTTER.
                     ui.add_space(GUTTER - 15.0);
                     for (index, tab) in tabs.iter().enumerate() {
-                        if super::holo::tab(ui, tab, 13.5, strip.height(), index == self.setup_selected).clicked() {
+                        if super::holo::plate_tab(ui, tab, 13.5, strip.height(), index == self.setup_selected).clicked() {
                             clicked = Some(index);
                         }
                     }
@@ -1110,9 +1130,7 @@ impl App {
                     self.egui_display_overlay() == OverlayMode::Game && self.menu_selected == TOP_PROFILE;
                 let content_w = if server_page {
                     ui.available_width().min(1480.0)
-                } else if profile_page || (self.egui_display_overlay() == OverlayMode::Video && self.setup_selected == SETUP_TAB_PK3) {
-                    // The three-pane Package Manager needs the full canvas, but
-                    // other Setup pages keep their familiar left column.
+                } else if profile_page {
                     ui.available_width()
                 } else {
                     ui.available_width().min(CONTENT_MAX_W)
@@ -1170,8 +1188,7 @@ impl App {
         if self.egui_display_overlay() == OverlayMode::Video {
             // Video keeps search alongside its pinned quality-preset toolbar.
             // Other Setup pages render the same field above their page title.
-            if self.setup_selected != SETUP_TAB_VIDEO && self.setup_selected != SETUP_TAB_PK3 {
-                // Package Manager has a dedicated package search spanning both panes.
+            if self.setup_selected != SETUP_TAB_VIDEO {
                 let searching = super::settings_search::search_bar(ui);
                 ui.add_space(10.0);
                 if searching {
@@ -1180,34 +1197,23 @@ impl App {
                 }
             }
             match self.setup_selected {
-                SETUP_TAB_GAME => self.egui_game_settings(ui),
-                SETUP_TAB_MOVEMENT => self.egui_movement_page(ui),
-                SETUP_TAB_CAMERA => self.egui_camera_page(ui),
+                // Native pages (`app::settings_page`); egui draws no body.
+                SETUP_TAB_GAME | SETUP_TAB_MOVEMENT | SETUP_TAB_CAMERA | SETUP_TAB_NETWORK
+                | SETUP_TAB_AUDIO | SETUP_TAB_STREAMER | SETUP_TAB_INTERFACE | SETUP_TAB_MOD
+                | SETUP_TAB_EXTENSIONS | SETUP_TAB_PK3 => {}
                 SETUP_TAB_VIDEO => self.egui_video_page(ui),
-                SETUP_TAB_AUDIO => self.egui_audio_page(ui),
-                SETUP_TAB_NETWORK => self.egui_network_page(ui),
-                SETUP_TAB_INTERFACE => self.egui_interface_page(ui),
-                SETUP_TAB_EXTENSIONS => self.egui_extensions_page(ui),
-                SETUP_TAB_STREAMER => self.egui_streamer_settings(ui),
-                SETUP_TAB_PK3 => self.egui_pk3_manager_page(ui),
-                SETUP_TAB_MOD => self.egui_mod_setup_settings(ui),
                 _ => unreachable!("setup tab index is bounded by the visible setup tabs"),
             }
             return;
         }
 
         match self.menu_selected {
-            TOP_RESUME => {
-                egui::ScrollArea::vertical()
-                    .id_salt("jka_join_page")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| self.egui_resume_page(ui));
-            }
+            // TOP_RESUME (Join) is native (`settings_page::join`).
             1 => self.egui_server_browser_page(ui),
-            TOP_PROFILE => self.egui_profile_studio(ui),
+            // TOP_PROFILE is native (`app::profile_page`).
             TOP_CONTROLS => self.egui_controls_page(ui),
             TOP_VOTE => self.egui_vote_page(ui),
-            TOP_SCREENSHOT => egui::ScrollArea::vertical().show(ui, |ui| self.egui_photo_capture_page(ui)).inner,
+            // TOP_SCREENSHOT is native (`settings_page::screenshot`).
             _ => {}
         }
     }
@@ -1258,12 +1264,6 @@ impl App {
             _ => "jka_setup_rail_scroll",
         };
         Self::egui_setup_rail_contents(root, "jka_setup_rail", scroll_id, rail, |ui| {
-            rail_group(ui, match tab {
-                SETUP_TAB_GAME => "GAME",
-                SETUP_TAB_AUDIO => "AUDIO",
-                SETUP_TAB_INTERFACE => "INTERFACE",
-                _ => "SETUP",
-            });
             for &(section, label) in setup_sections(tab) {
                 if rail_item(ui, label, selected == Some(section)).clicked() {
                     target = Some(section);

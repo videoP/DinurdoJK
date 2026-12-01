@@ -2,41 +2,6 @@
 use super::cvar_prelude::*;
 
 app_cvars! {
-    APP_R_DETAILTEXTURE {
-        runtime: CvarDef::new(
-                "r_detailtexture",
-                "",
-                "custom",
-                "Controls r_detailtexture.",
-                CvarType::String,
-                CvarFlags::NONE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_detailtexture(app)),
-                |app, value| {
-                    App::cvar_set_r_detailtexture(app, APP_R_DETAILTEXTURE.entry.name, &value.to_string())
-                },
-            )
-            .with_text_setter(App::cvar_set_r_detailtexture, None),
-        config: CvarBinding {
-                default: Some(|_state| {
-                    "auto".into()
-                 }),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_detailtexture(&self) -> String {
-                    "auto".into()
-                }
-                fn cvar_set_r_detailtexture(&mut self, name: &str, _value: &str) -> Result<(), String> {
-                    {
-                        return Err(format!("{name}: detail texture selection is fixed to AUTO"));
-                    }
-                }
-            }
-        ]
-    }
-
     APP_R_DETAILTEXTUREFADE {
         runtime: CvarDef::new(
                 "r_detailTextureFade",

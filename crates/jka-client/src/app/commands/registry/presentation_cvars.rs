@@ -2,6 +2,28 @@
 use super::cvar_prelude::*;
 
 app_cvars! {
+    APP_CG_SMOOTHCLIENTS {
+        runtime: CvarDef::new("cg_smoothClients", "1", "0..5", "0 TaystJK snapshot-base interpolation (no player extrapolation); 1 TaystJK native trajectories (default); 2 buffered linear/hold; 3 buffered linear + bounded extrapolation; 4 Hermite + extrapolation; 5 jaMME-inspired commandTime-aware spectator smoothing. Modes 2-5 are live-only history resamplers.", CvarType::Int { min: 0, max: 5 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app| CvarValue::Int(crate::cgame::remote_smoothing::mode() as i32),
+            |app, value| {
+                let CvarValue::Int(mode) = value else { unreachable!() };
+                crate::cgame::remote_smoothing::set_mode(mode as u8);
+                if let Some(session) = app.game_session.as_mut() {
+                    session.remote_smoothing.sync_from_cvar();
+                }
+                app.mark_config_dirty();
+                Ok(())
+            }),
+        config: CvarBinding {
+            load_presentation: Some(|settings, _, value| {
+                settings.smooth_clients = int_in(value, 5).unwrap_or(settings.smooth_clients);
+            }),
+            archive: Some((37128, |state| state.presentation.smooth_clients.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
     APP_CG_DRAW2D {
         runtime: super::hud::APP_DRAW_2D.copy(),
         config: CvarBinding {
@@ -97,7 +119,7 @@ app_cvars! {
         config: CvarBinding {
                 load_video: Some(|settings, _, value, _| {
                     if let Ok(value) = value.parse::<u8>() {
-                        settings.draw_fps = value.min(2);
+                        settings.draw_fps = crate::performance::overlay::sanitize(value);
                     }
                 }),
                 archive: Some((32, |state| {

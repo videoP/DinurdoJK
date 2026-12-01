@@ -1524,8 +1524,6 @@ pub enum RenderCommand {
     SetBlueSkyDiag(u8),
     /// Switch clear-sky display in Relighting Baked without changing lighting bakes.
     SetBlueSkyCubeAB(u8),
-    /// Native top-of-screen frame-interval graph, updated at 30Hz.
-    SetFrameTimeGraph(bool),
     SetFxZeroAlphaDiscard(bool),
     /// A/B diagnostic for BSP `alphaGen vertex`, no WGSL runtime branch.
     SetDebugWorldVertexAlphaOne(bool),
@@ -1676,6 +1674,11 @@ pub enum RenderCommand {
         window: Arc<Window>,
         size: PhysicalSize<u32>,
         surface: wgpu::Surface<'static>,
+    },
+    ConfigureCompanion {
+        id: CompanionId,
+        surface: std::sync::Weak<wgpu::Surface<'static>>,
+        config: wgpu::SurfaceConfiguration,
     },
     DestroyCompanion {
         id: CompanionId,

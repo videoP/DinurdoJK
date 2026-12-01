@@ -1103,7 +1103,8 @@ impl DynamicModelRenderer {
                 && legacy_effects.is_none_or(|encoded| super::legacy_blend::eligible(*mode) == encoded))
             {
                 let pipeline = if legacy_effects == Some(true) {
-                    self.legacy_model_pipelines[alpha_mode.index()].as_ref()
+                    self.legacy_blend_pipelines[self.legacy_blend_pipeline_bank_index()]
+                        .model[alpha_mode.index()].as_ref()
                 } else if studio_capture {
                     self.studio_capture_pipelines[alpha_mode.index()].as_ref()
                 } else if authored_glow_only {
@@ -1404,7 +1405,8 @@ impl DynamicModelRenderer {
                 };
                 for &source_material in source_variants {
                     let pipeline = if legacy_effects == Some(true) {
-                        self.legacy_skin_pipelines[alpha_mode.index()].as_ref()
+                        self.legacy_blend_pipelines[self.legacy_blend_pipeline_bank_index()]
+                            .skin[alpha_mode.index()].as_ref()
                     } else if authored_glow_only {
                         self.skin_glow_pipelines[alpha_mode.index()].as_ref()
                     } else if source_material {

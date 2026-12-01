@@ -113,7 +113,7 @@ impl App {
                     if theme::chip(ui, "On", ocean.ninja_coast_tile_normals).clicked() { ocean.ninja_coast_tile_normals = true; changed = true; }
                     if theme::chip(ui, "Off", !ocean.ninja_coast_tile_normals).clicked() { ocean.ninja_coast_tile_normals = false; changed = true; }
                 });
-                theme::row(ui, "Coast wake foam", "How strongly moving water turns to foam. Lake uses the Fluid Ninja Lake material's velocity foam, so your wake leaves foam trails (fast shore swash also foams more). Coastline keeps the Coastline material, where wakes barely foam. r_ninjaCoastWakeFoam.", theme::Reset::None, |ui| {
+                theme::row(ui, "Coast wake foam", "Lake adds the Fluid Ninja Lake material's textured velocity foam over shore and deep water (including fast swash). Coastline keeps the original Coastline material. r_ninjaCoastWakeFoam.", theme::Reset::None, |ui| {
                     if theme::chip(ui, "Lake", ocean.ninja_coast_wake_foam).clicked() { ocean.ninja_coast_wake_foam = true; changed = true; }
                     if theme::chip(ui, "Coastline", !ocean.ninja_coast_wake_foam).clicked() { ocean.ninja_coast_wake_foam = false; changed = true; }
                 });

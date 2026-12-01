@@ -32,6 +32,7 @@ impl App {
         ] {
             self.lava_slider(ui, label, tip, cvar, value, max, default);
         }
+        self.lava_switch(ui, "Bubble splash meshes", "r_lavaBubbleSpurts: launch a glowing molten mesh when a lava bubble ruptures. Requires r_lavaBubbles > 0 and the local spurt mesh PK3; independent of blood, fire and embers.", "r_lavaBubbleSpurts", r::lava_spurt_enabled(), true);
         theme::section(ui, "EMBERS, STEAM & LIGHTING", "Effects over promoted lava and dynamic illumination.");
         theme::row(ui, "Lava embers", "r_lavaEmbers: off, sparse scattered embers, continuous diagnostic vents, or occasional bursts.", theme::Reset::None, |ui| {
             let current = r::lava_embers_mode();
@@ -44,6 +45,7 @@ impl App {
             if let Some(value) = selected { let _ = self.set_console_cvar("r_lavaEmbers", &value.to_string()); }
         });
         for (label, tip, cvar, current, default) in [
+            ("Lava heat haze", "r_lavaHeatHaze: subtle depth-aware shimmer above exposed promoted lava, independent of fire and steam; fades with height and respects foreground depth.", "r_lavaHeatHaze", r::lava_haze_enabled(), true),
             ("Lava steam", "r_lavaSteam: glowing volumetric steam driven by the lava tile simulation.", "r_lavaSteam", r::lava_steam_enabled(), true),
         ] {
             self.lava_switch(ui, label, tip, cvar, current, default);

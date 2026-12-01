@@ -10,6 +10,8 @@ pub struct FooterLayout {
     pub top: f32,
     pub brand: TextLine,
     pub apply: Option<(TextLine, [f32; 4])>,
+    /// Drops what `apply` would apply; present exactly when it is.
+    pub discard: Option<(TextLine, [f32; 4])>,
     pub back: Option<(TextLine, [f32; 4])>,
     pub quit: (TextLine, [f32; 4]),
 }
@@ -36,9 +38,11 @@ pub fn compute_with_action(w: f32, h: f32, back: bool, action: Option<&str>) -> 
     let left = t.new_with_children(Style { flex_direction: FlexDirection::Row,
         align_items: AlignItems::CENTER, ..Default::default() }, &[brand]).ok()?;
     let action_node = if let Some(label) = action { Some(leaf(&mut t, font::measure(label) * cap + 48.0 * scale)?) } else { None };
+    let discard_node = if action.is_some() { Some(leaf(&mut t, font::measure("DISCARD") * cap + 48.0 * scale)?) } else { None };
     let back_node = if back { Some(leaf(&mut t, font::measure("BACK") * cap + 62.0 * scale)?) } else { None };
     let quit_node = leaf(&mut t, font::measure("QUIT") * cap + 62.0 * scale)?;
     let mut buttons = Vec::new();
+    if let Some(node) = discard_node { buttons.push(node); }
     if let Some(node) = action_node { buttons.push(node); }
     if let Some(node) = back_node { buttons.push(node); }
     buttons.push(quit_node);
@@ -66,9 +70,10 @@ pub fn compute_with_action(w: f32, h: f32, back: bool, action: Option<&str>) -> 
     };
     let brand = make_line(brand, [left_l.location.x, left_l.location.y], brand_cap, super::TITLE)?.0;
     let apply = action_node.map(|node| make_line(node, [right_l.location.x, right_l.location.y], cap, action.unwrap_or(""))).transpose_option()?;
+    let discard = discard_node.map(|node| make_line(node, [right_l.location.x, right_l.location.y], cap, "DISCARD")).transpose_option()?;
     let back = back_node.map(|node| make_line(node, [right_l.location.x, right_l.location.y], cap, "BACK")).transpose_option()?;
     let quit = make_line(quit_node, [right_l.location.x, right_l.location.y], cap, "QUIT")?;
-    Some(FooterLayout { top: (h-height)/h, brand, apply, back, quit })
+    Some(FooterLayout { top: (h-height)/h, brand, apply, discard, back, quit })
 }
 
 trait TransposeOption<T> { fn transpose_option(self) -> Option<Option<T>>; }

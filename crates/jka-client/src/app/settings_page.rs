@@ -1,0 +1,1612 @@
+//! Native Setup pages: state, view model, winit input and the hover fade.
+//! Geometry and drawing live in `ui::settings_page`; drawing and hit testing
+//! use the same layout. No egui. Ported tabs: Game, Movement, Camera,
+//! Network, Audio, Interface, Streamer mode and the active mod's tab (one
+//! file each), the Video sections listed in `video::NATIVE_SECTIONS` (one
+//! `video_<section>.rs` each), Extensions, and the Package Manager's three
+//! panes (`ui::settings_packages`). Render Studio's graphics window is this page too
+//! (`studio.rs`): the Video sections plus the Studio profile and HUD. The
+//! in-game Screenshot and Join menus use the same card (`screenshot.rs`,
+//! `join.rs`).
+//!
+//! The card is solid while the pointer is on it (or a list is open, a
+//! slider is held, or search has focus) and fades to a ghost when the
+//! pointer leaves, so the scene shows the effect of a change.
+mod audio;
+mod camera;
+mod extensions;
+mod game;
+mod interface;
+mod join;
+mod mod_tab;
+mod movement;
+mod network;
+mod packages;
+mod screenshot;
+mod streamer;
+mod studio;
+mod video;
+mod video_clouds;
+mod video_color;
+mod video_debug;
+mod video_display;
+mod video_effects;
+mod video_geometry;
+mod video_glass;
+mod video_lava;
+mod video_lighting;
+mod video_looks;
+mod video_materials;
+mod video_ocean;
+mod video_optimizations;
+mod video_physics;
+mod video_post;
+mod video_relighting;
+mod video_river;
+mod video_sky;
+mod video_surface;
+mod video_weather;
+
+use super::egui_menu::{
+    select_setup_section, selected_setup_section, setup_sections, SetupSection, SETUP_TAB_AUDIO, SETUP_TAB_CAMERA,
+    SETUP_TAB_EXTENSIONS, SETUP_TAB_GAME, SETUP_TAB_INTERFACE, SETUP_TAB_MOD, SETUP_TAB_MOVEMENT, SETUP_TAB_NETWORK,
+    SETUP_TAB_PK3, SETUP_TAB_STREAMER, SETUP_TAB_VIDEO, VideoSection,
+};
+use super::*;
+use crate::ui::kit::{EditResult, FieldEdit, FieldView, Tone};
+use crate::ui::settings_packages::PackagesHit;
+use crate::ui::menu_bar::{self as bar, MenuBarView};
+use crate::ui::settings_page::{self as page, ButtonView, Control, FooterView, Hit, Item, ItemKind, ItemValues,
+    SettingsView};
+use std::time::{Duration, Instant};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::keyboard::{KeyCode, PhysicalKey};
+
+const FADE_IN_SECS: f32 = 0.12;
+const FADE_OUT_SECS: f32 = 0.32;
+/// Brushing past the card edge should not flicker it.
+const LEAVE_GRACE: Duration = Duration::from_millis(140);
+const FLASH: Duration = Duration::from_millis(1800);
+const MAX_RESULTS: usize = 80;
+
+/// What a row does when used.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::app) enum Id {
+    None,
+    /// The row writes its own cvar: 1/0, the option's value, or the number.
+    Cvar,
+    Game(game::GameId),
+    Movement(movement::MovementId),
+    Camera(camera::CameraId),
+    Network(network::NetworkId),
+    Audio(audio::AudioId),
+    Streamer(streamer::StreamerId),
+    Interface(interface::InterfaceId),
+    Mod(mod_tab::ModId),
+    Video(video::VideoId),
+    Extensions(extensions::ExtensionsId),
+    Packages(packages::PackagesId),
+    Studio(studio::StudioId),
+    Screenshot(screenshot::ShotId),
+    Join(join::JoinId),
+    /// Index into the ranked results for the current query.
+    SearchResult(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::app) enum Value {
+    Bool(bool),
+    Index(usize),
+    Number(f32),
+    Press,
+}
+
+/// Index of the option whose cvar value matches `current`, or "Custom"
+/// (no option selected) when none does.
+fn option_index(options: &[(&str, &str)], current: &str) -> usize {
+    options.iter().position(|(value, _)| super::quality::cvar_values_match(value, current)).unwrap_or(usize::MAX)
+}
+
+/// Cvar text read as a switch.
+pub(in crate::app) fn truthy(text: &str) -> bool {
+    let text = text.trim();
+    !(text.is_empty() || text == "0" || text.eq_ignore_ascii_case("off") || text.eq_ignore_ascii_case("false"))
+        && text.parse::<f32>().map_or(true, |n| n != 0.0)
+}
+
+/// Decimals that show a slider step exactly (1, 0.5, 0.25, 0.05 ...).
+fn step_decimals(step: f32) -> usize {
+    if step >= 1.0 {
+        0
+    } else if ((step * 10.0) - (step * 10.0).round()).abs() < 1e-4 {
+        1
+    } else {
+        2
+    }
+}
+
+/// A page's rows plus what each one does. Labels, help and cvar names are
+/// literals at the `rows.*(` call sites so `settings_search_codegen.rs`
+/// can index them for Settings search.
+#[derive(Default)]
+pub(in crate::app) struct Rows {
+    items: Vec<Item>,
+    ids: Vec<Id>,
+    /// Slider (min, max, step, current).
+    ranges: Vec<Option<(f32, f32, f32, f32)>>,
+    buttons: Vec<Vec<Id>>,
+    /// The value Reset applies, when the row's default is known.
+    defaults: Vec<Option<Value>>,
+    cvars: Vec<String>,
+    /// Cvar value of each option of an `Id::Cvar` choice row.
+    choice_values: Vec<Option<Vec<String>>>,
+    /// Editable text rows: the stored value and how it edits.
+    texts: Vec<Option<TextRow>>,
+    /// Rows whose Reset runs an action (`Value::Press`) instead of applying
+    /// a default value: settings with a dedicated reset routine.
+    resets: Vec<Option<Id>>,
+    /// `PendingVideoChange::key` of rows staged until Apply Video Settings.
+    pending_keys: Vec<Option<&'static str>>,
+    /// The row a quality preset's cvars map to (`preset_row_preview`).
+    preset_keys: Vec<Option<super::egui_theme::Reset>>,
+    /// Sliders that apply once, on release (expensive rebuilds per value).
+    deferred: Vec<bool>,
+}
+
+#[derive(Clone, Debug)]
+struct TextRow {
+    value: String,
+    password: bool,
+    multiline: bool,
+    /// Leaving the field applies it (no Apply button).
+    commit_on_blur: bool,
+}
+
+/// The text row being edited. The buffer survives losing focus on rows
+/// with an Apply button, so typing is not lost by clicking elsewhere.
+#[derive(Clone, Debug)]
+struct TextEditing {
+    id: Id,
+    text: String,
+    edit: FieldEdit,
+    focused: bool,
+    multiline: bool,
+    commit_on_blur: bool,
+    /// Every edit applies at once (the package filters).
+    live: bool,
+}
+
+impl Rows {
+    fn push(&mut self, kind: ItemKind, id: Id, help: &str, cvar: &str) {
+        let current = match &kind {
+            ItemKind::Row { control, .. } => match control {
+                Control::Switch(on) => if *on { "On" } else { "Off" }.to_owned(),
+                Control::Segmented { options, selected } | Control::Dropdown { options, selected } => {
+                    options.get(*selected).cloned().unwrap_or_else(|| "Custom".to_owned())
+                }
+                Control::Slider { text, .. } => text.clone(),
+                Control::Status { .. } | Control::Text { .. } | Control::Swatches { .. }
+                | Control::Toggles { .. } | Control::Action { .. } | Control::Actions(_) => String::new(),
+            },
+            _ => String::new(),
+        };
+        let values = ItemValues { current, ..Default::default() };
+        self.items.push(Item { kind, help: help.to_owned(), cvar: cvar.to_owned(), values });
+        self.ids.push(id);
+        self.ranges.push(None);
+        self.buttons.push(Vec::new());
+        self.defaults.push(None);
+        self.cvars.push(cvar.to_owned());
+        self.choice_values.push(None);
+        self.texts.push(None);
+        self.resets.push(None);
+        self.pending_keys.push(None);
+        self.preset_keys.push(None);
+        self.deferred.push(false);
+    }
+
+    /// A control row. Its default comes from the cvar's registered default
+    /// (`set_default` overrides rows whose cvar is not a plain value).
+    fn row(&mut self, id: impl Into<Id>, label: &str, help: &str, cvar: &str, control: Control) {
+        let registered = (!cvar.is_empty()).then(|| crate::console::find(cvar)).flatten()
+            .map(|entry| entry.default.trim());
+        let default = registered.and_then(|text| match &control {
+            Control::Switch(_) => Some(Value::Bool(!(text.is_empty() || text == "0"))),
+            Control::Segmented { .. } | Control::Dropdown { .. } => text.parse().ok().map(Value::Index),
+            Control::Slider { .. } => text.parse().ok().map(Value::Number),
+            _ => None,
+        });
+        self.push(ItemKind::Row { label: label.to_owned(), control, enabled: true }, id.into(), help, cvar);
+        self.set_default(default);
+    }
+
+    /// Set the last row's default (what Reset applies and what is shown).
+    pub(in crate::app) fn set_default(&mut self, default: Option<Value>) {
+        let (Some(item), Some(slot)) = (self.items.last_mut(), self.defaults.last_mut()) else { return };
+        let ItemKind::Row { control, .. } = &item.kind else { return };
+        let text = match (control, default) {
+            (Control::Switch(_), Some(Value::Bool(on))) => Some(if on { "On" } else { "Off" }.to_owned()),
+            (Control::Segmented { options, .. } | Control::Dropdown { options, .. }, Some(Value::Index(k))) => {
+                options.get(k).cloned()
+            }
+            (Control::Slider { text, .. }, Some(Value::Number(n))) => {
+                let decimals = text.split('.').nth(1).map_or(0, str::len);
+                Some(format!("{n:.decimals$}"))
+            }
+            _ => None,
+        };
+        item.values.resettable = text.is_some();
+        item.values.modified = text.as_ref().is_some_and(|text| *text != item.values.current);
+        item.values.default = text.unwrap_or_default();
+        *slot = if item.values.resettable { default } else { None };
+    }
+
+    /// Reset the last row by pressing `reset` (its own reset routine);
+    /// `default` is the text the row shows once reset.
+    pub(in crate::app) fn reset_by(&mut self, default: &str, reset: impl Into<Id>) {
+        let (Some(item), Some(slot), Some(action)) =
+            (self.items.last_mut(), self.defaults.last_mut(), self.resets.last_mut()) else { return };
+        item.values.resettable = true;
+        item.values.modified = default != item.values.current;
+        item.values.default = default.to_owned();
+        *slot = None;
+        let reset = reset.into();
+        *action = Some(reset);
+        // A Video row reset names the same row the preset preview targets.
+        if let Id::Video(video::VideoId::Reset(key)) = reset {
+            self.preset_key(key);
+        }
+    }
+
+    /// Reset the last row through `reset` (the egui page's reset routine).
+    /// The shown default comes from its cvar's registered default: on/off
+    /// for a switch, the option whose cvar value in `values` matches it, or
+    /// the number for a slider. Without one the row only gets the preset key.
+    pub(in crate::app) fn reset_to(&mut self, reset: super::egui_theme::Reset, values: &[&str]) {
+        let registered = self.cvars.last().filter(|cvar| !cvar.is_empty())
+            .and_then(|cvar| crate::console::find(cvar)).map(|entry| entry.default.trim().to_owned());
+        let text = match (self.items.last().map(|item| &item.kind), registered) {
+            (Some(ItemKind::Row { control: Control::Switch(_), .. }), Some(text)) => {
+                Some(if truthy(&text) { "On" } else { "Off" }.to_owned())
+            }
+            (Some(ItemKind::Row { control: Control::Segmented { options, .. } | Control::Dropdown { options, .. }, .. }),
+                Some(text)) => values.iter().position(|value| super::quality::cvar_values_match(value, &text))
+                .and_then(|k| options.get(k).cloned()),
+            (Some(ItemKind::Row { control: Control::Slider { text: shown, .. }, .. }), Some(text)) => {
+                let decimals = shown.split('.').nth(1).map_or(0, str::len);
+                text.parse::<f32>().ok().map(|n| format!("{n:.decimals$}"))
+            }
+            _ => None,
+        };
+        match text {
+            Some(text) => self.reset_by(&text, video::VideoId::Reset(reset)),
+            None => self.preset_key(reset),
+        }
+    }
+
+    /// The last slider applies when released rather than while dragged.
+    pub(in crate::app) fn defer_last(&mut self) {
+        if let Some(slot) = self.deferred.last_mut() {
+            *slot = true;
+        }
+    }
+
+    /// Add to the last row's detail text (after its subtitle sentence).
+    pub(in crate::app) fn append_help(&mut self, text: &str) {
+        if let Some(item) = self.items.last_mut() {
+            if !item.help.is_empty() {
+                item.help.push(' ');
+            }
+            item.help.push_str(text);
+        }
+    }
+
+    /// The last row presents preset-owned cvars mapped to `key`.
+    pub(in crate::app) fn preset_key(&mut self, key: super::egui_theme::Reset) {
+        if let Some(slot) = self.preset_keys.last_mut() {
+            *slot = Some(key);
+        }
+    }
+
+    /// Set the current-value text of the last row (text fields show none).
+    pub(in crate::app) fn current_last(&mut self, text: &str) {
+        if let Some(item) = self.items.last_mut() {
+            item.values.current = text.to_owned();
+        }
+    }
+
+    /// The last row is staged until Apply Video Settings while
+    /// `pending_video_changes()` lists `key`.
+    pub(in crate::app) fn pending_key(&mut self, key: &'static str) {
+        if let Some(slot) = self.pending_keys.last_mut() {
+            *slot = Some(key);
+        }
+    }
+
+    pub(in crate::app) fn section(&mut self, title: &str) {
+        self.push(ItemKind::Section(title.to_owned()), Id::None, "", "");
+    }
+
+    pub(in crate::app) fn switch(&mut self, id: impl Into<Id>, label: &str, help: &str, cvar: &str, on: bool) {
+        self.row(id, label, help, cvar, Control::Switch(on));
+    }
+
+    /// Segmented choice (every option visible). `selected` is an index.
+    pub(in crate::app) fn choice(&mut self, id: impl Into<Id>, label: &str, help: &str, cvar: &str,
+        options: &[&str], selected: usize) {
+        let options = options.iter().map(|o| (*o).to_owned()).collect();
+        self.row(id, label, help, cvar, Control::Segmented { options, selected });
+    }
+
+    pub(in crate::app) fn dropdown(&mut self, id: impl Into<Id>, label: &str, help: &str, cvar: &str,
+        options: &[&str], selected: usize) {
+        let options = options.iter().map(|o| (*o).to_owned()).collect();
+        self.row(id, label, help, cvar, Control::Dropdown { options, selected });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::app) fn slider(&mut self, id: impl Into<Id>, label: &str, help: &str, cvar: &str,
+        value: f32, min: f32, max: f32, step: f32) {
+        let decimals = step_decimals(step);
+        let fraction = if max > min { (value - min) / (max - min) } else { 0.0 };
+        let text = format!("{value:.decimals$}");
+        self.row(id, label, help, cvar, Control::Slider { fraction, text });
+        if let Some(range) = self.ranges.last_mut() {
+            *range = Some((min, max, step, value));
+        }
+        // A default outside the slider range is not offered as a reset.
+        if let Some(Some(Value::Number(n))) = self.defaults.last() {
+            if *n < min || *n > max {
+                self.set_default(None);
+            }
+        }
+    }
+
+    /// Replace the value text the last slider shows (e.g. a percentage).
+    pub(in crate::app) fn display_last(&mut self, text: &str) {
+        if let Some(Item { kind: ItemKind::Row { control: Control::Slider { text: shown, .. }, .. }, values, .. }) =
+            self.items.last_mut()
+        {
+            *shown = text.to_owned();
+            values.current = text.to_owned();
+        }
+    }
+
+    // `cvar_*` rows write their cvar directly (`Id::Cvar`); options are
+    // (cvar value, label) pairs. Label, help and cvar are literals for the
+    // Settings search index.
+
+    pub(in crate::app) fn cvar_switch(&mut self, label: &str, help: &str, cvar: &str, on: bool) {
+        self.switch(Id::Cvar, label, help, cvar, on);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::app) fn cvar_slider(&mut self, label: &str, help: &str, cvar: &str,
+        value: f32, min: f32, max: f32, step: f32) {
+        self.slider(Id::Cvar, label, help, cvar, value, min, max, step);
+    }
+
+    pub(in crate::app) fn cvar_choice(&mut self, label: &str, help: &str, cvar: &str,
+        options: &[(&str, &str)], current: &str) {
+        let labels: Vec<&str> = options.iter().map(|(_, label)| *label).collect();
+        self.choice(Id::Cvar, label, help, cvar, &labels, option_index(options, current));
+        self.map_choice_values(cvar, options);
+    }
+
+    pub(in crate::app) fn cvar_dropdown(&mut self, label: &str, help: &str, cvar: &str,
+        options: &[(&str, &str)], current: &str) {
+        let labels: Vec<&str> = options.iter().map(|(_, label)| *label).collect();
+        self.dropdown(Id::Cvar, label, help, cvar, &labels, option_index(options, current));
+        self.map_choice_values(cvar, options);
+    }
+
+    fn map_choice_values(&mut self, cvar: &str, options: &[(&str, &str)]) {
+        let registered = crate::console::find(cvar).map(|entry| entry.default.trim());
+        let default = registered.and_then(|text| {
+            options.iter().position(|(value, _)| super::quality::cvar_values_match(value, text))
+        });
+        self.set_default(default.map(Value::Index));
+        if let Some(slot) = self.choice_values.last_mut() {
+            *slot = Some(options.iter().map(|(value, _)| (*value).to_owned()).collect());
+        }
+    }
+
+    pub(in crate::app) fn status(&mut self, id: impl Into<Id>, label: &str, help: &str, text: &str, tone: Tone) {
+        self.row(id, label, help, "", Control::Status { text: text.to_owned(), tone });
+    }
+
+    /// A row of buttons: (action, label, primary).
+    pub(in crate::app) fn buttons(&mut self, help: &str, buttons: &[(Id, &str, bool)]) {
+        let views = buttons.iter()
+            .map(|(_, label, primary)| ButtonView { label: (*label).to_owned(), primary: *primary, enabled: true })
+            .collect();
+        self.push(ItemKind::Buttons(views), Id::None, help, "");
+        if let Some(ids) = self.buttons.last_mut() {
+            *ids = buttons.iter().map(|(id, _, _)| *id).collect();
+        }
+    }
+
+    pub(in crate::app) fn note(&mut self, text: &str, tone: Tone) {
+        self.push(ItemKind::Note { text: text.to_owned(), tone }, Id::None, "", "");
+    }
+
+    pub(in crate::app) fn progress(&mut self, fraction: f32, text: &str) {
+        self.push(ItemKind::Progress { fraction, text: text.to_owned() }, Id::None, "", "");
+    }
+
+    /// Enable or disable button `k` of the buttons row just added.
+    pub(in crate::app) fn button_enabled(&mut self, k: usize, enabled: bool) {
+        if let Some(Item { kind: ItemKind::Buttons(buttons), .. }) = self.items.last_mut() {
+            if let Some(button) = buttons.get_mut(k) {
+                button.enabled = enabled;
+            }
+        }
+    }
+
+    /// Single-line text field. With `action` (e.g. "Save") the text applies
+    /// on that button or Enter; without it, also when the field loses focus.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::app) fn text(&mut self, id: impl Into<Id>, label: &str, help: &str, cvar: &str, value: &str,
+        hint: &str, action: Option<&str>, password: bool) {
+        let shown = if password { "*".repeat(value.chars().count()) } else { value.to_owned() };
+        let id = id.into();
+        self.row(id, label, help, cvar, Control::Text {
+            field: FieldView { text: shown, ..Default::default() },
+            hint: hint.to_owned(),
+            action: action.map(str::to_owned),
+        });
+        self.attach_text(TextRow { value: value.to_owned(), password, multiline: false, commit_on_blur: action.is_none() });
+        if action.is_some() {
+            if let Some(ids) = self.buttons.last_mut() {
+                *ids = vec![id];
+            }
+        }
+    }
+
+    /// Multi-line, word-wrapped text box `rows` lines tall.
+    pub(in crate::app) fn text_area(&mut self, id: impl Into<Id>, help: &str, value: &str, hint: &str, rows: u8) {
+        self.push(ItemKind::TextArea {
+            field: FieldView { text: value.to_owned(), ..Default::default() },
+            hint: hint.to_owned(),
+            rows,
+        }, id.into(), help, "");
+        self.attach_text(TextRow { value: value.to_owned(), password: false, multiline: true, commit_on_blur: false });
+    }
+
+    fn attach_text(&mut self, text: TextRow) {
+        if let Some(slot) = self.texts.last_mut() {
+            *slot = Some(text);
+        }
+    }
+
+    /// Colour swatches; `current` is highlighted when it is one of them.
+    pub(in crate::app) fn swatches(&mut self, id: impl Into<Id>, label: &str, help: &str, cvar: &str,
+        colors: &[[u8; 3]], current: [u8; 3]) {
+        let selected = colors.iter().position(|rgb| *rgb == current);
+        let colors = colors.iter().map(|rgb| rgb.map(|v| f32::from(v) / 255.0)).collect();
+        self.row(id, label, help, cvar, Control::Swatches { colors, selected });
+    }
+
+    /// Independent on/off chips; applies `Value::Index(k)` to toggle chip k.
+    pub(in crate::app) fn toggles(&mut self, id: impl Into<Id>, label: &str, help: &str, cvar: &str,
+        options: &[&str], on: &[bool]) {
+        let options = options.iter().map(|o| (*o).to_owned()).collect();
+        self.row(id, label, help, cvar, Control::Toggles { options, on: on.to_vec() });
+    }
+
+    /// A labelled row whose control is one button (applies `Value::Press`).
+    pub(in crate::app) fn action(&mut self, id: impl Into<Id>, label: &str, help: &str, button: &str,
+        primary: bool, enabled: bool) {
+        let id = id.into();
+        self.row(id, label, help, "", Control::Action { label: button.to_owned(), primary, enabled });
+        if let Some(ids) = self.buttons.last_mut() {
+            *ids = vec![id];
+        }
+    }
+
+    /// A labelled row of buttons: (action, label, primary, enabled).
+    pub(in crate::app) fn actions(&mut self, label: &str, help: &str, buttons: &[(Id, &str, bool, bool)]) {
+        let views = buttons.iter()
+            .map(|(_, label, primary, enabled)| ButtonView { label: (*label).to_owned(), primary: *primary, enabled: *enabled })
+            .collect();
+        self.row(Id::None, label, help, "", Control::Actions(views));
+        if let Some(ids) = self.buttons.last_mut() {
+            *ids = buttons.iter().map(|(id, ..)| *id).collect();
+        }
+    }
+
+    /// Crosshair picker tiles: (cg_drawCrosshair style, cg_crosshairImage);
+    /// picking applies `Value::Index(k)`.
+    pub(in crate::app) fn crosshairs(&mut self, id: impl Into<Id>, help: &str, tiles: &[(u8, u8)],
+        selected: Option<usize>, base: crate::ui::CrosshairSettings, line_width: f32) {
+        self.push(ItemKind::Crosshairs { tiles: tiles.to_vec(), selected, base, line_width }, id.into(), help, "");
+    }
+
+    /// Grey out the row just added (shown, not interactive).
+    pub(in crate::app) fn disable_last(&mut self, disabled: bool) {
+        if let Some(Item { kind: ItemKind::Row { enabled, .. }, .. }) = self.items.last_mut() {
+            *enabled = !disabled;
+        }
+    }
+}
+
+/// A user's way out of Setup, held while it asks about staged video changes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::app) enum SetupExit {
+    /// Escape: close the in-game menu.
+    Close,
+    /// Escape or BACK from the main menu's Settings.
+    FrontendBack,
+    /// Another entry of the in-game menu bar.
+    TopMenu(usize),
+}
+
+#[derive(Default)]
+pub(in crate::app) struct SettingsPageUi {
+    active: bool,
+    pointer: [f32; 2],
+    hover: Option<Hit>,
+    open: Option<usize>,
+    drag: Option<usize>,
+    scroll: f32,
+    page_key: Option<(usize, Option<SetupSection>, Option<VideoSection>, Option<studio::StudioSection>, bool)>,
+    search: String,
+    focus: bool,
+    edit: FieldEdit,
+    reveal: f32,
+    inside: bool,
+    left_at: Option<Instant>,
+    last_tick: Option<Instant>,
+    flash: Option<(String, Instant)>,
+    text: Option<TextEditing>,
+    /// Whether a translation API key is stored (read lazily by the tick).
+    translation_key_saved: bool,
+    /// The item the detail column keeps describing.
+    detail: Option<usize>,
+    bar_hover: Option<usize>,
+    /// A deferred slider's dragged value, applied on release.
+    staged: Option<(usize, f32)>,
+    /// Quality preset level whose scope dialog is open (Video).
+    preset_dialog: Option<usize>,
+    /// The way out of Setup held by the unapplied-changes dialog.
+    exit_prompt: Option<SetupExit>,
+    /// The dialog was answered: let that exit through.
+    exit_confirmed: bool,
+    /// First visible row of the Disabled, Enabled and Contents lists.
+    pk3_first: [usize; 3],
+    /// What the Extensions page showed last (worker updates).
+    ext_signature: u64,
+    /// Studio graphics: a Studio rail entry, or `None` for `video_section`.
+    studio: Option<studio::StudioSection>,
+    /// What the Screenshot page showed last (capture progress).
+    shot_signature: u64,
+    /// What the Join page showed last (session, accounts).
+    join_signature: u64,
+    #[cfg(windows)]
+    link: Option<game::LinkState>,
+}
+
+impl App {
+    /// The Setup overlay is showing a tab that has a native page.
+    pub(in crate::app) fn native_settings_visible(&self) -> bool {
+        let setup = self.egui_display_overlay() == OverlayMode::Video
+            && (matches!(self.setup_selected, SETUP_TAB_GAME | SETUP_TAB_MOVEMENT | SETUP_TAB_CAMERA
+                | SETUP_TAB_NETWORK | SETUP_TAB_AUDIO | SETUP_TAB_STREAMER | SETUP_TAB_INTERFACE | SETUP_TAB_MOD
+                | SETUP_TAB_EXTENSIONS | SETUP_TAB_PK3)
+                || (self.setup_selected == SETUP_TAB_VIDEO && self.native_video_section()));
+        (setup || self.studio_graphics_native() || self.native_screenshot_visible() || self.native_join_visible())
+            && self.video_confirmation.is_none()
+            && self.loading.is_none()
+            && !self.video.skip_ui
+            && self.window.is_some()
+    }
+
+    pub(in crate::app) fn settings_page_snapshot(&self) -> Option<SettingsView> {
+        self.settings_model().map(|(view, _)| view)
+    }
+
+    fn settings_window_size(&self) -> Option<(u32, u32)> {
+        let size = self.window.as_ref()?.inner_size();
+        Some((size.width, size.height))
+    }
+
+    fn settings_model(&self) -> Option<(SettingsView, Rows)> {
+        if !self.native_settings_visible() {
+            return None;
+        }
+        let (top, mut bottom) = self.menu_chrome_insets()?;
+        // Studio graphics is an overlay on the Studio workspace: one tab,
+        // the Studio rail group ahead of the Video groups, and a footer for
+        // Apply Video Settings (Studio has no footer strip of its own).
+        let studio = self.studio_graphics_native();
+        if studio {
+            let (_, h) = self.settings_window_size()?;
+            bottom = h as f32 - (44.0 * h as f32 / 1125.0).max(30.0);
+        }
+        let screenshot = !studio && self.native_screenshot_visible();
+        let join = !studio && !screenshot && self.native_join_visible();
+        let tab = if studio { SETUP_TAB_VIDEO } else if screenshot || join { usize::MAX } else { self.setup_selected };
+        let sections = setup_sections(tab);
+        let section = selected_setup_section(&self.egui_ctx, tab);
+        let ui = &self.settings_page;
+        let searchable = !screenshot && !join;
+        let query = if searchable { ui.search.trim() } else { "" };
+        let mut rows = Rows::default();
+        let video = tab == SETUP_TAB_VIDEO;
+        let studio_section = ui.studio.filter(|_| studio);
+        let (title, summary) = if !query.is_empty() {
+            self.settings_search_rows(&mut rows, query)
+        } else if let Some(section) = studio_section {
+            self.studio_rows(&mut rows, section)
+        } else if screenshot {
+            self.screenshot_rows(&mut rows)
+        } else if join {
+            self.join_rows(&mut rows)
+        } else {
+            match tab {
+                SETUP_TAB_GAME => self.game_rows(&mut rows, section),
+                SETUP_TAB_MOVEMENT => self.movement_rows(&mut rows),
+                SETUP_TAB_CAMERA => self.camera_rows(&mut rows),
+                SETUP_TAB_NETWORK => self.network_rows(&mut rows),
+                SETUP_TAB_AUDIO => self.audio_rows(&mut rows, section),
+                SETUP_TAB_STREAMER => self.streamer_rows(&mut rows),
+                SETUP_TAB_INTERFACE => self.interface_rows(&mut rows, section),
+                SETUP_TAB_MOD => self.mod_rows(&mut rows),
+                SETUP_TAB_VIDEO => self.video_rows(&mut rows),
+                SETUP_TAB_EXTENSIONS => self.extensions_rows(&mut rows),
+                SETUP_TAB_PK3 => self.packages_rows(&mut rows),
+                _ => (String::new(), String::new()),
+            }
+        };
+        if let Some(editing) = &ui.text {
+            if let Some(i) = rows.ids.iter().position(|id| *id == editing.id) {
+                let password = rows.texts.get(i).cloned().flatten().is_some_and(|t| t.password);
+                let mut view = if editing.focused { editing.edit.view(&editing.text) }
+                    else { FieldView { text: editing.text.clone(), ..Default::default() } };
+                if password {
+                    let caret = view.caret.map(|c| editing.text[..c.min(editing.text.len())].chars().count());
+                    view.text = "*".repeat(editing.text.chars().count());
+                    view.caret = caret;
+                }
+                match &mut rows.items[i].kind {
+                    ItemKind::Row { control: Control::Text { field, .. }, .. } | ItemKind::TextArea { field, .. } => {
+                        *field = view;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if video && query.is_empty() && studio_section.is_none() {
+            let pending = self.pending_video_changes();
+            if !pending.is_empty() {
+                for ((item, key), cvar) in rows.items.iter_mut().zip(&rows.pending_keys).zip(&rows.cvars) {
+                    item.values.pending = pending.iter().any(|change| {
+                        key.is_some_and(|key| change.key == key)
+                            || (!cvar.is_empty() && change.key.strip_prefix("cvar:")
+                                .is_some_and(|name| name.eq_ignore_ascii_case(cvar)))
+                    });
+                }
+            }
+        }
+        if let (Some((i, value)), Some(drag)) = (ui.staged, ui.drag) {
+            if i == drag {
+                if let (Some(Item { kind: ItemKind::Row { control: Control::Slider { fraction, text }, .. }, values, .. }),
+                    Some(Some((min, max, step, _)))) = (rows.items.get_mut(i), rows.ranges.get(i).copied())
+                {
+                    *fraction = if max > min { (value - min) / (max - min) } else { 0.0 };
+                    let decimals = step_decimals(step);
+                    *text = format!("{value:.decimals$}");
+                    values.current = text.clone();
+                }
+            }
+        }
+        let (preset_bar, dialog) = if video && query.is_empty() && studio_section.is_none() {
+            self.video_preset_bar(&mut rows)
+        } else {
+            (None, None)
+        };
+        let dialog = if ui.exit_prompt.is_some() { Some(self.video_exit_dialog()) } else { dialog };
+        let count = rows.items.len();
+        let flash = ui.flash.as_ref().and_then(|(label, _)| rows.items.iter().position(|item| {
+            matches!(&item.kind, ItemKind::Row { label: row, .. } if row == label)
+        }));
+        let studio_rail = if studio { studio::STUDIO_RAIL.len() } else { 0 };
+        let mut rail: Vec<String> = Vec::new();
+        let mut rail_heads = Vec::new();
+        if studio {
+            rail.extend(studio::STUDIO_RAIL.iter().map(|(_, label)| (*label).to_owned()));
+            rail_heads.push((0, "Studio profile".to_owned()));
+        }
+        if video {
+            rail.extend(video::rail().map(|(_, label)| label.to_owned()));
+            rail_heads.extend(video::rail_heads().into_iter().map(|(at, caption)| (at + studio_rail, caption)));
+        } else {
+            rail.extend(sections.iter().map(|(_, label)| (*label).to_owned()));
+        }
+        let view = SettingsView {
+            tabs: if studio {
+                vec!["STUDIO GRAPHICS".to_owned()]
+            } else if screenshot {
+                vec!["SCREENSHOT".to_owned()]
+            } else if join {
+                Vec::new()
+            } else {
+                self.setup_tab_labels()
+            },
+            tab: if studio || screenshot || join { 0 } else { tab },
+            rail,
+            rail_heads,
+            rail_selected: if !query.is_empty() {
+                None
+            } else if let Some(section) = studio_section {
+                studio::STUDIO_RAIL.iter().position(|(entry, _)| *entry == section)
+            } else if video {
+                video::rail().position(|(entry, _)| entry == self.video_section).map(|k| k + studio_rail)
+            } else {
+                section.and_then(|s| sections.iter().position(|(entry, _)| *entry == s))
+            },
+            title,
+            summary,
+            items: std::mem::take(&mut rows.items),
+            join,
+            search: searchable.then(|| {
+                if ui.focus { ui.edit.view(&ui.search) }
+                else { FieldView { text: ui.search.clone(), ..Default::default() } }
+            }),
+            scroll: ui.scroll,
+            pointer: ui.pointer,
+            hover: ui.hover,
+            focus: ui.drag.or(ui.open).or(ui.detail).filter(|&i| i < count),
+            open: ui.open,
+            drag: ui.drag,
+            flash,
+            reveal: ui.reveal,
+            top,
+            bottom,
+            header_sign: (self.front_end && !studio).then(|| "Settings".to_owned()),
+            footer: (!self.front_end || studio).then(|| if join { self.join_footer() } else { self.settings_footer() }),
+            preset_bar,
+            dialog,
+            pending_note: if video { "Takes effect when you press Apply Video Settings." }
+                else { "Staged: takes effect when you press Apply." }.to_owned(),
+            packages: (tab == SETUP_TAB_PK3 && query.is_empty()).then(|| self.packages_view()),
+        };
+        Some((view, rows))
+    }
+
+    fn settings_footer(&self) -> FooterView {
+        let restart = self.video_restart_required();
+        let changes = if restart { self.pending_video_changes() } else { Vec::new() };
+        let map_only = restart && !self.display_restart_required()
+            && !self.framebuffer_format_restart_pending() && self.map_reprep_wanted();
+        let hint = if map_only {
+            "Map changes are staged. Apply Video Settings to reload the map."
+        } else if restart {
+            "Renderer changes are staged. Apply Video Settings to rebuild required resources."
+        } else {
+            "Settings apply immediately.  ESC closes Setup."
+        };
+        FooterView {
+            hint: hint.to_owned(),
+            warn: restart,
+            apply: restart.then(|| (
+                format!("APPLY VIDEO SETTINGS ({})", changes.len()),
+                changes.iter().map(|change| format!("{} - {}", change.label, change.detail)).collect(),
+            )),
+        }
+    }
+
+    fn join_footer(&self) -> FooterView {
+        let hint = if self.console_status.is_empty() { "ESC returns to the game." } else { self.console_status.as_str() };
+        FooterView { hint: hint.to_owned(), warn: false, apply: None }
+    }
+
+    // ------------------------------------------------- unapplied changes --
+
+    /// Ask before leaving Setup with staged video changes. True means `exit`
+    /// is held until the dialog is answered. Only user-driven exits ask;
+    /// map loads, connects and restarts close the menu as before.
+    pub(in crate::app) fn hold_setup_exit(&mut self, exit: SetupExit) -> bool {
+        if self.settings_page.exit_confirmed
+            || self.overlay != OverlayMode::Video
+            || self.loading.is_some()
+            || self.video_restart_in_flight()
+            || self.video.skip_ui
+            || !self.video_restart_required()
+            || self.pending_video_changes().is_empty()
+        {
+            return false;
+        }
+        // The dialog is drawn by the Video page, whose rows mark what is staged.
+        self.setup_selected = SETUP_TAB_VIDEO;
+        super::egui_menu::settings_search::clear_query(&self.egui_ctx);
+        let ui = &mut self.settings_page;
+        ui.exit_prompt = Some(exit);
+        ui.preset_dialog = None;
+        ui.open = None;
+        ui.drag = None;
+        ui.focus = false;
+        ui.text = None;
+        ui.search.clear();
+        ui.reveal = 1.0;
+        self.egui_repaint_requested = true;
+        self.publish_ui();
+        true
+    }
+
+    fn video_exit_dialog(&self) -> page::DialogView {
+        const SHOWN: usize = 6;
+        let changes = self.pending_video_changes();
+        let mut lines: Vec<String> = changes.iter().take(SHOWN).map(|change| change.label.clone()).collect();
+        if changes.len() > SHOWN {
+            lines.push(format!("and {} more", changes.len() - SHOWN));
+        }
+        let button = |label: &str, primary| ButtonView { label: label.to_owned(), primary, enabled: true };
+        page::DialogView {
+            title: "Unapplied video changes".to_owned(),
+            subtitle: format!("{} change{} not applied", changes.len(), if changes.len() == 1 { "" } else { "s" }),
+            lines,
+            buttons: vec![button("Apply", true), button("Discard", false), button("Keep editing", false)],
+        }
+    }
+
+    /// Exit dialog button `k`: apply and leave, discard and leave, or stay.
+    fn video_exit_choice(&mut self, k: usize) {
+        let Some(exit) = self.settings_page.exit_prompt.take() else { return };
+        match k {
+            // Leave first: applying may rebuild the renderer or reload the map.
+            0 => {
+                self.finish_setup_exit(exit);
+                self.apply_video_settings();
+            }
+            1 => {
+                self.discard_video_changes();
+                self.finish_setup_exit(exit);
+            }
+            _ => self.publish_ui(),
+        }
+    }
+
+    fn finish_setup_exit(&mut self, exit: SetupExit) {
+        self.settings_page.exit_confirmed = true;
+        match exit {
+            SetupExit::Close => self.set_overlay(OverlayMode::None),
+            SetupExit::FrontendBack => self.frontend_back(),
+            SetupExit::TopMenu(index) => self.select_top_menu(index),
+        }
+        self.settings_page.exit_confirmed = false;
+    }
+
+    fn settings_search_rows(&self, rows: &mut Rows, query: &str) -> (String, String) {
+        let hits = self.settings_search_hits(query);
+        if hits.is_empty() {
+            rows.note("No matching settings. Try a shorter name or a cvar.", Tone::Dim);
+        }
+        for (index, hit) in hits.iter().take(MAX_RESULTS).enumerate() {
+            rows.push(
+                ItemKind::Result { label: hit.label.to_owned(), path: hit.path.clone(), preview: hit.preview.clone() },
+                Id::SearchResult(index),
+                hit.hint,
+                hit.alias,
+            );
+        }
+        if hits.len() > MAX_RESULTS {
+            rows.note(&format!("Showing the first {MAX_RESULTS} matches. Type more to narrow the search."), Tone::Faint);
+        }
+        ("Search".to_owned(), format!("{} matching settings across Setup.", hits.len()))
+    }
+
+    // ------------------------------------------------------------- tick --
+
+    /// Per frame while a menu is up: enter/leave, the hover fade and the
+    /// search-jump highlight. Republishes only when something changed.
+    pub(in crate::app) fn tick_settings_page(&mut self) {
+        let visible = self.native_settings_visible();
+        let now = Instant::now();
+        if !visible {
+            let ui = &mut self.settings_page;
+            if ui.active {
+                ui.active = false;
+                ui.open = None;
+                ui.drag = None;
+                ui.focus = false;
+                ui.hover = None;
+                ui.text = None;
+                ui.search.clear();
+                ui.exit_prompt = None;
+            }
+            return;
+        }
+        let studio = self.studio_graphics_native();
+        let screenshot = !studio && self.native_screenshot_visible();
+        let join = !studio && !screenshot && self.native_join_visible();
+        if screenshot || join {
+            self.settings_page.focus = false;
+            self.settings_page.search.clear();
+        }
+        if studio {
+            self.tick_video_page();
+        } else if screenshot {
+            if self.tick_screenshot_page() {
+                self.publish_ui();
+            }
+        } else if join {
+            if self.tick_join_page() {
+                self.publish_ui();
+            }
+        } else {
+            if self.setup_selected == SETUP_TAB_MOD && self.ui_mod().is_none() {
+                self.setup_selected = SETUP_TAB_VIDEO;
+                return;
+            }
+            if self.setup_selected == SETUP_TAB_INTERFACE {
+                self.settings_page.translation_key_saved = self.chat_translation_has_key();
+            }
+            if self.setup_selected == SETUP_TAB_VIDEO {
+                self.tick_video_page();
+            }
+            if self.setup_selected == SETUP_TAB_EXTENSIONS {
+                self.tick_extensions_page();
+            }
+            if self.setup_selected == SETUP_TAB_PK3 && self.pk3_manager_inventory() {
+                self.publish_ui();
+            }
+        }
+        let tab = if studio {
+            usize::MAX
+        } else if screenshot {
+            usize::MAX - 1
+        } else if join {
+            usize::MAX - 2
+        } else {
+            self.setup_selected
+        };
+        let key = (tab, selected_setup_section(&self.egui_ctx, self.setup_selected),
+            (studio || self.setup_selected == SETUP_TAB_VIDEO).then_some(self.video_section),
+            self.settings_page.studio.filter(|_| studio),
+            !self.settings_page.search.trim().is_empty());
+        let ui = &mut self.settings_page;
+        let mut publish = false;
+        if !ui.active {
+            // Studio graphics opens on its profile.
+            if studio {
+                ui.studio = Some(studio::StudioSection::Profile);
+            }
+            ui.active = true;
+            ui.reveal = 1.0;
+            ui.inside = true;
+            ui.left_at = None;
+            ui.last_tick = Some(now);
+            #[cfg(windows)]
+            {
+                ui.link = Some(game::LinkState::read());
+            }
+            publish = true;
+        }
+        if ui.page_key != Some(key) {
+            ui.page_key = Some(key);
+            ui.preset_dialog = None;
+            ui.detail = None;
+            ui.text = None;
+            ui.scroll = 0.0;
+            ui.open = None;
+            ui.drag = None;
+            publish = true;
+        }
+        let dt = ui.last_tick.map_or(0.0, |at| now.duration_since(at).as_secs_f32()).min(0.1);
+        ui.last_tick = Some(now);
+        let hold = ui.inside || ui.drag.is_some() || ui.open.is_some() || ui.focus
+            || ui.exit_prompt.is_some()
+            || ui.left_at.is_some_and(|at| now.duration_since(at) < LEAVE_GRACE);
+        let before = ui.reveal;
+        ui.reveal = if join {
+            1.0
+        } else if hold {
+            (ui.reveal + dt / FADE_IN_SECS).min(1.0)
+        } else {
+            (ui.reveal - dt / FADE_OUT_SECS).max(0.0)
+        };
+        publish |= (ui.reveal - before).abs() > 1e-4;
+        if ui.flash.as_ref().is_some_and(|(_, at)| now.duration_since(*at) > FLASH) {
+            ui.flash = None;
+            publish = true;
+        }
+        if publish {
+            self.publish_ui();
+        }
+    }
+
+    // ------------------------------------------------------------ input --
+
+    /// Native winit input for the page. Pointer motion is shared with egui
+    /// (header and footer chrome are still egui), everything else the page
+    /// uses is consumed.
+    pub(in crate::app) fn native_settings_event(&mut self, event: &WindowEvent) -> bool {
+        if (self.overlay != OverlayMode::Video && !self.studio_graphics_native() && !self.native_screenshot_visible()
+            && !self.native_join_visible())
+            || !self.native_settings_visible()
+        {
+            return false;
+        }
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                let p = [position.x as f32, position.y as f32];
+                self.settings_page.pointer = p;
+                if let Some(i) = self.settings_page.drag {
+                    self.settings_drag_to(i);
+                }
+                self.settings_refresh_hover();
+                false
+            }
+            WindowEvent::CursorLeft { .. } => {
+                let ui = &mut self.settings_page;
+                if ui.inside {
+                    ui.left_at = Some(Instant::now());
+                }
+                ui.inside = false;
+                ui.hover = None;
+                self.publish_ui();
+                false
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+                self.settings_click()
+            }
+            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+                if let Some(i) = self.settings_page.drag.take() {
+                    if let Some((staged, value)) = self.settings_page.staged.take() {
+                        if staged == i {
+                            if let Some((_, rows)) = self.settings_model() {
+                                self.settings_apply_row(&rows, i, Value::Number(value));
+                            }
+                        }
+                    }
+                    self.settings_sync_relight_defer();
+                    self.settings_refresh_hover();
+                    self.publish_ui();
+                    return true;
+                }
+                false
+            }
+            WindowEvent::MouseWheel { delta, .. } => self.settings_wheel(delta),
+            WindowEvent::KeyboardInput { event: key, .. } => self.settings_key(key),
+            _ => false,
+        }
+    }
+
+    fn settings_layout(&self) -> Option<(SettingsView, Rows, page::Layout)> {
+        let (view, rows) = self.settings_model()?;
+        let (w, h) = self.settings_window_size()?;
+        let layout = page::layout(&view, w, h);
+        Some((view, rows, layout))
+    }
+
+    fn settings_refresh_hover(&mut self) {
+        let Some((view, _, l)) = self.settings_layout() else { return };
+        let p = self.settings_page.pointer;
+        let hover = page::hit(&l, &view, p);
+        // Only the 3D world fades the page: the menu bar above it and the
+        // footer strip below it are menu too.
+        let inside = page::inside(&l, p) || p[1] < view.top || p[1] >= view.bottom;
+        let ui = &mut self.settings_page;
+        let mut changed = hover != ui.hover;
+        ui.hover = hover;
+        if let Some(item) = hover.and_then(Hit::item).filter(|_| !view.join) {
+            changed |= ui.detail != Some(item);
+            ui.detail = Some(item);
+        }
+        if inside != ui.inside {
+            if !inside {
+                ui.left_at = Some(Instant::now());
+            }
+            ui.inside = inside;
+            changed = true;
+        }
+        if changed {
+            self.publish_ui();
+        }
+    }
+
+    fn settings_click(&mut self) -> bool {
+        let Some((view, rows, l)) = self.settings_layout() else { return false };
+        let hit = page::hit(&l, &view, self.settings_page.pointer);
+        let open_before = self.settings_page.open.take();
+        if !matches!(hit, Some(Hit::Search | Hit::SearchClear)) {
+            self.settings_page.focus = false;
+        }
+        // Clicking off a focused text field: apply it or keep its buffer.
+        let clicked_text = match hit {
+            Some(Hit::Text(i)) | Some(Hit::Button(i, 0)) => rows.ids.get(i).copied(),
+            Some(Hit::Packages(PackagesHit::Filter | PackagesHit::FilterClear)) => {
+                Some(Id::Packages(packages::PackagesId::Filter))
+            }
+            Some(Hit::Packages(PackagesHit::EntryFilter | PackagesHit::EntryFilterClear)) => {
+                Some(Id::Packages(packages::PackagesId::EntriesFilter))
+            }
+            _ => None,
+        };
+        let blurred = self.settings_page.text.as_ref()
+            .filter(|e| e.focused && Some(e.id) != clicked_text)
+            .map(|e| e.commit_on_blur);
+        match blurred {
+            Some(true) => self.settings_commit_text(),
+            Some(false) => {
+                if let Some(editing) = self.settings_page.text.as_mut() {
+                    editing.focused = false;
+                }
+            }
+            None => {}
+        }
+        if matches!(hit, Some(Hit::Search | Hit::SearchClear)) {
+            if let Some(editing) = self.settings_page.text.as_mut() {
+                editing.focused = false;
+            }
+        }
+        // An open list swallows the click that closes it.
+        if open_before.is_some() && !matches!(hit, Some(Hit::Option(..) | Hit::Dropdown(_))) {
+            self.publish_ui();
+            return true;
+        }
+        let Some(hit) = hit else { return false };
+        let studio = self.studio_graphics_native();
+        match hit {
+            Hit::Tab(_) if studio || self.native_screenshot_visible() || self.native_join_visible() => {}
+            Hit::Tab(index) => self.settings_select_tab(index),
+            Hit::Rail(index) if studio && index < studio::STUDIO_RAIL.len() => {
+                self.settings_page.studio = Some(studio::STUDIO_RAIL[index].0);
+                self.settings_page.search.clear();
+            }
+            Hit::Rail(index) if studio || self.setup_selected == SETUP_TAB_VIDEO => {
+                let index = if studio { index - studio::STUDIO_RAIL.len() } else { index };
+                if let Some((section, _)) = video::rail().nth(index) {
+                    self.video_section = section;
+                    self.settings_page.studio = None;
+                    self.settings_page.search.clear();
+                    self.egui_repaint_requested = true;
+                }
+            }
+            Hit::Rail(index) => {
+                if let Some(&(section, _)) = setup_sections(self.setup_selected).get(index) {
+                    select_setup_section(&self.egui_ctx, section);
+                    self.settings_page.search.clear();
+                    self.egui_repaint_requested = true;
+                }
+            }
+            Hit::Search => {
+                let ui = &mut self.settings_page;
+                if !ui.focus {
+                    ui.focus = true;
+                    ui.edit = FieldEdit::at_end(&ui.search);
+                }
+            }
+            Hit::SearchClear => {
+                let ui = &mut self.settings_page;
+                ui.search.clear();
+                ui.focus = true;
+                ui.edit = FieldEdit::default();
+            }
+            Hit::Switch(i) => {
+                if let Some(ItemKind::Row { control: Control::Switch(on), .. }) = view.items.get(i).map(|it| &it.kind) {
+                    self.settings_apply_row(&rows, i, Value::Bool(!on));
+                }
+            }
+            Hit::Segment(i, k) | Hit::Option(i, k) => self.settings_apply_row(&rows, i, Value::Index(k)),
+            Hit::Dropdown(i) => {
+                if open_before != Some(i) {
+                    self.settings_page.open = Some(i);
+                }
+            }
+            Hit::Slider(i) => {
+                self.settings_page.drag = Some(i);
+                self.settings_sync_relight_defer();
+                self.settings_drag_to(i);
+            }
+            Hit::Button(i, k) => {
+                let text_row = matches!(view.items.get(i).map(|it| &it.kind),
+                    Some(ItemKind::Row { control: Control::Text { .. }, .. }));
+                if text_row {
+                    self.settings_start_text(&rows, i, false);
+                    self.settings_commit_text();
+                } else if let Some(&id) = rows.buttons.get(i).and_then(|ids| ids.get(k)) {
+                    self.settings_apply(id, Value::Press);
+                }
+            }
+            Hit::Text(i) => self.settings_start_text(&rows, i, true),
+            Hit::Packages(hit) => self.packages_hit(hit),
+            Hit::Result(i) => self.settings_apply(rows.ids[i], Value::Press),
+            Hit::Reset => {
+                if let Some(i) = view.focus {
+                    if let Some(Some(reset)) = rows.resets.get(i).copied() {
+                        self.settings_apply(reset, Value::Press);
+                    } else if let Some(Some(default)) = rows.defaults.get(i).copied() {
+                        self.settings_apply_row(&rows, i, default);
+                    }
+                }
+            }
+            Hit::Preset(k) => self.settings_page.preset_dialog = Some(k),
+            Hit::Dialog(k) if self.settings_page.exit_prompt.is_some() => {
+                self.video_exit_choice(k);
+                return true;
+            }
+            Hit::Dialog(k) => self.video_preset_dialog_choice(k),
+            Hit::Apply => {
+                self.egui_apply_video_requested = true;
+                self.egui_repaint_requested = true;
+            }
+            Hit::Discard => self.discard_video_changes(),
+            Hit::Row(_) | Hit::Card => {}
+        }
+        self.settings_refresh_hover();
+        self.publish_ui();
+        true
+    }
+
+    fn settings_drag_to(&mut self, i: usize) {
+        let Some((_, rows, l)) = self.settings_layout() else { return };
+        let (Some(fraction), Some(Some((min, max, step, current)))) =
+            (page::slider_fraction(&l, i, self.settings_page.pointer[0]), rows.ranges.get(i).copied())
+        else {
+            return;
+        };
+        let mut value = min + (max - min) * fraction;
+        if step > 0.0 {
+            value = (value / step).round() * step;
+        }
+        let value = value.clamp(min, max);
+        if rows.deferred.get(i).copied().unwrap_or(false) {
+            self.settings_page.staged = Some((i, value));
+            self.publish_ui();
+            return;
+        }
+        if (value - current).abs() < (step * 0.5).max(1e-5) {
+            return;
+        }
+        self.settings_apply_row(&rows, i, Value::Number(value));
+        self.publish_ui();
+    }
+
+    fn settings_wheel(&mut self, delta: &MouseScrollDelta) -> bool {
+        let Some((view, _, l)) = self.settings_layout() else { return false };
+        let p = self.settings_page.pointer;
+        if self.settings_page.open.is_some() {
+            return true;
+        }
+        if !page::inside(&l, p) {
+            return false;
+        }
+        if let (Some(pl), Some(Hit::Packages(PackagesHit::List(k) | PackagesHit::Row(k, _) | PackagesHit::Move(k, _)))) =
+            (&l.packages, page::hit(&l, &view, p))
+        {
+            let notches = match delta {
+                MouseScrollDelta::LineDelta(_, y) => *y,
+                MouseScrollDelta::PixelDelta(d) => (d.y / 40.0) as f32,
+            };
+            self.packages_wheel(k, notches, pl.visible(k));
+            self.settings_refresh_hover();
+            return true;
+        }
+        if !crate::ui::kit::contains(l.list, p) || l.max_scroll <= 0.0 {
+            return true;
+        }
+        let notches = match delta {
+            MouseScrollDelta::LineDelta(_, y) => *y,
+            MouseScrollDelta::PixelDelta(d) => (d.y / 60.0) as f32,
+        };
+        let ui = &mut self.settings_page;
+        ui.scroll = (ui.scroll - notches * 64.0 * l.scale).clamp(0.0, l.max_scroll);
+        self.settings_refresh_hover();
+        self.publish_ui();
+        true
+    }
+
+    fn settings_key(&mut self, key: &KeyEvent) -> bool {
+        let searchable = !self.native_screenshot_visible() && !self.native_join_visible();
+        let PhysicalKey::Code(code) = key.physical_key else { return searchable && self.settings_page.focus };
+        let control = self.modifiers.control_key();
+        if self.settings_page.text.as_ref().is_some_and(|e| e.focused) {
+            if key.state != ElementState::Pressed {
+                return code != KeyCode::Backquote;
+            }
+            let multiline = self.settings_page.text.as_ref().is_some_and(|e| e.multiline);
+            match code {
+                KeyCode::Backquote => return false,
+                KeyCode::Escape => self.settings_page.text = None,
+                KeyCode::Enter | KeyCode::NumpadEnter if !multiline => self.settings_commit_text(),
+                KeyCode::Tab => {}
+                _ => {
+                    let alt = self.modifiers.alt_key();
+                    let mut live = None;
+                    if let Some(editing) = self.settings_page.text.as_mut() {
+                        let mut edit = editing.edit;
+                        let mut result = if multiline && matches!(code, KeyCode::Enter | KeyCode::NumpadEnter) {
+                            edit.insert_raw(&mut editing.text, "\n");
+                            EditResult::Changed
+                        } else if multiline && code == KeyCode::KeyV && control {
+                            if let Ok(value) = crate::clipboard::get_text() {
+                                edit.insert_raw(&mut editing.text, &value.replace("\r\n", "\n"));
+                            }
+                            EditResult::Changed
+                        } else {
+                            edit.key(&mut editing.text, code, control)
+                        };
+                        if result == EditResult::Ignored && !control && !alt {
+                            if let Some(typed) = key.text.as_ref() {
+                                edit.insert(&mut editing.text, typed);
+                                result = EditResult::Changed;
+                            }
+                        }
+                        editing.edit = edit;
+                        if result == EditResult::Changed && editing.live {
+                            live = Some((editing.id, editing.text.clone()));
+                        }
+                    }
+                    if let Some((id, text)) = live {
+                        self.settings_apply_text(id, text);
+                    }
+                }
+            }
+            self.publish_ui();
+            return true;
+        }
+        if searchable && self.settings_page.focus {
+            if key.state != ElementState::Pressed {
+                return code != KeyCode::Backquote;
+            }
+            match code {
+                // The console key stays global, as on every other page.
+                KeyCode::Backquote => return false,
+                KeyCode::Escape => {
+                    let ui = &mut self.settings_page;
+                    if ui.search.is_empty() {
+                        ui.focus = false;
+                    } else {
+                        ui.search.clear();
+                        ui.edit = FieldEdit::default();
+                    }
+                }
+                KeyCode::Enter | KeyCode::NumpadEnter => {
+                    self.settings_page.focus = false;
+                    // Enter opens the best match.
+                    if !self.settings_page.search.trim().is_empty() {
+                        self.settings_apply(Id::SearchResult(0), Value::Press);
+                    }
+                }
+                KeyCode::Tab => {}
+                _ => {
+                    let alt = self.modifiers.alt_key();
+                    let ui = &mut self.settings_page;
+                    let mut edit = ui.edit;
+                    let mut result = edit.key(&mut ui.search, code, control);
+                    if result == EditResult::Ignored && !control && !alt {
+                        if let Some(typed) = key.text.as_ref() {
+                            edit.insert(&mut ui.search, typed);
+                            result = EditResult::Changed;
+                        }
+                    }
+                    ui.edit = edit;
+                    if result == EditResult::Changed {
+                        ui.scroll = 0.0;
+                        ui.hover = None;
+                    }
+                }
+            }
+            self.publish_ui();
+            return true;
+        }
+        if key.state != ElementState::Pressed {
+            return false;
+        }
+        if searchable && code == KeyCode::KeyF && control {
+            let ui = &mut self.settings_page;
+            ui.focus = true;
+            ui.edit = FieldEdit::at_end(&ui.search);
+            ui.edit.all_selected = !ui.search.is_empty();
+            self.publish_ui();
+            return true;
+        }
+        if code == KeyCode::Escape && self.settings_page.exit_prompt.is_some() {
+            // Escape again keeps editing; a held key must not flip it.
+            if !key.repeat {
+                self.settings_page.exit_prompt = None;
+                self.publish_ui();
+            }
+            return true;
+        }
+        if code == KeyCode::Escape && self.settings_page.preset_dialog.take().is_some() {
+            self.publish_ui();
+            return true;
+        }
+        if code == KeyCode::Escape && self.settings_page.open.take().is_some() {
+            self.publish_ui();
+            return true;
+        }
+        false
+    }
+
+    // --------------------------------------------------------- menu bar --
+
+    /// The in-game menu chrome is showing (header + page), not a dialog.
+    pub(in crate::app) fn native_menu_bar_visible(&self) -> bool {
+        !self.front_end
+            && self.egui_menu_active()
+            && matches!(self.egui_display_overlay(), OverlayMode::Game | OverlayMode::Video)
+            && self.siege_dialog.is_none()
+            && self.demo_missing_map_prompt.is_none()
+            && self.server_password_prompt.is_none()
+            && self.missing_map_prompt.is_none()
+            && self.live_join_ui.is_none()
+            && self.live_download.is_none()
+    }
+
+    pub(in crate::app) fn menu_bar_snapshot(&self) -> Option<MenuBarView> {
+        if !self.native_menu_bar_visible() {
+            return None;
+        }
+        let (height, _) = self.menu_chrome_insets()?;
+        Some(MenuBarView {
+            items: super::egui_menu::top_items().iter().map(|item| (*item).to_owned()).collect(),
+            selected: self.selected_top_item(),
+            hover: self.settings_page.bar_hover,
+            height,
+        })
+    }
+
+    /// Pointer input for the menu bar. Motion is shared with egui.
+    pub(in crate::app) fn native_menu_bar_event(&mut self, event: &WindowEvent) -> bool {
+        if self.overlay == OverlayMode::Console {
+            return false;
+        }
+        let Some(view) = self.menu_bar_snapshot() else {
+            self.settings_page.bar_hover = None;
+            return false;
+        };
+        let Some((w, h)) = self.settings_window_size() else { return false };
+        let l = bar::layout(&view, w, h);
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                let hover = bar::hit(&l, [position.x as f32, position.y as f32]);
+                if hover != self.settings_page.bar_hover {
+                    self.settings_page.bar_hover = hover;
+                    self.publish_ui();
+                }
+                false
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if self.settings_page.bar_hover.take().is_some() {
+                    self.publish_ui();
+                }
+                false
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+                let p = [self.cursor_position.0 as f32, self.cursor_position.1 as f32];
+                if !bar::contains(&l, p) {
+                    return false;
+                }
+                if let Some(index) = bar::hit(&l, p) {
+                    self.settings_page.bar_hover = None;
+                    self.select_top_menu(index);
+                    self.publish_ui();
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    // ---------------------------------------------------------- actions --
+
+    /// Focus text row `i`, starting its buffer from the stored value.
+    fn settings_start_text(&mut self, rows: &Rows, i: usize, focus: bool) {
+        let (Some(&id), Some(Some(row))) = (rows.ids.get(i), rows.texts.get(i)) else { return };
+        let ui = &mut self.settings_page;
+        ui.focus = false;
+        match ui.text.as_mut().filter(|e| e.id == id) {
+            Some(editing) => editing.focused |= focus,
+            None => {
+                let text = row.value.clone();
+                ui.text = Some(TextEditing {
+                    id, edit: FieldEdit::at_end(&text), text, focused: focus,
+                    multiline: row.multiline, commit_on_blur: row.commit_on_blur, live: false,
+                });
+            }
+        }
+    }
+
+    /// The live buffer of text row `id`, if it is being edited.
+    pub(in crate::app) fn settings_text_buffer(&self, id: Id) -> Option<&str> {
+        self.settings_page.text.as_ref().filter(|e| e.id == id).map(|e| e.text.as_str())
+    }
+
+    /// Drop the edit buffer of `id` (after a page applied it itself).
+    pub(in crate::app) fn settings_text_done(&mut self, id: Id) {
+        if self.settings_page.text.as_ref().is_some_and(|e| e.id == id) {
+            self.settings_page.text = None;
+        }
+    }
+
+    /// Apply the edited text to its row and end editing.
+    fn settings_commit_text(&mut self) {
+        let Some(editing) = self.settings_page.text.take() else { return };
+        self.settings_apply_text(editing.id, editing.text.trim().to_owned());
+    }
+
+    fn settings_apply_text(&mut self, id: Id, text: String) {
+        match id {
+            Id::Movement(id) => self.apply_movement_text(id, &text),
+            Id::Interface(id) => self.apply_interface_text(id, text),
+            Id::Video(id) => self.apply_video_text(id, &text),
+            Id::Extensions(id) => self.apply_extensions_text(id, &text),
+            Id::Packages(id) => self.apply_packages_text(id, &text),
+            Id::Studio(id) => self.apply_studio_text(id, &text),
+            Id::Screenshot(id) => self.apply_screenshot_text(id, &text),
+            Id::Join(id) => self.apply_join_text(id, &text),
+            _ => {}
+        }
+    }
+
+    fn settings_select_tab(&mut self, index: usize) {
+        if self.setup_selected == index {
+            return;
+        }
+        self.setup_selected = index;
+        super::egui_menu::settings_search::clear_query(&self.egui_ctx);
+        self.settings_page.search.clear();
+        self.settings_page.focus = false;
+        self.controls_waiting_for_key = false;
+        self.egui_repaint_requested = true;
+    }
+
+    /// Apply `value` to row `i`: `Id::Cvar` rows write their own cvar.
+    fn settings_apply_row(&mut self, rows: &Rows, i: usize, value: Value) {
+        let Some(&id) = rows.ids.get(i) else { return };
+        if id != Id::Cvar {
+            self.settings_apply(id, value);
+            return;
+        }
+        let Some(cvar) = rows.cvars.get(i).filter(|cvar| !cvar.is_empty()) else { return };
+        let text = match value {
+            Value::Bool(on) => if on { "1" } else { "0" }.to_owned(),
+            Value::Index(k) => rows.choice_values.get(i).cloned().flatten()
+                .and_then(|values| values.get(k).cloned())
+                .unwrap_or_else(|| k.to_string()),
+            Value::Number(n) => {
+                let decimals = rows.ranges.get(i).copied().flatten().map_or(2, |(_, _, step, _)| step_decimals(step));
+                format!("{n:.decimals$}")
+            }
+            Value::Press => return,
+        };
+        if let Err(error) = self.set_console_cvar(cvar, &text) {
+            self.console_status = error;
+        }
+    }
+
+    fn settings_apply(&mut self, id: Id, value: Value) {
+        match id {
+            Id::None | Id::Cvar => {}
+            Id::Game(id) => self.apply_game_setting(id, value),
+            Id::Movement(id) => self.apply_movement_setting(id, value),
+            Id::Camera(id) => self.apply_camera_setting(id, value),
+            Id::Network(id) => self.apply_network_setting(id, value),
+            Id::Audio(id) => self.apply_audio_setting(id, value),
+            Id::Streamer(id) => self.apply_streamer_setting(id, value),
+            Id::Interface(id) => self.apply_interface_setting(id, value),
+            Id::Mod(id) => self.apply_mod_setting(id, value),
+            Id::Video(id) => self.apply_video_setting(id, value),
+            Id::Extensions(id) => self.apply_extensions_setting(id, value),
+            Id::Packages(id) => self.apply_packages_setting(id, value),
+            Id::Studio(id) => self.apply_studio_setting(id, value),
+            Id::Screenshot(id) => self.apply_screenshot_setting(id, value),
+            Id::Join(id) => self.apply_join_setting(id, value),
+            Id::SearchResult(index) => {
+                let query = self.settings_page.search.trim().to_owned();
+                if let Some(label) = self.open_settings_search_hit(&query, index) {
+                    let ui = &mut self.settings_page;
+                    ui.studio = None;
+                    ui.search.clear();
+                    ui.focus = false;
+                    ui.hover = None;
+                    ui.flash = Some((label.to_owned(), Instant::now()));
+                }
+            }
+        }
+    }
+}

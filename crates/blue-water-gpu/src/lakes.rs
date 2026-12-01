@@ -279,6 +279,8 @@ impl LakePipeline {
                 uniform(26, frag),
                 // Fluid Ninja caustics volume (T_Caustics_Animated_02).
                 sampled(27, frag, wgpu::TextureViewDimension::D3, false),
+                // Host wake foam (R), same window as 23/24 (jka-client ocean/wake_foam.rs).
+                sampled(28, frag, t2, false),
                 wgpu::BindGroupLayoutEntry {
                     binding: 18,
                     visibility: frag,
@@ -429,7 +431,7 @@ impl LakePipeline {
         ripples: Option<&wgpu::TextureView>,
         submerged: Option<(&wgpu::TextureView, &wgpu::TextureView)>,
         sky_roof: Option<&wgpu::TextureView>,
-        ninja: Option<(&wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView, &wgpu::Buffer)>,
+        ninja: Option<(&wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView, &wgpu::Buffer, &wgpu::TextureView)>,
         caustics: Option<&wgpu::TextureView>,
     ) -> LakeBindings {
         let camera = buffer(
@@ -499,6 +501,7 @@ impl LakePipeline {
                 entry_texture(25, ninja.map_or(&self.cloud, |n| n.2)),
                 entry_buffer(26, ninja.map_or(&self.ninja_off, |n| n.3)),
                 entry_texture(27, caustics.unwrap_or(&self.air)),
+                entry_texture(28, ninja.map_or(&self.cloud, |n| n.4)),
             ],
         });
         LakeBindings {

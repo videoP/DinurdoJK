@@ -1,8 +1,7 @@
-//! `s_steamAudioTest` (a sound at a point) and `s_positionalAudioDebug`
+//! `spawnspeaker` (a sound at a point) and `s_positionalAudioDebug`
 //! (what the positional-audio engine does with each sound, drawn into the
-//! level and over it). Steam Audio has its own layers; EAL, Echofield and
-//! Off share one: each sound, whether it holds an EAL source with the
-//! reverb, the zone under the listener and the Echofield soundscape.
+//! level and over it). Steam Audio has its own layers. The other engines
+//! share an overlay for source playback, authored zones, and the soundscape.
 //!
 //! Steam Audio does not show the rays it traces. The rays drawn here are
 //! traced through a grid-indexed copy of the mesh it was given and bounce off
@@ -17,14 +16,14 @@ use crate::audio::{
     STEAM_AUDIO_DEBUG_OWN, STEAM_AUDIO_DEBUG_PATHING, STEAM_AUDIO_DEBUG_STEAM, STEAM_AUDIO_DEBUG_TEST,
 };
 use jka_assets::bsp::AcousticMesh;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Mutex, Weak};
 
 /// `s_positionalAudioDebug` bits; 1 means all of them.
 pub(in crate::app) const DEBUG_LABELS: u8 = 2;
 /// Ways round the corners of the last path pass, probe to probe.
 pub(in crate::app) const DEBUG_PATHS: u8 = 4;
-/// Rays from the listener off the walls, in the colour of their material.
+/// Listener-side scan or geometric preview (engine-dependent).
 pub(in crate::app) const DEBUG_RAYS: u8 = 8;
 pub(in crate::app) const DEBUG_PANEL: u8 = 16;
 pub(in crate::app) const DEBUG_PROBES: u8 = 32;
@@ -33,6 +32,30 @@ pub(in crate::app) const DEBUG_PROBES: u8 = 32;
 pub(in crate::app) const DEBUG_PARTICLES: u8 = 64;
 
 static DEBUG_MASK: AtomicU8 = AtomicU8::new(0);
+static EAP_MATERIAL_COLORS: AtomicBool = AtomicBool::new(false);
+static STEAM_MATERIAL_COLORS: AtomicBool = AtomicBool::new(false);
+
+pub(in crate::app) fn steam_material_colors() -> bool { STEAM_MATERIAL_COLORS.load(Ordering::Relaxed) }
+pub(in crate::app) fn set_steam_material_colors(enabled: bool) { STEAM_MATERIAL_COLORS.store(enabled, Ordering::Relaxed); }
+
+
+pub(in crate::app) fn eap_material_colors() -> bool { EAP_MATERIAL_COLORS.load(Ordering::Relaxed) }
+pub(in crate::app) fn set_eap_material_colors(enabled: bool) { EAP_MATERIAL_COLORS.store(enabled, Ordering::Relaxed); }
+
+// Shared semantic palette for all acoustic engines. Geometry previews and
+// actual solver paths use the same roles, but their labels distinguish them.
+const LISTENER_RETAINED: [u8; 3] = [117, 64, 189];
+const LISTENER_ACCUMULATING: [u8; 3] = [143, 85, 224];
+const LISTENER_LATEST: [u8; 3] = [164, 106, 255];
+const SOURCE_SEARCH: [u8; 3] = [50, 157, 255];
+const SOURCE_GUIDED: [u8; 3] = [255, 227, 43];
+const ROUTE_UNUSED: [u8; 3] = [128, 128, 128];
+const ROUTE_DIRECT: [u8; 3] = [57, 255, 20];
+const PLAYBACK_MAIN: [u8; 3] = [255, 80, 230];
+const PLAYBACK_EARLY: [u8; 3] = [255, 149, 0];
+const ROUTE_BLOCKED: [u8; 3] = [255, 48, 48];
+// Authored geometry is neither a ray nor a playback bearing.
+const AUTHORED_FEATURE: [u8; 3] = [182, 145, 255];
 
 pub(in crate::app) fn debug_level() -> u8 { DEBUG_MASK.load(Ordering::Relaxed) }
 pub(in crate::app) fn set_debug_level(level: u8) {
@@ -41,7 +64,7 @@ pub(in crate::app) fn set_debug_level(level: u8) {
     jka_audio::audio::steam_room::set_debug_segments(level == 1 || level & DEBUG_PATHS != 0);
     // The native EAL/Echofield scene records what it does with each sound
     // only while the view is on (off: one atomic load per audio block).
-    jka_audio::eal_worker::set_debug(level != 0);
+    jka_audio::eal_worker::set_debug(level != 0, level == 1 || level & (DEBUG_RAYS | DEBUG_PROBES) != 0, level == 1 || level & DEBUG_PATHS != 0, level == 1 || level & DEBUG_PATHS != 0);
 }
 
 /// A colour per EAL preset / zone.
@@ -69,9 +92,13 @@ fn live_levels(
 ) -> ([f32; 4], Vec<f32>) {
     let amp = |db: f32| 10f32.powf(db / 20.0);
     let eal = native.filter(|eal| eal.echo_mode == 0);
+    let vercidium = native.filter(|_| snapshot.engine == AudioDebugEngine::Vercidium);
     let mut feed = [0.0f32; 4];
     let mut decay = [1.0f32; 4];
     if let Some(eal) = eal { for (i, room) in eal.rooms.iter().enumerate() { decay[i] = room.decay_time; } }
+    if let Some(vercidium) = vercidium {
+        for (i, room) in vercidium.rooms.iter().enumerate() { decay[i] = room.decay_time; }
+    }
     if let Some(echo) = echo { for (i, slot) in echo.slots.iter().enumerate() { decay[i] = slot.decay_time; } }
     let mut heard = Vec::with_capacity(snapshot.voices.len());
     for voice in &snapshot.voices {
@@ -82,6 +109,13 @@ fn live_levels(
             if let Some(room) = usize::try_from(result.room).ok().filter(|room| *room < 4) {
                 let level = eal.rooms[room].room_mb + result.exclusion_mb + (result.occlusion_mb as f32 * result.occlusion_room) as i32;
                 feed[room] += (source * amp(mb_db(level))).powi(2);
+            }
+        } else if let Some((native, result)) = vercidium.and_then(|native| {
+            native.voices.iter().find(|r| r.id != 0 && r.id == voice.eal_id).map(|r| (native, r))
+        }) {
+            direct *= amp(mb_db(result.direct_mb));
+            if let Some(room) = usize::try_from(result.room).ok().filter(|room| *room < feed.len()) {
+                feed[room] += (source * result.send_gain * amp(mb_db(native.rooms[room].room_mb))).powi(2);
             }
         } else if let Some((echo, traced)) = echo.and_then(|echo| echo.voices.iter().find(|t| t.id != 0 && t.id == voice.eal_id).map(|t| (echo, t))) {
             direct *= traced.direct_gain;
@@ -104,28 +138,9 @@ const ECHO_MATERIALS: [(&str, [u8; 3]); 5] = [
     ("hard", [210, 215, 225]), ("soft", [255, 150, 70]), ("foliage", [110, 230, 90]), ("wood", [200, 140, 80]), ("default", [110, 170, 255]),
 ];
 fn echo_material(material: u8) -> (&'static str, [u8; 3]) { ECHO_MATERIALS[usize::from(material).min(4)] }
-/// 1 is everything but the probes (32): those cover the level in dots that
-/// say nothing of a sound, and only show with their own bit.
+/// 1 enables every layer, including baked probes for Steam Audio.
 fn debug_mask() -> u8 {
-    match debug_level() { 1 => u8::MAX & !DEBUG_PROBES, mask => mask }
-}
-
-/// Sound energy as heat: dark red where little is left, through orange and
-/// yellow to white where most of it lands.
-fn heat(energy: f32) -> [u8; 3] {
-    let e = energy.clamp(0.0, 1.0);
-    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
-    let (r, g, b) = if e < 0.33 {
-        let t = e / 0.33;
-        (lerp(120.0, 255.0, t), lerp(10.0, 90.0, t), 10.0)
-    } else if e < 0.66 {
-        let t = (e - 0.33) / 0.33;
-        (255.0, lerp(90.0, 210.0, t), lerp(10.0, 40.0, t))
-    } else {
-        let t = (e - 0.66) / 0.34;
-        (255.0, lerp(210.0, 255.0, t), lerp(40.0, 230.0, t))
-    };
-    [r as u8, g as u8, b as u8]
+    match debug_level() { 1 => 2 | 4 | 8 | 16 | 32 | 64, mask => mask }
 }
 
 const UNITS_PER_METER: f32 = crate::steam_audio::JKA_UNITS_PER_METER;
@@ -188,11 +203,8 @@ const MATERIAL_COLORS: [[u8; 3]; 12] = [
     [128, 179, 102], // rock
     [77, 128, 230],  // sky
 ];
-const OUT_OF_LEVEL: [u8; 3] = [102, 102, 102];
-
 #[derive(Clone)]
 struct AimHit {
-    point: [f32; 3],
     distance: f32,
     material: u8,
     flags: u8,
@@ -370,6 +382,7 @@ struct RayCache {
     at: Instant,
     from: [f32; 3],
     key: usize,
+    bounces: u32,
     segments: Vec<RaySegment>,
 }
 
@@ -406,15 +419,14 @@ static AIM: Mutex<Option<(Instant, Option<AimHit>)>> = Mutex::new(None);
 static LEVELS: Mutex<(f32, f32)> = Mutex::new((-96.0, -96.0));
 const AIM_REFRESH: Duration = Duration::from_millis(100);
 
-static EAL_CELLS: Mutex<Option<(usize, Arc<Vec<crate::eal::EalCell>>)>> = Mutex::new(None);
+static EAL_CELLS: Mutex<Option<(Weak<crate::eal::EalMap>, Arc<Vec<crate::eal::EalCell>>)>> = Mutex::new(None);
 
 /// The cells of the current .eal's tree, worked out once per file.
 fn eal_cells(map: &Arc<crate::eal::EalMap>) -> Arc<Vec<crate::eal::EalCell>> {
     let mut slot = EAL_CELLS.lock().unwrap_or_else(|error| error.into_inner());
-    let key = Arc::as_ptr(map) as usize;
-    if let Some((_, cells)) = slot.as_ref().filter(|(at, _)| *at == key) { return Arc::clone(cells); }
+    if let Some((_, cells)) = slot.as_ref().filter(|(at, _)| at.as_ptr() == Arc::as_ptr(map)) { return Arc::clone(cells); }
     let cells = Arc::new(map.cells_jka());
-    *slot = Some((key, Arc::clone(&cells)));
+    *slot = Some((Arc::downgrade(map), Arc::clone(&cells)));
     cells
 }
 
@@ -495,7 +507,7 @@ fn trace_rays(grid: &DebugGrid, mesh: &AcousticMesh, from: [f32; 3], bounces: u3
 /// Rays from `source` evenly round it, bounced off the walls as off a mirror,
 /// each hit losing what its material swallows (Steam Audio's absorption, the
 /// mean of its bands) and fading with the way travelled.
-fn trace_particles(grid: &DebugGrid, mesh: &AcousticMesh, from: [f32; 3], source: u8, gain: f32, listener: [f32; 3], out: &mut Vec<Particle>) {
+fn trace_particles(grid: &DebugGrid, mesh: &AcousticMesh, from: [f32; 3], source: u8, listener: [f32; 3], out: &mut Vec<Particle>) {
     for r in 0..PARTICLE_RAYS {
         let z = 1.0 - 2.0 * (r as f32 + 0.5) / PARTICLE_RAYS as f32;
         let ring = (1.0 - z * z).max(0.0).sqrt();
@@ -513,7 +525,7 @@ fn trace_particles(grid: &DebugGrid, mesh: &AcousticMesh, from: [f32; 3], source
             if material == 11 { break; } // the sky swallows it
             let absorption = crate::steam_audio::steam_material_absorption(material);
             carried *= 1.0 - (absorption[0] + absorption[1] + absorption[2]) / 3.0;
-            let energy = gain * carried * (PARTICLE_NEAR / travelled.max(PARTICLE_NEAR));
+            let energy = carried * (PARTICLE_NEAR / travelled.max(PARTICLE_NEAR));
             // Off the wall a little, toward the ears: is the way free?
             let lifted = along(hit, triangle.normal.map(|n| n * if dot(dir, triangle.normal) > 0.0 { -1.0 } else { 1.0 }), 1.0);
             let to_ear = sub(listener, lifted);
@@ -543,7 +555,7 @@ impl App {
         }
         let Some(grid) = debug_grid(mesh) else { return Vec::new() };
         let mut particles = Vec::with_capacity(sources.len() * PARTICLE_RAYS * 2);
-        for (index, &(source, gain)) in sources.iter().enumerate() { trace_particles(&grid, mesh, source, index as u8, gain, listener, &mut particles); }
+        for (index, &(source, _)) in sources.iter().enumerate() { trace_particles(&grid, mesh, source, index as u8, listener, &mut particles); }
         *cache = Some(ParticleCache { at: Instant::now(), key, sources: sources.iter().map(|s| s.0).collect(), listener, particles: particles.clone() });
         particles
     }
@@ -563,7 +575,6 @@ impl App {
             None => crate::steam_audio::raycast_acoustic_mesh(mesh, eye, forward, AIM_RANGE)?,
         };
         Some(AimHit {
-            point: along(eye, forward, distance),
             distance,
             material: mesh.materials.get(triangle).copied().unwrap_or(0),
             flags: mesh.acoustic_flags.get(triangle).copied().unwrap_or(0),
@@ -583,21 +594,21 @@ impl App {
     fn steam_audio_rays(&self, listener: [f32; 3]) -> Vec<RaySegment> {
         let Some(mesh) = self.steam_audio_acoustic_mesh.as_ref() else { return Vec::new() };
         let key = Arc::as_ptr(mesh) as usize;
+        let bounces = jka_audio::audio::steam_room::bounces().clamp(1, RAY_BOUNCES);
         let mut cache = RAYS.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(rays) = cache.as_ref() {
             let moved = (0..3).map(|i| (rays.from[i] - listener[i]).powi(2)).sum::<f32>() >= 1.0;
-            if rays.key == key && rays.at.elapsed() < RAY_REFRESH && !moved { return rays.segments.clone(); }
+            if rays.key == key && rays.bounces == bounces && rays.at.elapsed() < RAY_REFRESH && !moved { return rays.segments.clone(); }
         }
         let Some(grid) = debug_grid(mesh) else { return Vec::new() };
-        let bounces = jka_audio::audio::steam_room::bounces().clamp(1, RAY_BOUNCES);
         let segments = trace_rays(&grid, mesh, listener, bounces);
-        *cache = Some(RayCache { at: Instant::now(), from: listener, key, segments: segments.clone() });
+        *cache = Some(RayCache { at: Instant::now(), from: listener, key, bounces, segments: segments.clone() });
         segments
     }
 
-    /// `s_steamAudioTest <file> [aim|here] [volume] [once]`, `s_steamAudioTest clear`.
+    /// `spawnspeaker <file> [aim|here] [volume] [once]`, `spawnspeaker clear`.
     pub(in crate::app) fn steam_audio_test_command(&mut self, command: &str) {
-        const USAGE: &str = "^3usage:^7 s_steamAudioTest <file|\"path with spaces\"> [aim|here] [volume 0..1, default 1, or 0.6 under Steam Audio] [once]  |  s_steamAudioTest clear";
+        const USAGE: &str = "^3usage:^7 spawnspeaker <file|\"path with spaces\"> [aim|here] [volume 0..1, default 1, or 0.6 under Steam Audio] [once]  |  spawnspeaker clear";
         let rest = command.trim_start().split_once(char::is_whitespace).map_or("", |(_, rest)| rest).trim();
         let (file, options) = if let Some(quoted) = rest.strip_prefix('"') {
             match quoted.split_once('"') {
@@ -621,7 +632,9 @@ impl App {
         // Steam Audio levels a test speaker like a boombox (x2.5 under HRTF,
         // x1.75 panned), so it starts lower there to stay clear of clipping;
         // every other mode plays it on the stock path at full volume.
-        let mut volume = if self.steam_engine_active() { 0.6_f32 } else { 1.0 };
+        let impulse = file.eq_ignore_ascii_case("impulse");
+        if impulse { looping = false; }
+        let mut volume = if impulse { 0.5 } else if self.steam_engine_active() && !jka_audio::audio::steam_room::neutral_comparison() { 0.6_f32 } else { 1.0 };
         for word in options.split_whitespace() {
             match word.to_ascii_lowercase().as_str() {
                 "aim" => here = false,
@@ -642,30 +655,51 @@ impl App {
             let removed = self.game_session.as_mut()
                 .and_then(|session| session.sound_presenter.as_mut())
                 .map_or(0, |sound| sound.clear_steam_audio_tests());
-            self.push_console_line(format!("^3s_steamAudioTest:^7 removed {removed} test source(s)"));
+            self.push_console_line(format!("^3spawnspeaker:^7 removed {removed} test source(s)"));
             return;
         }
 
         let (eye, forward) = self.steam_audio_view_ray();
         let (origin, placement) = if here {
             (eye, "at the eye".to_owned())
-        } else if let Some(hit) = self.steam_audio_aim() {
-            let back = (hit.distance - TEST_WALL_OFFSET).max(0.0);
-            let (jka, steam) = crate::steam_audio::material_debug_names(hit.material, hit.flags);
-            (along(eye, forward, back), format!("{:.1} m ahead, off a {jka} ({steam}) wall", back / UNITS_PER_METER))
         } else {
-            // No acoustic mesh, or nothing under the crosshair.
-            (along(eye, forward, 256.0), "256 units ahead (no wall hit)".to_owned())
+            use jka_movement::{TraceQuery, TraceWorld};
+            const CONTENTS_SOLID: i32 = 1;
+            let Some(world) = self.map_collision.as_mut() else {
+                self.push_console_line("^3spawnspeaker:^7 aim needs a loaded collision world. Use here to place at the eye.".to_owned());
+                return;
+            };
+            let hit = world.trace(TraceQuery {
+                start: eye,
+                end: along(eye, forward, AIM_RANGE),
+                mins: [0.0; 3],
+                maxs: [0.0; 3],
+                pass_entity: -1,
+                mask: CONTENTS_SOLID,
+            });
+            if hit.start_solid != 0 || hit.all_solid != 0 || hit.fraction >= 1.0 {
+                self.push_console_line("^3spawnspeaker:^7 aim at a solid surface from open space, or use here to place at the eye.".to_owned());
+                return;
+            }
+            let distance = (hit.fraction * AIM_RANGE - TEST_WALL_OFFSET).max(0.0);
+            let point = along(eye, forward, distance);
+            if world.point_contents(point, -1) & CONTENTS_SOLID != 0 {
+                self.push_console_line("^3spawnspeaker:^7 the aimed placement is inside solid geometry.".to_owned());
+                return;
+            }
+            (point, format!("{:.1} m ahead, off the collision surface", distance / UNITS_PER_METER))
         };
 
         let Some(sound) = self.game_session.as_mut().and_then(|session| session.sound_presenter.as_mut()) else {
-            self.push_console_line("^3s_steamAudioTest:^7 no active game sound system".to_owned());
+            self.push_console_line("^3spawnspeaker:^7 no active game sound system".to_owned());
             return;
         };
         // A file on disk first (absolute or relative to the working directory),
         // else a game asset path through the VFS.
         let disk = std::path::Path::new(&file);
-        let decoded = if disk.is_file() {
+        let decoded = if impulse {
+            Ok(jka_audio::audio::RegisteredSound::acoustic_test_impulse())
+        } else if disk.is_file() {
             std::fs::read(disk)
                 .map_err(|error| format!("could not read {}: {error}", disk.display()))
                 .and_then(crate::audio::decode_test_sound)
@@ -677,14 +711,11 @@ impl App {
             Ok(registered) => {
                 sound.play_steam_audio_test(&format!("test: {label}"), registered, origin, volume, looping);
                 self.push_console_line(format!(
-                    "^3s_steamAudioTest:^7 {label} {} at ({:.0} {:.0} {:.0}), {placement}, volume {volume:.2}",
+                    "^3spawnspeaker:^7 {label} {} at ({:.0} {:.0} {:.0}), {placement}, volume {volume:.2}",
                     if looping { "looping" } else { "once" }, origin[0], origin[1], origin[2],
                 ));
-                if !self.steam_engine_active() {
-                    self.push_console_line("^3s_steamAudioTest:^7 Steam Audio is not this level's engine: this plays on the stock path".to_owned());
-                }
             }
-            Err(error) => self.push_console_line(format!("^3s_steamAudioTest:^7 {file}: {error}")),
+            Err(error) => self.push_console_line(format!("^3spawnspeaker:^7 {file}: {error}")),
         }
     }
 
@@ -725,6 +756,37 @@ impl App {
         let font = egui::FontId::monospace(11.0);
         let line_height = 13.0;
         let rgb = |c: [u8; 3], alpha: f32| egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], (alpha.clamp(0.0, 1.0) * 255.0) as u8);
+        if mask & (DEBUG_PROBES | DEBUG_PATHS) != 0 && self.audio.acoustic_data_eal {
+            if let Some(map) = sound.eal_map() {
+                let stroke = egui::Stroke::new(1.5, rgb(AUTHORED_FEATURE, 1.0));
+                let face_stroke = egui::Stroke::new(0.8, rgb(AUTHORED_FEATURE, 0.35));
+                for cell in eal_cells(map).iter() {
+                    for face in &cell.faces {
+                        let polygon = clip_to_box(&face.points, snapshot.listener, EAL_VIEW_RANGE);
+                        for (&from, &to) in polygon.iter().zip(polygon.iter().cycle().skip(1)) {
+                            line(from, to, face_stroke);
+                        }
+                    }
+                }
+                for aperture in &map.apertures {
+                    if eye.distance(render(aperture.a)).min(eye.distance(render(aperture.b))) <= EAL_VIEW_RANGE {
+                        line(aperture.a, aperture.b, stroke);
+                    }
+                }
+                for bounds in &map.diffraction_boxes {
+                    let center = std::array::from_fn(|i| (bounds.mins[i] + bounds.maxs[i]) * 0.5);
+                    if eye.distance(render(center)) > EAL_VIEW_RANGE { continue; }
+                    let corner = |k: usize| std::array::from_fn(|i| {
+                        if k & (1 << i) == 0 { bounds.mins[i] } else { bounds.maxs[i] }
+                    });
+                    for k in 0..8 {
+                        for bit in [1, 2, 4] {
+                            if k & bit == 0 { line(corner(k), corner(k | bit), stroke); }
+                        }
+                    }
+                }
+            }
+        }
         // Nothing to trace against: say so rather than draw nothing.
         if self.steam_audio_acoustic_mesh.is_none() {
             let why = if self.steam_audio_bake_progress.is_some() {
@@ -737,10 +799,16 @@ impl App {
 
         if mask & DEBUG_PROBES != 0 {
             if let Some(bake) = &self.steam_audio_bake {
-                let color = egui::Color32::from_rgb(90, 200, 255);
-                for &point in bake.probe_points.iter() {
+                let color = rgb(LISTENER_RETAINED, 0.85);
+                let first_guided = bake.probe_points.len().saturating_sub(bake.guided_probe_count);
+                for (index, &point) in bake.probe_points.iter().enumerate() {
                     if eye.distance(render(point)) > PROBE_DRAW_RANGE { continue; }
-                    if let Some(at) = project(point) { painter.circle_filled(at, 2.0, color); }
+                    if let Some(at) = project(point) {
+                        painter.circle_filled(at, 2.0, color);
+                        if index >= first_guided {
+                            painter.circle_stroke(at, 4.0, egui::Stroke::new(1.5, rgb(SOURCE_GUIDED, 1.0)));
+                        }
+                    }
                 }
             }
         }
@@ -753,23 +821,30 @@ impl App {
         if mask & DEBUG_PATHS != 0 {
             if let Some(room) = &snapshot.room {
                 for segment in &room.segments {
-                    let color = if segment.blocked { [255, 38, 26] } else { [51, 255, 77] };
-                    glow(segment.from, segment.to, color, 1.0, 3.0);
+                    let color = if segment.authored { SOURCE_GUIDED } else if segment.blocked { ROUTE_BLOCKED } else { ROUTE_DIRECT };
+                    glow(segment.from, segment.to, color, 0.85, 1.75);
                 }
             }
         }
 
-        if mask & DEBUG_RAYS != 0 && snapshot.room.is_some() {
+        // Host preview only: not the SDK's internal reflection rays.
+        if mask & DEBUG_RAYS != 0 {
             for segment in self.steam_audio_rays(snapshot.listener) {
-                let color = segment.material.map_or(OUT_OF_LEVEL, |m| MATERIAL_COLORS[usize::from(m.min(11))]);
+                let color = if steam_material_colors() {
+                    segment.material.map_or(LISTENER_ACCUMULATING, |m| MATERIAL_COLORS[usize::from(m.min(11))])
+                } else { LISTENER_LATEST };
                 let mut from = segment.from;
                 if segment.bounce == 0 {
                     let dir = sub(segment.to, segment.from);
                     let length = dot(dir, dir).sqrt();
                     if length > 1e-3 { from = along(segment.from, dir.map(|c| c / length), RAY_SKIP.min(length * 0.5)); }
                 }
-                // Each bounce fainter, as the sound gets weaker off every wall.
-                glow(from, segment.to, color, 0.95 / (1.0 + 0.6 * segment.bounce as f32), 2.0);
+                // Fade by bounce order for legibility, not measured acoustic energy.
+                let alpha = if segment.material.is_some() { 0.85 } else { 0.28 };
+                glow(from, segment.to, color, alpha / (1.0 + 0.6 * segment.bounce as f32), 1.25);
+                if segment.material.is_some() {
+                    if let Some(at) = project(segment.to) { painter.circle_filled(at, 2.0, rgb(color, alpha)); }
+                }
             }
         }
 
@@ -781,7 +856,7 @@ impl App {
             loudest.sort_by(|a, b| (b.flags & STEAM_AUDIO_DEBUG_TEST).cmp(&(a.flags & STEAM_AUDIO_DEBUG_TEST)).then(b.gain.total_cmp(&a.gain)));
             // Each sound at its own level, relative to the loudest of them.
             let top = loudest.iter().take(PARTICLE_SOURCES).map(|voice| voice.gain).fold(1e-6_f32, f32::max);
-            let sources: Vec<([f32; 3], f32)> = loudest.iter().take(PARTICLE_SOURCES).map(|voice| (voice.origin, (voice.gain / top).max(0.05))).collect();
+            let sources: Vec<([f32; 3], f32)> = loudest.iter().take(PARTICLE_SOURCES).map(|voice| (voice.origin, (voice.gain / top).clamp(0.0, 1.0))).collect();
             // What each plays right now: the dots follow the music.
             let signals: Vec<f32> = loudest.iter().take(PARTICLE_SOURCES).map(|voice| voice.signal).collect();
             let particles = self.steam_audio_particles(&sources, snapshot.listener);
@@ -789,17 +864,18 @@ impl App {
             for particle in &particles {
                 if eye.distance(render(particle.point)) > LABEL_RANGE { continue; }
                 let Some(at) = project(particle.point) else { continue };
-                // The level landing here in dB (0 = the sound up close), as
-                // heat; faint where the listener cannot see the spot.
-                let signal = signals.get(usize::from(particle.source)).copied().unwrap_or(0.0);
-                let db = 20.0 * (particle.energy * signal).max(1e-9).log10();
+                // Estimated incident level, relative to the loudest selected source.
+                // Apply live gains here, not in the position-keyed geometry cache.
+                let index = usize::from(particle.source);
+                let signal = signals.get(index).copied().unwrap_or(0.0);
+                let gain = sources.get(index).map_or(0.0, |s| s.1);
+                let db = 20.0 * (particle.energy * gain * signal).max(1e-9).log10();
                 let strength = ((db + PARTICLE_RANGE_DB) / PARTICLE_RANGE_DB).clamp(0.0, 1.0);
                 if strength <= 0.0 { continue; }
-                let color = heat(strength);
                 if particle.heard {
-                    painter.circle_filled(at, 1.2 + 3.8 * strength, rgb(color, 0.25 + 0.75 * strength));
+                    painter.circle_filled(at, 1.2 + 3.8 * strength, rgb(SOURCE_SEARCH, 0.25 + 0.75 * strength));
                 } else {
-                    painter.circle_filled(at, 1.0 + strength, rgb(color, 0.08 + 0.15 * strength));
+                    painter.circle_filled(at, 1.0 + strength, rgb(SOURCE_SEARCH, 0.12 + 0.25 * strength));
                 }
             }
             PARTICLE_STATS.with(|stats| stats.set((sources.len(), particles.len(), heard)));
@@ -810,24 +886,39 @@ impl App {
                 let test = voice.flags & STEAM_AUDIO_DEBUG_TEST != 0;
                 if voice.gain < LEAST_LABEL_GAIN && !test { continue; }
                 if eye.distance(render(voice.origin)) > LABEL_RANGE { continue; }
-                // Green: nothing in its way; red: all of it hidden; grey: no result yet.
+                // Lime: nothing in its way; red: all of it hidden; grey: no result yet.
                 let marker = voice.occlusion.map_or(egui::Color32::GRAY, |open| {
                     let open = open.clamp(0.0, 1.0);
-                    egui::Color32::from_rgb((215.0 * (1.0 - open)) as u8 + 40, (200.0 * open) as u8 + 40, 60)
+                    rgb(std::array::from_fn(|i| {
+                        let blocked = f32::from(ROUTE_BLOCKED[i]);
+                        let clear = f32::from(ROUTE_DIRECT[i]);
+                        (blocked * (1.0 - open) + clear * open).round() as u8
+                    }), 1.0)
                 });
-                // The straight way from the sound to the ears, through walls or not.
-                line(voice.origin, snapshot.listener, egui::Stroke::new(if test { 2.5 } else { 1.0 }, marker.gamma_multiply(0.8)));
-                // How the way round the corners arrives: from the listener toward
-                // the last corner, longer the more of it gets through.
-                if let Some((dir, eq)) = voice.path_arrival.filter(|_| voice.occlusion.is_some_and(|open| open < 0.99)) {
+                // Pink is a rendering bearing, not a claimed clear ray through the scene.
+                // Steam Audio can play the filtered main source AND a separate pathing field.
+                let spatial = voice.flags & STEAM_AUDIO_DEBUG_STEAM != 0 && voice.flags & STEAM_AUDIO_DEBUG_MERGED == 0;
+                let direct = voice.occlusion.map_or(1.0, |open| {
+                    let open = open.clamp(0.0, 1.0);
+                    open + (1.0 - open) * (voice.transmission.iter().sum::<f32>() / 3.0).clamp(0.0, 1.0)
+                });
+                let main = if spatial { PLAYBACK_MAIN } else { ROUTE_UNUSED };
+                line(voice.origin, snapshot.listener, egui::Stroke::new(if test { 2.5 } else { 1.25 }, rgb(main, 0.2 + 0.65 * direct)));
+                // This is an aggregate first-order SH bearing, not the position of a corner.
+                let pathing = spatial && jka_audio::audio::steam_room::paths()
+                    && snapshot.room.as_ref().is_some_and(|room| room.active && room.paths)
+                    && voice.flags & STEAM_AUDIO_DEBUG_DIRECT != 0
+                    && voice.flags & STEAM_AUDIO_DEBUG_PATHING != 0
+                    && voice.occlusion.is_some_and(|open| open < 0.99);
+                if let Some((dir, eq)) = voice.path_arrival.filter(|_| pathing) {
                     let level = ((eq[0] + eq[1] + eq[2]) / 3.0).clamp(0.0, 1.0);
                     let length = 48.0 + 160.0 * level.sqrt();
                     let tip = along(snapshot.listener, dir, length);
-                    let cyan = egui::Color32::from_rgb(64, 224, 255);
-                    line(snapshot.listener, tip, egui::Stroke::new(3.0, cyan));
+                    let pink = rgb(PLAYBACK_MAIN, 1.0);
+                    glow(snapshot.listener, tip, PLAYBACK_MAIN, 0.95, 3.0);
                     if let Some(at) = project(tip) {
                         super::egui_theme::glow_text(&painter, at, egui::Align2::CENTER_BOTTOM,
-                            &format!("round the corner {:.0}/{:.0}/{:.0}%", eq[0] * 100.0, eq[1] * 100.0, eq[2] * 100.0), font.clone(), cyan);
+                            &format!("pathing bearing | EQ L/M/H {:.0}/{:.0}/{:.0}%", eq[0] * 100.0, eq[1] * 100.0, eq[2] * 100.0), font.clone(), pink);
                     }
                 }
                 let Some(at) = project(voice.origin) else { continue };
@@ -839,27 +930,25 @@ impl App {
                 let distance = voice.origin.iter().zip(snapshot.listener).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
                 let walls = match voice.occlusion {
                     Some(open) => format!(
-                        "walls let {:.0}%  through {:.0}/{:.0}/{:.0}%",
+                        "visibility {:.0}% | transmission L/M/H {:.0}/{:.0}/{:.0}%",
                         open * 100.0, voice.transmission[0] * 100.0,
                         voice.transmission[1] * 100.0, voice.transmission[2] * 100.0,
                     ),
-                    None => "walls: no result yet".to_owned(),
+                    None => "occlusion/transmission: no result yet".to_owned(),
                 };
                 let mut route = Vec::new();
                 let warn = if voice.flags & STEAM_AUDIO_DEBUG_STEAM == 0 {
-                    route.push("NO STEAM VOICE: stock mixer, through walls");
+                    route.push("stock mixer: no Steam processing");
                     true
                 } else if voice.flags & STEAM_AUDIO_DEBUG_MERGED != 0 {
-                    route.push("merged loop: no single place, no walls");
+                    route.push("merged loop: no single acoustic origin");
                     true
                 } else {
                     route.push(if voice.flags & STEAM_AUDIO_DEBUG_HRTF != 0 { "HRTF" } else { "panned" });
                     if voice.flags & STEAM_AUDIO_DEBUG_DIRECT != 0 {
                         route.push(if voice.flags & STEAM_AUDIO_DEBUG_OWN != 0 { "own echo" } else { "room echo" });
                     }
-                    if voice.flags & STEAM_AUDIO_DEBUG_PATHING != 0 && voice.occlusion.is_some_and(|open| open < 0.99) {
-                        route.push("around corners");
-                    }
+                    if pathing { route.push("pathing result"); }
                     false
                 };
                 if voice.flags & STEAM_AUDIO_DEBUG_LOOP != 0 { route.push("loop"); }
@@ -869,8 +958,7 @@ impl App {
                     format!("{:.1} m  vol {:.0}%  {walls}", distance / UNITS_PER_METER, voice.gain * 100.0),
                     route.join(", "),
                 ];
-                let color = if test { egui::Color32::from_rgb(255, 225, 80) } else if warn { egui::Color32::from_rgb(255, 110, 80) }
-                    else if voice.flags & STEAM_AUDIO_DEBUG_OWN != 0 { egui::Color32::from_rgb(255, 230, 77) } else { egui::Color32::WHITE };
+                let color = if warn { egui::Color32::from_rgb(255, 225, 80) } else { egui::Color32::WHITE };
                 let mut y = at.y - 8.0 - line_height * lines.len() as f32;
                 for text in &lines {
                     super::egui_theme::glow_text(&painter, egui::pos2(at.x, y), egui::Align2::CENTER_TOP, text, font.clone(), color);
@@ -881,16 +969,29 @@ impl App {
 
         if mask & DEBUG_PANEL != 0 {
             let aim = self.steam_audio_aim_cached();
-            if let Some(hit) = &aim {
-                if let Some(at) = project(hit.point) {
-                    let steam = crate::steam_audio::steam_material_index(hit.material, hit.flags);
-                    painter.circle_stroke(at, 6.0, egui::Stroke::new(2.0, rgb(MATERIAL_COLORS[usize::from(steam.min(11))], 1.0)));
-                }
-            }
             let white = egui::Color32::WHITE;
             let yellow = egui::Color32::from_rgb(255, 225, 80);
             let red = egui::Color32::from_rgb(255, 110, 80);
             let mut lines: Vec<(String, egui::Color32)> = Vec::new();
+            lines.push(("Steam Audio | SDK results vs host geometry previews".to_owned(), white));
+            if mask & DEBUG_LABELS != 0 {
+                lines.push(("2 Playback: pink main bearing / thick pink aggregate pathing bearing (not ray paths)".to_owned(), rgb(PLAYBACK_MAIN, 1.0)));
+                lines.push(("  Source marker: lime visible, red occluded, gray no result; transmission is separate".to_owned(), white));
+            }
+            if mask & DEBUG_PATHS != 0 {
+                lines.push(("4 SDK probe visibility tests: lime clear / red blocked. Yellow: validated EAL routes.".to_owned(), rgb(ROUTE_DIRECT, 1.0)));
+            }
+            if mask & DEBUG_RAYS != 0 {
+                lines.push((format!("8 Host listener preview: {} rays, up to {} bounces, {} (not SDK rays)", RAY_COUNT,
+                    jka_audio::audio::steam_room::bounces().clamp(1, RAY_BOUNCES),
+                    if steam_material_colors() { "material colors" } else { "violet" }), rgb(LISTENER_LATEST, 1.0)));
+            }
+            if mask & DEBUG_PROBES != 0 {
+                lines.push(("32 Baked probes: dark violet points. Yellow rings: EAL-guided probes.".to_owned(), rgb(LISTENER_RETAINED, 1.0)));
+            }
+            if mask & (DEBUG_RAYS | DEBUG_PARTICLES) != 0 {
+                lines.push(("Host previews use static mesh only; not live SDK simulation or moving brush geometry".to_owned(), yellow));
+            }
             match &info {
                 Some(info) if info.steam_audio_enabled => {
                     lines.push((format!(
@@ -920,11 +1021,13 @@ impl App {
             match &snapshot.room {
                 Some(room) if room.active => {
                     lines.push((format!(
-                        "reflections {}: {} rays, {} bounces, pass {:.1} ms, {} passes, {} thread(s)",
+                        "SDK reflections {}: {} rays, {} bounces, pass {:.1} ms, {} passes, {} thread(s)",
                         if room.reflections { "on" } else { "OFF" }, room.rays, room.bounces, room.pass_ms, room.passes, room.threads,
                     ), if room.reflections { white } else { yellow }));
-                    lines.push((format!("echoes of their own: {}/{} slots (s_steamAudioSources)", room.slots_used, room.slots), white));
-                    if room.reflections {
+                    lines.push((format!("Per-source reflection slots: {}/{} (s_steamAudioSources)", room.slots_used, room.slots), white));
+                    if let Some([low, mid, high]) = room.authored_rt60 {
+                        lines.push((format!("EAL room RT60: {low:.2}/{mid:.2}/{high:.2} s (parametric)"), white));
+                    } else if room.reflections {
                         if room.echo && room.echo_state == 2 {
                             lines.push((format!("echo: precalculated (s_steamAudioEcho 1), looked up at {} probes", room.echo_probes), white));
                         } else {
@@ -946,6 +1049,8 @@ impl App {
                     if room.dsp_errors > 0 {
                         lines.push((format!("DSP errors on the audio thread: {}", room.dsp_errors), red));
                     }
+                    let guided_probes = self.steam_audio_bake.as_ref().map_or(0, |bake| bake.guided_probe_count);
+                    lines.push((format!("EAL routes: {} | EAL-guided baked probes: {guided_probes}", room.authored_paths), white));
                     if room.probes == 0 {
                         let why = match (self.steam_audio_bake_progress, &self.steam_audio_bake_error) {
                             (Some(progress), _) => format!("paths: waiting for the bake ({:.0}%)", progress * 100.0),
@@ -973,7 +1078,8 @@ impl App {
             lines.push((format!("doors and other brush models: {} in the scene, {} placed by the game this frame", snapshot.movers_total, snapshot.movers_placed), white));
             if mask & DEBUG_PARTICLES != 0 {
                 let (sources, hits, heard) = PARTICLE_STATS.with(std::cell::Cell::get);
-                lines.push((format!("sound particles: {sources} sounds x {PARTICLE_RAYS} rays x {PARTICLE_BOUNCES} bounces, {hits} hits, {heard} heard from here; level landing: white 0 dB, yellow -13, orange -27, red -40, faint = not in your view"), white));
+                lines.push((format!("64 Host source preview: {sources} sources x {PARTICLE_RAYS} rays, up to {PARTICLE_BOUNCES} bounces; {hits} hits, {heard} listener-visible"), rgb(SOURCE_SEARCH, 1.0)));
+                lines.push(("  Blue preview dots: estimated incident energy (size/brightness); bright = listener-visible, dim = blocked".to_owned(), rgb(SOURCE_SEARCH, 1.0)));
             }
             let merged = snapshot.voices.iter().filter(|v| v.flags & STEAM_AUDIO_DEBUG_MERGED != 0).count();
             let stock = snapshot.voices.iter().filter(|v| v.flags & STEAM_AUDIO_DEBUG_STEAM == 0).count();
@@ -1005,7 +1111,7 @@ impl App {
                 if let Some(db) = room.direct_db { levels.0 += (db - levels.0) * LEVEL_SMOOTH; }
                 if let Some(db) = room.reverb_db { levels.1 += (db - levels.1) * LEVEL_SMOOTH; }
                 for (label, db, color, extra) in [
-                    ("direct", levels.0, egui::Color32::from_rgb(77, 255, 102), String::new()),
+                    ("direct", levels.0, rgb(PLAYBACK_MAIN, 1.0), String::new()),
                     ("reverb", levels.1, egui::Color32::from_rgb(102, 153, 255), format!("(s_steamAudioReverb {:.2})", room.reverb_gain)),
                 ] {
                     super::egui_theme::glow_text(&painter, egui::pos2(8.0, y), egui::Align2::LEFT_TOP, &format!("{label} {db:4.0} dB"), font.clone(), white);
@@ -1019,20 +1125,19 @@ impl App {
                     y += line_height;
                 }
             }
-            // What the colours of the rays are.
-            y += 4.0;
-            for (i, name) in crate::steam_audio::STEAM_MATERIAL_NAMES.iter().enumerate() {
-                let at = egui::pos2(8.0 + (i % 4) as f32 * 72.0, y + (i / 4) as f32 * line_height);
-                super::egui_theme::glow_text(&painter, at, egui::Align2::LEFT_TOP, name, font.clone(), rgb(MATERIAL_COLORS[i], 1.0));
+            if steam_material_colors() {
+                y += 4.0;
+                for (i, name) in crate::steam_audio::STEAM_MATERIAL_NAMES.iter().enumerate() {
+                    let at = egui::pos2(8.0 + (i % 4) as f32 * 72.0, y + (i / 4) as f32 * line_height);
+                    super::egui_theme::glow_text(&painter, at, egui::Align2::LEFT_TOP, name, font.clone(), rgb(MATERIAL_COLORS[i], 1.0));
+                }
             }
         }
     }
 }
 
 impl App {
-    /// `s_positionalAudioDebug` when EAL, Echofield or no engine owns the
-    /// level: each sound and whether the reverb has it, the Echofield
-    /// soundscape, and a panel of the worker and the zone.
+    /// Shared positional debug overlay for EAX, EchoField, Vercidium, and Vanilla.
     fn egui_echofield_debug(&self, ui: &mut egui::Ui, mask: u8, (width, height): (u32, u32), snapshot: &AudioDebugSnapshot, info: Option<&AudioInfo>) {
         let pixels_per_point = ui.ctx().pixels_per_point().max(0.001);
         let painter = ui.painter().clone();
@@ -1059,16 +1164,23 @@ impl App {
         let yellow = egui::Color32::from_rgb(255, 225, 80);
         let red = egui::Color32::from_rgb(255, 110, 80);
         let cyan = egui::Color32::from_rgb(64, 224, 255);
-        let green = egui::Color32::from_rgb(120, 230, 120);
+        let soundscape_color = rgb_color(SOURCE_SEARCH);
         let rgb = |c: [u8; 3], alpha: f32| egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], (alpha.clamp(0.0, 1.0) * 255.0) as u8);
-        let reverb_engine = matches!(snapshot.engine, AudioDebugEngine::Eal | AudioDebugEngine::Echofield);
+        let reverb_engine = matches!(snapshot.engine, AudioDebugEngine::Eal | AudioDebugEngine::Echofield | AudioDebugEngine::Vercidium);
         let short = |name: &str| name.rsplit('/').take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("/");
-        let eal_map = (snapshot.engine == AudioDebugEngine::Eal)
+        // The presenter retains the parsed map even when EAL is disabled. Gate
+        // authored geometry on the data-source switch AND the running consumer.
+        let eal_map = (self.audio.acoustic_data_eal && reverb_engine)
             .then(|| self.game_session.as_ref().and_then(|session| session.sound_presenter.as_ref()).and_then(|sound| sound.eal_map()))
             .flatten();
+        // Vercidium uses the authored listener room and its own obstruction filters.
+        let show_eal_obstructions = snapshot.engine != AudioDebugEngine::Vercidium;
 
         let native = snapshot.eal.as_deref();
         let echo = snapshot.echo.as_deref().filter(|_| snapshot.engine == AudioDebugEngine::Echofield);
+        let vercidium = (snapshot.engine == AudioDebugEngine::Vercidium)
+            .then(jka_audio::eal_worker::vercidium_debug)
+            .flatten();
         let now = ui.input(|input| input.time);
         // -60..0 dB as 0..1.
         let norm = |amp: f32| ((20.0 * amp.max(1e-6).log10() + 60.0) / 60.0).clamp(0.0, 1.0);
@@ -1112,7 +1224,7 @@ impl App {
                 let cells = eal_cells(map);
                 let here = map.environment_at_jka(snapshot.listener);
                 let (here_zone, here_cell) = (here.map(|zone| zone.environment), here.map(|zone| zone.zone_index));
-                let live = native.filter(|eal| eal.echo_mode == 0);
+                let live = native.filter(|eal| snapshot.engine == AudioDebugEngine::Eal && eal.echo_mode == 0);
                 let ringing = |preset: i32| live.and_then(|eal| eal.rooms.iter().position(|room| room.active != 0 && room.environment == preset))
                     .map_or(0.0, |slot| norm(room_level[slot]));
                 let center = snapshot.listener;
@@ -1164,13 +1276,17 @@ impl App {
                     let name = if zone < -1 { "no zone".to_owned() } else {
                         format!("zone {zone}: {}", map.preset_by_id(preset).map_or("?", |preset| preset.name.as_str()))
                     };
-                    let table = if Some(zone) == here_zone { " (you are here)".to_owned() } else {
+                    let table = if Some(zone) == here_zone {
+                        " (you are here)".to_owned()
+                    } else if show_eal_obstructions {
                         match here_zone.and_then(|from| map.obstacle_between(from, zone)) {
-                            Some((_, obstacle)) if obstacle.level_mb != 0 => format!(" - heard from your zone {} {:+.1} dB",
+                            Some((_, obstacle)) if obstacle.level_mb != 0 => format!(" - authored table: {} {:+.1} dB",
                                 if obstacle.obstructs { "obstructed" } else { "occluded" }, mb_db(obstacle.level_mb)),
-                            Some(_) => " - heard from your zone: nothing in the way".to_owned(),
+                            Some(_) => " - authored table: no obstruction".to_owned(),
                             None => String::new(),
                         }
+                    } else {
+                        String::new()
                     };
                     let color = if zone < -1 { rgb_color([150, 150, 150]) } else { rgb_color(zone_rgb(i64::from(preset))) };
                     super::egui_theme::glow_text(&painter, at, egui::Align2::CENTER_CENTER, &format!("{name}{table}"), font.clone(), color);
@@ -1180,7 +1296,7 @@ impl App {
                     let middle: [f32; 3] = std::array::from_fn(|i| (lo[i] + hi[i]) * 0.5);
                     let alpha = fade(middle);
                     if alpha <= 0.0 { continue; }
-                    let color = egui::Color32::from_rgb(255, 80, 230);
+                    let color = rgb_color(AUTHORED_FEATURE);
                     let stroke = egui::Stroke::new(1.5, color.gamma_multiply(0.3 + 0.7 * alpha));
                     let corner = |k: usize| [if k & 1 == 0 { lo[0] } else { hi[0] }, if k & 2 == 0 { lo[1] } else { hi[1] }, if k & 4 == 0 { lo[2] } else { hi[2] }];
                     for k in 0..8 {
@@ -1198,35 +1314,38 @@ impl App {
         let preset_name = |environment: i32| -> String {
             eal_map.and_then(|map| map.preset_by_id(environment)).map_or_else(|| format!("preset {environment}"), |preset| preset.name.clone())
         };
-        // What EalMan works with between zones: the openings (apertures)
-        // authored in the .eal, lit where a neighbouring room's reverb is
-        // panned from right now, and an arrow from the ears to each of them.
+        // Authored apertures come from the shared map, not the EAX worker's
+        // bounded debug result. Live panning is an EAX-only annotation.
         if mask & DEBUG_PATHS != 0 {
-            if let Some(eal) = native.filter(|eal| eal.echo_mode == 0) {
-                for opening in eal.apertures() {
+            if let Some(map) = eal_map {
+                let live = native.filter(|eal| snapshot.engine == AudioDebugEngine::Eal && eal.echo_mode == 0);
+                for opening in &map.apertures {
                     let middle: [f32; 3] = std::array::from_fn(|i| (opening.a[i] + opening.b[i]) * 0.5);
                     if eye.distance(render(middle)) > LABEL_RANGE { continue; }
-                    let lit_slot = eal.rooms.iter().position(|room| room.active != 0 && room.has_aperture != 0
-                        && (0..3).map(|i| (room.aperture[i] - middle[i]).powi(2)).sum::<f32>() < 1.0);
-                    let lit = lit_slot.is_some();
+                    let lit_slot = live.and_then(|eal| eal.rooms.iter().position(|room| room.active != 0 && room.has_aperture != 0
+                        && room.environment == opening.preset
+                        && (0..3).map(|i| (room.aperture[i] - middle[i]).powi(2)).sum::<f32>() < 1.0));
                     let level = lit_slot.map_or(0.0, |slot| norm(room_level[slot]));
-                    let color = rgb_color(zone_rgb(i64::from(opening.environment)));
-                    line(opening.a, opening.b, egui::Stroke::new(if lit { 3.0 + 9.0 * level } else { 2.5 }, color.gamma_multiply(if lit { 0.45 + 0.55 * level } else { 0.55 })));
-                    if let Some(slot) = lit_slot {
-                        // That room's reverb reaches the ears through here.
-                        pulses(&[middle, snapshot.listener], room_level[slot], color);
-                    }
+                    let color = rgb_color(AUTHORED_FEATURE);
+                    line(opening.a, opening.b, egui::Stroke::new(2.5, color));
                     for end in [opening.a, opening.b] {
-                        line(end, [end[0], end[1], end[2] + 48.0], egui::Stroke::new(1.5, color.gamma_multiply(0.6)));
+                        line(end, [end[0], end[1], end[2] + 48.0], egui::Stroke::new(1.5, color.gamma_multiply(0.7)));
+                    }
+                    if let Some(slot) = lit_slot {
+                        let live_color = rgb_color(zone_rgb(i64::from(opening.preset)));
+                        line(opening.a, opening.b, egui::Stroke::new(3.0 + 9.0 * level, live_color.gamma_multiply(0.45 + 0.55 * level)));
+                        pulses(&[middle, snapshot.listener], room_level[slot], live_color);
                     }
                     if let Some(at) = project(middle) {
-                        let text = format!("opening into {}{}", preset_name(opening.environment), if lit { " (its reverb is heard from here)" } else { "" });
+                        let text = format!("EAL aperture into {}{}", preset_name(opening.preset), if lit_slot.is_some() { " (EAX reverb panned here)" } else { "" });
                         super::egui_theme::glow_text(&painter, at + egui::vec2(0.0, -4.0), egui::Align2::CENTER_BOTTOM, &text, font.clone(), color);
                     }
                 }
-                for room in eal.rooms.iter().filter(|room| room.active != 0 && room.has_aperture != 0 && room.primary == 0) {
-                    let color = rgb_color(zone_rgb(i64::from(room.environment)));
-                    line(snapshot.listener, room.aperture, egui::Stroke::new(1.5, color.gamma_multiply(0.5)));
+                if let Some(eal) = live {
+                    for room in eal.rooms.iter().filter(|room| room.active != 0 && room.has_aperture != 0 && room.primary == 0) {
+                        let color = rgb_color(zone_rgb(i64::from(room.environment)));
+                        line(snapshot.listener, room.aperture, egui::Stroke::new(1.5, color.gamma_multiply(0.5)));
+                    }
                 }
             }
             // The reverb of the room the listener is in, ringing round him:
@@ -1255,38 +1374,88 @@ impl App {
             }
         }
 
-        // Echofield's room profile: rays from the listener (traced a few per
-        // tick round the full sphere), bounce by bounce, each wall it meets
-        // in the colour of its material and as bright as what is left of it.
-        if mask & DEBUG_RAYS != 0 {
-            if let Some(echo) = echo {
-                // The walls the room's reverb comes from light with it.
-                let ringing = norm(room_level.iter().copied().fold(0.0, f32::max));
-                let mut from = echo.listener;
-                for tap in &echo.taps {
-                    if tap.order <= 1 { from = echo.listener; }
-                    let (_, color) = echo_material(tap.material);
-                    let strength = tap.energy.clamp(0.0, 1.0).sqrt() * (0.2 + 0.8 * ringing);
+        // Draw the recorded origins, not the camera's current position. EAP
+        // samples accumulate over worker ticks and can span listener motion.
+        if let Some(echo) = echo {
+            let materials = eap_material_colors();
+            let draw_probe = |probe: &jka_audio::EchoDebugProbe, layer_color: [u8; 3], alpha: f32, width: f32| {
+                let mut from = probe.origin;
+                for tap in &probe.hits {
+                    let color = if materials { echo_material(tap.material).1 } else { layer_color };
+                    let strength = tap.energy.clamp(0., 1.).sqrt();
                     let mut start = from;
-                    if tap.order <= 1 {
-                        // Skip the stretch in front of the camera.
+                    if tap.order == 1 {
                         let d = sub(tap.position, from);
                         let length = dot(d, d).sqrt();
                         if length > 1e-3 { start = along(from, d.map(|c| c / length), RAY_SKIP.min(length * 0.5)); }
                     }
-                    line(start, tap.position, egui::Stroke::new(1.5, rgb(color, 0.15 + 0.6 * strength)));
-                    if eye.distance(render(tap.position)) <= LABEL_RANGE {
-                        if let Some(at) = project(tap.position) {
-                            painter.circle_filled(at, 1.5 + 3.0 * strength, rgb(color, 0.3 + 0.7 * strength));
-                        }
-                    }
+                    line(start, tap.position, egui::Stroke::new(width, rgb(color, alpha * (0.5 + 0.5 * strength))));
+                    if let Some(at) = project(tap.position) { painter.circle_filled(at, 1.5 + 2.0 * strength, rgb(color, alpha)); }
                     from = tap.position;
                 }
+                if let Some(end) = probe.escaped_to {
+                    // An escape has no material; retain the profiling layer's colour.
+                    line(from, end, egui::Stroke::new(width * 0.7, rgb(layer_color, alpha * 0.45)));
+                }
+            };
+            let show_batch = mask & DEBUG_RAYS != 0;
+            // The last batch is already part of one of these two buffers, even
+            // on the tick that completes a scan. Give each probe exactly one
+            // visual layer when both debug bits are enabled.
+            let older = |probe: &&jka_audio::EchoDebugProbe| !show_batch || probe.tick != echo.last_probe_tick;
+            if mask & DEBUG_PROBES != 0 {
+                for probe in echo.completed_probes.iter().filter(older) { draw_probe(probe, LISTENER_RETAINED, 0.65, 1.25); }
+                for probe in echo.accumulating_probes.iter().filter(older) { draw_probe(probe, LISTENER_ACCUMULATING, 0.85, 1.5); }
+            }
+            if show_batch {
+                for probe in echo.completed_probes.iter().chain(&echo.accumulating_probes)
+                    .filter(|p| p.tick == echo.last_probe_tick) { draw_probe(probe, LISTENER_LATEST, 1.0, 2.0); }
             }
         }
         if mask & DEBUG_PATHS != 0 {
+            if let Some(echo) = echo {
+                for voice in &echo.voices {
+                    // Actual source ray chains, independent of the OpenAL voice budget.
+                    for ray in voice.rays.iter() {
+                        let Some(&origin) = ray.points.first() else { continue };
+                        if eye.distance(render(origin)) > LABEL_RANGE { continue; }
+                        let color = if ray.guided { SOURCE_GUIDED } else { SOURCE_SEARCH };
+                        for (i, pair) in ray.points.windows(2).enumerate() {
+                            let alpha = if ray.escaped && i + 2 == ray.points.len() { 0.15 } else { 0.35 };
+                            line(pair[0], pair[1], egui::Stroke::new(1.0, rgb(color, alpha)));
+                        }
+                    }
+                    let peak = voice.contributions.first().map_or(1.0, |path| path.weight).max(1e-12);
+                    // Each chain ends at the listener position used by the solver.
+                    for path in voice.contributions.iter().rev() {
+                        let Some(&origin) = path.route.first() else { continue };
+                        if eye.distance(render(origin)) > LABEL_RANGE { continue; }
+                        let strength = (path.weight / peak).sqrt().clamp(0.0, 1.0) as f32;
+                        let base = if path.contributes_direction { ROUTE_DIRECT } else { ROUTE_UNUSED };
+                        let color = if path.is_direct { rgb(ROUTE_DIRECT, 1.0) } else { rgb(base, 1.0).gamma_multiply(0.18 + 0.82 * strength) };
+                        let stroke = egui::Stroke::new(0.6 + 1.8 * strength, color);
+                        for pair in path.route.windows(2) {
+                            line(pair[0], pair[1], stroke);
+                        }
+                        for &point in path.route.iter().skip(1).take(path.route.len().saturating_sub(2)) {
+                            if let Some(at) = project(point) { painter.circle_filled(at, 1.0 + 2.0 * strength, color); }
+                        }
+                        if path.selected_route && path.route.len() >= 3 {
+                            if let Some(at) = project(path.route[path.route.len() - 2]) {
+                                let metres = path.weight.sqrt().recip();
+                                let relative = 100.0 * path.weight / peak;
+                                super::egui_theme::glow_text(&painter, at, egui::Align2::LEFT_BOTTOM,
+                                    &format!("{metres:.1} m | {relative:.0}% of strongest"), font.clone(), color);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // The open-sky estimate belongs to the listener profiler, not the source rays.
+        if mask & (DEBUG_RAYS | DEBUG_PROBES) != 0 {
             if let Some(echo) = echo.filter(|echo| echo.wind_exposure > 0.0) {
-                let sky = egui::Color32::from_rgb(140, 220, 255);
+                let sky = rgb(LISTENER_ACCUMULATING, 1.0);
                 let tip = along(echo.listener, echo.open_sky, 160.0);
                 line(echo.listener, tip, egui::Stroke::new(3.0, sky.gamma_multiply(0.85)));
                 if let Some(at) = project(tip) {
@@ -1295,7 +1464,52 @@ impl App {
             }
         }
 
+        // Vercidium's independent preview scan supplies only hit positions
+        // and normals. These marks are not the actual propagation paths.
+        if let Some(debug) = vercidium.as_deref() {
+            let draw_hits = |hits: &[([f32; 3], [f32; 3])], color: [u8; 3], alpha: f32, width: f32| {
+                let color = rgb(color, alpha);
+                for &(point, normal) in hits {
+                    if !debug.contains_bounce(point) || !(0.99..=1.01).contains(&dot(normal, normal)) { continue; }
+                    if eye.distance(render(point)) > LABEL_RANGE { continue; }
+                    line(point, along(point, normal, 8.0), egui::Stroke::new(width, color));
+                    if let Some(at) = project(point) { painter.circle_filled(at, 1.0 + width, color); }
+                }
+            };
+            if mask & DEBUG_PROBES != 0 {
+                draw_hits(&debug.listener.history_bounces, LISTENER_RETAINED, 0.65, 1.0);
+                if mask & DEBUG_RAYS == 0 { draw_hits(&debug.listener.bounces, LISTENER_ACCUMULATING, 0.85, 1.5); }
+            }
+            if mask & DEBUG_RAYS != 0 {
+                draw_hits(&debug.listener.bounces, LISTENER_LATEST, 1.0, 2.0);
+            }
+            if mask & DEBUG_PATHS != 0 {
+                for emitter in &debug.sources {
+                    if eye.distance(render(emitter.origin)) > LABEL_RANGE { continue; }
+                    draw_hits(&emitter.history_bounces, SOURCE_SEARCH, 0.55, 1.0);
+                    // Bright raw source preview hits, not accepted or weighted paths.
+                    draw_hits(&emitter.bounces, SOURCE_SEARCH, 1.0, 2.0);
+                }
+            }
+            if mask & DEBUG_LABELS != 0 {
+                // SDK position error is a diagnostic, not a playback direction.
+                for emitter in std::iter::once(&debug.listener).chain(debug.sources.iter()) {
+                    let off = sub(emitter.sdk_origin, emitter.origin);
+                    if dot(off, off) <= 4.0 && emitter.within_world { continue; }
+                    let color = if emitter.within_world { yellow } else { red };
+                    line(emitter.origin, emitter.sdk_origin, egui::Stroke::new(1.5, color));
+                    if let Some(at) = project(emitter.sdk_origin) {
+                        let stroke = egui::Stroke::new(2.0, color);
+                        painter.line_segment([at + egui::vec2(-5.0, -5.0), at + egui::vec2(5.0, 5.0)], stroke);
+                        painter.line_segment([at + egui::vec2(-5.0, 5.0), at + egui::vec2(5.0, -5.0)], stroke);
+                    }
+                }
+            }
+        }
+
         if mask & DEBUG_LABELS != 0 {
+            let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32 / pixels_per_point, height as f32 / pixels_per_point));
+            let mut offscreen_label_y = viewport.top() + 24.0;
             for (voice_index, voice) in snapshot.voices.iter().enumerate() {
                 let test = voice.flags & STEAM_AUDIO_DEBUG_TEST != 0;
                 let looping = voice.flags & STEAM_AUDIO_DEBUG_LOOP != 0;
@@ -1303,14 +1517,16 @@ impl App {
                 if eye.distance(render(voice.origin)) > LABEL_RANGE { continue; }
                 // What the native scene did with it in its latest block.
                 let result = native.and_then(|eal| eal.voices.iter().find(|result| result.id != 0 && result.id == voice.eal_id));
+                let traced = echo.and_then(|echo| echo.voices.iter().find(|traced| traced.id != 0 && traced.id == voice.eal_id));
                 // Cyan: OpenAL Soft renders it with the reverb; yellow: its
                 // source is still pre-rolling (dry); red: the reverb has no
                 // source for it; white: no reverb engine, OpenJK panning.
                 let (marker, route) = match voice.eal_source {
-                    Some(true) => (cyan, "EAL source, reverb"),
-                    Some(false) => (yellow, "EAL source pre-rolling: dry"),
+                    Some(true) if snapshot.engine == AudioDebugEngine::Vercidium => (rgb_color(PLAYBACK_MAIN), "OpenAL playback at source; filtered + reverb"),
+                    Some(true) => (cyan, "OpenAL source, reverb"),
+                    Some(false) => (yellow, "OpenAL source pre-rolling: dry"),
                     None if reverb_engine && looping => (red, "merged loop: dry, no reverb"),
-                    None if reverb_engine => (red, "no EAL source free: dry"),
+                    None if reverb_engine => (red, "no OpenAL source free: dry"),
                     None => (white, "panned (OpenJK mixer)"),
                 };
                 // What it plays right now (-60..0 dB): the line and a ring
@@ -1321,29 +1537,100 @@ impl App {
                 // path, obstruction and occlusion together, -30..0 dB).
                 let taken = result.map_or(0.0, |result| mb_db(result.direct_mb.min(0) + result.obstruction_mb + result.occlusion_mb));
                 let open = ((taken + 30.0) / 30.0).clamp(0.15, 1.0);
-                line(voice.origin, snapshot.listener, egui::Stroke::new((if test { 2.5 } else { 1.0 }) + 3.0 * live, marker.gamma_multiply((0.35 + 0.55 * live) * open)));
-                // What actually reaches the ears straight (or via the corner
-                // the engine reroutes it through) runs to them as pulses.
-                let traced = echo.and_then(|echo| echo.voices.iter().find(|traced| traced.id != 0 && traced.id == voice.eal_id));
-                let via = result.filter(|result| result.diffracted != 0).map(|result| result.virtual_position)
-                    .or_else(|| traced.and_then(|traced| traced.heard_from));
-                let heard_level = heard.get(voice_index).copied().unwrap_or(0.0);
-                match via {
-                    Some(corner) => pulses(&[voice.origin, corner, snapshot.listener], heard_level, egui::Color32::from_rgb(255, 80, 230)),
-                    None => pulses(&[voice.origin, snapshot.listener], heard_level, marker),
+                if snapshot.engine != AudioDebugEngine::Vercidium {
+                    let via = result.filter(|result| result.diffracted != 0).map(|result| result.virtual_position)
+                        .or_else(|| traced.and_then(|traced| traced.heard_from));
+                    // A straight origin-to-listener line is only the playback
+                    // bearing when an active OpenAL source has no redirection.
+                    let bearing = if voice.eal_source == Some(true) && result.is_some() && via.is_none() {
+                        rgb_color(PLAYBACK_MAIN)
+                    } else {
+                        rgb_color(ROUTE_UNUSED)
+                    };
+                    line(voice.origin, snapshot.listener, egui::Stroke::new((if test { 2.5 } else { 1.0 }) + 3.0 * live, bearing.gamma_multiply((0.35 + 0.55 * live) * open)));
+                    let heard_level = heard.get(voice_index).copied().unwrap_or(0.0);
+                    match via {
+                        Some(corner) if snapshot.engine == AudioDebugEngine::Echofield => {
+                            pulses(&[corner, snapshot.listener], heard_level, rgb_color(PLAYBACK_MAIN));
+                        }
+                        Some(corner) => {
+                            pulses(&[voice.origin, corner, snapshot.listener], heard_level, rgb_color(PLAYBACK_MAIN));
+                        }
+                        None => pulses(&[voice.origin, snapshot.listener], heard_level, bearing),
+                    }
+                } else if voice.eal_source == Some(true) && result.is_some() {
+                    // Vercidium filters the original source; this is the OpenAL
+                    // playback bearing, not a line-of-sight or reflection test.
+                    line(voice.origin, snapshot.listener, egui::Stroke::new(1.5 + 2.0 * live, marker.gamma_multiply(0.4 + 0.6 * live)));
                 }
                 // Heard round a corner: EalMan (or Echofield) puts it at an
                 // opening; the sound reaches the ears from there.
                 if let Some(result) = result.filter(|result| result.diffracted != 0) {
-                    let magenta = egui::Color32::from_rgb(255, 80, 230);
-                    line(voice.origin, result.virtual_position, egui::Stroke::new(2.0, magenta.gamma_multiply(0.6)));
+                    let magenta = rgb_color(PLAYBACK_MAIN);
+                    if snapshot.engine != AudioDebugEngine::Echofield {
+                        line(voice.origin, result.virtual_position, egui::Stroke::new(2.0, rgb_color(ROUTE_UNUSED).gamma_multiply(0.6)));
+                    }
                     line(result.virtual_position, snapshot.listener, egui::Stroke::new(3.0 + 3.0 * live, magenta));
                     if let Some(at) = project(result.virtual_position) {
                         painter.circle_filled(at, 5.0, magenta);
                         super::egui_theme::glow_text(&painter, at + egui::vec2(0.0, -7.0), egui::Align2::CENTER_BOTTOM, &format!("{} heard from here", short(&voice.name)), font.clone(), magenta);
                     }
                 }
-                let Some(at) = project(voice.origin) else { continue };
+                // Each path has its own screen position, even when the source is offscreen.
+                if let Some(traced) = traced {
+                    // Each wall on the way flashes with what hits it.
+                    let hitting = 0.3 + 0.7 * norm(voice.signal * voice.gain);
+                    for &(point, material) in &traced.walls {
+                        let (name, color) = echo_material(material);
+                        if let Some(at) = project(point) {
+                            let stroke = egui::Stroke::new(1.5 + 3.0 * hitting, rgb(color, hitting));
+                            painter.line_segment([at + egui::vec2(-6.0, -6.0), at + egui::vec2(6.0, 6.0)], stroke);
+                            painter.line_segment([at + egui::vec2(-6.0, 6.0), at + egui::vec2(6.0, -6.0)], stroke);
+                            super::egui_theme::glow_text(&painter, at + egui::vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, &format!("{name} wall"), font.clone(), rgb(color, 1.0));
+                        }
+                    }
+                    if traced.heard_from.is_some() && result.is_none_or(|result| result.diffracted == 0) {
+                        if let Some(from) = traced.heard_from {
+                            let magenta = rgb_color(PLAYBACK_MAIN);
+                            line(from, snapshot.listener, egui::Stroke::new(3.0, magenta));
+                            if let Some(at) = project(from) {
+                                painter.circle_filled(at, 5.0, magenta);
+                            }
+                        }
+                    }
+                    let reflection_color = rgb_color(PLAYBACK_EARLY);
+                    let gain_db = |gain: f32| 20.0 * gain.max(1e-6).log10();
+                    // Mark the extra arrival directions at the source range.
+                    let played = result.map_or(0, |voice| voice.echo_paths as usize);
+                    for path in traced.paths.iter().take(played) {
+                        let (from, gain, delay) = (path.from, path.gain, path.delay);
+                        let strength = ((gain_db(gain) + 50.0) / 50.0).clamp(0.0, 1.0);
+                        let color = reflection_color.gamma_multiply(0.55 + 0.45 * strength);
+                        line(from, snapshot.listener, egui::Stroke::new(1.5, color));
+                        if let Some(at) = project(from) {
+                            let label = format!("early reflection +{:.1} ms", delay * 1000.0);
+                            painter.circle_filled(at, 5.0, color);
+                            super::egui_theme::glow_text(&painter, at + egui::vec2(0.0, -7.0), egui::Align2::CENTER_BOTTOM,
+                                &format!("{label} {:+.0} dB", gain_db(gain)), font.clone(), reflection_color);
+                        }
+                    }
+                }
+                let counts = result.filter(|_| snapshot.engine == AudioDebugEngine::Echofield).map(|result| {
+                    let counts = format!("1 main direction | {} delayed reflections | {} source rays", result.echo_paths, result.echo_source_rays);
+                    if let Some(traced) = traced.filter(|_| mask & DEBUG_PATHS != 0 && self.audio.echofield_settings.route_reuse) {
+                        format!("{counts} | {} reused bridge routes", traced.reused_bridges)
+                    } else {
+                        counts
+                    }
+                });
+                let Some(at) = project(voice.origin).filter(|at| viewport.contains(*at)) else {
+                    if let Some(counts) = counts.as_deref().filter(|_| test) {
+                        super::egui_theme::glow_text(&painter, egui::pos2(viewport.center().x, offscreen_label_y), egui::Align2::CENTER_TOP,
+                            &format!("{} (offscreen) | {counts}", short(&voice.name)), font.clone(), yellow);
+                        offscreen_label_y += line_height;
+                    }
+                    continue;
+                };
                 let stroke = egui::Stroke::new(2.5, marker);
                 painter.circle_stroke(at, if test { 10.0 } else { 6.0 }, stroke);
                 painter.circle_stroke(at, 10.0 + 22.0 * live, egui::Stroke::new(1.5, marker.gamma_multiply(0.25 + 0.6 * live)));
@@ -1360,7 +1647,10 @@ impl App {
                 if let Some(map) = eal_map {
                     let zone = map.environment_at_jka(voice.origin)
                         .map_or_else(|| "outside the zones".to_owned(), |zone| format!("in zone {} ({})", zone.environment, zone.preset.name));
-                    let obstacle = match map.source_acoustics_jka(snapshot.listener, voice.origin) {
+                    let authored_obstacle = show_eal_obstructions
+                        .then(|| map.source_acoustics_jka(snapshot.listener, voice.origin))
+                        .flatten();
+                    let obstacle = match authored_obstacle {
                         Some(acoustics) if acoustics.obstruction.level_mb != 0 => format!(
                             ", the .eal table: {} {:+.1} dB (lows x{:.2}, room x{:.2})",
                             if acoustics.obstruction.obstructs { "obstructed" } else { "occluded" },
@@ -1368,13 +1658,34 @@ impl App {
                         Some(_) => ", the .eal table: nothing in the way".to_owned(),
                         None => String::new(),
                     };
-                    lines.push(format!("{zone}{obstacle}"));
+                    lines.push(format!("EAL authored reference: {zone}{obstacle}"));
+                }
+                if let Some(source) = vercidium.as_deref().and_then(|debug| debug.sources.iter().find(|source| source.id != 0 && source.id == voice.eal_id)) {
+                    lines.push(format!("SDK target: {} | filter LF {:+.1} dB, HF/LF x{:.2} | {}",
+                        if source.raytraced { "traced" } else { "not traced yet" },
+                        20.0 * source.gain.max(1e-6).log10(), source.hf,
+                        if source.group >= 0 { format!("reverb group {}", source.group) } else { "no reverb group".to_owned() }));
+                    if mask & DEBUG_PATHS != 0 {
+                        lines.push(format!("Source preview: {} latest / {} older hits | callback #{} | {}",
+                            source.bounces.len(), source.history_bounces.len(), source.preview_callbacks,
+                            source.preview_age_ms.map_or_else(|| "waiting".to_owned(), |age| format!("{age} ms old"))));
+                    }
+                    let off = sub(source.sdk_origin, source.origin);
+                    lines.push(format!("SDK: raw filter {}, energy caps occlusion {:.2} permeation {:.2}, {}{}{}, SDK position off by {:.0} u",
+                        source.raw_filter.map_or_else(|| "none yet".to_owned(), |[lf, hf]| format!("LF {lf:.3} HF {hf:.3}")),
+                        source.occlusion_cap, source.permeation_cap,
+                        if source.within_world { "in world" } else { "OUTSIDE WORLD (not traced)" },
+                        if source.initialising { ", initialising" } else { "" },
+                        if source.suspended { ", suspended" } else { "" },
+                        dot(off, off).sqrt()));
                 }
                 if let Some(result) = result {
                     if native.is_some_and(|eal| eal.echo_mode != 0) {
-                        lines.push(format!("Echofield: direct {:+.1} dB, highs {:+.1} dB, reverb send {:.0}%{}",
+                        let renderer = if snapshot.engine == AudioDebugEngine::Vercidium { "OpenAL" } else { "Echofield" };
+                        lines.push(format!("{renderer}: direct {:+.1} dB, highs {:+.1} dB, reverb send {:.0}%{}",
                             mb_db(result.direct_mb), mb_db(result.direct_hf_mb), result.send_gain * 100.0,
                             if result.diffracted != 0 { ", round a corner" } else { "" }));
+                        if let Some(counts) = counts { lines.push(counts); }
                     } else {
                         let mut parts = Vec::new();
                         if result.obstruction_mb != 0 { parts.push(format!("obstructed {:+.1} dB (lows x{:.2})", mb_db(result.obstruction_mb), result.obstruction_lf)); }
@@ -1389,26 +1700,12 @@ impl App {
                             if room.is_some_and(|room| room.primary == 0) { " (a neighbouring room)" } else { "" }));
                     }
                 }
-                // Echofield: where the straight way meets walls, and how much
-                // wall it went through.
-                if let Some(traced) = echo.and_then(|echo| echo.voices.iter().find(|traced| traced.id != 0 && traced.id == voice.eal_id)) {
-                    // Each wall on the way flashes with what hits it.
-                    let hitting = 0.3 + 0.7 * norm(voice.signal * voice.gain);
-                    for &(point, material) in &traced.walls {
-                        let (name, color) = echo_material(material);
-                        if let Some(at) = project(point) {
-                            let stroke = egui::Stroke::new(1.5 + 3.0 * hitting, rgb(color, hitting));
-                            painter.line_segment([at + egui::vec2(-6.0, -6.0), at + egui::vec2(6.0, 6.0)], stroke);
-                            painter.line_segment([at + egui::vec2(-6.0, 6.0), at + egui::vec2(6.0, -6.0)], stroke);
-                            super::egui_theme::glow_text(&painter, at + egui::vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, &format!("{name} wall"), font.clone(), rgb(color, 1.0));
-                        }
-                    }
-                    if traced.heard_from.is_some() && result.is_none_or(|result| result.diffracted == 0) {
-                        if let Some(from) = traced.heard_from {
-                            let magenta = egui::Color32::from_rgb(255, 80, 230);
-                            line(voice.origin, from, egui::Stroke::new(2.0, magenta.gamma_multiply(0.6)));
-                            line(from, snapshot.listener, egui::Stroke::new(3.0, magenta));
-                        }
+                if let Some(traced) = traced {
+                    if mask & DEBUG_PATHS != 0 {
+                        lines.push(format!("{} accepted routes, {} averaged | {} displayed{}", traced.arrival_candidates, traced.direction_candidates, traced.contributions.iter().filter(|path| !path.is_direct).count(),
+                            if traced.contributions.iter().any(|path| path.is_direct) { " + direct (weight 1)" } else { "" }));
+                        lines.push("Blue: search; yellow: guided; lime: averaged/direct; gray: unused".to_owned());
+                        lines.push(format!("{} guided / {} captured source rays", traced.guided_rays, traced.rays.len()));
                     }
                     lines.push(match (traced.walls.len(), traced.occlusion) {
                         (0, _) => "Echofield: clear line to you".to_owned(),
@@ -1431,11 +1728,11 @@ impl App {
                 let db = 20.0 * source.gain.max(1e-6).log10();
                 let strength = ((db + 60.0) / 60.0).clamp(0.15, 1.0);
                 // Where it plays from: a line to the ears, as for game sounds.
-                line(source.origin, snapshot.listener, egui::Stroke::new(1.0, green.gamma_multiply(0.6 * strength)));
+                line(source.origin, snapshot.listener, egui::Stroke::new(1.0, soundscape_color.gamma_multiply(0.6 * strength)));
                 let Some(at) = project(source.origin) else { continue };
                 let r = 6.0;
                 let diamond = vec![at + egui::vec2(0.0, -r), at + egui::vec2(r, 0.0), at + egui::vec2(0.0, r), at + egui::vec2(-r, 0.0)];
-                painter.add(egui::Shape::closed_line(diamond, egui::Stroke::new(2.0, green.gamma_multiply(strength))));
+                painter.add(egui::Shape::closed_line(diamond, egui::Stroke::new(2.0, soundscape_color.gamma_multiply(strength))));
                 let distance = source.origin.iter().zip(snapshot.listener).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
                 let lines = [
                     format!("{}{}", source.kind, if source.looping { "" } else { " (event)" }),
@@ -1444,7 +1741,7 @@ impl App {
                 ];
                 let mut y = at.y - r - 2.0 - line_height * lines.len() as f32;
                 for text in &lines {
-                    super::egui_theme::glow_text(&painter, egui::pos2(at.x, y), egui::Align2::CENTER_TOP, text, font.clone(), green.gamma_multiply(strength.max(0.6)));
+                    super::egui_theme::glow_text(&painter, egui::pos2(at.x, y), egui::Align2::CENTER_TOP, text, font.clone(), soundscape_color.gamma_multiply(strength.max(0.6)));
                     y += line_height;
                 }
             }
@@ -1455,7 +1752,55 @@ impl App {
             match snapshot.engine {
                 AudioDebugEngine::Eal => lines.push((format!("Positional audio: EAL, {}",
                     info.and_then(|info| info.eal_file.as_deref()).unwrap_or("authored .eal")), white)),
-                AudioDebugEngine::Echofield => lines.push(("Positional audio: Echofield, reverb from the map's walls".to_owned(), white)),
+                AudioDebugEngine::Echofield => lines.push((if eal_map.is_some() { "Positional audio: Echofield | BSP + authored EAL" } else { "Positional audio: Echofield | BSP" }.to_owned(), white)),
+                AudioDebugEngine::Vercidium => {
+                    lines.push(("Positional audio: Vercidium 3D".to_owned(), white));
+                    match vercidium.as_deref() {
+                        Some(debug) => {
+                            lines.push((match debug.authored_reverb {
+                                Some(id) => format!("EAL listener preset {id} | SDK BSP occlusion and permeation"),
+                                None => "SDK BSP occlusion, permeation, and reverb".to_owned(),
+                            }, white));
+                            lines.push((format!(
+                                "Vercidium: {} rays this update, {} in the last second; raytracing {:.2} ms, prep {:.2} ms, analysis {:.2} ms, update {:.2} ms, latency {:.1} ms; {} emitters",
+                                debug.rays_cast, debug.rays_last_second, debug.raytracing_ms, debug.preparation_ms,
+                                debug.analysis_ms, debug.update_ms, debug.latency_ms, debug.emitters,
+                            ), white));
+                            let l = &debug.listener;
+                            let off = sub(l.sdk_origin, l.origin);
+                            lines.push((format!(
+                                "listener: {}{}, trails {}x{} ({} refreshed per update), SDK position off by {:.0} u",
+                                if l.within_world { "in world" } else { "OUTSIDE WORLD (rays not cast)" },
+                                if l.suspended { ", suspended" } else { "" },
+                                l.trails.0, l.trails.1, l.trail_refresh, dot(off, off).sqrt(),
+                            ), if l.within_world { white } else { red }));
+                            // Keep the in-game panel compact; full materials and
+                            // per-target raw values remain in vercidium_status.
+                            lines.push((format!("Geometry: {} material entries | wall loss {} | detailed materials: vercidium_status",
+                                debug.materials.len(), if debug.wall_loss > 0.0 { format!("{:.2}", debug.wall_loss) } else { "SDK defaults".to_owned() }), white));
+                            if let Some(entry) = debug.log.last() {
+                                lines.push((format!("SDK last log: {entry}"), if entry.contains("error") { red } else { yellow }));
+                            }
+                            let traced = debug.sources.iter().filter(|source| source.raytraced).count();
+                            lines.push((format!(
+                                "rays x bounces: listener occlusion {}x{}, permeation {}x{}; per sound reverb {}x{}; {} sounds, {traced} traced",
+                                debug.occlusion.0, debug.occlusion.1, debug.permeation.0, debug.permeation.1,
+                                debug.reverb.0, debug.reverb.1, debug.sources.len(),
+                            ), if traced < debug.sources.len() { yellow } else { white }));
+                            lines.push(("Preview scans are separate from audio simulation trails; dots = hits, ticks = normals.".to_owned(), white));
+                            lines.push((format!("Listener preview: {}x{} rays/bounces | callback #{} | {}",
+                                l.rays, l.bounces_per_ray, l.preview_callbacks,
+                                l.preview_age_ms.map_or_else(|| if mask & (DEBUG_RAYS | DEBUG_PROBES) == 0 { "off".to_owned() } else { "waiting".to_owned() }, |age| format!("{age} ms old"))), white));
+                            lines.push((format!("8  Violet: latest listener batch ({} hits)", l.bounces.len()), rgb(LISTENER_LATEST, 1.0)));
+                            lines.push((format!("32 Dark violet: listener scan history ({} older hits; 1 s max)", l.history_bounces.len()), rgb(LISTENER_RETAINED, 1.0)));
+                            lines.push((format!("4  Blue: source preview ({} latest / {} older hits across sounds)",
+                                debug.sources.iter().map(|s| s.bounces.len()).sum::<usize>(),
+                                debug.sources.iter().map(|s| s.history_bounces.len()).sum::<usize>()), rgb(SOURCE_SEARCH, 1.0)));
+                            lines.push(("2  Pink: actual source playback bearing, NOT a clear path. Yellow/red: SDK position problem.".to_owned(), rgb_color(PLAYBACK_MAIN)));
+                        }
+                        None => lines.push(("Vercidium: no simulation snapshot yet".to_owned(), yellow)),
+                    }
+                }
                 _ => lines.push((match self.audio.positional_audio {
                     jka_audio::audio::PositionalAudio::Off => "Positional audio: Off (s_positionalAudio 0), OpenJK panning".to_owned(),
                     jka_audio::audio::PositionalAudio::Eal => "Positional audio: EAL, but this map has no .eal and s_ealFallback is 0: no reverb".to_owned(),
@@ -1483,7 +1828,7 @@ impl App {
                         _ => lines.push((format!("rooms: {} reverb sends", info.eal_rooms), if info.eal_rooms > 0 { white } else { yellow })),
                     }
                     lines.push((format!(
-                        "OpenAL sources: {} ({} filtered by walls, {} round corners), {} directional rooms, HRTF {}",
+                        "OpenAL main sources: {} ({} filtered by walls, {} round corners), {} directional rooms, HRTF {}",
                         info.eal_sources, info.eal_filtered_sources, info.eal_diffracted_sources, info.eal_directional_rooms,
                         if info.eal_hrtf { "on" } else { "off" },
                     ), white));
@@ -1509,7 +1854,10 @@ impl App {
                     Some(eal) => {
                         let echo = eal.echo_mode != 0;
                         for (i, room) in eal.rooms.iter().enumerate().filter(|(_, room)| room.active != 0) {
-                            let name = if echo { format!("Echofield slot {i}") } else { preset_name(room.environment) };
+                            let name = if snapshot.engine == AudioDebugEngine::Vercidium {
+                                if room.room_mb <= -10000 { continue; }
+                                format!("Vercidium group {i}")
+                            } else if echo { format!("Echofield slot {i}") } else { preset_name(room.environment) };
                             let role = if room.primary != 0 { "yours" } else if echo { "send" } else { "neighbour" };
                             let role = format!("{role}, now {:+.0} dB", 20.0 * room_level[i].max(1e-6).log10());
                             let pan = room.pan.iter().map(|v| v * v).sum::<f32>().sqrt();
@@ -1521,32 +1869,33 @@ impl App {
                                 if pan > 0.01 { format!(", panned {:.0}% toward its opening", pan * 100.0) } else { String::new() },
                             ), rgb_color(zone_rgb(i64::from(room.environment)))));
                         }
-                        if !echo {
-                            lines.push((format!("openings in this .eal: {}", eal.aperture_count), white));
-                        }
-                        if let Some(map) = eal_map.filter(|_| !echo) {
-                            let cells = eal_cells(map);
-                            let here = map.environment_at_jka(snapshot.listener).map(|zone| zone.environment);
-                            lines.push((format!("this .eal: {} zones, {} cells, {} diffraction boxes; its table, heard from {}:",
-                                map.zone_count(), cells.len(), map.diffraction_boxes.len(),
-                                here.map_or_else(|| "no zone".to_owned(), |zone| format!("your zone {zone}"))), white));
-                            if let Some(from) = here {
-                                for zone in -1..map.zone_count() as i32 {
-                                    let preset = map.zone_preset(zone);
-                                    let name = map.preset_by_id(preset).map_or("?", |preset| preset.name.as_str());
-                                    let entry = match map.obstacle_between(from, zone) {
-                                        Some((_, obstacle)) if obstacle.level_mb != 0 => format!("{} {:+.1} dB (lows x{:.2})",
-                                            if obstacle.obstructs { "obstructed" } else { "occluded" }, mb_db(obstacle.level_mb), obstacle.lf_ratio),
-                                        Some(_) => "nothing in the way".to_owned(),
-                                        None => "?".to_owned(),
-                                    };
-                                    let mark = if zone == from { " (yours)" } else { "" };
-                                    lines.push((format!("  zone {zone} {name}{mark}: {entry}"), rgb_color(zone_rgb(i64::from(preset)))));
-                                }
-                            }
-                        }
                     }
                     None => lines.push(("native results: waiting for the worker".to_owned(), yellow)),
+                }
+            }
+            if let Some(map) = eal_map {
+                lines.push(("4 Authored EAL zones (preset colors), apertures and diffraction boxes (violet)".to_owned(), rgb_color(AUTHORED_FEATURE)));
+                let cells = eal_cells(map);
+                let here = map.environment_at_jka(snapshot.listener).map(|zone| zone.environment);
+                lines.push((format!("EAL authored data: {} zones, {} cells, {} apertures, {} diffraction boxes; listener: {}",
+                    map.zone_count(), cells.len(), map.apertures.len(), map.diffraction_boxes.len(),
+                    here.map_or_else(|| "no zone".to_owned(), |zone| format!("your zone {zone}"))), white));
+                if let Some(from) = here.filter(|_| snapshot.engine == AudioDebugEngine::Eal) {
+                    for zone in -1..map.zone_count() as i32 {
+                        let preset = map.zone_preset(zone);
+                        let name = map.preset_by_id(preset).map_or("?", |preset| preset.name.as_str());
+                        let entry = match map.obstacle_between(from, zone) {
+                            Some((_, obstacle)) if obstacle.level_mb != 0 => format!("{} {:+.1} dB (lows x{:.2})",
+                                if obstacle.obstructs { "obstructed" } else { "occluded" }, mb_db(obstacle.level_mb), obstacle.lf_ratio),
+                            Some(_) => "nothing in the way".to_owned(),
+                            None => "?".to_owned(),
+                        };
+                        let mark = if zone == from { " (yours)" } else { "" };
+                        lines.push((format!("  zone {zone} {name}{mark}: {entry}"), rgb_color(zone_rgb(i64::from(preset)))));
+                    }
+                }
+                if snapshot.engine == AudioDebugEngine::Echofield {
+                    lines.push(("EAL table shown for reference; EchoField uses authored reverb and guidance, not EAX table playback".to_owned(), white));
                 }
             }
             if let Some(echo) = echo {
@@ -1558,6 +1907,17 @@ impl App {
                     "  absorption {:.2} (lows {:.2}, mids {:.2}, highs {:.2}), balance {:.2}, open to the sky {:.0}%, canopy {:.0}%",
                     echo.absorption, echo.spectral[0], echo.spectral[1], echo.spectral[2], echo.balance, echo.wind_exposure * 100.0, echo.canopy * 100.0,
                 ), white));
+                lines.push((format!("  EAP: batch tick {} | {} reusable targets | bridge {}",
+                    echo.last_probe_tick, echo.reusable_targets,
+                    match echo.bridge_mode { 1 => "shared fresh", 2 => "reused EAP", _ => "not built this tick" }), white));
+                let latest_count = echo.completed_probes.iter().chain(&echo.accumulating_probes)
+                    .filter(|probe| probe.tick == echo.last_probe_tick).count();
+                lines.push((format!("  EAP 32: dark violet, last complete scan ({} rays, retained until replacement)", echo.completed_probes.len()), rgb(LISTENER_RETAINED, 1.0)));
+                lines.push((format!("  EAP 32: violet, building next scan ({}/{} rays)", echo.profile_progress.0, echo.profile_progress.1), rgb(LISTENER_ACCUMULATING, 1.0)));
+                lines.push((format!("  EAP 8: bright violet, newest batch ({} rays) | {}", latest_count,
+                    if eap_material_colors() { "material colors on" } else { "listener profiling colors" }), rgb(LISTENER_LATEST, 1.0)));
+                lines.push(("  Source 4: blue search, yellow guided, lime averaged/direct, gray unused".to_owned(), white));
+                lines.push(("  Playback 2: pink main Heard From, orange delayed copy (early reflection)".to_owned(), white));
                 let mut counts = [0usize; 5];
                 for tap in echo.taps.iter() { counts[usize::from(tap.material).min(4)] += 1; }
                 let walls = counts.iter().enumerate().filter(|(_, n)| **n > 0)
@@ -1575,14 +1935,14 @@ impl App {
             // reverb), -60..0 dB: it moves with the music.
             if let Some(info) = info.filter(|_| reverb_engine) {
                 let db = 20.0 * info.eal_output_level.max(1e-6).log10();
-                super::egui_theme::glow_text(&painter, egui::pos2(8.0, y), egui::Align2::LEFT_TOP, &format!("EAL out {db:4.0} dB"), font.clone(), white);
+                super::egui_theme::glow_text(&painter, egui::pos2(8.0, y), egui::Align2::LEFT_TOP, &format!("OpenAL out {db:4.0} dB"), font.clone(), white);
                 let bar = egui::Rect::from_min_size(egui::pos2(110.0, y + 2.0), egui::vec2(120.0, line_height - 4.0));
                 painter.rect_filled(bar, 0.0, egui::Color32::from_black_alpha(128));
                 let fill = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
                 painter.rect_filled(egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * fill, bar.height())), 0.0, cyan);
                 y += line_height;
             }
-            if echo.is_some() {
+            if echo.is_some() && eap_material_colors() {
                 y += 4.0;
                 for (i, (name, color)) in ECHO_MATERIALS.iter().enumerate() {
                     super::egui_theme::glow_text(&painter, egui::pos2(8.0 + i as f32 * 72.0, y), egui::Align2::LEFT_TOP, name, font.clone(), rgb(*color, 1.0));
@@ -1592,13 +1952,26 @@ impl App {
     }
 }
 
+/// s_listenerPosition: false camera (OpenJK S_Respatialize at the refdef),
+/// true the head of the player the view belongs to.
+static LISTENER_AT_HEAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 impl App {
+    /// s_listenerPosition 1: the ears are at the player's head, not the camera.
+    pub(in crate::app) fn listener_at_head() -> bool {
+        LISTENER_AT_HEAD.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Applies one archived Steam Audio room cvar (`s_steamAudio*`) to the
     /// audio settings the room and the voices read live.
     pub(in crate::app) fn apply_steam_room_cvar(name: &str, value: &str) -> Result<(), String> {
         use jka_audio::audio::steam_room as room;
         let int = |name: &str, value: &str| value.trim().parse::<i64>().map_err(|_| format!("{name}: expected an integer"));
         match name.to_ascii_lowercase().as_str() {
+            "s_steamaudioealreverb" => room::set_eal_reverb(Self::parse_cvar_bool(name, value)?),
+            "s_steamaudioealobstruction" => room::set_eal_obstruction(Self::parse_cvar_bool(name, value)?),
+            "s_steamaudioealpaths" => room::set_eal_paths(Self::parse_cvar_bool(name, value)?),
+            "s_steamaudioealprobes" => room::set_eal_probes(Self::parse_cvar_bool(name, value)?),
             "s_steamaudioreflections" => room::set_reflections(Self::parse_cvar_bool(name, value)?),
             "s_steamaudioreverb" => room::set_reverb_gain(Self::parse_cvar_finite(name, value)?),
             "s_steamaudiorays" => room::set_rays(int(name, value)?.clamp(256, 8192) as u32),
@@ -1610,6 +1983,7 @@ impl App {
             "s_steamaudioshock" => room::set_shock(Self::parse_cvar_finite(name, value)?),
             "s_positionalaudiophysical" => room::set_physical(Self::parse_cvar_bool(name, value)?),
             "s_doppler" => room::set_doppler_scale(Self::parse_cvar_finite(name, value)?),
+            "s_listenerposition" => LISTENER_AT_HEAD.store(int(name, value)? != 0, std::sync::atomic::Ordering::Relaxed),
             _ => return Err(format!("{name}: not a Steam Audio room cvar")),
         }
         Ok(())
@@ -1630,6 +2004,117 @@ impl App {
     }
 
     /// `s_steamAudioInfo`: the panel of `s_positionalAudioDebug 16` (Steam) and every sound, as text.
+    pub(in crate::app) fn vercidium_status_command(&mut self) {
+        let Some(debug) = jka_audio::eal_worker::vercidium_debug() else {
+            self.push_console_line("^3vercidium_status:^7 no snapshot (Vercidium selected and s_positionalAudioDebug on?)".to_owned());
+            return;
+        };
+        self.push_console_line(match debug.authored_reverb {
+            Some(id) => format!("vercidium reverb: EAL listener preset {id}"),
+            None => "vercidium reverb: SDK groups".to_owned(),
+        });
+        let empty = debug.listener.bounces.iter().filter(|(_, n)| dot(*n, *n) <= 0.25).count();
+        let outside = debug.listener.bounces.iter().filter(|(p, _)| !debug.contains_bounce(*p)).count();
+        let [min, max] = debug.world_bounds;
+        self.push_console_line(format!("listener preview: callback #{} | age {:?} ms | {} latest / {} older hits",
+            debug.listener.preview_callbacks, debug.listener.preview_age_ms, debug.listener.bounces.len(), debug.listener.history_bounces.len()));
+        self.push_console_line(format!(
+            "vercidium listener visualisation: {empty} of {} entries have no normal, {outside} outside SDK bounds, lowest bounce z {:.0}",
+            debug.listener.bounces.len(),
+            debug.listener.bounces.iter().map(|(p, _)| p[2]).fold(f32::INFINITY, f32::min),
+        ));
+        self.push_console_line(format!(
+            "vercidium SDK world bounds: ({:.0} {:.0} {:.0}) to ({:.0} {:.0} {:.0})",
+            min[0], min[1], min[2], max[0], max[1], max[2],
+        ));
+        {
+            let l = &debug.listener;
+            let mut dist: Vec<f32> = l.bounces.iter().map(|(p, _)| dot(sub(*p, l.origin), sub(*p, l.origin)).sqrt()).collect();
+            dist.sort_by(f32::total_cmp);
+            if !dist.is_empty() {
+                self.push_console_line(format!("vercidium listener bounce distance: min {:.0} median {:.0} max {:.0} u",
+                    dist[0], dist[dist.len() / 2], dist[dist.len() - 1]));
+            }
+            if let Some((index, (point, normal))) = l.bounces.iter().enumerate()
+                .find(|(_, (point, _))| !debug.contains_bounce(*point)) {
+                let [x, y, z] = *point;
+                let [nx, ny, nz] = *normal;
+                self.push_console_line(format!(
+                    "vercidium first out-of-bounds bounce {index}: ({x:.0} {y:.0} {z:.0}) normal ({nx:.2} {ny:.2} {nz:.2})",
+                ));
+            }
+        }
+        let mut lines = vec![format!(
+            "vercidium: wall loss {:.2}, rays {} ({} last second), listener at ({:.0} {:.0} {:.0}) {}",
+            debug.wall_loss, debug.rays_cast, debug.rays_last_second,
+            debug.listener.origin[0], debug.listener.origin[1], debug.listener.origin[2],
+            if debug.listener.within_world { "in world" } else { "OUTSIDE WORLD" },
+        )];
+        lines.push(format!(
+            "vercidium listener ray budget: occlusion {}x{}, permeation {}x{}",
+            debug.occlusion.0, debug.occlusion.1, debug.permeation.0, debug.permeation.1,
+        ));
+        lines.push(format!("vercidium listener reverb {}x{}, source reverb {}x{}, {} pending tails",
+            debug.listener_reverb.0, debug.listener_reverb.1, debug.reverb.0, debug.reverb.1, debug.pending_tails));
+        for (i, slot) in debug.reverb_slots.iter().enumerate() {
+            if let Some([effect, relative, decay, early, late]) = slot {
+                lines.push(format!("vercidium slot {i}: effect gain {effect:.4}, slot gain {relative:.4}, decay {decay:.3}s, early {early:.3}, late {late:.3}"));
+            }
+        }
+        lines.push(format!("vercidium mix: distance {}, effects volume {:.0}%",
+            if jka_audio::audio::steam_room::physical() { "inverse distance" } else { "legacy" },
+            self.audio.effects_volume * 100.0));
+        let playback = self.game_session.as_ref().and_then(|session| session.sound_presenter.as_ref())
+            .and_then(|sound| sound.audio_debug());
+        for m in &debug.materials {
+            lines.push(if m.solid {
+                format!("vercidium material: {} shells {} tris, depth to lose all LF {:.2} m HF {:.2} m", m.name, m.triangles, m.depth_lf, m.depth_hf)
+            } else {
+                format!("vercidium material: {} {} tris flat loss LF {:.2} HF {:.2}", m.name, m.triangles, m.flat_lost_lf, m.flat_lost_hf)
+            });
+        }
+        use jka_movement::{TraceQuery, TraceWorld};
+        const CONTENTS_SOLID: i32 = 1;
+        let mut collision = self.map_collision.clone();
+        for entry in &debug.log { lines.push(format!("SDK log: {entry}")); }
+        for s in &debug.sources {
+            lines.push(format!("source {} preview: callback #{} | age {:?} ms | {} latest / {} older hits", s.id,
+                s.preview_callbacks, s.preview_age_ms, s.bounces.len(), s.history_bounces.len()));
+            let line_of_sight = collision.as_mut().map_or("unknown", |collision| {
+                let hit = collision.trace(TraceQuery {
+                    start: debug.listener.origin, end: s.origin,
+                    mins: [0.0; 3], maxs: [0.0; 3], pass_entity: -1, mask: CONTENTS_SOLID,
+                });
+                if hit.start_solid != 0 || hit.fraction < 1.0 { "blocked" } else { "clear" }
+            });
+            lines.push(format!(
+                "vercidium source {}: game collision {line_of_sight}, {:.0} u away; {} of {} visualisation entries have no normal",
+                s.id,
+                dot(sub(s.origin, debug.listener.origin), sub(s.origin, debug.listener.origin)).sqrt(),
+                s.bounces.iter().filter(|(_, n)| dot(*n, *n) <= 0.25).count(), s.bounces.len(),
+            ));
+            lines.push(format!(
+                "vercidium source {}: at ({:.0} {:.0} {:.0}) traced {} gain {:.3} hf {:.3} raw {} group {} caps occ {:.2} perm {:.2}",
+                s.id, s.origin[0], s.origin[1], s.origin[2], s.raytraced, s.gain, s.hf,
+                s.raw_filter.map_or_else(|| "none".to_owned(), |[lf, hf]| format!("LF {lf:.3} HF {hf:.3}")),
+                s.group, s.occlusion_cap, s.permeation_cap,
+            ));
+            if let Some(native) = playback.as_ref().and_then(|snapshot| snapshot.eal.as_deref()) {
+                if let Some(voice) = native.voices.iter().find(|voice| voice.id == s.id) {
+                    let room = usize::try_from(voice.room).ok().and_then(|index| native.rooms.get(index));
+                    lines.push(format!(
+                        "vercidium OpenAL source {}: direct {:+.1} dB, send {:.0}%, {}",
+                        s.id, mb_db(voice.direct_mb), voice.send_gain * 100.0,
+                        room.map_or_else(|| "no applied reverb slot".to_owned(), |room| {
+                            format!("slot {} gain {:+.1} dB, decay {:.2} s", voice.room, mb_db(room.room_mb), room.decay_time)
+                        }),
+                    ));
+                }
+            }
+        }
+        for line in lines { self.push_console_line(line); }
+    }
+
     pub(in crate::app) fn steam_audio_info_command(&mut self) {
         let Some(sound) = self.game_session.as_ref().and_then(|session| session.sound_presenter.as_ref()) else {
             self.push_console_line("^3s_steamAudioInfo:^7 no active game sound system".to_owned());
@@ -1671,9 +2156,9 @@ impl App {
         for voice in &snapshot.voices {
             let distance = voice.origin.iter().zip(snapshot.listener).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
             let walls = voice.occlusion.map_or_else(|| "no result".to_owned(), |open| format!(
-                "walls let {:.0}% through {:.0}/{:.0}/{:.0}%", open * 100.0,
+                "visibility {:.0}% | transmission L/M/H {:.0}/{:.0}/{:.0}%", open * 100.0,
                 voice.transmission[0] * 100.0, voice.transmission[1] * 100.0, voice.transmission[2] * 100.0));
-            let path = voice.path_arrival.map_or_else(String::new, |(_, eq)| format!(", round corners {:.0}/{:.0}/{:.0}%", eq[0] * 100.0, eq[1] * 100.0, eq[2] * 100.0));
+            let path = voice.path_arrival.map_or_else(String::new, |(_, eq)| format!(", cached pathing EQ L/M/H {:.0}/{:.0}/{:.0}%", eq[0] * 100.0, eq[1] * 100.0, eq[2] * 100.0));
             let route = if voice.flags & STEAM_AUDIO_DEBUG_STEAM == 0 { ", STOCK MIXER" }
                 else if voice.flags & STEAM_AUDIO_DEBUG_MERGED != 0 { ", merged loop" }
                 else if voice.flags & STEAM_AUDIO_DEBUG_OWN != 0 { ", own echo" } else { "" };
@@ -1704,12 +2189,15 @@ impl App {
     pub(in crate::app) fn capture_mix_command(&mut self, command: &str) {
         let seconds = command.split_whitespace().nth(1).and_then(|value| value.parse::<f32>().ok()).filter(|s| s.is_finite() && *s > 0.0);
         let Some(seconds) = seconds else {
-            self.push_console_line("^3usage:^7 s_captureMix <seconds>".to_owned());
+            self.push_console_line("^3usage:^7 s_captureMix <seconds> [float]".to_owned());
             return;
         };
-        let path = std::env::current_dir().unwrap_or_default().join("DinurdoJK").join("captures").join(format!("mix-{}.wav", chrono::Local::now().format("%H%M%S")));
+        let float = command.split_whitespace().nth(2).is_some_and(|s| s.eq_ignore_ascii_case("float"));
+        let stem = match jka_audio::audio::acoustic_stem() { 1 => "direct", 2 => "wet", _ => "final" };
+        let path = std::env::current_dir().unwrap_or_default().join("DinurdoJK").join("captures")
+            .join(format!("mix-{stem}-{}.wav", chrono::Local::now().format("%Y%m%d-%H%M%S-%3f")));
         let started = self.game_session.as_mut().and_then(|session| session.sound_presenter.as_mut())
-            .is_some_and(|sound| sound.start_mix_capture(seconds, path.clone()));
+            .is_some_and(|sound| sound.start_mix_capture(seconds, path.clone(), float));
         self.push_console_line(if started {
             format!("^3s_captureMix:^7 recording {seconds:.1} s of the whole mix to {}", path.display())
         } else {

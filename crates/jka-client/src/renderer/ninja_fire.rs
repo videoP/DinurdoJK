@@ -15,6 +15,8 @@ mod demo_bloom;
 mod embers;
 pub(in crate::renderer) mod lava_embers;
 mod heat_haze;
+pub(crate) use heat_haze::lava::{enabled as lava_haze_enabled, set_enabled as set_lava_haze_enabled,
+    debug_mode as lava_haze_debug_mode, set_debug_mode as set_lava_haze_debug_mode};
 mod local_post;
 mod volume;
 use brush_collision::{BrushCapture, CaptureEncode, CapturePipeline};
@@ -201,6 +203,7 @@ pub(in crate::renderer) struct NinjaFireState {
     /// r_ninjaFireHeatHaze resources, created on first use.
     heat_haze: Option<heat_haze::HeatHaze>,
     heat_haze_failed: bool,
+    lava_haze: heat_haze::lava::LavaHazeState,
     /// This frame the flame composite moves from the world pass to the HDR
     /// post point, after the heat haze has refracted the background.
     composite_after_haze: bool,

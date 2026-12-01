@@ -86,6 +86,16 @@ impl Domain {
         Ok(Self { origin_cm, extent_cm: grid.world_size, resolution, hydraulic_cells: grid.dimensions,
             placement: Placement::unrotated(origin_cm, &grid)? })
     }
+    /// The XY move (cm) from `old` to this domain when it is the same window,
+    /// only recentred (sparse window follow; its height rebase may change Z).
+    /// `None` when size, resolution or orientation differ.
+    pub fn translation_from(&self, old: &Self) -> Option<[f32; 2]> {
+        let same = self.extent_cm == old.extent_cm && self.resolution == old.resolution
+            && self.hydraulic_cells == old.hydraulic_cells
+            && self.placement.owner_rotation == old.placement.owner_rotation
+            && self.placement.world_grid_extents == old.placement.world_grid_extents;
+        same.then(|| std::array::from_fn(|a| (self.origin_cm[a] - old.origin_cm[a]) as f32))
+    }
     /// Map XY -> unit XY. Do not clamp: the caller rejects out-of-domain points.
     pub fn map_to_unit(&self, xy: [f32; 2]) -> [f32; 2] {
         std::array::from_fn(|a| ((f64::from(xy[a]) * f64::from(CENTIMETRES_PER_MAP_UNIT)
@@ -281,6 +291,18 @@ pub(crate) struct Prepared {
 impl Prepared {
     pub fn refresh(slot: &mut Option<Self>, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder,
         inputs: &Inputs<'_>, changed: bool) -> Result<(), String> {
+        // A recentred window keeps the field: shift its history (as the coast
+        // and lake windows do) and rebuild the mask for the new placement.
+        if let Some(p) = slot.as_mut().filter(|p| p.domain != inputs.domain) {
+            if let Some(delta) = inputs.domain.translation_from(&p.domain) {
+                p.domain = inputs.domain;
+                p.mask.encode(device, encoder, inputs)?;
+                if let Some(field) = &mut p.field {
+                    field.shift(delta);
+                }
+                return Ok(());
+            }
+        }
         if slot.as_ref().is_none_or(|p| p.domain != inputs.domain) {
             let mask = MaskField::new(device, inputs)?;
             mask.encode(device, encoder, inputs)?;

@@ -218,7 +218,10 @@ fn fragment(input: VertexOut, @builtin(front_facing) front: bool) -> @location(0
     var up = normalize(sample.normal - vec3<f32>(wake_slope.x + rain.slope.x, 0.0,
         wake_slope.y + rain.slope.y) * abs(sample.normal.y));
     if dot(up, view) < 0.0 { up = -up; }
-    let alpha = clamp(sqrt(max(sample.variance + rain.variance + wake.variance, 0.0025)), 0.05, 0.6);
+    var alpha = clamp(sqrt(max(sample.variance + rain.variance + wake.variance, 0.0025)), 0.05, 0.6);
+#ifdef JKA_NINJA_OPEN_SEA
+    alpha = mix(alpha, max(alpha, 0.3), ninja_wake_foam);
+#endif
     let reflectance = 0.02 + 0.98 * pow(1.0 - max(dot(up, view), 0.0), 5.0);
     let direction = reflect(-view, up);
     let sun_direction = sky_env.light_direction;
@@ -319,7 +322,7 @@ fn fragment(input: VertexOut, @builtin(front_facing) front: bool) -> @location(0
     let streaks = gale_streaks(old * smoothstep(0.25, 0.6, patches), patterns.streaks, pattern.r,
         max(blur, patterns.streaks_blur), 0.5);
     let windrows = clamp(max(windrow, streaks) * surface.crest_foam.a * jka_hybrid.breaker.y, 0.0, 1.0);
-    let foam = clamp(max(crest_foam, shore_foam) * jka_hybrid.breaker.y, 0.0, 1.0);
+    var foam = clamp(max(crest_foam, shore_foam) * jka_hybrid.breaker.y, 0.0, 1.0);
     var sun = jka_fast_sun(up, view, sun_direction, sun_radiance, alpha) * beam;
 #ifdef JKA_ADAPTIVE_HYBRID
     // Sparse sparkle redistributes only the GGX sunlight, never ambient,
@@ -337,6 +340,12 @@ fn fragment(input: VertexOut, @builtin(front_facing) front: bool) -> @location(0
     var above = water + sun;
     above = foam_over(above, water, foam_light * surface.surface_foam.rgb * thin_foam(absorption), reflected, reflectance, windrows);
     above = mix(above, foam_light * mix(surface.crest_foam.rgb, surface.shoreline_foam.rgb, shore_foam), clamp(foam, 0.0, 1.0));
+#ifdef JKA_NINJA_OPEN_SEA
+    // Already textured FNL coverage: do not send it through the native crest
+    // pattern/threshold or breaker controls a second time. Light before fog.
+    above = mix(above, foam_light * vec3<f32>(jka_admission), ninja_wake_foam);
+    foam = max(foam, ninja_wake_foam); // reduced/adaptive salience
+#endif
     var color = jka_surface_legacy_fog(apply_fog(above, input.world), input.world);
     let submerged = select(surface.pigment.w > 0.5 && textureLoad(underwater_probe, vec2<i32>(0, 0), 0).g > 0.0,
         surface.pigment.w > 1.5, jka_hybrid.breaker.x > 0.5);

@@ -112,6 +112,7 @@ typedef struct jka_predict_settings_s {
      * 0 is unset/ended; other positive values are jaPRO gun duels. */
     int32_t duel_client, duel_type;
     int32_t roll_debug; /* live cg_predictionDebug; no logging inside Pmove */
+    int32_t fighter_alt_control; /* CVAR_SYSTEMINFO bg_fighterAltControl */
 } jka_predict_settings;
 
 typedef struct jka_roll_debug_s {
@@ -128,7 +129,35 @@ typedef struct jka_prediction_entity_s {
     int32_t mover_class;
     /* entityState_t.solid, e.g. SOLID_BMODEL for inline brush models. */
     int32_t solid;
+    /* currentState fields BG reads through PM_BGEntForNum (NPC bounce,
+     * vehicle/rider relations) and the CG_PredictPlayerState cgSendPS copy. */
+    int32_t npc_class, vehicle_num, owner, client_num;
+    int32_t legs_flip, torso_flip, force_frame;
 } jka_prediction_entity;
+
+/* trap->FS_Open / FS_GetFileList for the cgame's vehicle reads. The data
+ * pointer must stay valid until the native call that requested it returns. */
+typedef int32_t (*jka_file_fn)(void *, const char *, const uint8_t **, int32_t *);
+typedef int32_t (*jka_list_fn)(void *, const char *, const char *, char *, int32_t);
+
+/* The ridden vehicle's centity, apart from its snapshot entityState_t. */
+typedef struct jka_vehicle_setup_s {
+    int32_t piloting;       /* CG_Piloting(m_iVehicleNum) for the predicted client */
+    int32_t driver_valid;   /* the vehicle has a posed Ghoul2 instance with "*driver" */
+    float driver_bolt[3];   /* "*driver" in model space for angles {0, yaw, 0}, scaled */
+    float model_scale[3];   /* centity_t::modelScale */
+    float cam_pos[3];       /* CG_GetVehicleCamPos: previous cg.refdef.vieworg */
+    int32_t cg_time;        /* BG_GetTime: cg.time */
+    char name[64];          /* CS_MODELS string without the leading '$' */
+} jka_vehicle_setup;
+
+/* One effect (kind 1, FX_PlayEffectID) or sound (kind 2, S_StartSound)
+ * request made by BG during predicted Pmove. Handles name registrations:
+ * jka_host_effect_name / jka_host_sound_name. */
+typedef struct jka_vehicle_event_s {
+    int32_t kind, handle, entity, channel, has_origin;
+    float origin[3], dir[3];
+} jka_vehicle_event;
 
 /* Read-only OpenJK presentation queries used by the Rust CGame renderer. */
 int jka_saber_move_trail_length(int move);

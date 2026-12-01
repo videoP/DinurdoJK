@@ -28,6 +28,7 @@ use fastnoise_lite::{
 };
 use glam::{Mat4, Vec3, Vec4};
 use std::{
+    collections::BTreeMap,
     ops::Range,
     sync::{Arc, OnceLock},
     time::Instant,
@@ -77,7 +78,32 @@ struct BladeVertex {
 const BLADE_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2];
 
-type GrassInstanceGpu = GrassInstance;
+// Keep the existing six-word draw ABI. Lightmap references live in a cold
+// sidecar used only when the shared world composition changes.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GrassInstanceGpu {
+    position: [f32; 3],
+    height: f32,
+    baked_light_rgba: [u8; 4],
+    ground_tint_rgba: [u8; 4],
+}
+impl From<&GrassInstance> for GrassInstanceGpu {
+    fn from(instance: &GrassInstance) -> Self {
+        Self {
+            position: instance.position,
+            height: instance.height,
+            baked_light_rgba: instance.baked_light_rgba,
+            ground_tint_rgba: instance.ground_tint_rgba,
+        }
+    }
+}
+
+struct GrassRelightPage {
+    page: u32,
+    references: wgpu::Buffer,
+    count: u32,
+}
 
 const VISIBLE_INDEX_ATTRIBUTES: [wgpu::VertexAttribute; 1] =
     wgpu::vertex_attr_array![2 => Uint32];
@@ -95,6 +121,8 @@ struct GrassGlobals {
     params: [f32; 4],
     /// xy=unit prevailing X/Z direction, z=full atmospheric m/s, w=grass response m/s.
     weather_wind: [f32; 4],
+    /// x: relighting mode (0 = authored), y: fully realtime flat ambient.
+    relight: [f32; 4],
     /// Self-applied Legacy fog (FogSystem::legacy_self_fog): linear RGB, depthForOpaque.
     /// Owned by `set_legacy_fog`; environment updates never write these fields.
     legacy_fog_color_depth: [f32; 4],
@@ -136,7 +164,8 @@ struct GrassPrepareJobGpu {
 struct GrassInstanceChunkGpu {
     // Keep the source blade buffer alive for both the fallback vertex path and
     // the optimized compute-prepared path.
-    _buffer: wgpu::Buffer,
+    buffer: wgpu::Buffer,
+    relight_pages: Vec<GrassRelightPage>,
     bind_group: wgpu::BindGroup,
     prepare_job_buffer: wgpu::Buffer,
     prepare_bind_group: wgpu::BindGroup,
@@ -154,9 +183,96 @@ pub struct GrassMapGpu {
     patches: Vec<GrassPatchGpu>,
     blade_count: u32,
     has_local_fog: bool,
+    relight_revision: Option<u64>,
+    relight_pipeline: Option<wgpu::ComputePipeline>,
 }
 
 impl GrassMapGpu {
+    /// GPU-only scatter from the already composed BSP pages. Called on a new
+    /// composition revision, or once to restore the immutable authored RGB.
+    pub(crate) fn sync_relight<'a>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        revision: Option<u64>,
+        page_view: impl Fn(u32) -> Option<&'a wgpu::TextureView>,
+    ) {
+        if self.relight_revision == revision {
+            return;
+        }
+        if self.instance_chunks.iter().all(|chunk| chunk.relight_pages.is_empty()) {
+            self.relight_revision = revision;
+            return;
+        }
+        let pipeline = self.relight_pipeline.get_or_insert_with(|| {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("grass root lightmap refresh"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("grass_relight.wgsl").into()),
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("grass root lightmap refresh"),
+                layout: None,
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: crate::pipeline_cache::get().as_ref(),
+            })
+        });
+        let layout = pipeline.get_bind_group_layout(0);
+        let settings = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("grass root lighting restore flag"),
+            contents: bytemuck::cast_slice(&[u32::from(revision.is_none()), 0, 0, 0]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("grass root lightmap refresh"),
+        });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("grass root lightmap refresh"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(pipeline);
+        for chunk in &self.instance_chunks {
+            for page in &chunk.relight_pages {
+                let Some(view) = page_view(page.page) else {
+                    continue;
+                };
+                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("grass root lightmap page"),
+                    layout: &layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: chunk.buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: page.references.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: settings.as_entire_binding(),
+                        },
+                    ],
+                });
+                pass.set_bind_group(0, &group, &[]);
+                // Fixed row width matches the shader's global-id linearization.
+                pass.dispatch_workgroups(
+                    page.count.div_ceil(64).min(1024),
+                    page.count.div_ceil(65_536),
+                    1,
+                );
+            }
+        }
+        drop(pass);
+        queue.submit([encoder.finish()]);
+        self.relight_revision = revision;
+    }
+
     pub(crate) fn has_local_fog(&self) -> bool {
         self.has_local_fog
     }
@@ -509,6 +625,8 @@ impl GrassRenderer {
                 shift: 0.0,
             },
             true,
+            0,
+            0.0,
         );
         let globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("GodotGrass globals"),
@@ -710,8 +828,16 @@ impl GrassRenderer {
         sun: DirectionalSun,
         weather_wind: crate::ocean::AtmosphericWind,
         realtime_sun_lighting: bool,
+        relight_mode: u8,
+        realtime_ambient: f32,
     ) {
-        let globals = globals_for_environment(Some(sun), weather_wind, realtime_sun_lighting);
+        let globals = globals_for_environment(
+            Some(sun),
+            weather_wind,
+            realtime_sun_lighting,
+            relight_mode,
+            realtime_ambient,
+        );
         queue.write_buffer(
             &self.globals_buffer,
             0,
@@ -770,14 +896,16 @@ impl GrassRenderer {
         let max_binding_bytes = device.limits().max_storage_buffer_binding_size as usize;
         let max_instances_per_chunk = (max_binding_bytes / instance_stride).max(1);
         let chunk_capacity = max_instances_per_chunk.min(blade_count);
-        let mut cpu_chunks: Vec<Vec<GrassInstanceGpu>> =
-            vec![Vec::with_capacity(chunk_capacity)];
+        let mut cpu_chunks = vec![(
+            Vec::<GrassInstanceGpu>::with_capacity(chunk_capacity),
+            BTreeMap::<u32, Vec<[u32; 4]>>::new(),
+        )];
         let mut gpu_patches = Vec::with_capacity(patches.len());
 
         for patch in patches {
             // Map preparation already seed-sorts each patch and pre-packs the static
-            // clump samples into the two alpha bytes. Renderer upload therefore only
-            // copies compact 24-byte records; no per-blade sorting/noise work remains.
+            // clump samples into the two alpha bytes. Upload packs the draw
+            // records and groups the lightmap references by page.
             let ordered = &patch.instances;
 
             // A normal 256-unit grass patch is tiny compared with the guaranteed
@@ -785,15 +913,25 @@ impl GrassRenderer {
             // it, split that patch into several identical visibility records.
             let mut cursor = 0usize;
             while cursor < ordered.len() {
-                let current = cpu_chunks.last_mut().expect("grass chunk exists");
+                let (current, references) = cpu_chunks.last_mut().expect("grass chunk exists");
                 if current.len() >= max_instances_per_chunk {
-                    cpu_chunks.push(Vec::with_capacity(chunk_capacity));
+                    cpu_chunks.push((Vec::with_capacity(chunk_capacity), BTreeMap::new()));
                     continue;
                 }
                 let room = max_instances_per_chunk - current.len();
                 let take = room.min(ordered.len() - cursor);
                 let start = current.len() as u32;
-                current.extend_from_slice(&ordered[cursor..cursor + take]);
+                for instance in &ordered[cursor..cursor + take] {
+                    if instance.relight_page != u32::MAX {
+                        references.entry(instance.relight_page).or_default().push([
+                            current.len() as u32,
+                            u32::from_le_bytes(instance.baked_light_rgba),
+                            instance.relight_uv[0].to_bits(),
+                            instance.relight_uv[1].to_bits(),
+                        ]);
+                    }
+                    current.push(GrassInstanceGpu::from(instance));
+                }
                 let end = current.len() as u32;
                 gpu_patches.push(GrassPatchGpu {
                     chunk: (cpu_chunks.len() - 1) as u32,
@@ -803,12 +941,8 @@ impl GrassRenderer {
                     radius: patch.radius,
                 });
                 cursor += take;
-                if cursor < ordered.len() {
-                    cpu_chunks.push(Vec::with_capacity(chunk_capacity));
-                }
             }
         }
-        cpu_chunks.retain(|chunk| !chunk.is_empty());
 
         let gpu_bytes = blade_count * instance_stride;
         rverbose!(
@@ -853,7 +987,19 @@ impl GrassRenderer {
         });
 
         let mut instance_chunks = Vec::with_capacity(cpu_chunks.len());
-        for instances in cpu_chunks {
+        for (instances, references) in cpu_chunks {
+            let relight_pages = references
+                .into_iter()
+                .map(|(page, references)| GrassRelightPage {
+                    page,
+                    count: references.len() as u32,
+                    references: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("grass root lightmap references"),
+                        contents: bytemuck::cast_slice(&references),
+                        usage: wgpu::BufferUsages::STORAGE,
+                    }),
+                })
+                .collect();
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("JKA GodotGrass instance storage chunk"),
                 contents: bytemuck::cast_slice(&instances),
@@ -896,7 +1042,8 @@ impl GrassRenderer {
                 ],
             });
             instance_chunks.push(GrassInstanceChunkGpu {
-                _buffer: buffer,
+                buffer,
+                relight_pages,
                 bind_group,
                 prepare_job_buffer,
                 prepare_bind_group,
@@ -923,6 +1070,8 @@ impl GrassRenderer {
             patches: gpu_patches,
             blade_count: blade_count as u32,
             has_local_fog,
+            relight_revision: None,
+            relight_pipeline: None,
         })
     }
 
@@ -2074,6 +2223,8 @@ fn globals_for_environment(
     sun: Option<DirectionalSun>,
     weather_wind: crate::ocean::AtmosphericWind,
     realtime_sun_lighting: bool,
+    relight_mode: u8,
+    realtime_ambient: f32,
 ) -> GrassGlobals {
     let sun = sun.unwrap_or(DirectionalSun {
         direction: [-0.38, -0.84, -0.39],
@@ -2089,10 +2240,12 @@ fn globals_for_environment(
             toward_sun.x,
             toward_sun.y,
             toward_sun.z,
-            if realtime_sun_lighting {
+            if !realtime_sun_lighting {
+                0.0
+            } else if relight_mode == 0 {
                 (sun.intensity / 250.0).clamp(0.1, 4.0)
             } else {
-                0.0
+                sun.intensity.max(0.0) / 255.0
             },
         ],
         sun_color: [sun.color[0], sun.color[1], sun.color[2], 1.0],
@@ -2114,6 +2267,7 @@ fn globals_for_environment(
             weather_wind.shift.to_radians(),
             atmospheric_speed * GRASS_WEATHER_WIND_INHERITANCE,
         ],
+        relight: [f32::from(relight_mode), realtime_ambient, 0.0, 0.0],
         legacy_fog_color_depth: [0.0; 4],
         legacy_fog_params: [0.0; 4],
         local_fog_color_depth: [[0.0; 4]; GRASS_LOCAL_FOG_SLOTS],

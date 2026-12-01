@@ -813,7 +813,7 @@ pub(in crate::ui) fn build_prediction_debug(
 
     let x = 18.0;
     // Keep clear of the simple/detailed FPS block in the upper-left.
-    let y = if ui.video.draw_fps == 0 { 18.0 } else { 92.0 };
+    let y = if crate::performance::overlay::corner(ui.video.draw_fps) == 0 { 18.0 } else { 92.0 };
     let line_h = 10.0;
     let line_count = debug.lines.len().max(1) as f32;
     let panel_w = (w as f32 * 0.72).clamp(420.0, 980.0);

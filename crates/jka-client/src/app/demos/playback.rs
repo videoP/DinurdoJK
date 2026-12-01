@@ -13,8 +13,15 @@ use crate::app::{
     REWARD_ICON_SIZE, REWARD_TIME_MS,
 };
 
-use crate::camera::{ThirdPersonCameraState, ThirdPersonSettings, ThirdPersonViewOutput};
+use crate::camera::{offset_fighter_view, ThirdPersonCameraState, ThirdPersonSettings, ThirdPersonViewOutput};
 use jka_movement::{TraceQuery, TraceResult, TraceWorld};
+
+impl DemoCameraSample {
+    fn audio_head(&self) -> Option<[f32; 3]> {
+        (self.policy.pm_type != crate::cgame::PM_INTERMISSION)
+            .then(|| scene::jka_position(self.eye_position))
+    }
+}
 
 /// Remaining frames of the `cg_specCamDebug` log; 0 = off (the default).
 static SPEC_CAM_DEBUG_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -57,7 +64,43 @@ fn offset_third_person_view_optional_world<W: TraceWorld>(
     }
 }
 
+/// TaystJK `BG_UnrestrainedPitchRoll` for the viewed playerState plus what
+/// CG_CalcViewValues / CG_OffsetFighterView then read from the vehicle.
+struct FighterView {
+    /// cg.predictedVehicleState.viewangles (the presented vehicle's angles).
+    angles: [f32; 3],
+    camera: jka_assets::vehicle::VehicleCameraDefinition,
+}
+
 impl GameSession {
+    /// `bg_fighterAltControl` (CVAR_SYSTEMINFO) from the connection's systeminfo.
+    pub(in crate::app) fn fighter_alt_control(&self) -> bool {
+        self.client_game.configstring(jka_protocol::session::CS_SYSTEMINFO)
+            .and_then(|info| jka_protocol::commands::info_value(info, b"bg_fighterAltControl"))
+            .and_then(|value| std::str::from_utf8(value).ok())
+            .and_then(|value| value.trim().parse::<i32>().ok())
+            .is_some_and(|value| value != 0)
+    }
+
+    /// The vehicle `vehicle_num` is a VH_FIGHTER (`m_pVehicleInfo->type`).
+    pub(in crate::app) fn ridden_fighter(&self, vehicle_num: i32) -> Option<jka_assets::vehicle::VehicleDefinition> {
+        self.ridden_vehicle_definition(vehicle_num).filter(|vehicle| {
+            vehicle.vehicle_type.as_deref().is_some_and(|kind| kind.eq_ignore_ascii_case("VH_FIGHTER"))
+        })
+    }
+
+    fn fighter_view(&self, sample: &DemoCameraSample) -> Option<FighterView> {
+        // ps->clientNum < MAX_CLIENTS && ps->m_iVehicleNum && fighter && bg_fighterAltControl
+        if !(0..32).contains(&sample.client_num) || sample.policy.vehicle_num == 0 || !self.fighter_alt_control() {
+            return None;
+        }
+        let vehicle = self.ridden_fighter(sample.policy.vehicle_num)?;
+        let angles = self.presented_entities.iter()
+            .find(|entity| i32::from(entity.number) == sample.policy.vehicle_num)?
+            .angles;
+        Some(FighterView { angles, camera: vehicle.camera })
+    }
+
     pub(in crate::app) fn set_playback_rate(
         &mut self,
         now: Instant,
@@ -1122,6 +1165,35 @@ impl App {
                 sample.policy,
             ),
         };
+        // CG_DrawActiveFrame: trap->SetUserCmdValue(..., bUseFighterPitch)
+        // selects m_pitchVeh for a fighter under bg_fighterAltControl.
+        self.fighter_pitch_controls = sample.policy.vehicle_num != 0
+            && self.game_session.as_ref().is_some_and(|session| session.fighter_alt_control()
+                && session.ridden_fighter(sample.policy.vehicle_num).is_some());
+        // CG_CalcViewValues: BG_UnrestrainedPitchRoll renders from the vehicle's
+        // viewangles through CG_OffsetFighterView, in first and third person.
+        let fighter = self.game_session.as_ref().and_then(|session| session.fighter_view(&sample))
+            .filter(|_| spectator_mode != Some(SpectatorCameraMode::Orbit));
+        if let Some(fighter) = fighter {
+            let mut settings = self.third_person;
+            if fighter.camera.override_enabled {
+                // "override the horizontal offset with what the vehicle wants it to be"
+                settings.horz_offset = fighter.camera.horz_offset;
+                settings.vert_offset = fighter.camera.vert_offset;
+                settings.pitch_offset = fighter.camera.pitch_offset;
+                settings.range = fighter.camera.range;
+            }
+            let view = match self.map_collision.as_mut() {
+                Some(world) => offset_fighter_view(world, settings, sample.native_origin, fighter.angles, sample.client_num),
+                None => offset_fighter_view(&mut WorldlessCameraTrace, settings, sample.native_origin, fighter.angles, sample.client_num),
+            };
+            self.camera.position = glam::Vec3::from_array(scene::render_position(view.origin));
+            self.camera.yaw = view.angles[1].to_radians();
+            self.camera.pitch = -view.angles[0].to_radians();
+            self.camera.roll = view.angles[2].to_radians();
+            self.apply_falling_death_camera(&sample);
+            return;
+        }
         let latch_input_available = sample.policy.health > 0
             && sample.policy.vehicle_num == 0
             && spectator_mode.is_none()
@@ -1253,6 +1325,9 @@ impl App {
             pm_type: sample.policy.pm_type,
             health: sample.policy.health,
         });
+        // CG_OffsetFirstPersonView starts from cg.refdef.viewangles, so the
+        // playerState roll (e.g. a speeder's lean via PM_SetPMViewAngle) stays.
+        self.camera.roll += sample.view_angles[2].to_radians();
         if latch_input_available {
             self.render_view_latch = ViewLatchMode::Direct;
         }
@@ -1424,17 +1499,17 @@ impl App {
         self.publish_transient_ui();
     }
 
-    pub(in crate::app) fn apply_demo_view(&mut self, sample: DemoCameraSample) -> i32 {
+    pub(in crate::app) fn apply_demo_view(&mut self, sample: DemoCameraSample) -> (i32, Option<[f32; 3]>) {
         self.demo_view_outside_authoritative = false;
         match self.demo_view_mode {
             DemoViewMode::Authoritative => {
                 self.apply_demo_camera(sample);
-                sample.client_num
+                (sample.client_num, sample.audio_head())
             }
             DemoViewMode::Follow(client) if client == sample.client_num => {
                 self.demo_view_mode = DemoViewMode::Authoritative;
                 self.apply_demo_camera(sample);
-                sample.client_num
+                (sample.client_num, sample.audio_head())
             }
             DemoViewMode::Follow(client) => {
                 let fake = self
@@ -1445,7 +1520,7 @@ impl App {
                     self.demo_point_visible_from_authoritative(sample, view.eye_position)
                 }) {
                     self.apply_demo_fake_camera(sample, fake);
-                    fake.client_num
+                    (fake.client_num, Some(scene::jka_position(fake.eye_position)))
                 } else {
                     self.demo_view_mode = DemoViewMode::Authoritative;
                     self.sync_demo_camera_capture();
@@ -1453,13 +1528,13 @@ impl App {
                         "DEMO FOLLOW TARGET LEFT RECORDED VISIBILITY; RETURNED TO RECORDED POV"
                             .into();
                     self.apply_demo_camera(sample);
-                    sample.client_num
+                    (sample.client_num, sample.audio_head())
                 }
             }
             DemoViewMode::Free => {
                 self.demo_view_outside_authoritative = !self
                     .demo_point_visible_from_authoritative(sample, self.camera.position.to_array());
-                sample.client_num
+                (sample.client_num, None)
             }
         }
     }
@@ -1940,11 +2015,15 @@ impl App {
                     return Err("LIVE SESSION HAS NO CONNECTION".into());
                 };
                 let server_time = net.session().server_time();
+                // CG_GetVehicleCamPos: the previous frame's cg.refdef.vieworg.
+                let vehicle_cam_pos = scene::jka_position(self.camera.position.to_array());
                 let predictor = &mut self.predictor;
                 predictor.set_saber_movement(
                     playback.predicted_saber_movement(net.session().client_num()),
                 );
                 predictor.set_foot_bolts(playback.player_presenter.viewer_foot_bolts());
+                predictor.set_vehicle_driver_bolt(playback.player_presenter.viewer_vehicle_driver_bolt());
+                predictor.set_vehicle_cam_pos(vehicle_cam_pos);
                 let movement = self.map_movement.as_ref();
                 let world = &mut self.map_collision;
                 let settings = &self.network;
@@ -1983,6 +2062,8 @@ impl App {
                                     command_angles: frame.angles,
                                     view_forced: false,
                                     hidden_entities: frame.hidden,
+                                    vehicle: None,
+                                    vehicle_events: Vec::new(),
                                 }))
                             }
                             Err(error) => {
@@ -1990,13 +2071,6 @@ impl App {
                                 Ok(None)
                             }
                         };
-                    }
-                    // OpenJK vehicle pmove is a separate path. Until that is ported,
-                    // never feed a piloting playerstate through the on-foot predictor;
-                    // use snapshot interpolation instead and discard stale prediction.
-                    if snap.player_state.field_i32("m_iVehicleNum").unwrap_or(0) != 0 {
-                        predictor.reset();
-                        return Ok(None);
                     }
                     let (Some(movement), Some(world)) = (movement, world.as_mut()) else {
                         return Ok(None);
@@ -2037,6 +2111,8 @@ impl App {
                         command_angles: predictor.predicted_command_angles(),
                         view_forced: predictor.view_forced(),
                         hidden_entities: Vec::new(),
+                        vehicle: predictor.predicted_vehicle().cloned(),
+                        vehicle_events: predictor.take_vehicle_events(),
                     }))
                 };
                 playback.advance_to_with_prediction(
@@ -2080,7 +2156,7 @@ impl App {
         // frame boundary before building the rest of presentation.
         self.process_server_shader_remaps();
         self.process_server_world_effects();
-        let listener_entity = if self
+        let (listener_entity, audio_head) = if self
             .game_session
             .as_ref()
             .is_some_and(|session| session.live)
@@ -2090,7 +2166,7 @@ impl App {
             if !self.spectator_broadcast.free_active() {
                 self.apply_demo_camera(sample);
             }
-            sample.client_num
+            (sample.client_num, sample.audio_head())
         } else {
             self.apply_demo_view(sample)
         };
@@ -2749,7 +2825,11 @@ impl App {
                 fx_tessellate_started.elapsed().as_secs_f64() * 1000.0;
             let audio_started = Instant::now();
             if !playback.suppress_audio {
-                let audio_eye = scene::jka_position(self.camera.position.to_array());
+                let camera_eye = scene::jka_position(self.camera.position.to_array());
+                // s_listenerPosition 1: the ears at the player's head.
+                let audio_eye = audio_head
+                    .filter(|_| App::listener_at_head())
+                    .unwrap_or(camera_eye);
                 let bsp_submerged = playback.sound_presenter.as_ref().is_some_and(|s| s.underwater_enabled())
                     && playback.player_presenter.audio_listener_in_bsp_water(audio_eye);
                 let river_submerged = playback.sound_presenter.as_ref().is_some_and(|s| s.underwater_enabled())
@@ -2759,7 +2839,7 @@ impl App {
                     sound.frame(
                         crate::audio::Listener {
                             entity: listener_entity.max(0) as u16,
-                            origin: scene::jka_position(self.camera.position.to_array()),
+                            origin: audio_eye,
                             ahead: [yaw.cos(), yaw.sin(), 0.0],
                             up: [0.0, 0.0, 1.0],
                             left: [-yaw.sin(), yaw.cos(), 0.0],

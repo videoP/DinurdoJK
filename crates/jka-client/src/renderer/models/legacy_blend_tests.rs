@@ -35,6 +35,9 @@ fn fogged(c:vec4<f32>,p:vec3<f32>,b:bool)->vec4<f32>{{return c;}}
 }}
 @fragment {}
 @fragment fn fs_unlit_fog_black(input:VertexOut)->@location(0) vec4<f32>{{return fs_unlit(input);}}
+@fragment fn fs_seed_sample()->@location(0) vec4<f32>{{
+    return vec4(legacy_effect_decode(vec3(0.72)), 1.0);
+}}
 "#,
             include_str!("../../legacy_model_blend.wgsl").replace(
                 "const LEGACY_ENCODED_BLEND: bool = false;",
@@ -154,10 +157,43 @@ fn fogged(c:vec4<f32>,p:vec3<f32>,b:bool)->vec4<f32>{{return c;}}
                 let scene_view = scene.create_view(&Default::default());
                 let msaa = (samples > 1).then(|| make(format, samples));
                 let msaa_view = msaa.as_ref().map(|t| t.create_view(&Default::default()));
+                let scene_color = msaa_view.as_ref().unwrap_or(&scene_view);
                 let depth = make(depth_format(), samples);
                 let depth_view = depth.create_view(&Default::default());
-                let encode_source = blend.bind(&device, &scene_view);
-                let decode_source = blend.bind(&device, &blend.view);
+                let encode_source = blend.bind(&device, scene_color);
+                let decode_source = blend.bind(&device, blend.color_view());
+                // Give one sample a different destination, as on a model edge.
+                let seed_pipeline = (samples > 1 && format == wgpu::TextureFormat::Rgba16Float).then(|| {
+                    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some("legacy blend mixed-coverage fixture"),
+                        layout: None,
+                        vertex: wgpu::VertexState {
+                            module: &shader,
+                            entry_point: Some("vs_main"),
+                            buffers: &[],
+                            compilation_options: Default::default(),
+                        },
+                        primitive: Default::default(),
+                        depth_stencil: None,
+                        multisample: wgpu::MultisampleState {
+                            count: samples,
+                            mask: 1,
+                            ..Default::default()
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &shader,
+                            entry_point: Some("fs_seed_sample"),
+                            compilation_options: Default::default(),
+                            targets: &[Some(wgpu::ColorTargetState {
+                                format,
+                                blend: None,
+                                write_mask: wgpu::ColorWrites::ALL,
+                            })],
+                        }),
+                        multiview_mask: None,
+                        cache: None,
+                    })
+                });
                 for mode in [
                     Mode::AdditiveOne,
                     Mode::DstColorAdd,
@@ -177,14 +213,14 @@ fn fogged(c:vec4<f32>,p:vec3<f32>,b:bool)->vec4<f32>{{return c;}}
                         for layers in [1, 2] {
                             let mut encoder = device.create_command_encoder(&Default::default());
                             {
-                                let _pass =
+                                let mut pass =
                                     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                                         label: None,
                                         color_attachments: &[Some(
                                             wgpu::RenderPassColorAttachment {
-                                                view: &scene_view,
+                                                view: scene_color,
                                                 depth_slice: None,
-                                                resolve_target: None,
+                                                resolve_target: msaa_view.as_ref().map(|_| &scene_view),
                                                 ops: wgpu::Operations {
                                                     load: wgpu::LoadOp::Clear(wgpu::Color {
                                                         r: decode(background),
@@ -198,6 +234,10 @@ fn fogged(c:vec4<f32>,p:vec3<f32>,b:bool)->vec4<f32>{{return c;}}
                                         )],
                                         ..Default::default()
                                     });
+                                if let Some(pipeline) = &seed_pipeline {
+                                    pass.set_pipeline(pipeline);
+                                    pass.draw(0..3, 0..1);
+                                }
                             }
                             {
                                 let mut pass =
@@ -205,15 +245,9 @@ fn fogged(c:vec4<f32>,p:vec3<f32>,b:bool)->vec4<f32>{{return c;}}
                                         label: None,
                                         color_attachments: &[Some(
                                             wgpu::RenderPassColorAttachment {
-                                                view: blend
-                                                    .msaa_view
-                                                    .as_ref()
-                                                    .unwrap_or(&blend.view),
+                                                view: blend.color_view(),
                                                 depth_slice: None,
-                                                resolve_target: blend
-                                                    .msaa_view
-                                                    .as_ref()
-                                                    .map(|_| &blend.view),
+                                                resolve_target: None,
                                                 ops: wgpu::Operations {
                                                     load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                                                     store: wgpu::StoreOp::Store,
@@ -251,7 +285,7 @@ fn fogged(c:vec4<f32>,p:vec3<f32>,b:bool)->vec4<f32>{{return c;}}
                                         label: None,
                                         color_attachments: &[Some(
                                             wgpu::RenderPassColorAttachment {
-                                                view: msaa_view.as_ref().unwrap_or(&scene_view),
+                                                view: scene_color,
                                                 depth_slice: None,
                                                 resolve_target: msaa_view
                                                     .as_ref()
@@ -300,10 +334,19 @@ fn fogged(c:vec4<f32>,p:vec3<f32>,b:bool)->vec4<f32>{{return c;}}
                                 let source: f64 =
                                     [38.0 / 255.0 * 0.8, 64.0 / 255.0 * 0.5, 110.0 / 255.0 * 0.2]
                                         [channel];
-                                let expected = if mode == Mode::DstColorAdd {
-                                    background * (1.0 + source).powi(layers)
+                                let blended = |destination| {
+                                    if mode == Mode::DstColorAdd {
+                                        destination * (1.0 + source).powi(layers)
+                                    } else {
+                                        destination + source * f64::from(layers)
+                                    }
+                                };
+                                let expected = if seed_pipeline.is_some() {
+                                    let background = decode(blended(background));
+                                    let seed = decode(blended(0.72));
+                                    encode(background + (seed - background) / f64::from(samples))
                                 } else {
-                                    background + source * f64::from(layers)
+                                    blended(background)
                                 };
                                 let shown = if format.is_srgb() {
                                     f64::from(data[channel]) / 255.0

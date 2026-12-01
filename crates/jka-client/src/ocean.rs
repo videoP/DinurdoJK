@@ -60,6 +60,7 @@ mod lake_noise;
 mod lakes;
 pub(crate) mod lake_wakes;
 mod ninja_lake;
+mod wake_foam;
 pub use lakes::LakeSettings;
 pub mod sky_extend;
 pub mod volume;
@@ -1676,9 +1677,8 @@ pub struct OceanSettings {
     pub ninja_coast_tile_map: bool,
     /// `r_ninjaCoastTileNormals`: the Coast tile height normals (the honeycomb ripple pattern).
     pub ninja_coast_tile_normals: bool,
-    /// `r_ninjaCoastWakeFoam`: the Coast material's velocity-to-foam weights. True = the FNL
-    /// Lake (MI_Water_DENSE_Lagoon_murky) values, whose actor wakes leave foam trails; false =
-    /// the Coastline MI (weak wake foam).
+    /// `r_ninjaCoastWakeFoam`: add the FNL Lake textured velocity-foam lane to
+    /// shore and deep water. False = the original Coastline MI.
     pub ninja_coast_wake_foam: bool,
     /// `r_lakeNinjaWake`: Fluid Ninja lake wake on Source lakes (a player-following
     /// Water_Dense_Lake window: wake normals and foam). Needs cg_waterwake != 0.

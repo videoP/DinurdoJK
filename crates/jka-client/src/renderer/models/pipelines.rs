@@ -68,8 +68,7 @@ impl DynamicModelRenderer {
         self.planar_fx_sprite_pipelines = Default::default();
         self.planar_fx_rope_pipeline = None;
         self.planar_model_format = None;
-        self.legacy_model_pipelines = Default::default();
-        self.legacy_skin_pipelines = Default::default();
+        self.legacy_blend_pipelines = Default::default();
         self.legacy_blend = None;
         self.studio_capture_pipelines = Default::default();
         self.model_glow_pipelines = Default::default();
@@ -2268,7 +2267,7 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
     let input_modules = if !shader_complexity {
         shader_variant.and_then(|variant| {
             crate::renderer::world::shader_input::prepare(
-                device, variant, material_key,
+                device, layout, variant, material_key,
                 vertex_entry_point, fragment_entry_point,
                 vertex_shader_constants.as_deref().unwrap_or(&[]),
                 shader_constants.as_deref().unwrap_or(&[]),
@@ -2276,9 +2275,8 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
         })
     } else { None };
     // wgpu can reject a structurally valid SPIR-V program at final pipeline
-    // layout / stage-interface validation. Catch that too, so an experimental
-    // input format can never take the whole client down with an uncaptured
-    // wgpu validation error. Only scope the experimental path.
+    // layout or stage-interface validation. Catch recoverable errors on the
+    // SPIR-V path. A native driver fault cannot be caught by this scope.
     let input_error_scope = input_modules.as_ref().map(|_| device.push_error_scope(wgpu::ErrorFilter::Validation));
     let native_compile_started = std::time::Instant::now();
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -2354,12 +2352,9 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
     if let Some(scope) = input_error_scope {
         if let Some(error) = futures_lite::future::block_on(scope.pop()) {
             let reason = format!("SPIR-V pipeline validation rejected vs={vertex_entry_point} fs={fragment_entry_point}: {error}; retrying WGSL");
-            crate::renderer::world::shader_input::quarantine_pipeline(
-                shader_variant.expect("SPIR-V pipeline requires a variant"), material_key,
-                vertex_entry_point, fragment_entry_point,
-                vertex_shader_constants.as_deref().unwrap_or(&[]),
-                shader_constants.as_deref().unwrap_or(&[]), &reason,
-            );
+            // Layout and stage-interface failures apply to this pipeline.
+            // Other recipes can reuse either stage.
+            crate::renderer::world::shader_input::log_fallback(&reason);
             if let Some(id) = compile_id {
                 println!("[BSP pipeline END] id={id} hash={fingerprint:016x} result=WGSL-fallback");
             }

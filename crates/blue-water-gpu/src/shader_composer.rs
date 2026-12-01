@@ -1602,7 +1602,7 @@ fn ninja_coast_variant(material: &str, slw: &str, steps: u32, ssr: bool, open_se
     if fast.matches(body).count() != 1 { return Err("compact Hybrid upwelling anchor changed".into()); }
     let fast = fast.replace(body, "* (surface.transmission.rgb / JKA_FAST_TRANSMISSION) * NINJA_COAST_DEEP_TINT;");
     let tint = crate::original_surface::SurfaceAppearance::default().transmission;
-    let fast = fast.replace(entry, "fn jka_fast_fragment(input: VertexOut, front: bool) -> vec4<f32> {\n    let jka_admission = jka_water_sky_admission(input.grid);")
+    let fast = fast.replace(entry, "fn jka_fast_fragment(input: VertexOut, front: bool, ninja_wake_foam: f32) -> vec4<f32> {\n    let jka_admission = jka_water_sky_admission(input.grid);")
         .replace("JKA_FAST_TRANSMISSION", &format!("vec3<f32>({}, {}, {})", tint[0], tint[1], tint[2]));
     // Coast forces r_hybridBreaker 3 for its crest capture; the deep-water pass shades as
     // Hybrid with breakers off (r_hybridBreaker 0), like the Optimized material at the

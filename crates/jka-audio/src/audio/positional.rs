@@ -15,13 +15,14 @@ pub enum PositionalAudio {
     Eal,
     /// Steam Audio: HRTF, occlusion, transmission, paths, room reflections.
     Steam,
-    /// Echofield acoustics worked out from the map's walls, on every map
-    /// (an authored `.eal` is ignored).
+    /// EchoField propagation, optionally guided by authored EAL.
     Echofield,
+    /// Vercidium raytraced acoustics with OpenAL Soft 3D playback.
+    Vercidium,
 }
 
 impl PositionalAudio {
-    pub const NAMES: [&'static str; 4] = ["Off", "EAL", "Steam", "Echofield"];
+    pub const NAMES: [&'static str; 5] = ["Vanilla", "EAX", "Steam Audio", "Echofield", "Vercidium"];
 
     pub fn from_index(index: i64) -> Option<Self> {
         Some(match index {
@@ -29,6 +30,7 @@ impl PositionalAudio {
             1 => Self::Eal,
             2 => Self::Steam,
             3 => Self::Echofield,
+            4 => Self::Vercidium,
             _ => return None,
         })
     }
@@ -39,6 +41,7 @@ impl PositionalAudio {
             Self::Eal => 1,
             Self::Steam => 2,
             Self::Echofield => 3,
+            Self::Vercidium => 4,
         }
     }
 
@@ -63,8 +66,9 @@ impl PositionalAudio {
         let echo = AcousticEngines { echofield_reverb: true, bsp_only: true, ..AcousticEngines::default() };
         match self {
             Self::Off => AcousticEngines::default(),
-            Self::Steam => steam,
-            Self::Echofield => echo,
+            Self::Steam => AcousticEngines { steam_eal: map_has_eal, ..steam },
+            Self::Echofield => AcousticEngines { echo_eal: map_has_eal, ..echo },
+            Self::Vercidium => AcousticEngines { vercidium: true, vercidium_eal: map_has_eal, ..AcousticEngines::default() },
             Self::Eal if map_has_eal => AcousticEngines { echofield_reverb: true, ..AcousticEngines::default() },
             Self::Eal => match fallback {
                 EalFallback::Off => AcousticEngines::default(),
@@ -89,7 +93,7 @@ pub enum EalFallback {
 }
 
 impl EalFallback {
-    pub const NAMES: [&'static str; 3] = ["Off", "Echofield", "Steam"];
+    pub const NAMES: [&'static str; 3] = ["Vanilla", "Echofield", "Steam Audio"];
 
     pub fn from_index(index: i64) -> Option<Self> {
         Some(match index {
@@ -114,10 +118,18 @@ impl EalFallback {
 pub struct AcousticEngines {
     /// Steam Audio voices, walls and room.
     pub steam: bool,
+    /// Pass authored data to Steam Audio only when selected.
+    pub steam_eal: bool,
     /// Game voices are sent to the OpenAL Soft EAL/Echofield reverb.
     pub echofield_reverb: bool,
     /// The reverb comes from the map's walls even when a `.eal` exists.
     pub bsp_only: bool,
+    /// Keep the EchoField renderer, but pass authored data to its worker.
+    pub echo_eal: bool,
+    /// Vercidium provides the acoustic results for OpenAL Soft.
+    pub vercidium: bool,
+    /// Replace Vercidium's reverb groups with the EAL listener room.
+    pub vercidium_eal: bool,
 }
 
 /// The VFS paths an authored `.eal` of `map` may have, in lookup order.
@@ -144,9 +156,32 @@ pub fn map_has_eal(assets: &jka_assets::pk3::AssetSearchPath, map: &str) -> bool
     eal_map_candidates(map).is_ok_and(|candidates| candidates.iter().any(|path| assets.contains_qpath(path)))
 }
 
+/// Decode the first authored map in VFS priority order.
+pub fn read_eal_map(
+    assets: &mut jka_assets::pk3::AssetSearchPath,
+    map: &str,
+) -> Result<Option<(String, std::sync::Arc<crate::eal::EalMap>)>, String> {
+    for candidate in eal_map_candidates(map)? {
+        if let Some(asset) = assets.read(&candidate, 16 * 1024 * 1024).map_err(|error| error.to_string())? {
+            let parsed = crate::eal::EalMap::decode(&asset.bytes)
+                .map_err(|error| format!("{candidate}: {error}"))?;
+            return Ok(Some((candidate, std::sync::Arc::new(parsed))));
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vercidium_data_switch_keeps_the_engine() {
+        let bsp = PositionalAudio::Vercidium.engines(EalFallback::Off, false);
+        let authored = PositionalAudio::Vercidium.engines(EalFallback::Off, true);
+        assert!(bsp.vercidium && authored.vercidium_eal);
+        assert_eq!(authored, AcousticEngines { vercidium_eal: true, ..bsp });
+    }
 
     #[test]
     fn eal_fallback_applies_only_without_an_eal() {
@@ -155,5 +190,8 @@ mod tests {
         assert!(mode.engines(EalFallback::Steam, false).steam);
         assert_eq!(mode.engines(EalFallback::Off, false), AcousticEngines::default());
         assert!(PositionalAudio::Echofield.engines(EalFallback::Off, true).bsp_only);
+        assert!(PositionalAudio::Echofield.engines(EalFallback::Off, true).echo_eal);
+        assert!(!PositionalAudio::Echofield.engines(EalFallback::Off, false).echo_eal);
+        assert!(!PositionalAudio::Eal.engines(EalFallback::Echofield, true).echo_eal);
     }
 }

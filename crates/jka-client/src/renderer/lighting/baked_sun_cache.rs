@@ -38,6 +38,7 @@ pub(in crate::renderer) struct SkyInputs<'a> {
 pub(in crate::renderer) struct LightmapCache {
     pub original: Vec<GpuImage>,
     corrected: Vec<GpuImage>,
+    grass_revision: u64,
     /// Imported BSP pages remain aliases of their immutable authored lightmaps.
     bake_page_count: usize,
     pipeline: wgpu::ComputePipeline,
@@ -249,6 +250,18 @@ fn corrected_images(device: &wgpu::Device, sizes: &[[u32; 2]]) -> Vec<GpuImage> 
 }
 
 impl LightmapCache {
+    pub(in crate::renderer) fn grass_revision(&self) -> Option<u64> {
+        (self.active
+            && self.bake_page_count > 0
+            && self.signal == 0
+            && (self.composition.is_some()
+                || self.strength.is_some_and(|bits| f32::from_bits(bits) > 0.0)))
+        .then_some(self.grass_revision)
+    }
+
+    pub(in crate::renderer) fn grass_has_static_sun(&self) -> bool {
+        self.grass_revision().is_some() && self.composition.as_ref().is_some_and(|c| c.mode == 1.0)
+    }
     pub(in crate::renderer) fn has_composition(&self) -> bool {
         self.composition.is_some()
     }
@@ -497,6 +510,7 @@ impl LightmapCache {
             corrected: corrected_images(device, &sizes[..bake_page_count]).into_iter()
                 .chain(original[bake_page_count..].iter().cloned()).collect(),
             bake_page_count,
+            grass_revision: 0,
             pipeline,
             active: false,
             strength: None,
@@ -853,6 +867,9 @@ impl LightmapCache {
             );
         }
         queue.submit([encoder.finish()]);
+        // Globally unique even when a cache is discarded/recreated on the same map.
+        static NEXT_GRASS_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.grass_revision = NEXT_GRASS_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.strength = Some(strength.to_bits());
         self.composition = composition.cloned();
         self.smoothing = smoothing;
@@ -1140,6 +1157,7 @@ impl Renderer {
         self.upload_light_buffer();
         laps.lap("light buffer");
         self.update_lighting_settings();
+        self.update_grass_environment();
         self.rebuild_frame_plan();
         laps.lap("lighting settings + frame plan");
         self.activate_world_pipeline_variant();

@@ -2224,14 +2224,18 @@ impl EntityPresenter {
         if submission.custom_shader.is_some_and(|shader| self.is_noop_shader(shader)) {
             return Ok(Vec::new());
         }
-        let custom = submission.custom_shader.map(|shader| {
-            let material = self.fx_material(shader);
-            (
+        let custom = if let Some(shader) = submission.custom_shader {
+            let Some(material) = self.fx_material_stages(shader).into_iter().next() else {
+                return Ok(Vec::new());
+            };
+            Some((
                 material.texture,
                 material.blend.custom_shader_alpha_mode(),
                 material.authored_glow,
-            )
-        });
+            ))
+        } else {
+            None
+        };
         let mut draws = Vec::with_capacity(asset.surfaces.len());
         for surface_asset in &asset.surfaces {
             // The explicit customShader overrides the MD3's surface shader.
@@ -3110,14 +3114,6 @@ impl EntityPresenter {
         }
     }
 
-    /// First renderable FX shader stage, retained for model customShader users.
-    pub fn fx_material(&mut self, shader_name: &str) -> crate::fx::draw::FxMaterial {
-        self.fx_material_stages(shader_name)
-            .into_iter()
-            .next()
-            .expect("FX material resolver always returns at least one stage")
-    }
-
     /// Resolve an FX material only when the authored shader or implicit image
     /// actually exists. This is useful for optional compatibility assets where
     /// the caller has a known stock fallback and should not draw the missing
@@ -3264,8 +3260,10 @@ impl EntityPresenter {
             }
             let stock = if key == "$blood_footstep_heavy_r" { "footstep_heavy_r" } else { "footstep_r" };
             let original = self.fx_material_stages(stock);
-            let mut blood = original.into_iter().find(|stage| stage.texture.is_some() || stage.animation.is_some())
-                .expect("FX material resolver always returns a fallback stage");
+            let Some(mut blood) = original.into_iter().find(|stage| stage.texture.is_some() || stage.animation.is_some()) else {
+                self.fx_materials.insert(key, Vec::new());
+                return Vec::new();
+            };
             blood.blend = FxBlend::Alpha;
             blood.rgb_vertex = true;
             blood.alpha_vertex = true;
@@ -3323,16 +3321,27 @@ impl EntityPresenter {
 
         let effective = self.shader_remaps.effective_name(&key).into_owned();
         let shader_time_offset = self.shader_remaps.time_offset_for(&effective);
-        let shader_clamp_time = jka_assets::shader::find_shader(&self.shaders, &effective).and_then(|shader| shader.clamp_time);
-
-        let has_shader_definition = jka_assets::shader::find_shader(&self.shaders, &effective).is_some();
-        let stages = jka_assets::shader::find_shader(&self.shaders, &effective).map(|shader| {
-            shader.stages.iter().filter(|stage| {
-                !(stage.detail && !crate::materials::legacy_detail_textures_enabled())
-                    && !stage.image.is_empty()
+        let shader = jka_assets::shader::find_shader(&self.shaders, &effective);
+        let shader_clamp_time = shader.and_then(|shader| shader.clamp_time);
+        let has_shader_definition = shader.is_some();
+        let render_detail_stages = crate::materials::legacy_detail_textures_enabled();
+        let mut skipped_detail = false;
+        let stages: Vec<_> = shader.into_iter().flat_map(|shader| &shader.stages)
+            .filter(|stage| {
+                !stage.image.is_empty()
                     && (!stage.image.starts_with('$') || stage.image == "$whiteimage" || stage.image == "$lightmap")
-            }).cloned().collect::<Vec<_>>()
-        }).unwrap_or_default();
+            })
+            .filter(|stage| {
+                let skip = stage.detail && !render_detail_stages;
+                skipped_detail |= skip;
+                !skip
+            })
+            .cloned().collect();
+        // TaystJK FinishShader allows zero passes after removing detail stages.
+        if stages.is_empty() && skipped_detail {
+            self.fx_materials.insert(key, Vec::new());
+            return Vec::new();
+        }
         let mut materials = Vec::with_capacity(stages.len().max(1));
         for stage in stages {
             // None is reserved for intentional built-ins such as $whiteimage.

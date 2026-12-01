@@ -329,6 +329,7 @@ pub struct SoundPresenter {
     /// this level (whether it has an authored `.eal` decides the fallback).
     positional: jka_audio::audio::PositionalAudio,
     eal_fallback: jka_audio::audio::EalFallback,
+    acoustic_data_eal: bool,
     engines: jka_audio::audio::AcousticEngines,
     /// The level's Steam Audio scene, kept while another engine owns the
     /// level, so switching to Steam attaches it again.
@@ -449,6 +450,7 @@ impl SoundPresenter {
             eal_file: None,
             positional: Default::default(),
             eal_fallback: Default::default(),
+            acoustic_data_eal: true,
             engines: Default::default(),
             steam_mesh: None,
             steam_bake: None,
@@ -703,7 +705,17 @@ impl SoundPresenter {
         let ambient = self.update_ambient(game, entities, followed_entity, listener_origin, server_time);
         requests.extend(ambient.loops.into_iter().map(|looped| LoopRequest { emitter: looped.emitter,
             qpath: looped.qpath,
-            origin: SoundOrigin::Fixed(looped.origin),
+            // TaystJK cg_view.c:3100-3104 passes cg.refdef.vieworg to both
+            // S_UpdateAmbientSet and S_Respatialize, whose S_AddLoopSounds
+            // (snd_dma.cpp:2753) spatializes after listener_origin is set:
+            // distance 0, centred. A fixed copy of the eye,
+            // submitted before the camera listener, sat a fraction of a unit
+            // off it and hard-panned the loop between those two updates.
+            origin: if looped.emitter == super::ambient_sets::GLOBAL_AMBIENT_EMITTER {
+                SoundOrigin::Local
+            } else {
+                SoundOrigin::Fixed(looped.origin)
+            },
             volume: f32::from(looped.volume) / 255.0 * self.ambient_volume,
         }));
         for shot in ambient.shots {
@@ -920,6 +932,23 @@ impl SoundPresenter {
         }
     }
 
+    /// `S_StartSound(origin, entnum, channel, sfx)` from predicted BG code. A
+    /// NULL origin follows the entity, starting from `position`.
+    pub fn play_entity_sound(&mut self, qpath: &str, entity: u16, channel: i32, position: [f32; 3], fixed: bool) {
+        if self.backend.is_none() {
+            return;
+        }
+        match self.assets.register(qpath) {
+            Ok(sound) => {
+                if let Some(backend) = &mut self.backend {
+                    let origin = if fixed { SoundOrigin::Fixed(position) } else { SoundOrigin::Entity(position) };
+                    backend.play(SoundRequest { qpath: qpath.to_owned(), entity, channel, origin }, sound);
+                }
+            }
+            Err(error) => self.warn_once(qpath, &error),
+        }
+    }
+
     /// `S_StartSound(NULL, clientNum, CHAN_BODY, sfx)`: one footstep of player
     /// `entity`, from `position` until the mixer knows where that player is.
     /// Whether the sound was handed to the backend (`false`: no backend, or the
@@ -1014,7 +1043,7 @@ impl SoundPresenter {
         false
     }
 
-    /// `s_steamAudioTest`: a VFS sound of any supported format, uncached.
+    /// `spawnspeaker`: a VFS sound of any supported format, uncached.
     pub fn register_test_sound(&mut self, qpath: &str) -> Result<Arc<crate::audio::RegisteredSound>, String> {
         self.assets.read_test_sound(qpath)
     }
@@ -1029,9 +1058,9 @@ impl SoundPresenter {
         self.backend.as_mut().map_or(0, crate::audio::AudioBackend::clear_steam_audio_tests)
     }
 
-    pub fn start_mix_capture(&mut self, seconds: f32, path: std::path::PathBuf) -> bool {
+    pub fn start_mix_capture(&mut self, seconds: f32, path: std::path::PathBuf, float: bool) -> bool {
         let Some(backend) = self.backend.as_mut() else { return false };
-        backend.start_mix_capture(seconds, path);
+        backend.start_mix_capture(seconds, path, float);
         true
     }
 
@@ -1404,8 +1433,7 @@ impl SoundPresenter {
                     self.eal_file.clone(),
                     self.eal_map.clone(),
                     self.echo_bsp.clone(),
-                    self.engines.echofield_reverb,
-                    self.engines.bsp_only,
+                    self.engines,
                 );
             }
         }
@@ -1445,8 +1473,7 @@ impl SoundPresenter {
                 self.eal_file.clone(),
                 self.eal_map.clone(),
                 self.echo_bsp.clone(),
-                self.engines.echofield_reverb,
-                self.engines.bsp_only,
+                self.engines,
             );
             backend.set_eal_debug_mode(self.eal_debug_mode);
         }
@@ -1489,19 +1516,73 @@ impl SoundPresenter {
     }
     /// `s_positionalAudio` / `s_ealFallback`: resolve which engine owns this
     /// level and switch the backend to it.
-    pub fn set_positional_audio(&mut self, mode: jka_audio::audio::PositionalAudio, fallback: jka_audio::audio::EalFallback) {
+    pub fn set_positional_audio(
+        &mut self,
+        mode: jka_audio::audio::PositionalAudio,
+        fallback: jka_audio::audio::EalFallback,
+        acoustic_data_eal: bool,
+        collision: Option<&jka_movement::CollisionWorld>,
+    ) {
         self.positional = mode;
         self.eal_fallback = fallback;
-        self.apply_positional_audio();
-    }
-
-    fn apply_positional_audio(&mut self) {
-        self.engines = self.positional.engines(self.eal_fallback, self.eal_map.is_some());
+        self.acoustic_data_eal = acoustic_data_eal;
+        let previous = self.engines;
+        self.engines = self.positional.engines(self.eal_fallback, self.acoustic_data_eal && self.eal_map.is_some());
+        let geometry_changed = self.engines.vercidium && self.prepare_vercidium_solids(collision);
         if let Some(backend) = &mut self.backend {
             backend.set_steam_audio_enabled(self.engines.steam);
             backend.set_steam_audio_map(self.steam_mesh.clone(), self.steam_bake.clone());
-            backend.set_echofield_route(self.engines.echofield_reverb, self.engines.bsp_only);
+            if geometry_changed {
+                backend.set_acoustic_map_routed(
+                    self.eal_file.clone(), self.eal_map.clone(), self.echo_bsp.clone(), self.engines,
+                );
+            } else {
+                backend.set_acoustic_route(self.engines);
+            }
+            // What keeps playing (a test speaker, a looping one-shot) would
+            // otherwise stay on the engine it started on.
+            let current_voice_route = jka_audio::audio::AcousticEngines {
+                steam_eal: previous.steam_eal,
+                vercidium_eal: previous.vercidium_eal,
+                ..self.engines
+            };
+            if previous != current_voice_route {
+                backend.restart_continuing_voices();
+            }
         }
+    }
+
+    /// Capture the loaded map's collision world. Only Vercidium's simulation
+    /// worker exports it, and reusing the input after snd_restart reuses the mesh.
+    pub fn prepare_vercidium_solids(&mut self, collision: Option<&jka_movement::CollisionWorld>) -> bool {
+        let (Some(collision), Some(input)) = (collision, self.echo_bsp.as_mut()) else {
+            return false;
+        };
+        if input.solids().is_some() {
+            return false;
+        }
+        let collision = collision.clone();
+        let mesh = std::sync::OnceLock::new();
+        let loader = move || mesh.get_or_init(|| {
+            crate::scene::vercidium_solid_mesh(&collision).transpose()
+                .map(|mesh| mesh.map(Arc::new))
+        }).clone();
+        *input = input.clone().with_solids(Some(jka_audio::VercidiumSolids::Deferred(Arc::new(loader))));
+        true
+    }
+
+    pub fn set_vercidium_viewer(&mut self, enabled: bool) -> Result<(), String> {
+        if self.offline_capture_active {
+            return Err("finish offline audio capture before changing the viewer".into());
+        }
+        let Some(backend) = self.backend.as_mut().filter(|_| self.engines.vercidium && self.echo_bsp.is_some()) else {
+            return Err("load a BSP map with s_positionalAudio 4 first".into());
+        };
+        jka_audio::eal_worker::set_vercidium_viewer(enabled)?;
+        backend.set_acoustic_map_routed(
+            self.eal_file.clone(), self.eal_map.clone(), self.echo_bsp.clone(), self.engines,
+        );
+        Ok(())
     }
 
     /// Steam Audio owns this level (its scene is needed).
@@ -1539,16 +1620,22 @@ impl SoundPresenter {
     }
 
     pub fn set_eal_map(&mut self, name: &str) {
-        self.set_prepared_eal_map(name, None);
+        self.set_prepared_eal_map(name, None, None);
     }
 
     pub fn matches_echo_vfs(
         &self,
+        map: &str,
         token: &jka_assets::pk3::VfsIndexToken,
         variant: Option<u8>,
         overrides: bool,
     ) -> bool {
-        self.assets.matches_echo_vfs(token, variant, overrides)
+        self.assets.matches_echo_vfs(map, token, variant, overrides)
+    }
+
+    /// The level's BSP acoustics read through this presenter's own VFS.
+    pub fn echo_geometry_input(&self, name: &str) -> Option<jka_audio::EchoGeometryInput> {
+        self.assets.echo_geometry_input(name)
     }
 
     /// Attach authored EAGLE data and a deferred static BSP fallback.
@@ -1556,6 +1643,7 @@ impl SoundPresenter {
         &mut self,
         name: &str,
         prepared: Option<jka_audio::EchoGeometryInput>,
+        collision: Option<&jka_movement::CollisionWorld>,
     ) {
         self.eal_file = None;
         self.eal_map = None;
@@ -1571,7 +1659,10 @@ impl SoundPresenter {
         }
         self.echo_bsp = prepared.or_else(|| self.assets.echo_geometry_input(name));
         // Whether the level has an `.eal` decides the EAL fallback engine.
-        self.engines = self.positional.engines(self.eal_fallback, self.eal_map.is_some());
+        self.engines = self.positional.engines(self.eal_fallback, self.acoustic_data_eal && self.eal_map.is_some());
+        if self.engines.vercidium {
+            self.prepare_vercidium_solids(collision);
+        }
         if let Some(backend) = &mut self.backend {
             backend.set_steam_audio_enabled(self.engines.steam);
             backend.set_steam_audio_map(self.steam_mesh.clone(), self.steam_bake.clone());
@@ -1581,8 +1672,7 @@ impl SoundPresenter {
                 self.eal_file.clone(),
                 self.eal_map.clone(),
                 self.echo_bsp.clone(),
-                self.engines.echofield_reverb,
-                self.engines.bsp_only,
+                self.engines,
             );
             backend.set_eal_debug_mode(self.eal_debug_mode);
         }
@@ -1651,8 +1741,7 @@ impl SoundPresenter {
             self.eal_file.clone(),
             self.eal_map.clone(),
             self.echo_bsp.clone(),
-            self.engines.echofield_reverb,
-            self.engines.bsp_only,
+            self.engines,
         );
         backend.set_eal_debug_mode(self.eal_debug_mode);
         let info = backend.info();

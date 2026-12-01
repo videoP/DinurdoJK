@@ -23,6 +23,22 @@
       "sha256": "698dbdbc0905093364c9ee7be09f2225bd282662eef021a7870fb3b75076c7b5"
     },
     {
+      "path": "codemp/game/AnimalNPC.c",
+      "sha256": "ed1fbf85c0dc55fb3e6c360001e529813bf3de4749d4c22bb54408916493d8c0"
+    },
+    {
+      "path": "codemp/game/FighterNPC.c",
+      "sha256": "18f7992c4fd0536b54e6bb5854cfedd8bd7119006774dcbbf957b7ab817b4398"
+    },
+    {
+      "path": "codemp/game/SpeederNPC.c",
+      "sha256": "061fb15c77c5109f86ce4111a6cc921af519ca2459eb2a2349e59f920eb11ac0"
+    },
+    {
+      "path": "codemp/game/WalkerNPC.c",
+      "sha256": "6279db0e4c9fe3ae3043ac163887c4299e6adf6f3445daebd1830847ea0bbb34"
+    },
+    {
       "path": "codemp/game/ai.h",
       "sha256": "335eecb81c83f77a8fc39a1dd39fe5a2d2e997c76d9ec5342ca38361a40c7df7"
     },
@@ -61,6 +77,10 @@
     {
       "path": "codemp/game/bg_slidemove.c",
       "sha256": "a9ab1543f6df027ea986a288d84063244883aff3e7c8c08ab24fba9c13e4af55"
+    },
+    {
+      "path": "codemp/game/bg_vehicleLoad.c",
+      "sha256": "5b35cbd71a26384cd724d51bb75e260e924ad660778b1e528d3a32362621527c"
     },
     {
       "path": "codemp/game/bg_vehicles.h",

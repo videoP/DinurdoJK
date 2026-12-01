@@ -432,13 +432,7 @@ impl Renderer {
         self.upload_light_buffer();
         self.request_static_ao(false);
         upload_timings.segments.lap("light buffer + static AO request");
-        let sun = self.active_sun();
-        self.grass_renderer.update_environment(
-            &self.queue,
-            sun,
-            self.weather_wind,
-            self.pbr_enabled,
-        );
+        self.update_grass_environment();
         upload_timings.segments.lap("grass environment");
         // The CPU solve is already running on the weather worker. Rain, snow and
         // cloud terrain interaction share this same heightfield, so any of them

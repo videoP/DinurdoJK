@@ -1404,6 +1404,7 @@ impl OceanGpu {
             if let Some(sky) = extension {
                 boundary.counts[1] = sky.count as u32;
                 boundary.sky = sky.segments;
+                boundary.shelf = sky.shelf;
             } else if let Some(visible) = pvs[index] {
                 boundary.counts[2] = 1;
                 for (target, values) in boundary.pvs.iter_mut().zip(visible.chunks_exact(4)) {

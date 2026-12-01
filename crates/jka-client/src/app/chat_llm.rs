@@ -937,25 +937,8 @@ mod tests {
             answer, cancel: Arc::clone(&cancel), pass: SummaryPass::Truth,
             disclaimers: Vec::new(), filter_was_on: true,
         });
-        let context = egui::Context::default();
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 1600.0));
-        let output = context.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            app.egui_chat_filter_settings(ui);
-        });
-        let stop = output.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::epaint::Shape::Text(text) if text.galley.job.text == "STOP & UNLOAD" => {
-                Some(egui::Rect::from_min_size(text.pos, text.galley.size()))
-            }
-            _ => None,
-        }).expect("stop button must remain visible beside model status");
-        assert!(screen.contains_rect(stop));
-        let position = stop.center();
-        let events = vec![egui::Event::PointerMoved(position),
-            egui::Event::PointerButton { pos: position, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
-            egui::Event::PointerButton { pos: position, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }];
-        let _ = context.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
-            app.egui_chat_filter_settings(ui);
-        });
+        assert!(app.press_filter_model_stop_for_test(),
+            "stop button must remain visible beside model status");
         assert!(!app.chat_llm.settings.censor);
         assert_eq!(app.chat_translation.settings.mode, Mode::Off);
         assert!(!app.chat_llm.summary_used);

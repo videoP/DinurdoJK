@@ -99,7 +99,7 @@ impl App {
             .count()
     }
 
-    fn apply_optimization_values(&mut self, title: &str, reference: bool) {
+    pub(in crate::app) fn apply_optimization_values(&mut self, title: &str, reference: bool) {
         self.begin_settings_batch(title);
         for (name, default, safe) in OPTIMIZATION_CVARS {
             let value = if reference { safe } else { default };
@@ -202,9 +202,10 @@ impl App {
         self.cvar_choice_row(
             ui,
             "Shader input (A/B)",
-            "r_shaderInputMode: 0 WGSL; 1 SPIR-V via WGPU after Naga round-trip validation; invalid converted stages use WGSL fallback. Native passthrough disabled after a driver crash. BSP world stages only; other passes remain WGSL. Independent of fragment modes 0–5. Session only.",
+            "Native Vulkan modes require JKA_EXPERIMENTAL_NATIVE_SPIRV=1 before launch and an eligible lean BSP shader. Ineligible shaders and recoverable compilation errors use WGSL. This setting applies to the current session.",
             "r_shaderInputMode",
-            &[("0", "WGSL"), ("1", "SPIR-V (validated)")],
+            &[("0", "WGSL"), ("1", "SPIR-V"), ("2", "Native (experimental)"),
+                ("3", "Native optimized (default)"), ("4", "SPIR-V optimized")],
         );
         self.cvar_choice_row(
             ui,

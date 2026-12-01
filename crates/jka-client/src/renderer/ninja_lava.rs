@@ -13,6 +13,7 @@ pub(in crate::renderer) mod exposure;
 pub(in crate::renderer) mod lights;
 pub(in crate::renderer) mod lod;
 pub(in crate::renderer) mod trail;
+mod spurt;
 
 use super::{aabb_intersects_clip_frustum, GpuVertex, Mat4, Renderer};
 use crate::scene::DrawBatch;
@@ -56,6 +57,8 @@ pub(crate) fn upwelling() -> f32 { load_unit(&UPWELLING) }
 pub(crate) fn set_upwelling(value: f32) { store_unit(&UPWELLING, value) }
 pub(crate) fn bubbles() -> f32 { load_unit(&BUBBLES) }
 pub(crate) fn set_bubbles(value: f32) { store_unit(&BUBBLES, value) }
+pub(crate) use spurt::{enabled as spurt_enabled, set_enabled as set_spurt_enabled,
+    debug_mode as spurt_debug_mode, set_debug_mode as set_spurt_debug_mode};
 pub(crate) fn crust_flow() -> f32 { load_unit(&CRUST_FLOW) }
 pub(crate) fn set_crust_flow(value: f32) { store_unit(&CRUST_FLOW, value) }
 pub(crate) fn crust_viscosity() -> f32 { load_unit(&CRUST_VISCOSITY) }
@@ -332,6 +335,7 @@ pub(in crate::renderer) struct NinjaLavaState {
     bubble_mode: bool,
     /// Fire pops, one per bubble slot, outliving their bubble while the flame drains.
     bursts: [Option<FlameBurst>; BUBBLE_VENTS],
+    spurts: spurt::LavaSpurts,
     /// r_lavaLights area placement and tile level readback.
     lights: lights::LavaLights,
     /// r_lavaWake: NinjaLive_PawnTrail window.
@@ -465,6 +469,10 @@ impl NinjaLavaState {
         self.mesh.as_ref().map(|mesh| &mesh.exposure)
     }
 
+    pub(in crate::renderer) fn haze_material(&self) -> Option<(&wgpu::BindGroupLayout, &wgpu::BindGroup)> {
+        self.gpu.as_ref().map(|gpu| (&gpu.group_layout, &gpu.bind_group))
+    }
+
     /// Authored lava height under renderer (x, z) where the exposure mask keeps steam in
     /// every cell around it with at least `clearance` map units of air (the steam's rule);
     /// `None` off the lava, near any cap or solid, or without mask data.
@@ -580,6 +588,7 @@ impl Renderer {
             state.activity = Default::default();
             state.bubble_mode = false;
             state.bursts = Default::default();
+            state.spurts = Default::default();
             state.lights = Default::default();
             if !acid { self.ninja_lava_embers.reset_vents(); }
         }
@@ -706,6 +715,11 @@ impl Renderer {
             } else { [0.0; 4] },
         };
         self.queue.write_buffer(&gpu.uniform, 0, bytemuck::bytes_of(&params));
+        if !acid {
+            state.spurts.prepare(&self.device, &self.queue, &self.base,
+                self.detail_texture_game.as_deref(), &gpu.layout, target,
+                state.time, &state.bursts, bubbles(), view_proj);
+        }
         // r_lavaLights 2: area placement and the tile level readback (after this frame's tile).
         if !acid { state.update_lights(&self.device, encoder, camera_position); }
         let active = state.ready().is_some();
@@ -879,6 +893,7 @@ fn fail_fluid(state: &mut NinjaLavaState, what: &str, error: &str) -> bool {
     state.trail.idle();
     state.gpu = None;
     state.mesh = None;
+    state.spurts = Default::default();
     active_slot(state.acid).store(false, Ordering::Relaxed);
     false
 }
@@ -1129,7 +1144,7 @@ pub(in crate::renderer) fn draw_ninja_lava<'a>(
         return false;
     }
     let Some((_, pipelines, _)) = state.ready() else { return false; };
-    draw_lava_chunks(pass, state, if glow { &pipelines.glow } else { &pipelines.surface }, camera_bind_group, world, view_proj)
+    draw_lava_chunks(pass, state, if glow { &pipelines.glow } else { &pipelines.surface }, camera_bind_group, world, view_proj, Some(glow))
 }
 
 /// r_showtris lava bit, in the diagnostics pass: the chunks the colour pass drew.
@@ -1144,7 +1159,7 @@ pub(in crate::renderer) fn draw_ninja_lava_wire<'a>(
         return false;
     }
     let Some(wire) = state.ready().and_then(|(_, pipelines, _)| pipelines.wire.as_ref()) else { return false; };
-    draw_lava_chunks(pass, state, wire, camera_bind_group, world, view_proj)
+    draw_lava_chunks(pass, state, wire, camera_bind_group, world, view_proj, None)
 }
 
 fn draw_lava_chunks<'a>(
@@ -1154,6 +1169,7 @@ fn draw_lava_chunks<'a>(
     camera_bind_group: &'a wgpu::BindGroup,
     world: &'a super::WorldGpu,
     view_proj: Mat4,
+    spurt_glow: Option<bool>,
 ) -> bool {
     let Some((gpu, _, mesh)) = state.ready() else { return false; };
     pass.set_pipeline(pipeline);
@@ -1169,6 +1185,9 @@ fn draw_lava_chunks<'a>(
         }
     }
     mesh.clipmaps.draw(pass, view_proj);
+    if let Some(glow) = spurt_glow {
+        state.spurts.draw(pass, camera_bind_group, &gpu.bind_group, glow);
+    }
     pass.set_vertex_buffer(0, world.vertex_buffer.slice(..));
     pass.set_vertex_buffer(1, world.legacy_dlight_surface_id_buffer.slice(..));
     pass.set_index_buffer(world.index_buffer.slice(..), wgpu::IndexFormat::Uint32);

@@ -465,6 +465,15 @@ pub(in crate::renderer) struct DynamicPreparedDraw {
 
 }
 
+/// One lazy encoded model PSO bank. A frame's choice of display-space
+/// target must not evict the other target's already-created pipelines.
+#[derive(Default)]
+pub(in crate::renderer) struct LegacyBlendPipelineBank {
+    pub(in crate::renderer) format: Option<wgpu::TextureFormat>,
+    pub(in crate::renderer) model: [Option<wgpu::RenderPipeline>; DynamicModelAlphaMode::COUNT],
+    pub(in crate::renderer) skin: [Option<wgpu::RenderPipeline>; DynamicModelAlphaMode::COUNT],
+}
+
 /// Dynamic indexed-mesh path used by cgame entities. CPU-skinned surfaces use
 /// the legacy transient stream; GPU Ghoul2 surfaces keep static bind-pose meshes
 /// cached here and upload only final CPU-evaluated bones plus per-draw transforms.
@@ -477,15 +486,16 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     /// UNORM view of the offscreen sRGB scene (or its MSAA) target instead of
     /// the swapchain image.
     pub(in crate::renderer) legacy_scene_alias: bool,
-    /// Lazily built scissored MSAA resolve for the scene-alias path:
+    /// Lazily built scissored MSAA resolve for legacy model draws:
     /// (scene format, samples, layout, pipeline).
     pub(in crate::renderer) legacy_scene_resolve:
         Option<(wgpu::TextureFormat, u32, wgpu::BindGroupLayout, wgpu::RenderPipeline)>,
-    /// Encoded pipelines are format-specific across 16-bit/8-bit transitions.
-    pub(in crate::renderer) legacy_blend_pipeline_format: wgpu::TextureFormat,
+    /// One lazy transfer allocation, retained across inactive frames. The
+    /// active route and eligible draws, not cache residency, gate execution.
     pub(in crate::renderer) legacy_blend: Option<super::legacy_blend::LegacyModelBlend>,
-    pub(in crate::renderer) legacy_model_pipelines: [Option<wgpu::RenderPipeline>; DynamicModelAlphaMode::COUNT],
-    pub(in crate::renderer) legacy_skin_pipelines: [Option<wgpu::RenderPipeline>; DynamicModelAlphaMode::COUNT],
+    /// Bounded banks: FP16 transfer, 8-bit transfer, and direct UNORM alias.
+    /// Cleared together only on a real model pipeline configuration rebuild.
+    pub(in crate::renderer) legacy_blend_pipelines: [LegacyBlendPipelineBank; 3],
     pub(in crate::renderer) rt_raw_color_buffer: Option<wgpu::Buffer>,
     pub(in crate::renderer) scratch_raw_colors: Vec<[f32; 4]>,
     pub(in crate::renderer) texture_layout: wgpu::BindGroupLayout,

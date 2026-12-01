@@ -694,11 +694,14 @@ impl App {
             allow_asset_overrides: self.video.allow_asset_overrides,
             steam_audio: self.audio.may_use_steam(),
             // EAL with the Steam fallback: only levels without a `.eal`.
-            steam_audio_unless_eal: self.audio.positional_audio == jka_audio::audio::PositionalAudio::Eal,
-            echo_acoustics: self.audio.may_use_echofield(),
+            steam_audio_unless_eal: self.audio.steam_audio_unless_eal(),
+            steam_audio_eal_probes: self.audio.steam_audio_eal_probes(),
+            echo_acoustics: self.audio.wants_bsp_acoustics(),
+            vercidium_solids: self.audio.positional_audio == jka_audio::audio::PositionalAudio::Vercidium,
             // `menudevmap`: the stage look (water, retextures, fx) without props.
             menu_look: self.menu_look_play,
             menu_props: false,
+            shitter_world: self.video.collision_world,
         }
     }
 
@@ -967,6 +970,8 @@ impl App {
         options.echo_acoustics = false;
         options.menu_look = true;
         options.menu_props = true;
+        // The menu background keeps its authored look.
+        options.shitter_world = false;
         options
     }
 
@@ -1883,7 +1888,7 @@ pub(in crate::app) fn spawn_map_loader(
                                     let result = std::panic::catch_unwind(
                                         std::panic::AssertUnwindSafe(|| {
                                             crate::steam_audio::load_or_bake(
-                                                bake_request.mesh.as_ref(),
+                                                &bake_request.mesh,
                                                 &bake_request.cache,
                                                 bake_request.num_threads,
                                                 Some(progress),

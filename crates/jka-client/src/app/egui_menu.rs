@@ -1,7 +1,5 @@
 //! app::egui_menu module facade. Implementations are grouped by responsibility.
 mod assets;
-mod pk3_manager;
-mod audio;
 mod catalogs;
 mod chat_logs;
 mod controls;
@@ -10,17 +8,12 @@ mod dialogs;
 mod editors;
 mod frontend_pages;
 pub(in crate::app) mod holo;
-mod force_page;
 mod shell_layout;
 mod maps;
-mod movement;
 mod neon_main;
 mod neon_submenu;
 mod profile;
-mod profile_studio;
 mod saber_color_picker;
-mod profile_emotes;
-mod resume;
 mod render_studio;
 mod render_studio_audio;
 mod render_studio_camera;
@@ -33,7 +26,6 @@ mod render_studio_spatial;
 mod render_studio_layout;
 mod render_studio_ui;
 mod screenshots;
-mod photo_capture;
 mod servers;
 mod server_browser_layout;
 pub(in crate::app) mod settings_search;
@@ -64,24 +56,24 @@ const SETUP_TABS: [&str; 10] = [
     "GAME", "MOVEMENT", "CAMERA", "VIDEO", "AUDIO", "NETWORK", "INTERFACE", "EXTENSIONS", "STREAMER MODE", "PACKAGE MANAGER",
 ];
 
-const TOP_RESUME: usize = 0;
-const TOP_PROFILE: usize = 2;
+pub(in crate::app) const TOP_RESUME: usize = 0;
+pub(in crate::app) const TOP_PROFILE: usize = 2;
 const TOP_CONTROLS: usize = 3;
 pub(super) const TOP_SETUP: usize = 4;
 const TOP_VOTE: usize = 5;
-const TOP_SCREENSHOT: usize = 6;
+pub(in crate::app) const TOP_SCREENSHOT: usize = 6;
 
 pub(in crate::app) const SETUP_TAB_GAME: usize = 0;
-const SETUP_TAB_MOVEMENT: usize = 1;
-pub(super) const SETUP_TAB_CAMERA: usize = 2;
-const SETUP_TAB_VIDEO: usize = 3;
+pub(in crate::app) const SETUP_TAB_MOVEMENT: usize = 1;
+pub(in crate::app) const SETUP_TAB_CAMERA: usize = 2;
+pub(in crate::app) const SETUP_TAB_VIDEO: usize = 3;
 pub(in crate::app) const SETUP_TAB_AUDIO: usize = 4;
-const SETUP_TAB_NETWORK: usize = 5;
+pub(in crate::app) const SETUP_TAB_NETWORK: usize = 5;
 pub(in crate::app) const SETUP_TAB_INTERFACE: usize = 6;
-const SETUP_TAB_EXTENSIONS: usize = 7;
-const SETUP_TAB_STREAMER: usize = 8;
-const SETUP_TAB_PK3: usize = 9;
-const SETUP_TAB_MOD: usize = 10;
+pub(in crate::app) const SETUP_TAB_EXTENSIONS: usize = 7;
+pub(in crate::app) const SETUP_TAB_STREAMER: usize = 8;
+pub(in crate::app) const SETUP_TAB_PK3: usize = 9;
+pub(in crate::app) const SETUP_TAB_MOD: usize = 10;
 
 /// Widest the settings/page column is allowed to get. Sized to just fit a
 /// label, a full-width meter and its readout: on the Video page the world
@@ -96,240 +88,6 @@ const GUTTER: f32 = 24.0;
 /// reveal it gently behind the menu. This also replaces the renderer's empty
 /// world/fog clear color with intentional black during startup.
 pub(in crate::app) const FRONTEND_SCENE_FADE_IN_SECS: f32 = 0.55;
-
-// The Studio nav retains these indices for Force-preview behavior.
-const PROFILE_MODEL: usize = 1;
-const PROFILE_FORCE: usize = 2;
-const PROFILE_EMOTES: usize = 5;
-// OpenJK bg_misc.c / TaystJK ui_force.c. Keep Profile force editing on the
-// protocol-26 rank-side-18digits representation rather than inventing a new
-// loadout format.
-const FORCE_MASTERY_POINTS: [i32; 8] = [0, 5, 10, 20, 30, 50, 75, 100];
-const FORCE_MASTERY_NAMES: [&str; 8] = [
-    "Uninitiated",
-    "Initiate",
-    "Padawan",
-    "Jedi",
-    "Jedi Adept",
-    "Jedi Guardian",
-    "Jedi Knight",
-    "Jedi Master",
-];
-const FORCE_COSTS: [[i32; 4]; 18] = [
-    [0, 2, 4, 6],
-    [0, 0, 2, 6],
-    [0, 2, 4, 6],
-    [0, 1, 3, 6],
-    [0, 1, 3, 6],
-    [0, 4, 6, 8],
-    [0, 1, 3, 6],
-    [0, 2, 5, 8],
-    [0, 4, 6, 8],
-    [0, 2, 5, 8],
-    [0, 1, 3, 6],
-    [0, 1, 3, 6],
-    [0, 1, 3, 6],
-    [0, 2, 4, 6],
-    [0, 2, 5, 8],
-    [0, 1, 5, 8],
-    [0, 1, 5, 8],
-    [0, 4, 6, 8],
-];
-const FORCE_SIDES: [i32; 18] = [1, 0, 0, 0, 0, 1, 2, 2, 2, 1, 1, 1, 2, 2, 0, 0, 0, 0];
-const FORCE_NAMES: [&str; 18] = [
-    "Heal",
-    "Jump",
-    "Speed",
-    "Push",
-    "Pull",
-    "Mind Trick",
-    "Grip",
-    "Lightning",
-    "Rage",
-    "Protect",
-    "Absorb",
-    "Team Heal",
-    "Team Force",
-    "Drain",
-    "Seeing",
-    "Saber Attack",
-    "Saber Defense",
-    "Saber Throw",
-];
-// Keep neutral powers visually stable at the top, then append only the chosen
-// alignment. This mirrors the stock allocation rules while making the modern
-// editor much easier to scan.
-const FORCE_NEUTRAL_ORDER: [usize; 8] = [1, 2, 3, 4, 14, 15, 16, 17];
-const FORCE_LIGHT_ORDER: [usize; 5] = [0, 5, 9, 10, 11];
-const FORCE_DARK_ORDER: [usize; 5] = [6, 7, 8, 13, 12];
-
-#[derive(Clone, Copy)]
-struct ProfileForceConfig {
-    rank: u8,
-    side: u8,
-    powers: [u8; 18],
-}
-
-impl ProfileForceConfig {
-    fn parse(value: &str) -> Self {
-        let mut out = Self {
-            rank: 7,
-            side: 1,
-            powers: [0; 18],
-        };
-        let mut parts = value.trim().splitn(3, '-');
-        out.rank = parts
-            .next()
-            .and_then(|v| v.parse::<u8>().ok())
-            .unwrap_or(7)
-            .min(7);
-        out.side = match parts.next().and_then(|v| v.parse::<u8>().ok()).unwrap_or(1) {
-            2 => 2,
-            _ => 1,
-        };
-        if let Some(powers) = parts.next() {
-            for (index, byte) in powers.bytes().take(18).enumerate() {
-                if byte.is_ascii_digit() {
-                    out.powers[index] = (byte - b'0').min(3);
-                }
-            }
-        }
-        // ui_force.c always gives the player the free first Jump level.
-        out.powers[1] = out.powers[1].max(1);
-        out
-    }
-
-    fn serialize(self) -> String {
-        let powers = self
-            .powers
-            .iter()
-            .map(|level| char::from(b'0' + (*level).min(3)))
-            .collect::<String>();
-        format!("{}-{}-{powers}", self.rank, self.side)
-    }
-
-    fn budget(self) -> i32 {
-        FORCE_MASTERY_POINTS[self.rank.min(7) as usize]
-    }
-
-    fn used(self, free_saber: bool) -> i32 {
-        let mut total = 0;
-        for (power, &level) in self.powers.iter().enumerate() {
-            for rank in 1..=level.min(3) as usize {
-                if (power == 1 && rank == 1)
-                    || (free_saber && (power == 15 || power == 16) && rank == 1)
-                {
-                    continue;
-                }
-                total += FORCE_COSTS[power][rank];
-            }
-        }
-        total
-    }
-
-    fn normalize(&mut self, max_rank: u8, disabled: u32, gametype: i32, free_saber: bool) {
-        self.rank = self.rank.min(max_rank.min(7));
-        if self.side != 1 && self.side != 2 {
-            self.side = 2;
-        }
-
-        for power in 0..18 {
-            self.powers[power] = self.powers[power].min(3);
-            if self.powers[power] != 0
-                && FORCE_SIDES[power] != 0
-                && FORCE_SIDES[power] != self.side as i32
-            {
-                self.powers[power] = 0;
-            }
-            if self.powers[power] != 0 && disabled & (1u32 << power) != 0 {
-                self.powers[power] = 0;
-            }
-        }
-        if gametype < 6 {
-            self.powers[11] = 0;
-            self.powers[12] = 0;
-        }
-
-        // Port BG_LegalizedForcePowers' over-budget reduction order. It drains
-        // lower-ranked powers first, preserving higher investments, with the
-        // saber attack/defense/throw dependency handled exactly like OpenJK.
-        let allowed = self.budget();
-        let mut used = self.used(free_saber);
-        if used > allowed {
-            let min_saber = u8::from(free_saber);
-            let mut attempted_cycles = 0;
-            let mut power_cycle = 2u8;
-            while used > allowed {
-                for power in 0..18 {
-                    if used <= allowed {
-                        break;
-                    }
-                    if self.powers[power] != 0 && self.powers[power] < power_cycle {
-                        if power == 15 && (self.powers[16] > min_saber || self.powers[17] > 0) {
-                            let which = if self.powers[17] != 0 { 17 } else { 16 };
-                            while self.powers[which] > 0 && used > allowed {
-                                let level = self.powers[which] as usize;
-                                if self.powers[which] > 1
-                                    || ((which != 15 || !free_saber)
-                                        && (which != 16 || !free_saber))
-                                {
-                                    used -= FORCE_COSTS[which][level];
-                                    self.powers[which] -= 1;
-                                } else {
-                                    break;
-                                }
-                            }
-                        } else {
-                            while self.powers[power] > 0 && used > allowed {
-                                let level = self.powers[power] as usize;
-                                if self.powers[power] > 1
-                                    || (power != 1
-                                        && (power != 15 || !free_saber)
-                                        && (power != 16 || !free_saber))
-                                {
-                                    used -= FORCE_COSTS[power][level];
-                                    self.powers[power] -= 1;
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                power_cycle = power_cycle.saturating_add(1);
-                attempted_cycles += 1;
-                if attempted_cycles > 18 {
-                    break;
-                }
-            }
-            if used > allowed {
-                self.powers = [0; 18];
-            }
-        }
-
-        if free_saber {
-            self.powers[15] = self.powers[15].max(1);
-            self.powers[16] = self.powers[16].max(1);
-        }
-        self.powers[1] = self.powers[1].max(1);
-
-        // BG_LegalizedForcePowers has deliberate special handling for these
-        // three disabled powers (all-force-disabled servers depend on it).
-        if disabled & (1u32 << 1) != 0 {
-            self.powers[1] = 1;
-        }
-        if disabled & (1u32 << 15) != 0 {
-            self.powers[15] = 3;
-        }
-        if disabled & (1u32 << 16) != 0 {
-            self.powers[16] = 3;
-        }
-        if self.powers[15] == 0 {
-            self.powers[16] = 0;
-            self.powers[17] = 0;
-        }
-    }
-}
 
 /// One entry in the Video page's left rail. Splitting the old single scrolling
 /// wall of settings into addressable sections is what makes the page skimmable;
@@ -363,7 +121,7 @@ pub(super) enum VideoSection {
 }
 
 impl VideoSection {
-    const RENDERING: [(Self, &'static str); 8] = [
+    pub(in crate::app) const RENDERING: [(Self, &'static str); 8] = [
         (Self::Display, "Display & graphics"),
         (Self::Color, "Color & HDR"),
         (Self::Geometry, "Geometry"),
@@ -373,7 +131,7 @@ impl VideoSection {
         (Self::PostProcessing, "Post processing"),
         (Self::Physics, "Physics"),
     ];
-    const ENVIRONMENT: [(Self, &'static str); 12] = [
+    pub(in crate::app) const ENVIRONMENT: [(Self, &'static str); 12] = [
         (Self::Sun, "Sky"),
         (Self::Relighting, "Relighting"),
         (Self::EnvironmentLooks, "Looks & profiles"),
@@ -387,8 +145,8 @@ impl VideoSection {
         (Self::Slime, "Slime"),
         (Self::Glass, "Glass"),
     ];
-    const OPTIMIZATIONS: [(Self, &'static str); 1] = [(Self::Optimizations, "Optimizations")];
-    const DEBUG: [(Self, &'static str); 1] = [(Self::DebugTools, "Debug & tools")];
+    pub(in crate::app) const OPTIMIZATIONS: [(Self, &'static str); 1] = [(Self::Optimizations, "Optimizations")];
+    pub(in crate::app) const DEBUG: [(Self, &'static str); 1] = [(Self::DebugTools, "Debug & tools")];
 }
 
 // Navigation destinations for the grouped non-Video Setup pages. The selection
@@ -451,12 +209,33 @@ const INTERFACE_SECTIONS: &[(SetupSection, &str)] = &[
     (SetupSection::InterfaceChat, "Chat & console"),
 ];
 
-fn setup_sections(tab: usize) -> &'static [(SetupSection, &'static str)] {
+pub(in crate::app) fn setup_sections(tab: usize) -> &'static [(SetupSection, &'static str)] {
     match tab {
         SETUP_TAB_GAME => GAME_SECTIONS,
         SETUP_TAB_AUDIO => AUDIO_SECTIONS,
         SETUP_TAB_INTERFACE => INTERFACE_SECTIONS,
         _ => &[],
+    }
+}
+
+/// Top-level in-game menu destinations, in menu-bar order.
+pub(in crate::app) fn top_items() -> &'static [&'static str] {
+    &TOP_ITEMS
+}
+
+impl App {
+    /// The lit menu-bar item: Setup while its overlay is up.
+    pub(in crate::app) fn selected_top_item(&self) -> usize {
+        if self.egui_display_overlay() == OverlayMode::Video { TOP_SETUP } else { self.menu_selected }
+    }
+
+    /// Setup tab captions, plus the active mod's tab when one is connected.
+    pub(in crate::app) fn setup_tab_labels(&self) -> Vec<String> {
+        let mut tabs: Vec<String> = SETUP_TABS.iter().map(|tab| (*tab).to_owned()).collect();
+        if let Some(active) = self.ui_mod() {
+            tabs.push(active.label().to_uppercase());
+        }
+        tabs
     }
 }
 

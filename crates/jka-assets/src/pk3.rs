@@ -938,6 +938,64 @@ impl AssetSearchPath {
         self.shared.entries.iter().map(|entry| entry.key.as_str())
     }
 
+    /// TaystJK FS_ListFiles-style listing of the active virtual namespace.
+    /// PK3 entries can include nested paths, while loose files are listed only
+    /// directly beneath the requested directory. The existing index provides
+    /// case-insensitive deduplication and enforces the current mount policy.
+    pub fn list_directory(&self, directory: &str, extension: &str) -> Result<Vec<String>, Box<dyn Error>> {
+        // Accept a quoted empty directory for the VFS root and the customary
+        // trailing slash. Never resolve a user-supplied path on the host FS.
+        let directory = normalize_asset_name(directory);
+        let path_depth = directory.bytes().filter(|&b| b == b'/').count();
+        let directory = directory.trim_end_matches('/');
+        if !directory.is_empty() {
+            validate_asset_name(directory)?;
+        }
+        let prefix = if directory.is_empty() { String::new() } else { format!("{directory}/") };
+        let extension = extension.to_ascii_lowercase();
+        let mut files = std::collections::BTreeSet::new();
+        // The indexed loose-file scanner excludes package containers. At the
+        // VFS root, also expose the names of the currently mounted packages.
+        if directory.is_empty() && extension != "/" {
+            for path in &self.shared.archive_paths {
+                if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                    let name = name.to_ascii_lowercase();
+                    if name.ends_with(&extension) {
+                        files.insert(name);
+                    }
+                }
+            }
+        }
+        let entries = &self.shared.entries;
+        let start = entries.partition_point(|entry| entry.key.as_str() < prefix.as_str());
+        for entry in &entries[start..] {
+            let Some(relative) = entry.key.strip_prefix(&prefix) else { break };
+            if relative.is_empty() || validate_asset_name(entry.key.trim_end_matches('/')).is_err() {
+                continue;
+            }
+            let has_loose = entry.providers().any(|provider| matches!(provider, Provider::Loose { .. }));
+            // Sys_ListFiles uses '/' as a directory-only request. Loose
+            // directories are represented by their descendant files in VFS.
+            if extension == "/" && has_loose {
+                if let Some((child, _)) = relative.split_once('/') {
+                    files.insert(child.to_owned());
+                }
+            }
+            if !entry.key.ends_with(&extension) {
+                continue;
+            }
+            let depth = entry.key.bytes().filter(|&b| b == b'/').count();
+            let from_archive = depth <= path_depth + 2
+                && entry.providers().any(|provider| matches!(provider, Provider::Archive { .. }));
+            let from_loose = !relative.contains('/') && has_loose;
+            if from_archive || from_loose {
+                files.insert(relative.to_owned());
+            }
+        }
+        // FS_AddFileToList reserves the last slot for its null terminator.
+        Ok(files.into_iter().take(4095).collect())
+    }
+
     /// Locate a stored member without loading its payload. Nested archives use
     /// this to seek directly into the package through the same VFS priority.
     pub fn stored_location(&mut self, name: &str) -> Result<Option<(PathBuf, Option<(u64,u64)>)>, Box<dyn Error>> {
@@ -1096,6 +1154,19 @@ impl AssetSearchPath {
             .providers()
             .find(|provider| self.provider_is_stock(provider))
             .cloned()
+    }
+
+    /// Whether an ordinary read of `name` picks the same file with asset
+    /// overrides allowed and disallowed (no addon shadows a retail copy).
+    pub fn ordinary_read_ignores_overrides(&self, name: &str) -> bool {
+        let key = normalize_asset_name(name);
+        let Some(entry) = self.shared.find(&key) else { return true };
+        let Some(stock) = self.stock_provider(&key) else { return true };
+        match (&stock, &entry.first) {
+            (Provider::Archive { archive: a, entry: e }, Provider::Archive { archive: b, entry: f }) => a == b && e == f,
+            (Provider::Loose { path: a }, Provider::Loose { path: b }) => a == b,
+            _ => false,
+        }
     }
 
     fn provider_for_ordinary_read(&self, key: &str) -> Option<Provider> {
@@ -2164,6 +2235,32 @@ mod tests {
         apply_disabled_packages(&base, None, &HashSet::new()).unwrap();
         assets.refresh().unwrap();
         assert_eq!(assets.read(qpath, 32).unwrap().unwrap().bytes, b"optional");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dir_lists_mounted_files_with_taystjk_depth_and_suffix_rules() {
+        let root = test_root("dir-listing");
+        let base = root.join("base");
+        let mod_dir = root.join("dirmod");
+        fs::create_dir_all(base.join("maps/mp")).unwrap();
+        fs::create_dir_all(mod_dir.join("maps")).unwrap();
+        write_package(&base.join("assets0.pk3"), "maps/mp/ffa3.bsp", b"base");
+        write_package(&mod_dir.join("override.pk3"), "MAPS/MP/FFA3.BSP", b"mod");
+        write_package(&base.join("deep.pk3"), "maps/mp/extra/deep.bsp", b"deep");
+        write_package(&base.join("other.pk3"), "maps2/other.bsp", b"other");
+        fs::write(mod_dir.join("maps/local.bsp"), b"loose").unwrap();
+        fs::write(mod_dir.join("maps/source.map"), b"source").unwrap();
+        fs::write(base.join("maps/mp/loose.bsp"), b"nested loose").unwrap();
+        let assets = AssetSearchPath::open_game(&base, Some(&mod_dir)).unwrap();
+        assert_eq!(assets.list_directory("MAPS", ".BSP").unwrap(), vec!["local.bsp", "mp/ffa3.bsp"]);
+        assert_eq!(assets.list_directory("maps/", "bsp").unwrap(), vec!["local.bsp", "mp/extra/deep.bsp", "mp/ffa3.bsp"]);
+        assert_eq!(assets.list_directory("maps/mp", "bsp").unwrap(), vec!["extra/deep.bsp", "ffa3.bsp", "loose.bsp"]);
+        assert!(assets.list_directory("maps", ".cfg").unwrap().is_empty());
+        assert_eq!(assets.list_directory("maps", "/").unwrap(), vec!["mp"]);
+        assert_eq!(assets.list_directory("", ".pk3").unwrap(), vec!["assets0.pk3", "deep.pk3", "other.pk3", "override.pk3"]);
+        assert!(assets.list_directory("../maps", "").is_err());
+        assert!(assets.list_directory("C:/maps", "").is_err());
         fs::remove_dir_all(root).unwrap();
     }
 

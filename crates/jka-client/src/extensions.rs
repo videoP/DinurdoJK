@@ -33,6 +33,13 @@ const UPDATE_INTERVAL: Duration = Duration::from_millis(16); // <= ~62 Hz script
 const MAX_EVENT_QUEUE: usize = 1024;
 const WORKER_POLL: Duration = Duration::from_millis(10);
 
+/// Executable extension assets must never be resolved through the game VFS:
+/// it includes mod/override roots and server-referenced download archives.
+/// Only explicitly installed local packages and loose files belong here.
+fn extension_asset_directory(base: &Path) -> PathBuf {
+    dinurdojk_directory(base).join("extension-assets")
+}
+
 /// Plain data only. No references to mutable gameplay state or renderer types.
 #[derive(Debug, Clone)]
 pub struct GameStateSnapshot {
@@ -754,7 +761,7 @@ pub struct Manager {
 
 impl Manager {
     pub fn spawn(base: PathBuf, game: Option<PathBuf>) -> Result<Self, String> {
-        let root = base.join("extensions");
+        let root = extension_asset_directory(&base).join("extensions");
         let (command_tx, command_rx) = mpsc::channel();
         let (response_tx, response_rx) = mpsc::channel();
         let (frame_tx, frame_rx) = mpsc::sync_channel(2);
@@ -1013,18 +1020,20 @@ struct Slot {
     source_path: Option<PathBuf>,
 }
 
-/// A client preference, not a loose game asset. Unlisted extensions are enabled.
+/// A client preference, not a loose game asset. Only explicitly enabled IDs run.
+/// Legacy JSON contains `disabled` rather than `enabled`; serde ignores that
+/// old field, so upgrading never silently grants execution permission.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct ExtensionPreferences {
-    disabled: BTreeSet<String>,
+    enabled: BTreeSet<String>,
 }
 
 /// Write the complete preference set before changing the in-memory state.
 /// Keep the previous JSON intact if the replacement fails, including on Windows
 /// (where rename cannot replace an existing destination).
-fn save_extension_preferences(path: &Path, disabled: &BTreeSet<String>) -> Result<(), String> {
-    let mut json = serde_json::to_vec_pretty(&ExtensionPreferences { disabled: disabled.clone() })
+fn save_extension_preferences(path: &Path, enabled: &BTreeSet<String>) -> Result<(), String> {
+    let mut json = serde_json::to_vec_pretty(&ExtensionPreferences { enabled: enabled.clone() })
         .map_err(|e| e.to_string())?;
     json.push(b'\n');
     let parent = path.parent().ok_or("Missing extension preferences parent")?;
@@ -1055,9 +1064,9 @@ fn save_extension_preferences(path: &Path, disabled: &BTreeSet<String>) -> Resul
 struct Worker {
     root: PathBuf,
     preferences_path: PathBuf,
-    disabled: BTreeSet<String>,
+    enabled: BTreeSet<String>,
     preferences_error: bool,
-    base: PathBuf,
+    asset_dir: PathBuf,
     game: Option<PathBuf>,
     response: Sender<Response>,
     slots: BTreeMap<String, Slot>,
@@ -1073,9 +1082,10 @@ struct Worker {
 impl Worker {
     fn new(base: PathBuf, game: Option<PathBuf>, response: Sender<Response>) -> Self {
         let preferences_path = dinurdojk_directory(&base).join("extensions.json");
+        let asset_dir = extension_asset_directory(&base);
         let mut worker = Self {
-            root: base.join("extensions"), preferences_path, disabled: BTreeSet::new(),
-            preferences_error: false, base, game, response,
+            root: asset_dir.join("extensions"), preferences_path, enabled: BTreeSet::new(),
+            preferences_error: false, asset_dir, game, response,
             slots: BTreeMap::new(), revision: 0, force_reload: BTreeSet::new(),
             last_hud: Vec::new(), last_hidden: NativeHudMask::default(), last_preload: Vec::new(), last_cycle: Vec::new(), last_shaders: Vec::new(),
         };
@@ -1083,73 +1093,30 @@ impl Worker {
         worker
     }
 
-    fn legacy_disabled_markers(&self) -> Vec<(String, PathBuf)> {
-        let Ok(entries) = fs::read_dir(&self.root) else { return Vec::new(); };
-        entries.flatten().filter_map(|entry| {
-            if !entry.file_type().ok()?.is_dir() { return None; }
-            let id = entry.file_name().into_string().ok()?;
-            if !valid_id(&id) { return None; }
-            let marker = entry.path().join(".disabled");
-            // Never follow symlinks while migrating or cleaning user files.
-            marker.symlink_metadata().ok()?.file_type().is_file().then_some((id, marker))
-        }).collect()
-    }
-
-    fn remove_legacy_markers(&self, markers: &[(String, PathBuf)]) {
-        for (id, marker) in markers {
-            match fs::remove_file(marker) {
-                Ok(()) => {
-                    // Only remove directories that are actually empty: loose
-                    // extension scripts, manifests, and layouts are preserved.
-                    if let Some(dir) = marker.parent() { let _ = fs::remove_dir(dir); }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
-                Err(e) => self.log(format!("{id}: cannot remove old .disabled marker: {e}")),
-            }
-        }
-        let _ = fs::remove_dir(&self.root);
-    }
-
     fn load_extension_preferences(&mut self) {
-        let have_json = match fs::read_to_string(&self.preferences_path) {
-            Ok(text) => {
-                match serde_json::from_str::<ExtensionPreferences>(&text) {
-                    Ok(prefs) if prefs.disabled.iter().all(|id| valid_id(id)) => {
-                        self.disabled = prefs.disabled;
-                        true
-                    }
-                    Ok(_) => {
-                        self.log("extensions.json has invalid extension IDs; fix it before changing extension settings");
-                        self.preferences_error = true;
-                        return;
-                    }
-                    Err(e) => {
-                        self.log(format!("Cannot parse extensions.json: {e}; fix it before changing extension settings"));
-                        self.preferences_error = true;
-                        return;
-                    }
+        // Fail closed on missing, legacy, or malformed preferences. Old
+        // .disabled markers are deliberately left untouched; they never grant
+        // permission and are no longer consulted.
+        match fs::read_to_string(&self.preferences_path) {
+            Ok(text) => match serde_json::from_str::<ExtensionPreferences>(&text) {
+                Ok(prefs) if prefs.enabled.iter().all(|id| valid_id(id)) => {
+                    self.enabled = prefs.enabled;
                 }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Ok(_) => {
+                    self.log("extensions.json has invalid extension IDs; fix it before changing extension settings");
+                    self.preferences_error = true;
+                }
+                Err(e) => {
+                    self.log(format!("Cannot parse extensions.json: {e}; fix it before changing extension settings"));
+                    self.preferences_error = true;
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
             Err(e) => {
                 self.log(format!("Cannot read extensions.json: {e}; extension settings are read-only"));
                 self.preferences_error = true;
-                return;
-            }
-        };
-        let markers = self.legacy_disabled_markers();
-        if !have_json && !markers.is_empty() {
-            // Import existing base/extensions/*/.disabled states once. Do not
-            // delete their only copy until the new JSON was persisted.
-            self.disabled.extend(markers.iter().map(|(id, _)| id.clone()));
-            if let Err(e) = save_extension_preferences(&self.preferences_path, &self.disabled) {
-                self.log(format!("Cannot migrate extension preferences: {e}; old markers were retained"));
-                return;
             }
         }
-        // Once the JSON exists it is authoritative; stale markers must not
-        // unexpectedly re-disable a user-enabled extension on the next launch.
-        if have_json || !markers.is_empty() { self.remove_legacy_markers(&markers); }
     }
 
     fn native_hidden(&self) -> NativeHudMask {
@@ -1220,11 +1187,25 @@ impl Worker {
                     self.log("extensions.json could not be loaded; fix it before changing extension settings");
                     return;
                 }
-                let mut disabled = self.disabled.clone();
-                let changed = if enabled { disabled.remove(&id) } else { disabled.insert(id.clone()) };
+                let mut allowed = self.enabled.clone();
+                let changed = if enabled { allowed.insert(id.clone()) } else { allowed.remove(&id) };
                 if changed {
-                    match save_extension_preferences(&self.preferences_path, &disabled) {
-                        Ok(()) => self.disabled = disabled,
+                    match save_extension_preferences(&self.preferences_path, &allowed) {
+                        Ok(()) => {
+                            self.enabled = allowed;
+                            // Revocation must not depend on a successful rescan.
+                            if !enabled {
+                                if let Some(slot) = self.slots.get_mut(&id) {
+                                    slot.active = None;
+                                    slot.info.enabled = false;
+                                    slot.info.running = false;
+                                    slot.info.hides = NativeHudMask::default();
+                                    slot.info.error = None;
+                                }
+                                self.send_snapshot();
+                                self.send_hud();
+                            }
+                        }
                         Err(err) => self.log(format!("{id}: cannot save extensions.json: {err}")),
                     }
                 }
@@ -1242,7 +1223,9 @@ impl Worker {
                 match fs::write(path, source) {
                     Ok(()) => {
                         let _ = self.response.send(Response::Saved(id.clone()));
-                        self.log(format!("{id}: source saved; compiling..."));
+                        self.log(format!("{id}: source saved{}", if self.enabled.contains(&id) {
+                            "; compiling..."
+                        } else { "; enable the extension to run it" }));
                     },
                     Err(err) => self.log(format!("{id}: cannot save script: {err}")),
                 }
@@ -1277,7 +1260,7 @@ impl Worker {
     }
 
     fn scan(&mut self, force: bool) {
-        let mut assets = match AssetSearchPath::open_game(&self.base, self.game.as_deref()) {
+        let mut assets = match AssetSearchPath::open_search_dirs([&self.asset_dir]) {
             Ok(assets) => assets,
             Err(err) => { self.log(format!("Extension asset search: {err}")); return; }
         };
@@ -1300,8 +1283,9 @@ impl Worker {
                     read_asset_text(&mut assets, &format!("{qroot}/{}", m.entry), MAX_SOURCE_BYTES)
                 });
             let source = script_result.as_ref().cloned().unwrap_or_default();
-            // Enable state is a local preference, including for packaged extensions.
-            let disabled = self.disabled.contains(&id);
+            // Discovery is not authorization: no top-level code or callbacks
+            // may execute before an explicit opt-in has been persisted.
+            let disabled = self.preferences_error || !self.enabled.contains(&id);
             let source_path = parsed.as_ref().ok().filter(|m| valid_entry(&m.entry))
                 .and_then(|m| assets.loose_file_path(&format!("{qroot}/{}", m.entry)));
             let fingerprint_source = script_result.as_ref().map_or_else(
@@ -1440,6 +1424,9 @@ impl Worker {
 
     fn compile(&self, id: &str, source: &str) -> Result<Active, String> {
         let mut engine = Engine::new();
+        // Cargo's no_module feature removes external module loading. Disable
+        // dynamic evaluation before compiling any extension source as well.
+        engine.disable_symbol("eval");
         engine.set_max_operations(200_000)
             .set_max_call_levels(32)
             .set_max_expr_depths(64, 32)
@@ -1666,7 +1653,9 @@ impl Worker {
         // threads. The only valid source root is this extension package.
         let declared = hud.lock().unwrap_or_else(|e| e.into_inner()).shader_paths.clone();
         if !declared.is_empty() {
-            let mut assets = AssetSearchPath::open_game(&self.base, self.game.as_deref())
+            // Shader code is executable too. Do not allow a server package to
+            // supply or shadow an enabled extension's shader source.
+            let mut assets = AssetSearchPath::open_search_dirs([&self.asset_dir])
                 .map_err(|e| format!("HUD shader asset search: {e}"))?;
             let mut resolved = BTreeMap::new();
             for (name, path) in declared {
@@ -1753,96 +1742,84 @@ mod tests {
     }
 
     #[test]
-    fn discovery_uses_pk3_and_mod_precedence_and_local_enable_state() {
+    fn local_packages_are_opt_in_and_game_assets_cannot_shadow_them() {
         let fixture = ExtensionFixture::new();
         let base = fixture.0.join("base");
         let game = fixture.0.join("mod");
-        ExtensionFixture::loose(&base, "Base loose", "let base_loose = 1;");
-        ExtensionFixture::package(&base, "Base package", "let base_package = 1;");
+        let local = extension_asset_directory(&base);
+        ExtensionFixture::loose(&local, "Local loose", "let local_loose = 1;");
+        ExtensionFixture::package(&local, "Local package", "let local_package = 1;");
+        ExtensionFixture::package(&base, "Base package", "throw \"must not run\";");
+        ExtensionFixture::package(&game, "Mod package", "throw \"must not run\";");
         let (tx, _rx) = mpsc::channel();
         let mut worker = Worker::new(base.clone(), None, tx);
         worker.scan(false);
         assert_eq!(worker.slots.len(), 1);
-        assert_eq!(worker.slots["test"].info.name, "Base package");
-        assert!(worker.slots["test"].info.running);
-        assert!(!worker.slots["test"].info.editable);
-        worker.handle(Command::SaveSource("test".into(), "changed".into()));
-        assert_eq!(fs::read_to_string(base.join("extensions/test/main.rhai")).unwrap(), "let base_loose = 1;");
-        worker.handle(Command::SetEnabled("test".into(), false));
-        worker.scan(false);
+        assert_eq!(worker.slots["test"].info.name, "Local package");
         assert!(!worker.slots["test"].info.enabled);
         assert!(!worker.slots["test"].info.running);
-        let preferences_path = fixture.0.join("DinurdoJK/extensions.json");
-        let preferences: ExtensionPreferences = serde_json::from_str(
-            &fs::read_to_string(&preferences_path).unwrap()).unwrap();
-        assert!(preferences.disabled.contains("test"));
-        assert!(!base.join("extensions/test/.disabled").exists());
+        assert!(!worker.slots["test"].info.editable);
         worker.handle(Command::SetEnabled("test".into(), true));
         worker.scan(false);
         assert!(worker.slots["test"].info.running);
-        let preferences: ExtensionPreferences = serde_json::from_str(
-            &fs::read_to_string(preferences_path).unwrap()).unwrap();
-        assert!(preferences.disabled.is_empty());
+        let preferences_path = worker.preferences_path.clone();
+        let prefs: ExtensionPreferences = serde_json::from_str(
+            &fs::read_to_string(&preferences_path).unwrap()).unwrap();
+        assert!(prefs.enabled.contains("test"));
 
-        ExtensionFixture::loose(&game, "Mod loose", "let mod_loose = 1;");
-        worker.handle(Command::SetGame(Some(game.clone())));
+        worker.handle(Command::SetGame(Some(game)));
         worker.scan(false);
-        assert_eq!(worker.slots["test"].info.name, "Mod loose");
-        assert!(worker.slots["test"].info.editable);
-        worker.handle(Command::SaveSource("test".into(), "let edited = 2;".into()));
-        worker.scan(false);
-        assert_eq!(worker.slots["test"].info.source, "let edited = 2;");
-        assert_eq!(fs::read_to_string(game.join("extensions/test/main.rhai")).unwrap(), "let edited = 2;");
-
-        ExtensionFixture::package(&game, "Mod package", "let mod_package = 1;");
-        worker.scan(false);
-        assert_eq!(worker.slots["test"].info.name, "Mod package");
-        assert!(!worker.slots["test"].info.editable);
-        worker.handle(Command::SetGame(None));
-        worker.scan(false);
-        assert_eq!(worker.slots["test"].info.name, "Base package");
-    }
-
-    #[test]
-    fn packaged_extensions_work_without_a_loose_extensions_directory() {
-        let fixture = ExtensionFixture::new();
-        let base = fixture.0.join("base");
-        ExtensionFixture::package(&base, "Packaged", "let value = 1;");
-        let (tx, _rx) = mpsc::channel();
-        let mut worker = Worker::new(base.clone(), None, tx);
-        worker.scan(false);
+        assert_eq!(worker.slots["test"].info.name, "Local package");
         assert!(worker.slots["test"].info.running);
-        assert!(!base.join("extensions").exists());
-        worker.handle(Command::SetEnabled("test".into(), false));
-        worker.scan(false);
-        assert!(!worker.slots["test"].info.running);
-        // Packaging alone never requires creating any loose extensions dir.
-        assert!(!base.join("extensions").exists());
-        assert!(fixture.0.join("DinurdoJK/extensions.json").exists());
-        fs::remove_file(base.join("extensions.pk3")).unwrap();
+        // An approved ID must not make a game PK3 eligible when its local
+        // package and loose version are removed.
+        fs::remove_file(local.join("extensions.pk3")).unwrap();
+        fs::remove_dir_all(local.join("extensions")).unwrap();
         worker.scan(false);
         assert!(worker.slots.is_empty());
     }
 
     #[test]
-    fn migration_preserves_disabled_choices_and_cleans_only_legacy_markers() {
+    fn game_packages_and_loose_scripts_are_never_discovered() {
         let fixture = ExtensionFixture::new();
         let base = fixture.0.join("base");
-        ExtensionFixture::package(&base, "Packaged", "let value = 1;");
-        let markers = base.join("extensions/test");
-        fs::create_dir_all(&markers).unwrap();
-        fs::write(markers.join(".disabled"), "Disabled by DinurdoJK\n").unwrap();
+        let game = fixture.0.join("mod");
+        ExtensionFixture::loose(&base, "Base loose", "print(42);");
+        ExtensionFixture::package(&game, "Server package", "print(42);");
+        fs::rename(game.join("extensions.pk3"), game.join("dl_extensions.pk3")).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut worker = Worker::new(base, Some(game), tx);
+        worker.scan(false);
+        assert!(worker.slots.is_empty());
+    }
+
+    #[test]
+    fn new_loose_extensions_are_disabled_until_enabled_and_persist_choice() {
+        let fixture = ExtensionFixture::new();
+        let base = fixture.0.join("base");
         let (tx, _rx) = mpsc::channel();
         let mut worker = Worker::new(base.clone(), None, tx);
+        worker.handle(Command::Create("test".into()));
         worker.scan(false);
-        assert!(!worker.slots["test"].info.enabled);
-        assert!(!markers.exists());
-        assert!(!base.join("extensions").exists());
-        let preferences_path = fixture.0.join("DinurdoJK/extensions.json");
-        let saved: ExtensionPreferences = serde_json::from_str(
-            &fs::read_to_string(&preferences_path).unwrap()).unwrap();
-        assert!(saved.disabled.contains("test"));
-        // The migrated preference also applies on restart without marker files.
+        assert!(worker.slots["test"].info.editable);
+        assert!(!worker.slots["test"].info.running);
+        worker.handle(Command::SaveSource("test".into(), "let edited = 2;".into()));
+        worker.scan(false);
+        assert_eq!(worker.slots["test"].info.source, "let edited = 2;");
+        assert!(!worker.slots["test"].info.running);
+        worker.handle(Command::Reload("test".into()));
+        worker.scan(false);
+        assert!(!worker.slots["test"].info.running);
+        worker.handle(Command::SetEnabled("test".into(), true));
+        worker.scan(false);
+        assert!(worker.slots["test"].info.running);
+        let (tx, _rx) = mpsc::channel();
+        let mut restarted = Worker::new(base.clone(), None, tx);
+        restarted.scan(false);
+        assert!(restarted.slots["test"].info.running);
+        restarted.handle(Command::SetEnabled("test".into(), false));
+        restarted.scan(false);
+        assert!(!restarted.slots["test"].info.running);
         let (tx, _rx) = mpsc::channel();
         let mut restarted = Worker::new(base, None, tx);
         restarted.scan(false);
@@ -1850,51 +1827,67 @@ mod tests {
     }
 
     #[test]
-    fn migration_keeps_real_loose_extension_files() {
+    fn old_disabled_list_does_not_grant_execution_permission() {
         let fixture = ExtensionFixture::new();
         let base = fixture.0.join("base");
-        ExtensionFixture::loose(&base, "Loose", "let value = 1;");
-        let root = base.join("extensions/test");
-        fs::write(root.join(".disabled"), "old state").unwrap();
+        ExtensionFixture::loose(&extension_asset_directory(&base), "Local", "let value = 1;");
+        let path = dinurdojk_directory(&base).join("extensions.json");
+        fs::write(&path, r#"{"disabled":[]}"#).unwrap();
         let (tx, _rx) = mpsc::channel();
         let mut worker = Worker::new(base, None, tx);
         worker.scan(false);
+        assert!(!worker.slots["test"].info.enabled);
         assert!(!worker.slots["test"].info.running);
-        assert!(!root.join(".disabled").exists());
-        assert!(root.join("extension.toml").exists());
-        assert!(root.join("main.rhai").exists());
-    }
-
-    #[test]
-    fn json_is_authoritative_over_stale_legacy_markers() {
-        let fixture = ExtensionFixture::new();
-        let base = fixture.0.join("base");
-        ExtensionFixture::package(&base, "Packaged", "let value = 1;");
-        let preferences_path = fixture.0.join("DinurdoJK/extensions.json");
-        save_extension_preferences(&preferences_path, &BTreeSet::new()).unwrap();
-        let legacy = base.join("extensions/test/.disabled");
-        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-        fs::write(&legacy, "stale marker").unwrap();
-        let (tx, _rx) = mpsc::channel();
-        let mut worker = Worker::new(base, None, tx);
+        worker.handle(Command::SetEnabled("test".into(), true));
         worker.scan(false);
-        assert!(worker.slots["test"].info.enabled);
-        assert!(!legacy.exists());
+        assert!(worker.slots["test"].info.running);
+        let prefs: ExtensionPreferences = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert!(prefs.enabled.contains("test"));
     }
 
     #[test]
-    fn invalid_json_is_never_overwritten_by_toggle() {
+    fn invalid_json_fails_closed_and_is_never_overwritten_by_toggle() {
         let fixture = ExtensionFixture::new();
         let base = fixture.0.join("base");
-        ExtensionFixture::package(&base, "Packaged", "let value = 1;");
-        let path = fixture.0.join("DinurdoJK/extensions.json");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        ExtensionFixture::loose(&extension_asset_directory(&base), "Local", "let value = 1;");
+        let path = dinurdojk_directory(&base).join("extensions.json");
         fs::write(&path, "{broken json").unwrap();
         let (tx, _rx) = mpsc::channel();
         let mut worker = Worker::new(base, None, tx);
         worker.scan(false);
-        worker.handle(Command::SetEnabled("test".into(), false));
+        assert!(!worker.slots["test"].info.enabled);
+        worker.handle(Command::SetEnabled("test".into(), true));
+        worker.scan(false);
+        assert!(!worker.slots["test"].info.running);
         assert_eq!(fs::read_to_string(path).unwrap(), "{broken json");
+    }
+
+    #[test]
+    fn game_shader_source_cannot_satisfy_local_extension() {
+        let fixture = ExtensionFixture::new();
+        let base = fixture.0.join("base");
+        let game = fixture.0.join("mod");
+        let shader = game.join("extensions/test/shaders/example.wgsl");
+        fs::create_dir_all(shader.parent().unwrap()).unwrap();
+        fs::write(&shader, "fn hud_pixel() {} ").unwrap();
+        ExtensionFixture::loose(&extension_asset_directory(&base), "Local", "hud_shader(\"example\", \"shaders/example.wgsl\");");
+        let (tx, _rx) = mpsc::channel();
+        let mut worker = Worker::new(base, Some(game), tx);
+        worker.scan(false);
+        worker.handle(Command::SetEnabled("test".into(), true));
+        worker.scan(false);
+        assert!(!worker.slots["test"].info.running);
+        assert!(worker.slots["test"].info.error.as_deref().is_some_and(|e| e.contains("Asset not found")));
+    }
+
+    #[test]
+    fn sandbox_disallows_import_and_eval() {
+        let (tx, _rx) = mpsc::channel();
+        let worker = Worker::new(PathBuf::from("unused"), None, tx);
+        assert!(worker.compile("test", r#"import "other" as other;"#).is_err());
+        assert!(worker.compile("test", r#"eval("let value = 42;");"#).is_err());
+        assert!(worker.compile("test", r#"let f = Fn("eval"); f.call("let value = 42;");"#).is_err());
+        assert!(worker.compile("test", r#"fn on_update() { let x = 1 + 2; }"#).is_ok());
     }
 
     #[test]

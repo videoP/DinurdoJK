@@ -1,6 +1,6 @@
 //! Static BSP EchoField fallback. Only the geometry worker performs queries.
 use crate::audio::{decode_sound, RegisteredSound};
-use crate::eal_native::{EchoFrame, EchoVoice, SceneFrame, MAX_SOURCES};
+use crate::eal_native::{EchoFrame, EchoPath, EchoVoice, SceneFrame, ECHO_PATHS, MAX_SOURCES};
 use jka_echofield::{
     geometry::{from_upstream, to_upstream, JKA_UNITS_PER_METER},
     motion::doppler_ratio,
@@ -48,6 +48,14 @@ pub struct EchoDebugVoice {
     pub occlusion: f32,
     /// Where it is heard from when rerouted round a corner.
     pub heard_from: Option<[f32; 3]>,
+    pub paths: Vec<EchoDebugPath>,
+    pub arrival_candidates: usize,
+    pub direction_candidates: usize,
+    pub reused_bridges: usize,
+    /// Raw accepted paths, independent of the native playback budget.
+    pub contributions: Arc<[EchoDebugContribution]>,
+    pub guided_rays: usize,
+    pub rays: Arc<[EchoDebugRay]>,
     /// Where the straight way to the listener meets walls, with material.
     pub walls: Vec<([f32; 3], u8)>,
     /// What OpenAL Soft gets for it: direct gain and highs, and its send to
@@ -55,6 +63,47 @@ pub struct EchoDebugVoice {
     pub direct_gain: f32,
     pub direct_cutoff: f32,
     pub send_gain: [f32; 4],
+}
+#[derive(Clone, Debug)]
+pub struct EchoDebugPath {
+    /// Playback direction displayed at the sound's distance.
+    pub from: [f32; 3],
+    pub gain: f32,
+    pub delay: f32,
+}
+#[derive(Clone, Debug)]
+pub struct EchoDebugContribution {
+    pub weight: f64,
+    pub is_direct: bool,
+    pub contributes_direction: bool,
+    pub selected_route: bool,
+    /// Exact source/bounces/listener from the cached geometry evaluation.
+    pub route: Box<[[f32; 3]]>,
+}
+#[derive(Clone, Debug)]
+pub struct EchoDebugRay {
+    pub points: Vec<[f32; 3]>,
+    pub guided: bool,
+    pub escaped: bool,
+}
+#[derive(Clone, Debug)]
+pub struct EchoDebugProbe {
+    pub origin: [f32; 3],
+    pub hits: Vec<EchoDebugTap>,
+    pub escaped_to: Option<[f32; 3]>,
+    pub tick: u64,
+}
+fn debug_probe(probe: &profile::ProbeRay) -> EchoDebugProbe {
+    let mut energy = 1.0;
+    EchoDebugProbe {
+        origin: debug_point(probe.origin),
+        hits: probe.hits.iter().flatten().enumerate().map(|(i, hit)| {
+            energy *= hit.material.reflectivity.clamp(0., 1.);
+            EchoDebugTap { position: debug_point(hit.position), energy, order: i as i32 + 1,
+                material: debug_material(hit.material.spectral) }
+        }).collect(),
+        escaped_to: probe.escaped_to.map(debug_point), tick: probe.tick,
+    }
 }
 /// One of Echofield's four reverb slots.
 #[derive(Clone, Copy, Debug, Default)]
@@ -68,6 +117,13 @@ pub struct EchoDebugSlot {
 pub struct EchoDebug {
     pub listener: [f32; 3],
     pub taps: Vec<EchoDebugTap>,
+    pub completed_probes: Vec<EchoDebugProbe>,
+    pub accumulating_probes: Vec<EchoDebugProbe>,
+    pub last_probe_tick: u64,
+    pub profile_progress: (usize, usize),
+    pub reusable_targets: usize,
+    /// 0 unused, 1 shared fresh bridge, 2 reused EAP chains.
+    pub bridge_mode: u8,
     pub voices: Vec<EchoDebugVoice>,
     pub rays: usize,
     pub enclosure: f32,
@@ -116,7 +172,6 @@ pub(crate) struct AmbienceVoice {
 pub(crate) struct AmbienceScene {
     pub loops: Option<Vec<AmbienceVoice>>,
     pub triggered: VecDeque<AmbienceVoice>,
-    pub reflections: Arc<[profile::Tap]>,
     pub diagnostics: Option<Diagnostics>,
 }
 
@@ -265,12 +320,7 @@ pub struct EchoRuntime {
     offline: bool,
 }
 fn empty_frame() -> EchoFrame {
-    EchoFrame {
-        slots: reverb::base_slots(1., 1., 1.),
-        voices: [EchoVoice::default(); MAX_SOURCES],
-        disable_authored_diffraction: 0,
-        reserved: 0,
-    }
+    EchoFrame::new(reverb::base_slots(1., 1., 1.))
 }
 impl EchoRuntime {
     pub fn new(
@@ -279,6 +329,7 @@ impl EchoRuntime {
         static_reverb: bool,
         offline: bool,
         status: Arc<crate::eal_worker::WorkerStatus>,
+        eal_hints: Option<Arc<crate::eal::EalMap>>,
     ) -> Result<Self, String> {
         let mailbox = Arc::new(Mailbox::default());
         let shared = Arc::clone(&mailbox);
@@ -301,19 +352,30 @@ impl EchoRuntime {
                     }
                 };
                 let mut profiler = Profiler::default();
-                let mut cache = [(
+                let empty_contributions: Arc<[EchoDebugContribution]> = Arc::from([]);
+                let empty_rays: Arc<[EchoDebugRay]> = Arc::from([]);
+                let mut cache: [_; MAX_SOURCES] = std::array::from_fn(|_| (
                     0_u64,
                     propagation::Environment::default(),
                     0_u64,
                     [0.0_f32; 3],
-                ); MAX_SOURCES];
+                    Arc::clone(&empty_contributions),
+                    Arc::clone(&empty_rays),
+                ));
+                let mut route_cache: [propagation::RouteCache; MAX_SOURCES] =
+                    std::array::from_fn(|_| propagation::RouteCache::default());
                 let mut geometry_revision = 1_u64;
                 let mut previous_settings = crate::EchoSettings::default();
+                let mut previous_debug_paths = false;
+                let mut had_guide_targets = false;
+                let mut had_complete_probe_cycle = false;
+                let mut had_eal_profile = false;
                 let mut movers = Vec::new();
                 let mut previous_submerged = false;
                 let mut previous_software_underwater = false;
                 let mut path_listener = None;
                 let mut previous_listener = None;
+                let mut authored_room_active = false;
                 let mut previous_motion = None;
                 let mut previous_tick = None;
                 let mut motion = [(0_u64, [0.0; 3], 1.0_f32); MAX_SOURCES];
@@ -352,7 +414,7 @@ impl EchoRuntime {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .map_or(listener, |motion| to_upstream(motion.map(f64::from)));
-                    if settings.enhancements && settings.doppler {
+                    if settings.acoustic_enhancements && settings.doppler {
                         let mut pitch = HashMap::new();
                         if let Some((last_motion, last_tick)) =
                             previous_motion.zip(previous_tick)
@@ -387,7 +449,7 @@ impl EchoRuntime {
                             }
                         }
                         *status.doppler.lock().unwrap_or_else(|e| e.into_inner()) = Some(pitch);
-                    } else if previous_settings.doppler && previous_settings.enhancements {
+                    } else if previous_settings.doppler && previous_settings.acoustic_enhancements {
                         *status.doppler.lock().unwrap_or_else(|e| e.into_inner()) =
                             Some(HashMap::new());
                         motion.fill((0, [0.0; 3], 1.0));
@@ -395,9 +457,23 @@ impl EchoRuntime {
                     previous_tick = Some(req.tick);
                     previous_motion = Some(motion_now);
                     if settings != previous_settings {
+                        for routes in &mut route_cache {
+                            routes.clear();
+                        }
                         previous_settings = settings;
                         geometry_revision = geometry_revision.wrapping_add(1);
                         next_scan = 0;
+                    }
+                    let debug_paths = static_reverb && crate::eal_worker::echo_debug_paths();
+                    if debug_paths != previous_debug_paths {
+                        previous_debug_paths = debug_paths;
+                        if !debug_paths {
+                            for entry in &mut cache {
+                                entry.4 = Arc::clone(&empty_contributions);
+                                entry.5 = Arc::clone(&empty_rays);
+                            }
+                        }
+                        geometry_revision = geometry_revision.wrapping_add(1);
                     }
                     let pending = status
                         .movers
@@ -406,10 +482,19 @@ impl EchoRuntime {
                         .take();
                     if let Some(pending) = pending.filter(|pending| *pending != movers) {
                         world.set_movers(&pending);
+                        for routes in &mut route_cache {
+                            routes.clear();
+                        }
+                        profiler.geometry_changed();
+                        had_eal_profile = false;
+                        had_complete_probe_cycle = false;
                         movers = pending;
                         geometry_revision = geometry_revision.wrapping_add(1);
                     }
-                    if (!movers.is_empty() || settings.resample_moving_sources)
+                    let eal_guidance = static_reverb && eal_hints.is_some() && settings.eal_guidance;
+                    let probe_guidance = static_reverb && (settings.probe_reuse || eal_guidance);
+                    let route_reuse = static_reverb && settings.route_reuse && settings.bridge && settings.diffraction;
+                    if (!movers.is_empty() || settings.resample_moving_sources || probe_guidance || route_reuse)
                         && path_listener
                             .is_none_or(|old| profile::length(profile::sub(listener, old)) > 0.5)
                     {
@@ -420,13 +505,48 @@ impl EchoRuntime {
                         .is_some_and(|old| profile::length(profile::sub(listener, old)) > 32.);
                     if previous_hrtf != req.hrtf || teleported {
                         profiler.invalidate();
-                        cache.fill((0, propagation::Environment::default(), 0, [0.0; 3]));
+                        had_eal_profile = false;
+                        had_complete_probe_cycle = false;
+                        cache.fill_with(|| (0, propagation::Environment::default(), 0, [0.0; 3],
+                            Arc::clone(&empty_contributions), Arc::clone(&empty_rays)));
+                        for routes in &mut route_cache {
+                            routes.clear();
+                        }
                         direct_reverb.clear();
                     }
                     previous_listener = Some(listener);
                     previous_hrtf = req.hrtf;
-                    profiler.tick(&mut world, listener, req.tick);
+                    // Keep incremental EAP profiling running during ordinary movement.
+                    let completed = profiler.tick(&mut world, listener, req.tick);
                     let profile = profiler.current(req.tick);
+                    // EAP first hits are only direction hints (source rays still
+                    // check live geometry). Do not guide from distant old samples.
+                    let guide_hits: Vec<_> = if probe_guidance {
+                        profiler.reusable_probes().filter(|p| profile::length(profile::sub(p.origin, listener)) <= 0.5)
+                            .filter_map(|p| p.hits[0]).collect()
+                    } else { Vec::new() };
+                    let guide_targets: Vec<_> = guide_hits.iter().map(|hit| hit.position).collect();
+                    if had_guide_targets != !guide_targets.is_empty() {
+                        had_guide_targets = !guide_targets.is_empty();
+                        geometry_revision = geometry_revision.wrapping_add(1);
+                    }
+                    let complete_probe_cycle = probe_guidance && profiler.has_complete_probe_cycle(listener);
+                    // EAL guidance can also use a completed moving-listener profile;
+                    // only fresh first hits are passed to the adapter. Refresh on
+                    // first completion after reset without invalidating every cycle.
+                    if eal_guidance && completed && !had_eal_profile {
+                        had_eal_profile = true;
+                        geometry_revision = geometry_revision.wrapping_add(1);
+                    }
+                    // Refresh existing voices once when full coverage becomes available,
+                    // not on every completed profiling cycle at a stationary listener.
+                    if complete_probe_cycle && !had_complete_probe_cycle {
+                        geometry_revision = geometry_revision.wrapping_add(1);
+                    }
+                    had_complete_probe_cycle = complete_probe_cycle;
+                    let mut shared_bridge: Option<Vec<propagation::BridgePoint>> = None;
+                    let mut bridge_mode = 0;
+                    let mut bridge_seed_checked = false;
                     if teleported {
                         soundscape = Soundscape::default();
                         status
@@ -436,7 +556,7 @@ impl EchoRuntime {
                             .triggered
                             .clear();
                     }
-                    if settings.enhancements && (req.tick >= next_scan || teleported) {
+                    if (settings.enhancements || (static_reverb && settings.acoustic_enhancements)) && (req.tick >= next_scan || teleported) {
                         contacts = world.ambience_contacts(listener);
                         let river = status
                             .river_contacts
@@ -450,7 +570,7 @@ impl EchoRuntime {
                             }
                         }
                         drop(river);
-                        let terrain = if settings.terrain {
+                        let terrain = if settings.enhancements && settings.terrain {
                             world.terrain_features(
                                 listener,
                                 &contacts,
@@ -488,20 +608,6 @@ impl EchoRuntime {
                     {
                         let mut latest = status.ambience.lock().unwrap_or_else(|e| e.into_inner());
                         latest.loops = Some(loops);
-                        latest.reflections = if static_reverb
-                            && req.hrtf
-                            && !weather.submerged
-                            && settings.enhancements
-                            && settings.reflection_intensity > 0.0
-                        {
-                            reverb::reflection_candidates(&profile, listener, ahead)
-                                .into_iter()
-                                .take(8)
-                                .collect::<Vec<_>>()
-                                .into()
-                        } else {
-                            Arc::from([])
-                        };
                         latest.triggered.extend(new_triggers);
                         while latest.triggered.len() > 16 {
                             latest.triggered.pop_front();
@@ -510,15 +616,38 @@ impl EchoRuntime {
                     direct_reverb.cleanup(req.tick);
                     let yaw = (-ahead[0]).atan2(ahead[2]).to_degrees() as f32;
                     let mut result = empty_frame();
+                    result.direction_smoothing = settings.direction_smoothing.clamp(0., 2.);
+                    world.set_wall_per_crossing(settings.wall_per_crossing);
                     result.disable_authored_diffraction =
-                        u32::from(settings.enhancements && !settings.diffraction);
-                    if static_reverb && req.hrtf && settings.enhancements {
+                        u32::from(settings.acoustic_enhancements && !settings.diffraction);
+                    let authored_room = eal_hints.as_ref().and_then(|map| map.authored_environment_at_jka(req.listener))
+                        .and_then(|env| crate::eal::authored::RoomPreset::decode(env.preset))
+                        .and_then(|preset| preset.efx(result.slots[0]));
+                    if authored_room.is_some() != authored_room_active {
+                        authored_room_active = authored_room.is_some();
+                        geometry_revision = geometry_revision.wrapping_add(1);
+                    }
+                    if let Some(room) = authored_room {
+                        // One authored room, not four copies of the same tail.
+                        result.slots[0] = room;
+                        for slot in &mut result.slots[1..] { slot.gain = 0.; }
+                    } else if static_reverb && req.hrtf && settings.acoustic_enhancements {
                         result.slots = reverb::override_slots(&profile, yaw, result.slots);
                     }
-                    for (v, c) in req.voices.iter().zip(&mut cache) {
+                    for ((v, c), routes) in req.voices.iter().zip(&mut cache).zip(&mut route_cache) {
                         if v.id != c.0 {
                             c.0 = 0;
+                            c.1 = propagation::Environment::default();
+                            c.4 = Arc::clone(&empty_contributions);
+                            c.5 = Arc::clone(&empty_rays);
+                            routes.clear();
                         }
+                    }
+                    let early_reflection_paths = settings.early_reflection_paths.min(crate::EchoSettings::MAX_EARLY_REFLECTION_PATHS) as usize;
+                    let early_reflections = if weather.submerged { 0. } else { settings.reflection_intensity.clamp(0., 1.) };
+                    let early_reflection_window_ms = settings.early_reflection_window_ms.clamp(1, crate::EchoSettings::MAX_EARLY_REFLECTION_MS);
+                    if static_reverb && early_reflection_paths > 0 && early_reflections > 0. {
+                        result.early_reflection_window_ms = early_reflection_window_ms;
                     }
                     let mut budget = NEW_VOICES_PER_TICK;
                     for offset in 0..MAX_SOURCES {
@@ -537,6 +666,9 @@ impl EchoRuntime {
                         {
                             continue;
                         }
+                        if v.position != cache[i].3 {
+                            route_cache[i].clear();
+                        }
                         let pos = to_upstream(v.position.map(f64::from));
                         let source_underwater = !software_underwater && world.submerged(pos);
                         let listener_underwater = !software_underwater && weather.submerged;
@@ -552,16 +684,37 @@ impl EchoRuntime {
                             let config = Config {
                                 block_absorption: if settings.transmission { 1.0 } else { 0.0 },
                                 direction_evaluation: settings.diffraction,
+                                rays: settings.rays.clamp(8, 512) as usize,
+                                bounces: settings.source_bounces.clamp(1, crate::EchoSettings::MAX_SOURCE_BOUNCES) as usize,
+                                early_reflection_paths,
+                                early_reflections,
+                                early_reflection_window_ms,
+                                wall_loss_db: if settings.transmission { settings.wall_loss_db } else { 0.0 },
+                                bridge_rays: if settings.bridge { 32 } else { 0 },
+                                bridge_bounces: settings.listener_bounces.clamp(1, crate::EchoSettings::MAX_LISTENER_BOUNCES) as usize,
+                                debug_paths,
                                 ..Config::default()
                             };
-                            propagation::evaluate(
+                            if probe_guidance && config.bridge_rays > 0 && !bridge_seed_checked {
+                                bridge_seed_checked = true;
+                                shared_bridge = propagation::bridge_from_probes(profiler.reusable_probes(), listener, config.bridge_rays, config.bridge_bounces);
+                                if shared_bridge.is_some() { bridge_mode = 2; }
+                            }
+                            let guides = if eal_guidance && settings.diffraction {
+                                eal_hints.as_ref().map(|map| crate::echo_eal::guides(map, v.position, req.listener, &guide_hits)).unwrap_or_default()
+                            } else { Vec::new() };
+                            propagation::evaluate_with_probes(
                                 &mut world,
                                 source,
                                 listener,
                                 listener_underwater,
                                 config,
+                                if settings.probe_reuse { &guide_targets } else { &[] },
+                                &guides,
+                                (settings.probe_reuse || eal_hints.is_some()).then_some(&mut shared_bridge),
+                                route_reuse.then_some(&mut route_cache[i]),
                             )
-                        } else if settings.enhancements && settings.transmission {
+                        } else if settings.acoustic_enhancements && settings.transmission {
                             // The native authored renderer arbitrates ownership.
                             // Here we describe moving geometry and liquid only.
                             let occlusion = world.dynamic_occlusion(pos, listener);
@@ -579,7 +732,7 @@ impl EchoRuntime {
                         };
                         // Later conflict-free upstream change: blend only at evaluation,
                         // not continuously for every cached voice on every listener tick.
-                        if static_reverb && req.hrtf && settings.enhancements {
+                        if static_reverb && req.hrtf && settings.acoustic_enhancements && authored_room.is_none() {
                             propagation::blend_profile(&mut env, &profile);
                         }
                         // Store a direction, not an absolute stale world position. The
@@ -587,21 +740,57 @@ impl EchoRuntime {
                         env.redirected_position = env
                             .redirected_position
                             .map(|p| profile::normalize(profile::sub(p, listener)));
-                        cache[i] = (v.id, env, geometry_revision, v.position);
+                        let contributions = if env.debug_contributions.is_empty() {
+                            Arc::clone(&empty_contributions)
+                        } else {
+                            std::mem::take(&mut env.debug_contributions)
+                                .into_iter().map(|path| EchoDebugContribution {
+                                    weight: path.weight,
+                                    is_direct: path.is_direct,
+                                    contributes_direction: path.contributes_direction,
+                                    selected_route: path.selected_route,
+                                    route: path.route.iter().copied().map(debug_point).collect(),
+                                }).collect::<Vec<_>>().into()
+                        };
+                        let rays = if env.debug_rays.is_empty() {
+                            Arc::clone(&empty_rays)
+                        } else {
+                            std::mem::take(&mut env.debug_rays).into_iter().map(|ray| EchoDebugRay {
+                                points: ray.points.into_iter().map(debug_point).collect(),
+                                guided: ray.guided, escaped: ray.escaped,
+                            }).collect::<Vec<_>>().into()
+                        };
+                        cache[i] = (v.id, env, geometry_revision, v.position, contributions, rays);
                         budget -= 1;
                         if budget == 0 {
                             round_robin = (i + 1) % MAX_SOURCES;
                             break;
                         }
                     }
+                    let mut path_start = 0;
+                    let path_budget = ECHO_PATHS;
+                    let wanted_paths = |env: &propagation::Environment| {
+                        if early_reflections == 0. {
+                            0
+                        } else {
+                            env.paths.len().min(early_reflection_paths)
+                        }
+                    };
+                    let (mut paths_remaining, mut voices_with_paths) = cache.iter()
+                        .filter(|entry| entry.0 != 0)
+                        .map(|entry| wanted_paths(&entry.1))
+                        .fold((0, 0), |(paths, voices), count| {
+                            (paths + count, voices + usize::from(count != 0))
+                        });
                     for (i, v) in req.voices.iter().enumerate() {
                         if v.id == 0 || cache[i].0 != v.id {
                             continue;
                         }
-                        let mut env = cache[i].1;
+                        let env = &cache[i].1;
+                        let mut send_gain = env.send_gain;
                         if static_reverb
                             && req.hrtf
-                            && settings.enhancements
+                            && settings.acoustic_enhancements
                             && settings.per_source_dr
                         {
                             let pos = to_upstream(v.position.map(f64::from));
@@ -612,12 +801,18 @@ impl EchoRuntime {
                                 profile.critical_distance(),
                                 req.tick,
                             ) {
-                                env.send_gain = env.send_gain.map(|gain| gain * multiplier);
+                                send_gain = send_gain.map(|gain| gain * multiplier);
                             }
                         }
-                        if static_reverb
+                        let mut send_cutoff = env.send_cutoff;
+                        if authored_room.is_some() {
+                            let best = (0..4).max_by(|&a,&b| send_gain[a].total_cmp(&send_gain[b])).unwrap_or(0);
+                            send_gain = [send_gain[best], 0., 0., 0.];
+                            send_cutoff = [send_cutoff[best], 1., 1., 1.];
+                        }
+                        let [air_gain, air_cutoff] = if static_reverb
                             && settings.air_absorption
-                            && settings.enhancements
+                            && settings.acoustic_enhancements
                             && !weather.submerged
                         {
                             let distance = profile::length(profile::sub(
@@ -635,10 +830,32 @@ impl EchoRuntime {
                             } else {
                                 50.0
                             };
-                            let [gain, cutoff] =
-                                jka_echofield::acoustic::lowpass_parameters(distance, humidity);
-                            env.direct_gain *= gain;
-                            env.direct_cutoff *= cutoff;
+                            jka_echofield::acoustic::lowpass_parameters(distance, humidity)
+                        } else {
+                            [1., 1.]
+                        };
+                        let wanted = wanted_paths(env);
+                        let available = path_budget - path_start;
+                        // Reserve one delayed reflection for each sound
+                        // and share the remaining slots proportionally.
+                        let path_count = if wanted != 0 && paths_remaining > available {
+                            1 + (wanted - 1) * (available - voices_with_paths)
+                                / (paths_remaining - voices_with_paths)
+                        } else {
+                            wanted.min(available)
+                        };
+                        paths_remaining -= wanted;
+                        voices_with_paths -= usize::from(wanted != 0);
+                        let path_end = path_start + path_count;
+                        for (out, path) in result.paths[path_start..path_end]
+                            .iter_mut().zip(&env.paths)
+                        {
+                            *out = EchoPath {
+                                direction: from_upstream(path.direction).map(|x| (x / JKA_UNITS_PER_METER) as f32),
+                                gain: path.gain * air_gain,
+                                cutoff: path.cutoff * air_cutoff,
+                                delay: path.delay,
+                            };
                         }
                         let direction = env
                             .redirected_position
@@ -648,19 +865,30 @@ impl EchoRuntime {
                             id: v.id,
                             position: direction,
                             redirected: u32::from(env.redirected_position.is_some()),
-                            direct_gain: env.direct_gain,
-                            direct_cutoff: env.direct_cutoff,
-                            send_gain: env.send_gain,
-                            send_cutoff: env.send_cutoff,
+                            direct_gain: env.direct_gain * air_gain,
+                            direct_cutoff: env.direct_cutoff * air_cutoff,
+                            send_gain,
+                            send_cutoff,
+                            paths: path_count as u32,
+                            path_start: path_start as u32,
+                            source_rays: env.source_rays as u32,
                         };
+                        path_start = path_end;
                     }
+                    if bridge_mode == 0 && shared_bridge.is_some() { bridge_mode = 1; }
                     // s_positionalAudioDebug only: off, this is one atomic load.
                     if static_reverb && crate::eal_worker::debug_enabled() {
                         use jka_echofield::profile::AcousticWorld as _;
                         let latest = profiler.latest();
                         let mut debug = EchoDebug {
                             listener: debug_point(listener),
-                            rays: latest.taps.iter().filter(|tap| tap.order == 1).count(),
+                            rays: profiler.completed_probes().len(),
+                            completed_probes: profiler.completed_probes().iter().map(debug_probe).collect(),
+                            accumulating_probes: profiler.accumulating_probes().iter().map(debug_probe).collect(),
+                            last_probe_tick: profiler.last_probe_tick(),
+                            profile_progress: profiler.progress(),
+                            reusable_targets: guide_targets.len(),
+                            bridge_mode,
                             enclosure: latest.enclosure,
                             average_return_m: latest.average_return_distance,
                             scatter: latest.scatter,
@@ -695,12 +923,22 @@ impl EchoRuntime {
                             if v.id == 0 || cache[i].0 != v.id {
                                 continue;
                             }
-                            let env = cache[i].1;
+                            let env = &cache[i].1;
                             let pos = to_upstream(v.position.map(f64::from));
                             let distance = profile::length(profile::sub(pos, listener));
                             let heard_from = env.redirected_position.map(|dir| {
                                 debug_point(std::array::from_fn(|k| listener[k] + dir[k] * distance))
                             });
+                            let voice = &result.voices[i];
+                            let start = voice.path_start as usize;
+                            let end = start + voice.paths as usize;
+                            let paths = env.paths.iter().zip(&result.paths[start..end])
+                                .map(|(path, rendered)| EchoDebugPath {
+                                    from: debug_point(std::array::from_fn(|c| listener[c] + path.direction[c] * distance)),
+                                    gain: rendered.gain,
+                                    delay: rendered.delay,
+                                })
+                                .collect();
                             // Where the straight way meets walls (bounded).
                             let mut walls = Vec::new();
                             let mut from = pos;
@@ -718,6 +956,13 @@ impl EchoRuntime {
                                 id: v.id,
                                 occlusion: env.occlusion as f32,
                                 heard_from,
+                                paths,
+                                arrival_candidates: env.arrival_candidates,
+                                direction_candidates: env.direction_candidates,
+                                reused_bridges: env.reused_bridges,
+                                contributions: Arc::clone(&cache[i].4),
+                                guided_rays: env.guided_rays,
+                                rays: Arc::clone(&cache[i].5),
                                 walls,
                                 direct_gain: result.voices[i].direct_gain,
                                 direct_cutoff: result.voices[i].direct_cutoff,
@@ -772,6 +1017,7 @@ impl EchoRuntime {
         sequence: u64,
         frame: &SceneFrame,
         verified_hrtf: bool,
+        soundscape_only: bool,
     ) -> Result<&EchoFrame, String> {
         let tick = sequence
             .saturating_mul(crate::eal_native::FRAMES as u64)
@@ -800,7 +1046,7 @@ impl EchoRuntime {
                     voices: std::array::from_fn(|i| {
                         let v = &frame.voices[i];
                         Voice {
-                            id: if v.active != 0 { v.id } else { 0 },
+                            id: if !soundscape_only && v.active != 0 { v.id } else { 0 },
                             position: v.position,
                             max_distance: v.max_distance,
                         }
@@ -849,14 +1095,25 @@ impl Drop for EchoRuntime {
 /// Prepared map data shares the original parse and mesh. The deferred asset
 /// variant is the live-enable/restart path without a preparation snapshot.
 #[derive(Clone)]
+pub enum VercidiumSolids {
+    Prepared(Arc<jka_assets::bsp::AcousticMesh>),
+    Deferred(Arc<dyn Fn() -> Result<Option<Arc<jka_assets::bsp::AcousticMesh>>, String> + Send + Sync>),
+}
+
+#[derive(Clone)]
 pub enum GeometryInput {
     Asset {
         reader: Arc<Mutex<jka_assets::pk3::AssetSearchPath>>,
         path: String,
+        /// Vercidium 3D: the loaded level's clip-map solids, when known.
+        solids: Option<VercidiumSolids>,
     },
+    /// Collision, the BSP acoustic mesh, and (Vercidium 3D only) the clip
+    /// map's solid brushes as closed shells with their brush indices.
     Prepared(
         Arc<jka_assets::bsp::AcousticCollision>,
         Arc<jka_assets::bsp::AcousticMesh>,
+        Option<VercidiumSolids>,
     ),
 }
 impl GeometryInput {
@@ -864,8 +1121,59 @@ impl GeometryInput {
         Self::Asset {
             reader: Arc::new(Mutex::new(reader)),
             path,
+            solids: None,
         }
     }
+
+    /// Attaches the level's clip-map solids (they come from the collision
+    /// world the game plays on, not from the sound VFS).
+    pub fn with_solids(mut self, solids: Option<VercidiumSolids>) -> Self {
+        if let (Self::Asset { solids: slot, .. } | Self::Prepared(_, _, slot)) = &mut self {
+            if slot.is_none() {
+                *slot = solids;
+            }
+        }
+        self
+    }
+
+    /// The clip map's solid brushes, where the level prepared them.
+    pub fn solids(&self) -> Option<VercidiumSolids> {
+        match self {
+            Self::Prepared(_, _, solids) | Self::Asset { solids, .. } => solids.clone(),
+        }
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn load_mesh(
+        self,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Arc<jka_assets::bsp::AcousticMesh>, String> {
+        match self {
+            Self::Prepared(_, mesh, _) => Ok(mesh),
+            Self::Asset { reader, path, .. } => Ok(Arc::new(
+                Self::read_bsp(&reader, &path, cancelled)?
+                    .world_acoustic_mesh_cancellable(4, cancelled)
+                    .map_err(|error| error.to_string())?,
+            )),
+        }
+    }
+
+    fn read_bsp(
+        reader: &Mutex<jka_assets::pk3::AssetSearchPath>,
+        path: &str,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<jka_assets::bsp::Bsp, String> {
+        let mut reader = reader.lock().unwrap_or_else(|e| e.into_inner()).fork();
+        let asset = reader
+            .read(path, jka_assets::bsp::MAX_FILE_BYTES)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Acoustic BSP not found: {path}"))?;
+        if cancelled() {
+            return Err("Acoustic BSP load cancelled".into());
+        }
+        jka_assets::bsp::Bsp::parse(&asset.bytes).map_err(|e| e.to_string())
+    }
+
     fn load(
         self,
         cancelled: &impl Fn() -> bool,
@@ -880,18 +1188,9 @@ impl GeometryInput {
             return Err("EchoField cancelled".into());
         }
         match self {
-            Self::Prepared(collision, mesh) => Ok((collision, mesh)),
-            Self::Asset { reader, path } => {
-                let mut reader = reader.lock().unwrap_or_else(|e| e.into_inner()).fork();
-                let asset = reader
-                    .read(&path, jka_assets::bsp::MAX_FILE_BYTES)
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("EchoField BSP not found: {path}"))?;
-                if cancelled() {
-                    return Err("EchoField cancelled".into());
-                }
-                let bsp = jka_assets::bsp::Bsp::parse(&asset.bytes).map_err(|e| e.to_string())?;
-                drop(asset);
+            Self::Prepared(collision, mesh, _) => Ok((collision, mesh)),
+            Self::Asset { reader, path, .. } => {
+                let bsp = Self::read_bsp(&reader, &path, cancelled)?;
                 if cancelled() {
                     return Err("EchoField cancelled".into());
                 }

@@ -25,12 +25,10 @@ impl App {
                 }
             });
 
-        const DETAIL: [(f32, &str); 5] = [
-            (12.0, "Minimal"),
-            (8.0, "Low"),
-            (4.0, "Medium"),
-            (2.0, "High"),
-            (1.0, "Ultra"),
+        const DETAIL: [(f32, &str); 3] = [
+            (20.0, "Low"),
+            (12.0, "Medium"),
+            (4.0, "High"),
         ];
         let requested_subdivisions = f32::from_bits(self.active_map_prepare_options().patch_subdivisions_bits);
         if let Some(index) = optional_quality_table_row(ui, "Curve detail",

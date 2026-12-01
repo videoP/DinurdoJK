@@ -10,6 +10,7 @@ pub const PREROLL_BLOCKS: u64 = 1;
 pub struct VoiceBlock {
     pub id: u64,
     pub position: [f32; 3],
+    /// 0 inactive, 1 world source, 2 soundscape, 3 listener-relative wet-only.
     pub active: u32,
     pub name: [u8; 96],
     pub pcm: [f32; FRAMES],
@@ -26,6 +27,7 @@ pub struct SceneFrame {
     /// 0=EAX callback (queue fallback); 1=PCM; 2..6=queue diagnostics;
     /// 7=forced EAX callback; 8=callback tone; 9=legacy EAX queue.
     pub debug_mode: u32,
+    pub acoustic_stem: u32, // consumes existing alignment padding
     pub voices: [VoiceBlock; MAX_SOURCES],
 }
 // Enforce Rust/C++ ABI layout at compile time (native/eal_scene.cpp also asserts).
@@ -75,18 +77,55 @@ pub struct EchoVoice {
     pub send_gain: [f32; 4],
     pub send_cutoff: [f32; 4],
     pub redirected: u32,
+    /// Delayed early reflections only: unit vectors from the listener
+    /// in JKA axes, each played by a satellite
+    /// source with its own direct filter and no reverb send.
+    pub paths: u32,
+    pub path_start: u32,
+    pub source_rays: u32,
+}
+/// Shared satellite budget. Keep in sync with native/eal_scene.h.
+pub const ECHO_PATHS: usize = 128;
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EchoPath {
+    pub direction: [f32; 3],
+    pub gain: f32,
+    pub cutoff: f32,
+    pub delay: f32,
 }
 #[repr(C)]
-#[derive(Clone, Copy)]
 pub struct EchoFrame {
     pub slots: [jka_echofield::reverb::ReverbSlot; 4],
+    pub slot_gain: [f32; 4],
     pub voices: [EchoVoice; MAX_SOURCES],
+    pub paths: [EchoPath; ECHO_PATHS],
     pub disable_authored_diffraction: u32,
-    pub reserved: u32,
+    /// s_echoFieldDirectionSmoothing, seconds.
+    pub direction_smoothing: f32,
+    /// Maximum reflection delay in ms. Zero keeps the PCM history off.
+    pub early_reflection_window_ms: u32,
+    /// Allow newly resolved filters and sends to reach queued final PCM.
+    pub update_draining_sources: u32,
 }
-const _: [(); 104] = [(); std::mem::size_of::<jka_echofield::reverb::ReverbSlot>()];
-const _: [(); 64] = [(); std::mem::size_of::<EchoVoice>()];
-const _: [(); 6568] = [(); std::mem::size_of::<EchoFrame>()];
+impl EchoFrame {
+    pub fn new(slots: [jka_echofield::reverb::ReverbSlot; 4]) -> Self {
+        Self {
+            slots,
+            slot_gain: [1.0; 4],
+            voices: [EchoVoice::default(); MAX_SOURCES],
+            paths: [EchoPath::default(); ECHO_PATHS],
+            disable_authored_diffraction: 0,
+            direction_smoothing: 0.0,
+            early_reflection_window_ms: 0,
+            update_draining_sources: 0,
+        }
+    }
+}
+const _: [(); 108] = [(); std::mem::size_of::<jka_echofield::reverb::ReverbSlot>()];
+const _: [(); 80] = [(); std::mem::size_of::<EchoVoice>()];
+const _: [(); 24] = [(); std::mem::size_of::<EchoPath>()];
+const _: [(); 11216] = [(); std::mem::size_of::<EchoFrame>()];
 /// `s_positionalAudioDebug`: what the native scene did with each source in
 /// its latest block (native/eal_scene.h `DjkEalDebug*`). JKA coordinates.
 #[repr(C)]
@@ -110,7 +149,8 @@ pub struct EalDebugVoice {
     pub virtual_position: [f32; 3],
     /// Echofield: strongest reverb send, 0..1.
     pub send_gain: f32,
-    pub reserved: u32,
+    pub echo_paths: u32,
+    pub echo_source_rays: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -153,10 +193,10 @@ pub struct EalDebug {
     pub voices: [EalDebugVoice; MAX_SOURCES],
     pub apertures: [EalDebugAperture; EAL_DEBUG_APERTURES],
 }
-const _: [(); 72] = [(); std::mem::size_of::<EalDebugVoice>()];
+const _: [(); 80] = [(); std::mem::size_of::<EalDebugVoice>()];
 const _: [(); 76] = [(); std::mem::size_of::<EalDebugRoom>()];
 const _: [(); 28] = [(); std::mem::size_of::<EalDebugAperture>()];
-const _: [(); 10816] = [(); std::mem::size_of::<EalDebug>()];
+const _: [(); 11584] = [(); std::mem::size_of::<EalDebug>()];
 impl EalDebug {
     pub fn zeroed() -> Box<Self> {
         // All fields are numeric; zero is valid.

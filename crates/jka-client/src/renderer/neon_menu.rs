@@ -346,6 +346,7 @@ struct Shared {
 #[derive(Default)]
 pub(in crate::renderer) struct NeonMenu {
     chrome: chrome::Chrome,
+    labels: chrome::Labels,
     frame: Option<MenuFrame>,
     cached_scene: Option<CachedScene>,
     pipelines: Option<Pipelines>,
@@ -1168,5 +1169,43 @@ impl Renderer {
         let rendered = chrome.encode(encoder,view,clear);
         self.neon_menu.chrome = chrome;
         rendered
+    }
+
+    /// Neon signs of native menu chrome (Settings title, rail caption, menu
+    /// bar wordmark), drawn
+    /// after the native UI into `view`. Releases its targets once the page
+    /// is closed.
+    pub(in crate::renderer) fn encode_settings_neon(&mut self, encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView, format: wgpu::TextureFormat) -> bool {
+        // The classic console is drawn in the native pass below these tubes.
+        let console = self.ui_state.mode == crate::ui::OverlayMode::Console && !self.ui_state.console_hl2;
+        let (w, h) = (self.config.width, self.config.height);
+        let mut signs = Vec::new();
+        if !console {
+            if let Some(page) = &self.ui_state.settings_page {
+                signs.extend(crate::ui::settings_page::neon_labels(page, w, h));
+            }
+            if let Some(bar) = &self.ui_state.menu_bar {
+                signs.extend(crate::ui::menu_bar::neon_labels(bar, w, h));
+            }
+        }
+        let lines: Vec<crate::neon_menu::ChromeLine> = signs
+            .into_iter()
+            .map(|label| crate::neon_menu::ChromeLine {
+                text: label.text,
+                position: crate::neon_menu::layout::TextLine { x: label.x, baseline: label.baseline, cap: label.cap },
+                gas: label.gas,
+                power: label.power,
+                tube_scale: 1.0,
+            })
+            .collect();
+        if lines.is_empty() && !self.neon_menu.labels.live() {
+            return false;
+        }
+        let mut labels = std::mem::take(&mut self.neon_menu.labels);
+        let ready = labels.prepare(self, lines, format);
+        let drawn = ready && labels.encode(encoder, view);
+        self.neon_menu.labels = labels;
+        drawn
     }
 }

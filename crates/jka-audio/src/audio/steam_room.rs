@@ -24,7 +24,7 @@ use audionimbus::{
     AudioBufferRef, AudioSettings, BakedDataIdentifier, BakedDataVariation, Context, Convolution,
     ConvolutionParameters, ConvolutionSettings, CoordinateSystem, DefaultRayTracer, DeviationModel, Direct,
     DirectSimulationParameters, DirectSimulationSettings, DistanceAttenuationCallback, DistanceAttenuationModel,
-    Hrtf, PathEffect, PathEffectSettings, Pathing, PathingSimulationParameters,
+    Hrtf, Parametric, PathEffect, PathEffectSettings, Pathing, PathingSimulationParameters,
     PathingSimulationSettings, PathingVisualizationCallback, ProbeBatch, ReflectionEffect, ReflectionEffectParams,
     ReflectionEffectSettings, ReflectionMixer, Reflections, ReflectionsSharedInputs, Rendering, Scene, SerializedObject,
     SimulationInputs, SimulationParameters, SimulationSettings, SimulationSharedInputs, Simulator,
@@ -75,6 +75,19 @@ const ROOM_LISTENER_HOLD_M: f32 = 0.0254;
 
 // ---- settings (cvars), read live by the worker and the audio thread ----------
 
+static EAL_REVERB: AtomicBool = AtomicBool::new(true);
+pub fn eal_reverb() -> bool { EAL_REVERB.load(Ordering::Relaxed) }
+pub fn set_eal_reverb(on: bool) { EAL_REVERB.store(on, Ordering::Relaxed); }
+static EAL_OBSTRUCTION: AtomicBool = AtomicBool::new(true);
+pub fn eal_obstruction() -> bool { EAL_OBSTRUCTION.load(Ordering::Relaxed) }
+pub fn set_eal_obstruction(on: bool) { EAL_OBSTRUCTION.store(on, Ordering::Relaxed); }
+static EAL_PATHS: AtomicBool = AtomicBool::new(true);
+pub fn eal_paths() -> bool { EAL_PATHS.load(Ordering::Relaxed) }
+pub fn set_eal_paths(on: bool) { EAL_PATHS.store(on, Ordering::Relaxed); }
+static EAL_PROBES: AtomicBool = AtomicBool::new(true);
+pub fn eal_probes() -> bool { EAL_PROBES.load(Ordering::Relaxed) }
+pub fn set_eal_probes(on: bool) { EAL_PROBES.store(on, Ordering::Relaxed); }
+
 static REFLECTIONS: AtomicBool = AtomicBool::new(true);
 static REVERB_GAIN: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0
 static RAYS: AtomicU32 = AtomicU32::new(2048);
@@ -91,7 +104,7 @@ const PHYSICAL_QUIET: f32 = 0.003_16;
 /// Metres a second.
 pub(super) const SPEED_OF_SOUND: f32 = 343.0;
 
-/// A speaker playing a song (`s_steamAudioTest`, like a box of the
+/// A speaker playing a song (`spawnspeaker`, like a box of the
 /// boombox): heard to the end of its range and gone there, as loud as it is
 /// set times (1 - distance / range)^2, on a channel the game does not fade, so
 /// its way round the corners is not faded by its length either.
@@ -114,7 +127,7 @@ pub(super) fn box_fade(distance: f32) -> f32 {
 
 /// How much more of a box the room gets than its straight way at `distance`.
 pub(super) fn box_wet(distance: f32) -> f32 {
-    (distance / BOX_WET_NEAR).clamp(1.0, BOX_WET_MAX)
+    if neutral_comparison() { 1.0 } else { (distance / BOX_WET_NEAR).clamp(1.0, BOX_WET_MAX) }
 }
 /// The precalculated echo takes the numbers of the bake of Valve's Unity
 /// plugin, whatever `s_steamAudioRays` is; its bounces are those of the moment
@@ -124,6 +137,9 @@ const ECHO_BAKE_DIFFUSE: u32 = 1024;
 const ECHO_FILE: &str = "echo.bin";
 const ECHO_MANIFEST: &str = "echo.json";
 const ECHO_VERSION: u64 = 1;
+static NEUTRAL_COMPARISON: AtomicBool = AtomicBool::new(false);
+pub fn neutral_comparison() -> bool { NEUTRAL_COMPARISON.load(Ordering::Relaxed) }
+pub fn set_neutral_comparison(enabled: bool) { NEUTRAL_COMPARISON.store(enabled, Ordering::Relaxed); }
 static SHOCK: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0
 
 /// The most `s_steamAudioSources` can be. A slot is about 7 MB (its impulse
@@ -245,7 +261,7 @@ impl Shock {
     /// Adds the lows of `mono` (at `gain`) to both channels of the interleaved
     /// `output`, as much as the walls let through of a sound's lows.
     pub(super) fn add(&mut self, mono: &[f32], gain: &[f32], through: f32, output: &mut [f32]) {
-        let strength = shock();
+        let strength = if neutral_comparison() { 0.0 } else { shock() };
         let from = if self.fresh { through } else { self.through };
         self.fresh = false;
         self.through = through;
@@ -309,12 +325,13 @@ impl ListenerAtomics {
 
 // ---- shared state ---------------------------------------------------------------
 
-/// A stretch of a way round the corners, probe to probe (JKA units).
+/// A native visibility test or a leg of a validated authored route (JKA units).
 #[derive(Clone, Copy, Debug)]
 pub struct RoomSegment {
     pub from: [f32; 3],
     pub to: [f32; 3],
     pub blocked: bool,
+    pub authored: bool,
 }
 
 #[derive(Default)]
@@ -360,6 +377,10 @@ pub(super) struct RoomShared {
     /// every later pass updates; fetching outputs per block would take the
     /// simulator's reflections lock (held for a whole pass) on the audio thread.
     reverb_params: Mutex<Option<ReflectionEffectParams<Convolution>>>,
+    authored_room: Mutex<Option<super::steam_eal::AuthoredRoom>>,
+    authored_supported: AtomicBool,
+    authored_paths: AtomicU32,
+    authored_active: AtomicBool,
     ready: AtomicBool,
     passes: AtomicU64,
     pass_micros: AtomicU64,
@@ -399,6 +420,7 @@ impl RoomShared {
         Self {
             slot_params: (0..slots).map(|_| Mutex::new(None)).collect(),
             slot_ready: (0..slots).map(|_| AtomicU64::new(0)).collect(),
+            authored_room: Mutex::new(None), authored_supported: AtomicBool::new(false), authored_paths: AtomicU32::new(0), authored_active: AtomicBool::new(false),
             reverb_params: Mutex::new(None), ready: AtomicBool::new(false), passes: AtomicU64::new(0),
             pass_micros: AtomicU64::new(0), settled_passes: AtomicU32::new(0), reset_reason: AtomicU32::new(0), rays: AtomicU32::new(0),
             bounces: AtomicU32::new(0), threads: AtomicU32::new(0), probes: AtomicU32::new(0),
@@ -442,6 +464,7 @@ impl RoomShared {
         self.capturing.store(false, Ordering::Release);
         slot.take()
     }
+    pub(super) fn authored_active(&self) -> bool { self.authored_active.load(Ordering::Acquire) }
     /// The echo is looked up at the probes now (s_steamAudioEcho 1, bake done).
     pub(super) fn echo_baked(&self) -> bool { echo() && self.echo_state.load(Ordering::Acquire) == 2 }
     fn set_error(&self, error: String) {
@@ -462,6 +485,8 @@ impl RoomShared {
 pub struct RoomDebug {
     pub active: bool,
     pub reflections: bool,
+    pub authored_rt60: Option<[f32; 3]>,
+    pub authored_paths: u32,
     pub paths: bool,
     pub passes: u64,
     pub pass_ms: f32,
@@ -511,6 +536,7 @@ pub(super) struct RoomSlot {
 }
 
 pub(super) struct RoomFrame {
+    pub authored: Option<Arc<crate::eal::EalMap>>,
     pub listener: Listener,
     pub jk2: bool,
     pub sources: Vec<RoomPathSource>,
@@ -601,6 +627,8 @@ impl SteamRoomRuntime {
         RoomDebug {
             active: s.ready.load(Ordering::Acquire),
             reflections: reflections(),
+            authored_rt60: s.authored_room.lock().ok().and_then(|r| r.map(|r| r.rt60)),
+            authored_paths: s.authored_paths.load(Ordering::Relaxed),
             paths: paths(),
             passes: s.passes.load(Ordering::Relaxed),
             pass_ms: s.pass_micros.load(Ordering::Relaxed) as f32 / 1000.0,
@@ -733,6 +761,9 @@ fn run_room(
 
     let shared_echo_progress = Arc::new(AtomicU32::new(0));
     let mut path_sources: HashMap<u64, PathSource> = HashMap::new();
+    let mut authored_previous: HashMap<u64, Arc<Gains>> = HashMap::new();
+    let mut authored_trace = None;
+    let mut trace_attempted = false;
     // Distance fade callbacks by (channel, jk2), kept alive as long as the
     // sources that point at them.
     let mut fades: HashMap<(i32, bool), DistanceAttenuationCallback> = HashMap::new();
@@ -744,7 +775,7 @@ fn run_room(
     let visualization = PathingVisualizationCallback::new(move |from: Vector3, to: Vector3, occluded: bool| {
         if let Ok(mut list) = vis_segments.lock() {
             if list.len() < MAX_DEBUG_SEGMENTS {
-                list.push(RoomSegment { from: steam_to_jka_point(from), to: steam_to_jka_point(to), blocked: occluded });
+                list.push(RoomSegment { from: steam_to_jka_point(from), to: steam_to_jka_point(to), blocked: occluded, authored: false });
             }
         }
     });
@@ -788,19 +819,56 @@ fn run_room(
             let (dx, dy, dz) = (listener.origin.x - last.x, listener.origin.y - last.y, listener.origin.z - last.z);
             dx * dx + dy * dy + dz * dz > SETTLE_DISTANCE_M * SETTLE_DISTANCE_M
         });
-        settled = if moved || scene_changed { 0 } else { settled + 1 };
+        let use_reflections = reflections();
+        let authored_room = frame.authored.as_ref()
+            .filter(|_| use_reflections && eal_reverb() && shared.authored_supported.load(Ordering::Acquire))
+            .and_then(|map| super::steam_eal::room(map, frame.listener.origin));
+        let native_reflections = use_reflections && authored_room.is_none();
+        settled = if !native_reflections || moved || scene_changed { 0 } else { settled.saturating_add(1) };
         shared.reset_reason.store(if moved { 1 } else if scene_changed { 2 } else { 0 }, Ordering::Relaxed);
         last_listener = Some(listener.origin);
 
+        // An authored room is rendered by Steam's parametric effect, instead
+        // of tracing a second room. Unsupported presets retain native convolution.
+        if let Ok(mut room) = shared.authored_room.lock() { *room = authored_room; }
+        shared.authored_active.store(authored_room.is_some(), Ordering::Release);
+        shared.rays.store(if native_reflections { rays } else { 0 }, Ordering::Relaxed);
+        let use_paths = paths();
+        let authored_map = frame.authored.as_ref().filter(|map| {
+            use_paths && eal_paths() && map.has_guide_points()
+        });
+        if authored_map.is_some() && !trace_attempted && !frame.sources.is_empty() {
+            trace_attempted = true;
+            match super::steam_eal::Trace::build(Arc::clone(&mesh), |id| movers.was_placed(id), &|| stop.load(Ordering::Acquire)) {
+                Ok(trace) => authored_trace = Some(trace),
+                Err(error) => eprintln!("STEAM AUDIO EAL route validation unavailable: {error}"),
+            }
+        }
+        // Update even when the toggle is off, so disappeared movers stay absent.
+        if let Some(trace) = authored_trace.as_mut() { trace.update(&frame.movers); }
         // Which sources look for a way round the corners: the nearest ones.
-        let want_paths = paths() && probes.is_some();
-        let mut candidates: Vec<&RoomPathSource> = if want_paths { frame.sources.iter().collect() } else { Vec::new() };
+        let want_paths = use_paths && probes.is_some();
+        let mut candidates: Vec<&RoomPathSource> = if want_paths || (authored_map.is_some() && authored_trace.is_some()) {
+            frame.sources.iter().collect()
+        } else {
+            Vec::new()
+        };
         let listener_origin = frame.listener.origin;
         candidates.sort_by(|a, b| {
             let d = |p: [f32; 3]| (0..3).map(|i| (p[i] - listener_origin[i]).powi(2)).sum::<f32>();
             d(a.origin).total_cmp(&d(b.origin))
         });
         candidates.truncate(MAX_PATH_SOURCES);
+        let mut authored = Vec::new();
+        if let (Some(map), Some(trace)) = (authored_map, authored_trace.as_ref()) {
+            candidates.retain(|candidate| {
+                if let Some((point, length)) = super::steam_eal::route(trace, map, candidate.origin, listener_origin, PATH_VIS_RANGE_M * JKA_UNITS_PER_METER) {
+                    authored.push((*candidate, point, length));
+                    false // one renderer per indirect path, not two
+                } else { true }
+            });
+        }
+        if !want_paths { candidates.clear(); }
         let mut changed = false;
         let wanted: std::collections::HashSet<u64> = candidates.iter().map(|source| source.id).collect();
         path_sources.retain(|id, entry| {
@@ -823,7 +891,7 @@ fn run_room(
                 Err(error) => eprintln!("STEAM AUDIO PATH SOURCE WARNING: {error}"),
             }
         }
-        if echo() && echo_batch.is_none() && echo_receiver.is_none() && shared.echo_state.load(Ordering::Relaxed) != 3 {
+        if authored_room.is_none() && echo() && echo_batch.is_none() && echo_receiver.is_none() && shared.echo_state.load(Ordering::Relaxed) != 3 {
             if let (Some(dir), Some(bake)) = (&echo_dir, &bake) {
                 match load_echo(&context, dir) {
                     Some(batch) => {
@@ -873,7 +941,7 @@ fn run_room(
         // simulator rings out of its last response in the audio thread.
         let mut slot_ids = vec![0_u64; slots as usize];
         for (i, source) in slot_sources.iter().enumerate() {
-            let wanted = reflections() && !echo_baked && frame.slots.get(i).copied().flatten().is_some();
+            let wanted = native_reflections && !echo_baked && frame.slots.get(i).copied().flatten().is_some();
             if wanted != slot_added[i] {
                 if wanted { simulator.add_source(source); } else { simulator.remove_source(source); }
                 slot_added[i] = wanted;
@@ -883,7 +951,7 @@ fn run_room(
         }
         if changed { simulator.commit(); }
 
-        if reflections() {
+        if native_reflections {
             let bounces = bounces();
             let shared_inputs = SimulationSharedInputs::new(listener).with_reflections(ReflectionsSharedInputs {
                 num_rays: rays,
@@ -959,15 +1027,18 @@ fn run_room(
             for candidate in &candidates {
                 let Some(entry) = path_sources.get(&candidate.id) else { continue };
                 let key = (entry.channel, frame.jk2);
-                let fade = fades.entry(key).or_insert_with(|| {
+                let ambience = entry.gains.ambience_attenuation();
+                let fade = if let Some((full, attenuation)) = ambience {
+                    DistanceAttenuationCallback::new(move |meters: f32| linear_fade(meters * JKA_UNITS_PER_METER, full, attenuation))
+                } else { fades.entry(key).or_insert_with(|| {
                     let (channel, jk2) = key;
                     DistanceAttenuationCallback::new(move |meters: f32| game_fade(meters * JKA_UNITS_PER_METER, channel, jk2))
-                }).clone();
+                }).clone() };
                 let inputs = SimulationInputs {
                     source: source_space(candidate.origin),
                     parameters: SimulationParameters::new()
                         .with_direct(DirectSimulationParameters::new().with_distance_attenuation(
-                            DistanceAttenuationModel::Callback { callback: fade, dirty: false },
+                            DistanceAttenuationModel::Callback { callback: fade, dirty: ambience.is_some() },
                         ))
                         .with_pathing(PathingSimulationParameters {
                             pathing_probes: batch.clone(),
@@ -991,13 +1062,23 @@ fn run_room(
             }
             simulator.run_pathing().map_err(|error| format!("path pass failed: {error}"))?;
             for entry in path_sources.values() {
-                match entry.source.get_pathing_outputs() {
-                    Ok(params) if params.sh_coeffs.len() >= 4 => {
-                        let sh = [params.sh_coeffs[0], params.sh_coeffs[1], params.sh_coeffs[2], params.sh_coeffs[3]];
-                        if sh.iter().any(|v| *v != 0.0) || params.eq_coeffs.iter().any(|v| *v > 0.0) { found += 1; }
-                        entry.gains.set_path(sh, params.eq_coeffs);
+                match entry.source.get_outputs_subset::<(), (), Pathing>() {
+                    Ok(outputs) => {
+                        // Steam Audio fills the SH pointer and EQ, leaving the
+                        // order for the caller. AudioNimbus uses it to size
+                        // the SH slice, so supply the order used for this run
+                        // before converting the raw outputs.
+                        // SAFETY: outputs owns the allocated result on this worker.
+                        unsafe { (*outputs.raw_ptr()).pathing.order = REVERB_ORDER as i32; }
+                        let params = outputs.pathing();
+                        match <[f32; 4]>::try_from(params.sh_coeffs) {
+                            Ok(sh) if sh.iter().any(|&value| value != 0.0) => {
+                                found += 1;
+                                entry.gains.set_path(sh, params.eq_coeffs);
+                            }
+                            _ => entry.gains.clear_path(),
+                        }
                     }
-                    Ok(_) => entry.gains.clear_path(),
                     Err(error) => {
                         entry.gains.clear_path();
                         eprintln!("STEAM AUDIO PATH OUTPUT WARNING: {error}");
@@ -1014,7 +1095,33 @@ fn run_room(
             published.clear();
         }
 
-        shared.path_sources.store(path_sources.len() as u32, Ordering::Relaxed);
+        // Publish authored results after native removal/outputs (which may clear
+        // a source that switched providers). Clear vanished authored paths only.
+        let authored_ids: std::collections::HashSet<_> = authored.iter().map(|(s,_,_)| s.id).collect();
+        authored_previous.retain(|id,gains| {
+            if authored_ids.contains(id) { true } else {
+                if !path_sources.contains_key(id) { gains.clear_path(); }
+                false
+            }
+        });
+        for (candidate, point, length) in &authored {
+            let gain = if let Some((full, attenuation)) = candidate.gains.ambience_attenuation() {
+                linear_fade(*length, full, attenuation)
+            } else if candidate.gains.room_box.load(Ordering::Relaxed) { 1. } else { game_fade(*length, candidate.channel, frame.jk2) };
+            candidate.gains.set_path(super::steam_eal::sh(listener_origin, *point, gain), super::steam_eal::bend_eq(candidate.origin, *point, listener_origin));
+            authored_previous.insert(candidate.id, Arc::clone(&candidate.gains));
+            if DEBUG_SEGMENTS.load(Ordering::Relaxed) {
+                if let Ok(mut list) = shared.segments.lock() {
+                    if list.len() + 2 <= MAX_DEBUG_SEGMENTS {
+                        list.push(RoomSegment { from: candidate.origin, to: *point, blocked: false, authored: true });
+                        list.push(RoomSegment { from: *point, to: listener_origin, blocked: false, authored: true });
+                    }
+                }
+            }
+        }
+        shared.authored_paths.store(authored.len() as u32, Ordering::Relaxed);
+        found += authored.len() as u32;
+        shared.path_sources.store((path_sources.len() + authored.len()) as u32, Ordering::Relaxed);
         shared.paths_found.store(found, Ordering::Relaxed);
         shared.settled_passes.store(settled, Ordering::Relaxed);
         shared.pass_micros.store(started.elapsed().as_micros().min(u64::MAX as u128) as u64, Ordering::Relaxed);
@@ -1259,6 +1366,11 @@ struct SlotEffect {
 pub(super) struct SteamReverbSource {
     link: Arc<RoomLink>,
     effect: ReflectionEffect<Convolution>,
+    authored_effect: Option<ReflectionEffect<Parametric>>,
+    authored: Option<super::steam_eal::AuthoredRoom>,
+    authored_params: Option<ReflectionEffectParams<Parametric>>,
+    authored_size: u32,
+    authored_output: Vec<f32>,
     slots: Vec<SlotEffect>,
     mixer: Option<ReflectionMixer<Convolution>>,
     mixed: Vec<f32>,
@@ -1297,6 +1409,12 @@ impl SteamReverbSource {
         };
         let effect = ReflectionEffect::<Convolution>::try_new(context, audio, &settings)
             .map_err(|error| format!("could not create the Steam Audio reverb: {error}"))?;
+        let authored_settings = ReflectionEffectSettings { num_channels: 1, impulse_response_size: settings.impulse_response_size };
+        let authored_effect = match ReflectionEffect::<Parametric>::try_new(context, audio, &authored_settings) {
+            Ok(effect) => Some(effect),
+            Err(error) => { eprintln!("STEAM AUDIO EAL parametric renderer unavailable; using native reflections: {error}"); None }
+        };
+        link.shared.authored_supported.store(authored_effect.is_some(), Ordering::Release);
         let mut slots = Vec::with_capacity(link.slot_buses.len());
         for _ in 0..link.slot_buses.len() {
             slots.push(SlotEffect {
@@ -1325,6 +1443,7 @@ impl SteamReverbSource {
         Ok(Self {
             link,
             effect,
+            authored_effect, authored: None, authored_params: None, authored_size: authored_settings.impulse_response_size, authored_output: vec![0.; frame],
             slots,
             mixer,
             mixed: vec![0.0; frame * REVERB_CHANNELS],
@@ -1352,7 +1471,13 @@ impl SteamReverbSource {
         let frame = self.input.len() as u64;
         let now = self.link.clock.load(Ordering::Acquire);
         // One block behind the mixer: every voice heard then has added to it.
-        let behind = now.saturating_sub(frame);
+        // At startup there is no completed block. Taking frame zero early
+        // would advance the bus before any voice can write its first send.
+        let Some(behind) = now.checked_sub(frame) else {
+            self.output.fill(0.0);
+            self.cursor = 0;
+            return;
+        };
         let start = match self.read {
             Some(read) if read.abs_diff(behind) <= 4 * frame => read,
             _ => behind,
@@ -1365,7 +1490,17 @@ impl SteamReverbSource {
             // Never wait on the worker here: try again next block.
             if let Ok(mut slot) = shared.reverb_params.try_lock() { self.params = slot.take(); }
         }
-        let ring = reflections() && self.params.is_some();
+        if let Ok(room) = shared.authored_room.try_lock() {
+            if *room != self.authored {
+                if self.authored.is_some() != room.is_some() {
+                    if let Some(effect) = self.authored_effect.as_mut() { effect.reset(); }
+                }
+                self.authored = *room;
+                self.authored_params = self.authored.map(|r| ReflectionEffectParams::<Parametric>::new(r.rt60, 1, self.authored_size));
+            }
+        }
+        let authored_ring = reflections() && self.authored_params.is_some();
+        let ring = reflections() && !authored_ring && self.params.is_some();
         self.ambisonics.fill(0.0);
         if let Some(params) = self.params.as_ref().filter(|_| ring) {
             if let (Ok(input), Ok(mut output)) = (
@@ -1385,10 +1520,9 @@ impl SteamReverbSource {
                 if slot.params.is_none() {
                     if let Ok(mut taken) = shared.slot_params[i].try_lock() { slot.params = taken.take(); }
                 }
-                let now_frame = self.link.clock.load(Ordering::Acquire).saturating_sub(frame as u64);
                 let start = match slot.read {
-                    Some(read) if read.abs_diff(now_frame) <= 4 * frame as u64 => read,
-                    _ => now_frame,
+                    Some(read) if read.abs_diff(behind) <= 4 * frame as u64 => read,
+                    _ => behind,
                 };
                 self.link.slot_buses[i].take(start, &mut self.slot_input);
                 slot.read = Some(start + frame as u64);
@@ -1424,7 +1558,21 @@ impl SteamReverbSource {
         ) {
             if decoder.apply(&decode, &input, &mut output).is_err() { shared.dsp_errors.fetch_add(1, Ordering::Relaxed); }
         }
-        let target = if ring { reverb_gain() } else { 0.0 };
+        // Steam's parametric renderer is mono late reverb. Center it equally
+        // in stereo; do not layer the convolution response over it.
+        if authored_ring {
+            self.authored_output.fill(0.);
+            if let (Some(effect), Some(params), Ok(input), Ok(mut output)) = (
+                self.authored_effect.as_mut(), self.authored_params.as_ref(),
+                AudioBufferRef::try_from(&self.input[..]), AudioBufferMut::try_new(&mut self.authored_output[..], 1),
+            ) {
+                if effect.apply(params, &input, &mut output).is_err() { shared.dsp_errors.fetch_add(1, Ordering::Relaxed); }
+            }
+            let gain = self.authored.map_or(0., |r| r.gain) * std::f32::consts::FRAC_1_SQRT_2;
+            let n = self.input.len();
+            for i in 0..n { self.stereo[i] = self.authored_output[i] * gain; self.stereo[n+i] = self.stereo[i]; }
+        }
+        let target = if ring || authored_ring { reverb_gain() } else { 0.0 };
         let n = self.input.len();
         let step = (target - self.gain) / n as f32;
         for i in 0..n {

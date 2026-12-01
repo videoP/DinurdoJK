@@ -177,7 +177,7 @@ fn studio_snap_position(
 impl App {
     /// Snap visible Studio element positions on preview entry and reset,
     /// while preserving any deliberately chosen Studio CFG scale.
-    pub(super) fn align_studio_defaults_for_editor(&mut self) {
+    pub(in crate::app) fn align_studio_defaults_for_editor(&mut self) {
         let (w,h)=self.window.as_ref().map(|window| {
             let size=window.inner_size();(size.width.max(1),size.height.max(1))
         }).unwrap_or((1280,720));
@@ -492,7 +492,7 @@ impl App {
         ui.label(egui::RichText::new("Reference: 1280×720. Move snaps visible edges to grid and adjacent panels; scaling uses grid-sized widths/heights and nearby matches. Alt bypasses snapping. Studio CFGs are separate.").size(11.).color(theme::TEXT_DIM()));
     }
 
-    pub(super) fn studio_locked(&self)->bool {
+    pub(in crate::app) fn studio_locked(&self)->bool {
         self.render_studio.export.is_some() || self.render_studio.still.is_some() || self.render_studio.dm26_capture.is_some()
     }
 
@@ -900,7 +900,7 @@ impl App {
         self.egui_render_studio_file_picker(ui.ctx());
         self.egui_render_studio_model_picker(ui.ctx());
         self.egui_render_studio_render_dialog(ui.ctx());
-        self.egui_render_studio_graphics_settings(ui.ctx());
+        // Studio graphics is the native Setup page (`settings_page::studio`).
         self.egui_render_studio_leave_dialog(ui.ctx());
         if self.render_studio.sources.iter().any(|s|!s.gpu_ready && !s.failed)
             || self.render_studio.bsp_world.as_ref().is_some_and(|w|!w.ready && w.error.is_none()) {ui.ctx().request_repaint();}
@@ -1281,7 +1281,7 @@ impl App {
             StudioMediaTab::Fortnite => {
                 sui::search_field(ui,&mut self.render_studio.emote_search,"Search Fortnite emotes");
                 let needle=self.render_studio.emote_search.trim().to_ascii_lowercase();
-                let choices=crate::emotes::catalog(&self.base).map(|catalog| catalog.iter().filter(|emote|
+                let choices=crate::emotes::catalog(&self.base, self.game.as_deref()).map(|catalog| catalog.iter().filter(|emote|
                     needle.is_empty()||emote.label.to_ascii_lowercase().contains(&needle)
                     ||emote.id.to_ascii_lowercase().contains(&needle))
                     .take(150).map(|emote| {
@@ -2104,7 +2104,7 @@ impl App {
             self.render_studio.cinematic_preview=None;self.profile_preview_key=None;
             if asset.demo_game.is_some() && asset.demo_path.is_none() {self.ensure_demo_metadata(&asset.name);}
             self.render_studio.media_drag_duration=asset.emote_id.as_deref()
-                .and_then(|id|crate::emotes::catalog(&self.base).ok().and_then(|catalog| {
+                .and_then(|id|crate::emotes::catalog(&self.base, self.game.as_deref()).ok().and_then(|catalog| {
                     catalog.iter().flat_map(|root|std::iter::once(root).chain(root.variants.iter()))
                         .find(|candidate|candidate.id==id).cloned()
                 }))
@@ -4768,105 +4768,6 @@ impl App {
                 }
             }
         });
-    }
-
-    /// Studio graphics settings: the regular graphics pages, editing the
-    /// Studio profile only. Display / window / backend stay gameplay settings.
-    fn egui_render_studio_graphics_settings(&mut self,ctx:&egui::Context) {
-        if !self.render_studio.graphics_settings_open || self.studio_locked() {return;}
-        let mut open=true;
-        egui::Window::new("Studio graphics").id(egui::Id::new("studio_graphics_settings"))
-            .open(&mut open).default_size([940.0,720.0]).max_width(1100.0).max_height(780.0)
-            .default_pos([360.0,70.0]).resizable(true).collapsible(false)
-            .frame(egui::Frame::new().fill(sui::PANE()).stroke(egui::Stroke::new(1.0,theme::LINE_STRONG()))
-                .corner_radius(egui::CornerRadius::ZERO).inner_margin(egui::Margin::same(12)))
-            .show(ctx,|ui| {
-                ui.scope(|ui| {
-                    sui::editor_style(ui);
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Profile").size(12.0).color(theme::TEXT_DIM()));
-                        self.egui_studio_profile_picker(ui,false,200.0);
-                        ui.add_space(8.0);
-                        let unsaved=self.studio_cfg_unsaved();
-                        if sui::button(ui,Some(Icon::Save),"Save",if unsaved {ButtonKind::Primary} else {ButtonKind::Normal},true)
-                            .on_hover_text("Write the current Studio graphics to the selected profile").clicked() {
-                            self.render_studio.status=match self.studio_cfg_save() {
-                                Ok(())=>format!("Saved {}",self.render_studio.graphics_profile),
-                                Err(error)=>format!("Could not save graphics profile: {error}"),
-                            };
-                        }
-                        if sui::button(ui,None,"Match gameplay",ButtonKind::Ghost,true)
-                            .on_hover_text("Reset the Studio graphics to your gameplay renderer settings (not saved until you Save)").clicked() {
-                            if let Err(error)=self.studio_cfg_match_gameplay() {
-                                self.render_studio.status=format!("Could not copy gameplay graphics: {error}");
-                            }
-                        }
-                        ui.add_space(8.0);
-                        ui.add(egui::TextEdit::singleline(&mut self.render_studio.graphics_new_name)
-                            .desired_width(130.0).hint_text("new profile name"));
-                        let name=self.render_studio.graphics_new_name.clone();
-                        if sui::button(ui,Some(Icon::Plus),"Duplicate",ButtonKind::Normal,!name.trim().is_empty())
-                            .on_hover_text("Copy the current Studio graphics into a new named profile").clicked() {
-                            self.render_studio.status=match self.studio_cfg_create(&name) {
-                                Ok(())=>{self.render_studio.graphics_new_name.clear();
-                                    format!("Created {}",self.render_studio.graphics_profile)}
-                                Err(error)=>format!("Could not create graphics profile: {error}"),
-                            };
-                        }
-                        let can_delete=self.render_studio.graphics_profiles.len()>1;
-                        let confirm=self.render_studio.graphics_confirm_delete;
-                        if sui::button(ui,None,if confirm {"Confirm delete"} else {"Delete"},ButtonKind::Danger,can_delete)
-                            .on_hover_text("Delete the selected profile file (gameplay settings are untouched)").clicked() {
-                            if confirm {
-                                self.render_studio.status=match self.studio_cfg_delete() {
-                                    Ok(())=>format!("Deleted profile; now using {}",self.render_studio.graphics_profile),
-                                    Err(error)=>format!("Could not delete graphics profile: {error}"),
-                                };
-                                self.render_studio.graphics_confirm_delete=false;
-                            } else {self.render_studio.graphics_confirm_delete=true;}
-                        }
-                        if confirm && sui::button(ui,None,"Cancel",ButtonKind::Ghost,true).clicked() {
-                            self.render_studio.graphics_confirm_delete=false;
-                        }
-                    });
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Page").size(12.0).color(theme::TEXT_DIM()));
-                        let sections:Vec<(super::VideoSection,&str)>=super::VideoSection::RENDERING.iter()
-                            .chain(super::VideoSection::ENVIRONMENT.iter())
-                            .chain(super::VideoSection::OPTIMIZATIONS.iter())
-                            .chain(super::VideoSection::DEBUG.iter()).copied().collect();
-                        ui.allocate_ui(egui::vec2(220.0,24.0),|ui| {
-                            sui::combo(ui,"studio_video_section",&mut self.video_section,&sections);
-                        });
-                        sui::hint(ui,"Edits apply to Studio preview and exports only. Files: DinurdoJK/render-studio/profiles/*.cfg; the project remembers its profile.");
-                    });
-                    sui::divider(ui);
-                });
-                sui::section(ui,"studio_profile_hud","HUD · Studio profile",
-                    Some("Independent from gameplay HUD cvars. Saved alongside renderer options in the selected Studio CFG."),true,|ui| {
-                    ui.horizontal(|ui| {
-                        for preset in ["Clean","Gameplay","Race"] {
-                            if ui.small_button(preset).clicked() {
-                                self.render_studio.hud_settings=crate::app::render_studio_cfg::StudioHudSettings::preset(preset);
-                            }
-                        }
-                    });
-                    for &(key,label) in crate::app::render_studio_cfg::HUD_ELEMENTS {
-                        let mut enabled=self.render_studio.hud_settings.enabled(key);
-                        if sui::prop_toggle(ui,label,&mut enabled).changed() {
-                            self.render_studio.hud_settings.set(key,enabled);
-                        }
-                    }
-                    if ui.button("Edit positions in Program Preview").clicked() {
-                        self.render_studio.hud_editing=true;
-                        self.align_studio_defaults_for_editor();
-                        self.render_studio.graphics_settings_open=false;
-                    }
-                });
-                self.egui_video_page(ui);
-            });
-        self.render_studio.graphics_settings_open=open;
     }
 
     fn egui_render_studio_project_dialogs(&mut self, ctx:&egui::Context) {

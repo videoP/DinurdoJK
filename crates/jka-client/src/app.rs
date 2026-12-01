@@ -129,6 +129,10 @@ mod egui_model_placement;
 mod map_mod_ent;
 mod egui_emote_radial;
 mod shader_remap_editor;
+mod settings_page;
+mod profile_page;
+mod profile_force;
+mod profile_scene;
 mod shader_promotion;
 mod egui_entity_graph;
 mod egui_menu;
@@ -155,6 +159,7 @@ mod ui_catalog;
 
 use egui_entity_graph::EntityGraphUi;
 use shader_remap_editor::ShaderRemapUi;
+use settings_page::SettingsPageUi;
 use egui_menu::VideoSection;
 use frontend::{
     build_demo_index, AssetDetail, AssetEntry, AssetFilter, AssetKind, ChatLogRangeFilter,
@@ -426,7 +431,6 @@ pub struct App {
     profile_model_search: String,
     /// Selected model/skin shown in Profile until exit commits the model cvar once.
     profile_model_staged: Option<String>,
-    profile_model_icon_textures: HashMap<String, egui::TextureHandle>,
     /// Settings-page thumbnails of the `gfx/2d/crosshair{a..j}` image crosshairs,
     /// keyed by `cg_crosshairImage` (1..=10).
     crosshair_image_textures: HashMap<u8, egui::TextureHandle>,
@@ -670,6 +674,9 @@ pub struct App {
     next_command_time: Option<f64>,
     /// This frame's unsent usercmd for display-only prediction.
     live_provisional: Option<jka_protocol::netchan::UserCmd>,
+    /// TaystJK `cl_bUseFighterPitch` (SetUserCmdValue fighterControls): the
+    /// viewed client flies a fighter under bg_fighterAltControl.
+    fighter_pitch_controls: bool,
     /// StringEd table for @@@ server text, loaded on first use.
     stringed: Option<crate::cgame::stringed::StringEd>,
     /// `+command` lines from the command line, run after the first frame.
@@ -1100,8 +1107,6 @@ pub struct App {
     relight_clock_effective: Option<f32>,
     /// Avoid touching the OS clock at render-frame frequency.
     relight_clock_last_poll: Instant,
-    /// Session-only opt-in, keeps inactive rendering at its original cost.
-    frame_time_graph: bool,
     /// OpenJK/TaystJK renderer world-effect state shared by `/r_we` and
     /// CS_EFFECTS strings beginning with `*`. User weather cvars remain
     /// untouched; this is a presentation override layered on top.
@@ -1232,6 +1237,10 @@ pub struct App {
     shader_remap_dirty: bool,
     /// Persistent edit drafts / offscreen thumbnail handles for the remap menu.
     shader_remap_ui: ShaderRemapUi,
+    /// Native Setup page state (pointer, fade, search, open list, slider drag).
+    settings_page: SettingsPageUi,
+    /// Native Profile page state (tabs, fields, popups, portraits).
+    profile_page: profile_page::ProfilePageUi,
     /// Map label whose Rapier world mesh is present or being built by a worker.
     /// Stops repeated toggles from queueing duplicate builds.
     physics_mesh_label: Option<String>,

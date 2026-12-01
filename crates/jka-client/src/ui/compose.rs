@@ -4,7 +4,7 @@ use crate::ui::{
     build_console, build_console_notify, build_crosshair_name, build_crosshair_vertices,
     build_demo_timeline,
     build_follow_indicator, build_force_select, build_weapon_select, build_inventory_select, build_fps_simple, build_game_timer, build_hud,
-    build_enemy_info, build_hud_score, build_lagometer, build_loading_modal, build_loading_screen, build_mini_scores, build_movement_keys, build_perf,
+    build_enemy_info, build_hud_score, build_lagometer, build_loading_modal, build_loading_screen, build_mini_scores, build_movement_keys, build_perf_column,
     build_siege_hud,
     build_prediction_debug, build_race_timer, build_reflection_debug_legend, build_scoreboard,
     build_speedometer, build_splash_background, build_strafe_helper, build_team_overlay,
@@ -75,6 +75,16 @@ pub fn build_vertices(
     // Native Shader Remaps page; drawn before the console so it stays on top.
     if ui.shader_remap.is_some() {
         super::shader_remap::build(&mut out, ui, width, height);
+    }
+    // Native Setup page; also below the console.
+    if ui.settings_page.is_some() {
+        super::settings_page::build(&mut out, ui, width, height);
+    }
+    if ui.profile_page.is_some() {
+        super::profile_page::build(&mut out, ui, width, height);
+    }
+    if ui.menu_bar.is_some() {
+        super::menu_bar::build(&mut out, ui, width, height);
     }
     match ui.mode {
         OverlayMode::None | OverlayMode::Chat => {}
@@ -184,6 +194,22 @@ pub fn build_movement_vertices(out: &mut Vec<UiVertex>, ui: &UiSnapshot, width: 
 
 /// Chat history and center-print alpha are periodic presentation changes, not
 /// retained UI changes. Rebuild just this small text batch when their fade moves.
+/// `cg_drawFPS` card column (stats / client / threads). Rebuilt with the
+/// transient UI but uploaded to its own buffer that the renderer draws after
+/// the dynamic, transient and retained HUD layers, so enemy info, scores and
+/// the status HUD never cover it. Keeps the HUD editor's Fps transform.
+pub fn build_perf_overlay_vertices(out: &mut Vec<UiVertex>, ui: &UiSnapshot, width: u32, height: u32) {
+    out.clear();
+    if width <= 1 || height <= 1 || ui.video.skip_ui || ui.loading.is_some() || !ui.video.draw_2d
+        || crate::performance::overlay::corner(ui.video.draw_fps) != 2
+    {
+        return;
+    }
+    draw_placed(out, ui, HudElementId::Fps, width, height, |out| {
+        build_perf_column(out, ui, width, height);
+    });
+}
+
 pub fn build_transient_vertices(
     out: &mut Vec<UiVertex>,
     ui: &UiSnapshot,
@@ -282,13 +308,14 @@ pub fn build_transient_vertices(
     if ui.video.draw_2d {
         build_prediction_debug(out, ui, width, height);
         // FPS/perf may appear above menus, but is still CG_Draw2D content.
-        draw_placed(out, ui, HudElementId::Fps, width, height, |out| {
-            match ui.video.draw_fps {
-                0 => {}
-                1 => build_fps_simple(out, ui, width, height),
-                _ => build_perf(out, ui, width, height),
-            }
-        });
+        // cg_drawFPS bitmask: the counter is ordinary HUD text. The card
+        // column has its own late batch (build_perf_overlay_vertices) so it
+        // draws over every HUD layer, like the render-thread graph.
+        if crate::performance::overlay::corner(ui.video.draw_fps) == 1 {
+            draw_placed(out, ui, HudElementId::Fps, width, height, |out| {
+                build_fps_simple(out, ui, width, height);
+            });
+        }
     }
     if gameplay_overlay {
         // TaystJK CG_DrawFPS/CG_DrawTimer share the same right edge. Reuse the

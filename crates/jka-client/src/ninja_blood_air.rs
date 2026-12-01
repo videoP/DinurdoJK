@@ -6,7 +6,7 @@ use crate::{
 };
 use glam::Vec3;
 
-mod spurt;
+pub(crate) mod spurt;
 pub(crate) use spurt::SpurtEffects;
 
 pub(crate) fn append<'a>(frame: &mut FxFrame, drops: impl Iterator<Item = &'a Droplet>) {

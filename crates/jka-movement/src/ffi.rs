@@ -16,6 +16,8 @@ pub(crate) type TraceFn = unsafe extern "C" fn(
     i32,
 );
 pub(crate) type ContentsFn = unsafe extern "C" fn(*mut c_void, *const f32, i32) -> i32;
+pub(crate) type FileFn = unsafe extern "C" fn(*mut c_void, *const c_char, *mut *const u8, *mut i32) -> i32;
+pub(crate) type ListFn = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, *mut c_char, i32) -> i32;
 pub(crate) type ModelTraceFn =
     unsafe extern "C" fn(*mut c_void, *mut TraceResult, *const f32, *const f32, *const f32, i32);
 unsafe extern "C" {
@@ -120,10 +122,14 @@ unsafe extern "C" {
         context: *mut c_void,
     ) -> i32;
     pub fn jka_ps_field_count() -> i32;
+    pub fn jka_ps_vehicle_field_count() -> i32;
+    pub fn jka_es_field_count() -> i32;
     pub fn jka_player_set_network(
         player: *mut c_void,
         fields: *const i32,
         count: i32,
+        vehicle_fields: *const i32,
+        vehicle_count: i32,
         stats: *const i32,
         persistant: *const i32,
         ammo: *const i32,
@@ -133,10 +139,55 @@ unsafe extern "C" {
         player: *const c_void,
         fields: *mut i32,
         count: i32,
+        vehicle_fields: *mut i32,
+        vehicle_count: i32,
         stats: *mut i32,
         persistant: *mut i32,
         ammo: *mut i32,
         powerups: *mut i32,
+    ) -> i32;
+    pub fn jka_player_set_vehicle_network(
+        player: *mut c_void,
+        fields: *const i32,
+        count: i32,
+        vehicle_fields: *const i32,
+        vehicle_count: i32,
+        stats: *const i32,
+        persistant: *const i32,
+        ammo: *const i32,
+        powerups: *const i32,
+    ) -> i32;
+    pub fn jka_player_get_vehicle_network(
+        player: *const c_void,
+        fields: *mut i32,
+        count: i32,
+        vehicle_fields: *mut i32,
+        vehicle_count: i32,
+        stats: *mut i32,
+        persistant: *mut i32,
+        ammo: *mut i32,
+        powerups: *mut i32,
+    ) -> i32;
+    pub fn jka_player_set_vehicle(
+        player: *mut c_void,
+        setup: *const VehicleSetup,
+        number: i32,
+        entity_fields: *const i32,
+        entity_count: i32,
+        read: Option<FileFn>,
+        context: *mut c_void,
+    ) -> i32;
+    pub fn jka_player_set_vehicle_command_time(player: *mut c_void, raw_time: i32);
+    pub fn jka_player_take_vehicle_events(player: *mut c_void, out: *mut VehicleEvent, max: i32) -> i32;
+    pub fn jka_host_effect_name(handle: i32) -> *const c_char;
+    pub fn jka_host_sound_name(handle: i32) -> *const c_char;
+    pub fn jka_vehicle_load_parms(read: Option<FileFn>, list: Option<ListFn>, context: *mut c_void) -> i32;
+    pub fn jka_vehicle_bbox(
+        name: *const c_char,
+        origin: *const f32,
+        angles: *const f32,
+        mins: *mut f32,
+        maxs: *mut f32,
     ) -> i32;
     pub fn jka_player_update_view_angles(player: *mut c_void, cmd: *const UserCmd);
     pub fn jka_player_predict(
@@ -284,6 +335,9 @@ fn rust_bridge_layout_and_constants_match_original_headers() {
         size_of::<PredictSettings>() as i32,
         size_of::<PredictionEntity>() as i32,
         size_of::<RollPredictionDebug>() as i32,
+        size_of::<VehicleSetup>() as i32,
+        jka_protocol::VEHICLE_ONLY_FIELDS.len() as i32,
+        size_of::<VehicleEvent>() as i32,
     ];
     for (i, expected) in values.into_iter().enumerate() {
         assert_eq!(

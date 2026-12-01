@@ -126,6 +126,23 @@ pub(crate) enum AntiAliasingChoice {
     Msaa(u32),
 }
 
+/// The ladder entry `video`'s flags select (also used for its defaults).
+pub(in crate::app) fn anti_aliasing_of(video: &VideoSettings) -> AntiAliasingChoice {
+    if video.dlss {
+        AntiAliasingChoice::Dlss
+    } else if video.taa {
+        AntiAliasingChoice::Taa
+    } else if video.smaa {
+        AntiAliasingChoice::Smaa
+    } else if video.fxaa {
+        AntiAliasingChoice::Fxaa
+    } else if video.msaa_samples > 1 {
+        AntiAliasingChoice::Msaa(video.msaa_samples)
+    } else {
+        AntiAliasingChoice::Off
+    }
+}
+
 pub(in crate::app) fn normalize_anti_aliasing(video: &mut VideoSettings) -> bool {
     let before = (video.msaa_samples, video.fxaa, video.smaa, video.taa, video.dlss);
     if !cfg!(feature = "nvidia-dlss") {
@@ -490,19 +507,7 @@ impl App {
     }
 
     pub(crate) fn current_anti_aliasing(&self) -> AntiAliasingChoice {
-        if self.video.dlss {
-            AntiAliasingChoice::Dlss
-        } else if self.video.taa {
-            AntiAliasingChoice::Taa
-        } else if self.video.smaa {
-            AntiAliasingChoice::Smaa
-        } else if self.video.fxaa {
-            AntiAliasingChoice::Fxaa
-        } else if self.video.msaa_samples > 1 {
-            AntiAliasingChoice::Msaa(self.video.msaa_samples)
-        } else {
-            AntiAliasingChoice::Off
-        }
+        anti_aliasing_of(&self.video)
     }
 
     pub(in crate::app) fn cycle_anti_aliasing(&mut self, direction: i32) {
@@ -710,6 +715,7 @@ impl App {
             || requested.overbright_bits != prepared.overbright_bits
             || requested.map_overbright_bits != prepared.map_overbright_bits
             || requested.allow_asset_overrides != prepared.allow_asset_overrides
+            || requested.shitter_world != prepared.shitter_world
     }
 
     /// Display-related changes that require a new renderer or surface.
@@ -1007,6 +1013,112 @@ impl App {
         }
 
         changes.into_values().collect()
+    }
+
+    /// Drop everything staged for Apply Video Settings: each staged value goes
+    /// back to what the running renderer and loaded map actually use. Settings
+    /// that already applied live are left alone.
+    pub(in crate::app) fn discard_video_changes(&mut self) {
+        if self.video_restart_in_flight() {
+            return;
+        }
+        self.latched_console_cvars.clear();
+        self.video.fullscreen = self.applied_fullscreen;
+        self.video.renderer_backend = self.applied_renderer_backend;
+        self.video.gpu_adapter = self.applied_gpu_adapter;
+        self.video.hdr_output = self.applied_hdr_output;
+        self.video.resolution = self.applied_resolution;
+        self.video.resolution_desktop = self.applied_resolution_desktop;
+        self.video.resolution_mode = self.applied_resolution_mode;
+
+        let mut restore = Vec::new();
+        if self.video.grass && !self.applied_grass {
+            restore.push(("r_grass", "0".to_owned()));
+        }
+        if self.video.ocean && !self.applied_ocean {
+            restore.push(("r_ocean", "0".to_owned()));
+        }
+        if self.video.texture_compression != self.applied_texture_compression {
+            restore.push(("r_ext_compress_textures", self.applied_texture_compression.to_string()));
+        }
+        for (name, value) in restore {
+            if let Err(error) = self.set_console_cvar(name, &value) {
+                self.push_console_line(format!("^1{error}"));
+            }
+        }
+
+        if let Some(prepared) = self.loaded_map_prepare_options() {
+            let requested = self.active_map_prepare_options();
+            if requested.patch_subdivisions_bits != prepared.patch_subdivisions_bits {
+                self.video.patch_subdivisions = f32::from_bits(prepared.patch_subdivisions_bits);
+            }
+            if requested.patch_stitching != prepared.patch_stitching {
+                self.video.patch_stitching = prepared.patch_stitching;
+            }
+            if requested.picmip != prepared.picmip {
+                self.video.picmip = prepared.picmip;
+                self.render_command(RenderCommand::SetPicmip(prepared.picmip));
+            }
+            if requested.voxel_probe_gi && !prepared.voxel_probe_gi {
+                self.video.voxel_probe_gi = false;
+                self.sync_voxel_probe_gi();
+            }
+            if requested.gen_normal_maps != prepared.gen_normal_maps {
+                self.video.gen_normal_maps = prepared.gen_normal_maps;
+            }
+            if requested.float_lightmap != prepared.float_lightmap {
+                self.video.float_lightmap = prepared.float_lightmap;
+                // Float lightmaps only take effect with HDR on.
+                if prepared.float_lightmap && !self.video.hdr && self.video.hdr_output == 0 {
+                    self.video.hdr = true;
+                }
+            }
+            if requested.pbr_materials != prepared.pbr_materials {
+                self.video.pbr = prepared.pbr_materials;
+            }
+            if requested.allow_asset_overrides != prepared.allow_asset_overrides {
+                self.video.allow_asset_overrides = prepared.allow_asset_overrides;
+            }
+            if requested.shitter_world != prepared.shitter_world {
+                self.video.collision_world = prepared.shitter_world;
+            }
+            if requested.glass_promotion != prepared.glass_promotion {
+                let value = if prepared.glass_promotion { "1" } else { "0" };
+                if let Err(error) = self.set_console_cvar("r_glassPromotion", value) {
+                    self.push_console_line(format!("^1{error}"));
+                }
+            }
+            // The map records the effective overbright bits. Prefer the default
+            // ("by protocol") setting when it resolves to the same thing.
+            let jk2 = self.live_input.is_jk2() || self.fs_roots.active_jk2.is_some();
+            let defaults = VideoSettings::default();
+            if requested.overbright_bits != prepared.overbright_bits {
+                self.video.overbright_bits = defaults.overbright_bits;
+                if self.video.effective_overbright_bits(jk2) != prepared.overbright_bits {
+                    self.video.overbright_bits = prepared.overbright_bits;
+                }
+            }
+            if requested.map_overbright_bits != prepared.map_overbright_bits {
+                self.video.map_overbright_bits = defaults.map_overbright_bits;
+                if self.video.effective_map_overbright_bits(jk2) != prepared.map_overbright_bits {
+                    self.video.map_overbright_bits = prepared.map_overbright_bits;
+                }
+            }
+            if !Self::reflection_prep_serves(
+                prepared,
+                (requested.planar_reflections, requested.planar_environment, requested.omit_environment_stages),
+            ) {
+                self.video.reflection_quality = self.effective_reflection_quality();
+                self.reflection_quality_changed();
+            }
+        }
+
+        self.sync_post_effects();
+        self.normalize_video_selection();
+        self.mark_config_dirty();
+        self.console_status = "UNAPPLIED VIDEO CHANGES DISCARDED".into();
+        self.egui_repaint_requested = true;
+        self.publish_ui();
     }
 
     pub(in crate::app) fn video_confirmation_seconds(&self) -> Option<u32> {
@@ -1333,6 +1445,20 @@ impl App {
         } else {
             self.preserve_game_state_on_next_map_upload = true;
             self.request_map(source);
+        }
+    }
+
+    /// Shitter groups the world during map prep, so `r_collisionWorld` changes
+    /// re-prepare the loaded map. A preset applies it once its batch ends.
+    pub(in crate::app) fn reprepare_for_shitter_world(&mut self) {
+        if self.settings_batch_open {
+            return;
+        }
+        let Some(prepared) = self.loaded_map_prepare_options() else {
+            return;
+        };
+        if prepared.shitter_world != self.active_map_prepare_options().shitter_world {
+            self.reprepare_map_in_place();
         }
     }
 

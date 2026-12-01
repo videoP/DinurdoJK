@@ -766,10 +766,7 @@ impl Renderer {
     /// A/B shader *input* independent of the fragment program modes.
     /// Retains the old pipelines until the new variant has compiled in the worker.
     pub(in crate::renderer) fn set_shader_input_mode(&mut self, mode: u8) {
-        if mode > 1 {
-            eprintln!("[SHADER INPUT] mode 2 disabled: unsafe native passthrough crashed the NVIDIA driver; choosing WGSL instead");
-        }
-        let mode = if mode > 1 { 0 } else { mode };
+        let mode = if mode > 4 { 0 } else { mode };
         if self.shader_input_mode == mode { return; }
         self.shader_input_mode = mode;
         eprintln!("[SHADER INPUT] requested mode {mode} (BSP pipeline rebuild queued)");

@@ -811,10 +811,6 @@ pub(super) enum Reset {
     None,
     /// A `ui::VIDEO_ROW_*` row.
     Video(usize),
-    /// The client user-command cadence shown on Setup -> Movement.
-    MovementCommandRate,
-    /// AUTO/manual warning window shown below client command rate.
-    MovementCommandSize,
     /// Live world-foliage sway control on Environment -> Surfaces.
     FoliageWind,
     /// A split-toning control, identified by its archived cvar.

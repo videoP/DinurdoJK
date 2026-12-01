@@ -87,8 +87,198 @@ struct OutputBlock {
 /// `s_positionalAudioDebug` is on: the native scene records what it does with
 /// each source. Off (the default), the worker checks this once per block.
 static DEBUG: AtomicBool = AtomicBool::new(false);
-pub fn set_debug(enabled: bool) { DEBUG.store(enabled, Ordering::Relaxed); }
+static VERCIDIUM_LISTENER_PREVIEW: AtomicBool = AtomicBool::new(false);
+static VERCIDIUM_SOURCE_PREVIEW: AtomicBool = AtomicBool::new(false);
+static ECHO_DEBUG_PATHS: AtomicBool = AtomicBool::new(false);
+pub fn set_debug(enabled: bool, listener_preview: bool, source_preview: bool, echo_paths: bool) {
+    DEBUG.store(enabled, Ordering::Relaxed);
+    VERCIDIUM_LISTENER_PREVIEW.store(enabled && listener_preview, Ordering::Relaxed);
+    VERCIDIUM_SOURCE_PREVIEW.store(enabled && source_preview, Ordering::Relaxed);
+    ECHO_DEBUG_PATHS.store(enabled && echo_paths, Ordering::Relaxed);
+    if !enabled {
+        publish_vercidium_debug(None);
+    }
+}
 pub(crate) fn debug_enabled() -> bool { DEBUG.load(Ordering::Relaxed) }
+pub(crate) fn echo_debug_paths() -> bool { ECHO_DEBUG_PATHS.load(Ordering::Relaxed) }
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn vercidium_preview_enabled() -> [bool; 2] {
+    [VERCIDIUM_LISTENER_PREVIEW.load(Ordering::Relaxed), VERCIDIUM_SOURCE_PREVIEW.load(Ordering::Relaxed)]
+}
+
+/// One Vercidium emitter in the debug view (JKA units).
+#[derive(Clone, Debug, Default)]
+pub struct VercidiumDebugEmitter {
+    /// EAL stream ID ([`crate::eal_native::EalDebugVoice::id`]); 0 the listener.
+    pub id: u64,
+    pub origin: [f32; 3],
+    /// Occlusion low-pass from the listener's rays: low gain, highs ratio.
+    pub gain: f32,
+    pub hf: f32,
+    /// Grouped reverb slot; negative none.
+    pub group: i32,
+    /// The listener's occlusion rays have reached it at least once.
+    pub raytraced: bool,
+    /// Latest SDK preview callback (not the audible simulation trails).
+    pub bounces: Vec<([f32; 3], [f32; 3])>,
+    /// Earlier preview callbacks, bounded by time and hit count, excluding latest.
+    pub history_bounces: Vec<([f32; 3], [f32; 3])>,
+    pub preview_callbacks: u64,
+    pub preview_age_ms: Option<u64>,
+    pub rays: i32,
+    pub bounces_per_ray: i32,
+    /// Where the SDK has the emitter (`vaEmitterGetPosition`, back in JKA units).
+    pub sdk_origin: [f32; 3],
+    /// `vaEmitterGetWithinWorldBounds`: outside emitters are not raytraced.
+    pub within_world: bool,
+    /// Has not cast its own reverb rays yet.
+    pub initialising: bool,
+    pub suspended: bool,
+    /// The SDK's low-pass for this target as returned (gain LF, gain HF).
+    pub raw_filter: Option<[f32; 2]>,
+    /// Energy needed for full volume (`vaEmitterGetOcclusionEnergyCap` / permeation).
+    pub occlusion_cap: f32,
+    pub permeation_cap: f32,
+    /// Trails (rays, bounces) and how many are refreshed per update.
+    pub trails: (i32, i32),
+    pub trail_refresh: i32,
+}
+
+/// One material in the Vercidium world.
+#[derive(Clone, Debug, Default)]
+pub struct VercidiumDebugMaterial {
+    pub name: &'static str,
+    pub triangles: usize,
+    /// Closed brush shells (depth-based transmission) rather than open
+    /// surfaces (flat transmission).
+    pub solid: bool,
+    /// Flat: share of energy lost per surface touched by a permeation ray.
+    pub flat_lost_lf: f32,
+    pub flat_lost_hf: f32,
+    /// Solid: metres travelled inside before all LF / HF energy is lost.
+    pub depth_lf: f32,
+    pub depth_hf: f32,
+}
+
+/// Vercidium 3D simulation stats and visualisation rays, published by its
+/// simulation thread while [`set_debug`] is on.
+#[derive(Clone, Debug, Default)]
+pub struct VercidiumDebug {
+    /// `s_vercidiumWallLoss` as applied (0: SDK defaults).
+    pub wall_loss: f32,
+    pub rays_cast: i32,
+    pub rays_last_second: i32,
+    pub preparation_ms: f64,
+    pub analysis_ms: f64,
+    pub latency_ms: f64,
+    pub materials: Vec<VercidiumDebugMaterial>,
+    /// Latest SDK log messages, oldest first.
+    pub log: Vec<String>,
+    /// Average background raytracing time per update.
+    pub raytracing_ms: f64,
+    /// Average `vaWorldUpdate` time on the simulation thread.
+    pub update_ms: f64,
+    pub emitters: i32,
+    /// Bounds reported by the SDK, in JKA units.
+    pub world_bounds: [[f32; 3]; 2],
+    /// (rays, bounces) per kind: listener occlusion and permeation, source reverb.
+    pub occlusion: (i32, i32),
+    pub permeation: (i32, i32),
+    pub reverb: (i32, i32),
+    pub authored_reverb: Option<i32>,
+    pub listener_reverb: (i32, i32),
+    /// (effect gain, slot gain, decay seconds, reflections gain, late gain).
+    pub reverb_slots: [Option<[f32; 5]>; 4],
+    pub pending_tails: usize,
+    pub listener: VercidiumDebugEmitter,
+    pub sources: Vec<VercidiumDebugEmitter>,
+}
+
+impl VercidiumDebug {
+    pub fn contains_bounce(&self, point: [f32; 3]) -> bool {
+        let [min, max] = self.world_bounds;
+        (0..3).all(|axis| point[axis] >= min[axis] - 1.0 && point[axis] <= max[axis] + 1.0)
+    }
+}
+
+static VERCIDIUM_DEBUG: Mutex<Option<Arc<VercidiumDebug>>> = Mutex::new(None);
+
+pub fn vercidium_viewer_installed() -> bool {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        // The menu checks the local SDK once per launch. Opening the viewer
+        // rechecks the files before asking the simulation to load it.
+        static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *INSTALLED.get_or_init(|| crate::vercidium::check_viewer_files().is_ok())
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+pub fn set_vercidium_viewer(enabled: bool) -> Result<(), String> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        crate::vercidium::set_viewer(enabled)
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        let _ = enabled;
+        Err("Vercidium 3D requires Windows x64".into())
+    }
+}
+
+/// `s_vercidiumWallLoss` (f32 bits): 0 keeps the SDK's flat-transmission
+/// defaults; otherwise the share of energy every wall surface takes from a
+/// permeation ray (low frequencies; highs at least as much).
+static VERCIDIUM_WALL_LOSS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub fn vercidium_wall_loss() -> f32 { f32::from_bits(VERCIDIUM_WALL_LOSS.load(Ordering::Relaxed)) }
+pub fn set_vercidium_wall_loss(value: f32) {
+    VERCIDIUM_WALL_LOSS.store(value.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+}
+
+static VERCIDIUM_SOURCE_RAYS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(64);
+pub fn vercidium_source_rays() -> i32 { VERCIDIUM_SOURCE_RAYS.load(Ordering::Relaxed) }
+pub fn set_vercidium_source_rays(value: i32) { VERCIDIUM_SOURCE_RAYS.store(value.clamp(1, 256), Ordering::Relaxed); }
+static VERCIDIUM_SOURCE_BOUNCES: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(64);
+pub fn vercidium_source_bounces() -> i32 { VERCIDIUM_SOURCE_BOUNCES.load(Ordering::Relaxed) }
+pub fn set_vercidium_source_bounces(value: i32) { VERCIDIUM_SOURCE_BOUNCES.store(value.clamp(1, 128), Ordering::Relaxed); }
+pub fn vercidium_source_reverb() -> (i32, i32) { (vercidium_source_rays(), vercidium_source_bounces()) }
+static VERCIDIUM_LISTENER_RAYS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(64);
+pub fn vercidium_listener_rays() -> i32 { VERCIDIUM_LISTENER_RAYS.load(Ordering::Relaxed) }
+pub fn set_vercidium_listener_rays(value: i32) { VERCIDIUM_LISTENER_RAYS.store(value.clamp(1, 256), Ordering::Relaxed); }
+static VERCIDIUM_LISTENER_BOUNCES: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(64);
+pub fn vercidium_listener_bounces() -> i32 { VERCIDIUM_LISTENER_BOUNCES.load(Ordering::Relaxed) }
+pub fn set_vercidium_listener_bounces(value: i32) { VERCIDIUM_LISTENER_BOUNCES.store(value.clamp(1, 128), Ordering::Relaxed); }
+pub fn vercidium_listener_reverb() -> (i32, i32) { (vercidium_listener_rays(), vercidium_listener_bounces()) }
+
+static VERCIDIUM_STRONGER_OBSTRUCTION: AtomicBool = AtomicBool::new(false);
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn vercidium_stronger_obstruction() -> bool {
+    VERCIDIUM_STRONGER_OBSTRUCTION.load(Ordering::Relaxed)
+}
+pub fn set_vercidium_stronger_obstruction(enabled: bool) {
+    VERCIDIUM_STRONGER_OBSTRUCTION.store(enabled, Ordering::Relaxed);
+}
+
+/// `s_vercidiumPermeationCap` (f32 bits): 0 follows Obstruction strength;
+/// other values override the permeation threshold for diagnosis.
+static VERCIDIUM_PERMEATION_CAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub fn vercidium_permeation_cap() -> f32 { f32::from_bits(VERCIDIUM_PERMEATION_CAP.load(Ordering::Relaxed)) }
+pub fn set_vercidium_permeation_cap(value: f32) {
+    VERCIDIUM_PERMEATION_CAP.store(value.clamp(0.0, 4.0).to_bits(), Ordering::Relaxed);
+}
+/// The latest Vercidium debug snapshot; None while it is off or not running.
+pub fn vercidium_debug() -> Option<Arc<VercidiumDebug>> {
+    // Only an Arc is exchanged under this lock; do not drop an entire overlay
+    // frame merely because the publisher is swapping its snapshot.
+    VERCIDIUM_DEBUG.lock().unwrap_or_else(|err| err.into_inner()).clone()
+}
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+pub(crate) fn publish_vercidium_debug(debug: Option<VercidiumDebug>) {
+    *VERCIDIUM_DEBUG.lock().unwrap_or_else(|err| err.into_inner()) = debug.map(Arc::new);
+}
 
 #[derive(Default)]
 pub struct WorkerStatus {
@@ -133,6 +323,9 @@ pub struct WorkerStatus {
     /// `s_positionalAudioDebug`: the Echofield runtime's latest room profile
     /// and per-source results (only while [`set_debug`] is on).
     pub(crate) echo_debug: Mutex<Option<Arc<crate::echo_runtime::EchoDebug>>>,
+    pub(crate) vercidium_ready: AtomicBool,
+    pub(crate) vercidium_eal: AtomicBool,
+    pub(crate) vercidium_error: Mutex<Option<String>>,
     error: Mutex<Option<String>>,
 }
 impl WorkerStatus {
@@ -164,21 +357,64 @@ impl EalWorker {
         bsp: Option<crate::EchoGeometryInput>,
         offline: bool,
     ) -> Result<Self, String> {
-        Self::new_inner(rate, Some(map), bsp, offline)
+        Self::new_inner(rate, Some(map), bsp, offline, false, None)
+    }
+    /// A silent worker transports the listener clock to the soundscape generator.
+    /// No OpenAL device or EFX context is required for Vanilla/Steam Effects.
+    pub fn new_soundscape(rate: u32, bsp: crate::EchoGeometryInput, offline: bool) -> Result<Self, String> {
+        Self::spawn_with_status(move |status| {
+            let mut echo = crate::echo_runtime::EchoRuntime::new(rate, bsp, false, offline, Arc::clone(&status), None)?;
+            Ok(move |job: InputBlock| {
+                if job.enabled && !status.ambience_paused.load(Ordering::Relaxed) {
+                    echo.update(job.sequence, &job.frame, false, true)?;
+                }
+                Ok([0.0; BLOCK_FRAMES * 2])
+            })
+        })
     }
     pub fn new_echo(rate: u32, bsp: crate::EchoGeometryInput, offline: bool) -> Result<Self, String> {
-        Self::new_inner(rate, None, Some(bsp), offline)
+        Self::new_echo_guided(rate, bsp, offline, None)
     }
-    fn new_inner(rate:u32,map:Option<Arc<EalMap>>,bsp:Option<crate::EchoGeometryInput>,offline:bool)->Result<Self,String>{
+    pub fn new_echo_guided(rate: u32, bsp: crate::EchoGeometryInput, offline: bool, hints: Option<Arc<EalMap>>) -> Result<Self, String> {
+        Self::new_inner(rate, None, Some(bsp), offline, false, hints)
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub fn new_vercidium(rate: u32, bsp: Option<crate::EchoGeometryInput>, offline: bool, eal: Option<Arc<EalMap>>) -> Result<Self, String> {
+        Self::new_inner(rate, None, bsp, offline, true, eal)
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    pub fn new_vercidium(_: u32, _: Option<crate::EchoGeometryInput>, _: bool, _: Option<Arc<EalMap>>) -> Result<Self, String> {
+        Err("Vercidium 3D currently requires Windows x64".into())
+    }
+    fn new_inner(rate:u32,map:Option<Arc<EalMap>>,bsp:Option<crate::EchoGeometryInput>,offline:bool,vercidium_mode:bool,hints:Option<Arc<EalMap>>)->Result<Self,String>{
         Self::spawn_with_status(move |status| {
-            let static_reverb = map.is_none();
+            let static_reverb = map.is_none() && !vercidium_mode;
             let mut scene = if let Some(map) = map {
                 NativeScene::new(rate, &map)?
             } else {
                 NativeScene::new_echo(rate)?
             };
-            let mut echo = bsp.map(|bsp| {
-                crate::echo_runtime::EchoRuntime::new(rate, bsp, static_reverb, offline, Arc::clone(&status))
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            let mut vercidium = if vercidium_mode {
+                let runtime = bsp.clone().ok_or_else(|| "no BSP acoustic geometry for this map".to_owned())
+                    .and_then(|geometry| crate::vercidium::Runtime::new(geometry, rate, offline, hints.clone()));
+                match runtime {
+                    Ok(runtime) => Some(runtime),
+                    Err(error) => {
+                        *status.vercidium_error.lock().unwrap_or_else(|err| err.into_inner()) = Some(error);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let dry_3d = vercidium_mode.then(|| {
+                crate::eal_native::EchoFrame::new(jka_echofield::reverb::base_slots(0.0, 1.0, 0.0))
+            });
+            // In Vercidium mode EchoField only provides its optional soundscape.
+            let mut pending_soundscape = if vercidium_mode { bsp.clone() } else { None };
+            let mut echo = bsp.filter(|_| !vercidium_mode).map(|bsp| {
+                crate::echo_runtime::EchoRuntime::new(rate, bsp, static_reverb, offline, Arc::clone(&status), hints)
             }).transpose()?;
             let mut previous_sequence: Option<u64> = None;
             let mut debug_applied = false;
@@ -194,6 +430,7 @@ impl EalWorker {
                     if !job.enabled {
                         for voice in &mut frame.voices {
                             voice.active = 0;
+                            voice.id = 0;
                         }
                     }
                     // Advance native effect time after missed blocks instead of
@@ -208,8 +445,15 @@ impl EalWorker {
                             voice.pcm.fill(0.0);
                         }
                         for _ in 0..missing {
-                            if let Some(echo) = echo.as_ref() {
-                                scene.render_echo(&silent, echo.latest(), &mut output)?;
+                            let snapshot = echo.as_ref().map(|echo| echo.latest());
+                            #[cfg(all(windows, target_arch = "x86_64"))]
+                            let snapshot = if vercidium_mode {
+                                vercidium.as_ref().map(|runtime| runtime.latest())
+                            } else {
+                                snapshot
+                            };
+                            if let Some(snapshot) = snapshot.or(dry_3d.as_ref()) {
+                                scene.render_echo(&silent, snapshot, &mut output)?;
                             } else {
                                 scene.render(&silent, &mut output)?;
                             }
@@ -223,7 +467,7 @@ impl EalWorker {
                     let mut stats = if frame.debug_mode == 1 {
                         let mut stats = crate::eal_native::SceneStats::default();
                         for voice in &frame.voices {
-                            if voice.active == 0 {
+                            if voice.active == 0 || voice.active == 3 {
                                 continue;
                             }
                             stats.sources += 1;
@@ -234,11 +478,22 @@ impl EalWorker {
                         }
                         stats
                     } else {
+                        if pending_soundscape.is_some()
+                            && status.echo_settings.try_lock().is_ok_and(|settings| settings.enhancements)
+                        {
+                            if let Some(bsp) = pending_soundscape.take() {
+                                match crate::echo_runtime::EchoRuntime::new(rate, bsp, false, offline, Arc::clone(&status), None) {
+                                    Ok(runtime) => echo = Some(runtime),
+                                    Err(error) => eprintln!("ECHOFIELD AMBIENCE: {error}"),
+                                }
+                            }
+                        }
                         let mut snapshot = None;
                         let mut geometry_failed = false;
                         if let Some(runtime) = &mut echo {
-                            if job.enabled && !status.ambience_paused.load(Ordering::Relaxed) {
-                                match runtime.update(job.sequence, &frame, status.hrtf.load(Ordering::Relaxed)) {
+                            let effects_needed = !vercidium_mode || status.echo_settings.try_lock().map_or(true, |s| s.enhancements);
+                            if effects_needed && job.enabled && !status.ambience_paused.load(Ordering::Relaxed) {
+                                match runtime.update(job.sequence, &frame, status.hrtf.load(Ordering::Relaxed), vercidium_mode) {
                                     Ok(result) => snapshot = Some(result),
                                     Err(error) if static_reverb => return Err(error),
                                     Err(error) => {
@@ -250,8 +505,29 @@ impl EalWorker {
                                 snapshot = Some(runtime.latest());
                             }
                         }
-                        let stats = if let Some(snapshot) = snapshot {
-                            scene.render_echo(&frame, snapshot, &mut output)?
+                        #[cfg(all(windows, target_arch = "x86_64"))]
+                        if vercidium_mode {
+                            if let Some(runtime) = vercidium.as_mut().filter(|_| !status.ambience_paused.load(Ordering::Relaxed)) {
+                                match runtime.update(job.sequence, &frame, status.vercidium_eal.load(Ordering::Relaxed)) {
+                                    Ok(ready) => status.vercidium_ready.store(ready, Ordering::Release),
+                                    Err(error) => {
+                                        eprintln!("VERCIDIUM: {error}; using dry 3D playback");
+                                        *status.vercidium_error.lock().unwrap_or_else(|err| err.into_inner()) = Some(error);
+                                        status.vercidium_ready.store(false, Ordering::Release);
+                                        vercidium = None;
+                                    }
+                                }
+                            }
+                            snapshot = vercidium.as_ref().map(|runtime| runtime.latest());
+                        }
+                        let stats = if let Some(snapshot) = snapshot.or(dry_3d.as_ref()) {
+                            let mut stats = scene.render_echo(&frame, snapshot, &mut output)?;
+                            #[cfg(all(windows, target_arch = "x86_64"))]
+                            if vercidium_mode {
+                                (stats.rooms, stats.directional_rooms) = vercidium.as_ref()
+                                    .map_or((0, 0), crate::vercidium::Runtime::room_counts);
+                            }
+                            stats
                         } else {
                             scene.render(&frame, &mut output)?
                         };
@@ -666,3 +942,8 @@ mod tests {
         assert_eq!(worker.status.overflows.load(Ordering::Relaxed), 0);
     }
 }
+
+/// Opt-in reference material mode, latched when the Vercidium world is built.
+static SHARED_ACOUSTIC_MATERIALS: AtomicBool = AtomicBool::new(false);
+pub fn shared_acoustic_materials() -> bool { SHARED_ACOUSTIC_MATERIALS.load(Ordering::Relaxed) }
+pub fn set_shared_acoustic_materials(on: bool) { SHARED_ACOUSTIC_MATERIALS.store(on, Ordering::Relaxed); }

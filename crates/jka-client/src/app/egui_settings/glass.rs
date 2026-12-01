@@ -280,7 +280,7 @@ impl App {
         }
     }
 
-    fn set_glass_menu_cvar(&mut self, name: &str, value: &str) {
+    pub(in crate::app) fn set_glass_menu_cvar(&mut self, name: &str, value: &str) {
         let result = if name == "r_glassPromotion" {
             self.set_console_cvar_from_console(name, value).map(|_| ())
         } else {

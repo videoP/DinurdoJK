@@ -629,7 +629,7 @@ impl App {
         });
     }
 
-    pub(in crate::app::egui_settings) fn set_physics_menu_bool(&mut self, field: u8, value: bool) {
+    pub(in crate::app) fn set_physics_menu_bool(&mut self, field: u8, value: bool) {
         match field {
             PHYS_CLIENT_ENABLED => self.video.client_physics = value,
             PHYS_CCD => self.video.client_physics_ccd = value,

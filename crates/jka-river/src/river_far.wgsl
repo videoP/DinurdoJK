@@ -76,6 +76,32 @@ fn river_far_base_normal(world_xy: vec2<f32>) -> vec3<f32> {
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
+// Not Unreal. A dry vertex of a coarse tile still shapes the wet part of its
+// triangles, but past the smoothing radius its height is the collider's bed:
+// void walls stand at the capture top, so far LODs pulled the water's edge up
+// into spikes. Take the mean wet height of the nearest ring of neighbour
+// vertex positions (1x, 2x, 4x the quad: LOD morphing merges up to 4x);
+// with none wet, the vertex keeps its own height (no water pixel nearby).
+fn river_far_dry_vertex_height(world_xy: vec2<f32>, quad_size: vec2<f32>, own: f32) -> f32 {
+    for (var ring = 0; ring < 3; ring++) {
+        let step = quad_size * f32(1 << u32(ring));
+        var sum = 0.0;
+        var count = 0.0;
+        for (var y = -1; y <= 1; y++) { for (var x = -1; x <= 1; x++) {
+            if x == 0 && y == 0 { continue; }
+            let at = world_xy + vec2<f32>(f32(x), f32(y)) * step;
+            let cell = vec2<i32>(floor((at - river_far.origin.xy) / river_far.origin.w));
+            let s = river_far_load(cell);
+            if s.y > 1e-8 {
+                sum += s.x;
+                count += 1.0;
+            }
+        }}
+        if count > 0.0 { return sum / count; }
+    }
+    return own;
+}
+
 struct RiverFarMorph { position: vec3<f32>, lod_factor: f32 }
 
 // MorphTranslatedWorldPosition (camera origin XY in river cm).
@@ -112,9 +138,9 @@ struct RiverFarOut {
     // The CPU path's vertex factory for this density: NumQuadsLOD0 >> density.
     let quads = max(1u, u32(river_far.lod.z) >> density);
     let scale = instance.scale.xy;
+    let quad_size = scale / f32(quads);
     var p = vec3<f32>(position * scale, 0.0) + instance.translation.xyz;
     if should_morph {
-        let quad_size = scale / f32(quads);
         let corner = instance.translation.xy - scale * 0.5;
         var m = river_far_morph(p, corner, lod_level, river_far.lod.x, quad_size, instance.scale.z);
         if m.lod_factor >= 1.0 && can_morph_twice {
@@ -128,7 +154,10 @@ struct RiverFarOut {
     let up = vec3<f32>(0.0, 0.0, 1.0);
     let rest = vec3<f32>(world_xy, river_far.origin.z);
     let camera_distance = distance(rest, river_view.eye.xyz);
-    let fluid = river_far_field(world_xy);
+    var fluid = river_far_field(world_xy);
+    if fluid.y <= 1e-8 {
+        fluid.x = river_far_dry_vertex_height(world_xy, quad_size, fluid.x);
+    }
     let normal = river_far_base_normal(world_xy);
     let detail = river_wave_vertex(ocean_detail, ocean_sampler, world_xy, fluid.zw, normal, river_view.time.x, river_wpo_advection());
     let wave_height = river_advected_height(detail.a, length(fluid.zw), camera_distance, river_wave_height());

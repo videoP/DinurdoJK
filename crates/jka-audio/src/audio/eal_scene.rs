@@ -74,6 +74,7 @@ struct Stream {
     gains: Arc<Gains>,
     control: Arc<Control>,
     ambience: bool,
+    local_wet: bool,
     cursor: f64,
     synced: bool,
     looping: bool,
@@ -233,7 +234,11 @@ impl EalBus {
         loop_start: usize,
         phase: Option<usize>,
     ) -> Option<EalVoiceHandle> {
-        self.add_stream(name, sound, gains, looping, loop_start, phase, false)
+        self.add_stream(name, sound, gains, looping, loop_start, phase, false, false)
+    }
+
+    pub fn add_local_wet(&self, name: &str, sound: Arc<RegisteredSound>, gains: Arc<Gains>, looping: bool, loop_start: usize, phase: Option<usize>) -> Option<EalVoiceHandle> {
+        self.add_stream(name, sound, gains, looping, loop_start, phase, false, true)
     }
 
     pub fn add_ambience(
@@ -244,7 +249,7 @@ impl EalBus {
         looping: bool,
         phase: usize,
     ) -> Option<EalVoiceHandle> {
-        self.add_stream(name, sound, gains, looping, 0, Some(phase), true)
+        self.add_stream(name, sound, gains, looping, 0, Some(phase), true, false)
     }
 
     fn add_stream(
@@ -256,6 +261,7 @@ impl EalBus {
         loop_start: usize,
         phase: Option<usize>,
         ambience: bool,
+        local_wet: bool,
     ) -> Option<EalVoiceHandle> {
         if sound.samples.is_empty() || loop_start >= sound.samples.len() {
             return None;
@@ -287,6 +293,7 @@ impl EalBus {
             gains,
             control: control.clone(),
             ambience,
+            local_wet,
             cursor: cursor as f64,
             synced: phase.is_some(),
             looping,
@@ -358,21 +365,26 @@ impl EalSceneSource {
             std::array::from_fn(|i| f32::from_bits(self.listener.up[i].load(Ordering::Relaxed)));
         frame.hrtf = u32::from(self.listener.hrtf.load(Ordering::Relaxed));
         frame.debug_mode = self.debug_mode.load(Ordering::Relaxed).min(9);
+        frame.acoustic_stem = super::acoustic_stem();
         for (slot, voice) in self.streams.iter_mut().zip(&mut frame.voices) {
             let Some(stream) = slot else {
                 continue;
             };
-            voice.id = stream.id;
+            // Positional IDs stay visible for acoustic preroll and drain.
+            // Leave ended ambience out of the world-source queue.
+            voice.id = if (stream.local_wet && stream.ended.is_some()) || (stream.local_wet && !stream.synced) { 0 } else { stream.id };
             voice.name = stream.name;
             voice.max_distance=f32::from_bits(stream.gains.echo_max_distance.load(Ordering::Relaxed));
             voice.ambience_gain_hf = f32::from_bits(stream.gains.ambience_gain_hf.load(Ordering::Relaxed));
             voice.position = std::array::from_fn(|i| {
                 f32::from_bits(stream.gains.environment_source[i].load(Ordering::Relaxed))
             });
+            if stream.local_wet { voice.position = frame.listener; }
             if stream.ended.is_none() {
                 let alive = stream.fill(&mut voice.pcm, self.rate);
-                voice.active = u32::from(stream.synced);
+                voice.active = if !stream.synced { 0 } else if stream.local_wet { 3 } else if stream.ambience { 2 } else { 1 };
                 if stream.synced {
+                    if stream.local_wet { voice.id = stream.id; }
                     stream.first_submitted.get_or_insert(sequence);
                 }
                 if !alive {
@@ -388,7 +400,7 @@ impl EalSceneSource {
         for stream in self.streams.iter().flatten() {
             if stream.gains.eal_owner.load(Ordering::Acquire) == stream.id {
                 stream.gains.eal_native_mix.store(
-                    (if native
+                    (if native && !stream.local_wet
                         && stream.first_submitted.is_some_and(|first| {
                             sequence >= first + LATENCY_BLOCKS + PREROLL_BLOCKS
                         })

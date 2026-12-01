@@ -15,19 +15,41 @@ struct JkaWaterBoundary {
     candidates: array<vec4<u32>, 128>,
     sky_uv: vec4<f32>,
     sky_plane: vec4<f32>,
+    // Sky-extended pools: bed colour (linear) and depth below the plane (m, w).
+    shelf: vec4<f32>,
 }
 @group(1) @binding(16) var<uniform> jka_boundary: JkaWaterBoundary;
 @group(1) @binding(22) var jka_sky_roof: texture_2d<f32>;
 
-// Reuse rain's map-wide roof field, rather than tracing/building a second mask.
-// One nearest load, independent of camera/PVS, and no interpolation across rooms.
-fn jka_water_sky_admission(grid: vec2<f32>) -> f32 {
-    if jka_boundary.sky_uv.z <= 0.0 { return 1.0; }
+// Sky-extended water outside the authored pool's bounds (a qualified sky
+// contact admitted it). The map's geometry there belongs to other rooms and
+// arenas over the same XZ, not to this sea, so it never shelters it.
+fn jka_water_is_admitted_exterior(grid: vec2<f32>) -> bool {
+    let p = grid * jka_boundary.scale.x;
+    let exterior = any(p < jka_boundary.bounds.xy) || any(p > jka_boundary.bounds.zw);
+    return exterior && jka_boundary.counts.y > 0u && jka_water_contains(grid);
+}
+
+// Cover farther above the water than this (JKA units) leaves its sky open: a
+// stacked arena 30000 units up blocks a sliver of sky, not all of it.
+const JKA_WATER_COVER_REACH: f32 = 2048.0;
+
+// The map-wide cover field (two lowest drawn undersides per texel, see the
+// client's weather/field.rs `build_sky_cover`). One nearest load, independent
+// of camera/PVS, and no interpolation across rooms. True when the nearest
+// underside above `height` (JKA units) lies within the reach.
+fn jka_water_covered(grid: vec2<f32>, height: f32) -> bool {
+    if jka_boundary.sky_uv.z <= 0.0 { return false; }
     let uv = (grid * jka_boundary.scale.x - jka_boundary.sky_uv.xy) * jka_boundary.sky_uv.zw;
-    if any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0)) { return 1.0; }
-    let p = vec2<i32>(uv * vec2<f32>(textureDimensions(jka_sky_roof)));
-    let roof = textureLoad(jka_sky_roof, p, 0).r;
-    return select(1.0, 0.0, roof > jka_boundary.sky_plane.x + 8.0);
+    if any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0)) { return false; }
+    let cover = textureLoad(jka_sky_roof, vec2<i32>(uv * vec2<f32>(textureDimensions(jka_sky_roof))), 0).xy;
+    let above = select(cover.y, cover.x, cover.x > height);
+    return above > height && above < height + JKA_WATER_COVER_REACH;
+}
+
+fn jka_water_sky_admission(grid: vec2<f32>) -> f32 {
+    if jka_water_is_admitted_exterior(grid) { return 1.0; }
+    return select(1.0, 0.0, jka_water_covered(grid, jka_boundary.sky_plane.x + 8.0));
 }
 fn jka_water_sun_admission(grid: vec2<f32>) -> f32 {
     return jka_water_sky_admission(grid);

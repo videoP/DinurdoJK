@@ -608,6 +608,9 @@ pub(in crate::renderer) struct WorldGpu {
     pub(in crate::renderer) native_flat_draw: Option<crate::renderer::collision_world::NativeFlatDraw>,
     pub(in crate::renderer) native_flat_draw_gray: Option<crate::renderer::collision_world::NativeFlatDraw>,
     pub(in crate::renderer) shitter_slope_cache: Option<crate::renderer::collision_world::ShitterSlopeCache>,
+    /// Prepared with `MapPrepareOptions::shitter_world`: every drawable batch
+    /// is already one gray or orange stand-in, so no slope cache is needed.
+    pub(in crate::renderer) shitter_prepared: bool,
     /// Immutable index source retained for material-only AUTO4 recipe rebinding.
     pub(in crate::renderer) remap_index_source: Arc<Vec<u32>>,
     /// Remap-only reuse key; never consulted by frame/draw code.

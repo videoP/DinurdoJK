@@ -567,6 +567,17 @@ pub(in crate::renderer) fn material_uniform(
         scene::LegacyRgbCompositing::EncodedAdditiveSource)
     {
         out.header[2] |= MATERIAL_FLAG_LEGACY_SRGB;
+        if source.pipeline.class == DrawClass::Transparent
+            && matches!(source.rgb_gen, RgbGen::Const)
+            && source.color[..3] != [1.0; 3]
+            && !source.modulate_lightmap
+            && !source.texture_is_lightmap
+            && !matches!(source.tc_gen, TcGen::Lightmap | TcGen::Environment)
+            && !source.planar_reflection
+            && !source.glass_primary
+        {
+            out.header[3] |= MATERIAL_FLAG_LEGACY_CONSTANT_TINT;
+        }
     }
     // Depth prepass packs this into the reflection-policy attachment so the
     // final Legacy 1 display-space fog affects exactly the BSP surfaces that
@@ -1231,6 +1242,22 @@ impl Renderer {
             });
         }
         self.sky_cloud_world = Some(world.index_buffer.clone());
+    }
+
+    /// The six sky box faces for lake planar captures (planar colour format,
+    /// one sample). Built once per world shader family.
+    pub(in crate::renderer) fn ensure_planar_sky_box_pipelines(&mut self, enhanced: bool) {
+        if self.planar_sky_box_pipelines.as_ref().is_some_and(|(built, _)| *built == enhanced) {
+            return;
+        }
+        let (layout, shader) = if enhanced {
+            (&self.world_pipeline_layout, &self.world_shader)
+        } else {
+            (&self.world_pipeline_layout_lean, &self.world_shader_lean)
+        };
+        let pipelines = create_sky_box_pipelines(&self.device, layout, shader,
+            crate::renderer::reflections::planar::PLANAR_COLOR_FORMAT, 1);
+        self.planar_sky_box_pipelines = Some((enhanced, pipelines));
     }
 }
 

@@ -350,6 +350,23 @@ pub(in crate::renderer) fn active_batch_selection(
     active
 }
 
+/// The skybox water should fall back to: the one whose sky polygons are in the
+/// camera's PVS. `primary_skybox` is only the first sky source in the map, so a
+/// multi-sky map (RaceArena: space, bespin, dune, ...) can hand the water
+/// another arena's sky. No sky in the PVS (indoors, outside the BSP) keeps
+/// the map's primary box. Consumers re-bake their environment only on change.
+pub(in crate::renderer) fn water_skybox(
+    world: &WorldGpu, mode: PvsMode, area_mask: Option<&[u8; 32]>,
+) -> Option<[usize; 6]> {
+    let area_mask = effective_area_mask(world, mode, area_mask);
+    let active = active_batch_selection(world, mode);
+    active.indices.iter()
+        .map(|&index| &active.batches[index])
+        .filter(|batch| batch.source.pipeline.class == DrawClass::Sky && batch_area_visible(batch, area_mask))
+        .find_map(|batch| batch.source.skybox)
+        .or(world.primary_skybox)
+}
+
 fn unfiltered_active_batch_selection(
     world: &WorldGpu,
     mode: PvsMode,

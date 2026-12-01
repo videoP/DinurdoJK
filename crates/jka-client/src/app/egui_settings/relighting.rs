@@ -495,7 +495,7 @@ impl App {
         }
     }
 
-    fn reset_relighting_page(&mut self) {
+    pub(in crate::app) fn reset_relighting_page(&mut self) {
         let d = VideoSettings::default();
         self.video.entity_sun_lighting = d.entity_sun_lighting;
         self.video.baked_sun_shadow_map = d.baked_sun_shadow_map;

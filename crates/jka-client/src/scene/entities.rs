@@ -701,6 +701,44 @@ pub(in crate::scene) fn map_dynamic_lights(
         .collect()
 }
 
+/// The cgame's vehicle reads (`trap->FS_Open` / `FS_GetFileList`) over this
+/// map's game VFS: ext_data/vehicles extensions, vehicle model headers and
+/// vehicle animation.cfg files. Reads happen on first use of a vehicle type.
+struct AssetVehicleFiles {
+    assets: std::sync::Mutex<AssetSearchPath>,
+}
+
+impl jka_movement::VehicleFiles for AssetVehicleFiles {
+    fn read(&self, path: &str) -> Option<Vec<u8>> {
+        let mut assets = self.assets.lock().ok()?;
+        // Only the mdxmHeader_t of a model is needed (G2API_GetGLAName).
+        let asset = if path.to_ascii_lowercase().ends_with(".glm") {
+            assets.read_prefix(path, 4096)
+        } else {
+            assets.read(path, 0x10_0000)
+        };
+        asset.ok().flatten().map(|asset| asset.bytes)
+    }
+
+    fn list(&self, directory: &str, extension: &str) -> Vec<String> {
+        let Ok(assets) = self.assets.lock() else { return Vec::new() };
+        let prefix = format!("{}/", directory.trim_end_matches('/').to_ascii_lowercase());
+        let extension = extension.to_ascii_lowercase();
+        let mut names = Vec::new();
+        for name in assets.names() {
+            let lower = name.to_ascii_lowercase();
+            let Some(relative) = lower.strip_prefix(&prefix) else { continue };
+            if relative.contains('/') || !relative.ends_with(&extension) {
+                continue;
+            }
+            if !names.iter().any(|known: &String| known == relative) {
+                names.push(relative.to_owned());
+            }
+        }
+        names
+    }
+}
+
 pub(in crate::scene) fn load_movement(
     assets: &mut AssetSearchPath,
     warnings: &mut Vec<String>,
@@ -713,7 +751,17 @@ pub(in crate::scene) fn load_movement(
         })
         .and_then(|asset| jka_movement::PmoveContext::new(&asset.bytes));
     match result {
-        Ok(movement) => Some(movement),
+        Ok(movement) => {
+            let movement = movement.with_vehicle_files(std::sync::Arc::new(AssetVehicleFiles {
+                assets: std::sync::Mutex::new(assets.fork()),
+            }));
+            // CG_Init BG_VehicleLoadParms: load the vehicle extensions with the
+            // map, not on the first in-game frame that has a vehicle.
+            if let Err(error) = movement.vehicle_files() {
+                warnings.push(format!("Vehicle extensions unavailable: {error}"));
+            }
+            Some(movement)
+        }
         Err(error) => {
             warnings.push(format!("Player animation timings unavailable: {error}"));
             None

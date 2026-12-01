@@ -3,14 +3,18 @@
 //! Sampling is per frame; native UI geometry refreshes at 30 Hz. Measured CPU
 //! intervals are taken from the preceding successfully rendered frame. GPU
 //! profiling is optional and *asynchronous*; resolved GPU subsystem values are
-//! only exposed as a separate readout, never added to the CPU/cadence bars.
+//! exposed in a separate readout/receipt-time lane, never added to CPU bars.
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use crate::renderer::{Duration, FrameInfo, GpuPass, Instant, UiVertex, WorldGpu, WorldShaderVariantKey, ui};
 use crate::renderer::diagnostics::profiling::GpuTiming;
+use crate::performance::{self, overlay, HudHistory, GpuSummary, GpuPassCost};
 
-const HISTORY: usize = 8192;
+const HISTORY: usize = 32768;
+const MAX_GRAPH_BINS: usize = 2048;
+const SUMMARY_REFRESH: Duration = Duration::from_millis(250);
+const GPU_STALE: Duration = Duration::from_secs(1);
 const STATS_SLOTS: usize = 3;
 // A few expensive pipeline-statistics queries per second are enough for a
 // diagnostic. Avoid measuring every frame on the high-FPS iGPU/RTX A/B path.
@@ -58,7 +62,6 @@ const GRAPH_REFRESH: Duration = Duration::from_millis(33);
 // All-map eligibility is descriptive and independent of frame-to-frame camera
 // visibility; avoid distorting the FPS measurement by scanning every redraw.
 const MAP_ELIGIBILITY_REFRESH: Duration = Duration::from_secs(1);
-const RANK_WINDOW: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Default)]
 struct FrameSample {
@@ -69,45 +72,43 @@ struct FrameSample {
 
 impl FrameSample {
     fn new(elapsed_ms: f32, previous_info: Option<&FrameInfo>) -> Self {
-        let elapsed_ms = elapsed_ms.max(0.0);
-        let mut phases = [0.0; 6];
-        if let Some(info) = previous_info {
-            let safe = |n: f64| if n.is_finite() && n > 0.0 { n as f32 } else { 0.0 };
-            phases[0] = safe(info.cpu_prepare_ms);
-            phases[1] = safe(info.cpu_acquire_ms);
-            phases[2] = safe(info.cpu_encode_ms);
-            // In early-submit mode surface acquisition happens during the
-            // submit interval, rather than being an independent CPU interval.
-            phases[3] = (safe(info.cpu_submit_ms)
-                - if info.early_submit { phases[1] } else { 0.0 }).max(0.0);
-            phases[4] = safe(info.cpu_present_ms);
-            let accounted: f32 = phases[..5].iter().copied().sum();
-            // Timing boundaries differ slightly from frame-start-to-start
-            // cadence. Preserve the true bar height without falsely extending
-            // it when two measured subintervals touch or overlap.
-            if accounted > elapsed_ms && accounted > 0.0 {
-                let scale = elapsed_ms / accounted;
-                for phase in &mut phases[..5] { *phase *= scale; }
-            } else {
-                phases[5] = (elapsed_ms - accounted).max(0.0);
-            }
-        } else {
-            phases[5] = elapsed_ms;
-        }
+        let phases = previous_info.map_or([0.0,0.0,0.0,0.0,0.0,elapsed_ms], |info|
+            performance::cpu_segments(elapsed_ms as f64,
+                [info.cpu_prepare_ms, info.cpu_acquire_ms, info.cpu_encode_ms,
+                 info.cpu_submit_ms, info.cpu_present_ms], info.early_submit));
         Self { elapsed_ms, phases }
     }
 }
 
 pub(in crate::renderer) struct FrameTimeGraph {
-    enabled: bool,
+    /// Render-thread `cg_drawFPS` sections currently shown (graph 4, renderer 32).
+    flags: u8,
     previous_frame: Option<Instant>,
     last_upload: Option<Instant>,
     samples: VecDeque<(Instant, FrameSample)>,
     sorted_window: Vec<f32>,
+    history_active: bool,
+    window_s: u8,
+    last_summary: Option<Instant>,
+    history: HudHistory,
+    dropped_at: Option<Instant>,
+    axis_shrink_since: Option<Instant>,
+    buckets: Vec<Option<FrameSample>>,
+    gpu_samples: VecDeque<(Instant, f32)>,
+    gpu_buckets: Vec<f32>,
+    gpu_generation: Option<u64>,
+    gpu_received: Option<Instant>,
+    frozen: bool,
     vertices: Vec<UiVertex>,
     buffer: Option<wgpu::Buffer>,
     buffer_vertices: usize,
     vertex_count: u32,
+    /// `cg_drawFPS` card column, rebuilt with the transient UI (2 Hz) and
+    /// drawn after every HUD layer.
+    column_vertices: Vec<UiVertex>,
+    column_buffer: Option<wgpu::Buffer>,
+    column_buffer_vertices: usize,
+    column_count: u32,
     size: (u32, u32),
     stats_slots: Vec<StatsSlot>,
     stats_current: Option<usize>,
@@ -121,15 +122,31 @@ pub(in crate::renderer) struct FrameTimeGraph {
 impl Default for FrameTimeGraph {
     fn default() -> Self {
         Self {
-            enabled: false,
+            flags: 0,
             previous_frame: None,
             last_upload: None,
             samples: VecDeque::new(),
             sorted_window: Vec::new(),
+            history_active: false,
+            window_s: 2,
+            last_summary: None,
+            history: HudHistory::default(),
+            dropped_at: None,
+            axis_shrink_since: None,
+            buckets: Vec::new(),
+            gpu_samples: VecDeque::new(),
+            gpu_buckets: Vec::new(),
+            gpu_generation: None,
+            gpu_received: None,
+            frozen: false,
             vertices: Vec::new(),
             buffer: None,
             buffer_vertices: 0,
             vertex_count: 0,
+            column_vertices: Vec::new(),
+            column_buffer: None,
+            column_buffer_vertices: 0,
+            column_count: 0,
             size: (0, 0),
             stats_slots: Vec::new(),
             stats_current: None,
@@ -142,19 +159,31 @@ impl Default for FrameTimeGraph {
 }
 
 impl FrameTimeGraph {
-    pub fn set_enabled(&mut self, enabled: bool) {
-        if enabled == self.enabled { return; }
-        self.enabled = enabled;
-        self.previous_frame = None;
+    fn enabled(&self) -> bool { self.flags != 0 }
+    fn graph(&self) -> bool { self.flags & overlay::GRAPH != 0 }
+    fn counters(&self) -> bool { self.flags & overlay::RENDERER != 0 }
+
+    /// Follow `cg_drawFPS`. Cadence history is shared with the stats card, so
+    /// toggling the graph or card alone never resets the live statistics.
+    fn apply_flags(&mut self, flags: u8) {
+        let flags = flags & overlay::RENDER_THREAD;
+        if flags == self.flags { return; }
+        let (had_graph, had_counters) = (self.graph(), self.counters());
+        self.flags = flags;
         self.last_upload = None;
-        self.samples.clear();
+        self.frozen = false;
+        performance::set_freeze_graph(false);
         self.vertex_count = 0;
-        self.stats_current = None;
-        self.stats_last_query = None;
-        if !enabled { self.stats_latest = None; self.ocean_stats_latest = None; self.fallback_cache = None; }
-        if enabled {
-            self.samples.reserve(HISTORY);
-            self.sorted_window.reserve(HISTORY);
+        if had_counters && !self.counters() {
+            self.stats_current = None;
+            self.stats_last_query = None;
+            self.stats_latest = None;
+            self.ocean_stats_latest = None;
+            self.fallback_cache = None;
+        }
+        if had_graph && !self.graph() {
+            self.gpu_samples.clear();
+            self.gpu_buckets.clear();
         }
     }
 
@@ -162,8 +191,9 @@ impl FrameTimeGraph {
     /// earlier GPU frame, and don't overwrite buffers still mapped asynchronously.
     pub fn begin_stats_frame(&mut self, device: &wgpu::Device) {
         self.stats_current = None;
-        // A render_perf_capture also records these (same 10 Hz cadence).
-        if !self.enabled && !crate::renderer::diagnostics::perf_capture::enabled() { return; }
+        // Only the renderer card shows these; a render_perf_capture also
+        // records them (same 10 Hz cadence).
+        if !self.counters() && !crate::renderer::diagnostics::perf_capture::enabled() { return; }
         if !device.features().contains(wgpu::Features::PIPELINE_STATISTICS_QUERY) { return; }
         if self.stats_slots.is_empty() {
             let flags = wgpu::PipelineStatisticsTypes::VERTEX_SHADER_INVOCATIONS
@@ -303,66 +333,220 @@ impl FrameTimeGraph {
         slot.pending = Some(rx);
     }
 
-    pub fn draw_ready(&self) -> bool {
-        self.enabled && self.vertex_count > 0 && self.buffer.is_some()
+    fn graph_ready(&self) -> bool {
+        self.enabled() && self.vertex_count > 0 && self.buffer.is_some()
     }
 
-    /// Called once per render-loop frame. The optional info belongs to the
-    /// previously completed frame (same interval whose cadence ends at `now`).
+    fn column_ready(&self) -> bool {
+        self.column_count > 0 && self.column_buffer.is_some()
+    }
+
+    /// The column stays visible under an egui menu (status the player watches
+    /// while changing settings); the graph and renderer card hide.
+    pub fn draw_ready(&self, egui_active: bool) -> bool {
+        self.column_ready() || (!egui_active && self.graph_ready())
+    }
+
+    /// Rebuild the card column; call with every transient UI rebuild.
+    pub fn rebuild_column(
+        &mut self, ui_state: &ui::UiSnapshot, device: &wgpu::Device, queue: &wgpu::Queue,
+        width: u32, height: u32,
+    ) {
+        ui::build_perf_overlay_vertices(&mut self.column_vertices, ui_state, width, height);
+        self.column_count = self.column_vertices.len() as u32;
+        if self.column_vertices.is_empty() { return; }
+        if self.column_vertices.len() > self.column_buffer_vertices {
+            self.column_buffer_vertices = (self.column_vertices.len() + 1024).next_power_of_two();
+            self.column_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("JKA perf overlay column vertices"),
+                size: (self.column_buffer_vertices * std::mem::size_of::<UiVertex>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        if let Some(buffer) = &self.column_buffer {
+            queue.write_buffer(buffer, 0, bytemuck::cast_slice(&self.column_vertices));
+        }
+    }
+
+    pub fn hud_history(&self) -> HudHistory { self.history }
+
+    fn reset_history(&mut self) {
+        self.previous_frame = None;
+        self.samples.clear();
+        self.sorted_window.clear();
+        self.gpu_samples.clear();
+        self.gpu_generation = None;
+        self.gpu_received = None;
+        self.history = HudHistory::default();
+        self.last_summary = None;
+        self.dropped_at = None;
+        self.axis_shrink_since = None;
+    }
+
+    fn refresh_summary(&mut self, now: Instant, gpu: Option<GpuTiming>) {
+        self.sorted_window.clear();
+        self.sorted_window.extend(self.samples.iter().map(|(_, s)| s.elapsed_ms));
+        self.sorted_window.sort_unstable_by(f32::total_cmp);
+        let mut d = performance::distribution(&self.sorted_window,
+            self.samples.back().map_or(0.0, |(_, s)| s.elapsed_ms));
+        d.window_s = self.window_s;
+        d.coverage_s = self.samples.front().map_or(0.0, |(at, sample)|
+            (now.saturating_duration_since(*at).as_secs_f32() + sample.elapsed_ms * 0.001)
+                .min(self.window_s as f32));
+        d.capacity_limited = self.dropped_at.is_some_and(|at|
+            now.saturating_duration_since(at) <= Duration::from_secs(self.window_s as u64));
+        let target = performance::axis_target(d.p99_ms);
+        if self.last_summary.is_none() || target > self.history.axis_ms {
+            self.history.axis_ms = target;
+            self.axis_shrink_since = None;
+        } else if target < self.history.axis_ms {
+            let since = *self.axis_shrink_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= Duration::from_secs(1) {
+                self.history.axis_ms = target;
+                self.axis_shrink_since = None;
+            }
+        } else { self.axis_shrink_since = None; }
+        self.history.distribution = d;
+        self.history.peak_ms.fill(0.0);
+        for (at, sample) in &self.samples {
+            if let Some(i) = performance::bucket(now.saturating_duration_since(*at).as_secs_f32(),
+                self.window_s as f32, self.history.peak_ms.len()) {
+                self.history.peak_ms[i] = self.history.peak_ms[i].max(sample.elapsed_ms);
+            }
+        }
+        let mut result = GpuSummary::default();
+        result.readback_age_ms = self.gpu_received.map(|at| now.saturating_duration_since(at).as_secs_f32()*1000.0);
+        if let Some(timing) = gpu {
+            let get = |pass: GpuPass| timing.milliseconds[pass.index()]
+                .filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as f32);
+            result.frame_span_ms = get(GpuPass::Frame);
+            // Rank inclusive query spans; do not add nested passes to parents.
+            for pass in GpuPass::ALL {
+                if matches!(pass, GpuPass::Frame) { continue; }
+                let Some(ms) = get(pass) else { continue; };
+                let at = result.ranked[..result.ranked_count].iter().position(|v| ms > v.ms)
+                    .unwrap_or(result.ranked_count);
+                if at >= result.ranked.len() { continue; }
+                let end = result.ranked_count.min(result.ranked.len()-1);
+                for i in (at..end).rev() { result.ranked[i+1] = result.ranked[i]; }
+                result.ranked[at] = GpuPassCost { name: pass.label(), ms };
+                result.ranked_count = (result.ranked_count+1).min(result.ranked.len());
+            }
+        }
+        self.history.gpu = result;
+        self.last_summary = Some(now);
+    }
+
+    /// One sample per preceding successful render-loop interval. Failed or
+    /// skipped draws are gaps, not fictitious completed frames. GPU samples
+    /// have an independent clock (readback receipt, not execution timestamp).
     #[allow(clippy::too_many_arguments)]
     pub fn sample(
         &mut self, now: Instant, previous_info: Option<&FrameInfo>,
-        gpu_timing: Option<GpuTiming>, device: &wgpu::Device, queue: &wgpu::Queue,
+        gpu_timing: Option<GpuTiming>, gpu_generation: u64, ui_state: &ui::UiSnapshot,
+        device: &wgpu::Device, queue: &wgpu::Queue,
         width: u32, height: u32, world: Option<&WorldGpu>, ocean_samples_passed: u64,
     ) {
-        if !self.enabled { return; }
-        if let Some(previous) = self.previous_frame {
-            let ms = now.saturating_duration_since(previous).as_secs_f32() * 1000.0;
-            if ms.is_finite() {
-                if self.samples.len() == HISTORY { self.samples.pop_front(); }
-                self.samples.push_back((now, FrameSample::new(ms, previous_info)));
+        let flags = ui_state.video.draw_fps;
+        self.apply_flags(flags);
+        if !overlay::history(flags) && !self.enabled() {
+            if self.history_active { self.reset_history(); self.history_active = false; }
+            return;
+        }
+        if !self.history_active {
+            self.history_active = true;
+            self.samples.reserve(HISTORY);
+            self.sorted_window.reserve(HISTORY);
+        }
+        let window_s = performance::window_seconds();
+        let window_changed = self.window_s != window_s;
+        self.window_s = window_s;
+        if let (Some(previous), Some(info)) = (self.previous_frame, previous_info) {
+            let ms = now.saturating_duration_since(previous).as_secs_f32()*1000.0;
+            if ms.is_finite() && ms > 0.0 {
+                if self.samples.len() == HISTORY {
+                    self.dropped_at = self.samples.pop_front().map(|(at, _)| at);
+                }
+                self.samples.push_back((now, FrameSample::new(ms, Some(info))));
             }
         }
         self.previous_frame = Some(now);
+        let window = Duration::from_secs(window_s as u64);
+        while self.samples.front().is_some_and(|(at, _)| now.saturating_duration_since(*at) > window) {
+            self.samples.pop_front();
+        }
+        let gpu_availability_changed = self.gpu_generation.is_some() != gpu_timing.is_some();
+        if let Some(timing) = gpu_timing {
+            if self.gpu_generation != Some(gpu_generation) {
+                self.gpu_generation = Some(gpu_generation);
+                self.gpu_received = Some(now);
+                if self.graph() {
+                    if let Some(ms) = timing.milliseconds[GpuPass::Frame.index()].filter(|v| v.is_finite() && *v > 0.0) {
+                        if self.gpu_samples.len() == HISTORY { self.gpu_samples.pop_front(); }
+                        self.gpu_samples.push_back((now, ms as f32));
+                    }
+                }
+            }
+        } else {
+            self.gpu_generation = None;
+            self.gpu_received = None;
+            self.gpu_samples.clear();
+        }
+        while self.gpu_samples.front().is_some_and(|(at, _)| now.saturating_duration_since(*at) > window) {
+            self.gpu_samples.pop_front();
+        }
+        let gpu_timing = gpu_timing.filter(|_| self.gpu_received.is_some_and(|at|
+            now.saturating_duration_since(at) <= GPU_STALE));
+        if window_changed || gpu_availability_changed || self.last_summary.is_none_or(|at| now.saturating_duration_since(at) >= SUMMARY_REFRESH) {
+            self.refresh_summary(now, gpu_timing);
+        }
+        if !self.enabled() { return; }
         let dimensions_changed = self.size != (width, height);
-        if !dimensions_changed
+        if self.frozen && dimensions_changed { performance::set_freeze_graph(false); }
+        let freeze = performance::freeze_graph();
+        if self.frozen && freeze { return; }
+        let freeze_changed = self.frozen != freeze;
+        if !dimensions_changed && !freeze_changed && !window_changed
             && self.last_upload.is_some_and(|previous| now.saturating_duration_since(previous) < GRAPH_REFRESH)
         { return; }
         self.size = (width, height);
         self.last_upload = Some(now);
-        if width == 0 || height == 0 || self.samples.is_empty() {
+        if width == 0 || height == 0 || (self.samples.is_empty() && !self.counters()) {
             self.vertex_count = 0;
             return;
         }
-
-        self.sorted_window.clear();
-        self.sorted_window.extend(self.samples.iter()
-            .filter(|(when, _)| now.saturating_duration_since(*when) <= RANK_WINDOW)
-            .map(|(_, sample)| sample.elapsed_ms));
-        self.sorted_window.sort_unstable_by(f32::total_cmp);
-        let percentile = |p: f32| -> f32 {
-            let sorted = &self.sorted_window;
-            if sorted.is_empty() { return 0.0; }
-            let position = p * (sorted.len() - 1) as f32;
-            let lo = position.floor() as usize;
-            let hi = (lo + 1).min(sorted.len() - 1);
-            sorted[lo] + (sorted[hi] - sorted[lo]) * position.fract()
-        };
-        let cutoffs = [percentile(0.80), percentile(0.95), percentile(0.99)];
+        self.frozen = freeze;
+        let count = if self.graph() { ui::frame_graph_columns(width, height).min(MAX_GRAPH_BINS) } else { 0 };
+        self.buckets.clear();
+        self.buckets.resize(count, None);
+        self.gpu_buckets.clear();
+        self.gpu_buckets.resize(count, 0.0);
+        for (at, sample) in self.samples.iter().filter(|_| count > 0) {
+            if let Some(i) = performance::bucket(now.saturating_duration_since(*at).as_secs_f32(), window_s as f32, count) {
+                // Keep the actual worst frame AND its own CPU components. Do
+                // not combine maxima from different frames into one bar.
+                if self.buckets[i].is_none_or(|old| sample.elapsed_ms > old.elapsed_ms) {
+                    self.buckets[i] = Some(*sample);
+                }
+            }
+        }
+        for (at, ms) in &self.gpu_samples {
+            if let Some(i) = performance::bucket(now.saturating_duration_since(*at).as_secs_f32(), window_s as f32, count) {
+                self.gpu_buckets[i] = self.gpu_buckets[i].max(*ms);
+            }
+        }
+        let d = self.history.distribution;
+        let cutoffs = [d.p80_ms, d.p95_ms, d.p99_ms];
         let gpu = gpu_timing.map(|timing| {
-            let get = |pass: GpuPass| -> Option<f32> {
-                timing.milliseconds[pass.index()]
-                    .filter(|ms| ms.is_finite() && *ms >= 0.0)
-                    .map(|ms| ms as f32)
-            };
-            // GPU query results can lag the CPU frame by several frames.
-            // Keep these *independent* from the stacked CPU intervals.
+            let get = |pass: GpuPass| timing.milliseconds[pass.index()]
+                .filter(|ms| ms.is_finite() && *ms >= 0.0).map(|ms| ms as f32);
             [get(GpuPass::World), get(GpuPass::Depth), get(GpuPass::HiZ),
              get(GpuPass::Cull), get(GpuPass::Cluster), get(GpuPass::Post),
              get(GpuPass::Ui), get(GpuPass::OceanSim), get(GpuPass::OceanSurface),
              get(GpuPass::Clouds), get(GpuPass::BlueWaterClouds)]
         });
-        let fallback_map = world.and_then(|world| {
+        let fallback_map = world.filter(|_| self.counters()).and_then(|world| {
             let address = world as *const WorldGpu as usize;
             let count = world.coarse_batches.len();
             let variant = world.active_pipeline_variant;
@@ -379,11 +563,8 @@ impl FrameTimeGraph {
                 .map(|counts| (crate::renderer::world::programs::active_mode(variant), counts))
         });
         let summary = ui::FrameGraphSummary {
-            average_fps: if self.sorted_window.is_empty() { 0.0 } else {
-                1000.0 / (self.sorted_window.iter().copied().sum::<f32>()
-                    / self.sorted_window.len() as f32).max(0.000_001)
-            },
-            fps_one_percent_low: if cutoffs[2] > 0.0 { 1000.0 / cutoffs[2] } else { 0.0 },
+            history: self.history,
+            frozen: self.frozen,
             cpu: previous_info.map(|info| [info.cpu_prepare_ms, info.cpu_acquire_ms,
                 info.cpu_encode_ms, info.cpu_submit_ms, info.cpu_present_ms]),
             shader: previous_info.map(|info| info.world_shader_programs),
@@ -398,9 +579,9 @@ impl FrameTimeGraph {
             fallback_map,
         };
         ui::build_frame_time_graph_vertices(
-            &mut self.vertices,
-            self.samples.iter().rev().take(width as usize)
-                .map(|(_, sample)| (sample.elapsed_ms, sample.phases)),
+            &mut self.vertices, ui_state, self.flags,
+            self.buckets.iter().map(|sample| sample.map(|s| (s.elapsed_ms, s.phases))),
+            self.buckets.len(), &self.gpu_buckets,
             width, height, cutoffs, gpu, summary,
         );
         self.vertex_count = self.vertices.len() as u32;
@@ -420,16 +601,24 @@ impl FrameTimeGraph {
         }
     }
 
+    /// Call after all HUD batches so the overlay draws over every HUD element.
     pub fn draw<'a>(
         &'a self, pass: &mut wgpu::RenderPass<'a>,
-        pipeline: &'a wgpu::RenderPipeline, bind_group: &'a wgpu::BindGroup,
+        pipeline: &'a wgpu::RenderPipeline, bind_group: &'a wgpu::BindGroup, egui_active: bool,
     ) {
-        if !self.draw_ready() { return; }
-        let Some(buffer) = &self.buffer else { return; };
+        if !self.draw_ready(egui_active) { return; }
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, bind_group, &[]);
-        pass.set_vertex_buffer(0, buffer.slice(..));
-        pass.draw(0..self.vertex_count, 0..1);
+        if let (true, Some(buffer)) = (!egui_active && self.graph_ready(), &self.buffer) {
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            pass.draw(0..self.vertex_count, 0..1);
+        }
+        // Cards last: the right column sits above the graph strip anyway, and
+        // drawing it last keeps it readable if the HUD editor moves it down.
+        if let (true, Some(buffer)) = (self.column_ready(), &self.column_buffer) {
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            pass.draw(0..self.column_count, 0..1);
+        }
     }
 }
 
@@ -439,10 +628,14 @@ mod tests {
     #[test]
     fn resets_when_toggled() {
         let mut graph = FrameTimeGraph::default();
-        assert!(!graph.draw_ready());
-        graph.set_enabled(true);
+        assert!(!graph.draw_ready(false));
+        graph.apply_flags(overlay::GRAPH | overlay::STATS);
+        assert!(graph.graph() && !graph.counters());
         graph.previous_frame = Some(Instant::now());
-        graph.set_enabled(false);
+        graph.apply_flags(overlay::STATS);
+        assert!(!graph.enabled());
+        assert!(graph.previous_frame.is_some()); // stats card may still own history
+        graph.reset_history();
         assert!(graph.previous_frame.is_none());
         assert!(graph.samples.is_empty());
     }

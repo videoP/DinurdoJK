@@ -449,6 +449,33 @@ impl Renderer {
             .write_buffer(&world.light_buffer, 0, bytemuck::cast_slice(&gpu_lights));
     }
 
+    pub(in crate::renderer) fn update_grass_environment(&self) {
+        let mode = if self.sun_override {
+            self.relighting_mode.max(1)
+        } else {
+            0
+        };
+        let (sun, direct) = if mode == 0 {
+            (self.active_sun(), self.pbr_enabled)
+        } else {
+            // Baked replacement light is already part of the sampled root RGB.
+            let explicit = self.sun_lighting || self.blue_water_night();
+            let baked_direct = mode == 1
+                && self.world.as_ref()
+                    .and_then(|world| world.baked_sun_cache.as_ref())
+                    .is_some_and(|cache| cache.grass_has_static_sun());
+            (self.relit_celestial(), explicit && !baked_direct)
+        };
+        self.grass_renderer.update_environment(
+            &self.queue,
+            sun,
+            self.weather_wind,
+            direct,
+            mode,
+            0.25 * self.baked_indirect_scale,
+        );
+    }
+
     pub(in crate::renderer) fn update_lighting_settings(&self) {
         let light_count = self.active_light_count();
         let static_light_count = self.active_static_light_count();

@@ -78,8 +78,12 @@ pub struct BspWorld {
     moving_intervals: Vec<SolidInterval>,
     events: Vec<(f64, bool, u8)>,
     materials: [Material; 32],
+    /// s_echoFieldWallModel: each solid crossing costs at least one block.
+    per_wall: bool,
 }
 impl BspWorld {
+    /// s_echoFieldWallModel 1: a wall costs at least one upstream block.
+    pub fn set_wall_per_crossing(&mut self, on: bool) { self.per_wall = on; }
     pub fn build(
         bsp: Arc<AcousticCollision>,
         mesh: Arc<AcousticMesh>,
@@ -98,6 +102,7 @@ impl BspWorld {
             movers: Movers::default(),
             moving_intervals: Vec::new(),
             events: Vec::new(),
+            per_wall: true,
             materials: std::array::from_fn(|i| material(i as u8)),
         })
     }
@@ -126,7 +131,7 @@ impl BspWorld {
             self.events.push((hit.enter, true, hit.material & 31));
             self.events.push((hit.exit, false, hit.material & 31));
         }
-        interval_cost(&mut self.events, &self.materials, distance, 64.0, 16).0
+        interval_cost(&mut self.events, &self.materials, distance, 64.0, 16, self.per_wall).0
     }
 
     pub fn submerged(&mut self, position: Vec3) -> bool {
@@ -444,7 +449,7 @@ impl AcousticWorld for BspWorld {
             self.events.push((hit.exit, false, hit.material & 31));
         }
         let (mut result, mut traversed) =
-            interval_cost(&mut self.events, &self.materials, distance, max, max_steps);
+            interval_cost(&mut self.events, &self.materials, distance, max, max_steps, self.per_wall);
         if result >= max || traversed >= max_steps as f64 {
             return result;
         }
@@ -488,29 +493,40 @@ fn interval_cost(
     distance: f64,
     max: f64,
     max_steps: usize,
+    per_wall: bool,
 ) -> (f64, f64) {
     events.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     // Adaptation: a metre of solid is one equivalent upstream block. For
     // overlapping solids, choose the highest active resistance; never sum
     // coincident brushes. Limit total traversed solid length to the upstream
     // block-step budget, not the number of BSP brush records.
+    // `per_wall`: a JKA wall (8-16 units) is far thinner than any upstream
+    // block, so each continuous solid crossing costs at least one block.
     let mut active = [0_u32; 32];
     let mut last = 0.;
     let mut traversed = 0.;
     let mut result = 0.;
+    // The crossing in progress: its length and highest resistance so far.
+    let mut span = (0.0_f64, 0.0_f64);
     for &(t, enter, m) in events.iter() {
-        if active.iter().any(|&n| n > 0) {
-            let l = ((t - last) * distance).min(max_steps as f64 - traversed);
+        let inside = active.iter().any(|&n| n > 0);
+        if inside {
+            let l = (t - last) * distance;
             let resistance = active
                 .iter()
                 .enumerate()
                 .filter(|(_, n)| **n > 0)
                 .map(|(i, _)| f64::from(materials[i].occlusion))
                 .fold(0., f64::max);
-            result += l * resistance;
-            traversed += l;
-            if result >= max || traversed >= max_steps as f64 {
-                return (result.min(max), traversed);
+            if per_wall {
+                span = (span.0 + l, span.1.max(resistance));
+            } else {
+                let l = l.min(max_steps as f64 - traversed);
+                result += l * resistance;
+                traversed += l;
+                if result >= max || traversed >= max_steps as f64 {
+                    return (result.min(max), traversed);
+                }
             }
         }
         if enter {
@@ -519,6 +535,15 @@ fn interval_cost(
             active[m as usize] = active[m as usize].saturating_sub(1);
         }
         last = t;
+        if per_wall && inside && !active.iter().any(|&n| n > 0) {
+            let l = span.0.max(1.0).min(max_steps as f64 - traversed);
+            result += l * span.1;
+            traversed += l;
+            span = (0.0, 0.0);
+            if result >= max || traversed >= max_steps as f64 {
+                return (result.min(max), traversed);
+            }
+        }
     }
     (result, traversed)
 }

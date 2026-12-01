@@ -246,11 +246,9 @@ fn preview_target_label_for_row(preset: QualityPreset, reset: theme::Reset) -> O
             _ => return None,
         },
         Reset::Video(ui::VIDEO_ROW_PATCH_SUBDIVISIONS) => match preset_value(preset, "r_subdivisions") {
-            Some("12") => "Minimal".to_owned(),
-            Some("8") => "Low".to_owned(),
-            Some("4") => "Medium".to_owned(),
-            Some("2") => "High".to_owned(),
-            Some("1") => "Ultra".to_owned(),
+            Some("20") => "Low".to_owned(),
+            Some("12") => "Medium".to_owned(),
+            Some("4") => "High".to_owned(),
             _ => return None,
         },
         Reset::Video(ui::VIDEO_ROW_PATCH_LOD_ERROR) => match preset_value(preset, "r_lodCurveError") {
@@ -308,7 +306,7 @@ fn preview_target_label_for_row(preset: QualityPreset, reset: theme::Reset) -> O
 }
 
 impl App {
-    pub(in crate::app::egui_settings) fn preset_row_preview(
+    pub(in crate::app) fn preset_row_preview(
         &self,
         preset: QualityPreset,
     ) -> Vec<theme::PresetRowPreview> {

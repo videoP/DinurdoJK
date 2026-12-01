@@ -3,7 +3,7 @@ use crate::app::{
     config, egui_pages, hitch, mpsc, normalize_anti_aliasing, quality, scene, server_browser,
     spawn_map_loader, ui, ui_catalog, App, Arc, AssetFilter, BTreeMap, BindKey, Bindings,
     BrowserUiState, Camera, ChatLogRangeFilter, ChatMode, ClientInfo, ConsoleSize,
-    DemoConsoleFilter, DemoInspectorTab, DemoViewMode, EntityGraphUi, ShaderRemapUi, EventLoopProxy, ForcedPlayerModels,
+    DemoConsoleFilter, DemoInspectorTab, DemoViewMode, EntityGraphUi, ShaderRemapUi, SettingsPageUi, EventLoopProxy, ForcedPlayerModels,
     FrontendPage, HashMap, HashSet, Instant, KeyCode, MapLoadingState, ModifiersState, OverlayMode,
     PathBuf, PerfStats, PhysicsMapMesh, ProfileStudioCamera, SpectatorCameraState, ThirdPersonCameraState,
     UserEvent, VecDeque, VideoSection, VideoSettings, ViewLatchMode,
@@ -71,9 +71,11 @@ impl App {
         crate::logging::set_developer_level(video.developer_level);
         crate::logging::set_renderer_verbose_level(video.renderer_verbose);
         let audio = config::load_audio_settings(&config_path);
+        jka_audio::eal_worker::set_vercidium_stronger_obstruction(audio.vercidium_stronger_obstruction);
         crate::ninja_blood::set_enabled(audio.game.blood != 0);
         let mut presentation =
             config::load_client_presentation_settings(&config_path);
+        crate::cgame::remote_smoothing::set_mode(presentation.smooth_clients);
         ui::movement_components::normalize(&mut presentation.strafe_helper.flags,
             &mut presentation.japro.speedometer.flags);
         // OpenJK/TaystJK mirror cg_drawTeamOverlay into the read-only CVAR_USERINFO
@@ -179,7 +181,7 @@ impl App {
         }
         let saved_accounts = Vec::new();
         let account_credential_error = None;
-        crate::emotes::start_catalog(&base);
+        crate::emotes::start_catalog(&base, game.as_deref());
         // Main-menu sign lettering (Star Jedi outlines). Rare work: one thread.
         {
             let (base, game) = (base.clone(), game.clone());
@@ -333,7 +335,6 @@ impl App {
             profile_studio_skin_visible: [true; 4],
             profile_model_search: String::new(),
             profile_model_staged: None,
-            profile_model_icon_textures: HashMap::new(),
             crosshair_image_textures: HashMap::new(),
             profile_name_input: presentation.network.name.clone(),
             profile_force_preview_pending: None,
@@ -481,6 +482,7 @@ impl App {
             last_command_at: None,
             next_command_time: None,
             live_provisional: None,
+            fighter_pitch_controls: false,
             stringed: None,
             startup_commands: Vec::new(),
             audio,
@@ -792,7 +794,6 @@ impl App {
             video,
             relight_clock_effective: None,
             relight_clock_last_poll: Instant::now() - std::time::Duration::from_secs(2),
-            frame_time_graph: false,
             world_effects: {
                 let mut effects = crate::world_effects::LegacyWorldEffects::default();
                 let _ = effects.set_weather_type(video.weather_type);
@@ -867,10 +868,13 @@ impl App {
                 glass_promotion: crate::materials::glass_promotion_enabled(),
                 allow_asset_overrides: video.allow_asset_overrides,
                 steam_audio: audio.may_use_steam(),
-                steam_audio_unless_eal: audio.positional_audio == jka_audio::audio::PositionalAudio::Eal,
-                echo_acoustics: audio.may_use_echofield(),
+                steam_audio_unless_eal: audio.steam_audio_unless_eal(),
+                steam_audio_eal_probes: audio.steam_audio_eal_probes(),
+                echo_acoustics: audio.wants_bsp_acoustics(),
+                vercidium_solids: audio.positional_audio == jka_audio::audio::PositionalAudio::Vercidium,
                 menu_look: false,
                 menu_props: false,
+                shitter_world: false,
             },
             prepared_map_cache: None,
             cross_game_map_seed: None,
@@ -882,6 +886,8 @@ impl App {
             shader_remap_upload: false,
             shader_remap_dirty: false,
             shader_remap_ui: ShaderRemapUi::default(),
+            settings_page: SettingsPageUi::default(),
+            profile_page: Default::default(),
             physics_mesh_label: None,
             display_transition_until: None,
             loading: initial_loading,

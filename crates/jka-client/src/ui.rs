@@ -82,9 +82,16 @@ mod demo;
 pub mod demo_browser;
 pub(crate) mod kit;
 pub(crate) mod shader_remap;
+pub(crate) mod settings_page;
+pub(crate) mod profile_page;
+pub(crate) mod settings_packages;
+pub(crate) mod menu_bar;
 pub(crate) mod asset_mapping;
 mod frametime_graph;
-pub(crate) use frametime_graph::{build_frame_time_graph_vertices, FrameGraphSummary};
+pub(crate) use frametime_graph::{build_frame_time_graph_vertices, frame_graph_columns, FrameGraphSummary};
+mod perf_overlay;
+pub(crate) use perf_overlay::ColumnInputs;
+use perf_overlay::{build_perf_column, perf_column_rect};
 mod tile_cost;
 pub(crate) use tile_cost::{build_tile_cost_vertices, TileCostView};
 mod diagnostics;
@@ -114,7 +121,7 @@ use chat::{
 pub use chat::{KEY_ART_SIZE, KEY_ATLAS_COLUMNS, MOVEMENT_KEY_ART};
 pub(crate) use compose::gameplay_hud_visible;
 pub use compose::{
-    build_dynamic_static_vertices, build_movement_vertices, build_transient_vertices,
+    build_dynamic_static_vertices, build_movement_vertices, build_perf_overlay_vertices, build_transient_vertices,
     build_vertices,
 };
 use console::{build_console, rect_gradient, with_alpha, CONSOLE_CHAR_HEIGHT, CONSOLE_CHAR_WIDTH};
@@ -125,7 +132,7 @@ pub use console::{
     console_suggest_hit, console_text_hit, console_visible_line_capacity, console_wrap_columns,
 };
 use demo::build_demo_timeline;
-use diagnostics::{build_fps_simple, build_perf, build_reflection_debug_legend, perf_panel_rect};
+use diagnostics::{build_fps_simple, build_reflection_debug_legend};
 use geometry::{disc, glyph_quad, glyph_quad_sized, rect, rect_outline, textured_rect_with_source};
 #[cfg(test)]
 use hud::crosshair::build_crosshair;
@@ -1514,6 +1521,9 @@ pub enum ConsoleSize {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PerfStats {
+    pub history: crate::performance::HudHistory,
+    pub early_submit: bool,
+    pub presentmon: crate::presentmon::Snapshot,
     pub fps: f64,
     pub frame_ms: f64,
     pub cpu_prepare_ms: f64,
@@ -1893,6 +1903,12 @@ pub struct UiSnapshot {
     pub demo_browser: Option<demo_browser::DemoBrowserUi>,
     /// Native Taffy/WGPU Shader Remaps page (visible tiles only).
     pub shader_remap: Option<shader_remap::ShaderRemapView>,
+    /// Native Setup page (`ui::settings_page`); egui draws no Setup chrome while set.
+    pub settings_page: Option<settings_page::SettingsView>,
+    /// Native Profile page (`ui::profile_page`); egui draws no Profile body while set.
+    pub profile_page: Option<profile_page::ProfileView>,
+    /// Native in-game menu bar (`ui::menu_bar`); egui draws no top bar while set.
+    pub menu_bar: Option<menu_bar::MenuBarView>,
     /// Taffy/WGPU asset path recovery, independent of mounted game archives.
     pub asset_mapping: Option<asset_mapping::AssetMappingUi>,
     pub prediction_debug: Option<PredictionDebugUi>,
@@ -2046,6 +2062,9 @@ impl Default for UiSnapshot {
             demo_timeline: None,
             demo_browser: None,
             shader_remap: None,
+            settings_page: None,
+            profile_page: None,
+            menu_bar: None,
             asset_mapping: None,
             prediction_debug: None,
             hud: None,

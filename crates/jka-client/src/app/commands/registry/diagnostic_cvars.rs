@@ -105,6 +105,16 @@ CvarDef::new("r_lavaBubbles", "1", "0..1", "Localized procedural lava bubbles of
     crate::renderer::set_lava_bubbles(strength);
     Ok(())
 }),
+CvarDef::new("r_lavaBubbleSpurts", "1", "0|1", "Launch a molten animated mesh splash at each lava bubble rupture (requires r_lavaPromotion and r_lavaBubbles > 0). Reuses the local blood spurt mesh asset, independent of blood, fire and embers. Session only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::renderer::lava_spurt_enabled()), |_app, value| {
+    let CvarValue::Bool(enabled) = value else { unreachable!() };
+    crate::renderer::set_lava_spurt_enabled(enabled);
+    Ok(())
+}),
+CvarDef::new("r_lavaBubbleSpurtsDebug", "0", "0..3", "Lava mesh splash diagnostics: 0 normal, 1 stage logs, 2 raised oversized magenta mesh, 3 same mesh with depth testing bypassed. Requires enabled lava bubbles and splashes. Session only.", CvarType::Int { min: 0, max: 3 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(i32::from(crate::renderer::lava_spurt_debug_mode())), |_app, value| {
+    let CvarValue::Int(mode) = value else { unreachable!() };
+    crate::renderer::set_lava_spurt_debug_mode(mode as u8);
+    Ok(())
+}),
 CvarDef::new("r_lavaLights", "1", "0|1|2", "Dynamic lights from promoted lava (r_lavaPromotion; needs dynamic lights on): 0 off, 1 bubble ruptures, their fire pops and upwelling, 2 also up to four area lights over the nearby lava whose colour and strength follow its live molten level (black/red/yellow). Session only.", CvarType::Int { min: 0, max: 2 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(i32::from(crate::renderer::lava_lights_mode())), |_app, value| {
     let CvarValue::Int(mode) = value else { unreachable!() };
     crate::renderer::set_lava_lights_mode(mode as u8);
@@ -133,6 +143,16 @@ CvarDef::new("r_lavaEmbers", "1", "0|1|2|3", "Ninja fire turret embers (glowing 
 CvarDef::new("r_hvolTemporal", "1", "0|1", "Temporal accumulation for the Ninja heterogeneous volumes (lava steam, fire and player smoke): 1 reprojects last frame's half-resolution march (3x3 neighbourhood clamp, 0.9 history) and marches at twice the step; 0 marches every frame from scratch (A/B). Ninja fog is unaffected. Session only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::renderer::hvol_temporal_enabled()), |_app, value| {
     let CvarValue::Bool(enabled) = value else { unreachable!() };
     crate::renderer::set_hvol_temporal_enabled(enabled);
+    Ok(())
+}),
+CvarDef::new("r_lavaHeatHazeDebug", "0", "0..5", "Lava haze diagnostic: 0 normal, 1 exposed air mask, 2 molten mask (green active, red rejected), 3 exaggerated unmasked refraction, 4 exaggerated molten refraction, 5 projected pass coverage. Requires r_lavaHeatHaze 1. Session only.", CvarType::Int { min: 0, max: 5 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(i32::from(crate::renderer::lava_haze_debug_mode())), |_app, value| {
+    let CvarValue::Int(mode) = value else { unreachable!() };
+    crate::renderer::set_lava_haze_debug_mode(mode as u8);
+    Ok(())
+}),
+CvarDef::new("r_lavaHeatHaze", "1", "0|1", "Subtle depth-aware heat shimmer above exposed promoted lava (r_lavaPromotion), independent of fire and steam. Session only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::renderer::lava_haze_enabled()), |_app, value| {
+    let CvarValue::Bool(enabled) = value else { unreachable!() };
+    crate::renderer::set_lava_haze_enabled(enabled);
     Ok(())
 }),
 CvarDef::new("r_lavaSteam", "1", "0|1", "Fluid Ninja LavaSteam over promoted lava (r_lavaPromotion): glowing volumetric steam driven by the lava tile sim, drawn through the froxel volumetric fog. Session only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::renderer::lava_steam_enabled()), |_app, value| {
@@ -179,29 +199,22 @@ CvarDef::new("r_lampShadowDebug", "0", "0|1|2", "Session-only: 0 off, 1 single d
     }));
     Ok(())
 }),
-CvarDef::new("cg_remoteSmoothing", "0", "0..5", "Live remote visuals: 0 original; 1 buffered linear/hold; 2 buffered linear + bounded extrapolation; 3 Hermite + extrapolation; 4 jaMME-inspired commandTime-aware Hermite; 5 TaystJK cg_smoothClients 1 (native trajectory logic, no added buffer). Modes 1-4 also resample spectator follow; mode 5 keeps the legacy spectator-follow clock. Session-only.", CvarType::Int { min: 0, max: 5 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(crate::cgame::remote_smoothing::mode() as i32), |app, value| {
-    let CvarValue::Int(mode) = value else { unreachable!() };
-    crate::cgame::remote_smoothing::set_mode(mode as u8);
-    if let Some(session) = app.game_session.as_mut() { session.remote_smoothing.sync_from_cvar(); }
-    app.push_console_line(format!("^3cg_remoteSmoothing:^7 mode {mode} (0=original, 1=buffer+hold, 2=buffer+extrap, 3=buffer+Hermite+extrap, 4=jaMME-inspired, 5=TaystJK cg_smoothClients 1: native trajectory rules, no visual buffer). Modes 1-4 resample spectator follow; demos unchanged."));
-    Ok(())
-}),
-CvarDef::new("cg_remoteBufferMs", "50", "0..100", "Extra visual-only snapshot interpolation delay (ms) for modes 1-4; 0 for low latency; used when cg_remoteBufferAuto=0. Ignored in mode 5. Session only.", CvarType::Int { min: 0, max: 100 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(crate::cgame::remote_smoothing::buffer_ms() as i32), |_app, value| {
+CvarDef::new("cg_remoteBufferMs", "50", "0..100", "Extra visual-only snapshot interpolation delay (ms) for modes 2-5; 0 for low latency; used when cg_remoteBufferAuto=0. Ignored in modes 0/1. Session only.", CvarType::Int { min: 0, max: 100 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(crate::cgame::remote_smoothing::buffer_ms() as i32), |_app, value| {
     let CvarValue::Int(ms) = value else { unreachable!() };
     crate::cgame::remote_smoothing::set_buffer_ms(ms as u32);
     Ok(())
 }),
-CvarDef::new("cg_remoteBufferAuto", "0", "0|1", "0 fixed cg_remoteBufferMs; 1 adaptive visual buffer for modes 1-4 from server snapshot cadence and arrival jitter (up to 100 ms). Ignored in mode 5. Session only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::cgame::remote_smoothing::buffer_auto()), |_app, value| {
+CvarDef::new("cg_remoteBufferAuto", "0", "0|1", "0 fixed cg_remoteBufferMs; 1 adaptive visual buffer for modes 2-5 from server snapshot cadence and arrival jitter (up to 100 ms). Ignored in modes 0/1. Session only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::cgame::remote_smoothing::buffer_auto()), |_app, value| {
     let CvarValue::Bool(enabled) = value else { unreachable!() };
     crate::cgame::remote_smoothing::set_buffer_auto(enabled);
     Ok(())
 }),
-CvarDef::new("cg_remoteExtrapMaxMs", "35", "0..100", "Maximum visual-only extrapolation beyond the latest remote snapshot for smoothing modes 2/3/4 (not mode 5). 0 disables extrapolation. Session only.", CvarType::Int { min: 0, max: 100 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(crate::cgame::remote_smoothing::extrap_max_ms() as i32), |_app, value| {
+CvarDef::new("cg_remoteExtrapMaxMs", "35", "0..100", "Maximum visual-only extrapolation beyond the latest remote snapshot for smoothing modes 3/4/5 (not modes 0/1/2). 0 disables extrapolation. Session only.", CvarType::Int { min: 0, max: 100 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(crate::cgame::remote_smoothing::extrap_max_ms() as i32), |_app, value| {
     let CvarValue::Int(ms) = value else { unreachable!() };
     crate::cgame::remote_smoothing::set_extrap_max_ms(ms as u32);
     Ok(())
 }),
-CvarDef::new("cg_remoteSmoothDebug", "0", "0..2", "0 off; 1 one-second smoothing/underrun/correction summary; 2 also logs per remote player (modes 1-4 only). Mode 5 reports native path, without history counters. No render overhead/readbacks. Session only.", CvarType::Int { min: 0, max: 2 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(crate::cgame::remote_smoothing::debug() as i32), |_app, value| {
+CvarDef::new("cg_remoteSmoothDebug", "0", "0..2", "0 off; 1 one-second smoothing/underrun/correction summary; 2 also logs per remote player (modes 2-5 only). Modes 0/1 report native paths, without history counters. No render overhead/readbacks. Session only.", CvarType::Int { min: 0, max: 2 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(crate::cgame::remote_smoothing::debug() as i32), |_app, value| {
     let CvarValue::Int(level) = value else { unreachable!() };
     crate::cgame::remote_smoothing::set_debug(level as u8);
     Ok(())
@@ -219,12 +232,67 @@ CvarDef::new("cg_footstepDebug", "0", "0..3", "JK2 footstep pipeline diagnostics
     crate::cgame::footsteps::set_debug_level(level as u8);
     Ok(())
 }),
-CvarDef::new("s_positionalAudioDebug", "0", "0..127", "What the positional-audio engine (s_positionalAudio) does in the level, session only: 0 off, 1 all, or the sum of bits. Steam Audio: 2 each sound (marker, line to the ears, what the walls let through, the way round the corner), 4 the ways round the corners (probe to probe, green clear, red blocked), 8 rays from the listener off the walls in the colour of their material, 16 the panel (passes, echo, paths, slots, doors, levels, the wall under the crosshair), 32 the baked probes, 64 sound particles (rays from the loudest sounds bouncing off the walls: a dot where each lands, bright where that wall is heard from here). EAL / Echofield: 2 each sound (marker, line to the ears, whether it holds an EAL source with the reverb; with EAL its zone and obstruction), 4 the EAL zones near the floor round you (lines where zones meet, each zone's preset name), 16 the panel (zone under the listener, worker, rooms, sources, latency), 64 the Echofield soundscape sources. Off: 2 each sound and 16 the mixer panel. Test with s_steamAudioTest.", CvarType::Int { min: 0, max: 127 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(i32::from(crate::app::positional_audio_debug::debug_level())), |_app, value| {
+CvarDef::new("s_positionalAudioDebug", "0", "0..127", "What the positional-audio engine (s_positionalAudio) does in the level, session only: 0 off, 1 all, or the sum of bits. Steam Audio: 2 pink playback bearings and source visibility/transmission; 4 SDK probe visibility tests (lime clear, red blocked); 8 violet host listener ray preview (not SDK rays); 16 panel; 32 dark violet baked probes; 64 blue host source-hit energy preview (bright listener-visible, dim blocked; not SDK rays). EAL / Echofield: 2 each sound and actual playback directions (pink main, orange delayed); 4 authored EAL zones/apertures/diffraction boxes if EAL data is selected and used by EAX or Echofield; Echofield source ray chains (blue search, yellow guided), weighted arrivals (lime averaged/direct, gray unused), independent of playback voices; 8 latest EAP worker batch (bright violet); 16 panel and profile progress; 32 accumulating EAP scan (violet) and retained completed scan (dark violet); 64 Echofield soundscape sources. Vercidium: 2 playback bearing (pink) and status; 4 source preview hits (blue); 8 latest listener preview (bright violet); 16 panel; 32 listener rolling history (dark violet). Preview hits are not actual propagation paths. 1 includes all layers, including 32. Off: 2 each sound and 16 the mixer panel. Test with spawnspeaker.", CvarType::Int { min: 0, max: 127 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(i32::from(crate::app::positional_audio_debug::debug_level())), |_app, value| {
     let CvarValue::Int(level) = value else { unreachable!() };
     crate::app::positional_audio_debug::set_debug_level(level.clamp(0, 127) as u8);
     Ok(())
 }),
-CvarDef::new("cg_remoteSmoothStats", "0", "0|1", "Write 1 to print an immediate remote visual history/jitter/underrun report (modes 1-4), or the native mode-5 status, to the in-game console. Read-back remains 0 (one-shot command cvar).", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(false), |app, value| {
+CvarDef::new("s_steamAudioDebugMaterialColors", "0", "0|1", "Steam Audio debug only: 0 uses violet listener preview rays; 1 colors preview rays and wall inspection by material. Does not affect acoustics or playback.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::app::positional_audio_debug::steam_material_colors()), |_app, value| {
+    let CvarValue::Bool(enabled) = value else { unreachable!() };
+    crate::app::positional_audio_debug::set_steam_material_colors(enabled);
+    Ok(())
+}),
+CvarDef::new("s_echoFieldDebugMaterialColors", "0", "0|1", "Echofield EAP debug coloring, session only. 0 distinguishes completed, accumulating and latest listener probe layers with violet shades. 1 colors EAP wall-hit segments by material instead; escaped segments retain layer colors. Only changes the overlay, not acoustic profiling or playback.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::app::positional_audio_debug::eap_material_colors()), |_app, value| {
+    let CvarValue::Bool(enabled) = value else { unreachable!() };
+    crate::app::positional_audio_debug::set_eap_material_colors(enabled);
+    Ok(())
+}),
+CvarDef::new("s_acousticSharedMaterials", "0", "0|1", "Vercidium comparison: 0 native materials and geometry thickness; 1 Steam-reference materials with flat energy loss on all surfaces. Reload map/rebuild acoustic world after changing. Steam uses the same existing reference presets.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(jka_audio::eal_worker::shared_acoustic_materials()), |_app, value| {
+    let CvarValue::Bool(on) = value else { unreachable!() };
+    jka_audio::eal_worker::set_shared_acoustic_materials(on);
+    Ok(())
+}),
+CvarDef::new("s_acousticStem", "0", "0..2", "Steam/Vercidium diagnostic repeat capture only: 0 normal, 1 direct/path (no reverb), 2 reverb only. Set before playing impulse, silence music and unrelated sounds, restore 0 after capture. Not supported for authored EAX.", CvarType::Int { min: 0, max: 2 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(jka_audio::audio::acoustic_stem() as i32), |_app, value| {
+    let CvarValue::Int(mode) = value else { unreachable!() };
+    jka_audio::audio::set_acoustic_stem(mode.clamp(0, 2) as u32);
+    Ok(())
+}),
+CvarDef::new("s_vercidiumSourceReverbRays", "64", "1..256", "Vercidium source reverb rays, live session control.", CvarType::Int { min: 1, max: 256 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(jka_audio::eal_worker::vercidium_source_rays()), |_app, value| {
+    let CvarValue::Int(n) = value else { unreachable!() };
+    jka_audio::eal_worker::set_vercidium_source_rays(n);
+    Ok(())
+}),
+CvarDef::new("s_vercidiumSourceReverbBounces", "64", "1..128", "Vercidium source reverb bounces, live session control.", CvarType::Int { min: 1, max: 128 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(jka_audio::eal_worker::vercidium_source_bounces()), |_app, value| {
+    let CvarValue::Int(n) = value else { unreachable!() };
+    jka_audio::eal_worker::set_vercidium_source_bounces(n);
+    Ok(())
+}),
+CvarDef::new("s_vercidiumListenerReverbRays", "64", "1..256", "Vercidium listener reverb rays, live session control.", CvarType::Int { min: 1, max: 256 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(jka_audio::eal_worker::vercidium_listener_rays()), |_app, value| {
+    let CvarValue::Int(n) = value else { unreachable!() };
+    jka_audio::eal_worker::set_vercidium_listener_rays(n);
+    Ok(())
+}),
+CvarDef::new("s_vercidiumListenerReverbBounces", "64", "1..128", "Vercidium listener reverb bounces, live session control.", CvarType::Int { min: 1, max: 128 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(jka_audio::eal_worker::vercidium_listener_bounces()), |_app, value| {
+    let CvarValue::Int(n) = value else { unreachable!() };
+    jka_audio::eal_worker::set_vercidium_listener_bounces(n);
+    Ok(())
+}),
+CvarDef::new("s_steamAudioNeutralComparison", "0", "0|1", "Disable artistic test-box wet boost and explosion low-frequency reinforcement for acoustic A/B.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(jka_audio::audio::steam_room::neutral_comparison()), |_app, value| {
+    let CvarValue::Bool(enabled) = value else { unreachable!() };
+    jka_audio::audio::steam_room::set_neutral_comparison(enabled);
+    Ok(())
+}),
+CvarDef::new("s_vercidiumWallLoss", "0", "0..1", "Vercidium 3D test, session only: how much energy each wall surface takes from a ray going through it (low frequencies; highs at least as much). 0 keeps the SDK defaults (concrete 0.10 low, 0.25 high). 1 makes walls block completely: if a sound is still loud then, it reaches you round or over the walls, not through them. Shown in s_positionalAudioDebug's panel.", CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Float(jka_audio::eal_worker::vercidium_wall_loss()), |_app, value| {
+    let CvarValue::Float(loss) = value else { unreachable!() };
+    jka_audio::eal_worker::set_vercidium_wall_loss(loss);
+    Ok(())
+}),
+CvarDef::new("s_vercidiumPermeationCap", "0", "0..4", "Vercidium 3D test, session only. 0 follows Obstruction strength. Higher values require a larger share of the listener's permeation ray energy for full volume.", CvarType::Float { min: 0.0, max: 4.0 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Float(jka_audio::eal_worker::vercidium_permeation_cap()), |_app, value| {
+    let CvarValue::Float(cap) = value else { unreachable!() };
+    jka_audio::eal_worker::set_vercidium_permeation_cap(cap);
+    Ok(())
+}),
+CvarDef::new("cg_remoteSmoothStats", "0", "0|1", "Write 1 to print an immediate remote visual history/jitter/underrun report (modes 2-5), or the native mode-0/1 status, to the in-game console. Read-back remains 0 (one-shot command cvar).", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(false), |app, value| {
     let CvarValue::Bool(print) = value else { unreachable!() };
     if print {
         if let Some(session) = app.game_session.as_ref() {

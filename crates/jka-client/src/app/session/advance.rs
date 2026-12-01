@@ -302,7 +302,7 @@ impl GameSession {
         // start at cg.time.
         self.weapon_fx.begin_frame(target_server_time);
         self.presented_entities = self.client_game.present_entities_at_with_smoothing(
-            presentation_time_ms, self.live && crate::cgame::remote_smoothing::mode() == 5)?;
+            presentation_time_ms, crate::cgame::remote_smoothing::mode() == 1)?;
         // Studio "Hide other players": drop other clients before any
         // presentation, so their bodies, sabers, shadows and sounds all go.
         if let Some(keep) = self.studio_visible_players.as_ref() {
@@ -337,6 +337,33 @@ impl GameSession {
             if !prediction.hidden_entities.is_empty() {
                 self.presented_entities.retain(|e| !prediction.hidden_entities.contains(&e.number));
             }
+            // TaystJK CG_AddPacketEntities: "add the vehicle I'm riding first",
+            // converted from cg.predictedVehicleState.
+            if let Some(vehicle) = &prediction.vehicle {
+                self.client_game.present_predicted_vehicle(
+                    &mut self.presented_entities, &prediction.display, vehicle,
+                );
+            }
+            // trap->FX_PlayEffectID / trap->S_StartSound from predicted
+            // vehicle Pmove (PM_VehicleImpact iImpactFX, FighterNPC soundHyper).
+            if !self.seeking_demo {
+                for event in &prediction.vehicle_events {
+                    match event {
+                        crate::net::PredictedVehicleEvent::Effect { name, origin, dir } => {
+                            self.weapon_fx.play_predicted_effect(name, *origin, *dir);
+                        }
+                        crate::net::PredictedVehicleEvent::Sound { name, entity, channel, origin } => {
+                            let Some(sound) = self.sound_presenter.as_mut() else { continue };
+                            let Ok(entity) = u16::try_from(*entity) else { continue };
+                            let position = origin.or_else(|| prediction.vehicle.as_ref()
+                                .filter(|vehicle| vehicle.field_i32("clientNum") == Some(i32::from(entity)))
+                                .and_then(|vehicle| vehicle.field_vec3("origin")))
+                                .unwrap_or([0.0; 3]);
+                            sound.play_entity_sound(name, entity, *channel, position, origin.is_some());
+                        }
+                    }
+                }
+            }
             // Only recorded commands commit predictable events or other discrete state.
             // Unsent render Pmove can never dispatch one-shot audio/effects.
             let now = &prediction.committed;
@@ -363,8 +390,8 @@ impl GameSession {
         // Prediction/pmove has already consumed the authoritative entity slice.
         // Only now replace REMOTE visual poses, so collision traces, prediction,
         // usercmds, and gameplay events never inherit an artificial buffer delay.
-        // Demos and the unmodified legacy mode 0 take no additional path.
-        if self.live && matches!(crate::cgame::remote_smoothing::mode(), 1..=4) {
+        // Demos and native modes 0/1 take no history-sampling path.
+        if self.live && matches!(crate::cgame::remote_smoothing::mode(), 2..=5) {
             let now = Instant::now();
             self.remote_smoothing.prime(
                 self.current_snapshot.as_ref(), self.next_snapshot.as_ref(),
@@ -373,7 +400,7 @@ impl GameSession {
             self.remote_smoothing.apply(presentation_time_ms, now, &mut self.presented_entities);
             self.remote_smoothing.report_if_enabled(now);
         }
-        if self.live && crate::cgame::remote_smoothing::mode() == 5 {
+        if self.live && crate::cgame::remote_smoothing::mode() <= 1 {
             self.remote_smoothing.report_if_enabled(Instant::now());
         }
         let sample = self

@@ -1,6 +1,6 @@
 //! Hud layout.
 use crate::ui::{
-    movement_keys_origin, perf_panel_rect, surface_inspector_frame, CullDebugMode,
+    movement_keys_origin, perf_column_rect, surface_inspector_frame, CullDebugMode,
     MovementKeysSettings, PerfStats, UiSnapshot, UiVertex, VideoSettings, CHATBOX_CUTOFF,
 };
 
@@ -565,7 +565,7 @@ impl HudRectContext {
             speedometer: race.speedometer,
             strafe_helper,
             enemy_info: false,
-            corner_rows: u8::from(video.draw_fps != 0) + u8::from(draw_timer),
+            corner_rows: u8::from(crate::performance::overlay::corner(video.draw_fps) != 0) + u8::from(draw_timer),
         }
     }
 
@@ -606,6 +606,8 @@ impl HudRectContext {
 /// Shared portrait geometry for the native shader, text stack and HUD editor.
 pub(crate) fn enemy_info_icon_rect(draw_fps: u8, draw_timer: bool, w: u32, h: u32) -> HudRect {
     let sy = h as f32 / 480.0;
+    // `draw_fps` is the cg_drawFPS mask; only what sits in the corner counts.
+    let draw_fps = crate::performance::overlay::corner(draw_fps);
     // DinJK's FPS/timer are screen-pixel text. Keep TaystJK's visible gap
     // (8 virtual units) below them, rather than reserving full legacy rows.
     let bottom = if draw_timer {
@@ -655,15 +657,12 @@ pub(crate) fn hud_stock_rect(
                 height: rows * tile,
             }
         }
-        HudElementId::Fps if ctx.draw_fps >= 2 => {
-            let (x, y, width, height) =
-                perf_panel_rect(w, h, ctx.gpu_enabled, ctx.cull_debug, ctx.thread_count);
-            HudRect {
-                x,
-                y,
-                width,
-                height,
-            }
+        HudElementId::Fps if crate::performance::overlay::corner(ctx.draw_fps) == 2 => {
+            let [x, y, width, height] = perf_column_rect(w, h, crate::ui::ColumnInputs {
+                flags: ctx.draw_fps, gpu: ctx.gpu_enabled,
+                cull: ctx.cull_debug, threads: ctx.thread_count,
+            });
+            HudRect { x, y, width, height }
         }
         HudElementId::Fps => {
             // Stable editor bounds; the live text is right-aligned within them.
@@ -693,7 +692,8 @@ pub(crate) fn hud_stock_rect(
                 // The centred 2-box and duel layouts are symmetric about x=320.
                 virtual_rect(265.0, 8.0, 110.0, 30.0)
             } else {
-                let rows = (ctx.draw_fps != 0) as u8 as f32 + ctx.draw_timer as u8 as f32;
+                let rows = (crate::performance::overlay::corner(ctx.draw_fps) != 0) as u8 as f32
+                    + ctx.draw_timer as u8 as f32;
                 // The upper-right stack uses square HUD glyphs, not a stretched
                 // full-screen width. This is the selectable label's typical width.
                 let width = 150.0 * sy;

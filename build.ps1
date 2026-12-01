@@ -7,11 +7,12 @@ param(
     [switch]$Faster,
     [switch]$NoDlss,
     [switch]$CacheAudit,
-    # Copy ONLY DinurdoJK.exe (plus DinurdoJK.pdb when the build produced one) to
-    # this folder instead of staging the game in target\release (no DLLs,
-    # licenses, base\ or .mode file). Created if missing; relative paths resolve
-    # against the current directory.
-    [Alias('OutDir')][string]$Output
+    # Stage DinurdoJK.exe, its available PDB and the optional local Vercidium
+    # DLL in this folder. Created if missing; relative paths resolve against
+    # the current directory.
+    [Alias('OutDir')][string]$Output,
+    # Stage the separate, local-only Vercidium SDK viewer alongside the production DLL.
+    [switch]$VercidiumViewer
 )
 $ErrorActionPreference = 'Stop'
 $dlssEnabled = -not $NoDlss
@@ -92,7 +93,7 @@ if ($toolchainBin -and (Test-Path -LiteralPath (Join-Path $toolchainBin 'rustc.e
 # DLSS_SDK (NVIDIA DLSS SDK 310.9.1), VULKAN_SDK and libclang.
 # -NoDlss    Omit DLSS support and its SDK requirements.
 # Toggling DLSS changes Cargo's feature fingerprint and retains another cache.
-# -Output copies no DLLs; keep nvngx_dlss.dll in DinurdoJK/dependencies/.
+# Keep nvngx_dlss.dll in DinurdoJK/dependencies/ when building with -Output.
 if ($Fast -and $Faster) { throw 'Choose -Fast or -Faster, not both.' }
 if (($Fast -or $Faster) -and $Configuration -eq 'Debug') {
     throw 'For -Fast or -Faster, omit -Configuration Debug.'
@@ -130,6 +131,15 @@ if ($Output) {
 }
 $executable = Join-Path $runtimeDirectory 'DinurdoJK.exe'
 $previousExecutable = "$executable.prev"
+if ($VercidiumViewer) {
+    $vercidiumDevSdk = Join-Path (Split-Path -Parent $PSScriptRoot) 'vericidium audio\3d\native\dev\windows'
+    $vercidiumDevFiles = 'vaudionative.dll', 'vaudio-debug-window.exe', 'glfw3.dll'
+    foreach ($file in $vercidiumDevFiles) {
+        if (-not (Test-Path -LiteralPath (Join-Path $vercidiumDevSdk $file) -PathType Leaf)) {
+            throw "-VercidiumViewer needs $file in '$vercidiumDevSdk'."
+        }
+    }
+}
 
 # Near-zero-overhead disk snapshot: list only immediate files in the active
 # profile root (not deps/build/incremental); query volume free space via Windows.
@@ -380,12 +390,25 @@ try {
     }
     # Pruning runs at the very end (finally block), after the exe is copied.
     $buildSucceeded = $true
+    $vercidiumDll = Join-Path (Split-Path -Parent $PSScriptRoot) 'vericidium audio\3d\native\production\windows\vaudionative.dll'
+    if (Test-Path -LiteralPath $vercidiumDll -PathType Leaf) {
+        $vercidiumDependencies = Join-Path $runtimeDirectory 'DinurdoJK\dependencies'
+        New-Item -ItemType Directory -Force -Path $vercidiumDependencies | Out-Null
+        Sync-IfDifferent -Source $vercidiumDll -Destination (Join-Path $vercidiumDependencies 'vaudionative.dll')
+    }
+    if ($VercidiumViewer) {
+        $viewerDirectory = Join-Path $runtimeDirectory 'DinurdoJK\dependencies\vercidium-dev'
+        New-Item -ItemType Directory -Force -Path $viewerDirectory | Out-Null
+        foreach ($file in $vercidiumDevFiles) {
+            Sync-IfDifferent -Source (Join-Path $vercidiumDevSdk $file) -Destination (Join-Path $viewerDirectory $file)
+        }
+    }
     if (-not $buildsInPlace) {
         New-Item -ItemType Directory -Force -Path $runtimeDirectory | Out-Null
         $builtExecutable = Join-Path $buildDirectory 'DinurdoJK.exe'
         $unchanged = (Test-Path -LiteralPath $executable) -and
             (Get-FileHash -LiteralPath $builtExecutable).Hash -eq (Get-FileHash -LiteralPath $executable).Hash
-        # -Output: exe only. Overwrite in place; set the old one aside (.prev)
+        # Overwrite in place; set the old executable aside (.prev)
         # only if a running game holds it open.
         if (-not $unchanged) {
             try {

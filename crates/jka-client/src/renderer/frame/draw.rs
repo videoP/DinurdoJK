@@ -263,6 +263,22 @@ impl Renderer {
             prepare_laps.lap("static sun lightmaps sync");
             self.sync_baked_sun_lightmap_cache();
             prepare_laps.lap("baked-sun lightmap cache sync");
+            if self.grass_enabled {
+                let use_composed = self.sun_override && !self.fully_realtime_world();
+                if let Some(world) = &mut self.world {
+                    let revision = if use_composed {
+                        world.baked_sun_cache.as_ref().and_then(|cache| cache.grass_revision())
+                    } else {
+                        None
+                    };
+                    if let Some(grass) = &mut world.grass {
+                        let lightmaps = &world.lightmaps[..world.baked_sun_lightmap_count];
+                        grass.sync_relight(&self.device, &self.queue, revision, |page| {
+                            lightmaps.get(page as usize).map(|image| &image.view)
+                        });
+                    }
+                }
+            }
         }
 
         if self.baked_brightness.busy {
@@ -336,6 +352,9 @@ impl Renderer {
             && self.planar_reflection_debug_mode == PlanarReflectionDebugMode::Off;
         if sky_box_allowed {
             self.ensure_sky_box_pipelines(enhanced_world_shader);
+            if self.planar_reflection.active && self.ocean_enabled && self.ocean_settings.backend == 3 {
+                self.ensure_planar_sky_box_pipelines(enhanced_world_shader);
+            }
         }
         let ocean_target = (render_width, render_height, self.msaa_samples, self.scene_format());
         let ocean_sky_faces = self.world.as_ref().and_then(|world| world.primary_skybox.and_then(|indices| {
@@ -615,6 +634,8 @@ impl Renderer {
         // forces neither the post path nor linear depth.
         let ninja_lava_steam_active = self.prepare_ninja_lava_steam(ninja_lava_wanted, camera.position,
             camera.view_projection(render_width, render_height), area_mask);
+        let ninja_lava_haze_active = self.prepare_ninja_lava_haze(ninja_lava_wanted, camera.position,
+            camera.view_projection(render_width, render_height), area_mask);
         let ninja_fire_active = self.ninja_fire.wants_frame() && self.world.is_some()
             && !collision_world_only && !competitive_no_world;
         let ninja_fire_volume_active = ninja_fire_active && self.ninja_fire.volume_wanted();
@@ -625,7 +646,7 @@ impl Renderer {
             self.ninja_fire.hvol_cluster_lights = hvol_cluster_lights;
             self.update_lighting_settings();
         }
-        if ninja_fog_active || ninja_snow_dust_active || ninja_fire_volume_active || ninja_lava_steam_active {
+        if ninja_fog_active || ninja_snow_dust_active || ninja_fire_volume_active || ninja_lava_steam_active || ninja_lava_haze_active {
             plan.use_post = true;
             plan.lut_post = false;
             plan.gamma_only_post = false;
@@ -1374,7 +1395,7 @@ impl Renderer {
             // Do this before patch and AUTO4 cache updates so any newly written
             // mutable index ranges are classified when installed, not per frame.
             if collision_world_only && crate::renderer::shitter_texture_enabled()
-                && world.shitter_slope_cache.is_none()
+                && !world.shitter_prepared && world.shitter_slope_cache.is_none()
             {
                 world.shitter_slope_cache = Some(
                     crate::renderer::collision_world::ShitterSlopeCache::for_world(world),
@@ -1475,7 +1496,16 @@ impl Renderer {
                         {
                             continue;
                         }
-                        if textured_ready {
+                        if world.shitter_prepared {
+                            // Map prep already grouped every face under the gray
+                            // or orange stand-in: one range per AUTO recipe.
+                            let first = batch.indexed_range.start;
+                            let count = batch.indexed_range.end - first;
+                            let gray = textured_ready && batch.source.shitter_grid == 2;
+                            crate::renderer::collision_world::push_shitter_draw(
+                                if gray { &mut gray_draws } else { &mut draws }, first, count,
+                            );
+                        } else if textured_ready {
                             world.shitter_slope_cache.as_ref().expect("ShitteR classification built")
                                 .append_draws(batch.indexed_range.start,
                                     batch.indexed_range.end - batch.indexed_range.start,
@@ -3305,6 +3335,20 @@ impl Renderer {
                         bytemuck::cast_slice(&mask_vertices));
                 }
             }
+            // Lake captures draw the map's sky box at infinity first, as the
+            // main view does: the BSP sky brushes alone leave every reflected
+            // ray that misses them (all sky-extended water outside the map)
+            // on the blurred env fallback. The outer box stage in the PVS
+            // carries the faces; BSP sky and cloud stages still draw on top.
+            let planar_sky_box_batch = self.planar_sky_box_pipelines.as_ref()
+                .filter(|_| sky_box_allowed && !planar_binding_test && self.ocean_settings.backend == 3)
+                .and_then(|_| {
+                    let active = active_batch_selection(world, self.pvs_mode);
+                    active.indices.iter().map(|&index| &active.batches[index]).find(|batch| {
+                        batch.source.pipeline.class == DrawClass::Sky && batch.source.pipeline.sky_outer
+                            && batch.source.pipeline.blend == BlendMode::Opaque
+                    })
+                });
             let mut reflection_packed = 0_u32;
             for (slot, reflection_view) in planar_views.iter().enumerate() {
                 let Some(reflection_view) = reflection_view else {
@@ -3349,7 +3393,8 @@ impl Renderer {
                 // Blue Water's dome is composited over the main view only, so this
                 // view would mirror the map's authored sky. A lake's view leaves its
                 // sky empty instead (alpha -1 on the float capture target) and the lake
-                // fills it from its own Blue Water sky.
+                // fills it from its own Blue Water sky. Authored sky is still drawn;
+                // only texels it never reaches fall back (clear colour below).
                 let lake_sky = reflection_view.kind == PlanarReflectorKind::Ocean
                     && self.ocean_settings.backend == 3
                     && self.sky_backend == 1 && self.fast_sky == 0 && self.blue_water_sky.is_some();
@@ -3466,7 +3511,14 @@ impl Renderer {
                                 }
                             } else if self.fast_sky != 0 {
                                 self.fast_sky_clear()
-                            } else if lake_sky {
+                            } else if reflection_view.kind == PlanarReflectorKind::Ocean
+                                && self.ocean_settings.backend == 3
+                            {
+                                // Every unwritten lake texel takes the lake's own sky
+                                // (alpha -1), not only under the Blue Water sky. Authored
+                                // sky is drawn only on the map's sky brushes, so reflected
+                                // rays off sky-extended water outside the map miss it and
+                                // would otherwise keep the fog clear colour.
                                 wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: -1.0 }
                             } else {
                                 self.weather.fog.clear_color()
@@ -3554,6 +3606,19 @@ impl Renderer {
                 pass.set_vertex_buffer(1, world.legacy_dlight_surface_id_buffer.slice(..));
                 if capture_api_calls { info.perf_encode_calls.set_index_buffer = info.perf_encode_calls.set_index_buffer.saturating_add(1); }
                 pass.set_index_buffer(world.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                if let (Some(sky), Some((_, faces))) = (
+                    planar_sky_box_batch.filter(|_| reflection_view.kind == PlanarReflectorKind::Ocean),
+                    self.planar_sky_box_pipelines.as_ref(),
+                ) {
+                    if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
+                    pass.set_bind_group(1, &sky.bind_group, &[]);
+                    for face in faces {
+                        if capture_api_calls { info.perf_encode_calls.set_pipeline = info.perf_encode_calls.set_pipeline.saturating_add(1); }
+                        pass.set_pipeline(face);
+                        if capture_api_calls { info.perf_encode_calls.draw = info.perf_encode_calls.draw.saturating_add(1); }
+                        pass.draw(0..6, 0..1);
+                    }
+                }
                 let mut current_pipeline = None;
                 // Movers are grouped per draw state exactly like the main pass.
                 let inline_grouping =
@@ -4177,7 +4242,9 @@ impl Renderer {
                             None => [Some([0; crate::ocean::OCEAN_PRUNE_TILE_AXIS]); crate::ocean::OCEAN_MAX_SURFACES],
                         }
                     };
-                    let sky_faces = world.primary_skybox.and_then(|indices| {
+                    let sky_faces = crate::renderer::visibility::pvs::water_skybox(
+                        world, self.pvs_mode, area_mask,
+                    ).and_then(|indices| {
                         let views: Option<Vec<_>> = indices.iter().map(|&index| world.textures.get(index).map(|image| &image.view)).collect();
                         views.and_then(|views| views.try_into().ok())
                     });
@@ -8592,15 +8659,8 @@ impl Renderer {
                 - info.perf_scene_before_world_ms).max(0.0);
         }
         let perf_scene_after_world_started = perf_timing.then(Instant::now);
-        // The HDR/offscreen fallback normally encodes and decodes every
-        // framebuffer pixel just to blend a few legacy shells. For geometry
-        // with trustworthy CPU world positions, limit BOTH transfer draws to
-        // the conservatively projected bounds. An uncertain bound (GPU
-        // skinning, foliage deformation, camera-plane crossing, etc.) keeps
-        // the original full-frame path. MSAA remains full-frame because its
-        // attachment resolve is not scissor-limited.
-        // Bound the fallback transfer (and the scene alias's MSAA resolve) to
-        // the projected legacy surfaces, including MSAA and GPU-skinned Ghoul2.
+        // Bound the legacy transfers and final MSAA resolve to the projected
+        // legacy surfaces when their screen bounds can be determined safely.
         let scene_alias_msaa = self.dynamic_model_renderer.legacy_scene_alias
             && self.dynamic_model_renderer.legacy_blend_mode == 4 && self.msaa_samples > 1;
         let legacy_transfer_bound = if scene_alias_msaa {
@@ -8624,12 +8684,12 @@ impl Renderer {
                     crate::renderer::models::legacy_blend::describe_eligible_surfaces(dynamic_models);
             }
         }
-        if scene_alias_msaa && legacy_transfer_rect.is_some()
+        if self.msaa_samples > 1 && legacy_transfer_rect.is_some()
             && self.dynamic_model_renderer.legacy_blend_active()
         {
-            // The scene-alias gate requires this to equal the scene format.
-            let format = self.dynamic_model_renderer.fx_sprite_surface_format;
-            self.dynamic_model_renderer.ensure_legacy_scene_resolve(&self.device, format, self.msaa_samples);
+            self.dynamic_model_renderer.ensure_legacy_scene_resolve(
+                &self.device, flare_scene_format, self.msaa_samples,
+            );
         }
         self.dynamic_model_renderer.composite_legacy_blend(&self.device,&mut encoder,
             scene_output,self.targets.msaa_view.as_ref(),&self.targets.depth_view,&self.camera_bind_group,
@@ -8741,6 +8801,15 @@ impl Renderer {
                 &self.targets.scene_view,
                 &self.targets.linear_depth_view,
                 self.world.as_ref().and_then(|world| world.froxel_bind_group.as_ref()),
+            );
+        }
+        if ninja_lava_active && ninja_lava_haze_active && plan.use_post {
+            Self::encode_ninja_lava_haze(
+                &mut self.ninja_fire, &self.ninja_lava, &self.device, &self.queue, &mut encoder,
+                &self.targets.scene_view, &self.targets._scene_texture,
+                &self.targets.linear_depth_view, [render_width, render_height],
+                if dlss_resolved_this_frame { unjittered_view_proj } else { view_proj },
+                camera.position, self.ninja_lava.time(),
             );
         }
         if ninja_lava_steam_active && plan.use_post {
@@ -9463,7 +9532,7 @@ impl Renderer {
             || self.ui_vertex_count != 0 || self.ui_dynamic_vertex_count != 0
             || self.ui_transient_vertex_count != 0;
         let native_ui_main_drawn = native_ui_in_main && (has_native_2d_batches
-            || (self.frame_time_graph.draw_ready() && !self.egui_active)
+            || self.frame_time_graph.draw_ready(self.egui_active)
             || tile_cost_overlay_ready);
         let perf_native_ui_started = (perf_timing && native_ui_main_drawn).then(Instant::now);
         if native_ui_in_main
@@ -9471,7 +9540,7 @@ impl Renderer {
                 || self.ui_vertex_count != 0
                 || self.ui_dynamic_vertex_count != 0
                 || self.ui_transient_vertex_count != 0
-                || (self.frame_time_graph.draw_ready() && !self.egui_active)
+                || self.frame_time_graph.draw_ready(self.egui_active)
                 || tile_cost_overlay_ready)
         {
             self.gpu_profiler
@@ -9545,9 +9614,7 @@ impl Renderer {
                 },
                 self.hud_shader_gpu.as_ref(),
             );
-            if !self.egui_active {
-                self.frame_time_graph.draw(&mut pass, ui_pipeline, ui_group);
-            }
+            self.frame_time_graph.draw(&mut pass, ui_pipeline, ui_group, self.egui_active);
             if tile_cost_overlay_ready {
                 if let Some(overlay) = self.tile_cost_overlay.as_ref() {
                     overlay.draw(&mut pass, ui_pipeline, ui_group);
@@ -9876,13 +9943,15 @@ impl Renderer {
                 || scene_snapshot_requested
                 || stream_deferred
                 || self.crt_scope == ui::CrtScope::Scene);
-        let native_ui_late_drawn = late_native_ui && (self.studio_world_viewport.is_none()
-            || self.ui_state.mode == ui::OverlayMode::Console) && has_native_2d_batches;
-        if late_native_ui && (self.studio_world_viewport.is_none()
-            || self.ui_state.mode == ui::OverlayMode::Console) {
-            // Editor chrome owns this window. A recorded demo's native HUD,
-            // crosshair and scoreboard must not paint over the Studio panels.
-            // The developer console remains usable while editing.
+        // Editor chrome owns this window. A recorded demo's native HUD,
+        // crosshair and scoreboard must not paint over the Studio panels.
+        // The developer console and the native Studio graphics page (the
+        // Setup card drawn over the workspace) remain usable while editing.
+        let studio_native_ui = self.studio_world_viewport.is_none()
+            || self.ui_state.mode == ui::OverlayMode::Console
+            || self.ui_state.settings_page.is_some();
+        let native_ui_late_drawn = late_native_ui && studio_native_ui && has_native_2d_batches;
+        if late_native_ui && studio_native_ui {
             let perf_ui_call_started = perf_timing.then(Instant::now);
             self.submit_ui_overlay(ui_composite_target, native_ui_late_encoded_view);
             if let Some(started) = perf_ui_call_started {

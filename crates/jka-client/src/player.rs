@@ -27,6 +27,8 @@ pub struct MouseInputSettings {
     pub sensitivity: f32,
     pub yaw: f32,
     pub pitch: f32,
+    /// `m_pitchVeh`: used instead of `m_pitch` with fighter controls.
+    pub pitch_veh: f32,
     pub accel: f32,
 }
 
@@ -36,6 +38,7 @@ impl Default for MouseInputSettings {
             sensitivity: 5.0,
             yaw: 0.022,
             pitch: 0.022,
+            pitch_veh: 0.022,
             accel: 0.0,
         }
     }
@@ -811,6 +814,7 @@ mod tests {
             sensitivity: 5.0,
             yaw: 0.022,
             pitch: 0.022,
+            pitch_veh: 0.022,
             accel: 0.5,
         };
         let (mx, my) = settings.scale_delta((3.0, 4.0), Duration::from_millis(10));

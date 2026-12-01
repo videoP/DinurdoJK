@@ -379,7 +379,7 @@ impl App {
     /// Every installed Fortnite emote is searchable, not just favorites or
     /// the current radial category. Keep only lightweight labels/IDs per hit.
     fn emote_radial_search_hits(&mut self) -> std::sync::Arc<Vec<SearchHit>> {
-        let Ok(catalog) = crate::emotes::catalog(&self.base) else {
+        let Ok(catalog) = crate::emotes::catalog(&self.base, self.game.as_deref()) else {
             self.emote_radial_search.cached_catalog_ptr = 0;
             return std::sync::Arc::new(Vec::new());
         };
@@ -588,7 +588,7 @@ impl App {
 
     fn radial_library_entries(&self, category: EmoteCategory) -> Vec<Entry> {
         if category == EmoteCategory::Library {
-            let counts = crate::emotes::catalog(&self.base).ok().map(|catalog| {
+            let counts = crate::emotes::catalog(&self.base, self.game.as_deref()).ok().map(|catalog| {
                 let mut counts = std::collections::HashMap::<String, usize>::new();
                 for emote in catalog.iter() {
                     *counts.entry(self.emote_wheel.category_for(emote)).or_default() += 1;
@@ -617,7 +617,7 @@ impl App {
         let Some(selected_category) = self.emote_wheel.categories.get(category_index) else {
             return library_entries(Err("CATEGORY UNAVAILABLE"));
         };
-        let Ok(catalog) = crate::emotes::catalog(&self.base) else {
+        let Ok(catalog) = crate::emotes::catalog(&self.base, self.game.as_deref()) else {
             return library_entries(Err("EMOTE LIBRARY LOADING OR UNAVAILABLE"));
         };
         // Keep source references instead of cloning every animation/prop/pose

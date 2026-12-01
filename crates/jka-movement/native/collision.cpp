@@ -457,12 +457,14 @@ struct jka_solid_triangle {
     int shader;        /* clip-map shader index after caulk inheritance, -1 for curves */
     int surface;       /* BSP surface index of a curve, -1 for brush sides */
     int surface_flags;
+    int brush;         /* clip-map brush index of a brush side, -1 for curves */
 };
 
 struct ExportSink {
     jka_solid_triangle *out;
     int capacity;
     int count;
+    int brush; /* brush being exported, -1 outside export_brush */
 };
 
 static void export_emit(ExportSink &sink, const vec3_t a, const vec3_t b, const vec3_t c,
@@ -470,7 +472,7 @@ static void export_emit(ExportSink &sink, const vec3_t a, const vec3_t b, const 
     if (sink.out && sink.count < sink.capacity) {
         jka_solid_triangle &t = sink.out[sink.count];
         VectorCopy(a, t.points); VectorCopy(b, t.points + 3); VectorCopy(c, t.points + 6);
-        t.shader = shader; t.surface = surface; t.surface_flags = surface_flags;
+        t.shader = shader; t.surface = surface; t.surface_flags = surface_flags; t.brush = sink.brush;
     }
     sink.count++;
 }
@@ -535,6 +537,7 @@ static int export_drawn_shader(const cbrush_t *b) {
  * what it is made of it is one thing, so hidden sides take the shader of the
  * first drawn side. A brush with no drawn side keeps its own shaders. */
 static void export_brush(const cbrush_t *b, ExportSink &sink) {
+    sink.brush = static_cast<int>(b - cmg.brushes);
     int drawn = -1;
     bool looked = false;
     for (int i = 0; i < b->numsides; i++) {
@@ -548,6 +551,7 @@ static void export_brush(const cbrush_t *b, ExportSink &sink) {
         export_winding(w, b->sides[i].plane->normal, shader, -1, cmg.shaders[shader].surfaceFlags, &sink);
         FreeWinding(w);
     }
+    sink.brush = -1;
 }
 
 /* A curve's collision facets: a surface plane each, cut by its border planes. */
@@ -584,7 +588,7 @@ extern "C" int jka_world_export_solid_triangles(void *handle, jka_solid_triangle
     if (!world) return -1;
     activate_world(world);
     try {
-        ExportSink sink{out, capacity, 0};
+        ExportSink sink{out, capacity, 0, -1};
         if (cmg.numBrushes <= 0 || cmg.numSubModels <= 0) return 0;
         /* What belongs to a brush model other than the world (doors, lifts). */
         std::vector<unsigned char> moving(static_cast<size_t>(cmg.numBrushes + cmg.numSurfaces) + 1, 0);
@@ -621,7 +625,7 @@ extern "C" int jka_world_export_model_triangles(void *handle, int model, jka_sol
     if (!world) return -1;
     activate_world(world);
     try {
-        ExportSink sink{out, capacity, 0};
+        ExportSink sink{out, capacity, 0, -1};
         if (model <= 0 || model >= cmg.numSubModels) return 0;
         const cLeaf_t *leaf = &cmg.cmodels[model].leaf;
         for (int k = 0; k < leaf->numLeafBrushes; k++) {

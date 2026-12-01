@@ -1344,7 +1344,7 @@ impl App {
                 Ok(emote)=>Some(emote),Err(error)=>{self.render_studio.status=error;return;}
             }
         } else if let Some(id)=asset.emote_id.as_deref() {
-            match crate::emotes::catalog(&self.base) {
+            match crate::emotes::catalog(&self.base, self.game.as_deref()) {
                 Ok(catalog) => {
                     let found=catalog.iter().flat_map(|root|
                         std::iter::once(root).chain(root.variants.iter()))
@@ -1487,7 +1487,7 @@ impl App {
                     }
                     Some(clip.emote()?)
                 } else if let Some(id) = c.emote_id.as_deref() {
-                    let catalog = crate::emotes::catalog(&self.base).map_err(|e| e.to_string())?;
+                    let catalog = crate::emotes::catalog(&self.base, self.game.as_deref()).map_err(|e| e.to_string())?;
                     let variant = catalog.iter().flat_map(|root|
                         std::iter::once(root).chain(root.variants.iter()))
                         .find(|candidate| candidate.id == id)

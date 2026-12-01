@@ -264,7 +264,7 @@ impl App {
         Ok(collision)
     }
 
-    fn rebuild_river(&mut self, id: Id) {
+    pub(in crate::app) fn rebuild_river(&mut self, id: Id) {
         let key = format!("{:?}", self.initial_source);
         if self.river_collision.as_ref().is_none_or(|(k, _)| *k != key) {
             return;

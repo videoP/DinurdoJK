@@ -451,6 +451,9 @@ impl App {
             return;
         }
         if self.overlay == OverlayMode::Video {
+            if self.hold_setup_exit(super::settings_page::SetupExit::FrontendBack) {
+                return;
+            }
             self.frontend_page = FrontendPage::Main;
             self.set_overlay(OverlayMode::Game);
             return;
@@ -482,7 +485,7 @@ impl App {
             FrontendPage::ServerBrowser | FrontendPage::SoloGame | FrontendPage::PlayDemo => {
                 FrontendPage::Play
             }
-            FrontendPage::AssetViewer | FrontendPage::Pk3Manager | FrontendPage::MapViewer | FrontendPage::RenderStudio => FrontendPage::DeveloperTools,
+            FrontendPage::AssetViewer | FrontendPage::MapViewer | FrontendPage::RenderStudio => FrontendPage::DeveloperTools,
         };
         self.egui_repaint_requested = true;
         self.publish_ui();

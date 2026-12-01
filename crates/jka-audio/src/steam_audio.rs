@@ -65,6 +65,7 @@ pub type SteamAudioBakeProgress = Arc<dyn Fn(f32) + Send + Sync + 'static>;
 
 #[derive(Debug, Clone)]
 pub struct SteamAudioBakeCacheInfo {
+    authored: Option<Arc<crate::eal::EalMap>>,
     pub directory: PathBuf,
     pub map_name: String,
     pub map_hash: u64,
@@ -79,6 +80,7 @@ pub struct SteamAudioBakeRequest {
 
 #[derive(Debug, Clone)]
 pub struct SteamAudioBakeData {
+    pub guided_probe_count: usize,
     pub scene_bytes: Arc<[u8]>,
     pub probe_batch_bytes: Arc<[u8]>,
     pub probe_count: usize,
@@ -111,6 +113,7 @@ pub fn cache_info(
 ) -> SteamAudioBakeCacheInfo {
     let safe_name = sanitize_map_name(map_name);
     SteamAudioBakeCacheInfo {
+        authored: None,
         directory: jka_assets::pk3::dinurdojk_cache_directory(root)
             .join("steam-audio")
             .join(format!(
@@ -118,6 +121,23 @@ pub fn cache_info(
             )),
         map_name: map_name.to_owned(),
         map_hash,
+    }
+}
+
+impl SteamAudioBakeCacheInfo {
+    /// Authored probe placement must never overwrite the BSP-only bake.
+    pub fn with_eal(mut self, map: Arc<crate::eal::EalMap>) -> Self {
+        if !map.has_guide_points() {
+            return self;
+        }
+        let hash = map.raw_data().iter().fold(0xcbf29ce484222325u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+        });
+        let directory_name = self.directory.file_name().unwrap_or_default().to_string_lossy();
+        let suffix = format!("{directory_name}-eal-{hash:016x}-g1");
+        self.directory.set_file_name(suffix);
+        self.authored = Some(map);
+        self
     }
 }
 
@@ -146,7 +166,7 @@ pub fn load_cached_bake(
 }
 
 pub fn load_or_bake(
-    mesh: &AcousticMesh,
+    mesh: &Arc<AcousticMesh>,
     cache: &SteamAudioBakeCacheInfo,
     num_threads: usize,
     progress: Option<SteamAudioBakeProgress>,
@@ -177,6 +197,7 @@ pub fn load_or_bake(
     let threads = num_threads.clamp(1, half_cores) as u32;
     let started = Instant::now();
     let cancel_generation = BAKE_CANCEL_GENERATION.load(Ordering::Acquire);
+    let cancelled = || BAKE_CANCEL_GENERATION.load(Ordering::Acquire) != cancel_generation;
     let context = Context::default();
     let scene = build_scene_from_acoustic_mesh(&context, mesh)?;
     let vertices = mesh
@@ -214,13 +235,13 @@ pub fn load_or_bake(
         );
         spacing *= PROBE_SPACING_GROWTH;
     };
-    let probe_count = probe_array.num_probes();
+    let floor_count = probe_array.num_probes();
     // A simulator given a batch of fewer than two probes crashes on lookup
     // (SimulationManager::lookupBakedReflections has no tree to ask).
-    if probe_count < 2 {
-        return Err(format!("Steam Audio generated {probe_count} floor probes for this BSP; no paths"));
+    if floor_count < 2 {
+        return Err(format!("Steam Audio generated {floor_count} floor probes for this BSP; no paths"));
     }
-    let probe_points: Arc<[[f32; 3]]> = probe_array
+    let mut probe_points: Vec<[f32; 3]> = probe_array
         .probes()
         .map(|sphere| steam_to_jka_point(sphere.center))
         .collect();
@@ -228,12 +249,26 @@ pub fn load_or_bake(
     let mut probe_batch = ProbeBatch::try_new(&context)
         .map_err(|error| format!("could not create Steam Audio probe batch: {error}"))?;
     probe_batch.add_probe_array(&probe_array);
+    let guided = cache.authored.as_ref().map_or_else(Vec::new, |map| {
+        crate::audio::steam_eal::bake_points(
+            mesh, map, &probe_points, spacing, (MAX_PROBES - floor_count).min(128), &cancelled,
+        )
+    });
+    if cancelled() {
+        return Err(format!("{}: Steam Audio bake superseded", cache.map_name));
+    }
+    let guided_probe_count = guided.len();
+    for &point in &guided {
+        probe_batch.add_probe(audionimbus::geometry::Sphere { center: jka_to_steam_point(point), radius: spacing });
+    }
+    probe_points.extend(guided);
+    let probe_count = probe_batch.num_probes();
+    let probe_points: Arc<[[f32; 3]]> = Arc::from(probe_points);
     probe_batch.commit();
-
     devprintln!(
         1,
-        "{}: Steam Audio probes ready: {} floor probes @ {:.1} m spacing / {:.1} m height; {} bake thread(s)",
-        cache.map_name, probe_count, spacing, PROBE_HEIGHT_M, threads,
+        "{}: Steam Audio probes ready: {} floor probes @ {:.1} m spacing / {:.1} m height, {} EAL-guided probes; {} bake thread(s)",
+        cache.map_name, floor_count, spacing, PROBE_HEIGHT_M, guided_probe_count, threads,
     );
 
     // iplPathBakerCancelBake of Steam Audio 4.8.1 can leave the bake threads
@@ -278,6 +313,7 @@ pub fn load_or_bake(
         .to_vec();
 
     let mut data = SteamAudioBakeData {
+        guided_probe_count,
         scene_bytes: Arc::from(scene_bytes),
         probe_batch_bytes: Arc::from(probe_batch_bytes),
         probe_count,
@@ -561,6 +597,10 @@ impl SteamMovers {
     pub fn len(&self) -> usize { self.instances.len() }
     pub fn is_empty(&self) -> bool { self.instances.is_empty() }
 
+    pub(crate) fn was_placed(&self, model: u32) -> bool {
+        self.instances.get(&model).is_some_and(|instance| instance.placed)
+    }
+
     /// Moves the instances to where `movers` say; true when the scene changed
     /// and has to be committed (only while no simulation of it runs).
     pub fn update(&mut self, scene: &mut Scene<DefaultRayTracer>, movers: &[SteamMover]) -> bool {
@@ -727,7 +767,7 @@ const STEAM_METAL: u8 = 9;
 const STEAM_ROCK: u8 = 10;
 const STEAM_SKY: u8 = 11;
 
-fn steam_material_table() -> [Material; 12] {
+pub(crate) fn steam_material_table() -> [Material; 12] {
     [
         Material::GENERIC,
         Material::BRICK,
@@ -964,6 +1004,7 @@ fn load_cache(cache: &SteamAudioBakeCacheInfo) -> Result<Option<SteamAudioBakeDa
         .unwrap_or_else(|_| Arc::from(Vec::new()));
 
     Ok(Some(SteamAudioBakeData {
+        guided_probe_count: manifest.get("guided_probe_count").and_then(Value::as_u64).unwrap_or(0).min(probe_count as u64) as usize,
         scene_bytes: Arc::from(scene_bytes),
         probe_batch_bytes: Arc::from(probe_batch_bytes),
         probe_count,
@@ -1007,6 +1048,7 @@ fn write_cache(cache: &SteamAudioBakeCacheInfo, data: &SteamAudioBakeData) -> Re
         "probe_spacing_m": data.probe_spacing_m,
         "probe_height_m": PROBE_HEIGHT_M,
         "probe_count": data.probe_count,
+        "guided_probe_count": data.guided_probe_count,
         "reflection_data_bytes": data.reflection_data_bytes,
         "pathing_data_bytes": data.pathing_data_bytes,
         "scene_serialized_bytes": data.scene_bytes.len(),

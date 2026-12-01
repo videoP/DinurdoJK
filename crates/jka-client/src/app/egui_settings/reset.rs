@@ -90,8 +90,6 @@ impl App {
             }
 
             theme::Reset::Video(row) => self.reset_video_row(row),
-            theme::Reset::MovementCommandRate => self.set_player_movement_rate(125),
-            theme::Reset::MovementCommandSize => { let _ = self.set_console_cvar("cl_commandsize", "auto"); },
             theme::Reset::Environment(row) => self.reset_environment_row(row),
             theme::Reset::CloudTuning(row) => self.reset_cloud_tuning_row(row),
             theme::Reset::Physics(field) => self.reset_physics_field(field),
@@ -104,7 +102,7 @@ impl App {
         self.publish_ui();
     }
 
-    pub(in crate::app::egui_settings) fn reset_video_row(&mut self, row: usize) {
+    pub(in crate::app) fn reset_video_row(&mut self, row: usize) {
         let defaults = VideoSettings::default();
         match row {
             ui::VIDEO_ROW_PATCH_SUBDIVISIONS => {

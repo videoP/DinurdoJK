@@ -11,9 +11,11 @@ use bytemuck::{Pod, Zeroable};
 
 use super::{FlameGpu, resolve_scopes};
 
+pub(super) mod lava;
+
 /// Curl-noise tiles per second the shimmer rises.
 const RISE_TILES_PER_SECOND: f32 = 1.0;
-const STRENGTH: f32 = 1.0;
+const STRENGTH: f32 = 0.40;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -111,8 +113,21 @@ impl HeatHaze {
         curl_inv_rms: f32,
         time: f32,
     ) {
+        self.prepare_with_strength(device, queue, scene, scene_size, layer, layer_size,
+            curl, curl_inv_rms, time, STRENGTH);
+    }
+
+    /// Same scratch / sampling resources for other heat sources. Separate instances
+    /// retain separate uniforms so queue writes cannot change an earlier encoded pass.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_with_strength(
+        &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
+        scene: &wgpu::TextureView, scene_size: [u32; 2],
+        layer: &wgpu::TextureView, layer_size: (u32, u32),
+        curl: &wgpu::TextureView, curl_inv_rms: f32, time: f32, strength: f32,
+    ) {
         let uniform = HazeUniform {
-            params: [time, STRENGTH, curl_inv_rms, RISE_TILES_PER_SECOND],
+            params: [time, strength, curl_inv_rms, RISE_TILES_PER_SECOND],
             inv_size: [
                 1.0 / layer_size.0.max(1) as f32,
                 1.0 / layer_size.1.max(1) as f32,
@@ -237,22 +252,26 @@ impl FlameGpu {
             cache: None,
         });
         let gather = pipeline("Ninja heat haze gather", "haze_gather", wgpu::TextureFormat::Rgba16Float, None);
-        let apply = pipeline("Ninja heat haze apply", "haze_apply", scene_format, Some(wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::SrcAlpha,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            },
-            // Leave the scene's alpha as it was.
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Zero,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        }));
+        let apply = pipeline("Ninja heat haze apply", "haze_apply", scene_format, Some(haze_blend()));
         resolve_scopes(memory, validation)?;
         self.haze = Some(HazePipelines { scene_format, gather, apply });
         Ok(())
+    }
+}
+
+fn haze_blend() -> wgpu::BlendState {
+    wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::SrcAlpha,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        },
+        // Leave the scene's alpha as it was.
+        alpha: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        },
     }
 }
 

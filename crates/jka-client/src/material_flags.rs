@@ -129,6 +129,8 @@ material_word! { HEADER_W, WGSL_W;
     MATERIAL_FLAG_REVERSE_LIGHTMAP_DIFFUSE = 0x02000000;
     /// Authored water stage accepts the existing lake ripple normal atlas.
     MATERIAL_FLAG_VANILLA_WATER_WAKE = 0x04000000;
+    /// Authored constant tint on a legacy additive BSP stage.
+    MATERIAL_FLAG_LEGACY_CONSTANT_TINT = 0x08000000;
 }
 
 pub(crate) const MATERIAL_SURFACE_KIND_SHIFT: u32 = 8;

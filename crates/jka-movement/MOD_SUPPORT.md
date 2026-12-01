@@ -99,8 +99,11 @@ This is the first movement integration, not complete JAPRO client parity.
    Rust's existing presentation helpers still use stock tables. Custom emotes,
    ledge animations, and corresponding model assets need a separate pass.
 5. **Local fork extensions:** the local fork's sailing, boat, podracer, and other
-   vehicle changes are not imported. Native vehicle simulation still requires a
-   vehicle entity host. Upstream player physics also needs a targeted comparison
+   vehicle changes are not imported. Stock JKA vehicles are predicted through
+   the pinned TaystJK cgame path: `bg_vehicleLoad.c` and the four `*NPC.c`
+   vehicle types compiled as `_CGAME`, the ridden centity and a second
+   `cg_vehPmove` context hosted in `native/movement.c` (see "Vehicle
+   prediction" below). Upstream player physics also needs a targeted comparison
    with any locally modified server physics before promising exact agreement.
 6. **Other mods:** JA+ now uses the TaystJK backend. Detection also recognizes
    OpenJK Alt, Base Enhanced, and Lugormod; those retain stock prediction unless
@@ -109,6 +112,43 @@ This is the first movement integration, not complete JAPRO client parity.
 7. **Remaining client features:** inventory race timers, speed/jump displays,
    trails/ghosts, score extensions, chat, sounds, visual preferences, commands,
    and existing Rust strafe-helper behavior before porting missing pieces.
+
+## Vehicle prediction
+
+TaystJK `CG_PredictPlayerState` (cg_predict.c) predicts the vehicle the local
+client pilots (`CG_Piloting`: the vehicle's `currentState.owner` is the
+predicted client). The host reproduces the cgame pieces that path needs:
+
+- `jka_vehicle_load_parms`: CG_Init `BG_VehicleLoadParms` over the game VFS
+  (`VehicleFiles` on the `PmoveContext`), loaded on the first frame with a
+  vehicle. The BG pool is reset first (`jka_bg_pool_reset`, a marked hook in the
+  vendored `bg_misc.c`) because the linked host is not reloaded per connection.
+- `jka_player_set_vehicle`: the ridden centity (snapshot entityState in wire
+  slots, `m_pVehicle` created by `G_Create*NPC` as in CG_G2AnimEntModelLoad,
+  GLA-derived `localAnimIndex`, `modelScale`). The `vehicle_t` persists across
+  frames and dismounts like the cgame object. Vehicle animsets live in host
+  storage and are re-registered in `bgAllAnims` after each `BG_InitAnimsets`.
+- Per command: the rider's Pmove, then the "we're riding a vehicle, let's
+  predict it" block (raw usercmd, BUTTON_TALK override, the `solid >> 15` bbox,
+  `m_iRemovedSurfaces`, `m_iBoarding`) and `Pmove(&cg_vehPmove)`.
+  `AttachRidersGeneric` places the rider at `*driver`; the presenter supplies
+  that bolt in model space (`viewer_vehicle_driver_bolt`).
+- Rust side: vps error decay (`VEH Prediction miss`), mover carry of the vehicle
+  rather than the rider, passenger bolt-in, `CG_VehicleClipCheck`, owned
+  objects of `predictedVehicleState.clientNum`, `BG_VehicleAdjustBBoxForOrientation`
+  for vehicle NPC solids, and `CG_AddPacketEntities`'
+  `BG_PlayerStateToEntityState(&cg.predictedVehicleState, &veh->currentState)`.
+
+Effects and sounds BG starts while predicting are presented: host
+`FX_RegisterEffect`/`S_RegisterSound` keep the registered names, and
+`FX_PlayEffectID` (PM_VehicleImpact's `iImpactFX`) / `S_StartSound`
+(FighterNPC `soundHyper`) queue requests the predictor hands to the EFX and
+sound presenters. These are `VF_*_CLIENT` fields the server never registers.
+The vehicle extensions load with the map (CG_Init), not in game.
+
+Not ported: vehicle `entityEventSequence` events on the vehicle entity,
+`CG_InterpolateVehiclePlayerState(qtrue)`'s PM_UpdateViewAngles under
+cg_noPredict, and turret/gunner prediction (stock cgame does not predict it).
 
 ## Validation and source maintenance
 

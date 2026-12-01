@@ -61,28 +61,41 @@ program binds. Cold `[WORLD STAGE RECIPES]` logs report recipe/program-pair/PSO
 counts and fallback reasons. These counts distinguish prepared recipes, bound
 programs and GPU execution; none is a measurement of shader speed.
 
-## Shader input format A/B (r_shaderInputMode 0/1/2)
+## Shader input format A/B (r_shaderInputMode 0..4)
 
-This is independent of r_fragmentShaderMode. Each shader-input choice is
-part of WorldShaderVariantKey and hence PSO reuse/cold-compile identity.
+Independent of `r_fragmentShaderMode` and part of the world variant/PSO key.
+All choices are session-only. Mode 3 is the default selection. Without the native
+Vulkan opt-in, the default uses WGSL.
 
-- 0 = unchanged WGSL + per-pipeline WGSL override values.
-- 1 = on-demand WGSL-to-SPIR-V compilation, persistent stage binary cache,
-  **mandatory re-import and validation of emitted and cached SPIR-V**, and
-  per-pipeline WGSL fallback when the round-trip fails. Rejected variants are
-  cached in memory to prevent repeated bad imports during a session.
-- 2 = **disabled**. The original native passthrough path fed emitted SPIR-V
-  directly to the NVIDIA driver, which raised an `0xC0000005` access violation.
-  WGPU explicitly makes no safety guarantees for passthrough inputs. The
-  runtime now refuses mode 2 rather than reporting a misleading successful A/B.
+- 0: unchanged WGSL with WGPU specialization constants.
+- 1: Naga emits stage-specific SPIR-V; Khronos validates newly emitted bytes;
+  WGPU imports and validates on submission. No separate Naga round-trip check.
+- 2: experimental Vulkan native passthrough of Khronos-validated stage bytes.
+- 3: mode 2 plus Khronos `spirv-opt` performance passes, followed by validation.
+- 4: mode 1 plus Khronos `spirv-opt` performance passes, followed by validation.
 
-The stage cache key was bumped from `v1` to `validated-v2`; older binaries
-are never loaded. Mode 1 still compiles its WGSL on first use and does not
-ship SPIR-V offline. Shader input mode and material program mode are independent.
+Modes 2/3 require `JKA_EXPERIMENTAL_NATIVE_SPIRV=1` before device creation and
+`PASSTHROUGH_SHADERS` support. Only common minimal/generated world entry pairs
+on the exact registered lean BSP layout are eligible. Other layouts and RT
+remain on WGSL. WGPU 30 packs native Vulkan descriptors in ascending binding
+order; native compilation uses that physical mapping from the actual layout.
+Safe import retains logical binding numbers. Both preserve the existing NDC
+Y convention. Neither a SPIR-V validator nor WGPU error scopes can guarantee
+native driver safety; the earlier NVIDIA access violation is not proven fixed.
+Do not enable native modes for untrusted shaders or cache contents. Cache
+checksums detect accidental corruption, not hostile local modifications.
 
-Other render subsystems (models/post/compute, RT BSP, sky-box/cloud/ocean
-extra passes) remain WGSL. Compilation/conversion happens on the existing
-pipeline worker on a mode change. Console output explicitly reports fallbacks.
+The v5 stage cache keys on mode, native binding map, stage, source, entry point
+and reachable specialization constants. Each entry point's dependency list
+is cached separately and reused across modes. Native cache hits are revalidated
+by Khronos before passthrough. Stage compilation or validation failures reject
+the affected stage and fall back to WGSL. Pipeline validation failures use a
+WGSL pipeline and leave reusable stages in the cache.
+The Khronos tools are built into the application via the `spirv-tools` crate;
+no `spirv-val.exe` or `spirv-opt.exe` is required at runtime.
 
-Benchmark cold versus warm native PSO cache separately: this A/B compares
-shader input formats, not the driver-generated native pipeline cache.
+This is still a first-use persistent cache, not exhaustive build-time shader
+precompilation. Existing WGSL fallback modules may still be created. Native
+pipeline compilation and all other shader subsystems are unchanged. Benchmark
+cold and warm runs independently, including actual native pair counts and
+fallback reasons. Re-evaluate the native mapping if upgrading WGPU/HAL.

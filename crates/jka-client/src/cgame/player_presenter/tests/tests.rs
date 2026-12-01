@@ -97,7 +97,7 @@ fn network_emote_renders_remote_player_without_replacing_local_playback() {
     crate::emotes::refresh_catalog();
     let deadline = Instant::now() + std::time::Duration::from_secs(30);
     let catalog = loop {
-        if let Ok(entries) = crate::emotes::catalog(&base) { break entries; }
+        if let Ok(entries) = crate::emotes::catalog(&base, None) { break entries; }
         assert!(Instant::now() < deadline, "catalogue timeout");
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
@@ -175,7 +175,7 @@ fn actual_source_emote_grounding_tracks_mesh_contacts_and_airborne_height() {
     let base=std::path::PathBuf::from(std::env::var_os("DJK_EMOTE_TEST_BASE").unwrap());
     crate::emotes::refresh_catalog();
     let deadline=Instant::now()+std::time::Duration::from_secs(30);
-    let entries=loop{if let Ok(entries)=crate::emotes::catalog(&base){break entries;}assert!(Instant::now()<deadline);std::thread::sleep(std::time::Duration::from_millis(10));};
+    let entries=loop{if let Ok(entries)=crate::emotes::catalog(&base, None){break entries;}assert!(Instant::now()<deadline);std::thread::sleep(std::time::Duration::from_millis(10));};
     let mut presenter=PlayerPresenter::new(AssetSearchPath::open(&stock).unwrap(),false).unwrap();
     presenter.set_async_loading(false);
     let mut poses=0;
@@ -215,7 +215,7 @@ fn imported_emote_props_follow_model_pose_notify_lifetimes_and_loop_clock() {
     let base=std::path::PathBuf::from(std::env::var_os("DJK_EMOTE_TEST_BASE").expect("DJK_EMOTE_TEST_BASE"));
     crate::emotes::refresh_catalog();
     let deadline=Instant::now()+std::time::Duration::from_secs(30);
-    let entries=loop{if let Ok(entries)=crate::emotes::catalog(&base){break entries;}assert!(Instant::now()<deadline);std::thread::sleep(std::time::Duration::from_millis(10));};
+    let entries=loop{if let Ok(entries)=crate::emotes::catalog(&base, None){break entries;}assert!(Instant::now()<deadline);std::thread::sleep(std::time::Duration::from_millis(10));};
     let mut presenter=PlayerPresenter::new(AssetSearchPath::open(&stock).unwrap(),false).unwrap();
     presenter.set_async_loading(false);
     let mut renderer=crate::cgame::entity_presenter::EntityPresenter::new(AssetSearchPath::open_search_dirs([&base,&stock]).unwrap(),false).unwrap();
@@ -266,7 +266,7 @@ fn compact_emote_renders_in_profile_and_world() {
     crate::emotes::refresh_catalog();
     let deadline = Instant::now() + std::time::Duration::from_secs(30);
     let entries = loop {
-        if let Ok(entries) = crate::emotes::catalog(base) { break entries; }
+        if let Ok(entries) = crate::emotes::catalog(base, None) { break entries; }
         assert!(Instant::now() < deadline, "catalogue timeout");
         std::thread::sleep(std::time::Duration::from_millis(10));
     };

@@ -66,6 +66,7 @@ impl GameLaunchScreen {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClientPresentationSettings {
+    pub smooth_clients: u8,
     pub game_launch_screen: GameLaunchScreen,
     pub third_person: ThirdPersonSettings,
     pub spectator_camera: SpectatorCameraSettings,
@@ -302,7 +303,11 @@ pub struct AudioSettings {
     /// `s_positionalAudio`: the one acoustics engine (Off keeps the OpenJK
     /// mixer and skips all acoustic scene/bake preparation).
     pub positional_audio: jka_audio::audio::PositionalAudio,
-    /// `s_ealFallback`: the engine of an EAL level without a `.eal` file.
+    /// `s_vercidiumStrongerObstruction`: more attenuation for indirect sound.
+    pub vercidium_stronger_obstruction: bool,
+    /// `s_acousticData`: permit authored EAL data in addition to BSP.
+    pub acoustic_data_eal: bool,
+    /// `s_ealFallback`: the engine when EAX has no permitted authored `.eal`.
     pub eal_fallback: jka_audio::audio::EalFallback,
     pub echofield_settings: jka_audio::EchoSettings,
     /// Independent OpenAL Soft HRTF preference for EAL-owned sources.
@@ -321,10 +326,23 @@ pub struct AudioSettings {
 impl AudioSettings {
     /// Steam Audio may own a level: its acoustic scene is prepared.
     pub fn may_use_steam(&self) -> bool { self.positional_audio.may_use_steam(self.eal_fallback) }
+    /// Skip an EAX fallback Steam bake only if authored data is permitted.
+    pub fn steam_audio_unless_eal(&self) -> bool {
+        self.acoustic_data_eal && self.positional_audio == jka_audio::audio::PositionalAudio::Eal
+    }
+    pub fn steam_audio_eal_probes(&self) -> bool {
+        self.positional_audio == jka_audio::audio::PositionalAudio::Steam
+            && self.acoustic_data_eal
+            && jka_audio::audio::steam_room::eal_probes()
+    }
     /// The EAL/Echofield worker may run: the map's wall geometry is prepared
     /// (for the reverb, or for the soundscape add-on alone).
     pub fn may_use_echofield(&self) -> bool {
         self.positional_audio.may_use_echofield() || self.echofield_settings.enhancements
+    }
+
+    pub fn wants_bsp_acoustics(&self) -> bool {
+        self.may_use_echofield() || self.positional_audio == jka_audio::audio::PositionalAudio::Vercidium
     }
 }
 
@@ -349,6 +367,8 @@ impl Default for AudioSettings {
             separation: 0.5,
             mute_when_unfocused: true,
             positional_audio: jka_audio::audio::PositionalAudio::Off,
+            vercidium_stronger_obstruction: false,
+            acoustic_data_eal: true,
             eal_fallback: jka_audio::audio::EalFallback::Echofield,
             echofield_settings: jka_audio::EchoSettings::default(),
             eal_hrtf: false,
@@ -425,6 +445,7 @@ pub fn load_audio_settings(primary: &Path) -> AudioSettings {
 impl Default for ClientPresentationSettings {
     fn default() -> Self {
         Self {
+            smooth_clients: 1,
             game_launch_screen: GameLaunchScreen::default(),
             third_person: ThirdPersonSettings::default(),
             spectator_camera: SpectatorCameraSettings::default(),
@@ -516,8 +537,10 @@ pub fn load_client_presentation_settings(
 
     let text = strip_cfg_comments(&text);
     for assignment in config_assignments(&text) {
-        // Old configs archived this selector before cg_blood took over.
-        if assignment.name.eq_ignore_ascii_case("cg_ghoul2MarkMode") {
+        // Ignore removed selectors so old assignments do not become user cvars.
+        if assignment.name.eq_ignore_ascii_case("cg_ghoul2MarkMode")
+            || assignment.name.eq_ignore_ascii_case("r_detailtexture")
+        {
             continue;
         }
         if let Some(def) = crate::app::cvar_definition(&assignment.name) {
@@ -1660,6 +1683,7 @@ mod tests {
             separation: 0.75,
             mute_when_unfocused: false,
             positional_audio: jka_audio::audio::PositionalAudio::Steam,
+            acoustic_data_eal: false,
             eal_hrtf: true,
             game: GameOptions {
                 jump: 3,
@@ -1708,6 +1732,7 @@ mod tests {
         assert!(text.contains("seta s_separation \"0.750\""));
         assert!(text.contains("seta s_muteWhenUnfocused \"0\""));
         assert!(text.contains("seta s_positionalAudio \"2\""));
+        assert!(text.contains("seta s_acousticData \"0\""));
         assert!(text.contains("seta s_steamAudioEnvironmental \"1\""));
         assert!(text.contains("seta cg_jumpSounds \"3\""));
         assert!(text.contains("seta cg_noTaunt \"1\""));
@@ -2251,7 +2276,7 @@ mod tests {
         assert!(loaded.draw_timer);
         assert!(!loaded.draw_2d);
         assert!(!loaded.draw_hud);
-        for (value, expected) in [("7", 2), ("-0", 1), ("256", 1), ("invalid", 1)] {
+        for (value, expected) in [("7", 7), ("62", 62), ("126", 126), ("-0", 1), ("256", 1), ("invalid", 1)] {
             fs::write(
                 &path,
                 format!("seta CG_DRAWFPS \"{value}\"\nseta cg_drawTimer \"yes\"\n"),
@@ -2264,7 +2289,7 @@ mod tests {
             assert!(loaded.draw_hud);
         }
         assert!(crate::app::video_cvar_registry()
-            .set(&mut settings, "cg_drawFPS", "7")
+            .set(&mut settings, "cg_drawFPS", "128")
             .is_err());
         assert!(crate::app::video_cvar_registry()
             .set(&mut settings, "cg_draw2D", "2")

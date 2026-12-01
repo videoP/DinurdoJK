@@ -837,7 +837,14 @@ pub(in crate::renderer) fn build_world(
             // banks, bathymetry or the shoreline solver.
             let sky_candidate = (!authored).then(||
                 crate::ocean::sky_extend::detect(footprint, &sky_triangles, &sky_blockers)
-            ).flatten();
+            ).flatten().map(|mut sky| {
+                if let Some(shelf) = crate::ocean::sky_extend::estimate_shelf(&sky, footprint.plane,
+                    &coarse_sources, &vertices, &texture_data, &lightmap_data)
+                {
+                    sky.shelf = shelf;
+                }
+                sky
+            });
             // Keep two fully independent masks, so r_oceanSkyExtend 0 restores
             // the exact original source-water outline without a map reload.
             let base_needs_mask = !authored && crate::ocean::promoted_outline_needs_mask(
@@ -855,8 +862,8 @@ pub(in crate::renderer) fn build_world(
             // intervals are passed separately to the ocean shader; no finite
             // synthetic mask or coastal footprint is ever generated.
             if let Some(sky) = sky_candidate {
-                eprintln!("OCEAN SKY phase1: pool {} has {} sky contacts (camera-relative)",
-                    slot + 1, sky.count);
+                eprintln!("OCEAN SKY phase1: pool {} has {} sky contacts (camera-relative); shelf rgb {:.3} {:.3} {:.3} depth {:.2} m",
+                    slot + 1, sky.count, sky.shelf[0], sky.shelf[1], sky.shelf[2], sky.shelf[3]);
                 ocean_sky_regions[slot] = Some(sky);
             }
             let mask_slot = (base_masked || sky_candidate.is_some()).then_some(slot);
@@ -2860,6 +2867,7 @@ pub(in crate::renderer) fn build_world(
     };
     segments.lap("ocean sky + PSO join");
     upload_timings.segments = segments;
+    let shitter_prepared = coarse_batches.iter().any(|batch| batch.source.shitter_grid != 0);
 
     (
         WorldGpu {
@@ -2869,6 +2877,7 @@ pub(in crate::renderer) fn build_world(
             native_flat_draw: None,
             native_flat_draw_gray: None,
             shitter_slope_cache: None,
+            shitter_prepared,
             remap_index_source: Arc::clone(&auto4_source_indices),
             remap_asset_source,
             remap_asset_hash,

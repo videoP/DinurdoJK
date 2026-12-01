@@ -605,6 +605,7 @@ impl MoverGame {
                     angles: self.ents[index].angles,
                 },
                 bounds: None,
+                identity: crate::net::ClipIdentity::default(),
             });
             self.ents[index].solid = Some(self.solids.len() - 1);
             self.link(index);

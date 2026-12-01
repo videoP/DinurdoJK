@@ -22,6 +22,10 @@ pub(in crate::app) struct LivePredictionFrame {
     /// Packet entities CGame no longer draws after prediction (JK2
     /// CG_TouchItem's EF_NODRAW on a predicted pickup).
     pub(in crate::app) hidden_entities: Vec<u16>,
+    /// cg.predictedVehicleState while piloting (TaystJK vehicle prediction).
+    pub(in crate::app) vehicle: Option<jka_protocol::server::PlayerState>,
+    /// Effects/sounds the predicted vehicle code started this frame.
+    pub(in crate::app) vehicle_events: Vec<crate::net::PredictedVehicleEvent>,
 }
 
 pub(in crate::app) fn snapshot_owns_playerstate_events(

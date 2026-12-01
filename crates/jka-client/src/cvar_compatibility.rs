@@ -261,7 +261,7 @@ pub(crate) fn assert_snapshot(name: &str, actual: &str) {
             .lines()
             .filter(|line| {
                 let cvar_name = line.split_whitespace().next().unwrap_or_default();
-                if matches!(cvar_name, "cg_predictbackend" | "cg_snapmode") {
+                if matches!(cvar_name, "cg_predictbackend" | "cg_snapmode" | "r_detailtexture") {
                     return false; // No longer registered; previous behavior is intentionally gone.
                 }
                 name != "config-matrix.txt" || (cvar_name != "r_hdr" && crate::app::cvar_registry().find(cvar_name).is_some())

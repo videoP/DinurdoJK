@@ -211,6 +211,8 @@ pub(crate) struct WeatherOcclusionBuildResult {
     pub info: WeatherOcclusionInfo, pub surface_field: Vec<[f32; 4]>,
     /// Mip level 1 of the field texture: blurred cover statistics for the soft rain-shadow edge.
     pub shelter_level: Vec<[f32; 4]>,
+    /// Same grid: two lowest drawn undersides (see field.rs `build_sky_cover`).
+    pub sky_cover: Vec<[f32; 2]>,
     pub brush_count: usize, pub triangle_count: usize, pub topography_triangle_count: usize, pub build_ms: f64,
 }
 
@@ -221,6 +223,10 @@ pub(crate) enum WeatherOcclusionCache {
 pub(crate) struct RainGpuResources {
     pub _collision_texture: wgpu::Texture,
     pub collision_view: wgpu::TextureView,
+    /// RG32Float cover seen from below, for water/aerial sky admission. Same XZ
+    /// grid as `collision_view`; rain itself never reads it.
+    pub _sky_cover_texture: wgpu::Texture,
+    pub sky_cover_view: wgpu::TextureView,
     /// Map-space [water bottom, water top, 0, 0] field used by the optional
     /// O(1) rain/water collision A/B path. Same XZ grid as the weather field.
     pub _water_height_texture: wgpu::Texture,
@@ -338,7 +344,7 @@ impl RainSystem {
         if *TEST_OFF.get_or_init(|| std::env::var("JKA_SKY_ADMISSION_TEST_OFF").as_deref() == Ok("1")) {
             uv = [0.0; 4];
         }
-        (self.gpu.collision_view.clone(), uv)
+        (self.gpu.sky_cover_view.clone(), uv)
     }
     pub(crate) fn native_sheltered(&self,position:[f32;3])->bool {
         self.cpu_field.as_ref().is_some_and(|field|field.exposure_at(position)<0.15)
@@ -927,6 +933,11 @@ impl RainSystem {
         );
         self.gpu._collision_texture = texture;
         self.gpu.collision_view = view;
+        let (sky_cover_texture, sky_cover_view) = create_sky_cover_texture(
+            device, queue, built.info.width, built.info.height, &built.sky_cover,
+        );
+        self.gpu._sky_cover_texture = sky_cover_texture;
+        self.gpu.sky_cover_view = sky_cover_view;
         self.gpu._water_height_texture = water_height_texture;
         self.gpu.water_height_view = water_height_view;
         self.water_field_dirty = true;
@@ -1229,10 +1240,12 @@ pub(crate) fn build_weather_occlusion_cpu(source: &WeatherOcclusionSource) -> Op
     let topography_triangle_count = source.topography_triangles.len();
     let (info, surface_field) = super::field::build_heightfield(source)?;
     let shelter_level = super::field::build_shelter_level(&info, &surface_field);
+    let sky_cover = super::field::build_sky_cover(source);
     Some(WeatherOcclusionBuildResult {
         info,
         surface_field,
         shelter_level,
+        sky_cover,
         brush_count,
         triangle_count,
         topography_triangle_count,
@@ -1299,6 +1312,47 @@ fn build_rain_water_height_field(
         }
     }
     field
+}
+
+/// Two-layer cover field (R, G = lowest drawn undersides); an empty or
+/// mis-sized `cover` gives a 1x1 no-cover texel (every lookup admits the sky).
+fn create_sky_cover_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+    cover: &[[f32; 2]],
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let placeholder = [[super::field::SKY_COVER_NONE; 2]];
+    let (width, height, cover) = if cover.len() == (width * height) as usize && width > 0 && height > 0 {
+        (width, height, cover)
+    } else {
+        (1, 1, &placeholder[..])
+    };
+    let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("JKA map-wide sky cover field"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rg32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytemuck::cast_slice(cover),
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 8), rows_per_image: Some(height) },
+        size,
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
 }
 
 pub(crate) fn create_rain_height_texture(
@@ -1424,6 +1478,7 @@ fn create_rain_gpu_resources(
         &[[WEATHER_NO_SURFACE_HEIGHT, WEATHER_NO_SURFACE_HEIGHT, 0.0, 0.0]],
         &[],
     );
+    let (sky_cover_texture, sky_cover_view) = create_sky_cover_texture(device, queue, 1, 1, &[]);
     let (water_height_texture, water_height_view) = create_rain_height_texture(
         device,
         queue,
@@ -1576,6 +1631,8 @@ fn create_rain_gpu_resources(
     RainGpuResources {
         _collision_texture: collision_texture,
         collision_view,
+        _sky_cover_texture: sky_cover_texture,
+        sky_cover_view,
         _water_height_texture: water_height_texture,
         water_height_view,
         wind_noise_view,

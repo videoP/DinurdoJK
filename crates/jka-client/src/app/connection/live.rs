@@ -330,6 +330,8 @@ impl App {
     /// Per-frame network work: CL_PacketEvent for every queued datagram,
     /// CL_SetCGameTime, CL_CreateNewCommands and CL_SendCmd.
     pub(in crate::app) fn tick_network(&mut self, _frame: Duration) {
+        use jka_protocol::session::ConnectionState;
+
         self.poll_rcon();
         self.poll_live_download();
         let events = {
@@ -388,7 +390,8 @@ impl App {
         }
         let Some(net) = self.net.as_mut() else { return };
         net.session_mut().set_cgame_time(realtime, time_nudge);
-        if net.state() >= jka_protocol::session::ConnectionState::Primed {
+        let state = net.state();
+        if state >= ConnectionState::Primed {
             // Subframe CL_MouseMove already advanced cl.viewangles on each raw
             // mouse event. Client-frame work only packages the current angles.
             let playing = matches!(self.overlay, OverlayMode::None | OverlayMode::DevRadial | OverlayMode::EmoteRadial)
@@ -430,7 +433,9 @@ impl App {
                 .or_else(|| self.game_session.as_ref()?.current_snapshot.as_ref().map(|s| &s.player_state))
                 .map(|ps| (ps.field_i32("torsoAnim").unwrap_or(-1), ps.field_i32("legsAnim").unwrap_or(-1)))
                 .unwrap_or((-1, -1));
-            if self.network.command_pacing {
+            // The client's server-time clock starts at the first active snapshot.
+            // While primed, use wall-clock pacing to keep sending usercmds.
+            if self.network.command_pacing && state == ConnectionState::Active {
                 // Race physics steps by the gap between usercmds, so stamp them on an exact
                 // cl.serverTime cadence (a stock client at com_maxfps 125 sends 8 ms gaps).
                 // Pacing on the wall clock but stamping cl.serverTime, which advances in
@@ -445,7 +450,7 @@ impl App {
                     // Do not author more commands against an invalid session.
                     if self.renderer_restart_suspended || self.quit_requested
                         || self.net.as_ref().is_none_or(|net|
-                            net.state() < jka_protocol::session::ConnectionState::Primed)
+                            net.state() < ConnectionState::Primed)
                     {
                         return;
                     }
@@ -625,6 +630,9 @@ impl App {
                 // ClientSession; only informational post-gamestate prints land here.
             }
             SessionEvent::Gamestate => {
+                // The protocol resets its clock and usercmd ring on gamestate.
+                self.last_command_at = None;
+                self.next_command_time = None;
                 // The packet's DemoMessage arrives after Gamestate; use those
                 // original bytes to start the next standalone recording.
                 self.mark_demo_recording_map_change();
@@ -740,7 +748,7 @@ impl App {
                     }
                     let own_client = self.net.as_ref().map(|net| net.session().client_num()).unwrap_or(-1);
                     let starts = self.emote_net_rx.on_snapshot(&snapshot, own_client);
-                    let catalog = crate::emotes::catalog(&self.base).unwrap_or_default();
+                    let catalog = crate::emotes::catalog(&self.base, self.game.as_deref()).unwrap_or_default();
                     crate::emotes::network::on_snapshot(&snapshot, own_client, &starts, &catalog);
                 }
                 if let Some(session) = self.game_session.as_mut().filter(|session| session.live) {
@@ -750,7 +758,7 @@ impl App {
                     // Record *arrival* time for the experimental remote visual
                     // buffer, not the later CGame transition time. Mode 0 does no
                     // snapshot copies, timing updates, or allocator work here.
-                    if matches!(crate::cgame::remote_smoothing::mode(), 1..=4) {
+                    if matches!(crate::cgame::remote_smoothing::mode(), 2..=5) {
                         session.remote_smoothing.receive(&snapshot, Instant::now());
                     }
                     session.live_snapshots.push_back(snapshot);

@@ -88,6 +88,7 @@ pub(in crate::scene) fn bsp_weather_occlusion_source(
         let mut sides = Vec::with_capacity(brush.sides.len());
         let mut has_sky_side = false;
         let mut has_drawn_side = false;
+        let mut drawn_underside = false;
         let mut top_z = f32::INFINITY;
         for side_index in brush.sides.clone() {
             let Some(side) = bsp.brush_sides.get(side_index) else {
@@ -102,6 +103,7 @@ pub(in crate::scene) fn bsp_weather_occlusion_source(
                 .map_or(0, |shader| shader.surface_flags);
             has_sky_side |= surface_flags & SURF_SKY != 0;
             has_drawn_side |= surface_flags & (SURF_SKY | SURF_NODRAW) == 0;
+            drawn_underside |= plane.normal[2] < -1.0e-3 && surface_flags & (SURF_SKY | SURF_NODRAW) == 0;
             if plane.normal[2] > 0.999 {
                 top_z = top_z.min(plane.distance);
             }
@@ -144,6 +146,7 @@ pub(in crate::scene) fn bsp_weather_occlusion_source(
             mins_xy: [brush_min_x, brush_min_y],
             maxs_xy: [brush_max_x, brush_max_y],
             sides,
+            drawn_underside,
         });
     }
 

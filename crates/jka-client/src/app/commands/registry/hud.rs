@@ -68,9 +68,9 @@ video_cvars! {
     CvarType::Int { min: 0, max: 1 }, Int, hud_style, |value: i32| value as u8,
     |app| { app.mark_config_dirty(); app.publish_ui(); };
 
-    DRAW_FPS, APP_DRAW_FPS, "cg_drawFPS", "1", "0|1|2",
-    "FPS overlay: 0 off, 1 simple FPS, 2 detailed diagnostics.",
-    CvarType::Int { min: 0, max: 2 }, Int, draw_fps, |value: i32| value as u8,
+    DRAW_FPS, APP_DRAW_FPS, "cg_drawFPS", "1", "0..127 bitmask",
+    "Performance overlay sections (add together): 1 FPS counter, 2 frame stats + CPU/GPU, 4 frame-time graph, 8 client/input, 16 threads, 32 renderer counters, 64 PresentMon (Windows ETW; may need admin). Presets: 2 stats, 6 stats + graph, 62 full, +64 for PresentMon. Window/freeze: cg_drawFPSWindow, cg_drawFPSFreeze.",
+    CvarType::Int { min: 0, max: 127 }, Int, draw_fps, |value: i32| crate::performance::overlay::sanitize(value as u8),
     |app| { app.mark_config_dirty(); app.publish_ui(); };
 
     DRAW_TIMER, APP_DRAW_TIMER, "cg_drawTimer", "0", "0|1",

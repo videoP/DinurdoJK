@@ -116,23 +116,37 @@ impl SurfaceBvh {
         mesh: Arc<AcousticMesh>,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Self, &'static str> {
+        let end = mesh.triangles.len();
+        Self::build_range_cancellable(mesh, 0..end, cancelled)
+    }
+    pub fn build_range_cancellable(
+        mesh: Arc<AcousticMesh>,
+        range: std::ops::Range<usize>,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Self, &'static str> {
+        if cancelled() {
+            return Err("EchoField BVH cancelled");
+        }
+        if range.start > range.end || range.end > mesh.triangles.len() {
+            return Err("invalid acoustic mesh range");
+        }
         if mesh.triangles.len() != mesh.materials.len()
             || mesh.triangles.len() != mesh.acoustic_flags.len()
             || mesh.triangles.len() > u32::MAX as usize
         {
             return Err("invalid acoustic mesh counts");
         }
-        if mesh.vertices.iter().flatten().any(|x| !x.is_finite())
-            || mesh
-                .triangles
-                .iter()
-                .flatten()
-                .any(|&i| i as usize >= mesh.vertices.len())
-        {
+        let whole_mesh = range.len() == mesh.triangles.len();
+        let invalid_index = mesh.triangles[range.clone()].iter().flatten().any(|&i| {
+            mesh.vertices.get(i as usize).is_none_or(|vertex| {
+                !whole_mesh && vertex.iter().any(|x| !x.is_finite())
+            })
+        });
+        if invalid_index || (whole_mesh && mesh.vertices.iter().flatten().any(|x| !x.is_finite())) {
             return Err("invalid acoustic mesh vertex");
         }
         let mut result = Self {
-            order: (0..mesh.triangles.len() as u32).collect(),
+            order: (range.start as u32..range.end as u32).collect(),
             mesh,
             nodes: Vec::new(),
         };

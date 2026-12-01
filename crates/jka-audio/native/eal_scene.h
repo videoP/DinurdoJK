@@ -20,6 +20,7 @@ struct DjkEalFrame {
     float up[3];
     uint32_t hrtf;
     uint32_t debug_mode;
+    uint32_t acoustic_stem;
     struct DjkEalVoice voices[DJK_EAL_VOICES];
 };
 struct DjkEalStats {
@@ -43,13 +44,23 @@ struct DjkEalStats {
 };
 
 // Independent EFX snapshot ABI; the existing EAL frame is unchanged.
-struct DjkEchoSlot { float density,diffusion,gain,gain_hf,gain_lf,decay_time,decay_hf_ratio,decay_lf_ratio,reflections_gain,reflections_delay,reflections_pan[3],late_gain,late_delay,late_pan[3],echo_time,echo_depth,modulation_time,modulation_depth,air_absorption_gain_hf,hf_reference,lf_reference,room_rolloff; };
-struct DjkEchoVoice { uint64_t id; float position[3],direct_gain,direct_cutoff,send_gain[4],send_cutoff[4]; uint32_t redirected; };
+struct DjkEchoSlot { float density,diffusion,gain,gain_hf,gain_lf,decay_time,decay_hf_ratio,decay_lf_ratio,reflections_gain,reflections_delay,reflections_pan[3],late_gain,late_delay,late_pan[3],echo_time,echo_depth,modulation_time,modulation_depth,air_absorption_gain_hf,hf_reference,lf_reference,room_rolloff; uint32_t decay_hf_limit; };
+// Shared satellite source budget, in sync with Rust ECHO_PATHS.
+#define DJK_ECHO_PATHS 128
+struct DjkEchoPath { float direction[3], gain, cutoff, delay; };
+struct DjkEchoVoice { uint64_t id; float position[3],direct_gain,direct_cutoff,send_gain[4],send_cutoff[4]; uint32_t redirected;
+    uint32_t paths, path_start, source_rays; };
 struct DjkEchoFrame {
     struct DjkEchoSlot slots[4];
+    float slot_gain[4];
     struct DjkEchoVoice voices[DJK_EAL_VOICES];
+    struct DjkEchoPath paths[DJK_ECHO_PATHS];
     uint32_t disable_authored_diffraction;
-    uint32_t reserved;
+    // s_echoFieldDirectionSmoothing: seconds a heard-from direction takes to
+    // follow a change (0: at once).
+    float direction_smoothing;
+    uint32_t early_reflection_window_ms;
+    uint32_t update_draining_sources;
 };
 // s_positionalAudioDebug only. The scene records nothing of this unless
 // djk_eal_set_debug(scene,1); djk_eal_debug copies its latest block. JKA coords.
@@ -64,7 +75,7 @@ struct DjkEalDebugVoice {
     uint32_t diffracted;      // EalMan (or Echofield) hears it from elsewhere
     float virtual_position[3];// where it is heard from when diffracted
     float send_gain;          // Echofield: strongest reverb send, 0..1
-    uint32_t reserved;
+    uint32_t echo_paths, echo_source_rays;
 };
 struct DjkEalDebugRoom {
     int32_t environment;      // preset ID; -999/-998 unused slot

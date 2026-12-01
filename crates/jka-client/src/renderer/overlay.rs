@@ -1482,7 +1482,7 @@ impl Renderer {
         self.ui_state.threads = threads;
         // Telemetry is part of the small volatile overlay batch. Rebuilding it
         // never touches retained console/menu/scoreboard geometry.
-        if self.ui_state.video.draw_fps != 0 {
+        if crate::performance::overlay::corner(self.ui_state.video.draw_fps) != 0 {
             self.rebuild_transient_ui();
         }
     }
@@ -1640,6 +1640,8 @@ impl Renderer {
         // the renderer-drawn main page (neon_menu.rs).
         self.neon_menu_wanted()
             || (!self.ui_state.frontend_main_scene
+                // Profile shows the character in the sharp live world.
+                && self.ui_state.profile_page.is_none()
                 && !self.ui_state.video.skip_ui
                 && self.ui_state.loading.is_none()
                 && (self.ui_state.mode == ui::OverlayMode::Game
@@ -2177,7 +2179,7 @@ impl Renderer {
             && self.ui_vertex_count == 0
             && self.ui_dynamic_vertex_count == 0
             && self.ui_transient_vertex_count == 0
-            && !(self.frame_time_graph.draw_ready() && !self.egui_active)
+            && !self.frame_time_graph.draw_ready(self.egui_active)
         {
             return;
         }
@@ -2264,10 +2266,15 @@ impl Renderer {
                 },
                 self.hud_shader_gpu.as_ref(),
             );
-            if !self.egui_active {
-                self.frame_time_graph.draw(&mut pass, ui_pipeline, ui_group);
-            }
+            self.frame_time_graph.draw(&mut pass, ui_pipeline, ui_group, self.egui_active);
         }
+        // Native Settings page titles: main-menu HDR neon tubes over the card.
+        let ui_format = if encoded {
+            self.ui_encoded_format.unwrap_or(self.config.format)
+        } else {
+            self.config.format
+        };
+        self.encode_settings_neon(&mut encoder, ui_view, ui_format);
         self.queue.submit([encoder.finish()]);
     }
 
@@ -2431,6 +2438,10 @@ impl Renderer {
         let _unicode_scope = ui::UnicodeFallbackScope::enter_with_requests(
             self.ui_jura_metrics.clone(), Some(self.ui_unicode_worker.requests.clone()));
         let trace_started = self.ui_trace.then(Instant::now);
+        // cg_drawFPS card column: same cadence and snapshot as the transient
+        // HUD, separate buffer drawn after every HUD layer.
+        self.frame_time_graph.rebuild_column(&self.ui_state, &self.device, &self.queue,
+            self.config.width, self.config.height);
         self.ui_transient_vertices.clear();
         if self.ui_state.video.skip_ui {
             self.ui_transient_vertex_count = 0;

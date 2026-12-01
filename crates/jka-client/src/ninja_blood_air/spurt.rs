@@ -13,17 +13,17 @@ const MAX_SPURTS: usize = 3;
 const MAP_UNITS_PER_SOURCE_UNIT: f32 = 3.0;
 const IMPACT_HOLD_MS: i32 = 17;
 
-struct MeshFrame {
-    vertices: Vec<(Vec3, Vec3)>,
-    indices: Arc<Vec<u32>>,
-    anchor: Vec3,
+pub(crate) struct MeshFrame {
+    pub(crate) vertices: Vec<(Vec3, Vec3)>,
+    pub(crate) indices: Arc<Vec<u32>>,
+    pub(crate) anchor: Vec3,
 }
 
-struct Clip {
-    frames: Vec<MeshFrame>,
+pub(crate) struct Clip {
+    pub(crate) frames: Vec<MeshFrame>,
     fps_numerator: u16,
     fps_denominator: u16,
-    last_visible_frame: usize,
+    pub(crate) last_visible_frame: usize,
 }
 
 /// `<[u8]>::split_off_first_chunk` (Rust 1.87) for the pinned toolchain.
@@ -62,6 +62,19 @@ fn decode_normal([x, y]: [u8; 2]) -> Vec3 {
 }
 
 impl Clip {
+    /// Shared asset and validation for blood and lava; neither effect owns the other.
+    pub(crate) fn load(base: &Path, game: Option<&Path>) -> Result<Self, String> {
+        let asset = AssetSearchPath::open_game(base, game)
+            .and_then(|mut assets| assets.read(MESH_ASSET, MAX_MESH_BYTES))
+            .map_err(|error| format!("could not read {MESH_ASSET}: {error}"))?
+            .ok_or_else(|| {
+                format!("missing {MESH_ASSET}. Install the local spurt PK3 and run fs_refresh")
+            })?;
+        Self::decode(&asset.bytes).ok_or_else(|| {
+            format!("invalid {MESH_ASSET}. Rebuild the PK3 with prepare-blood-spurt.py")
+        })
+    }
+
     fn decode(mut bytes: &[u8]) -> Option<Self> {
         if bytes.len() > MAX_MESH_BYTES || take_chunk::<8>(&mut bytes)? != b"DJKSPRT1" {
             return None;
@@ -233,16 +246,7 @@ pub(crate) struct SpurtEffects {
 impl SpurtEffects {
     pub(crate) fn load(&mut self, base: &Path, game: Option<&Path>) -> Result<(), String> {
         self.clip = None;
-        let asset = AssetSearchPath::open_game(base, game)
-            .and_then(|mut assets| assets.read(MESH_ASSET, MAX_MESH_BYTES))
-            .map_err(|error| format!("could not read {MESH_ASSET}: {error}"))?
-            .ok_or_else(|| {
-                format!("missing {MESH_ASSET}. Install the local spurt PK3 and run fs_refresh")
-            })?;
-        let clip = Clip::decode(&asset.bytes).ok_or_else(|| {
-            format!("invalid {MESH_ASSET}. Rebuild the PK3 with prepare-blood-spurt.py")
-        })?;
-        self.clip = Some(Arc::new(clip));
+        self.clip = Some(Arc::new(Clip::load(base, game)?));
         Ok(())
     }
 

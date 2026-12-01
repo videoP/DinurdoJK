@@ -468,6 +468,19 @@ fn legacy_rgb_output(color: vec4<f32>) -> vec4<f32> {
     return encoded_world_output(color);
 }
 
+fn uses_legacy_constant_tint(flags_w: u32) -> bool {
+    return LEGACY_WORLD_ENCODED_BLEND && !JK2_LEGACY_COLOR
+        && (flags_w & MATERIAL_FLAG_LEGACY_CONSTANT_TINT) != 0u;
+}
+
+fn legacy_constant_sample(texel: vec4<f32>, rgb: vec3<f32>, encoded_tint: bool) -> vec4<f32> {
+    if (encoded_tint) {
+        let tint = floor(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0) / 255.0;
+        return vec4<f32>(legacy_rgb_decode(legacy_rgb_encode(texel.rgb) * tint), texel.a);
+    }
+    return texel;
+}
+
 fn legacy_rgb_encode(value: vec3<f32>) -> vec3<f32> {
     let v = max(value, vec3<f32>(0.0));
     return select(1.055 * pow(v, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055),
@@ -632,8 +645,8 @@ fn additive_vertex_output(base: VertexOut, count: u32) -> AdditiveVertexOut {
     return additive_vertex_output(fast_world_vertex(input, instance_index), 3u);
 }
 
-fn additive_stage_tint(m: Material, vertex_color: vec4<f32>) -> vec4<f32> {
-    var color = m.color;
+fn additive_stage_tint(m: Material, vertex_color: vec4<f32>, encoded_tint: bool) -> vec4<f32> {
+    var color = vec4<f32>(select(m.color.rgb, vec3<f32>(1.0), encoded_tint), m.color.a);
     if ((m.header.z & MATERIAL_FLAG_RGB_VERTEX) != 0u) {
         color = vec4<f32>(color.rgb * vertex_color.rgb, color.a);
     } else if ((m.header.z & MATERIAL_FLAG_RGB_ONE_MINUS_VERTEX) != 0u) {
@@ -655,7 +668,8 @@ fn additive_stage_tint(m: Material, vertex_color: vec4<f32>) -> vec4<f32> {
     return color;
 }
 fn additive_weighted_sample(texel: vec4<f32>, m: Material, vertex_color: vec4<f32>) -> vec4<f32> {
-    var sample = texel * additive_stage_tint(m, vertex_color);
+    let encoded_tint = uses_legacy_constant_tint(m.header.w);
+    var sample = legacy_constant_sample(texel, m.color.rgb, encoded_tint) * additive_stage_tint(m, vertex_color, encoded_tint);
     if ((m.header.z & MATERIAL_FLAG_LEGACY_SRGB) != 0u) {
         let has_wave = (m.header.z & MATERIAL_FLAG_RGB_WAVE) != 0u && !jk2_encoded_wave();
         var wave = 1.0;
@@ -760,7 +774,8 @@ fn competitive_one_stage_lit(input: VertexOut, classic: u32) -> vec4<f32> {
     let has_lightmap = (material.header.z & MATERIAL_FLAG_HAS_LIGHTMAP) != 0u;
     let opaque_stage = (material.header.z & MATERIAL_FLAG_OPAQUE_STAGE) != 0u;
 
-    var stage_color = material.color;
+    let encoded_tint = uses_legacy_constant_tint(material.header.w);
+    var stage_color = vec4<f32>(select(material.color.rgb, vec3<f32>(1.0), encoded_tint), material.color.a);
     if ((material.header.z & MATERIAL_FLAG_RGB_VERTEX) != 0u) {
         stage_color = vec4<f32>(stage_color.rgb * input.color.rgb, stage_color.a);
     } else if ((material.header.z & MATERIAL_FLAG_RGB_ONE_MINUS_VERTEX) != 0u) {
@@ -799,7 +814,7 @@ fn competitive_one_stage_lit(input: VertexOut, classic: u32) -> vec4<f32> {
         }
     }
 
-    var base = source_sample * stage_color;
+    var base = legacy_constant_sample(source_sample, material.color.rgb, encoded_tint) * stage_color;
     if (!classic_lightmap_only && ninja_snow_receiver_active(shell_kind, material.header.w, material.header.x, material.header.z)) {
         let snow = ninja_snow_material(input.world_position, input.world_normal, camera.camera_pos_time.xyz, camera.camera_forward.xyz);
         base = ninja_snow_apply_albedo(base, snow);

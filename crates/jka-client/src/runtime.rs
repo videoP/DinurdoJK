@@ -22,6 +22,9 @@ impl LoadProgress {
 
 #[derive(Debug, Clone)]
 pub struct RenderStats {
+    pub history: crate::performance::HudHistory,
+    pub early_submit: bool,
+    pub presentmon: crate::presentmon::Snapshot,
     pub fps: f64,
     pub frame_ms: f64,
     pub cpu_prepare_ms: f64,

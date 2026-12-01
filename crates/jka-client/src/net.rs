@@ -1573,6 +1573,8 @@ pub fn predict_settings(configstrings: &std::collections::BTreeMap<u16, Vec<u8>>
         legacy_fixes,
         duel_client: -1,
         duel_type: 0,
+        // CVAR_SYSTEMINFO: unrestrained fighter pitch/roll in BG.
+        fighter_alt_control: int(system, b"bg_fighterAltControl", 0),
         roll_debug: 0,
     }
 }
@@ -1580,6 +1582,7 @@ pub fn predict_settings(configstrings: &std::collections::BTreeMap<u16, Vec<u8>>
 fn to_native(ps: &PlayerState) -> NetworkPlayerState {
     NetworkPlayerState {
         fields: ps.fields.clone(),
+        vehicle_fields: ps.vehicle_fields.clone(),
         stats: ps.stats,
         persistant: ps.persistant,
         ammo: ps.ammo,
@@ -1590,6 +1593,9 @@ fn to_native(ps: &PlayerState) -> NetworkPlayerState {
 fn from_native(state: NetworkPlayerState) -> PlayerState {
     let mut player = PlayerState::default();
     player.fields = state.fields;
+    if state.vehicle_fields.len() == player.vehicle_fields.len() {
+        player.vehicle_fields = state.vehicle_fields;
+    }
     player.stats = state.stats;
     player.persistant = state.persistant;
     player.ammo = state.ammo;
@@ -1740,6 +1746,66 @@ pub struct SolidEntity {
     /// that stay clear of them skip the entity, like SV_AreaEntities does;
     /// `None` always tests it (CG_ClipMoveToEntities).
     pub bounds: Option<([f32; 3], [f32; 3])>,
+    /// currentState fields CG_VehicleClipCheck compares.
+    pub identity: ClipIdentity,
+}
+
+/// The `centity_t::currentState` fields CG_ClipMoveToEntities and
+/// CG_VehicleClipCheck consult for vehicle/rider pairs and owned missiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ClipIdentity {
+    pub number: i32,
+    pub entity_type: i32,
+    pub npc_class: i32,
+    pub vehicle_num: i32,
+    pub owner: i32,
+}
+
+impl ClipIdentity {
+    pub fn from_state(state: &jka_protocol::gamestate::EntityState) -> Self {
+        let int = |key| state.field_i32(key).unwrap_or(0);
+        Self {
+            number: i32::from(state.number),
+            entity_type: int("eType"),
+            npc_class: int("NPC_class"),
+            vehicle_num: int("m_iVehicleNum"),
+            owner: int("owner"),
+        }
+    }
+}
+
+const ET_PLAYER_TYPE: i32 = 1;
+const ET_MISSILE_TYPE: i32 = 3;
+const ET_NPC_TYPE: i32 = 13;
+const CLASS_VEHICLE_NPC: i32 = 53;
+const ENTITYNUM_WORLD_NUM: i32 = 1022;
+
+/// TaystJK cg_predict.c CG_VehicleClipCheck: false when `ignored` and the
+/// hit entity ride or carry each other, so they must not collide.
+fn vehicle_clip_check(ignored: &ClipIdentity, hit_entity: i32, other: Option<&ClipIdentity>) -> bool {
+    if hit_entity < 0 || hit_entity >= ENTITYNUM_WORLD_NUM {
+        return true;
+    }
+    if ignored.entity_type != ET_PLAYER_TYPE && ignored.entity_type != ET_NPC_TYPE {
+        return true;
+    }
+    if ignored.vehicle_num == 0 {
+        return true;
+    }
+    let Some(other) = other else { return true };
+    if other.entity_type != ET_PLAYER_TYPE && other.entity_type != ET_NPC_TYPE {
+        return true;
+    }
+    if other.vehicle_num == 0 {
+        return true;
+    }
+    let rider = |e: &ClipIdentity| e.entity_type == ET_PLAYER_TYPE
+        || (e.entity_type == ET_NPC_TYPE && e.npc_class != CLASS_VEHICLE_NPC);
+    let index = if rider(ignored) { ignored.vehicle_num } else { ignored.vehicle_num - 1 };
+    if index == other.number {
+        return false;
+    }
+    !(rider(other) && other.vehicle_num == ignored.number)
 }
 
 /// CG_BuildSolidList excludes item/push/teleport triggers. Unlike an
@@ -1761,6 +1827,174 @@ fn skip_portable_shield_movement(
     state: &jka_protocol::gamestate::EntityState,
 ) -> bool {
     current_type == ET_SPECIAL && state.field_i32("modelindex") == Some(HI_SHIELD)
+}
+
+/// The vehicle the predicted client rides in the replay base.
+struct RiddenVehicle {
+    number: i32,
+    /// cg_entities[m_iVehicleNum].currentState: the current snapshot's
+    /// entity (CG_Piloting reads it), else the base snapshot's.
+    state: jka_protocol::gamestate::EntityState,
+    /// CS_MODELS vehicle type without the `$`.
+    name: String,
+    /// CG_Piloting: `currentState.owner == predictedPlayerState.clientNum`.
+    piloting: bool,
+}
+
+/// TaystJK CG_Piloting plus the CG_G2AnimEntModelLoad vehicle-type lookup
+/// for `base.player_state.m_iVehicleNum`.
+fn ridden_vehicle(
+    configstrings: &std::collections::BTreeMap<u16, Vec<u8>>,
+    current: &Snapshot,
+    base: &Snapshot,
+) -> Result<Option<RiddenVehicle>, String> {
+    let number = base.player_state.field_i32("m_iVehicleNum").unwrap_or(0);
+    if number == 0 {
+        return Ok(None);
+    }
+    let state = current.entities.iter().chain(&base.entities)
+        .find(|entity| i32::from(entity.number) == number)
+        .cloned()
+        .ok_or_else(|| format!("Riding vehicle {number}, which is not in the snapshot"))?;
+    let name = vehicle_type_name(configstrings, &state)
+        .ok_or_else(|| format!("Vehicle {number} has no $vehicle model configstring"))?;
+    let client = base.player_state.field_i32("clientNum").unwrap_or(-1);
+    let piloting = state.field_i32("owner") == Some(client);
+    Ok(Some(RiddenVehicle { number, state, name, piloting }))
+}
+
+/// CG_G2AnimEntModelLoad: vehicles send their vehicle type as the model name
+/// (`$swoop_mp`); only CLASS_VEHICLE NPCs with such a name get a vehicle_t.
+fn vehicle_type_name(
+    configstrings: &std::collections::BTreeMap<u16, Vec<u8>>,
+    state: &jka_protocol::gamestate::EntityState,
+) -> Option<String> {
+    if state.field_i32("eType") != Some(ET_NPC_TYPE) || state.field_i32("NPC_class") != Some(CLASS_VEHICLE_NPC) {
+        return None;
+    }
+    let index = u16::try_from(state.field_i32("modelindex")?).ok()?;
+    let model = configstrings.get(&crate::cgame::CS_MODELS.checked_add(index)?)?;
+    let model = std::str::from_utf8(model).ok()?.trim_end_matches('\0');
+    let name = model.strip_prefix('$')?;
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// CG_ClipMoveToEntities: a vehicle NPC's packed bbox goes through
+/// BG_VehicleAdjustBBoxForOrientation at its lerpOrigin/lerpAngles.
+fn apply_vehicle_bboxes(
+    solids: &mut [SolidEntity],
+    configstrings: &std::collections::BTreeMap<u16, Vec<u8>>,
+    base: &Snapshot,
+    presented: &[crate::cgame::PresentedEntity],
+) {
+    for solid in solids {
+        if solid.identity.entity_type != ET_NPC_TYPE || solid.identity.npc_class != CLASS_VEHICLE_NPC {
+            continue;
+        }
+        let EntityClip::Box { mins, maxs, origin } = solid.clip else { continue };
+        let shown = presented.iter().find(|entity| i32::from(entity.number) == solid.number);
+        let state = shown.map(|entity| &entity.state)
+            .or_else(|| base.entities.iter().find(|entity| i32::from(entity.number) == solid.number));
+        let Some(name) = state.and_then(|state| vehicle_type_name(configstrings, state)) else { continue };
+        let angles = shown.map_or([0.0; 3], |entity| entity.angles);
+        if let Some((mins, maxs)) = jka_movement::vehicle_bbox(&name, origin, angles, mins, maxs) {
+            solid.clip = EntityClip::Box { mins, maxs, origin };
+        }
+    }
+}
+
+/// cg.predictedError bookkeeping the vehicle error check updates.
+struct VehicleErrorState<'a> {
+    predicted_error: &'a mut [f32; 3],
+    predicted_error_time: &'a mut i32,
+    this_frame_teleport: &'a mut bool,
+    misses: &'a mut Vec<String>,
+}
+
+/// The CG_Piloting branch of CG_PredictPlayerState's prediction-error check:
+/// the previous frame's vehicle against this replay at the same commandTime.
+#[allow(clippy::too_many_arguments)]
+fn vehicle_prediction_error(
+    state: VehicleErrorState<'_>,
+    old_vehicle: &PlayerState,
+    replayed_vehicle: &PlayerState,
+    entities: &[crate::cgame::PresentedEntity],
+    physics_time: i32,
+    old_time: i32,
+    time: i32,
+    settings: &NetworkSettings,
+) {
+    if *state.this_frame_teleport {
+        // a teleport will not cause an error decay
+        *state.predicted_error = [0.0; 3];
+        if settings.show_miss {
+            state.misses.push("VEH PredictionTeleport".to_owned());
+        }
+        *state.this_frame_teleport = false;
+        return;
+    }
+    let adjusted = adjust_position_for_mover(entities, replayed_vehicle, origin(replayed_vehicle), physics_time, old_time);
+    let before = origin(old_vehicle);
+    let delta = [before[0] - adjusted[0], before[1] - adjusted[1], before[2] - adjusted[2]];
+    let length = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+    if length <= 0.1 {
+        return;
+    }
+    if settings.show_miss {
+        state.misses.push(format!("VEH Prediction miss: {length}"));
+    }
+    if settings.error_decay > 0.0 {
+        let t = time - *state.predicted_error_time;
+        let f = ((settings.error_decay - t as f32) / settings.error_decay).max(0.0);
+        if f > 0.0 && settings.show_miss {
+            state.misses.push(format!("VEH Double prediction decay: {f}"));
+        }
+        *state.predicted_error = state.predicted_error.map(|e| e * f);
+    } else {
+        *state.predicted_error = [0.0; 3];
+    }
+    for axis in 0..3 {
+        state.predicted_error[axis] += delta[axis];
+    }
+    *state.predicted_error_time = old_time;
+}
+
+/// A request the cgame vehicle code makes while predicting. TaystJK plays it
+/// immediately (`trap->FX_PlayEffectID`, `trap->S_StartSound`); repeated
+/// replays of the same command do not repeat it because the vehicle_t's
+/// m_iHitDebounce persists across frames, exactly as on the cgame object.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PredictedVehicleEvent {
+    Effect { name: String, origin: [f32; 3], dir: [f32; 3] },
+    Sound { name: String, entity: i32, channel: i32, origin: Option<[f32; 3]> },
+}
+
+fn predicted_vehicle_events(native: &mut NativePlayerState) -> impl Iterator<Item = PredictedVehicleEvent> {
+    native.take_vehicle_events().into_iter().filter_map(|event| match event.kind {
+        jka_movement::VEHICLE_EVENT_EFFECT => jka_movement::vehicle_effect_name(event.handle)
+            .map(|name| PredictedVehicleEvent::Effect { name, origin: event.origin, dir: event.dir }),
+        jka_movement::VEHICLE_EVENT_SOUND => jka_movement::vehicle_sound_name(event.handle)
+            .map(|name| PredictedVehicleEvent::Sound {
+                name,
+                entity: event.entity,
+                channel: event.channel,
+                origin: (event.has_origin != 0).then_some(event.origin),
+            }),
+        _ => None,
+    })
+}
+
+/// CG_PredictPlayerState: "a passenger on this vehicle, bolt them in".
+fn bolt_passenger(ps: &mut PlayerState, presented: &[crate::cgame::PresentedEntity]) {
+    let number = ps.field_i32("m_iVehicleNum").unwrap_or(0);
+    if number == 0 {
+        return;
+    }
+    let Some(vehicle) = presented.iter().find(|entity| i32::from(entity.number) == number) else { return };
+    for axis in 0..3 {
+        ps.set_field_bits(&format!("viewangles[{axis}]"), vehicle.angles[axis].to_bits());
+    }
+    set_origin(ps, vehicle.origin);
 }
 
 /// CG_ClipMoveToEntities resolves shape and placement from currentState, not
@@ -1793,6 +2027,7 @@ pub(crate) fn solid_entity_from_state(
         skip_movement: false,
         clip,
         bounds: None,
+        identity: ClipIdentity::from_state(state),
     }
 }
 
@@ -2004,12 +2239,17 @@ pub struct PredictionWorld<'a> {
     pub client_num: i32,
 }
 
-impl TraceWorld for PredictionWorld<'_> {
-    fn trace(&mut self, query: TraceQuery) -> TraceResult {
+impl PredictionWorld<'_> {
+    /// CG_ClipMoveToEntities. `ignored` is cg_entities[skipNumber].currentState
+    /// and `vehicle_client` cg.predictedVehicleState.clientNum (-1 when none).
+    pub fn trace_clipped(&mut self, query: TraceQuery, ignored: Option<ClipIdentity>, vehicle_client: i32) -> TraceResult {
         const MAX_CLIENTS: i32 = 32;
         const MAX_GENTITIES: i32 = 1024;
         let mut result = self.world.trace(query);
-        for solid in self.solids {
+        let riding = ignored.filter(|ignored| ignored.vehicle_num != 0);
+        let solids = self.solids;
+        let identity = |number: i32| solids.iter().find(|solid| solid.number == number).map(|solid| solid.identity);
+        for solid in solids {
             if solid.skip_movement || solid.number == query.pass_entity {
                 continue;
             }
@@ -2022,24 +2262,52 @@ impl TraceWorld for PredictionWorld<'_> {
                     continue;
                 }
             }
-            // Objects owned by the predicted client never block it.
-            if solid.number > MAX_CLIENTS && solid.generic_enemy_index - MAX_GENTITIES == self.client_num {
+            // Objects owned by the predicted client (or its predicted vehicle)
+            // never block it.
+            if solid.number > MAX_CLIENTS
+                && (solid.generic_enemy_index - MAX_GENTITIES == self.client_num
+                    || (vehicle_client >= 0 && solid.generic_enemy_index - MAX_GENTITIES == vehicle_client))
+            {
                 continue;
             }
             let mut trace = self.world.trace_entity(query, solid.clip);
             trace.entity = if trace.fraction != 1.0 { solid.number } else { jka_movement::ENTITY_NONE };
+            // The reference keeps the previous result for the vehicle owner check.
+            let old = result;
             if trace.all_solid != 0 || trace.fraction < result.fraction {
                 trace.entity = solid.number;
                 result = trace;
             } else if trace.start_solid != 0 {
                 result.start_solid = 1;
                 result.entity = solid.number;
+                trace.entity = solid.number;
             }
             if result.all_solid != 0 {
-                return result;
+                let Some(ignored) = riding else { return result };
+                trace.entity = solid.number;
+                if vehicle_clip_check(&ignored, trace.entity, identity(trace.entity).as_ref()) {
+                    return result; // not our vehicle: really stuck
+                }
+                trace = old; // our own vehicle/rider: keep going
+                result = trace;
+            }
+            if let Some(ignored) = riding {
+                let hit = identity(trace.entity);
+                if !vehicle_clip_check(&ignored, trace.entity, hit.as_ref()) {
+                    result = old;
+                } else if hit.is_some_and(|hit| hit.entity_type == ET_MISSILE_TYPE && hit.owner == ignored.number) {
+                    result = old; // don't hit own missiles
+                }
             }
         }
         result
+    }
+}
+
+impl TraceWorld for PredictionWorld<'_> {
+    fn trace(&mut self, query: TraceQuery) -> TraceResult {
+        let ignored = self.solids.iter().find(|solid| solid.number == query.pass_entity).map(|solid| solid.identity);
+        self.trace_clipped(query, ignored, -1)
     }
 
     fn point_contents(&mut self, point: [f32; 3], pass_entity: i32) -> i32 {
@@ -2071,11 +2339,21 @@ struct PredictionTraceWorld<'a, 'b> {
     ground_trace: &'b mut Option<PredictionTraceDebug>,
     ground_probe: &'b mut Option<PredictionTraceDebug>,
     enabled: bool,
+    /// cg_entities[clientNum].currentState of the predicted client (the
+    /// BG_PlayerStateToEntityState fields CG_VehicleClipCheck reads).
+    rider: ClipIdentity,
+    /// cg.predictedVehicleState.clientNum while piloting, otherwise -1.
+    vehicle_client: i32,
 }
 
 impl TraceWorld for PredictionTraceWorld<'_, '_> {
     fn trace(&mut self, query: TraceQuery) -> TraceResult {
-        let result = self.inner.trace(query);
+        let ignored = if query.pass_entity == self.rider.number {
+            Some(self.rider)
+        } else {
+            self.inner.solids.iter().find(|solid| solid.number == query.pass_entity).map(|solid| solid.identity)
+        };
+        let result = self.inner.trace_clipped(query, ignored, self.vehicle_client);
         if !self.enabled {
             return result;
         }
@@ -2132,6 +2410,21 @@ pub struct Predictor {
     last_saber_replay_log_time: Option<i32>,
     /// Foot bolts of the predicted client's rendered Ghoul2 pose (`pmove_t::ghoul2`).
     foot_bolts: Option<[[f32; 3]; 2]>,
+    /// cg.predictedVehicleState from committed usercmds, while piloting.
+    predicted_vehicle: Option<PlayerState>,
+    /// The vehicle state this frame shows (see `display`).
+    display_vehicle: Option<PlayerState>,
+    /// The vehicle number `predicted_vehicle` belongs to (CG_Piloting of the
+    /// committed state), for the next frame's vehicle prediction-error check.
+    predicted_piloting: Option<i32>,
+    /// The ridden vehicle's `*driver` bolt in model space (yaw-only pose),
+    /// from the presented Ghoul2 model: AttachRidersGeneric's G2 query.
+    vehicle_driver_bolt: Option<(i32, [f32; 3])>,
+    /// CG_GetVehicleCamPos: the previous frame's view origin.
+    vehicle_cam_pos: [f32; 3],
+    /// Effects/sounds BG started while predicting (FX_PlayEffectID and
+    /// S_StartSound from the vehicle code), not yet presented.
+    vehicle_events: Vec<PredictedVehicleEvent>,
     pub misses: Vec<String>,
     miss_sequence: u64,
     latest_miss: Option<PredictionMissDebug>,
@@ -2282,6 +2575,29 @@ impl Predictor {
         self.foot_bolts = bolts;
     }
 
+    /// `*driver` of the vehicle entity `number` in model space for the angles
+    /// {0, yaw, 0}, model scale applied (TaystJK AttachRidersGeneric).
+    pub fn set_vehicle_driver_bolt(&mut self, bolt: Option<(i32, [f32; 3])>) {
+        self.vehicle_driver_bolt = bolt.filter(|(_, bolt)| bolt.iter().all(|v| v.is_finite()));
+    }
+
+    /// CG_GetVehicleCamPos (`cg.refdef.vieworg` of the previous frame).
+    pub fn set_vehicle_cam_pos(&mut self, origin: [f32; 3]) {
+        if origin.iter().all(|v| v.is_finite()) {
+            self.vehicle_cam_pos = origin;
+        }
+    }
+
+    /// The effects and sounds BG started while predicting since the last take.
+    pub fn take_vehicle_events(&mut self) -> Vec<PredictedVehicleEvent> {
+        std::mem::take(&mut self.vehicle_events)
+    }
+
+    /// cg.predictedVehicleState to present this frame, while piloting.
+    pub fn predicted_vehicle(&self) -> Option<&PlayerState> {
+        self.display_vehicle.as_ref().or(self.predicted_vehicle.as_ref())
+    }
+
     /// One line per setting the last replay ran with (`predsettings`), including
     /// which rules of PmoveSingle's end-of-frame velocity snap and Pmove()'s
     /// command chopping apply under them.
@@ -2393,7 +2709,7 @@ impl Predictor {
         self.latest_miss.as_ref()
     }
 
-    /// CG_PredictPlayerState (vanilla, no vehicles).
+    /// CG_PredictPlayerState (TaystJK, including its vehicle path).
     pub fn predict(&mut self, input: PredictionInput<'_>) -> Result<(), String> {
         let PredictionInput { session, snap, next, time, movement, world, entities, settings, simulated_projectiles, provisional, entity_graph, duel_states } = input;
         let client_num = snap.player_state.field_i32("clientNum").unwrap_or(0);
@@ -2428,6 +2744,9 @@ impl Predictor {
             // CG_InterpolatePlayerState: callers use the interpolated snapshot.
             self.predicted = None;
             self.display = None;
+            self.predicted_vehicle = None;
+            self.display_vehicle = None;
+            self.predicted_piloting = None;
             self.display_angles = None;
             self.predicted_view_forced = false;
             self.display_view_forced = false;
@@ -2438,6 +2757,11 @@ impl Predictor {
             self.last_ground_probe = None;
             return Ok(());
         }
+        let using_next = next.filter(|_| !next_frame_teleport && !self.this_frame_teleport);
+        let base = using_next.unwrap_or(snap);
+        // TaystJK CG_Piloting for the base playerState (which may be nextSnap's).
+        let vehicle = ridden_vehicle(&session.decoder().configstrings, snap, base)?;
+        let piloting = vehicle.as_ref().filter(|vehicle| vehicle.piloting).map(|vehicle| vehicle.number);
         let old = self.predicted.clone().expect("seeded above");
 
         let current = session.cmd_number();
@@ -2448,8 +2772,6 @@ impl Predictor {
             return Ok(());
         }
         let latest = command(current);
-        let using_next = next.filter(|_| !next_frame_teleport && !self.this_frame_teleport);
-        let base = using_next.unwrap_or(snap);
         // Validate the decoded authoritative state before installing it in the
         // native player. This separates bad input from a local replay failure.
         validate_prediction_snapshot(base)?;
@@ -2596,7 +2918,18 @@ impl Predictor {
         {
             physics_time = base_ps.field_i32("commandTime").unwrap_or(0) + 8;
         }
+        // CG_ClipMoveToEntities sizes vehicle NPCs from their vehicleInfo_t.
+        // The cgame loads the vehicle extensions at CG_Init; here they load on
+        // the first frame that has a vehicle at all.
+        let configstrings = &session.decoder().configstrings;
         let mut solids = prediction_solid_entities(base, entities, physics_time);
+        let vehicle_solid = solids.iter().any(|solid| {
+            solid.identity.entity_type == ET_NPC_TYPE && solid.identity.npc_class == CLASS_VEHICLE_NPC
+        });
+        let vehicle_files = if vehicle.is_some() || vehicle_solid { movement.vehicle_files()? } else { None };
+        if vehicle_files.is_some() && vehicle_solid {
+            apply_vehicle_bboxes(&mut solids, configstrings, base, entities);
+        }
         let native = match &mut self.native {
             Some(native) => {
                 native.configure(&prediction_settings)?;
@@ -2632,6 +2965,9 @@ impl Predictor {
                     velocity: [float("pos.trDelta[0]"), float("pos.trDelta[1]"), float("pos.trDelta[2]")],
                     angular_velocity: [float("apos.trDelta[0]"), float("apos.trDelta[1]"), float("apos.trDelta[2]")],
                     legs_anim: int("legsAnim"), torso_anim: int("torsoAnim"), saber_move: int("saberMove"),
+                    npc_class: int("NPC_class"), vehicle_num: int("m_iVehicleNum"), owner: int("owner"),
+                    client_num: int("clientNum"), legs_flip: int("legsFlip"), torso_flip: int("torsoFlip"),
+                    force_frame: int("forceFrame"),
                     mover_class: if entity_type == 6 {
                         entity_graph.and_then(|graph| graph.entities.iter().find(|map_ent| {
                             map_ent.inline_model == u32::try_from(int("modelindex")).ok()
@@ -2663,6 +2999,34 @@ impl Predictor {
                 }
             }
             native.set_prediction_entities(&prediction_entities)?;
+            match &vehicle {
+                Some(ridden) => {
+                    let Some(files) = vehicle_files else {
+                        return Err("Vehicle prediction needs the game VFS (no map movement context)".into());
+                    };
+                    let mut setup = jka_movement::VehicleSetup::new(&ridden.name)
+                        .ok_or_else(|| format!("Invalid vehicle type name {:?}", ridden.name))?;
+                    setup.piloting = i32::from(ridden.piloting);
+                    if let Some((_, bolt)) = self.vehicle_driver_bolt.filter(|(number, _)| *number == ridden.number) {
+                        setup.driver_valid = 1;
+                        setup.driver_bolt = bolt;
+                    }
+                    let scale = ridden.state.field_i32("iModelScale").unwrap_or(0);
+                    if scale != 0 {
+                        setup.model_scale = [scale as f32 / 100.0; 3];
+                    }
+                    setup.cam_pos = self.vehicle_cam_pos;
+                    setup.cg_time = time;
+                    native.set_vehicle(Some((ridden.number, &setup, &ridden.state.fields[..])), Some(files))?;
+                    if ridden.piloting {
+                        let vps = base.vehicle_player_state.as_ref().ok_or_else(|| {
+                            format!("Piloting vehicle {} without a vehicle playerState", ridden.number)
+                        })?;
+                        native.set_vehicle_network(&to_native(vps))?;
+                    }
+                }
+                None => native.set_vehicle(None, None)?,
+            }
             let mut skip = [false; 1024];
             for entity in &prediction_entities {
                 // set_prediction_entities checked the native entity-number bounds.
@@ -2685,6 +3049,14 @@ impl Predictor {
             ground_trace: &mut frame_ground_trace,
             ground_probe: &mut frame_ground_probe,
             enabled: debug_enabled,
+            rider: ClipIdentity {
+                number: client_num,
+                entity_type: ET_PLAYER_TYPE,
+                npc_class: 0,
+                vehicle_num: base_ps.field_i32("m_iVehicleNum").unwrap_or(0),
+                owner: 0,
+            },
+            vehicle_client: piloting.unwrap_or(-1),
         };
 
         let mut moved = false;
@@ -2700,6 +3072,8 @@ impl Predictor {
         let old_command_time = old.field_i32("commandTime").unwrap_or(0);
         let mut replayed_at_old: Option<PlayerState> = (command_time == old_command_time)
             .then(|| from_native(native.network()));
+        let mut replayed_vehicle_at_old: Option<PlayerState> = (command_time == old_command_time)
+            .then(|| native.vehicle_network().map(from_native)).flatten();
         for number in first..=current {
             let mut cmd = command(number);
             if prediction_settings.pmove_fixed != 0 {
@@ -2718,7 +3092,11 @@ impl Predictor {
                 *world.ground_probe = None;
             }
             let pre_event_sequence = if rocket_prediction_active { native.view().event_sequence } else { 0 };
+            if piloting.is_some() {
+                native.set_vehicle_command_time(command(number).server_time);
+            }
             movement.predict(native, movement_cmd(&cmd), &prediction_settings, &mut world)?;
+            self.vehicle_events.extend(predicted_vehicle_events(native));
             if rocket_prediction_active {
                 let first_pass = self.knockback.note_command(number);
                 let after = native.view();
@@ -2819,6 +3197,7 @@ impl Predictor {
             moved = true;
             if replayed_at_old.is_none() && command_time == old_command_time {
                 replayed_at_old = Some(from_native(native.network()));
+                replayed_vehicle_at_old = native.vehicle_network().map(from_native);
             }
         }
         if let Some(replayed) = replayed_at_old.take() {
@@ -2853,7 +3232,22 @@ impl Predictor {
                     describe(&old), describe(&replayed),
                 ));
             }
-            if self.this_frame_teleport {
+            let old_vehicle_num = old.field_i32("m_iVehicleNum").unwrap_or(0);
+            let old_vehicle = self.predicted_vehicle.clone()
+                .filter(|_| old_vehicle_num != 0 && self.predicted_piloting == Some(old_vehicle_num));
+            if let (Some(old_vehicle), Some(replayed_vehicle)) = (old_vehicle, replayed_vehicle_at_old.take()) {
+                vehicle_prediction_error(
+                    VehicleErrorState {
+                        predicted_error: &mut self.predicted_error,
+                        predicted_error_time: &mut self.predicted_error_time,
+                        this_frame_teleport: &mut self.this_frame_teleport,
+                        misses: &mut self.misses,
+                    },
+                    &old_vehicle, &replayed_vehicle, entities, physics_time, old_time, time, settings,
+                );
+            } else if old_vehicle_num != 0 {
+                // "don't do pred err on ps while riding veh"
+            } else if self.this_frame_teleport {
                 self.predicted_error = [0.0; 3];
                 self.this_frame_teleport = false;
             } else {
@@ -3020,7 +3414,10 @@ impl Predictor {
                     & EF_TELEPORT_BIT
                     != 0
                     || previous.field_i32("clientNum") != base_ps.field_i32("clientNum")
-                    || previous.field_i32("pm_type") != base_ps.field_i32("pm_type");
+                    || previous.field_i32("pm_type") != base_ps.field_i32("pm_type")
+                    // The probe replays the player alone; a ridden vehicle needs its host.
+                    || previous.field_i32("m_iVehicleNum").unwrap_or(0) != 0
+                    || base_ps.field_i32("m_iVehicleNum").unwrap_or(0) != 0;
                 if end > start && !skipped {
                     let mut probe = NativePlayerState::from_network(&to_native(&previous))?;
                     probe.configure(&prediction_settings)?;
@@ -3109,14 +3506,31 @@ impl Predictor {
         // OpenJK leaves cg.predictedPlayerState at the base snapshot's state
         // when no command was replayed.
         let mut predicted = if moved { from_native(native.network()) } else { base_ps.clone() };
+        let mut predicted_vehicle = piloting.and_then(|_| if moved {
+            native.vehicle_network().map(from_native)
+        } else {
+            base.vehicle_player_state.clone()
+        });
         if moved {
-            // Adjust for the movement of the ground entity up to this frame.
-            let carried = adjust_position_for_mover(entities, &predicted, origin(&predicted), physics_time, time);
-            set_origin(&mut predicted, carried);
+            if let Some(vehicle) = predicted_vehicle.as_mut() {
+                // CG_Piloting: the vehicle, not the attached rider, rides the mover.
+                let carried = adjust_position_for_mover(entities, vehicle, origin(vehicle), physics_time, time);
+                set_origin(vehicle, carried);
+            } else {
+                // Adjust for the movement of the ground entity up to this frame.
+                let carried = adjust_position_for_mover(entities, &predicted, origin(&predicted), physics_time, time);
+                set_origin(&mut predicted, carried);
+            }
+            if piloting.is_none() {
+                bolt_passenger(&mut predicted, entities);
+            }
             self.predicted_view_forced = replay_view_forced;
         }
         self.predicted = Some(predicted);
+        self.predicted_vehicle = predicted_vehicle;
+        self.predicted_piloting = piloting;
         self.display = self.predicted.clone();
+        self.display_vehicle = self.predicted_vehicle.clone();
         self.display_view_forced = self.predicted_view_forced;
         self.display_angles = session.command(current).map(|cmd| cmd.angles);
         if let Some(cmd) = provisional {
@@ -3124,7 +3538,11 @@ impl Predictor {
             if prediction_settings.pmove_fixed == 0 && cmd.server_time > reached && cmd.server_time > latest.server_time {
                 // Native Pmove still advances the hypothetical presentation command,
                 // but only its continuous movement/camera state may be displayed.
+                if piloting.is_some() {
+                    native.set_vehicle_command_time(cmd.server_time);
+                }
                 movement.predict(native, movement_cmd(&cmd), &prediction_settings, &mut world)?;
+                self.vehicle_events.extend(predicted_vehicle_events(native));
                 if rocket_prediction_active {
                     // A provisional input is never a new rocket launch; only
                     // already committed shots may affect the displayed state.
@@ -3132,8 +3550,18 @@ impl Predictor {
                 }
                 let native_view = native.view();
                 let mut tentative = from_native(native.network());
-                let carried = adjust_position_for_mover(entities, &tentative, origin(&tentative), physics_time, time);
-                set_origin(&mut tentative, carried);
+                if let Some(mut vehicle) = piloting.and_then(|_| native.vehicle_network().map(from_native)) {
+                    let carried = adjust_position_for_mover(entities, &vehicle, origin(&vehicle), physics_time, time);
+                    set_origin(&mut vehicle, carried);
+                    self.display_vehicle = Some(match self.predicted_vehicle.as_ref() {
+                        Some(committed) => provisional_presentation_state(&vehicle, committed),
+                        None => vehicle,
+                    });
+                } else {
+                    let carried = adjust_position_for_mover(entities, &tentative, origin(&tentative), physics_time, time);
+                    set_origin(&mut tentative, carried);
+                    bolt_passenger(&mut tentative, entities);
+                }
                 let display = if let Some(committed) = self.predicted.as_ref() {
                     let discrete_changed = [
                         "saberMove", "saberAttackChainCount", "torsoAnim", "legsAnim", "eventSequence",
@@ -3511,6 +3939,7 @@ mod tests {
             skip_movement: false,
             clip: EntityClip::Box { mins: [-15.0, -15.0, -24.0], maxs: [15.0, 15.0, 40.0], origin: [spawn[0] + 48.0, spawn[1], spawn[2] + 16.0] },
             bounds: None,
+            identity: ClipIdentity::default(),
         };
         let solids = [player];
         let mut prediction = PredictionWorld { world: &mut world, solids: &solids, client_num: 4 };
@@ -3520,7 +3949,7 @@ mod tests {
         // The passed entity (ourselves) and owned objects are ignored.
         let ignored = PredictionWorld { world: &mut world, solids: &solids, client_num: 4 }.trace(TraceQuery { pass_entity: 7, ..query });
         assert_eq!(ignored.fraction, 1.0);
-        let owned = [SolidEntity { number: 300, generic_enemy_index: 1024 + 4, skip_movement: false, clip: player.clip, bounds: None }];
+        let owned = [SolidEntity { number: 300, generic_enemy_index: 1024 + 4, skip_movement: false, clip: player.clip, bounds: None, identity: ClipIdentity::default() }];
         assert_eq!(PredictionWorld { world: &mut world, solids: &owned, client_num: 4 }.trace(query).fraction, 1.0);
 
         // An inline model translated onto the path blocks like CM_TransformedBoxTrace.
@@ -3530,6 +3959,7 @@ mod tests {
             skip_movement: false,
             clip: EntityClip::InlineModel { index: 1, origin: [0.0; 3], angles: [0.0; 3] },
             bounds: None,
+            identity: ClipIdentity::default(),
         }];
         let model_contents = PredictionWorld { world: &mut world, solids: &mover, client_num: 4 }.point_contents(start, 4);
         assert_eq!(model_contents & 1, 0, "spawn point is not inside *1 at its compiled position");

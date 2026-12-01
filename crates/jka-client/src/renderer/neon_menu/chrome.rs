@@ -326,3 +326,133 @@ impl Chrome {
         true
     }
 }
+
+/// Free-standing neon labels for native pages (the Settings title and rail
+/// caption): the very same tube shader, Jimenez bloom and composite as the
+/// footer, without the footer bar. Drawn after the native UI so the tubes
+/// sit on the card. Targets are dropped when no labels are wanted.
+#[derive(Default)]
+pub(super) struct Labels {
+    pipeline: Option<ChromePipelines>,
+    format: Option<wgpu::TextureFormat>,
+    targets: Option<ChromeTargets>,
+    view: Option<wgpu::Buffer>,
+    prims: Option<wgpu::Buffer>,
+    lights: Option<wgpu::Buffer>,
+    instances: Option<wgpu::Buffer>,
+    bind: Option<wgpu::BindGroup>,
+    count: u32,
+    previous: Option<(Vec<ChromeLine>, u32, u32, u32)>,
+}
+
+impl Labels {
+    /// Holds targets that a closed page should release.
+    pub(super) fn live(&self) -> bool {
+        self.targets.is_some() || self.previous.is_some()
+    }
+
+    /// Build GPU state for `lines` (empty releases the targets). Returns
+    /// whether `encode` can draw this frame.
+    pub(super) fn prepare(&mut self, r: &mut Renderer, lines: Vec<ChromeLine>, format: wgpu::TextureFormat) -> bool {
+        if lines.is_empty() {
+            if self.targets.is_some() || self.previous.is_some() {
+                *self = Self { pipeline: self.pipeline.take(), format: self.format, ..Default::default() };
+            }
+            return false;
+        }
+        let key = PipelineJobKey::new("neon-labels", 1, pipeline_hash(&format));
+        if self.format != Some(format) {
+            self.pipeline = None;
+            self.format = Some(format);
+            self.targets = None;
+            self.bind = None;
+            self.previous = None;
+        }
+        if self.pipeline.is_none() {
+            if let Some(p) = r.pipeline_jobs.take_ready::<ChromePipelines>(key) {
+                self.pipeline = Some(p);
+            } else {
+                let device = r.device.clone();
+                r.pipeline_jobs.request(key, "settings neon labels", move || make_pipelines(&device, format));
+                return false;
+            }
+        }
+        let p = self.pipeline.as_ref().expect("obtained above");
+        let (device, queue) = (&r.device, &r.queue);
+        let (w, h) = (r.config.width.max(1), r.config.height.max(1));
+        if !self.targets.as_ref().is_some_and(|t| t.width == w && t.height == h) {
+            self.targets = Some(create_targets(device, p, w, h));
+        }
+        let cache = (lines, w, h, font::generation());
+        if self.previous.as_ref() == Some(&cache) && self.bind.is_some() {
+            return self.count > 0;
+        }
+        let view = ViewUniform { size: [w as f32, h as f32, 0., 0.], time: [0.; 4] };
+        upload(device, queue, &mut self.view, "Settings neon view", wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&view));
+        let mut prims = Vec::new();
+        let mut instances = Vec::new();
+        for (index, line) in cache.0.iter().enumerate() {
+            Chrome::push_letters(line, index as u32, w as f32, h as f32, &mut prims, &mut instances);
+        }
+        if prims.is_empty() {
+            prims.extend([[0.0; 4], [0.0; 4]]);
+        }
+        let lights: Vec<ItemLight> = cache.0.iter().map(|line| ItemLight {
+            color: [line.gas[0], line.gas[1], line.gas[2], 0.62],
+            state: [line.power, FULLY_LIT,
+                (line.position.cap * h as f32 * font::tube_ratio() * line.tube_scale).max(0.9), 0.],
+            fault: [-1., 1., 0., 0.],
+        }).collect();
+        upload(device, queue, &mut self.prims, "Settings neon tubes", wgpu::BufferUsages::STORAGE,
+            bytemuck::cast_slice(&prims));
+        if !instances.is_empty() {
+            upload(device, queue, &mut self.instances, "Settings neon glyphs", wgpu::BufferUsages::VERTEX,
+                bytemuck::cast_slice(&instances));
+        }
+        upload(device, queue, &mut self.lights, "Settings neon power", wgpu::BufferUsages::STORAGE,
+            bytemuck::cast_slice(&lights));
+        self.count = instances.len() as u32;
+        self.bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Settings neon tubes"), layout: &p.signs_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.view.as_ref().unwrap().as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: self.prims.as_ref().unwrap().as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: self.lights.as_ref().unwrap().as_entire_binding() },
+            ],
+        }));
+        self.previous = Some(cache);
+        self.count > 0
+    }
+
+    pub(super) fn encode(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) -> bool {
+        let (Some(p), Some(bind), Some(targets), Some(instances)) =
+            (&self.pipeline, &self.bind, &self.targets, &self.instances) else { return false };
+        if self.count == 0 {
+            return false;
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Settings neon HDR emission"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &targets.emission,
+                    depth_slice: None, resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+                depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+            });
+            pass.set_pipeline(&p.signs);
+            pass.set_bind_group(0, bind, &[]);
+            pass.set_vertex_buffer(0, instances.slice(..));
+            pass.draw(0..6, 0..self.count);
+        }
+        targets.halo.encode(encoder, &p.blur_down, &p.blur_up);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Settings neon composite"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
+            depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+        });
+        pass.set_pipeline(&p.composite);
+        pass.set_bind_group(0, &targets.composite_bind, &[]);
+        pass.draw(0..3, 0..1);
+        true
+    }
+}

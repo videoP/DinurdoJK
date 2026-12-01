@@ -79,8 +79,23 @@ impl App {
             .as_ref()
             .and_then(|playback| playback.player_position);
         let studio_demo = self.studio_demo_scene_active();
-        let dynamic_models = if self.profile_preview_active && !studio_demo {
+        // Profile standing in the live world (menu map or the player's spot).
+        let profile_scene = self.profile_preview_active && !studio_demo && self.profile_page.scene.is_some();
+        let dynamic_models = if self.profile_preview_active && !studio_demo && !profile_scene {
             Arc::clone(&self.profile_dynamic_models)
+        } else if profile_scene {
+            // The world's own models, minus the player the character replaces.
+            let hidden = self.game_session.as_ref()
+                .and_then(|session| session.client_game.presentation_client_num())
+                .and_then(|client| u16::try_from(client).ok());
+            let world: Vec<_> = match self.game_session.as_ref() {
+                Some(playback) => playback.dynamic_models.iter().chain(playback.fx_surfaces.iter())
+                    .filter(|surface| hidden != Some(surface.entity_num)).cloned().collect(),
+                None => self.solo_dynamic_models.iter().cloned().collect(),
+            };
+            let mut merged = world;
+            merged.extend(self.profile_dynamic_models.iter().cloned());
+            Arc::new(merged)
         } else {
             self.game_session
                 .as_ref()
@@ -194,9 +209,9 @@ impl App {
         // Profile/asset previews are isolated UI scenes, equivalent to the
         // RDF_NOWORLDMODEL model widgets in the JKA UI. They must never inherit
         // gameplay view rotation (including the render-thread subframe latch).
-        let isolated_preview = (self.profile_preview_active && !studio_demo)
+        let isolated_preview = (self.profile_preview_active && !studio_demo && !profile_scene)
             || (self.front_end && self.frontend_page == FrontendPage::AssetViewer);
-        let input_view_rotation = if isolated_preview || self.front_end {
+        let input_view_rotation = if isolated_preview || profile_scene || self.front_end {
             // Menu cameras never consume live mouse/third-person late-latch data.
             None
         } else {
@@ -347,7 +362,7 @@ impl App {
                     playback.and_then(|s| s.player_presenter.viewer_anim_debug()),
                 )
             }),
-            camera: if isolated_preview {
+            camera: if isolated_preview || profile_scene {
                 self.asset_preview_camera()
             } else if self.front_end {
                 frontend_scene_camera(self.camera)
@@ -366,7 +381,7 @@ impl App {
                 }
                 camera
             },
-            view_latch: if isolated_preview || self.front_end || input_view_rotation.is_none() {
+            view_latch: if isolated_preview || profile_scene || self.front_end || input_view_rotation.is_none() {
                 ViewLatchMode::Disabled
             } else {
                 self.render_view_latch
@@ -628,6 +643,7 @@ impl App {
             self.publish_ui();
         }
         self.render_command(RenderCommand::BatchEnd);
+        self.reprepare_for_shitter_world();
     }
 
     /// Both invnext/invprev and TaystJK's force->inventory cycling use this

@@ -18,6 +18,10 @@ const SWELL_EXPOSURE: f32 = 0.75;
 /// eye fade 45 m, `ninja_share`), with 10 m for surface displacement, swash and the wet-sand
 /// margin beyond the run-up cells: the wet-map receiver is invisible past it.
 const SIM_SHARE_HIDDEN_DISTANCE_M: f32 = 55.0;
+/// Host wake foam (wake_foam.rs): stamp radius per wet joint (cm) and the
+/// contact band slack around the plane for wave height (JKA units).
+const FOAM_STAMP_RADIUS_CM: f32 = 30.0;
+const FOAM_WAVE_SLACK: f32 = 12.0;
 /// Eye distance (m) to the nearest window water past which every whitewater sprite is fully
 /// faded (85 m far fade + 10 m for spray above and beside the water cells).
 const WHITEWATER_HIDDEN_DISTANCE_M: f32 = 95.0;
@@ -105,6 +109,8 @@ struct Slot {
     /// capture's unknown-column rule) until the worker's tiles arrive, so the
     /// Coast surface draws from the first frame instead of authored water.
     provisional: bool,
+    /// Host wake-foam layer over this window (wake_foam.rs, approximation).
+    foam: super::wake_foam::WakeFoam,
 }
 
 /// IEEE binary16 bits, round to nearest (no `half` dependency in this crate).
@@ -344,13 +350,14 @@ impl Slot {
         let u = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
         let out = Self { origin, cell, size: n, plane, center: Self::center_of(origin, cell, n), field, vd,
             mesh_z_cm: jka_ninja::COAST_SIM_Z_CM, terrain, terrain_material, terrain_material_view,
-            params: buf(device, "Ninja coast draw params", 128, u), capture_params: buf(device, "Ninja coast capture params", 64, u),
-            eye_params: buf(device, "Ninja coast eye params", 64, u), probe_params: buf(device, "Ninja coast probe params", 64, u),
+            params: buf(device, "Ninja coast draw params", 128, u), capture_params: buf(device, "Ninja coast capture params", 80, u),
+            eye_params: buf(device, "Ninja coast eye params", 80, u), probe_params: buf(device, "Ninja coast probe params", 80, u),
             probe_camera: buf(device, "Ninja coast probe camera", 144, u),
             probe_eye: buf(device, "Ninja coast probe eye cache", 16, wgpu::BufferUsages::STORAGE), crest, crest_view,
             points: buf(device, "Ninja coast contact points", (MAX_TRACKS * 16) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST),
             flags: buf(device, "Ninja coast contact flags", (MAX_TRACKS * 4) as u64, wgpu::BufferUsages::STORAGE),
-            capture_group: None, draw_group: None, whitewater: None, wave_gain, water: water_mask(patch), highest_bed: highest_bed(patch), provisional: false };
+            capture_group: None, draw_group: None, whitewater: None, wave_gain, water: water_mask(patch), highest_bed: highest_bed(patch), provisional: false,
+            foam: super::wake_foam::WakeFoam::new(device) };
         let checked = checked_scope(val); let m = checked_scope(mem); checked?; m?;
         Ok(out)
     }
@@ -380,12 +387,13 @@ impl Slot {
             best = best.min(dx * dx + dy * dy);
         }
         let horizontal = best.sqrt() * self.cell / OCEAN_UNITS_PER_METER;
-        let height = eye[1] - self.plane / OCEAN_UNITS_PER_METER;
+        // prepare() supplies surface_camera(), already relative to this plane.
+        let height = eye[1];
         (horizontal * horizontal + height * height).sqrt()
     }
-    fn capture_uniform(&self, eye: [f32; 3], time: f32, fft: bool, count: usize, spacing: f32, swell: [f32; 2]) -> [[f32; 4]; 4] {
+    fn capture_uniform(&self, eye: [f32; 3], time: f32, fft: bool, count: usize, spacing: f32, swell: [f32; 2], shore: [f32; 4]) -> [[f32; 4]; 5] {
         [[self.center[0], self.center[1], EXTENT_M, self.plane / OCEAN_UNITS_PER_METER], [eye[0], eye[1], eye[2], time],
-            [if fft { 1.0 } else { 0.0 }, count as f32, spacing, swell[0]], [jka_ninja::COAST_CLAMP_CM, jka_ninja::COAST_SIM_Z_CM, self.mesh_z_cm, swell[1]]]
+            [if fft { 1.0 } else { 0.0 }, count as f32, spacing, swell[0]], [jka_ninja::COAST_CLAMP_CM, jka_ninja::COAST_SIM_Z_CM, self.mesh_z_cm, swell[1]], shore]
     }
 }
 
@@ -515,7 +523,9 @@ impl Renderer {
                 texture(6, both), texture(7, both), texture(8, both), sampler(9, both), sampler(10, both), texture(11, both), texture(12, both),
                 texture(13, both), wgpu::BindGroupLayoutEntry { binding: 14, visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D3, multisampled: false }, count: None }] });
+                        view_dimension: wgpu::TextureViewDimension::D3, multisampled: false }, count: None },
+                // Host wake foam (wake_foam.rs).
+                texture(15, both)] });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("Ninja coast surface layout"),
             bind_group_layouts: &[Some(&base.camera_layout), Some(&base.surface_layout), Some(waves), Some(&base.environment_layout), Some(&draw_layout)],
             immediate_size: 0 });
@@ -670,7 +680,7 @@ impl Renderer {
         let Some(slot) = self.slots[index].as_ref() else { return false };
         let Some(group) = self.height_group(device, slot, &slot.eye_params) else { return false };
         queue.write_buffer(&slot.eye_params, 0, bytemuck::cast_slice(&slot.capture_uniform(
-            [eye[0], eye[1] - slot.plane / OCEAN_UNITS_PER_METER, eye[2]], time, self.fft, 0, spacing, self.swell)));
+            [eye[0], eye[1] - slot.plane / OCEAN_UNITS_PER_METER, eye[2]], time, self.fft, 0, spacing, self.swell, [0.0; 4])));
         let output = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("Ninja coast eye result"), layout: &self.eye_layout, entries: &[b(0, result)] });
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("Ninja coast combined eye height"), timestamp_writes: None });
         pass.set_pipeline(&self.eye_pipeline); pass.set_bind_group(0, &group, &[]); pass.set_bind_group(1, &self.empty, &[]);
@@ -684,7 +694,7 @@ impl Renderer {
         let Some(slot) = self.slots[index].as_ref() else { return };
         let Some(group) = self.height_group(device, slot, &slot.probe_params) else { return };
         let p = camera.position_time;
-        queue.write_buffer(&slot.probe_params, 0, bytemuck::cast_slice(&slot.capture_uniform([p[0], p[1], p[2]], p[3], self.fft, 0, spacing, self.swell)));
+        queue.write_buffer(&slot.probe_params, 0, bytemuck::cast_slice(&slot.capture_uniform([p[0], p[1], p[2]], p[3], self.fft, 0, spacing, self.swell, [0.0; 4])));
         let mut params = [[0.0f32; 4]; 9];
         params[..4].copy_from_slice(&camera.inverse_projection);
         params[4..8].copy_from_slice(&camera.inverse_view);
@@ -814,11 +824,16 @@ impl Renderer {
         self.water_distance[index] = slot.nearest_water_m(eye);
         // r_ninjaCoastSimDistance: hold the solver and whitewater while all window water is that
         // far from the eye (the drawn sim share is already 0 past 45 m; only its window WPO freezes).
-        // Also hold it while the window has no bed inside the shader's shore band
-        // (`ninja_shore_weight`: 0 past the configured shore band or on unknown bed): the
-        // sim share is 0 on every pixel there, so its state is never drawn (open sea).
+        // Offshore wake foam now consumes the same solver even when no shore
+        // material is visible. Keep ticking within the existing eye-fade margin
+        // while actor wakes are enabled, including after the actor leaves the
+        // water so its trail can advect/decay. Do not enable shore whitewater.
+        let actor_wakes = jka_river::river_ninja::wake_enabled();
+        let offshore_wake = actor_wakes && ((self.options as u32) & 4) != 0
+            && self.water_distance[index] <= SIM_SHARE_HIDDEN_DISTANCE_M;
         let paused = slot.draw_group.is_some()
-            && (!sim_shaded(self.shore_depth, self.detail[0], slot.highest_bed) ||(self.sim_distance > 0.0 && self.water_distance[index] > self.sim_distance));
+            && ((!offshore_wake && !sim_shaded(self.shore_depth, self.detail[0], slot.highest_bed))
+                || (self.sim_distance > 0.0 && self.water_distance[index] > self.sim_distance));
         let domain = [slot.center[0], slot.center[1], EXTENT_M, plane / OCEAN_UNITS_PER_METER];
         // r_ninjaCoastFollowSwell: the wave drive takes the Blue Water swell's direction
         // (shore exposure), wavelength (speed) and height (strength).
@@ -828,7 +843,10 @@ impl Renderer {
         slot.field.set_host_waves([self.swell[0], -self.swell[1]], if follow { SWELL_EXPOSURE } else { 0.0 },
             if follow { self.follow[1] } else { 1.0 });
         let config = [if self.fft { 1.0 } else { 0.0 }, jka_ninja::COAST_CLAMP_CM, jka_ninja::COAST_SIM_Z_CM, f32::from(self.debug)];
-        let mesh = [slot.mesh_z_cm, self.swell[0], self.swell[1], self.options];
+        // Bit 8: actor wakes enabled. With cg_waterwake 0 the material uses
+        // shore-only foam (swash); it must not read a paused offshore trail.
+        let options = (self.options as u32) | if actor_wakes { 8 } else { 0 };
+        let mesh = [slot.mesh_z_cm, self.swell[0], self.swell[1], options as f32];
         queue.write_buffer(&slot.params, 0, bytemuck::cast_slice(&[domain, config, mesh, self.look, self.lod[0], self.lod[1],
             [self.shore_depth * 100.0, self.open_foam, 0.0, 0.0], self.detail]));
         let due = !paused && slot.field.wants_step(self.delta, FFT_FEEDS_SIM && self.fft)?;
@@ -866,7 +884,8 @@ impl Renderer {
                         t(9, &a.material[3]), s(10, &self.clamp), s(11, &self.repeat)] });
                 slot.capture_group = Some((inputs, g));
             }
-            queue.write_buffer(&slot.capture_params, 0, bytemuck::cast_slice(&slot.capture_uniform(eye, time, self.fft, tracks.len(), spacing.max(0.01), self.swell)));
+            queue.write_buffer(&slot.capture_params, 0, bytemuck::cast_slice(&slot.capture_uniform(eye, time, self.fft, tracks.len(), spacing.max(0.01), self.swell,
+                [self.shore_depth * 100.0, self.detail[0], if (options & 1) == 0 { 1.0 } else { 0.0 }, 0.0])));
             if !points.is_empty() { queue.write_buffer(&slot.points, 0, bytemuck::cast_slice(&points)); }
             let feed = FFT_FEEDS_SIM && self.fft;
             if feed || !points.is_empty() {
@@ -889,6 +908,33 @@ impl Renderer {
                 // The Coast window follows the player: wakes are relative to its motion (UE pawn-attached sim).
                 frame_velocity_cm_s: jka_river::river_ninja::wake_owner_velocity_cm_s(self.history.tracks()),
                 contacts: Some(&slot.flags), crest_source: (FFT_FEEDS_SIM && self.fft).then_some(&slot.crest) })?;
+        }
+        // Host wake foam (wake_foam.rs, approximation): wet joint points of moving
+        // actors stamp it every frame; it drifts with this window's sim and fades.
+        // Wet = contact band within FOAM_WAVE_SLACK of the plane (waves move the surface).
+        let mut stamps = Vec::new();
+        if actor_wakes {
+            let mut wake = Vec::new();
+            for tr in self.history.tracks() {
+                let rate = super::wake_foam::stamp_rate(super::wake_foam::track_speed_cm_s(tr));
+                let p = tr.current.origin_map;
+                if rate <= 0.0 || !mask.contains(index, [p[0], -p[1]]) { continue; }
+                wake.clear();
+                wake_points(tr, &mut wake);
+                for w in &wake {
+                    if w.mins_map[2] > plane + FOAM_WAVE_SLACK || w.maxs_map[2] < plane - FOAM_WAVE_SLACK { continue; }
+                    if stamps.len() >= super::wake_foam::MAX_STAMPS { break; }
+                    let q = w.position_map;
+                    stamps.push(super::wake_foam::Stamp { centre_cm: [q[0] * CM_PER_UNIT, q[1] * CM_PER_UNIT],
+                        radius_cm: FOAM_STAMP_RADIUS_CM, rate });
+                }
+            }
+        }
+        {
+            let centre_cm = [slot.center[0] * 100.0, -slot.center[1] * 100.0];
+            let vd = slot.field.outputs().velocity_density.cloned();
+            slot.foam.update(device, queue, encoder, centre_cm, EXTENT_M * 100.0, self.delta as f32,
+                vd.as_ref().map(|v| (v, centre_cm, EXTENT_M * 100.0)), &stamps);
         }
         let mut whitewater_failed = false;
         let shore = self.shore_depth <= 0.0 || slot.highest_bed >= -self.shore_depth * OCEAN_UNITS_PER_METER;
@@ -931,7 +977,7 @@ impl Renderer {
                 entries: &[b(0, &slot.params), t(1, &inputs[0]), t(2, &inputs[1]), t(3, &inputs[2]), t(4, &slot.terrain_material_view),
                     t(5, &a.material[0]), t(6, &a.material[1]), t(7, &a.material[2]), t(8, &a.material[3]),
                     s(9, &self.clamp), s(10, &self.repeat), t(11, &self.gf), t(12, &inputs[3]), t(13, &a.simulation[1]),
-                    t(14, a.caustics.as_ref().unwrap_or(&self.no_caustics))] });
+                    t(14, a.caustics.as_ref().unwrap_or(&self.no_caustics)), t(15, slot.foam.view())] });
             slot.draw_group = Some((inputs, g));
         }
         Ok(())

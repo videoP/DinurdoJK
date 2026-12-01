@@ -27,6 +27,34 @@ fn jka_lake_ninja_caustics(bed: vec3<f32>, surface: vec3<f32>, gx: vec2<f32>, gy
         distance(camera.position, surface) * 100.0, camera.time, gx * 100.0, gy * 100.0);
 }
 
+// HOST APPROXIMATION (jka-client ocean/wake_foam.rs): persistent wake foam written
+// only by wet actor points, drifting with the sim. R = amount (fresh ~1, fades
+// over ~4 s). Coverage dissolves through procedural lace (jka_host_foam_coverage).
+@group(1) @binding(28) var jka_wake_foam: texture_2d<f32>;
+fn jka_lake_host_foam(world: vec2<f32>) -> f32 {
+    if jka_ninja_lake.window.w < 0.5 { return 0.0; }
+    let cm = vec2<f32>(world.x, -world.y) * 100.0;
+    let uv = (cm - jka_ninja_lake.window.xy) * jka_ninja_lake.window.z + vec2<f32>(0.5);
+    if any(uv <= vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0)) { return 0.0; }
+    let amount = textureSampleLevel(jka_wake_foam, mask_sampler, uv, 0.0).r;
+    if amount <= 0.01 { return 0.0; }
+    return jka_host_foam_coverage(cm, amount, camera.time);
+}
+// Fresh foam (amount ~1) covers fully; as it fades only noise above 1 - amount
+// stays, so it breaks into lace, then flecks. Three value-noise octaves (cm scale
+// ~45/16/6 cm) drifting slowly, stretched to 0..1.
+fn jka_host_foam_coverage(cm: vec2<f32>, amount: f32, t: f32) -> f32 {
+    let n1 = value_noise(cm * 0.022 + vec2<f32>(t * 0.11, t * 0.07), 71u);
+    let n2 = value_noise(cm * 0.061 - vec2<f32>(t * 0.19, 0.0), 72u);
+    let n3 = value_noise(cm * 0.16 + vec2<f32>(0.0, t * 0.3), 73u);
+    let n = saturate((n1 * 0.5 + n2 * 0.33 + n3 * 0.17 - 0.5) * 2.6 + 0.5);
+    let threshold = 1.0 - saturate(amount * 1.15);
+    // Soft edges, fine bubbles inside, thin foam slightly translucent.
+    let cover = smoothstep(threshold - 0.1, threshold + 0.1, n) * smoothstep(0.02, 0.15, amount);
+    let bubbles = value_noise(cm * 0.45 + vec2<f32>(t * 0.5, -t * 0.4), 74u);
+    return cover * mix(0.72, 0.96, bubbles) * mix(0.8, 1.0, saturate(amount));
+}
+
 // (tangent-normal tilt along world X, along world Z, foam coverage, 0); zero outside the window.
 @diagnostic(off, derivative_uniformity)
 fn jka_lake_ninja_wake(world: vec2<f32>) -> vec4<f32> {

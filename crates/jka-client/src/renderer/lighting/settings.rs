@@ -331,13 +331,7 @@ impl Renderer {
         self.deluxe_mapping_enabled = deluxe_mapping;
         self.deluxe_specular = deluxe_specular.clamp(0.0, 1.0);
         self.write_material_enhancement_settings();
-        let sun = self.active_sun();
-        self.grass_renderer.update_environment(
-            &self.queue,
-            sun,
-            self.weather_wind,
-            self.pbr_enabled,
-        );
+        self.update_grass_environment();
         self.rebuild_frame_plan();
         self.activate_world_pipeline_variant();
         rverbose!(

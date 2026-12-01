@@ -149,6 +149,7 @@ impl CvarScalar for u32 {
 
 pub struct CvarDef<State: 'static> {
     pub entry: Entry,
+    pub aliases: &'static [&'static str],
     pub value_type: CvarType,
     pub flags: CvarFlags,
     pub get: fn(&State) -> CvarValue,
@@ -182,6 +183,7 @@ impl<State> CvarDef<State> {
                 latch,
                 usage: "",
             },
+            aliases: &[],
             value_type,
             flags,
             get,
@@ -190,6 +192,11 @@ impl<State> CvarDef<State> {
             normalize: None,
             restart_required: None,
         }
+    }
+
+    pub const fn with_aliases(mut self, aliases: &'static [&'static str]) -> Self {
+        self.aliases = aliases;
+        self
     }
 
     /// Custom callbacks retain established JKA numeric/clamping and formatting rules.
@@ -214,6 +221,7 @@ impl<State> CvarDef<State> {
     pub const fn copy(&self) -> Self {
         Self {
             entry: self.entry,
+            aliases: self.aliases,
             value_type: self.value_type,
             flags: self.flags,
             get: self.get,
@@ -259,6 +267,7 @@ impl<State> CvarDef<State> {
     ) -> CvarDef<Other> {
         CvarDef {
             entry: self.entry,
+            aliases: self.aliases,
             value_type: self.value_type,
             flags: self.flags,
             get,
@@ -291,13 +300,10 @@ impl<State> CvarRegistry<State> {
                 "invalid default: {}",
                 def.entry.name
             );
-            assert!(
-                by_name
-                    .insert(def.entry.name.to_ascii_lowercase(), *def)
-                    .is_none(),
-                "duplicate cvar: {}",
-                def.entry.name
-            );
+            for name in std::iter::once(def.entry.name).chain(def.aliases.iter().copied()) {
+                assert!(by_name.insert(name.to_ascii_lowercase(), *def).is_none(),
+                    "duplicate cvar or alias: {name}");
+            }
         }
         Self {
             definitions,

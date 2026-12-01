@@ -222,24 +222,28 @@ fn lava_vertex(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>,
     return out;
 }
 
-fn lava_shade(in: LavaVertexOut, front: bool) -> NinjaLavaSurface {
-    if FLUID_ACID { return acid_shade(in, front); }
+fn lava_shade_at(world_cm: vec3<f32>, flow_shift: vec2<f32>, slope: vec2<f32>, front: bool) -> NinjaLavaSurface {
     var s = ninja_lava_surface(lava_flow, lava_flow_sampler, lava_tile, lava_tile_sampler,
         lava_sim, lava_sim_sampler,
-        NinjaLavaInputs(in.world_cm.xy + in.flow_shift, lava.time_origin.x, lava_sim_uv(in.world_cm.xy),
+        NinjaLavaInputs(world_cm.xy + flow_shift, lava.time_origin.x, lava_sim_uv(world_cm.xy),
             select(-1.0, 1.0, front), lava.window.y));
     if (lava.window.z > 0.0) {
         // Tone map: Color 2 (molten) .. black (crust); its red channel is the molten share.
         let crust = 1.0 - saturate(s.base_color.r / NINJA_LAVA_COLOR2.r);
-        let activity = lava_activity_heat(in.world_cm, crust);
+        let activity = lava_activity_heat(world_cm, crust);
         // Cooler molten at the closing rim is deeper red. Never darken the material:
         // as the region closes, the underlying pattern (and its crust) shows through.
         let molten = NINJA_LAVA_COLOR2 * mix(0.2, 0.65, activity.y) * activity.x;
         s.base_color = max(s.base_color, molten);
         s.emissive = max(s.emissive, molten * NINJA_LAVA_EMISSIVE_MULT);
-        s.normal_ts -= vec3<f32>(in.slope, 0.0) * select(-1.0, 1.0, front);
+        s.normal_ts -= vec3<f32>(slope, 0.0) * select(-1.0, 1.0, front);
     }
     return s;
+}
+
+fn lava_shade(in: LavaVertexOut, front: bool) -> NinjaLavaSurface {
+    if FLUID_ACID { return acid_shade(in, front); }
+    return lava_shade_at(in.world_cm, in.flow_shift, in.slope, front);
 }
 
 const LAVA_PI: f32 = 3.14159265;
