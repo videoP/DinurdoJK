@@ -696,6 +696,8 @@ pub struct PredictSettings {
     pub duel_client: i32,
     pub duel_type: i32,
     pub roll_debug: i32,
+    /// CVAR_SYSTEMINFO `bg_fighterAltControl` (BG_UnrestrainedPitchRoll).
+    pub fighter_alt_control: i32,
 }
 
 impl Default for PredictSettings {
@@ -706,7 +708,7 @@ impl Default for PredictSettings {
             tracemask: 0x1111, no_footsteps: 0, server_mod: 0,
             cinfo: 0, jcinfo: 0, jcinfo2: 0, taystjk_info: 0, dmflags: 0,
             hook_pull: 0, restricts: 0, base_game: 0, plugin_disable: 1536, legacy_fixes: 0,
-            duel_client: 0, duel_type: 0, roll_debug: 0,
+            duel_client: 0, duel_type: 0, roll_debug: 0, fighter_alt_control: 0,
         }
     }
 }
@@ -730,6 +732,9 @@ pub struct RollPredictionDebug {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkPlayerState {
     pub fields: Vec<u32>,
+    /// The optimized pilot/vehicle schema slots (`VEHICLE_ONLY_FIELDS`
+    /// order). Empty means all zero.
+    pub vehicle_fields: Vec<u32>,
     pub stats: [i32; 16],
     pub persistant: [i32; 16],
     pub ammo: [i32; 16],
@@ -739,6 +744,125 @@ pub struct NetworkPlayerState {
 /// Number of playerStateFields slots compiled into the native bridge.
 pub fn network_field_count() -> usize {
     unsafe { ffi::jka_ps_field_count() as usize }
+}
+
+fn empty_network_state() -> NetworkPlayerState {
+    NetworkPlayerState {
+        fields: vec![0; network_field_count()],
+        vehicle_fields: vec![0; vehicle_field_count()],
+        stats: [0; 16],
+        persistant: [0; 16],
+        ammo: [0; 16],
+        powerups: [0; 16],
+    }
+}
+
+/// Keeps each file the native code opened alive until the call returns.
+struct VehicleFileReader<'a> {
+    files: Option<&'a dyn VehicleFiles>,
+    opened: Vec<Vec<u8>>,
+}
+impl<'a> VehicleFileReader<'a> {
+    fn new(files: Option<&'a dyn VehicleFiles>) -> Self {
+        Self { files, opened: Vec::new() }
+    }
+}
+
+unsafe extern "C" fn vehicle_read_callback(
+    context: *mut c_void,
+    path: *const std::ffi::c_char,
+    data: *mut *const u8,
+    length: *mut i32,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let reader = unsafe { &mut *context.cast::<VehicleFileReader<'_>>() };
+        let Some(files) = reader.files else { return 0 };
+        let Ok(path) = unsafe { CStr::from_ptr(path) }.to_str() else { return 0 };
+        let Some(bytes) = files.read(path) else { return 0 };
+        let Ok(len) = i32::try_from(bytes.len()) else { return 0 };
+        reader.opened.push(bytes);
+        let stored = reader.opened.last().expect("just pushed");
+        unsafe {
+            *data = stored.as_ptr();
+            *length = len;
+        }
+        1
+    }))
+    .unwrap_or(0)
+}
+
+/// FS_GetFileList: NUL-separated names packed into `buffer`, returning the count.
+unsafe extern "C" fn vehicle_list_callback(
+    context: *mut c_void,
+    directory: *const std::ffi::c_char,
+    extension: *const std::ffi::c_char,
+    buffer: *mut std::ffi::c_char,
+    size: i32,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let reader = unsafe { &mut *context.cast::<VehicleFileReader<'_>>() };
+        let Some(files) = reader.files else { return 0 };
+        let (Ok(directory), Ok(extension)) = (
+            unsafe { CStr::from_ptr(directory) }.to_str(),
+            unsafe { CStr::from_ptr(extension) }.to_str(),
+        ) else {
+            return 0;
+        };
+        let Ok(size) = usize::try_from(size) else { return 0 };
+        let out = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), size) };
+        let (mut used, mut count) = (0usize, 0i32);
+        for name in files.list(directory, extension) {
+            let bytes = name.as_bytes();
+            if bytes.contains(&0) || used + bytes.len() + 1 > size {
+                continue;
+            }
+            out[used..used + bytes.len()].copy_from_slice(bytes);
+            out[used + bytes.len()] = 0;
+            used += bytes.len() + 1;
+            count += 1;
+        }
+        count
+    }))
+    .unwrap_or(0)
+}
+
+/// CG_Init `BG_VehicleLoadParms`: (re)load ext_data/vehicles/*.veh and
+/// ext_data/vehicles/weapons/*.vwp. Vehicles created before are recreated.
+pub fn load_vehicle_extensions(files: &dyn VehicleFiles) -> Result<(), String> {
+    if ffi::in_callback() {
+        return Err("Cannot load vehicles inside a collision callback".into());
+    }
+    let _guard = ffi::NativeGuard::new();
+    let mut reader = VehicleFileReader::new(Some(files));
+    let ok = unsafe {
+        ffi::jka_vehicle_load_parms(
+            Some(vehicle_read_callback),
+            Some(vehicle_list_callback),
+            (&mut reader as *mut VehicleFileReader<'_>).cast(),
+        )
+    };
+    if ok == 0 {
+        return Err(native_error());
+    }
+    Ok(())
+}
+
+/// CG_ClipMoveToEntities' `BG_VehicleAdjustBBoxForOrientation` for a vehicle
+/// NPC of type `name` (CS_MODELS without `$`) at the given lerp transform.
+/// `None` when no vehicle extensions define the type.
+pub fn vehicle_bbox(
+    name: &str,
+    origin: [f32; 3],
+    angles: [f32; 3],
+    mut mins: [f32; 3],
+    mut maxs: [f32; 3],
+) -> Option<([f32; 3], [f32; 3])> {
+    let name = std::ffi::CString::new(name).ok()?;
+    let _guard = ffi::NativeGuard::new();
+    let ok = unsafe {
+        ffi::jka_vehicle_bbox(name.as_ptr(), origin.as_ptr(), angles.as_ptr(), mins.as_mut_ptr(), maxs.as_mut_ptr())
+    };
+    (ok != 0).then_some((mins, maxs))
 }
 
 /// `weaponData[weapon]`: (ammoIndex, energyPerShot, altEnergyPerShot).
@@ -772,6 +896,99 @@ pub struct PredictionEntity {
     pub mover_class: i32,
     /// Wire entityState_t.solid; PM_CheckJump uses SOLID_BMODEL on brush hits.
     pub solid: i32,
+    /// currentState fields BG reads through PM_BGEntForNum and the
+    /// CG_PredictPlayerState cgSendPS copy.
+    pub npc_class: i32,
+    pub vehicle_num: i32,
+    pub owner: i32,
+    pub client_num: i32,
+    pub legs_flip: i32,
+    pub torso_flip: i32,
+    pub force_frame: i32,
+}
+
+/// The ridden vehicle's centity metadata for TaystJK vehicle prediction.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VehicleSetup {
+    /// CG_Piloting: the vehicle's owner is the predicted client.
+    pub piloting: i32,
+    /// The vehicle has a posed Ghoul2 instance with a `*driver` bolt.
+    pub driver_valid: i32,
+    /// `*driver` in model space for angles {0, yaw, 0}, model scale applied.
+    pub driver_bolt: [f32; 3],
+    /// centity_t::modelScale.
+    pub model_scale: [f32; 3],
+    /// CG_GetVehicleCamPos: the previous frame's view origin.
+    pub cam_pos: [f32; 3],
+    /// cg.time (BG_GetTime).
+    pub cg_time: i32,
+    /// CS_MODELS vehicle type without the leading `$`, NUL terminated.
+    pub name: [u8; 64],
+}
+
+impl VehicleSetup {
+    pub fn new(name: &str) -> Option<Self> {
+        let bytes = name.as_bytes();
+        if bytes.is_empty() || bytes.len() >= 64 || bytes.contains(&0) {
+            return None;
+        }
+        let mut stored = [0u8; 64];
+        stored[..bytes.len()].copy_from_slice(bytes);
+        Some(Self { piloting: 0, driver_valid: 0, driver_bolt: [0.0; 3], model_scale: [0.0; 3],
+            cam_pos: [0.0; 3], cg_time: 0, name: stored })
+    }
+}
+
+/// An effect or sound BG requested while predicting (FX_PlayEffectID from
+/// PM_VehicleImpact, S_StartSound from FighterNPC). `handle` names the
+/// registered resource: see [`vehicle_effect_name`] / [`vehicle_sound_name`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct VehicleEvent {
+    /// 1 = effect, 2 = sound.
+    pub kind: i32,
+    pub handle: i32,
+    pub entity: i32,
+    pub channel: i32,
+    pub has_origin: i32,
+    pub origin: [f32; 3],
+    pub dir: [f32; 3],
+}
+
+pub const VEHICLE_EVENT_EFFECT: i32 = 1;
+pub const VEHICLE_EVENT_SOUND: i32 = 2;
+
+/// The effect file a vehicle extension registered (`FX_RegisterEffect`).
+pub fn vehicle_effect_name(handle: i32) -> Option<String> {
+    let _guard = ffi::NativeGuard::new();
+    let name = unsafe { CStr::from_ptr(ffi::jka_host_effect_name(handle)) }.to_string_lossy().into_owned();
+    (!name.is_empty()).then_some(name)
+}
+
+/// The sound a vehicle extension registered (`S_RegisterSound`).
+pub fn vehicle_sound_name(handle: i32) -> Option<String> {
+    let _guard = ffi::NativeGuard::new();
+    let name = unsafe { CStr::from_ptr(ffi::jka_host_sound_name(handle)) }.to_string_lossy().into_owned();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Read-only VFS access for the cgame's vehicle reads (`trap->FS_Open` and
+/// `trap->FS_GetFileList`): ext_data/vehicles, model headers, animation.cfg.
+pub trait VehicleFiles: Send + Sync {
+    fn read(&self, path: &str) -> Option<Vec<u8>>;
+    /// File names directly in `directory` ending in `extension`, relative to it.
+    fn list(&self, directory: &str, extension: &str) -> Vec<String>;
+}
+
+/// Number of wire entityState_t slots (`entityStateFields`) the bridge expects.
+pub fn entity_field_count() -> usize {
+    unsafe { ffi::jka_es_field_count() as usize }
+}
+
+/// Number of optimized-schema vehicle playerState slots the bridge carries.
+pub fn vehicle_field_count() -> usize {
+    unsafe { ffi::jka_ps_vehicle_field_count() as usize }
 }
 // Ownership is exclusive; native globals are always protected by NativeGuard.
 unsafe impl Send for PlayerState {}
@@ -831,6 +1048,8 @@ impl PlayerState {
                 self.raw.as_ptr(),
                 state.fields.as_ptr().cast(),
                 state.fields.len() as i32,
+                state.vehicle_fields.as_ptr().cast(),
+                state.vehicle_fields.len() as i32,
                 state.stats.as_ptr(),
                 state.persistant.as_ptr(),
                 state.ammo.as_ptr(),
@@ -839,9 +1058,11 @@ impl PlayerState {
         };
         if ok == 0 {
             return Err(format!(
-                "network playerState has {} fields; bridge expects {}",
+                "network playerState has {}/{} fields; bridge expects {}/{}",
                 state.fields.len(),
-                network_field_count()
+                state.vehicle_fields.len(),
+                network_field_count(),
+                vehicle_field_count(),
             ));
         }
         Ok(())
@@ -849,18 +1070,14 @@ impl PlayerState {
     /// The current playerState_t in wire form.
     pub fn network(&self) -> NetworkPlayerState {
         let _guard = ffi::NativeGuard::new();
-        let mut state = NetworkPlayerState {
-            fields: vec![0; network_field_count()],
-            stats: [0; 16],
-            persistant: [0; 16],
-            ammo: [0; 16],
-            powerups: [0; 16],
-        };
+        let mut state = empty_network_state();
         unsafe {
             ffi::jka_player_get_network(
                 self.raw.as_ptr(),
                 state.fields.as_mut_ptr().cast(),
                 state.fields.len() as i32,
+                state.vehicle_fields.as_mut_ptr().cast(),
+                state.vehicle_fields.len() as i32,
                 state.stats.as_mut_ptr(),
                 state.persistant.as_mut_ptr(),
                 state.ammo.as_mut_ptr(),
@@ -868,6 +1085,94 @@ impl PlayerState {
             )
         };
         state
+    }
+    /// The ridden vehicle for the coming replay (TaystJK CG_PredictPlayerState):
+    /// its snapshot entityState in wire slots and centity metadata. A vehicle
+    /// type seen for the first time is created as CG_G2AnimEntModelLoad would,
+    /// reading its model header and animation.cfg through `files`.
+    /// `None` clears it.
+    pub fn set_vehicle(
+        &mut self,
+        vehicle: Option<(i32, &VehicleSetup, &[u32])>,
+        files: Option<&dyn VehicleFiles>,
+    ) -> Result<(), String> {
+        let _guard = ffi::NativeGuard::new();
+        let Some((number, setup, entity_fields)) = vehicle else {
+            unsafe { ffi::jka_player_set_vehicle(self.raw.as_ptr(), std::ptr::null(), 0, std::ptr::null(), 0, None, std::ptr::null_mut()) };
+            return Ok(());
+        };
+        let mut reader = VehicleFileReader::new(files);
+        let ok = unsafe {
+            ffi::jka_player_set_vehicle(
+                self.raw.as_ptr(),
+                setup,
+                number,
+                entity_fields.as_ptr().cast(),
+                entity_fields.len() as i32,
+                Some(vehicle_read_callback),
+                (&mut reader as *mut VehicleFileReader<'_>).cast(),
+            )
+        };
+        if ok == 0 {
+            return Err(format!("Native vehicle {number} rejected: {}", native_error()));
+        }
+        Ok(())
+    }
+    /// `cg.predictedVehicleState = snap->vps`, after `set_network` and a
+    /// piloting `set_vehicle` for the same base snapshot.
+    pub fn set_vehicle_network(&mut self, state: &NetworkPlayerState) -> Result<(), String> {
+        let _guard = ffi::NativeGuard::new();
+        let ok = unsafe {
+            ffi::jka_player_set_vehicle_network(
+                self.raw.as_ptr(),
+                state.fields.as_ptr().cast(),
+                state.fields.len() as i32,
+                state.vehicle_fields.as_ptr().cast(),
+                state.vehicle_fields.len() as i32,
+                state.stats.as_ptr(),
+                state.persistant.as_ptr(),
+                state.ammo.as_ptr(),
+                state.powerups.as_ptr(),
+            )
+        };
+        if ok == 0 {
+            return Err("Native vehicle playerState rejected (no piloted vehicle or wrong schema)".into());
+        }
+        Ok(())
+    }
+    /// cg.predictedVehicleState in wire form, while piloting.
+    pub fn vehicle_network(&self) -> Option<NetworkPlayerState> {
+        let _guard = ffi::NativeGuard::new();
+        let mut state = empty_network_state();
+        let ok = unsafe {
+            ffi::jka_player_get_vehicle_network(
+                self.raw.as_ptr(),
+                state.fields.as_mut_ptr().cast(),
+                state.fields.len() as i32,
+                state.vehicle_fields.as_mut_ptr().cast(),
+                state.vehicle_fields.len() as i32,
+                state.stats.as_mut_ptr(),
+                state.persistant.as_mut_ptr(),
+                state.ammo.as_mut_ptr(),
+                state.powerups.as_mut_ptr(),
+            )
+        };
+        (ok != 0).then_some(state)
+    }
+    /// Effect and sound requests from the Pmove calls since the last take.
+    pub fn take_vehicle_events(&mut self) -> Vec<VehicleEvent> {
+        let _guard = ffi::NativeGuard::new();
+        let mut events = [VehicleEvent::default(); 32];
+        let count = unsafe {
+            ffi::jka_player_take_vehicle_events(self.raw.as_ptr(), events.as_mut_ptr(), events.len() as i32)
+        };
+        events[..count.clamp(0, 32) as usize].to_vec()
+    }
+    /// The unrounded usercmd time the vehicle receives for the next `predict`
+    /// (`trap->GetUserCmd(cmdNum, &m_ucmd)` after pmove_fixed rounding).
+    pub fn set_vehicle_command_time(&mut self, raw_time: i32) {
+        let _guard = ffi::NativeGuard::new();
+        unsafe { ffi::jka_player_set_vehicle_command_time(self.raw.as_ptr(), raw_time) };
     }
     pub fn set_force_jump_level(&mut self, level: u8) -> Result<(), String> {
         let _guard = ffi::NativeGuard::new();
@@ -1024,14 +1329,21 @@ impl Drop for PlayerState {
 
 static NEXT_ANIMATIONS: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_ANIMATIONS: AtomicU64 = AtomicU64::new(0);
+static NEXT_VEHICLE_FILES: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_VEHICLE_FILES: AtomicU64 = AtomicU64::new(0);
 struct Animations {
     id: u64,
     bytes: Vec<u8>,
+}
+struct VehicleSource {
+    id: u64,
+    files: Arc<dyn VehicleFiles>,
 }
 #[derive(Clone)]
 pub struct PmoveContext {
     animations: Arc<Animations>,
     spectator_only: bool,
+    vehicles: Option<Arc<VehicleSource>>,
 }
 impl PmoveContext {
     /// Uses the user's stock models/players/_humanoid/animation.cfg; timings affect physics.
@@ -1048,10 +1360,34 @@ impl PmoveContext {
                 bytes: animation_cfg.to_vec(),
             }),
             spectator_only: false,
+            vehicles: None,
         };
         let _guard = ffi::NativeGuard::new();
         result.activate()?;
         Ok(result)
+    }
+    /// The game VFS the cgame's vehicle code reads (CG_Init BG_VehicleLoadParms,
+    /// CG_G2AnimEntModelLoad). Without it, riding a vehicle is not predicted.
+    pub fn with_vehicle_files(mut self, files: Arc<dyn VehicleFiles>) -> Self {
+        self.vehicles = Some(Arc::new(VehicleSource {
+            id: NEXT_VEHICLE_FILES.fetch_add(1, Ordering::Relaxed),
+            files,
+        }));
+        self
+    }
+    /// The vehicle file source, after its extensions were loaded natively.
+    pub fn vehicle_files(&self) -> Result<Option<&dyn VehicleFiles>, String> {
+        let Some(source) = &self.vehicles else { return Ok(None) };
+        if ffi::in_callback() {
+            return Err("Cannot load vehicles inside a collision callback".into());
+        }
+        let _guard = ffi::NativeGuard::new();
+        if ACTIVE_VEHICLE_FILES.load(Ordering::Relaxed) != source.id {
+            ACTIVE_VEHICLE_FILES.store(0, Ordering::Relaxed);
+            load_vehicle_extensions(source.files.as_ref())?;
+            ACTIVE_VEHICLE_FILES.store(source.id, Ordering::Relaxed);
+        }
+        Ok(Some(source.files.as_ref()))
     }
     /// Spectator Pmove does not consume humanoid animation timings.
     pub fn spectator() -> Self {

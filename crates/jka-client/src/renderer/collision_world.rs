@@ -397,7 +397,7 @@ impl ShitterSlopeCache {
     }
 }
 
-fn push_shitter_draw(draws: &mut Vec<super::DrawIndexedIndirectArgs>, first: u32, count: u32) {
+pub(in crate::renderer) fn push_shitter_draw(draws: &mut Vec<super::DrawIndexedIndirectArgs>, first: u32, count: u32) {
     if count == 0 { return; }
     if let Some(last) = draws.last_mut() {
         if last.first_index + last.index_count == first {

@@ -357,6 +357,24 @@ impl PlayerPresenter {
         self.viewer_foot_bolts
     }
 
+    /// The `*driver` bolt of the vehicle the viewer owns, in model space with
+    /// model scale applied, from its last posed frame: the Ghoul2 query
+    /// TaystJK AttachRidersGeneric makes during vehicle prediction.
+    pub fn viewer_vehicle_driver_bolt(&mut self) -> Option<(i32, [f32; 3])> {
+        // Snaps of vehicles no longer presented keep their last owner; the
+        // ridden one is the most recently posed. HashMap order is arbitrary.
+        let viewer = self.viewer_client;
+        let (number, vehicle) = self.vehicle_snaps.iter()
+            .filter(|(_, vehicle)| viewer >= 0 && vehicle.owner == viewer)
+            .max_by_key(|(number, vehicle)| (vehicle.frame_time, std::cmp::Reverse(**number)))?;
+        let number = i32::from(*number);
+        let scale = vehicle.axis[0].iter().map(|v| v * v).sum::<f32>().sqrt();
+        let bolt = model_bolt_matrix_timed(
+            &mut self.perf, &vehicle.model.glm, &vehicle.model.gla, &vehicle.pose, "*driver",
+        ).ok().flatten()?;
+        Some((number, [bolt[0][3] * scale, bolt[1][3] * scale, bolt[2][3] * scale]))
+    }
+
     /// The viewer's animation input and lerp frames from its last posed frame.
     pub fn viewer_anim_debug(&self) -> Option<ViewerAnimDebug> {
         self.viewer_anim_debug

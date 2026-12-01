@@ -33,6 +33,7 @@ dependencies = [
  "jka-llm",
  "jka-movement",
  "jka-ninja",
+ "jka-presentmon",
  "jka-protocol",
  "jka-render-core",
  "jka-river",
@@ -55,6 +56,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "smaa",
+ "spirv-tools",
  "spout2-rs",
  "taffy",
  "toml",
@@ -2152,6 +2154,13 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "wgpu",
+]
+
+[[package]]
+name = "jka-presentmon"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -4253,6 +4262,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9571ea910ebd84c86af4b3ed27f9dbdc6ad06f17c5f96146b2b671e2976744f"
 dependencies = [
  "bitflags 2.13.2",
+]
+
+[[package]]
+name = "spirv-tools"
+version = "0.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "43bbd243a64a3ac7f87f8f026977285fc578698627337bd65a309576e89ad00f"
+dependencies = [
+ "spirv-tools-sys",
+]
+
+[[package]]
+name = "spirv-tools-sys"
+version = "0.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3dbb2c54a9c790946820dd59163c63155e00204e0cbdc4d18374bee4d868ae66"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

@@ -1602,7 +1602,7 @@ impl App {
             }
             ui::VIDEO_ROW_DRAW_FPS => {
                 self.video.draw_fps =
-                    ((self.video.draw_fps as i32 + direction).rem_euclid(3)) as u8;
+                    crate::performance::overlay::step_preset(self.video.draw_fps, direction);
                 self.mark_config_dirty();
             }
             ui::VIDEO_ROW_DEVELOPER_TOOLS => {

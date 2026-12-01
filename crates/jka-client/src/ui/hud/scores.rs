@@ -20,7 +20,7 @@ pub(in crate::ui) fn build_game_timer(out: &mut Vec<UiVertex>, ui: &UiSnapshot, 
     let glyph_w = 6.0 * scale;
     // Share the simple FPS readout's right edge for every timer length.
     let x = (w as f32 - 12.0 - label.chars().count() as f32 * glyph_w).max(12.0);
-    let y = if ui.video.draw_fps == 1 { 34.0 } else { 12.0 };
+    let y = if crate::performance::overlay::corner(ui.video.draw_fps) == 1 { 34.0 } else { 12.0 };
     text(
         out,
         label,
@@ -160,7 +160,8 @@ pub(in crate::ui) fn build_mini_scores(
                 let icon = crate::ui::enemy_info_icon_rect(ui.video.draw_fps, ui.game_timer.is_some(), w, h);
                 icon.y + enemy_info_extent(ui) * sy
             } else {
-                let rows = (ui.video.draw_fps != 0) as usize + ui.game_timer.is_some() as usize;
+                let rows = (crate::performance::overlay::corner(ui.video.draw_fps) != 0) as usize
+                    + ui.game_timer.is_some() as usize;
                 (12.0 + rows as f32 * 22.0) * sy
             };
             fixed_charset_text(

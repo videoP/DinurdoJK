@@ -356,7 +356,8 @@ enum Part {
 /// timer, and cg_drawScores in its corner modes (1/2; mode 3 is centred).
 pub(in crate::ui) fn corner_rows(ui: &UiSnapshot) -> u8 {
     let team_scores = matches!(ui.mini_scores, Some(crate::ui::UiMiniScores::Team { mode, .. }) if mode != 3);
-    u8::from(ui.video.draw_fps != 0) + u8::from(ui.game_timer.is_some()) + u8::from(team_scores)
+    u8::from(crate::performance::overlay::corner(ui.video.draw_fps) != 0)
+        + u8::from(ui.game_timer.is_some()) + u8::from(team_scores)
 }
 
 /// Where the feed's column sits before any HUD Edit offset: hung from the

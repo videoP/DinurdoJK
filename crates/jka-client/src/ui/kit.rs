@@ -137,6 +137,18 @@ impl FieldEdit {
         self.caret = at + value.len();
     }
 
+    /// Insert `value` as is, control characters (newlines) included.
+    pub fn insert_raw(&mut self, text: &mut String, value: &str) {
+        if self.all_selected {
+            text.clear();
+            self.caret = 0;
+            self.all_selected = false;
+        }
+        let at = self.caret.min(text.len());
+        text.insert_str(at, value);
+        self.caret = at + value.len();
+    }
+
     /// Standard single-line editing keys, including Ctrl+A/C/X/V.
     pub fn key(&mut self, text: &mut String, key: winit::keyboard::KeyCode, control: bool) -> EditResult {
         use winit::keyboard::KeyCode;
@@ -241,6 +253,7 @@ pub(in crate::ui) struct Painter<'a> {
     pub pointer: [f32; 2],
     w: u32,
     h: u32,
+    ui: &'a UiSnapshot,
 }
 
 /// Nominal text sizes, shared so every page reads as one family.
@@ -255,7 +268,7 @@ pub(crate) mod size {
 impl<'a> Painter<'a> {
     pub fn new(out: &'a mut Vec<UiVertex>, ui: &'a UiSnapshot, scale: f32, pointer: [f32; 2], w: u32, h: u32)
         -> Self {
-        Self { out, font: UiText::new(ui, None, w, h), c: Palette::console(), scale, pointer, w, h }
+        Self { out, font: UiText::new(ui, None, w, h), c: Palette::console(), scale, pointer, w, h, ui }
     }
 
     pub fn hovered(&self, b: Bounds) -> bool {
@@ -561,6 +574,94 @@ impl<'a> Painter<'a> {
         let y = b[1] + (b[3] - h) * (first.min(max_first) as f32 / max_first.max(1) as f32);
         let hot = self.hovered([track[0] - 6.0 * s, b[1], track[2] + 10.0 * s, b[3]]);
         self.fill([track[0], y, track[2], h], alpha(c.cyan, if hot { 0.95 } else { 0.60 }));
+    }
+
+    /// One flat triangle in physical pixels.
+    pub fn triangle(&mut self, a: [f32; 2], b: [f32; 2], c: [f32; 2], color: Rgba) {
+        let (w, h) = (self.w.max(1) as f32, self.h.max(1) as f32);
+        let color = UiVertex::pack_color(color);
+        let v = |p: [f32; 2]| UiVertex {
+            position: [p[0] / w * 2.0 - 1.0, 1.0 - p[1] / h * 2.0],
+            uv: [0.0, 0.0],
+            color,
+            textured: 0.0,
+        };
+        self.out.extend_from_slice(&[v(a), v(b), v(c)]);
+    }
+
+    /// Constant-width polyline with mitred joints, so translucent glow
+    /// passes do not stack into beads where segments meet. Ends are squared
+    /// off half a width past the last point.
+    pub fn polyline(&mut self, points: &[[f32; 2]], width: f32, color: Rgba) {
+        let n = points.len();
+        if n < 2 || width <= 0.0 || color[3] <= 0.0 {
+            return;
+        }
+        let half = width * 0.5;
+        let dir = |a: [f32; 2], b: [f32; 2]| {
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+            [dx / len, dy / len]
+        };
+        let mut left = Vec::with_capacity(n);
+        let mut right = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut p = points[i];
+            let offset = if i == 0 || i == n - 1 {
+                let d = if i == 0 { dir(points[0], points[1]) } else { dir(points[n - 2], points[n - 1]) };
+                let sign = if i == 0 { -1.0 } else { 1.0 };
+                p = [p[0] + d[0] * half * sign, p[1] + d[1] * half * sign];
+                [-d[1] * half, d[0] * half]
+            } else {
+                let a = dir(points[i - 1], points[i]);
+                let b = dir(points[i], points[i + 1]);
+                let (na, nb) = ([-a[1], a[0]], [-b[1], b[0]]);
+                let m = [na[0] + nb[0], na[1] + nb[1]];
+                let len = (m[0] * m[0] + m[1] * m[1]).sqrt();
+                if len < 1e-4 {
+                    [na[0] * half, na[1] * half]
+                } else {
+                    let m = [m[0] / len, m[1] / len];
+                    let miter = half / (m[0] * na[0] + m[1] * na[1]).max(0.4);
+                    [m[0] * miter, m[1] * miter]
+                }
+            };
+            left.push([p[0] + offset[0], p[1] + offset[1]]);
+            right.push([p[0] - offset[0], p[1] - offset[1]]);
+        }
+        for i in 0..n - 1 {
+            self.triangle(left[i], left[i + 1], right[i + 1], color);
+            self.triangle(left[i], right[i + 1], right[i], color);
+        }
+    }
+
+    /// Horizontal pill: a rectangle with round ends, built from triangles
+    /// that never overlap, so a translucent pill has uniform alpha.
+    pub fn capsule(&mut self, b: Bounds, color: Rgba) {
+        if b[2] <= 0.0 || b[3] <= 0.0 || color[3] <= 0.0 {
+            return;
+        }
+        let r = (b[3] * 0.5).min(b[2] * 0.5);
+        let (cy, left, right) = (b[1] + b[3] * 0.5, b[0] + r, b[0] + b[2] - r);
+        if right > left {
+            self.fill([left, b[1], right - left, b[3]], color);
+        }
+        const STEPS: usize = 12;
+        let point = |cx: f32, angle: f32| [cx + r * angle.cos(), cy + r * angle.sin()];
+        for i in 0..STEPS {
+            let a0 = std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * i as f32 / STEPS as f32;
+            let a1 = std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i + 1) as f32 / STEPS as f32;
+            self.triangle([left, cy], point(left, a0), point(left, a1), color);
+            self.triangle([right, cy], point(right, a0 + std::f32::consts::PI), point(right, a1 + std::f32::consts::PI), color);
+        }
+    }
+
+    /// A crosshair drawn by the HUD's own routine, centred in `b` and sized
+    /// to it, using this frame's icon atlas.
+    pub fn crosshair(&mut self, b: Bounds, mut sample: super::CrosshairSettings, line_width: f32) {
+        sample.size = b[3] * 0.7 * 480.0 / self.h.max(1) as f32;
+        super::hud::crosshair::draw_sample(self.out, sample, [b[0] + b[2] * 0.5, b[1] + b[3] * 0.5],
+            line_width, self.w, self.h, self.ui);
     }
 
     /// Hover card near the pointer, kept on screen.

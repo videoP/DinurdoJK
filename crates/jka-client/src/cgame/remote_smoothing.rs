@@ -1,15 +1,11 @@
 //! Live-only remote-player and spectator-follow *visual* sampling. No prediction, collisions, event
 //! discovery, server timing, demos or protocol fields are changed here.
 //!
-//! Mode 0 is the unmodified OpenJK-style CGame presentation path. Modes 1-4
-//! retain a small snapshot ring (including snapshots already received but not
-//! yet transitioned by CGame) to supply actual past states for visual sampling.
-//! ET: Legacy's cl_interpolation motivated a snapshot history; jaMME's demo
-//! command-history smoother needs extended demo records not present on live servers.
-//! Mode 5 is native TaystJK cg_smoothClients 1, implemented directly in
-//! CGame trajectory presentation (not through this history ring).
-//! Mode 4 is an *experiment* using live playerState commandTime gaps to
-//! shape interpolation tangents (with fallback), NOT an exact jaMME port.
+//! Modes 0 and 1 use native TaystJK CGame trajectory presentation, with no
+//! history buffer. Modes 2-5 retain a small snapshot ring (including snapshots
+//! already received but not yet transitioned by CGame) for visual sampling.
+//! ET: Legacy's cl_interpolation motivated the history; mode 5 is an experiment
+//! using live playerState commandTime gaps (not an exact jaMME port).
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::time::Instant;
@@ -24,9 +20,9 @@ const HISTORY: usize = 12;
 const HARD_SNAP_UNITS: f32 = 256.0;
 const CORRECTION_LIMIT: f32 = 32.0;
 
-// Session-only A/B controls: no config writing, no runtime environment variables,
-// no network userinfo, no shader/renderer work in mode 0.
-static MODE: AtomicU8 = AtomicU8::new(0);
+// The mode is archived; buffer/debug controls remain session-only.
+// No network userinfo or history sampling in native modes 0/1.
+static MODE: AtomicU8 = AtomicU8::new(1);
 static BUFFER_MS: AtomicU32 = AtomicU32::new(50);
 static BUFFER_AUTO: AtomicU8 = AtomicU8::new(0);
 static EXTRAP_MAX_MS: AtomicU32 = AtomicU32::new(35);
@@ -290,7 +286,7 @@ fn hermite(a: &Pose, b: &Pose, fraction: f32, dt: f32) -> [f32; 3] {
 impl RemoteSmoothing {
     fn sync_mode(&mut self, selected: u8) {
         if self.last_mode == selected { return; }
-        if selected == 0 || selected == 5 { self.frames = VecDeque::new(); }
+        if selected <= 1 { self.frames = VecDeque::new(); }
         else { self.frames.clear(); }
         self.clock = VisualClock::default();
         self.continuity.fill(VisualContinuity::default());
@@ -311,7 +307,7 @@ impl RemoteSmoothing {
     }
 
     /// Invoked by the cvar setter as well as the frame loop: switching back to
-    /// 0 drops historical allocations immediately and prevents stale frames
+    /// 0/1 drops historical allocations immediately and prevents stale frames
     /// surviving a 2 -> 0 -> 2 A/B sequence.
     pub(crate) fn sync_from_cvar(&mut self) { self.sync_mode(mode()); }
 
@@ -319,7 +315,7 @@ impl RemoteSmoothing {
     /// eventually transitions to it. This preserves real arrival jitter.
     pub(crate) fn receive(&mut self, snapshot: &Snapshot, now: Instant) {
         self.sync_mode(mode());
-        if self.last_mode == 0 || self.last_mode == 5 || snapshot.snap_flags & (1 << 1) != 0 { return; }
+        if self.last_mode <= 1 || snapshot.snap_flags & (1 << 1) != 0 { return; }
         if self.frames.back().is_some_and(|last| last.message >= snapshot.message_num) { return; }
         if let Some((previous_wall, previous_server)) = self.last_receive {
             let wall_ms = now.saturating_duration_since(previous_wall).as_secs_f64() * 1000.0;
@@ -375,11 +371,11 @@ impl RemoteSmoothing {
     }
 
     /// Cvars can be enabled mid-session, after snapshots were received while
-    /// mode 0 intentionally did no buffering. Prime from existing snapshots.
+    /// modes 0/1 intentionally did no buffering. Prime from existing snapshots.
     pub(crate) fn prime(&mut self, current: Option<&Snapshot>, next: Option<&Snapshot>,
                         queue: &VecDeque<Snapshot>) {
         self.sync_mode(mode());
-        if self.last_mode == 0 || self.last_mode == 5 || !self.frames.is_empty() { return; }
+        if self.last_mode <= 1 || !self.frames.is_empty() { return; }
         if let Some(snapshot) = current { self.insert_snapshot(snapshot); }
         if let Some(snapshot) = next { self.insert_snapshot(snapshot); }
         for snapshot in queue { self.insert_snapshot(snapshot); }
@@ -433,7 +429,7 @@ impl RemoteSmoothing {
             let dt_ms = f64::from(b.time - a.time);
             if dt_ms <= 0.0 { return None; }
             let f = ((time - f64::from(a.time)) / dt_ms).clamp(0.0, 1.0) as f32;
-            let origin = if selected >= 3 { hermite(pose, next_pose, f, dt_ms as f32 * 0.001) }
+            let origin = if selected >= 4 { hermite(pose, next_pose, f, dt_ms as f32 * 0.001) }
                 else { std::array::from_fn(|axis| pose.origin[axis]
                     + f * (next_pose.origin[axis] - pose.origin[axis])) };
             return Some(Sample { origin, angles: std::array::from_fn(|axis|
@@ -442,7 +438,7 @@ impl RemoteSmoothing {
                 source: Source::Interpolated, continuous: true });
         }
         let remaining = (time - f64::from(last.time)).max(0.0);
-        let allowed = selected >= 2 && remaining <= f64::from(extrap_max_ms());
+        let allowed = selected >= 3 && remaining <= f64::from(extrap_max_ms());
         let mut origin = pose.origin;
         if allowed {
             let dt = (remaining * 0.001) as f32;
@@ -479,7 +475,7 @@ impl RemoteSmoothing {
                                 entities: &mut [PresentedEntity]) {
         let selected = mode();
         self.sync_mode(selected);
-        if selected == 0 || self.frames.is_empty() { return; }
+        if selected <= 1 || self.frames.is_empty() { return; }
         let time = self.clock.sample(game_ms, now) - self.buffer_delay_ms(now);
         // Sampled once per presentation frame. The spectator POV must use the
         // exact same visual clock as every remote entity and attachment.
@@ -487,9 +483,9 @@ impl RemoteSmoothing {
         for entity in entities.iter_mut().filter(|e| e.entity_type == ET_PLAYER
                 && usize::from(e.number) < MAX_PLAYERS) {
             let id = usize::from(entity.number);
-            // Mode 4 tests a different POV clock; ordinary remote packet
-            // entities retain mode 2's linear + bounded extrapolation.
-            let entity_mode = if selected == 4 { 2 } else { selected };
+            // Mode 5 tests a different POV clock; ordinary remote packet
+            // entities retain mode 3's linear + bounded extrapolation.
+            let entity_mode = if selected == 5 { 3 } else { selected };
             let Some(mut sample) = self.sample_player(id, time, entity_mode) else { continue; };
             if !sample.origin.iter().chain(sample.angles.iter()).all(|n| n.is_finite()) { continue; }
             let previous = &mut self.continuity[id];
@@ -545,7 +541,7 @@ impl RemoteSmoothing {
         }
     }
 
-    /// Prefer server time for modes 1-3. Mode 4 adapts jaMME's history
+    /// Prefer server time for modes 2-4. Mode 5 adapts jaMME's history
     /// idea to ordinary live snapshots, using valid commandTime intervals to
     /// scale Hermite velocity tangents. It cannot reconstruct extra usercmd
     /// states never sent by the server.
@@ -583,12 +579,12 @@ impl RemoteSmoothing {
             // each endpoint's velocity-tangent duration. Always evaluate the
             // curve at server-time fraction: both endpoints must remain exact
             // and continuous as the render clock crosses snapshot boundaries.
-            let usable_command = selected == 4
+            let usable_command = selected == 5
                 && command_interval >= 4.0 && command_interval <= 200.0
                 && (command_interval - elapsed).abs() <= 35.0
                 && a.command_time > 0;
             let f = server_f as f32;
-            let origin = if selected == 3 || (selected == 4 && usable_command) {
+            let origin = if selected == 4 || (selected == 5 && usable_command) {
                 hermite_follow(a, b, f, if usable_command {
                     command_interval as f32 * 0.001
                 } else {
@@ -609,11 +605,11 @@ impl RemoteSmoothing {
                     + server_f * f64::from((b.command_time - a.command_time).max(0)),
             });
         }
-        // An underrun. Mode 1 holds. Mode 2/3/4 predicts only a short,
+        // An underrun. Mode 2 holds. Mode 3/4/5 predicts only a short,
         // strictly limited visual interval; then it HOLDS THE CAPPED POSITION
         // (rather than snapping backwards to the last server pose).
         let elapsed = (visual_ms - f64::from(old.time)).max(0.0);
-        let extrap = if selected >= 2 { elapsed.min(f64::from(extrap_max_ms())) } else { 0.0 };
+        let extrap = if selected >= 3 { elapsed.min(f64::from(extrap_max_ms())) } else { 0.0 };
         let mut origin: [f32; 3] = std::array::from_fn(|axis| a.origin[axis] + a.velocity[axis] * (extrap as f32 * 0.001));
         if extrap > 0.0 && a.ground > 0 {
             if let Some((_, mover)) = old.movers.iter().find(|(id, _)| i32::from(*id) == a.ground) {
@@ -652,8 +648,12 @@ impl RemoteSmoothing {
     pub(crate) fn apply_follow(&mut self, ps: &mut PlayerState, now: Instant, teleported: bool) {
         let selected = mode();
         self.follow_command_ms = None;
-        if selected == 0 || teleported {
-            if teleported {
+        // Vehicle vps and rider must share the stock snapshot clock until
+        // this optional history resampler also retains paired vehicle states.
+        // Reuse its discontinuity reset; do not extrapolate the rider alone.
+        let mounted = ps.field_i32("m_iVehicleNum").unwrap_or(0) != 0;
+        if selected <= 1 || teleported || mounted {
+            if teleported || mounted {
                 // The old buffered timeline contains the position from before
                 // the teleport. Never rewind the camera into it next frame.
                 self.follow_skip_until = self.frames.back().map(|f| f.time);
@@ -736,8 +736,8 @@ impl RemoteSmoothing {
     }
 
     pub(crate) fn summary(&self) -> String {
-        if mode() == 5 {
-            return "[REMOTE SMOOTH] mode=5 TaystJK cg_smoothClients 1: native live CGame trajectory interpolation/evaluation; no added buffer, extrapolation cap, or history samples (the mode 1-4 counters do not apply).".into();
+        if mode() <= 1 {
+            return format!("[REMOTE SMOOTH] mode={} TaystJK native CGame trajectory policy; no history buffer or experimental extrapolation cap.", mode());
         }
         let c = &self.counters;
         let total = c.interpolated + c.extrapolated + c.held;
@@ -754,12 +754,12 @@ impl RemoteSmoothing {
     }
 
     pub(crate) fn report_if_enabled(&mut self, now: Instant) {
-        if debug() == 0 || mode() == 0 { return; }
+        if debug() == 0 { return; }
         if self.last_report.is_some_and(|last| now.saturating_duration_since(last).as_secs_f32() < 1.0) { return; }
         self.last_report = Some(now);
         crate::logging::write_console_line(crate::logging::ConsoleLineKind::Normal,
             format_args!("{}", self.summary()));
-        if mode() == 5 { return; } // Native CGame path has no historical per-client counters.
+        if mode() <= 1 { return; } // Native CGame path has no historical per-client counters.
         if debug() >= 2 {
             for (id, pose) in self.continuity.iter().enumerate().filter(|(_, p)| p.source != Source::None) {
                 crate::logging::write_console_line(crate::logging::ConsoleLineKind::Normal,
@@ -815,7 +815,7 @@ mod tests {
             state.fields[index] = value;
         }
         remote.insert_snapshot(&frame);
-        let at = remote.sample_player(2, 125.0, 2).unwrap();
+        let at = remote.sample_player(2, 125.0, 3).unwrap();
         assert_eq!(at.source, Source::Extrapolated);
         assert!((at.origin[0] - 1.0).abs() < 0.01);
     }
@@ -824,20 +824,20 @@ mod tests {
         let mut remote = test_smoother();
         remote.insert_snapshot(&snapshot(100, 1, 0.0, 100.0, 0));
         remote.insert_snapshot(&snapshot(150, 2, 5.0, 100.0, 0));
-        let mid = remote.sample_player(2, 125.0, 2).unwrap();
+        let mid = remote.sample_player(2, 125.0, 3).unwrap();
         assert_eq!(mid.source, Source::Interpolated);
         assert!((mid.origin[0] - 2.5).abs() < 0.01);
-        let extrap = remote.sample_player(2, 175.0, 2).unwrap();
+        let extrap = remote.sample_player(2, 175.0, 3).unwrap();
         assert_eq!(extrap.source, Source::Extrapolated);
         assert!((extrap.origin[0] - 7.5).abs() < 0.01);
-        assert_eq!(remote.sample_player(2, 210.0, 2).unwrap().source, Source::Held);
+        assert_eq!(remote.sample_player(2, 210.0, 3).unwrap().source, Source::Held);
     }
     #[test]
     fn teleports_never_lerp_or_hermite_across_positions() {
         let mut remote = test_smoother();
         remote.insert_snapshot(&snapshot(100, 1, 0.0, 200.0, 0));
         remote.insert_snapshot(&snapshot(150, 2, 450.0, 0.0, EF_TELEPORT_BIT));
-        let result = remote.sample_player(2, 125.0, 3).unwrap();
+        let result = remote.sample_player(2, 125.0, 4).unwrap();
         assert_eq!(result.source, Source::Discontinuity);
         assert_eq!(result.origin[0], 450.0);
     }
@@ -849,8 +849,8 @@ mod tests {
         absent.entities.clear();
         remote.insert_snapshot(&absent);
         remote.insert_snapshot(&snapshot(200, 3, 10.0, 50.0, 0));
-        assert!(remote.sample_player(2, 125.0, 3).is_none());
-        assert!(remote.sample_player(2, 175.0, 3).is_none());
+        assert!(remote.sample_player(2, 125.0, 4).is_none());
+        assert!(remote.sample_player(2, 175.0, 4).is_none());
     }
     #[test]
     fn server_restart_discards_old_timeline() {
@@ -860,8 +860,8 @@ mod tests {
         restarted.snap_flags = SNAPFLAG_SERVERCOUNT;
         remote.insert_snapshot(&restarted);
         assert_eq!(remote.frames.len(), 1);
-        assert!(remote.sample_player(2, 100.0, 2).is_some());
-        assert!(remote.sample_player(2, 49.0, 2).is_none());
+        assert!(remote.sample_player(2, 100.0, 3).is_some());
+        assert!(remote.sample_player(2, 49.0, 3).is_none());
     }
     #[test]
     fn mover_translation_only_applies_after_the_last_snapshot() {
@@ -879,7 +879,7 @@ mod tests {
         }
         frame.entities.push(mover);
         remote.insert_snapshot(&frame);
-        let at = remote.sample_player(2, 120.0, 2).unwrap();
+        let at = remote.sample_player(2, 120.0, 3).unwrap();
         assert!((at.origin[0] - 11.0).abs() < 0.01);
     }
     fn follow_snapshot(time: i32, msg: i32, target: i32, x: f32,
@@ -900,10 +900,10 @@ mod tests {
         let mut smooth = test_smoother();
         smooth.insert_snapshot(&follow_snapshot(100, 1, 3, 0.0, 100.0, 95));
         smooth.insert_snapshot(&follow_snapshot(150, 2, 3, 5.0, 100.0, 145));
-        let mid = smooth.sample_follow(125.0, 3, 1).unwrap();
+        let mid = smooth.sample_follow(125.0, 3, 2).unwrap();
         assert_eq!(mid.source, Source::Interpolated);
         assert!((mid.origin[0] - 2.5).abs() < 0.01);
-        assert!(smooth.sample_player(3, 125.0, 2).is_none());
+        assert!(smooth.sample_player(3, 125.0, 3).is_none());
     }
 
     #[test]
@@ -911,13 +911,13 @@ mod tests {
         let mut smooth = test_smoother();
         smooth.insert_snapshot(&follow_snapshot(100, 1, 3, 0.0, 100.0, 95));
         smooth.insert_snapshot(&follow_snapshot(150, 2, 3, 5.0, 100.0, 145));
-        let predicted = smooth.sample_follow(160.0, 3, 2).unwrap();
+        let predicted = smooth.sample_follow(160.0, 3, 3).unwrap();
         assert_eq!(predicted.source, Source::Extrapolated);
         assert!((predicted.origin[0] - 6.0).abs() < 0.01);
-        let capped = smooth.sample_follow(235.0, 3, 2).unwrap();
+        let capped = smooth.sample_follow(235.0, 3, 3).unwrap();
         assert_eq!(capped.source, Source::Held);
         assert!((capped.origin[0] - 8.5).abs() < 0.01);
-        assert_eq!(smooth.sample_follow(235.0, 3, 1).unwrap().origin[0], 5.0);
+        assert_eq!(smooth.sample_follow(235.0, 3, 2).unwrap().origin[0], 5.0);
     }
 
     #[test]
@@ -925,23 +925,23 @@ mod tests {
         let mut smooth = test_smoother();
         smooth.insert_snapshot(&follow_snapshot(100, 1, 3, 0.0, 100.0, 95));
         smooth.insert_snapshot(&follow_snapshot(150, 2, 4, 50.0, 100.0, 145));
-        assert!(smooth.sample_follow(125.0, 3, 4).is_none());
-        assert!(smooth.sample_follow(125.0, 4, 4).is_none());
+        assert!(smooth.sample_follow(125.0, 3, 5).is_none());
+        assert!(smooth.sample_follow(125.0, 4, 5).is_none());
         let mut smooth = test_smoother();
         smooth.insert_snapshot(&follow_snapshot(100, 1, 3, 0.0, 100.0, 95));
         let mut teleported = follow_snapshot(150, 2, 3, 500.0, 100.0, 145);
         teleported.player_state.set_field_bits("eFlags", EF_TELEPORT_BIT as u32);
         smooth.insert_snapshot(&teleported);
-        let mid = smooth.sample_follow(125.0, 3, 3).unwrap();
+        let mid = smooth.sample_follow(125.0, 3, 4).unwrap();
         assert_eq!(mid.source, Source::Discontinuity);
         assert_eq!(mid.origin[0], 0.0); // stay before jump until snapshot is due
-        assert_eq!(smooth.sample_follow(150.0, 3, 3).unwrap().origin[0], 500.0);
+        assert_eq!(smooth.sample_follow(150.0, 3, 4).unwrap().origin[0], 500.0);
         let mut smooth = test_smoother();
         smooth.insert_snapshot(&follow_snapshot(100, 1, 3, 0.0, 100.0, 95));
         let mut respawn = follow_snapshot(150, 2, 3, 5.0, 100.0, 145);
         respawn.player_state.persistant[4] = 1;
         smooth.insert_snapshot(&respawn);
-        assert_eq!(smooth.sample_follow(125.0, 3, 2).unwrap().source, Source::Discontinuity);
+        assert_eq!(smooth.sample_follow(125.0, 3, 3).unwrap().source, Source::Discontinuity);
     }
 
     #[test]
@@ -952,16 +952,16 @@ mod tests {
         let b = follow_snapshot(150, 2, 3, 10.0, 0.0, 135);
         smooth.insert_snapshot(&a);
         smooth.insert_snapshot(&b);
-        let mid = smooth.sample_follow(125.0, 3, 4).unwrap();
+        let mid = smooth.sample_follow(125.0, 3, 5).unwrap();
         assert_eq!(mid.source, Source::Interpolated);
         assert!(mid.used_command_time);
         assert!((0.0..=10.0).contains(&mid.origin[0]));
-        assert_eq!(smooth.sample_follow(100.0, 3, 4).unwrap().origin[0], 0.0);
-        assert_eq!(smooth.sample_follow(150.0, 3, 4).unwrap().origin[0], 10.0);
+        assert_eq!(smooth.sample_follow(100.0, 3, 5).unwrap().origin[0], 0.0);
+        assert_eq!(smooth.sample_follow(150.0, 3, 5).unwrap().origin[0], 10.0);
         let mut smooth = test_smoother();
         smooth.insert_snapshot(&follow_snapshot(100, 1, 3, 0.0, 100.0, 0));
         smooth.insert_snapshot(&follow_snapshot(150, 2, 3, 10.0, 100.0, 0));
-        let fallback = smooth.sample_follow(125.0, 3, 4).unwrap();
+        let fallback = smooth.sample_follow(125.0, 3, 5).unwrap();
         assert!(!fallback.used_command_time);
         assert!((fallback.origin[0] - 5.0).abs() < 0.01);
     }

@@ -324,7 +324,19 @@ impl App {
         Some(Arc::clone(&cache.map.shader_library))
     }
 
+    /// The preview camera; in the world while Profile stands there.
     pub(in crate::app) fn asset_preview_camera(&self) -> Camera {
+        let local = self.profile_local_camera();
+        if self.profile_preview_active && self.profile_page.scene.is_some() {
+            if let Some(world) = self.profile_world_camera(local) {
+                return world;
+            }
+        }
+        local
+    }
+
+    /// The isolated preview's own camera (local frame).
+    pub(in crate::app) fn profile_local_camera(&self) -> Camera {
         if let Some(camera) = self.emote_gallery_camera() {
             return camera;
         }
@@ -838,7 +850,7 @@ impl App {
                 .drain_emote_fx();
             if !emote_fx.is_empty() {
                 self.ensure_asset_preview_entity_presenter()?;
-                let view = crate::fx::draw::FxView::from_camera(&self.asset_preview_camera());
+                let view = crate::fx::draw::FxView::from_camera(&self.profile_local_camera());
                 let presenter = self
                     .asset_preview_entity_presenter
                     .as_mut()
@@ -937,7 +949,10 @@ impl App {
         })();
 
         match result {
-            Ok(draws) => {
+            Ok(mut draws) => {
+                if self.frontend_page != FrontendPage::RenderStudio && self.profile_page.scene.is_some() {
+                    self.transform_profile_draws(&mut draws);
+                }
                 self.profile_dynamic_models = Arc::new(draws);
                 self.profile_preview_key = Some(key);
             }
@@ -1098,6 +1113,20 @@ impl App {
             (rect.min.y * scale).round().max(0.0) as u32,
             (rect.width() * scale).round().max(1.0) as u32,
             (rect.height() * scale).round().max(1.0) as u32,
+        ];
+        if self.asset_preview_viewport_key != Some(viewport) {
+            self.asset_preview_viewport_key = Some(viewport);
+            self.render_command(RenderCommand::SetAssetPreviewViewport(Some(viewport)));
+        }
+    }
+
+    /// The preview viewport from a native page's physical-pixel bounds.
+    pub(in crate::app) fn set_asset_preview_viewport_px(&mut self, b: crate::ui::flex::Bounds) {
+        let viewport = [
+            b[0].round().max(0.0) as u32,
+            b[1].round().max(0.0) as u32,
+            b[2].round().max(1.0) as u32,
+            b[3].round().max(1.0) as u32,
         ];
         if self.asset_preview_viewport_key != Some(viewport) {
             self.asset_preview_viewport_key = Some(viewport);
@@ -1680,7 +1709,8 @@ impl App {
         match result {
             Ok(draws) => {
                 let model_ready = settled && !draws.is_empty();
-                let mut draws = draws;
+                // The Profile character stands on this spot instead.
+                let mut draws = if self.profile_page.scene.is_some() && self.profile_preview_active { Vec::new() } else { draws };
                 draws.extend(self.menu_scene_props());
                 self.solo_dynamic_models = Arc::new(draws);
                 if let Some(active) = self.frontend_cinematic.as_mut() {

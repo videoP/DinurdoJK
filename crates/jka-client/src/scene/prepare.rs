@@ -60,6 +60,40 @@ fn steam_audio_material_table(assets: &mut AssetSearchPath) -> std::collections:
 /// models. A material comes from the table first, then the BSP surface flags;
 /// sky surfaces get the absorbing sky. None when the clip map cannot export
 /// (JK2/Source maps): callers keep the BSP acoustic mesh.
+/// The clip map's solid world brushes for Vercidium 3D: every side of each
+/// solid brush (a closed convex shell, OpenJK cm windings) and curve facets,
+/// with each triangle's brush index, surface material and sky flag.
+pub(crate) fn vercidium_solid_mesh(collision: &jka_movement::CollisionWorld) -> Option<Result<jka_assets::bsp::AcousticMesh, String>> {
+    const MATERIAL_MASK: i32 = 0x1f;
+    const SURF_SKY: i32 = 0x2000;
+    let triangles = match collision.export_solid_triangles()? {
+        Ok(triangles) => triangles,
+        Err(error) => return Some(Err(error)),
+    };
+    if triangles.is_empty() {
+        return Some(Err("clip map exported no solid triangles".into()));
+    }
+    let mut mesh = jka_assets::bsp::AcousticMesh {
+        vertices: Vec::with_capacity(triangles.len() * 3),
+        triangles: Vec::with_capacity(triangles.len()),
+        materials: Vec::with_capacity(triangles.len()),
+        acoustic_flags: Vec::with_capacity(triangles.len()),
+        submodels: Vec::new(),
+        brushes: Vec::with_capacity(triangles.len()),
+    };
+    for triangle in &triangles {
+        let Ok(base) = u32::try_from(mesh.vertices.len()) else {
+            return Some(Err("Vercidium solid mesh vertex index overflow".into()));
+        };
+        mesh.vertices.extend(triangle.points.chunks_exact(3).map(|p| [p[0], p[1], p[2]]));
+        mesh.triangles.push([base, base + 1, base + 2]);
+        mesh.materials.push((triangle.surface_flags & MATERIAL_MASK) as u8);
+        mesh.acoustic_flags.push(if triangle.surface_flags & SURF_SKY != 0 { jka_assets::bsp::ACOUSTIC_SKY } else { 0 });
+        mesh.brushes.push(triangle.brush);
+    }
+    Some(Ok(mesh))
+}
+
 fn steam_audio_scene_mesh(
     collision: &jka_movement::CollisionWorld,
     bsp: &Bsp,
@@ -80,6 +114,7 @@ fn steam_audio_scene_mesh(
         materials: Vec::with_capacity(triangles.len()),
         acoustic_flags: Vec::with_capacity(triangles.len()),
         submodels: Vec::new(),
+        brushes: Vec::new(),
     };
     // The world first, then each brush model (a door, a lift) as a range of
     // its own, where the map has it; Steam Audio moves those as their
@@ -185,14 +220,34 @@ pub fn prepare_with_jobs_options(
     prepare_internal(root, game, name, Some(jobs), options, seed, None)
 }
 
-/// Prepare only the Steam Audio data for an already-running BSP. This is the
-/// targeted path used by `snd_restart` when Steam Audio was disabled during
-/// the original map load: no renderer materials/textures/collision are rebuilt.
+fn steam_audio_cache(
+    root: &Path,
+    game: Option<&Path>,
+    name: &str,
+    hash: u64,
+    assets: &mut AssetSearchPath,
+    eal_probes: bool,
+) -> crate::steam_audio::SteamAudioBakeCacheInfo {
+    let cache = crate::steam_audio::cache_info(root, game, name, hash);
+    if !eal_probes { return cache; }
+    match jka_audio::audio::read_eal_map(assets, name) {
+        Ok(Some((_, map))) => cache.with_eal(map),
+        Ok(None) => cache,
+        Err(error) => {
+            eprintln!("{name}: Steam Audio EAL probe guidance unavailable: {error}");
+            cache
+        }
+    }
+}
+
+/// Prepare only the Steam Audio data for an already-running BSP, without
+/// rebuilding renderer assets or map collision.
 pub fn prepare_steam_audio_scene(
     root: &Path,
     game: Option<&Path>,
     name: &str,
     allow_asset_overrides: bool,
+    eal_probes: bool,
 ) -> Result<crate::scene::PreparedSteamAudioScene, String> {
     let asset_name = map_asset_name(name, "bsp")?;
     let mut assets = AssetSearchPath::open_game(root, game).map_err(|error| error.to_string())?;
@@ -219,7 +274,7 @@ pub fn prepare_steam_audio_scene(
         }
         None => bsp.world_acoustic_mesh(4).map_err(|error| error.to_string())?,
     });
-    let cache = crate::steam_audio::cache_info(root, game, name, map_hash);
+    let cache = steam_audio_cache(root, game, name, map_hash, &mut assets, eal_probes);
 
     let (bake, bake_request) = match crate::steam_audio::load_cached_bake(&cache) {
         Ok(Some(data)) => (Some(Arc::new(data)), None),
@@ -238,6 +293,7 @@ pub fn prepare_steam_audio_scene(
     };
 
     Ok(crate::scene::PreparedSteamAudioScene {
+        eal_probes,
         acoustic_mesh,
         bake,
         bake_request,
@@ -330,7 +386,7 @@ pub(in crate::scene) fn prepare_internal(
         .and_then(|seed| seed.collision.clone());
     // Only EchoField's BSP acoustic mesh is reusable as the base mesh: the
     // Steam Audio mesh is the clip map's solid world, derived again below.
-    let seed_acoustic = seed.and_then(|seed| match &seed.echo_geometry { Some(jka_audio::EchoGeometryInput::Prepared(_,mesh))=>Some(Arc::clone(mesh)),_=>None });
+    let seed_acoustic = seed.and_then(|seed| match &seed.echo_geometry { Some(jka_audio::EchoGeometryInput::Prepared(_,mesh,_))=>Some(Arc::clone(mesh)),_=>None });
     if seed_collision.is_some() {
         note_reused_stage(jobs, &mut reused, "collision", Task::MapCollision);
     }
@@ -486,7 +542,7 @@ pub(in crate::scene) fn prepare_internal(
     let mut static_bsp_ao_cache = Some(static_bsp_ao_cache_info(root, game, name, map_hash));
     let steam_audio_bake_cache = options
         .steam_audio
-        .then(|| crate::steam_audio::cache_info(root, game, name, map_hash));
+        .then(|| steam_audio_cache(root, game, name, map_hash, &mut assets, options.steam_audio_eal_probes));
     let mut phase_clock = prepare_started;
     phase_lap(&mut load_timings, 0, &mut phase_clock);
     let (inline_mesh, inline_batch_models) = inline_visual;
@@ -880,7 +936,7 @@ pub(in crate::scene) fn prepare_internal(
         textures.load_stats.decoded_images,
         textures.images.len(),
     );
-    let surface_materials: Vec<_> = bsp
+    let mut surface_materials: Vec<_> = bsp
         .shaders
         .iter()
         .enumerate()
@@ -1069,6 +1125,19 @@ pub(in crate::scene) fn prepare_internal(
             &surface_materials,
             &grass_ground_tints,
             &grass_fog_slots,
+            |page, surface, slot, uv| {
+                if embedded_lightmap_pages == 0 {
+                    return external_lightmap_lookup.get(&page).map(|&index| (index as u32, uv));
+                }
+                if page >= embedded_lightmap_pages {
+                    return None;
+                }
+                if let Some(atlas) = &atlas {
+                    return Some((0, uv.map(|uv| atlas.receiver_uv(page, uv, surface, slot))));
+                }
+                let index = if world_deluxe_mapping { page >> 1 } else { page };
+                Some((index as u32, uv))
+            },
         )
     } else {
         (Vec::new(), Vec::new())
@@ -1130,6 +1199,33 @@ pub(in crate::scene) fn prepare_internal(
         }
     }
 
+    // Shitter world: two stand-in materials appended after the BSP shader
+    // table. Every ordinary face is grouped under one of them below, exactly as
+    // if the map had been authored with only these two shaders.
+    let shitter_materials = options.shitter_world.then(|| {
+        let base = surface_materials.len();
+        for name in SHITTER_STAND_IN_SHADERS {
+            surface_materials.push(materials::describe(
+                name,
+                0,
+                library.get(name),
+                library_debug.origins.get(name),
+                &mut assets,
+                &mut textures,
+                options.gen_normal_maps,
+                options.omit_environment_stages,
+            ));
+        }
+        [base, base + 1]
+    });
+    // DrawBatch::shitter_grid for a group's shader: 1 orange, 2 gray.
+    let shitter_grid_of = |shader: usize| -> u8 {
+        match shitter_materials {
+            Some([orange, _]) if shader == orange => 1,
+            Some([_, gray]) if shader == gray => 2,
+            _ => 0,
+        }
+    };
     phase_lap(&mut load_timings, 6, &mut phase_clock);
     let geometry_stage = Instant::now();
     if let Some(jobs) = jobs {
@@ -1153,6 +1249,11 @@ pub(in crate::scene) fn prepare_internal(
      -> Option<(GroupKey, WorldGeometryChunk)> {
         let material = &surface_materials[batch.shader];
         if material.hidden {
+            return None;
+        }
+        // Stand-in materials carry no light styles; the extra style geometry
+        // would only duplicate the primary triangles.
+        if shitter_materials.is_some() && style_slot != 0 {
             return None;
         }
         let surface = &bsp.surfaces[batch.surface];
@@ -1251,6 +1352,27 @@ pub(in crate::scene) fn prepare_internal(
             }
         }
 
+        // Shitter world: the whole face is gray when any of its triangles is
+        // walkable (OpenJK MIN_WALK_NORMAL 0.7, renderer Y-up), else orange.
+        // Sky and Force Sight-only faces keep their authored material.
+        let shitter_stand_in = shitter_materials
+            .filter(|_| !material.sky && !material.force_sight_only)
+            .map(|[orange, gray]| {
+                let walkable = geometry.as_chunks::<3>().0.iter().any(|[a, b, c]| {
+                    let (a, b, c) = (a.position, b.position, c.position);
+                    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                    let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                    let cross = [
+                        ab[1] * ac[2] - ab[2] * ac[1],
+                        ab[2] * ac[0] - ab[0] * ac[2],
+                        ab[0] * ac[1] - ab[1] * ac[0],
+                    ];
+                    let area2 = cross[0].hypot(cross[1]).hypot(cross[2]);
+                    area2 > 1.0e-7 && cross[1] / area2 >= 0.7
+                });
+                if walkable { gray } else { orange }
+            });
+
         // TaystJK treats each quad independently, not each shader batch.
         // Pair triangles by their actual shared BSP edge; a compiler may
         // interleave the triangles of several quads. Packed billboard data
@@ -1275,7 +1397,7 @@ pub(in crate::scene) fn prepare_internal(
         let preserve_unique_plane = options.planar_reflections
             && (material.planar_reflection
                 || (options.planar_environment && has_environment_stage && planar_group.is_none()));
-        let key = GroupKey {
+        let mut key = GroupKey {
             class,
             // TaystJK sorts complete authored shader chains first. Class is
             // the next tie-breaker; stages are still emitted in authored order.
@@ -1303,6 +1425,23 @@ pub(in crate::scene) fn prepare_internal(
             },
             planar_group,
         };
+        if let Some(stand_in) = shitter_stand_in {
+            // One group per stand-in: no lightmap, fog, light style, plane or
+            // per-surface isolation splits.
+            let stand_in_material = &surface_materials[stand_in];
+            key = GroupKey {
+                class: class_for(stand_in_material),
+                sort_priority: super::material_batches::effective_material_sort(stand_in_material),
+                shader: stand_in,
+                lightstyle_slot: 0,
+                lightmap: None,
+                vertex_lit: true,
+                color_slot: 0,
+                fog_num: -1,
+                transparent_order: 0,
+                planar_group: None,
+            };
+        }
         let surface_ids =
             vec![u32::try_from(batch.surface).unwrap_or(u32::MAX); geometry.len() / 3];
         Some((
@@ -1535,6 +1674,9 @@ pub(in crate::scene) fn prepare_internal(
             recover_impossible_masked_depth_seed(
                 &mut pvs_batches[stage_start..], &piece.vertices,
             );
+            for batch in &mut pvs_batches[stage_start..] {
+                batch.shitter_grid = shitter_grid_of(key.shader);
+            }
             if not_a_water_volume {
                 for batch in &mut pvs_batches[stage_start..] {
                     batch.water_primary = false;
@@ -1571,6 +1713,9 @@ pub(in crate::scene) fn prepare_internal(
             &mut batches[stage_start..],
             &vertices[coarse_start as usize..coarse_end as usize],
         );
+        for batch in &mut batches[stage_start..] {
+            batch.shitter_grid = shitter_grid_of(key.shader);
+        }
         if not_a_water_volume {
             for batch in &mut batches[stage_start..] {
                 batch.water_primary = false;
@@ -1666,6 +1811,9 @@ pub(in crate::scene) fn prepare_internal(
                 recover_impossible_masked_depth_seed(
                     &mut inline_batches[stage_start..], &group_vertices,
                 );
+                for batch in &mut inline_batches[stage_start..] {
+                    batch.shitter_grid = shitter_grid_of(key.shader);
+                }
             }
             // A moving brush cannot be promoted to the ocean clipmap, and
             // mirrors are bound to static authored planes.
@@ -2111,9 +2259,27 @@ pub(in crate::scene) fn prepare_internal(
         None => None,
     };
 
+    let vercidium_solids = if options.echo_acoustics && options.vercidium_solids {
+        match collision.as_ref().and_then(|collision| vercidium_solid_mesh(collision)) {
+            Some(Ok(mesh)) => {
+                eprintln!("{name}: Vercidium solids: {} clip-map triangles", mesh.triangles.len());
+                Some(jka_audio::VercidiumSolids::Prepared(Arc::new(mesh)))
+            }
+            Some(Err(error)) => {
+                warnings.push(format!("{name}: Vercidium solid brushes unavailable, walls use flat transmission: {error}"));
+                None
+            }
+            None => {
+                warnings.push(format!("{name}: Vercidium solid brushes unavailable (no native clip map), walls use flat transmission"));
+                None
+            }
+        }
+    } else {
+        None
+    };
     let echo_geometry = if options.echo_acoustics {
         steam_audio_acoustic_mesh.as_ref().and_then(|mesh| match bsp.acoustic_collision() {
-            Ok(collision) => Some(jka_audio::EchoGeometryInput::Prepared(Arc::new(collision),Arc::clone(mesh))),
+            Ok(collision) => Some(jka_audio::EchoGeometryInput::Prepared(Arc::new(collision),Arc::clone(mesh),vercidium_solids.clone())),
             Err(error) => {warnings.push(format!("EchoField collision unavailable: {error}")); None}
         })
     } else {None};
@@ -2466,3 +2632,7 @@ mod legacy_dlight_cull_plane_tests {
         assert_eq!(legacy_dlight_cull_plane([Vec3::ZERO; 3].into_iter()), [0.0; 4]);
     }
 }
+
+/// Shitter world stand-ins, in `DrawBatch::shitter_grid` order (orange, gray).
+/// The same jaPRO grid images the Shitter renderer samples.
+const SHITTER_STAND_IN_SHADERS: [&str; 2] = ["textures/japro/orange_grid", "textures/japro/gray_grid"];

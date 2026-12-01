@@ -85,44 +85,6 @@ pub(in crate::app) fn blade(painter: &Painter, from: Pos2, to: Pos2, thickness: 
     painter.line_segment([from, to], Stroke::new(thickness * 0.45, with_alpha(whiten(color, 0.8), lit.max(0.25))));
 }
 
-/// A complete lightsaber, pommel at `hilt`, blade toward `tip`.
-pub(in crate::app) fn saber(painter: &Painter, hilt: Pos2, tip: Pos2, thickness: f32, color: Color32, lit: f32) {
-    let along = |t: f32| hilt + (tip - hilt) * t;
-    let emitter = along(0.24);
-    if lit > 0.0 {
-        blade(painter, emitter, tip, thickness, color, lit);
-    }
-    painter.line_segment([hilt, emitter], Stroke::new(thickness * 1.6, Color32::from_rgb(0x9A, 0x98, 0x96)));
-    for t in [0.05, 0.10, 0.15] {
-        painter.line_segment([along(t), along(t + 0.025)], Stroke::new(thickness * 1.75, Color32::from_rgb(0x58, 0x55, 0x51)));
-    }
-    painter.line_segment([along(0.21), emitter], Stroke::new(thickness * 1.9, Color32::from_rgb(0xD8, 0xD6, 0xD2)));
-}
-
-/// A kyber crystal (an elongated diamond) centred at `center`. Lit crystals
-/// glow in `color`; dark ones are a faint outline.
-pub(in crate::app) fn kyber(painter: &Painter, center: Pos2, size: f32, color: Color32, lit: bool, hovered: bool) {
-    let (w, h) = (size * 0.42, size * 0.62);
-    let points = vec![
-        center + vec2(0.0, -h),
-        center + vec2(w, -h * 0.18),
-        center + vec2(w * 0.55, h),
-        center + vec2(-w * 0.55, h),
-        center + vec2(-w, -h * 0.18),
-    ];
-    if lit {
-        painter.circle_filled(center, size * 0.95, with_alpha(color, 0.12));
-        painter.circle_filled(center, size * 0.62, with_alpha(color, 0.18));
-        painter.add(Shape::convex_polygon(points.clone(), color, Stroke::new(1.0, whiten(color, 0.6))));
-        // A facet highlight down the left face.
-        painter.line_segment([center + vec2(-w * 0.45, -h * 0.25), center + vec2(0.0, -h * 0.8)], Stroke::new(1.2, whiten(color, 0.85)));
-    } else {
-        let edge = if hovered { with_alpha(color, 0.9) } else { theme::LINE_STRONG() };
-        let fill = if hovered { with_alpha(color, 0.18) } else { with_alpha(theme::INSET(), 0.8) };
-        painter.add(Shape::convex_polygon(points, fill, Stroke::new(1.0, edge)));
-    }
-}
-
 /// Frosted panel over the menu scene, like the landing page's footer glass.
 pub(in crate::app) fn glass() -> egui::Frame {
     egui::Frame::new()
@@ -149,26 +111,44 @@ pub(in crate::app) fn header_backdrop(painter: &Painter, rect: Rect) {
 /// A text tab: no box, the label lights up, and the selected tab carries a
 /// short Celadon blade under its label.
 pub(in crate::app) fn tab(ui: &mut egui::Ui, text: &str, size: f32, height: f32, selected: bool) -> egui::Response {
+    tab_with(ui, text, size, height, selected, false)
+}
+
+/// A Setup category tab: the selected one also sits on a framed, lit plate,
+/// like the native Settings strip.
+pub(in crate::app) fn plate_tab(ui: &mut egui::Ui, text: &str, size: f32, height: f32, selected: bool) -> egui::Response {
+    tab_with(ui, text, size, height, selected, true)
+}
+
+fn tab_with(ui: &mut egui::Ui, text: &str, size: f32, height: f32, selected: bool, plate: bool) -> egui::Response {
     let font = egui::FontId::proportional(size);
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font.clone(), theme::TEXT());
     let width = galley.size().x + 30.0;
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), egui::Sense::click());
     let painter = ui.painter();
     let hovered = response.hovered();
-    let color = if selected {
+    let color = if selected && plate {
+        Color32::WHITE
+    } else if selected {
         theme::ACCENT()
     } else if hovered {
         theme::TEXT()
     } else {
         theme::TEXT_DIM()
     };
+    if selected && plate {
+        let back = Rect::from_min_max(rect.min + vec2(2.0, 5.0), rect.max - vec2(2.0, 3.0));
+        painter.rect_filled(back, egui::CornerRadius::ZERO, with_alpha(theme::ACCENT(), 0.24));
+        painter.rect_stroke(back, egui::CornerRadius::ZERO, Stroke::new(1.0, with_alpha(theme::ACCENT(), 0.75)), egui::StrokeKind::Inside);
+    }
     let label_center = rect.center() - vec2(0.0, 3.0);
     painter.text(label_center + vec2(1.0, 1.0), egui::Align2::CENTER_CENTER, text, font.clone(), theme::SHADOW());
     painter.text(label_center, egui::Align2::CENTER_CENTER, text, font, color);
     let y = rect.bottom() - 7.0;
     let half = galley.size().x * 0.5;
     if selected {
-        blade(painter, pos2(rect.center().x - half, y), pos2(rect.center().x + half, y), 2.0, theme::ACCENT(), 1.0);
+        let (half, thickness) = if plate { (rect.width() * 0.5 - 4.0, 3.0) } else { (half, 2.0) };
+        blade(painter, pos2(rect.center().x - half, y), pos2(rect.center().x + half, y), thickness, theme::ACCENT(), 1.0);
     } else if hovered {
         painter.line_segment([pos2(rect.center().x - half, y), pos2(rect.center().x + half, y)], Stroke::new(1.0, with_alpha(theme::TEXT_DIM(), 0.6)));
     }

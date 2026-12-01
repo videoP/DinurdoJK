@@ -883,6 +883,9 @@ pub struct SurfaceBoundary {
     pub sky_uv: [f32; 4],
     /// Water plane height in JKA units (the native material uses a local Y).
     pub sky_plane: [f32; 4],
+    /// Sky-extended pools: the bed just inside the sky contacts, estimated at
+    /// map load. Linear RGB and depth below the plane in metres (w; 0 = none).
+    pub shelf: [f32; 4],
 }
 
 impl SurfaceBoundary {

@@ -2860,7 +2860,8 @@ fn shade_surface(vertex: VertexOut) -> vec4<f32> {
     let opaque_stage = (material_flags() & MATERIAL_FLAG_OPAQUE_STAGE) != 0u;
     let vertex_baked_pbr = opaque_stage && (material_flags() & MATERIAL_FLAG_VERTEX_LIT) != 0u && (material_flags() & MATERIAL_FLAG_RGB_VERTEX) != 0u;
 
-    var stage_color = material.color;
+    let encoded_tint = uses_legacy_constant_tint(material.header.w);
+    var stage_color = vec4<f32>(select(material.color.rgb, vec3<f32>(1.0), encoded_tint), material.color.a);
     if ((material_flags() & MATERIAL_FLAG_RGB_VERTEX) != 0u) {
         stage_color = vec4<f32>(stage_color.rgb * input.color.rgb, stage_color.a);
     } else if ((material_flags() & MATERIAL_FLAG_RGB_ONE_MINUS_VERTEX) != 0u) {
@@ -3102,7 +3103,7 @@ fn shade_surface(vertex: VertexOut) -> vec4<f32> {
             stage_color = vec4<f32>(material.color.rgb * baked, stage_color.a);
         }
     }
-    var base = source_sample * stage_color;
+    var base = legacy_constant_sample(source_sample, material.color.rgb, encoded_tint) * stage_color;
     if (ninja_snow) { base = ninja_snow_apply_albedo(base, snow); }
     // An authored masked base with BSP vertex alpha 127/255 and GE128 cannot
     // seed depth. For the narrowly identified multi-stage depth-equal case,
@@ -3157,7 +3158,7 @@ fn shade_surface(vertex: VertexOut) -> vec4<f32> {
         // (tinted by worldspawn `_color`) before direct lights are accumulated.
         base = vec4<f32>(albedo * lighting_settings.map_ambient.rgb, base.a);
     }
-    var reflection_lighting = stage_color.rgb;
+    var reflection_lighting = select(stage_color.rgb, stage_color.rgb * material.color.rgb, encoded_tint);
     var shared_pbr: PbrSurface;
     if (ENABLE_PBR) {
         shared_pbr = default_pbr_surface(input, albedo, weather);
@@ -3404,6 +3405,19 @@ fn legacy_rgb_output(color: vec4<f32>) -> vec4<f32> {
     return encoded_world_output(color);
 }
 
+fn uses_legacy_constant_tint(flags_w: u32) -> bool {
+    return LEGACY_WORLD_ENCODED_BLEND && !JK2_LEGACY_COLOR
+        && (flags_w & MATERIAL_FLAG_LEGACY_CONSTANT_TINT) != 0u;
+}
+
+fn legacy_constant_sample(texel: vec4<f32>, rgb: vec3<f32>, encoded_tint: bool) -> vec4<f32> {
+    if (encoded_tint) {
+        let tint = floor(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0) / 255.0;
+        return vec4<f32>(legacy_rgb_decode(legacy_rgb_encode(texel.rgb) * tint), texel.a);
+    }
+    return texel;
+}
+
 fn legacy_rgb_encode(value: vec3<f32>) -> vec3<f32> {
     let v = max(value, vec3<f32>(0.0));
     return select(1.055 * pow(v, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055),
@@ -3587,8 +3601,8 @@ fn additive_vertex_output(base: VertexOut, count: u32) -> AdditiveVertexOut {
     return additive_vertex_output(world_vertex(input, instance_index, legacy_dlight_surface_id), 3u);
 }
 
-fn additive_stage_tint(m: Material, vertex_color: vec4<f32>) -> vec4<f32> {
-    var color = m.color;
+fn additive_stage_tint(m: Material, vertex_color: vec4<f32>, encoded_tint: bool) -> vec4<f32> {
+    var color = vec4<f32>(select(m.color.rgb, vec3<f32>(1.0), encoded_tint), m.color.a);
     if ((m.header.z & MATERIAL_FLAG_RGB_VERTEX) != 0u) {
         color = vec4<f32>(color.rgb * vertex_color.rgb, color.a);
     } else if ((m.header.z & MATERIAL_FLAG_RGB_ONE_MINUS_VERTEX) != 0u) {
@@ -3610,7 +3624,8 @@ fn additive_stage_tint(m: Material, vertex_color: vec4<f32>) -> vec4<f32> {
     return color;
 }
 fn additive_weighted_sample(texel: vec4<f32>, m: Material, vertex_color: vec4<f32>, sky_gain: vec3<f32>) -> vec4<f32> {
-    var sample = texel * additive_stage_tint(m, vertex_color);
+    let encoded_tint = uses_legacy_constant_tint(m.header.w);
+    var sample = legacy_constant_sample(texel, m.color.rgb, encoded_tint) * additive_stage_tint(m, vertex_color, encoded_tint);
     if ((m.header.w & MATERIAL_FLAG_SKY_OVERLAY) != 0u) {
         sample = vec4<f32>(sample.rgb * sky_gain, sample.a);
     }
@@ -4135,7 +4150,8 @@ struct MinimalVertexOut {
     if ((camera.render_flags.y & (1u << 23u)) != 0u) {
         return competitive_one_stage_lit(input.uv, input.lightmap_uv, input.color);
     }
-    var stage_color = material.color;
+    let encoded_tint = uses_legacy_constant_tint(material.header.w);
+    var stage_color = vec4<f32>(select(material.color.rgb, vec3<f32>(1.0), encoded_tint), material.color.a);
     if ((material_flags() & MATERIAL_FLAG_RGB_VERTEX) != 0u) {
         stage_color = vec4<f32>(stage_color.rgb * input.color.rgb, stage_color.a);
     } else if ((material_flags() & MATERIAL_FLAG_RGB_ONE_MINUS_VERTEX) != 0u) {
@@ -4153,7 +4169,7 @@ struct MinimalVertexOut {
     // As in shade_surface: lightmap alpha carries sun flux, but an explicit
     // $lightmap stage must blend as an opaque lightmap.
     if ((material_flags() & MATERIAL_FLAG_EXPLICIT_LIGHTMAP) != 0u) { source_sample.a = 1.0; }
-    var base = source_sample * stage_color;
+    var base = legacy_constant_sample(source_sample, material.color.rgb, encoded_tint) * stage_color;
     let mask_alpha = select(base.a, source_sample.a * material.color.a,
         (material_flags() & MATERIAL_FLAG_MASK_TEXTURE_ALPHA) != 0u);
     if (ENABLE_ALPHA_TEST && material_alpha_rejects(mask_alpha)) {

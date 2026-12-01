@@ -262,7 +262,43 @@ impl Grid {
 
 /// R channel: solid/terrain brushes plus tessellated patch/triangle blockers.
 fn rasterize_rain_blockers(grid: &Grid, source: &WeatherOcclusionSource, field: &mut Field) {
-    for brush in &source.brushes {
+    rasterize_blockers(grid, source, |_| true, |offset, top, _| {
+        field[offset][0] = field[offset][0].max(top);
+    });
+}
+
+/// No cover in a `build_sky_cover` layer.
+pub(crate) const SKY_COVER_NONE: f32 = 1.0e20;
+
+/// Cover seen from below, per texel: the two lowest undersides of rain
+/// blockers whose underside is drawn (caulk undersides show the sky through
+/// them), ascending, `SKY_COVER_NONE` when absent. Water and aerial sky
+/// admission take the first one above their point, within a reach (see
+/// surface_boundary.wgsl), so a stacked arena 30000 units up is not a roof
+/// while a low bridge under it still is. Rain keeps the R channel of the
+/// weather field, where an all-caulk floor still stops it.
+pub(super) fn build_sky_cover(source: &WeatherOcclusionSource) -> Vec<[f32; 2]> {
+    let Some(grid) = Grid::for_source(source) else { return Vec::new() };
+    let mut cover = vec![[SKY_COVER_NONE; 2]; grid.width * grid.height];
+    rasterize_blockers(&grid, source, |brush| brush.drawn_underside, |offset, _, bottom| {
+        let layers = &mut cover[offset];
+        if bottom < layers[0] {
+            *layers = [bottom, layers[0]];
+        } else if bottom < layers[1] && bottom > layers[0] {
+            layers[1] = bottom;
+        }
+    });
+    cover
+}
+
+/// `write(texel, top, bottom)` per covered texel centre.
+fn rasterize_blockers(
+    grid: &Grid,
+    source: &WeatherOcclusionSource,
+    include: impl Fn(&crate::scene::WeatherOcclusionBrush) -> bool,
+    mut write: impl FnMut(usize, f32, f32),
+) {
+    for brush in source.brushes.iter().filter(|brush| include(brush)) {
         let xs = grid.span(0, brush.mins_xy[0], brush.maxs_xy[0]);
         let zs = grid.span(1, -brush.maxs_xy[1], -brush.mins_xy[1]);
         if xs.is_empty() || zs.is_empty() {
@@ -295,16 +331,14 @@ fn rasterize_rain_blockers(grid: &Grid, source: &WeatherOcclusionSource, field: 
                 if !inside || !upper.is_finite() || lower > upper + 0.05 {
                     continue;
                 }
-                let texel = &mut field[grid.offset(x_index, z_index)][0];
-                *texel = texel.max(upper);
+                write(grid.offset(x_index, z_index), upper, lower.max(-SKY_COVER_NONE));
             }
         }
     }
 
+    // Patch and triangle-soup blockers are drawn surfaces from both sides.
     for triangle in &source.triangles {
-        grid.rasterize_triangle(&triangle.positions, |offset, surface_y| {
-            field[offset][0] = field[offset][0].max(surface_y);
-        });
+        grid.rasterize_triangle(&triangle.positions, |offset, height| write(offset, height, height));
     }
 }
 

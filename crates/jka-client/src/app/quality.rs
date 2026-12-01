@@ -73,6 +73,7 @@ impl QualityPreset {
                     "r_shitterTexture" => *value = "1", // jaPRO grid images, no material stages
                     "r_texturemode" => *value = "GL_NEAREST", // pixel-sharp low-cost ShitteR grid sampling
                     "r_fragmentShaderMode" => *value = "5", // current measured compact-world family
+                    "r_subdivisions" => *value = "20", // Low curve detail
                     "r_drawfog" => *value = "0", // avoid Legacy 2 FP16/post on fog maps
                     "r_fullbright" => *value = "0", // BSP baked global lightmaps, not forced unlit
                     "r_vertexLight" => *value = "0", // use baked BSP lighting, not vertex-light fallback
@@ -101,7 +102,6 @@ impl QualityPreset {
                     "r_deluxeMapping" => *value = "1",
                     "r_lodbias" => *value = "0",
                     "r_lodScale" => *value = "100",
-                    "r_subdivisions" => *value = "1",
                     "r_lodCurveError" => *value = "2500",
                     _ => {}
                 }
@@ -118,7 +118,6 @@ impl QualityPreset {
                     "fx_physics" => *value = "3",
                     "r_promoteFxLights" => *value = "2",
                     "r_dynamicLights" => *value = "clustered_lite",
-                    "r_deluxeSpecular" => *value = "1",
                     "r_dynamicShadows" => *value = "csm_entities",
                     "r_glassPromotion" => *value = "1",
                     "r_hdr" => *value = "1",
@@ -203,7 +202,7 @@ impl QualityPreset {
                 ("r_pbr", "0"),
                 ("r_genNormalMaps", "0"),
                 ("r_deluxeMapping", "0"),
-                ("r_deluxeSpecular", "0"),
+                ("r_deluxeSpecular", "1"),
                 ("r_dynamicShadows", "off"),
                 ("r_voxelProbeGI", "0"),
                 ("r_localLightShadows", "0"),
@@ -259,7 +258,7 @@ impl QualityPreset {
                 ("r_pbr", "0"),
                 ("r_genNormalMaps", "0"),
                 ("r_deluxeMapping", "0"),
-                ("r_deluxeSpecular", "0"),
+                ("r_deluxeSpecular", "1"),
                 ("r_dynamicShadows", "blob"),
                 ("r_voxelProbeGI", "0"),
                 ("r_localLightShadows", "0"),
@@ -271,11 +270,11 @@ impl QualityPreset {
             Self::Medium => unreachable!("Medium derives from Low above"),
         };
         let mut settings = table.to_vec();
-        // Preserve seam compatibility at every tier. Medium and above use the
-        // menu's maximum patch quality and the highest native model detail.
+        // Preserve seam compatibility at every tier. Low and above use High
+        // curve detail; Medium and above also use the highest native model detail.
         let (subdivisions, curve_error, model_scale) = match self {
             Self::Minimal => ("12", "125", "5"),
-            Self::Low => ("8", "125", "5"),
+            Self::Low => ("4", "125", "5"),
             Self::Medium | Self::High | Self::Ultra | Self::Shitter => unreachable!("derived presets return above"),
         };
         settings.extend([
@@ -558,9 +557,9 @@ mod tests {
         app.video.lod_scale = 1.0;
         app.latched_console_cvars.insert("r_subdivisions".into(), "80".into());
         for (preset, subdivisions, curve_error) in [
-            (QualityPreset::Medium, "1", "2500"),
-            (QualityPreset::High, "1", "2500"),
-            (QualityPreset::Ultra, "1", "2500"),
+            (QualityPreset::Medium, "4", "2500"),
+            (QualityPreset::High, "4", "2500"),
+            (QualityPreset::Ultra, "4", "2500"),
         ] {
             app.apply_quality_preset(preset);
             assert_eq!(app.video.ghoul2_lod_bias, 0);
@@ -576,7 +575,7 @@ mod tests {
     }
 
     #[test]
-    fn quality_presets_keep_medium_high_ultra_patch_and_model_detail_at_maximum() {
+    fn quality_presets_use_three_curve_detail_tiers_and_keep_high_model_detail() {
         let mut previous_subdivisions = f32::INFINITY;
         let mut previous_curve_error = 0.0;
         for preset in [QualityPreset::Shitter, QualityPreset::Minimal, QualityPreset::Low, QualityPreset::Medium, QualityPreset::High, QualityPreset::Ultra] {
@@ -584,12 +583,17 @@ mod tests {
             let value = |key| settings.iter().find(|(name, _)| *name == key).unwrap().1;
             let subdivisions = value("r_subdivisions").parse::<f32>().unwrap();
             let curve_error = value("r_lodCurveError").parse::<f32>().unwrap();
+            assert_eq!(subdivisions, match preset {
+                QualityPreset::Shitter => 20.0,
+                QualityPreset::Minimal => 12.0,
+                QualityPreset::Low | QualityPreset::Medium | QualityPreset::High | QualityPreset::Ultra => 4.0,
+            });
             assert!(subdivisions <= previous_subdivisions);
             assert!(curve_error >= previous_curve_error);
             assert_eq!(value("r_patchStitching"), "1");
             assert!(settings.iter().all(|(name, _)| !["r_nocurves", "r_speeds", "r_showtris"].contains(name)));
             if matches!(preset, QualityPreset::Medium | QualityPreset::High | QualityPreset::Ultra) {
-                assert_eq!(value("r_subdivisions"), "1");
+                assert_eq!(value("r_subdivisions"), "4");
                 assert_eq!(value("r_lodCurveError"), "2500");
                 assert_eq!(value("r_lodbias"), "0");
                 assert_eq!(value("r_lodScale").parse::<f32>().unwrap(), crate::fx::LOD_SCALE_MAX);
@@ -603,7 +607,7 @@ mod tests {
             previous_curve_error = curve_error;
         }
         let medium = QualityPreset::Medium.settings();
-        assert!(medium.contains(&("r_subdivisions", "1")));
+        assert!(medium.contains(&("r_subdivisions", "4")));
         assert!(medium.contains(&("r_lodCurveError", "2500")));
     }
 

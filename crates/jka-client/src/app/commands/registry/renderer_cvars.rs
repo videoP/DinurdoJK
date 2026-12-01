@@ -1174,7 +1174,7 @@ app_cvars! {
     }
 
     APP_R_SHADERINPUTMODE {
-        runtime: CvarDef::new("r_shaderInputMode", "", "0..1", "BSP world shader A/B: 0 WGSL; 1 round-trip validated SPIR-V through WGPU, with per-stage WGSL fallback. Native passthrough (2) disabled after NVIDIA crash. Independent of r_fragmentShaderMode 0..5; session only.", CvarType::String, CvarFlags::NONE, LatchScope::None,
+        runtime: CvarDef::new("r_shaderInputMode", "3", "0..4", "BSP shader input: 0 WGSL; 1 Khronos + WGPU validated SPIR-V; 2 experimental native Vulkan; 3 experimental native optimized (default); 4 WGPU validated optimized SPIR-V. Native requires JKA_EXPERIMENTAL_NATIVE_SPIRV=1 before launch and supports only common lean world entries. Session only; independent of fragment mode.", CvarType::String, CvarFlags::NONE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.shader_input_mode.to_string()),
             |app, value| App::cvar_set_r_shaderinputmode(app, APP_R_SHADERINPUTMODE.entry.name, &value.to_string()),
         ).with_text_setter(App::cvar_set_r_shaderinputmode, None),
@@ -1182,15 +1182,18 @@ app_cvars! {
         implementations: [
             impl App {
                 fn cvar_set_r_shaderinputmode(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let mode = value.trim().parse::<u8>().ok().filter(|mode| *mode <= 1)
-                        .ok_or_else(|| format!("{name}: expected 0 or 1 (native passthrough mode 2 is disabled after a driver crash)"))?;
+                    let mode = value.trim().parse::<u8>().ok().filter(|mode| *mode <= 4)
+                        .ok_or_else(|| format!("{name}: expected 0..4"))?;
                     if self.video.shader_input_mode != mode {
                         self.video.shader_input_mode = mode;
                         self.render_command(RenderCommand::SetShaderInputMode(mode));
                         self.publish_ui();
                     }
                     self.console_status = format!("SHADER INPUT: {} (WORLD STAGES)", match mode {
-                        1 => "SPIR-V (WGPU VALIDATED)",
+                        1 => "SPIR-V (KHRONOS + WGPU VALIDATED)",
+                        2 => "NATIVE SPIR-V (EXPERIMENTAL; LEAN ONLY)",
+                        3 => "NATIVE SPIR-V OPTIMIZED (EXPERIMENTAL; LEAN ONLY)",
+                        4 => "SPIR-V OPTIMIZED (WGPU VALIDATED)",
                         _ => "WGSL",
                     });
                     Ok(())
@@ -1372,6 +1375,8 @@ app_cvars! {
                 }
                 self.console_status = format!("NATIVE BSP WORLD: {}", if enabled { "ON" } else { "OFF" });
                 self.push_console_line(format!("[NATIVE BSP WORLD] {} (original BSP geometry/PVS/multidraw, optional raw image via r_shitterTexture)", if enabled { "ON" } else { "OFF" }));
+                // The gray/orange stand-in grouping is built by map prep.
+                self.reprepare_for_shitter_world();
                 Ok(())
             }
         }]

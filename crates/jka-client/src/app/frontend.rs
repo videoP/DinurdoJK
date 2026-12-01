@@ -28,7 +28,6 @@ pub(super) enum FrontendPage {
     ChatLogs,
     DeveloperTools,
     AssetViewer,
-    Pk3Manager,
     Screenshots,
     MapViewer,
     RenderStudio,

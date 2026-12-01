@@ -1205,9 +1205,9 @@ app_cvars! {
 
     APP_S_POSITIONALAUDIO {
         runtime: CvarDef::new(
-            "s_positionalAudio", "0", "0..3",
-            "The one acoustics engine for positional sounds: 0 Off (OpenJK panning), 1 EAL (the map's authored .eal reverb; maps without one use s_ealFallback), 2 Steam Audio (HRTF, walls, paths, room reflections), 3 Echofield (reverb worked out from the map's walls on every map). The Echofield soundscape (s_echoFieldEnhancements) is an add-on under any of them. Changes apply live.",
-            CvarType::Int { min: 0, max: 3 }, CvarFlags::ARCHIVE, LatchScope::None,
+            "s_positionalAudio", "0", "0..4",
+            "The acoustics engine for positional sounds. 0 Vanilla (OpenJK panning), 1 EAX (authored .eal reverb when s_acousticData permits, or s_ealFallback), 2 Steam Audio (HRTF, walls, paths, room reflections), 3 Echofield (BSP acoustics), 4 Vercidium 3D (Windows x64, optional native SDK, static BSP muffling and reverb). The Echofield soundscape (s_echoFieldEnhancements) is an add-on under any of them. Changes apply live.",
+            CvarType::Int { min: 0, max: 4 }, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Int(i32::from(app.audio.positional_audio.index())),
             |app, value| App::cvar_set_s_positionalaudio(app, APP_S_POSITIONALAUDIO.entry.name, &value.to_string()),
         ).with_text_setter(App::cvar_set_s_positionalaudio, None),
@@ -1227,8 +1227,65 @@ app_cvars! {
                     let mode = (index.fract() == 0.0)
                         .then(|| jka_audio::audio::PositionalAudio::from_index(index as i64))
                         .flatten()
-                        .ok_or_else(|| format!("{name} must be 0 (off), 1 (EAL), 2 (Steam) or 3 (Echofield)"))?;
+                        .ok_or_else(|| format!("{name} must be 0 (Vanilla), 1 (EAX), 2 (Steam Audio), 3 (Echofield) or 4 (Vercidium)"))?;
                     self.audio.positional_audio = mode;
+                    self.apply_positional_audio();
+                    Ok(())
+                }
+            }
+        ]
+    }
+
+    APP_S_VERCIDIUM_STRONGER_OBSTRUCTION {
+        runtime: CvarDef::new(
+            "s_vercidiumStrongerObstruction", "0", "0|1",
+            "Vercidium 3D obstruction strength. 0 uses the SDK defaults. 1 requires more ray energy for sounds around corners or through walls to reach full volume. Changes apply live.",
+            CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Bool(app.audio.vercidium_stronger_obstruction),
+            |app, value| App::cvar_set_vercidium_stronger_obstruction(app, APP_S_VERCIDIUM_STRONGER_OBSTRUCTION.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_vercidium_stronger_obstruction, None),
+        config: CvarBinding {
+            load_audio: Some(|settings, _, value| {
+                if let Some(enabled) = parse_bool(value) {
+                    settings.vercidium_stronger_obstruction = enabled;
+                }
+            }),
+            archive: Some((37214, |state| u8::from(state.audio.vercidium_stronger_obstruction).to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [
+            impl App {
+                fn cvar_set_vercidium_stronger_obstruction(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    let enabled = Self::parse_cvar_bool(name, value)?;
+                    self.audio.vercidium_stronger_obstruction = enabled;
+                    jka_audio::eal_worker::set_vercidium_stronger_obstruction(enabled);
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                    Ok(())
+                }
+            }
+        ]
+    }
+
+    APP_S_ACOUSTICDATA {
+        runtime: CvarDef::new(
+            "s_acousticData", "1", "0|1",
+            "0 BSP only, 1 BSP + EAL when available. EAX uses authored rendering. EchoField uses authored reverb and propagation hints. Steam Audio uses authored room, obstruction, routes and probe guidance. Vercidium uses authored listener reverb with SDK obstruction. Runtime changes are live. Steam bake selection requires map reload.",
+            CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Bool(app.audio.acoustic_data_eal),
+            |app, value| App::cvar_set_s_acousticdata(app, APP_S_ACOUSTICDATA.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_s_acousticdata, None),
+        config: CvarBinding {
+            load_audio: Some(|settings, _, value| {
+                settings.acoustic_data_eal = parse_bool(value).unwrap_or(settings.acoustic_data_eal);
+            }),
+            archive: Some((37213, |state| u8::from(state.audio.acoustic_data_eal).to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [
+            impl App {
+                fn cvar_set_s_acousticdata(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    self.audio.acoustic_data_eal = Self::parse_cvar_bool(name, value)?;
                     self.apply_positional_audio();
                     Ok(())
                 }
@@ -1239,7 +1296,7 @@ app_cvars! {
     APP_S_EALFALLBACK {
         runtime: CvarDef::new(
             "s_ealFallback", "1", "0..2",
-            "With s_positionalAudio 1 (EAL), what a map without an authored .eal file gets: 0 no reverb, 1 Echofield (reverb from the map's walls), 2 Steam Audio (its scene is prepared only on such maps). Changes apply live.",
+            "With s_positionalAudio 1 (EAX), what BSP-only mode or a map without an authored .eal file gets: 0 no reverb, 1 Echofield (reverb from the map's walls), 2 Steam Audio (its scene is prepared only on such maps). Changes apply live.",
             CvarType::Int { min: 0, max: 2 }, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Int(i32::from(app.audio.eal_fallback.index())),
             |app, value| App::cvar_set_s_ealfallback(app, APP_S_EALFALLBACK.entry.name, &value.to_string()),
@@ -1300,7 +1357,7 @@ app_cvars! {
     APP_S_EALHRTF {
         runtime: CvarDef::new(
                 "s_ealHrtf", "0", "0..1",
-                "OpenAL Soft headphone HRTF for map-authored EAL sources. Independent of Steam Audio HRTF; updates live.",
+                "OpenAL Soft headphone HRTF for EAL, Echofield and Vercidium 3D. Independent of Steam Audio HRTF. Updates live.",
                 CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
                 |app| CvarValue::String(App::cvar_get_s_ealhrtf(app)),
                 |app, value| App::cvar_set_s_ealhrtf(app, APP_S_EALHRTF.entry.name, &value.to_string()),
@@ -1627,6 +1684,58 @@ app_cvars! {
             }
         ]
     }
+    APP_S_STEAMAUDIO_EALREVERB {
+        runtime: CvarDef::new("s_steamAudioEalReverb", "1", "0|1", "Authored EAL decay replaces Steam room reflections (parametric approximation).", CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app: &App| CvarValue::Bool(jka_audio::audio::steam_room::eal_reverb()),
+            |app, value| App::cvar_set_steam_room(app, APP_S_STEAMAUDIO_EALREVERB.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_steam_room, None),
+        config: CvarBinding {
+            load_audio: Some(|_settings, name, value| { let _ = App::apply_steam_room_cvar(name, value); }),
+            archive: Some((37230, |_state| u8::from(jka_audio::audio::steam_room::eal_reverb()).to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_S_STEAMAUDIO_EALOBSTRUCTION {
+        runtime: CvarDef::new("s_steamAudioEalObstruction", "1", "0|1", "Use EAL obstruction as an attenuation ceiling without double-counting native walls.", CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app: &App| CvarValue::Bool(jka_audio::audio::steam_room::eal_obstruction()),
+            |app, value| App::cvar_set_steam_room(app, APP_S_STEAMAUDIO_EALOBSTRUCTION.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_steam_room, None),
+        config: CvarBinding {
+            load_audio: Some(|_settings, name, value| { let _ = App::apply_steam_room_cvar(name, value); }),
+            archive: Some((37231, |_state| u8::from(jka_audio::audio::steam_room::eal_obstruction()).to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_S_STEAMAUDIO_EALPATHS {
+        runtime: CvarDef::new("s_steamAudioEalPaths", "1", "0|1", "Prefer live-validated authored aperture/diffraction routes; fall back to native pathing.", CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app: &App| CvarValue::Bool(jka_audio::audio::steam_room::eal_paths()),
+            |app, value| App::cvar_set_steam_room(app, APP_S_STEAMAUDIO_EALPATHS.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_steam_room, None),
+        config: CvarBinding {
+            load_audio: Some(|_settings, name, value| { let _ = App::apply_steam_room_cvar(name, value); }),
+            archive: Some((37232, |_state| u8::from(jka_audio::audio::steam_room::eal_paths()).to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_S_STEAMAUDIO_EALPROBES {
+        runtime: CvarDef::new("s_steamAudioEalProbes", "1", "0|1", "Add EAL-guided bake probes within the existing cap. Reload map to switch bake.", CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app: &App| CvarValue::Bool(jka_audio::audio::steam_room::eal_probes()),
+            |app, value| App::cvar_set_steam_room(app, APP_S_STEAMAUDIO_EALPROBES.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_steam_room, None),
+        config: CvarBinding {
+            load_audio: Some(|_settings, name, value| { let _ = App::apply_steam_room_cvar(name, value); }),
+            archive: Some((37233, |_state| u8::from(jka_audio::audio::steam_room::eal_probes()).to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
     APP_S_STEAMAUDIO_REFLECTIONS {
         runtime: CvarDef::new("s_steamAudioReflections", "1", "0|1", "Steam Audio room reverb: rays from the listener are traced through the level each pass and every positional sound rings with the room it is heard in.", CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
             |_app: &App| CvarValue::Bool(jka_audio::audio::steam_room::reflections()),
@@ -1765,6 +1874,19 @@ app_cvars! {
         config: CvarBinding {
             load_audio: Some(|_settings, name, value| { let _ = App::apply_steam_room_cvar(name, value); }),
             archive: Some((37211, |_state| format!("{}", jka_audio::audio::steam_room::doppler_scale()))),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_S_LISTENERPOSITION {
+        runtime: CvarDef::new("s_listenerPosition", "1", "0|1", "Where your ears are, in every s_positionalAudio mode: 0 at the camera (OpenJK), 1 at the head of the player you play or follow, so a third-person camera hears from the player and not from behind them. Facing stays the camera's. With no player (free spectating, intermission) it is the camera.", CvarType::Int { min: 0, max: 1 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app: &App| CvarValue::Int(i32::from(App::listener_at_head())),
+            |app, value| App::cvar_set_steam_room(app, APP_S_LISTENERPOSITION.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_steam_room, None),
+        config: CvarBinding {
+            load_audio: Some(|_settings, name, value| { let _ = App::apply_steam_room_cvar(name, value); }),
+            archive: Some((37212, |_state| u8::from(App::listener_at_head()).to_string())),
             ..CvarBinding::NONE
         },
         implementations: []

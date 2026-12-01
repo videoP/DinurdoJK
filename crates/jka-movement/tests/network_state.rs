@@ -1,10 +1,11 @@
 //! The native prediction bridge must agree with the Rust wire schema.
-use jka_movement::{network_field_count, weapon_info, NetworkPlayerState, PlayerState};
+use jka_movement::{network_field_count, vehicle_field_count, weapon_info, NetworkPlayerState, PlayerState};
 
 #[test]
 fn bridge_uses_the_protocol_playerstate_schema() {
     let schema = jka_protocol::server::PlayerState::default();
     assert_eq!(network_field_count(), schema.fields.len());
+    assert_eq!(vehicle_field_count(), schema.vehicle_fields.len());
 }
 
 #[test]
@@ -12,6 +13,7 @@ fn every_network_slot_round_trips_through_playerstate_t() {
     let count = network_field_count();
     let state = NetworkPlayerState {
         fields: (0..count as u32).map(|i| i.wrapping_mul(0x0101_0101).wrapping_add(7)).collect(),
+        vehicle_fields: (0..vehicle_field_count() as u32).map(|i| i.wrapping_mul(0x0301_0201).wrapping_add(11)).collect(),
         stats: std::array::from_fn(|i| i as i32 * 3 - 20),
         persistant: std::array::from_fn(|i| i as i32 + 100),
         ammo: std::array::from_fn(|i| i as i32 * 11),

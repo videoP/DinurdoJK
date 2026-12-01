@@ -156,6 +156,10 @@ impl AmbientSets {
     }
 }
 
+/// Emitter of the worldspawn set's looped wave. AS_PlayAmbientSet adds it at
+/// cg.refdef.vieworg, the listener itself, so it is head-locked.
+pub(crate) const GLOBAL_AMBIENT_EMITTER: u64 = u64::MAX;
+
 /// One looping ambient sound this frame (`S_AddAmbientLoopingSound`).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct AmbientLoop {
@@ -279,7 +283,7 @@ impl AmbientRuntime {
         let master = self.volumes.get(name).map_or(MAX_SET_VOLUME, |&(master, _)| master);
         if let Some(wave) = &set.looped_wave {
             if master > 0 {
-                out.loops.push(AmbientLoop { emitter: u64::MAX, qpath: wave.clone(), origin, volume: master.clamp(0, 255) as u8 });
+                out.loops.push(AmbientLoop { emitter: GLOBAL_AMBIENT_EMITTER, qpath: wave.clone(), origin, volume: master.clamp(0, 255) as u8 });
             }
         }
         if now - *last < self.irand(set.time_start, set.time_end) * 1000 {

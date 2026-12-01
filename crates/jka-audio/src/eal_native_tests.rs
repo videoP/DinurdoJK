@@ -561,3 +561,16 @@ fn callback_mode_switches_and_hrtf_report_device_state() {
         );
     }
 }
+
+#[test]
+fn echo_guidance_reads_authored_apertures_and_room() {
+    let map = fixture(true, -2000, 0.2, true, true, false);
+    assert_eq!(map.apertures.len(), 2);
+    assert!(map.apertures.iter().all(|a| a.a[1] == -10. && a.b[1] == 10.));
+    let env = map.environment_at_jka([5., 0., 0.]).unwrap();
+    let room = crate::eal::authored::RoomPreset::decode(env.preset).unwrap()
+        .efx(jka_echofield::reverb::base_slots(1., 1., 1.)[0]).unwrap();
+    assert_eq!(room.decay_time, f32::from_bits(env.preset.eax_words[6]));
+    let guides = crate::echo_eal::guides(&map, [5., 0., 0.], [-5., 0., 0.], &[]);
+    assert!(guides.iter().any(|g| g.waypoint));
+}

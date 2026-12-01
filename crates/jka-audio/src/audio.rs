@@ -5,7 +5,7 @@ use underwater::{DryMusicSource, UnderwaterControl, UnderwaterSource};
 mod eal_scene;
 mod echofield;
 mod positional;
-pub use positional::{eal_map_candidates, map_has_eal, AcousticEngines, EalFallback, PositionalAudio};
+pub use positional::{eal_map_candidates, map_has_eal, read_eal_map, AcousticEngines, EalFallback, PositionalAudio};
 use eal_scene::{EalBus, EalVoiceHandle};
 use std::{
     collections::{HashMap, HashSet},
@@ -41,14 +41,45 @@ pub use native_mixer::PreviewOutput;
 mod native_mixer;
 use native_mixer::{DeviceConfig, DeviceOutput, Mixer, MixerSource, Player};
 pub mod steam_room;
+pub(crate) mod steam_eal;
 use steam_room::{ListenerAtomics, ReverbBus, RoomFrame, RoomLink, RoomLinkCell, RoomPathSource, SteamReverbSource, SteamRoomRuntime, VoicePath};
 pub use steam_room::{RoomDebug, RoomSegment};
 pub use native_mixer::OfflineOutput;
 pub use native_mixer::{take_callback_timing, CallbackTiming};
 
 /// `s_captureMix`: the final game mix as the device gets it, stereo.
+// Session-only controlled repeat capture. 0 normal, 1 direct/path only,
+// 2 reverb only. Simulation and source cursors keep advancing in either mode.
+static ACOUSTIC_STEM: AtomicU32 = AtomicU32::new(0);
+pub fn acoustic_stem() -> u32 { ACOUSTIC_STEM.load(Ordering::Relaxed) }
+pub fn set_acoustic_stem(mode: u32) { ACOUSTIC_STEM.store(mode.min(2), Ordering::Relaxed); }
+
 static MIX_CAPTURING: AtomicBool = AtomicBool::new(false);
-static MIX_CAPTURE: Mutex<Option<(Vec<f32>, usize, u32, std::path::PathBuf)>> = Mutex::new(None);
+static MIX_CAPTURE: Mutex<Option<(Vec<f32>, usize, u32, std::path::PathBuf, bool)>> = Mutex::new(None);
+static MIX_CAPTURE_GENERATION: AtomicU64 = AtomicU64::new(0);
+static MIX_CAPTURE_DROPPED: AtomicU64 = AtomicU64::new(0);
+static MIX_CAPTURE_DONE: AtomicBool = AtomicBool::new(false);
+
+// IEEE float WAV preserves actual pre-transfer levels, including overloads.
+fn write_wav_float(path: &std::path::Path, rate: u32, data: &[f32]) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| e.to_string())?);
+    let bytes = (data.len() * 4) as u32;
+    let write = (|| -> std::io::Result<()> {
+        out.write_all(b"RIFF")?; out.write_all(&(48 + bytes).to_le_bytes())?;
+        out.write_all(b"WAVEfmt ")?; out.write_all(&16u32.to_le_bytes())?;
+        out.write_all(&3u16.to_le_bytes())?; out.write_all(&2u16.to_le_bytes())?;
+        out.write_all(&rate.to_le_bytes())?; out.write_all(&(rate * 8).to_le_bytes())?;
+        out.write_all(&8u16.to_le_bytes())?; out.write_all(&32u16.to_le_bytes())?;
+        out.write_all(b"fact")?; out.write_all(&4u32.to_le_bytes())?;
+        out.write_all(&((data.len()/2) as u32).to_le_bytes())?;
+        out.write_all(b"data")?; out.write_all(&bytes.to_le_bytes())?;
+        for &sample in data { out.write_all(&sample.to_le_bytes())?; }
+        out.flush()
+    })();
+    write.map_err(|e| format!("could not write {}: {e}", path.display()))
+}
 
 /// 16-bit stereo PCM WAV of interleaved samples.
 pub(crate) fn write_wav_stereo(path: &std::path::Path, rate: u32, data: &[f32]) -> Result<(), String> {
@@ -280,6 +311,12 @@ impl RegisteredSound {
         self.samples.len().saturating_add(extra)
     }
 
+    /// A repeatable broadband probe, with 250 ms of silent acoustic preroll.
+    pub fn acoustic_test_impulse() -> Arc<Self> {
+        let mut pcm = vec![0.0; 48_000];
+        pcm[12_000] = 0.8;
+        Arc::new(Self::from_mono(pcm, 48_000).expect("valid probe"))
+    }
     pub(crate) fn from_mono(samples: Vec<f32>, rate: u32) -> Option<Self> {
         if samples.is_empty() { return None; }
         Some(Self { samples: samples.into(), sample_rate: source::SampleRate::new(rate)?, legacy_asset: false, legacy_pcm: Default::default() })
@@ -450,14 +487,7 @@ impl SoundAssets {
     /// Load an authored EAGLE map, following the usual PK3/loose-file search
     /// priority. Absence is normal (many custom maps have no EAL dataset).
     pub fn read_eal_map(&mut self, map: &str) -> Result<Option<(String, Arc<EalMap>)>, String> {
-        for candidate in &eal_map_candidates(map)? {
-            if let Some(asset) = self.assets.read(candidate, 16 * 1024 * 1024).map_err(|e| e.to_string())? {
-                let parsed = EalMap::decode(&asset.bytes)
-                    .map_err(|error| format!("{candidate}: {error}"))?;
-                return Ok(Some((candidate.clone(), Arc::new(parsed))));
-            }
-        }
-        Ok(None)
+        read_eal_map(&mut self.assets, map)
     }
 
     /// Reader for Echofield ambience recordings on the acoustic worker.
@@ -477,15 +507,32 @@ impl SoundAssets {
         Some(crate::EchoGeometryInput::asset(self.assets.fork(), path))
     }
 
+    /// Whether geometry prepared for `map` under this VFS is the BSP this
+    /// reader would load. The override setting matters only when it changes
+    /// which file the map's BSP resolves to.
     pub fn matches_echo_vfs(
         &self,
+        map: &str,
         token: &jka_assets::pk3::VfsIndexToken,
         variant: Option<u8>,
         overrides: bool,
     ) -> bool {
-        *token == self.assets.index_token()
-            && variant == self.assets.jk2_version()
-            && overrides == self.assets.asset_overrides_allowed()
+        let map = map.trim().replace('\\', "/").to_ascii_lowercase();
+        let map = map.strip_prefix("maps/").unwrap_or(&map);
+        let map = map.strip_suffix(".bsp").unwrap_or(map);
+        let bsp = format!("maps/{map}.bsp");
+        let checks = (
+            *token == self.assets.index_token(),
+            variant == self.assets.jk2_version(),
+            overrides == self.assets.asset_overrides_allowed() || self.assets.ordinary_read_ignores_overrides(&bsp),
+        );
+        if checks != (true, true, true) {
+            eprintln!(
+                "ACOUSTICS {bsp}: prepared geometry not reused: same VFS index {}, same JK2 version {}, same BSP file {} (overrides prepared {overrides}, sound {})",
+                checks.0, checks.1, checks.2, self.assets.asset_overrides_allowed(),
+            );
+        }
+        checks == (true, true, true)
     }
 
     /// Re-scan the underlying VFS and forget only failed registrations.
@@ -617,7 +664,7 @@ impl SoundAssets {
         Err(format!("missing sound {qpath}"))
     }
 
-    /// `s_steamAudioTest`: any wav/mp3/ogg/flac in the VFS (loose folders and
+    /// `spawnspeaker`: any wav/mp3/ogg/flac in the VFS (loose folders and
     /// PK3s), read verbatim. Without an extension, `/play`'s `.wav` first and
     /// then the other formats. Music-size limit; never enters the SFX cache.
     pub fn read_test_sound(&mut self, qpath: &str) -> Result<Arc<RegisteredSound>, String> {
@@ -751,6 +798,8 @@ fn decode_sound_limited(bytes: Vec<u8>, gapless_mp3: bool, max_samples: usize) -
 /// callback glides toward them; `stopping` requests a short fade-out.
 struct Gains {
     eal_native_mix: AtomicU32,
+    eal_local_wet: AtomicBool,
+    ambience_full: AtomicU32,
     eal_owner: AtomicU64,
     target: [AtomicU32; 2],
     legacy_paint: AtomicU64, // packed left/right integer paint coefficients
@@ -768,6 +817,7 @@ struct Gains {
     /// Most recently published Steam Audio direct-path result. These atomics
     /// are read at the next fixed audio block without taking a mutex.
     environment_occlusion: AtomicU32,
+    environment_visibility: AtomicU32,
     environment_transmission: [AtomicU32; 3],
     /// 0 = none, 1 = frequency independent, 2 = frequency dependent.
     environment_transmission_mode: AtomicU32,
@@ -802,6 +852,8 @@ impl Gains {
     fn new(value: [f32; 2]) -> Self {
         Self {
             eal_native_mix: AtomicU32::new(0.0f32.to_bits()),
+            eal_local_wet: AtomicBool::new(false),
+            ambience_full: AtomicU32::new(0),
             eal_owner: AtomicU64::new(0),
             target: value.map(|v| AtomicU32::new(v.to_bits())),
             legacy_paint: AtomicU64::new(pack_paint(value.map(|v| (v.clamp(0.0, 1.0) * 65536.0) as u32))),
@@ -817,6 +869,7 @@ impl Gains {
             environment_source: [0.0_f32; 3].map(|v| AtomicU32::new(v.to_bits())),
             environment_source_valid: AtomicBool::new(false),
             environment_occlusion: AtomicU32::new(1.0_f32.to_bits()),
+            environment_visibility: AtomicU32::new(1.0_f32.to_bits()),
             environment_transmission: [1.0_f32; 3].map(|v| AtomicU32::new(v.to_bits())),
             environment_transmission_mode: AtomicU32::new(0),
             environment_result_valid: AtomicBool::new(false),
@@ -833,6 +886,18 @@ impl Gains {
             room_wet: AtomicU32::new(1.0_f32.to_bits()),
             stopping: AtomicBool::new(false),
         }
+    }
+    fn ambience_attenuation(&self) -> Option<(f32, f32)> {
+        (self.ambience_gain_hf.load(Ordering::Relaxed) != 0).then(|| (
+            f32::from_bits(self.ambience_full.load(Ordering::Relaxed)),
+            1.0 / f32::from_bits(self.echo_max_distance.load(Ordering::Relaxed)).max(1.0),
+        ))
+    }
+    fn ambience_alpha(&self, rate: f32) -> f32 {
+        let hf = f32::from_bits(self.ambience_gain_hf.load(Ordering::Relaxed));
+        if hf <= 0.0 { return 1.0; }
+        let cutoff = (700.0 + 18_000.0 * hf.clamp(0.0, 1.0)).min(rate * 0.45);
+        1.0 - (-std::f32::consts::TAU * cutoff / rate).exp()
     }
     fn get(&self) -> [f32; 2] {
         std::array::from_fn(|i| f32::from_bits(self.target[i].load(Ordering::Relaxed)))
@@ -884,7 +949,11 @@ impl Gains {
         transmission_mode: u32,
         transmission: [f32; 3],
     ) {
+        self.set_environment_result_with_visibility(occlusion, transmission_mode, transmission, occlusion);
+    }
+    fn set_environment_result_with_visibility(&self, occlusion: f32, transmission_mode: u32, transmission: [f32; 3], visibility: f32) {
         let finite_unit = |value: f32| if value.is_finite() { value.clamp(0.0, 1.0) } else { 1.0 };
+        self.environment_visibility.store(finite_unit(visibility).to_bits(), Ordering::Relaxed);
         self.environment_occlusion
             .store(finite_unit(occlusion).to_bits(), Ordering::Relaxed);
         for (slot, value) in self.environment_transmission.iter().zip(transmission) {
@@ -911,6 +980,7 @@ impl Gains {
         self.clear_path();
         self.environment_result_valid.store(false, Ordering::Release);
         self.environment_occlusion.store(1.0_f32.to_bits(), Ordering::Relaxed);
+        self.environment_visibility.store(1.0_f32.to_bits(), Ordering::Relaxed);
         for slot in &self.environment_transmission {
             slot.store(1.0_f32.to_bits(), Ordering::Relaxed);
         }
@@ -1019,7 +1089,7 @@ fn out_of_brushes(origin: [f32; 3], listener: [f32; 3], movers: &[crate::steam_a
     out
 }
 
-/// Reserved entity number of `s_steamAudioTest` sources (real entities are
+/// Reserved entity number of `spawnspeaker` sources (real entities are
 /// below MAX_GENTITIES; river drips use u16::MAX).
 pub const STEAM_AUDIO_TEST_ENTITY: u16 = u16::MAX - 1;
 
@@ -1033,7 +1103,7 @@ pub const STEAM_AUDIO_DEBUG_HRTF: u8 = 4;
 pub const STEAM_AUDIO_DEBUG_DIRECT: u8 = 8;
 /// A merged loop whose emitters have no single position: no occlusion.
 pub const STEAM_AUDIO_DEBUG_MERGED: u8 = 16;
-/// An `s_steamAudioTest` source.
+/// An `spawnspeaker` source.
 pub const STEAM_AUDIO_DEBUG_TEST: u8 = 32;
 /// The last room pass found a way round the corners for it.
 pub const STEAM_AUDIO_DEBUG_PATHING: u8 = 64;
@@ -1069,6 +1139,7 @@ pub struct AudioDebugVoice {
 /// Which engine owns the positional sounds (`s_positionalAudio`, resolved for the level).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AudioDebugEngine {
+    Vercidium,
     #[default]
     Off,
     Steam,
@@ -1112,10 +1183,10 @@ pub struct AudioDebugSnapshot {
     pub echo: Option<Arc<crate::EchoDebug>>,
 }
 
-/// `s_steamAudioTest` decodes up to 10 minutes at 48 kHz (mono f32, ~110 MiB).
+/// `spawnspeaker` decodes up to 10 minutes at 48 kHz (mono f32, ~110 MiB).
 const MAX_TEST_SOUND_SAMPLES: usize = 10 * 60 * 48_000;
 
-/// Decodes a sound for `s_steamAudioTest`: any wav/mp3/ogg/flac the mixer
+/// Decodes a sound for `spawnspeaker`: any wav/mp3/ogg/flac the mixer
 /// accepts (mono or stereo, downmixed), song-length.
 pub fn decode_test_sound(bytes: Vec<u8>) -> Result<Arc<RegisteredSound>, String> {
     let mut sound = decode_sound_limited(bytes, false, MAX_TEST_SOUND_SAMPLES)?;
@@ -1241,8 +1312,6 @@ struct StereoSource {
     gains: Arc<Gains>,
     low_pass_alpha: f32,
     low_pass_state: [f32; 2],
-    duration_frames: Option<usize>,
-    frames_emitted: usize,
     delay_samples_total: usize,
     delay_samples_remaining: usize,
     cursor: usize,
@@ -1261,10 +1330,8 @@ impl StereoSource {
         let rate = sound.sample_rate.get() as f32;
         Self {
             native_dry: 1.0,
-            low_pass_alpha: 1.0,
+            low_pass_alpha: gains.ambience_alpha(rate),
             low_pass_state: [0.0; 2],
-            duration_frames: None,
-            frames_emitted: 0,
             delay_samples_total: 0,
             delay_samples_remaining: 0,
             current: gains.get(), // start at the spatialized level, no fade-in
@@ -1293,22 +1360,6 @@ impl StereoSource {
         source
     }
 
-    /// Apply a per-channel one-pole low-pass for EchoField's dry ambience.
-    /// Normal game sounds keep the unity coefficient and remain unchanged.
-    fn low_pass(mut self, cutoff_hz: u32) -> Self {
-        let rate = self.sound.sample_rate.get() as f32;
-        let cutoff = (cutoff_hz as f32).clamp(1.0, (rate * 0.49).max(1.0));
-        self.low_pass_alpha = 1.0 - (-std::f32::consts::TAU * cutoff / rate).exp();
-        self
-    }
-
-    /// Stop after at most `duration`, retaining complete stereo frames.
-    fn take_duration(mut self, duration: Duration) -> Self {
-        let rate = self.sound.sample_rate.get() as f64;
-        self.duration_frames = Some((duration.as_secs_f64() * rate) as usize);
-        self
-    }
-
     /// Emit silence before playback without advancing the source cursor.
     fn delay(mut self, duration: Duration) -> Self {
         let samples = duration.as_secs_f64() * self.sound.sample_rate.get() as f64 * 2.0;
@@ -1326,16 +1377,16 @@ impl Iterator for StereoSource {
         }
         if self.finished { return None; }
         if self.cursor % 2 == 0 {
-            if self.duration_frames.is_some_and(|limit| self.frames_emitted >= limit) {
-                self.finished = true;
-                return None;
-            }
             if self.cursor / 2 >= self.sound.samples.len() {
                 if !self.looping {
                     self.finished = true;
                     return None;
                 }
                 self.cursor = self.loop_start * 2;
+            }
+            // Update the procedural filter every 64 frames, not per sample.
+            if self.cursor % 128 == 0 {
+                self.low_pass_alpha = self.gains.ambience_alpha(self.sound.sample_rate.get() as f32);
             }
             // Advance gains once per stereo frame so left/right stay aligned.
             let target = self.gains.get();
@@ -1360,7 +1411,6 @@ impl Iterator for StereoSource {
             self.gains.eal_position.store((self.cursor as f64 / 2.0).to_bits(), Ordering::Release);
         }
         let gain = self.current[channel] * self.fade;
-        if channel == 1 { self.frames_emitted += 1; }
         self.cursor += 1;
         Some(self.low_pass_state[channel] * gain * self.native_dry)
     }
@@ -1377,18 +1427,13 @@ fn emote_stereo_source(sound: Arc<RegisteredSound>, gains: Arc<Gains>, start: Op
 impl Source for StereoSource {
     fn current_span_len(&self) -> Option<usize> {
         let ended = !self.looping && self.cursor / 2 >= self.sound.samples.len();
-        let duration_ended = self.duration_frames.is_some_and(|limit| self.frames_emitted >= limit);
-        if self.delay_samples_remaining == 0 && (self.finished || ended || duration_ended) { Some(0) } else { None }
+        if self.delay_samples_remaining == 0 && (self.finished || ended) { Some(0) } else { None }
     }
     fn channels(&self) -> source::ChannelCount { std::num::NonZero::new(2).unwrap() }
     fn sample_rate(&self) -> source::SampleRate { self.sound.sample_rate }
     fn total_duration(&self) -> Option<Duration> {
-        let frames = match (self.looping, self.duration_frames) {
-            (true, None) => return None,
-            (true, Some(limit)) => limit,
-            (false, Some(limit)) => limit.min(self.sound.samples.len()),
-            (false, None) => self.sound.samples.len(),
-        };
+        if self.looping { return None; }
+        let frames = self.sound.samples.len();
         let playback = frames as f64 / self.sound.sample_rate.get() as f64;
         let delay = self.delay_samples_total as f64 / (2.0 * self.sound.sample_rate.get() as f64);
         Some(Duration::from_secs_f64(playback + delay))
@@ -1452,6 +1497,7 @@ impl EnvironmentalSourceFrame {
 }
 
 struct EnvironmentalFrame {
+    authored: Option<Arc<EalMap>>,
     listener: [f32; 3],
     sources: Vec<EnvironmentalSourceFrame>,
     /// Where the doors, lifts and other brush models are this frame.
@@ -1591,6 +1637,7 @@ fn run_steam_audio_environment_thread(
         // If the game thread got ahead while we were tracing, discard stale
         // positions and process only the newest available frame.
         while let Ok(newer) = receiver.try_recv() { frame = newer; }
+        let authored_map = frame.authored.as_deref().filter(|_| steam_room::eal_obstruction());
         // A change goes into the scene only between runs of this simulator.
         if movers.update(&mut scene, &frame.movers) { scene.commit(); }
         let started = Instant::now();
@@ -1686,7 +1733,12 @@ fn run_steam_audio_environment_thread(
                     for band in 0..3 {
                         state.1[band] += (transmission[band] - state.1[band]) * wall_step;
                     }
-                    source.gains.set_environment_result(state.0, 2, state.1);
+                    if let Some(limit) = authored_map.and_then(|map| steam_eal::obstruction(map, frame.listener, source.origin)) {
+                        let (open, bands) = steam_eal::limit_direct(state.0, state.1, limit);
+                        source.gains.set_environment_result_with_visibility(open, 2, bands, state.0);
+                    } else {
+                        source.gains.set_environment_result(state.0, 2, state.1);
+                    }
                 }
                 Err(error) => {
                     source.gains.reset_environment_result();
@@ -1765,6 +1817,7 @@ struct SteamAudioSource {
     own: Vec<f32>,
     /// The thump of an explosion.
     shock: Option<steam_room::Shock>,
+    ambience_filter: f32,
     /// Frames of silence before a sound that starts is heard (physical fades:
     /// the time it takes to get here).
     delay: usize,
@@ -1839,6 +1892,7 @@ impl SteamAudioSource {
             own_mix: 0.0,
             own: vec![0.0; frame_size],
             shock: None,
+            ambience_filter: 0.0,
             delay: 0,
             doppler: 1.0,
             sound,
@@ -2010,6 +2064,7 @@ impl SteamAudioSource {
         }
         self.legacy_block_start = self.legacy_cursor;
 
+        let alpha = self.gains.ambience_alpha(self.output_rate.get() as f32);
         for i in 0..self.input.len() {
             for (current, target) in self.current_stereo.iter_mut().zip(target_stereo) {
                 *current += (target - *current) * self.glide;
@@ -2027,7 +2082,8 @@ impl SteamAudioSource {
                 self.input_done = true;
                 0.0
             };
-            self.input[i] = sample * self.fade;
+            self.ambience_filter += alpha * (sample - self.ambience_filter);
+            self.input[i] = self.ambience_filter * self.fade;
             let stereo = legacy_paint.map_or(self.current_stereo, |paint| paint.map(|v| v as f32 / 65536.0));
             self.left_gain[i] = stereo[0];
             self.right_gain[i] = stereo[1];
@@ -2163,7 +2219,7 @@ impl SteamAudioSource {
             // hide: what is in sight needs none. It arrives from the last
             // corner, faded by the game over the length of the way.
             let hidden = if direct_active {
-                self.last_direct_params.as_ref().and_then(|params| params.occlusion).map_or(0.0, |open| (1.0 - open).clamp(0.0, 1.0))
+                (1.0 - f32::from_bits(self.gains.environment_visibility.load(Ordering::Relaxed))).clamp(0.0, 1.0)
             } else { 0.0 };
             let mut pathed = false;
             if let Some(path) = self.path.as_mut() {
@@ -2460,6 +2516,7 @@ pub struct AudioInfo {
     pub eal_preset_count: usize,
     pub eal_effects_active: bool,
     pub eal_effects_error: Option<String>,
+    pub vercidium_ready: bool,
     pub eal_enabled: bool,
     pub eal_debug_mode: u32,
     pub eal_queue_starves: u64,
@@ -2498,21 +2555,35 @@ struct MasterTap {
     peak_bits: Arc<AtomicU32>,
     /// Samples for a running `s_captureMix`, handed over in batches.
     capture: Vec<f32>,
+    capture_generation: u64,
+    next_left: bool,
 }
 impl Iterator for MasterTap {
     type Item = f32;
     fn next(&mut self) -> Option<f32> {
         let sample = self.inner.next().unwrap_or(0.0);
-        if MIX_CAPTURING.load(Ordering::Relaxed) {
-            self.capture.push(sample);
+        let left = self.next_left;
+        self.next_left = !left;
+        if MIX_CAPTURING.load(Ordering::Relaxed) && !MIX_CAPTURE_DONE.load(Ordering::Acquire) {
+            let generation = MIX_CAPTURE_GENERATION.load(Ordering::Acquire);
+            if generation != self.capture_generation {
+                self.capture.clear();
+                if left { self.capture_generation = generation; }
+            }
+            if self.capture_generation == generation { self.capture.push(sample); }
             if self.capture.len() >= 4096 {
                 if let Ok(mut slot) = MIX_CAPTURE.try_lock() {
-                    if let Some((data, target, _, _)) = slot.as_mut() {
-                        let room = target.saturating_sub(data.len());
-                        data.extend(self.capture.drain(..).take(room));
+                    if generation == MIX_CAPTURE_GENERATION.load(Ordering::Acquire) {
+                        if let Some((data, target, _, _, _)) = slot.as_mut() {
+                            let room = target.saturating_sub(data.len());
+                            data.extend(self.capture.iter().copied().take(room));
+                            if data.len() == *target { MIX_CAPTURE_DONE.store(true, Ordering::Release); }
+                        }
                     }
-                    self.capture.clear();
+                } else {
+                    MIX_CAPTURE_DROPPED.fetch_add(self.capture.len() as u64, Ordering::Relaxed);
                 }
+                self.capture.clear();
             }
         } else if !self.capture.is_empty() {
             self.capture.clear();
@@ -2635,6 +2706,10 @@ pub struct AudioBackend {
     eal_reverb: bool,
     /// Echofield reverb from the walls even when the map has an authored `.eal`.
     eal_bsp_only: bool,
+    echo_eal: bool,
+    steam_eal: bool,
+    vercidium: bool,
+    vercidium_eal: bool,
     eal_hrtf_enabled: bool,
     eal_debug_mode: Arc<AtomicU32>,
     eal_worker_status: Option<Arc<WorkerStatus>>,
@@ -2671,7 +2746,8 @@ impl AudioBackend {
         let output_sample_format = format!("CPAL {} @ {} Hz device", device.format(), device.rate());
         let output_buffer_size = device.buffer_size();
         let (master_mixer, mixed) = native_mixer::live_mixer(output_sample_rate);
-        let (mixer, game_output) = native_mixer::live_mixer(output_sample_rate);
+        let (mixer, mut game_output) = native_mixer::live_mixer(output_sample_rate);
+        game_output.enable_acoustic_stems();
         let (music_mixer, music_output) = native_mixer::live_mixer(output_sample_rate);
         let underwater_control = Arc::new(AtomicU8::new(0));
         master_mixer.add(UnderwaterSource::new(game_output, Arc::clone(&underwater_control)));
@@ -2683,6 +2759,8 @@ impl AudioBackend {
             overload_samples: Arc::clone(&overload_samples),
             peak_bits: Arc::clone(&peak_bits),
             capture: Vec::with_capacity(4096),
+            capture_generation: 0,
+            next_left: true,
         };
         let device = device.start(tap)?;
 
@@ -2782,6 +2860,10 @@ impl AudioBackend {
             eal_enabled: Arc::new(AtomicBool::new(false)),
             eal_reverb: false,
             eal_bsp_only: false,
+            echo_eal: false,
+            steam_eal: false,
+            vercidium: false,
+            vercidium_eal: false,
             eal_hrtf_enabled: false,
             eal_debug_mode: Arc::new(AtomicU32::new(0)),
             eal_worker_status: None,
@@ -2792,7 +2874,8 @@ impl AudioBackend {
     }
 
     fn from_mixer(master_mixer: Mixer, rate: source::SampleRate) -> Self {
-        let (mixer, game_output) = native_mixer::mixer(rate);
+        let (mixer, mut game_output) = native_mixer::mixer(rate);
+        game_output.enable_acoustic_stems();
         let (music_mixer, music_output) = native_mixer::mixer(rate);
         let underwater_control = Arc::new(AtomicU8::new(0));
         master_mixer.add(UnderwaterSource::new(game_output, Arc::clone(&underwater_control)));
@@ -2868,6 +2951,10 @@ impl AudioBackend {
             eal_enabled: Arc::new(AtomicBool::new(false)),
             eal_reverb: false,
             eal_bsp_only: false,
+            echo_eal: false,
+            steam_eal: false,
+            vercidium: false,
+            vercidium_eal: false,
             eal_hrtf_enabled: false,
             eal_debug_mode: Arc::new(AtomicU32::new(0)),
             eal_worker_status: None,
@@ -2893,6 +2980,8 @@ impl AudioBackend {
             overload_samples: Arc::clone(&backend.overload_samples),
             peak_bits: Arc::clone(&backend.peak_bits),
             capture: Vec::with_capacity(4096),
+            capture_generation: 0,
+            next_left: true,
         });
         (backend, output)
     }
@@ -2915,7 +3004,15 @@ impl AudioBackend {
         backend.set_eal_hrtf_enabled(self.eal_hrtf_enabled);
         backend.set_acoustic_map_routed(
             self.eal_file.clone(), self.eal_map.clone(), self.echo_bsp.clone(),
-            self.eal_reverb, self.eal_bsp_only,
+            AcousticEngines {
+                echofield_reverb: self.eal_reverb,
+                bsp_only: self.eal_bsp_only,
+                echo_eal: self.echo_eal,
+                steam_eal: self.steam_eal,
+                vercidium: self.vercidium,
+                vercidium_eal: self.vercidium_eal,
+                ..AcousticEngines::default()
+            },
         );
         (backend, output)
     }
@@ -2983,7 +3080,12 @@ impl AudioBackend {
             eal_environment: self.eal_environment.clone(),
             eal_preset_count: self.eal_map.as_ref().map_or(0, |map| map.environments.len()),
             eal_effects_active: self.eal_enabled.load(Ordering::Relaxed) && self.eal_worker_status.as_ref().is_some_and(|status| status.running.load(Ordering::Acquire)),
-            eal_effects_error: self.eal_worker_status.as_ref().and_then(|status| status.error()).or_else(|| self.eal_effects_error.clone()),
+            eal_effects_error: self.eal_worker_status.as_ref().and_then(|status| {
+                status.error().or_else(|| status.vercidium_error.lock().unwrap_or_else(|err| err.into_inner()).clone())
+            }).or_else(|| self.eal_effects_error.clone()),
+            vercidium_ready: self.vercidium && self.eal_worker_status.as_ref().is_some_and(|status| {
+                status.running.load(Ordering::Acquire) && status.vercidium_ready.load(Ordering::Acquire)
+            }),
             eal_enabled: self.eal_enabled.load(Ordering::Relaxed),
             eal_debug_mode: self.eal_debug_mode.load(Ordering::Relaxed),
             eal_callback_underfeed_samples: self.eal_worker_status.as_ref().map_or(0, |s| s.callback_underfeed_samples.load(Ordering::Relaxed)),
@@ -3004,7 +3106,7 @@ impl AudioBackend {
             eal_filtered_sources: self.eal_worker_status.as_ref().map_or(0, |status| status.filtered_sources.load(Ordering::Relaxed)),
             eal_diffracted_sources: self.eal_worker_status.as_ref().map_or(0, |status| status.diffracted_sources.load(Ordering::Relaxed)),
             eal_directional_rooms: self.eal_worker_status.as_ref().map_or(0, |status| status.directional_rooms.load(Ordering::Relaxed)),
-            eal_fallback_loops: if self.eal_reverb && (self.eal_map.is_some() || self.echo_bsp.is_some()) && self.eal_bus.is_some() && self.eal_enabled.load(Ordering::Relaxed) { self.loop_voices.iter().filter(|(key,v)| **key == v.qpath).count() } else { 0 },
+            eal_fallback_loops: if self.native_emitter_loops() { self.loop_voices.iter().filter(|(key,v)| **key == v.qpath).count() } else { 0 },
             echofield_reverb: self.eal_reverb,
             eal_output_level: self.eal_worker_status.as_ref()
                 .map_or(0.0, |status| f32::from_bits(status.output_level.load(Ordering::Relaxed))),
@@ -3036,6 +3138,7 @@ impl AudioBackend {
         self.refresh_steam_audio_signal_runtime();
         self.refresh_steam_audio_environmental_runtime();
         if had_signal_runtime != self.steam_audio_signal_runtime.is_some() {
+            self.clear_echofield_ambience();
             self.drop_loop_players_for_steam_rebuild();
         }
     }
@@ -3122,7 +3225,7 @@ impl AudioBackend {
         let count = self.steam_audio_room.as_ref().map_or(0, |room| room.slots as usize);
         self.steam_audio_room_slots.resize(count, None);
         // With the precalculated echo all sounds ring with the room of the listener.
-        let echo_baked = self.steam_audio_room.as_ref().is_some_and(|room| room.shared().echo_baked());
+        let echo_baked = self.steam_audio_room.as_ref().is_some_and(|room| room.shared().echo_baked() || room.shared().authored_active());
         let want = if steam_room::reflections() && !echo_baked { count } else { 0 };
         let present: HashMap<u64, (f32, [f32; 3])> = sources.iter()
             .map(|source| (source.id, (source.gains.hrtf().0, source.origin)))
@@ -3293,7 +3396,7 @@ impl AudioBackend {
             Arc::new(AtomicBool::new(false)),
         ) {
             Ok(reverb) => {
-                let player = self.mixer.connect(reverb, false);
+                let player = self.mixer.connect_part(reverb, false, native_mixer::MixPart::Wet);
                 if self.rate == 0.0 { player.pause(); }
                 self.steam_audio_reverb_player = Some(player);
             }
@@ -3306,6 +3409,23 @@ impl AudioBackend {
         self.steam_audio_room = Some(room);
         self.steam_audio_room_cell.set(Some(Arc::clone(&link)));
         self.steam_audio_room_link = Some(link);
+    }
+
+    /// A different positional-audio engine: the one-shot voices that keep
+    /// playing (looping ones, and `spawnspeaker` speakers) start again on
+    /// it, as the level's loops are rebuilt on it. Short one-shots finish where
+    /// they started. Call after the new engine is in place.
+    pub fn restart_continuing_voices(&mut self) {
+        self.reap_finished_voices();
+        let (restart, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.voices)
+            .into_iter()
+            .partition(|voice| !voice.player.empty() && (voice.loop_start.is_some() || voice.request.entity == STEAM_AUDIO_TEST_ENTITY));
+        self.voices = keep;
+        for voice in restart {
+            let Voice { loop_start, player, wet_player, sound, gains, request, volume, .. } = voice;
+            self.retire(player, wet_player, &gains);
+            self.play_with_loop(request, sound, volume, loop_start);
+        }
     }
 
     fn drop_loop_players_for_steam_rebuild(&mut self) {
@@ -3371,7 +3491,10 @@ impl AudioBackend {
             // The path effect gets the voice without its straight-line fade:
             // the length of the way round the corners is faded instead.
             let distance = (0..3).map(|i| (origin[i] - listener.origin[i]).powi(2)).sum::<f32>().sqrt();
-            let fade = steam_room::game_fade(distance, channel, jk2).max(0.02);
+            let fade = gains.ambience_attenuation().map_or_else(
+                || steam_room::game_fade(distance, channel, jk2),
+                |(full, attenuation)| steam_room::linear_fade(distance, full, attenuation),
+            ).max(0.02);
             let level = (gains.hrtf().0 / fade).min(4.0);
             gains.path_level.store(level.to_bits(), Ordering::Relaxed);
             let wet = if gains.room_box.load(Ordering::Relaxed) { steam_room::box_wet(distance) } else { 1.0 };
@@ -3394,9 +3517,11 @@ impl AudioBackend {
         for voice in self.loop_voices.values() {
             if voice.steam_audio_capable { push(&voice.gains, CHAN_AUTO, &mut sources); }
         }
+        for gains in self.ambience.steam_gains() { push(gains, CHAN_AUTO, &mut sources); }
         let slots = self.choose_room_slots(&sources, &priority);
         if let Some(room) = &self.steam_audio_room {
             room.submit(RoomFrame {
+                authored: self.eal_map.clone().filter(|_| self.steam_eal),
                 listener,
                 jk2,
                 slots,
@@ -3410,7 +3535,7 @@ impl AudioBackend {
             });
         }
         if let Some(runtime) = &self.steam_audio_environmental_runtime {
-            runtime.submit(EnvironmentalFrame { listener: self.listener.origin, sources, movers: Arc::clone(&self.steam_movers) });
+            runtime.submit(EnvironmentalFrame { authored: self.eal_map.clone().filter(|_| self.steam_eal), listener: self.listener.origin, sources, movers: Arc::clone(&self.steam_movers) });
             self.last_environment_submit = Instant::now();
         }
     }
@@ -3429,28 +3554,38 @@ impl AudioBackend {
     }
     /// Attach a level's acoustics with the routing `s_positionalAudio` resolved
     /// for it (see [`PositionalAudio::engines`]).
-    pub fn set_acoustic_map_routed(&mut self, file: Option<String>, map: Option<Arc<EalMap>>, echo_bsp: Option<crate::EchoGeometryInput>, reverb: bool, bsp_only: bool) {
-        self.eal_reverb = reverb;
-        self.eal_bsp_only = bsp_only;
-        let run = reverb || (self.echo_settings.enhancements && echo_bsp.is_some());
+    pub fn set_acoustic_map_routed(&mut self, file: Option<String>, map: Option<Arc<EalMap>>, echo_bsp: Option<crate::EchoGeometryInput>, engines: AcousticEngines) {
+        self.eal_reverb = engines.echofield_reverb;
+        self.eal_bsp_only = engines.bsp_only;
+        self.echo_eal = engines.echo_eal;
+        self.steam_eal = engines.steam_eal;
+        self.vercidium = engines.vercidium;
+        self.vercidium_eal = engines.vercidium_eal;
+        let run = self.eal_reverb || self.vercidium || (self.echo_settings.enhancements && echo_bsp.is_some());
         self.eal_enabled.store(run, Ordering::Release);
         self.set_acoustic_map(file, map, echo_bsp);
     }
 
-    /// The EAL/Echofield worker runs for the reverb, or for the soundscape
-    /// add-on alone (which needs the map's walls).
-    fn echofield_worker_wanted(&self) -> bool {
-        self.eal_reverb || (self.echo_settings.enhancements && self.echo_bsp.is_some())
+    /// OpenAL serves world acoustics or the optional Echofield soundscape.
+    fn native_worker_wanted(&self) -> bool {
+        self.eal_reverb || self.vercidium || (self.echo_settings.enhancements && self.echo_bsp.is_some())
     }
 
-    /// Change the reverb routing live. A different worker (authored, walls,
-    /// soundscape only) is rebuilt from the attached level data.
-    pub fn set_echofield_route(&mut self, reverb: bool, bsp_only: bool) {
-        let changed = (self.eal_reverb, self.eal_bsp_only) != (reverb, bsp_only);
-        self.eal_reverb = reverb;
-        self.eal_bsp_only = bsp_only;
-        let run = self.echofield_worker_wanted();
-        if changed && self.eal_worker_status.is_some() {
+    /// Change the OpenAL route live and rebuild its worker when needed.
+    pub fn set_acoustic_route(&mut self, engines: AcousticEngines) {
+        let vercidium_changed = self.vercidium != engines.vercidium;
+        let echo_changed = (self.eal_reverb, self.eal_bsp_only, self.echo_eal) != (engines.echofield_reverb, engines.bsp_only, engines.echo_eal);
+        self.eal_reverb = engines.echofield_reverb;
+        self.eal_bsp_only = engines.bsp_only;
+        self.echo_eal = engines.echo_eal;
+        self.steam_eal = engines.steam_eal;
+        self.vercidium = engines.vercidium;
+        self.vercidium_eal = engines.vercidium_eal;
+        if let Some(status) = &self.eal_worker_status {
+            status.vercidium_eal.store(self.vercidium_eal, Ordering::Relaxed);
+        }
+        let run = self.native_worker_wanted();
+        if vercidium_changed || (echo_changed && self.eal_worker_status.is_some()) {
             self.eal_enabled.store(run, Ordering::Release);
             self.set_acoustic_map(self.eal_file.clone(), self.eal_map.clone(), self.echo_bsp.clone());
         } else {
@@ -3504,7 +3639,7 @@ impl AudioBackend {
     /// attaches continuing sounds at their actual PCM position, including loops.
     pub fn set_eal_enabled(&mut self, enabled: bool) {
         self.eal_reverb = enabled;
-        let run = self.echofield_worker_wanted();
+        let run = self.native_worker_wanted();
         self.set_eal_running(run);
     }
 
@@ -3534,13 +3669,22 @@ impl AudioBackend {
                 EalWorker::new(self.output_sample_rate, map)
             }
         });
-        let (using_echo,worker) = match authored {
-            Some(Ok(worker)) => (false,Ok(worker)),
-            authored => if let Some(bsp)=bsp {
-                if let Some(Err(error))=authored {eprintln!("EAL native initialization failed: {error}; trying EchoField");}
-                (true,EalWorker::new_echo(self.output_sample_rate,bsp,offline))
-            }else if let Some(worker)=authored{(false,worker)}else{return;}
+        let (using_echo, worker) = if !self.eal_reverb && !self.vercidium {
+            let Some(bsp) = bsp else { return; };
+            (false, EalWorker::new_soundscape(self.output_sample_rate, bsp, offline))
+        } else if self.vercidium {
+            (false, EalWorker::new_vercidium(self.output_sample_rate, bsp, offline, self.eal_map.clone()))
+        } else {
+            match authored {
+                Some(Ok(worker)) => (false, Ok(worker)),
+                authored => if let Some(bsp) = bsp {
+                    if let Some(Err(error)) = authored { eprintln!("EAL native initialization failed: {error}; trying EchoField"); }
+                    (true, EalWorker::new_echo_guided(self.output_sample_rate, bsp, offline,
+                        self.eal_map.clone().filter(|_| self.echo_eal)))
+                } else if let Some(worker) = authored { (false, worker) } else { return; }
+            }
         };
+        let name = if self.vercidium { "Vercidium 3D" } else if using_echo { "EchoField" } else if !self.eal_reverb { "Echofield Effects" } else { "EAL" };
         match worker {
             Ok(worker) => {
                 self.echo_active=using_echo;
@@ -3548,22 +3692,23 @@ impl AudioBackend {
                 *worker.status.echo_settings.lock().unwrap_or_else(|error| error.into_inner()) = self.echo_settings;
                 *worker.status.ambience_assets.lock().unwrap_or_else(|error| error.into_inner()) = self.echo_ambience_assets.as_ref().map(AssetSearchPath::fork);
                 worker.status.ambience_paused.store(self.rate == 0.0, Ordering::Relaxed);
+                worker.status.vercidium_eal.store(self.vercidium_eal, Ordering::Relaxed);
                 worker.status.software_underwater.store(self.underwater_mode != 0, Ordering::Relaxed);
                 self.eal_worker_status = Some(Arc::clone(&worker.status));
                 let (bus, wet) = EalBus::new(worker, self.listener, Arc::clone(&self.eal_enabled), Arc::clone(&self.eal_debug_mode), self.output_sample_rate, self._device.is_none());
                 bus.update_listener(self.listener, self.eal_hrtf_enabled);
-                self.eal_wet_player = Some(connect_player(&self.mixer, wet));
+                self.eal_wet_player = Some(self.mixer.connect_part(wet, false, native_mixer::MixPart::Native));
                 self.eal_bus = Some(bus);
                 self.eal_effects_error = None;
                 let requests: Vec<_> = self.loops.iter().filter_map(|r| self.loop_voices.values()
                     .find(|v| v.qpath == r.qpath).map(|v| (r.clone(),Arc::clone(&v.sound)))).collect();
                 self.set_all_loops(requests);
                 self.reconnect_eal_sends();
-                println!("{}: OpenAL Soft effects worker enabled; {:.1} ms scene latency", if using_echo{"EchoField"}else{"EAL"},self.info().eal_latency_ms);
+                println!("{name}: acoustic worker enabled; {:.1} ms scene latency", self.info().eal_latency_ms);
             },
             Err(err) => {
                 self.eal_effects_error = Some(err.clone());
-                eprintln!("EAL DSP UNAVAILABLE: {err}");
+                eprintln!("{name} DSP unavailable: {err}");
             },
         }
     }
@@ -3576,7 +3721,9 @@ impl AudioBackend {
     fn reconnect_eal_sends(&mut self) {
         for i in 0..self.voices.len() {
             let voice = &self.voices[i];
-            if voice.wet_player.is_some() || !matches!(voice.request.origin, SoundOrigin::Entity(_) | SoundOrigin::Fixed(_)) { continue; }
+            if voice.wet_player.is_some() || matches!(voice.request.channel, 8 | 11 | 14) ||
+                !(matches!(voice.request.origin, SoundOrigin::Entity(_) | SoundOrigin::Fixed(_)) ||
+                    (self.vercidium && voice.gains.eal_local_wet.load(Ordering::Relaxed))) { continue; }
             if !self.eal_oneshot_budget_left() { break; }
             let send = self.eal_send(&voice.request.qpath, Arc::clone(&voice.sound), Arc::clone(&voice.gains), voice.loop_start.is_some(), voice.loop_start.unwrap_or(0), None);
             if let Some(send) = &send { send.set_speed(self.rate.max(0.0) * voice.doppler); }
@@ -3587,7 +3734,7 @@ impl AudioBackend {
         let mut wet_count = self.loop_voices.values().filter(|v| v.wet_player.is_some()).count();
         for name in names {
             let voice = &self.loop_voices[&name];
-            if voice.wet_player.is_some() || ((self.eal_map.is_some() || self.echo_bsp.is_some()) && name == voice.qpath) { continue; }
+            if voice.wet_player.is_some() || ((self.vercidium || self.eal_map.is_some() || self.echo_bsp.is_some()) && name == voice.qpath) { continue; }
             if name.starts_with(RIVER_LOOP_PREFIX) && wet_count >= crate::eal_native::MAX_SOURCES - EAL_ONESHOT_SOURCES { continue; }
             let send = self.eal_send(&voice.qpath, Arc::clone(&voice.sound), Arc::clone(&voice.gains), true, 0, None);
             wet_count += send.is_some() as usize;
@@ -3600,7 +3747,7 @@ impl AudioBackend {
         if let Some(bus) = &self.eal_bus { bus.update_listener(listener, self.eal_hrtf_enabled); }
         // This zone query is a small bounded BSP traversal, not a raycast and
         // not an audio-callback operation. Only retain a string when it changes.
-        if let Some(map) = &self.eal_map {
+        if let Some(map) = self.eal_map.as_ref().filter(|_| !self.vercidium) {
             let new_env = map.environment_at_jka(listener.origin)
                 .map(|zone| (zone.id, zone.preset.name.as_str()));
             let new_id = new_env.map(|(id, _)| id);
@@ -3611,7 +3758,7 @@ impl AudioBackend {
             }
         }
         if self.eal_enabled.load(Ordering::Relaxed) && self.eal_bus.is_none()
-            && (self.eal_map.is_some() || self.echo_bsp.is_some()) && self.eal_effects_error.is_none() {
+            && (self.vercidium || self.eal_map.is_some() || self.echo_bsp.is_some()) && self.eal_effects_error.is_none() {
             self.start_eal_bus();
         }
         self.origins.clear();
@@ -3782,7 +3929,7 @@ impl AudioBackend {
             *status.echo_settings.lock().unwrap_or_else(|error| error.into_inner()) = settings;
         }
         // The soundscape add-on may be all that keeps the worker running.
-        let run = self.echofield_worker_wanted();
+        let run = self.native_worker_wanted();
         if run != self.eal_enabled.load(Ordering::Relaxed) { self.set_eal_running(run); }
     }
 
@@ -3870,7 +4017,9 @@ impl AudioBackend {
             let mut spatial = sound_spatialization_mode(&item.request, listener, bus, voice, separation, jk2);
             spatial.stereo = spatial.stereo.map(|gain| gain * item.volume);
             spatial.mono *= item.volume;
-            if item.request.entity == STEAM_AUDIO_TEST_ENTITY {
+            let is_box = item.request.entity == STEAM_AUDIO_TEST_ENTITY && !steam_room::neutral_comparison();
+            item.gains.room_box.store(is_box, Ordering::Relaxed);
+            if is_box {
                 let scale = self.steam_box_scale(&item.request);
                 spatial.stereo = spatial.stereo.map(|gain| gain * scale);
                 spatial.mono *= scale;
@@ -4050,8 +4199,13 @@ impl AudioBackend {
     /// a merged loop has no single place to be hidden from or to come round
     /// a corner from.
     fn per_emitter_loops(&self) -> bool {
-        (self.eal_reverb && (self.eal_map.is_some() || self.echo_bsp.is_some()) && self.eal_bus.is_some() && self.eal_enabled.load(Ordering::Relaxed))
+        self.native_emitter_loops()
             || (self.steam_audio_enabled && self.steam_audio_signal_runtime.is_some())
+    }
+
+    fn native_emitter_loops(&self) -> bool {
+        self.eal_enabled.load(Ordering::Relaxed) && self.eal_bus.is_some()
+            && (self.vercidium || (self.eal_reverb && (self.eal_map.is_some() || self.echo_bsp.is_some())))
     }
 
     pub fn set_loops(&mut self, mut requests: Vec<(LoopRequest, Arc<RegisteredSound>)>) {
@@ -4095,7 +4249,7 @@ impl AudioBackend {
             let p = f64::from_bits(v.gains.eal_position.load(Ordering::Acquire));
             p.is_finite().then(|| (v.qpath.clone(),p.max(0.0) as usize))
         }).collect();
-        let split = self.eal_reverb && (self.eal_map.is_some() || self.echo_bsp.is_some()) && self.eal_bus.is_some() && self.eal_enabled.load(Ordering::Relaxed);
+        let split = self.native_emitter_loops();
         let native_limit = crate::eal_native::MAX_SOURCES - EAL_ONESHOT_SOURCES;
         let per_emitter = self.per_emitter_loops();
         // Without EAL, Steam Audio's own emitters: the nearest, leaving room in
@@ -4331,7 +4485,7 @@ impl AudioBackend {
         );
         spatial.stereo = spatial.stereo.map(|gain| gain * volume);
         spatial.mono *= volume;
-        let is_box = request.entity == STEAM_AUDIO_TEST_ENTITY;
+        let is_box = request.entity == STEAM_AUDIO_TEST_ENTITY && !steam_room::neutral_comparison();
         if is_box {
             let scale = self.steam_box_scale(&request);
             spatial.stereo = spatial.stereo.map(|gain| gain * scale);
@@ -4375,8 +4529,11 @@ impl AudioBackend {
         // only its final routing bypasses the underwater gameplay bus.
         let is_dry_voice = matches!(request.channel, 8 | 11 | 14);
         let voice_mixer = if is_dry_voice { &self.music_mixer } else { &self.mixer };
+        let own_send = !world_positional && !matches!(request.channel, 8 | 9 | 11 | 13 | 14)
+            && matches!(request.origin, SoundOrigin::Local | SoundOrigin::Entity(_) | SoundOrigin::Fixed(_));
+        gains.eal_local_wet.store(own_send, Ordering::Relaxed);
         let wet_player = if !is_dry_voice
-            && matches!(request.origin, SoundOrigin::Entity(_) | SoundOrigin::Fixed(_))
+            && ((self.vercidium && own_send) || matches!(request.origin, SoundOrigin::Entity(_) | SoundOrigin::Fixed(_)))
             && self.eal_oneshot_budget_left()
         {
             self.eal_send(&request.qpath, Arc::clone(&sound), Arc::clone(&gains), loop_start.is_some(), loop_start.unwrap_or(0), eal_phase)
@@ -4433,19 +4590,12 @@ impl AudioBackend {
         if self.rate == 0.0 { player.pause(); } else { player.set_speed(self.rate); }
         // The own player's sounds also ring with the room around him. Left
         // dry: the HUD (local sound), the announcer, the menus, music.
-        let own_send = !world_positional && !matches!(request.channel, 8 | 9 | 11 | 13 | 14)
-            && matches!(request.origin, SoundOrigin::Local | SoundOrigin::Entity(_) | SoundOrigin::Fixed(_));
         if own_send && self.rate != 0.0 {
             if let Some(link) = &self.steam_audio_room_link {
                 let send = steam_room::RoomSendSource::new(Arc::clone(&sound), Arc::clone(&gains), Arc::clone(link), self.output_sample_rate, loop_start);
                 // Detached: it ends with its sound or its fade (gains.stopping).
                 self.mixer.connect(send, false).detach();
             }
-        }
-        if world_positional && !is_dry_voice && loop_start.is_none() {
-            let mut ambience = std::mem::take(&mut self.ambience);
-            ambience.reflect(self, &retained_sound, spatial.mono);
-            self.ambience = ambience;
         }
         self.voices.push(Voice { loop_start, player, wet_player, sound: retained_sound, gains, request, steam_audio_capable, volume, doppler: 1.0 });
     }
@@ -4492,7 +4642,7 @@ impl AudioBackend {
         fade * stream
     }
 
-    /// `s_steamAudioTest`: an arbitrary sound at a fixed world point, played as
+    /// `spawnspeaker`: an arbitrary sound at a fixed world point, played as
     /// a box of the boombox is: on CHAN_VOICE_GLOBAL (the game does not fade
     /// it), as loud as set times (1 - distance / 1536)^2, so its way round a
     /// corner arrives at that level whatever its length; the room gets more of
@@ -4503,7 +4653,7 @@ impl AudioBackend {
             SoundRequest {
                 qpath: name.to_owned(),
                 entity: STEAM_AUDIO_TEST_ENTITY,
-                channel: CHAN_VOICE_GLOBAL,
+                channel: if steam_room::neutral_comparison() { CHAN_AUTO } else { CHAN_VOICE_GLOBAL },
                 origin: SoundOrigin::Fixed(origin),
             },
             sound,
@@ -4513,12 +4663,16 @@ impl AudioBackend {
     }
 
     /// `s_captureMix`: record `seconds` of the final game mix (everything the
-    /// device plays: sounds, loops, music, Steam Audio) to a 16-bit stereo
-    /// WAV at `path`, written by `frame` when it is complete.
-    pub fn start_mix_capture(&mut self, seconds: f32, path: std::path::PathBuf) {
+    /// device plays: sounds, loops, music, Steam Audio) to stereo WAV.
+    /// Float mode preserves pre-transfer samples; frame writes the completed capture.
+    pub fn start_mix_capture(&mut self, seconds: f32, path: std::path::PathBuf, float: bool) {
         let samples = (seconds.clamp(0.1, 120.0) * self.output_sample_rate as f32) as usize * 2;
         if let Ok(mut slot) = MIX_CAPTURE.lock() {
-            *slot = Some((Vec::with_capacity(samples), samples, self.output_sample_rate, path));
+            MIX_CAPTURING.store(false, Ordering::Release);
+            MIX_CAPTURE_DROPPED.store(0, Ordering::Relaxed);
+            MIX_CAPTURE_DONE.store(false, Ordering::Relaxed);
+            MIX_CAPTURE_GENERATION.fetch_add(1, Ordering::Release);
+            *slot = Some((Vec::with_capacity(samples), samples, self.output_sample_rate, path, float));
             self.mix_log.clear();
             self.mix_log.push("mix_frame,kind,qpath,entity,channel,x,y,z,paint_left,paint_right,listener_x,listener_y,listener_z,listener_left_x,listener_left_y".to_owned());
             MIX_CAPTURING.store(true, Ordering::Release);
@@ -4526,12 +4680,18 @@ impl AudioBackend {
     }
 
     fn finish_mix_capture(&mut self) {
-        if !MIX_CAPTURING.load(Ordering::Relaxed) { return; }
+        if !MIX_CAPTURING.load(Ordering::Relaxed) || !MIX_CAPTURE_DONE.load(Ordering::Acquire) { return; }
         let Ok(mut slot) = MIX_CAPTURE.try_lock() else { return };
-        if !slot.as_ref().is_some_and(|(data, target, _, _)| data.len() >= *target) { return; }
+        if !slot.as_ref().is_some_and(|(data, target, _, _, _)| data.len() >= *target) { return; }
         MIX_CAPTURING.store(false, Ordering::Release);
-        if let Some((data, _, rate, path)) = slot.take() {
-            match write_wav_stereo(&path, rate, &data) {
+        if let Some((data, _, rate, path, float)) = slot.take() {
+            let dropped = MIX_CAPTURE_DROPPED.load(Ordering::Relaxed);
+            if dropped != 0 {
+                eprintln!("s_captureMix: INVALID capture, {dropped} dropped samples; discard and repeat");
+                return;
+            }
+            let result = if float { write_wav_float(&path, rate, &data) } else { write_wav_stereo(&path, rate, &data) };
+            match result {
                 Ok(()) => println!("s_captureMix: wrote {}", path.display()),
                 Err(error) => eprintln!("s_captureMix: {error}"),
             }
@@ -4583,7 +4743,7 @@ impl AudioBackend {
         Some((Arc::clone(self.steam_audio_acoustic_mesh.as_ref()?), Arc::clone(&self.steam_movers)))
     }
 
-    /// Removes every `s_steamAudioTest` source; returns how many played.
+    /// Removes every `spawnspeaker` source; returns how many played.
     pub fn clear_steam_audio_tests(&mut self) -> usize {
         let before = self.voices.len();
         self.mute(STEAM_AUDIO_TEST_ENTITY, -1);
@@ -4660,6 +4820,8 @@ impl AudioBackend {
             movers_placed: self.steam_movers.iter().filter(|mover| self.steam_mover_bounds.contains_key(&mover.model)).count(),
             engine: if self.steam_audio_enabled {
                 AudioDebugEngine::Steam
+            } else if self.vercidium {
+                AudioDebugEngine::Vercidium
             } else if self.eal_reverb && self.eal_enabled.load(Ordering::Relaxed) {
                 if self.echo_active || (self.eal_bsp_only || self.eal_map.is_none()) { AudioDebugEngine::Echofield } else { AudioDebugEngine::Eal }
             } else {
@@ -4667,7 +4829,7 @@ impl AudioBackend {
             },
             soundscape: self.ambience.debug_voices(),
             eal: self.eal_worker_status.as_ref()
-                .filter(|_| self.eal_reverb)
+                .filter(|_| self.eal_reverb || self.vercidium)
                 .and_then(|status| status.debug.try_lock().ok().and_then(|slot| slot.clone())),
             echo: self.eal_worker_status.as_ref()
                 .filter(|_| self.eal_reverb && self.echo_active)
@@ -4681,10 +4843,12 @@ impl AudioBackend {
     }
 
     fn eal_send(&self, name: &str, sound: Arc<RegisteredSound>, gains: Arc<Gains>, looping: bool, loop_start: usize, phase: Option<usize>) -> Option<EalVoiceHandle> {
-        if !self.eal_reverb || !self.eal_enabled.load(Ordering::Relaxed) { return None; }
+        if !(self.eal_reverb || self.vercidium) || !self.eal_enabled.load(Ordering::Relaxed) { return None; }
         let bus = self.eal_bus.as_ref()?;
         gains.eal_track_position.store(true, Ordering::Release);
-        let handle = bus.add(name, sound, gains, looping, loop_start, phase)?;
+        let local_wet = self.vercidium && gains.eal_local_wet.load(Ordering::Relaxed);
+        let handle = if local_wet { bus.add_local_wet(name, sound, gains, looping, loop_start, phase)? }
+            else { bus.add(name, sound, gains, looping, loop_start, phase)? };
         if self.rate == 0.0 { handle.pause(); } else { handle.set_speed(if looping { 1.0 } else { self.rate }); }
         Some(handle)
     }

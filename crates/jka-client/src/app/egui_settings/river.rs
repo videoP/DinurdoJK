@@ -388,7 +388,7 @@ impl App {
             }
         }
     }
-    fn commit_river_defaults(&mut self, s: crate::river_settings::Settings) {
+    pub(in crate::app) fn commit_river_defaults(&mut self, s: crate::river_settings::Settings) {
         if s.ninja_underwater != self.video.river_settings.ninja_underwater {
             self.video.river_settings.ninja_underwater = s.ninja_underwater;
             self.commit_river_settings();

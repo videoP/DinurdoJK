@@ -151,6 +151,43 @@ impl ThumbSlots {
         self.slots[slot] = Some(key);
         true
     }
+
+    // The Profile page borrows the same renderer atlas for model portraits
+    // (the two pages are never shown together); these wrap the slot logic
+    // for keys it resolves itself.
+
+    pub(in crate::app) fn next_frame(&mut self) {
+        self.begin_frame();
+    }
+
+    /// A grid cell for `key`. `request` is set when the caller must ask the
+    /// catalog worker for the image.
+    pub(in crate::app) fn cell(&mut self, key: &str, request: &mut bool) -> Thumb {
+        let mut out = Vec::new();
+        let thumb = self.get(key, false, &|_| String::new(), &mut out);
+        *request = !out.is_empty();
+        thumb
+    }
+
+    pub(in crate::app) fn accept(&mut self, key: String, image: Option<ui_catalog::DecodedImage>) -> bool {
+        self.install(key, image)
+    }
+
+    pub(in crate::app) fn take_uploads(&mut self) -> Vec<(usize, [u32; 2], Vec<u8>)> {
+        let uploads = std::mem::take(&mut self.uploads);
+        if !uploads.is_empty() {
+            self.allocated = true;
+        }
+        uploads
+    }
+
+    pub(in crate::app) fn allocated(&self) -> bool {
+        self.allocated
+    }
+
+    pub(in crate::app) fn drop_pending(&mut self, key: &str) {
+        self.pending.remove(key);
+    }
 }
 
 // --------------------------------------------------------- target index --
@@ -470,7 +507,10 @@ impl App {
                 ui.thumbs = ThumbSlots::default();
                 ui.native = None;
                 ui.focus = None;
-                self.render_command(RenderCommand::RemapThumbsRelease);
+                // The Profile page may already own the shared atlas.
+                if !self.profile_page_visible() {
+                    self.render_command(RenderCommand::RemapThumbsRelease);
+                }
             }
             return;
         }

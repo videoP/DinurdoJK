@@ -6,7 +6,7 @@ struct NinjaCoastHost {
     domain: vec4<f32>, // patch centre in native metres xz, full extent m, absolute plane m
     config: vec4<f32>, // FFT on, RVT clamp (UE cm), solver SimZ datum (UE cm), debug view
     mesh: vec4<f32>,   // x: flat output mesh Z (UE cm, pawn-attached system position); yz: swell travel (render x, z);
-                       // w: host options, bit 1 r_ninjaCoastTileMap 0, bit 2 r_ninjaCoastTileNormals 0, bit 4 r_ninjaCoastWakeFoam
+                       // w: host options: 1 tile map off, 2 tile normals off, 4 Lake wake foam, 8 actor wakes enabled
     look: vec4<f32>,   // rgb: Hybrid water color / default (scattering tint), a: Hybrid transparency (extinction divisor)
     // Host LOD A/B (all 0 = authored): x r_ninjaCoastFarLod start m (far material
     // past 1.5x), y r_ninjaCoastFarDetail, z r_ninjaCoastSSRDistance m, w r_ninjaCoastCostProbe bits.
@@ -35,6 +35,9 @@ struct NinjaCoastHost {
 @group(4) @binding(12) var ninja_capture: texture_2d<f32>;
 @group(4) @binding(13) var ninja_wet_noise: texture_2d<f32>; // T_Noise3_128px (MF_WetMapFunction TextureSample_1)
 @group(4) @binding(14) var ninja_caustics: texture_3d<f32>; // CausticsTileComponentVolumeTexture (T_Caustics_Animated_02)
+// HOST APPROXIMATION (jka-client ocean/wake_foam.rs): persistent wake foam written
+// only by wet actor points over the sim window (same UV as ninja_vd). R = amount.
+@group(4) @binding(15) var ninja_host_foam: texture_2d<f32>;
 // r_ninjaCoastDebug: unlit views of the simulation inputs/outputs.
 fn ninja_debug(uv: vec2<f32>, mode: u32) -> vec3<f32> {
     let vd = textureSampleLevel(ninja_vd, ninja_clamp, uv, 0.0);
@@ -67,9 +70,12 @@ fn ninja_domain_share(uv: vec2<f32>) -> f32 {
 // radially (25-45 m, inside the 50 m half extent) and is gone when the eye is
 // that far from the water, leaving the passive surface everywhere.
 const NINJA_COAST_EYE_FADE_M: vec2<f32> = vec2<f32>(25.0, 45.0);
-fn ninja_share(uv: vec2<f32>, world: vec3<f32>) -> f32 {
+fn ninja_coast_wake_share(uv: vec2<f32>, world: vec3<f32>) -> f32 {
     let eye = 1.0 - smoothstep(NINJA_COAST_EYE_FADE_M.x, NINJA_COAST_EYE_FADE_M.y, distance(world, camera.position));
-    let share = ninja_domain_share(uv) * eye;
+    return ninja_domain_share(uv) * eye;
+}
+fn ninja_share(uv: vec2<f32>, world: vec3<f32>) -> f32 {
+    let share = ninja_coast_wake_share(uv, world);
     if share <= 0.0 { return 0.0; }
     return share * ninja_shore_weight(uv);
 }
@@ -105,12 +111,9 @@ fn ninja_shore_weight(uv: vec2<f32>) -> f32 {
 // unit (1 m) slack absorbs the nearest texel's slope step while umbrellas,
 // decks and roofs (well above that) still shade.
 fn ninja_coast_sky_admission(grid: vec2<f32>, height_m: f32) -> f32 {
-    if jka_boundary.sky_uv.z <= 0.0 { return 1.0; }
-    let uv = (grid * jka_boundary.scale.x - jka_boundary.sky_uv.xy) * jka_boundary.sky_uv.zw;
-    if any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0)) { return 1.0; }
-    let roof = textureLoad(jka_sky_roof, vec2<i32>(uv * vec2<f32>(textureDimensions(jka_sky_roof))), 0).r;
+    if jka_water_is_admitted_exterior(grid) { return 1.0; }
     let ground = jka_boundary.sky_plane.x + max(height_m, 0.0) * jka_boundary.scale.x;
-    return select(1.0, 0.0, roof > ground + 40.0);
+    return select(1.0, 0.0, jka_water_covered(grid, ground + 40.0));
 }
 // Coast admission. The authored footprint (`jka_water_contains`) is the map's
 // water brushes; inside the patch the Coast surface follows the captured bed
@@ -172,6 +175,63 @@ fn ninja_coast_swell_rotation() -> vec2<f32> {
 // Native plane-relative metres (x, y up, z = -JKA y) to the UE reference frame.
 fn ninja_cm(p: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(p.x * 100.0, -p.z * 100.0, p.y * 100.0 + ninja_host.config.y);
+}
+// Separate wake foam from shore-only swash/tile material. The full and compact
+// water entries evaluate the same transported FNL texture, then blend their
+// own lit water using its coverage. No samples beyond the finite sim window.
+@diagnostic(off, derivative_uniformity)
+fn jka_foam_hash(c: vec2<i32>, seed: u32) -> f32 {
+    var h = (bitcast<u32>(c.x) * 0x27d4eb2du) ^ (bitcast<u32>(c.y) * 0x165667b1u) ^ (seed * 0x9e3779b9u);
+    h = (h ^ (h >> 15u)) * 0x85ebca6bu;
+    h = (h ^ (h >> 13u)) * 0xc2b2ae35u;
+    return f32(h ^ (h >> 16u)) * (1.0 / 4294967296.0);
+}
+fn jka_foam_noise(p: vec2<f32>, seed: u32) -> f32 {
+    let i = vec2<i32>(floor(p));
+    let f = fract(p);
+    let s = f * f * (3.0 - 2.0 * f);
+    return mix(mix(jka_foam_hash(i, seed), jka_foam_hash(i + vec2<i32>(1, 0), seed), s.x),
+        mix(jka_foam_hash(i + vec2<i32>(0, 1), seed), jka_foam_hash(i + vec2<i32>(1, 1), seed), s.x), s.y);
+}
+// Same dissolve as the lake (lake_shared.wgsl jka_host_foam_coverage): fresh foam
+// covers fully, older foam keeps only noise above 1 - amount.
+fn ninja_coast_host_foam(world: vec3<f32>, front: bool) -> f32 {
+    if !front { return 0.0; }
+    let uv = ninja_uv(world.xz);
+    if any(uv <= vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0)) { return 0.0; }
+    let amount = textureSampleLevel(ninja_host_foam, ninja_clamp, uv, 0.0).r * ninja_domain_share(uv);
+    if amount <= 0.01 { return 0.0; }
+    let cm = vec2<f32>(world.x, -world.z) * 100.0;
+    let t = camera.time;
+    let n1 = jka_foam_noise(cm * 0.022 + vec2<f32>(t * 0.11, t * 0.07), 71u);
+    let n2 = jka_foam_noise(cm * 0.061 - vec2<f32>(t * 0.19, 0.0), 72u);
+    let n3 = jka_foam_noise(cm * 0.16 + vec2<f32>(0.0, t * 0.3), 73u);
+    let n = saturate((n1 * 0.5 + n2 * 0.33 + n3 * 0.17 - 0.5) * 2.6 + 0.5);
+    let threshold = 1.0 - saturate(amount * 1.15);
+    // Soft edges, fine bubbles inside, thin foam slightly translucent.
+    let cover = smoothstep(threshold - 0.1, threshold + 0.1, n) * smoothstep(0.02, 0.15, amount);
+    let bubbles = jka_foam_noise(cm * 0.45 + vec2<f32>(t * 0.5, -t * 0.4), 74u);
+    return cover * mix(0.72, 0.96, bubbles) * mix(0.8, 1.0, saturate(amount));
+}
+fn ninja_coast_wake_coverage(world: vec3<f32>, front: bool) -> f32 {
+    let options = u32(ninja_host.mesh.w + 0.5);
+    if !front || (options & 4u) == 0u { return 0.0; }
+    let uv = ninja_uv(world.xz);
+    var share = ninja_coast_wake_share(uv, world);
+    if share <= 0.0 { return 0.0; }
+    if (options & 8u) == 0u { share *= ninja_shore_weight(uv); }
+    if share <= 0.0 { return 0.0; }
+    let sim = ninja_river_sim_channels(textureSampleLevel(ninja_vd, ninja_clamp, uv, 0.0),
+        textureSampleLevel(ninja_pd, ninja_clamp, uv, 0.0), 0.0);
+    // Exact zero test on the existing Lake velocity drive; no extra texture
+    // reads for a still cell. This is not a length(velocity) substitution.
+    if max(sim.divergence, 0.0) * 2.0 + abs(sim.velocity.x * sim.velocity.y) * 0.25 <= 0.0 { return 0.0; }
+    let p = ninja_lake_flow_params();
+    let r = ninja_lake_flow_resolved();
+    let phases = ninja_river_flow_phases(ninja_river_flow_base_uv(ninja_cm(world).xy, camera.time, p, r),
+        camera.time, sim.velocity, 1.0, p, r);
+    let raw = ninja_river_flow_raw(ninja_flow, ninja_repeat, phases);
+    return ninja_dense_wake_coverage_from_raw(sim, raw) * share;
 }
 fn ninja_displacement(grid: vec2<f32>, spacing: f32) -> vec3<f32> {
     var d = vec3<f32>(0.0);
@@ -413,8 +473,7 @@ fn fragment(input: VertexOut, @builtin(front_facing) front: bool) -> @location(0
         // wave fronts); r_ninjaCoastOpenFoam scales it to the tile map's foam density range.
         open_crest = smoothstep(0.0, 0.3 * hs, input.world.y) * (1.0 - shore_w) * ninja_host.shore.y;
     }
-    let tile_lite = select(0u, 2048u, tile_gain <= 0.0) | select(0u, 256u, (options & 2u) != 0u)
-        | select(0u, 4096u, (options & 4u) != 0u); // NINJA_COAST_LAKE_WAKE_FOAM
+    let tile_lite = select(0u, 2048u, tile_gain <= 0.0) | select(0u, 256u, (options & 2u) != 0u);
     var direct_pixel = NinjaCoastBehind(open_deep, vec4<f32>(0.0), false);
     if (probe & 8u) == 0u { direct_pixel = ninja_coast_behind(screen, size, pixel_depth, open_deep); }
     var far = 0.0;
@@ -436,6 +495,13 @@ fn fragment(input: VertexOut, @builtin(front_facing) front: bool) -> @location(0
             ninja_frame(), share, (probe & 384u) | ((probe2 >> 8u) & 1536u) | tile_lite, tile_gain, open_crest);
         attrs = ninja_coast_mix_material(near_attrs, far_attrs, far);
     }
+    // Same wake on both sides of the shore blend, not multiplied by shore_w
+    // here: the existing output alpha already blends the two lit materials.
+    let wake_foam = max(ninja_coast_wake_coverage(input.world, front), ninja_coast_host_foam(input.world, front));
+    let combined = ninja_dense_wake_over(attrs.base_color, attrs.opacity, wake_foam, vec3<f32>(1.0));
+    attrs.base_color = combined.rgb;
+    attrs.opacity = combined.a;
+    attrs.roughness = mix(attrs.roughness, max(attrs.roughness, 0.3), wake_foam);
 #ifdef JKA_NINJA_LATE_FFT
     let up = ninja_coast_normal(input, probe, probe2, fft_share, fft_lite);
 #endif
@@ -605,17 +671,19 @@ fn deep_fragment(input: VertexOut, @builtin(front_facing) front: bool) -> @locat
     // flat colour after them (gate cost only).
     let probe = u32(ninja_host.lod.w + 0.5);
     if !ninja_deep_visible(input, front) { discard; }
+    let wake_foam = max(ninja_coast_wake_coverage(input.world, front), ninja_coast_host_foam(input.world, front));
 #ifdef JKA_NINJA_ADAPTIVE
-    if ninja_reconstructible(input) { return ninja_reconstruct(input); }
+    // A coarse sample can miss a narrow player wake; shade that pixel natively.
+    if wake_foam <= 0.0 && ninja_reconstructible(input) { return ninja_reconstruct(input); }
 #endif
 #ifdef JKA_NINJA_REDUCED
     if input.clip.z < textureLoad(scene_depth, ninja_coarse_scene_pixel(input.clip.xy), 0) { discard; }
 #endif
     if (probe & 16384u) != 0u { return vec4<f32>(0.0, 0.0, 0.1, 1.0); }
 #ifdef JKA_NINJA_ADAPTIVE
-    return ninja_adaptive_debug(jka_fast_fragment(input, front), vec3<f32>(0.9, 0.05, 0.35));
+    return ninja_adaptive_debug(jka_fast_fragment(input, front, wake_foam), vec3<f32>(0.9, 0.05, 0.35));
 #else
-    return jka_fast_fragment(input, front);
+    return jka_fast_fragment(input, front, wake_foam);
 #endif
 }
 // Colour match of the compact Hybrid water body (upwelling light, composed into

@@ -86,6 +86,9 @@ pub struct SolidTriangle {
     /// BSP surface index of a curve facet; -1 for brush sides.
     pub surface: i32,
     pub surface_flags: i32,
+    /// Clip-map brush index of a brush side; -1 for curve facets. All sides
+    /// of one brush form a closed convex shell.
+    pub brush: i32,
 }
 
 #[derive(Debug, Clone)]

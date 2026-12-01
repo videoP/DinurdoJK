@@ -20,6 +20,22 @@ impl App {
             let _ = self.set_console_cvar("developer", &level.to_string());
         }
 
+        if self.audio.positional_audio == jka_audio::audio::PositionalAudio::Vercidium
+            && jka_audio::eal_worker::vercidium_viewer_installed()
+        {
+            theme::row(
+                ui,
+                "Vercidium viewer",
+                "Open a separate window to inspect the current map's acoustic mesh and the SDK's simulation rays.",
+                theme::Reset::None,
+                |ui| {
+                    if ui.add_enabled(self.game_session.is_some(), egui::Button::new("Open viewer")).clicked() {
+                        self.execute_command_line("vercidium_viewer 1");
+                    }
+                },
+            );
+        }
+
         if let Some(level) = segmented_row(
             ui,
             "Renderer verbose output",
@@ -192,19 +208,36 @@ impl App {
             self.change_video_setting(next as i32 - current as i32);
         }
 
-        const FPS: [(u8, &str); 3] = [(0, "Off"), (1, "Simple"), (2, "Detailed")];
-        let fps_current = self.video.draw_fps.min(2);
-        if let Some(target) = segmented_row(
+        // cg_drawFPS is a section bitmask; presets are common combinations
+        // and the switches below edit individual sections.
+        use crate::performance::overlay;
+        let fps_current = self.video.draw_fps;
+        let fps_tip = match overlay::preset_label(fps_current) {
+            Some(_) => "Performance overlay preset (cg_drawFPS). The switches below pick individual sections.".to_owned(),
+            None => format!("Custom section mask cg_drawFPS {fps_current}. Pick a preset or use the switches below."),
+        };
+        let mut fps_target = segmented_row(
             ui,
-            "Frame rate display",
-            "Simple shows frames per second. Detailed adds CPU and GPU pass \
-             timings and per-thread activity.",
+            "Performance overlay",
+            &fps_tip,
             theme::Reset::Video(ui::VIDEO_ROW_DRAW_FPS),
             fps_current,
-            &FPS,
-        ) {
+            &overlay::PRESETS,
+        );
+        for (bit, label, tip) in overlay::SECTIONS {
+            let on = fps_current & bit != 0;
+            let flipped = theme::row(ui, &format!("    {label}  ({bit})"), tip, theme::Reset::None, |ui| {
+                theme::switch(ui, on).is_some()
+            });
+            if flipped {
+                fps_target = Some(fps_current ^ bit);
+            }
+        }
+        if let Some(target) = fps_target {
             self.video_selected = ui::VIDEO_ROW_DRAW_FPS;
-            self.change_video_setting(target as i32 - fps_current as i32);
+            self.video.draw_fps = overlay::sanitize(target);
+            self.mark_config_dirty();
+            self.publish_ui();
         }
 
         self.egui_toggle_row(

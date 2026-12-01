@@ -479,9 +479,7 @@ impl App {
                  stop at {ceiling} fps here. Higher values snap back to it. Switch \
                  VSync to Off for an uncapped, tearing present path."
             ),
-            None => "Upper bound on rendered frames per second. 0 is unlimited. A cap a \
-                     little under the refresh rate keeps input latency steady."
-                .to_owned(),
+            None => "Upper bound on rendered frames per second. 0 is unlimited.".to_owned(),
         };
         theme::row(
             ui,

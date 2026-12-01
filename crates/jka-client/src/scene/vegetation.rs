@@ -274,6 +274,7 @@ pub(in crate::scene) struct GrassEmitterTriangle {
     pub(in crate::scene) colors: [[u8; 4]; 3],
     pub(in crate::scene) lightmap_uv: Option<[[f32; 2]; 3]>,
     pub(in crate::scene) lightmap_page: Option<usize>,
+    pub(in crate::scene) relight: Option<(u32, [[f32; 2]; 3])>,
     pub(in crate::scene) signature_id: u32,
     pub(in crate::scene) triangle_seed: u32,
     pub(in crate::scene) height: f32,
@@ -284,7 +285,7 @@ pub(in crate::scene) struct GrassEmitterTriangle {
 
 /// Build a compact table only for local brush fogs that grass can actually inherit
 /// from a BSP source surface. Global fog remains on the existing whole-scene path.
-/// A u8 slot keeps the 24-byte GrassInstance stride unchanged.
+/// A u8 slot keeps the 24-byte GPU draw record unchanged.
 pub(in crate::scene) fn grass_local_fog_slots(
     bsp: &Bsp,
     library: &BTreeMap<String, Shader>,
@@ -319,6 +320,7 @@ pub(in crate::scene) fn collect_grass_emitters(
     surface_materials: &[SurfaceMaterial],
     grass_ground_tints: &[[u8; 4]],
     fog_slots: &BTreeMap<i32, u8>,
+    resolve_relight: impl Fn(usize, usize, usize, [[f32; 2]; 3]) -> Option<(u32, [[f32; 2]; 3])>,
 ) -> (Vec<GrassEmitterTriangle>, Vec<Vec<u64>>) {
     let mut emitters = Vec::new();
     let mut signature_ids = BTreeMap::<Vec<u64>, u32>::new();
@@ -397,6 +399,14 @@ pub(in crate::scene) fn collect_grass_emitters(
             let colors = source.map(|vertex| vertex.color[color_slot]);
             let lightmap_uv =
                 lightmap_slot.map(|slot| source.map(|vertex| vertex.lightmap_uv[slot]));
+            let relight = if vertex_lit_slot.is_none() {
+                lightmap_page
+                    .zip(lightmap_slot)
+                    .zip(lightmap_uv)
+                    .and_then(|((page, slot), uv)| resolve_relight(page, batch.surface, slot, uv))
+            } else {
+                None
+            };
             let triangle_seed = grass_hash(
                 (batch.surface as u32).wrapping_mul(0x9e37_79b9)
                     ^ (triangle_index as u32).wrapping_mul(0x85eb_ca6b)
@@ -418,6 +428,7 @@ pub(in crate::scene) fn collect_grass_emitters(
                     colors,
                     lightmap_uv,
                     lightmap_page,
+                    relight,
                     signature_id,
                     triangle_seed: stage_seed,
                     height: grass.height.max(1.0),
@@ -453,7 +464,8 @@ pub(in crate::scene) fn grass_fingerprint(
                 u32::from(emitter.fog_slot),
             ])
             .debug(&emitter.lightmap_uv)
-            .debug(&emitter.lightmap_page);
+            .debug(&emitter.lightmap_page)
+            .debug(&emitter.relight);
     }
     for signature in signatures {
         fingerprint.pod(signature);
@@ -604,11 +616,20 @@ pub(in crate::scene) fn generate_grass_chunk(
                     ];
                     let mut ground_tint_rgba = emitter.ground_tint_rgba;
                     ground_tint_rgba[3] = (packed_clump >> 8) as u8;
+                    let (relight_page, relight_uv) =
+                        emitter.relight.map_or((u32::MAX, [0.0; 2]), |(page, uv)| {
+                            let root_uv = [0, 1].map(|axis| {
+                                uv[0][axis] * bary[0] + uv[1][axis] * bary[1] + uv[2][axis] * bary[2]
+                            });
+                            (page, root_uv)
+                        });
                     GrassInstance {
                         position: position.to_array(),
                         height: pack_grass_height_fog_slot(emitter.height, emitter.fog_slot),
                         baked_light_rgba,
                         ground_tint_rgba,
+                        relight_page,
+                        relight_uv,
                     }
                 });
             blade_count += 1;

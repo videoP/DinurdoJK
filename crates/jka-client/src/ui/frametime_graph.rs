@@ -1,18 +1,24 @@
-//! Fully transparent native frametime bars. One X pixel per frame.
-//! CPU intervals are mutually exclusive after accounting for early-submit
-//! nesting and cadence-boundary normalization; async GPU data is readout only.
-use super::{rect, text, UiVertex};
-
-const PX_PER_MS: f32 = 24.0;
-// Header is now a compact, fully transparent subset of cg_drawFPS 2.
-// All quantities explicitly distinguish CPU durations, asynchronously measured
-// GPU timestamps, and hardware pipeline stats for *one* BSP render pass.
-const TOP: f32 = 195.0;
+//! Render-thread sections of the `cg_drawFPS` overlay: the frame-time graph
+//! strip (4) and the renderer counters card (32), rebuilt at 30 Hz.
+//!
+//! CPU bars are attributed intervals of the worst frame per time column;
+//! asynchronous GPU Frame query spans occupy their own lane indexed by
+//! readback receipt time and are never stacked onto CPU bars. The plot has
+//! no backdrop: the scene underneath stays visible and text carries a drop
+//! shadow instead.
+use super::flex::Bounds;
+use super::kit::{alpha, size, Painter, Rgba};
+use super::perf_overlay::{
+    self as po, card_fit, fmt_count, fmt_ms, pairs, shadow_text, subhead, GPU_COLOR, LINE,
+    PHASES, SMALL_LINE, TITLE_H,
+};
+use super::{UiSnapshot, UiVertex};
+use crate::performance::overlay as bits;
 
 #[derive(Default, Clone, Copy)]
 pub(crate) struct FrameGraphSummary {
-    pub average_fps: f32,
-    pub fps_one_percent_low: f32,
+    pub history: crate::performance::HudHistory,
+    pub frozen: bool,
     pub cpu: Option<[f64; 5]>,
     pub shader: Option<crate::runtime::WorldShaderPrograms>,
     pub world_draws: Option<u32>,
@@ -30,212 +36,323 @@ pub(crate) struct FrameGraphSummary {
     pub fallback_map: Option<(u8, [u32; 11])>,
 }
 
-const SEGMENT_COLORS: [[f32; 3]; 6] = [
-    [0.35, 0.66, 1.00], // Prepare / theme blue
-    [0.28, 0.86, 0.84], // Acquire / teal
-    [0.67, 0.58, 1.00], // Encode / lavender
-    [0.44, 0.90, 0.56], // Submit / green
-    [1.00, 0.72, 0.24], // Present / amber
-    [0.66, 0.72, 0.80], // Other / pacing
+/// Named GPU passes shown in the renderer card, in `gpu` array order.
+pub(crate) const GPU_PASS_LABELS: [&str; 11] = [
+    "WORLD", "DEPTH", "HIZ", "CULL", "CLUSTER", "POST", "UI", "FFT", "OCEAN", "CLOUDS", "BW CLOUDS",
 ];
-const ACCENT: [f32; 3] = [0.35, 0.66, 1.00];
-const WARNING: [f32; 3] = [1.0, 0.72, 0.24];
-const DANGER: [f32; 3] = [1.0, 0.45, 0.40];
-const LABEL: [f32; 4] = [0.93, 0.95, 0.98, 0.98];
-const FPS_TICKS: &[u32] = &[
-    1000, 500, 333, 250, 200, 166, 125, 100,
-    83, 71, 62, 55, 50, 45, 41, 38, 35, 33, 31, 29, 27, 25,
-];
-const MIN_TICK_LABEL_GAP: f32 = 16.0;
 
-fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
-    if (b-a).abs() < 0.000_001 { return if x > b { 1.0 } else { 0.0 }; }
-    let t = ((x-a)/(b-a)).clamp(0.0, 1.0);
-    t*t*(3.0-2.0*t)
-}
-fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    [a[0]+(b[0]-a[0])*t, a[1]+(b[1]-a[1])*t, a[2]+(b[2]-a[2])*t]
-}
-fn severity_color(ms: f32, [p80,p95,p99]: [f32; 3]) -> [f32; 4] {
-    let amber = smoothstep(p80, p95, ms);
-    let coral = smoothstep(p95, p99, ms);
-    let rgb = mix(mix(ACCENT, WARNING, amber), DANGER, coral);
-    [rgb[0], rgb[1], rgb[2], 1.0]
+/// Time columns for the graph strip at this viewport: two pixels each, so a
+/// column is a readable bar and uploads stay bounded at high resolutions.
+pub(crate) fn frame_graph_columns(width: u32, height: u32) -> usize {
+    po::regions(width, height, bits::GRAPH).graph.map_or(0, |g| ((g[2] / 2.0) as usize).clamp(16, 2048))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_frame_time_graph_vertices(
     out: &mut Vec<UiVertex>,
-    recent_to_old: impl Iterator<Item=(f32, [f32; 6])>,
-    width: u32, height: u32, cutoffs: [f32; 3], gpu: Option<[Option<f32>; 11]>,
+    ui: &UiSnapshot,
+    flags: u8,
+    oldest_to_newest: impl Iterator<Item = Option<(f32, [f32; 6])>>,
+    bucket_count: usize,
+    gpu_buckets: &[f32],
+    width: u32,
+    height: u32,
+    cutoffs: [f32; 3],
+    gpu: Option<[Option<f32>; 11]>,
     summary: FrameGraphSummary,
 ) {
     out.clear();
-    if width == 0 || height == 0 { return; }
-    let w = width as f32;
-    let h = height as f32;
-    // Keep the graph valid for tiny test/preview viewports while retaining the
-    // full diagnostic header on normal game windows.
-    let top = TOP.min((h - 16.0).max(0.0));
+    if width == 0 || height == 0 {
+        return;
+    }
+    let regions = po::regions(width, height, flags);
+    let mut p = Painter::new(out, ui, regions.scale, [-1.0, -1.0], width, height);
+    if let Some(g) = regions.graph {
+        graph_strip(&mut p, g, oldest_to_newest, bucket_count, gpu_buckets, cutoffs, &summary);
+    }
+    if let Some(r) = regions.renderer {
+        renderer_card(&mut p, r, width, height, gpu, &summary);
+    }
+}
 
-    // No filled background, no header panel, no darkening rectangle: menus,
-    // gameplay, and HDR exposure underneath are preserved pixel-for-pixel.
-    text(out, &format!(
-        "FPS {:.0}   1% LOW {:.0}   CPU CADENCE P95 {:.2} MS   FPS SCALE / 1 PX PER FRAME",
-        summary.average_fps, summary.fps_one_percent_low, cutoffs[1],
-    ), 8.0, 3.0, 1.6, LABEL, width, height);
+fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    if (b - a).abs() < 0.000_001 {
+        return if x > b { 1.0 } else { 0.0 };
+    }
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
 
-    let ms = |v: f64| if v.is_finite() { format!("{v:.2}") } else { "--".to_owned() };
-    if let Some([prep, acquire, encode, submit, present]) = summary.cpu {
-        text(out, &format!(
-            "CPU MS   PREP {}   ACQUIRE {}   ENCODE {}   SUBMIT {}   PRESENT {}",
-            ms(prep), ms(acquire), ms(encode), ms(submit), ms(present),
-        ), 8.0, 21.0, 1.38, LABEL, width, height);
-    }
-    // Timestamp values are asynchronous and NOT synchronized to the specific
-    // CPU graph columns, and must not be summed into CPU bar segments.
-    let gpu_get = |v: Option<f32>| v.map_or("--".to_owned(), |v| format!("{v:.2}"));
-    if let Some([world, depth, hiz, cull, cluster, post, ui, fft, ocean, clouds, bw_clouds]) = gpu {
-        text(out, &format!(
-            "GPU ASYNC MS   WORLD {}   DEPTH {}   HIZ {}   CULL {}   CLUSTER {}   POST {}   UI {}",
-            gpu_get(world), gpu_get(depth), gpu_get(hiz), gpu_get(cull),
-            gpu_get(cluster), gpu_get(post), gpu_get(ui),
-        ), 8.0, 40.0, 1.25, [0.73, 0.85, 0.98, 0.96], width, height);
-        text(out, &format!(
-            "GPU OTHER ASYNC MS   FFT {}   OCEAN {}   CLOUDS {}   BW CLOUDS {}",
-            gpu_get(fft), gpu_get(ocean), gpu_get(clouds), gpu_get(bw_clouds),
-        ), 8.0, 57.0, 1.25, [0.73, 0.85, 0.98, 0.96], width, height);
-    } else {
-        text(out, "GPU ASYNC MS --   enable r_gpuTimings 1 to measure GPU pass times",
-            8.0, 40.0, 1.38, [0.73, 0.85, 0.98, 0.96], width, height);
-    }
-    if let Some(shader) = summary.shader {
-        let [general, special, minimal, shared, generated] = shader.binds;
-        text(out, &format!(
-            "WORLD SHADER {}/{}   BINDS GEN {} SPEC {} MIN {} SHARED {} GENERATED {}   BATCHES {}   PSOS GEN {} SPEC {}",
-            shader.requested, shader.active, general, special, minimal, shared, generated,
-            summary.world_draws.unwrap_or_default(),
-            summary.pipeline_counts.map_or(0, |v| v.0),
-            summary.pipeline_counts.map_or(0, |v| v.1),
-        ), 8.0, 75.0, 1.3, LABEL, width, height);
-    }
-    if let Some([visible, frustum, hiz, pvs, area]) = summary.cull {
-        text(out, &format!(
-            "CULL ASYNC  VIS {}  FRUSTUM {}  HIZ {}  PVS {}  AREA {}",
-            visible, frustum, hiz, pvs, area,
-        ), 8.0, 94.0, 1.30, [0.75, 0.86, 0.98, 0.98], width, height);
-    }
-    if let Some((mode, [vs, clip, fs])) = summary.bsp {
-        let screen_pixels = f64::from(width) * f64::from(height);
-        text(out, &format!(
-            "WGPU30 PRIMARY BSP (ASYNC MODE {})   VS {}   TRI OUT {}   FS {}   FS/SCREEN {:.2}X",
-            mode, vs, clip, fs, fs as f64 / screen_pixels.max(1.0),
-        ), 8.0, 113.0, 1.35, [0.55, 0.95, 0.80, 1.0], width, height);
-    } else {
-        text(out, "WGPU30 PRIMARY BSP   PIPELINE STATS -- (UNSUPPORTED OR WAITING FOR QUERY)",
-            8.0, 113.0, 1.35, [0.72, 0.82, 0.90, 0.98], width, height);
-    }
-    text(out, "FS INVOCATIONS INCLUDE OVERDRAW/HELPER LANES; NOT TEXEL READS OR RAM BYTES",
-        8.0, 131.0, 1.15, [0.72, 0.82, 0.90, 0.90], width, height);
+fn lerp(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    [0, 1, 2, 3].map(|i| a[i] + (b[i] - a[i]) * t)
+}
 
-    if let Some((mode, [total, eligible, global, sky, fusion, ocean, sprite2, rgb3, tcgen, glass, other])) = summary.fallback_map {
-        text(out, &format!(
-            "MAP BSP MODE {mode} ELIGIBILITY (NOT VISIBLE DRAWS)   OK {eligible}/{total}  GLOBAL {global}  SKY {sky}  FUSED {fusion}  OCEAN-STAGE {ocean}  SPRITE2 {sprite2}  RGB3 {rgb3}  TCGEN {tcgen}  GLASS {glass}  OTHER {other}"
-        ), 8.0, 148.0, 1.18, [1.0, 0.82, 0.52, 0.98], width, height);
-    }
-    if let Some(([vs, tris, fs], passed)) = summary.ocean {
-        let ratio = if passed > 0 { format!("{:.2}X", fs as f64 / passed as f64) } else { "--".to_owned() };
-        text(out, &format!(
-            "OCEAN SURFACE (ASYNC)   VS {vs}   TRI OUT {tris}   FS {fs}   SAMPLES PASSED {passed}   FS/PASSED {ratio}"
-        ), 560.0, 168.0, 1.2, [0.55, 0.85, 1.0, 0.98], width, height);
-    }
-    let legend = ["PREP", "ACQUIRE", "ENCODE", "SUBMIT", "PRESENT", "OTHER"];
-    let mut legend_x = 8.0;
-    for (name, rgb) in legend.iter().zip(SEGMENT_COLORS) {
-        if legend_x + (name.len() as f32 * 9.0 + 26.0) > w { break; }
-        rect(out, legend_x, 169.0, 12.0, 12.0,
-            [rgb[0], rgb[1], rgb[2], 0.98], width, height);
-        text(out, name, legend_x+17.0, 168.0, 1.50,
-            LABEL, width, height);
-        legend_x += name.len() as f32 * 9.0 + 32.0;
-    }
+/// Column tip colour: cyan below P80, amber toward P95, red toward P99.
+fn severity(p: &Painter, ms: f32, [p80, p95, p99]: [f32; 3]) -> Rgba {
+    let c = p.c;
+    lerp(lerp(c.cyan, c.amber, smoothstep(p80, p95, ms)), c.danger, smoothstep(p95, p99, ms))
+}
 
-    // Faint horizontal guides using integer FPS labels. Internally the graph
-    // remains in frame milliseconds; the labels convert with ms = 1000 / fps.
-    let mut last_labeled_y = f32::NEG_INFINITY;
-    for &fps in FPS_TICKS {
-        let ms = 1000.0 / fps as f32;
-        let y = top + ms * PX_PER_MS;
-        if y >= h { break; }
-        if y - last_labeled_y < MIN_TICK_LABEL_GAP { continue; }
-        rect(out, 0.0, y, w, 1.0, [0.35, 0.66, 1.0, 0.16], width, height);
-        last_labeled_y = y;
-    }
+#[allow(clippy::too_many_arguments)]
+fn graph_strip(
+    p: &mut Painter, g: Bounds,
+    columns: impl Iterator<Item = Option<(f32, [f32; 6])>>,
+    count: usize, gpu_buckets: &[f32], cutoffs: [f32; 3], sm: &FrameGraphSummary,
+) {
+    let (s, c) = (p.scale, p.c);
+    let history = sm.history;
+    let d = history.distribution;
+    let warm = d.count > 0;
+    let mut y = g[1];
 
-    for (age, (ms, phases)) in recent_to_old.enumerate() {
-        if age >= width as usize { break; }
-        let x = w - age as f32 - 1.0;
-        let visible = (ms.max(0.0)*PX_PER_MS).max(1.0).min((h-top).max(0.0));
-        if visible <= 0.0 { continue; }
-        let mut y = top;
-        for (i, phase) in phases.iter().enumerate() {
-            let remaining = (top+visible-y).max(0.0);
-            let length = (phase.max(0.0)*PX_PER_MS).min(remaining);
-            if length <= 0.0 { continue; }
-            let rgb = SEGMENT_COLORS[i];
-            rect(out, x, y, 1.0, length,
-                [rgb[0], rgb[1], rgb[2], 0.97], width, height);
-            y += length;
+    // Row 1: title, window statistics, phase legend on the right.
+    let row_h = TITLE_H * s;
+    let swatch = 9.0 * s;
+    let legend_w: f32 = PHASES.iter().map(|(name, _)| swatch + 4.0 * s + p.width(name, size::MICRO) + 12.0 * s).sum();
+    let mut lx = g[0] + g[2] - legend_w;
+    for (name, color) in PHASES {
+        p.fill([lx + 1.0, y + (row_h - swatch) * 0.5 + 1.0, swatch, swatch], [0.0, 0.0, 0.0, 0.7]);
+        p.fill([lx, y + (row_h - swatch) * 0.5, swatch, swatch], color);
+        let tw = p.width(name, size::MICRO);
+        shadow_text(p, [lx + swatch + 4.0 * s, y, tw + 2.0, row_h], name, size::MICRO, c.text, false);
+        lx += swatch + 4.0 * s + tw + 12.0 * s;
+    }
+    p.fill([g[0], y + row_h * 0.5 - 7.0 * s, 3.0 * s, 14.0 * s], c.magenta);
+    let title = "FRAME TIME";
+    let title_w = p.width(title, size::PANE);
+    shadow_text(p, [g[0] + 10.0 * s, y, title_w + 4.0, row_h], title, size::PANE, c.bright, false);
+    let stats_x = g[0] + 10.0 * s + title_w + 16.0 * s;
+    let stats_w = (g[0] + g[2] - legend_w - 16.0 * s - stats_x).max(0.0);
+    let low = |v: Option<f32>| v.map_or_else(|| "--".to_owned(), |v| format!("{v:.0}"));
+    let ms = |v: f32| if warm { fmt_ms(v) } else { "--".to_owned() };
+    let mut items = vec![
+        ("AVG", if warm { format!("{:.0} FPS", d.average_fps) } else { "--".to_owned() }),
+        ("MEAN", format!("{} MS", ms(d.mean_ms))),
+        ("1%", low(d.low_1_fps)),
+        ("0.1%", low(d.low_01_fps)),
+        ("P50", ms(d.p50_ms)),
+        ("P95", ms(d.p95_ms)),
+        ("P99", ms(d.p99_ms)),
+        ("MAX", format!("{} MS", ms(d.worst_ms))),
+    ];
+    if sm.frozen {
+        items.insert(0, ("", "FROZEN".to_owned()));
+    }
+    pairs(p, [stats_x, y, stats_w, row_h], &items, size::SMALL, true);
+    y += row_h;
+
+    // Row 2: raw CPU timings of the latest frame, history coverage.
+    let row = [g[0], y, g[2], SMALL_LINE * s];
+    let coverage = format!("N {} · {:.2}/{} S{} · WORST FRAME PER COLUMN", d.count, d.coverage_s, d.window_s,
+        if d.capacity_limited { " · CAP" } else { "" });
+    let coverage_w = p.width(&coverage, size::MICRO);
+    shadow_text(p, row, &coverage, size::MICRO, c.dim, true);
+    if let Some(raw) = sm.cpu {
+        pairs(p, [g[0], y, (g[2] - coverage_w - 16.0 * s).max(0.0), row[3]], &[
+            ("CPU RAW PREP", fmt_ms(raw[0] as f32)), ("ACQ", fmt_ms(raw[1] as f32)),
+            ("ENC", fmt_ms(raw[2] as f32)), ("SUB", fmt_ms(raw[3] as f32)), ("PRES", fmt_ms(raw[4] as f32)),
+        ], size::MICRO, true);
+    }
+    y += row[3] + 4.0 * s;
+
+    let bottom = g[1] + g[3] - SMALL_LINE * s;
+    if bottom - y < 24.0 * s || count == 0 {
+        return;
+    }
+    let plot_h = bottom - y;
+    let show_gpu = plot_h >= 110.0 * s && gpu_buckets.iter().any(|v| *v > 0.0);
+    let cpu_bottom = if show_gpu { y + plot_h * 0.68 } else { bottom };
+    let lane_h = (cpu_bottom - y).max(1.0);
+    let axis = history.axis_ms.max(0.05);
+    let px_per_ms = lane_h / axis;
+    let col_w = g[2] / count as f32;
+    let bar_w = if col_w >= 3.0 { col_w - 1.0 } else { col_w };
+
+    for i in 0..=4 {
+        let gy = cpu_bottom - lane_h * i as f32 / 4.0;
+        let a = if i == 0 { 0.35 } else { 0.12 };
+        p.fill([g[0], gy.min(cpu_bottom - 1.0), g[2], 1.0], alpha(c.cyan, a));
+    }
+    // Bars grow up from the baseline. Each column is one real frame with its
+    // own phases; segments are clipped at the axis and the tip turns red.
+    for (i, sample) in columns.enumerate().take(count) {
+        let Some((frame_ms, phases)) = sample else { continue };
+        let x = g[0] + i as f32 * col_w;
+        let visible = (frame_ms.max(0.0) * px_per_ms).clamp(1.0, lane_h);
+        let ceiling = cpu_bottom - visible;
+        let mut top = cpu_bottom;
+        for (j, phase) in phases.iter().enumerate() {
+            let length = (phase.max(0.0) * px_per_ms).min(top - ceiling);
+            if length <= 0.0 {
+                continue;
+            }
+            top -= length;
+            p.fill([x, top, bar_w, length], alpha(PHASES[j].1, 0.88));
         }
-        // Percentile severity is marked on the *tip*; the category colors
-        // still remain readable even for the 5%/1% slowest frames.
-        let tip = severity_color(ms, cutoffs);
-        rect(out, x, top+visible-2.0_f32.min(visible), 1.0,
-            2.0_f32.min(visible), tip, width, height);
+        let clipped = frame_ms > axis;
+        let tip_h = (if clipped { 4.0 } else { 2.0 } * s).max(1.0).min(visible);
+        let tip = if clipped { c.danger } else { severity(p, frame_ms, cutoffs) };
+        p.fill([x, ceiling, bar_w, tip_h], tip);
+    }
+    if warm && d.p99_ms > 0.0 && d.p99_ms < axis {
+        let py = cpu_bottom - d.p99_ms * px_per_ms;
+        p.fill([g[0], py, g[2], 1.0], alpha(c.amber, 0.55));
+        shadow_text(p, [g[0], py - SMALL_LINE * s, g[2] - 4.0 * s, SMALL_LINE * s], "P99", size::MICRO, c.amber, true);
+    }
+    // Axis labels after the bars so spikes never hide them: ms on the left,
+    // the equivalent frame rate on the right.
+    for i in 1..=4 {
+        if lane_h / 4.0 < 14.0 * s && i % 2 == 1 {
+            continue;
+        }
+        let value = axis * i as f32 / 4.0;
+        let gy = cpu_bottom - lane_h * i as f32 / 4.0;
+        let label = [g[0] + 4.0 * s, gy + 1.0, g[2] - 8.0 * s, SMALL_LINE * s];
+        shadow_text(p, label, &format!("{} MS", fmt_ms(value)), size::MICRO, c.text, false);
+        shadow_text(p, label, &format!("{:.0} FPS", 1000.0 / value), size::MICRO, c.dim, true);
     }
 
-    // UI primitives paint in submission order: emit the FPS labels *after* the
-    // bars so slow-frame columns never obscure the Y-axis text. Guides remain
-    // underneath the bars. The same spacing rule keeps labels paired with
-    // their guide lines, without retaining geometry or extra per-frame state.
-    let mut last_labeled_y = f32::NEG_INFINITY;
-    for &fps in FPS_TICKS {
-        let y = top + 1000.0 / fps as f32 * PX_PER_MS;
-        if y >= h { break; }
-        if y - last_labeled_y < MIN_TICK_LABEL_GAP { continue; }
-        text(out, &format!("{fps} FPS"), 7.0, y + 2.0, 1.5,
-            [0.90, 0.94, 0.98, 1.0], width, height);
-        last_labeled_y = y;
+    if show_gpu {
+        let label_y = cpu_bottom + 2.0 * s;
+        let gpu_max = gpu_buckets.iter().copied().fold(0.0, f32::max);
+        let gpu_axis = crate::performance::axis_target(gpu_max);
+        let age = history.gpu.readback_age_ms.map_or_else(|| "--".to_owned(), |v| format!("{v:.0}"));
+        shadow_text(p, [g[0], label_y, g[2], SMALL_LINE * s],
+            &format!("GPU FRAME QUERY · BY READBACK TIME, NOT CPU FRAME · SCALE {} MS · AGE {age} MS", fmt_ms(gpu_axis)),
+            size::MICRO, c.dim, false);
+        let gpu_top = label_y + SMALL_LINE * s;
+        let gpu_h = (bottom - gpu_top).max(1.0);
+        p.fill([g[0], bottom - 1.0, g[2], 1.0], alpha(GPU_COLOR, 0.35));
+        for (i, gpu_ms) in gpu_buckets.iter().copied().enumerate().take(count) {
+            if gpu_ms <= 0.0 {
+                continue;
+            }
+            let h = (gpu_ms / gpu_axis * gpu_h).clamp(1.0, gpu_h);
+            p.fill([g[0] + i as f32 * col_w, bottom - h, bar_w, h], alpha(GPU_COLOR, 0.85));
+        }
     }
+
+    for i in 0..=4 {
+        let label = if i == 4 { "NOW".to_owned() } else { format!("-{:.1} S", d.window_s as f32 * (4 - i) as f32 / 4.0) };
+        let lw = p.width(&label, size::MICRO);
+        let x = (g[0] + g[2] * i as f32 / 4.0 - lw * i as f32 / 4.0).max(g[0]);
+        shadow_text(p, [x, bottom + 1.0, lw + 4.0, SMALL_LINE * s], &label, size::MICRO, c.dim, false);
+    }
+}
+
+fn renderer_card(p: &mut Painter, r: Bounds, width: u32, height: u32, gpu: Option<[Option<f32>; 11]>, sm: &FrameGraphSummary) {
+    let s = p.scale;
+    card_fit(p, r, |p, b| {
+        let c = p.c;
+        let (x, w) = (b[0], b[2]);
+        let limit = b[1] + b[3];
+        let mut y = b[1];
+        p.pane_title([x, y, w, TITLE_H * s], "RENDERER", if sm.frozen { "FROZEN · ASYNC · 30 HZ" } else { "ASYNC · 30 HZ" });
+        y += TITLE_H * s + 2.0 * s;
+
+        subhead(p, [x, y, w, SMALL_LINE * s], "GPU PASSES MS · INCLUSIVE, NOT ADDITIVE");
+        y += SMALL_LINE * s;
+        if let Some(passes) = gpu {
+            let col_w = w / 4.0;
+            for (i, (label, value)) in GPU_PASS_LABELS.iter().zip(passes).enumerate() {
+                let cell = [x + (i % 4) as f32 * col_w, y + (i / 4) as f32 * LINE * s, col_w - 10.0 * s, LINE * s];
+                p.text(cell, label, size::SMALL, c.dim);
+                let value = value.map_or_else(|| "--".to_owned(), fmt_ms);
+                p.text_right(cell, &value, size::SMALL, c.text);
+            }
+            y += 3.0 * LINE * s;
+        } else {
+            p.text([x, y, w, LINE * s], "TIMESTAMPS OFF, WAITING OR STALE · r_gpuTimings 1", size::SMALL, c.dim);
+            y += LINE * s;
+        }
+        y += 4.0 * s;
+
+        subhead(p, [x, y, w, SMALL_LINE * s], "WORLD");
+        y += SMALL_LINE * s;
+        let mut rows: Vec<(&str, String)> = Vec::with_capacity(8);
+        if let Some(shader) = sm.shader {
+            let [general, special, minimal, shared, generated] = shader.binds;
+            rows.push(("SHADER", format!("MODE {}/{} · BATCHES {} · PSOS GEN {} SPEC {}",
+                shader.requested, shader.active, sm.world_draws.unwrap_or_default(),
+                sm.pipeline_counts.map_or(0, |v| v.0), sm.pipeline_counts.map_or(0, |v| v.1))));
+            rows.push(("BINDS", format!("GEN {general} · SPEC {special} · MIN {minimal} · SHARED {shared} · GENERATED {generated}")));
+        }
+        if let Some([visible, frustum, hiz, pvs, area]) = sm.cull {
+            rows.push(("CULL", format!("VIS {visible} · FRUSTUM {frustum} · HI-Z {hiz} · PVS {pvs} · AREA {area}")));
+        }
+        rows.push(("PRIMARY BSP", match sm.bsp {
+            Some((mode, [vs, tris, fs])) => {
+                let screen = (f64::from(width) * f64::from(height)).max(1.0);
+                format!("MODE {mode} · VS {} · TRI {} · FS {} · {:.2}× SCREEN",
+                    fmt_count(vs), fmt_count(tris), fmt_count(fs), fs as f64 / screen)
+            }
+            None => "PIPELINE STATS -- · UNSUPPORTED OR WAITING".to_owned(),
+        }));
+        if let Some(([vs, tris, fs], passed)) = sm.ocean {
+            let ratio = if passed > 0 { format!("{:.2}×", fs as f64 / passed as f64) } else { "--".to_owned() };
+            rows.push(("OCEAN", format!("VS {} · TRI {} · FS {} · PASSED {} · {ratio} SHADE",
+                fmt_count(vs), fmt_count(tris), fmt_count(fs), fmt_count(passed))));
+        }
+        if let Some((mode, [total, eligible, global, sky, fusion, ocean, sprite2, rgb3, tcgen, glass, other])) = sm.fallback_map {
+            rows.push(("MAP BSP", format!("MODE {mode} · ELIGIBLE {eligible}/{total} (ALL-MAP, NOT VISIBLE)")));
+            rows.push(("MAP REJECTS", format!("GLOBAL {global} · SKY {sky} · FUSED {fusion} · OCEAN {ocean} · SPRITE2 {sprite2} · RGB3 {rgb3} · TCGEN {tcgen} · GLASS {glass} · OTHER {other}")));
+        }
+        let key_w = 92.0 * s;
+        for (key, value) in &rows {
+            if y + LINE * s > limit {
+                return y - b[1];
+            }
+            p.text([x, y, key_w, LINE * s], key, size::MICRO, c.dim);
+            p.text([x + key_w, y, w - key_w, LINE * s], value, size::SMALL, c.text);
+            y += LINE * s;
+        }
+        if y + SMALL_LINE * s <= limit {
+            p.text([x, y, w, SMALL_LINE * s], "FS INCLUDES OVERDRAW + HELPER LANES · NOT TEXEL OR RAM TRAFFIC", size::MICRO, c.faint);
+            y += SMALL_LINE * s;
+        }
+        y - b[1]
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn bars_clip_to_physical_bottom() {
+
+    fn build(flags: u8, w: u32, h: u32) -> Vec<UiVertex> {
+        let mut ui = UiSnapshot::default();
+        ui.video.draw_fps = flags;
+        let count = frame_graph_columns(w, h);
+        let mut summary = FrameGraphSummary::default();
+        summary.history.distribution.count = 2;
+        summary.history.axis_ms = 5.0;
         let mut v = Vec::new();
-        build_frame_time_graph_vertices(&mut v,
-            [(0.5, [0.1,0.1,0.1,0.1,0.1,0.0]),
-             (10.0, [1.0,1.0,2.0,1.0,0.5,4.5])].into_iter(),
-            128, 120, [0.5,0.8,2.0], None, FrameGraphSummary::default());
-        assert!(!v.is_empty());
-        assert!(v.iter().all(|vertex| vertex.position[1].is_finite()));
-        assert!(v.iter().any(|vertex| (vertex.position[1]+1.0).abs()<0.0001));
+        build_frame_time_graph_vertices(&mut v, &ui, flags,
+            (0..count).map(|i| (i % 2 == 0).then_some((if i == 4 { 50.0 } else { 1.0 }, [0.2, 0.1, 0.2, 0.1, 0.1, 0.3]))),
+            count, &vec![0.8; count], w, h, [0.8, 0.9, 1.0], Some([Some(0.5); 11]), summary);
+        v
     }
+
     #[test]
-    fn no_full_screen_tinted_background_rectangles() {
-        let mut v = Vec::new();
-        build_frame_time_graph_vertices(&mut v,
-            [(1.0, [0.1,0.1,0.1,0.1,0.1,0.5])].into_iter(),
-            1920, 1080, [0.8,0.9,1.0], None, FrameGraphSummary::default());
-        assert!(v.iter().all(|p| p.position[1].is_finite()));
-        // No single triangle spans the entire width AND a significant height.
+    fn graph_and_card_stay_on_screen() {
+        for (w, h) in [(320, 240), (1280, 720), (1920, 1080), (3840, 2160)] {
+            for flags in [bits::GRAPH, bits::RENDERER, bits::GRAPH | bits::RENDERER] {
+                let v = build(flags, w, h);
+                assert!(!v.is_empty(), "{w}x{h} {flags}");
+                assert!(v.iter().all(|p| p.position.iter().all(|c| (-1.001..=1.001).contains(c))), "{w}x{h} {flags}");
+            }
+        }
+    }
+
+    #[test]
+    fn graph_strip_has_no_full_width_backdrop() {
+        let v = build(bits::GRAPH, 1920, 1080);
+        // No single triangle spans most of the width AND a significant height.
         for triangle in v.chunks_exact(3) {
-            let min_x = triangle.iter().map(|v| v.position[0]).fold(f32::INFINITY, f32::min);
-            let max_x = triangle.iter().map(|v| v.position[0]).fold(f32::NEG_INFINITY, f32::max);
-            let min_y = triangle.iter().map(|v| v.position[1]).fold(f32::INFINITY, f32::min);
-            let max_y = triangle.iter().map(|v| v.position[1]).fold(f32::NEG_INFINITY, f32::max);
-            assert!(!(max_x-min_x > 1.9 && max_y-min_y > 0.03));
+            let xs = triangle.iter().map(|v| v.position[0]);
+            let ys = triangle.iter().map(|v| v.position[1]);
+            let (min_x, max_x) = xs.fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), x| (a.min(x), b.max(x)));
+            let (min_y, max_y) = ys.fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), y| (a.min(y), b.max(y)));
+            assert!(!(max_x - min_x > 1.5 && max_y - min_y > 0.03));
         }
     }
 }

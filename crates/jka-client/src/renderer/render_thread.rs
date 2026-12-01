@@ -222,7 +222,6 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::SetGpuTimings(..) => "SetGpuTimings",
         RenderCommand::SetBlueSkyDiag(..) => "SetBlueSkyDiag",
         RenderCommand::SetBlueSkyCubeAB(..) => "SetBlueSkyCubeAB",
-        RenderCommand::SetFrameTimeGraph(..) => "SetFrameTimeGraph",
         RenderCommand::SetFxZeroAlphaDiscard(..) => "SetFxZeroAlphaDiscard",
         RenderCommand::SetDebugWorldVertexAlphaOne(..) => "SetDebugWorldVertexAlphaOne",
         RenderCommand::SetGhoul2BatchDraws(..) => "SetGhoul2BatchDraws",
@@ -339,6 +338,7 @@ impl RenderThread {
         detail_texture_path: String,
     ) -> Result<Self, String> {
         let (command_tx, command_rx) = mpsc::channel();
+        let render_command_tx = command_tx.clone();
         // Render snapshots are mailbox state, not a work queue: the renderer only
         // needs the newest camera/input state available when a frame begins.
         // A shared latest snapshot avoids retaining stale mouse samples when input
@@ -445,6 +445,7 @@ impl RenderThread {
                         instance,
                         surface,
                         proxy,
+                        render_command_tx,
                         command_rx,
                         render_snapshot,
                         render_latest_view,
@@ -908,6 +909,7 @@ pub(in crate::renderer) fn render_thread_main(
     instance: wgpu::Instance,
     surface: wgpu::Surface<'static>,
     proxy: EventLoopProxy<UserEvent>,
+    command_tx: Sender<RenderCommand>,
     command_rx: Receiver<RenderCommand>,
     latest_snapshot: Arc<Mutex<SnapshotMailbox>>,
     latest_view: Arc<LatestViewState>,
@@ -1033,6 +1035,7 @@ pub(in crate::renderer) fn render_thread_main(
     let mut competitive_submit_ms = 0.0;
     // Graph stage attribution is only taken from a completed render frame.
     let mut previous_graph_frame_complete = false;
+    let mut presentmon = crate::presentmon::Controller::default();
     let mut last_r_speeds = Instant::now();
     let mut last_fx_diag_gpu = Instant::now();
     let mut last_ocean_mesh_diag = Instant::now();
@@ -1821,9 +1824,6 @@ pub(in crate::renderer) fn render_thread_main(
                             if enabled { "enabled" } else { "disabled" }
                         );
                     }
-                    Ok(RenderCommand::SetFrameTimeGraph(enabled)) => {
-                        renderer.frame_time_graph.set_enabled(enabled);
-                    }
                     Ok(RenderCommand::SetBlueSkyCubeAB(mode)) => {
                         renderer.blue_sky_cube_ab = mode.min(1);
                         println!("[BLUE SKY CUBE A/B] {} (Baked Relighting only; clouds/weather fall back live)",
@@ -2224,6 +2224,7 @@ pub(in crate::renderer) fn render_thread_main(
                             renderer.device.clone(),
                             renderer.queue.clone(),
                             proxy.clone(),
+                            command_tx.clone(),
                         ) {
                             Ok(worker) => {
                                 companion_renderers.insert(id, worker);
@@ -2234,6 +2235,11 @@ pub(in crate::renderer) fn render_thread_main(
                             }
                         }
                     }
+                    Ok(RenderCommand::ConfigureCompanion { id, surface, config }) => {
+                        if let Some(worker) = companion_renderers.get(&id) {
+                            worker.configure_surface(&renderer.device, &surface, &config);
+                        }
+                    }
                     Ok(RenderCommand::DestroyCompanion { id }) => {
                         renderer.remove_companion_scene_target(id);
                         if let Some(mut worker) = companion_renderers.remove(&id) {
@@ -2241,7 +2247,7 @@ pub(in crate::renderer) fn render_thread_main(
                         }
                     }
                     Ok(RenderCommand::ResizeCompanion { id, size }) => {
-                        if let Some(worker) = companion_renderers.get(&id) {
+                        if let Some(worker) = companion_renderers.get_mut(&id) {
                             worker.resize(size);
                         }
                     }
@@ -2536,6 +2542,8 @@ pub(in crate::renderer) fn render_thread_main(
             frame_loop_started,
             previous_graph_frame_complete.then_some(&last_info),
             renderer.gpu_profiler.latest,
+            renderer.gpu_profiler.latest_generation,
+            &renderer.ui_state,
             &renderer.device, &renderer.queue,
             renderer.size.width, renderer.size.height,
             renderer.world.as_ref(),
@@ -3016,6 +3024,7 @@ pub(in crate::renderer) fn render_thread_main(
                         *sum += sample;
                     }
                 }
+                stats_frames += 1;
                 last_info = info;
                 previous_graph_frame_complete = true;
                 if input_diagnostic.is_recording() {
@@ -3177,9 +3186,10 @@ pub(in crate::renderer) fn render_thread_main(
             let _ = proxy.send_event(UserEvent::ScreenshotFinished(result));
         }
 
-        stats_frames += 1;
         let elapsed = stats_started.elapsed();
         if elapsed >= Duration::from_millis(500) {
+            let overlay_flags = renderer.ui_state.video.draw_fps;
+            presentmon.update(overlay_flags & crate::performance::overlay::PRESENTMON != 0);
             let fps = stats_frames as f64 / elapsed.as_secs_f64();
             let threads = {
                 // Sample outside the main-thread event callback so observing the
@@ -3190,13 +3200,16 @@ pub(in crate::renderer) fn render_thread_main(
                     crate::thread_activity::ThreadSlot::Render,
                     crate::thread_activity::Task::RenderFrame,
                 );
-                crate::thread_activity::sample(renderer.ui_state.video.draw_fps >= 2)
+                crate::thread_activity::sample(overlay_flags & crate::performance::overlay::THREADS != 0)
             };
             let gpu_timing = renderer.gpu_profiler.latest;
             let gpu_pass =
                 |pass: GpuPass| gpu_timing.and_then(|timing| timing.milliseconds[pass.index()]);
             if proxy
                 .send_event(UserEvent::RenderStats(RenderStats {
+                    history: renderer.frame_time_graph.hud_history(),
+                    early_submit: last_info.early_submit,
+                    presentmon: presentmon.snapshot(),
                     fps,
                     frame_ms: last_info.frame_ms,
                     cpu_prepare_ms: last_info.cpu_prepare_ms,

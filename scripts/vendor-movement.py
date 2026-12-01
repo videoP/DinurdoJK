@@ -8,7 +8,8 @@ path given with --archive. No user-owned game assets are copied.
     python scripts/vendor-movement.py --check            # verify hashes
 
 Import overwrites files, including the local jaPRO sailing hunks in
-bg_pmove.c, so run it only to refresh the pin deliberately.
+bg_pmove.c and the host pool-reset hook in bg_misc.c, so run it only to
+refresh the pin deliberately.
 """
 import hashlib
 import json
@@ -30,6 +31,9 @@ SOURCES = [
     "codemp/game/bg_pmove.c", "codemp/game/bg_slidemove.c",
     "codemp/game/bg_panimate.c", "codemp/game/bg_saber.c",
     "codemp/game/bg_misc.c", "codemp/game/bg_weapons.c",
+    # cgame vehicle prediction (CG_PredictPlayerState cg_vehPmove).
+    "codemp/game/bg_vehicleLoad.c", "codemp/game/AnimalNPC.c",
+    "codemp/game/FighterNPC.c", "codemp/game/SpeederNPC.c", "codemp/game/WalkerNPC.c",
     "shared/qcommon/q_math.c", "codemp/qcommon/q_shared.c",
     "shared/qcommon/q_string.c",
     # Clip-map collision (JKA maps) and the engine's Sys_SnapVector.

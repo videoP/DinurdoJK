@@ -7,6 +7,7 @@ struct CaptureParams {
     eye_time: vec4<f32>, // relative eye x/y/z and material game time
     config: vec4<f32>, // FFT on, contact count, contact spacing, swell travel render x
     frame: vec4<f32>, // RVT clamp (UE cm), solver SimZ datum (UE cm), flat mesh Z (UE cm), swell travel render z
+    shore: vec4<f32>, // contact only: shore depth cm, blend endpoint, passive tile on, unused
 };
 @group(0) @binding(0) var<uniform> capture: CaptureParams;
 @group(0) @binding(1) var output_crest: texture_storage_2d<rgba16float, write>;
@@ -80,7 +81,7 @@ fn crest(
     textureStore(output_crest,vec2<i32>(id.xy),vec4<f32>(0.0,0.0,density,0.0));
 }
 
-fn capture_height(world_xz:vec2<f32>)->vec2<f32> {
+fn capture_height(world_xz:vec2<f32>, actor_contact: bool)->vec2<f32> {
     let spacing=capture.config.z;
     // Invert the limited continuous horizontal map. Contact is evaluated on
     // the previous published FNL pressure (the current tick consumes flags).
@@ -89,25 +90,41 @@ fn capture_height(world_xz:vec2<f32>)->vec2<f32> {
     let d=capture_macro(grid,spacing);
     let w=vec3<f32>(grid.x+d.x,d.y,grid.y+d.z);
     let uv=capture_uv(w.xz);
-    let share=1.0-smoothstep(0.45,0.5,max(abs(uv.x-0.5),abs(uv.y-0.5)));
+    var share=1.0-smoothstep(0.45,0.5,max(abs(uv.x-0.5),abs(uv.y-0.5)));
+    // For actor admission use the same shore/eye share as ninja_displacement.
+    // A deep-water pixel draws the FFT (not the terrain-aligned Ninja WPO).
+    // Eye/underwater probes keep their pre-existing route in this wake patch.
+    if actor_contact {
+        share *= 1.0 - smoothstep(25.0, 45.0, distance(w, capture.eye_time.xyz));
+        if capture.shore.x > 0.0 {
+            let bed = textureSampleLevel(terrain, clamp_sampler, uv, 0.0);
+            share *= select(0.0, 1.0 - smoothstep(capture.shore.x, capture.shore.x * capture.shore.y, -bed.x), bed.w > 0.5);
+        }
+        if share <= 0.0 { return vec2<f32>(d.y, length(w.xz-world_xz)); }
+    }
     let f=NinjaCoastFrame(capture.frame.x,capture.frame.y,ninja_coast_swell_rotation());
     let mesh=vec3<f32>(w.x*100.0,-w.z*100.0,capture.frame.z);
     let wpo=ninja_coast_wpo_cm(previous_vd,previous_pd,previous_painter,terrain,tile1,tile2,clamp_sampler,
-        repeat_sampler,uv,mesh,capture_cm(capture.eye_time.xyz),capture.eye_time.w,f,true);
+        repeat_sampler,uv,mesh,capture_cm(capture.eye_time.xyz),capture.eye_time.w,f,!actor_contact || capture.shore.z > 0.5);
+    var rise = mesh.z+wpo.z-f.clamp_cm;
+    if actor_contact {
+        let bed = textureSampleLevel(terrain, clamp_sampler, uv, 0.0);
+        if bed.w > 0.5 && bed.x > 250.0 { rise = min(rise, -100.0); }
+    }
     // Horizontal WPO is not inverted (as Ocean2); vertical uses the same share as the draw.
-    return vec2<f32>(d.y+(mesh.z+wpo.z-f.clamp_cm)*0.01*share,length(w.xz-world_xz));
+    return vec2<f32>(d.y+rise*0.01*share,length(w.xz-world_xz));
 }
 @compute @workgroup_size(64)
 fn contacts(@builtin(global_invocation_id) id:vec3<u32>) {
     if id.x>=u32(capture.config.y) {return;}
     let p=contact_points[id.x];
-    let h=capture_height(p.xy);
+    let h=capture_height(p.xy, true);
     contact_flags[id.x]=select(0u,1u,p.z<=h.x && h.x<=p.w && h.y<=0.2);
 }
 @group(3) @binding(0) var<storage,read_write> eye_result:array<vec4<f32>,2>;
 @compute @workgroup_size(1)
 fn eye_height() {
-    let h=capture_height(capture.eye_time.xz);
+    let h=capture_height(capture.eye_time.xz, false);
     eye_result[1]=vec4<f32>(h,1.0,0.0);
 }
 struct NinjaProbeParams {
@@ -121,7 +138,7 @@ struct NinjaProbeParams {
 // displacement once, then reuse the exact result for every 128x72 pixel.
 @compute @workgroup_size(1)
 fn underwater_eye_height() {
-    let h = capture_height(water_probe.camera.xz);
+    let h = capture_height(water_probe.camera.xz, false);
     probe_eye[0] = vec4<f32>(h, 0.0, 0.0);
 }
 @compute @workgroup_size(8,8)
@@ -133,7 +150,7 @@ fn underwater_probe(@builtin(global_invocation_id) id:vec3<u32>) {
     }
     let ray=screen_ray((vec2<f32>(id.xy)+0.5)/vec2<f32>(size),water_probe.inverse_projection,water_probe.camera_world,water_probe.camera.w);
     let eye=water_probe.camera.xyz;
-    let h=capture_height(ray.start.xz);
+    let h=capture_height(ray.start.xz, false);
     let e=probe_eye[0].xy;
     let depth=select(-1.0,h.x-ray.start.y,h.y<=0.2 && jka_water_column_contains(ray.start));
     let eye_depth=select(-1.0,e.x-eye.y,e.y<=0.2 && jka_water_column_contains(eye));

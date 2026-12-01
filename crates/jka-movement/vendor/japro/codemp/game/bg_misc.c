@@ -3294,6 +3294,15 @@ void BG_TempFree( int size )
 	bg_poolTail += size;
 }
 
+/* DinurdoJK: the cgame module (and with it this static pool) is reloaded on
+ * every connection; the linked host instead resets it before reloading the
+ * vehicle extensions, which are the pool's only users in the host. */
+void jka_bg_pool_reset( void )
+{
+	bg_poolSize = 0;
+	bg_poolTail = MAX_POOL_SIZE;
+}
+
 char *BG_StringAlloc ( const char *source )
 {
 	char *dest = (char*)BG_Alloc( strlen ( source ) + 1 );

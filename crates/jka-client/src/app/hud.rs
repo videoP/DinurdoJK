@@ -28,7 +28,7 @@ impl App {
                     matches!(session.client_game.gametype(), 8 | 9)),
             EnemyInfo => self.draw_enemy_info,
             MovementKeys => self.movement_keys_hud.mode != 0,
-            Fps => self.video.draw_fps != 0,
+            Fps => crate::performance::overlay::corner(self.video.draw_fps) != 0,
             CrosshairName => self.crosshair.names != 0.0,
             RaceTimer => self.japro_cg.race_timer != 0,
             RaceStart => self.japro_cg.race_start,
@@ -279,6 +279,9 @@ impl App {
             demo_timeline: self.demo_timeline_ui(Instant::now()),
             asset_mapping: self.asset_mapping_ui(),
             shader_remap: self.shader_remap_snapshot(),
+            settings_page: self.settings_page_snapshot(),
+            profile_page: self.profile_page_snapshot(),
+            menu_bar: self.menu_bar_snapshot(),
             demo_browser: if self.front_end && self.frontend_page == crate::app::FrontendPage::PlayDemo
                 && self.overlay == OverlayMode::Game { Some(self.native_demo_browser_ui()) } else { None },
             prediction_debug,

@@ -248,24 +248,16 @@ fn padded_transfer_rect(
 
 pub(in crate::renderer) struct LegacyModelBlend {
     size: (u32, u32, u32, wgpu::TextureFormat, wgpu::TextureFormat),
-    /// Single-sample, except per-sample mode where it is the MSAA target.
     texture: wgpu::Texture,
     view: wgpu::TextureView,
-    msaa_texture: Option<wgpu::Texture>,
-    msaa_view: Option<wgpu::TextureView>,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     encode: wgpu::RenderPipeline,
     decode: wgpu::RenderPipeline,
-    per_sample: bool,
     /// Cached world transfer sources: encode keyed by its scene view, decode
     /// always this object's own target. Rebuilt when the scene view changes.
     world_encode_source: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     world_decode_source: Option<wgpu::BindGroup>,
-    /// Model-path MSAA only: decode that averages the
-    /// encoded samples itself, so a bounded transfer needs no full-frame
-    /// hardware resolves. Pipelines: [0] MSAA scene target, [1] resolved scene.
-    msaa_resolve_decode: Option<(wgpu::BindGroupLayout, [wgpu::RenderPipeline; 2])>,
 }
 
 impl LegacyModelBlend {
@@ -276,12 +268,12 @@ impl LegacyModelBlend {
         if !needed { *slot = None; return; }
         let size = (width, height, samples, format, wgpu::TextureFormat::Rgba16Float);
         if slot.as_ref().is_none_or(|blend| blend.size != size) {
-            *slot = Some(Self::new_with_samples(device, size, samples > 1));
+            *slot = Some(Self::new(device, size));
         }
     }
 
     pub(in crate::renderer) fn color_view(&self) -> &wgpu::TextureView {
-        self.msaa_view.as_ref().unwrap_or(&self.view)
+        &self.view
     }
 
     pub(in crate::renderer) fn encode_world(
@@ -322,7 +314,7 @@ impl LegacyModelBlend {
         let source = match &self.world_decode_source {
             Some(group) => group,
             None => {
-                fresh = self.bind(device, if self.per_sample { self.color_view() } else { &self.view });
+                fresh = self.bind(device, self.color_view());
                 &fresh
             }
         };
@@ -348,11 +340,11 @@ impl LegacyModelBlend {
         else { wgpu::TextureFormat::Rgba16Float }
     }
 
-    fn new(device: &wgpu::Device, size: (u32, u32, u32, wgpu::TextureFormat, wgpu::TextureFormat)) -> Self {
-        Self::new_with_samples(device, size, false)
-    }
-
-    fn new_with_samples(device: &wgpu::Device, size: (u32, u32, u32, wgpu::TextureFormat, wgpu::TextureFormat), per_sample: bool) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        size: (u32, u32, u32, wgpu::TextureFormat, wgpu::TextureFormat),
+    ) -> Self {
+        let per_sample = size.2 > 1;
         let mut image_entry = texture_entry(0);
         if per_sample {
             image_entry.ty = wgpu::BindingType::Texture {
@@ -419,100 +411,32 @@ impl LegacyModelBlend {
         };
         let encode = pipeline("encode", size.4, true);
         let decode = pipeline("decode", size.3, false);
-        let make_texture = |samples| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("legacy model encoded scene"),
-                size: wgpu::Extent3d {
-                    width: size.0,
-                    height: size.1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: samples,
-                dimension: wgpu::TextureDimension::D2,
-                format: size.4,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-        };
-        // Per-sample (MSAA world blending) reads the multisampled target
-        // directly and never resolves, so it is the only texture. Otherwise an
-        // MSAA attachment resolves into the single-sample `texture`.
-        let texture = make_texture(if per_sample { size.2 } else { 1 });
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("legacy model encoded scene"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: size.2,
+            dimension: wgpu::TextureDimension::D2,
+            format: size.4,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
         let view = texture.create_view(&Default::default());
-        let msaa_texture = (!per_sample && size.2 > 1).then(|| make_texture(size.2));
-        let msaa_view = msaa_texture
-            .as_ref()
-            .map(|t| t.create_view(&Default::default()));
         Self {
             size,
             texture,
             view,
-            msaa_texture,
-            msaa_view,
             layout,
             sampler,
             encode,
             decode,
-            per_sample,
             world_encode_source: None,
             world_decode_source: None,
-            msaa_resolve_decode: (!per_sample && size.2 > 1)
-                .then(|| Self::msaa_resolve_decode(device, size.2, size.3)),
         }
-    }
-
-    fn msaa_resolve_decode(
-        device: &wgpu::Device, samples: u32, format: wgpu::TextureFormat,
-    ) -> (wgpu::BindGroupLayout, [wgpu::RenderPipeline; 2]) {
-        let mut image_entry = texture_entry(0);
-        image_entry.ty = wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-            view_dimension: wgpu::TextureViewDimension::D2, multisampled: true,
-        };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("legacy model bounded resolve-decode"),
-            entries: &[image_entry],
-        });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("legacy model bounded resolve-decode"),
-            source: wgpu::ShaderSource::Wgsl(
-                format!("{}\n{}", include_str!("../../legacy_model_blend.wgsl"), TRANSFER_RESOLVE_DECODE).into(),
-            ),
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = |count: u32| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("legacy model bounded resolve-decode"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vertex"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState { count, ..Default::default() },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("decode_resolve"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: crate::pipeline_cache::get().as_ref(),
-        });
-        let pipelines = [pipeline(samples), pipeline(1)];
-        (layout, pipelines)
     }
 
     /// Outside any render pass: (re)build the cached world transfer bind
@@ -528,8 +452,7 @@ impl LegacyModelBlend {
             _ => {}
         }
         if self.world_decode_source.is_none() {
-            let source = if self.per_sample { self.color_view() } else { &self.view };
-            self.world_decode_source = Some(self.bind(device, source));
+            self.world_decode_source = Some(self.bind(device, self.color_view()));
         }
     }
 
@@ -552,15 +475,23 @@ impl LegacyModelBlend {
 
     pub(in crate::renderer) fn bytes(&self) -> u64 {
         crate::renderer::diagnostics::memory::texture_bytes(&self.texture)
-            + self
-                .msaa_texture
-                .as_ref()
-                .map_or(0, crate::renderer::diagnostics::memory::texture_bytes)
     }
 }
 
 impl DynamicModelRenderer {
+    /// Each output route has a stable job slot and retained PSO bank. The
+    /// scene/swapchain alias uses the same bank: both target the same UNORM
+    /// format for a given scene configuration.
+    pub(in crate::renderer) fn legacy_blend_pipeline_bank_index(&self) -> usize {
+        match self.legacy_blend_mode {
+            4 => 2,
+            1 => 1,
+            _ => 0,
+        }
+    }
+
     pub(in crate::renderer) fn legacy_blend_active(&self) -> bool {
+        let bank = &self.legacy_blend_pipelines[self.legacy_blend_pipeline_bank_index()];
         (self.legacy_blend_mode == 4 ||
             (self.legacy_blend_mode <= 1 && self.legacy_blend.is_some()))
             && (self.draws.iter().any(|d| eligible(d.alpha_mode))
@@ -569,12 +500,12 @@ impl DynamicModelRenderer {
                 .draws
                 .iter()
                 .filter(|d| eligible(d.alpha_mode))
-                .all(|d| self.legacy_model_pipelines[d.alpha_mode.index()].is_some())
+                .all(|d| bank.model[d.alpha_mode.index()].is_some())
             && self
                 .skin_draws
                 .iter()
                 .filter(|d| eligible(d.alpha_mode))
-                .all(|d| self.legacy_skin_pipelines[d.alpha_mode.index()].is_some())
+                .all(|d| bank.skin[d.alpha_mode.index()].is_some())
     }
 
     pub(in crate::renderer) fn prepare_legacy_blend(
@@ -592,10 +523,13 @@ impl DynamicModelRenderer {
         } else {
             LegacyModelBlend::intermediate_format(self.legacy_blend_mode)
         };
-        if format != self.legacy_blend_pipeline_format {
-            self.legacy_model_pipelines.fill(None);
-            self.legacy_skin_pipelines.fill(None);
-            self.legacy_blend_pipeline_format = format;
+        let bank_index = self.legacy_blend_pipeline_bank_index();
+        let bank = &mut self.legacy_blend_pipelines[bank_index];
+        if bank.format != Some(format) {
+            // Actual format change within this route (normally handled by
+            // rebuild_pipelines). Never invalidate the other routes here.
+            *bank = Default::default();
+            bank.format = Some(format);
         }
         let samples = self.fx_sprite_samples;
         let config = pipeline_hash(&(format, samples, self.legacy_fog_compiled, self.model_wet_compiled));
@@ -609,16 +543,18 @@ impl DynamicModelRenderer {
                     continue;
                 }
                 let slots = if skin {
-                    &mut self.legacy_skin_pipelines
+                    &mut bank.skin
                 } else {
-                    &mut self.legacy_model_pipelines
+                    &mut bank.model
                 };
                 if slots[mode.index()].is_some() {
                     continue;
                 }
                 let key = PipelineJobKey::new(
                     if skin { "legacy-skin" } else { "legacy-model" },
-                    mode.index() as u32,
+                    // A view-dependent route switch must not supersede a
+                    // valid job for another simultaneously useful route.
+                    (bank_index * Mode::COUNT + mode.index()) as u32,
                     config,
                 );
                 if let Some(pipeline) = jobs.take_ready(key) {
@@ -681,8 +617,7 @@ impl DynamicModelRenderer {
         }
     }
 
-    /// Scene-alias MSAA only: the scissored linear resolve pipeline, built on
-    /// first use and rebuilt only when the scene format or sample count changes.
+    /// Scissored MSAA resolve, created only for bounded legacy model draws.
     pub(in crate::renderer) fn ensure_legacy_scene_resolve(
         &mut self, device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32,
     ) {
@@ -695,11 +630,11 @@ impl DynamicModelRenderer {
             view_dimension: wgpu::TextureViewDimension::D2, multisampled: true,
         };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("legacy model scene alias resolve"),
+            label: Some("legacy model bounded scene resolve"),
             entries: &[image_entry],
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("legacy model scene alias resolve"),
+            label: Some("legacy model bounded scene resolve"),
             source: wgpu::ShaderSource::Wgsl(SCENE_RESOLVE.into()),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -708,7 +643,7 @@ impl DynamicModelRenderer {
             immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("legacy model scene alias resolve"),
+            label: Some("legacy model bounded scene resolve"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
@@ -747,7 +682,18 @@ impl DynamicModelRenderer {
             && (self.draws.iter().any(|d| eligible(d.alpha_mode))
                 || self.skin_draws.iter().any(|d| eligible(d.alpha_mode)));
         if !needed {
-            self.legacy_blend = None;
+            // Visibility and direct-alias frames only suspend execution. Keep
+            // the last transfer's PSOs, layouts and attachments warm; otherwise
+            // looking back at an effect recreates all of them synchronously.
+            // Bound the retained allocation to the current extent/sample count.
+            // Do not compare the scene format here: the inactive alias route
+            // can target a different format from the next transfer frame.
+            if self.legacy_blend.as_ref().is_some_and(|blend| {
+                let (w, h, s, _, _) = blend.size;
+                (w, h, s) != (width, height, samples)
+            }) {
+                self.legacy_blend = None;
+            }
             return;
         }
         let size = (width, height, samples, format,
@@ -771,6 +717,35 @@ impl DynamicModelRenderer {
         if !self.legacy_blend_active() {
             return;
         }
+        let bounded_resolve = msaa.zip(transfer_rect).zip(self.legacy_scene_resolve.as_ref());
+        let resolve_bounds = |encoder: &mut wgpu::CommandEncoder| {
+            let Some(((msaa_scene, (x, y, w, h)), (_, _, layout, pipeline))) = bounded_resolve
+            else {
+                return;
+            };
+            let source = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("legacy model bounded scene resolve source"),
+                layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(msaa_scene),
+                }],
+            });
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("legacy model bounded scene resolve"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: scene,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            pass.set_scissor_rect(x, y, w, h);
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &source, &[]);
+            pass.draw(0..3, 0..1);
+        };
         if self.legacy_blend_mode == 4 {
             // Direct SDR route: no offscreen HDR texture, no scene sampling,
             // no fullscreen encode/decode and no forced post resolve. Only the
@@ -818,72 +793,36 @@ impl DynamicModelRenderer {
             // effects can touch changed, so a bounded rect resolves just those
             // with the same linear box filter; otherwise one full resolve.
             if let (true, Some(msaa_scene)) = (self.legacy_scene_alias, msaa) {
-                match (transfer_rect, self.legacy_scene_resolve.as_ref()) {
-                    (Some((x, y, w, h)), Some((_, _, layout, pipeline))) => {
-                        let source = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some("legacy model scene alias resolve source"),
-                            layout,
-                            entries: &[wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(msaa_scene),
-                            }],
-                        });
-                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("legacy model scene alias bounded resolve"),
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: scene,
-                                depth_slice: None,
-                                resolve_target: None,
-                                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-                            })],
-                            ..Default::default()
-                        });
-                        pass.set_scissor_rect(x, y, w, h);
-                        pass.set_pipeline(pipeline);
-                        pass.set_bind_group(0, &source, &[]);
-                        pass.draw(0..3, 0..1);
-                    }
-                    _ => {
-                        let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("legacy model scene alias resolve"),
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: msaa_scene,
-                                depth_slice: None,
-                                resolve_target: Some(scene),
-                                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-                            })],
-                            ..Default::default()
-                        });
-                    }
+                if bounded_resolve.is_some() {
+                    resolve_bounds(encoder);
+                } else {
+                    let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("legacy model scene alias resolve"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: msaa_scene,
+                            depth_slice: None,
+                            resolve_target: Some(scene),
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                        })],
+                        ..Default::default()
+                    });
                 }
             }
             return;
         }
         let blend = self.legacy_blend.as_ref().unwrap();
-        // With MSAA and a bounded rect, skip both
-        // full-frame hardware resolves. Inside the rect the decode averages the
-        // encoded samples itself (the resolve's box filter) and writes the same
-        // value to the MSAA scene and the resolved scene; outside it neither
-        // target changes, and the scene already equals resolve(MSAA scene).
-        let manual_resolve = match (transfer_rect, msaa,
-            blend.msaa_view.as_ref(), blend.msaa_resolve_decode.as_ref())
-        {
-            (Some(rect), Some(msaa_scene), Some(encoded), Some((layout, pipelines))) =>
-                Some((rect, msaa_scene, encoded, layout, pipelines)),
-            _ => None,
-        };
-        let encode_source = blend.bind(device, scene);
+        // Blend with the color sample corresponding to each depth sample.
+        // Broadcasting the resolved scene would leak a model's base stage
+        // into uncovered samples on its silhouette.
+        let scene_color = msaa.unwrap_or(scene);
+        let encode_source = blend.bind(device, scene_color);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("legacy model encoded blending"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: blend.msaa_view.as_ref().unwrap_or(&blend.view),
+                    view: blend.color_view(),
                     depth_slice: None,
-                    resolve_target: if manual_resolve.is_some() {
-                        None
-                    } else {
-                        blend.msaa_view.as_ref().map(|_| &blend.view)
-                    },
+                    resolve_target: None,
                     ops: wgpu::Operations {
                         // In the bounded case the encode triangle overwrites
                         // every pixel subsequently decoded; a full-image
@@ -914,43 +853,13 @@ impl DynamicModelRenderer {
             pass.draw(0..3, 0..1);
             self.draw_encoded_legacy_models(&mut pass, camera);
         }
-        if let Some(((x, y, w, h), msaa_scene, encoded, layout, pipelines)) = manual_resolve {
-            let source = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("legacy model bounded resolve-decode source"),
-                layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(encoded),
-                }],
-            });
-            for (target, pipeline) in [(msaa_scene, &pipelines[0]), (scene, &pipelines[1])] {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("legacy model bounded return to linear"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: target,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                });
-                pass.set_scissor_rect(x, y, w, h);
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &source, &[]);
-                pass.draw(0..3, 0..1);
-            }
-            return;
-        }
-        let decode_source = blend.bind(device, &blend.view);
+        let decode_source = blend.bind(device, blend.color_view());
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("legacy model return to linear"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: msaa.unwrap_or(scene),
+                view: scene_color,
                 depth_slice: None,
-                resolve_target: msaa.map(|_| scene),
+                resolve_target: msaa.filter(|_| bounded_resolve.is_none()).map(|_| scene),
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
@@ -964,12 +873,14 @@ impl DynamicModelRenderer {
         pass.set_pipeline(&blend.decode);
         pass.set_bind_group(0, &decode_source, &[]);
         pass.draw(0..3, 0..1);
+        drop(pass);
+        resolve_bounds(encoder);
     }
 }
 
-// Preserve per-sample color/depth correspondence across world stage chains.
+// Preserve per-sample color/depth correspondence across legacy stage chains.
 // Resolving before a transfer would mix uncovered samples into subsequent
-// depth-equal/alpha-tested draws, leaving seams along ordinary BSP triangles.
+// depth-equal/alpha-tested draws, leaving seams along geometry edges.
 const TRANSFER_MSAA: &str = r#"
 @group(0) @binding(0) var image: texture_multisampled_2d<f32>;
 @vertex fn vertex(@builtin(vertex_index) i:u32) -> @builtin(position) vec4<f32> {
@@ -986,9 +897,8 @@ const TRANSFER_MSAA: &str = r#"
 }
 "#;
 
-// Scene-alias MSAA resolve: reading the sRGB MSAA view yields linear values,
-// so averaging and writing through the sRGB scene view matches the hardware
-// resolve of every other scene pass.
+// Both the sRGB view and the decoded FP16 target yield linear samples.
+// Average them in linear space, like the hardware scene resolve.
 const SCENE_RESOLVE: &str = r#"
 @group(0) @binding(0) var image: texture_multisampled_2d<f32>;
 @vertex fn vertex(@builtin(vertex_index) i:u32) -> @builtin(position) vec4<f32> {
@@ -1003,26 +913,6 @@ const SCENE_RESOLVE: &str = r#"
         sum = sum + textureLoad(image, pixel, i32(s));
     }
     return sum / f32(count);
-}
-"#;
-
-// Bounded MSAA model transfer: box-resolve the encoded samples (what the
-// hardware resolve would produce), then decode. Written at pixel rate.
-const TRANSFER_RESOLVE_DECODE: &str = r#"
-@group(0) @binding(0) var image: texture_multisampled_2d<f32>;
-@vertex fn vertex(@builtin(vertex_index) i:u32) -> @builtin(position) vec4<f32> {
-    let p = array<vec2<f32>,3>(vec2(-1.0,-1.0),vec2(3.0,-1.0),vec2(-1.0,3.0));
-    return vec4(p[i],0.0,1.0);
-}
-@fragment fn decode_resolve(@builtin(position) p:vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(p.xy);
-    let count = textureNumSamples(image);
-    var sum = vec4<f32>(0.0);
-    for (var s = 0u; s < count; s = s + 1u) {
-        sum = sum + textureLoad(image, pixel, i32(s));
-    }
-    let c = sum / f32(count);
-    return vec4(legacy_effect_decode(c.rgb),c.a);
 }
 "#;
 

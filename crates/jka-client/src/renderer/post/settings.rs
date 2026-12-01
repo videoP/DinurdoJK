@@ -278,13 +278,7 @@ impl Renderer {
         } else {
             0.0
         };
-        let sun = self.active_sun();
-        self.grass_renderer.update_environment(
-            &self.queue,
-            sun,
-            self.weather_wind,
-            self.pbr_enabled,
-        );
+        self.update_grass_environment();
         self.cloud_shadows_enabled = effects.cloud_shadows;
         self.cloud_render_resolution = effects.cloud_render_resolution;
         self.cloud_temporal_enabled = effects.cloud_temporal;

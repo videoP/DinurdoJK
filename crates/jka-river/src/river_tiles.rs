@@ -2370,16 +2370,19 @@ impl Window {
         self.height_offset_cm
     }
 
-    /// Recentre on `eye_cell` (lattice cells) when it leaves the central half.
-    /// Returns true when the window moved; presentation state tied to the old
-    /// placement (foam history, body origin, ambient) must then be rebuilt.
+    /// Recentre on `eye_cell` (lattice cells) once it is more than a tile off
+    /// centre. Returns true when the window moved; presentation state tied to
+    /// the placement (Ninja field shift, body origin, ambient) must follow.
     pub fn follow(&mut self, sim: &SparseSimulation, eye_cell: [i32; 2]) -> bool {
         let tile = sim.lattice().tile() as i32;
         let half = self.cells as i32 / 2;
         let desired = eye_cell.map(|c| (c - half).div_euclid(tile) * tile);
+        // Follow tile by tile, as the ocean clipmap follows its camera: a move
+        // keeps the foam history (shifted) and resamples only new ambient
+        // texels. One tile of hysteresis stops flip-flopping on a tile edge.
         let moved = match self.origin_cell {
             None => true,
-            Some(o) => (0..2).any(|a| (desired[a] - o[a]).abs() >= half / 2),
+            Some(o) => (0..2).any(|a| desired[a] != o[a] && (eye_cell[a] - (o[a] + half)).abs() > tile),
         };
         if moved {
             self.origin_cell = Some(desired);

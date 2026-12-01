@@ -25,6 +25,7 @@ macro_rules! devprintln {
 
 pub mod audio;
 pub mod eal;
+mod echo_eal;
 pub mod eal_native;
 #[cfg(test)]
 mod eal_openal;
@@ -32,8 +33,10 @@ pub mod eal_worker;
 pub mod steam_audio;
 
 mod echo_runtime;
-pub use echo_runtime::GeometryInput as EchoGeometryInput;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod vercidium;
+pub use echo_runtime::{GeometryInput as EchoGeometryInput, VercidiumSolids};
 pub use echo_runtime::Diagnostics as EchoDiagnostics;
-pub use echo_runtime::{EchoDebug, EchoDebugSlot, EchoDebugTap, EchoDebugVoice};
+pub use echo_runtime::{EchoDebug, EchoDebugContribution, EchoDebugPath, EchoDebugSlot, EchoDebugTap, EchoDebugVoice, EchoDebugProbe, EchoDebugRay};
 pub use jka_echofield::geometry::Mover as EchoMover;
 pub use jka_echofield::settings::Settings as EchoSettings;

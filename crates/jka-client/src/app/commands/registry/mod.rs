@@ -393,8 +393,10 @@ pub(crate) fn cvar_definition(name: &str) -> Option<&'static CvarDefinition> {
         .get_or_init(|| {
             let mut by_name = HashMap::new();
             for def in cvar_definitions() {
-                assert!(by_name.insert(def.runtime.entry.name.to_ascii_lowercase(), *def).is_none(),
-                    "duplicate cvar config binding: {}", def.runtime.entry.name);
+                for name in std::iter::once(def.runtime.entry.name).chain(def.runtime.aliases.iter().copied()) {
+                    assert!(by_name.insert(name.to_ascii_lowercase(), *def).is_none(),
+                        "duplicate cvar config binding: {name}");
+                }
             }
             by_name
         })
@@ -706,7 +708,11 @@ mod tests {
                 "{name}"
             );
         }
-        assert_eq!(cvar_registry().archived().count(), 425);
+        assert_eq!(cvar_registry().archived().count(), 426);
+        assert!(cvar_registry().find("cg_remoteSmoothing").is_none());
+        let smooth = cvar_registry().find("cg_smoothClients").unwrap();
+        assert_eq!(smooth.entry.default, "1");
+        assert!(smooth.flags.contains(crate::console::cvars::CvarFlags::ARCHIVE));
         for name in ["cg_debugEvents", "cg_eventWorkers", "cg_asyncAssets"] {
             assert!(!cvar_registry()
                 .find(name)

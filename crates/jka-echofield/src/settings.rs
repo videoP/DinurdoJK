@@ -3,7 +3,10 @@ use crate::{excitation::Kind, procedural::Category};
 /// Live controls for the room solver and the three soundscape layers.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
+    /// Environmental sound generation only.
     pub enhancements: bool,
+    /// Optional acoustic supplements for EAX/Echofield, independently of ambience.
+    pub acoustic_enhancements: bool,
     pub master_volume: f32,
     pub emitters: bool,
     pub emitter_density: f32,
@@ -14,6 +17,7 @@ pub struct Settings {
     pub terrain_range: u32,
     pub terrain_intensity: f32,
     pub reflection_intensity: f32,
+    pub early_reflection_window_ms: u32,
     pub per_source_dr: bool,
     pub diffraction: bool,
     pub doppler: bool,
@@ -22,12 +26,36 @@ pub struct Settings {
     /// Zero selects weather-derived relative humidity.
     pub humidity: f32,
     pub resample_moving_sources: bool,
+    /// Rays cast from each sound (upstream environmentEvaluationRays, 32).
+    pub rays: u32,
+    pub source_bounces: u32,
+    pub listener_bounces: u32,
+    /// Each wall a sound goes through costs at least one upstream block (a
+    /// JKA wall is far thinner than one); false: a metre of solid is one.
+    pub wall_per_crossing: bool,
+    /// dB the part of a sound heard through walls loses per unit of
+    /// occlusion (about one per wall), on top of upstream's muffling.
+    pub wall_loss_db: f32,
+    /// Maximum delayed early-reflection voices per sound (main voice excluded).
+    pub early_reflection_paths: u32,
+    /// Seconds a rerouted direction takes to follow a change (0: at once).
+    pub direction_smoothing: f32,
+    /// Rays from the listener too, so a way round that needs a bounce near
+    /// the listener is found, not left to a sound's ray landing just right.
+    pub bridge: bool,
+    /// Recheck successful bridge routes as the listener moves.
+    pub route_reuse: bool,
+    /// Experimental EAP-guided propagation and shared listener bridge cache.
+    pub probe_reuse: bool,
+    /// A/B: use authored/EAP propagation guidance when EAL data is selected.
+    pub eal_guidance: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             enhancements: true,
+            acoustic_enhancements: true,
             master_volume: 0.5,
             emitters: true,
             emitter_density: 0.75,
@@ -38,6 +66,7 @@ impl Default for Settings {
             terrain_range: 24,
             terrain_intensity: 0.5,
             reflection_intensity: 0.3,
+            early_reflection_window_ms: Self::DEFAULT_EARLY_REFLECTION_MS,
             per_source_dr: false,
             diffraction: true,
             doppler: true,
@@ -45,11 +74,30 @@ impl Default for Settings {
             air_absorption: true,
             humidity: 0.0,
             resample_moving_sources: false,
+            rays: 32,
+            source_bounces: Self::DEFAULT_SOURCE_BOUNCES,
+            listener_bounces: Self::DEFAULT_LISTENER_BOUNCES,
+            wall_per_crossing: true,
+            wall_loss_db: 20.0,
+            early_reflection_paths: 1,
+            direction_smoothing: 0.2,
+            bridge: true,
+            route_reuse: false,
+            probe_reuse: false,
+            eal_guidance: true,
         }
     }
 }
 
 impl Settings {
+    pub const MAX_EARLY_REFLECTION_PATHS: u32 = 8;
+    pub const DEFAULT_EARLY_REFLECTION_MS: u32 = 50;
+    pub const MAX_EARLY_REFLECTION_MS: u32 = 250;
+    pub const DEFAULT_SOURCE_BOUNCES: u32 = 5;
+    pub const MAX_SOURCE_BOUNCES: u32 = 16;
+    pub const DEFAULT_LISTENER_BOUNCES: u32 = 2;
+    pub const MAX_LISTENER_BOUNCES: u32 = 8;
+
     pub fn emitter(&self, category: Category) -> bool {
         self.enhancements
             && self.emitters

@@ -15,7 +15,7 @@ pub(in crate::renderer) enum WorldShaderFamily {
 /// or creates it once; steady-state frames never compile pipelines.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(in crate::renderer) struct WorldShaderVariantKey {
-    /// World shader *input format* (0 WGSL, 1 round-trip validated SPIR-V).
+    /// World shader *input format* (0 WGSL, 1 safe SPIR-V, 2/3 native A/B, 4 safe optimized).
     /// Included in all pipeline identity keys so different inputs never alias.
     pub(in crate::renderer) shader_input_mode: u8,
     /// JK2MV encoded-space legacy LDR lightmap modulation (JKA remains linear).
@@ -451,6 +451,9 @@ impl WorldShaderVariantKey {
         let mut enabled = Vec::new();
         match self.shader_input_mode {
             1 => enabled.push("spv"),
+            2 => enabled.push("spv-native"),
+            3 => enabled.push("spv-native-opt"),
+            4 => enabled.push("spv-opt"),
             _ => {}
         }
         if self.jk2_legacy_color {

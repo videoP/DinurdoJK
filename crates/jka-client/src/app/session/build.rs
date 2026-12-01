@@ -7,12 +7,20 @@ impl App {
         name: &str,
         sound: &crate::cgame::sound_presenter::SoundPresenter,
     ) -> Option<jka_audio::EchoGeometryInput> {
-        let cache = self.prepared_map_cache.as_ref()?;
-        let (token, variant) = cache.map.shader_vfs.as_ref()?;
-        if Self::normalized_bsp_name(&cache.label) != Self::normalized_bsp_name(name)
-            || !sound.matches_echo_vfs(token, *variant, cache.prepare_options.allow_asset_overrides)
-        {
+        let Some(cache) = self.prepared_map_cache.as_ref() else {
+            eprintln!("ACOUSTICS {name}: no prepared map cache; reading the BSP again");
             return None;
+        };
+        let (token, variant) = cache.map.shader_vfs.as_ref()?;
+        if Self::normalized_bsp_name(&cache.label) != Self::normalized_bsp_name(name) {
+            eprintln!("ACOUSTICS {name}: prepared map cache is {}; reading the BSP again", cache.label);
+            return None;
+        }
+        if !sound.matches_echo_vfs(name, token, *variant, cache.prepare_options.allow_asset_overrides) {
+            // The sound VFS reads the BSP itself, but the clip-map solids
+            // are the loaded level's collision world either way.
+            let solids = cache.map.echo_geometry.as_ref().and_then(jka_audio::EchoGeometryInput::solids);
+            return sound.echo_geometry_input(name).map(|input| input.with_solids(solids));
         }
         cache.map.echo_geometry.clone()
     }
@@ -225,7 +233,7 @@ impl App {
                 sound.set_steam_audio_hrtf_interpolation(self.audio.steam_audio_hrtf_interpolation);
                 sound.set_eal_hrtf_enabled(self.audio.eal_hrtf);
                 sound.set_echofield_settings(self.audio.echofield_settings);
-                sound.set_positional_audio(self.audio.positional_audio, self.audio.eal_fallback);
+                sound.set_positional_audio(self.audio.positional_audio, self.audio.eal_fallback, self.audio.acoustic_data_eal, None);
                 sound.set_eal_debug_mode(self.audio.eal_debug_mode);
                 let (effects, voice, separation) = self.effective_audio_mix();
                 sound.set_mix(effects, voice, separation);
@@ -242,7 +250,7 @@ impl App {
                 ); }
                 if let Some(map_name) = session.map_name.as_deref() {
                     let geometry = self.cached_echo_geometry(map_name, &sound);
-                    sound.set_prepared_eal_map(map_name, geometry);
+                    sound.set_prepared_eal_map(map_name, geometry, None);
                 }
                 session.sound_presenter = Some(sound);
             }
@@ -295,7 +303,7 @@ impl App {
         // leaving a local game with an empty EAL state until the next map load.
         if let Some(sound) = session.sound_presenter.as_mut() {
             let geometry = self.cached_echo_geometry(server.map_name(), sound);
-            sound.set_prepared_eal_map(server.map_name(), geometry);
+            sound.set_prepared_eal_map(server.map_name(), geometry, self.map_collision.as_ref());
         }
         session
             .client_game
@@ -330,7 +338,7 @@ impl App {
             session.live_snapshots.pop_front();
         }
         session.snapshots = session.snapshots.saturating_add(1);
-        if matches!(crate::cgame::remote_smoothing::mode(), 1..=4) {
+        if matches!(crate::cgame::remote_smoothing::mode(), 2..=5) {
             session.remote_smoothing.receive(&snapshot, Instant::now());
         }
         session.live_snapshots.push_back(snapshot);
@@ -378,7 +386,7 @@ impl App {
                 sound.set_steam_audio_hrtf_interpolation(self.audio.steam_audio_hrtf_interpolation);
                 sound.set_eal_hrtf_enabled(self.audio.eal_hrtf);
                 sound.set_echofield_settings(self.audio.echofield_settings);
-                sound.set_positional_audio(self.audio.positional_audio, self.audio.eal_fallback);
+                sound.set_positional_audio(self.audio.positional_audio, self.audio.eal_fallback, self.audio.acoustic_data_eal, None);
                 sound.set_eal_debug_mode(self.audio.eal_debug_mode);
                 let (effects, voice, separation) = self.effective_audio_mix();
                 sound.set_mix(effects, voice, separation);
@@ -395,7 +403,7 @@ impl App {
                 );
                 if let Some(map_name) = session.map_name.as_deref() {
                     let geometry = self.cached_echo_geometry(map_name, &sound);
-                    sound.set_prepared_eal_map(map_name, geometry);
+                    sound.set_prepared_eal_map(map_name, geometry, None);
                 }
                 session.sound_presenter = Some(sound);
             }

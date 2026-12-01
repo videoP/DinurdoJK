@@ -70,6 +70,7 @@ impl App {
         self.archive_normal_relighting(&mut settings);
 
         let presentation = config::ClientPresentationSettings {
+            smooth_clients: crate::cgame::remote_smoothing::mode(),
             game_launch_screen: self.game_launch_screen,
             third_person: self.third_person,
             spectator_camera: self.spectator_camera,

@@ -445,9 +445,7 @@ fn cvar_runtime_setters_and_latches_match_baseline() {
         .map(|row| row.split_whitespace().next().unwrap())
         .collect();
     let mut snapshot = String::new();
-    // The frozen runtime baseline includes two removed prediction cvars in its
-    // vector of current values. Reconstruct only their historical entries to
-    // compare the remaining cvar behavior without rebaselining every hash.
+    // Preserve the historical values of removed cvars in the frozen runtime vector.
     let mut old_predict_backend = -1i32;
     let mut old_snap_mode = -1i32;
     for name in &names {
@@ -457,6 +455,9 @@ fn cvar_runtime_setters_and_latches_match_baseline() {
         }
         if *name == "cg_snapmode" {
             for value in INPUTS { old_snap_mode = jka_protocol::commands::atoi(value.as_bytes()).clamp(-1, 4); }
+            continue;
+        }
+        if *name == "r_detailtexture" {
             continue;
         }
         snapshot.push_str(name);
@@ -475,6 +476,7 @@ fn cvar_runtime_setters_and_latches_match_baseline() {
                 .map(|name| match *name {
                     "cg_predictbackend" => Some(old_predict_backend.to_string()),
                     "cg_snapmode" => Some(old_snap_mode.to_string()),
+                    "r_detailtexture" => Some("auto".to_owned()),
                     _ => app.console_cvar_value(name),
                 })
                 .collect();

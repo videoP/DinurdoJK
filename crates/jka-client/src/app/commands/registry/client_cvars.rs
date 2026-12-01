@@ -2849,6 +2849,55 @@ app_cvars! {
         ]
     }
 
+    APP_M_PITCH_VEH {
+        runtime: CvarDef::new(
+                "m_pitchVeh",
+                "",
+                "float",
+                "Vertical mouse scale while flying a fighter with bg_fighterAltControl (replaces m_pitch).",
+                CvarType::String,
+                CvarFlags::ARCHIVE,
+                LatchScope::None,
+                |app| CvarValue::String(App::cvar_get_m_pitch_veh(app)),
+                |app, value| App::cvar_set_m_pitch_veh(app, APP_M_PITCH_VEH.entry.name, &value.to_string()),
+            )
+            .with_text_setter(App::cvar_set_m_pitch_veh, None),
+        config: CvarBinding {
+                load_presentation: Some(|settings, _name, value| {
+                    let finite = || {
+                        value
+                            .parse::<f32>()
+                            .ok()
+                            .filter(|number| number.is_finite())
+                    };
+                    settings.mouse.pitch_veh = finite().unwrap_or(settings.mouse.pitch_veh)
+                }),
+                archive: Some((361, |state| {
+                    let presentation = state.presentation;
+                    format!("{:.6}", presentation.mouse.pitch_veh)
+                })),
+                ..CvarBinding::NONE
+            },
+        implementations: [
+            impl App {
+                fn cvar_get_m_pitch_veh(&self) -> String {
+                    format!("{:.6}", self.mouse_input.pitch_veh)
+                }
+                fn cvar_set_m_pitch_veh(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    {
+                        self.mouse_input.pitch_veh = Self::parse_cvar_finite(name, value)?;
+                        if let Some(player) = &mut self.local_server {
+                            player.set_mouse_input_settings(self.mouse_input);
+                        }
+                        self.mark_config_dirty();
+                        self.publish_ui();
+                    }
+                    Ok(())
+                }
+            }
+        ]
+    }
+
     APP_M_YAW {
         runtime: CvarDef::new(
                 "m_yaw",

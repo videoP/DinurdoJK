@@ -532,7 +532,7 @@ impl App {
             );
             let disabled = match id {
                 HudElementId::MovementKeys => self.movement_keys_hud.mode == 0,
-                HudElementId::Fps => self.video.draw_fps == 0,
+                HudElementId::Fps => crate::performance::overlay::corner(self.video.draw_fps) == 0,
                 HudElementId::KillFeed => !self.killfeed_settings.enabled,
                 _ => false,
             };

@@ -342,7 +342,7 @@ pub struct Appearance {
     pub blend_color: [f32; 4],
 }
 
-fn texture_mean(texture: &TextureData) -> [f32; 4] {
+pub(crate) fn texture_mean(texture: &TextureData) -> [f32; 4] {
     let mut offset = 0;
     let mut width = texture.width.max(1);
     let mut height = texture.height.max(1);

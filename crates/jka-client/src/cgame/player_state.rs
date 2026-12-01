@@ -22,6 +22,50 @@ pub(crate) fn interpolate_player_state_at(
     )
 }
 
+/// CG_Piloting + CG_InterpolateVehiclePlayerState. The separate vps is
+/// meaningful only for the vehicle owned by this snapshot's POV player.
+/// Do not use a passenger's vps, a different vehicle, or an absent packet entity.
+fn piloted_vehicle_state<'a>(snapshot: &'a Snapshot, entity: &jka_protocol::gamestate::EntityState) -> Option<&'a PlayerState> {
+    let number = snapshot.player_state.field_i32("m_iVehicleNum")?;
+    let client = snapshot.player_state.field_i32("clientNum")?;
+    if number <= 0 || number != i32::from(entity.number)
+        || entity.field_i32("owner") != Some(client)
+        || entity.field_i32("eType") != Some(super::ET_NPC)
+        || entity.field_i32("NPC_class") != Some(super::CLASS_VEHICLE)
+    {
+        return None;
+    }
+    snapshot.vehicle_player_state.as_ref().filter(|vps| vps.field_i32("clientNum") == Some(number))
+}
+
+pub(super) fn interpolate_piloted_vehicle_at(
+    current: &Snapshot,
+    next: Option<&Snapshot>,
+    entity: &jka_protocol::gamestate::EntityState,
+    presentation_time_ms: f64,
+) -> Option<PlayerState> {
+    let vps = piloted_vehicle_state(current, entity)?;
+    let next = next.filter(|next| {
+        next.server_time > current.server_time && !super::snapshot_discontinuity(current, next)
+    });
+    let pair = next.and_then(|next| {
+        let next_entity = next.entities.iter().find(|candidate| candidate.number == entity.number)?;
+        let next_vps = piloted_vehicle_state(next, next_entity)?;
+        // Vehicle teleport or reassignment must not blend two distinct poses.
+        if ((entity.field_i32("eFlags")? ^ next_entity.field_i32("eFlags")?) & super::EF_TELEPORT_BIT) != 0
+            || ((vps.field_i32("eFlags")? ^ next_vps.field_i32("eFlags")?) & super::EF_TELEPORT_BIT) != 0
+        {
+            return None;
+        }
+        let fraction = ((presentation_time_ms - f64::from(current.server_time))
+            / f64::from(next.server_time - current.server_time)) as f32;
+        Some((next_vps, fraction))
+    });
+    // The upstream routine interpolates the same bobCycle/origin/velocity/
+    // viewangles fields as the rider. No separate trajectory extrapolator.
+    Some(interpolate_player_state(vps, pair.map(|(ps, _)| ps), pair.map_or(0.0, |(_, f)| f)))
+}
+
 /// TaystJK's third-person camera clock while following another player:
 /// `predictedPlayerState.commandTime + predictedTimeFrac`, where
 /// CG_InterpolatePlayerState sets the fraction to `f * (next.commandTime -

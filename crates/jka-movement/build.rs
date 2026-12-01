@@ -31,6 +31,13 @@ fn main() {
         "codemp/game/bg_saber.c",
         "codemp/game/bg_misc.c",
         "codemp/game/bg_weapons.c",
+        // TaystJK cgame vehicle prediction: vehicle extensions and the four
+        // vehicle types, compiled as _CGAME like the cgame module links them.
+        "codemp/game/bg_vehicleLoad.c",
+        "codemp/game/AnimalNPC.c",
+        "codemp/game/FighterNPC.c",
+        "codemp/game/SpeederNPC.c",
+        "codemp/game/WalkerNPC.c",
         // jaPRO sailing (local fork): analytic ocean the swimmer Pmove reads.
         "codemp/game/bg_sailing.c",
         "codemp/game/bg_weather.c",

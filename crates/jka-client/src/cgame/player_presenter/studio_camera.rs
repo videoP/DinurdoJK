@@ -23,7 +23,7 @@ mod tests {
         if let Some(path)=std::env::var_os("DJK_EMOTE_TEST_BASE") {
             let deadline=std::time::Instant::now()+std::time::Duration::from_secs(30);
             let catalog=loop {
-                if let Ok(catalog)=crate::emotes::catalog(std::path::Path::new(&path)) {break catalog;}
+                if let Ok(catalog)=crate::emotes::catalog(std::path::Path::new(&path),None) {break catalog;}
                 assert!(std::time::Instant::now()<deadline,"emote catalog timeout");
                 std::thread::sleep(std::time::Duration::from_millis(10));
             };

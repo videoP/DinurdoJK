@@ -6,6 +6,8 @@
 //! Important: the EAGLE BSP is *not* the Quake 3 map BSP. Its split-plane
 //! tolerance is -1.0 JKA world unit, following EalMan's observed EaxMan rule.
 
+pub(crate) mod authored;
+
 const MAX_EAL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ITEMS: usize = 65_536;
 const MAX_NODES: usize = 1_000_000;
@@ -39,6 +41,13 @@ pub struct EalDiffractionBox {
     pub zone: i32,
     pub mins: [f32; 3],
     pub maxs: [f32; 3],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct EalAperture {
+    pub preset: i32,
+    pub a: [f32; 3],
+    pub b: [f32; 3],
 }
 
 /// One face of a cell of the .eal tree, in JKA coordinates: a convex polygon
@@ -105,6 +114,8 @@ pub struct EalMap {
     obstacles: Vec<EalObstruction>,
     default_obstacle: EalObstruction,
     pub diffraction_boxes: Vec<EalDiffractionBox>,
+    /// Paired authored ApertureNa/b instances, JKA coordinates.
+    pub apertures: Vec<EalAperture>,
 }
 
 /// A zone result is a reference to the actual EAX preset, not an approximation
@@ -258,7 +269,7 @@ fn parse_presets(payload: &[u8], count: usize, stride: usize) -> Result<Vec<Vec<
         .collect())
 }
 
-type Geometry = (Vec<i32>, Vec<Split>, Vec<Zone>, u32, Vec<i32>, Vec<EalDiffractionBox>);
+type Geometry = (Vec<i32>, Vec<Split>, Vec<Zone>, u32, Vec<i32>, Vec<EalDiffractionBox>, Vec<(usize, [f32; 3])>);
 fn parse_geometry(payload: &[u8]) -> Result<Geometry, String> {
     if payload.len() < 24 {
         return Err("short EAL gema".into());
@@ -282,7 +293,13 @@ fn parse_geometry(payload: &[u8]) -> Result<Geometry, String> {
     };
     // Source IDs, source XYZ, environment IDs, diffraction index array,
     // obstacle matrix, inner BSP, outer BSP, diffraction boxes.
-    take(sources.checked_mul(16).ok_or("EAL sources size overflow")?)?;
+    let source_ids = take(sources.checked_mul(4).ok_or("EAL source IDs overflow")?)?;
+    let source_xyz = take(sources.checked_mul(12).ok_or("EAL source positions overflow")?)?;
+    let instances = (0..sources).filter_map(|i| {
+        let at = source_xyz + i * 12;
+        Some((number(payload, source_ids + i * 4).ok()? as usize,
+            [scalar(payload, at).ok()?, scalar(payload, at + 8).ok()?, scalar(payload, at + 4).ok()?]))
+    }).collect::<Vec<_>>();
     let ids_start = take(envs.checked_mul(4).ok_or("EAL IDs size overflow")?)?;
     let mapped_ids = (0..envs)
         .map(|i| signed(payload, ids_start + i * 4))
@@ -388,7 +405,7 @@ fn parse_geometry(payload: &[u8]) -> Result<Geometry, String> {
         pending.push((nodes[index].back, false, depth + 1));
         pending.push((nodes[index].front, false, depth + 1));
     }
-    Ok((mapped_ids, nodes, zones, start, matrix, diffraction_boxes))
+    Ok((mapped_ids, nodes, zones, start, matrix, diffraction_boxes, instances))
 }
 
 /// The polygon of plane `i` (keep `n . p >= d`) inside every other half
@@ -471,6 +488,7 @@ impl EalMap {
         let mut names = None;
         let mut presets = None;
         let mut geometry_sets = Vec::new();
+        let mut source_names = Vec::new();
         let mut geometry = None;
         let mut obstacles = Vec::new();
         let mut default_obstacle = EalObstruction::default();
@@ -496,6 +514,20 @@ impl EalMap {
                                     .chunks_exact(16)
                                     .map(EalObstruction::decode)
                                     .collect::<Result<Vec<_>, _>>()?;
+                            }
+                            _ => (),
+                        }
+                        Ok(())
+                    })?;
+                }
+                b"LIST" if payload.len() >= 4 && &payload[..4] == b"srcp" => {
+                    let mut count = None;
+                    chunks(&payload[4..], |tag, content| {
+                        match tag {
+                            b"num " => count = Some(limit_count(number(content, 0)? as usize, MAX_ITEMS)?),
+                            b"nams" => {
+                                // Optional guidance: malformed tags must not disable EAL.
+                                if let Some(n) = count { source_names = parse_names(content, n).unwrap_or_default(); }
                             }
                             _ => (),
                         }
@@ -569,7 +601,7 @@ impl EalMap {
             .zip(environment_words.drain(..))
             .map(|(name, eax_words)| EalPreset { name, eax_words })
             .collect();
-        let (mapped_ids, nodes, zones, start, matrix, diffraction_boxes) = geometry.ok_or("EAL missing geometry")?;
+        let (mapped_ids, nodes, zones, start, matrix, diffraction_boxes, instances) = geometry.ok_or("EAL missing geometry")?;
         if mapped_ids
             .iter()
             .any(|&id| id < -1 || (id >= 0 && id as usize >= environments.len()))
@@ -585,7 +617,7 @@ impl EalMap {
         if geometry_sets.len() != 1 {
             return Err("EAL requires exactly one geometry set (same limitation as EalMan)".into());
         }
-        Ok(Self {
+        let mut map = Self {
             raw: std::sync::Arc::from(data),
             version,
             default: EalPreset {
@@ -602,7 +634,25 @@ impl EalMap {
             obstacles,
             default_obstacle,
             diffraction_boxes,
-        })
+            apertures: Vec::new(),
+        };
+        // Match EalMan's ApertureNa/b convention, pairing by preset and instance order.
+        for i in 0..64 {
+            let mut ends = [std::collections::BTreeMap::<i32, Vec<[f32; 3]>>::new(), std::collections::BTreeMap::new()];
+            let names = [format!("Aperture{i}a"), format!("Aperture{i}b")];
+            let ids = names.each_ref().map(|name| source_names.iter().position(|s| s.eq_ignore_ascii_case(name)));
+            let [Some(a), Some(b)] = ids else { continue };
+            for &(id, p) in &instances {
+                let side = if id == a { 0 } else if id == b { 1 } else { continue };
+                if let Some(env) = map.environment_at_jka(p) { ends[side].entry(env.id).or_default().push(p); }
+            }
+            for (&preset, aa) in &ends[0] {
+                if let Some(bb) = ends[1].get(&preset) {
+                    map.apertures.extend(aa.iter().zip(bb).map(|(&a, &b)| EalAperture { preset, a, b }));
+                }
+            }
+        }
+        Ok(map)
     }
 
     pub fn raw_data(&self) -> &[u8] { &self.raw }
@@ -679,10 +729,12 @@ impl EalMap {
     ) -> Option<EalSourceAcoustics> {
         let a = self.environment_at(listener)?;
         let b = self.environment_at(source)?;
-        let source_zone = self.zones.get(b.zone_index)?.environment_index.max(-1);
-        let listener_zone = self.zones.get(a.zone_index)?.environment_index.max(-1);
+        self.obstruction_between(a.environment, b.environment)
+    }
+
+    fn obstruction_between(&self, listener_zone: i32, source_zone: i32) -> Option<EalSourceAcoustics> {
         let n = self.mapped_ids.len() + 1;
-        let idx = (listener_zone + 1) as usize * n + (source_zone + 1) as usize;
+        let idx = (listener_zone.max(-1) + 1) as usize * n + (source_zone.max(-1) + 1) as usize;
         let obstacle_index = *self.matrix.get(idx)?;
         let obstruction = match obstacle_index {
             -2 => EalObstruction::default(),

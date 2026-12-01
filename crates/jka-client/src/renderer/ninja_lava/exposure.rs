@@ -109,6 +109,42 @@ pub(in crate::renderer) struct LavaExposure {
 }
 
 impl LavaExposure {
+    /// Haze uses the steam ceiling grid, intersected with the actual lava
+    /// triangles. Steam's padded box alone also covers non-lava holes/land.
+    /// Conservative cell coverage preserves narrow pools; built only when the
+    /// haze GPU mask is created, not per frame. The steam mask is unchanged.
+    pub(in crate::renderer) fn haze_cells(&self, faces: &[LavaFace]) -> Vec<f32> {
+        use jka_assets::bsp::bathymetry::triangle_intersects_rect;
+        let mut cells = vec![SOLID; self.cells.len()];
+        for body in &self.bodies {
+            let grid = body.grid;
+            if body.max_ceiling <= 0.0 { continue; }
+            let cell_index = |p: f32, axis: usize| {
+                (((p - grid.origin[axis]) / grid.cell).floor() as i32)
+                    .clamp(0, grid.dims[axis] as i32 - 1) as u32
+            };
+            for &face in &body.faces {
+                for tri in &faces[face].triangles {
+                    let t = tri.map(|p| [p[0], p[2]]);
+                    let lo = [0, 1].map(|a| cell_index(t.iter().map(|p| p[a]).fold(f32::INFINITY, f32::min), a));
+                    let hi = [0, 1].map(|a| cell_index(t.iter().map(|p| p[a]).fold(f32::NEG_INFINITY, f32::max), a));
+                    for z in lo[1]..=hi[1] {
+                        for x in lo[0]..=hi[0] {
+                            let index = (grid.offset + z * grid.dims[0] + x) as usize;
+                            if self.cells[index] <= 0.0 || cells[index] > 0.0 { continue; }
+                            let min = [grid.origin[0] + x as f32 * grid.cell, grid.origin[1] + z as f32 * grid.cell];
+                            let max = min.map(|p| p + grid.cell);
+                            if triangle_intersects_rect(t, min, max) {
+                                cells[index] = self.cells[index];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cells
+    }
+
     /// Strict open test for spawners (the steam's rule): every cell within `radius` of
     /// (x, z) keeps steam (no `SOLID` or `CAPPED` cell) with at least `clearance` of air.
     /// Off the grid is not open.

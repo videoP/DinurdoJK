@@ -478,7 +478,7 @@ impl App {
         };
         self.restore_demo_transients(elapsed, now);
         self.third_person_camera = ThirdPersonCameraState::default();
-        self.apply_demo_view(sample);
+        let _ = self.apply_demo_view(sample);
         self.previous_tick = now;
         Ok(())
     }
@@ -615,7 +615,7 @@ impl App {
                 .round() as i32;
             self.restore_demo_transients(elapsed, now);
             self.third_person_camera = ThirdPersonCameraState::default();
-            self.apply_demo_view(sample);
+            let _ = self.apply_demo_view(sample);
             self.previous_tick = now;
             self.publish_transient_ui();
         } else if let Some(Err(error)) = result {

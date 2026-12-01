@@ -16,7 +16,7 @@ mod report;
 pub use cache::fingerprint;
 pub use promotion::{
     build_water_footprints, cluster_water_faces, WaterCluster, WaterFace, WaterFootprint,
-    WaterFootprintTile, WaterTriangle,
+    WaterFootprintTile, WaterTriangle, triangle_intersects_rect,
 };
 
 #[cfg(test)]

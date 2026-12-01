@@ -21,6 +21,7 @@ struct GrassGlobals {
     sss_color: vec4<f32>,
     params: vec4<f32>,
     weather_wind: vec4<f32>,
+    relight: vec4<f32>,
     // Self-applied Legacy fog: linear RGB, depthForOpaque.
     legacy_fog_color_depth: vec4<f32>,
     // x: 0 off, 1 authored global EXP2, 2 manual; y: self-fog scale;
@@ -537,7 +538,14 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let baked_luma = dot(baked, vec3<f32>(0.2126, 0.7152, 0.0722));
     let baked_tint = select(vec3<f32>(1.0), baked / max(baked_luma, 0.06), baked_luma > 0.01);
     let ambient_strength = mix(0.08, 0.52, clamp(baked_luma, 0.0, 1.0));
-    let ambient = baked_tint * ambient_strength;
+    var ambient = baked_tint * ambient_strength;
+    if grass.relight.x > 0.5 {
+        // A relit black root must remain black; do not resurrect the legacy floor.
+        ambient = baked * 0.52;
+    }
+    if grass.relight.x > 2.5 {
+        ambient = vec3<f32>(grass.relight.y);
+    }
 
     var lit = albedo * (ambient + direct) + edge_transmission;
     if (wetness > 0.001) {

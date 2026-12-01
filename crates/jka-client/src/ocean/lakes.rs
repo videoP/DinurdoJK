@@ -553,7 +553,7 @@ impl OceanGpu {
             None
         };
         let ninja_views = ninja.as_ref().map(|n| (n.0.clone(), n.1.clone()));
-        let ninja_bind = ninja.as_ref().map(|n| (&n.0, &n.1, &n.2, n.3));
+        let ninja_bind = ninja.as_ref().map(|n| (&n.0, &n.1, &n.2, n.3, &n.4));
         let faces = sky_faces.map(|f| f.map(Clone::clone));
         if r.faces != faces {
             if let Some(faces) = sky_faces {
@@ -876,6 +876,7 @@ impl OceanGpu {
             if let Some(sky) = extension {
                 boundary.counts[1] = sky.count as u32;
                 boundary.sky = sky.segments;
+                boundary.shelf = sky.shelf;
             } else if let Some(pvs) = pvs[index] {
                 boundary.counts[2] = 1;
                 for (to, from) in boundary.pvs.iter_mut().zip(pvs.chunks_exact(4)) {

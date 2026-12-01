@@ -99,6 +99,7 @@ pub use prepare::prepare_with_seed;
 pub use prepare::{
     prepare, prepare_steam_audio_scene, prepare_with_jobs_options, prepare_with_options,
 };
+pub(crate) use prepare::vercidium_solid_mesh;
 #[cfg(test)]
 use reflections::planar_batch_plane;
 use reflections::{
@@ -348,6 +349,9 @@ pub struct DrawBatch {
     /// First prepared stage of an authored surface. Competitive mode keeps this
     /// stage and omits siblings without altering the saved prepared material.
     pub competitive_primary_stage: bool,
+    /// Shitter-prepared world only (`MapPrepareOptions::shitter_world`): 1 for
+    /// the orange wall material, 2 for the gray walkable one, 0 for authored.
+    pub shitter_grid: u8,
     /// Exact BSP shader-table index that produced this draw. Kept only as
     /// developer/debug metadata so the surface inspector never has to infer a
     /// material from the stage texture name.
@@ -1053,7 +1057,12 @@ pub struct MapPrepareOptions {
     /// With `steam_audio`: skip it on a level that has an authored `.eal`
     /// (`s_positionalAudio 1` with `s_ealFallback 2`).
     pub steam_audio_unless_eal: bool,
+    /// Request a separate Steam Audio bake with authored EAL probe guidance.
+    pub steam_audio_eal_probes: bool,
     pub echo_acoustics: bool,
+    /// Vercidium 3D: also export the clip map's solid brushes as closed
+    /// shells for depth-based wall transmission.
+    pub vercidium_solids: bool,
     /// Apply the built-in main-menu presentation edits (see `scene::menu_look`):
     /// prepare-time material substitution and synthesized water. Only the
     /// frontend background sets this; gameplay loads of the same map stay stock.
@@ -1062,6 +1071,11 @@ pub struct MapPrepareOptions {
     /// menu itself sets this; `menudevmap` leaves it off so the props can be
     /// loaded as editable Map Mods placements instead.
     pub menu_props: bool,
+    /// Shitter (`r_collisionWorld 1`): group every ordinary face under one of
+    /// two stand-in materials, gray when any of its triangles is walkable and
+    /// orange otherwise, as if the map had been authored with only those two.
+    /// The normal FULL/AUTO grouping then yields about two draws per plan.
+    pub shitter_world: bool,
 }
 
 impl Default for MapPrepareOptions {
@@ -1089,9 +1103,12 @@ impl Default for MapPrepareOptions {
             allow_asset_overrides: true,
             steam_audio: false,
             steam_audio_unless_eal: false,
+            steam_audio_eal_probes: false,
             echo_acoustics: false,
+            vercidium_solids: false,
             menu_look: false,
             menu_props: false,
+            shitter_world: false,
         }
     }
 }
@@ -1532,6 +1549,10 @@ pub struct WeatherOcclusionBrush {
     pub mins_xy: [f32; 2],
     pub maxs_xy: [f32; 2],
     pub sides: Vec<WeatherOcclusionSide>,
+    /// A downward-facing side is drawn, so the brush is seen as cover from
+    /// below. False for an all-caulk underside: RaceArena's upper-arena floor
+    /// still stops rain, but the lake 8000 units under it sees open sky.
+    pub drawn_underside: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1561,8 +1582,8 @@ pub struct WeatherOcclusionSource {
 pub struct GrassInstance {
     // Keep only values consumed by the GodotGrass renderer. Stable LOD ordering is
     // derived from position and sorted once during map preparation, so there is no
-    // per-blade seed field and renderer upload can copy these records directly.
-    // Ground tint reuses those four bytes and keeps the compact layout at 24 bytes.
+    // per-blade seed field. The renderer packs the first six words into its
+    // unchanged 24-byte GPU draw record; the worker retains the lightmap reference.
     // The low 8 mantissa bits of this positive finite height carry a compact local
     // BSP fog slot. Clearing them changes height by < 0.004%, while avoiding any
     // stride/bandwidth increase for maps with local brush fog.
@@ -1570,6 +1591,9 @@ pub struct GrassInstance {
     pub height: f32,
     pub baked_light_rgba: [u8; 4],
     pub ground_tint_rgba: [u8; 4],
+    /// Resolved GPU lightmap page (u32::MAX = vertex-lit/unmapped).
+    pub relight_page: u32,
+    pub relight_uv: [f32; 2],
 }
 
 #[derive(Debug, Clone)]
@@ -1612,6 +1636,7 @@ pub struct LegacyDlightSurface {
 
 #[derive(Clone)]
 pub struct PreparedSteamAudioScene {
+    pub eal_probes: bool,
     pub acoustic_mesh: Arc<jka_assets::bsp::AcousticMesh>,
     pub bake: Option<Arc<crate::steam_audio::SteamAudioBakeData>>,
     pub bake_request: Option<crate::steam_audio::SteamAudioBakeRequest>,

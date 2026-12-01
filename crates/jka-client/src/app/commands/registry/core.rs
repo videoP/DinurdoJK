@@ -45,7 +45,7 @@ commands! {
             [_, "stop"] => { self.stop_game_emote(); self.console_status = "Emote stopped".into(); }
             [_, "refresh"] => { self.stop_game_emote(); crate::emotes::refresh_catalog(); self.console_status = "Emote catalog refreshed".into(); }
             [_] | [_, "list"] => {
-                match crate::emotes::catalog(&self.base) {
+                match crate::emotes::catalog(&self.base, self.game.as_deref()) {
                     Ok(emotes) => {
                         let mut rows = std::collections::BTreeMap::new();
                         for e in emotes.iter().flat_map(|e| std::iter::once(e).chain(&e.variants)) {
@@ -61,7 +61,7 @@ commands! {
             [_, id] => {
                 if self.game_session.is_none() { self.console_status = "Load a game first, or preview in Profile > Emotes".into(); }
                 else {
-                    match crate::emotes::catalog(&self.base) {
+                    match crate::emotes::catalog(&self.base, self.game.as_deref()) {
                         Ok(emotes) => match id.parse::<u16>().ok().and_then(|number| crate::emotes::network::resolve(&emotes, number)).or_else(|| emotes.iter().find_map(|e| {
                             if e.id.eq_ignore_ascii_case(id) || e.catalog_aliases.iter().any(|alias|alias.eq_ignore_ascii_case(id)) {Some(e.clone())}
                             else {e.variants.iter().find(|v|v.id.eq_ignore_ascii_case(id)).cloned()}
@@ -129,8 +129,34 @@ commands! {
         CommandResult::Handled
     }
 
-    cmd_steam_audio_test ["s_steamAudioTest", ] ("s_steamAudioTest <file> [aim|here] [volume] [once] | clear", "Spawn a looping test sound (game asset path or any wav/mp3/ogg/flac on disk; quote paths with spaces) at the wall under the crosshair (aim, default) or at the eye (here), to hear and inspect it with s_positionalAudioDebug. `clear` removes them.", CommandScope::Always) |self, command| {
+    cmd_steam_audio_test ["spawnspeaker", ] ("spawnspeaker <file|impulse> [aim|here] [volume] [once] | clear", "Spawn a looping test sound (game asset path or any wav/mp3/ogg/flac on disk; quote paths with spaces; impulse generates a broadband one-shot) at the wall under the crosshair (aim, default) or at the eye (here), to hear and inspect it with s_positionalAudioDebug. `clear` removes them.", CommandScope::Always) |self, command| {
         self.steam_audio_test_command(command);
+        CommandResult::Handled
+    }
+
+    cmd_vercidium_status ["vercidium_status", ] ("vercidium_status", "Print Vercidium 3D's latest simulation: rays, listener state, wall materials, and each sound's filter as the SDK returns it. Needs s_positionalAudioDebug on.", CommandScope::Always) |self, command| {
+        let _ = command;
+        self.vercidium_status_command();
+        CommandResult::Handled
+    }
+
+    cmd_vercidium_viewer ["vercidium_viewer", ] ("vercidium_viewer <0|1>", "Open or close the Vercidium SDK's separate window for the current acoustic mesh and simulation rays. Requires the local Windows x64 dev SDK.", CommandScope::Always) |self, command| {
+        let mut args = command.split_whitespace().skip(1);
+        let enabled = match (args.next(), args.next()) {
+            (Some("1"), None) => true,
+            (Some("0"), None) => false,
+            _ => {
+                self.push_console_line("^3usage:^7 vercidium_viewer <0|1>".to_owned());
+                return CommandResult::Handled;
+            }
+        };
+        let result = self.game_session.as_mut().and_then(|session| session.sound_presenter.as_mut())
+            .ok_or_else(|| "load a BSP map with s_positionalAudio 4 first".to_owned())
+            .and_then(|sound| sound.set_vercidium_viewer(enabled));
+        match result {
+            Ok(()) => self.push_console_line(format!("^2Vercidium:^7 rebuilding acoustics {} the SDK viewer", if enabled { "with" } else { "without" })),
+            Err(error) => self.push_console_error(format!("^1vercidium_viewer:^7 {error}")),
+        }
         CommandResult::Handled
     }
 
@@ -140,7 +166,7 @@ commands! {
         CommandResult::Handled
     }
 
-    cmd_capture_mix ["s_captureMix", ] ("s_captureMix <seconds>", "Record the final game mix (every sound, loop, music and Steam Audio, as the device gets it) to DinurdoJK/captures/mix-<time>.wav (a new file each time) as 16-bit stereo, to measure crackle, clipping and dropouts.", CommandScope::Always) |self, command| {
+    cmd_capture_mix ["s_captureMix", ] ("s_captureMix <seconds> [float]", "Record stereo mix to DinurdoJK/captures/mix-<stem>-<time>.wav; optional float preserves pre-transfer PCM without clipping or normalization.", CommandScope::Always) |self, command| {
         self.capture_mix_command(command);
         CommandResult::Handled
     }
@@ -384,6 +410,35 @@ commands! {
         }
         if self.fs_roots != effective {
             self.push_console_line("^3FS:^7 pending path changes; restart to apply");
+        }
+        CommandResult::Handled
+    }
+
+    // TaystJK codemp/qcommon/files.cpp: FS_Dir_f / FS_ListFiles.
+    cmd_dir ["dir", ] ("dir <directory> [extension]", "List files in a directory of the active virtual filesystem (PK3s and loose files).", CommandScope::Always) |self, command| {
+        let args = jka_protocol::commands::tokenize(command.as_bytes());
+        let (directory, extension) = match args.as_slice() {
+            [_, directory] => (directory.as_slice(), &[][..]),
+            [_, directory, extension] => (directory.as_slice(), extension.as_slice()),
+            _ => {
+                self.push_console_line("usage: dir <directory> [extension]");
+                return CommandResult::Handled;
+            }
+        };
+        let (Ok(directory), Ok(extension)) = (std::str::from_utf8(directory), std::str::from_utf8(extension)) else {
+            self.push_console_error("dir: invalid UTF-8 path or extension".to_owned());
+            return CommandResult::Handled;
+        };
+        match jka_assets::pk3::AssetSearchPath::open_game(&self.base, self.game.as_deref())
+            .and_then(|assets| assets.list_directory(directory, extension)) {
+            Ok(files) => {
+                self.push_console_line(format!("Directory of {directory} {extension}"));
+                self.push_console_line("---------------");
+                for file in files {
+                    self.push_console_line(file);
+                }
+            }
+            Err(error) => self.push_console_error(format!("^1dir:^7 {error}")),
         }
         CommandResult::Handled
     }

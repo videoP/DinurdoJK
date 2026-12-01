@@ -384,22 +384,7 @@ impl App {
                         self.render_command(crate::renderer::RenderCommand::SetAssetPreviewBackground(image.map(|image|([image.size[0] as u32,image.size[1] as u32],image.rgba))));
                     }
                 }
-                CatalogPayload::ProfileIcon { key, image } => {
-                    self.ui_catalog.icons_inflight.remove(&key);
-                    match image {
-                        Some(image) => {
-                            let texture = ctx.load_texture(
-                                format!("profile-model-icon:{key}"),
-                                egui::ColorImage::from_rgba_unmultiplied(image.size, &image.rgba),
-                                egui::TextureOptions::LINEAR,
-                            );
-                            self.profile_model_icon_textures.insert(key, texture);
-                        }
-                        None => {
-                            self.ui_catalog.icons_missing.insert(key);
-                        }
-                    }
-                }
+                CatalogPayload::ProfileIcon { key, image } => self.install_profile_thumb(key, image),
                 CatalogPayload::ShaderNames(names) => self.install_remap_shader_names(names),
                 CatalogPayload::ModelThumbnail { qpath, image } => {
                     self.model_placement.thumbnails_pending.remove(&qpath);

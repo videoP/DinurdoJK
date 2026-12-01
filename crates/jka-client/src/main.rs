@@ -97,6 +97,8 @@ mod pipeline_cache;
 mod pipeline_jobs;
 mod renderer;
 mod runtime;
+mod presentmon;
+mod performance;
 mod scene;
 mod streamer;
 mod speedometer;

@@ -118,6 +118,16 @@ fn source_water_fog_mix(t: f32) -> vec3<f32> {
     return vec3<f32>(1.0) - exp2(-4.321928 * max(t, 0.0) * rate);
 }
 
+// Sky-extended water with nothing behind it but the skybox (outside the
+// authored pool, or inside it over an undrawn caulk floor strip by the sky
+// wall) would read as open, fully fogged water and leave a hard dark seam
+// against the shallow bed. Continue the border's bed instead: colour and
+// depth estimated once at map load (`jka_boundary.shelf`, see ocean/
+// sky_extend.rs `estimate_shelf`). 1 where this fragment takes it.
+fn source_water_open_shelf(open: bool) -> f32 {
+    return select(0.0, 1.0, open && jka_boundary.shelf.w > 0.0);
+}
+
 fn source_water_reflection(world: vec3<f32>, up: vec3<f32>, offset: vec2<f32>,
         fallback: vec3<f32>) -> vec3<f32> {
     // Planar: Source adds the normal offset directly to the projected UV.
@@ -171,7 +181,8 @@ fn jka_source_water_fragment(input: VertexOut) -> @location(0) vec4<f32> {
     let below = camera.position.y < input.world.y;
     let source_beneath = lake.underwater.x > 1.5 && below;
     // Fluid Ninja lake wake (player-following window): normal tilt + foam.
-    let ninja = jka_lake_ninja_wake(input.world.xz);
+    var ninja = jka_lake_ninja_wake(input.world.xz);
+    ninja.z = max(ninja.z, jka_lake_host_foam(input.world.xz));
     // Caustics LOD: surface position derivatives, taken before any branch.
     let caustic_gx = dpdx(input.world.xz);
     let caustic_gy = dpdy(input.world.xz);
@@ -188,8 +199,14 @@ fn jka_source_water_fragment(input: VertexOut) -> @location(0) vec4<f32> {
     let size = vec2<i32>(textureDimensions(scene_depth));
     let pixel = clamp(vec2<i32>(input.clip.xy), vec2<i32>(0), size - 1);
     let behind = behind_at(pixel, input.world, input.depth.x);
-    let fog_unwarped = select(
-        saturate(max(behind.in_front, 0.0) / max(lake.transmission.w, 0.001)), 1.0, behind.open);
+    // Only sky behind: the border's shelf, seen along this pixel's own ray
+    // (the path grows toward the horizon).
+    let shelf = source_water_open_shelf(behind.open);
+    let shelf_path = jka_boundary.shelf.w / max(abs(normalize(input.world - camera.position).y), 1e-3)
+        / max(lake.transmission.w, 0.001);
+    let fog_unwarped = mix(select(
+        saturate(max(behind.in_front, 0.0) / max(lake.transmission.w, 0.001)), 1.0, behind.open),
+        saturate(shelf_path), shelf);
     // reflectRefractScale *= waterFogDepthValue: no distortion at the shore.
     let amounts = source_water_amounts() * fog_unwarped;
     let scale = amounts.x;
@@ -222,7 +239,11 @@ fn jka_source_water_fragment(input: VertexOut) -> @location(0) vec4<f32> {
                     / max(lake.transmission.w, 0.001));
         }
     }
-    var refraction = textureLoad(scene_color, refract_pixel, 0).rgb;
+    if shelf > 0.0 {
+        fog = saturate(shelf_path);
+        fog_color_mix = source_water_fog_mix(shelf_path);
+    }
+    var refraction = mix(textureLoad(scene_color, refract_pixel, 0).rgb, jka_boundary.shelf.rgb, shelf);
     // r_lakeCaustics: Fluid Ninja caustics on the bed under the water, before
     // the depth fade so deeper water dims them.
     if lake.appearance.z > 0.5 && !behind.open {
@@ -268,11 +289,21 @@ fn jka_source_water_fragment(input: VertexOut) -> @location(0) vec4<f32> {
         let alpha = saturate(grazing + cheap) * saturate((fog_unwarped - 0.05) * 20.0);
         water = mix(water, mix(refraction, sky, alpha), cheap);
     }
-    // Wake foam (Lake material BaseColor, unlit here): lit by the lake's sky radiance.
+    // Wake foam: the Lake MI BaseColor (Color 1 white; its .1875 is inside ninja.z)
+    // is a lit diffuse surface in UE (direct sun + sky), not sky-only. Light and
+    // shadow as the vendor lake fragment (lake.wgsl `sun_direction` .. `daylight`)
+    // and its shore foam (`foam_light`, lake.wgsl), Lambert albedo 1 on the wake normal.
     if ninja.z > 0.0 {
-        let foam_light = max(env_radiance(sky_atlas, sky_sampler, sky_env, vec3<f32>(0.0, 1.0, 0.0), 1.0)
-            * jka_water_sky_admission(input.world.xz), vec3<f32>(0.05));
-        water = mix(water, foam_light * 0.85, saturate(ninja.z));
+        let sun_direction = sky_env.light_direction;
+        let sun_intensity = sky_env.light_intensity;
+        let sun_radiance = sky_env.light_color * sun_intensity;
+        let shadow = water_sun_shadow(input.world, min(u32(lake.wind.w), SHADOW_QUALITY))
+            * cloud_shadow(cloud_map, cloud_sampler, cloud_params, input.world);
+        let lit = mix(1.0, shadow, clamp(sun_intensity / 2.0, 0.0, 1.0));
+        let admission = jka_water_sky_admission(input.world.xz);
+        let daylight = env_irradiance(sky_atlas, sky_sampler, sky_env, vec3<f32>(0.0, 1.0, 0.0)) * admission;
+        let foam_light = (daylight + sun_radiance * max(dot(up, sun_direction), 0.0) * lit) * (1.0 / PI);
+        water = mix(water, foam_light, saturate(ninja.z));
     }
     if lake.offset.z > 0.5 { water = aerial_apply(water, input.world); }
     return vec4<f32>(water, 1.0);

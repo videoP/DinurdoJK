@@ -201,7 +201,7 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
     }
     APP_R_NINJACOASTWAKEFOAM {
         name: "r_ninjaCoastWakeFoam", default: "1",
-        range: "0|1", description: "Fluid Ninja Coast wake foam: 1 uses the Fluid Ninja Lake material's velocity-to-foam weights (SimVelocity x1.4 ^2.4, FlowVelocity x100 ^1.4, ColorVelocity .04 ^2), so moving water such as a player's wake leaves foam trails; also brightens fast shore swash. 0 = the Coastline material (weak wake foam).",
+        range: "0|1", description: "Fluid Ninja Coast wake foam: 1 adds the Lake material's textured velocity foam over both shore and deep water, independently of the shore-depth mask. Fast swash can also foam. 0 = original Coastline material.",
         kind: CvarType::Bool, field: ocean_settings.ninja_coast_wake_foam, archive: 37153
     }
     APP_R_LAKENINJAWAKE {
@@ -231,7 +231,7 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
     }
     APP_R_NINJACOASTSHOREDEPTH {
         name: "r_ninjaCoastShoreDepth", default: "8",
-        range: "0..1000", description: "Fluid Ninja Coast: the fluid sim's surface detail (its small ripples, foam, swash height and wet sand), the whitewater particles and the passive tile map (r_ninjaCoastTileMap) only over seabed shallower than this many metres; open sea (deeper or no seabed) gets none. Past the 100 m sim window the depth comes from the Blue Water coast (r_blueWaterCoast). 0 = everywhere (the original).",
+        range: "0..1000", description: "Fluid Ninja Coast: the base sim detail (small ripples, swash foam/height, wet sand), whitewater particles and passive tile map only over seabed shallower than this many metres. Lake wake foam with cg_waterwake enabled is independent of this shore limit. Past the 100 m sim window the depth comes from the Blue Water coast (r_blueWaterCoast). 0 = everywhere (the original).",
         kind: CvarType::Float { min: 0.0, max: 1000.0 }, field: ocean_settings.ninja_coast_shore_depth, archive: 37140
     }
     APP_R_NINJACOASTOPENFOAM {

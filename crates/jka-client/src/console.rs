@@ -305,6 +305,7 @@ pub fn find(name: &str) -> Option<&'static Entry> {
     local_entries()
         .iter()
         .find(|entry| entry.name.eq_ignore_ascii_case(name))
+        .or_else(|| crate::app::cvar_registry().find(name).map(|def| &def.entry))
 }
 
 /// Execution ignores optional leading console `/` or `\`. Completion must
@@ -317,6 +318,7 @@ fn completion_query(name: &str) -> &str {
 pub fn find_command(name: &str, connected: bool) -> Option<&'static Entry> {
     let name = completion_query(name);
     registry(connected).find(|entry| entry.name.eq_ignore_ascii_case(name))
+        .or_else(|| crate::app::cvar_registry().find(name).map(|def| &def.entry))
 }
 
 pub fn prefix(prefix: &str, connected: bool) -> impl Iterator<Item = &'static Entry> {

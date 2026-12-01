@@ -432,8 +432,17 @@ fn worker_main(jobs: Receiver<Job>, results: Sender<CatalogResult>) {
                 ("levelshot", CatalogPayload::Levelshot { source, map_name, image })
             }
             CatalogRequest::ProfileIcon { key, model, skin } => {
+                // Fit the shared thumbnail atlas cell (`ui::shader_remap::CELL`).
                 let image = frontend::read_profile_icon(assets, &model, &skin)
-                    .and_then(|asset| decode(asset, &format!("Profile icon {key}")));
+                    .and_then(|asset| decode(asset, &format!("Profile icon {key}")))
+                    .map(|image| {
+                        let cell = crate::ui::shader_remap::CELL as usize;
+                        if image.size[0] <= cell && image.size[1] <= cell { return image; }
+                        let raw = image::RgbaImage::from_raw(image.size[0] as u32, image.size[1] as u32, image.rgba)
+                            .expect("decoded RGBA size");
+                        let small = image::DynamicImage::ImageRgba8(raw).thumbnail(cell as u32, cell as u32).into_rgba8();
+                        DecodedImage { size: [small.width() as usize, small.height() as usize], rgba: small.into_raw() }
+                    });
                 ("profile icon", CatalogPayload::ProfileIcon { key, image })
             }
             CatalogRequest::ProfileBackground{map_name}=>{

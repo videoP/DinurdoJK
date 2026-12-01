@@ -1,6 +1,6 @@
 //! EchoField 4a595e7 EapSystem.overrideReverbParams, ReverbParams,
 //! PerSourceDRProcessor and EarlyReflectionProcessor calculations.
-use crate::{acoustic::reverb_send_multiplier, geometry::Vec3, profile::*};
+use crate::{acoustic::reverb_send_multiplier, profile::*};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -27,6 +27,8 @@ pub struct ReverbSlot {
     pub hf_reference: f32,
     pub lf_reference: f32,
     pub room_rolloff: f32,
+    /// EFX boolean, stored as a 32-bit integer across the native boundary.
+    pub decay_hf_limit: u32,
 }
 /// SPR base settings, including the settings not overridden by EAP.
 pub fn base_slots(reverb_gain: f32, brightness: f32, attenuation: f32) -> [ReverbSlot; 4] {
@@ -54,6 +56,7 @@ pub fn base_slots(reverb_gain: f32, brightness: f32, attenuation: f32) -> [Rever
         hf_reference: 5000.,
         lf_reference: 250.,
         room_rolloff: [0.16, 0.15, 0.13, 0.11][i] * attenuation,
+        decay_hf_limit: 1,
     })
 }
 /// `yaw` is the upstream signed player yaw (degrees), not JKA yaw.
@@ -172,37 +175,4 @@ impl DrProcessor {
     pub fn clear(&mut self) {
         self.states.clear();
     }
-}
-pub fn reflection_filter(t: &Tap) -> [f32; 2] {
-    let [l, m, h] = t.material.spectral.absorption();
-    [
-        (1. - (l + m + h) / 3.).clamp(0., 1.),
-        if l >= 1. {
-            0.
-        } else {
-            ((1. - h) / (1. - l)).clamp(0., 1.)
-        },
-    ]
-}
-pub fn lateral_fraction(pos: Vec3, listener: Vec3, forward: Vec3) -> f64 {
-    let to = normalize(sub(pos, listener));
-    let f = normalize([forward[0], 0., forward[2]]);
-    if dot(f, f) < 0.001 {
-        0.5
-    } else {
-        1. - (to[0] * f[0] + to[2] * f[2]).abs()
-    }
-}
-/// Ordered candidates; actual 8-slot pool stealing/delayed playback is owned by the host.
-pub fn reflection_candidates(p: &EnvironmentProfile, listener: Vec3, forward: Vec3) -> Vec<Tap> {
-    let mut taps: Vec<_> = p
-        .taps
-        .iter()
-        .copied()
-        .filter(|t| (1.0..=50.0).contains(&(t.delay * 1000.)))
-        .collect();
-    taps.sort_by(|a, b| b.energy.total_cmp(&a.energy));
-    let score = |t: &Tap| t.energy * 0.7 + lateral_fraction(t.position, listener, forward) * 0.3;
-    taps.sort_by(|a, b| score(b).total_cmp(&score(a)));
-    taps.into_iter().take_while(|t| t.energy >= 0.001).collect()
 }

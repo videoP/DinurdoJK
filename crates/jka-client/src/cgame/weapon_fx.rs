@@ -1445,6 +1445,9 @@ fn saber_wall_contact_sound(origin: [f32; 3], variant: i32) -> FxSound {
 }
 
 pub struct WeaponFx {
+    /// The in-game Profile stands its own preview character where this
+    /// player is; that player's sabers (blade, trail, light) are not drawn.
+    hidden_saber_entity: Option<u16>,
     ninja_blood: crate::ninja_blood::BloodEvents,
     ninja_blood_velocities: HashMap<u16, [f32; 3]>,
     saber_definitions: SaberDefinitions,
@@ -1601,6 +1604,7 @@ impl WeaponFx {
         Self {
             ninja_blood: Default::default(),
             ninja_blood_velocities: HashMap::new(),
+            hidden_saber_entity: None,
             saber_definitions,
             vehicle_definitions,
             vehicle_weapon_names: Vec::new(),
@@ -3334,8 +3338,22 @@ impl WeaponFx {
         });
     }
 
+    pub fn set_hidden_saber_entity(&mut self, entity: Option<u16>) {
+        if self.hidden_saber_entity != entity {
+            self.hidden_saber_entity = entity;
+            if let Some(entity) = entity {
+                self.saber_trail_history.retain(|key, _| key.entity_num != entity);
+            }
+        }
+    }
+
     /// Force-power visuals requested by CG_Player.
     pub fn player_fx(&mut self, request: &PlayerFxRequest) {
+        if let PlayerFxRequest::SaberBlade { entity_num, .. } = request {
+            if self.hidden_saber_entity == Some(*entity_num) {
+                return;
+            }
+        }
         match request {
             PlayerFxRequest::RagdollBlood { calves } => {
                 if crate::ninja_blood::enabled()
@@ -4123,6 +4141,11 @@ impl WeaponFx {
             color,
             shader,
         });
+    }
+
+    /// `trap->FX_PlayEffectID` issued by predicted BG code (vehicle impacts).
+    pub(crate) fn play_predicted_effect(&mut self, name: &str, origin: [f32; 3], dir: [f32; 3]) -> bool {
+        self.play(name, origin, dir)
     }
 
     fn play(&mut self, name: &str, origin: [f32; 3], dir: [f32; 3]) -> bool {

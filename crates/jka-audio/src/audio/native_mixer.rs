@@ -122,7 +122,9 @@ impl FrameReader {
     }
 }
 
-struct Input { reader: FrameReader, control: Arc<Control> }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MixPart { Direct, Wet, Native }
+struct Input { reader: FrameReader, control: Arc<Control>, part: MixPart }
 impl Drop for Input {
     fn drop(&mut self) { self.control.finished.store(true, Ordering::Release); }
 }
@@ -140,10 +142,13 @@ impl Mixer {
         while let Ok(input) = retired.try_recv() { drop(input); }
     }
     pub(super) fn connect<S: Source + Send + 'static>(&self, source: S, legacy: bool) -> Player {
+        self.connect_part(source, legacy, MixPart::Direct)
+    }
+    pub(super) fn connect_part<S: Source + Send + 'static>(&self, source: S, legacy: bool, part: MixPart) -> Player {
         self.reap_retired();
         let control = Arc::new(Control { stopped: AtomicBool::new(false), finished: AtomicBool::new(false),
             paused: AtomicBool::new(false), speed: AtomicU32::new(1.0f32.to_bits()) });
-        let input = Input { reader: FrameReader::new(source, !legacy), control: Arc::clone(&control) };
+        let input = Input { reader: FrameReader::new(source, !legacy), control: Arc::clone(&control), part };
         // On overflow/disconnect the rejected Input is dropped and marks the
         // returned handle finished. Never block the simulation or audio thread.
         let _ = self.sender.try_send(input);
@@ -167,7 +172,7 @@ fn mixer_with_block(rate: NonZeroU32, block_frames: usize) -> (Mixer, MixerSourc
     (Mixer { sender, clock: Arc::clone(&clock), retired: std::sync::Mutex::new(retired) },
         MixerSource { receiver, active: Vec::with_capacity(MAX_INPUTS), retire,
             clock, rate, block_frames, block: [[0.0; 2]; LIVE_BLOCK_FRAMES],
-            cursor: block_frames * 2 })
+            cursor: block_frames * 2, diagnostic_game: false })
 }
 
 pub(super) struct MixerSource {
@@ -179,8 +184,10 @@ pub(super) struct MixerSource {
     block_frames: usize,
     block: [[f32; 2]; LIVE_BLOCK_FRAMES],
     cursor: usize,
+    diagnostic_game: bool,
 }
 impl MixerSource {
+    pub(super) fn enable_acoustic_stems(&mut self) { self.diagnostic_game = true; }
     fn retire_input(retire: &SyncSender<Input>, input: Input) {
         // Publish completion now, not when the control thread frees the DSP.
         input.control.finished.store(true, Ordering::Release);
@@ -206,6 +213,7 @@ impl MixerSource {
         let block = &mut self.block[..self.block_frames];
         block.fill([0.0; 2]);
         let rate = self.rate.get();
+        let stem = if self.diagnostic_game { super::acoustic_stem() } else { 0 };
         let mut i = 0;
         // Voice-major contiguous f32 accumulation. Read transport atomics
         // once per block, not once per stereo sample frame per voice.
@@ -214,11 +222,15 @@ impl MixerSource {
             if voice.control.paused.load(Ordering::Acquire) { i += 1; continue; }
             let speed = f32::from_bits(voice.control.speed.load(Ordering::Relaxed));
             let step = voice.reader.step(rate, speed);
+            let audible = match stem {
+                1 => voice.part != MixPart::Wet,
+                2 => voice.part != MixPart::Direct,
+                _ => true,
+            };
             let mut done = false;
             for sum in block.iter_mut() {
                 let Some(frame) = voice.reader.frame_with_step(step) else { done = true; break; };
-                sum[0] += frame[0];
-                sum[1] += frame[1];
+                if audible { sum[0] += frame[0]; sum[1] += frame[1]; }
             }
             if done { Self::retire_input(&self.retire, self.active.remove(i)); }
             else { i += 1; }

@@ -75,19 +75,26 @@ app_cvars! {
             }
         ]
     }
-    APP_R_FRAMETIMEGRAPH {
-        runtime: CvarDef::new("r_frameTimeGraph", "0", "0|1", "Transparent FPS graph + cg_drawFPS 2 essentials, real asynchronous WGPU 30 primary BSP vertex/fragment counts when supported, shader-mode bind counts, and optional GPU timestamps with r_gpuTimings 1. Updates at 30 Hz; opt-in/session-only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None,
-            |app: &App| CvarValue::Bool(app.frame_time_graph),
-            |app, value| {
-                let CvarValue::Bool(enabled) = value else { return Err("r_frameTimeGraph expects 0 or 1".into()); };
-                app.frame_time_graph = enabled;
-                app.render_command(RenderCommand::SetFrameTimeGraph(enabled));
+    APP_CG_DRAWFPSWINDOW {
+        runtime: CvarDef::new("cg_drawFPSWindow", "2", "1..10", "cg_drawFPS stats/graph history window in seconds; bounded to 32768 samples. Session-only.", CvarType::Int { min: 1, max: 10 }, CvarFlags::NONE, LatchScope::None,
+            |_: &App| CvarValue::Int(crate::performance::window_seconds() as i32),
+            |_, value| {
+                let CvarValue::Int(n) = value else { return Err("expected 1..10 seconds".into()); };
+                crate::performance::set_window_seconds(n.clamp(1, 10) as u8);
                 Ok(())
             }),
-        config: CvarBinding {
-            default: Some(|_| "0".to_string()),
-            ..CvarBinding::NONE
-        },
+        config: CvarBinding { default: Some(|_| "2".into()), ..CvarBinding::NONE },
+        implementations: []
+    }
+    APP_CG_DRAWFPSFREEZE {
+        runtime: CvarDef::new("cg_drawFPSFreeze", "0", "0|1", "Freeze the cg_drawFPS 4 graph and renderer card; the stats card stays live. Resize/toggle clears freeze. Session-only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None,
+            |_: &App| CvarValue::Bool(crate::performance::freeze_graph()),
+            |_, value| {
+                let CvarValue::Bool(freeze) = value else { return Err("expected 0 or 1".into()); };
+                crate::performance::set_freeze_graph(freeze);
+                Ok(())
+            }),
+        config: CvarBinding { default: Some(|_| "0".into()), ..CvarBinding::NONE },
         implementations: []
     }
     APP_R_SPEEDS {

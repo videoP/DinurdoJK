@@ -92,8 +92,22 @@ mod tests {
 }
 
 impl crate::app::App {
-    /// This frame's chrome regions for the page being shown.
-    pub(in crate::app::egui_menu) fn menu_shell(&self, ctx: &egui::Context) -> Shell {
+    /// Bottom of the header and top of the footer, in physical pixels, for
+    /// native pages drawn between egui/neon chrome. Uses the same zoom that
+    /// `run_egui_menu_frame` gives egui, so both agree on every frame.
+    pub(in crate::app) fn menu_chrome_insets(&self) -> Option<(f32, f32)> {
+        let window = self.window.as_ref()?;
+        let size = window.inner_size();
+        let native = (window.scale_factor() as f32).max(0.1);
+        let zoom = super::theme::zoom_for_height(size.height as f32 / native);
+        let ppp = native * zoom;
+        let screen = Rect::from_min_size(pos2(0.0, 0.0),
+            egui::vec2(size.width as f32 / ppp, size.height as f32 / ppp));
+        let shell = compute(screen, self.menu_shell_spec());
+        Some((shell.header.bottom() * ppp, shell.footer.top() * ppp))
+    }
+
+    fn menu_shell_spec(&self) -> ShellSpec {
         use crate::app::FrontendPage;
         use crate::ui::OverlayMode;
         let video = self.egui_display_overlay() == OverlayMode::Video;
@@ -105,12 +119,17 @@ impl crate::app::App {
         } else {
             super::theme::FOOTER_H
         };
-        compute(ctx.content_rect(), ShellSpec {
+        ShellSpec {
             tabs: video,
             rail: video && (self.setup_selected == super::SETUP_TAB_VIDEO
                 || !super::setup_sections(self.setup_selected).is_empty()),
             footer_h,
-        })
+        }
+    }
+
+    /// This frame's chrome regions for the page being shown.
+    pub(in crate::app::egui_menu) fn menu_shell(&self, ctx: &egui::Context) -> Shell {
+        compute(ctx.content_rect(), self.menu_shell_spec())
     }
 }
 

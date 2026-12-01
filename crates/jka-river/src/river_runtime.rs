@@ -529,6 +529,9 @@ pub struct LiveRiver {
     ambient: crate::river_slw::ClassicAmbient,
     /// Native FoamGrid (stages 4/16), created with the material fields.
     foam: Option<crate::river_foam::Field>,
+    /// The window moved while Fluid Ninja presented: the idle native foam
+    /// still has the old placement and is rebuilt before it is shown again.
+    foam_stale: bool,
     // Optional Phase 2 native input bridge, not the Phase 1 solver itself.
     ninja_inputs: Option<crate::river_ninja::Prepared>,
     ninja_failed: bool,
@@ -661,6 +664,9 @@ struct SparseRiver {
     throttled_frames: u64,
     /// Tests pin r_riverTileSchedule per river instead of the session cvar.
     schedule_override: Option<u8>,
+    /// The window ambient's CPU texels and the origin they were sampled at:
+    /// a move keeps the overlap and samples only the newly exposed texels.
+    ambient_texels: Option<(crate::river_slw::ClassicAmbientTexels, [f64; 2])>,
 }
 
 impl SparseRiver {
@@ -704,31 +710,63 @@ fn source_cell_count_in(dx: f32, source: SourceBox, rect: [i32; 4]) -> u32 {
 }
 
 /// Classic lightgrid ambient for the presentation window at a quarter of its
-/// resolution (the field is smooth and sampled bilinearly by UV).
+/// resolution (the field is smooth and sampled bilinearly by UV). With the
+/// previous window's texels and origin, a whole-texel move copies the overlap
+/// and samples only the newly exposed texels.
 fn window_ambient(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     origin_cm: [f64; 3],
     grid: Grid,
     level: f32,
-    light: impl FnMut([f32; 3]) -> Option<jka_render_core::light::ClassicEntityLight>,
+    mut light: impl FnMut([f32; 3]) -> Option<jka_render_core::light::ClassicEntityLight>,
     map_toward_sun: Option<[f32; 3]>,
-) -> Result<crate::river_slw::ClassicAmbient, String> {
+    previous: Option<&(crate::river_slw::ClassicAmbientTexels, [f64; 2])>,
+) -> Result<(crate::river_slw::ClassicAmbient, crate::river_slw::ClassicAmbientTexels), String> {
     let n = (grid.dimensions[0] / 4).max(16);
     let size = grid.world_size.map(|v| v / CENTIMETRES_PER_MAP_UNIT);
     let cm = f64::from(CENTIMETRES_PER_MAP_UNIT);
     let centre = [(origin_cm[0] / cm) as f32, (origin_cm[1] / cm) as f32];
-    let texels = crate::river_slw::classic_ambient_texels(
+    let reuse = previous.and_then(|(old, old_origin)| {
+        if old.dimensions != [n, n] { return None; }
+        let k: [f64; 2] = std::array::from_fn(|a| (origin_cm[a] - old_origin[a]) / f64::from(grid.world_size[a]) * f64::from(n));
+        let whole = k.map(f64::round);
+        let exact = (0..2).all(|a| (k[a] - whole[a]).abs() < 1e-3 && whole[a].abs() < f64::from(n));
+        exact.then(|| (old, whole.map(|v| v as i64)))
+    });
+    let side = i64::from(n);
+    // Old texel holding new texel `i`, if the previous window covered it.
+    let old_index = |i: usize| -> Option<usize> {
+        let (_, k) = reuse?;
+        let (x, y) = ((i as i64) % side + k[0], (i as i64) / side + k[1]);
+        (x >= 0 && y >= 0 && x < side && y < side).then(|| (y * side + x) as usize)
+    };
+    // classic_ambient_texels samples each texel once, row-major.
+    let mut index = 0usize;
+    let mut texels = crate::river_slw::classic_ambient_texels(
         [n, n],
         |x, y| [
             centre[0] + ((x as f32 + 0.5) / n as f32 - 0.5) * size[0],
             centre[1] + ((y as f32 + 0.5) / n as f32 - 0.5) * size[1],
             level,
         ],
-        light,
+        |point| {
+            let i = index;
+            index += 1;
+            if old_index(i).is_some() { None } else { light(point) }
+        },
         map_toward_sun,
     );
-    crate::river_slw::ClassicAmbient::upload(device, queue, &texels)
+    if let Some((old, _)) = reuse {
+        for i in 0..texels.ambient.len() {
+            if let Some(j) = old_index(i) {
+                texels.ambient[i] = old.ambient[j];
+                texels.directed[i] = old.directed[j];
+            }
+        }
+    }
+    let ambient = crate::river_slw::ClassicAmbient::upload(device, queue, &texels)?;
+    Ok((ambient, texels))
 }
 
 // Keep ordinary map anchors intact, but avoid sending huge source heights to
@@ -1046,6 +1084,7 @@ impl LiveRiver {
             slice: None,
             ambient,
             foam: None,
+            foam_stale: false,
             ninja_inputs: None,
             ninja_failed: false,
             ninja_epoch: 0,
@@ -1276,6 +1315,7 @@ impl LiveRiver {
             slice: None,
             ambient,
             foam: None,
+            foam_stale: false,
             ninja_inputs: None,
             ninja_failed: false,
             ninja_epoch: 0,
@@ -1407,7 +1447,7 @@ impl LiveRiver {
         let grid = window.grid(dx_cm);
         let mesh = crate::river_grid_mesh::encode(device, &mut encoder, GridMesh::new(grid.dimensions, grid.world_size)?)?;
         queue.submit(Some(encoder.finish()));
-        let sparse = SparseRiver {
+        let mut sparse = SparseRiver {
             simulation,
             window,
             solver_origin_cm: solver_origin,
@@ -1416,9 +1456,11 @@ impl LiveRiver {
             presented: false,
             throttled_frames: 0,
             schedule_override: None,
+            ambient_texels: None,
         };
         let origin_cm = sparse.window_origin_cm();
-        let ambient = window_ambient(device, queue, origin_cm, grid, source.water_level, light, map_toward_sun)?;
+        let (ambient, texels) = window_ambient(device, queue, origin_cm, grid, source.water_level, light, map_toward_sun, None)?;
+        sparse.ambient_texels = Some((texels, [origin_cm[0], origin_cm[1]]));
         if debug > 0 {
             let tiles = lattice.tiles();
             eprintln!("[RIVER DBG SPARSE] at=({:.1},{:.1},{:.1}) level={:.1} cell={:.2}u tile={} cells guard={} lattice={}x{} tiles ({}x{} cells) resident={} window={}x{} cells bed_z=[{:.1},{:.1}] origin_z={:.1}u spawn_cpu={:.2}ms",
@@ -1457,6 +1499,7 @@ impl LiveRiver {
             slice: None,
             ambient,
             foam: None,
+            foam_stale: false,
             ninja_inputs: None,
             ninja_failed: false,
             ninja_epoch: 0,
@@ -1477,8 +1520,9 @@ impl LiveRiver {
     }
 
     /// Sparse rivers: keep the presentation window around the camera. A move
-    /// rebuilds the window ambient and drops foam history and body bindings,
-    /// which are tied to the window placement. Dense rivers ignore this.
+    /// shifts the Fluid Ninja field (history kept), resamples only the newly
+    /// exposed ambient texels and rebuilds the body bindings, which hold the
+    /// window origin. Dense rivers ignore this.
     pub fn far_mesh(&self) -> Option<&crate::river_far::FarMesh> {
         self.far.as_ref().filter(|_| crate::river_far::enabled())
     }
@@ -1578,11 +1622,22 @@ impl LiveRiver {
         }
         self.origin_cm = sparse.window_origin_cm();
         sparse.shifted = true;
-        self.foam = None;
-        self.ninja_inputs = None; // window-relative mask and FNL history must reset
-        self.body_groups = None;
-        match window_ambient(device, queue, self.origin_cm, self.grid, self.source.water_level, light, map_toward_sun) {
-            Ok(ambient) => self.ambient = ambient,
+        // Fluid Ninja keeps its field across the move: Prepared::refresh sees
+        // the recentred domain, shifts the field history and rebuilds the mask.
+        // Native foam is neither simulated nor drawn while Ninja presents, so
+        // it is rebuilt for the new placement only when it is the foam shown.
+        if self.body_ninja.is_none() {
+            self.foam = None;
+        } else {
+            self.foam_stale = true;
+        }
+        self.body_groups = None; // the body uniform holds the window origin
+        let previous = sparse.ambient_texels.take();
+        match window_ambient(device, queue, self.origin_cm, self.grid, self.source.water_level, light, map_toward_sun, previous.as_ref()) {
+            Ok((ambient, texels)) => {
+                self.ambient = ambient;
+                sparse.ambient_texels = Some((texels, [self.origin_cm[0], self.origin_cm[1]]));
+            }
             Err(error) => eprintln!("[RIVER] window lighting failed: {error}"),
         }
         if debug_mode() > 0 {
@@ -1806,7 +1861,12 @@ impl LiveRiver {
                 blocks.encode(water.block_pipelines(), device, encoder, surface_written);
             }
         }
+        if self.foam_stale && self.body_ninja.is_none() {
+            self.foam = None;
+            self.body_groups = None;
+        }
         if self.foam.is_none() {
+            self.foam_stale = false;
             use jka_water::river::foam_field::{native_sim_res, Placement, Setup};
             let placement = Placement::unrotated(self.origin_cm, &self.grid)?;
             let world = self.grid.world_size.map(f64::from);

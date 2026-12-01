@@ -142,6 +142,7 @@ pub struct RiverField(std::convert::Infallible);
 impl RiverField {
     pub fn new(_device: &wgpu::Device, _desc: &RiverDesc) -> Result<Self, String> { Err(NOT_INCLUDED.into()) }
     pub fn desc(&self) -> &RiverDesc { match self.0 {} }
+    pub fn shift(&mut self, _delta_cm: [f32; 2]) { match self.0 {} }
     pub fn encode(&mut self, _device: &wgpu::Device, _queue: &wgpu::Queue, _encoder: &mut wgpu::CommandEncoder, _frame: &RiverFrame<'_>) -> Result<bool, String> { match self.0 {} }
     pub fn outputs(&self) -> RiverOutputs<'_> { match self.0 {} }
     pub fn wake_debug(&self) -> RiverWakeDebug<'_> { match self.0 {} }

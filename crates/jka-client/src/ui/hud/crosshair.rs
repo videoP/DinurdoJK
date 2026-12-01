@@ -370,6 +370,13 @@ pub(in crate::ui) fn build_crosshair(
     build_crosshair_impl(out, crosshair, target_color, screen_position, line_width, w, h, None, None);
 }
 
+/// Settings-page preview: one crosshair at `center` (pixels).
+pub(in crate::ui) fn draw_sample(out: &mut Vec<UiVertex>, sample: CrosshairSettings, center: [f32; 2],
+    line_width: f32, w: u32, h: u32, ui: &UiSnapshot) {
+    build_crosshair_impl(out, sample, None, Some(center), line_width, w, h,
+        Some(&ui.icon_atlas_uvs), Some(&ui.icon_shader_flags));
+}
+
 fn build_crosshair_impl(
     out: &mut Vec<UiVertex>,
     crosshair: CrosshairSettings,

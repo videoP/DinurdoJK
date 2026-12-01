@@ -141,3 +141,24 @@ static const size_t jka_ps_field_offsets[] = {
     offsetof(playerState_t, userVec2[2]), /* 1 bits */
 };
 #define JKA_PS_FIELD_COUNT 137
+
+/* Generated from VEHICLE_ONLY_FIELDS: the optimized pilot/vehicle schemas'
+ * playerState_t slots that the ordinary table does not carry (same order). */
+static const size_t jka_ps_vehicle_field_offsets[] = {
+    offsetof(playerState_t, moveDir[0]),
+    offsetof(playerState_t, moveDir[1]),
+    offsetof(playerState_t, moveDir[2]),
+    offsetof(playerState_t, vehOrientation[0]),
+    offsetof(playerState_t, vehOrientation[1]),
+    offsetof(playerState_t, vehOrientation[2]),
+    offsetof(playerState_t, vehTurnaroundTime),
+    offsetof(playerState_t, vehWeaponsLinked),
+    offsetof(playerState_t, hyperSpaceTime),
+    offsetof(playerState_t, hyperSpaceAngles[1]),
+    offsetof(playerState_t, vehBoarding),
+    offsetof(playerState_t, vehTurnaroundIndex),
+    offsetof(playerState_t, vehSurfaces),
+    offsetof(playerState_t, hyperSpaceAngles[0]),
+    offsetof(playerState_t, hyperSpaceAngles[2]),
+};
+#define JKA_PS_VEHICLE_FIELD_COUNT 15

@@ -31,8 +31,7 @@ pub fn prepared_prop_md3(path:&str)->Option<std::sync::Arc<jka_assets::md3::Mode
 }
 fn prepare_static_prop(path:&str)->Result<(),String>{
     if prepared_prop_md3(path).is_some(){return Ok(());}
-    let base=CATALOG.get_or_init(Default::default).lock().map_err(|_|"catalogue lock")?.base.clone();
-    let mut assets=jka_assets::pk3::AssetSearchPath::open(&base).map_err(|e|e.to_string())?;
+    let mut assets=catalog_assets()?;
     let bytes=assets.read(path,32*1024*1024).map_err(|e|e.to_string())?.ok_or("missing static prop geometry")?.bytes;
     let size=bytes.len()*4;let mesh=std::sync::Arc::new(jka_assets::md3::parse(&bytes)?);
     let mut cache=PROP_STATIC.get_or_init(Default::default).lock().map_err(|_|"prop cache lock")?;
@@ -44,8 +43,7 @@ pub fn prepared_prop_mesh(path:&str)->Option<std::sync::Arc<jka_emotes::prop_mes
 }
 fn prepare_prop_mesh(path:&str)->Result<(),String>{
     if prepared_prop_mesh(path).is_some(){return Ok(());}
-    let base=CATALOG.get_or_init(Default::default).lock().map_err(|_|"catalogue lock")?.base.clone();
-    let mut assets=jka_assets::pk3::AssetSearchPath::open(&base).map_err(|e|e.to_string())?;
+    let mut assets=catalog_assets()?;
     let bytes=assets.read(path,32*1024*1024).map_err(|e|e.to_string())?.ok_or("missing skeletal prop geometry")?.bytes;
     let mesh=std::sync::Arc::new(jka_emotes::prop_mesh::Mesh::parse(&bytes)?);
     let size=mesh.vertices.len()*std::mem::size_of::<jka_emotes::prop_mesh::Vertex>()+mesh.indices.len()*4;
@@ -203,11 +201,20 @@ static PLAYING: OnceLock<Mutex<PlaybackState>> = OnceLock::new();
 #[derive(Default)]
 struct CatalogueCache {
     base: PathBuf,
+    game: Option<PathBuf>,
     generation: u64,
     pending: bool,
     result: Option<Result<std::sync::Arc<Vec<Emote>>, String>>,
 }
 static CATALOG: OnceLock<Mutex<CatalogueCache>> = OnceLock::new();
+/// The same asset search path the catalogue was listed from.
+fn catalog_assets()->Result<jka_assets::pk3::AssetSearchPath,String>{
+    let (base,game)={
+        let cache=CATALOG.get_or_init(Default::default).lock().map_err(|_|"catalogue lock")?;
+        (cache.base.clone(),cache.game.clone())
+    };
+    jka_assets::pk3::AssetSearchPath::open_game(&base,game.as_deref()).map_err(|e|e.to_string())
+}
 
 type PreparationJob = (u64, Emote, AudioMode);
 static PREPARER: OnceLock<(Mutex<Option<PreparationJob>>, std::sync::Condvar)> = OnceLock::new();
@@ -688,24 +695,26 @@ pub fn refresh_catalog() {
 }
 
 /// Never scan files or clone the entire catalogue on a UI/input frame.
-pub fn start_catalog(base: &Path) {
+pub fn start_catalog(base: &Path, game: Option<&Path>) {
     let cache = CATALOG.get_or_init(Default::default);
     let Ok(mut state) = cache.lock() else {
         return;
     };
-    if state.base == base && (state.pending || state.result.is_some()) {
+    if state.base == base && state.game.as_deref() == game && (state.pending || state.result.is_some()) {
         return;
     }
     state.generation = state.generation.wrapping_add(1);
     state.base = base.to_owned();
+    state.game = game.map(Path::to_owned);
     state.pending = true;
     state.result = None;
     let generation = state.generation;
     let base = base.to_owned();
+    let game = game.map(Path::to_owned);
     let result = std::thread::Builder::new()
         .name("emote-catalogue".into())
         .spawn(move || {
-            let result = read_catalog(&base);
+            let result = read_catalog(&base, game.as_deref());
             let ids = std::fs::read(base.join("emotes/favorites.json"))
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -740,8 +749,8 @@ pub fn start_catalog(base: &Path) {
     }
 }
 
-pub fn catalog(base: &Path) -> Result<std::sync::Arc<Vec<Emote>>, String> {
-    start_catalog(base);
+pub fn catalog(base: &Path, game: Option<&Path>) -> Result<std::sync::Arc<Vec<Emote>>, String> {
+    start_catalog(base, game);
     CATALOG
         .get_or_init(Default::default)
         .lock()
@@ -834,8 +843,8 @@ fn read_bundle(assets: &mut jka_assets::pk3::AssetSearchPath, name: &str, links:
     Ok((emotes, prefix, bundle))
 }
 
-fn read_catalog(base: &Path) -> Result<(Vec<Emote>, BundleMounts), String> {
-    let mut assets=jka_assets::pk3::AssetSearchPath::open(base).map_err(|e|e.to_string())?;
+fn read_catalog(base: &Path, game: Option<&Path>) -> Result<(Vec<Emote>, BundleMounts), String> {
+    let mut assets=jka_assets::pk3::AssetSearchPath::open_game(base,game).map_err(|e|e.to_string())?;
     let mut out = Vec::new();
     let mut mounted = std::collections::HashMap::new();
     let links: Value = if let Some(asset)=assets.read("emotes/catalog-links.json",jka_emotes::MAX_MANIFEST_BYTES).map_err(|e|e.to_string())? {
@@ -1164,9 +1173,9 @@ mod tests {
         let manifest=json!({"format":"djk_fnemote","version":1,"emotes":[{"id":"test","name":"Test","gla":"a.gla","first_frame":0,"end_frame":1,"fps":30,"loop":false}]});
         let bundle=folder.join("EID_Test.djk_fnemote");jka_emotes::write_bundle(&bundle,&manifest,&std::collections::BTreeMap::from([("a.gla".into(),gla)])).unwrap();
         jka_emotes::package::library(&folder,None,&fixture.0.join("library.pk3")).unwrap();
-        let (entries,mounts)=read_catalog(&fixture.0).unwrap();assert_eq!(entries.len(),1);assert_eq!(mounts.len(),1);assert!(!entries[0].looping);
+        let (entries,mounts)=read_catalog(&fixture.0,None).unwrap();assert_eq!(entries.len(),1);assert_eq!(mounts.len(),1);assert!(!entries[0].looping);
         std::fs::remove_file(bundle).unwrap();
-        let (entries,mounts)=read_catalog(&fixture.0).unwrap();assert_eq!(entries.len(),1);mounts.values().next().unwrap().validate_for_playback().unwrap();
+        let (entries,mounts)=read_catalog(&fixture.0,None).unwrap();assert_eq!(entries.len(),1);mounts.values().next().unwrap().validate_for_playback().unwrap();
     }
     #[test]
     fn catalogue_groups_roles_under_one_title_without_losing_bundles() {
@@ -1276,7 +1285,7 @@ mod tests {
         refresh_catalog();
         let deadline = Instant::now() + std::time::Duration::from_secs(30);
         let entries = loop {
-            if let Ok(entries) = catalog(base) {
+            if let Ok(entries) = catalog(base, None) {
                 break entries;
             }
             assert!(Instant::now() < deadline);

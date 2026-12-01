@@ -19,6 +19,9 @@ pub struct SkyExtension {
     pub bounds: [f32; 4],
     pub segments: [[f32; 4]; SEGMENTS_PER_POOL],
     pub count: usize,
+    /// The bed the continuation carries on: linear RGB and depth below the
+    /// plane in metres (w; 0 = unknown). See `estimate_shelf`.
+    pub shelf: [f32; 4],
 }
 
 impl SkyExtension {
@@ -76,6 +79,129 @@ impl SkyExtension {
         }
         false
     }
+}
+
+/// The bed seen through the water just inside the sky contacts, estimated once
+/// at map load, so the sky-extended water continues the border's shallows
+/// rather than switching to open, fully fogged water at the map's edge.
+/// Sample points run along every contact, `INSETS` units inside; each takes
+/// the topmost opaque, mostly horizontal, non-water triangle below the plane
+/// under it (a floor under the floor is hidden). Floors are often a few huge
+/// triangles, so height, lightmap UV and vertex colour are interpolated at the
+/// point. Colour = texture mean x lightmap texel (vertex colour without a
+/// lightmap), the world shader's base `diffuse * lightmap`; runtime sun, AO
+/// and dynamic lights are not part of it. Points with no bed are skipped.
+pub fn estimate_shelf(
+    extension: &SkyExtension,
+    plane: f32,
+    sources: &[crate::scene::DrawBatch],
+    vertices: &[crate::scene::GpuVertex],
+    textures: &[crate::materials::TextureData],
+    lightmaps: &[crate::materials::TextureData],
+) -> Option<[f32; 4]> {
+    use glam::{Vec2, Vec3};
+    use std::collections::HashMap;
+    const INSETS: [f32; 2] = [64.0, 256.0];
+    const STEP: f32 = 128.0;
+    const MAX_POINTS_PER_SEGMENT: usize = 256;
+    const MAX_DEPTH: f32 = 4096.0;
+    let segments = &extension.segments[..extension.count.min(SEGMENTS_PER_POOL)];
+    // Sample points and the strips they lie in (renderer XZ).
+    let mut points = Vec::new();
+    let mut bands = Vec::new();
+    for &[wall, lo, hi, side] in segments {
+        let inward = match side as usize { 1 | 3 => 1.0, 2 | 4 => -1.0, _ => continue };
+        let along_x = side as usize >= 3; // -Z/+Z walls run along X.
+        let xz = |tangent: f32, normal: f32| if along_x { Vec2::new(tangent, normal) } else { Vec2::new(normal, tangent) };
+        let (a, b) = (xz(lo, wall), xz(hi, wall + inward * INSETS[1]));
+        bands.push((a.min(b), a.max(b)));
+        let count = (((hi - lo) / STEP).ceil() as usize).clamp(1, MAX_POINTS_PER_SEGMENT);
+        for i in 0..count {
+            let tangent = lo + (hi - lo) * (i as f32 + 0.5) / count as f32;
+            for inset in INSETS {
+                points.push(xz(tangent, wall + inward * inset));
+            }
+        }
+    }
+    if points.is_empty() {
+        return None;
+    }
+    // Bed candidates: wholly below the plane, mostly horizontal, footprint in a band.
+    let mut beds = Vec::new();
+    for (index, source) in sources.iter().enumerate() {
+        if source.pipeline.class != crate::scene::DrawClass::Opaque || source.water || source.texture_is_lightmap {
+            continue;
+        }
+        let (start, end) = (source.vertices.start as usize, (source.vertices.end as usize).min(vertices.len()));
+        for first in (start..end.saturating_sub(2)).step_by(3) {
+            let [a, b, c] = [0, 1, 2].map(|i| Vec3::from_array(vertices[first + i].position));
+            let normal = (b - a).cross(c - a);
+            if normal.length_squared() <= 1.0 || normal.y.abs() < 0.5 * normal.length() {
+                continue;
+            }
+            if a.y.max(b.y).max(c.y) >= plane || plane - a.y.min(b.y).min(c.y) > MAX_DEPTH {
+                continue;
+            }
+            let lo = Vec2::new(a.x.min(b.x).min(c.x), a.z.min(b.z).min(c.z));
+            let hi = Vec2::new(a.x.max(b.x).max(c.x), a.z.max(b.z).max(c.z));
+            if bands.iter().any(|&(band_lo, band_hi)| lo.cmple(band_hi).all() && hi.cmpge(band_lo).all()) {
+                beds.push((index, first, a, b, c, lo, hi));
+            }
+        }
+    }
+    let lightmap_texel = |image: &crate::materials::TextureData, uv: Vec2| -> [f32; 3] {
+        let (width, height) = (image.width.max(1), image.height.max(1));
+        let x = ((uv.x.rem_euclid(1.0) * width as f32) as u32).min(width - 1);
+        let y = ((uv.y.rem_euclid(1.0) * height as f32) as u32).min(height - 1);
+        let at = ((y * width + x) * 4) as usize;
+        let Some(texel) = image.rgba.get(at..at + 3) else { return [1.0; 3] };
+        let rgb = [texel[0], texel[1], texel[2]].map(|c| c as f32 / 255.0);
+        if image.srgb { super::optics::linear_color(rgb) } else { rgb }
+    };
+    let mut means: HashMap<usize, [f32; 4]> = HashMap::new();
+    let (mut colour, mut depth, mut found) = ([0.0f32; 3], 0.0f32, 0usize);
+    for p in &points {
+        let mut best: Option<(f32, usize, usize, Vec3)> = None;
+        for &(index, first, a, b, c, lo, hi) in &beds {
+            if p.cmplt(lo).any() || p.cmpgt(hi).any() {
+                continue;
+            }
+            let (e0, e1, e2) = (Vec2::new(b.x - a.x, b.z - a.z), Vec2::new(c.x - a.x, c.z - a.z), Vec2::new(p.x - a.x, p.y - a.z));
+            let det = e0.x * e1.y - e1.x * e0.y;
+            if det.abs() < 1e-6 {
+                continue;
+            }
+            let u = (e2.x * e1.y - e1.x * e2.y) / det;
+            let v = (e0.x * e2.y - e2.x * e0.y) / det;
+            let weights = Vec3::new(1.0 - u - v, u, v);
+            if weights.min_element() < -1e-4 {
+                continue;
+            }
+            let y = a.y * weights.x + b.y * weights.y + c.y * weights.z;
+            if best.map_or(true, |current| y > current.0) {
+                best = Some((y, index, first, weights));
+            }
+        }
+        let Some((y, index, first, weights)) = best else { continue };
+        let source = &sources[index];
+        let triangle = &vertices[first..first + 3];
+        let mean = source.texture.map_or([1.0; 4], |texture| *means.entry(texture).or_insert_with(||
+            textures.get(texture).map_or([1.0; 4], super::appearance::texture_mean)));
+        let light = match source.lightmap.and_then(|page| lightmaps.get(page)) {
+            Some(image) => lightmap_texel(image, (0..3)
+                .map(|i| Vec2::from_array(triangle[i].lightmap_uv) * weights[i]).sum::<Vec2>()),
+            None => [0, 1, 2].map(|channel| (0..3).map(|i| triangle[i].color[channel] * weights[i]).sum::<f32>()),
+        };
+        for i in 0..3 {
+            colour[i] += mean[i] * light[i];
+        }
+        depth += plane - y;
+        found += 1;
+    }
+    (found > 0).then(|| {
+        let n = found as f32;
+        [colour[0] / n, colour[1] / n, colour[2] / n, depth / n / super::OCEAN_UNITS_PER_METER]
+    })
 }
 
 /// Slice an actual face at water level, rather than projecting its entire bounds.
@@ -138,7 +264,7 @@ pub fn detect(original: &WaterFootprint, sky_triangles: &[SkyTriangle], blockers
     if original.triangles.is_empty() || !original.plane.is_finite() { return None; }
     let mut result = SkyExtension {
         bounds: [original.minimum[0], original.minimum[1], original.maximum[0], original.maximum[1]],
-        segments: [[0.0; 4]; SEGMENTS_PER_POOL], count: 0,
+        segments: [[0.0; 4]; SEGMENTS_PER_POOL], count: 0, shelf: [0.0; 4],
     };
     for side in 0..4 {
         let axis = side / 2;

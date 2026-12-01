@@ -10,7 +10,7 @@ impl App {
         self.mark_config_dirty();
         self.publish_ui();
     }
-    /// `s_positionalAudio` / `s_ealFallback` changed: switch the current
+    /// `s_positionalAudio` / `s_ealFallback` / `s_acousticData` changed: switch the current
     /// level to the engine they resolve to, preparing its Steam scene if
     /// Steam now owns a level that was loaded without one.
     pub(in crate::app) fn apply_positional_audio(&mut self) {
@@ -20,12 +20,13 @@ impl App {
             self.steam_audio_bake_progress = None;
             self.steam_audio_bake_error = None;
         }
+        let collision = if self.loading.is_none() { self.map_collision.as_ref() } else { None };
         if let Some(sound) = self.game_session.as_mut().and_then(|session| session.sound_presenter.as_mut()) {
-            sound.set_positional_audio(mode, fallback);
+            sound.set_positional_audio(mode, fallback, self.audio.acoustic_data_eal, collision);
         }
         println!("Positional audio: {}{}", mode.name(),
             if mode == jka_audio::audio::PositionalAudio::Eal {
-                format!(" (maps without .eal: {})", jka_audio::audio::EalFallback::NAMES[usize::from(fallback.index())])
+                format!(" (BSP fallback: {})", jka_audio::audio::EalFallback::NAMES[usize::from(fallback.index())])
             } else { String::new() });
         if self.steam_engine_active() && self.steam_audio_acoustic_mesh.is_none() {
             self.prepare_current_steam_audio_scene_for_restart();
@@ -169,6 +170,7 @@ impl App {
         let settings = self.audio;
         let acoustic_mesh = self.steam_audio_acoustic_mesh.clone();
         let bake = self.steam_audio_bake.clone();
+        let collision = if self.loading.is_none() { self.map_collision.as_ref() } else { None };
 
         let result = self
             .game_session
@@ -176,6 +178,9 @@ impl App {
             .and_then(|session| session.sound_presenter.as_mut())
             .ok_or_else(|| "no active sound presenter".to_owned())
             .and_then(|sound| {
+                if settings.positional_audio == jka_audio::audio::PositionalAudio::Vercidium {
+                    sound.prepare_vercidium_solids(collision);
+                }
                 sound.restart_backend(
                     settings.mix_khz,
                     settings.steam_audio_binaural,
@@ -229,6 +234,7 @@ impl App {
 
         let map_name = map_name.clone();
         let display_name = format!("{map_name}.bsp");
+        let eal_probes = self.audio.steam_audio_eal_probes();
         let request_id = self.latest_request_id;
         let base = self.base.clone();
         let game = self.game.clone();
@@ -248,6 +254,7 @@ impl App {
                     game.as_deref(),
                     &map_name,
                     allow_asset_overrides,
+                    eal_probes,
                 );
                 match prepared {
                     Ok(prepared) => {
@@ -285,7 +292,7 @@ impl App {
                             let result = std::panic::catch_unwind(
                                 std::panic::AssertUnwindSafe(|| {
                                     crate::steam_audio::load_or_bake(
-                                        bake_request.mesh.as_ref(),
+                                        &bake_request.mesh,
                                         &bake_request.cache,
                                         bake_request.num_threads,
                                         Some(progress),

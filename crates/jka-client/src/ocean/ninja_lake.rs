@@ -8,13 +8,17 @@ use jka_ninja::{LakeDesc, LakeField, LakeFrame, WakeTrack, WAKE_MAX_TRACKS};
 use jka_river::river_ninja::{wake_points, ActorHistory, ActorSample, WakePoint, timeline_epoch};
 use super::{OceanMasks, OCEAN_MAX_SURFACES, OCEAN_UNITS_PER_METER};
 
-/// Window side (m) and solver cells: ~10 cm texels, Lake's per-texel step kept
-/// by the solver's scale-invariant path.
+/// Window side (m) and solver cells: 4.9 cm texels, the Water_Dense_Lake actor's
+/// own density (ResolutionX 2048 over ExtentsXYZ 100 m). At 512 (9.8 cm) the
+/// ~18 cm joint strokes smeared over two texels and the pawn trail lost its
+/// divergence streaks (measured 2026-11-29: GPU +0.1-0.25 ms vs 512).
 const EXTENT_M: f32 = 50.0;
-const RESOLUTION: u32 = 512;
+const RESOLUTION: u32 = 1024;
 const CM_PER_UNIT: f32 = 100.0 / OCEAN_UNITS_PER_METER;
 /// The camera must be within this many map units of a lake plane to run the field.
 const PLANE_REACH: f32 = 800.0;
+/// Host wake-foam stamp radius per wet joint point (cm).
+const FOAM_STAMP_RADIUS_CM: f32 = 30.0;
 
 /// One candidate lake: pool index, plane height and render-space XZ bounds.
 pub(super) struct LakePool { pub index: usize, pub plane: f32, pub bounds: [f32; 4] }
@@ -35,6 +39,9 @@ pub(super) struct NinjaLake {
     flag_data: Vec<u32>,
     points: Vec<WakePoint>,
     active: bool,
+    /// Host wake-foam layer over the same window (wake_foam.rs, approximation).
+    foam: super::wake_foam::WakeFoam,
+    stamps: Vec<super::wake_foam::Stamp>,
 }
 
 impl NinjaLake {
@@ -50,6 +57,7 @@ impl NinjaLake {
                 std::mem::size_of::<blue_water_gpu::lakes::NinjaLakeWakeUniform>() as u64,
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
             tracks: Vec::new(), flag_data: Vec::new(), points: Vec::new(), active: false,
+            foam: super::wake_foam::WakeFoam::new(device), stamps: Vec::new(),
         }
     }
 
@@ -63,6 +71,7 @@ impl NinjaLake {
         self.pool = None;
         self.history.reset();
         self.last_time = None;
+        self.foam.reset();
     }
 
     /// Advance the field for this frame. `eye` is the camera in render space
@@ -72,7 +81,7 @@ impl NinjaLake {
         &mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder,
         time: f32, eye: [f32; 3], actors: &[ActorSample], pools: &[LakePool], masks: &OceanMasks,
         assets: &super::lakes::NinjaLakeAssets,
-    ) -> Option<(wgpu::TextureView, wgpu::TextureView, wgpu::TextureView, &wgpu::Buffer)> {
+    ) -> Option<(wgpu::TextureView, wgpu::TextureView, wgpu::TextureView, &wgpu::Buffer, wgpu::TextureView)> {
         if self.unavailable { return None; }
         // The lake under or around the camera, nearest plane first.
         let margin = EXTENT_M * OCEAN_UNITS_PER_METER * 0.5;
@@ -88,7 +97,7 @@ impl NinjaLake {
             || self.pool != Some((pool.index, pool.plane));
         self.last_time = Some(time);
         self.epoch = epoch;
-        if reset { self.field = None; self.history.reset(); }
+        if reset { self.field = None; self.history.reset(); self.foam.reset(); }
         self.pool = Some((pool.index, pool.plane));
         // Window centre in JKA cm (x, y = -render z).
         let eye_cm = [eye[0] * CM_PER_UNIT, -eye[2] * CM_PER_UNIT];
@@ -117,11 +126,13 @@ impl NinjaLake {
         self.history.update(actors.iter().copied());
         self.tracks.clear();
         self.flag_data.clear();
+        self.stamps.clear();
         let half_cm = EXTENT_M * 50.0;
         let plane = pool.plane;
         for track in self.history.tracks() {
             self.points.clear();
             wake_points(track, &mut self.points);
+            let rate = super::wake_foam::stamp_rate(super::wake_foam::track_speed_cm_s(track));
             for point in &self.points {
                 let rel = |q: [f32; 3]| [q[0] * CM_PER_UNIT - centre[0], q[1] * CM_PER_UNIT - centre[1], (q[2] - plane) * CM_PER_UNIT];
                 let position = rel(point.position_map);
@@ -133,6 +144,10 @@ impl NinjaLake {
                     && masks.contains(pool.index, [q[0], -q[1]]);
                 self.tracks.push(point.track(rel));
                 self.flag_data.push(u32::from(wet));
+                if wet && rate > 0.0 && self.stamps.len() < super::wake_foam::MAX_STAMPS {
+                    self.stamps.push(super::wake_foam::Stamp { centre_cm: [q[0] * CM_PER_UNIT, q[1] * CM_PER_UNIT],
+                        radius_cm: FOAM_STAMP_RADIUS_CM, rate });
+                }
             }
         }
         if !self.flag_data.is_empty() {
@@ -152,6 +167,8 @@ impl NinjaLake {
             return None;
         };
         let (vd, pd) = (vd.clone(), pd.clone());
+        self.foam.update(device, queue, encoder, centre, EXTENT_M * 100.0, delta as f32,
+            Some((&vd, centre, EXTENT_M * 100.0)), &self.stamps);
         let uniform = blue_water_gpu::lakes::NinjaLakeWakeUniform {
             window: [centre[0], centre[1], 1.0 / (EXTENT_M * 100.0), 1.0],
             params: [0.0; 4],
@@ -159,6 +176,6 @@ impl NinjaLake {
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&uniform));
         self.active = true;
         let flow = assets.flow.clone();
-        Some((vd, pd, flow, &self.params))
+        Some((vd, pd, flow, &self.params, self.foam.view().clone()))
     }
 }

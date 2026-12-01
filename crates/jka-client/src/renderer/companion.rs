@@ -4,10 +4,11 @@ use crate::renderer::{
     draw_world_batch, effective_area_mask, mpsc, thread, Arc, AtomicU64, CameraUniform,
     CompanionId, CompanionSceneSlot, CompanionSceneTarget, CompanionSceneView, DrawClass, Duration,
     EguiRenderData, EventLoopProxy, Instant, JoinHandle, Mutex, Ordering, PhysicalSize, Receiver,
-    Renderer, UserEvent, VecDeque, Window, COMPANION_SCENE_FRAME_INTERVAL,
+    RenderCommand, Renderer, UserEvent, VecDeque, Window, COMPANION_SCENE_FRAME_INTERVAL,
     COMPANION_SCENE_RING_SIZE, depth_format,
 };
 use bytemuck::Zeroable;
+use std::sync::Weak;
 use wgpu::util::DeviceExt;
 
 #[derive(Clone, Copy, Debug)]
@@ -52,7 +53,7 @@ impl Drop for CompanionPending {
 }
 
 /// Auxiliary presenter. It shares the primary WGPU device/queue but owns its
-/// Surface and egui renderer on a separate sleeping OS thread. 3D companion
+/// egui renderer and presents on a separate sleeping OS thread. 3D companion
 /// views are rendered by the primary renderer into a non-blocking texture ring;
 /// this worker only blits the newest completed texture and presents it, so a
 /// slow compositor can never insert a surface-acquire wait in the 1000+ FPS path.
@@ -60,11 +61,14 @@ pub(in crate::renderer) struct CompanionRenderThread {
     pub(in crate::renderer) pending: Arc<Mutex<CompanionPending>>,
     pub(in crate::renderer) wake_tx: mpsc::SyncSender<()>,
     pub(in crate::renderer) join: Option<JoinHandle<()>>,
-    pub(in crate::renderer) size: Arc<Mutex<PhysicalSize<u32>>>,
+    size: PhysicalSize<u32>,
     pub(in crate::renderer) scene_consumed: Arc<AtomicU64>,
+    surface: Arc<wgpu::Surface<'static>>,
+    configure_tx: Option<mpsc::Sender<Result<(), String>>>,
 }
 
 impl CompanionRenderThread {
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::renderer) fn spawn(
         id: CompanionId,
         window: Arc<Window>,
@@ -74,14 +78,16 @@ impl CompanionRenderThread {
         device: wgpu::Device,
         queue: wgpu::Queue,
         proxy: EventLoopProxy<UserEvent>,
+        render_commands: mpsc::Sender<RenderCommand>,
     ) -> Result<Self, String> {
         let pending = Arc::new(Mutex::new(CompanionPending::default()));
         let worker_pending = Arc::clone(&pending);
-        let size = Arc::new(Mutex::new(initial_size));
-        let worker_size = Arc::clone(&size);
         let scene_consumed = Arc::new(AtomicU64::new(0));
         let worker_scene_consumed = Arc::clone(&scene_consumed);
         let (wake_tx, wake_rx) = mpsc::sync_channel(1);
+        let (configure_tx, configure_rx) = mpsc::channel();
+        let surface = Arc::new(surface);
+        let worker_surface = Arc::clone(&surface);
         let join = thread::Builder::new()
             .name(format!("jka-companion-{}", id.0))
             .spawn(move || {
@@ -89,15 +95,16 @@ impl CompanionRenderThread {
                     id,
                     window,
                     initial_size,
-                    surface,
+                    worker_surface,
                     adapter,
                     device,
                     queue,
                     proxy,
                     worker_pending,
-                    worker_size,
                     worker_scene_consumed,
                     wake_rx,
+                    render_commands,
+                    configure_rx,
                 );
             })
             .map_err(|error| format!("could not start companion render worker: {error}"))?;
@@ -105,9 +112,31 @@ impl CompanionRenderThread {
             pending,
             wake_tx,
             join: Some(join),
-            size,
+            size: initial_size,
             scene_consumed,
+            surface,
+            configure_tx: Some(configure_tx),
         })
+    }
+
+    pub(in crate::renderer) fn configure_surface(
+        &self,
+        device: &wgpu::Device,
+        surface: &Weak<wgpu::Surface<'static>>,
+        config: &wgpu::SurfaceConfiguration,
+    ) {
+        let Some(reply) = &self.configure_tx else { return };
+        // An old worker can leave a request behind when it is replaced.
+        if surface.as_ptr() != Arc::as_ptr(&self.surface) {
+            return;
+        }
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        self.surface.configure(device, config);
+        let result = match super::block_on(scope.pop()) {
+            Some(error) => Err(format!("Companion surface configuration failed: {error}")),
+            None => Ok(()),
+        };
+        let _ = reply.send(result);
     }
 
     pub(in crate::renderer) fn wake(&self) {
@@ -115,21 +144,15 @@ impl CompanionRenderThread {
     }
 
     pub(in crate::renderer) fn size(&self) -> PhysicalSize<u32> {
-        match self.size.lock() {
-            Ok(size) => *size,
-            Err(poisoned) => *poisoned.into_inner(),
-        }
+        self.size
     }
 
     pub(in crate::renderer) fn scene_consumed(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.scene_consumed)
     }
 
-    pub(in crate::renderer) fn resize(&self, size: PhysicalSize<u32>) {
-        match self.size.lock() {
-            Ok(mut current) => *current = size,
-            Err(poisoned) => *poisoned.into_inner() = size,
-        }
+    pub(in crate::renderer) fn resize(&mut self, size: PhysicalSize<u32>) {
+        self.size = size;
         match self.pending.lock() {
             Ok(mut pending) => pending.resize = Some(size),
             Err(poisoned) => poisoned.into_inner().resize = Some(size),
@@ -191,16 +214,14 @@ impl CompanionRenderThread {
         self.wake();
     }
 
-    pub(in crate::renderer) fn request_shutdown(&self) {
+    pub(in crate::renderer) fn shutdown(&mut self) {
         match self.pending.lock() {
             Ok(mut pending) => pending.shutdown = true,
             Err(poisoned) => poisoned.into_inner().shutdown = true,
         }
         self.wake();
-    }
-
-    pub(in crate::renderer) fn shutdown(&mut self) {
-        self.request_shutdown();
+        // The worker may be waiting for a configure reply from this thread.
+        drop(self.configure_tx.take());
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -301,18 +322,42 @@ pub(in crate::renderer) fn companion_render_thread_main(
     id: CompanionId,
     _window: Arc<Window>,
     initial_size: PhysicalSize<u32>,
-    surface: wgpu::Surface<'static>,
+    surface: Arc<wgpu::Surface<'static>>,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
     proxy: EventLoopProxy<UserEvent>,
     pending: Arc<Mutex<CompanionPending>>,
-    shared_size: Arc<Mutex<PhysicalSize<u32>>>,
     scene_consumed: Arc<AtomicU64>,
     wake_rx: Receiver<()>,
+    render_commands: mpsc::Sender<RenderCommand>,
+    configure_rx: Receiver<Result<(), String>>,
 ) {
+    // Surface::configure waits for the shared GPU queue to become idle.
+    // Run it between primary frames while this presenter is also quiescent.
+    let surface_ref = Arc::downgrade(&surface);
+    let configure = |config: &wgpu::SurfaceConfiguration| {
+        if render_commands
+            .send(RenderCommand::ConfigureCompanion {
+                id,
+                surface: surface_ref.clone(),
+                config: config.clone(),
+            })
+            .is_err()
+        {
+            return false;
+        }
+        match configure_rx.recv() {
+            Ok(Ok(())) => true,
+            Ok(Err(error)) => {
+                let _ = proxy.send_event(UserEvent::CompanionError { id: id.0, error });
+                false
+            }
+            Err(_) => false,
+        }
+    };
     let caps = surface.get_capabilities(&adapter);
-    let size = initial_size;
+    let mut size = initial_size;
     let Some(mut config) =
         surface.get_default_config(&adapter, size.width.max(1), size.height.max(1))
     else {
@@ -332,7 +377,9 @@ pub(in crate::renderer) fn companion_render_thread_main(
         config.present_mode = wgpu::PresentMode::Fifo;
     }
     config.desired_maximum_frame_latency = 2;
-    surface.configure(&device, &config);
+    if !configure(&config) {
+        return;
+    }
     let mut egui_renderer = egui_wgpu::Renderer::new(
         &device,
         config.format,
@@ -413,15 +460,17 @@ pub(in crate::renderer) fn companion_render_thread_main(
             std::mem::forget(surface);
             return;
         }
-        if let Some(size) = resize {
-            if size.width > 0 && size.height > 0 {
+        if let Some(new_size) = resize {
+            size = new_size;
+            if size.width > 0
+                && size.height > 0
+                && (size.width, size.height) != (config.width, config.height)
+            {
                 config.width = size.width;
                 config.height = size.height;
-                surface.configure(&device, &config);
-            }
-            match shared_size.lock() {
-                Ok(mut current) => *current = size,
-                Err(poisoned) => *poisoned.into_inner() = size,
+                if !configure(&config) {
+                    return;
+                }
             }
         }
         if let Some(sources) = scene_sources {
@@ -476,7 +525,7 @@ pub(in crate::renderer) fn companion_render_thread_main(
             }
         }
 
-        if config.width == 0 || config.height == 0 {
+        if size.width == 0 || size.height == 0 {
             // Texture deltas above may have queued native staging uploads even
             // though a zero-sized surface cannot present a frame.
             queue.submit([]);
@@ -516,7 +565,9 @@ pub(in crate::renderer) fn companion_render_thread_main(
                 if let Some(sequence) = scene_to_ack {
                     scene_consumed.fetch_max(sequence, Ordering::Release);
                 }
-                surface.configure(&device, &config);
+                if !configure(&config) {
+                    return;
+                }
                 continue;
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {

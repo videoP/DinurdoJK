@@ -238,9 +238,14 @@ impl Renderer {
         }
         // Vulkan only (DX12/GL adapters never report it): persisted pipeline cache.
         required_features |= adapter_features & wgpu::Features::PIPELINE_CACHE;
-        // Native passthrough is deliberately not enabled: passing generated
-        // SPIR-V directly to the driver caused an NVIDIA access violation.
-        // The validated SPIR-V input path does not need this unsafe feature.
+        // Native shader bytecode is an explicit startup experiment, not part of
+        // the normal device feature contract. Shared/NGX devices are checked
+        // again at actual use, since they may not expose this feature.
+        if info.backend == wgpu::Backend::Vulkan
+            && super::world::shader_input::native_opt_in()
+        {
+            required_features |= adapter_features & wgpu::Features::PASSTHROUGH_SHADERS;
+        }
         // Query support is optional and only used while the FPS diagnostic graph
         // is enabled. Requesting the capability does not execute queries.
         required_features |= adapter_features & wgpu::Features::PIPELINE_STATISTICS_QUERY;
@@ -618,13 +623,12 @@ impl Renderer {
             })
             .collect();
         let surface_deformation = SurfaceDeformationGpu::new(&device);
+        let camera_layout_entries = crate::foliage::camera_layout_entries();
         let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("camera layout"),
-            entries: &crate::foliage::camera_layout_entries(),
+            entries: &camera_layout_entries,
         });
-        let surface_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("BSP surface layout"),
-            entries: &[
+        let surface_layout_entries = [
                 texture_entry(0),
                 sampler_entry(1),
                 texture_entry(2),
@@ -675,7 +679,10 @@ impl Renderer {
                 wgpu::BindGroupLayoutEntry { binding: 34, visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }, count: None },
                 texture_entry(35),
-            ],
+            ];
+        let surface_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("BSP surface layout"),
+            entries: &surface_layout_entries,
         });
         // Secondary companion-view camera retains a lightweight world shader,
         // independent of the now Unified-only main renderer.
@@ -743,15 +750,15 @@ impl Renderer {
                 }),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
-        let planar_reflection_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("JKA planar reflection layout"),
-                entries: &[
+        let planar_reflection_layout_entries = [
                     texture_2d_array_entry(0),
                     sampler_entry(1),
                     uniform_entry(2, wgpu::ShaderStages::FRAGMENT),
-                ],
-            });
+                ];
+        let planar_reflection_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("JKA planar reflection layout"),
+            entries: &planar_reflection_layout_entries,
+        });
         let planar_reflection = create_planar_reflection_resources(
             &device,
             &planar_reflection_layout,
@@ -791,10 +798,7 @@ impl Renderer {
         // Preserve the pre-area/GI descriptor interface as well as its shader.
         // This makes the all-OFF path use the same group-2 bindings as the old
         // renderer rather than merely branching out of the new resources.
-        let lighting_layout_lean =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("JKA clustered-light render layout (lean baseline)"),
-                entries: &[
+        let lighting_layout_lean_entries = [
                     storage_buffer_entry(
                         0,
                         true,
@@ -824,8 +828,11 @@ impl Renderer {
                         wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                     ),
                     storage_buffer_entry(17, true, wgpu::ShaderStages::FRAGMENT),
-                ],
-            });
+                ];
+        let lighting_layout_lean = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("JKA clustered-light render layout (lean baseline)"),
+            entries: &lighting_layout_lean_entries,
+        });
         let lighting_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("JKA clustered-light render layout"),
             entries: &[
@@ -862,10 +869,7 @@ impl Renderer {
                 storage_buffer_entry(17, true, wgpu::ShaderStages::FRAGMENT),
             ],
         });
-        let shadow_receiver_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("JKA cascaded-shadow receiver layout"),
-                entries: &[
+        let shadow_receiver_layout_entries = [
                     depth_array_texture_entry(0),
                     comparison_sampler_entry(1),
                     uniform_entry(2, wgpu::ShaderStages::FRAGMENT),
@@ -880,8 +884,11 @@ impl Renderer {
                     ),
                     nonfiltering_sampler_entry(6, wgpu::ShaderStages::FRAGMENT),
                     depth_array_texture_entry(7),
-                ],
-            });
+                ];
+        let shadow_receiver_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("JKA cascaded-shadow receiver layout"),
+            entries: &shadow_receiver_layout_entries,
+        });
         // Group 5 holds an immutable pre-water scene snapshot.
         let cloud_shadow_layout = crate::ocean::optics::layout(&device);
         let shadow_caster_layout =
@@ -1180,6 +1187,19 @@ impl Renderer {
                 ],
                 immediate_size: 0,
             });
+        if !offscreen && super::world::shader_input::native_opt_in()
+            && device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS)
+            && info.backend == wgpu::Backend::Vulkan
+        {
+            super::world::shader_input::register_native_layout(
+                &world_pipeline_layout_lean,
+                &[
+                    &camera_layout_entries, &surface_layout_entries,
+                    &lighting_layout_lean_entries, &shadow_receiver_layout_entries,
+                    &planar_reflection_layout_entries,
+                ],
+            );
+        }
         let fast_world_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("JKA BSP pipeline layout (companion camera)"),
@@ -2949,10 +2969,11 @@ impl Renderer {
             dynamic_lights_mode: DynamicLightsMode::Off,
             dynamic_light_debug: false,
             fragment_shader_mode: 5,
-            shader_input_mode: 0,
+            shader_input_mode: 3,
             world_sort_mode: 0,
             ui_transient_tail_uploaded: None,
             sky_box_pipelines: None,
+            planar_sky_box_pipelines: None,
             sky_cloud_pipelines: HashMap::new(),
             sky_cloud_world: None,
             color_clear_mode: 1,

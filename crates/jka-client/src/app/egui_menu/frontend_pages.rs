@@ -59,11 +59,17 @@ impl App {
             self.egui_frontend_2d_fade(ui);
             return;
         }
-        self.egui_frontend_header(ui);
+        // Native Setup pages letter their own header sign.
+        if !self.native_settings_visible() {
+            self.egui_frontend_header(ui);
+        }
         if self.egui_display_overlay() == OverlayMode::Video {
-            self.egui_setup_tabs(ui);
-            self.egui_footer(ui);
-            self.egui_body(ui);
+            // Native Setup pages draw their own tabs, rail and body.
+            if !self.native_settings_visible() {
+                self.egui_setup_tabs(ui);
+                self.egui_footer(ui);
+                self.egui_body(ui);
+            }
         } else {
             self.egui_frontend_footer(ui);
             self.egui_frontend_body(ui);
@@ -243,7 +249,6 @@ impl App {
                             FrontendPage::ChatLogs => "CHAT LOGS",
                             FrontendPage::DeveloperTools => "DEVELOPER TOOLS",
                             FrontendPage::AssetViewer => "ASSET VIEWER",
-                            FrontendPage::Pk3Manager => "PACKAGE MANAGER",
                             FrontendPage::Screenshots => "SCREENSHOTS",
                             FrontendPage::MapViewer => "MAP VIEWER",
                             FrontendPage::RenderStudio => "RENDER STUDIO",
@@ -332,13 +337,19 @@ impl App {
                 });
             apply_hovered=response.hovered(); activate_apply=response.clicked();
         }
+        let mut discard_hovered=false;
+        let mut activate_discard=false;
+        if let Some((_,r))=footer.discard {
+            let response=ui.interact(rect(r),ui.make_persistent_id("neon_footer_discard"),egui::Sense::click());
+            discard_hovered=response.hovered(); activate_discard=response.clicked();
+        }
         if let Some((_,r))=footer.back {
             let response=ui.interact(rect(r),ui.make_persistent_id("neon_footer_back"),egui::Sense::click());
             back_hovered=response.hovered(); activate_back=response.clicked();
         }
         let response=ui.interact(rect(footer.quit.1),ui.make_persistent_id("neon_footer_quit"),egui::Sense::click());
         quit_hovered=response.hovered(); activate_quit=response.clicked();
-        if back_hovered || quit_hovered || apply_hovered { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+        if back_hovered || quit_hovered || apply_hovered || discard_hovered { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
         let mut lines=Vec::new();
         let mut add=|text: &str, position: crate::neon_menu::layout::TextLine,
                      gas: [f32;3], power: f32, tube_scale: f32| {
@@ -350,6 +361,9 @@ impl App {
         if let Some((line,_))=footer.apply {
             add(action.as_deref().unwrap_or("APPLY"),line,[1.0,0.57,0.11],
                 if apply_hovered {1.55} else {0.85},1.10);
+        }
+        if let Some((line,_))=footer.discard {
+            add("DISCARD",line,[0.80,0.88,1.0],if discard_hovered {1.45} else {0.72},1.05);
         }
         if let Some((line,_))=footer.back {
             add("BACK",line,[0.12,0.78,1.0],if back_hovered {1.45} else {0.72},1.05);
@@ -363,6 +377,7 @@ impl App {
         }
         if !self.frontend_quit_confirmation {
             if activate_apply { self.egui_apply_video_requested=true; }
+            if activate_discard { self.discard_video_changes(); }
             if activate_back { self.frontend_back(); }
             if activate_quit { self.frontend_quit_confirmation=true; }
         }
@@ -425,7 +440,6 @@ impl App {
                     FrontendPage::Profile
                         | FrontendPage::ChatLogs
                         | FrontendPage::AssetViewer
-                        | FrontendPage::Pk3Manager
                         | FrontendPage::Screenshots
                         | FrontendPage::MapViewer
                         | FrontendPage::RenderStudio
@@ -477,12 +491,12 @@ impl App {
             FrontendPage::ServerBrowser => self.egui_server_browser_page(ui),
             FrontendPage::SoloGame => self.egui_solo_game_page(ui),
             FrontendPage::PlayDemo => {},
-            FrontendPage::Profile => self.egui_profile_studio(ui),
+            // Native (`app::profile_page`).
+            FrontendPage::Profile => {}
             FrontendPage::Controls => self.egui_controls_page(ui),
             FrontendPage::ChatLogs => self.egui_chat_log_browser_page(ui),
             FrontendPage::DeveloperTools => self.draw_neon_frontend_submenu(ui, crate::neon_menu::MenuPage::DeveloperTools),
             FrontendPage::AssetViewer => self.egui_asset_viewer_page(ui),
-            FrontendPage::Pk3Manager => self.egui_pk3_manager_page(ui),
             FrontendPage::Screenshots => self.egui_screenshot_browser_page(ui),
             FrontendPage::MapViewer => self.egui_map_viewer_page(ui),
             FrontendPage::RenderStudio => self.egui_render_studio_page(ui),

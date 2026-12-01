@@ -137,13 +137,22 @@ pub(in crate::app) fn search_bar(ui: &mut egui::Ui) -> bool {
     active
 }
 
+/// One ranked Settings search match, for the native Setup page.
+pub(in crate::app) struct SearchHit {
+    pub label: &'static str,
+    pub hint: &'static str,
+    pub alias: &'static str,
+    pub path: String,
+    pub preview: String,
+}
+
 impl App {
-    /// Search is a temporary all-pages view, not a replacement settings editor.
-    pub(in crate::app) fn egui_settings_search_results(&mut self, ui: &mut egui::Ui) {
-        let query = current_query(ui.ctx());
+    /// Matches for `query`, best first, plus how many were hidden because
+    /// they cannot be opened from the current context.
+    fn ranked_settings_search(&self, query: &str) -> (Vec<(i32, SearchItem)>, usize) {
         let joined = query.trim().to_ascii_lowercase();
         let tokens: Vec<String> = joined.split_whitespace().map(str::to_owned).collect();
-        if tokens.is_empty() { return; }
+        if tokens.is_empty() { return (Vec::new(), 0); }
         let mut results: Vec<(i32, SearchItem)> = SEARCH_ITEMS.iter().copied()
             .filter_map(|item| score(item, &tokens, &joined).map(|score| (score, item)))
             .filter(|(_, item)| item.tab != SETUP_TAB_MOD || self.ui_mod() == Some(crate::net::mod_support::ServerMod::Japro))
@@ -156,6 +165,42 @@ impl App {
             before - results.len()
         } else { 0 };
         results.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.label.cmp(b.1.label)));
+        (results, hidden)
+    }
+
+    pub(in crate::app) fn settings_search_hits(&self, query: &str) -> Vec<SearchHit> {
+        self.ranked_settings_search(query).0.into_iter().map(|(_, item)| SearchHit {
+            label: item.label,
+            hint: item.hint,
+            alias: item.alias,
+            path: path(item),
+            preview: item.hint.split('.').next().unwrap_or("").trim().chars().take(90).collect(),
+        }).collect()
+    }
+
+    /// Go to match `index` for `query`; returns its label.
+    pub(in crate::app) fn open_settings_search_hit(&mut self, query: &str, index: usize) -> Option<&'static str> {
+        let (results, _) = self.ranked_settings_search(query);
+        let &(_, item) = results.get(index)?;
+        self.open_search_item(item);
+        Some(item.label)
+    }
+
+    fn open_search_item(&mut self, item: SearchItem) {
+        self.setup_selected = item.tab;
+        if let Some(section) = item.section { self.video_section = section; }
+        if let Some(section) = item.subsection { select_setup_section(&self.egui_ctx, section); }
+        clear_query(&self.egui_ctx);
+        theme::jump_to_setting(&self.egui_ctx, item.label);
+        self.egui_repaint_requested = true;
+        self.publish_ui();
+    }
+
+    /// Search is a temporary all-pages view, not a replacement settings editor.
+    pub(in crate::app) fn egui_settings_search_results(&mut self, ui: &mut egui::Ui) {
+        let query = current_query(ui.ctx());
+        if query.trim().is_empty() { return; }
+        let (results, hidden) = self.ranked_settings_search(&query);
         theme::page_title(ui, "SEARCH RESULTS", &format!("{} matching settings across Setup", results.len()));
         if hidden > 0 {
             theme::hint(ui, &format!("{hidden} gameplay / interface setting(s) also match. They live in Setup, outside \
@@ -187,13 +232,7 @@ impl App {
                 }
             });
         if let Some(item) = chosen {
-            self.setup_selected = item.tab;
-            if let Some(section) = item.section { self.video_section = section; }
-            if let Some(section) = item.subsection { select_setup_section(ui.ctx(), section); }
-            clear_query(ui.ctx());
-            theme::jump_to_setting(ui.ctx(), item.label);
-            self.egui_repaint_requested = true;
-            self.publish_ui();
+            self.open_search_item(item);
         }
     }
 }
@@ -213,8 +252,10 @@ mod tests {
             && item.subsection == Some(SetupSection::InterfaceChat)));
         assert!(items.iter().any(|item| item.label == "Effects / game"
             && item.subsection == Some(SetupSection::AudioGeneral)));
-        assert!(items.iter().any(|item| item.label == "Positional audio"
-            && item.subsection == Some(SetupSection::AudioPositional)));
+        for label in ["BSP", "EAL", "Echofield Effects", "Acoustic Engine"] {
+            assert!(items.iter().any(|item| item.label == label
+                && item.subsection == Some(SetupSection::AudioPositional)));
+        }
         assert!(items.iter().any(|item| item.label == "Steam binaural HRTF"
             && item.subsection == Some(SetupSection::AudioPositional)));
         for label in ["Hide duelers", "Translucent duelers", "Duel glow shell", "Hide non-duelers while dueling", "Disable breathing effects", "Hide cosmetics"] {

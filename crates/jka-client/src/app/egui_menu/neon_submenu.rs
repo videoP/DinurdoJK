@@ -1,6 +1,6 @@
 //! Taffy submenu input: just hit testing, keyboard navigation and dispatch.
 //! The *main-menu* WGPU HDR neon/CRT renderer owns every visible pixel.
-use super::{App, FrontendPage, RenderCommand};
+use super::{App, FrontendPage, OverlayMode, RenderCommand, SETUP_TAB_PK3};
 use crate::neon_menu::{submenu, MenuFrame, MenuPage};
 use std::time::{Duration, Instant};
 
@@ -152,10 +152,11 @@ impl App {
                 self.frontend_page = FrontendPage::MapViewer;
                 self.egui_repaint_requested = true;
             }
+            // The Package Manager is the native Setup tab.
             3 => {
-                self.frontend_page = FrontendPage::Pk3Manager;
                 self.pk3_manager_loaded = false;
-                self.egui_repaint_requested = true;
+                self.setup_selected = SETUP_TAB_PK3;
+                self.set_overlay(OverlayMode::Video);
             }
             _ => {}
         }

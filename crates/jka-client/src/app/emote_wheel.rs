@@ -329,7 +329,7 @@ impl App {
     }
 
     pub(super) fn save_emote_favorites(&mut self) {
-        if let Ok(catalog) = crate::emotes::catalog(&self.base) {
+        if let Ok(catalog) = crate::emotes::catalog(&self.base, self.game.as_deref()) {
             crate::emotes::update_favorite_assets(&catalog, &self.emote_wheel.favorites);
         }
         let path = jka_assets::pk3::game_write_directory(&self.base, None).join("emotes/favorites.json");
@@ -348,7 +348,7 @@ impl App {
 
     /// The `/emote` wheel's FAVORITES tier. `Err` explains an empty tier.
     pub(super) fn wheel_favorite_emotes(&self) -> Result<Vec<crate::emotes::Emote>, &'static str> {
-        let catalog = crate::emotes::catalog(&self.base).map_err(|_| "NO EMOTE LIBRARY")?;
+        let catalog = crate::emotes::catalog(&self.base, self.game.as_deref()).map_err(|_| "NO EMOTE LIBRARY")?;
         if catalog.is_empty() {
             return Err("NO EMOTE LIBRARY");
         }
@@ -376,7 +376,7 @@ impl App {
             self.console_status = "Emotes play in game".to_owned();
             return;
         }
-        let Ok(catalog) = crate::emotes::catalog(&self.base) else { return };
+        let Ok(catalog) = crate::emotes::catalog(&self.base, self.game.as_deref()) else { return };
         let emote = self.emote_wheel.wheel_emotes(&catalog).into_iter()
             .chain(self.emote_wheel.catalog_emotes(&catalog, None))
             .find(|emote| emote.id == id);

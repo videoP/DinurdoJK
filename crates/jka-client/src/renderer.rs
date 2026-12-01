@@ -253,6 +253,8 @@ pub(crate) use ninja_lava::{slime_source_hints, set_slime_source_hints, slime_co
 pub(crate) use ninja_lava::{slime_enabled, set_slime_enabled, slime_bubbles, set_slime_bubbles, slime_emission, set_slime_emission};
 pub(crate) use ninja_lava::{upwelling as lava_upwelling, set_upwelling as set_lava_upwelling,
     bubbles as lava_bubbles, set_bubbles as set_lava_bubbles,
+    spurt_enabled as lava_spurt_enabled, set_spurt_enabled as set_lava_spurt_enabled,
+    spurt_debug_mode as lava_spurt_debug_mode, set_spurt_debug_mode as set_lava_spurt_debug_mode,
     crust_flow as lava_crust_flow, set_crust_flow as set_lava_crust_flow,
     crust_viscosity as lava_crust_viscosity, set_crust_viscosity as set_lava_crust_viscosity};
 pub(crate) use ninja_lava::lod::{clipmap_enabled as lava_clipmap_enabled, set_clipmap_enabled as set_lava_clipmap_enabled,
@@ -260,6 +262,8 @@ pub(crate) use ninja_lava::lod::{clipmap_enabled as lava_clipmap_enabled, set_cl
 pub(crate) use ninja_lava::lights::{mode as lava_lights_mode, set_mode as set_lava_lights_mode,
     scale as lava_light_scale, set_scale as set_lava_light_scale};
 pub(crate) use ninja_lava_steam::{enabled as lava_steam_enabled, set_enabled as set_lava_steam_enabled};
+pub(crate) use ninja_fire::{lava_haze_enabled, set_lava_haze_enabled,
+    lava_haze_debug_mode, set_lava_haze_debug_mode};
 pub(crate) use ninja_lava::trail::{mode as lava_wake_mode, set_mode as set_lava_wake_mode,
     noise as lava_wake_noise, set_noise as set_lava_wake_noise};
 pub(crate) use ninja_hvol::{temporal_enabled as hvol_temporal_enabled, set_temporal_enabled as set_hvol_temporal_enabled};
@@ -1563,6 +1567,9 @@ struct Renderer {
     world_sort_mode: u8,
     /// TaystJK-style sky box face PSOs, keyed by (scene format, MSAA, Enhanced).
     sky_box_pipelines: Option<((wgpu::TextureFormat, u32, bool), [wgpu::RenderPipeline; 6])>,
+    /// The same faces for lake planar captures (planar format, 1 sample), keyed
+    /// by Enhanced; built on the first lake capture that needs them.
+    planar_sky_box_pipelines: Option<(bool, [wgpu::RenderPipeline; 6])>,
     /// Cloud-layer PSOs for the box sky, per authored blend; same key as above.
     sky_cloud_pipelines: HashMap<BlendMode, wgpu::RenderPipeline>,
     /// Index buffer of the map `sky_cloud_pipelines` was filled for.

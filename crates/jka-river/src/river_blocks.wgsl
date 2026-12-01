@@ -150,14 +150,22 @@ const TEMPLATES: u32 = 4u;
 // (solver frame), and a block coarsens only when that score is
 // COARSEN_MARGIN below the coarser template's threshold. Blocks with wet
 // and dry cells stay STEP4 or finer (the bank's extrapolated heights meet
-// the water there).
+// the water there). A bank whose dry cells stand more than CLIFF_CELLS cell
+// widths above the block's highest water stays FULL: the solver resets
+// colliders (void walls: the capture top) to their bed, and render-height
+// extrapolation reaches only the smoothing radius, so a coarse vertex there
+// would pull a still-wet triangle up into a spike.
 const SCORE_RANK: u32 = 6u;
+const CLIFF_CELLS: f32 = 4.0;
 const SCORE_DECAY: f32 = 0.97;
 const COARSEN_MARGIN: f32 = 1.5;
 const WAKE_SCORE: f32 = 4.0;
 const BINS: u32 = 12u; // bin b holds scores in [2^(b-8), 2^(b-7)); bin 0 also below
 var<workgroup> lod_wet: atomic<u32>;
 var<workgroup> lod_dry: atomic<u32>;
+// Highest wet / dry surface height in the neighbourhood, whole cm.
+var<workgroup> lod_wet_top: atomic<i32>;
+var<workgroup> lod_dry_top: atomic<i32>;
 var<workgroup> lod_histogram: array<atomic<u32>, 12>;
 
 fn height_at(cell: vec2<i32>) -> f32 {
@@ -192,6 +200,8 @@ fn classify_block(block: vec3<u32>, lane: u32, force_all: bool) {
     if lane == 0u {
         atomicStore(&lod_wet, 0u);
         atomicStore(&lod_dry, 0u);
+        atomicStore(&lod_wet_top, -2147483647i);
+        atomicStore(&lod_dry_top, -2147483647i);
     }
     if lane < BINS { atomicStore(&lod_histogram[lane], 0u); }
     workgroupBarrier();
@@ -204,8 +214,10 @@ fn classify_block(block: vec3<u32>, lane: u32, force_all: bool) {
         let cell = first + vec2<i32>(i % SPAN, i / SPAN);
         if all(cell >= vec2<i32>(0)) && all(cell < size) {
             let s = textureLoad(surface, cell, 0);
+            let top = i32(clamp(ceil(s.x), -2.0e9, 2.0e9));
             if s.y > 1e-8 {
                 atomicStore(&lod_wet, 1u);
+                atomicMax(&lod_wet_top, top);
                 let dx = height_at(cell - vec2<i32>(1, 0)) + height_at(cell + vec2<i32>(1, 0)) - 2.0 * s.x;
                 let dy = height_at(cell - vec2<i32>(0, 1)) + height_at(cell + vec2<i32>(0, 1)) - 2.0 * s.x;
                 let curvature = max(max(abs(dx), abs(dy)) - 4.0 * half_ulp(s.x), 0.0) / cell_cm;
@@ -213,6 +225,7 @@ fn classify_block(block: vec3<u32>, lane: u32, force_all: bool) {
                 atomicAdd(&lod_histogram[score_bin(score)], 1u);
             } else {
                 atomicStore(&lod_dry, 1u);
+                atomicMax(&lod_dry_top, top);
             }
         }
     }
@@ -253,6 +266,8 @@ fn classify_block(block: vec3<u32>, lane: u32, force_all: bool) {
             }
             if atomicLoad(&lod_dry) != 0u {
                 choice = min(choice, TEMPLATE_STEP4);
+                let rise = f32(atomicLoad(&lod_dry_top)) - f32(atomicLoad(&lod_wet_top));
+                if rise > CLIFF_CELLS * cell_cm { choice = TEMPLATE_FULL; }
             }
             if woken { choice = TEMPLATE_FULL; }
         }

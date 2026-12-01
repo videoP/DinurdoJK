@@ -2523,12 +2523,12 @@ impl ClientGameState {
     /// on integer JKA server time, while visual interpolation may sample between
     /// integer milliseconds (important when rendering demos at very high FPS).
     pub fn present_entities_at(&mut self, time_ms: f64) -> Result<Vec<PresentedEntity>, String> {
-        self.present_entities_at_with_smoothing(time_ms, false)
+        self.present_entities_at_with_smoothing(time_ms, remote_smoothing::mode() == 1)
     }
 
     /// TaystJK's cg_smoothClients=1 is a CGame trajectory choice, not a
-    /// buffered history resampler. Only the live mode-5 caller sets this bit:
-    /// demo playback retains its existing presentation unchanged.
+    /// buffered history resampler. Native modes apply to live and demo paths;
+    /// experimental history modes use the native mode-0 base before resampling.
     pub fn present_entities_at_with_smoothing(
         &mut self, time_ms: f64, tayst_smooth_clients: bool,
     ) -> Result<Vec<PresentedEntity>, String> {
@@ -2551,29 +2551,42 @@ impl ClientGameState {
         // TaystJK CG_CalcEntityLerpPositions suppresses smoothClients when
         // IsRacemode && movement style is not MV_COOP_JKA. Use the same
         // authoritative playerState stats, and never apply to other mods.
-        let race_forces_interpolation = tayst_smooth_clients && self.is_japro()
+        let race_forces_interpolation = self.is_japro()
             && current.player_state.stats[crate::japro_cg::STAT_RACEMODE] != 0
             && current.player_state.stats[crate::japro_cg::STAT_MOVEMENTSTYLE]
                 != crate::japro_cg::MV_COOP_JKA;
+        let local_client = current.player_state.field_i32("clientNum").unwrap_or(-1);
+        let local_vehicle = current.player_state.field_i32("m_iVehicleNum").unwrap_or(0);
+        let adjust_movers = current.player_state.persistant[PERS_TEAM] != TEAM_SPECTATOR
+            && current.player_state.field_i32("pm_flags").unwrap_or(0) & 4096 == 0;
         let mut presented = Vec::with_capacity(current.entities.len());
         for state in &current.entities {
-            // OpenJK skips the local player entity here because predictedPlayerEntity is added
-            // separately. Demo POV is already handled from playerState in app.rs.
-            let local_client = current.player_state.field_i32("clientNum").unwrap_or(-1);
+            // The local/followed player is synthesized separately from playerState.
             if i32::from(state.number) == local_client {
                 continue;
             }
+            let piloted_vehicle = local_vehicle != 0
+                && i32::from(state.number) == local_vehicle
+                && field_i32(state, "eType") == ET_NPC
+                && field_i32(state, "NPC_class") == CLASS_VEHICLE
+                && field_i32(state, "owner") == local_client;
             let cent = self.entity_mut(state.number)?;
-            // Exact TaystJK mover correction is needed only in the trajectory
-            // fallback branch. Supply the offset without changing prediction or
-            // any authored packet entity state.
-            let mover_offset = if tayst_smooth_clients && field_i32(state, "eType") == ET_PLAYER {
-                tayst_mover_delta(&current, state, time_ms)
-            } else { [0.0; 3] };
-            calc_entity_lerp_positions(cent, time_ms, frame_interpolation,
-                current.server_time, next.as_ref().map(|s| s.server_time),
-                tayst_smooth_clients, race_forces_interpolation, mover_offset)?;
-            let current_state = cent.current_state.clone().unwrap_or_else(|| state.clone());
+            let piloted = (local_vehicle != 0 && i32::from(state.number) == local_vehicle)
+                .then(|| presented_piloted_vehicle(&current, next.as_ref(), state, time_ms)).flatten();
+            let current_state = if let Some(vehicle) = piloted {
+                // CG_AddPacketEntities + CG_CalcEntityLerpPositions: the pilot's
+                // interpolated vps already IS this frame's vehicle pose. Do not
+                // interpolate it a second time against the packet nextState.
+                cent.lerp_origin = vehicle.origin;
+                cent.lerp_angles = vehicle.angles;
+                vehicle.state
+            } else {
+                calc_entity_lerp_positions(cent, time_ms, frame_interpolation,
+                    current.server_time, next.as_ref().map(|s| s.server_time),
+                    tayst_smooth_clients, race_forces_interpolation, piloted_vehicle,
+                    || if adjust_movers { tayst_mover_delta(&current, state, time_ms) } else { [0.0; 3] })?;
+                cent.current_state.clone().unwrap_or_else(|| state.clone())
+            };
             let entity_type = field_i32(&current_state, "eType");
             // As in CG_AddCEntity, event-only entities have already served their transition/event
             // purpose and are not persistent scene geometry.
@@ -2608,12 +2621,30 @@ impl ClientGameState {
         });
         let local = current.player_state.field_i32("clientNum").unwrap_or(-1);
         let mut result = Vec::new();
+        let local_vehicle = current.player_state.field_i32("m_iVehicleNum").unwrap_or(0);
         for state in &current.entities {
             if i32::from(state.number) == local { continue; }
+            if local_vehicle != 0 && i32::from(state.number) == local_vehicle {
+                if let Some(vehicle) = presented_piloted_vehicle(current, next, state, time_ms) {
+                    result.push(vehicle);
+                    continue;
+                }
+            }
             let Some(source) = self.entities.get(usize::from(state.number)) else { continue; };
             let mut cent = source.clone();
-            calc_entity_lerp_positions(&mut cent, time_ms, fraction, current.server_time,
-                next.map(|n| n.server_time), false, false, [0.0; 3])?;
+            let reference = cent.current_state.as_ref()
+                .ok_or_else(|| "reference: missing currentState".to_owned())?;
+            let pos = trajectory(reference, "pos");
+            if cent.interpolate && (pos.kind == TR_INTERPOLATE
+                || usize::from(reference.number) < MAX_CLIENTS
+                || field_i32(reference, "eType") == ET_NPC)
+            {
+                interpolate_entity_position(&mut cent, fraction, current.server_time,
+                    next.map(|n| n.server_time).ok_or_else(|| "reference: missing next snapshot".to_owned())?, false)?;
+            } else {
+                cent.lerp_origin = evaluate_trajectory_at(pos, time_ms)?;
+                cent.lerp_angles = evaluate_trajectory_at(trajectory(reference, "apos"), time_ms)?;
+            }
             let entity_type = field_i32(state, "eType");
             if entity_type >= ET_EVENTS || !cent.lerp_origin.iter().chain(&cent.lerp_angles).all(|v| v.is_finite()) { continue; }
             result.push(PresentedEntity { number: state.number, entity_type,
@@ -3606,9 +3637,9 @@ fn check_entity_event(
 
 /// Port of CG_AdjustPositionForMover's positional delta for the TaystJK
 /// trajectory fallback. No per-frame heap, no edits to gameplay snapshots.
-fn tayst_mover_delta(snapshot: &Snapshot, player: &EntityState, time_ms: f64) -> [f32; 3] {
-    let ground = field_i32(player, "groundEntityNum");
-    if ground <= 0 { return [0.0; 3]; }
+fn tayst_mover_delta(snapshot: &Snapshot, entity: &EntityState, time_ms: f64) -> [f32; 3] {
+    let ground = field_i32(entity, "groundEntityNum");
+    if ground <= 0 || ground >= (MAX_GENTITIES as i32 - 2) { return [0.0; 3]; }
     let Some(mover) = snapshot.entities.iter().find(|entity|
         i32::from(entity.number) == ground && field_i32(entity, "eType") == ET_MOVER)
     else { return [0.0; 3]; };
@@ -3628,87 +3659,57 @@ fn calc_entity_lerp_positions(
     next_server_time: Option<i32>,
     tayst_smooth_clients: bool,
     race_forces_interpolation: bool,
-    mover_offset: [f32; 3],
+    piloted_vehicle: bool,
+    mover_offset: impl FnOnce() -> [f32; 3],
 ) -> Result<(), String> {
     let current = cent
         .current_state
         .as_ref()
         .ok_or_else(|| "CG_CalcEntityLerpPositions without currentState".to_owned())?;
-    let current_pos = trajectory(current, "pos");
+    let mut current_pos = trajectory(current, "pos");
     let current_apos = trajectory(current, "apos");
-    let number = i32::from(current.number);
-    let entity_type = field_i32(current, "eType");
-    let is_remote_client = number < 32;
+    let client_slot = usize::from(current.number) < MAX_CLIENTS;
+    let is_vehicle_npc = field_i32(current, "eType") == ET_NPC
+        && field_i32(current, "NPC_class") == CLASS_VEHICLE;
 
-    // TaystJK CG_CalcEntityLerpPositions: race players (except MV_COOP_JKA)
-    // force TR_INTERPOLATE on both snapshot positions even with smoothClients 1.
-    // The override is visual only; do not mutate authoritative EntityState.
-    if tayst_smooth_clients && race_forces_interpolation && is_remote_client {
-        if cent.interpolate {
-            let next = cent.next_state.as_ref()
-                .ok_or_else(|| "interpolating race client without nextState".to_owned())?;
-            let next_time = next_server_time
-                .ok_or_else(|| "interpolating race client without next snapshot".to_owned())?;
-            let next_pos = trajectory(next, "pos");
-            let current_angles = evaluate_trajectory_at(current_apos, f64::from(current_server_time))?;
-            let next_angles = evaluate_trajectory_at(trajectory(next, "apos"), f64::from(next_time))?;
-            for axis in 0..3 {
-                cent.lerp_origin[axis] = current_pos.base[axis]
-                    + frame_interpolation * (next_pos.base[axis] - current_pos.base[axis]);
-                cent.lerp_angles[axis] = lerp_angle(current_angles[axis], next_angles[axis], frame_interpolation);
-            }
-        } else {
-            cent.lerp_origin = current_pos.base; // BG_EvaluateTrajectory(TR_INTERPOLATE)
-            cent.lerp_angles = evaluate_trajectory_at(current_apos, time_ms)?;
-            for axis in 0..3 { cent.lerp_origin[axis] += mover_offset[axis]; }
-        }
+    // TaystJK CG_CalcEntityLerpPositions (active implementation): override
+    // position types only for client slots, not ordinary NPCs. Do not mutate
+    // the network state or angle trajectories. This also holds the raw base
+    // when the next snapshot is absent or interpolation was disabled.
+    let force_interpolate = client_slot && (!tayst_smooth_clients || race_forces_interpolation);
+    if force_interpolate {
+        current_pos.kind = TR_INTERPOLATE;
+    }
+
+    // The locally piloted vehicle bypasses snapshot interpolation and mover
+    // compensation. The current presentation path precedes local prediction;
+    // evaluate the available current trajectory rather than invent a pose.
+    if piloted_vehicle && is_vehicle_npc {
+        cent.lerp_origin = evaluate_trajectory_at(current_pos, time_ms)?;
+        cent.lerp_angles = evaluate_trajectory_at(current_apos, time_ms)?;
         return Ok(());
     }
 
-    if cent.interpolate && current_pos.kind == TR_INTERPOLATE {
-        interpolate_entity_position(
-            cent,
-            frame_interpolation,
-            current_server_time,
-            next_server_time.ok_or_else(|| "interpolating entity without next snapshot".to_owned())?,
-        )?;
-        return Ok(());
-    }
-
-    // OpenJK's stock cg_smoothClients default is 0. In that mode
-    // CG_CalcEntityLerpPositions forcibly treats remote clients and NPCs as
-    // TR_INTERPOLATE before the normal trajectory branches. This prevents
-    // extrapolating player positions when a newer snapshot exists.
-    if !tayst_smooth_clients && cent.interpolate && (is_remote_client || entity_type == ET_NPC) {
-        interpolate_entity_position(
-            cent,
-            frame_interpolation,
-            current_server_time,
-            next_server_time.ok_or_else(|| "interpolating entity without next snapshot".to_owned())?,
-        )?;
-        return Ok(());
-    }
-
-    let is_vehicle_npc = entity_type == ET_NPC && field_i32(current, "NPC_class") == CLASS_VEHICLE;
-    if cent.interpolate
-        && (current_pos.kind == TR_LINEAR_STOP && (is_remote_client || entity_type == ET_NPC)
-            || is_vehicle_npc)
+    if cent.interpolate && (current_pos.kind == TR_INTERPOLATE
+        || (current_pos.kind == TR_LINEAR_STOP && client_slot)
+        || is_vehicle_npc)
     {
         interpolate_entity_position(
             cent,
             frame_interpolation,
             current_server_time,
             next_server_time.ok_or_else(|| "interpolating entity without next snapshot".to_owned())?,
+            force_interpolate,
         )?;
         return Ok(());
     }
 
     cent.lerp_origin = evaluate_trajectory_at(current_pos, time_ms)?;
     cent.lerp_angles = evaluate_trajectory_at(current_apos, time_ms)?;
-    if tayst_smooth_clients && is_remote_client {
-        // TaystJK CG_AdjustPositionForMover only on fallback evaluation.
-        for axis in 0..3 { cent.lerp_origin[axis] += mover_offset[axis]; }
-    }
+    // TaystJK applies mover translation only on the trajectory fallback,
+    // for non-POV entities of any type, independent of smoothClients.
+    let offset = mover_offset();
+    for axis in 0..3 { cent.lerp_origin[axis] += offset[axis]; }
     Ok(())
 }
 
@@ -3717,6 +3718,7 @@ fn interpolate_entity_position(
     fraction: f32,
     current_server_time: i32,
     next_server_time: i32,
+    force_interpolate: bool,
 ) -> Result<(), String> {
     let current = cent
         .current_state
@@ -3726,8 +3728,14 @@ fn interpolate_entity_position(
         .next_state
         .as_ref()
         .ok_or_else(|| "CG_InterpolateEntityPosition without nextState".to_owned())?;
-    let current_origin = evaluate_trajectory(trajectory(current, "pos"), current_server_time)?;
-    let next_origin = evaluate_trajectory(trajectory(next, "pos"), next_server_time)?;
+    let mut current_pos = trajectory(current, "pos");
+    let mut next_pos = trajectory(next, "pos");
+    if force_interpolate {
+        current_pos.kind = TR_INTERPOLATE;
+        next_pos.kind = TR_INTERPOLATE;
+    }
+    let current_origin = evaluate_trajectory(current_pos, current_server_time)?;
+    let next_origin = evaluate_trajectory(next_pos, next_server_time)?;
     let current_angles = evaluate_trajectory(trajectory(current, "apos"), current_server_time)?;
     let next_angles = evaluate_trajectory(trajectory(next, "apos"), next_server_time)?;
     for axis in 0..3 {
@@ -4040,6 +4048,100 @@ pub fn player_state_to_entity_state(ps: &PlayerState) -> Option<EntityState> {
     Some(state)
 }
 
+/// Every entityState_t field TaystJK `BG_PlayerStateToEntityState` writes
+/// (bg_misc.c); fields absent here keep the entity's snapshot value.
+const PLAYER_STATE_ENTITY_FIELDS: &[&str] = &[
+    "eType", "pos.trType", "pos.trBase[0]", "pos.trBase[1]", "pos.trBase[2]",
+    "pos.trDelta[0]", "pos.trDelta[1]", "pos.trDelta[2]",
+    "apos.trType", "apos.trBase[0]", "apos.trBase[1]", "apos.trBase[2]",
+    "trickedentindex", "trickedentindex2", "trickedentindex3", "trickedentindex4",
+    "forceFrame", "emplacedOwner", "speed", "genericenemyindex", "activeForcePass",
+    "angles2[1]", "legsAnim", "torsoAnim", "legsFlip", "torsoFlip", "clientNum",
+    "eFlags", "eFlags2", "saberInFlight", "saberEntityNum", "saberMove",
+    "forcePowersActive", "bolt1", "otherEntityNum2", "saberHolstered",
+    "weapon", "groundEntityNum", "powerups", "loopSound", "generic1",
+    "modelindex2", "constantLight", "origin2[0]", "origin2[1]", "origin2[2]",
+    "isJediMaster", "time2", "fireflag", "heldByClient", "ragAttach", "iModelScale",
+    "brokenLimbs", "hasLookTarget", "lookTarget",
+    "customRGBA[0]", "customRGBA[1]", "customRGBA[2]", "customRGBA[3]", "m_iVehicleNum",
+];
+
+/// TaystJK CG_AddPacketEntities for the vehicle this client pilots:
+/// `BG_PlayerStateToEntityState(&cg.predictedVehicleState, &veh->currentState,
+/// qfalse); veh->currentState.eType = ET_NPC; pos.trType = TR_INTERPOLATE`.
+/// The conversion writes into the vehicle's existing currentState, so the
+/// fields it does not touch (modelindex, NPC_class, owner, solid, trTime...)
+/// stay from the snapshot. CG_CalcEntityLerpPositions then evaluates the
+/// TR_INTERPOLATE trajectories at their bases: the vps origin and viewangles.
+/// The predictable-event cursor (`entityEventSequence`) is cgame-local and not
+/// carried here, as for the predicted player entity.
+pub(crate) fn vehicle_entity_from_player_state(packet: &EntityState, vps: &PlayerState) -> Option<PresentedEntity> {
+    let converted = player_state_to_entity_state(vps)?;
+    let origin = player_state_vec3(vps, "origin")?;
+    let angles = player_state_vec3(vps, "viewangles")?;
+    if !origin.iter().chain(&angles).all(|v| v.is_finite()) {
+        return None;
+    }
+    let mut state = packet.clone();
+    for name in PLAYER_STATE_ENTITY_FIELDS {
+        if let Some(index) = entity_field_index(name) {
+            state.fields[index] = converted.fields[index];
+        }
+    }
+    // `s->event` only changes when the playerState carries an external event.
+    if vps.field_i32("externalEvent").unwrap_or(0) != 0 {
+        copy_player_i32(vps, &mut state, "externalEvent", "event");
+        copy_player_i32(vps, &mut state, "externalEventParm", "eventParm");
+    }
+    // s->number = ps->clientNum: the vehicle playerState's clientNum is the
+    // vehicle entity itself (checked by the callers).
+    set_entity_i32(&mut state, "eType", ET_NPC);
+    set_entity_i32(&mut state, "pos.trType", TR_INTERPOLATE);
+    Some(PresentedEntity { number: packet.number, entity_type: ET_NPC, origin, angles, state })
+}
+
+/// Demo playback, follow and cg_noPredict: CG_InterpolateVehiclePlayerState
+/// supplies cg.predictedVehicleState, which CG_AddPacketEntities converts
+/// exactly as the predicted one.
+fn presented_piloted_vehicle(
+    current: &Snapshot,
+    next: Option<&Snapshot>,
+    packet: &EntityState,
+    time_ms: f64,
+) -> Option<PresentedEntity> {
+    let vps = player_state::interpolate_piloted_vehicle_at(current, next, packet, time_ms)?;
+    vehicle_entity_from_player_state(packet, &vps)
+}
+
+impl ClientGameState {
+    /// CG_AddPacketEntities with a predicted cg.predictedVehicleState: replace
+    /// the piloted vehicle's presented entity. Ownership as in CG_Piloting.
+    pub(crate) fn present_predicted_vehicle(
+        &self,
+        presented: &mut [PresentedEntity],
+        predicted_player: &PlayerState,
+        vps: &PlayerState,
+    ) {
+        let number = predicted_player.field_i32("m_iVehicleNum").unwrap_or(0);
+        let client = predicted_player.field_i32("clientNum").unwrap_or(-1);
+        let Ok(number) = u16::try_from(number) else { return };
+        if number == 0 || vps.field_i32("clientNum") != Some(i32::from(number)) {
+            return;
+        }
+        let Some(packet) = self.entity_state(number) else { return };
+        if packet.field_i32("owner") != Some(client)
+            || packet.field_i32("eType") != Some(ET_NPC)
+            || packet.field_i32("NPC_class") != Some(CLASS_VEHICLE)
+        {
+            return;
+        }
+        let Some(vehicle) = vehicle_entity_from_player_state(packet, vps) else { return };
+        if let Some(slot) = presented.iter_mut().find(|entity| entity.number == number) {
+            *slot = vehicle;
+        }
+    }
+}
+
 /// cg.predictedPlayerEntity: CG_PlayerStateToEntityState of the predicted state.
 pub fn presented_player_state_entity(ps: &PlayerState) -> Option<PresentedEntity> {
     presented_player_state(ps)
@@ -4188,7 +4290,7 @@ mod tests {
             next_state: Some(remote_entity(TR_LINEAR_STOP, 20.0, 100.0)),
             interpolate: true, ..CEntity::default() };
         calc_entity_lerp_positions(&mut cent, 112.5, 0.25, 100, Some(150),
-            true, false, [0.0; 3]).unwrap();
+            true, false, false, || [0.0; 3]).unwrap();
         // TaystJK samples trajectory endpoints at snapshot time, then lerps.
         assert!((cent.lerp_origin[0] - 6.25).abs() < 0.001);
     }
@@ -4198,11 +4300,11 @@ mod tests {
         let mut cent = CEntity { current_state: Some(remote_entity(TR_LINEAR_STOP, 0.0, 100.0)),
             ..CEntity::default() };
         calc_entity_lerp_positions(&mut cent, 175.0, 0.0, 100, None,
-            true, false, [0.0; 3]).unwrap();
+            true, false, false, || [0.0; 3]).unwrap();
         assert!((cent.lerp_origin[0] - 7.5).abs() < 0.001);
         // TR_LINEAR_STOP is bounded at 200ms; no invented 35ms cap.
         calc_entity_lerp_positions(&mut cent, 300.0, 0.0, 100, None,
-            true, false, [0.0; 3]).unwrap();
+            true, false, false, || [0.0; 3]).unwrap();
         assert!((cent.lerp_origin[0] - 10.0).abs() < 0.001);
     }
 
@@ -4212,8 +4314,50 @@ mod tests {
             next_state: Some(remote_entity(TR_LINEAR_STOP, 20.0, 100.0)),
             interpolate: true, ..CEntity::default() };
         calc_entity_lerp_positions(&mut cent, 112.5, 0.25, 100, Some(150),
-            true, true, [0.0; 3]).unwrap();
+            true, true, false, || [0.0; 3]).unwrap();
         assert!((cent.lerp_origin[0] - 5.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn tayst_mode_zero_uses_snapshot_bases_and_holds_without_next() {
+        let mut cent = CEntity { current_state: Some(remote_entity(TR_LINEAR_STOP, 0.0, 100.0)),
+            next_state: Some(remote_entity(TR_LINEAR_STOP, 20.0, 100.0)),
+            interpolate: true, ..CEntity::default() };
+        calc_entity_lerp_positions(&mut cent, 112.5, 0.25, 100, Some(150),
+            false, false, false, || panic!("no mover adjustment on interpolation")).unwrap();
+        assert!((cent.lerp_origin[0] - 5.0).abs() < 0.001);
+        cent.interpolate = false;
+        cent.next_state = None;
+        calc_entity_lerp_positions(&mut cent, 175.0, 0.0, 100, None,
+            false, false, false, || [0.0; 3]).unwrap();
+        assert_eq!(cent.lerp_origin[0], 0.0);
+        assert_eq!(trajectory(cent.current_state.as_ref().unwrap(), "pos").kind, TR_LINEAR_STOP);
+    }
+
+    #[test]
+    fn tayst_npc_linear_stop_is_not_a_client_slot_or_vehicle() {
+        let npc = |x| {
+            let mut state = remote_entity(TR_LINEAR_STOP, x, 100.0);
+            state.number = 80;
+            set_entity_i32(&mut state, "eType", ET_NPC);
+            state
+        };
+        let mut cent = CEntity { current_state: Some(npc(0.0)), next_state: Some(npc(20.0)),
+            interpolate: true, ..CEntity::default() };
+        for smooth in [false, true] {
+            calc_entity_lerp_positions(&mut cent, 112.5, 0.25, 100, Some(150),
+                smooth, false, false, || [2.0, 0.0, 0.0]).unwrap();
+            assert!((cent.lerp_origin[0] - 3.25).abs() < 0.001);
+        }
+        // A vehicle NPC interpolates even with a non-TR_INTERPOLATE trajectory.
+        set_entity_i32(cent.current_state.as_mut().unwrap(), "NPC_class", CLASS_VEHICLE);
+        set_entity_i32(cent.next_state.as_mut().unwrap(), "NPC_class", CLASS_VEHICLE);
+        calc_entity_lerp_positions(&mut cent, 112.5, 0.25, 100, Some(150),
+            true, false, false, || panic!("no mover adjustment on interpolation")).unwrap();
+        assert!((cent.lerp_origin[0] - 6.25).abs() < 0.001);
+        calc_entity_lerp_positions(&mut cent, 112.5, 0.25, 100, Some(150),
+            true, false, true, || panic!("no mover adjustment on piloted vehicle")).unwrap();
+        assert!((cent.lerp_origin[0] - 1.25).abs() < 0.001);
     }
 
     #[test]
@@ -5330,6 +5474,76 @@ mod tests {
         let duplicate = check_entity_event(&mut cent, &state, 2500).unwrap();
         assert!(duplicate.event.is_none());
         assert_eq!(duplicate.trace.disposition, EventCheckDisposition::Duplicate);
+    }
+
+    fn swoop_snapshot(time: i32, x: f32, yaw: f32) -> Snapshot {
+        let mut ps = PlayerState::default();
+        ps.set_field_bits("clientNum", 2);
+        ps.set_field_bits("m_iVehicleNum", 173);
+        ps.set_field_bits("origin[0]", x.to_bits());
+        ps.set_field_bits("origin[2]", 2.8f32.to_bits());
+        let mut vps = PlayerState::default();
+        vps.set_field_bits("clientNum", 173);
+        vps.set_field_bits("origin[0]", x.to_bits());
+        vps.set_field_bits("viewangles[1]", yaw.to_bits());
+        vps.set_field_bits("velocity[0]", 1600.0f32.to_bits());
+        let mut swoop = entity(173, &[("eType", ET_NPC as u32),
+            ("NPC_class", CLASS_VEHICLE as u32), ("owner", 2),
+            ("modelindex", 7), ("iModelScale", 120), ("legsAnim", 42),
+            ("pos.trType", TR_LINEAR_STOP as u32), ("pos.trTime", (time - 25) as u32),
+            ("pos.trDuration", 50), ("pos.trBase[0]", x.to_bits()),
+            ("pos.trDelta[0]", 1600.0f32.to_bits())]);
+        set_entity_vec3(&mut swoop, "apos.trBase", [0.0, yaw, 0.0]);
+        Snapshot { server_time: time, message_num: time, delta_num: -1,
+            snap_flags: 0, ping: 0, server_command_num: 0, area_mask: [0; 32],
+            player_state: ps, vehicle_player_state: Some(vps), entities: vec![swoop] }
+    }
+
+    #[test]
+    fn piloted_swoop_uses_vps_once_and_preserves_packet_metadata() {
+        let first = swoop_snapshot(100, 0.0, 350.0);
+        let next = swoop_snapshot(125, 40.0, 10.0);
+        let mut cg = ClientGameState::new();
+        cg.set_initial_snapshot(&first).unwrap();
+        cg.set_next_snapshot(Some(&next)).unwrap();
+        for smooth in [false, true] {
+            let presented = cg.present_entities_at_with_smoothing(112.5, smooth).unwrap();
+            assert_eq!(presented.len(), 1);
+            let vehicle = &presented[0];
+            let rider = player_state::interpolate_player_state_at(&first, Some(&next), 112.5);
+            assert_eq!(vehicle.origin, [20.0, 0.0, 0.0]);
+            assert_eq!(vehicle.origin[0], rider.field_f32("origin[0]").unwrap());
+            assert!(vehicle.angles[1].rem_euclid(360.0).abs() < 0.001);
+            assert_eq!(vehicle.state.field_i32("pos.trType"), Some(TR_INTERPOLATE));
+            // BG_PlayerStateToEntityState leaves these packet fields alone...
+            for field in ["modelindex", "owner", "NPC_class"] {
+                assert_eq!(vehicle.state.field_i32(field), first.entities[0].field_i32(field));
+            }
+            // ...and writes these from the vehicle playerState.
+            for field in ["iModelScale", "legsAnim"] {
+                assert_eq!(vehicle.state.field_i32(field), Some(0));
+            }
+            assert_eq!(cg.entity_state(173).unwrap().field_i32("pos.trType"), Some(TR_LINEAR_STOP));
+        }
+        cg.set_next_snapshot(None).unwrap();
+        assert_eq!(cg.present_entities(160).unwrap()[0].origin[0], 0.0);
+    }
+
+    #[test]
+    fn piloted_swoop_rejects_wrong_owner_and_holds_on_mount_change_or_teleport() {
+        let first = swoop_snapshot(100, 0.0, 0.0);
+        let mut next = swoop_snapshot(125, 40.0, 0.0);
+        next.player_state.set_field_bits("m_iVehicleNum", 0);
+        assert_eq!(presented_piloted_vehicle(&first, Some(&next), &first.entities[0], 112.5).unwrap().origin[0], 0.0);
+        next = swoop_snapshot(125, 40.0, 0.0);
+        next.player_state.set_field_bits("eFlags", EF_TELEPORT_BIT as u32);
+        assert_eq!(presented_piloted_vehicle(&first, Some(&next), &first.entities[0], 112.5).unwrap().origin[0], 0.0);
+        let mut passenger = first.clone();
+        set_entity_i32(&mut passenger.entities[0], "owner", 3);
+        assert!(presented_piloted_vehicle(&passenger, None, &passenger.entities[0], 100.0).is_none());
+        let mut missing = first.clone();
+        missing.vehicle_player_state = None;
+        assert!(presented_piloted_vehicle(&missing, None, &missing.entities[0], 100.0).is_none());
     }
 
     #[test]

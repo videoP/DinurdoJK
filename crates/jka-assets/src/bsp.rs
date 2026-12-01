@@ -1506,6 +1506,9 @@ pub struct AcousticMesh {
     /// each into its scene and moves it as its entity moves; empty for meshes
     /// of the world alone.
     pub submodels: Vec<AcousticSubmodel>,
+    /// Clip-map solids only: per triangle, the brush whose closed shell it
+    /// belongs to, or -1 for a curve facet. Empty for other meshes.
+    pub brushes: Vec<i32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

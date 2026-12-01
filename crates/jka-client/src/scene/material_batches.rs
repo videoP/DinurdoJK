@@ -426,6 +426,7 @@ pub(in crate::scene) fn stage_batch(
     DrawBatch {
         vertices,
         competitive_primary_stage: first,
+        shitter_grid: 0,
         bsp_shader_index: bsp_shader_index.map_or(u32::MAX, |index| index as u32),
         material_debug_index: material_debug_index.map_or(u32::MAX, |index| index as u32),
         surface_material: material.surface_material,

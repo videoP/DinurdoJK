@@ -76,7 +76,7 @@ impl App {
     /// `emote_gallery <first> [count] [samples]` with 1-based Profile numbers,
     /// or `emote_gallery ids <EID,...> [samples]`.
     pub(super) fn start_emote_gallery(&mut self, args: &[&str]) -> Result<String, String> {
-        let catalog = crate::emotes::catalog(&self.base)?;
+        let catalog = crate::emotes::catalog(&self.base, self.game.as_deref())?;
         let usage = "usage: emote_gallery <first> [count] [samples] | nums <n,...> [samples] | ids <EID,...> [samples]";
         let (queue, samples) = match args {
             ["nums", nums, rest @ ..] => {
@@ -196,7 +196,7 @@ impl App {
             if !(menu || in_game) {
                 self.emote_gallery_menu_seen = None;
             } else if *self.emote_gallery_menu_seen.get_or_insert_with(Instant::now) + STARTUP_GRACE <= Instant::now()
-                && crate::emotes::catalog(&self.base).is_ok()
+                && crate::emotes::catalog(&self.base, self.game.as_deref()).is_ok()
             {
                 let args = self.emote_gallery_request.take().unwrap();
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -295,7 +295,7 @@ impl App {
                     gallery.waiting_since = Some(Instant::now());
                 }
                 Err(error) => {
-                    let catalog = crate::emotes::catalog(&self.base).ok();
+                    let catalog = crate::emotes::catalog(&self.base, self.game.as_deref()).ok();
                     if let Some(emote) = catalog.as_ref().and_then(|c| c.get(index).cloned()) {
                         gallery.report.push(gallery_record(index, &emote, &[], Some(&error)));
                     }

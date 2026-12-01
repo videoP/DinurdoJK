@@ -205,7 +205,6 @@ impl App {
         self.local_player_presenter = None;
         self.menu_emote_sound = None;
         crate::emotes::stop();
-        crate::emotes::refresh_catalog();
 
         // A pending map job might still be decoding content from an earlier
         // archive namespace. Its result must never repopulate the CPU cache.
@@ -233,6 +232,7 @@ impl App {
     pub(in crate::app) fn reset_asset_catalogs_for_game_change(&mut self) {
         self.extensions.set_game(self.game.clone());
         self.refresh_color_luts();
+        crate::emotes::refresh_catalog();
         self.prepared_map_cache = None;
         self.stringed = None;
         self.ui_catalog.reset();
@@ -299,7 +299,7 @@ impl App {
         self.profile_catalog_loaded = false;
         self.profile_catalog_error = None;
         self.profile_models.clear();
-        self.profile_model_icon_textures.clear();
+        self.profile_page.forget_thumbs();
         self.crosshair_image_textures.clear();
         self.profile_sabers.clear();
         self.profile_preview_key = None;

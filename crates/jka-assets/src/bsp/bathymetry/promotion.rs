@@ -185,7 +185,7 @@ fn triangles_touch(a: WaterTriangle, b: WaterTriangle) -> bool {
     })
 }
 
-fn triangle_intersects_rect(t: WaterTriangle, lo: [f32; 2], hi: [f32; 2]) -> bool {
+pub fn triangle_intersects_rect(t: WaterTriangle, lo: [f32; 2], hi: [f32; 2]) -> bool {
     // Separating-axis test: rectangle axes plus the normals of all triangle edges.
     let center = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5];
     let half = [(hi[0] - lo[0]) * 0.5, (hi[1] - lo[1]) * 0.5];
