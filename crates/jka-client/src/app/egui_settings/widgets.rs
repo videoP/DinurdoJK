@@ -1,5 +1,5 @@
 //! Widgets.
-use crate::app::egui_settings::{theme, App};
+use super::*;
 
 impl App {
     pub(in crate::app) fn physics_menu_changed(&mut self) {
@@ -32,37 +32,4 @@ impl App {
         self.mark_config_dirty();
     }
 
-    pub(in crate::app::egui_settings) fn egui_toggle_row(
-        &mut self,
-        ui: &mut egui::Ui,
-        label: &str,
-        tip: &str,
-        row: usize,
-        current: bool,
-    ) {
-        theme::row(ui, label, tip, theme::Reset::Video(row), |ui| {
-            let preview = theme::preview_toggle_value(ui.ctx(), theme::Reset::Video(row), current);
-            if theme::switch(ui, preview).is_some() {
-                self.video_selected = row;
-                self.change_video_setting(1);
-            }
-        });
-    }
-
-    pub(in crate::app::egui_settings) fn egui_environment_toggle(
-        &mut self,
-        ui: &mut egui::Ui,
-        label: &str,
-        tip: &str,
-        row: usize,
-        current: bool,
-    ) {
-        theme::row(ui, label, tip, theme::Reset::Environment(row), |ui| {
-            let preview = theme::preview_toggle_value(ui.ctx(), theme::Reset::Environment(row), current);
-            if theme::switch(ui, preview).is_some() {
-                self.environment_selected = row;
-                self.change_environment_setting(1);
-            }
-        });
-    }
 }

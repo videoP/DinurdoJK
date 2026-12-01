@@ -1,11 +1,8 @@
 //! Shell.
 use crate::app::egui_menu::{
-    confirmation_dialog, rail_group, rail_item, theme, App, ApplyVideoPath, Duration,
+    confirmation_dialog, theme, App, ApplyVideoPath, Duration,
     EguiRenderData, ElementState, FrontendPage, Instant, KeyCode, KeyEvent, MapEditor, MouseButton,
-    OverlayMode, PhysicalKey, RenderCommand, VideoSection, Window, WindowEvent, CONTENT_MAX_W,
-    selected_setup_section, select_setup_section, setup_sections,
-    GUTTER, SETUP_TABS, SETUP_TAB_AUDIO, SETUP_TAB_CAMERA, SETUP_TAB_GAME, SETUP_TAB_INTERFACE,
-    SETUP_TAB_MOD, SETUP_TAB_PK3, SETUP_TAB_EXTENSIONS, SETUP_TAB_STREAMER, SETUP_TAB_MOVEMENT, SETUP_TAB_NETWORK, SETUP_TAB_VIDEO, TOP_CONTROLS,
+    OverlayMode, PhysicalKey, RenderCommand, VideoSection, Window, WindowEvent, GUTTER, SETUP_TABS, SETUP_TAB_MOD, SETUP_TAB_PK3, SETUP_TAB_STREAMER, SETUP_TAB_MOVEMENT, SETUP_TAB_VIDEO, TOP_CONTROLS,
     TOP_ITEMS, TOP_PROFILE, TOP_RESUME, TOP_SETUP, TOP_VOTE, TOP_SCREENSHOT,
 };
 
@@ -157,6 +154,7 @@ impl App {
         if self.native_connection_loading_event(event) { return true; }
         if self.native_demo_browser_event(event) { return true; }
         if self.native_menu_bar_event(event) { return true; }
+        if self.native_server_browser_event(event) { return true; }
         if self.native_settings_event(event) { return true; }
         if self.native_profile_event(event) { return true; }
         let confirmation = self.egui_confirmation_active();
@@ -431,6 +429,7 @@ impl App {
         if !self.front_end { self.release_neon_chrome(); }
         self.tick_settings_page();
         self.poll_server_browser_events();
+        self.tick_server_browser();
         self.poll_ui_catalog();
         self.poll_chat_emoji_picker();
         self.tick_shader_remap();
@@ -686,19 +685,12 @@ impl App {
             self.build_egui_frontend_menu(ui);
             return;
         }
-        // The native menu bar (`ui::menu_bar`) replaces the egui one.
-        if !self.native_menu_bar_visible() {
-            self.egui_top_bar(ui);
+        // The menu bar and every in-game page are native (`ui::menu_bar`,
+        // `settings_page`, `server_browser_page`, `profile_page`). Only the
+        // Profile page still uses the egui footer strip.
+        if !self.native_settings_visible() && !self.native_server_browser_visible() {
+            self.egui_footer(ui);
         }
-        // Native Setup pages draw their own tabs, rail, body and footer.
-        if self.native_settings_visible() {
-            return;
-        }
-        if painted_overlay == OverlayMode::Video {
-            self.egui_setup_tabs(ui);
-        }
-        self.egui_footer(ui);
-        self.egui_body(ui);
     }
 
     pub(in crate::app::egui_menu) fn egui_vgs_menu(&mut self, root: &mut egui::Ui) {
@@ -748,47 +740,6 @@ impl App {
         } else if clicked_outside {
             self.vgs_menu = crate::vgs::Menu::Main;
             self.set_overlay(OverlayMode::None);
-        }
-    }
-
-    pub(in crate::app::egui_menu) fn egui_top_bar(&mut self, root: &mut egui::Ui) {
-        let selected = if self.egui_display_overlay() == OverlayMode::Video {
-            TOP_SETUP
-        } else {
-            self.menu_selected
-        };
-        let shell = self.menu_shell(root.ctx());
-        let mut clicked = None;
-        super::shell_layout::region(root, "jka_menu_top", shell.header, |ui| {
-            let rect = ui.max_rect();
-            super::holo::header_backdrop(ui.painter(), rect);
-            // The brand in neon tube lettering, as on the Main page's signs.
-            let cap = 17.0;
-            let brand_left = rect.left() + GUTTER;
-            super::holo::neon_text(
-                ui.painter(),
-                egui::pos2(brand_left, rect.center().y + cap * 0.5),
-                "DINURDOJK",
-                cap,
-                theme::TEXT(),
-                0.8,
-            );
-            let tabs_left = brand_left + super::holo::neon_width("DINURDOJK", cap) + 40.0;
-            let tabs = egui::Rect::from_min_max(egui::pos2(tabs_left, rect.top()), rect.max);
-            ui.scope_builder(
-                egui::UiBuilder::new().max_rect(tabs).layout(egui::Layout::left_to_right(egui::Align::Center)),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    for (index, item) in TOP_ITEMS.iter().enumerate() {
-                        if super::holo::tab(ui, item, 15.0, rect.height(), index == selected).clicked() {
-                            clicked = Some(index);
-                        }
-                    }
-                },
-            );
-        });
-        if let Some(index) = clicked {
-            self.select_top_menu(index);
         }
     }
 
@@ -982,332 +933,24 @@ impl App {
         OverlayMode::Game
     }
 
-    pub(in crate::app::egui_menu) fn egui_setup_tabs(&mut self, root: &mut egui::Ui) {
-        let active_mod = self.ui_mod();
-        if self.setup_selected == SETUP_TAB_MOD && active_mod.is_none() {
-            self.setup_selected = SETUP_TAB_VIDEO;
-        }
-        let mut tabs = SETUP_TABS.iter().map(|tab| (*tab).to_owned()).collect::<Vec<_>>();
-        if let Some(active) = active_mod {
-            tabs.push(active.label().to_uppercase());
-        }
-
-        let Some(strip) = self.menu_shell(root.ctx()).tabs else { return };
-        super::shell_layout::region(root, "jka_setup_tabs", strip, |ui| {
-                let mut clicked = None;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    // Tabs pad their labels by 15 points; land the first
-                    // label on GUTTER.
-                    ui.add_space(GUTTER - 15.0);
-                    for (index, tab) in tabs.iter().enumerate() {
-                        if super::holo::plate_tab(ui, tab, 13.5, strip.height(), index == self.setup_selected).clicked() {
-                            clicked = Some(index);
-                        }
-                    }
-                });
-                let rect = ui.max_rect();
-                ui.painter().rect_filled(
-                    egui::Rect::from_min_size(
-                        egui::pos2(rect.left() + GUTTER, rect.bottom() - 1.0),
-                        egui::vec2(rect.width() - GUTTER * 2.0, 1.0),
-                    ),
-                    egui::CornerRadius::ZERO,
-                    theme::HAIRLINE(),
-                );
-                if let Some(index) = clicked {
-                    if self.setup_selected != index {
-                        self.setup_selected = index;
-                        super::settings_search::clear_query(ui.ctx());
-                        self.egui_repaint_requested = true;
-                        self.publish_ui();
-                    }
-                }
-            });
-    }
-
+    /// The footer strip under the in-game Profile page (every other page
+    /// draws its own native footer).
     pub(in crate::app::egui_menu) fn egui_footer(&mut self, root: &mut egui::Ui) {
-        let in_setup = self.egui_display_overlay() == OverlayMode::Video;
-        let restart = in_setup && self.video_restart_required();
-        let pending_video_changes = if restart {
-            self.pending_video_changes()
-        } else {
-            Vec::new()
-        };
-        debug_assert_eq!(restart, !pending_video_changes.is_empty());
-        // Only prepared map data is staged: Apply reloads the map in place and
-        // leaves the renderer and window alone.
-        let map_only = restart && !self.display_restart_required()
-            && !self.framebuffer_format_restart_pending() && self.map_reprep_wanted();
         let footer = self.menu_shell(root.ctx()).footer;
         super::shell_layout::region(root, "jka_menu_footer", footer, |ui| {
-                let rect = ui.max_rect();
-                if !self.front_end {
-                    ui.painter().rect_filled(rect, egui::CornerRadius::ZERO, theme::RAIL_FILL());
-                }
-                if !self.front_end {
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_size(rect.left_top(), egui::vec2(rect.width(), 1.0)),
-                        egui::CornerRadius::ZERO, theme::LINE());
-                }
-                ui.horizontal_centered(|ui| {
-                    ui.add_space(GUTTER);
-                    let hint = if map_only {
-                        "Map changes are staged. Apply Video Settings to reload the map."
-                    } else if restart {
-                        "Renderer changes are staged. Apply Video Settings to rebuild required resources."
-                    } else if self.front_end {
-                        "ESC returns to the main menu.  ` opens the console."
-                    } else if in_setup {
-                        "Settings apply immediately.  ESC closes Setup."
-                    } else {
-                        "ESC goes back.  ` opens the console."
-                    };
-                    if !self.front_end {
-                        theme::label(ui, theme::plain(hint,11.5,
-                            if restart { theme::WARNING() } else { theme::TEXT_FAINT() }));
-                    }
-                    if restart && !self.front_end {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add_space(GUTTER);
-                            let button_text = format!(
-                                "APPLY VIDEO SETTINGS ({})",
-                                pending_video_changes.len()
-                            );
-                            let response = theme::primary_button(ui, &button_text).on_hover_ui(|ui| {
-                                ui.set_max_width(420.0);
-                                theme::glow_label(
-                                    ui,
-                                    &format!(
-                                        "{} pending video {}",
-                                        pending_video_changes.len(),
-                                        if pending_video_changes.len() == 1 {
-                                            "change"
-                                        } else {
-                                            "changes"
-                                        }
-                                    ),
-                                    12.5,
-                                    theme::WARNING(),
-                                );
-                                ui.add_space(4.0);
-                                for change in &pending_video_changes {
-                                    theme::glow_label(
-                                        ui,
-                                        &format!("{} - {}", change.label, change.detail),
-                                        11.5,
-                                        theme::TEXT_DIM(),
-                                    );
-                                }
-                            });
-                            if response.clicked() {
-                                self.egui_apply_video_requested = true;
-                            }
-                        });
-                    }
-                });
-            });
-    }
-
-    pub(in crate::app::egui_menu) fn egui_body(&mut self, root: &mut egui::Ui) {
-        let in_setup = self.egui_display_overlay() == OverlayMode::Video;
-        let on_video = in_setup && self.setup_selected == SETUP_TAB_VIDEO;
-        if in_setup {
-            if on_video {
-                self.egui_video_rail(root);
-            } else if !setup_sections(self.setup_selected).is_empty() {
-                self.egui_setup_section_rail(root);
-            }
-        }
-        let body = self.menu_shell(root.ctx()).body;
-        super::shell_layout::region(root, "jka_menu_body_region", body, |ui| {
-                // Keep the Servers page at the same 1480-point canvas used by
-                // the front-end browser so the two versions have identical
-                // column geometry and interaction positions. Profile remains a
-                // full-width special case for its renderer-owned preview.
-                let server_page = self.egui_display_overlay() == OverlayMode::Game && self.menu_selected == 1;
-                let profile_page =
-                    self.egui_display_overlay() == OverlayMode::Game && self.menu_selected == TOP_PROFILE;
-                let content_w = if server_page {
-                    ui.available_width().min(1480.0)
-                } else if profile_page {
-                    ui.available_width()
-                } else {
-                    ui.available_width().min(CONTENT_MAX_W)
-                };
-                let left = if server_page {
-                    ui.max_rect().center().x - content_w * 0.5
-                } else {
-                    ui.max_rect().left()
-                };
-                let rect = egui::Rect::from_min_max(
-                    egui::pos2(left, ui.max_rect().top()),
-                    egui::pos2(left + content_w, ui.max_rect().bottom()),
-                );
-                // The Video page draws straight over the live scene -- its
-                // captions carry their own halo instead (see `theme::glow_text`).
-                // Every other page sits on the renderer's blurred backdrop,
-                // where a solid panel reads better.
-                let profile_preview_page =
-                    self.egui_display_overlay() == OverlayMode::Game && self.menu_selected == TOP_PROFILE;
-                let frame = if on_video {
-                    egui::Frame::new().fill(theme::VIDEO_SCRIM())
-                } else if profile_preview_page {
-                    // The right half is a renderer-owned 3D viewport; do not cover
-                    // it with the normal opaque menu body. The Profile controls
-                    // draw their own surface on the left.
-                    egui::Frame::new().fill(egui::Color32::TRANSPARENT)
-                } else {
-                    super::holo::glass()
-                };
-                // Glass panels float a little off the shell's edges.
-                let rect = if on_video || profile_preview_page {
-                    rect
-                } else {
-                    rect.shrink2(egui::vec2(0.0, 10.0)).translate(egui::vec2(if server_page { 0.0 } else { GUTTER }, 0.0))
-                };
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .id_salt("jka_menu_body")
-                        .max_rect(rect)
-                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                    |ui| {
-                        frame
-                            .inner_margin(egui::Margin::symmetric(GUTTER as i8, 18))
-                            .show(ui, |ui| {
-                                ui.set_width(content_w - GUTTER * 2.0);
-                                ui.set_min_height(ui.available_height());
-                                self.egui_page(ui);
-                            });
-                    },
-                );
-            });
-    }
-
-    pub(in crate::app::egui_menu) fn egui_page(&mut self, ui: &mut egui::Ui) {
-        if self.egui_display_overlay() == OverlayMode::Video {
-            // Video keeps search alongside its pinned quality-preset toolbar.
-            // Other Setup pages render the same field above their page title.
-            if self.setup_selected != SETUP_TAB_VIDEO {
-                let searching = super::settings_search::search_bar(ui);
-                ui.add_space(10.0);
-                if searching {
-                    self.egui_settings_search_results(ui);
-                    return;
-                }
-            }
-            match self.setup_selected {
-                // Native pages (`app::settings_page`); egui draws no body.
-                SETUP_TAB_GAME | SETUP_TAB_MOVEMENT | SETUP_TAB_CAMERA | SETUP_TAB_NETWORK
-                | SETUP_TAB_AUDIO | SETUP_TAB_STREAMER | SETUP_TAB_INTERFACE | SETUP_TAB_MOD
-                | SETUP_TAB_EXTENSIONS | SETUP_TAB_PK3 => {}
-                SETUP_TAB_VIDEO => self.egui_video_page(ui),
-                _ => unreachable!("setup tab index is bounded by the visible setup tabs"),
-            }
-            return;
-        }
-
-        match self.menu_selected {
-            // TOP_RESUME (Join) is native (`settings_page::join`).
-            1 => self.egui_server_browser_page(ui),
-            // TOP_PROFILE is native (`app::profile_page`).
-            TOP_CONTROLS => self.egui_controls_page(ui),
-            TOP_VOTE => self.egui_vote_page(ui),
-            // TOP_SCREENSHOT is native (`settings_page::screenshot`).
-            _ => {}
-        }
-    }
-
-    // ---------------------------------------------------------- setup rail --
-
-    /// Both the Video rail and the grouped Setup rails use the same clipped
-    /// scroll area. The wheel only scrolls the rail when the pointer is over it.
-    fn egui_setup_rail_contents(
-        root: &mut egui::Ui,
-        region_id: &'static str,
-        scroll_id: &'static str,
-        rail: egui::Rect,
-        content: impl FnOnce(&mut egui::Ui),
-    ) {
-        super::shell_layout::region(root, region_id, rail, |ui| {
             let rect = ui.max_rect();
             ui.painter().rect_filled(rect, egui::CornerRadius::ZERO, theme::RAIL_FILL());
             ui.painter().rect_filled(
-                egui::Rect::from_min_size(
-                    egui::pos2(rect.right() - 1.0, rect.top()),
-                    egui::vec2(1.0, rect.height()),
-                ),
-                egui::CornerRadius::ZERO,
-                theme::LINE(),
-            );
-            egui::ScrollArea::vertical()
-                .id_salt(scroll_id)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.set_width((rect.width() - 1.0).max(1.0));
-                    ui.add_space(12.0);
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    content(ui);
-                });
+                egui::Rect::from_min_size(rect.left_top(), egui::vec2(rect.width(), 1.0)),
+                egui::CornerRadius::ZERO, theme::LINE());
+            ui.horizontal_centered(|ui| {
+                ui.add_space(GUTTER);
+                theme::label(ui, theme::plain("ESC goes back.  ` opens the console.", 11.5, theme::TEXT_FAINT()));
+            });
         });
     }
 
-    pub(in crate::app::egui_menu) fn egui_setup_section_rail(&mut self, root: &mut egui::Ui) {
-        let tab = self.setup_selected;
-        let Some(rail) = self.menu_shell(root.ctx()).rail else { return };
-        let selected = selected_setup_section(root.ctx(), tab);
-        let mut target = None;
-        let scroll_id = match tab {
-            SETUP_TAB_GAME => "jka_game_rail_scroll",
-            SETUP_TAB_AUDIO => "jka_audio_rail_scroll",
-            SETUP_TAB_INTERFACE => "jka_interface_rail_scroll",
-            _ => "jka_setup_rail_scroll",
-        };
-        Self::egui_setup_rail_contents(root, "jka_setup_rail", scroll_id, rail, |ui| {
-            for &(section, label) in setup_sections(tab) {
-                if rail_item(ui, label, selected == Some(section)).clicked() {
-                    target = Some(section);
-                }
-            }
-        });
-        if let Some(section) = target {
-            if selected != Some(section) {
-                select_setup_section(root.ctx(), section);
-                super::settings_search::clear_query(root.ctx());
-                self.egui_repaint_requested = true;
-                self.publish_ui();
-            }
-        }
-    }
-
-    pub(in crate::app::egui_menu) fn egui_video_rail(&mut self, root: &mut egui::Ui) {
-        let mut target = None;
-        let Some(rail) = self.menu_shell(root.ctx()).rail else { return };
-        Self::egui_setup_rail_contents(root, "jka_video_rail", "jka_video_rail_scroll", rail, |ui| {
-            for (title, entries) in [
-                ("RENDERING", &VideoSection::RENDERING[..]),
-                ("ENVIRONMENT", &VideoSection::ENVIRONMENT[..]),
-                ("OPTIMIZATIONS", &VideoSection::OPTIMIZATIONS[..]),
-                ("DEBUG", &VideoSection::DEBUG[..]),
-            ] {
-                rail_group(ui, title);
-                for (section, label) in entries.iter().copied() {
-                    if rail_item(ui, label, section == self.video_section).clicked() {
-                        target = Some(section);
-                    }
-                }
-                ui.add_space(10.0);
-            }
-        });
-        if let Some(section) = target {
-            if self.video_section != section {
-                self.video_section = section;
-                super::settings_search::clear_query(root.ctx());
-                self.egui_repaint_requested = true;
-                self.publish_ui();
-            }
-        }
-    }
+    // ---------------------------------------------------------- setup rail --
 
     // --------------------------------------------------------- confirmation --
 

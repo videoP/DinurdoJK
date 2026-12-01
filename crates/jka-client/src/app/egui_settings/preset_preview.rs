@@ -3,7 +3,7 @@
 //! Only cvars with a corresponding visible settings row are mapped. Use the
 //! preset's existing cvar table and the actual current getter, never an
 //! approximation of the renderer state or a transient call to a cvar setter.
-use crate::app::egui_settings::{theme, ui, App, QualityPreset, VideoSection, OCEAN_SEA_SPRAY, OCEAN_WIND_FOAM};
+use super::*;
 use crate::app::quality::cvar_values_match;
 
 /// Single source of truth for which menu row presents a preset-owned cvar.

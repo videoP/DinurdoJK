@@ -20,10 +20,6 @@ pub(in crate::app) fn clear_query(ctx: &egui::Context) {
     ctx.data_mut(|data| data.remove::<String>(query_id()));
 }
 
-pub(in crate::app) fn current_query(ctx: &egui::Context) -> String {
-    ctx.data(|data| data.get_temp::<String>(query_id()).unwrap_or_default())
-}
-
 fn category(item: SearchItem) -> &'static str {
     if let Some(section) = item.section {
         match section {
@@ -107,36 +103,6 @@ fn score(item: SearchItem, tokens: &[String], joined: &str) -> Option<i32> {
     Some(score)
 }
 
-/// Always visible while Setup is open. On the Video tab this lives inside the
-/// existing pinned preset toolbar; elsewhere it is pinned above each page.
-pub(in crate::app) fn search_bar(ui: &mut egui::Ui) -> bool {
-    let mut query = current_query(ui.ctx());
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("SEARCH SETTINGS").size(11.5).color(theme::TEXT_DIM()));
-        let width = (ui.available_width() - 58.0).max(100.0);
-        let response = ui.add_sized(
-            [width, 27.0],
-            egui::TextEdit::singleline(&mut query)
-                .id_salt("jka_settings_search_field")
-                .hint_text("Name, feature, or cvar (e.g. r_fragmentShaderMode)"),
-        );
-        if ui.input(|input| input.modifiers.ctrl && input.key_pressed(egui::Key::F)) {
-            response.request_focus();
-        }
-        if ui.small_button("CLEAR").clicked() {
-            query.clear();
-            ui.memory_mut(|memory| memory.surrender_focus(response.id));
-        }
-        if response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-            query.clear();
-            ui.memory_mut(|memory| memory.surrender_focus(response.id));
-        }
-    });
-    let active = !query.trim().is_empty();
-    ui.ctx().data_mut(|data| data.insert_temp(query_id(), query));
-    active
-}
-
 /// One ranked Settings search match, for the native Setup page.
 pub(in crate::app) struct SearchHit {
     pub label: &'static str,
@@ -196,45 +162,6 @@ impl App {
         self.publish_ui();
     }
 
-    /// Search is a temporary all-pages view, not a replacement settings editor.
-    pub(in crate::app) fn egui_settings_search_results(&mut self, ui: &mut egui::Ui) {
-        let query = current_query(ui.ctx());
-        if query.trim().is_empty() { return; }
-        let (results, hidden) = self.ranked_settings_search(&query);
-        theme::page_title(ui, "SEARCH RESULTS", &format!("{} matching settings across Setup", results.len()));
-        if hidden > 0 {
-            theme::hint(ui, &format!("{hidden} gameplay / interface setting(s) also match. They live in Setup, outside \
-                Render Studio. The Studio camera (third person, FOV) is set on camera keys and Director shots."), theme::WARNING());
-        }
-        let mut chosen = None;
-        egui::ScrollArea::vertical()
-            .id_salt("jka_settings_search_results")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if results.is_empty() {
-                    ui.add_space(12.0);
-                    ui.label(egui::RichText::new("No matching settings. Try a shorter name or a cvar.").color(theme::TEXT_DIM()));
-                }
-                for &(_, item) in results.iter().take(150) {
-                    let description = item.hint.split('.').next().unwrap_or("").trim();
-                    let preview = description.chars().take(115).collect::<String>();
-                    let preview = if item.alias.is_empty() { preview } else { format!("{}  ({})", preview, item.alias) };
-                    let response = ui.add_sized(
-                        [ui.available_width(), 54.0],
-                        egui::Button::new(format!("{}\n{}  ·  {}", item.label, path(item), preview))
-                            .fill(theme::CONTROL()),
-                    );
-                    if response.clicked() { chosen = Some(item); }
-                    ui.add_space(2.0);
-                }
-                if results.len() > 150 {
-                    ui.label(egui::RichText::new("Showing the first 150 matches. Type more to narrow the search.").color(theme::TEXT_FAINT()));
-                }
-            });
-        if let Some(item) = chosen {
-            self.open_search_item(item);
-        }
-    }
 }
 
 #[cfg(test)]

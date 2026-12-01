@@ -1188,6 +1188,9 @@ impl Renderer {
             if let Some(bar) = &self.ui_state.menu_bar {
                 signs.extend(crate::ui::menu_bar::neon_labels(bar, w, h));
             }
+            if let Some(browser) = &self.ui_state.server_browser {
+                signs.extend(crate::ui::servers::neon_labels(browser, w, h));
+            }
         }
         let lines: Vec<crate::neon_menu::ChromeLine> = signs
             .into_iter()

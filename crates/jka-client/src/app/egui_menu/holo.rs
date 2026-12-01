@@ -108,56 +108,6 @@ pub(in crate::app) fn header_backdrop(painter: &Painter, rect: Rect) {
     painter.add(Shape::mesh(mesh));
 }
 
-/// A text tab: no box, the label lights up, and the selected tab carries a
-/// short Celadon blade under its label.
-pub(in crate::app) fn tab(ui: &mut egui::Ui, text: &str, size: f32, height: f32, selected: bool) -> egui::Response {
-    tab_with(ui, text, size, height, selected, false)
-}
-
-/// A Setup category tab: the selected one also sits on a framed, lit plate,
-/// like the native Settings strip.
-pub(in crate::app) fn plate_tab(ui: &mut egui::Ui, text: &str, size: f32, height: f32, selected: bool) -> egui::Response {
-    tab_with(ui, text, size, height, selected, true)
-}
-
-fn tab_with(ui: &mut egui::Ui, text: &str, size: f32, height: f32, selected: bool, plate: bool) -> egui::Response {
-    let font = egui::FontId::proportional(size);
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), font.clone(), theme::TEXT());
-    let width = galley.size().x + 30.0;
-    let (rect, response) = ui.allocate_exact_size(vec2(width, height), egui::Sense::click());
-    let painter = ui.painter();
-    let hovered = response.hovered();
-    let color = if selected && plate {
-        Color32::WHITE
-    } else if selected {
-        theme::ACCENT()
-    } else if hovered {
-        theme::TEXT()
-    } else {
-        theme::TEXT_DIM()
-    };
-    if selected && plate {
-        let back = Rect::from_min_max(rect.min + vec2(2.0, 5.0), rect.max - vec2(2.0, 3.0));
-        painter.rect_filled(back, egui::CornerRadius::ZERO, with_alpha(theme::ACCENT(), 0.24));
-        painter.rect_stroke(back, egui::CornerRadius::ZERO, Stroke::new(1.0, with_alpha(theme::ACCENT(), 0.75)), egui::StrokeKind::Inside);
-    }
-    let label_center = rect.center() - vec2(0.0, 3.0);
-    painter.text(label_center + vec2(1.0, 1.0), egui::Align2::CENTER_CENTER, text, font.clone(), theme::SHADOW());
-    painter.text(label_center, egui::Align2::CENTER_CENTER, text, font, color);
-    let y = rect.bottom() - 7.0;
-    let half = galley.size().x * 0.5;
-    if selected {
-        let (half, thickness) = if plate { (rect.width() * 0.5 - 4.0, 3.0) } else { (half, 2.0) };
-        blade(painter, pos2(rect.center().x - half, y), pos2(rect.center().x + half, y), thickness, theme::ACCENT(), 1.0);
-    } else if hovered {
-        painter.line_segment([pos2(rect.center().x - half, y), pos2(rect.center().x + half, y)], Stroke::new(1.0, with_alpha(theme::TEXT_DIM(), 0.6)));
-    }
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    response
-}
-
 /// A rail entry: the selected one gets a vertical blade at its left edge.
 pub(in crate::app) fn rail_item(ui: &mut egui::Ui, label: &str, selected: bool, inset: f32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), egui::Sense::click());

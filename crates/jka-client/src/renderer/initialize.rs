@@ -238,12 +238,9 @@ impl Renderer {
         }
         // Vulkan only (DX12/GL adapters never report it): persisted pipeline cache.
         required_features |= adapter_features & wgpu::Features::PIPELINE_CACHE;
-        // Native shader bytecode is an explicit startup experiment, not part of
-        // the normal device feature contract. Shared/NGX devices are checked
-        // again at actual use, since they may not expose this feature.
-        if info.backend == wgpu::Backend::Vulkan
-            && super::world::shader_input::native_opt_in()
-        {
+        // Request the feature at device creation so shader input modes can
+        // switch at runtime. Shared devices are checked before use.
+        if !offscreen && info.backend == wgpu::Backend::Vulkan {
             required_features |= adapter_features & wgpu::Features::PASSTHROUGH_SHADERS;
         }
         // Query support is optional and only used while the FPS diagnostic graph
@@ -1187,8 +1184,7 @@ impl Renderer {
                 ],
                 immediate_size: 0,
             });
-        if !offscreen && super::world::shader_input::native_opt_in()
-            && device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS)
+        if !offscreen && device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS)
             && info.backend == wgpu::Backend::Vulkan
         {
             super::world::shader_input::register_native_layout(

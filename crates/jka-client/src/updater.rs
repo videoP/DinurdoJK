@@ -20,6 +20,9 @@ const DEPENDENCY_RELEASE_FILES: &[&str] = &[
     "dxcompiler.dll", "dxil.dll", "ffmpeg.exe",
     "msvcp140.dll", "msvcp140_atomic_wait.dll",
     "vcruntime140.dll", "vcruntime140_1.dll",
+    // Vercidium 3D runtime. Accepted now so a later release can sign it
+    // without older clients rejecting that manifest as an unexpected file.
+    "vaudionative.dll",
 ];
 const LINUX_DEPENDENCY_FILES: &[&str] = &["libphonon.so"];
 const MACOS_DEPENDENCY_FILES: &[&str] = &["libphonon.dylib"];

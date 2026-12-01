@@ -6,14 +6,16 @@
 //! `video_<section>.rs` each), Extensions, and the Package Manager's three
 //! panes (`ui::settings_packages`). Render Studio's graphics window is this page too
 //! (`studio.rs`): the Video sections plus the Studio profile and HUD. The
-//! in-game Screenshot and Join menus use the same card (`screenshot.rs`,
-//! `join.rs`).
+//! in-game Screenshot, Join and Vote menus and the Controls page (in game
+//! and on the main menu) use the same card (`screenshot.rs`, `join.rs`,
+//! `vote.rs`, `controls.rs`).
 //!
 //! The card is solid while the pointer is on it (or a list is open, a
 //! slider is held, or search has focus) and fades to a ghost when the
 //! pointer leaves, so the scene shows the effect of a change.
 mod audio;
 mod camera;
+mod controls;
 mod extensions;
 mod game;
 mod interface;
@@ -46,6 +48,9 @@ mod video_river;
 mod video_sky;
 mod video_surface;
 mod video_weather;
+mod vote;
+
+pub(in crate::app) use vote::VoteMenuState;
 
 use super::egui_menu::{
     select_setup_section, selected_setup_section, setup_sections, SetupSection, SETUP_TAB_AUDIO, SETUP_TAB_CAMERA,
@@ -89,6 +94,8 @@ pub(in crate::app) enum Id {
     Studio(studio::StudioId),
     Screenshot(screenshot::ShotId),
     Join(join::JoinId),
+    Vote(vote::VoteId),
+    Controls(controls::ControlsId),
     /// Index into the ranked results for the current query.
     SearchResult(usize),
 }
@@ -563,7 +570,9 @@ pub(in crate::app) struct SettingsPageUi {
     translation_key_saved: bool,
     /// The item the detail column keeps describing.
     detail: Option<usize>,
-    bar_hover: Option<usize>,
+    bar_hover: Option<bar::BarHit>,
+    /// The menu bar's EXIT dropdown is open.
+    exit_open: bool,
     /// A deferred slider's dragged value, applied on release.
     staged: Option<(usize, f32)>,
     /// Quality preset level whose scope dialog is open (Video).
@@ -582,6 +591,10 @@ pub(in crate::app) struct SettingsPageUi {
     shot_signature: u64,
     /// What the Join page showed last (session, accounts).
     join_signature: u64,
+    /// What the Vote page showed last (vote, roster).
+    vote_signature: u64,
+    /// Restore default bindings waits for a second click.
+    controls_restore_armed: bool,
     #[cfg(windows)]
     link: Option<game::LinkState>,
 }
@@ -594,11 +607,19 @@ impl App {
                 | SETUP_TAB_NETWORK | SETUP_TAB_AUDIO | SETUP_TAB_STREAMER | SETUP_TAB_INTERFACE | SETUP_TAB_MOD
                 | SETUP_TAB_EXTENSIONS | SETUP_TAB_PK3)
                 || (self.setup_selected == SETUP_TAB_VIDEO && self.native_video_section()));
-        (setup || self.studio_graphics_native() || self.native_screenshot_visible() || self.native_join_visible())
+        (setup || self.studio_graphics_native() || self.native_screenshot_visible() || self.native_join_visible()
+            || self.native_vote_visible() || self.native_controls_visible())
             && self.video_confirmation.is_none()
             && self.loading.is_none()
             && !self.video.skip_ui
             && self.window.is_some()
+    }
+
+    /// One of the in-game/main-menu pages that borrow the Setup card
+    /// (no Setup tabs, no Settings search).
+    fn native_single_page(&self) -> bool {
+        self.native_screenshot_visible() || self.native_join_visible() || self.native_vote_visible()
+            || self.native_controls_visible()
     }
 
     pub(in crate::app) fn settings_page_snapshot(&self) -> Option<SettingsView> {
@@ -625,11 +646,14 @@ impl App {
         }
         let screenshot = !studio && self.native_screenshot_visible();
         let join = !studio && !screenshot && self.native_join_visible();
-        let tab = if studio { SETUP_TAB_VIDEO } else if screenshot || join { usize::MAX } else { self.setup_selected };
+        let vote = !studio && self.native_vote_visible();
+        let controls = !studio && self.native_controls_visible();
+        let single = screenshot || join || vote || controls;
+        let tab = if studio { SETUP_TAB_VIDEO } else if single { usize::MAX } else { self.setup_selected };
         let sections = setup_sections(tab);
         let section = selected_setup_section(&self.egui_ctx, tab);
         let ui = &self.settings_page;
-        let searchable = !screenshot && !join;
+        let searchable = !single;
         let query = if searchable { ui.search.trim() } else { "" };
         let mut rows = Rows::default();
         let video = tab == SETUP_TAB_VIDEO;
@@ -642,6 +666,10 @@ impl App {
             self.screenshot_rows(&mut rows)
         } else if join {
             self.join_rows(&mut rows)
+        } else if vote {
+            self.vote_rows(&mut rows)
+        } else if controls {
+            self.controls_rows(&mut rows)
         } else {
             match tab {
                 SETUP_TAB_GAME => self.game_rows(&mut rows, section),
@@ -720,6 +748,8 @@ impl App {
         if video {
             rail.extend(video::rail().map(|(_, label)| label.to_owned()));
             rail_heads.extend(video::rail_heads().into_iter().map(|(at, caption)| (at + studio_rail, caption)));
+        } else if controls {
+            rail = self.controls_rail();
         } else {
             rail.extend(sections.iter().map(|(_, label)| (*label).to_owned()));
         }
@@ -728,16 +758,22 @@ impl App {
                 vec!["STUDIO GRAPHICS".to_owned()]
             } else if screenshot {
                 vec!["SCREENSHOT".to_owned()]
+            } else if vote {
+                vec!["VOTE".to_owned()]
+            } else if controls {
+                vec!["CONTROLS".to_owned()]
             } else if join {
                 Vec::new()
             } else {
                 self.setup_tab_labels()
             },
-            tab: if studio || screenshot || join { 0 } else { tab },
+            tab: if studio || single { 0 } else { tab },
             rail,
             rail_heads,
             rail_selected: if !query.is_empty() {
                 None
+            } else if controls {
+                Some(self.controls_section_index())
             } else if let Some(section) = studio_section {
                 studio::STUDIO_RAIL.iter().position(|(entry, _)| *entry == section)
             } else if video {
@@ -763,8 +799,9 @@ impl App {
             reveal: ui.reveal,
             top,
             bottom,
-            header_sign: (self.front_end && !studio).then(|| "Settings".to_owned()),
-            footer: (!self.front_end || studio).then(|| if join { self.join_footer() } else { self.settings_footer() }),
+            header_sign: (self.front_end && !studio).then(|| if controls { "Controls" } else { "Settings" }.to_owned()),
+            footer: (!self.front_end || studio).then(|| if join || vote || controls { self.join_footer() }
+                else { self.settings_footer() }),
             preset_bar,
             dialog,
             pending_note: if video { "Takes effect when you press Apply Video Settings." }
@@ -920,7 +957,9 @@ impl App {
         let studio = self.studio_graphics_native();
         let screenshot = !studio && self.native_screenshot_visible();
         let join = !studio && !screenshot && self.native_join_visible();
-        if screenshot || join {
+        let vote = !studio && self.native_vote_visible();
+        let controls = !studio && self.native_controls_visible();
+        if screenshot || join || vote || controls {
             self.settings_page.focus = false;
             self.settings_page.search.clear();
         }
@@ -934,7 +973,11 @@ impl App {
             if self.tick_join_page() {
                 self.publish_ui();
             }
-        } else {
+        } else if vote {
+            if self.tick_vote_page() {
+                self.publish_ui();
+            }
+        } else if !controls {
             if self.setup_selected == SETUP_TAB_MOD && self.ui_mod().is_none() {
                 self.setup_selected = SETUP_TAB_VIDEO;
                 return;
@@ -958,6 +1001,11 @@ impl App {
             usize::MAX - 1
         } else if join {
             usize::MAX - 2
+        } else if vote {
+            usize::MAX - 3
+        } else if controls {
+            // Each rail entry is its own page (scroll and detail reset).
+            usize::MAX - 8 - self.controls_section_index()
         } else {
             self.setup_selected
         };
@@ -1022,9 +1070,17 @@ impl App {
     /// (header and footer chrome are still egui), everything else the page
     /// uses is consumed.
     pub(in crate::app) fn native_settings_event(&mut self, event: &WindowEvent) -> bool {
+        let controls = self.native_controls_visible();
         if (self.overlay != OverlayMode::Video && !self.studio_graphics_native() && !self.native_screenshot_visible()
-            && !self.native_join_visible())
+            && !self.native_join_visible() && !self.native_vote_visible() && !controls)
             || !self.native_settings_visible()
+        {
+            return false;
+        }
+        // While a binding is being captured, keys, buttons and the wheel go
+        // to the raw capture handler (`bind_control_key`), not the page.
+        if controls && self.controls_waiting_for_key && matches!(event,
+            WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. })
         {
             return false;
         }
@@ -1086,7 +1142,8 @@ impl App {
         let hover = page::hit(&l, &view, p);
         // Only the 3D world fades the page: the menu bar above it and the
         // footer strip below it are menu too.
-        let inside = page::inside(&l, p) || p[1] < view.top || p[1] >= view.bottom;
+        let inside = page::inside(&l, p) || p[1] < view.top || p[1] >= view.bottom
+            || self.settings_page.exit_open;
         let ui = &mut self.settings_page;
         let mut changed = hover != ui.hover;
         ui.hover = hover;
@@ -1149,7 +1206,8 @@ impl App {
         let Some(hit) = hit else { return false };
         let studio = self.studio_graphics_native();
         match hit {
-            Hit::Tab(_) if studio || self.native_screenshot_visible() || self.native_join_visible() => {}
+            Hit::Tab(_) if studio || self.native_single_page() => {}
+            Hit::Rail(index) if self.native_controls_visible() => self.select_controls_section(index),
             Hit::Tab(index) => self.settings_select_tab(index),
             Hit::Rail(index) if studio && index < studio::STUDIO_RAIL.len() => {
                 self.settings_page.studio = Some(studio::STUDIO_RAIL[index].0);
@@ -1299,7 +1357,7 @@ impl App {
     }
 
     fn settings_key(&mut self, key: &KeyEvent) -> bool {
-        let searchable = !self.native_screenshot_visible() && !self.native_join_visible();
+        let searchable = !self.native_single_page();
         let PhysicalKey::Code(code) = key.physical_key else { return searchable && self.settings_page.focus };
         let control = self.modifiers.control_key();
         if self.settings_page.text.as_ref().is_some_and(|e| e.focused) {
@@ -1446,6 +1504,7 @@ impl App {
             items: super::egui_menu::top_items().iter().map(|item| (*item).to_owned()).collect(),
             selected: self.selected_top_item(),
             hover: self.settings_page.bar_hover,
+            exit_open: self.settings_page.exit_open,
             height,
         })
     }
@@ -1457,6 +1516,7 @@ impl App {
         }
         let Some(view) = self.menu_bar_snapshot() else {
             self.settings_page.bar_hover = None;
+            self.settings_page.exit_open = false;
             return false;
         };
         let Some((w, h)) = self.settings_window_size() else { return false };
@@ -1479,13 +1539,24 @@ impl App {
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
                 let p = [self.cursor_position.0 as f32, self.cursor_position.1 as f32];
                 if !bar::contains(&l, p) {
+                    // A click away closes the EXIT dropdown and is used up by it.
+                    if std::mem::take(&mut self.settings_page.exit_open) {
+                        self.settings_page.bar_hover = None;
+                        self.publish_ui();
+                        return true;
+                    }
                     return false;
                 }
-                if let Some(index) = bar::hit(&l, p) {
-                    self.settings_page.bar_hover = None;
-                    self.select_top_menu(index);
-                    self.publish_ui();
+                let Some(hit) = bar::hit(&l, p) else { return true };
+                self.settings_page.bar_hover = None;
+                let was_open = std::mem::take(&mut self.settings_page.exit_open);
+                match hit {
+                    bar::BarHit::Item(index) => self.select_top_menu(index),
+                    bar::BarHit::Exit => self.settings_page.exit_open = !was_open,
+                    bar::BarHit::ExitOption(0) => self.disconnect_to_main_menu(),
+                    bar::BarHit::ExitOption(_) => self.request_quit(),
                 }
+                self.publish_ui();
                 true
             }
             _ => false,
@@ -1539,6 +1610,8 @@ impl App {
             Id::Studio(id) => self.apply_studio_text(id, &text),
             Id::Screenshot(id) => self.apply_screenshot_text(id, &text),
             Id::Join(id) => self.apply_join_text(id, &text),
+            Id::Vote(id) => self.apply_vote_text(id, &text),
+            Id::Controls(id) => self.apply_controls_text(id, &text),
             _ => {}
         }
     }
@@ -1596,6 +1669,8 @@ impl App {
             Id::Studio(id) => self.apply_studio_setting(id, value),
             Id::Screenshot(id) => self.apply_screenshot_setting(id, value),
             Id::Join(id) => self.apply_join_setting(id, value),
+            Id::Vote(id) => self.apply_vote_setting(id, value),
+            Id::Controls(id) => self.apply_controls_setting(id, value),
             Id::SearchResult(index) => {
                 let query = self.settings_page.search.trim().to_owned();
                 if let Some(label) = self.open_settings_search_hit(&query, index) {

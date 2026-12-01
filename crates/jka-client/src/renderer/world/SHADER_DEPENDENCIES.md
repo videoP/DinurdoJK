@@ -64,8 +64,7 @@ programs and GPU execution; none is a measurement of shader speed.
 ## Shader input format A/B (r_shaderInputMode 0..4)
 
 Independent of `r_fragmentShaderMode` and part of the world variant/PSO key.
-All choices are session-only. Mode 3 is the default selection. Without the native
-Vulkan opt-in, the default uses WGSL.
+All choices are session-only. Mode 3 is the default selection.
 
 - 0: unchanged WGSL with WGPU specialization constants.
 - 1: Naga emits stage-specific SPIR-V; Khronos validates newly emitted bytes;
@@ -74,10 +73,10 @@ Vulkan opt-in, the default uses WGSL.
 - 3: mode 2 plus Khronos `spirv-opt` performance passes, followed by validation.
 - 4: mode 1 plus Khronos `spirv-opt` performance passes, followed by validation.
 
-Modes 2/3 require `JKA_EXPERIMENTAL_NATIVE_SPIRV=1` before device creation and
-`PASSTHROUGH_SHADERS` support. Only common minimal/generated world entry pairs
-on the exact registered lean BSP layout are eligible. Other layouts and RT
-remain on WGSL. WGPU 30 packs native Vulkan descriptors in ascending binding
+Modes 2/3 use native passthrough on Vulkan devices with `PASSTHROUGH_SHADERS`.
+Common minimal/generated world entry pairs on the registered lean BSP layout
+are eligible. Other backends, layouts, and RT use WGSL.
+WGPU 30 packs native Vulkan descriptors in ascending binding
 order; native compilation uses that physical mapping from the actual layout.
 Safe import retains logical binding numbers. Both preserve the existing NDC
 Y convention. Neither a SPIR-V validator nor WGPU error scopes can guarantee

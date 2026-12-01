@@ -131,7 +131,7 @@ pub struct VideoSettings {
     /// r_fragmentShaderMode: 0 general, 1 material-specialized, 2 compact entries,
     /// 3 shared families, 4 generated recipes, 5 hybrid (default).
     pub fragment_shader_mode: u8,
-    /// Session-only shader input. Mode 3 defaults to optimized native Vulkan when opted in.
+    /// Session-only shader input. Mode 3 defaults to optimized native Vulkan with WGSL fallback.
     pub shader_input_mode: u8,
     /// Session-only world submission ordering: 0 authored-sort baseline, 1 safe pipeline-first.
     pub world_sort_mode: u8,
