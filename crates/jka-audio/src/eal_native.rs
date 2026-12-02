@@ -95,6 +95,7 @@ pub struct EchoPath {
     pub delay: f32,
 }
 #[repr(C)]
+#[derive(Clone)]
 pub struct EchoFrame {
     pub slots: [jka_echofield::reverb::ReverbSlot; 4],
     pub slot_gain: [f32; 4],
@@ -151,6 +152,16 @@ pub struct EalDebugVoice {
     pub send_gain: f32,
     pub echo_paths: u32,
     pub echo_source_rays: u32,
+    /// EalMan's dynamic query before the bridge merges authored attributes
+    /// and applies its OpenAL routing. Zero valid flag for Echo/diagnostics.
+    pub raw_valid: u32,
+    pub raw_obstruction_mb: i32,
+    pub raw_occlusion_mb: i32,
+    pub raw_obstruction_lf: f32,
+    pub raw_occlusion_lf: f32,
+    pub raw_occlusion_room: f32,
+    pub raw_virtual_position: [f32; 3],
+    pub raw_diffraction_flags: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -188,15 +199,18 @@ pub struct EalDebug {
     pub listener_environment: i32,
     pub echo_mode: u32,
     pub aperture_count: u32,
+    /// 1 when native debug snapshot completed; 0 if unavailable.
     pub reserved: u32,
     pub rooms: [EalDebugRoom; 4],
     pub voices: [EalDebugVoice; MAX_SOURCES],
     pub apertures: [EalDebugAperture; EAL_DEBUG_APERTURES],
 }
-const _: [(); 80] = [(); std::mem::size_of::<EalDebugVoice>()];
+const _: [(); 120] = [(); std::mem::size_of::<EalDebugVoice>()];
 const _: [(); 76] = [(); std::mem::size_of::<EalDebugRoom>()];
 const _: [(); 28] = [(); std::mem::size_of::<EalDebugAperture>()];
-const _: [(); 11584] = [(); std::mem::size_of::<EalDebug>()];
+const _: [(); 15424] = [(); std::mem::size_of::<EalDebug>()];
+const _: [(); 76] = [(); std::mem::offset_of!(EalDebugVoice, raw_valid)];
+const _: [(); 100] = [(); std::mem::offset_of!(EalDebugVoice, raw_virtual_position)];
 impl EalDebug {
     pub fn zeroed() -> Box<Self> {
         // All fields are numeric; zero is valid.

@@ -149,6 +149,7 @@ fn debug_point(v: [f64; 3]) -> [f32; 3] { from_upstream(v).map(|x| x as f32) }
 
 #[derive(Clone, Copy)]
 struct Request {
+    sequence: u64,
     tick: u64,
     queued: Instant,
     listener: [f32; 3],
@@ -159,7 +160,7 @@ struct Request {
 #[derive(Default)]
 struct Mailbox {
     request: Mutex<Option<Request>>,
-    result: Mutex<Option<Result<EchoFrame, String>>>,
+    result: Mutex<Option<Result<(u64, u64, EchoFrame), String>>>,
     result_ready: Condvar,
     stop: AtomicBool,
 }
@@ -315,6 +316,9 @@ pub struct EchoRuntime {
     thread: thread::Thread,
     latest: EchoFrame,
     last_tick: Option<u64>,
+    latest_tick: Option<u64>,
+    benchmark_join: Option<thread::JoinHandle<()>>,
+    status: Arc<crate::eal_worker::WorkerStatus>,
     ready: bool,
     rate: u32,
     offline: bool,
@@ -333,6 +337,7 @@ impl EchoRuntime {
     ) -> Result<Self, String> {
         let mailbox = Arc::new(Mailbox::default());
         let shared = Arc::clone(&mailbox);
+        let runtime_status = Arc::clone(&status);
         let handle = thread::Builder::new()
             .name("echofield-geometry".into())
             .spawn(move || {
@@ -396,6 +401,7 @@ impl EchoRuntime {
                         thread::park();
                         continue;
                     };
+                    let cycle_start = status.benchmark.as_ref().and_then(|_| crate::audio::audiobench::thread_cycles());
                     let started = Instant::now();
                     let queue_ms =
                         started.saturating_duration_since(req.queued).as_secs_f32() * 1000.0;
@@ -672,6 +678,7 @@ impl EchoRuntime {
                         let pos = to_upstream(v.position.map(f64::from));
                         let source_underwater = !software_underwater && world.submerged(pos);
                         let listener_underwater = !software_underwater && weather.submerged;
+                        let mut authored_guides_count = 0;
                         let mut env = if static_reverb {
                             let source = Source {
                                 position: pos,
@@ -690,6 +697,7 @@ impl EchoRuntime {
                                 early_reflections,
                                 early_reflection_window_ms,
                                 wall_loss_db: if settings.transmission { settings.wall_loss_db } else { 0.0 },
+                                sealed_sends: settings.transmission && settings.sealed_sends,
                                 bridge_rays: if settings.bridge { 32 } else { 0 },
                                 bridge_bounces: settings.listener_bounces.clamp(1, crate::EchoSettings::MAX_LISTENER_BOUNCES) as usize,
                                 debug_paths,
@@ -703,6 +711,7 @@ impl EchoRuntime {
                             let guides = if eal_guidance && settings.diffraction {
                                 eal_hints.as_ref().map(|map| crate::echo_eal::guides(map, v.position, req.listener, &guide_hits)).unwrap_or_default()
                             } else { Vec::new() };
+                            authored_guides_count = guides.iter().filter(|guide| guide.waypoint).count();
                             propagation::evaluate_with_probes(
                                 &mut world,
                                 source,
@@ -760,6 +769,16 @@ impl EchoRuntime {
                                 guided: ray.guided, escaped: ray.escaped,
                             }).collect::<Vec<_>>().into()
                         };
+                        if let Some(bench) = &status.benchmark {
+                            bench.record(req.sequence, req.tick, "acoustics", serde_json::json!({
+                                "occlusion":env.occlusion,"ray_count":env.source_rays,
+                                "extensions":{"echo_evaluation":{"native_stream_id":v.id,"geometry_revision":geometry_revision,
+                                    "arrival_candidates":env.arrival_candidates,"direction_candidates":env.direction_candidates,
+                                    "reused_bridges":env.reused_bridges,"guided_rays":env.guided_rays,
+                                    "authored_guides_offered":authored_guides_count,"route_reuse_enabled":route_reuse,
+                                    "authored_routes_accepted":null,
+                                    "accepted_reflection_paths":env.paths.len(),"direct_direction_contributes":env.direct_direction_contributes}}}));
+                        }
                         cache[i] = (v.id, env, geometry_revision, v.position, contributions, rays);
                         budget -= 1;
                         if budget == 0 {
@@ -876,6 +895,20 @@ impl EchoRuntime {
                         path_start = path_end;
                     }
                     if bridge_mode == 0 && shared_bridge.is_some() { bridge_mode = 1; }
+                    if let Some(bench) = &status.benchmark {
+                        bench.record(req.sequence, req.tick, "acoustics", serde_json::json!({
+                            "pos_gu":req.listener,"reverb_rt60_s":profile.rt60,
+                            "eal_used":if authored_room.is_some() {Some(true)} else if eal_hints.is_none() {Some(false)} else {None},
+                            "extensions":{"echo_profile":{"epoch_unit":"20hz_tick","geometry_revision":geometry_revision,
+                                "eap_sampler":"fixed golden direction","progress":profiler.progress(),
+                                "last_probe_tick":profiler.last_probe_tick(),"complete_probe_cycle":complete_probe_cycle,
+                                "enclosure":profile.enclosure,"tap_count":profile.taps.len(),"wind_exposure":profile.wind_exposure,
+                                "bridge_mode":bridge_mode,"source_budget":NEW_VOICES_PER_TICK,
+                                "evaluated_sources":NEW_VOICES_PER_TICK-budget,"delayed_voice_requests":path_start,
+                                "eal_guidance_enabled":eal_guidance,"authored_room_used":authored_room.is_some(),
+                                "eal_dataset_present":eal_hints.is_some(),"queue_ms":queue_ms,
+                                "compute_ms":started.elapsed().as_secs_f32()*1000.0}}}));
+                    }
                     // s_positionalAudioDebug only: off, this is one atomic load.
                     if static_reverb && crate::eal_worker::debug_enabled() {
                         use jka_echofield::profile::AcousticWorld as _;
@@ -973,6 +1006,9 @@ impl EchoRuntime {
                             *slot = Some(Arc::new(debug));
                         }
                     }
+                    if status.benchmark.is_some() {
+                        status.benchmark_echo_timing.record(started.elapsed().as_micros() as u64, crate::audio::audiobench::cycle_delta(cycle_start));
+                    }
                     if !cancelled() {
                         status
                             .ambience
@@ -989,7 +1025,7 @@ impl EchoRuntime {
                             queue_ms,
                             compute_ms: started.elapsed().as_secs_f32() * 1000.0,
                         });
-                        *shared.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(Ok(result));
+                        *shared.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(Ok((req.tick, req.sequence, result)));
                         shared.result_ready.notify_one();
                     }
                 }
@@ -1001,6 +1037,9 @@ impl EchoRuntime {
             thread,
             latest: empty_frame(),
             last_tick: None,
+            latest_tick: None,
+            benchmark_join: runtime_status.benchmark.is_some().then_some(handle),
+            status: runtime_status,
             ready: false,
             rate,
             offline,
@@ -1038,6 +1077,7 @@ impl EchoRuntime {
             };
             if let Some(mut pending) = pending {
                 *pending = Some(Request {
+                    sequence,
                     tick,
                     queued: Instant::now(),
                     listener: frame.listener,
@@ -1065,12 +1105,20 @@ impl EchoRuntime {
                         .mailbox
                         .result_ready
                         .wait_timeout_while(result, Duration::from_secs(4), |result| {
-                            result.is_none()
+                            !result.as_ref().is_some_and(|result| match result {
+                                Ok((epoch, _, _)) => *epoch == tick,
+                                Err(_) => true,
+                            })
                         })
                         .unwrap_or_else(|e| e.into_inner());
-                    self.latest = result
-                        .take()
-                        .ok_or("Echofield offline geometry timed out")??;
+                    let (epoch, result_sequence, frame) = result.take().ok_or("Echofield offline geometry timed out")??;
+                    if epoch != tick { return Err("Echofield offline geometry returned stale epoch".into()); }
+                    self.latest = frame;
+                    self.latest_tick = Some(epoch);
+                    if self.status.benchmark.is_some() {
+                        self.status.benchmark_echo_epoch.store(epoch.saturating_add(1), Ordering::Relaxed);
+                        self.status.benchmark_echo_sequence.store(result_sequence.saturating_add(1), Ordering::Relaxed);
+                    }
                     self.ready = true;
                     return Ok(&self.latest);
                 }
@@ -1078,8 +1126,16 @@ impl EchoRuntime {
         }
         if let Ok(mut result) = self.mailbox.result.try_lock() {
             if let Some(frame) = result.take() {
-                self.latest = frame?;
-                self.ready = true;
+                let (epoch, result_sequence, frame) = frame?;
+                if crate::eal_worker::benchmark::accepts_epoch(self.latest_tick, epoch, tick) {
+                    self.latest = frame;
+                    self.latest_tick = Some(epoch);
+                    if self.status.benchmark.is_some() {
+                        self.status.benchmark_echo_epoch.store(epoch.saturating_add(1), Ordering::Relaxed);
+                        self.status.benchmark_echo_sequence.store(result_sequence.saturating_add(1), Ordering::Relaxed);
+                    }
+                    self.ready = true;
+                }
             }
         }
         Ok(&self.latest)
@@ -1089,6 +1145,7 @@ impl Drop for EchoRuntime {
     fn drop(&mut self) {
         self.mailbox.stop.store(true, Ordering::Release);
         self.thread.unpark();
+        if let Some(handle) = self.benchmark_join.take() { let _ = handle.join(); }
     }
 }
 

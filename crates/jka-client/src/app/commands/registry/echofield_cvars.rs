@@ -72,6 +72,8 @@ audio_cvars! {
         "1: each wall a sound goes through counts as at least one upstream block. 0: upstream's metre of solid per block (a 16-unit JKA wall then counts as 0.4).";
     ECHO_WALL_LOSS, wall_loss_db, "s_echoFieldWallLoss", "0..60", CvarType::Float { min: 0.0, max: 60.0 }, 43021,
         "dB the part of a sound heard through walls loses per wall, on top of upstream's muffling (which alone costs about 2.6 dB a wall). 0: upstream.";
+    ECHO_SEALED_SENDS, sealed_sends, "s_echoFieldSealedSends", "0..1", CvarType::Bool, 43042,
+        "Realism option. 1: the reverb a sound starts in a room you do not share air with reaches you only through the walls, losing s_echoFieldWallLoss like the sound itself. 0: upstream, where a sealed room still sets off the reverb around you.";
     ECHO_REFLECTION_PATHS, early_reflection_paths, "s_echoFieldEarlyReflectionPaths", "0..8", CvarType::Int { min: 0, max: jka_audio::EchoSettings::MAX_EARLY_REFLECTION_PATHS as i32 }, 43022,
         "Maximum delayed early-reflection voices per sound (0 disables them). Never affects the one main direction or debug paths.";
     ECHO_SMOOTHING, direction_smoothing, "s_echoFieldDirectionSmoothing", "0..2", CvarType::Float { min: 0.0, max: 2.0 }, 43023,

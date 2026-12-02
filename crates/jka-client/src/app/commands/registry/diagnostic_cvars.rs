@@ -252,6 +252,16 @@ CvarDef::new("s_acousticSharedMaterials", "0", "0|1", "Vercidium comparison: 0 n
     jka_audio::eal_worker::set_shared_acoustic_materials(on);
     Ok(())
 }),
+CvarDef::new("s_acousticReverbLevel", "4", "0..8", "Realism option, session only: scales the room reverb (early reflections and late tail) that EchoField, Vercidium and authored EAX rooms hand to the native renderer. Default 4 (realism-tested); 1 is the original level. Realism tests found those rooms 10-30 dB too dry against physics; Steam has its own s_steamAudioReverb.", CvarType::Float { min: 0.0, max: 8.0 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Float(jka_audio::eal_worker::acoustic_reverb_level()), |_app, value| {
+    let CvarValue::Float(level) = value else { unreachable!() };
+    jka_audio::eal_worker::set_acoustic_reverb_level(level);
+    Ok(())
+}),
+CvarDef::new("s_vercidiumReferenceAbsorption", "1", "0|1", "Vercidium realism option (default 1): 1 keeps native materials and wall-thickness transmission but uses the Steam reference absorption for room decay (its native presets end hard rooms' reverb far too soon). Reload map/rebuild acoustic world after changing.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(jka_audio::eal_worker::vercidium_reference_absorption()), |_app, value| {
+    let CvarValue::Bool(on) = value else { unreachable!() };
+    jka_audio::eal_worker::set_vercidium_reference_absorption(on);
+    Ok(())
+}),
 CvarDef::new("s_acousticStem", "0", "0..2", "Steam/Vercidium diagnostic repeat capture only: 0 normal, 1 direct/path (no reverb), 2 reverb only. Set before playing impulse, silence music and unrelated sounds, restore 0 after capture. Not supported for authored EAX.", CvarType::Int { min: 0, max: 2 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(jka_audio::audio::acoustic_stem() as i32), |_app, value| {
     let CvarValue::Int(mode) = value else { unreachable!() };
     jka_audio::audio::set_acoustic_stem(mode.clamp(0, 2) as u32);

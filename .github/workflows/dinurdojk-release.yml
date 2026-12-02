@@ -448,6 +448,27 @@ jobs:
             }
           }
 
+      - name: Decrypt Vercidium runtime
+        if: steps.version.outputs.publish == 'true'
+        shell: pwsh
+        env:
+          # The Vercidium EULA forbids a standalone DLL in the public repo, so
+          # only an encrypted copy is committed; the release ships it embedded.
+          VERCIDIUM_DLL_PASSPHRASE: ${{ secrets.VERCIDIUM_DLL_PASSPHRASE }}
+        run: |
+          if (-not $env:VERCIDIUM_DLL_PASSPHRASE) { throw 'VERCIDIUM_DLL_PASSPHRASE secret is not set.' }
+          $gpg = 'C:\Program Files\Git\usr\bin\gpg.exe'
+          $deps = 'target/release/DinurdoJK/dependencies'
+          $dll = Join-Path $deps 'vaudionative.dll'
+          New-Item -ItemType Directory -Force $deps | Out-Null
+          $env:VERCIDIUM_DLL_PASSPHRASE | & $gpg --batch --quiet --yes --pinentry-mode loopback --passphrase-fd 0 `
+            --decrypt --output $dll 'vendor/vercidium/vaudionative.dll.gpg'
+          if ($LASTEXITCODE -ne 0) { throw 'Vercidium DLL decryption failed.' }
+          $expected = (Get-Content -LiteralPath 'vendor/vercidium/vaudionative.dll.sha256' -Raw).Trim()
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $dll).Hash.ToLowerInvariant()
+          if ($actual -cne $expected) { throw "Vercidium DLL checksum mismatch: $actual" }
+          Write-Host 'Decrypted and verified vaudionative.dll.'
+
       - name: Package and sign updater release
         if: steps.version.outputs.publish == 'true'
         shell: pwsh

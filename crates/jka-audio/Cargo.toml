@@ -9,6 +9,7 @@ jka-echofield = { path = "../jka-echofield" }
 jka-assets = { path = "../jka-assets" }
 jka-emotes = { path = "../jka-emotes" }
 serde_json = "=1.0.151"
+sha2 = "=0.10.9"
 symphonia = { version = "=0.5.5", default-features = false, features = ["wav", "pcm", "mp3", "flac", "ogg", "vorbis"] }
 cpal = "0.17"
 audionimbus = { version = "=0.16.0", features = ["auto-install"] }

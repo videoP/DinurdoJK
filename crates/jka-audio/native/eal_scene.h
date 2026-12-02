@@ -76,6 +76,12 @@ struct DjkEalDebugVoice {
     float virtual_position[3];// where it is heard from when diffracted
     float send_gain;          // Echofield: strongest reverb send, 0..1
     uint32_t echo_paths, echo_source_rays;
+    // Raw dynamic EalMan output before bridge merges or OpenAL routing.
+    uint32_t raw_valid;
+    int32_t raw_obstruction_mb, raw_occlusion_mb;
+    float raw_obstruction_lf, raw_occlusion_lf, raw_occlusion_room;
+    float raw_virtual_position[3]; // JKA axes
+    uint32_t raw_diffraction_flags;
 };
 struct DjkEalDebugRoom {
     int32_t environment;      // preset ID; -999/-998 unused slot

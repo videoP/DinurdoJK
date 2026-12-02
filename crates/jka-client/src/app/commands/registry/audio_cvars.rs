@@ -1750,7 +1750,7 @@ app_cvars! {
     }
 
     APP_S_STEAMAUDIO_REVERB {
-        runtime: CvarDef::new("s_steamAudioReverb", "1", "0..4", "How loud the Steam Audio room reverb is.", CvarType::Float { min: 0.0, max: 4.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+        runtime: CvarDef::new("s_steamAudioReverb", "4", "0..4", "How loud the Steam Audio room reverb is. Default 4 (realism-tested); 1 is the original level.", CvarType::Float { min: 0.0, max: 4.0 }, CvarFlags::ARCHIVE, LatchScope::None,
             |_app: &App| CvarValue::Float(jka_audio::audio::steam_room::reverb_gain()),
             |app, value| App::cvar_set_steam_room(app, APP_S_STEAMAUDIO_REVERB.entry.name, &value.to_string()))
             .with_text_setter(App::cvar_set_steam_room, None),
@@ -1775,8 +1775,21 @@ app_cvars! {
         implementations: []
     }
 
+    APP_S_STEAMAUDIO_REVERB_SECONDS {
+        runtime: CvarDef::new("s_steamAudioReverbSeconds", "3", "0.5..8", "How long a room can ring with Steam Audio (seconds of simulated reverb). Default 3; 1.5 is the original tail; large hard rooms really ring longer. Convolution cost grows with it, and a change restarts the room acoustics. The baked echo mode (s_steamAudioEcho) keeps 1.5.", CvarType::Float { min: 0.5, max: 8.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app: &App| CvarValue::Float(jka_audio::audio::steam_room::reverb_seconds()),
+            |app, value| App::cvar_set_steam_room(app, APP_S_STEAMAUDIO_REVERB_SECONDS.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_steam_room, None),
+        config: CvarBinding {
+            load_audio: Some(|_settings, name, value| { let _ = App::apply_steam_room_cvar(name, value); }),
+            archive: Some((37215, |_state| format!("{:.2}", jka_audio::audio::steam_room::reverb_seconds()))),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
     APP_S_STEAMAUDIO_BOUNCES {
-        runtime: CvarDef::new("s_steamAudioBounces", "16", "1..32", "How often a Steam Audio reflection ray is followed off a wall. Fewer cut the tail of a large room.", CvarType::Int { min: 1, max: 32 }, CvarFlags::ARCHIVE, LatchScope::None,
+        runtime: CvarDef::new("s_steamAudioBounces", "64", "1..128", "How often a Steam Audio reflection ray is followed off a wall. Fewer cut the tail of a large room: 16 ends a large concrete hall's reverb after well under a second; 64+ lets it ring as long as a real one, at more simulation CPU.", CvarType::Int { min: 1, max: 128 }, CvarFlags::ARCHIVE, LatchScope::None,
             |_app: &App| CvarValue::Int(jka_audio::audio::steam_room::bounces() as i32),
             |app, value| App::cvar_set_steam_room(app, APP_S_STEAMAUDIO_BOUNCES.entry.name, &value.to_string()))
             .with_text_setter(App::cvar_set_steam_room, None),

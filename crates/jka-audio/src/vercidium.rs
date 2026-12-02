@@ -514,6 +514,31 @@ fn install_shared_materials(api: &Api, world: Handle) -> Result<(), String> {
     }
     Ok(())
 }
+/// s_vercidiumReferenceAbsorption: give each native SDK material the
+/// absorption of the Steam reference preset its game materials map to, and
+/// leave transmission, scattering and the native ids untouched. Several game
+/// materials share a native id; the later one in surfaceflags order wins
+/// (concrete, carpet and solidwood each end on their own preset).
+fn install_reference_absorption(api: &Api, world: Handle) -> Result<(), String> {
+    type Set = unsafe extern "C" fn(Handle, i32, f32) -> i32;
+    let lookup = |name: &'static str| -> Result<Set, String> {
+        let symbol = format!("{name}\0");
+        let address = unsafe { GetProcAddress(api._library.0, symbol.as_ptr()) }
+            .ok_or_else(|| format!("reference absorption requires {name}"))?;
+        Ok(unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, Set>(address) })
+    };
+    let (lf, hf) = (lookup("vaWorldSetMaterialAbsorptionLF")?, lookup("vaWorldSetMaterialAbsorptionHF")?);
+    let table = crate::steam_audio::steam_material_table();
+    for (bsp, &native) in MATERIAL.iter().enumerate() {
+        let preset = crate::steam_audio::steam_material_index(bsp as u8, 0) as usize;
+        let Some(material) = table.get(preset).filter(|m| m.absorption[0] < 1.0) else { continue };
+        let id = sdk_material(native);
+        for (set, value) in [(lf, material.absorption[0]), (hf, material.absorption[2])] {
+            check(unsafe { set(world, id, value.clamp(0.0, 1.0)) }, "set reference absorption")?;
+        }
+    }
+    Ok(())
+}
 const IDENTITY: [f32; 16] = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
@@ -602,6 +627,9 @@ impl World {
         if shared {
             install_shared_materials(&self.api, self.handle)?;
             eprintln!("VERCIDIUM: shared Steam-reference materials; per-surface transmission, including solid shells");
+        } else if crate::eal_worker::vercidium_reference_absorption() {
+            install_reference_absorption(&self.api, self.handle)?;
+            eprintln!("VERCIDIUM: native materials with Steam-reference absorption");
         }
         eprintln!(
             "VERCIDIUM geometry: {}",
@@ -1168,7 +1196,7 @@ impl World {
         Ok(())
     }
 
-    fn simulate(&mut self, request: Request, mut authored: Option<(i32, ReverbSlot)>) -> Result<Results, String> {
+    fn simulate(&mut self, request: Request, mut authored: Option<(i32, ReverbSlot)>, benchmark: bool) -> Result<Results, String> {
         self.sync_visualisation()?;
         self.sync_wall_loss()?;
         self.sync_obstruction_caps()?;
@@ -1279,7 +1307,8 @@ impl World {
         )?;
         self.retired
             .retain(|&emitter| matches!(unsafe { (self.api.emitter_destroy)(emitter) }, IN_USE | PENDING_REMOVAL));
-        let results = self.results(authored);
+        let mut results = self.results(authored);
+        if benchmark { results.rays_cast = Some(unsafe { (self.api.rays_cast)(self.handle) }); }
         if crate::eal_worker::debug_enabled() {
             self.publish_debug(&request, &results);
         }
@@ -1317,6 +1346,8 @@ impl World {
 
     fn results(&self, authored: Option<(i32, ReverbSlot)>) -> Results {
         let mut results = Results::default();
+        results.budgets = self.budgets;
+        results.authored_reverb_rejected = self.authored_reverb_rejected;
         if let Some((id, effect)) = authored {
             results.authored_reverb = Some(id);
             results.rooms[0] = Some(Room { effect, slot_gain: 1.0, direction: [0.0; 3] });
@@ -1461,6 +1492,9 @@ struct Source {
 
 struct Results {
     authored_reverb: Option<i32>,
+    rays_cast: Option<i32>,
+    budgets: [(i32,i32);2],
+    authored_reverb_rejected: bool,
     rooms: [Option<Room>; ROOMS],
     sources: [Source; MAX_SOURCES],
 }
@@ -1469,6 +1503,9 @@ impl Default for Results {
     fn default() -> Self {
         Self {
             authored_reverb: None,
+            rays_cast: None,
+            budgets: [(0,0);2],
+            authored_reverb_rejected: false,
             rooms: [None; ROOMS],
             sources: [Source::default(); MAX_SOURCES],
         }
@@ -1492,6 +1529,7 @@ struct Exchange {
 
 #[derive(Default)]
 struct Shared {
+    benchmark_timing: crate::audio::audiobench::StageTiming,
     mail: Mutex<Exchange>,
     ready: Condvar,
     stopped: AtomicBool,
@@ -1503,6 +1541,9 @@ pub(crate) struct Runtime {
     tick: Option<u64>,
     submitted_sources: [u64; MAX_SOURCES],
     latest: Results,
+    latest_sequence: Option<u64>,
+    benchmark: bool,
+    benchmark_join: Option<thread::JoinHandle<()>>,
     ready: bool,
     frame: EchoFrame,
     offline: bool,
@@ -1510,14 +1551,14 @@ pub(crate) struct Runtime {
 }
 
 impl Runtime {
-    pub fn new(geometry: EchoGeometryInput, rate: u32, offline: bool, eal: Option<Arc<EalMap>>) -> Result<Self, String> {
+    pub fn new(geometry: EchoGeometryInput, rate: u32, offline: bool, eal: Option<Arc<EalMap>>, benchmark: bool) -> Result<Self, String> {
         let shared = Arc::new(Shared::default());
         let worker = Arc::clone(&shared);
-        let viewer = !offline && VIEWER_ENABLED.load(Ordering::Relaxed);
+        let viewer = !offline && !benchmark && VIEWER_ENABLED.load(Ordering::Relaxed);
         let handle = thread::Builder::new()
             .name("vercidium-acoustics".into())
             .spawn(move || {
-                if let Err(error) = Self::run(geometry, eal, &worker, viewer) {
+                if let Err(error) = Self::run(geometry, eal, &worker, viewer, benchmark) {
                     worker
                         .mail
                         .lock()
@@ -1527,12 +1568,16 @@ impl Runtime {
                 }
             })
             .map_err(|error| format!("cannot start Vercidium simulation: {error}"))?;
+        let thread = handle.thread().clone();
         Ok(Self {
             shared,
-            thread: handle.thread().clone(),
+            thread,
             tick: None,
             submitted_sources: [0; MAX_SOURCES],
             latest: Results::default(),
+            latest_sequence: None,
+            benchmark,
+            benchmark_join: benchmark.then_some(handle),
             ready: false,
             frame: EchoFrame {
                 update_draining_sources: 1,
@@ -1543,7 +1588,7 @@ impl Runtime {
         })
     }
 
-    fn run(geometry: EchoGeometryInput, eal: Option<Arc<EalMap>>, shared: &Shared, viewer: bool) -> Result<(), String> {
+    fn run(geometry: EchoGeometryInput, eal: Option<Arc<EalMap>>, shared: &Shared, viewer: bool, benchmark: bool) -> Result<(), String> {
         let (api, viewer) = match Api::load(viewer) {
             Ok(api) => (api, viewer),
             Err(error) if viewer => {
@@ -1591,7 +1636,10 @@ impl Runtime {
                 let effect = authored_rooms.get(usize::try_from(env.id + 1).ok()?)?.as_ref()?;
                 Some((env.id, *effect))
             });
-            let results = world.simulate(request, authored)?;
+            let cycle_start = if benchmark {crate::audio::audiobench::thread_cycles()} else {None};
+            let started = benchmark.then(Instant::now);
+            let results = world.simulate(request, authored, benchmark)?;
+            if let Some(start)=started {shared.benchmark_timing.record(start.elapsed().as_micros() as u64,crate::audio::audiobench::cycle_delta(cycle_start));}
             shared
                 .mail
                 .lock()
@@ -1665,9 +1713,15 @@ impl Runtime {
                     }
                 }
             }
-            if let Some((_, result)) = mail.result.take() {
-                self.latest = result;
-                self.ready = true;
+            if let Some((epoch, result)) = mail.result.take() {
+                if self.benchmark && use_authored_reverb && result.authored_reverb_rejected {
+                    return Err("Vercidium rejected authored EAL reverb; benchmark refuses SDK fallback".into());
+                }
+                if crate::eal_worker::benchmark::accepts_epoch(self.latest_sequence, epoch, sequence) {
+                    self.latest = result;
+                    self.latest_sequence = Some(epoch);
+                    self.ready = true;
+                }
             }
         }
         let right = cross(frame.ahead, frame.up);
@@ -1742,6 +1796,29 @@ impl Runtime {
         Ok(self.ready)
     }
 
+    pub(crate) fn latest_sequence(&self) -> Option<u64> { self.latest_sequence }
+
+    pub(crate) fn benchmark_snapshot(&self, sequence: u64) -> serde_json::Value {
+        let sources: Vec<_> = self.latest.sources.iter().filter(|s| s.id != 0).map(|s| serde_json::json!({
+            "native_stream_id":s.id,"sdk_filter_lf_hf":s.raw,"direct_gain_linear":s.gain,
+            "direct_cutoff_ratio":s.hf,"reverb_group":s.group
+        })).collect();
+        let rooms: Vec<_> = self.latest.rooms.iter().enumerate().filter_map(|(index, r)| r.as_ref().map(|r| serde_json::json!({
+            "group":index,"slot_gain":r.slot_gain,"effect_gain":r.effect.gain,
+            "reverb_rt60_s":r.effect.decay_time,"direction_jka":r.direction
+        }))).collect();
+        serde_json::json!({"ray_count":self.latest.rays_cast,
+            "result_age_ms":self.latest_sequence.map(|epoch| sequence.saturating_sub(epoch) as f64 * FRAMES as f64 * 1000.0 / self.rate as f64),
+            "eal_used":self.latest.authored_reverb.is_some(),"eal_zone":self.latest.authored_reverb,
+            "extensions":{"wp12_timing":{"geometry":self.shared.benchmark_timing.snapshot()},"vercidium":{"epoch_unit":"native_block","result_sequence":self.latest_sequence,
+                "listener_occlusion_budget":LISTENER_OCCLUSION,"listener_permeation_budget":LISTENER_PERMEATION,
+                "listener_reverb_budget":self.latest.budgets[0],"emitter_reverb_budget":self.latest.budgets[1],
+                "effective_listener_reverb_rays":if self.latest.authored_reverb.is_some() {0} else {self.latest.budgets[0].0},
+                "effective_emitter_reverb_rays":if self.latest.authored_reverb.is_some() {0} else {self.latest.budgets[1].0},
+                "authored_reverb_rejected":self.latest.authored_reverb_rejected,
+                "sources":sources,"rooms":rooms,"discrete_paths":null,"sdk_seed":null}}})
+    }
+
     pub fn latest(&self) -> &EchoFrame {
         &self.frame
     }
@@ -1766,5 +1843,6 @@ impl Drop for Runtime {
     fn drop(&mut self) {
         self.shared.stopped.store(true, Ordering::Release);
         self.thread.unpark();
+        if let Some(handle) = self.benchmark_join.take() { let _ = handle.join(); }
     }
 }

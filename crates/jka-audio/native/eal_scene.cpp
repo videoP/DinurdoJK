@@ -28,10 +28,10 @@ static_assert(sizeof(DjkEchoSlot)==108);
 static_assert(sizeof(DjkEchoVoice)==80);
 static_assert(sizeof(DjkEchoPath)==24);
 static_assert(sizeof(DjkEchoFrame)==11216);
-static_assert(sizeof(DjkEalDebugVoice)==80);
+static_assert(sizeof(DjkEalDebugVoice)==120);
 static_assert(sizeof(DjkEalDebugRoom)==76);
 static_assert(sizeof(DjkEalDebugAperture)==28);
-static_assert(sizeof(DjkEalDebug)==11584);
+static_assert(sizeof(DjkEalDebug)==15424);
 
 namespace {
 const GUID slots[4] = {
@@ -503,6 +503,7 @@ struct Scene {
             auto& d=out.apertures[out.aperture_count++];
             d.environment=env; jka(a.a,d.a); jka(a.b,d.b);
         }
+        out.reserved=1; // snapshot completed; exception path clears this
     }
     std::array<int,4> environments{{-999,-998,-999,-999}};
     std::map<int,std::vector<Aperture>> apertures;
@@ -886,6 +887,17 @@ struct Scene {
         if(!dry_reference() && manager.GetSourceDynamicAttributes(0,position,props.lObstruction,props.flObstructionLFRatio,
             props.lOcclusion,props.flOcclusionLFRatio,props.flOcclusionRoomRatio,virtual_position,diffraction_flags)!=0)
             throw std::runtime_error("EalMan source query failed");
+        if(debug_enabled && !dry_reference()) {
+            auto& raw=debug_voices[size_t(&s-sources.data())];
+            raw.raw_valid=1;
+            raw.raw_obstruction_mb=props.lObstruction;
+            raw.raw_occlusion_mb=props.lOcclusion;
+            raw.raw_obstruction_lf=props.flObstructionLFRatio;
+            raw.raw_occlusion_lf=props.flOcclusionLFRatio;
+            raw.raw_occlusion_room=props.flOcclusionRoomRatio;
+            jka(virtual_position,raw.raw_virtual_position);
+            raw.raw_diffraction_flags=diffraction_flags;
+        }
         props.lObstruction=std::min(props.lObstruction,authored.lObstruction);
         props.lOcclusion=std::min(props.lOcclusion,authored.lOcclusion);
         if(authored.lObstruction) props.flObstructionLFRatio=std::max(props.flObstructionLFRatio,authored.flObstructionLFRatio);

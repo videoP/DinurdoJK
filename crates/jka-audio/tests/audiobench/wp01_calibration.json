@@ -1,0 +1,168 @@
+{
+  "schema_version": 1,
+  "scene_id": "wp01_calibration",
+  "map": null,
+  "units_per_meter": 1.0,
+  "sample_rate": 48000,
+  "block_frames": 480,
+  "duration_samples": 96000,
+  "seed": 42,
+  "cases": [
+    {
+      "id": "tone",
+      "start_sample": 0,
+      "end_sample": 48000,
+      "settle_samples": 4800
+    },
+    {
+      "id": "impulse",
+      "start_sample": 48000,
+      "end_sample": 96000,
+      "settle_samples": 0
+    }
+  ],
+  "tracks": [
+    {
+      "id": "listener",
+      "kind": "listener",
+      "keys": [
+        {
+          "sample": 0,
+          "pos": [
+            0,
+            0,
+            0
+          ],
+          "forward": [
+            1,
+            0,
+            0
+          ],
+          "up": [
+            0,
+            0,
+            1
+          ]
+        }
+      ]
+    },
+    {
+      "id": "speaker",
+      "kind": "source",
+      "keys": [
+        {
+          "sample": 0,
+          "pos": [
+            10,
+            0,
+            0
+          ]
+        }
+      ]
+    }
+  ],
+  "signals": [
+    {
+      "id": "tone_1k",
+      "kind": "sine",
+      "duration_samples": 48000,
+      "peak_amplitude": 0.5,
+      "frequency_hz": 1000
+    },
+    {
+      "id": "impulse",
+      "kind": "impulse",
+      "duration_samples": 480,
+      "peak_amplitude": 0.5
+    }
+  ],
+  "events": [
+    {
+      "sample": 137,
+      "type": "start_sound",
+      "source_id": "speaker",
+      "signal_id": "tone_1k",
+      "loop": false,
+      "gain_linear": 0.5,
+      "bus": "world"
+    },
+    {
+      "sample": 24013,
+      "type": "stop_sound",
+      "source_id": "speaker"
+    },
+    {
+      "sample": 48123,
+      "type": "start_sound",
+      "source_id": "speaker",
+      "signal_id": "impulse",
+      "loop": false,
+      "gain_linear": 0.5,
+      "bus": "world"
+    },
+    {
+      "sample": 96000,
+      "type": "stop_sound",
+      "source_id": "speaker"
+    }
+  ],
+  "expectations": [
+    {
+      "id": "tone_gain",
+      "case_id": "tone",
+      "metric": "rms_linear",
+      "reference": "analytic",
+      "required_capabilities": [
+        "direct_pcm"
+      ],
+      "expected": 0.08838834764831843,
+      "tolerance": 0.002,
+      "params": {
+        "start_sample": 4800,
+        "end_sample": 9600
+      }
+    },
+    {
+      "id": "tone_pitch",
+      "case_id": "tone",
+      "metric": "frequency_hz",
+      "reference": "analytic",
+      "required_capabilities": [
+        "direct_pcm"
+      ],
+      "expected": 1000,
+      "tolerance": 2,
+      "params": {
+        "start_sample": 4800,
+        "end_sample": 9600,
+        "frequency_hz": 1000
+      }
+    },
+    {
+      "id": "impulse_peak",
+      "case_id": "impulse",
+      "metric": "peak_linear",
+      "reference": "analytic",
+      "required_capabilities": [
+        "direct_pcm"
+      ],
+      "expected": 0.125,
+      "tolerance": 0.001,
+      "params": {}
+    },
+    {
+      "id": "capture_latency",
+      "case_id": "impulse",
+      "metric": "capture_latency_samples",
+      "reference": "analytic",
+      "required_capabilities": [
+        "direct_pcm"
+      ],
+      "expected": 0,
+      "tolerance": 0,
+      "params": {
+        "event_sample": 48123
+      }
+    }
+  ]
+}

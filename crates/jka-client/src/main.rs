@@ -29,6 +29,8 @@ macro_rules! rverbose {
 }
 
 mod app;
+mod audiobench_cli;
+mod audiobench_gameplay;
 mod asset_jobs;
 use jka_audio::{audio, eal, steam_audio};
 mod emotes;
@@ -356,6 +358,9 @@ fn main() -> std::process::ExitCode {
         read_emote_asset: emotes::read_asset,
         favorite_emote_asset: emotes::favorite_asset,
     });
+    if let Some(code) = audiobench_cli::entry() {
+        return std::process::ExitCode::from(code);
+    }
     crate::startup_timeline::start();
     if let Some(code) = jk2_diagnostics::cli_entry() {
         return code;

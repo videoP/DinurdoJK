@@ -31,6 +31,9 @@ DEPENDENCY_FILES = (
     "vcruntime140.dll",
     "vcruntime140_1.dll",
     "ffmpeg.exe",  # optional: only published when supplied by the build
+    # Vercidium 3D. Clients before the allowlist change reject manifests that
+    # list it, so only include it once that client release is out.
+    "vaudionative.dll",
 )
 DEPENDENCY_PREFIX = "DinurdoJK/dependencies/"
 CLIENT_ASSET = "DinurdoJK/shared/dinurdo-assets.pk4"
@@ -149,7 +152,8 @@ def create(runtime, output, tag):
         if source.is_file():
             payload[name] = read_file(source)
     for required in ("DinurdoJK.exe", *(DEPENDENCY_PREFIX + dll for dll in
-                     ("phonon.dll", "OpenALSoft.x86_64.dll", "nvngx_dlss.dll", "dxcompiler.dll", "dxil.dll")),
+                     ("phonon.dll", "OpenALSoft.x86_64.dll", "nvngx_dlss.dll", "dxcompiler.dll", "dxil.dll",
+                      "vaudionative.dll")),
                      CLIENT_ASSET):
         if required not in payload:
             raise ValueError(f"mandatory update file is missing: {required}")
