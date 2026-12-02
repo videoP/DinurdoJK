@@ -1,3 +1,5 @@
+pub mod benchmark;
+
 use audionimbus::{
     BakedDataIdentifier, BakedDataVariation, Context, DefaultRayTracer, Material, Matrix4,
     PathBakeParams, PathBaker, Point, ProbeArray, ProbeBatch, ProbeGenerationParams,
@@ -139,6 +141,78 @@ impl SteamAudioBakeCacheInfo {
         self.authored = Some(map);
         self
     }
+}
+
+/// Benchmark-only cache namespace. The host computes a SHA256 of a canonical
+/// input manifest including actual acoustic mesh/BSP, optional EAL bytes and
+/// probe-placement flag, SDK binary, bake profile and echo settings. Never
+/// reuse ordinary gameplay caches or use a run ID alone as input identity.
+/// `root` must be a benchmark-owned cache directory (fresh for cold runs).
+/// `eal_for_probes` is the effective input, not merely the selected data cvar.
+pub fn benchmark_cache_info(
+    root: &Path,
+    map_name: &str,
+    map_hash: u64,
+    input_sha256: &str,
+    eal_for_probes: Option<Arc<crate::eal::EalMap>>,
+) -> Result<SteamAudioBakeCacheInfo, String> {
+    if !benchmark::valid_sha256(input_sha256) {
+        return Err("Steam benchmark cache requires lowercase SHA256 input identity".into());
+    }
+    let mut cache = cache_info(root, None, map_name, map_hash);
+    cache.directory = root.join("audiobench-steam-v1").join(input_sha256)
+        .join(format!("{}-{map_hash:016x}-v{CACHE_SCHEMA_VERSION}-p{BAKE_PROFILE_VERSION}", sanitize_map_name(map_name)));
+    if let Some(map) = eal_for_probes { cache = cache.with_eal(map); }
+    Ok(cache)
+}
+
+/// Do this in the preparation phase, not while capturing. Warm mode never
+/// calls load_or_bake. Cold mode refuses a preexisting manifest, and the
+/// caller must exclusively own the directory until preparation finishes.
+/// Return actual data plus preparation telemetry (wall, not CPU time).
+pub fn prepare_benchmark_bake(
+    mesh: &Arc<AcousticMesh>,
+    cache: &SteamAudioBakeCacheInfo,
+    num_threads: usize,
+    cold: bool,
+    progress: Option<SteamAudioBakeProgress>,
+) -> Result<(SteamAudioBakeData, Value), String> {
+    if !cache.directory.ancestors().any(|path| path.file_name().is_some_and(|name| name == "audiobench-steam-v1")) {
+        return Err("Steam benchmark must use isolated cache_info".into());
+    }
+    let start = Instant::now();
+    let data = if cold {
+        if cache.directory.exists() {
+            return Err("Steam benchmark cold cache directory already exists".into());
+        }
+        let data = load_or_bake(mesh, cache, num_threads, progress)?;
+        if data.cache_hit { return Err("Steam benchmark cold bake unexpectedly hit cache".into()); }
+        data
+    } else {
+        load_cached_bake(cache)?.ok_or_else(|| "Steam benchmark warm path cache absent or invalid".to_owned())?
+    };
+    let elapsed = benchmark::micros(start.elapsed());
+    if !data.runtime_validated || data.pathing_data_bytes == 0 || data.probe_count < 2 {
+        return Err("Steam benchmark path bake not ready".into());
+    }
+    // Validate that manifest data sizes match the serialized native data, not
+    // just that the files exist. Ordinary cache loading is unchanged.
+    let checked = validate_serialized_bake(&data)?;
+    if data.pathing_data_bytes != checked.pathing_data_bytes || data.reflection_data_bytes != checked.reflection_data_bytes {
+        return Err("Steam benchmark bake manifest data size mismatch".into());
+    }
+    // A fresh in-memory bake may succeed even if disk persistence failed.
+    // Do not label it ready for a subsequent warm run in that case.
+    let persisted = load_cached_bake(cache)?.is_some();
+    if !persisted { return Err("Steam benchmark bake cache not persisted/validated".into()); }
+    let info = json!({"cache_hit":data.cache_hit,"runtime_validated":data.runtime_validated,
+        "prepare_wall_us":elapsed,"cold_path_bake_wall_us":if cold { Some(elapsed) } else { None },
+        "probe_count":data.probe_count,"guided_probe_count":data.guided_probe_count,
+        "pathing_data_bytes":data.pathing_data_bytes,"reflection_data_bytes":data.reflection_data_bytes,
+        "bake_signature":bake_signature(),"cache_directory":&cache.directory,
+        "audionimbus_version":"0.16.0","audionimbus_sys_version":"4.8.2-rc.3",
+        "runtime_sdk_version":null,"runtime_dll_sha256":null});
+    Ok((data, info))
 }
 
 /// Fast path used during map preparation. It only reads and validates an

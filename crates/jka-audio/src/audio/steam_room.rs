@@ -19,6 +19,8 @@
 //! Audio's own triple buffer) and by the voices (paths copied into atomics).
 use super::{attenuation_parameters, source, Gains, Listener, Source, STEAM_AUDIO_HRTF_FRAME_SIZE};
 use crate::steam_audio::{build_scene_from_acoustic_mesh, jka_to_steam_point, steam_to_jka_point, SteamAudioBakeData, JKA_UNITS_PER_METER};
+use crate::steam_audio::benchmark as bench;
+use serde_json::json;
 use audionimbus::{
     AmbisonicsDecodeEffect, AmbisonicsDecodeEffectParams, AmbisonicsDecodeEffectSettings, AudioBufferMut,
     AudioBufferRef, AudioSettings, BakedDataIdentifier, BakedDataVariation, Context, Convolution,
@@ -44,6 +46,7 @@ use std::{
 /// How long a room can ring (seconds), and the directions of what comes back:
 /// first-order Ambisonics, four channels.
 pub(super) const REVERB_SECONDS: f32 = 1.5;
+static REVERB_SECONDS_BITS: AtomicU32 = AtomicU32::new(0x4040_0000); // 3.0
 const REVERB_ORDER: u32 = 1;
 const REVERB_CHANNELS: usize = 4;
 const DIFFUSE_SAMPLES: u32 = 32;
@@ -89,9 +92,9 @@ pub fn eal_probes() -> bool { EAL_PROBES.load(Ordering::Relaxed) }
 pub fn set_eal_probes(on: bool) { EAL_PROBES.store(on, Ordering::Relaxed); }
 
 static REFLECTIONS: AtomicBool = AtomicBool::new(true);
-static REVERB_GAIN: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0
+static REVERB_GAIN: AtomicU32 = AtomicU32::new(0x4080_0000); // 4.0
 static RAYS: AtomicU32 = AtomicU32::new(2048);
-static BOUNCES: AtomicU32 = AtomicU32::new(16);
+static BOUNCES: AtomicU32 = AtomicU32::new(64);
 static PATHS: AtomicBool = AtomicBool::new(true);
 static PATH_LOSS: AtomicBool = AtomicBool::new(true);
 static DEBUG_SEGMENTS: AtomicBool = AtomicBool::new(false);
@@ -159,6 +162,17 @@ pub fn reflections() -> bool { REFLECTIONS.load(Ordering::Relaxed) }
 /// `s_steamAudioReverb`: how loud the reverb is.
 pub fn set_reverb_gain(gain: f32) { REVERB_GAIN.store(if gain.is_finite() { gain.clamp(0.0, 4.0) } else { 1.0 }.to_bits(), Ordering::Relaxed); }
 pub fn reverb_gain() -> f32 { f32::from_bits(REVERB_GAIN.load(Ordering::Relaxed)) }
+/// `s_steamAudioReverbSeconds`: how long a room can ring (the simulated
+/// impulse response, 0.5..8 s). Longer lets large hard rooms decay as long as
+/// they would; convolution cost grows with it. A change restarts the room.
+pub fn set_reverb_seconds(seconds: f32) {
+    let seconds = if seconds.is_finite() { seconds.clamp(0.5, 8.0) } else { REVERB_SECONDS };
+    REVERB_SECONDS_BITS.store(seconds.to_bits(), Ordering::Relaxed);
+}
+pub fn reverb_seconds() -> f32 { f32::from_bits(REVERB_SECONDS_BITS.load(Ordering::Relaxed)) }
+/// The response length a room started now uses. Baked echo data is saved at
+/// REVERB_SECONDS, so that mode keeps it.
+pub(super) fn room_seconds() -> f32 { if echo() { REVERB_SECONDS } else { reverb_seconds() } }
 /// `s_steamAudioRays`: rays of a pass. The simulator is made for exactly the
 /// rays it traces (Steam Audio spreads the rays it was made for round the
 /// listener in order of direction and a pass of fewer takes the first of
@@ -166,7 +180,9 @@ pub fn reverb_gain() -> f32 { f32::from_bits(REVERB_GAIN.load(Ordering::Relaxed)
 pub fn set_rays(rays: u32) { RAYS.store(rays.clamp(256, 8192), Ordering::Relaxed); }
 pub fn rays() -> u32 { RAYS.load(Ordering::Relaxed) }
 /// `s_steamAudioBounces`: how often a ray is followed off a wall.
-pub fn set_bounces(bounces: u32) { BOUNCES.store(bounces.clamp(1, 32), Ordering::Relaxed); }
+/// Up to 128: in a large hard room each ray travels a mean free path per
+/// bounce, so 16 bounces end a 23 m concrete room's tail after ~0.7 s.
+pub fn set_bounces(bounces: u32) { BOUNCES.store(bounces.clamp(1, 128), Ordering::Relaxed); }
 pub fn bounces() -> u32 { BOUNCES.load(Ordering::Relaxed) }
 /// `s_steamAudioPaths`: a hidden sound comes round the corners.
 pub fn set_paths(on: bool) { PATHS.store(on, Ordering::Relaxed); }
@@ -381,9 +397,13 @@ pub(super) struct RoomShared {
     authored_supported: AtomicBool,
     authored_paths: AtomicU32,
     authored_active: AtomicBool,
+    bench_active: AtomicBool,
+    bench_parametric_blocks: AtomicU64,
+    bench_convolution_blocks: AtomicU64,
     ready: AtomicBool,
     passes: AtomicU64,
     pass_micros: AtomicU64,
+    probe_timing: super::audiobench::StageTiming,
     settled_passes: AtomicU32,
     /// Why the last pass started its sum anew: 0 it did not, 1 the listener
     /// moved, 2 a door or lift moved (the scene changed).
@@ -413,16 +433,20 @@ pub(super) struct RoomShared {
     segments: Mutex<Vec<RoomSegment>>,
     error: Mutex<Option<String>>,
     energy: Mutex<Energy>,
+    /// Impulse response length fixed when this room started (room_seconds()).
+    seconds: f32,
 }
 
 impl RoomShared {
-    fn new(slots: u32) -> Self {
+    fn new(slots: u32, seconds: f32) -> Self {
         Self {
+            seconds,
             slot_params: (0..slots).map(|_| Mutex::new(None)).collect(),
             slot_ready: (0..slots).map(|_| AtomicU64::new(0)).collect(),
             authored_room: Mutex::new(None), authored_supported: AtomicBool::new(false), authored_paths: AtomicU32::new(0), authored_active: AtomicBool::new(false),
+            bench_active: AtomicBool::new(false), bench_parametric_blocks: AtomicU64::new(0), bench_convolution_blocks: AtomicU64::new(0),
             reverb_params: Mutex::new(None), ready: AtomicBool::new(false), passes: AtomicU64::new(0),
-            pass_micros: AtomicU64::new(0), settled_passes: AtomicU32::new(0), reset_reason: AtomicU32::new(0), rays: AtomicU32::new(0),
+            probe_timing: super::audiobench::StageTiming::default(), pass_micros: AtomicU64::new(0), settled_passes: AtomicU32::new(0), reset_reason: AtomicU32::new(0), rays: AtomicU32::new(0),
             bounces: AtomicU32::new(0), threads: AtomicU32::new(0), probes: AtomicU32::new(0),
             path_sources: AtomicU32::new(0), paths_found: AtomicU32::new(0), dsp_errors: AtomicU32::new(0),
             echo_state: AtomicU32::new(0), echo_progress: AtomicU32::new(0), echo_probes: AtomicU32::new(0),
@@ -554,12 +578,19 @@ struct PathSource {
     gains: Arc<Gains>,
 }
 
+struct RoomWork {
+    frame: RoomFrame,
+    job: Option<bench::Job>,
+}
+
 pub(super) struct SteamRoomRuntime {
-    sender: SyncSender<RoomFrame>,
+    sender: SyncSender<RoomWork>,
+    bench_epochs: bench::EpochGuard,
     shared: Arc<RoomShared>,
     stop: Arc<AtomicBool>,
     pub(super) rays: u32,
     pub(super) slots: u32,
+    pub(super) seconds: f32,
     bake: Option<Arc<SteamAudioBakeData>>,
 }
 
@@ -572,24 +603,26 @@ impl SteamRoomRuntime {
         mesh: Arc<jka_assets::bsp::AcousticMesh>,
         bake: Option<Arc<SteamAudioBakeData>>,
         sample_rate: u32,
+        benchmark: bool,
     ) -> Result<Self, String> {
-        let (sender, receiver) = mpsc::sync_channel::<RoomFrame>(1);
+        let (sender, receiver) = mpsc::sync_channel::<RoomWork>(1);
         let slots = sources();
-        let shared = Arc::new(RoomShared::new(slots));
+        let seconds = room_seconds();
+        let shared = Arc::new(RoomShared::new(slots, seconds));
         let stop = Arc::new(AtomicBool::new(false));
         let rays = rays();
         let (thread_shared, thread_stop, thread_bake) = (Arc::clone(&shared), Arc::clone(&stop), bake.clone());
         thread::Builder::new()
             .name("steam-audio-room".into())
             .spawn(move || {
-                if let Err(error) = run_room(mesh, thread_bake, sample_rate, rays, slots, receiver, &thread_shared, &thread_stop) {
+                if let Err(error) = run_room(mesh, thread_bake, sample_rate, rays, slots, receiver, &thread_shared, &thread_stop, benchmark) {
                     eprintln!("STEAM AUDIO ROOM STOPPED: {error}");
                     thread_shared.set_error(error);
                 }
                 thread_shared.ready.store(false, Ordering::Release);
             })
             .map_err(|error| format!("could not start the Steam Audio room thread: {error}"))?;
-        Ok(Self { sender, shared, stop, rays, slots, bake })
+        Ok(Self { sender, bench_epochs: bench::EpochGuard::default(), shared, stop, rays, slots, seconds, bake })
     }
 
     pub(super) fn same_bake(&self, bake: &Option<Arc<SteamAudioBakeData>>) -> bool {
@@ -601,11 +634,49 @@ impl SteamRoomRuntime {
     }
 
     pub(super) fn submit(&self, frame: RoomFrame) {
-        match self.sender.try_send(frame) {
+        // A benchmark runtime is dedicated until teardown.
+        if self.shared.bench_active.load(Ordering::Acquire) { return; }
+        match self.sender.try_send(RoomWork { frame, job: None }) {
             Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
         }
     }
 
+    /// Replace (do not supplement) the ordinary room submission in benchmark mode.
+    /// No queue wait here; offline host waits on the returned ticket, realtime polls.
+    pub(super) fn submit_benchmark(&mut self, frame: RoomFrame, request: bench::RoomRequest) -> Result<bench::Ticket, String> {
+        self.bench_epochs.check(request.stamp)?;
+        if frame.authored.is_some() != request.eal_sha256.is_some()
+            || request.eal_sha256.as_deref().is_some_and(|hash| !bench::valid_sha256(hash)) {
+            return Err("Steam benchmark EAL input/hash mismatch".into());
+        }
+        if frame.sources.iter().map(|s| s.id).chain(frame.slots.iter().flatten().map(|s| s.id))
+            .any(|id| !request.source_ids.contains_key(&id)) {
+            return Err("Steam benchmark missing stable scene source ID".into());
+        }
+        if request.source_ids.values().any(|id| id.is_empty())
+            || request.source_ids.values().collect::<std::collections::HashSet<_>>().len() != request.source_ids.len() {
+            return Err("Steam benchmark empty or duplicate scene source ID".into());
+        }
+        let stamp = request.stamp;
+        let (ticket, job) = bench::Ticket::pair(request);
+        self.sender.try_send(RoomWork { frame, job: Some(job) })
+            .map_err(|error| match error {
+                TrySendError::Full(_) => "Steam benchmark room queue full",
+                TrySendError::Disconnected(_) => "Steam benchmark room worker disconnected",
+            }.to_owned())?;
+        self.bench_epochs.accepted(stamp);
+        self.shared.bench_active.store(true, Ordering::Release);
+        Ok(ticket)
+    }
+
+    /// Cumulative successful DSP applies on this runtime, sampled by host
+    /// before/after a measurement window. Not attribution to a solver epoch.
+    pub(super) fn benchmark_render_counts(&self) -> (u64, u64) {
+        (self.shared.bench_parametric_blocks.load(Ordering::Relaxed),
+         self.shared.bench_convolution_blocks.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn probe_timing(&self)->serde_json::Value {self.shared.probe_timing.snapshot()}
     pub(super) fn shared(&self) -> Arc<RoomShared> { Arc::clone(&self.shared) }
 
     pub(super) fn debug(&self) -> RoomDebug {
@@ -675,9 +746,10 @@ fn run_room(
     sample_rate: u32,
     rays: u32,
     slots: u32,
-    receiver: mpsc::Receiver<RoomFrame>,
+    receiver: mpsc::Receiver<RoomWork>,
     shared: &RoomShared,
     stop: &AtomicBool,
+    benchmark: bool,
 ) -> Result<(), String> {
     let context = Context::default();
     let bake = bake.filter(|bake| bake.runtime_validated);
@@ -697,7 +769,7 @@ fn run_room(
         .with_reflections(ConvolutionSettings {
             max_num_rays: rays,
             num_diffuse_samples: DIFFUSE_SAMPLES,
-            max_duration: REVERB_SECONDS,
+            max_duration: shared.seconds,
             max_num_sources: 1 + slots,
             num_threads: threads,
             max_order: REVERB_ORDER,
@@ -739,6 +811,10 @@ fn run_room(
     let echo_dir = bake.as_ref().map(|bake| bake.cache_dir.clone());
     let mut echo_batch: Option<ProbeBatch> = None;
     let mut echo_receiver: Option<mpsc::Receiver<Result<ProbeBatch, String>>> = None;
+    let mut echo_bake_started: Option<Instant> = None;
+    let mut echo_bake_observed_us: Option<u64> = None;
+    let mut echo_cache_hit = None;
+    let mut bench_echo_bounces = None;
     // Reflections of a sound of its own: a source per slot, in the simulator
     // only while the slot has a sound.
     let mut slot_sources = Vec::with_capacity(slots as usize);
@@ -782,21 +858,30 @@ fn run_room(
 
     loop {
         if stop.load(Ordering::Acquire) { return Ok(()); }
-        let mut frame = match receiver.recv_timeout(Duration::from_millis(200)) {
+        let mut work = match receiver.recv_timeout(Duration::from_millis(200)) {
             Ok(frame) => frame,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         };
         // The threads rest at least as long as they work.
-        if let Some(asked) = last_asked {
+        if let Some(asked) = last_asked.filter(|_| !work.job.as_ref().is_some_and(|job| job.request.mode == bench::Mode::Offline)) {
             let last_pass = Duration::from_micros(shared.pass_micros.load(Ordering::Relaxed));
             let wait = PASS_MIN.max(last_pass * PASS_DUTY);
             let elapsed = asked.elapsed();
             if elapsed < wait { thread::sleep(wait - elapsed); }
         }
-        while let Ok(newer) = receiver.try_recv() { frame = newer; }
+        while !work.job.as_ref().is_some_and(|job| job.request.mode == bench::Mode::Offline) {
+            match receiver.try_recv() { Ok(newer) => work = newer, Err(_) => break }
+        }
+        let RoomWork { frame, job } = work;
+        let tagged = job.is_some();
+        let mut pass_failed = false;
+        let measurement = job.as_ref().is_some_and(|job| job.request.phase == bench::Phase::Measurement);
+        let offline = job.as_ref().is_some_and(|job| job.request.mode == bench::Mode::Offline);
+        let queue_wall_us = job.as_ref().map(|job| bench::micros(job.queued.elapsed()));
         if stop.load(Ordering::Acquire) { return Ok(()); }
         last_asked = Some(Instant::now());
+        let cycle_start=if benchmark {super::audiobench::thread_cycles()} else {None};
         let started = Instant::now();
         // A change goes into the scene only while no pass runs: here.
         let scene_changed = movers.update(&mut scene, &frame.movers);
@@ -804,7 +889,7 @@ fn run_room(
 
         let exact = listener_space(&frame.listener);
         // Hold the listener's place for the pass until he really moved.
-        let listener = match last_listener {
+        let listener = match last_listener.filter(|_| !offline) {
             Some(held) => {
                 let (dx, dy, dz) = (exact.origin.x - held.x, exact.origin.y - held.y, exact.origin.z - held.z);
                 if dx * dx + dy * dy + dz * dz < ROOM_LISTENER_HOLD_M * ROOM_LISTENER_HOLD_M {
@@ -834,6 +919,7 @@ fn run_room(
         shared.authored_active.store(authored_room.is_some(), Ordering::Release);
         shared.rays.store(if native_reflections { rays } else { 0 }, Ordering::Relaxed);
         let use_paths = paths();
+        let paths_started = tagged.then(Instant::now);
         let authored_map = frame.authored.as_ref().filter(|map| {
             use_paths && eal_paths() && map.has_guide_points()
         });
@@ -888,12 +974,18 @@ fn run_room(
                     path_sources.insert(candidate.id, PathSource { source, channel: candidate.channel, gains: Arc::clone(&candidate.gains) });
                     changed = true;
                 }
-                Err(error) => eprintln!("STEAM AUDIO PATH SOURCE WARNING: {error}"),
+                Err(error) => { pass_failed = true; eprintln!("STEAM AUDIO PATH SOURCE WARNING: {error}"); }
             }
         }
-        if authored_room.is_none() && echo() && echo_batch.is_none() && echo_receiver.is_none() && shared.echo_state.load(Ordering::Relaxed) != 3 {
+        if measurement && (echo_receiver.is_some() || (native_reflections && echo()
+            && (echo_batch.is_none() || bench_echo_bounces != Some(bounces())))) {
+            if let Some(job) = job { let _ = job.reply.try_send(Err("Steam benchmark echo not prepared for current bounces; no bake in measurement".into())); }
+            return Err("Steam benchmark measurement attempted with unready echo".into());
+        }
+        if !measurement && (!tagged || native_reflections) && authored_room.is_none() && echo() && echo_batch.is_none() && echo_receiver.is_none() && shared.echo_state.load(Ordering::Relaxed) != 3 {
             if let (Some(dir), Some(bake)) = (&echo_dir, &bake) {
-                match load_echo(&context, dir) {
+                let loaded = if tagged { load_benchmark_echo(&context, dir, bake.probe_count, bounces()) } else { load_echo(&context, dir) };
+                match loaded {
                     Some(batch) => {
                         batch.commit();
                         simulator.add_probe_batch(&batch);
@@ -902,8 +994,14 @@ fn run_room(
                         shared.echo_state.store(2, Ordering::Release);
                         devprintln!(1, "STEAM AUDIO ECHO: precalculated echo read from {}", dir.join(ECHO_FILE).display());
                         echo_batch = Some(batch);
+                        if tagged { echo_cache_hit = Some(true); bench_echo_bounces = Some(bounces()); }
                     }
                     None => {
+                        if job.as_ref().is_some_and(|job| !job.request.allow_echo_bake) {
+                            if let Some(job) = job { let _ = job.reply.try_send(Err("Steam benchmark warm echo cache missing or invalid".into())); }
+                            return Err("Steam benchmark warm echo cache missing or invalid".into());
+                        }
+                        if tagged { echo_cache_hit = Some(false); bench_echo_bounces = Some(bounces()); echo_bake_started = Some(Instant::now()); }
                         echo_receiver = Some(start_echo_bake(Arc::clone(bake), dir.clone(), bounces(), Arc::clone(&shared_echo_progress)));
                         shared.echo_state.store(1, Ordering::Release);
                     }
@@ -919,6 +1017,7 @@ fn run_room(
                     shared.echo_probes.store(batch.num_probes() as u32, Ordering::Relaxed);
                     shared.echo_state.store(2, Ordering::Release);
                     echo_batch = Some(batch);
+                    echo_bake_observed_us = echo_bake_started.take().map(|started| bench::micros(started.elapsed()));
                     echo_receiver = None;
                 }
                 Ok(Err(error)) => {
@@ -935,7 +1034,14 @@ fn run_room(
             }
         }
         shared.echo_progress.store(shared_echo_progress.load(Ordering::Relaxed), Ordering::Relaxed);
+        if tagged && native_reflections && echo() && (bake.is_none() || shared.echo_state.load(Ordering::Acquire) == 3) {
+            if let Some(job) = job { let _ = job.reply.try_send(Err("Steam benchmark requested echo unavailable: missing path bake or echo bake failed".into())); }
+            return Err("Steam benchmark requested echo unavailable".into());
+        }
         let echo_baked = echo() && echo_batch.is_some();
+        let path_setup_us = paths_started.map(|started| bench::micros(started.elapsed()));
+        let reflection_started = tagged.then(Instant::now);
+        let mut reflection_bounces = None;
 
         // The slots follow what the game thread chose; a slot taken out of the
         // simulator rings out of its last response in the audio thread.
@@ -953,10 +1059,11 @@ fn run_room(
 
         if native_reflections {
             let bounces = bounces();
+            reflection_bounces = Some(bounces);
             let shared_inputs = SimulationSharedInputs::new(listener).with_reflections(ReflectionsSharedInputs {
                 num_rays: rays,
                 num_bounces: bounces,
-                duration: REVERB_SECONDS,
+                duration: shared.seconds,
                 order: REVERB_ORDER,
                 irradiance_min_distance: 1.0,
             });
@@ -979,6 +1086,7 @@ fn run_room(
                     parameters: SimulationParameters::new().with_reflections(ConvolutionParameters { baked_data_identifier: None }),
                 };
                 if let Err(error) = source.set_reflections_inputs(&inputs) {
+                    pass_failed = true;
                     eprintln!("STEAM AUDIO SLOT INPUT WARNING: {error}");
                     continue;
                 }
@@ -995,6 +1103,7 @@ fn run_room(
                             slot_published[i] = true;
                         }
                         Err(error) => {
+                            pass_failed = true;
                             eprintln!("STEAM AUDIO SLOT OUTPUT WARNING: {error}");
                             continue;
                         }
@@ -1009,11 +1118,14 @@ fn run_room(
                         if let Ok(mut slot) = shared.reverb_params.lock() { *slot = Some(params); }
                         reverb_published = true;
                     }
-                    Err(error) => eprintln!("STEAM AUDIO REVERB OUTPUT WARNING: {error}"),
+                    Err(error) => { pass_failed = true; eprintln!("STEAM AUDIO REVERB OUTPUT WARNING: {error}"); }
                 }
             }
         }
 
+        let reflection_us = reflection_started.map(|started| bench::micros(started.elapsed()));
+        let path_started = tagged.then(Instant::now);
+        let mut native_paths = tagged.then(HashMap::new);
         let mut found = 0_u32;
         if want_paths && !path_sources.is_empty() {
             let debug = DEBUG_SEGMENTS.load(Ordering::Relaxed);
@@ -1057,11 +1169,12 @@ fn run_room(
                 // Set with the direct flag too, so the source keeps its
                 // distance callback alive (pathing reads that model).
                 if let Err(error) = entry.source.set_inputs_subset::<Direct, (), Pathing, Direct, (), Pathing>(&inputs) {
+                    pass_failed = true;
                     eprintln!("STEAM AUDIO PATH INPUT WARNING: {error}");
                 }
             }
             simulator.run_pathing().map_err(|error| format!("path pass failed: {error}"))?;
-            for entry in path_sources.values() {
+            for (&id, entry) in &path_sources {
                 match entry.source.get_outputs_subset::<(), (), Pathing>() {
                     Ok(outputs) => {
                         // Steam Audio fills the SH pointer and EQ, leaving the
@@ -1075,12 +1188,14 @@ fn run_room(
                             Ok(sh) if sh.iter().any(|&value| value != 0.0) => {
                                 found += 1;
                                 entry.gains.set_path(sh, params.eq_coeffs);
+                                if let Some(paths) = &mut native_paths { paths.insert(id, (sh, params.eq_coeffs)); }
                             }
                             _ => entry.gains.clear_path(),
                         }
                     }
                     Err(error) => {
                         entry.gains.clear_path();
+                        pass_failed = true;
                         eprintln!("STEAM AUDIO PATH OUTPUT WARNING: {error}");
                     }
                 }
@@ -1124,8 +1239,65 @@ fn run_room(
         shared.path_sources.store((path_sources.len() + authored.len()) as u32, Ordering::Relaxed);
         shared.paths_found.store(found, Ordering::Relaxed);
         shared.settled_passes.store(settled, Ordering::Relaxed);
-        shared.pass_micros.store(started.elapsed().as_micros().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+        let elapsed=started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        shared.pass_micros.store(elapsed, Ordering::Relaxed);
+        if benchmark {shared.probe_timing.record(elapsed,super::audiobench::cycle_delta(cycle_start));}
         shared.passes.fetch_add(1, Ordering::AcqRel);
+        if let Some(job) = job {
+            let stamp = job.request.stamp;
+            let path_solve_us = path_started.map(|at| bench::micros(at.elapsed()));
+            let worker_wall_us = bench::micros(started.elapsed());
+            let guided_count = bake.as_ref().filter(|_| probes.is_some()).map_or(0, |b| b.guided_probe_count);
+            let mode = if authored_room.is_some() { "authored_parametric" }
+                else if !native_reflections { "off" }
+                else if echo_baked { "baked_convolution" } else { "realtime_convolution" };
+            let echo_state = shared.echo_state.load(Ordering::Acquire);
+            let measurement_ready = !pass_failed && (!native_reflections || !echo() || (echo_baked && bench_echo_bounces == Some(bounces())))
+                && echo_receiver.is_none() && (!native_reflections || reverb_published);
+            let mut rows = vec![bench::row(stamp, "acoustics", None, json!({
+                "reverb_rt60_s": authored_room.map(|r| r.rt60),
+                "eal_used": authored_room.is_some(),
+                "extensions": {"steam": {
+                    "stage":"room_solver_publication", "reflection_mode":mode,
+                    "listener_pos_gu": steam_to_jka_point(listener.origin), "listener_requested_pos_gu":frame.listener.origin,
+                    "eal_sha256":job.request.eal_sha256.as_deref(), "eal_reverb_used":authored_room.is_some(),
+                    "eal_room_preset":authored_room.map(|r| r.preset), "eal_room_gain":authored_room.map(|r| r.gain),
+                    "eal_paths_used_count":authored.len(), "eal_guided_probes_in_loaded_batch":guided_count,
+                    "eal_probes_used_per_lookup":null, "native_path_probes":probes.as_ref().map_or(0, ProbeBatch::num_probes),
+                    "reflection_rays_configured":rays,"reflection_bounces_configured":reflection_bounces,
+                    "ray_count_measured":null,"shared_listener_simulation":native_reflections,
+                    "reflection_slots_configured":slots,"reflection_slots_published":shared.slot_ready.iter().filter(|id| id.load(Ordering::Acquire)!=0).count(),
+                    "path_sources_budget":MAX_PATH_SOURCES,"path_sources_found":found,
+                    "echo_state":echo_state,"echo_cache_hit":echo_cache_hit,"echo_bake_observed_wall_us":echo_bake_observed_us,
+                    "echo_bake_bounces":bench_echo_bounces,"settled_passes":settled,"ir_duration_configured_s":shared.seconds,
+                    "measured_ir":null,"early_reflections":null,"measurement_ready":measurement_ready,"pass_failed":pass_failed,
+                    "eal_flags":{"reverb":eal_reverb(),"paths":eal_paths(),"obstruction":eal_obstruction(),"probes":eal_probes()}
+                }}
+            })), bench::row(stamp, "performance", None, json!({
+                "worker_wall_us":worker_wall_us, "source_count":frame.sources.len(),
+                "extensions":{"steam":{"queue_wall_us":queue_wall_us,"reflection_wall_us":reflection_us,
+                    "path_setup_and_echo_poll_wall_us":path_setup_us,"path_solve_publish_wall_us":path_solve_us,
+                    "threads_configured":threads,"dsp_errors_total":shared.dsp_errors.load(Ordering::Relaxed)}}
+            }))];
+            // Use scene IDs, not allocator addresses. Native path length is not
+            // exposed by this wrapper; authored route has an actual length.
+            for (&id, scene_id) in &job.request.source_ids {
+                let route = authored.iter().find(|(s, _, _)| s.id == id);
+                let native = native_paths.as_ref().and_then(|p| p.get(&id));
+                let slot = slot_ids.iter().enumerate().position(|(i, &slot_id)| slot_id == id && shared.slot_ready[i].load(Ordering::Acquire) == id);
+                rows.push(bench::row(stamp, "acoustics", Some(scene_id), json!({
+                    "route_kind": if route.is_some() { "eal_guide" } else if native.is_some() { "steam_probe_path" } else { "none" },
+                    "path_length_m":route.map(|(_, _, length)| *length / JKA_UNITS_PER_METER),
+                    "apparent_pos_gu":route.map(|(_, point, _)| *point),"eal_used":route.is_some(),
+                    "extensions":{"steam":{"stage":"source_room_publication","native_path_sh":native.map(|p| p.0),"native_path_eq":native.map(|p| p.1),
+                        "reflection_slot_published":slot,"eal_sha256":job.request.eal_sha256.as_deref(),"eal_path_used":route.is_some()}}
+                })));
+            }
+            if stop.load(Ordering::Acquire) { return Ok(()); }
+            let result = if measurement && !measurement_ready { Err("Steam benchmark room output not ready".into()) }
+                else { Ok(bench::RoomResult { stamp, rows, completed:Instant::now(), measurement_ready }) };
+            let _ = job.reply.try_send(result);
+        }
     }
 }
 
@@ -1139,6 +1311,19 @@ fn load_echo(context: &Context, dir: &std::path::Path) -> Option<ProbeBatch> {
     let batch = ProbeBatch::load(context, &mut serialized).ok()?;
     let reverb = batch.data_size(BakedDataIdentifier::Reflections { variation: BakedDataVariation::Reverb });
     (batch.num_probes() >= 2 && reverb > 0).then_some(batch)
+}
+
+/// Benchmark cache identity is isolated by the host-supplied input digest;
+/// additionally validate the echo-specific settings and actual probe count.
+fn load_benchmark_echo(context: &Context, dir: &std::path::Path, probes: usize, bounces: u32) -> Option<ProbeBatch> {
+    let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join(ECHO_MANIFEST)).ok()?).ok()?;
+    if manifest["rays"].as_u64() != Some(u64::from(ECHO_BAKE_RAYS))
+        || manifest["diffuse_samples"].as_u64() != Some(u64::from(ECHO_BAKE_DIFFUSE))
+        || manifest["bounces"].as_u64() != Some(u64::from(bounces))
+        || manifest["seconds"].as_f64() != Some(f64::from(REVERB_SECONDS))
+        || manifest["order"].as_u64() != Some(u64::from(REVERB_ORDER))
+        || manifest["probes"].as_u64() != Some(probes as u64) { return None; }
+    load_echo(context, dir).filter(|batch| batch.num_probes() == probes)
 }
 
 /// Works the echo of a level out at its probes, in a thread of its own with
@@ -1192,6 +1377,7 @@ fn start_echo_bake(
             let manifest = serde_json::json!({
                 "version": ECHO_VERSION, "rays": ECHO_BAKE_RAYS, "diffuse_samples": ECHO_BAKE_DIFFUSE,
                 "bounces": bounces, "seconds": REVERB_SECONDS, "order": REVERB_ORDER, "probes": batch.num_probes(),
+                "bake_wall_us": bench::micros(started.elapsed()),
             });
             crate::steam_audio::atomic_write(&dir.join(ECHO_MANIFEST), manifest.to_string().as_bytes())?;
             devprintln!(1, "STEAM AUDIO ECHO: the echo of this level is worked out, {} probes in {:.1} s, {:.1} MiB, kept in {}",
@@ -1404,7 +1590,7 @@ impl SteamReverbSource {
         stop: Arc<AtomicBool>,
     ) -> Result<Self, String> {
         let settings = ReflectionEffectSettings {
-            impulse_response_size: (REVERB_SECONDS * audio.sampling_rate as f32) as u32,
+            impulse_response_size: (link.shared.seconds * audio.sampling_rate as f32) as u32,
             num_channels: REVERB_CHANNELS as u32,
         };
         let effect = ReflectionEffect::<Convolution>::try_new(context, audio, &settings)
@@ -1440,6 +1626,7 @@ impl SteamReverbSource {
         let decode_binaural = decoder(Rendering::Binaural)?;
         let decode_panning = decoder(Rendering::Panning)?;
         let frame = audio.frame_size as usize;
+        let ring_frames = (link.shared.seconds * audio.sampling_rate as f32) as usize + frame;
         Ok(Self {
             link,
             effect,
@@ -1449,7 +1636,7 @@ impl SteamReverbSource {
             mixed: vec![0.0; frame * REVERB_CHANNELS],
             scratch: vec![0.0; frame * REVERB_CHANNELS],
             slot_input: vec![0.0; frame],
-            ring_frames: (REVERB_SECONDS * audio.sampling_rate as f32) as usize + frame,
+            ring_frames,
             decode_binaural,
             decode_panning,
             hrtf: hrtf.clone(),
@@ -1499,6 +1686,7 @@ impl SteamReverbSource {
                 self.authored_params = self.authored.map(|r| ReflectionEffectParams::<Parametric>::new(r.rt60, 1, self.authored_size));
             }
         }
+        let bench_active = shared.bench_active.load(Ordering::Relaxed);
         let authored_ring = reflections() && self.authored_params.is_some();
         let ring = reflections() && !authored_ring && self.params.is_some();
         self.ambisonics.fill(0.0);
@@ -1508,6 +1696,7 @@ impl SteamReverbSource {
                 AudioBufferMut::try_new(&mut self.ambisonics[..], REVERB_CHANNELS),
             ) {
                 if self.effect.apply(params, &input, &mut output).is_err() { shared.dsp_errors.fetch_add(1, Ordering::Relaxed); }
+                else if bench_active { shared.bench_convolution_blocks.fetch_add(1, Ordering::Relaxed); }
             }
         }
         // The sounds with reflections of their own: each slot's convolution
@@ -1567,6 +1756,7 @@ impl SteamReverbSource {
                 AudioBufferRef::try_from(&self.input[..]), AudioBufferMut::try_new(&mut self.authored_output[..], 1),
             ) {
                 if effect.apply(params, &input, &mut output).is_err() { shared.dsp_errors.fetch_add(1, Ordering::Relaxed); }
+                else if bench_active { shared.bench_parametric_blocks.fetch_add(1, Ordering::Relaxed); }
             }
             let gain = self.authored.map_or(0., |r| r.gain) * std::f32::consts::FRAC_1_SQRT_2;
             let n = self.input.len();

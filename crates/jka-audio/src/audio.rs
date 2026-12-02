@@ -1,6 +1,9 @@
 //! Native audio device/mixer and registered SFX cache. No CGame event IDs here.
 pub mod variometer;
 mod underwater;
+mod bench_capture;
+pub mod audiobench;
+pub use bench_capture::BenchCapture;
 use underwater::{DryMusicSource, UnderwaterControl, UnderwaterSource};
 mod eal_scene;
 mod echofield;
@@ -60,21 +63,31 @@ static MIX_CAPTURE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static MIX_CAPTURE_DROPPED: AtomicU64 = AtomicU64::new(0);
 static MIX_CAPTURE_DONE: AtomicBool = AtomicBool::new(false);
 
+// Common IEEE float32 stereo header for legacy mix capture and streaming benchmark.
+fn write_float_wav_header(out: &mut impl std::io::Write, rate: u32, frames: u32) -> std::io::Result<()> {
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "float WAV exceeds RIFF limits");
+    let bytes = frames.checked_mul(8).ok_or_else(invalid)?;
+    let riff_size = bytes.checked_add(48).ok_or_else(invalid)?;
+    let byte_rate = rate.checked_mul(8).ok_or_else(invalid)?;
+    out.write_all(b"RIFF")?; out.write_all(&riff_size.to_le_bytes())?;
+    out.write_all(b"WAVEfmt ")?; out.write_all(&16u32.to_le_bytes())?;
+    out.write_all(&3u16.to_le_bytes())?; out.write_all(&2u16.to_le_bytes())?;
+    out.write_all(&rate.to_le_bytes())?; out.write_all(&byte_rate.to_le_bytes())?;
+    out.write_all(&8u16.to_le_bytes())?; out.write_all(&32u16.to_le_bytes())?;
+    out.write_all(b"fact")?; out.write_all(&4u32.to_le_bytes())?;
+    out.write_all(&frames.to_le_bytes())?; out.write_all(b"data")?;
+    out.write_all(&bytes.to_le_bytes())
+}
+
 // IEEE float WAV preserves actual pre-transfer levels, including overloads.
 fn write_wav_float(path: &std::path::Path, rate: u32, data: &[f32]) -> Result<(), String> {
     use std::io::Write;
+    if data.len() % 2 != 0 { return Err("float WAV requires complete stereo frames".into()); }
+    let frames = u32::try_from(data.len()/2).map_err(|_| "float WAV exceeds RIFF limits".to_owned())?;
     if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
     let mut out = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| e.to_string())?);
-    let bytes = (data.len() * 4) as u32;
     let write = (|| -> std::io::Result<()> {
-        out.write_all(b"RIFF")?; out.write_all(&(48 + bytes).to_le_bytes())?;
-        out.write_all(b"WAVEfmt ")?; out.write_all(&16u32.to_le_bytes())?;
-        out.write_all(&3u16.to_le_bytes())?; out.write_all(&2u16.to_le_bytes())?;
-        out.write_all(&rate.to_le_bytes())?; out.write_all(&(rate * 8).to_le_bytes())?;
-        out.write_all(&8u16.to_le_bytes())?; out.write_all(&32u16.to_le_bytes())?;
-        out.write_all(b"fact")?; out.write_all(&4u32.to_le_bytes())?;
-        out.write_all(&((data.len()/2) as u32).to_le_bytes())?;
-        out.write_all(b"data")?; out.write_all(&bytes.to_le_bytes())?;
+        write_float_wav_header(&mut out, rate, frames)?;
         for &sample in data { out.write_all(&sample.to_le_bytes())?; }
         out.flush()
     })();
@@ -1514,6 +1527,7 @@ struct SteamAudioEnvironmentalRuntime {
     update_count: Arc<AtomicU64>,
     source_count: Arc<AtomicU32>,
     last_micros: Arc<AtomicU64>,
+    probe_timing: Arc<audiobench::StageTiming>,
     error: Arc<Mutex<Option<String>>>,
 }
 impl SteamAudioEnvironmentalRuntime {
@@ -1521,12 +1535,15 @@ impl SteamAudioEnvironmentalRuntime {
         mesh: Arc<AcousticMesh>,
         bake: Option<Arc<SteamAudioBakeData>>,
         sample_rate: u32,
+        benchmark: bool,
     ) -> Result<Self, String> {
         let (sender, receiver) = mpsc::sync_channel::<EnvironmentalFrame>(1);
         let ready = Arc::new(AtomicBool::new(false));
         let update_count = Arc::new(AtomicU64::new(0));
         let source_count = Arc::new(AtomicU32::new(0));
         let last_micros = Arc::new(AtomicU64::new(0));
+        let probe_timing = Arc::new(audiobench::StageTiming::default());
+        let thread_timing = Arc::clone(&probe_timing);
         let error = Arc::new(Mutex::new(None));
 
         let thread_ready = Arc::clone(&ready);
@@ -1546,6 +1563,7 @@ impl SteamAudioEnvironmentalRuntime {
                     &thread_updates,
                     &thread_source_count,
                     &thread_last_micros,
+                    benchmark.then_some(thread_timing.as_ref()),
                 );
                 thread_ready.store(false, Ordering::Release);
                 thread_source_count.store(0, Ordering::Relaxed);
@@ -1556,7 +1574,7 @@ impl SteamAudioEnvironmentalRuntime {
             })
             .map_err(|error| format!("could not start Steam Audio direct simulation thread: {error}"))?;
 
-        Ok(Self { sender, ready, update_count, source_count, last_micros, error })
+        Ok(Self { sender, ready, update_count, source_count, last_micros, probe_timing, error })
     }
 
     fn submit(&self, frame: EnvironmentalFrame) {
@@ -1588,6 +1606,7 @@ fn run_steam_audio_environment_thread(
     update_count: &AtomicU64,
     source_count: &AtomicU32,
     last_micros: &AtomicU64,
+    probe_timing: Option<&audiobench::StageTiming>,
 ) -> Result<(), String> {
     let context = SteamAudioContext::default();
     let (mut scene, scene_source) = if let Some(bake) = bake.filter(|bake| bake.runtime_validated) {
@@ -1640,6 +1659,7 @@ fn run_steam_audio_environment_thread(
         let authored_map = frame.authored.as_deref().filter(|_| steam_room::eal_obstruction());
         // A change goes into the scene only between runs of this simulator.
         if movers.update(&mut scene, &frame.movers) { scene.commit(); }
+        let cycle_start=probe_timing.and_then(|_|audiobench::thread_cycles());
         let started = Instant::now();
         let wanted: HashSet<u64> = frame.sources.iter().map(|source| source.id).collect();
         let stale: Vec<u64> = sources.keys().copied().filter(|id| !wanted.contains(id)).collect();
@@ -1749,10 +1769,9 @@ fn run_steam_audio_environment_thread(
 
         source_count.store(frame.sources.len().min(u32::MAX as usize) as u32, Ordering::Relaxed);
         update_count.fetch_add(1, Ordering::Relaxed);
-        last_micros.store(
-            started.elapsed().as_micros().min(u64::MAX as u128) as u64,
-            Ordering::Relaxed,
-        );
+        let elapsed=started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        last_micros.store(elapsed,Ordering::Relaxed);
+        if let Some(timing)=probe_timing {timing.record(elapsed,audiobench::cycle_delta(cycle_start));}
     }
     Ok(())
 }
@@ -2557,6 +2576,11 @@ struct MasterTap {
     capture: Vec<f32>,
     capture_generation: u64,
     next_left: bool,
+    bench_capture: Option<bench_capture::Producer>,
+    /// AUDIOBENCH offline mixer only: hand out the float mix without the
+    /// signed-16 transfer so reverb tails and wall losses below ~-90 dBFS stay
+    /// measurable. Gameplay, device and export paths always quantize.
+    float_output: bool,
 }
 impl Iterator for MasterTap {
     type Item = f32;
@@ -2605,7 +2629,9 @@ impl Iterator for MasterTap {
                 Err(actual) => current = actual,
             }
         }
-        Some(legacy_transfer(sample))
+        let final_sample = if self.float_output { if sample.is_finite() { sample } else { 0.0 } } else { legacy_transfer(sample) };
+        if let Some(capture) = &mut self.bench_capture { capture.sample(left, final_sample); }
+        Some(final_sample)
     }
 }
 fn legacy_transfer(sample: f32) -> f32 {
@@ -2685,6 +2711,8 @@ pub struct AudioBackend {
     steam_doppler: HashMap<u64, ([f32; 3], [f32; 3], u64, f32)>,
     /// Player position of the last doppler update (jump detection).
     steam_doppler_listener: Option<[f32; 3]>,
+    // Per-instance isolated benchmark override; regular audio retains global Doppler.
+    bench_disable_doppler: bool,
     eal_map: Option<Arc<EalMap>>,
     echo_bsp: Option<crate::EchoGeometryInput>,
     echo_ambience_assets: Option<AssetSearchPath>,
@@ -2737,6 +2765,26 @@ impl AudioBackend {
         steam_audio_binaural_enabled: bool,
         steam_audio_environmental_enabled: bool,
     ) -> Result<Self, String> {
+        Self::open_at_rate_inner(mix_rate, steam_audio_enabled, steam_audio_binaural_enabled,
+            steam_audio_environmental_enabled, None)
+    }
+
+    /// Opt-in device-backed 48 kHz capture at the normal post-transfer mix tap.
+    /// The caller owns capture draining and realtime event scheduling.
+    pub fn open_bench_realtime(
+        steam_audio_enabled: bool, steam_audio_binaural_enabled: bool,
+        steam_audio_environmental_enabled: bool, target_frames: u64, ring_frames: usize,
+    ) -> Result<(Self, BenchCapture), String> {
+        let (capture, producer) = BenchCapture::new(target_frames, ring_frames)?;
+        let backend = Self::open_at_rate_inner(48_000, steam_audio_enabled,
+            steam_audio_binaural_enabled, steam_audio_environmental_enabled, Some(producer))?;
+        Ok((backend, capture))
+    }
+
+    fn open_at_rate_inner(
+        mix_rate: u32, steam_audio_enabled: bool, steam_audio_binaural_enabled: bool,
+        steam_audio_environmental_enabled: bool, bench_capture: Option<bench_capture::Producer>,
+    ) -> Result<Self, String> {
         let output_sample_rate = source::SampleRate::new(mix_rate)
             .ok_or_else(|| "audio mixer rate must be nonzero".to_owned())?;
         let device = DeviceConfig::default_output()?;
@@ -2761,6 +2809,8 @@ impl AudioBackend {
             capture: Vec::with_capacity(4096),
             capture_generation: 0,
             next_left: true,
+            bench_capture,
+            float_output: false,
         };
         let device = device.start(tap)?;
 
@@ -2843,6 +2893,7 @@ impl AudioBackend {
             steam_mover_bounds: HashMap::new(),
             steam_doppler: HashMap::new(),
             steam_doppler_listener: None,
+            bench_disable_doppler: false,
             eal_map: None,
             echo_bsp: None,
             echo_ambience_assets: None,
@@ -2934,6 +2985,7 @@ impl AudioBackend {
             steam_mover_bounds: HashMap::new(),
             steam_doppler: HashMap::new(),
             steam_doppler_listener: None,
+            bench_disable_doppler: false,
             eal_map: None,
             echo_bsp: None,
             echo_ambience_assets: None,
@@ -2972,6 +3024,15 @@ impl AudioBackend {
     }
 
     pub fn offline_at_rate(rate: u32) -> (Self, OfflineOutput) {
+        Self::offline_tap(rate, false)
+    }
+
+    /// AUDIOBENCH: offline mixer whose output skips the signed-16 transfer.
+    pub(crate) fn offline_bench_float_at_rate(rate: u32) -> (Self, OfflineOutput) {
+        Self::offline_tap(rate, true)
+    }
+
+    fn offline_tap(rate: u32, float_output: bool) -> (Self, OfflineOutput) {
         let rate = source::SampleRate::new(rate).unwrap();
         let (mixer, output) = native_mixer::mixer(rate);
         let backend = Self::from_mixer(mixer, rate);
@@ -2982,6 +3043,8 @@ impl AudioBackend {
             capture: Vec::with_capacity(4096),
             capture_generation: 0,
             next_left: true,
+            bench_capture: None,
+            float_output,
         });
         (backend, output)
     }
@@ -3202,7 +3265,7 @@ impl AudioBackend {
         };
         if self.steam_audio_environmental_runtime.is_none() {
             let bake = self.steam_audio_bake.as_ref().filter(|bake| bake.runtime_validated).cloned();
-            match SteamAudioEnvironmentalRuntime::try_start(mesh, bake, self.output_sample_rate) {
+            match SteamAudioEnvironmentalRuntime::try_start(mesh, bake, self.output_sample_rate, self.bench_disable_doppler) {
                 Ok(runtime) => {
                     self.steam_audio_environmental_runtime = Some(runtime);
                     self.steam_audio_environmental_error = None;
@@ -3278,7 +3341,7 @@ impl AudioBackend {
         const DOPPLER_FRAMES: u64 = 1024;
         const DOPPLER_SMOOTH: f32 = 0.5;
         const LISTENER_JUMP: f32 = 64.0;
-        let scale = steam_room::doppler_scale();
+        let scale = if self.bench_disable_doppler { 0.0 } else { steam_room::doppler_scale() };
         let jumped = self.steam_doppler_listener.is_some_and(|last| {
             (0..3).map(|i| (last[i] - motion[i]).powi(2)).sum::<f32>() > LISTENER_JUMP * LISTENER_JUMP
         });
@@ -3366,13 +3429,13 @@ impl AudioBackend {
         }
         let bake = self.steam_audio_bake.as_ref().filter(|bake| bake.runtime_validated).cloned();
         if let Some(room) = &self.steam_audio_room {
-            if room.rays == steam_room::rays() && room.slots == steam_room::sources() && room.same_bake(&bake) { return; }
+            if room.rays == steam_room::rays() && room.slots == steam_room::sources() && room.seconds == steam_room::room_seconds() && room.same_bake(&bake) { return; }
             self.stop_steam_audio_room();
         }
         if self.steam_audio_room_error.is_some() { return; }
         let (Some(mesh), Some(runtime)) = (self.steam_audio_acoustic_mesh.clone(), self.steam_audio_signal_runtime.clone()) else { return };
         let Some(hrtf) = runtime.hrtf.as_ref() else { return };
-        let room = match SteamRoomRuntime::try_start(mesh, bake, self.output_sample_rate) {
+        let room = match SteamRoomRuntime::try_start(mesh, bake, self.output_sample_rate, self.bench_disable_doppler) {
             Ok(room) => room,
             Err(error) => {
                 eprintln!("STEAM AUDIO ROOM: {error}");

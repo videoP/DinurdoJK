@@ -2084,6 +2084,7 @@ dependencies = [
  "jka-echofield",
  "jka-emotes",
  "serde_json",
+ "sha2",
  "symphonia",
  "windows-sys 0.61.2",
 ]

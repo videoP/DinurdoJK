@@ -41,3 +41,4 @@
 # Generated monitor/gamma test audit fixtures.
 /crates/jka-client/target/gamma-audit/
 /deliverables/
+/audio-results/

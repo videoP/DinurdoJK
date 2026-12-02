@@ -15,6 +15,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod benchmark;
+
 pub const BLOCK_FRAMES: usize = 256;
 pub const LATENCY_BLOCKS: u64 = 2;
 const QUEUE_BLOCKS: usize = 8;
@@ -74,6 +76,7 @@ impl<T: Copy + Send> Consumer<T> {
 struct InputBlock {
     sequence: u64,
     enabled: bool,
+    offline: bool,
     #[cfg(test)]
     samples: [f32; BLOCK_FRAMES],
     frame: SceneFrame,
@@ -326,11 +329,22 @@ pub struct WorkerStatus {
     pub(crate) vercidium_ready: AtomicBool,
     pub(crate) vercidium_eal: AtomicBool,
     pub(crate) vercidium_error: Mutex<Option<String>>,
+    pub(crate) benchmark: Option<benchmark::Telemetry>,
+    pub(crate) benchmark_echo_timing: crate::audio::audiobench::StageTiming,
+    pub(crate) benchmark_echo_epoch: AtomicU64,
+    pub(crate) benchmark_echo_sequence: AtomicU64,
+    offline_waiter: Mutex<Option<thread::Thread>>,
+    benchmark_completion: Mutex<Option<mpsc::Receiver<()>>>,
     error: Mutex<Option<String>>,
 }
 impl WorkerStatus {
     pub fn error(&self) -> Option<String> {
         self.error.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    fn wake_offline(&self) {
+        if let Some(waiter) = self.offline_waiter.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            waiter.unpark();
+        }
     }
     fn fail(&self, error: String) {
         *self.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
@@ -387,7 +401,11 @@ impl EalWorker {
         Err("Vercidium 3D currently requires Windows x64".into())
     }
     fn new_inner(rate:u32,map:Option<Arc<EalMap>>,bsp:Option<crate::EchoGeometryInput>,offline:bool,vercidium_mode:bool,hints:Option<Arc<EalMap>>)->Result<Self,String>{
-        Self::spawn_with_status(move |status| {
+        Self::new_inner_config(rate, map, bsp, offline, vercidium_mode, hints, None)
+    }
+    fn new_inner_config(rate:u32,map:Option<Arc<EalMap>>,bsp:Option<crate::EchoGeometryInput>,offline:bool,vercidium_mode:bool,hints:Option<Arc<EalMap>>,config:Option<benchmark::Config>)->Result<Self,String>{
+        Self::spawn_config(config, move |status| {
+            let strict = status.benchmark.is_some();
             let static_reverb = map.is_none() && !vercidium_mode;
             let mut scene = if let Some(map) = map {
                 NativeScene::new(rate, &map)?
@@ -397,9 +415,10 @@ impl EalWorker {
             #[cfg(all(windows, target_arch = "x86_64"))]
             let mut vercidium = if vercidium_mode {
                 let runtime = bsp.clone().ok_or_else(|| "no BSP acoustic geometry for this map".to_owned())
-                    .and_then(|geometry| crate::vercidium::Runtime::new(geometry, rate, offline, hints.clone()));
+                    .and_then(|geometry| crate::vercidium::Runtime::new(geometry, rate, offline, hints.clone(), strict));
                 match runtime {
                     Ok(runtime) => Some(runtime),
+                    Err(error) if strict => return Err(error),
                     Err(error) => {
                         *status.vercidium_error.lock().unwrap_or_else(|err| err.into_inner()) = Some(error);
                         None
@@ -418,13 +437,19 @@ impl EalWorker {
             }).transpose()?;
             let mut previous_sequence: Option<u64> = None;
             let mut debug_applied = false;
+            // s_acousticReverbLevel scratch: reused, never allocated per block.
+            let mut level_frame: Option<Box<crate::eal_native::EchoFrame>> = None;
             Ok(
                 move |job: InputBlock| -> Result<[f32; BLOCK_FRAMES * 2], String> {
                     let mut output = [0.0; BLOCK_FRAMES * 2];
+                    if strict && (job.frame.debug_mode != 0 || job.frame.acoustic_stem != 0) {
+                        return Err("benchmark cannot render diagnostic PCM or isolated stem".into());
+                    }
                     let debug = DEBUG.load(Ordering::Relaxed);
-                    if debug != debug_applied {
-                        scene.set_debug(debug);
-                        debug_applied = debug;
+                    let native_debug = debug || strict;
+                    if native_debug != debug_applied {
+                        scene.set_debug(native_debug);
+                        debug_applied = native_debug;
                     }
                     let mut frame = job.frame;
                     if !job.enabled {
@@ -484,6 +509,7 @@ impl EalWorker {
                             if let Some(bsp) = pending_soundscape.take() {
                                 match crate::echo_runtime::EchoRuntime::new(rate, bsp, false, offline, Arc::clone(&status), None) {
                                     Ok(runtime) => echo = Some(runtime),
+                                    Err(error) if strict => return Err(error),
                                     Err(error) => eprintln!("ECHOFIELD AMBIENCE: {error}"),
                                 }
                             }
@@ -495,7 +521,7 @@ impl EalWorker {
                             if effects_needed && job.enabled && !status.ambience_paused.load(Ordering::Relaxed) {
                                 match runtime.update(job.sequence, &frame, status.hrtf.load(Ordering::Relaxed), vercidium_mode) {
                                     Ok(result) => snapshot = Some(result),
-                                    Err(error) if static_reverb => return Err(error),
+                                    Err(error) if static_reverb || strict => return Err(error),
                                     Err(error) => {
                                         eprintln!("ECHOFIELD AMBIENCE: {error}");
                                         geometry_failed = true;
@@ -510,6 +536,7 @@ impl EalWorker {
                             if let Some(runtime) = vercidium.as_mut().filter(|_| !status.ambience_paused.load(Ordering::Relaxed)) {
                                 match runtime.update(job.sequence, &frame, status.vercidium_eal.load(Ordering::Relaxed)) {
                                     Ok(ready) => status.vercidium_ready.store(ready, Ordering::Release),
+                                    Err(error) if strict => return Err(error),
                                     Err(error) => {
                                         eprintln!("VERCIDIUM: {error}; using dry 3D playback");
                                         *status.vercidium_error.lock().unwrap_or_else(|err| err.into_inner()) = Some(error);
@@ -520,7 +547,40 @@ impl EalWorker {
                             }
                             snapshot = vercidium.as_ref().map(|runtime| runtime.latest());
                         }
-                        let stats = if let Some(snapshot) = snapshot.or(dry_3d.as_ref()) {
+                        if let Some(bench) = &status.benchmark {
+                            if let Some(snapshot) = snapshot {
+                                let epoch = status.benchmark_echo_epoch.load(Ordering::Relaxed);
+                                let epoch = epoch.checked_sub(1);
+                                #[cfg(all(windows, target_arch = "x86_64"))]
+                                let epoch = if vercidium_mode { vercidium.as_ref().and_then(|runtime| runtime.latest_sequence()) } else { epoch };
+                                // The snapshot can be older than the submitted block in realtime.
+                                bench.record(job.sequence, job.sequence, "acoustics", serde_json::json!({
+                                    "extensions":{"applied_snapshot":{"result_epoch":epoch,
+                                        "epoch_unit":if vercidium_mode {"native_block"} else {"20hz_tick"},
+                                        "result_age_ms":if vercidium_mode {epoch.map(|seq| job.sequence.saturating_sub(seq) as f64 * BLOCK_FRAMES as f64 * 1000.0 / rate as f64)} else { status.benchmark_echo_sequence.load(Ordering::Relaxed).checked_sub(1).map(|seq| job.sequence.saturating_sub(seq) as f64 * BLOCK_FRAMES as f64 * 1000.0 / rate as f64) },
+                                        "frame":benchmark::echo_frame_snapshot(snapshot)}}}));
+                            }
+                            #[cfg(all(windows, target_arch = "x86_64"))]
+                            if let Some(runtime) = vercidium.as_ref() {
+                                if let Some(epoch) = runtime.latest_sequence() {
+                                    bench.record(job.sequence, epoch, "acoustics", runtime.benchmark_snapshot(job.sequence));
+                                }
+                            }
+                        }
+                        let level = acoustic_reverb_level();
+                        let snapshot = match snapshot.or(dry_3d.as_ref()) {
+                            Some(base) if level != 1.0 => {
+                                let scaled = level_frame.get_or_insert_with(|| Box::new(base.clone()));
+                                (**scaled).clone_from(base);
+                                for slot in &mut scaled.slots {
+                                    slot.reflections_gain = (slot.reflections_gain * level).min(3.16);
+                                    slot.late_gain = (slot.late_gain * level).min(10.0);
+                                }
+                                Some(&**scaled)
+                            }
+                            other => other,
+                        };
+                        let stats = if let Some(snapshot) = snapshot {
                             let mut stats = scene.render_echo(&frame, snapshot, &mut output)?;
                             #[cfg(all(windows, target_arch = "x86_64"))]
                             if vercidium_mode {
@@ -536,6 +596,11 @@ impl EalWorker {
                         }
                         stats
                     };
+                    if let Some(bench) = &status.benchmark {
+                        let mut native = crate::eal_native::EalDebug::zeroed();
+                        scene.debug(&mut native);
+                        bench.record(job.sequence, job.sequence, "acoustics", benchmark::native_snapshot(&frame, &stats, &native));
+                    }
                     if debug {
                         // Skipped when the game thread is reading it.
                         if let Ok(mut slot) = status.debug.try_lock() {
@@ -629,9 +694,26 @@ impl EalWorker {
         F: FnOnce(Arc<WorkerStatus>) -> Result<P, String> + Send + 'static,
         P: FnMut(InputBlock) -> Result<[f32; BLOCK_FRAMES * 2], String> + 'static,
     {
+        Self::spawn_config(None, setup)
+    }
+
+    fn spawn_config<F, P>(config: Option<benchmark::Config>, setup: F) -> Result<Self, String>
+    where
+        F: FnOnce(Arc<WorkerStatus>) -> Result<P, String> + Send + 'static,
+        P: FnMut(InputBlock) -> Result<[f32; BLOCK_FRAMES * 2], String> + 'static,
+    {
         let (input, mut requests) = ring::<InputBlock>();
         let (mut replies, output) = ring::<OutputBlock>();
-        let status = Arc::new(WorkerStatus::default());
+        let (completion_tx, completion_rx) = if config.is_some() {
+            let (tx, rx) = mpsc::sync_channel(1);
+            (Some(tx), Some(rx))
+        } else { (None, None) };
+        let status = Arc::new(WorkerStatus { benchmark: config.map(benchmark::Telemetry::new),
+            benchmark_completion: Mutex::new(completion_rx), ..WorkerStatus::default() });
+        if let Some(config) = config {
+            *status.echo_settings.lock().unwrap_or_else(|e| e.into_inner()) = config.echo_settings;
+            status.vercidium_eal.store(config.use_eal, Ordering::Relaxed);
+        }
         let worker_status = Arc::clone(&status);
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
@@ -658,25 +740,37 @@ impl EalWorker {
                         thread::park();
                         continue;
                     };
+                    let cycle_start = worker_status.benchmark.as_ref().and_then(|_| crate::audio::audiobench::thread_cycles());
                     let started = Instant::now();
                     let samples = match process(job) {
                         Ok(samples) => samples,
                         Err(error) => {
                             worker_status.fail(error);
+                            if job.offline { worker_status.wake_offline(); }
                             break;
                         }
                     };
-                    worker_status
-                        .max_render_us
-                        .fetch_max(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    let elapsed = started.elapsed().as_micros() as u64;
+                    worker_status.max_render_us.fetch_max(elapsed, Ordering::Relaxed);
+                    if let Some(bench) = &worker_status.benchmark {
+                        bench.record(job.sequence, job.sequence, "performance", serde_json::json!({
+                            "worker_wall_us":elapsed,"worker_cpu_us":null,"worker_thread_cycles":crate::audio::audiobench::cycle_delta(cycle_start),"voice_count":worker_status.sources.load(Ordering::Relaxed),
+                            "underruns":worker_status.underruns.load(Ordering::Relaxed),
+                            "extensions":{"overflows":worker_status.overflows.load(Ordering::Relaxed)}}));
+                    }
                     if !replies.push(OutputBlock {
                         sequence: job.sequence,
                         samples,
                     }) {
                         worker_status.overflows.fetch_add(1, Ordering::Relaxed);
                     }
+                    if job.offline { worker_status.wake_offline(); }
                 }
                 worker_status.running.store(false, Ordering::Release);
+                // For benchmark teardown, acknowledge only after the renderer
+                // and its geometry owners have actually been dropped.
+                drop(process);
+                if let Some(tx) = completion_tx { let _ = tx.send(()); }
             })
             .map_err(|e| format!("cannot start EAL effects worker: {e}"))?;
         let thread = handle.thread().clone();
@@ -713,6 +807,7 @@ impl EalWorker {
         self.exchange(
             InputBlock {
                 sequence: 0,
+                offline,
                 #[cfg(test)]
                 samples: [0.0; BLOCK_FRAMES],
                 enabled,
@@ -740,6 +835,7 @@ impl EalWorker {
         self.exchange(
             InputBlock {
                 sequence: 0,
+                offline,
                 samples,
                 enabled,
                 frame,
@@ -760,10 +856,14 @@ impl EalWorker {
         let sequence = self.sequence;
         self.sequence = self.sequence.wrapping_add(1);
         self.receive(sequence);
+        if offline {
+            *self.status.offline_waiter.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread::current());
+        }
         if self.status.running.load(Ordering::Acquire) {
             input.sequence = sequence;
             if !self.input.push(input) {
                 self.status.overflows.fetch_add(1, Ordering::Relaxed);
+                if offline { self.status.fail("EAL offline request queue full".into()); }
             } else {
                 // Wake without waiting for the worker; no timer-resolution
                 // assumptions are needed for Windows playback deadlines.
@@ -774,18 +874,21 @@ impl EalWorker {
         // Wait only in that mode; physical playback always takes the path below.
         if offline {
             let deadline = Instant::now() + Duration::from_secs(5);
-            while self.status.running.load(Ordering::Acquire)
-                && !self.pending[sequence as usize % QUEUE_BLOCKS]
-                    .as_ref()
-                    .is_some_and(|block| block.sequence == sequence)
-            {
+            while self.status.running.load(Ordering::Acquire) {
                 self.receive(sequence);
-                if Instant::now() >= deadline {
+                if self.pending[sequence as usize % QUEUE_BLOCKS].as_ref().is_some_and(|block| block.sequence == sequence) {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     self.status.fail("EAL offline renderer timed out".into());
                     break;
                 }
-                thread::park_timeout(Duration::from_millis(1));
+                // Reply publication unparks this thread; timeout is only a bound.
+                thread::park_timeout(remaining);
             }
+            *self.status.offline_waiter.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            if !self.status.running.load(Ordering::Acquire) { return false; }
         }
         if sequence >= LATENCY_BLOCKS && self.status.running.load(Ordering::Acquire) {
             let wanted = sequence - LATENCY_BLOCKS;
@@ -943,7 +1046,22 @@ mod tests {
     }
 }
 
+/// `s_acousticReverbLevel`: scales the reverb (reflections and late gain) the
+/// native renderer gets from EchoField, Vercidium or authored EAX rooms. 1 is
+/// unchanged; realism tests found their rooms too dry (C50 10-30 dB high).
+static ACOUSTIC_REVERB_LEVEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x4080_0000); // 4.0
+pub fn acoustic_reverb_level() -> f32 { f32::from_bits(ACOUSTIC_REVERB_LEVEL.load(Ordering::Relaxed)) }
+pub fn set_acoustic_reverb_level(level: f32) {
+    let level = if level.is_finite() { level.clamp(0.0, 8.0) } else { 1.0 };
+    ACOUSTIC_REVERB_LEVEL.store(level.to_bits(), Ordering::Relaxed);
+}
 /// Opt-in reference material mode, latched when the Vercidium world is built.
 static SHARED_ACOUSTIC_MATERIALS: AtomicBool = AtomicBool::new(false);
 pub fn shared_acoustic_materials() -> bool { SHARED_ACOUSTIC_MATERIALS.load(Ordering::Relaxed) }
 pub fn set_shared_acoustic_materials(on: bool) { SHARED_ACOUSTIC_MATERIALS.store(on, Ordering::Relaxed); }
+/// `s_vercidiumReferenceAbsorption`: keep Vercidium's native materials and
+/// depth transmission, but give them the Steam reference absorption, so room
+/// decay follows the same surface data. Latched when the world is built.
+static VERCIDIUM_REFERENCE_ABSORPTION: AtomicBool = AtomicBool::new(true);
+pub fn vercidium_reference_absorption() -> bool { VERCIDIUM_REFERENCE_ABSORPTION.load(Ordering::Relaxed) }
+pub fn set_vercidium_reference_absorption(on: bool) { VERCIDIUM_REFERENCE_ABSORPTION.store(on, Ordering::Relaxed); }

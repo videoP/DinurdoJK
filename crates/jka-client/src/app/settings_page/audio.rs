@@ -32,8 +32,8 @@ const EMITTER_TYPES: [(u8, &str); 11] = [
 const STEAM_PRESETS: [(&str, bool, u32, u32, bool, u32); 4] = [
     ("Low", false, 2048, 16, false, 8),
     ("Medium", true, 1024, 8, false, 4),
-    ("High", true, 2048, 16, true, 8),
-    ("Very High", true, 8192, 32, true, 16),
+    ("High", true, 2048, 64, true, 8),
+    ("Very High", true, 8192, 64, true, 16),
 ];
 const WHO: [(&str, &str); 4] = [("0", "Off"), ("1", "Everyone"), ("2", "Others"), ("3", "Only me")];
 
@@ -298,7 +298,7 @@ impl App {
                 names.push("Custom");
             }
             rows.choice(AudioId::SteamPreset, "3D Sound",
-                "Preset for Steam Audio room acoustics. Low: direction and wall muffling, no ray passes. Medium: 1024 rays, 8 bounces, 4 own echoes. High (default): 2048 rays, 16 bounces, 8 own echoes, sound round corners. Very High: 8192 rays, 32 bounces, 16 own echoes.",
+                "Preset for Steam Audio room acoustics. Low: direction and wall muffling, no ray passes. Medium: 1024 rays, 8 bounces, 4 own echoes. High (default): 2048 rays, 64 bounces, 8 own echoes, sound round corners. Very High: 8192 rays, 64 bounces, 16 own echoes.",
                 "", &names, current.unwrap_or(names.len() - 1));
             rows.set_default(Some(Value::Index(2)));
             rows.cvar_switch("Steam binaural HRTF",
@@ -326,7 +326,7 @@ impl App {
             rows.cvar_switch("Sound around corners",
                 "Hidden sounds arrive from the last corner. Along the level's baked paths.",
                 "s_steamAudioPaths", room::paths());
-            rows.cvar_slider("Reverb", "How loud the room reverb is.", "s_steamAudioReverb", room::reverb_gain(), 0.0, 2.0, 0.01);
+            rows.cvar_slider("Reverb", "How loud the room reverb is.", "s_steamAudioReverb", room::reverb_gain(), 0.0, 4.0, 0.01);
         }
 
         rows.section("Output & diagnostics");

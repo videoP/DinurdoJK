@@ -36,6 +36,11 @@ pub struct Settings {
     /// dB the part of a sound heard through walls loses per unit of
     /// occlusion (about one per wall), on top of upstream's muffling.
     pub wall_loss_db: f32,
+    /// Host realism option: the part of a sound's reverb sends that shares
+    /// no airspace with the listener reaches them only through the walls, so
+    /// it loses `wall_loss_db` per unit of occlusion like the direct sound.
+    /// false: upstream (sealed rooms still excite the listener's reverb).
+    pub sealed_sends: bool,
     /// Maximum delayed early-reflection voices per sound (main voice excluded).
     pub early_reflection_paths: u32,
     /// Seconds a rerouted direction takes to follow a change (0: at once).
@@ -78,7 +83,8 @@ impl Default for Settings {
             source_bounces: Self::DEFAULT_SOURCE_BOUNCES,
             listener_bounces: Self::DEFAULT_LISTENER_BOUNCES,
             wall_per_crossing: true,
-            wall_loss_db: 20.0,
+            wall_loss_db: 60.0,
+            sealed_sends: true,
             early_reflection_paths: 1,
             direction_smoothing: 0.2,
             bridge: true,

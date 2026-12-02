@@ -27,6 +27,9 @@ pub struct Config {
     /// Host adaptation (s_echoFieldWallLoss): dB the part heard through the
     /// walls loses per unit of occlusion, on top of upstream's muffling.
     pub wall_loss_db: f32,
+    /// Host realism option (s_echoFieldSealedSends): reverb sends without
+    /// shared airspace lose `wall_loss_db` per unit of occlusion too.
+    pub sealed_sends: bool,
     /// Host adaptation (s_echoFieldBridge): rays also cast from the listener
     /// (0 off, upstream). A spot a sound's ray hit that cannot see the
     /// listener still counts when it can see a spot one of these hit: the
@@ -56,6 +59,7 @@ impl Default for Config {
             early_reflections: 0.,
             early_reflection_window_ms: Settings::DEFAULT_EARLY_REFLECTION_MS,
             wall_loss_db: 0.,
+            sealed_sends: false,
             bridge_rays: 0,
             bridge_bounces: Settings::DEFAULT_LISTENER_BOUNCES as usize,
             debug_paths: false,
@@ -817,6 +821,9 @@ pub fn evaluate_with_probes(
             gains[j].clamp(0., 1.)
         };
         gains[j] *= cutoff[j].powf(0.1);
+        if c.sealed_sends && occ > 0. {
+            gains[j] *= weights[j] + (1. - weights[j]) * wall_loss(c.wall_loss_db, occ);
+        }
         gains[j] *= multiplier;
         if underwater {
             cutoff[j] *= 0.4;
