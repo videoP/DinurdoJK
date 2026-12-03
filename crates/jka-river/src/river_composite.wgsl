@@ -42,18 +42,14 @@ fn river_map_radiance(d:vec3<f32>,roughness:f32)->vec3<f32> {
     // OpacityMask: attribute default 1, Opacity 1, SingleRiverRendering; JKA
     // has no CustomDepth, so it reads as cleared (beyond every pixel).
     let fluid = river_live_field(sim_grid, input.uv);
-    let masks = river_surface_masks(fluid.y, 1.0, input.uv, vec2<f32>(textureDimensions(sim_grid, 0)), 1.0, pixel_depth, 3.0e38);
+    let masks = river_surface_masks(river_edge_depth(sim_grid, input.uv, fluid.y), 1.0, input.uv, vec2<f32>(textureDimensions(sim_grid, 0)), 1.0, pixel_depth, 3.0e38);
 
     // The detail-normal graph, before the clip: its advected samples take
     // fragment derivatives. Primary foam is zero (Fluid Ninja owns foam).
-    let world_xy = input.world.xy;
-    let time = river_view.time.x;
     let ninja_on = body.origin.w > 0.5;
     let foam = RiverFoam(vec3<f32>(0.0, 0.0, 1.0), 0.0, 0.0, 0.0, 0.0, vec3<f32>(0.0));
     // FoamOpacity 1 (live instance); the normal gate takes the simulation mask.
-    var graph_normal = river_live_grid_normal_lod(sim_grid, normals_rt, normal_sampler, ocean_detail, ocean_sampler, input.uv, world_xy, time,
-        river_motion(river_view.time.z), river_wpo_advection(), river_detail_advection(), river_wave_height(),
-        foam.normal, foam.total, river_foam_settings().shading.x, masks.simulation_mask, river_view.material_lod.xy);
+    var graph_normal = river_window_graph_normal(input, foam, masks.simulation_mask);
     // Same FNL evaluation as the base pass (same field, same clock).
     river_ninja = RiverNinjaSurface(0.0, vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0), 0.0, 0.0, 0.0, 1.0);
     if ninja_on {

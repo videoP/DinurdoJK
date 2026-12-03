@@ -140,7 +140,7 @@ impl VideoSection {
         (Self::Weather, "Weather"),
         (Self::Surface, "Surface"),
         (Self::Water, "Ocean"),
-        (Self::River, "River"),
+        (Self::River, "Fluids"),
         (Self::Lava, "Lava"),
         (Self::Slime, "Slime"),
         (Self::Glass, "Glass"),
@@ -162,6 +162,7 @@ pub(in crate::app) enum SetupSection {
     AudioGeneral,
     AudioPositional,
     InterfaceHud,
+    InterfacePalette,
     InterfaceMovement,
     InterfaceOverlays,
     InterfaceChat,
@@ -177,6 +178,7 @@ impl SetupSection {
             Self::AudioGeneral => "General Audio",
             Self::AudioPositional => "Positional Audio",
             Self::InterfaceHud => "HUD & appearance",
+            Self::InterfacePalette => "Colour palette",
             Self::InterfaceMovement => "Movement HUD",
             Self::InterfaceOverlays => "Scoreboard & overlays",
             Self::InterfaceChat => "Chat & console",
@@ -187,7 +189,7 @@ impl SetupSection {
         match self {
             Self::GameSystem | Self::GameGameplay | Self::GamePlayerVisibility | Self::GamePresentation => SETUP_TAB_GAME,
             Self::AudioGeneral | Self::AudioPositional => SETUP_TAB_AUDIO,
-            Self::InterfaceHud | Self::InterfaceMovement | Self::InterfaceOverlays | Self::InterfaceChat => SETUP_TAB_INTERFACE,
+            Self::InterfaceHud | Self::InterfacePalette | Self::InterfaceMovement | Self::InterfaceOverlays | Self::InterfaceChat => SETUP_TAB_INTERFACE,
         }
     }
 }
@@ -204,6 +206,7 @@ const AUDIO_SECTIONS: &[(SetupSection, &str)] = &[
 ];
 const INTERFACE_SECTIONS: &[(SetupSection, &str)] = &[
     (SetupSection::InterfaceHud, "HUD & appearance"),
+    (SetupSection::InterfacePalette, "Colour palette"),
     (SetupSection::InterfaceMovement, "Movement HUD"),
     (SetupSection::InterfaceOverlays, "Scoreboard & overlays"),
     (SetupSection::InterfaceChat, "Chat & console"),

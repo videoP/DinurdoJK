@@ -10,6 +10,7 @@ macro_rules! eprintln {
 }
 
 mod river_audio_probe;
+mod texture_helpers;
 pub mod river_ambience;
 pub mod river_authoring;
 pub mod river_blocks;

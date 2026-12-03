@@ -7,6 +7,8 @@
 //! colours, shadows, reflections) are explicit: nothing here substitutes them.
 //! Lengths are Unreal centimetres; the map adapter converts at its boundary.
 
+use super::lerp;
+
 pub const SHADER: &str = include_str!("slw.wgsl");
 
 /// Live-instance values reached by the resolved SLW and surface graphs.
@@ -60,9 +62,6 @@ impl Default for Parameters {
     }
 }
 
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + t * (b - a)
-}
 fn saturate(v: f32) -> f32 {
     v.clamp(0.0, 1.0)
 }

@@ -449,7 +449,7 @@ use textures::{
     create_shader_module_timed, create_texture_sampler, gpu_blend_factor,
     load_texture_asset_or_missing, load_ui_key_atlas, timed_init_step, try_load_texture_asset,
     try_load_texture_asset_from_search_path, try_load_ui_font_asset, upload_texture,
-    upload_texture_picmip, GpuImage,
+    upload_texture_picmip, GpuImage, encoded_view_format,
 };
 use uniforms::{
     transient_light_gpu, transient_light_samples, AutoExposureState, AutoExposureUniform,
@@ -506,12 +506,10 @@ use world::pipelines::{
     create_entity_prepass_pipeline, create_entity_rain_prepass_pipeline,
     create_entity_shadow_pipeline, create_hiz_prepass_pipeline,
     create_rain_depth_prepass_pipeline,
-    create_legacy_dlight_pass_pipelines, create_legacy_fog_pass_pipelines,
-    create_reflection_fog_pass_pipelines, create_reflection_pipelines,
-    create_world_pipeline_variant_from_plan, create_world_pipelines, create_shader_complexity_pipelines, legacy_dlight_receives,
+    create_world_pipeline_variant_from_plan, create_shader_complexity_pipelines, legacy_dlight_receives,
     WorldPipelineReuseCatalog,
     legacy_fog_pass_jobs, material_uniform, ocean_pipeline_key, same_world_surface,
-    create_specialized_world_pipelines, material_specialization_eligible, material_specialization_jobs,
+    material_specialization_eligible, material_specialization_jobs,
     is_sky_cloud_stage,
 };
 #[cfg(test)]

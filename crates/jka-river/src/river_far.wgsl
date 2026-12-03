@@ -64,6 +64,22 @@ fn river_far_field(world_xy: vec2<f32>) -> vec4<f32> {
     let d = river_far_load(cell + vec2<i32>(1, 1));
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
+// river_edge_depth on the pool (edge.wgsl).
+fn river_far_edge_row(cell: vec2<i32>) -> vec4<f32> {
+    return vec4<f32>(river_edge_wet(river_far_load(cell + vec2<i32>(-1, 0))), river_edge_wet(river_far_load(cell)),
+        river_edge_wet(river_far_load(cell + vec2<i32>(1, 0))), river_edge_wet(river_far_load(cell + vec2<i32>(2, 0))));
+}
+fn river_far_edge_depth(world_xy: vec2<f32>, depth: f32) -> f32 {
+    let position = (world_xy - river_far.origin.xy) / river_far.origin.w - vec2<f32>(0.5);
+    let cell = vec2<i32>(floor(position));
+    let inner = river_edge_wet(river_far_load(cell)) + river_edge_wet(river_far_load(cell + vec2<i32>(1, 0)))
+        + river_edge_wet(river_far_load(cell + vec2<i32>(0, 1))) + river_edge_wet(river_far_load(cell + vec2<i32>(1, 1)));
+    if inner > 3.5 { return depth; }
+    if inner < 0.5 { return 0.0; }
+    let coverage = river_edge_blend(position - vec2<f32>(cell), river_far_edge_row(cell + vec2<i32>(0, -1)),
+        river_far_edge_row(cell), river_far_edge_row(cell + vec2<i32>(0, 1)), river_far_edge_row(cell + vec2<i32>(0, 2)));
+    return select(0.0, depth, coverage >= 0.5);
+}
 // NormalsRT's bilinear sample on the pool.
 fn river_far_base_normal(world_xy: vec2<f32>) -> vec3<f32> {
     let position = (world_xy - river_far.origin.xy) / river_far.origin.w - vec2<f32>(0.5);
@@ -195,7 +211,7 @@ fn river_far_pixel(world: vec3<f32>, pixel_depth: f32, foam: RiverFoam) -> River
     let time = river_view.time.x;
     let fluid = river_far_field(world_xy);
     // Inside the simulation everywhere (the lattice border is a collider).
-    let masks = river_surface_masks(fluid.y, 1.0, vec2<f32>(0.5), vec2<f32>(1.0e6), 1.0, pixel_depth, 3.0e38);
+    let masks = river_surface_masks(river_far_edge_depth(world_xy, fluid.y), 1.0, vec2<f32>(0.5), vec2<f32>(1.0e6), 1.0, pixel_depth, 3.0e38);
     let base = river_far_base_normal(world_xy);
     let wpo = river_wave_fragment_lod(ocean_detail, ocean_sampler, world_xy, fluid.zw, base, time, river_wpo_advection(), river_view.material_lod.xy).xyz;
     let detail = river_wave_fragment_lod(ocean_detail, ocean_sampler, world_xy, fluid.zw, base, time, river_detail_advection(), river_view.material_lod.xy).xyz;
@@ -234,7 +250,7 @@ fn river_far_shade(input: RiverFarOut, front: bool, fused: bool) -> vec4<f32> {
 // r_riverWire 0: only where fs_far draws (outside the window, wet).
 @fragment fn fs_far_wire(input: RiverFarOut) -> @location(0) vec4<f32> {
     let fluid = river_far_field(input.world.xy);
-    let masks = river_surface_masks(fluid.y, 1.0, vec2<f32>(0.5), vec2<f32>(1.0e6), 1.0, 0.0, 3.0e38);
+    let masks = river_surface_masks(river_far_edge_depth(input.world.xy, fluid.y), 1.0, vec2<f32>(0.5), vec2<f32>(1.0e6), 1.0, 0.0, 3.0e38);
     let inside = all(input.world.xy > river_far.window.xy) && all(input.world.xy < river_far.window.zw);
     if inside || masks.material_mask < 0.3333 {
         discard;

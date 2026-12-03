@@ -369,16 +369,15 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .as_nanos();
     let temporary = path.with_extension(format!("{}.{}.tmp", std::process::id(), stamp));
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temporary)
+        .map_err(|e| e.to_string())?;
+    let written = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
     let result = (|| {
-        let mut file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)
-            .map_err(|e| e.to_string())?;
-        file.write_all(bytes)
-            .and_then(|_| file.sync_all())
-            .map_err(|e| e.to_string())?;
-        drop(file);
+        written.map_err(|e| e.to_string())?;
         #[cfg(windows)]
         {
             windows::replace_file(&temporary, path)?;

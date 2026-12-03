@@ -1,6 +1,6 @@
 //! Context.
 use crate::renderer::{
-    create_targets, create_texture_sampler, rebuild_world_bind_groups, Mat4, PhysicalSize,
+    create_targets, create_texture_sampler, rebuild_world_bind_groups, PhysicalSize,
     Renderer, TextureFilter, VsyncMode, depth_format,
 };
 
@@ -136,6 +136,43 @@ impl Renderer {
         self.surface_configured_at = std::time::Instant::now();
     }
 
+    // Resize and full reconfigure use the same target policy, but their
+    // device-loss checkpoints and UI rebuilds deliberately remain separate.
+    fn recreate_surface_targets(&mut self) {
+        let (render_width, render_height) = self.render_extent();
+        self.targets = create_targets(
+            &self.device,
+            render_width,
+            render_height,
+            self.scene_format(),
+            self.msaa_samples,
+            self.glow_mode.enabled() || self.halation_enabled,
+            self.glow_mode.authored(),
+            self.depth_of_field_strength > 0.001,
+            self.ssao_enabled,
+            self.ssao_resolution,
+            self.ssr_enabled,
+            self.needs_resolved_depth_target(),
+            self.taa_enabled || self.rt_taa_mode > 0,
+            self.clouds_enabled && self.cloud_backend == 0,
+            self.cloud_render_resolution,
+            (self.config.width, self.config.height),
+        );
+    }
+
+    fn rebind_surface_depth_and_reflections(&mut self) {
+        self.world_flares.invalidate_depth_binding();
+        self.world_flares_sky.invalidate_depth_binding();
+        self.rebind_scene_depth_resolve();
+        self.rebuild_planar_reflection_resources();
+    }
+
+    fn reset_surface_history_and_uniforms(&mut self) {
+        self.reset_temporal_history();
+        self.update_post_uniform();
+        self.update_lighting_settings();
+    }
+
     pub(in crate::renderer) fn resize(&mut self, size: PhysicalSize<u32>) {
         // Windows can repeat a resize notification without changing dimensions.
         // Reallocating every target then briefly retains two full target sets.
@@ -159,32 +196,11 @@ impl Renderer {
         self.note_surface_configured("resize");
         self.resize_hdr_output();
         self.dlss.release();
-        let (render_width, render_height) = self.render_extent();
-        self.targets = create_targets(
-            &self.device,
-            render_width,
-            render_height,
-            self.scene_format(),
-            self.msaa_samples,
-            self.glow_mode.enabled() || self.halation_enabled,
-            self.glow_mode.authored(),
-            self.depth_of_field_strength > 0.001,
-            self.ssao_enabled,
-            self.ssao_resolution,
-            self.ssr_enabled,
-            self.needs_resolved_depth_target(),
-            self.taa_enabled || self.rt_taa_mode > 0,
-            self.clouds_enabled && self.cloud_backend == 0,
-            self.cloud_render_resolution,
-            (self.config.width, self.config.height),
-        );
+        self.recreate_surface_targets();
         if super::device_lost() {
             return;
         }
-        self.world_flares.invalidate_depth_binding();
-        self.world_flares_sky.invalidate_depth_binding();
-        self.rebind_scene_depth_resolve();
-        self.rebuild_planar_reflection_resources();
+        self.rebind_surface_depth_and_reflections();
         if super::device_lost() {
             return;
         }
@@ -194,24 +210,7 @@ impl Renderer {
             target.resize(&self.device, size.width.max(1), size.height.max(1));
         }
         self.rebuild_gpu_visibility_resources();
-        self.history_valid = false;
-        self.camera_history_valid = false;
-        self.dof_focus_valid = false;
-        self.previous_frame_time = 0.0;
-        self.previous_unjittered_view_proj = Mat4::IDENTITY;
-        self.previous_cloud_view_proj = Mat4::IDENTITY;
-        self.cloud_history_valid = false;
-        self.cloud_history_read_index = 0;
-        self.cloud_temporal_frame_index = 0;
-        self.taa_frame_index = 0;
-        self.history_read_index = 0;
-        self.ssao_history_valid = false;
-        self.ssao_history_read_index = 0;
-        self.ssr_history_valid = false;
-        self.ssr_history_read_index = 0;
-        self.ssr_frame_index = 0;
-        self.update_post_uniform();
-        self.update_lighting_settings();
+        self.reset_surface_history_and_uniforms();
         // If resize recreated the target while a format/MSAA setting was still
         // pending, schedule the matching pipeline rebuild before the next frame.
         if self.scene_pipeline_compat != (self.scene_format(), self.msaa_samples) {
@@ -228,29 +227,8 @@ impl Renderer {
         self.note_surface_configured(reason);
         self.resize_hdr_output();
         self.dlss.release();
-        let (render_width, render_height) = self.render_extent();
-        self.targets = create_targets(
-            &self.device,
-            render_width,
-            render_height,
-            self.scene_format(),
-            self.msaa_samples,
-            self.glow_mode.enabled() || self.halation_enabled,
-            self.glow_mode.authored(),
-            self.depth_of_field_strength > 0.001,
-            self.ssao_enabled,
-            self.ssao_resolution,
-            self.ssr_enabled,
-            self.needs_resolved_depth_target(),
-            self.taa_enabled || self.rt_taa_mode > 0,
-            self.clouds_enabled && self.cloud_backend == 0,
-            self.cloud_render_resolution,
-            (self.config.width, self.config.height),
-        );
-        self.world_flares.invalidate_depth_binding();
-        self.world_flares_sky.invalidate_depth_binding();
-        self.rebind_scene_depth_resolve();
-        self.rebuild_planar_reflection_resources();
+        self.recreate_surface_targets();
+        self.rebind_surface_depth_and_reflections();
         self.rebuild_post_bind_group();
         self.rebuild_rain_haze_mask_bind_group();
         if let Some(target) = &mut self.smaa_target {
@@ -261,24 +239,7 @@ impl Renderer {
             );
         }
         self.rebuild_gpu_visibility_resources();
-        self.history_valid = false;
-        self.camera_history_valid = false;
-        self.dof_focus_valid = false;
-        self.previous_frame_time = 0.0;
-        self.previous_unjittered_view_proj = Mat4::IDENTITY;
-        self.previous_cloud_view_proj = Mat4::IDENTITY;
-        self.cloud_history_valid = false;
-        self.cloud_history_read_index = 0;
-        self.cloud_temporal_frame_index = 0;
-        self.taa_frame_index = 0;
-        self.history_read_index = 0;
-        self.ssao_history_valid = false;
-        self.ssao_history_read_index = 0;
-        self.ssr_history_valid = false;
-        self.ssr_history_read_index = 0;
-        self.ssr_frame_index = 0;
-        self.update_post_uniform();
-        self.update_lighting_settings();
+        self.reset_surface_history_and_uniforms();
         // Surface loss/reconfiguration is also allowed to recreate textures;
         // never mistake that for recompiling pipelines for a new scene format.
         if self.scene_pipeline_compat != (self.scene_format(), self.msaa_samples) {

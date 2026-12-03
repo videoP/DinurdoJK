@@ -42,6 +42,31 @@ fn same_inline_geometry(
     }
 }
 
+/// Keep the CPU bounds for coarse, FULL and AUTO4 aliases identical.
+#[inline]
+fn apply_inline_bounds(batch: &mut WorldBatch, minimum: [f32; 3], maximum: [f32; 3]) {
+    batch.bounds_min = minimum;
+    batch.bounds_max = maximum;
+    if let Some(moving) = batch.source.move_deform {
+        // Inline-model poses can rotate the local move vector.
+        // Use a rotation-independent spherical extent rather
+        // than the world BSP's axis-specific displacement.
+        let max_wave = moving.wave.base.abs() + moving.wave.amplitude.abs();
+        let v = moving.vector;
+        let radius = v[0].hypot(v[1]).hypot(v[2]) * max_wave;
+        for axis in 0..3 {
+            batch.bounds_min[axis] -= radius;
+            batch.bounds_max[axis] += radius;
+        }
+    }
+    if batch.source.foliage_wind {
+        for axis in 0..3 {
+            batch.bounds_min[axis] -= crate::foliage::BOUNDS_PADDING;
+            batch.bounds_max[axis] += crate::foliage::BOUNDS_PADDING;
+        }
+    }
+}
+
 impl Renderer {
     /// Apply this frame's CG_Mover inline-model poses: rewrite each moved
     /// model's private vertex region and its batches' CPU and GPU cull bounds.
@@ -203,26 +228,7 @@ impl Renderer {
             ] {
                 for &index in indices {
                     let Some(batch) = set.get_mut(index) else { continue; };
-                    batch.bounds_min = minimum;
-                    batch.bounds_max = maximum;
-                    if let Some(moving) = batch.source.move_deform {
-                        // Inline-model poses can rotate the local move vector.
-                        // Use a rotation-independent spherical extent rather
-                        // than the world BSP's axis-specific displacement.
-                        let max_wave = moving.wave.base.abs() + moving.wave.amplitude.abs();
-                        let v = moving.vector;
-                        let radius = v[0].hypot(v[1]).hypot(v[2]) * max_wave;
-                        for axis in 0..3 {
-                            batch.bounds_min[axis] -= radius;
-                            batch.bounds_max[axis] += radius;
-                        }
-                    }
-                    if batch.source.foliage_wind {
-                        for axis in 0..3 {
-                            batch.bounds_min[axis] -= crate::foliage::BOUNDS_PADDING;
-                            batch.bounds_max[axis] += crate::foliage::BOUNDS_PADDING;
-                        }
-                    }
+                    apply_inline_bounds(batch, minimum, maximum);
                     if cull_records_read {
                         write_cull_bounds(&self.queue, cull_records_buffer, record_stride, batch);
                     } else {
@@ -236,26 +242,7 @@ impl Renderer {
                 let Some(relative) = full_index.checked_sub(*auto4_inline_full_start) else { continue; };
                 let auto4_index = (*auto4_inline_start).saturating_add(relative);
                 if let Some(batch) = auto4_batches.get_mut(auto4_index) {
-                    batch.bounds_min = minimum;
-                    batch.bounds_max = maximum;
-                    if let Some(moving) = batch.source.move_deform {
-                        // Inline-model poses can rotate the local move vector.
-                        // Use a rotation-independent spherical extent rather
-                        // than the world BSP's axis-specific displacement.
-                        let max_wave = moving.wave.base.abs() + moving.wave.amplitude.abs();
-                        let v = moving.vector;
-                        let radius = v[0].hypot(v[1]).hypot(v[2]) * max_wave;
-                        for axis in 0..3 {
-                            batch.bounds_min[axis] -= radius;
-                            batch.bounds_max[axis] += radius;
-                        }
-                    }
-                    if batch.source.foliage_wind {
-                        for axis in 0..3 {
-                            batch.bounds_min[axis] -= crate::foliage::BOUNDS_PADDING;
-                            batch.bounds_max[axis] += crate::foliage::BOUNDS_PADDING;
-                        }
-                    }
+                    apply_inline_bounds(batch, minimum, maximum);
                 }
             }
         }

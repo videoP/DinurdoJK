@@ -44,12 +44,12 @@ pub fn library_with_overrides(
     if output.exists() || temporary.exists() {
         return Err("package output already exists".into());
     }
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|e| e.to_string())?;
     let result = (|| {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .map_err(|e| e.to_string())?;
         let mut writer = ZipWriter::new(file);
         let mut names = std::collections::HashSet::new();
         if let Some(path) = native_assets {
@@ -158,13 +158,19 @@ pub fn library_with_overrides(
             .map_err(|e| e.to_string())?
             .sync_all()
             .map_err(|e| e.to_string())?;
-        // Do not overwrite an installation created while the build was running.
-        fs::hard_link(&temporary, output).map_err(|e| e.to_string())?;
-        fs::remove_file(&temporary).map_err(|e| e.to_string())?;
+        publish_completed_package(&temporary, output)?;
         Ok(files.len())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
     }
     result
+}
+
+/// Publish a finished, synced package without overwriting an existing one.
+/// The caller owns the partial file and decides how to handle other failures.
+pub(crate) fn publish_completed_package(temporary: &Path, output: &Path) -> Result<(), String> {
+    // Do not overwrite an installation created while the build was running.
+    fs::hard_link(temporary, output).map_err(|e| e.to_string())?;
+    fs::remove_file(temporary).map_err(|e| e.to_string())
 }

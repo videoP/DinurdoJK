@@ -29,7 +29,6 @@ pub(crate) use presentation::collision_world_equipment_texture;
 mod previews;
 mod studio_camera;
 pub(crate) use studio_camera::ProfileAttachmentFrame;
-pub(crate) use previews::{saber_preview_debug_enabled, saber_preview_debug_snapshot, set_saber_preview_debug};
 mod profile_selection;
 mod emote_props;
 mod emote_effects;

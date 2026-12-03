@@ -10,58 +10,38 @@ use egui::{pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Ui};
 /// files import it as `theme`; a shade darker than the menus so footage in
 /// the viewer stays the brightest thing on screen.
 pub(super) mod palette {
-    use crate::palette::{mix, Scheme, CELADON, INK, SILVER, SMOKY_ROSE, STONE_BROWN, WHITE_SMOKE};
+    use crate::palette::Token;
     use egui::Color32;
-    const fn rgb(c: [u8; 3]) -> Color32 { Color32::from_rgb(c[0], c[1], c[2]) }
-    const fn px(r: u8, g: u8, b: u8) -> [u8; 3] { [r, g, b] }
-
-    /// One token: its Classic value (indigo asphalt, neon cyan and magenta)
-    /// and its Celadon value (Stone Brown, Celadon, Smoky Rose).
     macro_rules! tokens {
-        ($($(#[$doc:meta])* $name:ident => $classic:expr, $celadon:expr;)*) => {
-            $(
-                $(#[$doc])*
-                #[allow(non_snake_case)]
-                pub(in crate::app::egui_menu) fn $name() -> Color32 {
-                    match crate::palette::active() {
-                        Scheme::Classic => rgb($classic),
-                        Scheme::Celadon => rgb($celadon),
-                    }
-                }
-            )*
-        };
+        ($($name:ident => $token:ident),* $(,)?) => { $(
+            #[allow(non_snake_case)]
+            pub(in crate::app::egui_menu) fn $name() -> Color32 { Token::$token.egui() }
+        )* };
     }
-
     tokens! {
-        /// Editor background between panes.
-        CHROME => px(15, 18, 28), mix(INK, [0, 0, 0], 0.15);
-        SURFACE => px(23, 27, 42), mix(INK, STONE_BROWN, 0.14);
-        SURFACE_ALT => px(30, 35, 53), mix(INK, STONE_BROWN, 0.26);
-        INSET => px(17, 21, 34), mix(INK, [0, 0, 0], 0.30);
-        CONTROL => px(35, 42, 64), mix(INK, STONE_BROWN, 0.40);
-        CONTROL_HOVER => px(46, 56, 82), mix(INK, STONE_BROWN, 0.60);
-        /// Selected rows and clips: deep teal (Classic) or deep Celadon.
-        CONTROL_SELECTED => px(24, 76, 100), mix(INK, CELADON, 0.30);
-        HAIRLINE => px(39, 46, 66), mix(INK, STONE_BROWN, 0.36);
-        LINE => px(48, 58, 86), mix(INK, STONE_BROWN, 0.62);
-        LINE_STRONG => px(63, 76, 112), STONE_BROWN;
-        /// CON_CYAN / neon Primary, or Celadon.
-        ACCENT => px(71, 219, 242), CELADON;
-        ACCENT_DEEP => px(13, 92, 116), mix(CELADON, INK, 0.55);
-        ACCENT_HOVER => px(19, 122, 150), mix(CELADON, INK, 0.35);
-        /// Secondary accent (title ticks, playhead): CON_MAGENTA / neon Hero,
-        /// or Smoky Rose lifted for contrast.
-        MAGENTA => px(255, 77, 143), mix(SMOKY_ROSE, WHITE_SMOKE, 0.25);
-        TEXT => px(214, 226, 240), mix(WHITE_SMOKE, SILVER, 0.25);
-        TEXT_BRIGHT => px(242, 247, 255), WHITE_SMOKE;
-        TEXT_DIM => px(140, 162, 192), SILVER;
-        TEXT_FAINT => px(108, 128, 160), mix(SILVER, INK, 0.30);
-        TEXT_DISABLED => px(74, 85, 110), mix(SILVER, INK, 0.55);
-        /// CON_AMBER / neon Utility.
-        WARNING => px(255, 184, 71), [0xE6, 0xC2, 0x6E];
-        DANGER => px(255, 84, 112), mix(SMOKY_ROSE, WHITE_SMOKE, 0.30);
-        LANE_A => px(28, 33, 49), px(0x2A, 0x26, 0x21);
-        LANE_B => px(23, 27, 43), px(0x22, 0x1F, 0x1B);
+        CHROME => StudioChrome,
+        SURFACE => StudioSurface,
+        SURFACE_ALT => StudioSurfaceAlt,
+        INSET => StudioInset,
+        CONTROL => StudioControl,
+        CONTROL_HOVER => StudioControlHover,
+        CONTROL_SELECTED => StudioControlSelected,
+        HAIRLINE => StudioHairline,
+        LINE => StudioLine,
+        LINE_STRONG => StudioLineStrong,
+        ACCENT => StudioAccent,
+        ACCENT_DEEP => StudioAccentDeep,
+        ACCENT_HOVER => StudioAccentHover,
+        MAGENTA => StudioMagenta,
+        TEXT => StudioText,
+        TEXT_BRIGHT => StudioTextBright,
+        TEXT_DIM => StudioTextDim,
+        TEXT_FAINT => StudioTextFaint,
+        TEXT_DISABLED => StudioTextDisabled,
+        WARNING => StudioWarning,
+        DANGER => StudioDanger,
+        LANE_A => StudioLaneA,
+        LANE_B => StudioLaneB,
     }
 }
 

@@ -37,7 +37,7 @@ const SOURCES: &[(&str, usize, &str)] = &[
 /// Native Setup page rows (`app::settings_page::Rows`): `rows.kind(id,
 /// "label", "help", "cvar", ...)`. The label is the second argument and the
 /// cvar (when literal) the fourth, which becomes the search alias.
-const NATIVE_FUNCTIONS: &[&str] = &["rows.switch", "rows.choice", "rows.dropdown", "rows.slider", "rows.status", "rows.text"];
+const NATIVE_FUNCTIONS: &[&str] = &["rows.switch", "rows.choice", "rows.dropdown", "rows.slider", "rows.status", "rows.text", "rows.color"];
 /// `rows.cvar_kind("label", "help", "cvar", ...)`: the row writes its cvar.
 const NATIVE_CVAR_FUNCTIONS: &[&str] = &["rows.cvar_switch", "rows.cvar_choice", "rows.cvar_dropdown", "rows.cvar_slider"];
 const FUNCTIONS: &[&str] = &[
@@ -56,11 +56,6 @@ const FUNCTIONS: &[&str] = &[
 /// table of individual cvars and labels. The markers are existing sections
 /// and function names: they fail visibly if a page is reorganized.
 fn subsection_for(path: &str, source: &str, pos: usize) -> &'static str {
-    let between = |start: &str, end: &str| -> bool {
-        let a = source.find(start).expect("missing search subsection start marker");
-        let b = source.find(end).expect("missing search subsection end marker");
-        pos >= a && pos < b
-    };
     if path.ends_with("settings_page/game.rs") {
         if pos < source.find("fn gameplay_rows(").unwrap() { "Some(SetupSection::GameSystem)" }
         else if pos < source.find("fn visibility_rows(").unwrap() { "Some(SetupSection::GameGameplay)" }
@@ -70,7 +65,8 @@ fn subsection_for(path: &str, source: &str, pos: usize) -> &'static str {
         if pos < source.find("fn positional_rows(").unwrap() { "Some(SetupSection::AudioGeneral)" }
         else { "Some(SetupSection::AudioPositional)" }
     } else if path.ends_with("settings_page/interface.rs") {
-        if pos < source.find("fn movement_hud_rows(").unwrap() { "Some(SetupSection::InterfaceHud)" }
+        if pos < source.find("fn palette_rows(").unwrap() { "Some(SetupSection::InterfaceHud)" }
+        else if pos < source.find("fn movement_hud_rows(").unwrap() { "Some(SetupSection::InterfacePalette)" }
         else if pos < source.find("fn overlay_rows(").unwrap() { "Some(SetupSection::InterfaceMovement)" }
         else if pos < source.find("fn chat_rows(").unwrap() { "Some(SetupSection::InterfaceOverlays)" }
         else { "Some(SetupSection::InterfaceChat)" }

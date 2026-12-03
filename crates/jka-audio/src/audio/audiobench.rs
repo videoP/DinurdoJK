@@ -198,6 +198,12 @@ impl Track {
     }
 }
 impl Scene {
+    /// Load the signal bytes used by the adapters, including pinned lab WAVs.
+    pub fn read_replay(path: &Path) -> Result<Self> {
+        let mut scene = Self::read(path)?;
+        load_pinned_signals(&mut scene, path)?;
+        Ok(scene)
+    }
     pub fn read(path:&Path)->Result<Self> { Self::parse(serde_json::from_slice(&fs::read(path)?)?) }
     pub fn parse(raw:Value)->Result<Self> {
         if integer(&raw,"schema_version")?!=1 || integer(&raw,"sample_rate")?!=RATE as u64 || integer(&raw,"block_frames")?!=BLOCK { return Err(BenchError::unsupported("requires schema 1, 48000 Hz, 480-frame blocks")); }

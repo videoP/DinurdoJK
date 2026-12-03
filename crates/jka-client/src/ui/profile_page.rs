@@ -40,11 +40,15 @@ pub enum Widget {
     /// Switch capsule followed by its label.
     Check { b: Bounds, label: String, on: bool, hit: HitId },
     Field { b: Bounds, field: FieldView, hint: String, hit: HitId, clear: Option<HitId> },
-    /// Labelled slider row; `track` is the draggable part.
-    Slider { b: Bounds, track: Bounds, label: String, fraction: f32, value: String, modified: bool, hit: HitId },
+    /// Labelled slider row; `track` is the draggable part, the value right
+    /// of it takes a typed number (`editing` while it is typed into).
+    Slider { b: Bounds, track: Bounds, label: String, fraction: f32, value: String, modified: bool, hit: HitId,
+        editing: Option<FieldView> },
     /// Dropdown with step arrows: `[<] value [v] [>]`.
     Select { b: Bounds, value: String, open: bool, enabled: bool, hit: HitId, prev: HitId, next: HitId },
     Swatch { b: Bounds, rgb: [f32; 3], label: String, selected: bool, hit: HitId },
+    /// The shared colour picker (`ui::color_picker`) laid out in `b`.
+    ColorPicker { b: Bounds, hsv: [f32; 3], hit: HitId },
     /// Portrait tile; `fallback` labels a missing portrait.
     Tile { b: Bounds, thumb: Thumb, label: String, badge: Option<String>, selected: bool,
         fallback: (String, Rgba), hit: HitId },
@@ -82,7 +86,7 @@ impl Widget {
             | Widget::Heading { b, .. } | Widget::Text { b, .. } | Widget::Paragraph { b, .. }
             | Widget::Button { b, .. } | Widget::Chip { b, .. } | Widget::Check { b, .. }
             | Widget::Field { b, .. } | Widget::Slider { b, .. } | Widget::Select { b, .. }
-            | Widget::Swatch { b, .. } | Widget::Tile { b, .. } | Widget::Card2 { b, .. }
+            | Widget::Swatch { b, .. } | Widget::ColorPicker { b, .. } | Widget::Tile { b, .. } | Widget::Card2 { b, .. }
             | Widget::Kyber { b, .. } | Widget::Side { b, .. } | Widget::Star { b, .. }
             | Widget::Scroll { b, .. } | Widget::Divider { b } | Widget::Popup { b }
             | Widget::Item { b, .. } | Widget::Area { b, .. } => *b,
@@ -111,6 +115,8 @@ impl Widget {
                 }
             }
             Widget::Slider { b, hit, .. } => on(b).then_some(*hit),
+            // A little slop so the square's and strip's edges are easy to grab.
+            Widget::ColorPicker { b, hit, .. } => on(&inset(*b, -4.0, -4.0)).then_some(*hit),
             Widget::Button { b, enabled, hit, .. } | Widget::Chip { b, enabled, hit, .. }
             | Widget::Kyber { b, enabled, hit, .. } | Widget::Side { b, enabled, hit, .. } => {
                 (*enabled && on(b)).then_some(*hit)
@@ -121,6 +127,12 @@ impl Widget {
             _ => None,
         }
     }
+}
+
+/// A slider row's value box (right of its track): click to type a value.
+pub fn slider_value_box(b: Bounds, track: Bounds, s: f32) -> Bounds {
+    let x = track[0] + track[2] + 6.0 * s;
+    [x, b[1] + 2.0 * s, (b[0] + b[2] - x).max(1.0), (b[3] - 4.0 * s).max(1.0)]
 }
 
 /// The step arrows at each end of a Select.
@@ -235,7 +247,7 @@ fn draw(p: &mut Painter, v: &ProfileView, widget: &Widget) {
             p.text([x, b[1], b[0] + b[2] - x, b[3]], label, size::SMALL + 0.5, if *on || hot { c.bright } else { c.text });
         }
         Widget::Field { b, field, hint, .. } => p.field(*b, field, hint, false),
-        Widget::Slider { b, track, label, fraction, value, modified, hit } => {
+        Widget::Slider { b, track, label, fraction, value, modified, hit, editing } => {
             let active = v.drag == Some(*hit) || p.hovered(*b);
             let lw = track[0] - b[0] - 8.0 * s;
             if *modified {
@@ -252,8 +264,18 @@ fn draw(p: &mut Painter, v: &ProfileView, widget: &Widget) {
             }
             p.dot(knob, 6.0 * s, c.bright);
             p.dot(knob, 2.5 * s, c.cyan);
-            let vx = track[0] + track[2] + 8.0 * s;
-            p.text_right([vx, b[1], b[0] + b[2] - vx, b[3]], value, size::SMALL, if *modified { c.amber } else { c.dim });
+            let vb = slider_value_box(*b, *track, s);
+            match editing {
+                Some(field) => p.number_field(vb, field, size::SMALL),
+                None => {
+                    let typing = p.hovered(vb);
+                    if typing {
+                        p.outline(vb, 1.0, alpha(c.cyan, 0.5));
+                    }
+                    p.text_right(inset(vb, 4.0 * s, 0.0), value, size::SMALL,
+                        if typing { c.bright } else if *modified { c.amber } else { c.dim });
+                }
+            }
         }
         Widget::Select { b, value, open, enabled, .. } => {
             let (l, r) = select_arrows(*b);
@@ -290,6 +312,11 @@ fn draw(p: &mut Painter, v: &ProfileView, widget: &Widget) {
                 let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
                 p.text_center(*b, label, size::SMALL, if luma > 0.57 { [0.0, 0.0, 0.0, 1.0] } else { [1.0; 4] });
             }
+        }
+        Widget::ColorPicker { b, hsv, .. } => {
+            let l = super::color_picker::layout(*b, s);
+            let active = super::color_picker::part_at(&l, p.pointer, s);
+            super::color_picker::draw(p, &l, *hsv, active);
         }
         Widget::Tile { b, thumb, label, badge, selected, fallback, .. } => {
             let hot = p.hovered(*b);

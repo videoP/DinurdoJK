@@ -1,5 +1,5 @@
 //! Fast, read-only Rhai HUD draw-command consumer. Shares the existing UI pass.
-use crate::extensions::{hud_widget_origin, HudCommand, NativeHud, NativeHudMask, PlacedHudWidget, MAX_HUD_IMAGES, MAX_HUD_COMMANDS};
+use crate::extensions::{hud_widget_origin, HudCommand, NativeHud, NativeHudMask, PlacedHudWidget, MAX_HUD_COMMANDS};
 use crate::ui::{disc, rect, text, textured_rect_with_source, HudElementId, UiSnapshot, UiVertex};
 
 impl HudElementId {

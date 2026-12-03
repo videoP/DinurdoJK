@@ -59,6 +59,8 @@ fn run(mode: SourceMode, storage: crate::river_tiles::Storage) {
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let collision = sloped_bed();
     let source = LocalSource {
+        kind: FluidKind::Water,
+        hydraulics: Hydraulics::WATER,
         center: [300.0, 512.0, 185.0],
         radius: 256.0,
         water_level: 205.0,
@@ -147,6 +149,8 @@ fn sparse_river_tile_schedule_matches_native_bitwise() {
     let collision = sloped_bed();
     let run = |mode: u8| {
         let source = LocalSource {
+            kind: FluidKind::Water,
+            hydraulics: Hydraulics::WATER,
             center: [300.0, 512.0, 185.0],
             radius: 256.0,
             water_level: 205.0,
@@ -228,6 +232,8 @@ fn sparse_river_storage_modes_match_native() {
     let collision = sloped_bed();
     let run = |source_mode: SourceMode, storage: Storage, schedule: u8| {
         let source = LocalSource {
+            kind: FluidKind::Water,
+            hydraulics: Hydraulics::WATER,
             center: [300.0, 512.0, 185.0],
             radius: 256.0,
             water_level: 205.0,
@@ -355,6 +361,8 @@ fn sparse_capture_mode_one_passes_water_under_a_bridge() {
     // source level 210, its top above it, so mode 0 keeps it as a dam.
     slab([640.0, 0.0, 200.0], [768.0, 1024.0, 220.0]);
     let source = LocalSource {
+        kind: FluidKind::Water,
+        hydraulics: Hydraulics::WATER,
         center: [300.0, 512.0, 196.0],
         radius: 256.0,
         water_level: 210.0,
@@ -460,6 +468,8 @@ fn sparse_river_solver_benchmark() {
         crate::river_tiles::set_tile_size(tile);
         crate::river_tiles::set_guard_tiles(guard);
         let source = LocalSource {
+            kind: FluidKind::Water,
+            hydraulics: Hydraulics::WATER,
             center: [300.0, 512.0, 185.0],
             radius: 256.0,
             water_level: 205.0,
@@ -598,6 +608,8 @@ fn sparse_river_drained_tiles_return_to_rest() {
     let Some((device, queue)) = device() else { return };
     let collision = sloped_bed();
     let source = LocalSource {
+        kind: FluidKind::Water,
+        hydraulics: Hydraulics::WATER,
         center: [300.0, 512.0, 185.0],
         radius: 256.0,
         water_level: 205.0,
@@ -645,6 +657,8 @@ fn sparse_river_eviction_matches_resident_run() {
     const END: u64 = 24000;
     let run = |evict: bool| {
         let source = LocalSource {
+            kind: FluidKind::Water,
+            hydraulics: Hydraulics::WATER,
             center: [300.0, 512.0, 185.0],
             radius: 256.0,
             water_level: 205.0,

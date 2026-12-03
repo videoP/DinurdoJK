@@ -18,7 +18,7 @@ fn river_eye_water_at(eye: vec3<f32>) -> vec4<f32> {
         return vec4<f32>(0.0);
     }
     let f = river_live_field(sim_grid, uv);
-    let masks = river_surface_masks(f.y, 1.0, uv, vec2<f32>(textureDimensions(sim_grid)), 1.0, 0.0, 3.0e38);
+    let masks = river_surface_masks(river_edge_depth(sim_grid, uv, f.y), 1.0, uv, vec2<f32>(textureDimensions(sim_grid)), 1.0, 0.0, 3.0e38);
     let bed = body.origin.z + f.x - f.y;
     if masks.material_mask < 0.3333 || eye.z < bed {
         return vec4<f32>(0.0);
@@ -182,7 +182,7 @@ fn river_underwater_ray(uv: vec2<f32>) -> vec3<f32> {
 // r_riverWire 0: only where the water itself draws (fs's material mask).
 @fragment fn fs_river_wire_masked(input: RiverOut) -> @location(0) vec4<f32> {
     let fluid = river_live_field(sim_grid, input.uv);
-    let masks = river_surface_masks(fluid.y, 1.0, input.uv, vec2<f32>(textureDimensions(sim_grid, 0)), 1.0, 0.0, 3.0e38);
+    let masks = river_surface_masks(river_edge_depth(sim_grid, input.uv, fluid.y), 1.0, input.uv, vec2<f32>(textureDimensions(sim_grid, 0)), 1.0, 0.0, 3.0e38);
     if masks.material_mask < 0.3333 {
         discard;
     }

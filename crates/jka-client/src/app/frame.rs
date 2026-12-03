@@ -73,14 +73,9 @@ impl App {
         })
     }
 
-    pub(in crate::app) fn render_snapshot(&self) -> RenderSnapshot {
-        let demo_player_position = self
-            .game_session
-            .as_ref()
-            .and_then(|playback| playback.player_position);
-        let studio_demo = self.studio_demo_scene_active();
-        // Profile standing in the live world (menu map or the player's spot).
-        let profile_scene = self.profile_preview_active && !studio_demo && self.profile_page.scene.is_some();
+    // Compose model overlays only when the corresponding producer has draws.
+    // Keep the Arc fast path and exact painter order used by render_snapshot.
+    fn snapshot_dynamic_models(&self, studio_demo: bool, profile_scene: bool) -> Arc<Vec<crate::renderer::DynamicModelSurface>> {
         let dynamic_models = if self.profile_preview_active && !studio_demo && !profile_scene {
             Arc::clone(&self.profile_dynamic_models)
         } else if profile_scene {
@@ -138,7 +133,7 @@ impl App {
             }
             _ => dynamic_models,
         };
-        let dynamic_models = if !self.model_placement.placed_draws.is_empty()
+        if !self.model_placement.placed_draws.is_empty()
             || !self.model_placement.preview_draws.is_empty()
             || !self.model_placement.picker_draws.is_empty()
             || !self.model_placement.fx_draws.is_empty() {
@@ -155,7 +150,10 @@ impl App {
             Arc::new(merged)
         } else {
             dynamic_models
-        };
+        }
+    }
+
+    fn snapshot_inline_models(&self) -> Option<Arc<Vec<crate::renderer::InlineModelInstance>>> {
         // CGame owns mover state once it has a snapshot (demo, live, or the
         // solo shim, which spawns brush entities as ET_MOVERs); before that
         // inline models keep their compiled pose.
@@ -164,7 +162,7 @@ impl App {
             .as_ref()
             .filter(|playback| playback.current_snapshot.is_some())
             .map(|playback| Arc::clone(&playback.inline_models));
-        let inline_models = if !self.model_placement.bmodel_placed.is_empty()
+        if !self.model_placement.bmodel_placed.is_empty()
             || (self.model_placement.active
                 && self.model_placement.kind == super::egui_model_placement::PlacementKind::Bmodel)
         {
@@ -205,7 +203,19 @@ impl App {
             Some(Arc::new(instances))
         } else {
             inline_models
-        };
+        }
+    }
+
+    pub(in crate::app) fn render_snapshot(&self) -> RenderSnapshot {
+        let demo_player_position = self
+            .game_session
+            .as_ref()
+            .and_then(|playback| playback.player_position);
+        let studio_demo = self.studio_demo_scene_active();
+        // Profile standing in the live world (menu map or the player's spot).
+        let profile_scene = self.profile_preview_active && !studio_demo && self.profile_page.scene.is_some();
+        let dynamic_models = self.snapshot_dynamic_models(studio_demo, profile_scene);
+        let inline_models = self.snapshot_inline_models();
         // Profile/asset previews are isolated UI scenes, equivalent to the
         // RDF_NOWORLDMODEL model widgets in the JKA UI. They must never inherit
         // gameplay view rotation (including the render-thread subframe latch).
@@ -232,20 +242,7 @@ impl App {
                     // Exclude exactly the player whose camera we are presenting.
                     // Do not infer this from the demo recorder's playerState: fake
                     // follow owns another client and freecam owns no client at all.
-                    let viewed_client = if session.live {
-                        match session.spectate_info() {
-                            Some(info) => info.followed.map(|(client, _)| client),
-                            None => session.client_game.presentation_client_num(),
-                        }
-                    } else if session.local {
-                        session.client_game.presentation_client_num()
-                    } else {
-                        match self.demo_view_mode {
-                            DemoViewMode::Authoritative => session.demo_followed_client(),
-                            DemoViewMode::Follow(client) => Some(client),
-                            DemoViewMode::Free => None,
-                        }
-                    };
+                    let viewed_client = session.presented_view_client(self.demo_view_mode);
                     Arc::new(
                         session
                             .presented_entities

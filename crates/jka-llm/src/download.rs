@@ -173,9 +173,18 @@ fn write_chunk(file: &mut fs::File, chunk: &[u8]) -> Result<(), String> {
     file.write_all(chunk).map_err(|error| format!("could not write the model file: {error}"))
 }
 
+// A missing/zero length keeps progress indeterminate, but the partial file
+// itself must still fit. Check before adding untrusted Content-Length.
+#[cfg(any(windows, test))]
+fn response_total(start: u64, remaining: u64) -> Result<u64, String> {
+    let total = start.checked_add(remaining).filter(|&total| total <= MAX_MODEL_BYTES)
+        .ok_or_else(|| format!("the model file is larger than {} GB", MAX_MODEL_BYTES >> 30))?;
+    Ok(if remaining == 0 { 0 } else { total })
+}
+
 #[cfg(windows)]
 mod platform {
-    use super::{append, write_chunk, ModelUrl, Progress, DISK_RESERVE_BYTES, MAX_MODEL_BYTES};
+    use super::{append, response_total, write_chunk, ModelUrl, Progress, DISK_RESERVE_BYTES, MAX_MODEL_BYTES};
     use std::{
         ffi::c_void,
         os::windows::ffi::OsStrExt,
@@ -293,7 +302,9 @@ mod platform {
         }
         // Redirects stay on: Hugging Face hands file downloads to its CDN.
         // WinHTTP's default policy already refuses an https -> http redirect.
-        unsafe { WinHttpSetTimeouts(session.0, 15_000, 15_000, 30_000, 60_000) };
+        if unsafe { WinHttpSetTimeouts(session.0, 15_000, 15_000, 30_000, 60_000) } == 0 {
+            return Err("WinHTTP could not set model-download timeouts".to_owned());
+        }
         let host = wide(host_name);
         let connect = Handle(unsafe { WinHttpConnect(session.0, host.as_ptr(), model.port, 0) });
         if connect.0.is_null() {
@@ -353,10 +364,7 @@ mod platform {
         };
         let start = if resumed { have } else { 0 };
         let remaining = query_number(request.0, WINHTTP_QUERY_CONTENT_LENGTH).unwrap_or(0);
-        let total = if remaining > 0 { start + remaining } else { 0 };
-        if total > MAX_MODEL_BYTES {
-            return Err(format!("the model file is larger than {} GB", MAX_MODEL_BYTES >> 30));
-        }
+        let total = response_total(start, remaining)?;
         if let Some(free) = free_bytes(directory) {
             if remaining.saturating_add(DISK_RESERVE_BYTES) > free {
                 return Err(format!(
@@ -424,6 +432,16 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_total_checks_resume_size_before_adding() {
+        assert_eq!(response_total(8, 12).unwrap(), 20);
+        assert_eq!(response_total(8, 0).unwrap(), 0);
+        assert_eq!(response_total(MAX_MODEL_BYTES - 1, 1).unwrap(), MAX_MODEL_BYTES);
+        assert!(response_total(MAX_MODEL_BYTES, 1).is_err());
+        assert!(response_total(MAX_MODEL_BYTES + 1, 0).is_err());
+        assert!(response_total(1, u64::MAX).is_err());
+    }
 
     #[test]
     fn hugging_face_page_links_become_download_links() {

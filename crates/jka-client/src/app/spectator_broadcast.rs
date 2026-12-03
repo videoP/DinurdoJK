@@ -18,7 +18,7 @@
 //! Only the presentation copy handed to the game session is replaced; the
 //! protocol decoder keeps its own delta baselines untouched. Event sequences
 //! are carried over unchanged, so nothing re-fires.
-use super::{App, DemoViewMode, Duration, Instant, ProtocolSnapshot};
+use super::{App, Duration, Instant, ProtocolSnapshot};
 use crate::{
     cgame::{
         ET_BODY, ET_EVENTS, ET_HOLOCRON, ET_ITEM, ET_MISSILE, ET_NPC, ET_PLAYER, GT_TEAM,
@@ -1576,20 +1576,7 @@ impl App {
         players.sort_by(|a,b| a.team.cmp(&b.team).then_with(|| b.score.cmp(&a.score)).then(a.client.cmp(&b.client)));
 
         // The player the camera presents (same rule as the specHud outlines).
-        let observed_client = if session.live {
-            match session.spectate_info() {
-                Some(info) => info.followed.map(|(client, _)| client),
-                None => session.client_game.presentation_client_num(),
-            }
-        } else if session.local {
-            session.client_game.presentation_client_num()
-        } else {
-            match self.demo_view_mode {
-                DemoViewMode::Authoritative => session.demo_followed_client(),
-                DemoViewMode::Follow(client) => Some(client),
-                DemoViewMode::Free => None,
-            }
-        };
+        let observed_client = session.presented_view_client(self.demo_view_mode);
         let observed = observed_client
             .filter(|client| players.iter().any(|player| player.client == *client))
             .map(|client| {

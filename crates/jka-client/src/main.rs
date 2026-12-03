@@ -31,6 +31,7 @@ macro_rules! rverbose {
 mod app;
 mod audiobench_cli;
 mod audiobench_gameplay;
+mod audiobench_replay;
 mod asset_jobs;
 use jka_audio::{audio, eal, steam_audio};
 mod emotes;
@@ -112,6 +113,7 @@ mod startup_console;
 mod startup_error;
 mod ui;
 mod weather;
+mod gpu_bindings;
 mod glass;
 mod water_wetness;
 mod windows_timer;

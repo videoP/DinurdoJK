@@ -1768,26 +1768,7 @@ app_cvars! {
                     }
                 }
                 fn cvar_set_r_oceancascade1(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_oceancascade1".to_owned();
-                    {
-                        let v: [f32; 12] = Self::parse_cvar_floats(name, value)?;
-                        let index = usize::from(lower.as_bytes()[lower.len() - 1] - b'1');
-                        self.video.ocean_settings.cascades[index] = crate::ocean::CascadeSettings {
-                            tile_length: [v[0], v[1]],
-                            displacement_scale: v[2],
-                            normal_scale: v[3],
-                            wind_speed: v[4],
-                            wind_direction: v[5],
-                            fetch_length: v[6],
-                            swell: v[7],
-                            spread: v[8],
-                            detail: v[9],
-                            whitecap: v[10],
-                            foam_amount: v[11],
-                        };
-                        self.commit_ocean_settings();
-                    }
-                    Ok(())
+                    self.set_ocean_cascade_from_cvar(0, name, value)
                 }
             }
         ]
@@ -1860,26 +1841,7 @@ app_cvars! {
                     }
                 }
                 fn cvar_set_r_oceancascade2(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_oceancascade2".to_owned();
-                    {
-                        let v: [f32; 12] = Self::parse_cvar_floats(name, value)?;
-                        let index = usize::from(lower.as_bytes()[lower.len() - 1] - b'1');
-                        self.video.ocean_settings.cascades[index] = crate::ocean::CascadeSettings {
-                            tile_length: [v[0], v[1]],
-                            displacement_scale: v[2],
-                            normal_scale: v[3],
-                            wind_speed: v[4],
-                            wind_direction: v[5],
-                            fetch_length: v[6],
-                            swell: v[7],
-                            spread: v[8],
-                            detail: v[9],
-                            whitecap: v[10],
-                            foam_amount: v[11],
-                        };
-                        self.commit_ocean_settings();
-                    }
-                    Ok(())
+                    self.set_ocean_cascade_from_cvar(1, name, value)
                 }
             }
         ]
@@ -1952,26 +1914,7 @@ app_cvars! {
                     }
                 }
                 fn cvar_set_r_oceancascade3(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_oceancascade3".to_owned();
-                    {
-                        let v: [f32; 12] = Self::parse_cvar_floats(name, value)?;
-                        let index = usize::from(lower.as_bytes()[lower.len() - 1] - b'1');
-                        self.video.ocean_settings.cascades[index] = crate::ocean::CascadeSettings {
-                            tile_length: [v[0], v[1]],
-                            displacement_scale: v[2],
-                            normal_scale: v[3],
-                            wind_speed: v[4],
-                            wind_direction: v[5],
-                            fetch_length: v[6],
-                            swell: v[7],
-                            spread: v[8],
-                            detail: v[9],
-                            whitecap: v[10],
-                            foam_amount: v[11],
-                        };
-                        self.commit_ocean_settings();
-                    }
-                    Ok(())
+                    self.set_ocean_cascade_from_cvar(2, name, value)
                 }
             }
         ]
@@ -3019,4 +2962,25 @@ app_cvars! {
         ]
     }
 
+}
+
+impl App {
+    fn set_ocean_cascade_from_cvar(&mut self, index: usize, name: &str, value: &str) -> Result<(), String> {
+        let v: [f32; 12] = Self::parse_cvar_floats(name, value)?;
+        self.video.ocean_settings.cascades[index] = crate::ocean::CascadeSettings {
+            tile_length: [v[0], v[1]],
+            displacement_scale: v[2],
+            normal_scale: v[3],
+            wind_speed: v[4],
+            wind_direction: v[5],
+            fetch_length: v[6],
+            swell: v[7],
+            spread: v[8],
+            detail: v[9],
+            whitecap: v[10],
+            foam_amount: v[11],
+        };
+        self.commit_ocean_settings();
+        Ok(())
+    }
 }

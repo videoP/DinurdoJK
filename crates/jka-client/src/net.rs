@@ -185,6 +185,10 @@ pub struct NetworkSettings {
     pub chat_bubble_self: bool,
     /// jaPRO `cl_chatBubbleUnfocused`: also while the game window is unfocused.
     pub chat_bubble_unfocused: bool,
+    /// `cl_modelRepository`: player model download server; empty disables it.
+    pub model_repository: String,
+    /// `cl_modelAutoDownload`: fetch missing player models without asking.
+    pub model_auto_download: bool,
 }
 
 impl Default for NetworkSettings {
@@ -251,6 +255,8 @@ impl Default for NetworkSettings {
             plugin_disable: 1536,
             chat_bubble_self: true,
             chat_bubble_unfocused: true,
+            model_repository: String::new(),
+            model_auto_download: false,
         }
     }
 }
@@ -2709,6 +2715,84 @@ impl Predictor {
         self.latest_miss.as_ref()
     }
 
+    /// Compare recorded roll diagnostics with the chosen authoritative snapshot.
+    /// Called only under prediction_debug, before replay/native state setup.
+    fn compare_duel_roll_debug(
+        &mut self,
+        snap: &Snapshot,
+        base: &Snapshot,
+        duel: crate::cgame::PrivateDuelState,
+        prediction_settings: &PredictSettings,
+        time: i32,
+    ) {
+        let base_ps = &base.player_state;
+        let key = (duel, base_ps.field_i32("duelInProgress").unwrap_or(0),
+            base_ps.field_i32("duelIndex").unwrap_or(-1));
+        if self.last_duel_log != Some(key) {
+            self.misses.push(format!(
+                "PRED-DUEL v3 snap={} base={} client={} active={} opponent={} type={} source={} eventSnap={} sourceEntity={} raw={} id={} external={}/{} eventSequence={}",
+                snap.message_num, base.message_num, prediction_settings.duel_client, key.1, key.2,
+                prediction_settings.duel_type, duel.source, duel.message_num, duel.source_entity,
+                duel.raw_event, duel.raw_event & !0x300,
+                base_ps.field_i32("externalEvent").unwrap_or(0),
+                base_ps.field_i32("externalEventParm").unwrap_or(0),
+                base_ps.field_i32("eventSequence").unwrap_or(0),
+            ));
+            self.last_duel_log = Some(key);
+        }
+        if self.roll_compared_snapshot != Some(base.message_num) {
+            self.roll_compared_snapshot = Some(base.message_num);
+            let cmd_time = base_ps.field_i32("commandTime").unwrap_or(0);
+            if let Some(record) = self.roll_records.iter().find(|r| r.client == prediction_settings.duel_client
+                && r.view.command_time == cmd_time).copied()
+            {
+                let delta = |name: &str, predicted: f32| predicted - base_ps.field_f32(name).unwrap_or(0.0);
+                let origin_delta = std::array::from_fn::<_, 3, _>(|axis|
+                    delta(&format!("origin[{axis}]"), record.view.origin[axis]));
+                let velocity_delta = std::array::from_fn::<_, 3, _>(|axis|
+                    delta(&format!("velocity[{axis}]"), record.view.velocity[axis]));
+                let magnitude = |v: [f32; 3]| v.iter().map(|v| v * v).sum::<f32>().sqrt();
+                let distance = magnitude(origin_delta);
+                let velocity_error = magnitude(velocity_delta);
+                let matched = distance < 0.01 && velocity_error < 0.01
+                    && record.view.ground_entity == base_ps.field_i32("groundEntityNum").unwrap_or(-1)
+                    && record.view.pm_flags == base_ps.field_i32("pm_flags").unwrap_or(0)
+                    && record.view.pm_time == base_ps.field_i32("pm_time").unwrap_or(0)
+                    && record.view.legs_anim == base_ps.field_i32("legsAnim").unwrap_or(0);
+                self.roll_compared += 1;
+                self.roll_matched += u32::from(matched);
+                self.roll_max_origin_error = self.roll_max_origin_error.max(distance);
+                self.roll_max_velocity_error = self.roll_max_velocity_error.max(velocity_error);
+                self.roll_summary_dirty = true;
+                if self.roll_last_compare_log.is_none_or(|last| time - last >= 250 || time < last) {
+                    self.roll_last_compare_log = Some(time);
+                    self.roll_summary_dirty = false;
+                    self.misses.push(format!(
+                        "PRED-ROLL-SERVER cmd={} snap={} type={} nativeMode={} match={} originDelta={:?} velocityDelta={:?} legs={}/{} ground={}/{} flags={:#x}/{:#x} timer={}/{} total={}/{} maxOrigin={:.3} maxVelocity={:.3}",
+                        cmd_time, base.message_num, record.duel_type, record.fix_roll, matched,
+                        origin_delta, velocity_delta, record.view.legs_anim, base_ps.field_i32("legsAnim").unwrap_or(0),
+                        record.view.ground_entity, base_ps.field_i32("groundEntityNum").unwrap_or(-1),
+                        record.view.pm_flags, base_ps.field_i32("pm_flags").unwrap_or(0),
+                        record.view.pm_time, base_ps.field_i32("pm_time").unwrap_or(0),
+                        self.roll_matched, self.roll_compared, self.roll_max_origin_error, self.roll_max_velocity_error,
+                    ));
+                }
+            }
+            while self.roll_records.front().is_some_and(|r| r.view.command_time <= cmd_time) {
+                self.roll_records.pop_front();
+            }
+        }
+        // Report late samples even if the roll ends before the next rate-limit window.
+        if self.roll_summary_dirty && self.roll_last_compare_log.is_none_or(|last| time - last >= 250 || time < last) {
+            self.roll_last_compare_log = Some(time);
+            self.roll_summary_dirty = false;
+            self.misses.push(format!(
+                "PRED-ROLL-SUMMARY matched={}/{} maxOrigin={:.3} maxVelocity={:.3}",
+                self.roll_matched, self.roll_compared, self.roll_max_origin_error, self.roll_max_velocity_error,
+            ));
+        }
+    }
+
     /// CG_PredictPlayerState (TaystJK, including its vehicle path).
     pub fn predict(&mut self, input: PredictionInput<'_>) -> Result<(), String> {
         let PredictionInput { session, snap, next, time, movement, world, entities, settings, simulated_projectiles, provisional, entity_graph, duel_states } = input;
@@ -2784,71 +2868,7 @@ impl Predictor {
             && duel.client_num == prediction_settings.duel_client { duel.duel_type } else { 0 };
         prediction_settings.roll_debug = i32::from(settings.prediction_debug);
         if settings.prediction_debug {
-            let key = (duel, base_ps.field_i32("duelInProgress").unwrap_or(0),
-                base_ps.field_i32("duelIndex").unwrap_or(-1));
-            if self.last_duel_log != Some(key) {
-                self.misses.push(format!(
-                    "PRED-DUEL v3 snap={} base={} client={} active={} opponent={} type={} source={} eventSnap={} sourceEntity={} raw={} id={} external={}/{} eventSequence={}",
-                    snap.message_num, base.message_num, prediction_settings.duel_client, key.1, key.2,
-                    prediction_settings.duel_type, duel.source, duel.message_num, duel.source_entity,
-                    duel.raw_event, duel.raw_event & !0x300,
-                    base_ps.field_i32("externalEvent").unwrap_or(0),
-                    base_ps.field_i32("externalEventParm").unwrap_or(0),
-                    base_ps.field_i32("eventSequence").unwrap_or(0),
-                ));
-                self.last_duel_log = Some(key);
-            }
-            if self.roll_compared_snapshot != Some(base.message_num) {
-                self.roll_compared_snapshot = Some(base.message_num);
-                let cmd_time = base_ps.field_i32("commandTime").unwrap_or(0);
-                if let Some(record) = self.roll_records.iter().find(|r| r.client == prediction_settings.duel_client
-                    && r.view.command_time == cmd_time).copied()
-                {
-                    let delta = |name: &str, predicted: f32| predicted - base_ps.field_f32(name).unwrap_or(0.0);
-                    let origin_delta = std::array::from_fn::<_, 3, _>(|axis|
-                        delta(&format!("origin[{axis}]"), record.view.origin[axis]));
-                    let velocity_delta = std::array::from_fn::<_, 3, _>(|axis|
-                        delta(&format!("velocity[{axis}]"), record.view.velocity[axis]));
-                    let magnitude = |v: [f32; 3]| v.iter().map(|v| v * v).sum::<f32>().sqrt();
-                    let distance = magnitude(origin_delta);
-                    let velocity_error = magnitude(velocity_delta);
-                    let matched = distance < 0.01 && velocity_error < 0.01
-                        && record.view.ground_entity == base_ps.field_i32("groundEntityNum").unwrap_or(-1)
-                        && record.view.pm_flags == base_ps.field_i32("pm_flags").unwrap_or(0)
-                        && record.view.pm_time == base_ps.field_i32("pm_time").unwrap_or(0)
-                        && record.view.legs_anim == base_ps.field_i32("legsAnim").unwrap_or(0);
-                    self.roll_compared += 1;
-                    self.roll_matched += u32::from(matched);
-                    self.roll_max_origin_error = self.roll_max_origin_error.max(distance);
-                    self.roll_max_velocity_error = self.roll_max_velocity_error.max(velocity_error);
-                    self.roll_summary_dirty = true;
-                    if self.roll_last_compare_log.is_none_or(|last| time - last >= 250 || time < last) {
-                        self.roll_last_compare_log = Some(time);
-                        self.roll_summary_dirty = false;
-                        self.misses.push(format!(
-                            "PRED-ROLL-SERVER cmd={} snap={} type={} nativeMode={} match={} originDelta={:?} velocityDelta={:?} legs={}/{} ground={}/{} flags={:#x}/{:#x} timer={}/{} total={}/{} maxOrigin={:.3} maxVelocity={:.3}",
-                            cmd_time, base.message_num, record.duel_type, record.fix_roll, matched,
-                            origin_delta, velocity_delta, record.view.legs_anim, base_ps.field_i32("legsAnim").unwrap_or(0),
-                            record.view.ground_entity, base_ps.field_i32("groundEntityNum").unwrap_or(-1),
-                            record.view.pm_flags, base_ps.field_i32("pm_flags").unwrap_or(0),
-                            record.view.pm_time, base_ps.field_i32("pm_time").unwrap_or(0),
-                            self.roll_matched, self.roll_compared, self.roll_max_origin_error, self.roll_max_velocity_error,
-                        ));
-                    }
-                }
-                while self.roll_records.front().is_some_and(|r| r.view.command_time <= cmd_time) {
-                    self.roll_records.pop_front();
-                }
-            }
-            // Report late samples even if the roll ends before the next rate-limit window.
-            if self.roll_summary_dirty && self.roll_last_compare_log.is_none_or(|last| time - last >= 250 || time < last) {
-                self.roll_last_compare_log = Some(time);
-                self.roll_summary_dirty = false;
-                self.misses.push(format!(
-                    "PRED-ROLL-SUMMARY matched={}/{} maxOrigin={:.3} maxVelocity={:.3}",
-                    self.roll_matched, self.roll_compared, self.roll_max_origin_error, self.roll_max_velocity_error,
-                ));
-            }
+            self.compare_duel_roll_debug(snap, base, duel, &prediction_settings, time);
         } else {
             self.last_duel_log = None;
             self.roll_records.clear();

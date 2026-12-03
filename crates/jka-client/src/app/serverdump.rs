@@ -8,34 +8,23 @@ use std::{fmt::Write as _, io::Write as _};
 /// An info string is `\key\value\key\value` with a leading backslash. Values may be empty
 /// (`\fs_game\\`), so empty fields must be kept or every pair after one shifts by a field.
 fn parse_info(bytes: &[u8]) -> Vec<(String, String)> {
-    let parts: Vec<&[u8]> = bytes
-        .split(|&b| b == b'\\')
-        .skip(usize::from(bytes.first() == Some(&b'\\')))
-        .collect();
-    parts
-        .chunks(2)
-        .filter(|pair| !pair[0].is_empty())
-        .map(|pair| {
-            (
-                String::from_utf8_lossy(pair[0]).into_owned(),
-                pair.get(1).map(|value| String::from_utf8_lossy(value).into_owned()).unwrap_or_default(),
-            )
-        })
-        .collect()
-}
-
-/// Drop `^7`-style colour codes so a hostname stays readable in a log line.
-fn strip_colors(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '^' && chars.peek().is_some_and(|next| next.is_ascii_digit()) {
-            chars.next();
-        } else {
-            out.push(c);
+    let mut parts = bytes.strip_prefix(b"\\").unwrap_or(bytes).split(|&b| b == b'\\');
+    let mut fields = Vec::new();
+    while let Some(key) = parts.next() {
+        let value = parts.next().unwrap_or_default();
+        if !key.is_empty() {
+            fields.push((
+                String::from_utf8_lossy(key).into_owned(),
+                String::from_utf8_lossy(value).into_owned(),
+            ));
         }
     }
-    out
+    fields
+}
+
+/// Keep the historical digit-only log policy, including literal hex-like escapes.
+fn strip_colors(text: &str) -> String {
+    crate::logging::strip_jka_colors_with_hex(text, false)
 }
 
 impl App {
@@ -285,5 +274,28 @@ impl App {
             Ok(()) => self.push_console_line("^2serverdump: write queued"),
             Err(error) => self.push_console_line(format!("^1serverdump: could not queue write: {error}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dump_retains_empty_values_and_dangling_keys() {
+        assert_eq!(parse_info(br"\empty\\Name\Alice\name\Bob\tail"), vec![
+            ("empty".to_owned(), "".to_owned()),
+            ("Name".to_owned(), "Alice".to_owned()),
+            ("name".to_owned(), "Bob".to_owned()),
+            ("tail".to_owned(), "".to_owned()),
+        ]);
+        assert_eq!(parse_info(br"\\ignored\key\value"), vec![("key".to_owned(), "value".to_owned())]);
+        assert_eq!(parse_info(b"key\\\xff"), vec![("key".to_owned(), "�".to_owned())]);
+        assert!(parse_info(b"").is_empty());
+    }
+
+    #[test]
+    fn dump_color_policy_is_digit_only() {
+        assert_eq!(strip_colors("^1Red^A^xF80 ^ ^^2é^"), "Red^A^xF80 ^ ^é^");
     }
 }

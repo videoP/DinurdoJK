@@ -132,71 +132,8 @@ impl GameSession {
         )
     }
 
-    /// `predict` is CG_PredictPlayerState: given this frame's snap/nextSnap it
-    /// returns cg.predictedPlayerState plus the decaying view error.
-    pub(in crate::app) fn advance_to_with_prediction(
-        &mut self,
-        target_server_time: i32,
-        presentation_time_ms: f64,
-        third_person: ThirdPersonSettings,
-        spectator_camera: SpectatorCameraSettings,
-        first_person_lightsaber: bool,
-        debug_events: u8,
-        event_workers_enabled: bool,
-        ghoul2_view: Option<Ghoul2PresentationView>,
-        rt_rigid_casters_enabled: bool,
-        blob_shadow_settings: crate::ui::PlayerBlobShadowSettings,
-        no_predict: bool,
-        predict: Option<
-            &mut dyn FnMut(
-                &ProtocolSnapshot,
-                Option<&ProtocolSnapshot>,
-                &[PresentedEntity],
-                [crate::cgame::PrivateDuelState; 2], // retained snap/nextSnap duel state
-            ) -> Result<Option<LivePredictionFrame>, String>,
-        >,
-        input: Option<PlayerPresentationInput>,
-    ) -> Result<(DemoAdvance, DemoCameraSample), String> {
-        self.client_perf = ClientFramePerf::default();
-        self.player_presenter.begin_perf_frame();
-        self.player_presenter
-            .set_rt_shadow_casters_enabled(rt_rigid_casters_enabled);
-        self.player_presenter
-            .begin_blob_shadow_frame(blob_shadow_settings);
-        self.client_perf.ghoul2_skinning_mode = self.player_presenter.skinning_mode();
-        let snapshot_started = Instant::now();
-        let current_time = self
-            .current_snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.server_time)
-            .ok_or_else(|| "DEMO HAS NO CURRENT SNAPSHOT".to_owned())?;
-        // Live cl.serverTime can trail the newest snapshot right after the
-        // first one or a time reset; CG_ProcessSnapshots simply holds there.
-        let target_server_time = if self.live {
-            target_server_time.max(current_time)
-        } else {
-            target_server_time
-        };
-        let presentation_time_ms = if self.live {
-            presentation_time_ms.max(f64::from(current_time))
-        } else {
-            presentation_time_ms
-        };
-        if target_server_time < current_time {
-            return Err(format!(
-                "DEMO REVERSE/SEEK REQUIRES CHECKPOINT RESTORE: target {target_server_time} < current snapshot {current_time}"
-            ));
-        }
-
-        if let (Some(current), Some(next)) = (&self.current_snapshot, &self.next_snapshot) {
-            if next.server_time < current.server_time {
-                return Err(format!(
-                    "DEMO SERVER TIME WENT BACKWARDS: message {} time {} after message {} time {}",
-                    next.message_num, next.server_time, current.message_num, current.server_time
-                ));
-            }
-        }
-
+    /// Commit authoritative snapshots and their server-command side effects before presentation.
+    fn advance_snapshot_phase(&mut self, target_server_time: i32, no_predict: bool) -> Result<bool, String> {
         // CG_ProcessSnapshots: with no nextSnap, try to read one before
         // deciding to extrapolate. Live snapshots arrive between frames.
         if self.next_snapshot.is_none() {
@@ -297,6 +234,76 @@ impl GameSession {
                 }
             }
         }
+
+        Ok(camera_teleported)
+    }
+
+    /// `predict` is CG_PredictPlayerState: given this frame's snap/nextSnap it
+    /// returns cg.predictedPlayerState plus the decaying view error.
+    pub(in crate::app) fn advance_to_with_prediction(
+        &mut self,
+        target_server_time: i32,
+        presentation_time_ms: f64,
+        third_person: ThirdPersonSettings,
+        spectator_camera: SpectatorCameraSettings,
+        first_person_lightsaber: bool,
+        debug_events: u8,
+        event_workers_enabled: bool,
+        ghoul2_view: Option<Ghoul2PresentationView>,
+        rt_rigid_casters_enabled: bool,
+        blob_shadow_settings: crate::ui::PlayerBlobShadowSettings,
+        no_predict: bool,
+        predict: Option<
+            &mut dyn FnMut(
+                &ProtocolSnapshot,
+                Option<&ProtocolSnapshot>,
+                &[PresentedEntity],
+                [crate::cgame::PrivateDuelState; 2], // retained snap/nextSnap duel state
+            ) -> Result<Option<LivePredictionFrame>, String>,
+        >,
+        input: Option<PlayerPresentationInput>,
+    ) -> Result<(DemoAdvance, DemoCameraSample), String> {
+        self.client_perf = ClientFramePerf::default();
+        self.player_presenter.begin_perf_frame();
+        self.player_presenter
+            .set_rt_shadow_casters_enabled(rt_rigid_casters_enabled);
+        self.player_presenter
+            .begin_blob_shadow_frame(blob_shadow_settings);
+        self.client_perf.ghoul2_skinning_mode = self.player_presenter.skinning_mode();
+        let snapshot_started = Instant::now();
+        let current_time = self
+            .current_snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.server_time)
+            .ok_or_else(|| "DEMO HAS NO CURRENT SNAPSHOT".to_owned())?;
+        // Live cl.serverTime can trail the newest snapshot right after the
+        // first one or a time reset; CG_ProcessSnapshots simply holds there.
+        let target_server_time = if self.live {
+            target_server_time.max(current_time)
+        } else {
+            target_server_time
+        };
+        let presentation_time_ms = if self.live {
+            presentation_time_ms.max(f64::from(current_time))
+        } else {
+            presentation_time_ms
+        };
+        if target_server_time < current_time {
+            return Err(format!(
+                "DEMO REVERSE/SEEK REQUIRES CHECKPOINT RESTORE: target {target_server_time} < current snapshot {current_time}"
+            ));
+        }
+
+        if let (Some(current), Some(next)) = (&self.current_snapshot, &self.next_snapshot) {
+            if next.server_time < current.server_time {
+                return Err(format!(
+                    "DEMO SERVER TIME WENT BACKWARDS: message {} time {} after message {} time {}",
+                    next.message_num, next.server_time, current.message_num, current.server_time
+                ));
+            }
+        }
+
+        let camera_teleported = self.advance_snapshot_phase(target_server_time, no_predict)?;
 
         // FX_AdjustTime: effects spawned by this frame's events and entities
         // start at cg.time.

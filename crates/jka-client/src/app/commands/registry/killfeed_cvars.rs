@@ -425,24 +425,44 @@ app_cvars! {
     }
     APP_UI_PALETTE {
         runtime: CvarDef::new("ui_palette", "0", "0|1",
-            "Colour palette of the menus and gameplay UI: 0 Classic (blue slate), 1 Celadon (warm stone, green).",
+            "Select and restore a built-in colour palette: 0 Classic, 1 Celadon. Clears custom RGB overrides.",
             CvarType::Int { min: 0, max: 1 }, CvarFlags::ARCHIVE, LatchScope::None,
             |_app: &App| CvarValue::Int(crate::palette::active().index()),
             |app, value| {
                 let CvarValue::Int(v) = value else { unreachable!("validated cvar type") };
-                crate::palette::set_active(crate::palette::Scheme::from_index(v));
-                crate::app::egui_theme::apply(&app.egui_ctx);
-                app.egui_repaint_requested = true;
-                app.mark_config_dirty();
-                app.publish_ui();
-                app.publish_transient_ui();
+                crate::palette::Profile::preset(crate::palette::Scheme::from_index(v)).apply();
+                app.refresh_ui_palette();
                 Ok(())
             }),
         config: CvarBinding {
-            load_presentation: Some(|_settings, _name, value| {
-                if let Ok(v) = value.trim().parse::<i32>() { crate::palette::set_active(crate::palette::Scheme::from_index(v)); }
+            load_presentation: Some(|settings, _name, value| {
+                if let Ok(v) = value.trim().parse::<i32>() { settings.palette.scheme = crate::palette::Scheme::from_index(v); }
             }),
-            archive: Some((28127, |_state| crate::palette::active().index().to_string())),
+            archive: Some((28127, |state| state.presentation.palette.scheme.index().to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+    APP_UI_PALETTECOLORS {
+        runtime: CvarDef::new("ui_paletteColors", "none", "none|Token:RRGGBB,...",
+            "Custom UI palette RGB overrides. Use the Interface palette editor; none restores the selected preset.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app: &App| CvarValue::String(crate::palette::Profile::snapshot().encode_colors()),
+            |app, value| {
+                let CvarValue::String(v) = value else { unreachable!("validated cvar type") };
+                let colors = crate::palette::Profile::decode_colors(&v)?;
+                crate::palette::Profile { scheme: crate::palette::active(), colors }.apply();
+                app.refresh_ui_palette();
+                Ok(())
+            }),
+        config: CvarBinding {
+            load_presentation: Some(|settings, _name, value| {
+                match crate::palette::Profile::decode_colors(value) {
+                    Ok(colors) => settings.palette.colors = colors,
+                    Err(error) => eprintln!("Ignoring invalid ui_paletteColors: {error}"),
+                }
+            }),
+            archive: Some((28130, |state| state.presentation.palette.encode_colors())),
             ..CvarBinding::NONE
         },
         implementations: []

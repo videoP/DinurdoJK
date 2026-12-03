@@ -319,7 +319,6 @@ impl Renderer {
             if gpu_lights.len() >= static_budget { break; }
             let baked_layer = if self.baked_local_lightmap_active() { world.static_sun.local_lights.iter().position(|(source,_)|*source==index) } else { None };
             if !self.static_gpu_light_enabled(world,index,light) {continue;}
-            let is_area=light.emitter_normal.iter().any(|v|v.abs()>1e-6);
             let shadow_only = baked_layer.is_none() && self.inferred_shadow_source_enabled(world,index)
                 && !self.static_runtime_light_enabled(world,index,light);
             // Baked q3map area lamps reach the GPU only as shadow/wet-specular
@@ -347,31 +346,7 @@ impl Renderer {
                     light.color[2],
                     gpu_intensity,
                 ],
-                emitter: [
-                    light.emitter_normal[0],
-                    light.emitter_normal[1],
-                    light.emitter_normal[2],
-                    if is_area {
-                        if light.emitter_two_sided {
-                            2.0
-                        } else {
-                            1.0
-                        }
-                    } else if light.falloff.shader_value() > 0.5 {
-                        // Negative emitter.w is reserved for source-map q3map point
-                        // metadata and remains a non-area light to all existing paths:
-                        // -1 no angle attenuation, -2 normal Lambert, <-2 _anglescale.
-                        if !light.angle_attenuation {
-                            -1.0
-                        } else if light.angle_scale != 0.0 {
-                            -(2.0 + light.angle_scale.abs())
-                        } else {
-                            -2.0
-                        }
-                    } else {
-                        0.0
-                    },
-                ],
+                emitter: super::local_shadows::gpu_light_emitter(light),
                 shape: [
                     -1.0 - world.local_shadows.cache_entries.iter().position(|entry| entry.light_index == Some(index))
                         .map_or(0,|slot| world.local_shadows.moving_face_masks[slot]

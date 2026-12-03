@@ -4,6 +4,11 @@ use crate::app::{App, ElementState, KeyCode, KeyEvent, OverlayMode};
 use std::time::{Duration, Instant};
 
 impl App {
+    fn report_text_input_clipboard_error(&mut self, error: String) {
+        self.console_status = format!("CLIPBOARD ERROR: {error}");
+        self.push_console_line(format!("^1{}", self.console_status));
+    }
+
     /// Inject only native completed Windows Alt+numpad input into the shared
     /// editors. Unlike ordinary Unicode typing/paste, this is already a
     /// TaystJK legacy byte and may deliberately refer to a 0x01..0x1F font
@@ -323,8 +328,7 @@ impl App {
                     Ok(true) => self.rebuild_console_search(true),
                     Ok(false) => {}
                     Err(error) => {
-                        self.console_status = format!("CLIPBOARD ERROR: {error}");
-                        self.push_console_line(format!("^1{}", self.console_status));
+                        self.report_text_input_clipboard_error(error);
                     }
                 }
                 self.publish_ui();
@@ -386,8 +390,7 @@ impl App {
                 KeyCode::KeyC => {
                     if let Some((start, end)) = self.console_input_selection_bounds() {
                         if let Err(error) = crate::clipboard::set_text(&self.console_input[start..end]) {
-                            self.console_status = format!("CLIPBOARD ERROR: {error}");
-                            self.push_console_line(format!("^1{}", self.console_status));
+                            self.report_text_input_clipboard_error(error);
                         }
                     } else {
                         self.copy_console_selection();
@@ -404,8 +407,7 @@ impl App {
                                 self.console_suggest_reset();
                             }
                             Err(error) => {
-                                self.console_status = format!("CLIPBOARD ERROR: {error}");
-                                self.push_console_line(format!("^1{}", self.console_status));
+                                self.report_text_input_clipboard_error(error);
                             }
                         }
                     }
@@ -422,8 +424,7 @@ impl App {
                             }
                         }
                         Err(error) => {
-                            self.console_status = format!("CLIPBOARD ERROR: {error}");
-                            self.push_console_line(format!("^1{}", self.console_status));
+                            self.report_text_input_clipboard_error(error);
                         }
                     }
                     self.publish_ui();
@@ -597,8 +598,7 @@ impl App {
                 KeyCode::KeyC => {
                     if self.chat_input_selected && !self.chat_input.is_empty() {
                         if let Err(error) = crate::clipboard::set_text(&self.chat_input) {
-                            self.console_status = format!("CLIPBOARD ERROR: {error}");
-                            self.push_console_line(format!("^1{}", self.console_status));
+                            self.report_text_input_clipboard_error(error);
                         }
                     }
                     self.publish_ui();
@@ -609,8 +609,7 @@ impl App {
                         match crate::clipboard::set_text(&self.chat_input) {
                             Ok(()) => self.clear_chat_input(),
                             Err(error) => {
-                                self.console_status = format!("CLIPBOARD ERROR: {error}");
-                                self.push_console_line(format!("^1{}", self.console_status));
+                                self.report_text_input_clipboard_error(error);
                             }
                         }
                     }
@@ -623,8 +622,7 @@ impl App {
                             self.insert_chat_text(&value, true);
                         }
                         Err(error) => {
-                            self.console_status = format!("CLIPBOARD ERROR: {error}");
-                            self.push_console_line(format!("^1{}", self.console_status));
+                            self.report_text_input_clipboard_error(error);
                         }
                     }
                     self.publish_ui();

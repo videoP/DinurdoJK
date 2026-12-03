@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::{animation::animation_index, pk3::AssetSearchPath};
+use crate::{animation::animation_index, pk3::AssetSearchPath, com_parser::{ComFileKind, ComParser}};
 
 const SABER_DIRECTORY: &str = "ext_data/sabers/";
 const SABER_EXTENSION: &str = ".sab";
@@ -449,7 +449,7 @@ fn parse_saber_file(
     scales: &mut BTreeMap<String, f32>,
     definitions: &mut BTreeMap<String, SaberDefinition>,
 ) -> Result<(), String> {
-    let mut parser = ComParser::new(bytes);
+    let mut parser = ComParser::new(bytes, ComFileKind::Saber);
     while let Some(name) = parser.token(true)? {
         if name == "{" || name == "}" {
             return Err(format!("unexpected saber token {name:?}"));
@@ -479,369 +479,10 @@ fn parse_saber_file(
             if key == "}" {
                 break;
             }
-            let lower = key.to_ascii_lowercase();
-            match lower.as_str() {
-                "animspeedscale" => {
-                    if let Some(value) = parser.token(false)? {
-                        if let Ok(parsed) = value.parse::<f32>() {
-                            if parsed.is_finite() {
-                                anim_speed_scale = parsed;
-                                definition.anim_speed_scale = parsed;
-                            }
-                        }
-                    }
-                }
-                "movespeedscale" => {
-                    if let Some(value) = parser.token(false)? {
-                        if let Ok(parsed) = value.parse::<f32>() {
-                            if parsed.is_finite() {
-                                definition.move_speed_scale = parsed;
-                            }
-                        }
-                    }
-                }
-                "readyanim" | "drawanim" | "putawayanim" | "tauntanim" | "bowanim" | "meditateanim" | "flourishanim" | "gloatanim" => {
-                    if let Some(value) = parser.token(false)? {
-                        if let Some(index) = animation_index(&value) {
-                            let index = index as i32;
-                            match lower.as_str() {
-                                "readyanim" => definition.ready_anim = index,
-                                "drawanim" => definition.draw_anim = index,
-                                "putawayanim" => definition.putaway_anim = index,
-                                "tauntanim" => definition.taunt_anim = index,
-                                "bowanim" => definition.bow_anim = index,
-                                "meditateanim" => definition.meditate_anim = index,
-                                "flourishanim" => definition.flourish_anim = index,
-                                "gloatanim" => definition.gloat_anim = index,
-                                _ => unreachable!(),
-                            }
-                        }
-                    }
-                }
-                "saberstyle" => {
-                    if let Some(value) = parser.token(false)? {
-                        let style = translate_saber_style(&value);
-                        definition.styles_learned = 1 << style;
-                        definition.styles_forbidden = 0;
-                        for other in (SS_NONE + 1)..SS_NUM_SABER_STYLES {
-                            if other != style {
-                                definition.styles_forbidden |= 1 << other;
-                            }
-                        }
-                    }
-                }
-                "saberstylelearned" => {
-                    if let Some(value) = parser.token(false)? {
-                        definition.styles_learned |= 1 << translate_saber_style(&value);
-                    }
-                }
-                "saberstyleforbidden" => {
-                    if let Some(value) = parser.token(false)? {
-                        definition.styles_forbidden |= 1 << translate_saber_style(&value);
-                    }
-                }
-                "singlebladestyle" => {
-                    if let Some(value) = parser.token(false)? {
-                        definition.single_blade_style = translate_saber_style(&value);
-                    }
-                }
-                "nomanualdeactivate" | "nomanualdeactivate2" => {
-                    if let Some(value) = parser.token(false)? {
-                        let enabled = matches!(value.parse::<i32>(), Ok(value) if value != 0);
-                        if lower == "nomanualdeactivate2" {
-                            definition.no_manual_deactivate2 = enabled;
-                        } else {
-                            definition.no_manual_deactivate = enabled;
-                        }
-                    }
-                }
-                "lockable" | "throwable" | "disarmable" | "blocking" => {
-                    if let Some(value) = parser.token(false)? {
-                        if value.parse::<i32>().ok() == Some(0) {
-                            definition.saber_flags |= match lower.as_str() {
-                                "lockable" => SFL_NOT_LOCKABLE,
-                                "throwable" => SFL_NOT_THROWABLE,
-                                "disarmable" => SFL_NOT_DISARMABLE,
-                                "blocking" => SFL_NOT_ACTIVE_BLOCKING,
-                                _ => unreachable!(),
-                            };
-                        }
-                    }
-                }
-                "twohanded" | "singlebladethrowable" | "bounceonwalls" | "bolttowrist"
-                | "norollstab" | "nopullattack" | "nobackattack" | "nostabdown"
-                | "nowallruns" | "nowallflips" | "nowallgrab" | "norolls"
-                | "noflips" | "nocartwheels" | "nokicks" | "nomirrorattacks" => {
-                    if let Some(value) = parser.token(false)? {
-                        if matches!(value.parse::<i32>(), Ok(value) if value != 0) {
-                            definition.saber_flags |= match lower.as_str() {
-                                "twohanded" => SFL_TWO_HANDED,
-                                "singlebladethrowable" => SFL_SINGLE_BLADE_THROWABLE,
-                                "bounceonwalls" => SFL_BOUNCE_ON_WALLS,
-                                "bolttowrist" => SFL_BOLT_TO_WRIST,
-                                "norollstab" => SFL_NO_ROLL_STAB,
-                                "nopullattack" => SFL_NO_PULL_ATTACK,
-                                "nobackattack" => SFL_NO_BACK_ATTACK,
-                                "nostabdown" => SFL_NO_STABDOWN,
-                                "nowallruns" => SFL_NO_WALL_RUNS,
-                                "nowallflips" => SFL_NO_WALL_FLIPS,
-                                "nowallgrab" => SFL_NO_WALL_GRAB,
-                                "norolls" => SFL_NO_ROLLS,
-                                "noflips" => SFL_NO_FLIPS,
-                                "nocartwheels" => SFL_NO_CARTWHEELS,
-                                "nokicks" => SFL_NO_KICKS,
-                                "nomirrorattacks" => SFL_NO_MIRROR_ATTACKS,
-                                _ => unreachable!(),
-                            };
-                        }
-                    }
-                }
-                "name" => {
-                    if let Some(value) = parser.token(false)? {
-                        if !value.is_empty() {
-                            definition.proper_name = value;
-                        }
-                    }
-                }
-                "sabertype" => {
-                    if let Some(value) = parser.token(false)? {
-                        if !value.is_empty() {
-                            definition.saber_type = value;
-                        }
-                    }
-                }
-                "sabermodel" => {
-                    if let Some(value) = parser.token(false)? {
-                        if !value.is_empty() {
-                            definition.model = value.replace('\\', "/");
-                        }
-                    }
-                }
-                "customskin" => {
-                    if let Some(value) = parser.token(false)? {
-                        if !value.is_empty() {
-                            definition.custom_skin = Some(value.replace('\\', "/"));
-                        }
-                    }
-                }
-                "numblades" => {
-                    if let Some(value) = parser.token(false)? {
-                        if let Ok(parsed) = value.parse::<i32>() {
-                            definition.num_blades = parsed.clamp(1, MAX_SABER_BLADES as i32) as usize;
-                        }
-                    }
-                }
-                "bladestyle2start" => {
-                    if let Some(value) = parser.token(false)? {
-                        if let Ok(parsed) = value.parse::<i32>() {
-                            definition.blade_style2_start = parsed.max(0) as usize;
-                        }
-                    }
-                }
-                "trailstyle" => {
-                    if let Some(value) = parser.token(false)? {
-                        if let Ok(parsed) = value.parse::<i32>() {
-                            definition.trail_style = parsed.max(0);
-                        }
-                    }
-                }
-                "trailstyle2" => {
-                    if let Some(value) = parser.token(false)? {
-                        if let Ok(parsed) = value.parse::<i32>() {
-                            definition.trail_style2 = parsed.max(0);
-                        }
-                    }
-                }
-                "nowallmarks" | "nowallmarks2" => {
-                    if let Some(value) = parser.token(false)? {
-                        let enabled = matches!(value.parse::<i32>(), Ok(value) if value != 0);
-                        if lower == "nowallmarks2" {
-                            definition.no_wall_marks2 = enabled;
-                        } else {
-                            definition.no_wall_marks = enabled;
-                        }
-                    }
-                }
-                "nodlight" | "nodlight2" | "noblade" | "noblade2" => {
-                    if let Some(value) = parser.token(false)? {
-                        // TaystJK Saber_ParseNoBlade/NoDLight set flag bits
-                        // on nonzero; subsequent zeroes do NOT clear them.
-                        if matches!(value.parse::<i32>(), Ok(value) if value != 0) {
-                            match lower.as_str() {
-                                "nodlight" => definition.no_dlight = true,
-                                "nodlight2" => definition.no_dlight2 = true,
-                                "noblade" => definition.no_blade = true,
-                                "noblade2" => definition.no_blade2 = true,
-                                _ => unreachable!(),
-                            }
-                        }
-                    }
-                }
-                "soundon" | "soundoff" => {
-                    if let Some(value) = parser.token(false)? {
-                        if !value.is_empty() {
-                            let value = value.replace('\\', "/");
-                            if lower == "soundon" {
-                                definition.sound_on = value;
-                            } else {
-                                definition.sound_off = value;
-                            }
-                        }
-                    }
-                }
-                "soundloop" => {
-                    if let Some(value) = parser.token(false)? {
-                        if !value.is_empty() {
-                            definition.sound_loop = value.replace('\\', "/");
-                        }
-                    }
-                }
-                _ if lower.starts_with("swingsound") => {
-                    if let Ok(index) = lower["swingsound".len()..].parse::<usize>() {
-                        if (1..=3).contains(&index) {
-                            if let Some(value) = parser.token(false)? {
-                                if !value.is_empty() && !value.eq_ignore_ascii_case("none") {
-                                    definition.swing_sounds[index - 1] = Some(value.replace('\\', "/"));
-                                }
-                            }
-                            continue;
-                        }
-                    }
-                    parser.skip_rest_of_line();
-                }
-                _ if lower.starts_with("hitsound") => {
-                    if let Ok(index) = lower["hitsound".len()..].parse::<usize>() {
-                        if (1..=3).contains(&index) {
-                            definition.hit_sounds[index - 1] = parse_optional_qpath(&mut parser)?;
-                            continue;
-                        }
-                    }
-                    parser.skip_rest_of_line();
-                }
-                _ if lower.starts_with("hit2sound") => {
-                    if let Ok(index) = lower["hit2sound".len()..].parse::<usize>() {
-                        if (1..=3).contains(&index) {
-                            definition.hit2_sounds[index - 1] = parse_optional_qpath(&mut parser)?;
-                            continue;
-                        }
-                    }
-                    parser.skip_rest_of_line();
-                }
-                _ if lower.starts_with("blocksound") => {
-                    if let Ok(index) = lower["blocksound".len()..].parse::<usize>() {
-                        if (1..=3).contains(&index) {
-                            definition.block_sounds[index - 1] = parse_optional_qpath(&mut parser)?;
-                            continue;
-                        }
-                    }
-                    parser.skip_rest_of_line();
-                }
-                _ if lower.starts_with("block2sound") => {
-                    if let Ok(index) = lower["block2sound".len()..].parse::<usize>() {
-                        if (1..=3).contains(&index) {
-                            definition.block2_sounds[index - 1] = parse_optional_qpath(&mut parser)?;
-                            continue;
-                        }
-                    }
-                    parser.skip_rest_of_line();
-                }
-                "bladeeffect" => definition.blade_effect = parse_optional_qpath(&mut parser)?,
-                "bladeeffect2" => definition.blade_effect2 = parse_optional_qpath(&mut parser)?,
-                "blockeffect" => definition.block_effect = parse_optional_qpath(&mut parser)?,
-                "blockeffect2" => definition.block_effect2 = parse_optional_qpath(&mut parser)?,
-                "hitpersoneffect" => definition.hit_person_effect = parse_optional_qpath(&mut parser)?,
-                "hitpersoneffect2" => definition.hit_person_effect2 = parse_optional_qpath(&mut parser)?,
-                "g2marksshader" => definition.g2_marks_shader = parse_optional_qpath(&mut parser)?,
-                "g2marksshader2" => definition.g2_marks_shader2 = parse_optional_qpath(&mut parser)?,
-                "hitothereffect" => definition.hit_other_effect = parse_optional_qpath(&mut parser)?,
-                "hitothereffect2" => definition.hit_other_effect2 = parse_optional_qpath(&mut parser)?,
-                "noclashflare" | "noclashflare2" => {
-                    if let Some(value) = parser.token(false)? {
-                        if let Ok(value) = value.parse::<i32>() {
-                            if lower == "noclashflare2" {
-                                definition.no_clash_flare2 = value != 0;
-                            } else {
-                                definition.no_clash_flare = value != 0;
-                            }
-                        }
-                    }
-                }
-                "notinmp" => {
-                    if let Some(value) = parser.token(false)? {
-                        if let Ok(parsed) = value.parse::<i32>() {
-                            definition.not_in_mp = parsed != 0;
-                        }
-                    }
-                }
-                "returndamage" => {
-                    if let Some(value) = parser.token(false)? {
-                        if let Ok(parsed) = value.parse::<i32>() {
-                            // OpenJK sets this flag when nonzero; zero does not clear it.
-                            definition.return_damage |= parsed != 0;
-                            if parsed != 0 {
-                                definition.saber_flags |= SFL_RETURN_DAMAGE;
-                            }
-                        }
-                    }
-                }
-                "saberlength" => {
-                    if let Some(length) = parser.token(false)?
-                        .and_then(|value| value.parse::<f32>().ok())
-                        .filter(|value| value.is_finite()) {
-                        lengths.fill(length.max(4.0));
-                    }
-                }
-                "saberradius" => {
-                    if let Some(radius) = parser.token(false)?
-                        .and_then(|value| value.parse::<f32>().ok())
-                        .filter(|value| value.is_finite()) {
-                        radii.fill(radius.max(0.25));
-                    }
-                }
-                "sabercolor" => {
-                    if let Some(value) = parser.token(false)? {
-                        colors = [translate_saber_color(&value); MAX_SABER_BLADES];
-                    }
-                }
-                _ if lower.starts_with("sabercolor") => {
-                    if let Ok(index) = lower["sabercolor".len()..].parse::<usize>() {
-                        if (2..=MAX_SABER_BLADES).contains(&index) {
-                            if let Some(value) = parser.token(false)? {
-                                colors[index - 1] = translate_saber_color(&value);
-                            }
-                            continue;
-                        }
-                    }
-                    parser.skip_rest_of_line();
-                }
-                _ if lower.starts_with("saberlength") => {
-                    if let Ok(index) = lower["saberlength".len()..].parse::<usize>() {
-                        if (1..=MAX_SABER_BLADES).contains(&index) {
-                            if let Some(length) = parser.token(false)?
-                                .and_then(|value| value.parse::<f32>().ok())
-                                .filter(|value| value.is_finite()) {
-                                lengths[index - 1] = length.max(4.0);
-                            }
-                            continue;
-                        }
-                    }
-                    parser.skip_rest_of_line();
-                }
-                _ if lower.starts_with("saberradius") => {
-                    if let Ok(index) = lower["saberradius".len()..].parse::<usize>() {
-                        if (1..=MAX_SABER_BLADES).contains(&index) {
-                            if let Some(radius) = parser.token(false)?
-                                .and_then(|value| value.parse::<f32>().ok())
-                                .filter(|value| value.is_finite()) {
-                                radii[index - 1] = radius.max(0.25);
-                            }
-                            continue;
-                        }
-                    }
-                    parser.skip_rest_of_line();
-                }
-                _ => parser.skip_rest_of_line(),
-            }
+            parse_saber_field(
+                &mut parser, key, &mut definition, &mut anim_speed_scale,
+                &mut lengths, &mut radii, &mut colors,
+            )?;
         }
 
         definition.blades = (0..definition.num_blades)
@@ -860,6 +501,382 @@ fn parse_saber_file(
     Ok(())
 }
 
+/// Parse one field in authored order; a valid indexed key consumes only its value.
+fn parse_saber_field(
+    parser: &mut ComParser<'_>,
+    key: String,
+    definition: &mut SaberDefinition,
+    anim_speed_scale: &mut f32,
+    lengths: &mut [f32; MAX_SABER_BLADES],
+    radii: &mut [f32; MAX_SABER_BLADES],
+    colors: &mut [i32; MAX_SABER_BLADES],
+) -> Result<(), String> {
+    let lower = key.to_ascii_lowercase();
+    match lower.as_str() {
+        "animspeedscale" => {
+            if let Some(value) = parser.token(false)? {
+                if let Ok(parsed) = value.parse::<f32>() {
+                    if parsed.is_finite() {
+                        *anim_speed_scale = parsed;
+                        definition.anim_speed_scale = parsed;
+                    }
+                }
+            }
+        }
+        "movespeedscale" => {
+            if let Some(value) = parser.token(false)? {
+                if let Ok(parsed) = value.parse::<f32>() {
+                    if parsed.is_finite() {
+                        definition.move_speed_scale = parsed;
+                    }
+                }
+            }
+        }
+        "readyanim" | "drawanim" | "putawayanim" | "tauntanim" | "bowanim" | "meditateanim" | "flourishanim" | "gloatanim" => {
+            if let Some(value) = parser.token(false)? {
+                if let Some(index) = animation_index(&value) {
+                    let index = index as i32;
+                    match lower.as_str() {
+                        "readyanim" => definition.ready_anim = index,
+                        "drawanim" => definition.draw_anim = index,
+                        "putawayanim" => definition.putaway_anim = index,
+                        "tauntanim" => definition.taunt_anim = index,
+                        "bowanim" => definition.bow_anim = index,
+                        "meditateanim" => definition.meditate_anim = index,
+                        "flourishanim" => definition.flourish_anim = index,
+                        "gloatanim" => definition.gloat_anim = index,
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+        "saberstyle" => {
+            if let Some(value) = parser.token(false)? {
+                let style = translate_saber_style(&value);
+                definition.styles_learned = 1 << style;
+                definition.styles_forbidden = 0;
+                for other in (SS_NONE + 1)..SS_NUM_SABER_STYLES {
+                    if other != style {
+                        definition.styles_forbidden |= 1 << other;
+                    }
+                }
+            }
+        }
+        "saberstylelearned" => {
+            if let Some(value) = parser.token(false)? {
+                definition.styles_learned |= 1 << translate_saber_style(&value);
+            }
+        }
+        "saberstyleforbidden" => {
+            if let Some(value) = parser.token(false)? {
+                definition.styles_forbidden |= 1 << translate_saber_style(&value);
+            }
+        }
+        "singlebladestyle" => {
+            if let Some(value) = parser.token(false)? {
+                definition.single_blade_style = translate_saber_style(&value);
+            }
+        }
+        "nomanualdeactivate" | "nomanualdeactivate2" => {
+            if let Some(value) = parser.token(false)? {
+                let enabled = matches!(value.parse::<i32>(), Ok(value) if value != 0);
+                if lower == "nomanualdeactivate2" {
+                    definition.no_manual_deactivate2 = enabled;
+                } else {
+                    definition.no_manual_deactivate = enabled;
+                }
+            }
+        }
+        "lockable" | "throwable" | "disarmable" | "blocking" => {
+            if let Some(value) = parser.token(false)? {
+                if value.parse::<i32>().ok() == Some(0) {
+                    definition.saber_flags |= match lower.as_str() {
+                        "lockable" => SFL_NOT_LOCKABLE,
+                        "throwable" => SFL_NOT_THROWABLE,
+                        "disarmable" => SFL_NOT_DISARMABLE,
+                        "blocking" => SFL_NOT_ACTIVE_BLOCKING,
+                        _ => unreachable!(),
+                    };
+                }
+            }
+        }
+        "twohanded" | "singlebladethrowable" | "bounceonwalls" | "bolttowrist"
+        | "norollstab" | "nopullattack" | "nobackattack" | "nostabdown"
+        | "nowallruns" | "nowallflips" | "nowallgrab" | "norolls"
+        | "noflips" | "nocartwheels" | "nokicks" | "nomirrorattacks" => {
+            if let Some(value) = parser.token(false)? {
+                if matches!(value.parse::<i32>(), Ok(value) if value != 0) {
+                    definition.saber_flags |= match lower.as_str() {
+                        "twohanded" => SFL_TWO_HANDED,
+                        "singlebladethrowable" => SFL_SINGLE_BLADE_THROWABLE,
+                        "bounceonwalls" => SFL_BOUNCE_ON_WALLS,
+                        "bolttowrist" => SFL_BOLT_TO_WRIST,
+                        "norollstab" => SFL_NO_ROLL_STAB,
+                        "nopullattack" => SFL_NO_PULL_ATTACK,
+                        "nobackattack" => SFL_NO_BACK_ATTACK,
+                        "nostabdown" => SFL_NO_STABDOWN,
+                        "nowallruns" => SFL_NO_WALL_RUNS,
+                        "nowallflips" => SFL_NO_WALL_FLIPS,
+                        "nowallgrab" => SFL_NO_WALL_GRAB,
+                        "norolls" => SFL_NO_ROLLS,
+                        "noflips" => SFL_NO_FLIPS,
+                        "nocartwheels" => SFL_NO_CARTWHEELS,
+                        "nokicks" => SFL_NO_KICKS,
+                        "nomirrorattacks" => SFL_NO_MIRROR_ATTACKS,
+                        _ => unreachable!(),
+                    };
+                }
+            }
+        }
+        "name" => {
+            if let Some(value) = parser.token(false)? {
+                if !value.is_empty() {
+                    definition.proper_name = value;
+                }
+            }
+        }
+        "sabertype" => {
+            if let Some(value) = parser.token(false)? {
+                if !value.is_empty() {
+                    definition.saber_type = value;
+                }
+            }
+        }
+        "sabermodel" => {
+            if let Some(value) = parser.token(false)? {
+                if !value.is_empty() {
+                    definition.model = value.replace('\\', "/");
+                }
+            }
+        }
+        "customskin" => {
+            if let Some(value) = parser.token(false)? {
+                if !value.is_empty() {
+                    definition.custom_skin = Some(value.replace('\\', "/"));
+                }
+            }
+        }
+        "numblades" => {
+            if let Some(value) = parser.token(false)? {
+                if let Ok(parsed) = value.parse::<i32>() {
+                    definition.num_blades = parsed.clamp(1, MAX_SABER_BLADES as i32) as usize;
+                }
+            }
+        }
+        "bladestyle2start" => {
+            if let Some(value) = parser.token(false)? {
+                if let Ok(parsed) = value.parse::<i32>() {
+                    definition.blade_style2_start = parsed.max(0) as usize;
+                }
+            }
+        }
+        "trailstyle" => {
+            if let Some(value) = parser.token(false)? {
+                if let Ok(parsed) = value.parse::<i32>() {
+                    definition.trail_style = parsed.max(0);
+                }
+            }
+        }
+        "trailstyle2" => {
+            if let Some(value) = parser.token(false)? {
+                if let Ok(parsed) = value.parse::<i32>() {
+                    definition.trail_style2 = parsed.max(0);
+                }
+            }
+        }
+        "nowallmarks" | "nowallmarks2" => {
+            if let Some(value) = parser.token(false)? {
+                let enabled = matches!(value.parse::<i32>(), Ok(value) if value != 0);
+                if lower == "nowallmarks2" {
+                    definition.no_wall_marks2 = enabled;
+                } else {
+                    definition.no_wall_marks = enabled;
+                }
+            }
+        }
+        "nodlight" | "nodlight2" | "noblade" | "noblade2" => {
+            if let Some(value) = parser.token(false)? {
+                // TaystJK Saber_ParseNoBlade/NoDLight set flag bits
+                // on nonzero; subsequent zeroes do NOT clear them.
+                if matches!(value.parse::<i32>(), Ok(value) if value != 0) {
+                    match lower.as_str() {
+                        "nodlight" => definition.no_dlight = true,
+                        "nodlight2" => definition.no_dlight2 = true,
+                        "noblade" => definition.no_blade = true,
+                        "noblade2" => definition.no_blade2 = true,
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+        "soundon" | "soundoff" => {
+            if let Some(value) = parser.token(false)? {
+                if !value.is_empty() {
+                    let value = value.replace('\\', "/");
+                    if lower == "soundon" {
+                        definition.sound_on = value;
+                    } else {
+                        definition.sound_off = value;
+                    }
+                }
+            }
+        }
+        "soundloop" => {
+            if let Some(value) = parser.token(false)? {
+                if !value.is_empty() {
+                    definition.sound_loop = value.replace('\\', "/");
+                }
+            }
+        }
+        _ if lower.starts_with("swingsound") => {
+            if let Ok(index) = lower["swingsound".len()..].parse::<usize>() {
+                if (1..=3).contains(&index) {
+                    if let Some(value) = parser.token(false)? {
+                        if !value.is_empty() && !value.eq_ignore_ascii_case("none") {
+                            definition.swing_sounds[index - 1] = Some(value.replace('\\', "/"));
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+            parser.skip_rest_of_line();
+        }
+        _ if lower.starts_with("hitsound") => {
+            if let Ok(index) = lower["hitsound".len()..].parse::<usize>() {
+                if (1..=3).contains(&index) {
+                    definition.hit_sounds[index - 1] = parse_optional_qpath(parser)?;
+                    return Ok(());
+                }
+            }
+            parser.skip_rest_of_line();
+        }
+        _ if lower.starts_with("hit2sound") => {
+            if let Ok(index) = lower["hit2sound".len()..].parse::<usize>() {
+                if (1..=3).contains(&index) {
+                    definition.hit2_sounds[index - 1] = parse_optional_qpath(parser)?;
+                    return Ok(());
+                }
+            }
+            parser.skip_rest_of_line();
+        }
+        _ if lower.starts_with("blocksound") => {
+            if let Ok(index) = lower["blocksound".len()..].parse::<usize>() {
+                if (1..=3).contains(&index) {
+                    definition.block_sounds[index - 1] = parse_optional_qpath(parser)?;
+                    return Ok(());
+                }
+            }
+            parser.skip_rest_of_line();
+        }
+        _ if lower.starts_with("block2sound") => {
+            if let Ok(index) = lower["block2sound".len()..].parse::<usize>() {
+                if (1..=3).contains(&index) {
+                    definition.block2_sounds[index - 1] = parse_optional_qpath(parser)?;
+                    return Ok(());
+                }
+            }
+            parser.skip_rest_of_line();
+        }
+        "bladeeffect" => definition.blade_effect = parse_optional_qpath(parser)?,
+        "bladeeffect2" => definition.blade_effect2 = parse_optional_qpath(parser)?,
+        "blockeffect" => definition.block_effect = parse_optional_qpath(parser)?,
+        "blockeffect2" => definition.block_effect2 = parse_optional_qpath(parser)?,
+        "hitpersoneffect" => definition.hit_person_effect = parse_optional_qpath(parser)?,
+        "hitpersoneffect2" => definition.hit_person_effect2 = parse_optional_qpath(parser)?,
+        "g2marksshader" => definition.g2_marks_shader = parse_optional_qpath(parser)?,
+        "g2marksshader2" => definition.g2_marks_shader2 = parse_optional_qpath(parser)?,
+        "hitothereffect" => definition.hit_other_effect = parse_optional_qpath(parser)?,
+        "hitothereffect2" => definition.hit_other_effect2 = parse_optional_qpath(parser)?,
+        "noclashflare" | "noclashflare2" => {
+            if let Some(value) = parser.token(false)? {
+                if let Ok(value) = value.parse::<i32>() {
+                    if lower == "noclashflare2" {
+                        definition.no_clash_flare2 = value != 0;
+                    } else {
+                        definition.no_clash_flare = value != 0;
+                    }
+                }
+            }
+        }
+        "notinmp" => {
+            if let Some(value) = parser.token(false)? {
+                if let Ok(parsed) = value.parse::<i32>() {
+                    definition.not_in_mp = parsed != 0;
+                }
+            }
+        }
+        "returndamage" => {
+            if let Some(value) = parser.token(false)? {
+                if let Ok(parsed) = value.parse::<i32>() {
+                    // OpenJK sets this flag when nonzero; zero does not clear it.
+                    definition.return_damage |= parsed != 0;
+                    if parsed != 0 {
+                        definition.saber_flags |= SFL_RETURN_DAMAGE;
+                    }
+                }
+            }
+        }
+        "saberlength" => {
+            if let Some(length) = parser.token(false)?
+                .and_then(|value| value.parse::<f32>().ok())
+                .filter(|value| value.is_finite()) {
+                lengths.fill(length.max(4.0));
+            }
+        }
+        "saberradius" => {
+            if let Some(radius) = parser.token(false)?
+                .and_then(|value| value.parse::<f32>().ok())
+                .filter(|value| value.is_finite()) {
+                radii.fill(radius.max(0.25));
+            }
+        }
+        "sabercolor" => {
+            if let Some(value) = parser.token(false)? {
+                *colors = [translate_saber_color(&value); MAX_SABER_BLADES];
+            }
+        }
+        _ if lower.starts_with("sabercolor") => {
+            if let Ok(index) = lower["sabercolor".len()..].parse::<usize>() {
+                if (2..=MAX_SABER_BLADES).contains(&index) {
+                    if let Some(value) = parser.token(false)? {
+                        colors[index - 1] = translate_saber_color(&value);
+                    }
+                    return Ok(());
+                }
+            }
+            parser.skip_rest_of_line();
+        }
+        _ if lower.starts_with("saberlength") => {
+            if let Ok(index) = lower["saberlength".len()..].parse::<usize>() {
+                if (1..=MAX_SABER_BLADES).contains(&index) {
+                    if let Some(length) = parser.token(false)?
+                        .and_then(|value| value.parse::<f32>().ok())
+                        .filter(|value| value.is_finite()) {
+                        lengths[index - 1] = length.max(4.0);
+                    }
+                    return Ok(());
+                }
+            }
+            parser.skip_rest_of_line();
+        }
+        _ if lower.starts_with("saberradius") => {
+            if let Ok(index) = lower["saberradius".len()..].parse::<usize>() {
+                if (1..=MAX_SABER_BLADES).contains(&index) {
+                    if let Some(radius) = parser.token(false)?
+                        .and_then(|value| value.parse::<f32>().ok())
+                        .filter(|value| value.is_finite()) {
+                        radii[index - 1] = radius.max(0.25);
+                    }
+                    return Ok(());
+                }
+            }
+            parser.skip_rest_of_line();
+        }
+        _ => parser.skip_rest_of_line(),
+    }
+    Ok(())
+}
+
 fn parse_optional_qpath(parser: &mut ComParser<'_>) -> Result<Option<String>, String> {
     Ok(parser.token(false)?.and_then(|value| {
         if value.is_empty() || value.eq_ignore_ascii_case("none") {
@@ -868,114 +885,6 @@ fn parse_optional_qpath(parser: &mut ComParser<'_>) -> Result<Option<String>, St
             Some(value.replace('\\', "/"))
         }
     }))
-}
-
-/// Small safe equivalent of the COM_ParseExt behavior needed by `.sab` files.
-struct ComParser<'a> {
-    data: &'a [u8],
-    cursor: usize,
-}
-
-impl<'a> ComParser<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, cursor: 0 }
-    }
-
-    fn token(&mut self, allow_line_breaks: bool) -> Result<Option<String>, String> {
-        loop {
-            let mut crossed_line = false;
-            while self.cursor < self.data.len() && self.data[self.cursor] <= b' ' {
-                if self.data[self.cursor] == b'\n' {
-                    crossed_line = true;
-                }
-                self.cursor += 1;
-            }
-            if crossed_line && !allow_line_breaks {
-                return Ok(None);
-            }
-            if self.cursor >= self.data.len() || self.data[self.cursor] == 0 {
-                return Ok(None);
-            }
-
-            if self.starts_with(b"//") {
-                self.skip_rest_of_line();
-                if !allow_line_breaks {
-                    return Ok(None);
-                }
-                continue;
-            }
-            if self.starts_with(b"/*") {
-                self.cursor += 2;
-                while self.cursor + 1 < self.data.len() && !self.starts_with(b"*/") {
-                    self.cursor += 1;
-                }
-                if self.cursor + 1 >= self.data.len() {
-                    return Err("unterminated block comment in saber file".to_owned());
-                }
-                self.cursor += 2;
-                continue;
-            }
-            break;
-        }
-
-        if self.data[self.cursor] == b'"' {
-            self.cursor += 1;
-            let start = self.cursor;
-            while self.cursor < self.data.len()
-                && self.data[self.cursor] != b'"'
-                && self.data[self.cursor] != 0
-            {
-                self.cursor += 1;
-            }
-            if self.cursor >= self.data.len() || self.data[self.cursor] != b'"' {
-                return Err("unterminated quoted string in saber file".to_owned());
-            }
-            let token = ascii_token(&self.data[start..self.cursor])?;
-            self.cursor += 1;
-            return Ok(Some(token));
-        }
-
-        if matches!(self.data[self.cursor], b'{' | b'}') {
-            let token = (self.data[self.cursor] as char).to_string();
-            self.cursor += 1;
-            return Ok(Some(token));
-        }
-
-        let start = self.cursor;
-        while self.cursor < self.data.len()
-            && self.data[self.cursor] > b' '
-            && !matches!(self.data[self.cursor], b'{' | b'}')
-        {
-            if self.starts_with(b"//") || self.starts_with(b"/*") {
-                break;
-            }
-            self.cursor += 1;
-        }
-        if self.cursor == start {
-            return Err("empty saber token".to_owned());
-        }
-        Ok(Some(ascii_token(&self.data[start..self.cursor])?))
-    }
-
-    fn skip_rest_of_line(&mut self) {
-        while self.cursor < self.data.len()
-            && self.data[self.cursor] != b'\n'
-            && self.data[self.cursor] != 0
-        {
-            self.cursor += 1;
-        }
-    }
-
-    fn starts_with(&self, needle: &[u8]) -> bool {
-        self.data.get(self.cursor..self.cursor + needle.len()) == Some(needle)
-    }
-}
-
-fn ascii_token(bytes: &[u8]) -> Result<String, String> {
-    if !bytes.is_ascii() {
-        return Err("saber token is not ASCII".to_owned());
-    }
-    Ok(String::from_utf8(bytes.to_vec()).expect("ASCII is UTF-8"))
 }
 
 #[cfg(test)]

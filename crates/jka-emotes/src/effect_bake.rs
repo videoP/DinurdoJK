@@ -33,7 +33,7 @@ pub fn ue_rotator(v: &Value) -> Quat {
         * Quat::from_rotation_y(-pitch.to_radians())
         * Quat::from_rotation_x(-roll.to_radians())
 }
-fn ue_vec(v: &Value, default: Vec3) -> Vec3 {
+pub(crate) fn ue_vec(v: &Value, default: Vec3) -> Vec3 {
     if v.is_null() {
         default
     } else if let Some(n) = v.as_f64() {
@@ -45,6 +45,28 @@ fn ue_vec(v: &Value, default: Vec3) -> Vec3 {
             v["Z"].as_f64().unwrap_or(default.z as f64) as f32,
         )
     }
+}
+
+fn socket_transforms(
+    names: &[String],
+    sockets: &HashMap<String, Value>,
+) -> HashMap<String, (usize, Transform)> {
+    let mut map = HashMap::new();
+    for (name, def) in sockets {
+        let Some(bone_name) = def["BoneName"].as_str() else {
+            continue;
+        };
+        let Some(bone) = names.iter().position(|n| n.eq_ignore_ascii_case(bone_name)) else {
+            continue;
+        };
+        let rel = Transform {
+            translation: ue_vec(&def["RelativeLocation"], Vec3::ZERO),
+            rotation: ue_rotator(&def["RelativeRotation"]),
+            scale: ue_vec(&def["RelativeScale"], Vec3::ONE),
+        };
+        map.insert(name.to_lowercase(), (bone, rel));
+    }
+    map
 }
 
 /// Composed source animation as a Niagara skeletal environment (Unreal space).
@@ -80,21 +102,7 @@ impl PsaEnvironment {
             .map(|(p, q)| (reflect_point(p), reflect_quat(q)))
             .collect();
         let names = psa.bones.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
-        let mut map = HashMap::new();
-        for (name, def) in sockets {
-            let Some(bone_name) = def["BoneName"].as_str() else {
-                continue;
-            };
-            let Some(bone) = names.iter().position(|n| n.eq_ignore_ascii_case(bone_name)) else {
-                continue;
-            };
-            let rel = Transform {
-                translation: ue_vec(&def["RelativeLocation"], Vec3::ZERO),
-                rotation: ue_rotator(&def["RelativeRotation"]),
-                scale: ue_vec(&def["RelativeScale"], Vec3::ONE),
-            };
-            map.insert(name.to_lowercase(), (bone, rel));
-        }
+        let map = socket_transforms(&names, sockets);
         Self {
             names,
             world,
@@ -111,21 +119,7 @@ impl PsaEnvironment {
         world: Vec<(Vec3, Quat)>,
         sockets: &HashMap<String, Value>,
     ) -> Self {
-        let mut map = HashMap::new();
-        for (name, def) in sockets {
-            let Some(bone_name) = def["BoneName"].as_str() else {
-                continue;
-            };
-            let Some(bone) = names.iter().position(|n| n.eq_ignore_ascii_case(bone_name)) else {
-                continue;
-            };
-            let rel = Transform {
-                translation: ue_vec(&def["RelativeLocation"], Vec3::ZERO),
-                rotation: ue_rotator(&def["RelativeRotation"]),
-                scale: ue_vec(&def["RelativeScale"], Vec3::ONE),
-            };
-            map.insert(name.to_lowercase(), (bone, rel));
-        }
+        let map = socket_transforms(&names, sockets);
         Self {
             bones: names.len(),
             names,
@@ -290,6 +284,18 @@ impl SystemCache {
     }
 }
 
+pub(crate) fn asset_lookup(assets: &[Value]) -> HashMap<String, String> {
+    assets
+        .iter()
+        .filter_map(|r| {
+            Some((
+                r["asset"].as_str()?.to_lowercase(),
+                r["id"].as_str()?.to_owned(),
+            ))
+        })
+        .collect()
+}
+
 /// A native asset import (`<pk3>.report.json`), the export it came from and
 /// the material/model tables effect bakes convert renderers with. Shared by
 /// emote presentation and character idle-effect bakes.
@@ -313,17 +319,11 @@ impl NativeContext {
                 .ok_or("native assets have no source directory")?,
         );
         let export_report = load(&export_dir.join("report.json"))?;
-        let export_lookup = export_report["assets"]
-            .as_array()
-            .ok_or("export report has no assets")?
-            .iter()
-            .filter_map(|r| {
-                Some((
-                    r["asset"].as_str()?.to_lowercase(),
-                    r["id"].as_str()?.to_owned(),
-                ))
-            })
-            .collect();
+        let export_lookup = asset_lookup(
+            export_report["assets"]
+                .as_array()
+                .ok_or("export report has no assets")?,
+        );
         let materials_index = load(&export_dir.join("materials.json"))?;
         let materials = materials_index.as_object().cloned().unwrap_or_default();
         let material_lookup = materials

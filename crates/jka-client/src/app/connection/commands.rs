@@ -33,16 +33,62 @@ impl App {
     /// The source for local geometric deformation cvars is VideoSettings.
     /// They are presentation choices; do not change gameplay collision bounds.
     pub(in crate::app) fn current_profile_tuning(&self) -> crate::cgame::jiggle::JiggleRemeshTuning {
+        Self::profile_remesh_tuning(&self.video)
+    }
+
+    fn profile_remesh_tuning(video: &crate::ui::VideoSettings) -> crate::cgame::jiggle::JiggleRemeshTuning {
         crate::cgame::jiggle::JiggleRemeshTuning {
-            body_shape: self.video.body_shape_params(),
-            body_details: self.video.body_details,
-            breast_size: self.video.jiggle_breast_size,
-            glute_size: self.video.jiggle_glute_size,
-            breast_bottom_z: self.video.jiggle_breast_remesh_bottom_z,
-            breast_top_z: self.video.jiggle_breast_remesh_top_z,
-            glute_bottom_z: self.video.jiggle_glute_remesh_bottom_z,
-            glute_top_z: self.video.jiggle_glute_remesh_top_z,
+            body_shape: video.body_shape_params(),
+            body_details: video.body_details,
+            breast_size: video.jiggle_breast_size,
+            glute_size: video.jiggle_glute_size,
+            breast_bottom_z: video.jiggle_breast_remesh_bottom_z,
+            breast_top_z: video.jiggle_breast_remesh_top_z,
+            glute_bottom_z: video.jiggle_glute_remesh_bottom_z,
+            glute_top_z: video.jiggle_glute_remesh_top_z,
         }
+    }
+
+    /// Demo and isolated profile/Studio presenters share settings, not clocks or state.
+    pub(in crate::app) fn apply_video_jiggle_config(
+        video: &crate::ui::VideoSettings,
+        presenter: &mut crate::cgame::player_presenter::PlayerPresenter,
+    ) {
+        presenter.set_jiggle_config(
+            video.client_physics && video.jiggle_physics != 0,
+            video.jiggle_physics,
+            video.client_physics_hz,
+            video.client_physics_max_substeps,
+            crate::cgame::jiggle::JiggleTuning {
+                solver: crate::cgame::jiggle::JiggleSolver::from_u8(video.jiggle_solver),
+                overall_strength: video.jiggle_strength,
+                breast_strength: video.jiggle_breast_strength,
+                glute_strength: video.jiggle_glute_strength,
+                stomach_strength: video.jiggle_stomach_strength,
+                stiffness_scale: video.jiggle_stiffness,
+                damping_scale: video.jiggle_damping,
+                glute_jiggle_bottom_z: video.jiggle_glute_jiggle_bottom_z,
+                glute_jiggle_top_z: video.jiggle_glute_jiggle_top_z,
+                jp_stiffness: video.jiggle_jp_stiffness,
+                jp_drag: video.jiggle_jp_drag,
+                jp_air_drag: video.jiggle_jp_air_drag,
+                jp_stretch: video.jiggle_jp_stretch,
+                jp_soften: video.jiggle_jp_soften,
+                jp_gravity: video.jiggle_jp_gravity,
+                locomotion: video.jiggle_locomotion,
+                impulse_cap: video.jiggle_impulse_cap,
+                swirl: video.jiggle_swirl,
+                breast_stiffness: video.jiggle_breast_stiffness,
+                breast_damping: video.jiggle_breast_damping,
+                glute_stiffness: video.jiggle_glute_stiffness,
+                glute_damping: video.jiggle_glute_damping,
+                stomach_damping: video.jiggle_stomach_damping,
+                stomach_stiffness: video.jiggle_stomach_stiffness,
+                breast_size: video.jiggle_breast_size,
+                glute_size: video.jiggle_glute_size,
+            },
+            Self::profile_remesh_tuning(video),
+        );
     }
 
     /// Update the real color1 cvar. It then reaches the server through the

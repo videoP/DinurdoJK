@@ -1031,42 +1031,51 @@ impl ClothSystem {
             now_ms,
         );
 
-        let mut outputs = HashMap::with_capacity(surfaces.len());
-        for (layout, surface) in instance.topology.layouts.iter().zip(surfaces) {
-            if layout.surface_index != surface.surface_index
-                || layout.render_to_particle.len() != surface.posed_positions.len()
-            {
-                return Err("cloth garment surface layout changed without rebuild".to_owned());
-            }
-            let mut positions = Vec::with_capacity(surface.posed_positions.len());
-            for (render_vertex, &particle) in layout.render_to_particle.iter().enumerate() {
-                if particle == u32::MAX {
-                    positions.push(surface.posed_positions[render_vertex]);
-                    continue;
-                }
-                let index = particle as usize;
-                let mut offset = instance.cloth.positions()[index] - instance.reference[index];
-                // Keep authored attachment seams visually welded to Ghoul2 even
-                // on render frames that arrive between fixed cloth ticks.
-                if instance.pinned.binary_search(&particle).is_ok() {
-                    offset = Vec3::ZERO;
-                }
-                // A seam weld is an exact shared render position, too. Adding
-                // the offset to each original skinned copy reopens gaps when
-                // the two surfaces have different authored bone weights.
-                let p = from_metres(targets[index] + offset);
-                positions.push(if p.iter().all(|v| v.is_finite()) {
-                    p
-                } else {
-                    surface.posed_positions[render_vertex]
-                });
-            }
-            let normals = recompute_normals(&positions, &surface.posed_normals, &surface.triangles);
-            outputs.insert(surface.surface_index, ClothOutput { positions, normals });
-        }
-        smooth_garment_normals(&instance.topology, surfaces, &mut outputs);
-        Ok(outputs)
+        garment_render_outputs(instance, surfaces, &targets)
     }
+}
+
+/// Project solved particle offsets back onto the authored render surfaces.
+fn garment_render_outputs(
+    instance: &ClothInstance,
+    surfaces: &[ClothSurfaceFrame],
+    targets: &[Vec3],
+) -> Result<HashMap<usize, ClothOutput>, String> {
+    let mut outputs = HashMap::with_capacity(surfaces.len());
+    for (layout, surface) in instance.topology.layouts.iter().zip(surfaces) {
+        if layout.surface_index != surface.surface_index
+            || layout.render_to_particle.len() != surface.posed_positions.len()
+        {
+            return Err("cloth garment surface layout changed without rebuild".to_owned());
+        }
+        let mut positions = Vec::with_capacity(surface.posed_positions.len());
+        for (render_vertex, &particle) in layout.render_to_particle.iter().enumerate() {
+            if particle == u32::MAX {
+                positions.push(surface.posed_positions[render_vertex]);
+                continue;
+            }
+            let index = particle as usize;
+            let mut offset = instance.cloth.positions()[index] - instance.reference[index];
+            // Keep authored attachment seams visually welded to Ghoul2 even
+            // on render frames that arrive between fixed cloth ticks.
+            if instance.pinned.binary_search(&particle).is_ok() {
+                offset = Vec3::ZERO;
+            }
+            // A seam weld is an exact shared render position, too. Adding
+            // the offset to each original skinned copy reopens gaps when
+            // the two surfaces have different authored bone weights.
+            let p = from_metres(targets[index] + offset);
+            positions.push(if p.iter().all(|v| v.is_finite()) {
+                p
+            } else {
+                surface.posed_positions[render_vertex]
+            });
+        }
+        let normals = recompute_normals(&positions, &surface.posed_normals, &surface.triangles);
+        outputs.insert(surface.surface_index, ClothOutput { positions, normals });
+    }
+    smooth_garment_normals(&instance.topology, surfaces, &mut outputs);
+    Ok(outputs)
 }
 
 /// Recompute area-weighted normals across welded render surfaces. Use authored

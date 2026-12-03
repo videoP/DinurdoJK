@@ -1599,6 +1599,10 @@ impl SparseSimulation {
         if frame.parameters().dx != self.parameters.dx {
             return Err("river frame cell size differs from the sparse lattice");
         }
+        // Keep riverdump's resistance values consistent with the last begun
+        // hydraulic frame (including a split frame in progress).
+        self.parameters.friction = frame.parameters().friction;
+        self.parameters.velocity_dissipation = frame.parameters().velocity_dissipation;
         let stage = self.stage_template.with_parameters(frame.parameters());
         let mut boundary = self.boundary_template;
         boundary.times[0] = frame.engine_delta();

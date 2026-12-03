@@ -4,6 +4,29 @@
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+// Tokens whose evaluation returns the exported Value verbatim. Keep the
+// parser allowlist and evaluator in sync without changing dispatch.
+macro_rules! value_constant_tokens {
+    () => {
+        "EX_IntConst"
+        | "EX_IntConstByte"
+        | "EX_Int64Const"
+        | "EX_UInt64Const"
+        | "EX_ByteConst"
+        | "EX_FloatConst"
+        | "EX_DoubleConst"
+        | "EX_StringConst"
+        | "EX_UnicodeStringConst"
+        | "EX_NameConst"
+        | "EX_ObjectConst"
+        | "EX_VectorConst"
+        | "EX_Vector3fConst"
+        | "EX_RotationConst"
+        | "EX_TransformConst"
+        | "EX_SkipOffsetConst"
+    };
+}
+
 pub trait Host {
     fn read_property(&self, object: &Value, name: &str) -> Result<Value, String>;
     fn write_property(&mut self, object: &Value, name: &str, value: Value) -> Result<(), String>;
@@ -135,22 +158,7 @@ impl Function {
                         | "EX_Self"
                         | "EX_NoObject"
                         | "EX_NoInterface"
-                        | "EX_IntConst"
-                        | "EX_IntConstByte"
-                        | "EX_Int64Const"
-                        | "EX_UInt64Const"
-                        | "EX_ByteConst"
-                        | "EX_FloatConst"
-                        | "EX_DoubleConst"
-                        | "EX_StringConst"
-                        | "EX_UnicodeStringConst"
-                        | "EX_NameConst"
-                        | "EX_ObjectConst"
-                        | "EX_VectorConst"
-                        | "EX_Vector3fConst"
-                        | "EX_RotationConst"
-                        | "EX_TransformConst"
-                        | "EX_SkipOffsetConst"
+                        | value_constant_tokens!()
                         | "EX_Let"
                         | "EX_LetBool"
                         | "EX_LetObj"
@@ -452,22 +460,7 @@ impl<H: Host> Execution<'_, H> {
                     .cloned()
                     .ok_or("unbound Kismet struct member")?
             }
-            "EX_IntConst"
-            | "EX_IntConstByte"
-            | "EX_Int64Const"
-            | "EX_UInt64Const"
-            | "EX_ByteConst"
-            | "EX_FloatConst"
-            | "EX_DoubleConst"
-            | "EX_StringConst"
-            | "EX_UnicodeStringConst"
-            | "EX_NameConst"
-            | "EX_ObjectConst"
-            | "EX_VectorConst"
-            | "EX_Vector3fConst"
-            | "EX_RotationConst"
-            | "EX_TransformConst"
-            | "EX_SkipOffsetConst" => v
+            value_constant_tokens!() => v
                 .get("Value")
                 .ok_or("Kismet constant has no value")?
                 .clone(),

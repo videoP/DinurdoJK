@@ -1361,26 +1361,7 @@ impl FlameGpu {
             renderer.detail_texture_game.as_deref(),
         )
         .map_err(|error| error.to_string())?;
-        let mut decode = |spec: jka_ninja::FlameImage| {
-            let asset = search
-                .read(spec.qpath, 16 * 1024 * 1024)
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| format!("required local texture missing: {}", spec.qpath))?;
-            let image = crate::materials::decode_texture_data_with_color_space(
-                spec.qpath,
-                &asset.bytes,
-                false,
-                spec.mipmaps,
-                spec.srgb,
-            )?;
-            if [image.width, image.height] != spec.size {
-                return Err(format!(
-                    "{} is {}x{}, expected {}x{}",
-                    spec.qpath, image.width, image.height, spec.size[0], spec.size[1]
-                ));
-            }
-            Ok::<_, String>(image)
-        };
+        let mut decode = |spec| super::textures::decode_ninja_fluid_image(&mut search, spec);
         let images = jka_ninja::flame_input_images(preset);
         let mut decoded = [const { None }; FLAME_SIM_IMAGES];
         for (image, spec) in decoded.iter_mut().zip(images.simulation) {

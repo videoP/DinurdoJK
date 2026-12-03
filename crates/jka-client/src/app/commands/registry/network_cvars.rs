@@ -1060,6 +1060,76 @@ settings_cvars! { NetworkSettings;
         ]
     }
 
+    APP_CL_MODELREPOSITORY {
+        runtime: CvarDef::new("cl_modelRepository", "", "https URL", "Player model download server, for example https://models.example.org. Quote the address in the console. Empty disables model downloads.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_cl_modelrepository(app)), |app, value| App::cvar_set_cl_modelrepository(app, APP_CL_MODELREPOSITORY.entry.name, &value.to_string())).with_text_setter(App::cvar_set_cl_modelrepository, None),
+        config: CvarBinding {
+                load_presentation: Some(|settings, name, value| {
+                    let _ = settings.network.set_cvar(name, value);
+                }),
+                archive: Some((37240, |state| state.presentation.network.model_repository.clone())),
+                ..CvarBinding::NONE
+            },
+        settings: SETTINGS_CL_MODELREPOSITORY = APP_CL_MODELREPOSITORY
+                .bind(
+                    |state: &NetworkSettings| CvarValue::String(state.model_repository.clone()),
+                    |state, value| NetworkSettings::cvar_set_cl_modelrepository(state, APP_CL_MODELREPOSITORY.entry.name, &value.to_string()),
+                )
+                .with_text_setter(NetworkSettings::cvar_set_cl_modelrepository, None),
+        implementations: [
+            impl NetworkSettings {
+                fn cvar_set_cl_modelrepository(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    network_text(name, value).map(|v| { self.model_repository = v; })
+                }
+            }
+            impl App {
+                fn cvar_get_cl_modelrepository(&self) -> String {
+                    (SETTINGS_CL_MODELREPOSITORY.get)(&self.network).to_string()
+                }
+                fn cvar_set_cl_modelrepository(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    (SETTINGS_CL_MODELREPOSITORY.set_text.unwrap())(&mut self.network, name, value)?;
+                    self.mark_config_dirty();
+                    Ok(())
+                }
+            }
+        ]
+    }
+
+    APP_CL_MODELAUTODOWNLOAD {
+        runtime: CvarDef::new("cl_modelAutoDownload", "", "0..1", "Download missing player models from cl_modelRepository as players appear. 0 only downloads when picked on the scoreboard.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_cl_modelautodownload(app)), |app, value| App::cvar_set_cl_modelautodownload(app, APP_CL_MODELAUTODOWNLOAD.entry.name, &value.to_string())).with_text_setter(App::cvar_set_cl_modelautodownload, None),
+        config: CvarBinding {
+                load_presentation: Some(|settings, name, value| {
+                    let _ = settings.network.set_cvar(name, value);
+                }),
+                archive: Some((37241, |state| u8::from(state.presentation.network.model_auto_download).to_string())),
+                ..CvarBinding::NONE
+            },
+        settings: SETTINGS_CL_MODELAUTODOWNLOAD = APP_CL_MODELAUTODOWNLOAD
+                .bind(
+                    |state: &NetworkSettings| CvarValue::String(u8::from(state.model_auto_download).to_string()),
+                    |state, value| NetworkSettings::cvar_set_cl_modelautodownload(state, APP_CL_MODELAUTODOWNLOAD.entry.name, &value.to_string()),
+                )
+                .with_text_setter(NetworkSettings::cvar_set_cl_modelautodownload, None),
+        implementations: [
+            impl NetworkSettings {
+                fn cvar_set_cl_modelautodownload(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    let _ = name;
+                    self.model_auto_download = atoi(value.as_bytes()) != 0;
+                    Ok(())
+                }
+            }
+            impl App {
+                fn cvar_get_cl_modelautodownload(&self) -> String {
+                    (SETTINGS_CL_MODELAUTODOWNLOAD.get)(&self.network).to_string()
+                }
+                fn cvar_set_cl_modelautodownload(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    (SETTINGS_CL_MODELAUTODOWNLOAD.set_text.unwrap())(&mut self.network, name, value)?;
+                    self.mark_config_dirty();
+                    Ok(())
+                }
+            }
+        ]
+    }
+
     APP_CL_ALLOWDOWNLOAD {
         runtime: CvarDef::new("cl_allowDownload", "", "0..1", "Allow PK3 autodownloads (TaystJK master switch). 0 disables every download, HTTP included, and joins without a prompt; 1 allows HTTP (if cl_allowHttpDownload) with legacy UDP svc_download as the fallback.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_cl_allowdownload(app)), |app, value| App::cvar_set_cl_allowdownload(app, APP_CL_ALLOWDOWNLOAD.entry.name, &value.to_string())).with_text_setter(App::cvar_set_cl_allowdownload, None),
         config: CvarBinding {

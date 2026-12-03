@@ -258,6 +258,7 @@ impl PlayerPresenter {
             }
             definitions
         };
+        let shaders = jka_assets::downloaded::merge_shaders(&assets, &shaders);
         let asset_source = AssetSource::from_search_path(&assets);
         let shader_remaps = crate::scene::ShaderRemapState::default();
         let load_shared = Arc::new(ModelLoadShared::new(

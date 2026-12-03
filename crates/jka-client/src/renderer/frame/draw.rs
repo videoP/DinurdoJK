@@ -12,7 +12,7 @@ use crate::renderer::{
     ocean_pipeline_key,
     ocean_suppresses_batch, pack_inline_draws, refresh_auto4_lazy_collapse, same_world_surface,
     sample_view_rotation, scene, select_planar_reflection_views, snow_shell_draw_near_center,
-    dlss_jitter, temporal_jitter, ui, update_active_cull_indices, update_visibility, weather, Arc,
+    dlss_jitter, temporal_jitter, ui, update_active_cull_indices, update_visibility, weather,
     AutoExposureUniform, BlendMode, Camera, CameraUniform, CompanionSceneView, CullDebugMode,
     DeferredCommand, DeferredResources, DofMode, DofUniform, DrawClass, DrawIndexedIndirectArgs, DynamicLightsMode, DynamicModelSurface,
     DynamicShadowsMode, FrameInfo, GlowMode, GpuPass, Instant, LatestViewState, Mat4,
@@ -24,7 +24,7 @@ use crate::renderer::{
 };
 use bytemuck::Zeroable;
 use crate::renderer::ninja_snow_berm::draw_ninja_snow_berms;
-use crate::renderer::ninja_lava::draw_ninja_lava;
+use crate::renderer::ninja_lava::{draw_fluid_patches, draw_ninja_lava, fluid_drawn_as_water};
 use crate::renderer::world::inline_models::sky_portal_inline_eligible;
 use crate::renderer::lighting::local_shadows::ClipFrustum;
 use crate::renderer::reflections::planar::{append_planar_mask_triangles, planar_mask_scissor};
@@ -133,6 +133,55 @@ fn count_world_program_bind(info: &mut FrameInfo, binding: WorldPipelineBinding)
     info.world_shader_programs.binds[kind] = info.world_shader_programs.binds[kind].saturating_add(1);
 }
 
+/// Resolve legacy competitive modes and overlapping bit probes once per frame.
+/// The independent bit mask remains available for subsystem-specific checks.
+struct FrameProbePolicy {
+    mask: u32,
+    skip_world_draw: bool,
+    skip_world_prepare: bool,
+    skip_dynamic_models: bool,
+    acquire_only: bool,
+    skip_legacy_world_effects: bool,
+    skip_primary_bsp: bool,
+    primary_stage_only: bool,
+    hide_bsp_props: bool,
+    hide_transparent: bool,
+    hide_hud: bool,
+    bsp_shader_flags: u32,
+}
+
+impl FrameProbePolicy {
+    fn new(mode: u32) -> Self {
+        let mask = competitive_probe_mask(mode);
+        let skip_world_prepare = mode == 10 || mask & probe::WORLD_PREP_AND_DRAW != 0;
+        let skip_world_draw = skip_world_prepare || mask & probe::WORLD_DRAW != 0;
+        Self {
+            mask,
+            skip_world_draw,
+            skip_world_prepare,
+            skip_dynamic_models: matches!(mode, 2 | 14) || mask & probe::DYNAMIC_MODELS != 0,
+            acquire_only: mode == 15 || mask & probe::ACQUIRE_ONLY != 0,
+            skip_legacy_world_effects: matches!(mode, 7..=9 | 14),
+            // Mode 1 suppresses primary BSP draws/replacements, not every world pass.
+            skip_primary_bsp: mode == 1 || skip_world_draw,
+            primary_stage_only: matches!(mode, 5..=9 | 11..=14) || mask & probe::BSP_ONE_STAGE != 0,
+            hide_bsp_props: matches!(mode, 6..=9 | 13..=14) || mask & probe::HIDE_BSP_PROPS != 0,
+            hide_transparent: matches!(mode, 8..=9 | 13..=14) || mask & probe::HIDE_TRANSPARENT != 0,
+            hide_hud: matches!(mode, 4 | 9 | 14) || mask & probe::HUD != 0,
+            bsp_shader_flags: if matches!(mode, 12..=14) || mask & probe::BSP_FLAT != 0 {
+                1 << 25
+            } else if mode == 11 || mask & probe::BSP_ONE_TEXTURE != 0 {
+                1 << 24
+            // Mode 5 keeps a cheap baked lightmap multiplier, unlike mode 11.
+            } else if mode == 5 {
+                1 << 23
+            } else {
+                0
+            },
+        }
+    }
+}
+
 impl Renderer {
     /// Legacy identityLight/color-space bits in camera render_flags.y.
     /// Bit 17: overbright on, JK2 SDR (skybox halved in encoded space);
@@ -153,6 +202,41 @@ impl Renderer {
     pub(in crate::renderer) fn ocean_sky_horizon_flag(&self) -> u32 {
         u32::from(self.ocean_settings.backend == 0
             && self.ocean_sky_extend && self.ocean_extension_mask != 0) << 16
+    }
+
+    /// Install completed bake work before the preview/scene paths diverge.
+    /// The brightness tick is independent of the sun-sync diagnostic probe.
+    fn sync_frame_baked_lighting(&mut self, sync_sun_bake: bool, prepare_laps: &mut crate::runtime::LapRecorder) {
+        if sync_sun_bake {
+            self.sync_sun_bake();
+            prepare_laps.lap("sun bake sync");
+            self.sync_static_sun_lightmaps();
+            prepare_laps.lap("static sun lightmaps sync");
+            self.sync_baked_sun_lightmap_cache();
+            prepare_laps.lap("baked-sun lightmap cache sync");
+            if self.grass_enabled {
+                let use_composed = self.sun_override && !self.fully_realtime_world();
+                if let Some(world) = &mut self.world {
+                    let revision = if use_composed {
+                        world.baked_sun_cache.as_ref().and_then(|cache| cache.grass_revision())
+                    } else {
+                        None
+                    };
+                    if let Some(grass) = &mut world.grass {
+                        let lightmaps = &world.lightmaps[..world.baked_sun_lightmap_count];
+                        grass.sync_relight(&self.device, &self.queue, revision, |page| {
+                            lightmaps.get(page as usize).map(|image| &image.view)
+                        });
+                    }
+                }
+            }
+        }
+
+        if self.baked_brightness.busy {
+            self.tick_baked_brightness();
+        }
+
+        prepare_laps.lap("baked brightness tick");
     }
 
     pub(in crate::renderer) fn render(
@@ -185,12 +269,12 @@ impl Renderer {
         let (render_width, render_height) = self.targets.render_size;
         // Modes 0..15 retain their existing meanings. Modes 16+ use
         // independent system-skip bits for diagnosis.
-        let competitive_mask = competitive_probe_mask(self.competitive_ab);
+        let frame_probe = FrameProbePolicy::new(self.competitive_ab);
+        let competitive_mask = frame_probe.mask;
         // Legacy console name retained for A/B configs; the path now draws
         // the original BSP world mesh, never the collision/acoustic mesh.
         let collision_world_only = crate::renderer::collision_world_only() && self.world.is_some();
-        let competitive_no_world = self.competitive_ab == 10
-            || competitive_mask & (probe::WORLD_DRAW | probe::WORLD_PREP_AND_DRAW) != 0;
+        let competitive_no_world = frame_probe.skip_world_draw;
         // A/B bit 0 disables optional split encoder finishing while preserving
         // the configured r_encoderFinishThreads mode when the bit is clear.
         let effective_finish_mode = if self.igpu_ab_mode & 1 != 0 {
@@ -215,8 +299,7 @@ impl Renderer {
         }
         // Rendering-only model kill switch. Simulation and network state live
         // upstream and are unaffected by this visual diagnostic.
-        let dynamic_models = if self.competitive_ab == 2 || self.competitive_ab == 14
-            || competitive_mask & probe::DYNAMIC_MODELS != 0 {
+        let dynamic_models = if frame_probe.skip_dynamic_models {
             &[][..]
         } else {
             dynamic_models
@@ -224,7 +307,7 @@ impl Renderer {
         // Real no-render ceiling: bypass all world/model/UI preparation and
         // composition, but return through normal swapchain acquire/submit/present.
         // The calling game thread still performs its regular network/input work.
-        if (self.competitive_ab == 15 || competitive_mask & probe::ACQUIRE_ONLY != 0)
+        if frame_probe.acquire_only
             && !self.egui_active && !self.asset_preview_mode {
             return self.render_acquire_probe(frame_started);
         }
@@ -256,36 +339,7 @@ impl Renderer {
         // Authored HUD stages are evaluated together after late-latching the
         // transient vertex stream in rebuild_player_name_tail.
         prepare_laps.lap("frame entry + early state");
-        if competitive_mask & probe::SUN_BAKE_SYNC == 0 {
-            self.sync_sun_bake();
-            prepare_laps.lap("sun bake sync");
-            self.sync_static_sun_lightmaps();
-            prepare_laps.lap("static sun lightmaps sync");
-            self.sync_baked_sun_lightmap_cache();
-            prepare_laps.lap("baked-sun lightmap cache sync");
-            if self.grass_enabled {
-                let use_composed = self.sun_override && !self.fully_realtime_world();
-                if let Some(world) = &mut self.world {
-                    let revision = if use_composed {
-                        world.baked_sun_cache.as_ref().and_then(|cache| cache.grass_revision())
-                    } else {
-                        None
-                    };
-                    if let Some(grass) = &mut world.grass {
-                        let lightmaps = &world.lightmaps[..world.baked_sun_lightmap_count];
-                        grass.sync_relight(&self.device, &self.queue, revision, |page| {
-                            lightmaps.get(page as usize).map(|image| &image.view)
-                        });
-                    }
-                }
-            }
-        }
-
-        if self.baked_brightness.busy {
-            self.tick_baked_brightness();
-        }
-
-        prepare_laps.lap("baked brightness tick");
+        self.sync_frame_baked_lighting(competitive_mask & probe::SUN_BAKE_SYNC == 0, &mut prepare_laps);
         if self.asset_preview_mode {
             self.dynamic_model_renderer.set_studio_environment(studio_environment,&self.queue);
             self.dynamic_model_renderer.set_studio_lights(transient_lights,&self.queue);
@@ -362,7 +416,7 @@ impl Renderer {
                 indices.map(|index| world.textures.get(index).map(|image| &image.view)) else { return None; };
             Some([a, b, c, d, e, f])
         }));
-        let native_ocean_ready = if !(7..=9).contains(&self.competitive_ab) && self.competitive_ab != 14
+        let native_ocean_ready = if !frame_probe.skip_legacy_world_effects
             && competitive_mask & probe::NATIVE_OCEAN == 0 && self.ocean_enabled && self.world.as_ref().is_some_and(|world| !world.ocean_surfaces.is_empty()) {
             if let Some(ocean) = &mut self.ocean {
                 let was_ready = ocean.original_surface_ready(ocean_target);
@@ -432,10 +486,12 @@ impl Renderer {
         {
             self.refresh_water_boxes(camera.position);
         }
-        // Live rivers need a copyable scene (compact post path); switch the
-        // plan when the first river appears or the last one goes.
-        if self.live_rivers.is_empty() == self.plan_has_rivers {
-            self.plan_has_rivers = !self.live_rivers.is_empty();
+        // Live water rivers need a copyable scene (compact post path); switch the
+        // plan when the first appears or the last one goes. Opaque lava/slime
+        // patches draw in the world pass without that requirement.
+        let water_rivers = self.live_rivers.iter().any(|river| self.fluid_drawn_as_water(river.kind()));
+        if water_rivers != self.plan_has_rivers {
+            self.plan_has_rivers = water_rivers;
             self.rebuild_frame_plan();
         }
         // The live river surface is classified on the GPU later in this frame.
@@ -444,7 +500,7 @@ impl Renderer {
             && self.camera_water_surface <= crate::renderer::NO_WATER_SURFACE;
         if self.dof_mode == DofMode::UnderwaterOnly && self.depth_of_field_strength > 0.001 {
             let underwater = !river_dof_only || self.live_rivers.iter().any(|river| {
-                river.draw_enabled() && river.contains_eye_xy(camera)
+                river.is_water() && river.draw_enabled() && river.contains_eye_xy(camera)
             });
             if underwater != self.dof_plan_underwater {
                 self.dof_plan_underwater = underwater;
@@ -1067,15 +1123,7 @@ impl Renderer {
             clip_plane: [0.0; 4],
             render_flags: [
                 0,
-                (if (12..=14).contains(&self.competitive_ab)
-                    || competitive_mask & probe::BSP_FLAT != 0 { 1u32 << 25 }
-                 else if self.competitive_ab == 11
-                    || competitive_mask & probe::BSP_ONE_TEXTURE != 0 { 1u32 << 24 }
-                 // Mode 5 retains the single authored stage but evaluates a
-                 // cheap baked lightmap multiplier in the fragment shader.
-                 // Distinct from mode 11's intentionally unlit shortcut.
-                 else if self.competitive_ab == 5 { 1u32 << 23 }
-                 else { 0 })
+                frame_probe.bsp_shader_flags
                 | (u32::from(self.static_bsp_ao_enabled)
                     | (u32::from(self.sky_fractal_override) << 1)
                     | (u32::from(self.motion_vectors_wanted() || self.rt_local_cache_wanted()) << 2)
@@ -1382,7 +1430,7 @@ impl Renderer {
         // stale visibility on the first normal frame.
         // Flat BSP rendering needs the normal PVS, inline-model visibility,
         // map patch LOD and AUTO-4 index selection prepared below.
-        if self.competitive_ab != 10 && competitive_mask & probe::WORLD_PREP_AND_DRAW == 0 {
+        if !frame_probe.skip_world_prepare {
         if let Some(world) = &mut self.world {
             // Shell fragments are discarded unless footprints are in 3D mode, so
             // outside it there is nothing to build, hold or draw.
@@ -1532,7 +1580,7 @@ impl Renderer {
                 self.cpu_compact_indirect_scratch = draws;
                 self.shitter_gray_draw_scratch = gray_draws;
             }
-            if self.grass_enabled && !(7..=9).contains(&self.competitive_ab) && self.competitive_ab != 14
+            if self.grass_enabled && !frame_probe.skip_legacy_world_effects
                 && competitive_mask & probe::GRASS == 0 {
                 let pvs_cluster = world.last_cluster.flatten();
                 if let Some(grass) = world.grass.as_ref() {
@@ -1562,7 +1610,7 @@ impl Renderer {
                     ));
                 }
             }
-            if !(7..=9).contains(&self.competitive_ab) && self.competitive_ab != 14
+            if !frame_probe.skip_legacy_world_effects
                 && competitive_mask & probe::SURFACE_SPRITES == 0 && !world.surface_sprite_effects.is_empty() {
                 let pvs_cluster = if matches!(self.pvs_mode, PvsMode::Off) {
                     None
@@ -2256,9 +2304,7 @@ impl Renderer {
             let river_format = if plan.use_post { self.scene_format() } else { self.config.format };
             let copyable = plan.use_post || self.msaa_samples > 1;
             self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::RiverSim, false);
-            let allow_replacement = !collision_world_only && !competitive_no_world
-                && self.competitive_ab != 1
-                && competitive_mask & (probe::WORLD_DRAW | probe::WORLD_PREP_AND_DRAW) == 0;
+            let allow_replacement = !collision_world_only && !frame_probe.skip_primary_bsp;
             self.encode_live_rivers(
                 &mut encoder, frame_delta, camera, river_format, copyable, allow_replacement, area_mask,
             );
@@ -2327,7 +2373,7 @@ impl Renderer {
         // nearby blades reuse the prepared wind/trample transform as a cheap
         // one-triangle shadow caster. This is the same compute work the color
         // pass already needed; it is merely scheduled earlier.
-        if self.grass_enabled && !(7..=9).contains(&self.competitive_ab) && self.competitive_ab != 14
+        if self.grass_enabled && !frame_probe.skip_legacy_world_effects
                 && competitive_mask & probe::GRASS == 0 {
             if let (Some(world), Some(prepared)) = (&self.world, prepared_grass.as_ref()) {
                 if let Some(grass) = world.grass.as_ref() {
@@ -2984,7 +3030,10 @@ impl Renderer {
         }
 
         // Before the colour passes: decides whether lava replaces the authored sheets.
-        let ninja_lava_active = ninja_lava_wanted && {
+        // spawnlava / spawnslime patches step the same material without authored sheets.
+        let lava_patches = self.fluid_patches_wanted(false);
+        let slime_patches = self.fluid_patches_wanted(true);
+        let ninja_lava_active = (ninja_lava_wanted || lava_patches) && {
             let lava_format = if plan.use_post { self.scene_format() } else { self.config.format };
             let active = self.encode_ninja_lava(&mut encoder, camera.position, camera.forward(), view_proj, area_mask,
                 lava_format, frame_delta, false);
@@ -2995,7 +3044,7 @@ impl Renderer {
             }
             active
         };
-        let ninja_slime_active = ninja_slime_wanted && {
+        let ninja_slime_active = (ninja_slime_wanted || slime_patches) && {
             let format = if plan.use_post { self.scene_format() } else { self.config.format };
             self.encode_ninja_lava(&mut encoder, camera.position, camera.forward(), view_proj, area_mask, format, frame_delta, true)
         };
@@ -3901,7 +3950,7 @@ impl Renderer {
                 drop(pass);
                 // Per-view world flares use this reflection's just-rendered depth
                 // before the next slot clears the shared depth attachment.
-                if self.world_flares_mode != 0 && !(7..=9).contains(&self.competitive_ab) && self.competitive_ab != 14
+                if self.world_flares_mode != 0 && !frame_probe.skip_legacy_world_effects
                     && competitive_mask & probe::WORLD_FLARES == 0 {
                     let flare_format = crate::renderer::reflections::planar::PLANAR_COLOR_FORMAT;
                     self.world_flares_planar[slot].draw_planar(
@@ -4355,7 +4404,7 @@ impl Renderer {
 
                 for (active_pos, &batch_index) in active.indices.iter().enumerate() {
                     let batch = &active.batches[batch_index];
-                    if (batch.source.force_sight_only && !force_sight_on || hidden_bsp_model_surface(self.draw_bsp_model_surfaces, batch, &world.material_debug)) {
+                    if batch.source.force_sight_only && !force_sight_on || hidden_bsp_model_surface(self.draw_bsp_model_surfaces, batch, &world.material_debug) {
                         continue;
                     }
                     let Some(group_index) = batch.compact_group.map(|value| value as usize) else {
@@ -4649,7 +4698,7 @@ impl Renderer {
                     }
                 }
                 drop(sky_pass);
-                if self.world_flares_mode != 0 && !(7..=9).contains(&self.competitive_ab) && self.competitive_ab != 14
+                if self.world_flares_mode != 0 && !frame_probe.skip_legacy_world_effects
                     && competitive_mask & probe::WORLD_FLARES == 0 {
                     let flare_format = flare_scene_format;
                     self.world_flares_sky.draw_sky(
@@ -4923,7 +4972,8 @@ impl Renderer {
             let mut snow_shell_pending = world.active_pipeline_variant.surface_deformation
                 && self.surface_deformation.shell_enabled();
             let mut ninja_berms_pending = ninja_snow_berms_active;
-            let mut ninja_lava_pending = ninja_lava_active || ninja_slime_active;
+            let fluid_patches_drawn = self.ninja_lava.patches_wanted() || self.ninja_slime.patches_wanted();
+            let mut ninja_lava_pending = ninja_lava_active || ninja_slime_active || fluid_patches_drawn;
             // A separate OpenJK-style fog redraw must occur after the final
             // material stage of each surface. GPU compaction can merge/reorder
             // those stages, so keep it only when this frame needs no fog pass.
@@ -5042,24 +5092,11 @@ impl Renderer {
                 // Deliberately destructive competitive renderer experiments:
                 // primary_stage is assigned at map preparation (not a hash set
                 // or per-frame shader-name lookup). A/B 0 does nothing.
-                if collision_world_only || self.competitive_ab == 1 || self.competitive_ab == 10
-                    || competitive_mask & (probe::WORLD_DRAW | probe::WORLD_PREP_AND_DRAW) != 0
-                    || (((5..=9).contains(&self.competitive_ab)
-                        || (11..=14).contains(&self.competitive_ab))
-                        && !batch.source.competitive_primary_stage)
-                    || (competitive_mask & probe::BSP_ONE_STAGE != 0
-                        && !batch.source.competitive_primary_stage)
-                    || (((6..=9).contains(&self.competitive_ab)
-                        || (13..=14).contains(&self.competitive_ab))
+                if collision_world_only || frame_probe.skip_primary_bsp
+                    || (frame_probe.primary_stage_only && !batch.source.competitive_primary_stage)
+                    || (frame_probe.hide_bsp_props
                         && hidden_bsp_model_surface(false, batch, &world.material_debug))
-                    || (competitive_mask & probe::HIDE_BSP_PROPS != 0
-                        && hidden_bsp_model_surface(false, batch, &world.material_debug))
-                    || (((8..=9).contains(&self.competitive_ab)
-                        || (13..=14).contains(&self.competitive_ab))
-                        && batch.source.pipeline.class == DrawClass::Transparent
-                        && !batch.source.water
-                        && !batch.source.glass_primary)
-                    || (competitive_mask & probe::HIDE_TRANSPARENT != 0
+                    || (frame_probe.hide_transparent
                         && batch.source.pipeline.class == DrawClass::Transparent
                         && !batch.source.water && !batch.source.glass_primary)
                 {
@@ -5068,7 +5105,7 @@ impl Renderer {
                 // Opt-in render-only A/B: no new render pass or GPU readback.
                 // Sky is intentionally retained so the diagnostic preserves the
                 // background; transparent-only lacks authored opaque depth.
-                if (batch.source.force_sight_only && !force_sight_on || hidden_bsp_model_surface(self.draw_bsp_model_surfaces, batch, &world.material_debug)) {
+                if batch.source.force_sight_only && !force_sight_on || hidden_bsp_model_surface(self.draw_bsp_model_surfaces, batch, &world.material_debug) {
                     continue;
                 }
                 if ((self.fast_sky != 0 || sky_box_path || (blue_sky_path && !batch.is_inline_entity))
@@ -5201,6 +5238,15 @@ impl Renderer {
                     world_encoding!(false);
                     draw_ninja_lava(&mut pass, &self.ninja_lava, &self.camera_bind_group, world, view_proj, false);
                     draw_ninja_lava(&mut pass, &self.ninja_slime, &self.camera_bind_group, world, view_proj, false);
+                    if fluid_patches_drawn {
+                        let water = self.river_surface.as_ref();
+                        let lava = draw_fluid_patches(&mut pass, &self.ninja_lava, &self.live_rivers, water, &self.camera_bind_group, world, false);
+                        let slime = draw_fluid_patches(&mut pass, &self.ninja_slime, &self.live_rivers, water, &self.camera_bind_group, world, false);
+                        if lava || slime {
+                            pass.set_bind_group(2, if enhanced_world_shader { &world.lighting_bind_group } else { &world.lighting_bind_group_lean }, &[]);
+                            pass.set_bind_group(3, world_shadow_receiver_bind_group, &[]);
+                        }
+                    }
                     current_pipeline = None;
                     ninja_lava_pending = false;
                 }
@@ -5569,6 +5615,15 @@ impl Renderer {
             if ninja_lava_pending {
                 draw_ninja_lava(&mut pass, &self.ninja_lava, &self.camera_bind_group, world, view_proj, false);
                 draw_ninja_lava(&mut pass, &self.ninja_slime, &self.camera_bind_group, world, view_proj, false);
+                if fluid_patches_drawn {
+                    let water = self.river_surface.as_ref();
+                    let lava = draw_fluid_patches(&mut pass, &self.ninja_lava, &self.live_rivers, water, &self.camera_bind_group, world, false);
+                    let slime = draw_fluid_patches(&mut pass, &self.ninja_slime, &self.live_rivers, water, &self.camera_bind_group, world, false);
+                    if lava || slime {
+                        pass.set_bind_group(2, if enhanced_world_shader { &world.lighting_bind_group } else { &world.lighting_bind_group_lean }, &[]);
+                        pass.set_bind_group(3, world_shadow_receiver_bind_group, &[]);
+                    }
+                }
                 current_pipeline = None;
             }
             if ninja_berms_pending {
@@ -5579,7 +5634,7 @@ impl Renderer {
                 );
             }
             world_encoding!(false);
-            if !grass_drawn && self.grass_enabled && !(7..=9).contains(&self.competitive_ab) && self.competitive_ab != 14
+            if !grass_drawn && self.grass_enabled && !frame_probe.skip_legacy_world_effects
                 && competitive_mask & probe::GRASS == 0 {
                 if let (Some(grass), Some(prepared)) = (&world.grass, prepared_grass.as_ref()) {
                     self.gpu_profiler
@@ -7388,7 +7443,7 @@ impl Renderer {
             if let Some(water) = self.river_surface.as_ref().filter(|water| {
                 (plan.use_post || self.msaa_samples > 1 || self.wireframe_mask & ui::wireframe::RIVER != 0)
                     && water.ready_for(flare_scene_format, self.msaa_samples)
-                    && self.live_rivers.iter().any(|river| river.draw_enabled() && river.body_group().is_some())
+                    && self.live_rivers.iter().any(|river| river.draw_enabled() && river.body_group().is_some() && fluid_drawn_as_water(&self.ninja_lava, &self.ninja_slime, river.kind()))
             }) {
                 drop(pass);
                 // Encoder endpoints: the river breaks the world pass anyway.
@@ -7408,21 +7463,21 @@ impl Renderer {
                 let environment = self.blue_water_sky.as_ref().filter(|_| self.sun_override || self.sky_backend == 1)
                     .map(|atmosphere| &atmosphere.sky.environment().bind_group);
                 if copyable {
-                    for river in self.live_rivers.iter().filter(|r| r.draw_enabled()) {
+                    for river in self.live_rivers.iter().filter(|r| r.draw_enabled() && fluid_drawn_as_water(&self.ninja_lava, &self.ninja_slime, r.kind())) {
                         water.draw(&mut pass, &self.camera_bind_group, &self.shadow_resources.receiver_bind_group, environment, river);
                         // Water mesh quadtree tiles beyond the camera window.
                         water.draw_far(&mut pass, &self.camera_bind_group, &self.shadow_resources.receiver_bind_group, environment, river);
                     }
-                    for river in self.live_rivers.iter().filter(|r| r.draw_enabled()) {
+                    for river in self.live_rivers.iter().filter(|r| r.draw_enabled() && fluid_drawn_as_water(&self.ninja_lava, &self.ninja_slime, r.kind())) {
                         water.draw_composite(&mut pass, &self.camera_bind_group, &self.shadow_resources.receiver_bind_group, environment, river);
                         water.draw_composite_far(&mut pass, &self.camera_bind_group, &self.shadow_resources.receiver_bind_group, environment, river);
                     }
                     // Whitewater sprites (r_riverWhitewater) over the finished water.
-                    for river in self.live_rivers.iter().filter(|r| r.draw_enabled()) {
+                    for river in self.live_rivers.iter().filter(|r| r.draw_enabled() && r.is_water()) {
                         water.draw_spray(&mut pass, &self.camera_bind_group, &self.shadow_resources.receiver_bind_group, environment, river);
                     }
                 }
-                if copyable && self.live_rivers.iter().any(|river| river.draw_enabled() && river.contains_eye_xy(camera)) {
+                if copyable && self.live_rivers.iter().any(|river| river.is_water() && river.draw_enabled() && river.contains_eye_xy(camera)) {
                     // Reuse the same copy allocation. The nearest depth now
                     // includes the exact displaced underside, ending absorption
                     // at the interface rather than fogging the air beyond it.
@@ -7434,7 +7489,7 @@ impl Renderer {
                         depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment {view:&self.targets.depth_view,depth_ops:Some(wgpu::Operations {load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store}),stencil_ops:None}),..Default::default()
                     });
                     tile_cost::scissor(&mut pass, self.targets._scene_texture.width(), self.targets._scene_texture.height());
-                    for river in self.live_rivers.iter().filter(|river| river.draw_enabled() && river.contains_eye_xy(camera)) {
+                    for river in self.live_rivers.iter().filter(|river| river.is_water() && river.draw_enabled() && river.contains_eye_xy(camera)) {
                         water.draw_submerged(&mut pass, river);
                     }
                 }
@@ -7999,7 +8054,7 @@ impl Renderer {
                                 else {
                                     continue;
                                 };
-                                if (batch.source.force_sight_only && !force_sight_on || hidden_bsp_model_surface(self.draw_bsp_model_surfaces, batch, &world.material_debug)) {
+                                if batch.source.force_sight_only && !force_sight_on || hidden_bsp_model_surface(self.draw_bsp_model_surfaces, batch, &world.material_debug) {
                                     continue;
                                 }
                                 if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
@@ -8289,6 +8344,31 @@ impl Renderer {
                         world.index_buffer.slice(..),
                         wgpu::IndexFormat::Uint32,
                     );
+                    // Static stages, packed inline runs and direct inline draws share
+                    // material state, but retain their distinct draw and diagnostic paths.
+                    let authored_oceans = &self.authored_oceans;
+                    let ocean = &self.ocean;
+                    let ocean_inert = &self.ocean_inert_bind_group;
+                    let bind_glow_batch = |glow_pass: &mut wgpu::RenderPass<'_>,
+                                           batch: &WorldBatch,
+                                           current_pipeline: &mut Option<crate::renderer::PipelineKey>,
+                                           info: &mut FrameInfo| -> bool {
+                        if *current_pipeline != Some(batch.source.pipeline) {
+                            let Some(pipeline) = active_pipeline_variant.pipelines.get(&batch.source.pipeline) else {
+                                return false;
+                            };
+                            if capture_api_calls { info.perf_encode_calls.set_pipeline = info.perf_encode_calls.set_pipeline.saturating_add(1); }
+                            glow_pass.set_pipeline(pipeline);
+                            *current_pipeline = Some(batch.source.pipeline);
+                        }
+                        if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
+                        glow_pass.set_bind_group(1, batch.authored_glow_bind_group.as_ref().unwrap_or(&batch.bind_group), &[]);
+                        if enhanced_world_shader {
+                            if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
+                            glow_pass.set_bind_group(6, Self::ocean_bind_group_for(batch, authored_oceans, ocean, ocean_inert), &[]);
+                        }
+                        true
+                    };
                     let mut current_glow_pipeline = None;
                     for &batch_index in active.indices {
                         let batch = &active.batches[batch_index];
@@ -8306,38 +8386,8 @@ impl Renderer {
                         {
                             continue;
                         }
-                        if current_glow_pipeline != Some(batch.source.pipeline) {
-                            let Some(pipeline) = active_pipeline_variant
-                                .pipelines
-                                .get(&batch.source.pipeline)
-                            else {
-                                continue;
-                            };
-                            if capture_api_calls { info.perf_encode_calls.set_pipeline = info.perf_encode_calls.set_pipeline.saturating_add(1); }
-                            glow_pass.set_pipeline(pipeline);
-                            current_glow_pipeline = Some(batch.source.pipeline);
-                        }
-                        if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
-                        glow_pass.set_bind_group(
-                            1,
-                            batch
-                                .authored_glow_bind_group
-                                .as_ref()
-                                .unwrap_or(&batch.bind_group),
-                            &[],
-                        );
-                        if enhanced_world_shader {
-                            if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
-                            glow_pass.set_bind_group(
-                                6,
-                                Self::ocean_bind_group_for(
-                                    batch,
-                                    &self.authored_oceans,
-                                    &self.ocean,
-                                    &self.ocean_inert_bind_group,
-                                ),
-                                &[],
-                            );
+                        if !bind_glow_batch(&mut glow_pass, batch, &mut current_glow_pipeline, &mut info) {
+                            continue;
                         }
                         if capture_api_calls { info.perf_encode_calls.world_helper_draw_indexed = info.perf_encode_calls.world_helper_draw_indexed.saturating_add(1); }
                         draw_world_batch(&mut glow_pass, batch, 0..1, None);
@@ -8382,39 +8432,8 @@ impl Renderer {
                             for &(first, count) in &scratch.runs {
                                 let batch = &active.batches[glow_inline_visible
                                     [scratch.order[first as usize] as usize]];
-                                if current_glow_pipeline != Some(batch.source.pipeline) {
-                                    if let Some(pipeline) = active_pipeline_variant
-                                        .pipelines
-                                        .get(&batch.source.pipeline)
-                                    {
-                                        if capture_api_calls { info.perf_encode_calls.set_pipeline = info.perf_encode_calls.set_pipeline.saturating_add(1); }
-                                        glow_pass.set_pipeline(pipeline);
-                                        current_glow_pipeline = Some(batch.source.pipeline);
-                                    } else {
-                                        continue;
-                                    }
-                                }
-                                if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
-                                glow_pass.set_bind_group(
-                            1,
-                            batch
-                                .authored_glow_bind_group
-                                .as_ref()
-                                .unwrap_or(&batch.bind_group),
-                            &[],
-                        );
-                                if enhanced_world_shader {
-                                    if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
-                                    glow_pass.set_bind_group(
-                                        6,
-                                        Self::ocean_bind_group_for(
-                                            batch,
-                                            &self.authored_oceans,
-                                            &self.ocean,
-                                            &self.ocean_inert_bind_group,
-                                        ),
-                                        &[],
-                                    );
+                                if !bind_glow_batch(&mut glow_pass, batch, &mut current_glow_pipeline, &mut info) {
+                                    continue;
                                 }
                                 if count == 1 {
                                     if capture_api_calls { info.perf_encode_calls.draw_indexed = info.perf_encode_calls.draw_indexed.saturating_add(1); }
@@ -8432,38 +8451,8 @@ impl Renderer {
                         } else {
                             for &batch_index in &glow_inline_visible {
                                 let batch = &active.batches[batch_index];
-                                if current_glow_pipeline != Some(batch.source.pipeline) {
-                                    let Some(pipeline) = active_pipeline_variant
-                                        .pipelines
-                                        .get(&batch.source.pipeline)
-                                    else {
-                                        continue;
-                                    };
-                                    if capture_api_calls { info.perf_encode_calls.set_pipeline = info.perf_encode_calls.set_pipeline.saturating_add(1); }
-                                    glow_pass.set_pipeline(pipeline);
-                                    current_glow_pipeline = Some(batch.source.pipeline);
-                                }
-                                if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
-                                glow_pass.set_bind_group(
-                            1,
-                            batch
-                                .authored_glow_bind_group
-                                .as_ref()
-                                .unwrap_or(&batch.bind_group),
-                            &[],
-                        );
-                                if enhanced_world_shader {
-                                    if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
-                                    glow_pass.set_bind_group(
-                                        6,
-                                        Self::ocean_bind_group_for(
-                                            batch,
-                                            &self.authored_oceans,
-                                            &self.ocean,
-                                            &self.ocean_inert_bind_group,
-                                        ),
-                                        &[],
-                                    );
+                                if !bind_glow_batch(&mut glow_pass, batch, &mut current_glow_pipeline, &mut info) {
+                                    continue;
                                 }
                                 if capture_api_calls { info.perf_encode_calls.draw_indexed = info.perf_encode_calls.draw_indexed.saturating_add(1); }
                                 glow_pass.draw_indexed(batch.indexed_range.clone(), 0, 0..1);
@@ -8480,6 +8469,14 @@ impl Renderer {
                     }
                     self.dynamic_model_renderer
                         .draw_authored_glow(&mut glow_pass, &self.camera_bind_group);
+                    // spawnlava / spawnslime emissive, last: it rebinds group 2.
+                    if self.ninja_lava.patches_wanted() || self.ninja_slime.patches_wanted() {
+                        if let Some(world) = self.world.as_ref() {
+                            let water = self.river_surface.as_ref();
+                            draw_fluid_patches(&mut glow_pass, &self.ninja_lava, &self.live_rivers, water, &self.camera_bind_group, world, true);
+                            draw_fluid_patches(&mut glow_pass, &self.ninja_slime, &self.live_rivers, water, &self.camera_bind_group, world, true);
+                        }
+                    }
                 }
             }
             // BSP shader complexity: real per-pixel accumulation of estimated stage cost.
@@ -8519,7 +8516,7 @@ impl Renderer {
                         let mut last_key = None;
                         for &batch_index in active.indices {
                             let batch = &active.batches[batch_index];
-                            if (batch.source.force_sight_only && !force_sight_on || hidden_bsp_model_surface(self.draw_bsp_model_surfaces, batch, &world.material_debug)) { continue; }
+                            if batch.source.force_sight_only && !force_sight_on || hidden_bsp_model_surface(self.draw_bsp_model_surfaces, batch, &world.material_debug) { continue; }
                             if batch.promotion_replaced() || ocean_suppresses_batch(ocean_owners, batch)
                                 || world_stage_probe_excludes(self.world_stage_probe, batch.source.pipeline, batch.source.water)
                                 || batch.source.pipeline.class == DrawClass::Sky
@@ -8702,7 +8699,7 @@ impl Renderer {
             .write_encoder_timestamp(&mut encoder, GpuPass::World, true);
         // World flares are separate from BSP material geometry; sample the
         // completed opaque depth before screen-space post processing.
-        if !(7..=9).contains(&self.competitive_ab) && self.competitive_ab != 14
+        if !frame_probe.skip_legacy_world_effects
             && competitive_mask & probe::WORLD_FLARES == 0
             && self.world_flares_mode != 0 && self.world.is_some() {
             let (flare_color_view, flare_resolve) = if let Some(view) = &self.targets.msaa_view {
@@ -9510,8 +9507,7 @@ impl Renderer {
                 || (studio_composite.is_some() && !self.asset_preview_mode
                     && matches!(readback.destination, crate::renderer::ScreenshotDestination::VideoFrame { .. }))
         });
-        let competitive_hide_hud = (self.competitive_ab == 4 || self.competitive_ab == 9 || self.competitive_ab == 14
-            || competitive_mask & probe::HUD != 0)
+        let competitive_hide_hud = frame_probe.hide_hud
             && !self.egui_active && self.ui_state.mode != ui::OverlayMode::Console;
         let native_ui_in_main = !competitive_hide_hud && !stream_deferred
             && !self.smaa_enabled

@@ -1,6 +1,6 @@
 //! Local patch identity, independent materials and source-edit transactions.
 use crate::{
-    river_runtime::{LocalDrain, LocalSource, SourceMode},
+    river_runtime::{FluidKind, Hydraulics, LocalDrain, LocalSource, SourceMode},
     river_settings::Settings,
 };
 
@@ -9,6 +9,7 @@ pub type Id = u64;
 /// Controls that can change without recapturing the bed or resetting water.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LiveControls {
+    pub hydraulics: Hydraulics,
     pub mode: SourceMode,
     pub discharge_cfs: Option<f32>,
     pub speed: f32,
@@ -16,12 +17,14 @@ pub struct LiveControls {
 impl LiveControls {
     pub fn from_source(source: LocalSource) -> Self {
         Self {
+            hydraulics: source.hydraulics,
             mode: source.mode,
             discharge_cfs: source.discharge_cfs,
             speed: source.rate,
         }
     }
     pub fn apply(self, mut source: LocalSource) -> Result<LocalSource, String> {
+        source.hydraulics = self.hydraulics;
         source.mode = self.mode;
         source.discharge_cfs = self.discharge_cfs;
         source.rate = self.speed;
@@ -32,6 +35,8 @@ impl LiveControls {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SourceParameters {
+    pub kind: FluidKind,
+    pub hydraulics: Hydraulics,
     pub height: f32,
     pub radius: f32,
     pub width: f32,
@@ -46,6 +51,8 @@ pub struct SourceParameters {
 impl Default for SourceParameters {
     fn default() -> Self {
         Self {
+            kind: FluidKind::Water,
+            hydraulics: Hydraulics::WATER,
             height: 48.0,
             radius: 1024.0,
             width: 96.0,
@@ -59,6 +66,7 @@ impl Default for SourceParameters {
 impl SourceParameters {
     pub fn live(self) -> LiveControls {
         LiveControls {
+            hydraulics: self.hydraulics,
             mode: self.mode,
             discharge_cfs: self.discharge_cfs,
             speed: self.speed,
@@ -66,6 +74,8 @@ impl SourceParameters {
     }
     pub fn at(self, center: [f32; 3]) -> LocalSource {
         LocalSource {
+            kind: self.kind,
+            hydraulics: self.hydraulics,
             center,
             radius: self.radius,
             water_level: center[2] + self.height,
@@ -78,6 +88,8 @@ impl SourceParameters {
     }
     pub fn from_source(s: LocalSource) -> Self {
         Self {
+            kind: s.kind,
+            hydraulics: s.hydraulics,
             height: s.water_level - s.center[2],
             radius: s.radius,
             width: s.source_width,
@@ -142,6 +154,7 @@ pub struct Editor {
     pub entries: Vec<Entry>,
     pub selected: Option<Id>,
     pub defaults: SourceParameters,
+    hydraulics_defaults: [Hydraulics; 3],
     /// Drains apply to every river; edits are live.
     pub drains: Vec<DrainEntry>,
     pub selected_drain: Option<Id>,
@@ -154,6 +167,7 @@ impl Default for Editor {
             entries: Vec::new(),
             selected: None,
             defaults: SourceParameters::default(),
+            hydraulics_defaults: FluidKind::ALL.map(FluidKind::hydraulics),
             drains: Vec::new(),
             selected_drain: None,
             drain_defaults: DrainParameters::default(),
@@ -162,6 +176,18 @@ impl Default for Editor {
     }
 }
 impl Editor {
+    /// Source geometry/supply defaults are shared; resistance is remembered
+    /// separately for each fluid kind for the current client session.
+    pub fn defaults_for(&self, kind: FluidKind) -> SourceParameters {
+        SourceParameters { kind, hydraulics: self.hydraulics_defaults[kind.index()], ..self.defaults }
+    }
+    pub fn set_defaults(&mut self, params: SourceParameters) {
+        self.hydraulics_defaults[params.kind.index()] = params.hydraulics;
+        self.defaults = params;
+    }
+    pub fn select_default_kind(&mut self, kind: FluidKind) {
+        self.defaults = self.defaults_for(kind);
+    }
     pub fn add(&mut self, source: LocalSource, appearance: Settings) -> Definition {
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).expect("river IDs exhausted");
@@ -172,7 +198,8 @@ impl Editor {
         };
         self.entries.push(Entry {
             definition,
-            name: format!("River {id}"),
+            name: if source.kind == FluidKind::Water { format!("River {id}") }
+                else { format!("{} {id}", source.kind.label()) },
             draft: SourceParameters::from_source(source),
             pending: true,
             error: None,
@@ -224,6 +251,7 @@ impl Editor {
         if let Some(entry) = self.entry_mut(id) {
             // Newer drags, rebuilds and removals supersede stale replies.
             let mut same_layout = entry.definition.source;
+            same_layout.hydraulics = source.hydraulics;
             same_layout.mode = source.mode;
             same_layout.rate = source.rate;
             same_layout.discharge_cfs = source.discharge_cfs;
@@ -238,6 +266,29 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fluid_defaults_and_live_controls_keep_kind_and_resistance_independent() {
+        let mut editor = Editor::default();
+        let mut lava = editor.defaults_for(FluidKind::Lava);
+        assert_eq!(lava.hydraulics, FluidKind::Lava.hydraulics());
+        lava.hydraulics.friction = 0.12;
+        editor.set_defaults(lava);
+        editor.select_default_kind(FluidKind::Slime);
+        assert_eq!(editor.defaults.hydraulics, FluidKind::Slime.hydraulics());
+        assert_eq!(editor.defaults_for(FluidKind::Water).hydraulics, Hydraulics::WATER);
+        assert_eq!(editor.defaults_for(FluidKind::Lava), lava);
+        let source = lava.at([0.0; 3]);
+        assert_eq!(SourceParameters::from_source(source), lava);
+        let def = editor.add(source, Settings::default());
+        editor.finish(def.id, Ok(source));
+        let entry = editor.entry_mut(def.id).unwrap();
+        entry.draft.hydraulics.friction = 0.2;
+        let requested = entry.draft.live();
+        let updated = requested.apply(source).unwrap();
+        assert_eq!(updated, LocalSource { hydraulics: requested.hydraulics, ..source });
+        editor.finish_live(def.id, requested, updated, None);
+        assert_eq!(editor.entry_mut(def.id).unwrap().definition.source, updated);
+    }
     #[test]
     fn river_rebuild_failure_preserves_source_and_material_and_ids_do_not_recycle() {
         let mut editor = Editor::default();
@@ -342,6 +393,7 @@ mod tests {
         let definition = editor.add(source, Settings::default());
         editor.finish(definition.id, Ok(source));
         let controls = LiveControls {
+            hydraulics: Hydraulics::WATER,
             mode: SourceMode::WaterLevel,
             discharge_cfs: Some(75.0),
             speed: 4.0,

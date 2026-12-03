@@ -68,34 +68,12 @@ fn mapped_source(name: &str) -> Option<&'static str> {
     })
 }
 
-pub fn bake(
+fn resolve_bone_map(
     psa: &Psa,
     target: &GlaAnimation,
     settings: &Value,
-) -> Result<(Vec<u8>, Vec<u8>, Value), String> {
-    use glam::{Mat4, Vec4};
-    target.compose_frame(0)?;
-    // Native humanoid clips translate model_root down from the controller
-    // origin. Bind matrices omit this translation, leaving players afloat.
-    let root = target
-        .skeleton
-        .iter()
-        .position(|b| b.parent < 0)
-        .ok_or("target has no root")?;
-    let origin_z = settings
-        .get("origin_offset_z")
-        .and_then(Value::as_f64)
-        .map(|n| n as f32)
-        .unwrap_or(target.decompress_bone(0, root)?[2][3]);
-    if !origin_z.is_finite() || origin_z.abs() > 256.0 {
-        return Err("invalid origin_offset_z".into());
-    }
-    let source_index: HashMap<_, _> = psa
-        .bones
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.name.to_ascii_lowercase(), i))
-        .collect();
+    source_index: &HashMap<String, usize>,
+) -> Result<(Vec<Option<usize>>, serde_json::Map<String, Value>), String> {
     let custom = settings.get("bone_map").and_then(Value::as_object);
     if let Some(custom) = custom {
         for name in custom.keys() {
@@ -156,6 +134,38 @@ pub fn bake(
             return Err(format!("unmapped required bone {required}"));
         }
     }
+    Ok((mapping, report))
+}
+
+pub fn bake(
+    psa: &Psa,
+    target: &GlaAnimation,
+    settings: &Value,
+) -> Result<(Vec<u8>, Vec<u8>, Value), String> {
+    use glam::{Mat4, Vec4};
+    target.compose_frame(0)?;
+    // Native humanoid clips translate model_root down from the controller
+    // origin. Bind matrices omit this translation, leaving players afloat.
+    let root = target
+        .skeleton
+        .iter()
+        .position(|b| b.parent < 0)
+        .ok_or("target has no root")?;
+    let origin_z = settings
+        .get("origin_offset_z")
+        .and_then(Value::as_f64)
+        .map(|n| n as f32)
+        .unwrap_or(target.decompress_bone(0, root)?[2][3]);
+    if !origin_z.is_finite() || origin_z.abs() > 256.0 {
+        return Err("invalid origin_offset_z".into());
+    }
+    let source_index: HashMap<_, _> = psa
+        .bones
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.name.to_ascii_lowercase(), i))
+        .collect();
+    let (mapping, report) = resolve_bone_map(psa, target, settings, &source_index)?;
     let source_rest = psa.world_rotations(None);
     let mut source_positions = Vec::new();
     for b in &psa.bones {

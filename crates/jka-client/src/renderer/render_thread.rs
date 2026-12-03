@@ -22,6 +22,17 @@ pub(in crate::renderer) struct SnapshotMailbox {
     pub(in crate::renderer) snapshot: RenderSnapshot,
 }
 
+impl SnapshotMailbox {
+    // Keep the generation update and snapshot clone inside the same lock.
+    #[inline]
+    fn clone_if_changed(&self, applied_generation: &mut u64) -> Option<RenderSnapshot> {
+        (self.generation != *applied_generation).then(|| {
+            *applied_generation = self.generation;
+            self.snapshot.clone()
+        })
+    }
+}
+
 struct StudioSceneLoad {
     id: u64,
     cancelled: bool,
@@ -68,6 +79,49 @@ fn stop_for_device_loss(
         crate::renderer::device_lost_reason()
     )));
     abandon_renderer(renderer, companions);
+}
+
+// Mailbox-only updates: do not run these for each late-latched render frame.
+#[inline]
+fn apply_snapshot_overlays(renderer: &mut Renderer, snapshot: &RenderSnapshot) {
+    // HUD input/velocity/health are mailbox state just like the camera:
+    // update only the tiny hot vertex buffer when they actually change.
+    renderer.set_dynamic_hud(snapshot.hud, snapshot.movement_hud);
+    renderer.set_player_names(snapshot.player_names.clone());
+    renderer.set_jump_shade(snapshot.jump_shade);
+    renderer.set_screen_fx(&snapshot.screen_fx);
+    renderer.set_cloud_foreground(&snapshot.cloud_foreground);
+    renderer.set_ninja_fire_scene(snapshot.ninja_fire.clone(), snapshot.weather_server_time_ms);
+    renderer.set_ninja_blood_scene(snapshot.ninja_blood.clone());
+    renderer.ninja_fog.set_scene(snapshot.ninja_fog.as_ref());
+}
+
+// Frame-local consumers must still run for every rendered frame, including
+// when the app has not published another snapshot.
+#[inline]
+fn prepare_frame_snapshot(renderer: &mut Renderer, snapshot: &RenderSnapshot) {
+    let mut model_source = snapshot.model_frame_source;
+    if let Some(source) = model_source.as_mut() {
+        source.raster_surfaces = snapshot
+            .dynamic_models
+            .iter()
+            .filter(|surface| surface.entity_num == source.entity && surface.raster_visible)
+            .count();
+    }
+    renderer.model_frame_log.set_source(model_source);
+    renderer.weather_server_time_ms = snapshot.weather_server_time_ms;
+    renderer.vanilla_water_tint_time_ms = snapshot.vanilla_water_tint_time_ms;
+    renderer.river_wake_debug_subject = snapshot.river_wake_debug_subject;
+    renderer.studio_lens = snapshot.studio_lens;
+    renderer.ocean_interaction.set_sources(&snapshot.ocean_actors);
+    renderer.vanilla_wake_mode = snapshot.vanilla_wake_mode;
+    renderer.vanilla_wake_contacts = Arc::clone(&snapshot.vanilla_wake_contacts);
+    renderer.river_actors = Arc::clone(&snapshot.ocean_actors);
+    renderer.river_ninja_entities = snapshot.ninja_entities.clone();
+    if let Some(ocean) = renderer.ocean.as_mut() {
+        ocean.set_lake_actors(&snapshot.ocean_actors);
+    }
+    renderer.dynamic_model_renderer.entity_water = Arc::clone(&snapshot.player_water);
 }
 
 /// Quake/TaystJK r_speeds modes, adapted to what Unified can actually
@@ -138,7 +192,6 @@ fn print_r_speeds(
 
 // Diagnostic-only command names. Do not derive Debug on RenderCommand: many
 // command payloads own WGPU resources that intentionally are not Debug.
-#[allow(unreachable_patterns)]
 fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
     match command {
         RenderCommand::MemoryInfo => "MemoryInfo",
@@ -279,6 +332,7 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::CaptureVideoFrame { .. } => "CaptureVideoFrame",
         RenderCommand::SetUi(..) => "SetUi",
         RenderCommand::ReloadChatEmojis => "ReloadChatEmojis",
+        RenderCommand::ReloadAvatars => "ReloadAvatars",
         RenderCommand::RemapThumb { .. } => "RemapThumb",
         RenderCommand::RemapThumbsRelease => "RemapThumbsRelease",
         RenderCommand::SetStreamerSettings(..) => "SetStreamerSettings",
@@ -307,7 +361,15 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::LoadMap { .. } => "LoadMap",
         RenderCommand::RemapMap { .. } => "RemapMap",
         RenderCommand::Shutdown => "Shutdown",
-        _ => "unknown command",
+        RenderCommand::BuildCollisionWorld { .. } => "BuildCollisionWorld",
+        RenderCommand::ConfigureCompanion { .. } => "ConfigureCompanion",
+        RenderCommand::RiverClear => "RiverClear",
+        RenderCommand::RiverDrains(..) => "RiverDrains",
+        RenderCommand::RiverDump { .. } => "RiverDump",
+        RenderCommand::RiverSpawn(..) => "RiverSpawn",
+        RenderCommand::SetAssetPreviewBackground(..) => "SetAssetPreviewBackground",
+        RenderCommand::SetAssetPreviewCheckerboard => "SetAssetPreviewCheckerboard",
+        RenderCommand::SetLampShadowAB(..) => "SetLampShadowAB",
     }
 }
 
@@ -2117,6 +2179,7 @@ pub(in crate::renderer) fn render_thread_main(
                     Ok(RenderCommand::CaptureVideoFrame { frame_index, depth, alpha }) => renderer.request_video_frame_capture(frame_index, depth, alpha),
                     Ok(RenderCommand::SetUi(ui)) => renderer.set_ui(ui),
                     Ok(RenderCommand::ReloadChatEmojis) => renderer.reload_ui_chat_emojis(),
+                    Ok(RenderCommand::ReloadAvatars) => renderer.reload_ui_avatars(),
                     Ok(RenderCommand::RemapThumb { slot, size, rgba }) => renderer.set_remap_thumb(slot, size, rgba),
                     Ok(RenderCommand::RemapThumbsRelease) => renderer.release_remap_thumbs(),
                     Ok(RenderCommand::SetStreamerSettings(settings)) => {
@@ -2432,10 +2495,7 @@ pub(in crate::renderer) fn render_thread_main(
                     Ok(latest) => latest,
                     Err(poisoned) => poisoned.into_inner(),
                 };
-                (latest.generation != applied_snapshot_generation).then(|| {
-                    applied_snapshot_generation = latest.generation;
-                    latest.snapshot.clone()
-                })
+                latest.clone_if_changed(&mut applied_snapshot_generation)
             };
             // No new snapshot and no command since the last frame: everything
             // below would recompute the same state (and set_screen_fx would
@@ -2468,16 +2528,7 @@ pub(in crate::renderer) fn render_thread_main(
                     }
                     motion_camera_changed_at = now;
                 }
-                // HUD input/velocity/health are mailbox state just like the camera:
-                // update only the tiny hot vertex buffer when they actually change.
-                renderer.set_dynamic_hud(next.hud, next.movement_hud);
-                renderer.set_player_names(next.player_names.clone());
-                renderer.set_jump_shade(next.jump_shade);
-                renderer.set_screen_fx(&next.screen_fx);
-                renderer.set_cloud_foreground(&next.cloud_foreground);
-                renderer.set_ninja_fire_scene(next.ninja_fire.clone(), next.weather_server_time_ms);
-                renderer.set_ninja_blood_scene(next.ninja_blood.clone());
-                renderer.ninja_fog.set_scene(next.ninja_fog.as_ref());
+                apply_snapshot_overlays(&mut renderer, &next);
                 snapshot = next;
             }
             loop_sections.mailbox_ms = lap(&mut loop_mark);
@@ -2601,28 +2652,7 @@ pub(in crate::renderer) fn render_thread_main(
             crate::renderer::diagnostics::perf_capture::set_first_world_frame_trace(true);
         }
         let render_result = {
-            let mut model_source = snapshot.model_frame_source;
-            if let Some(source) = model_source.as_mut() {
-                source.raster_surfaces = snapshot
-                    .dynamic_models
-                    .iter()
-                    .filter(|surface| surface.entity_num == source.entity && surface.raster_visible)
-                    .count();
-            }
-            renderer.model_frame_log.set_source(model_source);
-            renderer.weather_server_time_ms = snapshot.weather_server_time_ms;
-            renderer.vanilla_water_tint_time_ms = snapshot.vanilla_water_tint_time_ms;
-            renderer.river_wake_debug_subject = snapshot.river_wake_debug_subject;
-            renderer.studio_lens=snapshot.studio_lens;
-            renderer.ocean_interaction.set_sources(&snapshot.ocean_actors);
-            renderer.vanilla_wake_mode = snapshot.vanilla_wake_mode;
-            renderer.vanilla_wake_contacts = Arc::clone(&snapshot.vanilla_wake_contacts);
-            renderer.river_actors = Arc::clone(&snapshot.ocean_actors);
-            renderer.river_ninja_entities = snapshot.ninja_entities.clone();
-            if let Some(ocean) = renderer.ocean.as_mut() {
-                ocean.set_lake_actors(&snapshot.ocean_actors);
-            }
-            renderer.dynamic_model_renderer.entity_water = Arc::clone(&snapshot.player_water);
+            prepare_frame_snapshot(&mut renderer, &snapshot);
             if let Some(probe) = tile_probe.as_mut() {
                 probe.begin_frame(&mut renderer);
             }

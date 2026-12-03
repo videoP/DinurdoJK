@@ -131,6 +131,16 @@ fn dispatch(args: &[String]) -> Result<u8,String> {
             }
             new_json(Path::new(required(&a,"-out")?),&json!({"schema_version":1,"baseline":BASELINE,"engines":engines}))?; Ok(0)
         }
+        Some("demo") => {
+            let a = options(&args[1..], &["-scene", "-game", "-out"])?;
+            let scene = jka_audio::audio::audiobench::Scene::read_replay(Path::new(required(&a, "-scene")?))
+                .map_err(|e| e.to_string())?;
+            let game = required(&a, "-game")?;
+            let out = Path::new(required(&a, "-out")?);
+            fs::create_dir(out).map_err(|e| format!("create fresh output directory: {e}"))?;
+            crate::audiobench_replay::bake(&scene, game, out).map_err(|e| e.to_string())?;
+            Ok(0)
+        }
         Some("prepare") => {
             let a=options(&args[1..], &["-map","-base","-game","-out"])?;
             prepare_map_scenes(required(&a,"-map")?,Path::new(required(&a,"-base")?),a.get("-game").map(|p|Path::new(p)),Path::new(required(&a,"-out")?))?;Ok(0)
@@ -179,7 +189,7 @@ fn dispatch(args: &[String]) -> Result<u8,String> {
             config.hashes=hashes;
             Ok(result_code(run_offline(scene,out,&config,&mut adapter)))
         }
-        _ => Err("usage: -audiobench capabilities|inspect|prepare|run (see tools/audiobench/README.md)".into()),
+        _ => Err("usage: -audiobench capabilities|inspect|prepare|demo|run (see tools/audiobench/README.md)".into()),
     }
 }
 pub(crate) fn entry() -> Option<u8> {
@@ -296,7 +306,7 @@ fn prepare_map_scenes(map:&str,base:&Path,game:Option<&Path>,out:&Path)->Result<
             }
         }
     }
-    let (direct,blocked)=matched.ok_or("no matched clear/obstructed pair at 128–512 GU; choose another map or author verified equal-distance probes")?;
+    let (direct,blocked)=matched.ok_or("no matched clear/obstructed pair at 128â€“512 GU; choose another map or author verified equal-distance probes")?;
     if (direct.2-blocked.2).abs()>0.05{return Err("matched probe range mismatch".into());}
     let mesh=bsp.world_acoustic_mesh(4).map_err(|e|e.to_string())?;
     let solid=crate::scene::vercidium_solid_mesh(&clip);

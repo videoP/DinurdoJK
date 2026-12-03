@@ -226,7 +226,7 @@ pub fn hud_text_wide(text: &str, cyrillic: bool) -> Option<String> {
             0x201C..=0x201F | 0x2033 => out.push('"'),
             0x2010..=0x2015 | 0x2212 => out.push('-'),
             0x2026 => out.push_str("..."),
-            0x2022 | 0x00B7 => out.push('*'),
+            0x2022 => out.push('*'),
             0x20AC => out.push_str("EUR"),
             0x2122 => out.push_str("TM"),
             0x200B..=0x200F | 0xFEFF => {}

@@ -472,7 +472,7 @@ pub fn bake_route_camera(plan: &mut StudioRoutePlan, runs: &[StudioRouteRun],
 }
 
 /// Worker: decode each recording's last `duelTime` race segment.
-pub fn load_route_runs(base: std::path::PathBuf, project_dir: std::path::PathBuf,
+pub fn load_route_runs(_base: std::path::PathBuf, project_dir: std::path::PathBuf,
     media: std::collections::HashMap<(String,String),String>, inputs: Vec<(String, String, i32)>)
     -> Result<Vec<StudioRouteRun>, String> {
     inputs.into_iter().map(|(name, game, duration_ms)| {

@@ -660,6 +660,28 @@ fn bytes(v: &Value) -> Vec<u8> {
         .collect()
 }
 
+fn exposed_parameter_bytes(exposed: &Value) -> HashMap<String, Vec<u8>> {
+    let mut user_params = HashMap::new();
+    if let Some(offsets) = exposed["SortedParameterOffsets"].as_array() {
+        let data = bytes(&exposed["ParameterData"]);
+        for o in offsets {
+            let (Some(name), Some(offset)) = (o["Name"].as_str(), o["Offset"].as_u64()) else {
+                continue;
+            };
+            if o["TypeDef"]["UnderlyingType"].as_i64() == Some(1) {
+                continue;
+            }
+            let size = components(&o["TypeDef"])
+                .map(|c| 4 * (c.f + c.i) as usize + 2 * c.h as usize)
+                .unwrap_or(4);
+            if let Some(slice) = data.get(offset as usize..offset as usize + size) {
+                user_params.insert(name.to_owned(), slice.to_vec());
+            }
+        }
+    }
+    user_params
+}
+
 impl SystemAsset {
     /// Parse a cooked `NiagaraSystem` package exported as an object array.
     pub fn parse(package: &Value) -> Result<Self, String> {
@@ -710,25 +732,7 @@ impl SystemAsset {
         }
         let mut dis = Vec::<Di>::new();
         let mut di_index = HashMap::<usize, usize>::new();
-        let mut user_params = HashMap::new();
-        let exposed = &p["ExposedParameters"];
-        if let Some(offsets) = exposed["SortedParameterOffsets"].as_array() {
-            let data = bytes(&exposed["ParameterData"]);
-            for o in offsets {
-                let (Some(name), Some(offset)) = (o["Name"].as_str(), o["Offset"].as_u64()) else {
-                    continue;
-                };
-                if o["TypeDef"]["UnderlyingType"].as_i64() == Some(1) {
-                    continue;
-                }
-                let size = components(&o["TypeDef"])
-                    .map(|c| 4 * (c.f + c.i) as usize + 2 * c.h as usize)
-                    .unwrap_or(4);
-                if let Some(slice) = data.get(offset as usize..offset as usize + size) {
-                    user_params.insert(name.to_owned(), slice.to_vec());
-                }
-            }
-        }
+        let user_params = exposed_parameter_bytes(&p["ExposedParameters"]);
         let mut load = |usage: &str,
                         emitter_id: &str,
                         script: Option<&Value>|

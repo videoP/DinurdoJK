@@ -7,7 +7,7 @@ use crate::{map_jobs::MapJobPool, thread_activity::Task};
 use image::ImageFormat;
 use jka_assets::{
     bsp::{MATERIAL_GLASS, MATERIAL_MASK, SURF_FORCESIGHT, SURF_NODRAW, SURF_SKY},
-    pk3::AssetSearchPath,
+    pk3::{Asset, AssetSearchPath},
     shader::{self, AlphaGen, RgbGen, Shader, TcGen, TcMod},
 };
 use std::{collections::BTreeMap, path::{Path, PathBuf}, sync::Arc, time::Instant};
@@ -781,21 +781,26 @@ fn shader_library_internal(
     }
 
     let parse_wall_started = Instant::now();
+    let file_groups = [
+        (&shader_files, false, false),
+        (&material_files, true, true),
+        (&override_shader_files, true, false),
+    ];
+    let mut read_file = |name: &str| -> Result<Asset, String> {
+        let read_started = Instant::now();
+        let asset = assets
+            .read(name, 8 * 1024 * 1024)
+            .map_err(|e| e.to_string())?
+            .ok_or("indexed material definition vanished")?;
+        diagnostics.read_ms += read_started.elapsed().as_secs_f64() * 1000.0;
+        Ok(asset)
+    };
     let mut parsed_files = Vec::with_capacity(shader_files.len() + override_shader_files.len() + material_files.len());
     if let Some(jobs) = jobs {
         let mut handles = Vec::with_capacity(shader_files.len() + override_shader_files.len() + material_files.len());
-        for (files, override_existing, mtr_override) in [
-            (&shader_files, false, false),
-            (&material_files, true, true),
-            (&override_shader_files, true, false),
-        ] {
+        for (files, override_existing, mtr_override) in file_groups {
             for name in files {
-                let read_started = Instant::now();
-                let asset = assets
-                    .read(name, 8 * 1024 * 1024)
-                    .map_err(|e| e.to_string())?
-                    .ok_or("indexed material definition vanished")?;
-                diagnostics.read_ms += read_started.elapsed().as_secs_f64() * 1000.0;
+                let asset = read_file(name)?;
                 let name = name.clone();
                 let source = asset.source;
                 let bytes = asset.bytes;
@@ -819,18 +824,9 @@ fn shader_library_internal(
             parsed_files.push(handle.join()?);
         }
     } else {
-        for (files, override_existing, mtr_override) in [
-            (&shader_files, false, false),
-            (&material_files, true, true),
-            (&override_shader_files, true, false),
-        ] {
+        for (files, override_existing, mtr_override) in file_groups {
             for name in files {
-                let read_started = Instant::now();
-                let asset = assets
-                    .read(name, 8 * 1024 * 1024)
-                    .map_err(|e| e.to_string())?
-                    .ok_or("indexed material definition vanished")?;
-                diagnostics.read_ms += read_started.elapsed().as_secs_f64() * 1000.0;
+                let asset = read_file(name)?;
                 let started = Instant::now();
                 let parsed = shader::parse_recovering(&String::from_utf8_lossy(&asset.bytes));
                 parsed_files.push(ParsedFile {
@@ -1221,17 +1217,7 @@ impl Textures {
         path: &str,
         clamp: bool,
     ) -> Option<usize> {
-        let path = path.replace('\\', "/").to_ascii_lowercase();
-        if let Some(value) = self.cache.get(&(path.clone(), clamp, false)) {
-            return *value;
-        }
-        let value = self.decode(assets, &path, clamp, false).ok().map(|image| {
-            let index = self.images.len();
-            self.push_image(image);
-            index
-        });
-        self.cache.insert((path, clamp, false), value);
-        value
+        self.load_optional(assets, path, clamp, false)
     }
 
     /// Load an optional sRGB companion texture without emitting a missing-texture warning.
@@ -1241,16 +1227,26 @@ impl Textures {
         path: &str,
         clamp: bool,
     ) -> Option<usize> {
+        self.load_optional(assets, path, clamp, true)
+    }
+
+    fn load_optional(
+        &mut self,
+        assets: &mut AssetSearchPath,
+        path: &str,
+        clamp: bool,
+        srgb: bool,
+    ) -> Option<usize> {
         let path = path.replace('\\', "/").to_ascii_lowercase();
-        if let Some(value) = self.cache.get(&(path.clone(), clamp, true)) {
+        if let Some(value) = self.cache.get(&(path.clone(), clamp, srgb)) {
             return *value;
         }
-        let value = self.decode(assets, &path, clamp, true).ok().map(|image| {
+        let value = self.decode(assets, &path, clamp, srgb).ok().map(|image| {
             let index = self.images.len();
             self.push_image(image);
             index
         });
-        self.cache.insert((path, clamp, true), value);
+        self.cache.insert((path, clamp, srgb), value);
         value
     }
 
@@ -1520,6 +1516,26 @@ impl Textures {
         Some(result)
     }
 
+    // The provider search determines precedence; successful reads all use the
+    // same decode, source attribution, and accounting path.
+    fn decode_asset(
+        &mut self,
+        name: &str,
+        asset: Asset,
+        clamp: bool,
+        srgb: bool,
+    ) -> Result<TextureData, String> {
+        let (mut image, decode_ms, mip_ms, hash) = decode_texture_seeded(
+            self.seed.as_ref(), name, &asset.bytes, clamp, srgb,
+        )?;
+        self.last_hash = hash;
+        image.source = Some(asset.source);
+        self.load_stats.decode_ms += decode_ms;
+        self.load_stats.mip_ms += mip_ms;
+        self.load_stats.decoded_images += 1;
+        Ok(image)
+    }
+
     fn decode_from_source(
         &mut self,
         assets: &mut AssetSearchPath,
@@ -1539,15 +1555,7 @@ impl Textures {
             let Some(asset) = asset else {
                 continue;
             };
-            let (mut image, decode_ms, mip_ms, hash) = decode_texture_seeded(
-                self.seed.as_ref(), name, &asset.bytes, clamp, srgb,
-            )?;
-            self.last_hash = hash;
-            image.source = Some(asset.source);
-            self.load_stats.decode_ms += decode_ms;
-            self.load_stats.mip_ms += mip_ms;
-            self.load_stats.decoded_images += 1;
-            return Ok(image);
+            return self.decode_asset(name, asset, clamp, srgb);
         }
 
         // A material may intentionally reference a shared/global asset. Preserve
@@ -1574,15 +1582,7 @@ impl Textures {
                 let Some(asset) = asset else {
                     continue;
                 };
-                let (mut image, decode_ms, mip_ms, hash) = decode_texture_seeded(
-                    self.seed.as_ref(), name, &asset.bytes, clamp, srgb,
-                )?;
-                self.last_hash = hash;
-                image.source = Some(asset.source);
-                self.load_stats.decode_ms += decode_ms;
-                self.load_stats.mip_ms += mip_ms;
-                self.load_stats.decoded_images += 1;
-                return Ok(image);
+                return self.decode_asset(name, asset, clamp, srgb);
             }
         }
 
@@ -1595,15 +1595,7 @@ impl Textures {
             let Some(asset) = asset else {
                 continue;
             };
-            let (mut image, decode_ms, mip_ms, hash) = decode_texture_seeded(
-                self.seed.as_ref(), name, &asset.bytes, clamp, srgb,
-            )?;
-            self.last_hash = hash;
-            image.source = Some(asset.source);
-            self.load_stats.decode_ms += decode_ms;
-            self.load_stats.mip_ms += mip_ms;
-            self.load_stats.decoded_images += 1;
-            return Ok(image);
+            return self.decode_asset(name, asset, clamp, srgb);
         }
         Err(format!("Missing texture: {path}"))
     }
@@ -2223,17 +2215,7 @@ fn optional_companion(
     suffixes: &[&str],
     preferred_source: Option<&Path>,
 ) -> Option<usize> {
-    let (base, clamp) = {
-        let image = textures.images.get(base_index)?;
-        (image.label.clone(), image.clamp)
-    };
-    let stem = companion_stem(&base);
-    suffixes.iter().find_map(|suffix| {
-        let path = format!("{stem}{suffix}");
-        preferred_source
-            .and_then(|source| textures.load_optional_linear_from_source(assets, &path, clamp, source))
-            .or_else(|| textures.load_optional_linear(assets, &path, clamp))
-    })
+    optional_companion_with_color_space(assets, textures, base_index, suffixes, preferred_source, false)
 }
 
 fn optional_companion_srgb(
@@ -2243,6 +2225,17 @@ fn optional_companion_srgb(
     suffixes: &[&str],
     preferred_source: Option<&Path>,
 ) -> Option<usize> {
+    optional_companion_with_color_space(assets, textures, base_index, suffixes, preferred_source, true)
+}
+
+fn optional_companion_with_color_space(
+    assets: &mut AssetSearchPath,
+    textures: &mut Textures,
+    base_index: usize,
+    suffixes: &[&str],
+    preferred_source: Option<&Path>,
+    srgb: bool,
+) -> Option<usize> {
     let (base, clamp) = {
         let image = textures.images.get(base_index)?;
         (image.label.clone(), image.clamp)
@@ -2250,9 +2243,15 @@ fn optional_companion_srgb(
     let stem = companion_stem(&base);
     suffixes.iter().find_map(|suffix| {
         let path = format!("{stem}{suffix}");
-        preferred_source
-            .and_then(|source| textures.load_optional_srgb_from_source(assets, &path, clamp, source))
-            .or_else(|| textures.load_optional_srgb(assets, &path, clamp))
+        if srgb {
+            preferred_source
+                .and_then(|source| textures.load_optional_srgb_from_source(assets, &path, clamp, source))
+                .or_else(|| textures.load_optional_srgb(assets, &path, clamp))
+        } else {
+            preferred_source
+                .and_then(|source| textures.load_optional_linear_from_source(assets, &path, clamp, source))
+                .or_else(|| textures.load_optional_linear(assets, &path, clamp))
+        }
     })
 }
 

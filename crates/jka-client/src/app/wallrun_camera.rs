@@ -5,6 +5,7 @@
 //! normal can jump the view in a perfectly straight vertical wallrun.
 //! These modes never touch predicted/playerState angles, usercmd, or DM26 data.
 
+use crate::cgame::signed_angle_delta as angle_delta;
 #[derive(Clone, Copy, Debug)]
 struct LastCameraYaw {
     client: i32,
@@ -32,9 +33,6 @@ pub(super) fn is_wall_running(anim: i32) -> bool {
     (anim & !2048) == id
 }
 
-fn angle_delta(from: f32, to: f32) -> f32 {
-    (to - from + 180.0).rem_euclid(360.0) - 180.0
-}
 
 impl WallrunCameraYaw {
     /// 0 = raw, 1 = hold initial yaw, 2 = 85 deg/s, 3 = isolated spike reject.

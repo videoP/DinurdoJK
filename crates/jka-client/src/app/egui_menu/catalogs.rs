@@ -514,6 +514,81 @@ impl App {
         self.update_asset_preview_content();
     }
 
+    /// Update the request key and invalidate the old preview only on selection changes.
+    /// A missing levelshot remains cached as missing until the selection is reset.
+    pub(super) fn prepare_map_levelshot(
+        entry: Option<&frontend::SoloMapEntry>,
+        texture: &mut Option<egui::TextureHandle>,
+        requested_map: &mut Option<String>,
+    ) -> Option<String> {
+        let Some(entry) = entry else {
+            *texture = None;
+            *requested_map = None;
+            return None;
+        };
+        if requested_map.as_deref() == Some(entry.map_name.as_str()) {
+            return None;
+        }
+        *texture = None;
+        *requested_map = Some(entry.map_name.clone());
+        Some(entry.map_name.clone())
+    }
+
+    pub(super) fn draw_map_catalog_list(
+        ui: &mut egui::Ui,
+        entries: &[frontend::SoloMapEntry],
+        selected: &mut usize,
+        scroll_id: &str,
+    ) {
+        egui::ScrollArea::vertical()
+            .id_salt(scroll_id)
+            .auto_shrink([false, false])
+            .max_height(ui.available_height().max(1.0))
+            .show(ui, |ui| {
+                for (index, entry) in entries.iter().enumerate() {
+                    if super::rail_item(ui, &entry.map_name, index == *selected).clicked() {
+                        *selected = index;
+                    }
+                }
+            });
+    }
+
+    pub(super) fn draw_map_levelshot(ui: &mut egui::Ui, texture: Option<&egui::TextureHandle>) {
+        let preview_w = ui.available_width().max(1.0);
+        let preview_box = egui::vec2(preview_w, 360.0);
+        if let Some(texture) = texture {
+            let source = texture.size_vec2();
+            let scale = (preview_box.x / source.x.max(1.0))
+                .min(preview_box.y / source.y.max(1.0));
+            ui.add(egui::Image::new(texture).fit_to_exact_size(source * scale));
+        } else {
+            let placeholder = egui::vec2(preview_w, (preview_w * 0.5).min(360.0));
+            let (rect, _) = ui.allocate_exact_size(placeholder, egui::Sense::hover());
+            ui.painter().rect_filled(rect, egui::CornerRadius::ZERO, theme::CONTROL());
+            ui.painter().rect_stroke(
+                rect,
+                egui::CornerRadius::ZERO,
+                egui::Stroke::new(1.0_f32, theme::LINE()),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "NO LEVELSHOT",
+                egui::FontId::proportional(13.0),
+                theme::TEXT_DISABLED(),
+            );
+        }
+    }
+
+    /// Shared chrome only; the browsers retain their own dimensions, IDs and filters.
+    pub(super) fn browser_rail_frame(margin: egui::Margin) -> egui::Frame {
+        egui::Frame::new()
+            .fill(theme::RAIL_FILL())
+            .stroke(egui::Stroke::new(1.0_f32, theme::LINE()))
+            .inner_margin(margin)
+    }
+
     pub(in crate::app::egui_menu) fn browser_workspace_widths(total_width: f32) -> (f32, f32, f32) {
         let gap = 8.0_f32;
         let browser_width = (total_width * 0.21)
@@ -535,5 +610,28 @@ impl App {
             theme::label(ui, theme::plain(label, 8.5, theme::TEXT_FAINT()));
             theme::label(ui, theme::plain(value.as_ref(), 9.5, theme::TEXT()));
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_levelshot_requests_only_follow_selection_changes() {
+        let first = frontend::SoloMapEntry { map_name: "mp/ffa3".to_owned() };
+        let second = frontend::SoloMapEntry { map_name: "mp/duel3".to_owned() };
+        let mut texture = None;
+        let mut requested_map = None;
+        assert_eq!(App::prepare_map_levelshot(Some(&first), &mut texture, &mut requested_map).as_deref(), Some("mp/ffa3"));
+        assert_eq!(requested_map.as_deref(), Some("mp/ffa3"));
+        // A pending or missing image is not retried on every UI frame.
+        assert_eq!(App::prepare_map_levelshot(Some(&first), &mut texture, &mut requested_map), None);
+        assert_eq!(App::prepare_map_levelshot(Some(&second), &mut texture, &mut requested_map).as_deref(), Some("mp/duel3"));
+        assert_eq!(requested_map.as_deref(), Some("mp/duel3"));
+        assert_eq!(App::prepare_map_levelshot(None, &mut texture, &mut requested_map), None);
+        assert!(requested_map.is_none());
+        assert!(texture.is_none());
+        assert_eq!(App::prepare_map_levelshot(Some(&second), &mut texture, &mut requested_map).as_deref(), Some("mp/duel3"));
     }
 }

@@ -927,21 +927,9 @@ pub(in crate::renderer) fn append_jka_vegetation_surface_sprites(
         if a.iter().all(|&alpha| alpha <= 0.0) {
             continue;
         }
-        let v12 = v[1] - v[0];
-        let v13 = v[2] - v[0];
-        // Raven uses twice the XY projected area, not the full 3D area.
-        let triarea = (v13.x * v12.y - v13.y * v12.x).abs();
-        if !triarea.is_finite() || triarea <= 1.0 {
+        let Some((step, mut random_index, random_interval)) = crate::scene::surface_sprite_bake::vegetation_triangle_seed(v, sprite.density) else {
             continue;
-        }
-        let step = sprite.density / triarea.sqrt();
-        if !step.is_finite() || step <= 0.0 {
-            continue;
-        }
-        let mut random_index = surface_sprite_byte(
-            v[0].x + v[0].y + v[1].x + v[1].y + v[2].x + v[2].y
-        );
-        let random_interval = surface_sprite_byte(v[0].x + v[1].y + v[2].z) | 0x03;
+        };
         let mut right_index = 0usize;
         let mut sprites = 0usize;
         let mut cells = 0usize;

@@ -283,6 +283,86 @@ pub(in crate::renderer) fn create_menu_backdrop_resources(
     }
 }
 
+fn create_authored_glow_target(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    color_format: wgpu::TextureFormat,
+    samples: u32,
+) -> AuthoredGlowTarget {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("JKA authored glow source"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: color_format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let msaa_texture = (samples > 1).then(|| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("JKA authored glow source MSAA"),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: samples,
+            dimension: wgpu::TextureDimension::D2,
+            format: color_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+    });
+    let msaa_view = msaa_texture
+        .as_ref()
+        .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
+    AuthoredGlowTarget {
+        _texture: texture,
+        view,
+        _msaa_texture: msaa_texture,
+        msaa_view,
+    }
+}
+
+// Allocate both history textures before creating their views, as before.
+// The caller controls the resolution (including the disabled 1x1 fallback).
+fn create_history_pair(
+    device: &wgpu::Device,
+    label: &str,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+) -> ([wgpu::Texture; 2], [wgpu::TextureView; 2]) {
+    let textures = std::array::from_fn(|_| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+    });
+    let views = std::array::from_fn(|index| {
+        textures[index].create_view(&wgpu::TextureViewDescriptor::default())
+    });
+    (textures, views)
+}
+
 pub(in crate::renderer) fn create_targets(
     device: &wgpu::Device,
     width: u32,
@@ -363,46 +443,7 @@ pub(in crate::renderer) fn create_targets(
         .as_ref()
         .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
     let authored_glow = enable_authored_glow.then(|| {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("JKA authored glow source"),
-            size: wgpu::Extent3d {
-                width: width.max(1),
-                height: height.max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: color_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let msaa_texture = (samples > 1).then(|| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("JKA authored glow source MSAA"),
-                size: wgpu::Extent3d {
-                    width: width.max(1),
-                    height: height.max(1),
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: samples,
-                dimension: wgpu::TextureDimension::D2,
-                format: color_format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            })
-        });
-        let msaa_view = msaa_texture
-            .as_ref()
-            .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
-        AuthoredGlowTarget {
-            _texture: texture,
-            view,
-            _msaa_texture: msaa_texture,
-            msaa_view,
-        }
+        create_authored_glow_target(device, width, height, color_format, samples)
     });
     let bloom = enable_bloom.then(|| create_bloom_pyramid(device, width, height));
     let dof = enable_dof.then(|| create_dof_target(device, width, height));
@@ -415,25 +456,9 @@ pub(in crate::renderer) fn create_targets(
     } else {
         (1, 1)
     };
-    let history_textures: [wgpu::Texture; 2] = std::array::from_fn(|_| {
-        device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("JKA temporal history ping-pong"),
-            size: wgpu::Extent3d {
-                width: history_width,
-                height: history_height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: color_format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        })
-    });
-    let history_views: [wgpu::TextureView; 2] = std::array::from_fn(|index| {
-        history_textures[index].create_view(&wgpu::TextureViewDescriptor::default())
-    });
+    let (history_textures, history_views) = create_history_pair(
+        device, "JKA temporal history ping-pong", history_width, history_height, color_format,
+    );
     let cloud_scale = cloud_render_resolution.scale().clamp(0.01, 1.0);
     let (cloud_width, cloud_height) = if enable_clouds {
         (
@@ -443,25 +468,10 @@ pub(in crate::renderer) fn create_targets(
     } else {
         (1, 1)
     };
-    let cloud_transfer_textures: [wgpu::Texture; 2] = std::array::from_fn(|_| {
-        device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("JKA volumetric cloud transfer ping-pong"),
-            size: wgpu::Extent3d {
-                width: cloud_width,
-                height: cloud_height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        })
-    });
-    let cloud_transfer_views: [wgpu::TextureView; 2] = std::array::from_fn(|index| {
-        cloud_transfer_textures[index].create_view(&wgpu::TextureViewDescriptor::default())
-    });
+    let (cloud_transfer_textures, cloud_transfer_views) = create_history_pair(
+        device, "JKA volumetric cloud transfer ping-pong", cloud_width, cloud_height,
+        wgpu::TextureFormat::Rgba16Float,
+    );
     let cloud_march_texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("JKA volumetric cloud sparse march"),
         size: wgpu::Extent3d {

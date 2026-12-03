@@ -422,6 +422,21 @@ pub struct GuidePoint {
     pub waypoint: bool,
 }
 
+/// Authored candidates retain adapter priority; unlike listener targets,
+/// these are not distance-sorted and use a tighter angular deduplication.
+fn authored_directions(source: Vec3, guides: &[GuidePoint], limit: usize) -> Vec<Vec3> {
+    let mut selected = Vec::new();
+    for g in guides {
+        if selected.len() >= limit { break; }
+        let v = sub(g.point, source);
+        let d = length(v);
+        if !(0.01..=MAX_DISTANCE).contains(&d) { continue; }
+        let dir = normalize(v);
+        if !selected.iter().any(|&old| dot(old, dir) > 0.995) { selected.push(dir); }
+    }
+    selected
+}
+
 pub fn evaluate(
     world: &mut impl AcousticWorld, s: Source, listener: Vec3,
     listener_underwater: bool, c: Config,
@@ -519,16 +534,7 @@ pub fn evaluate_with_probes(
     // Both mechanisms share one fixed ray budget; do not count guided rays
     // in the uniform reverb estimator.
     let guided = if evaluate && !guides.is_empty() {
-        let mut selected = Vec::new();
-        for g in guides {
-            if selected.len() >= c.rays / 4 { break; }
-            let v = sub(g.point, s.position);
-            let d = length(v);
-            if !(0.01..=MAX_DISTANCE).contains(&d) { continue; }
-            let dir = normalize(v);
-            if !selected.iter().any(|&old| dot(old, dir) > 0.995) { selected.push(dir); }
-        }
-        selected
+        authored_directions(s.position, guides, c.rays / 4)
     } else if evaluate || collect_early {
         guided_directions(s.position, guide_targets, c.rays / 4)
     } else { Vec::new() };

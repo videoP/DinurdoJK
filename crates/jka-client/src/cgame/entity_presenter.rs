@@ -3402,24 +3402,7 @@ impl EntityPresenter {
                     1,
                     "FX MATERIAL WARNING: {shader_name}: shader has no renderable image stage; using shared missing texture placeholder"
                 );
-                materials.push(FxMaterial {
-                    animation: None,
-                    texture: Some(Arc::clone(&self.missing_texture)),
-                    blend: FxBlend::Opaque,
-                    rgb_identity_light: false,
-                    rgb_vertex: true,
-                    alpha_vertex: true,
-                    rgb_const: [1.0; 3],
-                    alpha_const: 1.0,
-                    rgb_wave: None,
-                    alpha_wave: None,
-                    rgb_one_minus_vertex: false,
-                    alpha_one_minus_vertex: false,
-                    tc_mods: Vec::new(),
-                    shader_time_offset,
-                    shader_clamp_time,
-                    authored_glow: false, alpha_test: 0.0,
-                });
+                materials.push(self.missing_fx_material(shader_time_offset, shader_clamp_time));
             } else {
                 // Faithful RE_RegisterShader behavior: an explicit .shader
                 // definition is optional. If an image with the requested qpath
@@ -3474,24 +3457,7 @@ impl EntityPresenter {
                                 1,
                                 "FX MATERIAL WARNING: {shader_name}: no shader definition or implicit image; using shared missing texture placeholder"
                             );
-                            materials.push(FxMaterial {
-                                animation: None,
-                                texture: Some(Arc::clone(&self.missing_texture)),
-                                blend: FxBlend::Opaque,
-                                rgb_identity_light: false,
-                                rgb_vertex: true,
-                                alpha_vertex: true,
-                                rgb_const: [1.0; 3],
-                                alpha_const: 1.0,
-                                rgb_wave: None,
-                                alpha_wave: None,
-                                rgb_one_minus_vertex: false,
-                                alpha_one_minus_vertex: false,
-                                tc_mods: Vec::new(),
-                                shader_time_offset,
-                                shader_clamp_time,
-                                authored_glow: false, alpha_test: 0.0,
-                            });
+                            materials.push(self.missing_fx_material(shader_time_offset, shader_clamp_time));
                         }
                     }
                 }
@@ -3499,6 +3465,28 @@ impl EntityPresenter {
         }
         self.fx_materials.insert(key, materials.clone());
         materials
+    }
+
+    fn missing_fx_material(&self, shader_time_offset: f32, shader_clamp_time: Option<f32>) -> crate::fx::draw::FxMaterial {
+        use crate::fx::draw::{FxBlend, FxMaterial};
+        FxMaterial {
+            animation: None,
+            texture: Some(Arc::clone(&self.missing_texture)),
+            blend: FxBlend::Opaque,
+            rgb_identity_light: false,
+            rgb_vertex: true,
+            alpha_vertex: true,
+            rgb_const: [1.0; 3],
+            alpha_const: 1.0,
+            rgb_wave: None,
+            alpha_wave: None,
+            rgb_one_minus_vertex: false,
+            alpha_one_minus_vertex: false,
+            tc_mods: Vec::new(),
+            shader_time_offset,
+            shader_clamp_time,
+            authored_glow: false, alpha_test: 0.0,
+        }
     }
 
     fn load_texture_arc(&mut self, image: &str, clamp: bool) -> Option<Arc<TextureData>> {
@@ -3893,21 +3881,7 @@ fn seeker_pose(
 }
 
 fn angles_to_axis(angles: [f32; 3]) -> [[f32; 3]; 3] {
-    let (sp, cp) = angles[0].to_radians().sin_cos();
-    let (sy, cy) = angles[1].to_radians().sin_cos();
-    let (sr, cr) = angles[2].to_radians().sin_cos();
-    let forward = [cp * cy, cp * sy, -sp];
-    let right = [
-        -sr * sp * cy + cr * sy,
-        -sr * sp * sy - cr * cy,
-        -sr * cp,
-    ];
-    let up = [
-        cr * sp * cy + sr * sy,
-        cr * sp * sy - sr * cy,
-        cr * cp,
-    ];
-    [forward, [-right[0], -right[1], -right[2]], up]
+    super::jka_angles_to_axis(angles)
 }
 
 /// Authored CG_Player sphere shaders and scales, keyed to snapshot powerup bits.

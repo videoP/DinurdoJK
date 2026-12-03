@@ -1176,41 +1176,9 @@ impl App {
             session
                 .player_presenter
                 .set_collision_world(self.map_collision.clone());
-            session
-                .player_presenter
-                .set_head_look_mode(self.head_look);
-            session.player_presenter.set_swim_tilt(self.swim_tilt);
-            session.player_presenter.set_swim_turn_bank(self.swim_turn_bank);
-            session.player_presenter.set_move_lean(self.move_lean);
-            session.player_presenter.set_jk2_lean_fix(self.jk2_lean_fix);
-            session
-                .player_presenter
-                .set_saber_team_colors(self.saber_team_colors);
-            session
-                .player_presenter
-                .set_saber_staff_multi_color(self.saber_staff_multi_color);
-            session.weapon_fx.set_saber_trail(self.saber_trail);
-            session.player_presenter.set_speed_trail(self.speed_trail);
-            session.weapon_fx.set_simulated_projectiles(self.simulated_projectiles);
-            session.weapon_fx.set_fx_fps_settings(
-                self.video.fx_fps, self.video.fx_fps_scope, self.video.fx_fps_game,
-            );
-            session.weapon_fx.set_fx_physics(self.video.fx_physics);
+            self.apply_session_motion_fx_settings(&mut session);
             session.weapon_fx.set_mark_count(self.video.mark_count as usize);
-            session.weapon_fx.set_fx_lod(
-                self.video.fx_lod,
-                self.video.fx_count_scale,
-                self.video.fx_lod_scale,
-            );
-            session.weapon_fx.set_fx_smoke_duration_scale(self.video.fx_smoke_duration_scale);
-            session.promote_fx_lights = self.video.promote_fx_lights;
-            session.apply_client_options(
-                self.screen_shake,
-                self.audio.game,
-                self.video.footprints,
-                self.japro_cg,
-                self.network.plugin_disable,
-            );
+            self.apply_session_fx_lod_and_client_options(&mut session);
             session
                 .client_game
                 .set_predicted_event_correction(self.network.correct_predicted_events);

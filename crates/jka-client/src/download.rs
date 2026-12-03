@@ -416,7 +416,7 @@ fn copy_chunked<R: BufRead>(reader: &mut R, file: &mut File, received: &mut u64,
         let size = line.trim().split(';').next().and_then(|hex| u64::from_str_radix(hex, 16).ok())
             .ok_or_else(|| "HTTP server sent an invalid chunk length".to_owned())?;
         if size == 0 { break; }
-        if *received + size > MAX_HTTP_DOWNLOAD_BYTES {
+        if received.checked_add(size).is_none_or(|total| total > MAX_HTTP_DOWNLOAD_BYTES) {
             return Err("HTTP package exceeds the 2 GiB download safety limit".into());
         }
         let mut limited = (&mut *reader).take(size);

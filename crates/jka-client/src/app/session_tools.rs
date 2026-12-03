@@ -64,6 +64,24 @@ fn monotonic_ms() -> i32 {
 }
 
 impl GameSession {
+    /// Camera identity, independent of roster filtering or outline eligibility.
+    pub(in crate::app) fn presented_view_client(&self, mode: DemoViewMode) -> Option<i32> {
+        if self.live {
+            match self.spectate_info() {
+                Some(info) => info.followed.map(|(client, _)| client),
+                None => self.client_game.presentation_client_num(),
+            }
+        } else if self.local {
+            self.client_game.presentation_client_num()
+        } else {
+            match mode {
+                DemoViewMode::Authoritative => self.demo_followed_client(),
+                DemoViewMode::Follow(client) => Some(client),
+                DemoViewMode::Free => None,
+            }
+        }
+    }
+
     /// `None` unless the viewer is a spectator (free or following).
     pub(super) fn spectate_info(&self) -> Option<SpectateInfo> {
         let ps = &self.current_snapshot.as_ref()?.player_state;

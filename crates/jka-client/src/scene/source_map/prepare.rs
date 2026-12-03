@@ -601,21 +601,10 @@ pub(in crate::scene) fn prepare_map_document_with_assets_options(
     cache_reflection_decisions(&mut batches);
     let draw_batches = batches.len();
     log_reflection_cache(&path.display().to_string(), &batches);
-    let planar_mirror_batch_count = batches
-        .iter()
-        .filter(|batch| batch.planar_reflection)
-        .count();
-    if authored_portal_batch_count != 0 && planar_mirror_batch_count == 0 {
-        warnings.push(
-            "portal shader surfaces found, but none has a valid misc_portal_surface within 64 units; no authored portal views enabled"
-                .into(),
-        );
-    }
-    if options.planar_reflections && camera_portal_count != 0 {
-        warnings.push(format!(
-            "{camera_portal_count} targeted misc_portal_surface camera portal(s) parsed for remote portal views"
-        ));
-    }
+    crate::scene::reflections::append_portal_warnings(
+        &batches, authored_portal_batch_count, options.planar_reflections,
+        camera_portal_count, &mut warnings,
+    );
 
     warnings.extend(textures.warnings);
     warnings.sort();

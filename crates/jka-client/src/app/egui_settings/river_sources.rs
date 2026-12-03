@@ -44,9 +44,9 @@ impl App {
             return Ok(std::sync::Arc::clone(cached));
         }
         self.push_console_line(if with_capture {
-            "spawnriver: reading map collision and capture geometry...".to_owned()
+            "fluid spawn: reading map collision and capture geometry...".to_owned()
         } else {
-            "spawnriver: reading map collision (first use on this map)...".to_owned()
+            "fluid spawn: reading map collision (first use on this map)...".to_owned()
         });
         let collision = std::sync::Arc::new(crate::scene::river_collision_triangles(
             &self.base,

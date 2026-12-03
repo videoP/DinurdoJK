@@ -522,25 +522,12 @@ app_cvars! {
                     format!("{:.3}", self.video.cloud_aerial)
                 }
                 fn cvar_set_r_cloudaerial(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_cloudaerial".to_owned();
-                    {
-                        let amount = Self::parse_cvar_finite(name, value)?;
-                        let video = &mut self.video;
-                        match lower.as_str() {
-                            "r_cloudshear" => video.cloud_shear = amount.clamp(0.0, 1.0),
-                            "r_cloudbasevariation" => video.cloud_base_variation = amount.clamp(0.0, 1.0),
-                            "r_cloudaerial" => video.cloud_aerial = amount.clamp(0.0, 1.0),
-                            "r_cloudhistoryblend" => video.cloud_history_blend = amount.clamp(0.0, 0.98),
-                            "r_cloudmotionreject" => video.cloud_motion_reject = amount.clamp(0.0, 1.0),
-                            "r_cloudthicknessvariation" => {
-                                video.cloud_thickness_variation = amount.clamp(0.0, 1.0)
-                            }
-                            _ => video.cloud_size = amount.clamp(0.0, 1.0),
-                        }
-                        self.sync_post_effects();
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let amount = Self::parse_cvar_finite(name, value)?;
+                    let video = &mut self.video;
+                    video.cloud_aerial = amount.clamp(0.0, 1.0);
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -588,25 +575,12 @@ app_cvars! {
                     format!("{:.3}", self.video.cloud_base_variation)
                 }
                 fn cvar_set_r_cloudbasevariation(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_cloudbasevariation".to_owned();
-                    {
-                        let amount = Self::parse_cvar_finite(name, value)?;
-                        let video = &mut self.video;
-                        match lower.as_str() {
-                            "r_cloudshear" => video.cloud_shear = amount.clamp(0.0, 1.0),
-                            "r_cloudbasevariation" => video.cloud_base_variation = amount.clamp(0.0, 1.0),
-                            "r_cloudaerial" => video.cloud_aerial = amount.clamp(0.0, 1.0),
-                            "r_cloudhistoryblend" => video.cloud_history_blend = amount.clamp(0.0, 0.98),
-                            "r_cloudmotionreject" => video.cloud_motion_reject = amount.clamp(0.0, 1.0),
-                            "r_cloudthicknessvariation" => {
-                                video.cloud_thickness_variation = amount.clamp(0.0, 1.0)
-                            }
-                            _ => video.cloud_size = amount.clamp(0.0, 1.0),
-                        }
-                        self.sync_post_effects();
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let amount = Self::parse_cvar_finite(name, value)?;
+                    let video = &mut self.video;
+                    video.cloud_base_variation = amount.clamp(0.0, 1.0);
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -691,81 +665,11 @@ app_cvars! {
                     bool_value(self.video.cloud_empty_skip)
                 }
                 fn cvar_set_r_cloudemptyskip(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_cloudemptyskip".to_owned();
-                    {
-                        let enabled = Self::parse_cvar_bool(name, value)?;
-                        match lower.as_str() {
-                            "r_tonemap" => self.video.tone_mapping = if enabled { 1.0 } else { 0.0 },
-                            "r_autoexposure" => self.video.auto_exposure = if enabled { 1.0 } else { 0.0 },
-                            "r_halation" => self.video.halation = enabled,
-                            "r_ssao" => {
-                                self.video.ssao = enabled;
-                                if enabled {
-                                    self.video.static_bsp_ao = false;
-                                }
-                            }
-                            "r_staticbspao" => {
-                                self.video.static_bsp_ao = enabled;
-                                if enabled {
-                                    self.video.ssao = false;
-                                }
-                            }
-                            "r_fxaa" => {
-                                self.video.fxaa = enabled;
-                                if enabled {
-                                    self.video.dlss = false;
-                                    self.video.smaa = false;
-                                    self.video.taa = false;
-                                    self.video.msaa_samples = 1;
-                                    self.render_command(RenderCommand::SetMsaa(1));
-                                }
-                            }
-                            "r_smaa" => {
-                                self.video.smaa = enabled;
-                                if enabled {
-                                    self.video.dlss = false;
-                                    self.video.fxaa = false;
-                                    self.video.taa = false;
-                                    self.video.msaa_samples = 1;
-                                    self.render_command(RenderCommand::SetMsaa(1));
-                                }
-                            }
-                            "r_taa" => {
-                                self.video.taa = enabled;
-                                if enabled {
-                                    self.video.dlss = false;
-                                    self.video.fxaa = false;
-                                    self.video.smaa = false;
-                                    self.video.msaa_samples = 1;
-                                    self.render_command(RenderCommand::SetMsaa(1));
-                                }
-                            }
-                            "r_contactshadows" => self.video.contact_shadows = enabled,
-                            "r_cloudshadows" => self.video.cloud_shadows = enabled,
-                            "r_cloudtemporal" => self.video.cloud_temporal = enabled,
-                            "r_cloudtemporaldepthfix" => self.video.cloud_temporal_depth_fix = enabled,
-                            "r_cloudshapeevolution" => self.video.cloud_shape_evolution = enabled,
-                            "r_cloudterraininteraction" => self.video.cloud_terrain_interaction = enabled,
-                            "r_cloudemptyskip" => self.video.cloud_empty_skip = enabled,
-                            "r_rain" => self.video.rain = enabled,
-                            "r_sunoverride" => {
-                                self.set_sun_override(enabled, enabled);
-                                return Ok(());
-                            }
-                            "r_entitysunlighting" => self.video.entity_sun_lighting = enabled,
-                            "r_reflectiondebug" => self.video.reflection_debug = enabled,
-                            "r_vignette" => self.video.vignette = enabled,
-                            _ => unreachable!(),
-                        }
-                        self.sync_post_effects();
-                        if lower != "r_reflectiondebug" {
-                            self.mark_config_dirty();
-                        }
-                        // r_floatLightmap is only effective while HDR is active, matching
-                        // Rend2. If that changes the prepared lightmap representation,
-                        // video_restart_required() exposes the normal renderer-restart path.
-                        self.publish_ui();
-                    }
+                    let enabled = Self::parse_cvar_bool(name, value)?;
+                    self.video.cloud_empty_skip = enabled;
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -858,25 +762,12 @@ app_cvars! {
                     format!("{:.3}", self.video.cloud_history_blend)
                 }
                 fn cvar_set_r_cloudhistoryblend(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_cloudhistoryblend".to_owned();
-                    {
-                        let amount = Self::parse_cvar_finite(name, value)?;
-                        let video = &mut self.video;
-                        match lower.as_str() {
-                            "r_cloudshear" => video.cloud_shear = amount.clamp(0.0, 1.0),
-                            "r_cloudbasevariation" => video.cloud_base_variation = amount.clamp(0.0, 1.0),
-                            "r_cloudaerial" => video.cloud_aerial = amount.clamp(0.0, 1.0),
-                            "r_cloudhistoryblend" => video.cloud_history_blend = amount.clamp(0.0, 0.98),
-                            "r_cloudmotionreject" => video.cloud_motion_reject = amount.clamp(0.0, 1.0),
-                            "r_cloudthicknessvariation" => {
-                                video.cloud_thickness_variation = amount.clamp(0.0, 1.0)
-                            }
-                            _ => video.cloud_size = amount.clamp(0.0, 1.0),
-                        }
-                        self.sync_post_effects();
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let amount = Self::parse_cvar_finite(name, value)?;
+                    let video = &mut self.video;
+                    video.cloud_history_blend = amount.clamp(0.0, 0.98);
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -925,18 +816,11 @@ app_cvars! {
                     name: &str,
                     value: &str,
                 ) -> Result<(), String> {
-                    let lower = "r_cloudhistorydepthreject".to_owned();
-                    {
-                        let enabled = Self::parse_cvar_bool(name, value)?;
-                        if lower == "r_cloudskyambient" {
-                            self.video.cloud_sky_ambient = enabled;
-                        } else {
-                            self.video.cloud_history_depth_reject = enabled;
-                        }
-                        self.sync_post_effects();
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let enabled = Self::parse_cvar_bool(name, value)?;
+                    self.video.cloud_history_depth_reject = enabled;
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -984,25 +868,12 @@ app_cvars! {
                     format!("{:.3}", self.video.cloud_motion_reject)
                 }
                 fn cvar_set_r_cloudmotionreject(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_cloudmotionreject".to_owned();
-                    {
-                        let amount = Self::parse_cvar_finite(name, value)?;
-                        let video = &mut self.video;
-                        match lower.as_str() {
-                            "r_cloudshear" => video.cloud_shear = amount.clamp(0.0, 1.0),
-                            "r_cloudbasevariation" => video.cloud_base_variation = amount.clamp(0.0, 1.0),
-                            "r_cloudaerial" => video.cloud_aerial = amount.clamp(0.0, 1.0),
-                            "r_cloudhistoryblend" => video.cloud_history_blend = amount.clamp(0.0, 0.98),
-                            "r_cloudmotionreject" => video.cloud_motion_reject = amount.clamp(0.0, 1.0),
-                            "r_cloudthicknessvariation" => {
-                                video.cloud_thickness_variation = amount.clamp(0.0, 1.0)
-                            }
-                            _ => video.cloud_size = amount.clamp(0.0, 1.0),
-                        }
-                        self.sync_post_effects();
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let amount = Self::parse_cvar_finite(name, value)?;
+                    let video = &mut self.video;
+                    video.cloud_motion_reject = amount.clamp(0.0, 1.0);
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -1187,81 +1058,11 @@ app_cvars! {
                     bool_value(self.video.cloud_shadows)
                 }
                 fn cvar_set_r_cloudshadows(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_cloudshadows".to_owned();
-                    {
-                        let enabled = Self::parse_cvar_bool(name, value)?;
-                        match lower.as_str() {
-                            "r_tonemap" => self.video.tone_mapping = if enabled { 1.0 } else { 0.0 },
-                            "r_autoexposure" => self.video.auto_exposure = if enabled { 1.0 } else { 0.0 },
-                            "r_halation" => self.video.halation = enabled,
-                            "r_ssao" => {
-                                self.video.ssao = enabled;
-                                if enabled {
-                                    self.video.static_bsp_ao = false;
-                                }
-                            }
-                            "r_staticbspao" => {
-                                self.video.static_bsp_ao = enabled;
-                                if enabled {
-                                    self.video.ssao = false;
-                                }
-                            }
-                            "r_fxaa" => {
-                                self.video.fxaa = enabled;
-                                if enabled {
-                                    self.video.dlss = false;
-                                    self.video.smaa = false;
-                                    self.video.taa = false;
-                                    self.video.msaa_samples = 1;
-                                    self.render_command(RenderCommand::SetMsaa(1));
-                                }
-                            }
-                            "r_smaa" => {
-                                self.video.smaa = enabled;
-                                if enabled {
-                                    self.video.dlss = false;
-                                    self.video.fxaa = false;
-                                    self.video.taa = false;
-                                    self.video.msaa_samples = 1;
-                                    self.render_command(RenderCommand::SetMsaa(1));
-                                }
-                            }
-                            "r_taa" => {
-                                self.video.taa = enabled;
-                                if enabled {
-                                    self.video.dlss = false;
-                                    self.video.fxaa = false;
-                                    self.video.smaa = false;
-                                    self.video.msaa_samples = 1;
-                                    self.render_command(RenderCommand::SetMsaa(1));
-                                }
-                            }
-                            "r_contactshadows" => self.video.contact_shadows = enabled,
-                            "r_cloudshadows" => self.video.cloud_shadows = enabled,
-                            "r_cloudtemporal" => self.video.cloud_temporal = enabled,
-                            "r_cloudtemporaldepthfix" => self.video.cloud_temporal_depth_fix = enabled,
-                            "r_cloudshapeevolution" => self.video.cloud_shape_evolution = enabled,
-                            "r_cloudterraininteraction" => self.video.cloud_terrain_interaction = enabled,
-                            "r_cloudemptyskip" => self.video.cloud_empty_skip = enabled,
-                            "r_rain" => self.video.rain = enabled,
-                            "r_sunoverride" => {
-                                self.set_sun_override(enabled, enabled);
-                                return Ok(());
-                            }
-                            "r_entitysunlighting" => self.video.entity_sun_lighting = enabled,
-                            "r_reflectiondebug" => self.video.reflection_debug = enabled,
-                            "r_vignette" => self.video.vignette = enabled,
-                            _ => unreachable!(),
-                        }
-                        self.sync_post_effects();
-                        if lower != "r_reflectiondebug" {
-                            self.mark_config_dirty();
-                        }
-                        // r_floatLightmap is only effective while HDR is active, matching
-                        // Rend2. If that changes the prepared lightmap representation,
-                        // video_restart_required() exposes the normal renderer-restart path.
-                        self.publish_ui();
-                    }
+                    let enabled = Self::parse_cvar_bool(name, value)?;
+                    self.video.cloud_shadows = enabled;
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -1310,81 +1111,11 @@ app_cvars! {
                     name: &str,
                     value: &str,
                 ) -> Result<(), String> {
-                    let lower = "r_cloudshapeevolution".to_owned();
-                    {
-                        let enabled = Self::parse_cvar_bool(name, value)?;
-                        match lower.as_str() {
-                            "r_tonemap" => self.video.tone_mapping = if enabled { 1.0 } else { 0.0 },
-                            "r_autoexposure" => self.video.auto_exposure = if enabled { 1.0 } else { 0.0 },
-                            "r_halation" => self.video.halation = enabled,
-                            "r_ssao" => {
-                                self.video.ssao = enabled;
-                                if enabled {
-                                    self.video.static_bsp_ao = false;
-                                }
-                            }
-                            "r_staticbspao" => {
-                                self.video.static_bsp_ao = enabled;
-                                if enabled {
-                                    self.video.ssao = false;
-                                }
-                            }
-                            "r_fxaa" => {
-                                self.video.fxaa = enabled;
-                                if enabled {
-                                    self.video.dlss = false;
-                                    self.video.smaa = false;
-                                    self.video.taa = false;
-                                    self.video.msaa_samples = 1;
-                                    self.render_command(RenderCommand::SetMsaa(1));
-                                }
-                            }
-                            "r_smaa" => {
-                                self.video.smaa = enabled;
-                                if enabled {
-                                    self.video.dlss = false;
-                                    self.video.fxaa = false;
-                                    self.video.taa = false;
-                                    self.video.msaa_samples = 1;
-                                    self.render_command(RenderCommand::SetMsaa(1));
-                                }
-                            }
-                            "r_taa" => {
-                                self.video.taa = enabled;
-                                if enabled {
-                                    self.video.dlss = false;
-                                    self.video.fxaa = false;
-                                    self.video.smaa = false;
-                                    self.video.msaa_samples = 1;
-                                    self.render_command(RenderCommand::SetMsaa(1));
-                                }
-                            }
-                            "r_contactshadows" => self.video.contact_shadows = enabled,
-                            "r_cloudshadows" => self.video.cloud_shadows = enabled,
-                            "r_cloudtemporal" => self.video.cloud_temporal = enabled,
-                            "r_cloudtemporaldepthfix" => self.video.cloud_temporal_depth_fix = enabled,
-                            "r_cloudshapeevolution" => self.video.cloud_shape_evolution = enabled,
-                            "r_cloudterraininteraction" => self.video.cloud_terrain_interaction = enabled,
-                            "r_cloudemptyskip" => self.video.cloud_empty_skip = enabled,
-                            "r_rain" => self.video.rain = enabled,
-                            "r_sunoverride" => {
-                                self.set_sun_override(enabled, enabled);
-                                return Ok(());
-                            }
-                            "r_entitysunlighting" => self.video.entity_sun_lighting = enabled,
-                            "r_reflectiondebug" => self.video.reflection_debug = enabled,
-                            "r_vignette" => self.video.vignette = enabled,
-                            _ => unreachable!(),
-                        }
-                        self.sync_post_effects();
-                        if lower != "r_reflectiondebug" {
-                            self.mark_config_dirty();
-                        }
-                        // r_floatLightmap is only effective while HDR is active, matching
-                        // Rend2. If that changes the prepared lightmap representation,
-                        // video_restart_required() exposes the normal renderer-restart path.
-                        self.publish_ui();
-                    }
+                    let enabled = Self::parse_cvar_bool(name, value)?;
+                    self.video.cloud_shape_evolution = enabled;
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -1428,25 +1159,12 @@ app_cvars! {
                     format!("{:.3}", self.video.cloud_shear)
                 }
                 fn cvar_set_r_cloudshear(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_cloudshear".to_owned();
-                    {
-                        let amount = Self::parse_cvar_finite(name, value)?;
-                        let video = &mut self.video;
-                        match lower.as_str() {
-                            "r_cloudshear" => video.cloud_shear = amount.clamp(0.0, 1.0),
-                            "r_cloudbasevariation" => video.cloud_base_variation = amount.clamp(0.0, 1.0),
-                            "r_cloudaerial" => video.cloud_aerial = amount.clamp(0.0, 1.0),
-                            "r_cloudhistoryblend" => video.cloud_history_blend = amount.clamp(0.0, 0.98),
-                            "r_cloudmotionreject" => video.cloud_motion_reject = amount.clamp(0.0, 1.0),
-                            "r_cloudthicknessvariation" => {
-                                video.cloud_thickness_variation = amount.clamp(0.0, 1.0)
-                            }
-                            _ => video.cloud_size = amount.clamp(0.0, 1.0),
-                        }
-                        self.sync_post_effects();
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let amount = Self::parse_cvar_finite(name, value)?;
+                    let video = &mut self.video;
+                    video.cloud_shear = amount.clamp(0.0, 1.0);
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -1488,25 +1206,12 @@ app_cvars! {
                     format!("{:.3}", self.video.cloud_size)
                 }
                 fn cvar_set_r_cloudsize(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_cloudsize".to_owned();
-                    {
-                        let amount = Self::parse_cvar_finite(name, value)?;
-                        let video = &mut self.video;
-                        match lower.as_str() {
-                            "r_cloudshear" => video.cloud_shear = amount.clamp(0.0, 1.0),
-                            "r_cloudbasevariation" => video.cloud_base_variation = amount.clamp(0.0, 1.0),
-                            "r_cloudaerial" => video.cloud_aerial = amount.clamp(0.0, 1.0),
-                            "r_cloudhistoryblend" => video.cloud_history_blend = amount.clamp(0.0, 0.98),
-                            "r_cloudmotionreject" => video.cloud_motion_reject = amount.clamp(0.0, 1.0),
-                            "r_cloudthicknessvariation" => {
-                                video.cloud_thickness_variation = amount.clamp(0.0, 1.0)
-                            }
-                            _ => video.cloud_size = amount.clamp(0.0, 1.0),
-                        }
-                        self.sync_post_effects();
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let amount = Self::parse_cvar_finite(name, value)?;
+                    let video = &mut self.video;
+                    video.cloud_size = amount.clamp(0.0, 1.0);
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -1550,18 +1255,11 @@ app_cvars! {
                     bool_value(self.video.cloud_sky_ambient)
                 }
                 fn cvar_set_r_cloudskyambient(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_cloudskyambient".to_owned();
-                    {
-                        let enabled = Self::parse_cvar_bool(name, value)?;
-                        if lower == "r_cloudskyambient" {
-                            self.video.cloud_sky_ambient = enabled;
-                        } else {
-                            self.video.cloud_history_depth_reject = enabled;
-                        }
-                        self.sync_post_effects();
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let enabled = Self::parse_cvar_bool(name, value)?;
+                    self.video.cloud_sky_ambient = enabled;
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -1601,81 +1299,11 @@ app_cvars! {
                     bool_value(self.video.cloud_temporal)
                 }
                 fn cvar_set_r_cloudtemporal(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_cloudtemporal".to_owned();
-                    {
-                        let enabled = Self::parse_cvar_bool(name, value)?;
-                        match lower.as_str() {
-                            "r_tonemap" => self.video.tone_mapping = if enabled { 1.0 } else { 0.0 },
-                            "r_autoexposure" => self.video.auto_exposure = if enabled { 1.0 } else { 0.0 },
-                            "r_halation" => self.video.halation = enabled,
-                            "r_ssao" => {
-                                self.video.ssao = enabled;
-                                if enabled {
-                                    self.video.static_bsp_ao = false;
-                                }
-                            }
-                            "r_staticbspao" => {
-                                self.video.static_bsp_ao = enabled;
-                                if enabled {
-                                    self.video.ssao = false;
-                                }
-                            }
-                            "r_fxaa" => {
-                                self.video.fxaa = enabled;
-                                if enabled {
-                                    self.video.dlss = false;
-                                    self.video.smaa = false;
-                                    self.video.taa = false;
-                                    self.video.msaa_samples = 1;
-                                    self.render_command(RenderCommand::SetMsaa(1));
-                                }
-                            }
-                            "r_smaa" => {
-                                self.video.smaa = enabled;
-                                if enabled {
-                                    self.video.dlss = false;
-                                    self.video.fxaa = false;
-                                    self.video.taa = false;
-                                    self.video.msaa_samples = 1;
-                                    self.render_command(RenderCommand::SetMsaa(1));
-                                }
-                            }
-                            "r_taa" => {
-                                self.video.taa = enabled;
-                                if enabled {
-                                    self.video.dlss = false;
-                                    self.video.fxaa = false;
-                                    self.video.smaa = false;
-                                    self.video.msaa_samples = 1;
-                                    self.render_command(RenderCommand::SetMsaa(1));
-                                }
-                            }
-                            "r_contactshadows" => self.video.contact_shadows = enabled,
-                            "r_cloudshadows" => self.video.cloud_shadows = enabled,
-                            "r_cloudtemporal" => self.video.cloud_temporal = enabled,
-                            "r_cloudtemporaldepthfix" => self.video.cloud_temporal_depth_fix = enabled,
-                            "r_cloudshapeevolution" => self.video.cloud_shape_evolution = enabled,
-                            "r_cloudterraininteraction" => self.video.cloud_terrain_interaction = enabled,
-                            "r_cloudemptyskip" => self.video.cloud_empty_skip = enabled,
-                            "r_rain" => self.video.rain = enabled,
-                            "r_sunoverride" => {
-                                self.set_sun_override(enabled, enabled);
-                                return Ok(());
-                            }
-                            "r_entitysunlighting" => self.video.entity_sun_lighting = enabled,
-                            "r_reflectiondebug" => self.video.reflection_debug = enabled,
-                            "r_vignette" => self.video.vignette = enabled,
-                            _ => unreachable!(),
-                        }
-                        self.sync_post_effects();
-                        if lower != "r_reflectiondebug" {
-                            self.mark_config_dirty();
-                        }
-                        // r_floatLightmap is only effective while HDR is active, matching
-                        // Rend2. If that changes the prepared lightmap representation,
-                        // video_restart_required() exposes the normal renderer-restart path.
-                        self.publish_ui();
-                    }
+                    let enabled = Self::parse_cvar_bool(name, value)?;
+                    self.video.cloud_temporal = enabled;
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -1724,81 +1352,11 @@ app_cvars! {
                     name: &str,
                     value: &str,
                 ) -> Result<(), String> {
-                    let lower = "r_cloudtemporaldepthfix".to_owned();
-                    {
-                        let enabled = Self::parse_cvar_bool(name, value)?;
-                        match lower.as_str() {
-                            "r_tonemap" => self.video.tone_mapping = if enabled { 1.0 } else { 0.0 },
-                            "r_autoexposure" => self.video.auto_exposure = if enabled { 1.0 } else { 0.0 },
-                            "r_halation" => self.video.halation = enabled,
-                            "r_ssao" => {
-                                self.video.ssao = enabled;
-                                if enabled {
-                                    self.video.static_bsp_ao = false;
-                                }
-                            }
-                            "r_staticbspao" => {
-                                self.video.static_bsp_ao = enabled;
-                                if enabled {
-                                    self.video.ssao = false;
-                                }
-                            }
-                            "r_fxaa" => {
-                                self.video.fxaa = enabled;
-                                if enabled {
-                                    self.video.dlss = false;
-                                    self.video.smaa = false;
-                                    self.video.taa = false;
-                                    self.video.msaa_samples = 1;
-                                    self.render_command(RenderCommand::SetMsaa(1));
-                                }
-                            }
-                            "r_smaa" => {
-                                self.video.smaa = enabled;
-                                if enabled {
-                                    self.video.dlss = false;
-                                    self.video.fxaa = false;
-                                    self.video.taa = false;
-                                    self.video.msaa_samples = 1;
-                                    self.render_command(RenderCommand::SetMsaa(1));
-                                }
-                            }
-                            "r_taa" => {
-                                self.video.taa = enabled;
-                                if enabled {
-                                    self.video.dlss = false;
-                                    self.video.fxaa = false;
-                                    self.video.smaa = false;
-                                    self.video.msaa_samples = 1;
-                                    self.render_command(RenderCommand::SetMsaa(1));
-                                }
-                            }
-                            "r_contactshadows" => self.video.contact_shadows = enabled,
-                            "r_cloudshadows" => self.video.cloud_shadows = enabled,
-                            "r_cloudtemporal" => self.video.cloud_temporal = enabled,
-                            "r_cloudtemporaldepthfix" => self.video.cloud_temporal_depth_fix = enabled,
-                            "r_cloudshapeevolution" => self.video.cloud_shape_evolution = enabled,
-                            "r_cloudterraininteraction" => self.video.cloud_terrain_interaction = enabled,
-                            "r_cloudemptyskip" => self.video.cloud_empty_skip = enabled,
-                            "r_rain" => self.video.rain = enabled,
-                            "r_sunoverride" => {
-                                self.set_sun_override(enabled, enabled);
-                                return Ok(());
-                            }
-                            "r_entitysunlighting" => self.video.entity_sun_lighting = enabled,
-                            "r_reflectiondebug" => self.video.reflection_debug = enabled,
-                            "r_vignette" => self.video.vignette = enabled,
-                            _ => unreachable!(),
-                        }
-                        self.sync_post_effects();
-                        if lower != "r_reflectiondebug" {
-                            self.mark_config_dirty();
-                        }
-                        // r_floatLightmap is only effective while HDR is active, matching
-                        // Rend2. If that changes the prepared lightmap representation,
-                        // video_restart_required() exposes the normal renderer-restart path.
-                        self.publish_ui();
-                    }
+                    let enabled = Self::parse_cvar_bool(name, value)?;
+                    self.video.cloud_temporal_depth_fix = enabled;
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -1847,81 +1405,11 @@ app_cvars! {
                     name: &str,
                     value: &str,
                 ) -> Result<(), String> {
-                    let lower = "r_cloudterraininteraction".to_owned();
-                    {
-                        let enabled = Self::parse_cvar_bool(name, value)?;
-                        match lower.as_str() {
-                            "r_tonemap" => self.video.tone_mapping = if enabled { 1.0 } else { 0.0 },
-                            "r_autoexposure" => self.video.auto_exposure = if enabled { 1.0 } else { 0.0 },
-                            "r_halation" => self.video.halation = enabled,
-                            "r_ssao" => {
-                                self.video.ssao = enabled;
-                                if enabled {
-                                    self.video.static_bsp_ao = false;
-                                }
-                            }
-                            "r_staticbspao" => {
-                                self.video.static_bsp_ao = enabled;
-                                if enabled {
-                                    self.video.ssao = false;
-                                }
-                            }
-                            "r_fxaa" => {
-                                self.video.fxaa = enabled;
-                                if enabled {
-                                    self.video.dlss = false;
-                                    self.video.smaa = false;
-                                    self.video.taa = false;
-                                    self.video.msaa_samples = 1;
-                                    self.render_command(RenderCommand::SetMsaa(1));
-                                }
-                            }
-                            "r_smaa" => {
-                                self.video.smaa = enabled;
-                                if enabled {
-                                    self.video.dlss = false;
-                                    self.video.fxaa = false;
-                                    self.video.taa = false;
-                                    self.video.msaa_samples = 1;
-                                    self.render_command(RenderCommand::SetMsaa(1));
-                                }
-                            }
-                            "r_taa" => {
-                                self.video.taa = enabled;
-                                if enabled {
-                                    self.video.dlss = false;
-                                    self.video.fxaa = false;
-                                    self.video.smaa = false;
-                                    self.video.msaa_samples = 1;
-                                    self.render_command(RenderCommand::SetMsaa(1));
-                                }
-                            }
-                            "r_contactshadows" => self.video.contact_shadows = enabled,
-                            "r_cloudshadows" => self.video.cloud_shadows = enabled,
-                            "r_cloudtemporal" => self.video.cloud_temporal = enabled,
-                            "r_cloudtemporaldepthfix" => self.video.cloud_temporal_depth_fix = enabled,
-                            "r_cloudshapeevolution" => self.video.cloud_shape_evolution = enabled,
-                            "r_cloudterraininteraction" => self.video.cloud_terrain_interaction = enabled,
-                            "r_cloudemptyskip" => self.video.cloud_empty_skip = enabled,
-                            "r_rain" => self.video.rain = enabled,
-                            "r_sunoverride" => {
-                                self.set_sun_override(enabled, enabled);
-                                return Ok(());
-                            }
-                            "r_entitysunlighting" => self.video.entity_sun_lighting = enabled,
-                            "r_reflectiondebug" => self.video.reflection_debug = enabled,
-                            "r_vignette" => self.video.vignette = enabled,
-                            _ => unreachable!(),
-                        }
-                        self.sync_post_effects();
-                        if lower != "r_reflectiondebug" {
-                            self.mark_config_dirty();
-                        }
-                        // r_floatLightmap is only effective while HDR is active, matching
-                        // Rend2. If that changes the prepared lightmap representation,
-                        // video_restart_required() exposes the normal renderer-restart path.
-                        self.publish_ui();
-                    }
+                    let enabled = Self::parse_cvar_bool(name, value)?;
+                    self.video.cloud_terrain_interaction = enabled;
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -2018,25 +1506,12 @@ app_cvars! {
                     name: &str,
                     value: &str,
                 ) -> Result<(), String> {
-                    let lower = "r_cloudthicknessvariation".to_owned();
-                    {
-                        let amount = Self::parse_cvar_finite(name, value)?;
-                        let video = &mut self.video;
-                        match lower.as_str() {
-                            "r_cloudshear" => video.cloud_shear = amount.clamp(0.0, 1.0),
-                            "r_cloudbasevariation" => video.cloud_base_variation = amount.clamp(0.0, 1.0),
-                            "r_cloudaerial" => video.cloud_aerial = amount.clamp(0.0, 1.0),
-                            "r_cloudhistoryblend" => video.cloud_history_blend = amount.clamp(0.0, 0.98),
-                            "r_cloudmotionreject" => video.cloud_motion_reject = amount.clamp(0.0, 1.0),
-                            "r_cloudthicknessvariation" => {
-                                video.cloud_thickness_variation = amount.clamp(0.0, 1.0)
-                            }
-                            _ => video.cloud_size = amount.clamp(0.0, 1.0),
-                        }
-                        self.sync_post_effects();
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let amount = Self::parse_cvar_finite(name, value)?;
+                    let video = &mut self.video;
+                    video.cloud_thickness_variation = amount.clamp(0.0, 1.0);
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }

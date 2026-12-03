@@ -251,74 +251,60 @@ impl App {
         self.publish_ui();
     }
 
-    pub(in crate::app) fn set_crt_scope(&mut self, scope: CrtScope) {
-        self.video.crt_scope = scope;
+    fn commit_crt_settings(&mut self) {
         self.sync_post_effects();
         self.mark_config_dirty();
         self.publish_ui();
+    }
+
+    pub(in crate::app) fn set_crt_scope(&mut self, scope: CrtScope) {
+        self.video.crt_scope = scope;
+        self.commit_crt_settings();
     }
 
     pub(in crate::app) fn set_crt_style(&mut self, style: CrtStyle) {
         self.video.crt_style = style;
-        self.sync_post_effects();
-        self.mark_config_dirty();
-        self.publish_ui();
+        self.commit_crt_settings();
     }
 
     pub(in crate::app) fn set_crt_quality(&mut self, quality: CrtQuality) {
         self.video.crt_quality = quality;
-        self.sync_post_effects();
-        self.mark_config_dirty();
-        self.publish_ui();
+        self.commit_crt_settings();
     }
 
     pub(in crate::app) fn set_crt_reference(&mut self, reference: CrtReferenceResolution) {
         self.video.crt_reference = reference;
-        self.sync_post_effects();
-        self.mark_config_dirty();
-        self.publish_ui();
+        self.commit_crt_settings();
     }
 
     pub(in crate::app) fn set_crt_mask(&mut self, mask: CrtMask) {
         self.video.crt_mask = mask;
-        self.sync_post_effects();
-        self.mark_config_dirty();
-        self.publish_ui();
+        self.commit_crt_settings();
     }
 
     pub(in crate::app) fn set_crt_scanline(&mut self, value: f32) {
         self.video.crt_scanline = value.clamp(0.0, 1.0);
-        self.sync_post_effects();
-        self.mark_config_dirty();
-        self.publish_ui();
+        self.commit_crt_settings();
     }
 
     pub(in crate::app) fn set_crt_sharpness(&mut self, value: f32) {
         self.video.crt_sharpness = value.clamp(1.0, 6.0);
-        self.sync_post_effects();
-        self.mark_config_dirty();
-        self.publish_ui();
+        self.commit_crt_settings();
     }
 
     pub(in crate::app) fn set_crt_mask_intensity(&mut self, value: f32) {
         self.video.crt_mask_intensity = value.clamp(0.0, 1.0);
-        self.sync_post_effects();
-        self.mark_config_dirty();
-        self.publish_ui();
+        self.commit_crt_settings();
     }
 
     pub(in crate::app) fn set_crt_curvature(&mut self, value: f32) {
         self.video.crt_curvature = value.clamp(0.0, 0.25);
-        self.sync_post_effects();
-        self.mark_config_dirty();
-        self.publish_ui();
+        self.commit_crt_settings();
     }
 
     pub(in crate::app) fn set_crt_corner(&mut self, value: f32) {
         self.video.crt_corner = value.clamp(0.0, 11.0);
-        self.sync_post_effects();
-        self.mark_config_dirty();
-        self.publish_ui();
+        self.commit_crt_settings();
     }
 
     pub(in crate::app) fn set_color_lut_strength(&mut self, strength: f32) {

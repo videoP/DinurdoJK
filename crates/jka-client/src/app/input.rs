@@ -1008,26 +1008,25 @@ impl App {
         self.execute_binding_down_from(key, source_key, true);
     }
 
+    // Preserve the physical key as the kbutton owner even when lookup resolves a logical bind.
+    fn resolved_binding_with_source(&self, key: BindKey, source_key: BindKey) -> Option<(String, String)> {
+        let spectator_context = self.spectator_binding_context();
+        let binding = self.bindings.get_resolved(key, spectator_context)?.to_owned();
+        let source = match source_key {
+            BindKey::Keyboard(code) => format!("@bind:key:{code:?}"),
+            _ => format!("@bind:{}", keybinds::key_name(source_key)),
+        };
+        Some((binding, source))
+    }
+
     fn execute_binding_down_from(&mut self, key: BindKey, source_key: BindKey, repeat: bool) {
         // Demo command overrides are application actions, not repeatable binds.
         if repeat && self.demo_playback_active() && self.bindings.get_demo(key).is_some() {
             return;
         }
         if !repeat && self.handle_demo_override(key, true) { return; }
-        let spectator_context = self.spectator_binding_context();
-        let Some(binding) = self
-            .bindings
-            .get_resolved(key, spectator_context)
-            .map(str::to_owned)
-        else {
+        let Some((binding, source)) = self.resolved_binding_with_source(key, source_key) else {
             return;
-        };
-        // Each modifier side has its own binding. Use the physical KeyCode
-        // for kbutton ownership as well, so releasing one side cannot release
-        // a +command still held by the other side.
-        let source = match source_key {
-            BindKey::Keyboard(code) => format!("@bind:key:{code:?}"),
-            _ => format!("@bind:{}", keybinds::key_name(source_key)),
         };
         let mut buffered = Vec::new();
         for command in keybinds::split_binding_commands(&binding) {
@@ -1091,17 +1090,8 @@ impl App {
         source_key: BindKey,
     ) {
         if self.handle_demo_override(key, false) { return; }
-        let spectator_context = self.spectator_binding_context();
-        let Some(binding) = self
-            .bindings
-            .get_resolved(key, spectator_context)
-            .map(str::to_owned)
-        else {
+        let Some((binding, source)) = self.resolved_binding_with_source(key, source_key) else {
             return;
-        };
-        let source = match source_key {
-            BindKey::Keyboard(code) => format!("@bind:key:{code:?}"),
-            _ => format!("@bind:{}", keybinds::key_name(source_key)),
         };
         let releases = keybinds::split_binding_commands(&binding)
             .into_iter()

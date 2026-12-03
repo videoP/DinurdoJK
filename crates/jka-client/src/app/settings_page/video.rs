@@ -178,7 +178,6 @@ impl App {
             VideoSection::Slime => self.slime_rows(rows),
             VideoSection::Glass => self.glass_rows(rows),
             VideoSection::Optimizations => self.optimization_rows(rows),
-            _ => (String::new(), String::new()),
         }
     }
 

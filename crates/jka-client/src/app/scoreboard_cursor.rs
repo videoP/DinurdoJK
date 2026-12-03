@@ -296,7 +296,7 @@ impl App {
         let translate = (global != crate::chat_translation::Mode::Off).then_some((
             rule.checked(global), source, rule != RuleMode::Default,
         ));
-        let actions = score_actions(
+        let mut actions = score_actions(
             Some(client) == own,
             self.is_spectating_live(),
             playable,
@@ -305,6 +305,9 @@ impl App {
             self.active_server_mod() == crate::net::mod_support::ServerMod::Japro,
             translate,
         );
+        if self.model_download_state(client) == Some(false) {
+            actions.insert(0, ScoreAction::DownloadModel);
+        }
         (!actions.is_empty()).then(|| ScoreboardMenuUi {
             client,
             name,
@@ -355,6 +358,15 @@ impl App {
         let client = menu.client;
         let plain = crate::logging::strip_jka_colors(&menu.name);
         match action {
+            ScoreAction::DownloadModel => {
+                // Never fetch for whoever took the slot after the menu opened.
+                let same = self.game_session.as_ref()
+                    .and_then(|session| session.client_game.client_name(usize::try_from(client).ok()?))
+                    .is_some_and(|name| plain_name(&name) == plain_name(&menu.name));
+                if same {
+                    self.download_model_of(client);
+                }
+            }
             ScoreAction::Follow => {
                 if self.is_spectating_live() && self.score_target_is_current(&menu, true) {
                     self.forward_command_to_server(&format!("follow {client}"));
@@ -553,7 +565,11 @@ impl App {
             .find(|(number, _)| i32::from(*number) == gametype)
             .map_or("GAME", |(_, label)| label)
             .to_ascii_uppercase();
+        let model_downloads = board.entries.iter()
+            .filter_map(|entry| Some((entry.client, self.model_download_state(entry.client)?)))
+            .collect();
         board.chrome = ScoreboardChrome {
+            model_downloads,
             server_name: self.current_server_hostname().unwrap_or_else(|| "DinurdoJK".to_owned()),
             subtitle: if map.is_empty() { mode } else { format!("{mode}  ·  {map}") },
             joined: self.session_joined.as_ref().map(|(at, _)| at.clone()),

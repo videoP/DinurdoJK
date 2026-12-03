@@ -1043,19 +1043,7 @@ impl PlayerState {
     /// bounding box and water results are recomputed by the next Pmove.
     pub fn set_network(&mut self, state: &NetworkPlayerState) -> Result<(), String> {
         let _guard = ffi::NativeGuard::new();
-        let ok = unsafe {
-            ffi::jka_player_set_network(
-                self.raw.as_ptr(),
-                state.fields.as_ptr().cast(),
-                state.fields.len() as i32,
-                state.vehicle_fields.as_ptr().cast(),
-                state.vehicle_fields.len() as i32,
-                state.stats.as_ptr(),
-                state.persistant.as_ptr(),
-                state.ammo.as_ptr(),
-                state.powerups.as_ptr(),
-            )
-        };
+        let ok = self.write_network_fields::<false>(state, &_guard);
         if ok == 0 {
             return Err(format!(
                 "network playerState has {}/{} fields; bridge expects {}/{}",
@@ -1070,21 +1058,7 @@ impl PlayerState {
     /// The current playerState_t in wire form.
     pub fn network(&self) -> NetworkPlayerState {
         let _guard = ffi::NativeGuard::new();
-        let mut state = empty_network_state();
-        unsafe {
-            ffi::jka_player_get_network(
-                self.raw.as_ptr(),
-                state.fields.as_mut_ptr().cast(),
-                state.fields.len() as i32,
-                state.vehicle_fields.as_mut_ptr().cast(),
-                state.vehicle_fields.len() as i32,
-                state.stats.as_mut_ptr(),
-                state.persistant.as_mut_ptr(),
-                state.ammo.as_mut_ptr(),
-                state.powerups.as_mut_ptr(),
-            )
-        };
-        state
+        self.read_network_fields::<false>(&_guard).1
     }
     /// The ridden vehicle for the coming replay (TaystJK CG_PredictPlayerState):
     /// its snapshot entityState in wire slots and centity metadata. A vehicle
@@ -1122,8 +1096,33 @@ impl PlayerState {
     /// piloting `set_vehicle` for the same base snapshot.
     pub fn set_vehicle_network(&mut self, state: &NetworkPlayerState) -> Result<(), String> {
         let _guard = ffi::NativeGuard::new();
-        let ok = unsafe {
-            ffi::jka_player_set_vehicle_network(
+        let ok = self.write_network_fields::<true>(state, &_guard);
+        if ok == 0 {
+            return Err("Native vehicle playerState rejected (no piloted vehicle or wrong schema)".into());
+        }
+        Ok(())
+    }
+    /// cg.predictedVehicleState in wire form, while piloting.
+    pub fn vehicle_network(&self) -> Option<NetworkPlayerState> {
+        let _guard = ffi::NativeGuard::new();
+        let (ok, state) = self.read_network_fields::<true>(&_guard);
+        (ok != 0).then_some(state)
+    }
+    // The player and piloted vehicle use the same wire slots, but their native
+    // entry points have different state-reset semantics. Select at compile time
+    // and keep the lock held by the caller for the entire operation.
+    fn write_network_fields<const VEHICLE: bool>(
+        &mut self,
+        state: &NetworkPlayerState,
+        _guard: &ffi::NativeGuard,
+    ) -> i32 {
+        let write = if VEHICLE {
+            ffi::jka_player_set_vehicle_network
+        } else {
+            ffi::jka_player_set_network
+        };
+        unsafe {
+            write(
                 self.raw.as_ptr(),
                 state.fields.as_ptr().cast(),
                 state.fields.len() as i32,
@@ -1134,18 +1133,21 @@ impl PlayerState {
                 state.ammo.as_ptr(),
                 state.powerups.as_ptr(),
             )
-        };
-        if ok == 0 {
-            return Err("Native vehicle playerState rejected (no piloted vehicle or wrong schema)".into());
         }
-        Ok(())
     }
-    /// cg.predictedVehicleState in wire form, while piloting.
-    pub fn vehicle_network(&self) -> Option<NetworkPlayerState> {
-        let _guard = ffi::NativeGuard::new();
+
+    fn read_network_fields<const VEHICLE: bool>(
+        &self,
+        _guard: &ffi::NativeGuard,
+    ) -> (i32, NetworkPlayerState) {
+        let read = if VEHICLE {
+            ffi::jka_player_get_vehicle_network
+        } else {
+            ffi::jka_player_get_network
+        };
         let mut state = empty_network_state();
         let ok = unsafe {
-            ffi::jka_player_get_vehicle_network(
+            read(
                 self.raw.as_ptr(),
                 state.fields.as_mut_ptr().cast(),
                 state.fields.len() as i32,
@@ -1157,7 +1159,7 @@ impl PlayerState {
                 state.powerups.as_mut_ptr(),
             )
         };
-        (ok != 0).then_some(state)
+        (ok, state)
     }
     /// Effect and sound requests from the Pmove calls since the last take.
     pub fn take_vehicle_events(&mut self) -> Vec<VehicleEvent> {
@@ -1452,24 +1454,7 @@ impl PmoveContext {
                 "Pmove commands must advance by exactly {tick_msec} milliseconds"
             ));
         }
-        let mut callbacks = ffi::Callbacks::new(world);
-        let ok = unsafe {
-            ffi::jka_player_step(
-                state.raw.as_ptr(),
-                &cmd,
-                tick_msec,
-                ffi::trace_callback::<W>,
-                ffi::contents_callback::<W>,
-                (&mut callbacks as *mut ffi::Callbacks<'_, W>).cast(),
-            )
-        };
-        callbacks.finish()?;
-        if ok == 0 {
-            return Err(native_error());
-        }
-        let view = state.view();
-        view.validate_movement()?;
-        Ok(view)
+        Self::step_native(state, &cmd, tick_msec, world, &_guard)
     }
 
     /// Advance one authored usercmd whose timestamp may be wider than a single
@@ -1504,12 +1489,24 @@ impl PmoveContext {
         }
         let _guard = ffi::NativeGuard::new();
         self.activate()?;
+        Self::step_native(state, &cmd, command_msec, world, &_guard)
+    }
+
+    // Both local paths use the same native entry point. Keep their validation
+    // and activation order at the call sites, and keep callbacks stack-bound.
+    fn step_native<W: TraceWorld>(
+        state: &mut PlayerState,
+        cmd: &UserCmd,
+        tick_msec: i32,
+        world: &mut W,
+        _guard: &ffi::NativeGuard,
+    ) -> Result<PlayerView, String> {
         let mut callbacks = ffi::Callbacks::new(world);
         let ok = unsafe {
             ffi::jka_player_step(
                 state.raw.as_ptr(),
-                &cmd,
-                command_msec,
+                cmd,
+                tick_msec,
                 ffi::trace_callback::<W>,
                 ffi::contents_callback::<W>,
                 (&mut callbacks as *mut ffi::Callbacks<'_, W>).cast(),

@@ -10,10 +10,11 @@ use jka_protocol::entity_event::EntityEvent;
 use jka_assets::{
     bsp::AcousticMesh,
     pk3::AssetSearchPath,
-    saber::{load_saber_definitions, SaberDefinition, SaberDefinitions},
+    saber::{load_saber_definitions, SaberDefinitions},
     siege::SiegeClassVisual,
 };
 use std::{collections::{HashMap, HashSet, VecDeque}, sync::Arc};
+use super::impact_saber_definition;
 use super::{
     ambient_sets::{AmbientFrame, AmbientRuntime, AmbientSets, AMBIENT_SET_FILENAME, BMS_MID, CS_AMBIENT_SET, CS_GLOBAL_AMBIENT_SET},
     event_presenter::EventDispatchResult,
@@ -2193,39 +2194,6 @@ fn load_ambient_sets(assets: &mut SoundAssets) -> AmbientSets {
     }
 }
 
-fn impact_saber_definition(
-    saber_definitions: &SaberDefinitions,
-    event: &PresentationEvent,
-    game: &ClientGameState,
-    siege_classes: &[SiegeClassVisual],
-) -> Option<(SaberDefinition, bool)> {
-    let owner = event.state.field_i32("otherEntityNum2")?;
-    if !(0..1023).contains(&owner) {
-        return None;
-    }
-    let owner = u16::try_from(owner).ok()?;
-    let info = game
-        .entity_state(owner)
-        .and_then(|state| {
-            if state.field_i32("eType").unwrap_or(0) == ET_NPC {
-                game.npc_client_info(state).ok()
-            } else {
-                game.client_info(usize::from(owner), siege_classes)
-            }
-        })
-        .or_else(|| game.client_info(usize::from(owner), siege_classes))?;
-    let saber_num = event.state.field_i32("weapon").unwrap_or(0);
-    let saber_name = match saber_num {
-        0 => &info.saber_name,
-        1 => &info.saber2_name,
-        _ => return None,
-    };
-    let definition = saber_definitions.get(saber_name)?.clone();
-    let blade_num = event.state.field_i32("legsAnim").unwrap_or(0).max(0) as usize;
-    let second_style = definition.blade_style2_start > 0
-        && blade_num >= definition.blade_style2_start;
-    Some((definition, second_style))
-}
 
 /// OpenJK EV_SABER_HIT / EV_SABER_BLOCK / EV_SABER_CLASHFLARE audio.
 fn saber_impact_request(

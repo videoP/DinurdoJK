@@ -23,7 +23,6 @@ pub(crate) use hud::siege::{append_mp_timer_image, load_mp_timer};
 /// Register only the stock artwork matching the active game protocol.
 /// Never mount both JK2 and JKA HUD names in a single native image atlas.
 pub(crate) use hud::jk2_retail::jk2_ammo_index;
-pub(crate) use hud::jk2_retail::chrome_key as jk2_chrome_key;
 
 /// Resolve a read-only native HUD atlas cell. Extensions reference category +
 /// game ID, never duplicated qpaths or extension-image atlas slots. The JK2
@@ -82,6 +81,7 @@ mod demo;
 pub mod demo_browser;
 pub(crate) mod servers;
 pub(crate) mod kit;
+pub(crate) mod color_picker;
 pub(crate) mod shader_remap;
 pub(crate) mod settings_page;
 pub(crate) mod profile_page;
@@ -107,6 +107,7 @@ pub(crate) mod update_notice;
 pub(crate) mod loading_layout;
 mod scoreboard;
 mod broadcast;
+pub(crate) use broadcast::strip_colors as strip_legacy_label_colors;
 mod broadcast_map;
 pub(crate) use broadcast_map::{BroadcastMinimap, MinimapHandle, MAX_RADAR_EDGES, MAX_RADAR_TRIANGLES};
 pub(crate) mod flex;
@@ -151,7 +152,7 @@ pub(crate) use hud::extensions::{EXT_IMAGE_TEXTURE_SOURCE, EXT_IMAGE_SHADER_SOUR
 pub use hud::layout::{
     hud_element_rect, HudElementId, HudElementLayout, HudLayout, HudRect, HudRectContext,
 };
-pub(crate) use hud::layout::{apply_hud_layout, enemy_info_icon_rect, hud_stock_rect, hud_offset_to_pixels, hud_pixel_delta_to_offset, snap_hud_neighbor_size, snap_hud_rect_position, snap_hud_scale_to_grid, snap_hud_dimensions_scale};
+pub(crate) use hud::layout::{enemy_info_icon_rect, hud_stock_rect, hud_offset_to_pixels, hud_pixel_delta_to_offset, snap_hud_neighbor_size, snap_hud_rect_position, snap_hud_scale_to_grid, snap_hud_dimensions_scale};
 pub(crate) use hud::movement::visible_jka_chars;
 use hud::movement::{
     build_lagometer, build_movement_keys, build_race_timer, build_speedometer, build_strafe_helper,
@@ -572,6 +573,8 @@ pub struct UiScoreboard {
 /// the server banner, session clock and the clickable player menu.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScoreboardChrome {
+    /// Clients whose model is missing: `false` downloadable, `true` downloading.
+    pub model_downloads: Vec<(i32, bool)>,
     /// `sv_hostname`, colour codes intact.
     pub server_name: String,
     /// Game type and map, e.g. "FREE FOR ALL  ·  mp/ffa3".
@@ -735,6 +738,8 @@ pub static SCOREBOARD_TRANSLATE_LANGUAGES: [(&str, &str); 12] = [
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScoreAction {
+    /// Fetch this player's missing model from the model repository.
+    DownloadModel,
     Follow,
     Mute,
     Unmute,
@@ -756,6 +761,7 @@ pub enum ScoreAction {
 impl ScoreAction {
     pub fn label(self) -> &'static str {
         match self {
+            Self::DownloadModel => "DOWNLOAD MODEL",
             Self::Follow => "FOLLOW",
             Self::Mute => "MUTE",
             Self::Unmute => "UNMUTE",

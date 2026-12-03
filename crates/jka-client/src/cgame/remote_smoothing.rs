@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use jka_protocol::{gamestate::EntityState, server::{PlayerState, Snapshot}};
 
+use crate::cgame::signed_angle_delta as angle_delta;
 use super::{evaluate_trajectory_at, field_i32, lerp_angle, trajectory, PresentedEntity,
     Trajectory, EF_TELEPORT_BIT, ET_PLAYER, SNAPFLAG_SERVERCOUNT, TR_INTERPOLATE};
 
@@ -246,7 +247,6 @@ fn follow_continuous(a: &FollowPose, b: &FollowPose, old: &Frame, new: &Frame) -
         && distance(a.origin, b.origin) <= HARD_SNAP_UNITS
 }
 
-fn angle_delta(a: f32, b: f32) -> f32 { (b - a + 180.0).rem_euclid(360.0) - 180.0 }
 
 fn hermite_follow(a: &FollowPose, b: &FollowPose, fraction: f32, dt: f32) -> [f32; 3] {
     let t = fraction.clamp(0.0, 1.0);

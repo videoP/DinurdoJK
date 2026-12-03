@@ -1,9 +1,6 @@
 //! Rebuild source contact heights while retaining shipped audio and timelines.
 use super::*;
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
-};
+use std::sync::Arc;
 
 pub fn run(
     source: &Path,
@@ -43,52 +40,24 @@ pub fn run(
         return Err("no matching bundles".into());
     }
     fs::create_dir_all(output).map_err(|e| e.to_string())?;
-    let next = AtomicUsize::new(0);
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::scope(|scope| {
-        for _ in 0..jobs.clamp(1, 8) {
-            let tx = tx.clone();
-            let files = &files;
-            let next = &next;
-            let target = &target;
-            let ground = &ground;
-            let source = &source;
-            scope.spawn(move || loop {
-                let n = next.fetch_add(1, Ordering::Relaxed);
-                let Some(path) = files.get(n) else {
-                    break;
-                };
-                let result = reground(source, authoring, path, output, &target, ground);
-                if tx.send((path.clone(), result)).is_err() {
-                    break;
-                }
-            });
-        }
-        drop(tx);
-        let mut records = Vec::new();
-        let mut errors = Vec::new();
-        for (path, result) in rx {
-            match result {
-                Ok(v) => records.push(v),
-                Err(e) => errors.push(format!("{}: {e}", path.display())),
+    run_bundle_jobs(
+        &files,
+        jobs,
+        "Grounded",
+        |path| reground(&source, authoring, path, output, &target, &ground),
+        |records, errors| {
+            fs::write(
+                output.join("ground-contact-report.json"),
+                serde_json::to_vec_pretty(&json!({"bundles":records,"errors":errors})).unwrap(),
+            )
+            .map_err(|e| e.to_string())?;
+            if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("{} bundles failed", errors.len()))
             }
-            let done = records.len() + errors.len();
-            if done % 25 == 0 || done == files.len() {
-                println!("Grounded {done}/{} ({} errors)", files.len(), errors.len());
-            }
-        }
-        records.sort_by_key(|r| r["id"].as_str().unwrap_or("").to_owned());
-        fs::write(
-            output.join("ground-contact-report.json"),
-            serde_json::to_vec_pretty(&json!({"bundles":records,"errors":errors})).unwrap(),
-        )
-        .map_err(|e| e.to_string())?;
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(format!("{} bundles failed", errors.len()))
-        }
-    })
+        },
+    )
 }
 
 fn reground(

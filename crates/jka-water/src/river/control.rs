@@ -3,7 +3,7 @@
 //! See control-reference.json and provenance.json. Original algorithms:
 //! Copyright Epic Games, Inc. All Rights Reserved.
 
-use super::Parameters;
+use super::{Hydraulics, Parameters};
 
 /// Grid2D_SetResolution, Max Axis variant. The shorter axis is padded and its
 /// world extent changes; using the original unpadded box would stretch cells.
@@ -52,6 +52,7 @@ pub struct Controls {
     pub substeps: u32,
     pub speed: f32,
     pub gravity: f32,
+    pub hydraulics: Hydraulics,
     pub max_depth_multiplier: f32,
     pub max_velocity_multiplier: f32,
 }
@@ -64,6 +65,7 @@ impl Default for Controls {
             substeps: 10,
             speed: 10.0,
             gravity: 980.0,
+            hydraulics: Hydraulics::WATER,
             max_depth_multiplier: 1.0,
             max_velocity_multiplier: 1.0,
         }
@@ -81,7 +83,8 @@ pub struct Frame {
 
 impl Frame {
     pub fn new(grid: Grid, controls: Controls, engine_delta: f32) -> Result<Self, &'static str> {
-        if controls.substeps == 0
+        if !controls.hydraulics.is_valid()
+            || controls.substeps == 0
             || controls.substeps > i32::MAX as u32
             || [
                 grid.cell_size[0],
@@ -117,14 +120,13 @@ impl Frame {
         {
             return Err("river stepping controls overflow or underflow");
         }
+        let parameters = Parameters {
+            friction: controls.hydraulics.friction,
+            velocity_dissipation: controls.hydraulics.velocity_dissipation,
+            ..Parameters::cached_river_variant(dx, dt, controls.gravity, max_velocity, max_depth)
+        };
         Ok(Self {
-            parameters: Parameters::cached_river_variant(
-                dx,
-                dt,
-                controls.gravity,
-                max_velocity,
-                max_depth,
-            ),
+            parameters,
             substeps: controls.substeps,
             engine_delta,
         })
@@ -181,6 +183,25 @@ mod tests {
         .unwrap();
         assert_eq!(one.parameters().dt, 0.011111);
         assert!(a.hydraulic_duration() > 0.16);
+    }
+
+    #[test]
+    fn hydraulic_resistance_is_per_frame_and_preserves_native_water_defaults() {
+        let grid = Grid::max_axis([256.0, 128.0], 16).unwrap();
+        let controls = Controls::default();
+        let water = Frame::new(grid, controls, 0.016).unwrap().parameters();
+        assert_eq!(water, Parameters::cached_river_variant(
+            water.dx, water.dt, water.gravity, water.max_velocity, water.max_depth,
+        ));
+        let thick = Hydraulics { friction: 0.08, velocity_dissipation: 0.998 };
+        let p = Frame::new(grid, Controls { hydraulics: thick, ..controls }, 0.016)
+            .unwrap().parameters();
+        assert_eq!(p, Parameters { friction: thick.friction,
+            velocity_dissipation: thick.velocity_dissipation, ..water });
+        for invalid in [Hydraulics { friction: f32::NAN, ..thick },
+            Hydraulics { velocity_dissipation: 1.01, ..thick }] {
+            assert!(Frame::new(grid, Controls { hydraulics: invalid, ..controls }, 0.016).is_err());
+        }
     }
 
     #[test]

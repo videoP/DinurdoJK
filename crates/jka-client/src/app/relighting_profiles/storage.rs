@@ -4,7 +4,7 @@ use super::*;
 use std::{
     collections::BTreeSet,
     fs,
-    io::{Read, Write},
+    io::Read,
     path::Path,
 };
 
@@ -143,18 +143,8 @@ fn collect_files(
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path.parent().ok_or("Missing relighting profile folder")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let temporary = path.with_extension("json.tmp");
-    let result = (|| -> std::io::Result<()> {
-        let mut file = fs::File::create(&temporary)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result.map_err(|e| format!("Couldn't save {}: {e}", path.display()))
+    jka_assets::persistence::replace_bytes(path, bytes, true)
+        .map_err(|e| format!("Couldn't save {}: {e}", path.display()))
 }
 
 impl Library {

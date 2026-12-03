@@ -31,6 +31,32 @@ pub(in crate::renderer) fn load_ninja_grass_views(
     Ok(decoded.map(|data| upload_texture(device, queue, &data).view.clone()))
 }
 
+/// Required fluid-simulation input. Preserve the input size, color-space and
+/// mip contract and fail before allocating the GPU material on a bad asset.
+pub(in crate::renderer) fn decode_ninja_fluid_image(
+    search: &mut AssetSearchPath,
+    spec: jka_ninja::FlameImage,
+) -> Result<TextureData, String> {
+    let asset = search
+        .read(spec.qpath, 16 * 1024 * 1024)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("required local texture missing: {}", spec.qpath))?;
+    let image = crate::materials::decode_texture_data_with_color_space(
+        spec.qpath,
+        &asset.bytes,
+        false,
+        spec.mipmaps,
+        spec.srgb,
+    )?;
+    if [image.width, image.height] != spec.size {
+        return Err(format!(
+            "{} is {}x{}, expected {}x{}",
+            spec.qpath, image.width, image.height, spec.size[0], spec.size[1]
+        ));
+    }
+    Ok(image)
+}
+
 #[derive(Clone)]
 pub(in crate::renderer) struct GpuImage(pub(in crate::renderer) std::sync::Arc<GpuImageInner>);
 
@@ -39,6 +65,39 @@ pub(in crate::renderer) struct GpuImageInner {
     pub(in crate::renderer) view: wgpu::TextureView,
     pub(in crate::renderer) _pixels: Option<super::image_cache::Pixels>,
     pub(in crate::renderer) _cache: Option<std::sync::Arc<super::image_cache::DeviceImages>>,
+    /// Non-sRGB view format this allocation registered, if any.
+    pub(in crate::renderer) encoded_format: Option<wgpu::TextureFormat>,
+    encoded_view: std::sync::OnceLock<wgpu::TextureView>,
+}
+impl GpuImageInner {
+    pub(in crate::renderer) fn new(
+        texture: wgpu::Texture, view: wgpu::TextureView,
+        pixels: Option<super::image_cache::Pixels>,
+        cache: Option<std::sync::Arc<super::image_cache::DeviceImages>>,
+        encoded_format: Option<wgpu::TextureFormat>,
+    ) -> Self {
+        Self { _texture: texture, view, _pixels: pixels, _cache: cache, encoded_format, encoded_view: Default::default() }
+    }
+    /// Samples the stored 8-bit values without sRGB decoding: the texel vanilla
+    /// modulates in its encoded framebuffer. Same allocation, created once.
+    /// Allocations without a registered raw format (already non-sRGB) use `view`.
+    pub(in crate::renderer) fn encoded_view(&self) -> &wgpu::TextureView {
+        let Some(format) = self.encoded_format else { return &self.view };
+        self.encoded_view.get_or_init(|| self._texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("JKA encoded texel view"),
+            format: Some(format),
+            ..Default::default()
+        }))
+    }
+}
+/// Raw-byte view format registered by sRGB uploads that legacy stages may sample.
+pub(in crate::renderer) fn encoded_view_format(format: wgpu::TextureFormat) -> Option<wgpu::TextureFormat> {
+    match format {
+        wgpu::TextureFormat::Rgba8UnormSrgb
+        | wgpu::TextureFormat::Bc1RgbaUnormSrgb
+        | wgpu::TextureFormat::Bc3RgbaUnormSrgb => Some(format.remove_srgb_suffix()),
+        _ => None,
+    }
 }
 impl std::ops::Deref for GpuImage {
     type Target = GpuImageInner;
@@ -46,7 +105,12 @@ impl std::ops::Deref for GpuImage {
 }
 impl GpuImage {
     pub(in crate::renderer) fn new(texture: wgpu::Texture, view: wgpu::TextureView) -> Self {
-        Self(std::sync::Arc::new(GpuImageInner { _texture: texture, view, _pixels: None, _cache: None }))
+        Self(std::sync::Arc::new(GpuImageInner::new(texture, view, None, None, None)))
+    }
+    /// For allocations created with `encoded_view_format` in `view_formats`.
+    pub(in crate::renderer) fn new_encodable(texture: wgpu::Texture, view: wgpu::TextureView) -> Self {
+        let format = encoded_view_format(texture.format());
+        Self(std::sync::Arc::new(GpuImageInner::new(texture, view, None, None, format)))
     }
     pub(in crate::renderer) fn is_shared(&self) -> bool { self._cache.is_some() }
     pub(in crate::renderer) fn detach_for_write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
@@ -55,7 +119,7 @@ impl GpuImage {
             label: Some("Private mutable asset copy"), size: self._texture.size(),
             mip_level_count: self._texture.mip_level_count(), sample_count: 1,
             dimension: wgpu::TextureDimension::D2, format: self._texture.format(),
-            usage: self._texture.usage(), view_formats: &[],
+            usage: self._texture.usage(), view_formats: self.encoded_format.as_slice(),
         });
         let mut encoder = device.create_command_encoder(&Default::default());
         for mip in 0..self._texture.mip_level_count() {
@@ -67,7 +131,8 @@ impl GpuImage {
         }
         queue.submit(Some(encoder.finish()));
         let view = texture.create_view(&Default::default());
-        *self = Self::new(texture, view);
+        let encoded_format = self.encoded_format;
+        *self = Self(std::sync::Arc::new(GpuImageInner::new(texture, view, None, None, encoded_format)));
         true
     }
 }
@@ -630,10 +695,47 @@ pub(in crate::renderer) fn upload_texture_picmip(
         wgpu::TextureFormat::Rgba8Unorm
     };
     let bytes = data.rgba.get(offset..).unwrap_or(&data.rgba);
+    upload_texture_bytes(device, queue, &data.label, width, height, mip_level_count, format, bytes)
+}
+
+pub(in crate::renderer) fn upload_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    data: &TextureData,
+) -> GpuImage {
+    let format = if data.rgba16f.is_some() {
+        wgpu::TextureFormat::Rgba16Float
+    } else if data.srgb {
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    } else {
+        wgpu::TextureFormat::Rgba8Unorm
+    };
+    let bytes: &[u8] = data
+        .rgba16f
+        .as_deref()
+        .map(|pixels| bytemuck::cast_slice(pixels.as_slice()))
+        .unwrap_or(&data.rgba);
+    upload_texture_bytes(
+        device, queue, &data.label, data.width, data.height, data.mip_level_count, format, bytes,
+    )
+}
+
+// Both upload entry points share the encoded-space view/usage policy.
+// Keep picmip selection and FP16 byte selection in their respective callers.
+fn upload_texture_bytes(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    width: u32,
+    height: u32,
+    mip_level_count: u32,
+    format: wgpu::TextureFormat,
+    bytes: &[u8],
+) -> GpuImage {
     let texture = device.create_texture_with_data(
         queue,
         &wgpu::TextureDescriptor {
-            label: Some(&data.label),
+            label: Some(label),
             size: wgpu::Extent3d {
                 width,
                 height,
@@ -660,57 +762,7 @@ pub(in crate::renderer) fn upload_texture_picmip(
         bytes,
     );
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    GpuImage::new(texture, view)
-}
-
-pub(in crate::renderer) fn upload_texture(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    data: &TextureData,
-) -> GpuImage {
-    let format = if data.rgba16f.is_some() {
-        wgpu::TextureFormat::Rgba16Float
-    } else if data.srgb {
-        wgpu::TextureFormat::Rgba8UnormSrgb
-    } else {
-        wgpu::TextureFormat::Rgba8Unorm
-    };
-    let bytes: &[u8] = data
-        .rgba16f
-        .as_deref()
-        .map(|pixels| bytemuck::cast_slice(pixels.as_slice()))
-        .unwrap_or(&data.rgba);
-    let texture = device.create_texture_with_data(
-        queue,
-        &wgpu::TextureDescriptor {
-            label: Some(&data.label),
-            size: wgpu::Extent3d {
-                width: data.width,
-                height: data.height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: data.mip_level_count,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST
-                | if format == wgpu::TextureFormat::Rgba8UnormSrgb {
-                    wgpu::TextureUsages::COPY_SRC
-                } else {
-                    wgpu::TextureUsages::empty()
-                },
-            // A native encoded-space material can reinterpret the exact same RGBA
-            // allocation without sRGB decoding. No second texture or upload.
-            view_formats: if format == wgpu::TextureFormat::Rgba8UnormSrgb {
-                &[wgpu::TextureFormat::Rgba8Unorm]
-            } else { &[] },
-        },
-        wgpu::util::TextureDataOrder::LayerMajor,
-        bytes,
-    );
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    GpuImage::new(texture, view)
+    GpuImage::new_encodable(texture, view)
 }
 
 pub(in crate::renderer) fn gpu_blend_factor(factor: BlendFactor) -> wgpu::BlendFactor {

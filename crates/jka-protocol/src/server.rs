@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use crate::{
+    commands::info_value,
     gamestate::{read_delta_entity, EntityState, MAX_CONFIGSTRINGS, MAX_GAMESTATE_CHARS},
     message::{Error, ErrorKind, MessageReader},
     player_fields::{PILOT_PLAYER_FIELDS, PLAYER_FIELDS, VEHICLE_ONLY_FIELDS, VEHICLE_PLAYER_FIELDS},
@@ -481,17 +482,6 @@ fn read_delta_playerstate(reader: &mut MessageReader<'_>, from: Option<&PlayerSt
     }
     Ok(to)
 }
-
-fn info_value<'a>(info: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
-    let mut fields = info.split(|&b| b == b'\\');
-    if info.first() == Some(&b'\\') { let _ = fields.next(); }
-    loop {
-        let candidate = fields.next()?;
-        let value = fields.next()?;
-        if candidate.eq_ignore_ascii_case(key) { return Some(value); }
-    }
-}
-
 
 #[cfg(test)]
 mod tests {

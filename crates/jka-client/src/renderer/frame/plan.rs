@@ -1,7 +1,7 @@
 //! Frame plan.
 use crate::renderer::{
     weather, CullDebugMode, DofMode, DynamicLightsMode,
-    PlanarReflectionDebugMode, Renderer,
+    Renderer,
 };
 
 /// Defer truly translucent material stage chains after opaque/cloud drawing.

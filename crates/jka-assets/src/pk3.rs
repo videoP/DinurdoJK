@@ -346,6 +346,7 @@ static FILESYSTEM_ROOTS: std::sync::OnceLock<std::sync::RwLock<Option<InstalledF
     std::sync::OnceLock::new();
 
 pub fn configure_filesystem_roots(base: &Path, roots: FilesystemRoots) {
+    let _writer = package_policy_writer().lock().unwrap_or_else(PoisonError::into_inner);
     let lock = FILESYSTEM_ROOTS.get_or_init(|| std::sync::RwLock::new(None));
     *lock.write().unwrap_or_else(PoisonError::into_inner) =
         Some(InstalledFilesystemRoots { base: base.to_path_buf(), roots: roots.clone() });
@@ -387,6 +388,13 @@ struct PackagePolicy {
     /// Server/demo `sv_referencedPaks` checksums that authorize `dl_` mounts.
     server_referenced: Arc<HashSet<i32>>,
     generation: u64,
+}
+
+// Serialize root reconfiguration and policy saves without holding the policy
+// read/write lock during filesystem I/O (VFS readers keep their existing path).
+fn package_policy_writer() -> &'static Mutex<()> {
+    static WRITER: Mutex<()> = Mutex::new(());
+    &WRITER
 }
 
 fn package_policy() -> &'static std::sync::RwLock<PackagePolicy> {
@@ -547,6 +555,7 @@ fn configure_package_policy(base: &Path, roots: &FilesystemRoots) {
 /// unknown paths: remote-controlled filesystem names must never become writes.
 /// The caller follows this with fs_restart to refresh existing readers.
 pub fn apply_disabled_packages(base: &Path, game: Option<&Path>, requested: &HashSet<PathBuf>) -> Result<(), String> {
+    let _writer = package_policy_writer().lock().unwrap_or_else(PoisonError::into_inner);
     let roots = configured_filesystem_roots(base);
     let directories = filesystem_search_dirs(base, game, &roots);
     let mut installed = HashSet::new();
@@ -572,21 +581,14 @@ pub fn apply_disabled_packages(base: &Path, game: Option<&Path>, requested: &Has
     lines.sort();
     let contents = lines.into_iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join("\n");
     if let Some(parent) = path.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
-    let temporary = path.with_extension("txt.tmp");
-    fs::write(&temporary, contents).map_err(|e| e.to_string())?;
-    if let Err(error) = fs::rename(&temporary, &path) {
-        // Windows cannot rename over an existing destination. A failed write
-        // must not apply a policy that cannot be persisted.
-        if path.exists() {
-            fs::remove_file(&path).map_err(|e| e.to_string())?;
-            fs::rename(&temporary, &path).map_err(|e| e.to_string())?;
-        } else { return Err(error.to_string()); }
-    }
+    crate::persistence::replace_bytes(&path, contents.as_bytes(), true)
+        .map_err(|e| format!("could not save {}: {e}", path.display()))?;
     let mut state = package_policy().write().unwrap_or_else(PoisonError::into_inner);
     state.disabled = requested.clone();
     state.generation = state.generation.wrapping_add(1);
     Ok(())
 }
+
 
 /// Every visible PK3/PK4 (and Rend2 companion ZIP) in VFS order, including disabled packages.
 pub fn installed_packages(base: &Path, game: Option<&Path>) -> Vec<PackageInfo> {
@@ -1017,8 +1019,33 @@ impl AssetSearchPath {
     /// Fast indexed existence check for an exact virtual qpath. This mirrors
     /// BG_FileExists-style lookups without opening the asset.
     pub fn contains_qpath(&self, name: &str) -> bool {
+        validate_asset_name(name).is_ok() && {
+            let key = normalize_asset_name(name);
+            self.shared.find(&key).is_some()
+                || (self.downloaded_may_supply(&key) && crate::downloaded::contains(&key))
+        }
+    }
+
+    /// [`Self::contains_qpath`] without the downloaded model layer.
+    pub fn contains_installed(&self, name: &str) -> bool {
         validate_asset_name(name).is_ok()
             && self.shared.find(&normalize_asset_name(name)).is_some()
+    }
+
+    /// Whether the downloaded model layer may answer for a qpath the search path
+    /// lacks. An installed image or sound of the same name in another format
+    /// still wins, because the game finds those by name.
+    fn downloaded_may_supply(&self, key: &str) -> bool {
+        if self.jk2_version.is_some() || self.shared.jk2_pure.is_some() {
+            return false;
+        }
+        let Some((stem, extension)) = key.rsplit_once('.') else { return true };
+        let family: &[&str] = match extension {
+            "tga" | "jpg" | "jpeg" | "png" => &["tga", "jpg", "jpeg", "png"],
+            "wav" | "mp3" => &["wav", "mp3"],
+            _ => return true,
+        };
+        !family.iter().any(|extension| self.shared.find(&format!("{stem}.{extension}")).is_some())
     }
 
     /// Read-only trace probe: physical provider indexed for this exact qpath.
@@ -1118,7 +1145,10 @@ impl AssetSearchPath {
         validate_asset_name(name)?;
         let key = normalize_asset_name(name);
         let Some(provider) = self.provider_for_ordinary_read(&key) else {
-            return Ok(None);
+            if !self.downloaded_may_supply(&key) {
+                return Ok(None);
+            }
+            return Ok(crate::downloaded::read(&key, limit)?.map(|(bytes, source)| Asset { bytes, source }));
         };
         self.read_provider(name, limit, provider).map(Some)
     }

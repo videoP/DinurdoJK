@@ -368,7 +368,7 @@ pub(in crate::renderer) fn stage_rejection_reasons(
         exclude!(dynamic_light_debug, "dynamic-light debug enabled");
         exclude!(sky_debug, "sky debug shader enabled");
     }
-    if (p.auto_sprite || p.auto_sprite2) {
+    if p.auto_sprite || p.auto_sprite2 {
         reasons.push("billboard vertex deformation uses its own entry point");
     }
     if p.legacy_srgb_three_stage {
@@ -415,7 +415,7 @@ pub(in crate::renderer) fn map_eligibility_counts(
             else if p == crate::renderer::ocean_pipeline_key() { 5 }
             else if (mode == 2 && !judged.minimal_entry_compatible())
                 || (mode >= 3 && !supported_variant(judged)) { 2 }
-            else if (p.auto_sprite || p.auto_sprite2) { 6 }
+            else if p.auto_sprite || p.auto_sprite2 { 6 }
             else if p.legacy_srgb_three_stage { 7 }
             else if mode >= 3 && m.tc_gen > 3 { 8 }
             else if m.flags_w & MATERIAL_FLAG_GLASS != 0 { 9 }
@@ -453,7 +453,7 @@ pub(in crate::renderer) fn fallback_reason(
     let v = dry_variant(v).unwrap_or(v);
     if !supported_variant(v) {
         "features outside Minimal/Low/Medium envelope"
-    } else if (p.auto_sprite || p.auto_sprite2) {
+    } else if p.auto_sprite || p.auto_sprite2 {
         "billboard vertex deformation"
     } else if p.legacy_srgb_three_stage {
         "authored three-stage RGB composite"

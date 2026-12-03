@@ -1,5 +1,5 @@
 //! Solo.
-use crate::app::egui_menu::{filesystem_refresh_icon, rail_item, scene, theme, ui_catalog, App};
+use crate::app::egui_menu::{filesystem_refresh_icon, scene, theme, ui_catalog, App};
 
 impl App {
     /// The menu lists the picked game; in a session, console map completion
@@ -49,18 +49,13 @@ impl App {
     }
 
     pub(in crate::app::egui_menu) fn ensure_solo_levelshot_texture(&mut self) {
-        let Some(entry) = self.solo_maps.get(self.solo_map_selected) else {
-            self.solo_levelshot_texture = None;
-            self.solo_levelshot_texture_map = None;
+        let Some(map_name) = Self::prepare_map_levelshot(
+            self.solo_maps.get(self.solo_map_selected),
+            &mut self.solo_levelshot_texture,
+            &mut self.solo_levelshot_texture_map,
+        ) else {
             return;
         };
-        let map_name = entry.map_name.clone();
-        if self.solo_levelshot_texture_map.as_deref() == Some(map_name.as_str()) {
-            return;
-        }
-
-        self.solo_levelshot_texture = None;
-        self.solo_levelshot_texture_map = Some(map_name.clone());
         self.ui_catalog.request_as(
             &self.base,
             self.game.as_deref(),
@@ -131,18 +126,9 @@ impl App {
                 |ui| {
                     ui.set_min_size(egui::vec2(330.0, browser_height));
                     theme::section(ui, "MAPS", &format!("{} found", self.solo_maps.len()));
-                    let list_height = ui.available_height().max(1.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("jka_solo_map_list")
-                        .auto_shrink([false, false])
-                        .max_height(list_height)
-                        .show(ui, |ui| {
-                            for (index, entry) in self.solo_maps.iter().enumerate() {
-                                if rail_item(ui, &entry.map_name, index == selected).clicked() {
-                                    selected = index;
-                                }
-                            }
-                        });
+                    Self::draw_map_catalog_list(
+                        ui, &self.solo_maps, &mut selected, "jka_solo_map_list",
+                    );
                 },
             );
 
@@ -158,33 +144,7 @@ impl App {
                     theme::glow_label(ui, &selected_name, 18.0, theme::TEXT());
                     ui.add_space(10.0);
 
-                    let preview_w = ui.available_width().max(1.0);
-                    let preview_box = egui::vec2(preview_w, 360.0);
-                    if let Some(texture) = &self.solo_levelshot_texture {
-                        let source = texture.size_vec2();
-                        let scale = (preview_box.x / source.x.max(1.0))
-                            .min(preview_box.y / source.y.max(1.0));
-                        let preview_size = source * scale;
-                        ui.add(egui::Image::new(texture).fit_to_exact_size(preview_size));
-                    } else {
-                        let placeholder = egui::vec2(preview_w, (preview_w * 0.5).min(360.0));
-                        let (rect, _) = ui.allocate_exact_size(placeholder, egui::Sense::hover());
-                        ui.painter()
-                            .rect_filled(rect, egui::CornerRadius::ZERO, theme::CONTROL());
-                        ui.painter().rect_stroke(
-                            rect,
-                            egui::CornerRadius::ZERO,
-                            egui::Stroke::new(1.0_f32, theme::LINE()),
-                            egui::StrokeKind::Inside,
-                        );
-                        ui.painter().text(
-                            rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "NO LEVELSHOT",
-                            egui::FontId::proportional(13.0),
-                            theme::TEXT_DISABLED(),
-                        );
-                    }
+                    Self::draw_map_levelshot(ui, self.solo_levelshot_texture.as_ref());
                     ui.add_space(14.0);
                     if theme::primary_button(ui, "LOAD MAP").clicked() {
                         let source = scene::MapSource::Bsp(selected_name.clone());

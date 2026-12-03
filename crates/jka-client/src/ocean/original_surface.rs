@@ -692,6 +692,32 @@ pub(super) struct SurfaceRenderer {
 }
 
 impl SurfaceRenderer {
+    /// Refresh sky inputs before slot bindings are rebuilt. The map cube is
+    /// baked only when its six source views change.
+    fn refresh_sky_sources(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        sky_faces: Option<[&wgpu::TextureView; 6]>,
+        sky_environment: Option<&::blue_water_sky::EnvironmentMap>,
+    ) -> (bool, bool) {
+        let next_external_sky = sky_environment.map(|sky| sky.view.clone());
+        let external_sky_changed = self.external_sky != next_external_sky;
+        self.external_sky = next_external_sky;
+        let next_faces = sky_faces.map(|faces| faces.map(Clone::clone));
+        let sky_changed = self.sky_faces != next_faces;
+        if sky_changed {
+            if let Some(faces) = sky_faces {
+                let environment = self.map_environment.get_or_insert_with(|| {
+                    blue_water_gpu::map_environment::MapEnvironment::new(device)
+                });
+                environment.bake(device, encoder, faces);
+            }
+            self.sky_faces = next_faces;
+        }
+        (sky_changed, external_sky_changed)
+    }
+
     pub(super) fn ninja_eye_source(&self, index: usize) -> Option<&wgpu::Buffer> {
         self.slots.get(index)?.as_ref().filter(|slot| slot.ready)?;
         self.ninja.as_ref()?.eye_source(index)
@@ -1074,9 +1100,6 @@ impl OceanGpu {
         }
         let Some(renderer) = blue.original_surface.as_mut() else { return; };
         debug_assert_eq!(renderer.config, SurfaceConfig::new(key, self.settings));
-        // Only present while Godot caustics can reach a receiver; otherwise the
-        // surface reads its own scene copy (identical when no caustic applies).
-        let surface_color = godot_receiver_color.unwrap_or(&renderer.scene.color);
         if let Some(ninja) = &mut renderer.ninja {
             ninja.begin(device, self.elapsed, ninja_actors, show_wireframe, ninja_load);
         } else if show_wireframe && renderer.config.ninja_mode == 0 {
@@ -1085,20 +1108,11 @@ impl OceanGpu {
         if show_waterline_marker {
             renderer.pipeline.ensure_waterline_marker(device, key.3, key.2);
         }
-        let next_external_sky = sky_environment.map(|sky| sky.view.clone());
-        let external_sky_changed = renderer.external_sky != next_external_sky;
-        renderer.external_sky = next_external_sky;
-        let next_faces = sky_faces.map(|faces| faces.map(Clone::clone));
-        let sky_changed = renderer.sky_faces != next_faces;
-        if sky_changed {
-            if let Some(faces) = sky_faces {
-                let environment = renderer.map_environment.get_or_insert_with(|| {
-                    blue_water_gpu::map_environment::MapEnvironment::new(device)
-                });
-                environment.bake(device, encoder, faces);
-            }
-            renderer.sky_faces = next_faces;
-        }
+        let (sky_changed, external_sky_changed) =
+            renderer.refresh_sky_sources(device, encoder, sky_faces, sky_environment);
+        // Only present while Godot caustics can reach a receiver; otherwise the
+        // surface reads its own scene copy (identical when no caustic applies).
+        let surface_color = godot_receiver_color.unwrap_or(&renderer.scene.color);
         renderer.eye = [
             f64::from(camera.position.x / OCEAN_UNITS_PER_METER),
             f64::from(camera.position.z / OCEAN_UNITS_PER_METER),

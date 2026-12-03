@@ -172,6 +172,33 @@ const GRID_CELLS: f32 = 64.0;
 const GRID_LEAST_CELL: f32 = 64.0;
 const GRID_MOST_ENTRIES: usize = 8 * 1024 * 1024;
 const NEAR_CLIP: f32 = 4.0;
+
+/// Common projection for the Steam and non-Steam diagnostic overlays.
+struct DebugProjection<'a> {
+    camera: &'a Camera,
+    width: u32,
+    height: u32,
+    pixels_per_point: f32,
+    eye: glam::Vec3,
+    forward: glam::Vec3,
+}
+
+impl DebugProjection<'_> {
+    fn to_screen(&self, point: glam::Vec3) -> Option<egui::Pos2> {
+        self.camera.project_to_screen(self.width, self.height, point)
+            .map(|screen| egui::pos2(screen.x / self.pixels_per_point, screen.y / self.pixels_per_point))
+    }
+
+    fn line(&self, painter: &egui::Painter, from: [f32; 3], to: [f32; 3], stroke: egui::Stroke) {
+        let render = |p: [f32; 3]| glam::Vec3::from_array(crate::scene::render_position(p));
+        let (mut a, mut b) = (render(from), render(to));
+        let (da, db) = ((a - self.eye).dot(self.forward), (b - self.eye).dot(self.forward));
+        if da < NEAR_CLIP && db < NEAR_CLIP { return; }
+        if da < NEAR_CLIP { a += (b - a) * ((NEAR_CLIP - da) / (db - da)); }
+        if db < NEAR_CLIP { b += (a - b) * ((NEAR_CLIP - db) / (da - db)); }
+        if let (Some(a), Some(b)) = (self.to_screen(a), self.to_screen(b)) { painter.line_segment([a, b], stroke); }
+    }
+}
 /// Level meters follow at this rate each time they are read.
 const LEVEL_SMOOTH: f32 = 0.25;
 /// Sound particles: from this many of the loudest sounds (test sources
@@ -732,57 +759,54 @@ impl App {
             self.egui_echofield_debug(ui, mask, (size.width, size.height), &snapshot, info.as_ref());
             return;
         }
+        let eal_map = if mask & (DEBUG_PROBES | DEBUG_PATHS) != 0 && self.audio.acoustic_data_eal {
+            sound.eal_map()
+        } else {
+            None
+        };
+        self.egui_steam_audio_debug(ui, mask, (size.width, size.height), &snapshot, info.as_ref(), eal_map);
+    }
 
+    fn egui_steam_audio_debug(&self, ui: &mut egui::Ui, mask: u8, (width, height): (u32, u32),
+        snapshot: &AudioDebugSnapshot, info: Option<&AudioInfo>, eal_map: Option<&Arc<crate::eal::EalMap>>) {
         let pixels_per_point = ui.ctx().pixels_per_point().max(0.001);
         let painter = ui.painter().clone();
         let camera = &self.camera;
         let eye = camera.position;
         let forward = camera.forward();
         let render = |p: [f32; 3]| glam::Vec3::from_array(crate::scene::render_position(p));
-        let to_screen = |point: glam::Vec3| {
-            camera.project_to_screen(size.width, size.height, point)
-                .map(|screen| egui::pos2(screen.x / pixels_per_point, screen.y / pixels_per_point))
-        };
+        let projection = DebugProjection { camera, width, height, pixels_per_point, eye, forward };
+        let to_screen = |point: glam::Vec3| projection.to_screen(point);
         let project = |origin: [f32; 3]| to_screen(render(origin));
-        // A world line, cut where it passes behind the camera.
-        let line = |from: [f32; 3], to: [f32; 3], stroke: egui::Stroke| {
-            let (mut a, mut b) = (render(from), render(to));
-            let (da, db) = ((a - eye).dot(forward), (b - eye).dot(forward));
-            if da < NEAR_CLIP && db < NEAR_CLIP { return; }
-            if da < NEAR_CLIP { a += (b - a) * ((NEAR_CLIP - da) / (db - da)); }
-            if db < NEAR_CLIP { b += (a - b) * ((NEAR_CLIP - db) / (da - db)); }
-            if let (Some(a), Some(b)) = (to_screen(a), to_screen(b)) { painter.line_segment([a, b], stroke); }
-        };
+        let line = |from: [f32; 3], to: [f32; 3], stroke: egui::Stroke| projection.line(&painter, from, to, stroke);
         let font = egui::FontId::monospace(11.0);
         let line_height = 13.0;
         let rgb = |c: [u8; 3], alpha: f32| egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], (alpha.clamp(0.0, 1.0) * 255.0) as u8);
-        if mask & (DEBUG_PROBES | DEBUG_PATHS) != 0 && self.audio.acoustic_data_eal {
-            if let Some(map) = sound.eal_map() {
-                let stroke = egui::Stroke::new(1.5, rgb(AUTHORED_FEATURE, 1.0));
-                let face_stroke = egui::Stroke::new(0.8, rgb(AUTHORED_FEATURE, 0.35));
-                for cell in eal_cells(map).iter() {
-                    for face in &cell.faces {
-                        let polygon = clip_to_box(&face.points, snapshot.listener, EAL_VIEW_RANGE);
-                        for (&from, &to) in polygon.iter().zip(polygon.iter().cycle().skip(1)) {
-                            line(from, to, face_stroke);
-                        }
+        if let Some(map) = eal_map {
+            let stroke = egui::Stroke::new(1.5, rgb(AUTHORED_FEATURE, 1.0));
+            let face_stroke = egui::Stroke::new(0.8, rgb(AUTHORED_FEATURE, 0.35));
+            for cell in eal_cells(map).iter() {
+                for face in &cell.faces {
+                    let polygon = clip_to_box(&face.points, snapshot.listener, EAL_VIEW_RANGE);
+                    for (&from, &to) in polygon.iter().zip(polygon.iter().cycle().skip(1)) {
+                        line(from, to, face_stroke);
                     }
                 }
-                for aperture in &map.apertures {
-                    if eye.distance(render(aperture.a)).min(eye.distance(render(aperture.b))) <= EAL_VIEW_RANGE {
-                        line(aperture.a, aperture.b, stroke);
-                    }
+            }
+            for aperture in &map.apertures {
+                if eye.distance(render(aperture.a)).min(eye.distance(render(aperture.b))) <= EAL_VIEW_RANGE {
+                    line(aperture.a, aperture.b, stroke);
                 }
-                for bounds in &map.diffraction_boxes {
-                    let center = std::array::from_fn(|i| (bounds.mins[i] + bounds.maxs[i]) * 0.5);
-                    if eye.distance(render(center)) > EAL_VIEW_RANGE { continue; }
-                    let corner = |k: usize| std::array::from_fn(|i| {
-                        if k & (1 << i) == 0 { bounds.mins[i] } else { bounds.maxs[i] }
-                    });
-                    for k in 0..8 {
-                        for bit in [1, 2, 4] {
-                            if k & bit == 0 { line(corner(k), corner(k | bit), stroke); }
-                        }
+            }
+            for bounds in &map.diffraction_boxes {
+                let center = std::array::from_fn(|i| (bounds.mins[i] + bounds.maxs[i]) * 0.5);
+                if eye.distance(render(center)) > EAL_VIEW_RANGE { continue; }
+                let corner = |k: usize| std::array::from_fn(|i| {
+                    if k & (1 << i) == 0 { bounds.mins[i] } else { bounds.maxs[i] }
+                });
+                for k in 0..8 {
+                    for bit in [1, 2, 4] {
+                        if k & bit == 0 { line(corner(k), corner(k | bit), stroke); }
                     }
                 }
             }
@@ -992,7 +1016,7 @@ impl App {
             if mask & (DEBUG_RAYS | DEBUG_PARTICLES) != 0 {
                 lines.push(("Host previews use static mesh only; not live SDK simulation or moving brush geometry".to_owned(), yellow));
             }
-            match &info {
+            match info {
                 Some(info) if info.steam_audio_enabled => {
                     lines.push((format!(
                         "Steam Audio: HRTF {} ({} voices){}",
@@ -1145,19 +1169,10 @@ impl App {
         let eye = camera.position;
         let forward = camera.forward();
         let render = |p: [f32; 3]| glam::Vec3::from_array(crate::scene::render_position(p));
-        let to_screen = |point: glam::Vec3| {
-            camera.project_to_screen(width, height, point)
-                .map(|screen| egui::pos2(screen.x / pixels_per_point, screen.y / pixels_per_point))
-        };
+        let projection = DebugProjection { camera, width, height, pixels_per_point, eye, forward };
+        let to_screen = |point: glam::Vec3| projection.to_screen(point);
         let project = |origin: [f32; 3]| to_screen(render(origin));
-        let line = |from: [f32; 3], to: [f32; 3], stroke: egui::Stroke| {
-            let (mut a, mut b) = (render(from), render(to));
-            let (da, db) = ((a - eye).dot(forward), (b - eye).dot(forward));
-            if da < NEAR_CLIP && db < NEAR_CLIP { return; }
-            if da < NEAR_CLIP { a += (b - a) * ((NEAR_CLIP - da) / (db - da)); }
-            if db < NEAR_CLIP { b += (a - b) * ((NEAR_CLIP - db) / (da - db)); }
-            if let (Some(a), Some(b)) = (to_screen(a), to_screen(b)) { painter.line_segment([a, b], stroke); }
-        };
+        let line = |from: [f32; 3], to: [f32; 3], stroke: egui::Stroke| projection.line(&painter, from, to, stroke);
         let font = egui::FontId::monospace(11.0);
         let line_height = 13.0;
         let white = egui::Color32::WHITE;

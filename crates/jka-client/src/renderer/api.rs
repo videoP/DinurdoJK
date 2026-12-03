@@ -1613,6 +1613,8 @@ pub enum RenderCommand {
     SetUi(UiSnapshot),
     /// Reindex newly mounted gfx/emoji PNGs after fs_restart without vid_restart.
     ReloadChatEmojis,
+    /// Decode scoreboard portraits again after model packs were downloaded.
+    ReloadAvatars,
     /// Shader Remaps: decoded RGBA for one thumbnail atlas slot.
     RemapThumb { slot: usize, size: [u32; 2], rgba: Vec<u8> },
     /// Shader Remaps: drop the thumbnail atlas (page state discarded).

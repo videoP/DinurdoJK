@@ -1136,16 +1136,7 @@ fn player_row_text(name: &str) -> egui::RichText {
     egui::RichText::new(strip_colors(name)).size(12.0).color(theme::TEXT())
 }
 
-/// Plain player name for compact labels (drops ^N color codes).
-fn strip_colors(name: &str) -> String {
-    let mut out = String::new();
-    let mut chars = name.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '^' && chars.peek().is_some_and(|n| n.is_ascii_alphanumeric()) { chars.next(); continue; }
-        out.push(c);
-    }
-    out
-}
+use crate::ui::strip_legacy_label_colors as strip_colors;
 
 #[cfg(test)]
 mod director_popup_tests {

@@ -29,6 +29,17 @@ pub(in crate::scene) fn srgb_u8_to_linear(value: u8) -> f32 {
     }
 }
 
+#[inline]
+fn bilinear_rgb(a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3], tx: f32, ty: f32) -> [f32; 3] {
+    let mut out = [0.0; 3];
+    for channel in 0..3 {
+        let top = a[channel] + (b[channel] - a[channel]) * tx;
+        let bottom = c[channel] + (d[channel] - c[channel]) * tx;
+        out[channel] = top + (bottom - top) * ty;
+    }
+    out
+}
+
 pub(in crate::scene) fn sample_rgba_srgb_bilinear(
     rgba: &[u8],
     width: u32,
@@ -54,17 +65,7 @@ pub(in crate::scene) fn sample_rgba_srgb_bilinear(
             srgb_u8_to_linear(rgba[offset + 2]),
         ]
     };
-    let a = sample(x0, y0);
-    let b = sample(x1, y0);
-    let c = sample(x0, y1);
-    let d = sample(x1, y1);
-    let mut out = [0.0; 3];
-    for channel in 0..3 {
-        let top = a[channel] + (b[channel] - a[channel]) * tx;
-        let bottom = c[channel] + (d[channel] - c[channel]) * tx;
-        out[channel] = top + (bottom - top) * ty;
-    }
-    out
+    bilinear_rgb(sample(x0, y0), sample(x1, y0), sample(x0, y1), sample(x1, y1), tx, ty)
 }
 
 pub(in crate::scene) fn sample_embedded_lightmap_bilinear(
@@ -92,16 +93,7 @@ pub(in crate::scene) fn sample_embedded_lightmap_bilinear(
             srgb_u8_to_linear(data[offset + 2]),
         ]
     };
-    let a = sample(x0, y0);
-    let b = sample(x1, y0);
-    let c = sample(x0, y1);
-    let d = sample(x1, y1);
-    let mut out = [0.0; 3];
-    for channel in 0..3 {
-        let top = a[channel] + (b[channel] - a[channel]) * tx;
-        let bottom = c[channel] + (d[channel] - c[channel]) * tx;
-        out[channel] = top + (bottom - top) * ty;
-    }
+    let out = bilinear_rgb(sample(x0, y0), sample(x1, y0), sample(x0, y1), sample(x1, y1), tx, ty);
     Some(out)
 }
 

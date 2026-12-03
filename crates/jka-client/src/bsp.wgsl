@@ -2274,7 +2274,7 @@ fn openjk_projected_dlight_contribution(input: VertexOut) -> vec3<f32> {
     // stage when one is present. DinurdoJK's isolated pass is already issued
     // from the opaque receiver batch, so binding 0 is that stage's image and
     // input.uv carries the stage's generated/authored coordinates.
-    let diffuse = textureSample(base_texture, base_sampler, input.uv).rgb;
+    let diffuse = base_texel_linear(textureSample(base_texture, base_sampler, input.uv)).rgb;
     var contribution = vec3<f32>(0.0);
 
     for (var bit = 0u; bit < transient_count; bit += 1u) {
@@ -4512,7 +4512,14 @@ fn shade_surface(vertex: VertexOut, front: bool) -> vec4<f32> {
             stage_color = vec4<f32>(material.color.rgb * baked, stage_color.a);
         }
     }
-    var base = legacy_constant_sample(source_sample, material.color.rgb, encoded_tint) * stage_color;
+    // Raw-view stages: source_sample is the stored texel. Relit vertex light
+    // is modern linear light, so that case keeps the linear product.
+    var base: vec4<f32>;
+    if (encoded_modulation_stage() && !relight_vertex_lit) {
+        base = legacy_encoded_modulate(source_sample, stage_color);
+    } else {
+        base = legacy_constant_sample(base_texel_linear(source_sample), material.color.rgb, encoded_tint) * stage_color;
+    }
     if (ninja_snow) { base = ninja_snow_apply_albedo(base, snow); }
     // An authored masked base with BSP vertex alpha 127/255 and GE128 cannot
     // seed depth. For the narrowly identified multi-stage depth-equal case,
@@ -4552,7 +4559,8 @@ fn shade_surface(vertex: VertexOut, front: bool) -> vec4<f32> {
     }
     // Vertex RGB is baked illumination, not the metal's base reflectance.
     // Rend2 lightall samples diffuse/F0 before multiplying by vertex lighting.
-    let raw_albedo = select(source_sample.rgb, source_sample.rgb * snow.color_scale, ninja_snow && ninja_snow_composite_mode());
+    let albedo_texel = base_texel_linear(source_sample).rgb;
+    let raw_albedo = select(albedo_texel, albedo_texel * snow.color_scale, ninja_snow && ninja_snow_composite_mode());
     let albedo = select(base.rgb, raw_albedo * material.color.rgb, vertex_baked_pbr);
     let source_map_unbaked_receiver = ENABLE_SOURCE_MAP_WORLD
         && (material_flags() & MATERIAL_FLAG_DYNAMIC_RECEIVER) != 0u
@@ -4846,7 +4854,8 @@ fn encoded_world_output(color: vec4<f32>) -> vec4<f32> {
     return color;
 }
 fn legacy_rgb_output(color: vec4<f32>) -> vec4<f32> {
-    if ((material_flags() & MATERIAL_FLAG_LEGACY_SRGB) != 0u) {
+    // An encoded-modulation stage already applied its wave in encoded space.
+    if ((material_flags() & MATERIAL_FLAG_LEGACY_SRGB) != 0u && !encoded_modulation_stage()) {
         let has_wave = (material_flags() & MATERIAL_FLAG_RGB_WAVE) != 0u && !jk2_encoded_wave();
         var wave = 1.0;
         if (has_wave) {
@@ -4872,6 +4881,25 @@ fn legacy_constant_sample(texel: vec4<f32>, rgb: vec3<f32>, encoded_tint: bool) 
         // Decode for the remaining linear lighting and fog before output encoding.
         let tint = floor(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0) / 255.0;
         return vec4<f32>(legacy_rgb_decode(legacy_rgb_encode(texel.rgb) * tint), texel.a);
+    }
+    return texel;
+}
+
+// header.w ENCODED_MODULATION: a non-identity rgbGen stage whose bind group
+// holds the raw-byte (non-sRGB) view of its image, so base_texture samples the
+// stored encoded texel. TaystJK ComputeColors + GL_MODULATE multiply those
+// bytes by the rgbGen bytes; decode that product once for the linear scene.
+fn encoded_modulation_stage() -> bool {
+    return (material_flags_w() & MATERIAL_FLAG_ENCODED_MODULATION) != 0u;
+}
+fn legacy_encoded_modulate(encoded_texel: vec4<f32>, stage: vec4<f32>) -> vec4<f32> {
+    let rgb = encoded_texel.rgb * clamp(stage.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(legacy_rgb_decode(rgb), encoded_texel.a * stage.a);
+}
+// Linear readers of base_texture (modern lighting, debug paths) on such a stage.
+fn base_texel_linear(texel: vec4<f32>) -> vec4<f32> {
+    if (encoded_modulation_stage()) {
+        return vec4<f32>(legacy_rgb_decode(texel.rgb), texel.a);
     }
     return texel;
 }
@@ -5081,9 +5109,28 @@ fn additive_stage_tint(m: Material, vertex_color: vec4<f32>, encoded_tint: bool)
     if ((m.header.w & MATERIAL_FLAG_BAKED_ADDITIVE) != 0u) { color = vec4<f32>(color.rgb * vertex_color.rgb, color.a); }
     return color;
 }
-fn additive_weighted_sample(texel: vec4<f32>, m: Material, vertex_color: vec4<f32>, sky_gain: vec3<f32>) -> vec4<f32> {
+// `texel_encoded`: sampled through the raw-byte view (the flagged primary
+// stage); companion slots always sample the decoded view.
+fn additive_weighted_sample(texel: vec4<f32>, m: Material, vertex_color: vec4<f32>, sky_gain: vec3<f32>, texel_encoded: bool) -> vec4<f32> {
+    var sample: vec4<f32>;
+    if ((m.header.w & MATERIAL_FLAG_ENCODED_MODULATION) != 0u) {
+        // Vanilla source: stored texel bytes x rgbGen bytes (see legacy_encoded_modulate).
+        var encoded = texel.rgb;
+        if (!texel_encoded) { encoded = legacy_rgb_encode(texel.rgb); }
+        let tint = additive_stage_tint(m, vertex_color, false);
+        sample = vec4<f32>(encoded * clamp(tint.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), texel.a * tint.a);
+        let sky = (m.header.w & MATERIAL_FLAG_SKY_OVERLAY) != 0u;
+        // The baked sky gain is modern linear light; apply it after decoding.
+        if (sky || !LEGACY_WORLD_ENCODED_BLEND) {
+            sample = vec4<f32>(legacy_rgb_decode(sample.rgb), sample.a);
+            if (sky) { sample = vec4<f32>(sample.rgb * sky_gain, sample.a); }
+            if (LEGACY_WORLD_ENCODED_BLEND) { sample = vec4<f32>(legacy_rgb_encode(sample.rgb), sample.a); }
+        }
+    } else {
+    var linear_texel = texel;
+    if (texel_encoded) { linear_texel = vec4<f32>(legacy_rgb_decode(texel.rgb), texel.a); }
     let encoded_tint = uses_legacy_constant_tint(m.header.w);
-    var sample = legacy_constant_sample(texel, m.color.rgb, encoded_tint) * additive_stage_tint(m, vertex_color, encoded_tint);
+    sample = legacy_constant_sample(linear_texel, m.color.rgb, encoded_tint) * additive_stage_tint(m, vertex_color, encoded_tint);
     if ((m.header.w & MATERIAL_FLAG_SKY_OVERLAY) != 0u) {
         sample = vec4<f32>(sample.rgb * sky_gain, sample.a);
     }
@@ -5099,6 +5146,7 @@ fn additive_weighted_sample(texel: vec4<f32>, m: Material, vertex_color: vec4<f3
     if (LEGACY_WORLD_ENCODED_BLEND) {
         sample = vec4<f32>(legacy_rgb_encode(sample.rgb), sample.a);
     }
+    }
     // Fixed hardware blend is ONE/ONE for every fused chain. Each authored
     // source blend retains its original factor: GL_ONE contributes raw color
     // and alpha; GL_SRC_ALPHA weights both by source alpha. The per-stage
@@ -5113,23 +5161,23 @@ fn additive_fused_contributions(input: AdditiveVertexOut, count: u32) -> vec4<f3
         overlay_sky_gain = baked_sky_overlay_gain(input.lightmap_uv);
     }
     let base = textureSample(base_texture, base_sampler, vanilla_wake_uv(input.uv, vanilla_wake_slope(input.world_position, material.header.w, material.header.z, material.header.x)));
-    var total = additive_weighted_sample(base, material, input.color, overlay_sky_gain);
+    var total = additive_weighted_sample(base, material, input.color, overlay_sky_gain, encoded_modulation_stage());
     // Every companion shares the same primary inverse tcMods. Evaluate that
     // inverse once per fragment, then apply independent authored sibling tcMods.
     // Three-stage fusion previously recomputed the inverse twice; no sampling,
     // stage ordering, blending or shader permutation changes.
     let uv1 = vanilla_wake_uv(input.additive_uv1, vanilla_wake_slope(input.world_position, additive_stage1.header.w, additive_stage1.header.z, additive_stage1.header.x));
     if ((additive_stage1.header.w & MATERIAL_FLAG_ADDITIVE_CLAMP) != 0u) {
-        total += additive_weighted_sample(textureSample(sky_rt, additive_clamp_sampler, uv1), additive_stage1, input.color, overlay_sky_gain);
+        total += additive_weighted_sample(textureSample(sky_rt, additive_clamp_sampler, uv1), additive_stage1, input.color, overlay_sky_gain, false);
     } else {
-        total += additive_weighted_sample(textureSample(sky_rt, detail_sampler, uv1), additive_stage1, input.color, overlay_sky_gain);
+        total += additive_weighted_sample(textureSample(sky_rt, detail_sampler, uv1), additive_stage1, input.color, overlay_sky_gain, false);
     }
     if (count >= 3u) {
         let uv2 = vanilla_wake_uv(input.additive_uv2, vanilla_wake_slope(input.world_position, additive_stage2.header.w, additive_stage2.header.z, additive_stage2.header.x));
         if ((additive_stage2.header.w & MATERIAL_FLAG_ADDITIVE_CLAMP) != 0u) {
-            total += additive_weighted_sample(textureSample(sky_bk, additive_clamp_sampler, uv2), additive_stage2, input.color, overlay_sky_gain);
+            total += additive_weighted_sample(textureSample(sky_bk, additive_clamp_sampler, uv2), additive_stage2, input.color, overlay_sky_gain, false);
         } else {
-            total += additive_weighted_sample(textureSample(sky_bk, detail_sampler, uv2), additive_stage2, input.color, overlay_sky_gain);
+            total += additive_weighted_sample(textureSample(sky_bk, detail_sampler, uv2), additive_stage2, input.color, overlay_sky_gain, false);
         }
     }
     return total;
@@ -5180,7 +5228,7 @@ fn competitive_one_stage(uv: vec2<f32>) -> vec4<f32> {
     let flat = (camera.render_flags.y & (1u << 25u)) != 0u;
     var sample_color = vec4<f32>(1.0);
     if (!flat || ENABLE_ALPHA_TEST) {
-        sample_color = textureSample(base_texture, base_sampler, uv);
+        sample_color = base_texel_linear(textureSample(base_texture, base_sampler, uv));
     }
     if (ENABLE_ALPHA_TEST && material_alpha_rejects(sample_color.a * material.color.a)) {
         discard;
@@ -5196,7 +5244,7 @@ fn competitive_one_stage(uv: vec2<f32>) -> vec4<f32> {
 // `competitive_one_stage` path. The normal classic lighting controls remain
 // authoritative: r_fullbright, r_vertexLight and r_lightmap.
 fn competitive_one_stage_lit(uv: vec2<f32>, lm_uv: vec2<f32>, vertex_color: vec4<f32>) -> vec4<f32> {
-    let texel = textureSample(base_texture, base_sampler, uv);
+    let texel = base_texel_linear(textureSample(base_texture, base_sampler, uv));
     let alpha = texel.a * material.color.a;
     if (ENABLE_ALPHA_TEST && material_alpha_rejects(alpha)) {
         discard;

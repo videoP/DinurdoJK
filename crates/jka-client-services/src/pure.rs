@@ -95,7 +95,7 @@ pub fn build_pure_command(
         if let Some(index) = order.iter().position(|path| has_bsp(path)) {
             let name = file_name(&order[index]);
             // `noDL*` paks are noref: they never carry a reference.
-            let noref = name.len() >= 4 && name[..4].eq_ignore_ascii_case("nodl");
+            let noref = is_noref_package(&name);
             bsp_holder = Some(name.clone());
             if index > assets3_index && !noref {
                 // The walk's `checksum == 1767559464` (assets0) break ends it after
@@ -129,6 +129,11 @@ pub fn build_pure_command(
     })
 }
 
+/// The OpenJK noDL prefix is ASCII; a filename need not be ASCII or even UTF-8.
+fn is_noref_package(name: &str) -> bool {
+    name.as_bytes().get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"nodl"))
+}
+
 /// PK3s of one game directory in OpenJK search order: sorted case-insensitively,
 /// later names first (a later pak overrides an earlier one).
 fn pk3_search_order(dir: &Path) -> Vec<PathBuf> {
@@ -142,4 +147,18 @@ fn pk3_search_order(dir: &Path) -> Vec<PathBuf> {
         .collect();
     paks.sort_by(|a, b| jka_assets::pk3::compare_package_mount_priority(a, b));
     paks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn noref_prefix_is_ascii_without_slicing_utf8() {
+        assert!(is_noref_package("NoDL_map.pk3"));
+        assert!(is_noref_package("nodlé.pk3"));
+        assert!(!is_noref_package("abcé.pk3"));
+        assert!(!is_noref_package("abc�.pk3"));
+        assert!(!is_noref_package("noD"));
+    }
 }

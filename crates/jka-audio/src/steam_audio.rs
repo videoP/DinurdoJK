@@ -1134,20 +1134,10 @@ fn write_cache(cache: &SteamAudioBakeCacheInfo, data: &SteamAudioBakeData) -> Re
 }
 
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension(format!(
-        "{}.tmp",
-        path.extension()
-            .and_then(|value| value.to_str())
-            .unwrap_or("cache")
-    ));
-    fs::write(&tmp, bytes).map_err(|error| format!("could not write {}: {error}", tmp.display()))?;
-    if path.exists() {
-        fs::remove_file(path)
-            .map_err(|error| format!("could not replace {}: {error}", path.display()))?;
-    }
-    fs::rename(&tmp, path)
-        .map_err(|error| format!("could not finalize {}: {error}", path.display()))
+    jka_assets::persistence::replace_bytes(path, bytes, false)
+        .map_err(|error| format!("could not replace {}: {error}", path.display()))
 }
+
 
 fn sanitize_map_name(name: &str) -> String {
     let mut safe = String::with_capacity(name.len());

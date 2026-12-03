@@ -259,25 +259,7 @@ impl Projector {
             return None;
         }
         let (low, high) = self.bounds();
-        let d = b - a;
-        let mut begin = 0.0_f32;
-        let mut end = 1.0_f32;
-        for axis in 0..2 {
-            if d[axis].abs() < 1e-6 {
-                if a[axis] < low[axis] || a[axis] > high[axis] {
-                    return None;
-                }
-                continue;
-            }
-            let t0 = (low[axis] - a[axis]) / d[axis];
-            let t1 = (high[axis] - a[axis]) / d[axis];
-            begin = begin.max(t0.min(t1));
-            end = end.min(t0.max(t1));
-            if begin > end {
-                return None;
-            }
-        }
-        Some((a + d * begin, a + d * end))
+        super::broadcast_map::clip_line(a, b, low, high)
     }
 
     fn project(self, world: Vec3) -> Vec3 {
@@ -528,6 +510,13 @@ mod tests {
             .vertices
             .iter()
             .all(|v| v.color[3] == crate::ui::UiVertex::pack_color([0.0, 0.0, 0.0, 0.5])[3]));
+    }
+
+    #[test]
+    fn race_map_clipping_still_rejects_nonfinite_endpoints() {
+        let p = Projector::new(Vec3::ZERO, Vec2::splat(2300.0), 0, 1280, 1.0);
+        assert!(p.clip_line(Vec2::new(f32::NAN, 0.0), Vec2::ZERO).is_none());
+        assert!(p.clip_line(Vec2::ZERO, Vec2::new(0.0, f32::INFINITY)).is_none());
     }
 
     #[test]

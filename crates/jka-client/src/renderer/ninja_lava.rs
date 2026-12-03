@@ -13,7 +13,9 @@ pub(in crate::renderer) mod exposure;
 pub(in crate::renderer) mod lights;
 pub(in crate::renderer) mod lod;
 pub(in crate::renderer) mod trail;
+mod patch;
 mod spurt;
+pub(in crate::renderer) use patch::draw_fluid_patches;
 
 use super::{aabb_intersects_clip_frustum, GpuVertex, Mat4, Renderer};
 use crate::scene::DrawBatch;
@@ -320,6 +322,10 @@ struct LavaGpu {
     layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
     pipelines: Option<LavaPipelines>,
+    /// spawnlava / spawnslime surfaces; compiled while a patch of the kind exists.
+    patch: Option<patch::PatchPipelines>,
+    /// Their flow map and event-strength uniform (group 3).
+    patch_resources: Option<patch::PatchResources>,
 }
 
 #[derive(Default)]
@@ -327,6 +333,11 @@ pub(in crate::renderer) struct NinjaLavaState {
     acid: bool,
     enabled: bool,
     failed: bool,
+    /// A developer patch of this kind exists and the material is present this
+    /// frame (independent of `enabled`, which only governs authored sheets).
+    dynamic: bool,
+    /// The patch pipelines failed; such patches draw as the water preview.
+    patch_failed: bool,
     gpu: Option<LavaGpu>,
     mesh: Option<LavaMesh>,
     time: f64,
@@ -342,8 +353,25 @@ pub(in crate::renderer) struct NinjaLavaState {
     trail: trail::LavaTrail,
 }
 
+/// Field-only form of `Renderer::fluid_drawn_as_water`, for use while a pass
+/// borrows other renderer fields.
+pub(in crate::renderer) fn fluid_drawn_as_water(lava: &NinjaLavaState, slime: &NinjaLavaState,
+    kind: crate::river_runtime::FluidKind) -> bool {
+    use crate::river_runtime::FluidKind;
+    match kind {
+        FluidKind::Water => true,
+        FluidKind::Lava => lava.failed || lava.patch_failed,
+        FluidKind::Slime => slime.failed || slime.patch_failed,
+    }
+}
+
 impl NinjaLavaState {
+    /// The slime state's initial value: `acid` identifies which developer
+    /// patches it draws, so it must be set before slime promotion is ever toggled.
+    pub(in crate::renderer) fn slime() -> Self { Self { acid: true, ..Default::default() } }
     pub(in crate::renderer) fn is_acid(&self) -> bool { self.acid }
+    /// A developer patch of this kind is drawn with the material this frame.
+    pub(in crate::renderer) fn patches_wanted(&self) -> bool { self.dynamic }
     /// Bubble `index`'s ember anchor (above its collapsing dome) and whether it is in the
     /// post-rupture emission window. Same world anchor and phase as the displacement.
     pub(in crate::renderer) fn bubble_vent(&self, index: usize) -> Option<(glam::Vec3, bool)> {
@@ -545,40 +573,85 @@ impl Renderer {
         ACTIVE.store(false, Ordering::Relaxed);
     }
 
+    /// A spawnlava / spawnslime patch whose Ninja material or patch pipelines are
+    /// unavailable keeps the water presentation as a labelled hydraulic preview.
+    pub(in crate::renderer) fn fluid_drawn_as_water(&self, kind: crate::river_runtime::FluidKind) -> bool {
+        fluid_drawn_as_water(&self.ninja_lava, &self.ninja_slime, kind)
+    }
+
+    /// Whether the material for `acid` is stepped this frame for patches.
+    pub(in crate::renderer) fn fluid_patches_wanted(&self, acid: bool) -> bool {
+        if acid { self.ninja_slime.dynamic } else { self.ninja_lava.dynamic }
+    }
+
     /// Per frame, before the world passes: creates the lava resources and the
     /// sheet mesh when wanted. ACTIVE is decided by `encode_ninja_lava`.
+    /// Returns whether authored sheets are wanted; `fluid_patches_wanted`
+    /// reports developer patches of the kind, which never claim authored faces.
     pub(in crate::renderer) fn prepare_ninja_lava(&mut self, draw_world: bool, acid: bool) -> bool {
         let source = self.world.as_ref().map(|world| if acid {
             (Arc::clone(&world.slime_faces), Arc::clone(&world.slime_exposure))
         } else { (Arc::clone(&world.lava_faces), Arc::clone(&world.lava_exposure)) });
+        let has_faces = source.as_ref().is_some_and(|(faces, _)| !faces.is_empty());
+        // spawnlava / spawnslime request the material regardless of the authored
+        // replacement switch, without changing it or claiming authored faces.
+        let kind = patch::kind_of(acid);
+        let patches = self.live_rivers.iter().any(|river| river.kind() == kind);
         // Toggling acid releases (or resets) its state; a later on retries a failed setup.
         // Do not retain the large acid tile/mesh across a map with no slime either.
         if acid && (self.ninja_slime.enabled != slime_enabled()
-            || (self.ninja_slime.gpu.is_some() && source.as_ref().is_none_or(|(faces, _)| faces.is_empty())))
+            || (self.ninja_slime.gpu.is_some() && !has_faces && !patches))
         {
             self.ninja_slime = NinjaLavaState { acid: true, enabled: slime_enabled(), ..Default::default() };
         }
+        // Likewise release a lava material held only for patches that are gone.
+        if !acid && self.ninja_lava.gpu.is_some() && !has_faces && !patches {
+            self.ninja_lava = NinjaLavaState { enabled: self.ninja_lava.enabled, ..Default::default() };
+            self.ninja_lava_embers.reset_vents();
+        }
         let state = if acid { &self.ninja_slime } else { &self.ninja_lava };
-        let wanted = state.enabled && draw_world && !state.failed
-            && source.as_ref().is_some_and(|(faces, _)| !faces.is_empty());
-        if !wanted {
+        let wanted = state.enabled && draw_world && !state.failed && has_faces;
+        let dynamic = patches && draw_world && !state.failed && !state.patch_failed;
+        if !wanted && !dynamic {
+            let state = if acid { &mut self.ninja_slime } else { &mut self.ninja_lava };
+            state.dynamic = false;
             if !acid { self.ninja_fire.set_lava_bursts(&[], false); }
             active_slot(acid).store(false, Ordering::Relaxed);
             return false;
         }
-        let (faces, exposure) = source.expect("wanted implies a world");
         if state.gpu.is_none() {
             let result = self.create_ninja_lava(acid);
             let state = if acid { &mut self.ninja_slime } else { &mut self.ninja_lava };
             match result {
                 Ok(gpu) => state.gpu = Some(gpu),
                 Err(error) => {
+                    state.dynamic = false;
+                    if dynamic {
+                        eprintln!("[NINJA FLUID] {}: {} material unavailable ({error}); drawing the water hydraulic preview instead",
+                            kind.command(), kind.label());
+                    }
                     if !acid { self.ninja_fire.set_lava_bursts(&[], false); }
                     return fail_fluid(state, "Promotion unavailable", &error);
                 }
             }
         }
         let state = if acid { &mut self.ninja_slime } else { &mut self.ninja_lava };
+        state.dynamic = dynamic;
+        if !wanted {
+            // Patches only: no authored sheet, so no mesh, events, vents or claim.
+            if state.mesh.take().is_some() {
+                state.activity = Default::default();
+                state.bubble_mode = false;
+                state.bursts = Default::default();
+                state.spurts = Default::default();
+                state.lights = Default::default();
+                if !acid { self.ninja_lava_embers.reset_vents(); }
+            }
+            if !acid { self.ninja_fire.set_lava_bursts(&[], false); }
+            active_slot(acid).store(false, Ordering::Relaxed);
+            return false;
+        }
+        let (faces, exposure) = source.expect("wanted implies a world");
         if state.mesh.as_ref().is_none_or(|mesh| !Arc::ptr_eq(&mesh.faces, &faces)) {
             let world = self.world.as_ref();
             let grid = world.and_then(|world| world.entity_light_grid.as_ref());
@@ -604,6 +677,9 @@ impl Renderer {
         camera_position: glam::Vec3, camera_forward: glam::Vec3, view_proj: Mat4, area_mask: Option<&[u8; 32]>,
         format: wgpu::TextureFormat, frame_delta: f32, acid: bool) -> bool {
         let target = (format, self.scene_format(), self.msaa_samples);
+        if if acid { self.ninja_slime.dynamic } else { self.ninja_lava.dynamic } {
+            self.prepare_fluid_patch(acid, target);
+        }
         let state = if acid { &mut self.ninja_slime } else { &mut self.ninja_lava };
         let mut cache_needed = false;
         let dynamic_lod = lod::clipmap_enabled() && lod::dynamic_updates();
@@ -630,8 +706,11 @@ impl Renderer {
                 world.and_then(|world| world.entity_light_grid.as_ref()), visibility,
                 &mesh.draws, &mesh.visible, camera_position, view_proj, pvs, cluster, area_mask);
         }
+        // Without an authored mesh (patches only) the authored sheet pipelines,
+        // events, splashes and lights are not needed.
+        let authored = state.mesh.is_some();
         let Some(gpu) = state.gpu.as_mut() else { return false; };
-        if gpu.pipelines.as_ref().is_none_or(|p| p.target != target) {
+        if authored && gpu.pipelines.as_ref().is_none_or(|p| p.target != target) {
             match lava_pipelines(&self.device, &gpu.layout, &gpu.shader, target) {
                 Ok(pipelines) => gpu.pipelines = Some(pipelines),
                 Err(error) => {
@@ -659,13 +738,18 @@ impl Renderer {
         let delta = f64::from(frame_delta.max(0.0));
         state.time += delta;
         let time = (state.time % 4096.0) as f32;
-        let activity = state.update_activity(camera_position, camera_forward, view_proj);
+        let activity = if authored {
+            state.update_activity(camera_position, camera_forward, view_proj)
+        } else {
+            [bytemuck::Zeroable::zeroed(); ACTIVITY_SLOTS]
+        };
         // Rupture fire pops: Ninja fire fields, encoded by `encode_ninja_fire` this frame.
         if !acid {
             let bursts = state.fire_bursts();
-            self.ninja_fire.set_lava_bursts(&bursts, state.bubble_mode());
+            self.ninja_fire.set_lava_bursts(&bursts, authored && state.bubble_mode());
         }
         let gpu = state.gpu.as_mut().expect("checked above");
+        // Patches shade with the authored material, so the tile generator always steps.
         gpu.field.set_crust_viscosity(if acid { 0.0 } else { crust_viscosity() });
         let stepped = match gpu.field.encode(&self.queue, encoder, delta) {
             Ok(stepped) => stepped,
@@ -715,13 +799,13 @@ impl Renderer {
             } else { [0.0; 4] },
         };
         self.queue.write_buffer(&gpu.uniform, 0, bytemuck::bytes_of(&params));
-        if !acid {
+        if !acid && authored {
             state.spurts.prepare(&self.device, &self.queue, &self.base,
                 self.detail_texture_game.as_deref(), &gpu.layout, target,
                 state.time, &state.bursts, bubbles(), view_proj);
         }
         // r_lavaLights 2: area placement and the tile level readback (after this frame's tile).
-        if !acid { state.update_lights(&self.device, encoder, camera_position); }
+        if !acid && authored { state.update_lights(&self.device, encoder, camera_position); }
         let active = state.ready().is_some();
         active_slot(acid).store(active, Ordering::Relaxed);
         active
@@ -841,7 +925,7 @@ impl Renderer {
         Ok(LavaGpu {
             field, lod_cache, _inputs: inputs, _flow: flow, _idle_sim: idle_sim, uniform, bind_group,
             group_layout: layout, tile_sampler, flow_sampler, sim_sampler,
-            layout: pipeline_layout, shader, pipelines: None,
+            layout: pipeline_layout, shader, pipelines: None, patch: None, patch_resources: None,
         })
     }
 }

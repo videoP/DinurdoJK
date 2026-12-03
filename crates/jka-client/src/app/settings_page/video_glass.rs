@@ -87,15 +87,11 @@ impl App {
 
         rows.section("Appearance");
         self.glass_sliders(rows, 0);
-        for (channel, label) in ["Glass tint red", "Glass tint green", "Glass tint blue"].into_iter().enumerate() {
-            rows.slider(act_n(|app, channel, value| if let Value::Number(n) = value {
-                    let mut tint = crate::glass::settings().tint;
-                    tint[channel as usize] = n;
-                    app.set_glass_menu_cvar("r_glassTint", &format!("{} {} {}", tint[0], tint[1], tint[2]));
-                }, channel as u32),
-                label, "Colour of transmitted light and haze. White keeps neutral glass.", "r_glassTint", g.tint[channel], 0.0, 1.0, 0.01);
-            rows.reset_by(&format!("{:.2}", preset.tint[channel]), VideoId::Reset(R::Glass("r_glassTint")));
-        }
+        rows.color(act(|app, value| if let Value::Color(tint) = value {
+                app.set_glass_menu_cvar("r_glassTint", &format!("{} {} {}", tint[0], tint[1], tint[2]));
+            }),
+            "Glass tint", "Colour of transmitted light and haze. White keeps neutral glass.", "r_glassTint", g.tint, &[]);
+        rows.reset_by(&crate::ui::color_picker::hex(preset.tint), VideoId::Reset(R::Glass("r_glassTint")));
         self.glass_sliders(rows, 1);
         let mode = |cvar: &str| usize::from(crate::glass::value(cvar) >= 0.5);
         rows.choice(act(|app, value| if let Value::Index(k) = value {

@@ -66,6 +66,7 @@ impl GameLaunchScreen {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClientPresentationSettings {
+    pub(crate) palette: crate::palette::Profile,
     pub smooth_clients: u8,
     pub game_launch_screen: GameLaunchScreen,
     pub third_person: ThirdPersonSettings,
@@ -445,6 +446,7 @@ pub fn load_audio_settings(primary: &Path) -> AudioSettings {
 impl Default for ClientPresentationSettings {
     fn default() -> Self {
         Self {
+            palette: crate::palette::Profile::default(),
             smooth_clients: 1,
             game_launch_screen: GameLaunchScreen::default(),
             third_person: ThirdPersonSettings::default(),

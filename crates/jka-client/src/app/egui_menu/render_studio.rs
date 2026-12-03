@@ -2445,12 +2445,13 @@ impl App {
                         let right=draw.right();
                         let zoom=self.render_studio.timeline.zoom;
                         let scroll=self.render_studio.timeline.scroll;
-                        let to_x=|t:f64|x0+(t as f32-scroll)*zoom;
-                        let from_x=|x:f32|((x-x0)/zoom+scroll).max(0.0) as f64;
+                        let geometry=StudioTimelineGeometry { draw, x0, ruler_h, lane_h, zoom, scroll };
+                        let to_x=|t:f64|geometry.time_x(t);
+                        let from_x=|x:f32|geometry.time_at(x);
                         let painter=ui.painter().with_clip_rect(draw);
                         painter.rect_filled(draw,0.0,sui::WELL());
                         for row in 0..rows {
-                            let y=draw.top()+ruler_h+row as f32*lane_h;
+                            let y=geometry.row_y(row as f32);
                             let kind=self.render_studio.timeline.row_kind(row);
                             let sub_row=matches!(kind,Some(StudioTrackRow::DemoSpeed(_)|StudioTrackRow::DemoAudio(_)|
                                 StudioTrackRow::AudioVolume(_)|StudioTrackRow::Motion(_)|StudioTrackRow::Speed(_)|StudioTrackRow::Light(_, _)));
@@ -2611,7 +2612,7 @@ impl App {
                         // placement when the dragged lane already has footage.
                         if let (Some(asset),Some(pointer))=(self.render_studio.media_drag.as_ref(),
                             ui.ctx().input(|i|i.pointer.latest_pos())) {
-                            let row=((pointer.y-draw.top()-ruler_h)/lane_h).floor() as isize;
+                            let row=geometry.row_at(pointer.y) as isize;
                             let is_demo=asset.demo_game.is_some();
                             let new_track=row>=rows as isize;
                             let demo_layer_target=if !is_demo {None} else if new_track {
@@ -2624,7 +2625,7 @@ impl App {
                                 let target_row=if new_track {rows} else if let Some(layer)=demo_layer_target {
                                     self.render_studio.timeline.demo_row(layer)} else {
                                     self.render_studio.timeline.character_row(target_lane.unwrap_or(0))};
-                                let y=draw.top()+ruler_h+target_row as f32*lane_h;
+                                let y=geometry.row_y(target_row as f32);
                                 let track=egui::Rect::from_min_size(egui::pos2(x0,y),egui::vec2(right-x0,lane_h));
                                 painter.rect_stroke(track.shrink(1.0),egui::CornerRadius::ZERO,egui::Stroke::new(2.0,theme::ACCENT()),egui::StrokeKind::Inside);
                                 if new_track {
@@ -2669,7 +2670,7 @@ impl App {
                                     egui::FontId::proportional(11.0),egui::Color32::WHITE);
                             }
                         }
-                        let bottom=draw.top()+ruler_h+rows as f32*lane_h;
+                        let bottom=geometry.row_y(rows as f32);
                         painter.line_segment([egui::pos2(x0,draw.top()),egui::pos2(x0,bottom)],egui::Stroke::new(1.0,theme::LINE()));
                         // Grid lines follow the ruler's major ticks; labels live in the ruler.
                         for x in studio_ruler_ticks(scroll,zoom,right-x0).into_iter().map(|(t,_)|to_x(t)) {
@@ -2681,13 +2682,13 @@ impl App {
                         // hit rectangles are registered afterwards and take precedence.
                         if !locked {
                             let track_area=egui::Rect::from_min_max(
-                                egui::pos2(x0,draw.top()+ruler_h),egui::pos2(right,bottom));
+                                egui::pos2(x0,geometry.row_origin()),egui::pos2(right,bottom));
                             let area=ui.interact(track_area,ui.make_persistent_id("studio_empty_track"),egui::Sense::click_and_drag());
                             let point=area.interact_pointer_pos();
                             if area.secondary_clicked() {
                                 if let Some(p)=point {
                                     self.render_studio.context_time=Some(from_x(p.x));
-                                    let row=((p.y-draw.top()-ruler_h)/lane_h).floor().max(0.0) as usize;
+                                    let row=geometry.row_at(p.y).max(0.0) as usize;
                                     self.render_studio.context_lane=self.render_studio.timeline.lane_for_row(row);
                                     self.render_studio.context_row=Some(row);
                                 }
@@ -2695,7 +2696,7 @@ impl App {
                             if area.clicked() || area.dragged_by(egui::PointerButton::Primary) {
                                 if let Some(p)=point {
                                     self.render_studio.timeline.jump_to(from_x(p.x));
-                                    let row=((p.y-draw.top()-ruler_h)/lane_h).floor().max(0.0) as usize;
+                                    let row=geometry.row_at(p.y).max(0.0) as usize;
                                     self.render_studio.context_lane=self.render_studio.timeline.lane_for_row(row);
                                     self.render_studio.timeline.clear_selection();
                                     self.render_studio.selected_background=false;
@@ -2732,7 +2733,7 @@ impl App {
                             if i>=self.render_studio.timeline.clips.len() {continue;}
                             let x1=to_x(start).max(x0);let x2=to_x(end).min(right);
                             if x2<=x1 {continue;}
-                            let top=draw.top()+ruler_h+self.render_studio.timeline.character_row(lane) as f32*lane_h+4.0;
+                            let top=geometry.row_y(self.render_studio.timeline.character_row(lane) as f32)+4.0;
                             let block=egui::Rect::from_min_max(egui::pos2(x1,top),egui::pos2(x2,top+lane_h-8.0));
                             let selected=self.render_studio.timeline.is_selected(StudioItem::Clip(i));
                             // Tiny clips retain a 28px context-menu target, without
@@ -2899,7 +2900,7 @@ impl App {
                             let x1=to_x(start).max(x0);let x2=to_x(end).min(right);
                             if x2<=x1{continue;}
                             let layer=self.render_studio.timeline.demos[i].layer;
-                            let top=draw.top()+ruler_h+self.render_studio.timeline.demo_row(layer) as f32*lane_h+4.0;
+                            let top=geometry.row_y(self.render_studio.timeline.demo_row(layer) as f32)+4.0;
                             let block=egui::Rect::from_min_max(egui::pos2(x1,top),egui::pos2(x2,top+lane_h-8.0));
                             let selected=self.render_studio.timeline.demo_selected(i);
                             let composite_count=self.render_studio.timeline.demos[i].race_overlays.iter()
@@ -3046,201 +3047,7 @@ impl App {
                                     f64::from(if kind==StudioDemoDragKind::In {in_ms}else{out_ms})/1000.0));
                             }
                         }
-                        // Expanded clip-owned Speed rows. Every curve is drawn
-                        // from the *source* speed function projected through the
-                        // inverse source clock into the actual timeline. This
-                        // is the same function used by pose/demo playback.
-                        use crate::app::render_studio_timeline::{studio_speed_at,studio_speed_span,studio_add_speed_key,StudioSpeedSelection};
-                        let mut add_speed_keys=Vec::new();
-                        for (i,clip) in self.render_studio.timeline.clips.iter().enumerate() {
-                            let Some(row)=self.render_studio.timeline.speed_row(clip.lane) else {continue;};
-                            let start=clip.start;let end=clip.end();
-                            let source_in=clip.source_in_seconds();let source_out=clip.source_out_seconds();
-                            let top=draw.top()+ruler_h+row as f32*lane_h;
-                            let x1=to_x(start).max(x0);let x2=to_x(end).min(right);
-                            if x2<=x1 {continue;}
-                            let speed_rect=egui::Rect::from_min_max(egui::pos2(x1,top+2.0),egui::pos2(x2,top+lane_h-2.0));
-                            let painter=painter.with_clip_rect(speed_rect.intersect(painter.clip_rect()));
-                            painter.rect_filled(speed_rect,egui::CornerRadius::ZERO,sui::WELL().lerp_to_gamma(sui::SPEED,0.12));
-                            let baseline=studio_speed_curve_y(1.0,top,lane_h);
-                            painter.line_segment([egui::pos2(x1,baseline),egui::pos2(x2,baseline)],
-                                egui::Stroke::new(0.7,egui::Color32::from_gray(90)));
-                            let samples=((x2-x1)/8.0).ceil().clamp(2.0,200.0) as usize;
-                            // Accumulate spans between samples: one walk over the keys.
-                            let (mut previous,mut elapsed)=(source_in,0.0);
-                            let line=(0..=samples).map(|n| {
-                                let source=source_in+(source_out-source_in)*n as f64/samples as f64;
-                                elapsed+=studio_speed_span(&clip.speed_keys,previous,source);previous=source;
-                                let x=to_x(start+elapsed);
-                                egui::pos2(x,studio_speed_curve_y(studio_speed_at(&clip.speed_keys,source),top,lane_h))
-                            }).collect::<Vec<_>>();
-                            painter.add(egui::Shape::line(line,egui::Stroke::new(2.0,sui::SPEED)));
-                            if !locked {
-                                let response=ui.interact(speed_rect,ui.make_persistent_id(("studio_speed_curve",i)),egui::Sense::click());
-                                if response.double_clicked() {
-                                    if let Some(pos)=response.interact_pointer_pos(){add_speed_keys.push((false,i,from_x(pos.x)));}
-                                }
-                                response.on_hover_text("Speed curve: double-click to add a key · drag diamonds to time/rate");
-                            }
-                        }
-                        {
-                            for (i,clip) in self.render_studio.timeline.demos.iter().enumerate() {
-                                let Some(row)=self.render_studio.timeline.demo_speed_row(clip.layer) else {continue};
-                                let start=clip.start;let end=clip.end();
-                                let source_in=f64::from(clip.in_ms)/1000.0;
-                                let source_out=f64::from(clip.out_ms)/1000.0;
-                                let top=draw.top()+ruler_h+row as f32*lane_h;
-                                let x1=to_x(start).max(x0);let x2=to_x(end).min(right);
-                                if x2<=x1 {continue;}
-                                let speed_rect=egui::Rect::from_min_max(egui::pos2(x1,top+2.0),egui::pos2(x2,top+lane_h-2.0));
-                                let painter=painter.with_clip_rect(speed_rect.intersect(painter.clip_rect()));
-                                painter.rect_filled(speed_rect,egui::CornerRadius::ZERO,sui::WELL().lerp_to_gamma(sui::SPEED,0.12));
-                                let baseline=studio_speed_curve_y(1.0,top,lane_h);
-                                painter.line_segment([egui::pos2(x1,baseline),egui::pos2(x2,baseline)],
-                                    egui::Stroke::new(0.7,egui::Color32::from_gray(90)));
-                                let samples=((x2-x1)/8.0).ceil().clamp(2.0,200.0) as usize;
-                                // Accumulate spans between samples: one walk over the keys.
-                                let (mut previous,mut elapsed)=(source_in,0.0);
-                                let line=(0..=samples).map(|n| {
-                                    let source=source_in+(source_out-source_in)*n as f64/samples as f64;
-                                    elapsed+=studio_speed_span(&clip.speed_keys,previous,source);previous=source;
-                                    let x=to_x(start+elapsed);
-                                    egui::pos2(x,studio_speed_curve_y(studio_speed_at(&clip.speed_keys,source),top,lane_h))
-                                }).collect::<Vec<_>>();
-                                painter.add(egui::Shape::line(line,egui::Stroke::new(2.0,sui::SPEED)));
-                                if !locked {
-                                    let response=ui.interact(speed_rect,ui.make_persistent_id(("studio_demo_speed_curve",i)),egui::Sense::click());
-                                    if response.double_clicked() {
-                                        if let Some(pos)=response.interact_pointer_pos(){add_speed_keys.push((true,i,from_x(pos.x)));}
-                                    }
-                                    response.on_hover_text("Demo speed: double-click to add a key · drag diamonds to time/rate");
-                                }
-                            }
-                        }
-                        for (demo,i,time) in add_speed_keys {
-                            if demo {
-                                if let Some(clip)=self.render_studio.timeline.demos.get_mut(i) {
-                                    let source=clip.source_time_ms(time).max(0) as f64/1000.0;
-                                    let rate=studio_speed_at(&clip.speed_keys,source);
-                                    studio_add_speed_key(&mut clip.speed_keys,source,rate);
-                                    if let Some(k)=clip.speed_keys.iter().position(|k|(k.time-source).abs()<0.00001) {
-                                        self.render_studio.timeline.select_speed_key(StudioSpeedSelection::Demo(i,k));
-                                    }
-                                }
-                            } else if let Some(clip)=self.render_studio.timeline.clips.get_mut(i) {
-                                let source=clip.source_key_time(time);
-                                let rate=studio_speed_at(&clip.speed_keys,source);
-                                studio_add_speed_key(&mut clip.speed_keys,source,rate);
-                                if let Some(k)=clip.speed_keys.iter().position(|k|(k.time-source).abs()<0.00001) {
-                                    self.render_studio.timeline.select_speed_key(StudioSpeedSelection::Animation(i,k));
-                                }
-                            }
-                            self.profile_preview_key=None;
-                        }
-                        // Clip-owned SPEED keyframes. Unlike the former decorative
-                        // vertical ticks, these are proper selectable timeline
-                        // diamonds with per-key Inspector editing and Delete.
-                        // Keep speed on its source clip rather than a global
-                        // speed track: animation and demo clocks are independent.
-                        let mut speed_markers=Vec::new();
-                        for (i,c) in self.render_studio.timeline.clips.iter().enumerate() {
-                            let row=self.render_studio.timeline.character_row(c.lane);
-                            let top=draw.top()+ruler_h+row as f32*lane_h+4.0;
-                            let block=egui::Rect::from_min_max(egui::pos2(to_x(c.start).max(x0),top),
-                                egui::pos2(to_x(c.end()).min(right),top+lane_h-8.0));
-                            if block.width()<24.0 {continue;}
-                            for (k,key) in c.speed_keys.iter().enumerate() {
-                                if key.time<c.source_in_seconds()-0.000001 || key.time>c.source_out_seconds()+0.000001 {continue;}
-                                let time=c.timeline_at_source(key.time);
-                                let x=to_x(time).clamp(block.left()+10.0,block.right()-10.0);
-                                let y=if let Some(speed_row)=self.render_studio.timeline.speed_row(c.lane) {
-                                    studio_speed_curve_y(key.rate,draw.top()+ruler_h+speed_row as f32*lane_h,lane_h)
-                                } else {block.bottom()-7.0};
-                                speed_markers.push((StudioSpeedSelection::Animation(i,k),x,y,time,key.time,key.rate));
-                            }
-                        }
-                        for (i,c) in self.render_studio.timeline.demos.iter().enumerate() {
-                            let top=draw.top()+ruler_h+self.render_studio.timeline.demo_row(c.layer) as f32*lane_h+4.0;
-                            let block=egui::Rect::from_min_max(egui::pos2(to_x(c.start).max(x0),top),
-                                egui::pos2(to_x(c.end()).min(right),top+lane_h-8.0));
-                            if block.width()<24.0 {continue;}
-                            for (k,key) in c.speed_keys.iter().enumerate() {
-                                if key.time<f64::from(c.in_ms)/1000.0-0.000001 || key.time>f64::from(c.out_ms)/1000.0+0.000001 {continue;}
-                                let time=c.start+crate::app::render_studio_timeline::studio_speed_span(
-                                    &c.speed_keys,f64::from(c.in_ms)/1000.0,key.time);
-                                let x=to_x(time).clamp(block.left()+10.0,block.right()-10.0);
-                                let y=if let Some(speed_row)=self.render_studio.timeline.demo_speed_row(c.layer) {
-                                    studio_speed_curve_y(key.rate,draw.top()+ruler_h+speed_row as f32*lane_h,lane_h)
-                                } else {block.bottom()-7.0};
-                                speed_markers.push((StudioSpeedSelection::Demo(i,k),x,y,time,key.time,key.rate));
-                            }
-                        }
-                        let mut remove_speed=None;
-                        for (speed,x,y,time,source,rate) in speed_markers {
-                            let selected=self.render_studio.timeline.selected_speed==Some(speed);
-                            let center=egui::pos2(x,y);
-                            let fill=if selected {egui::Color32::from_rgb(255,218,130)}
-                                else {egui::Color32::from_rgb(246,152,231)};
-                            if selected {painter.circle_stroke(center,10.0,egui::Stroke::new(2.0,egui::Color32::WHITE));}
-                            painter.add(egui::Shape::convex_polygon(vec![
-                                center+egui::vec2(0.0,-6.5),center+egui::vec2(6.5,0.0),
-                                center+egui::vec2(0.0,6.5),center+egui::vec2(-6.5,0.0)],
-                                fill,egui::Stroke::new(1.0,egui::Color32::from_rgb(35,20,44))));
-                            if !locked {
-                                let r=ui.interact(egui::Rect::from_center_size(center,egui::vec2(17.0,17.0)),
-                                    ui.make_persistent_id(("studio_speed_key",speed)),egui::Sense::click_and_drag());
-                                if r.clicked() {
-                                    self.render_studio.timeline.select_speed_key(speed);
-                                    self.render_studio.selected_background=false;
-                                    if !ctrl&&!shift {self.render_studio.timeline.seek(time);}
-                                    self.profile_preview_key=None;
-                                }
-                                if r.drag_started() {
-                                    let (keys,source_in,source_out)=match speed {
-                                        StudioSpeedSelection::Animation(i,_)=>{
-                                            let c=&self.render_studio.timeline.clips[i];
-                                            (c.speed_keys.clone(),c.source_in_seconds(),c.source_out_seconds())
-                                        }
-                                        StudioSpeedSelection::Demo(i,_)=>{
-                                            let c=&self.render_studio.timeline.demos[i];
-                                            (c.speed_keys.clone(),f64::from(c.in_ms)/1000.0,f64::from(c.out_ms)/1000.0)
-                                        }
-                                    };
-                                    self.render_studio.timeline.select_speed_key(speed);
-                                    self.render_studio.timeline.speed_drag=Some(crate::app::render_studio_timeline::StudioSpeedDrag{
-                                        key:speed,pointer_x:r.interact_pointer_pos().map_or(x,|p|p.x),
-                                        pointer_y:r.interact_pointer_pos().map_or(y,|p|p.y),scroll,
-                                        keys,source_in,source_out,source_time:source,rate,
-                                    });
-                                }
-                                r.context_menu(|ui| { sui::editor_style(ui);
-                                    if ui.button("Edit speed key").clicked() {
-                                        self.render_studio.timeline.select_speed_key(speed);ui.close();
-                                    }
-                                    if ui.button("Delete speed key").clicked() {remove_speed=Some(speed);ui.close();}
-                                });
-                                r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Speed key: {:.2}x | source {:.3}s | timeline {:.3}s | click to select; Del removes",
-                                    rate,source,time));
-                            }
-                        }
-                        if let Some(drag)=self.render_studio.timeline.speed_drag.clone() {
-                            let (down,pos)=ui.ctx().input(|i|(i.pointer.primary_down(),i.pointer.interact_pos()));
-                            if !down {self.render_studio.timeline.speed_drag=None;}
-                            else if let Some(pos)=pos {
-                                let dx=f64::from((pos.x-drag.pointer_x)/zoom
-                                    + self.render_studio.timeline.scroll-drag.scroll);
-                                if self.render_studio.timeline.move_speed_key(&drag,dx,pos.y-drag.pointer_y) {
-                                    self.profile_preview_key=None;
-                                }
-                                ui.ctx().request_repaint();
-                            }
-                        }
-                        if let Some(key)=remove_speed {
-                            self.render_studio.timeline.select_speed_key(key);
-                            if self.render_studio.timeline.delete_selected_speed_key() {
-                                self.profile_preview_key=None;
-                            } else {self.render_studio.status="Removing the speed key would overlap another clip".into();}
-                        }
+                        self.egui_studio_speed_timeline(ui,&painter,&geometry,locked,ctrl,shift);
                         // The green DM26 audio lane is a linked, editable envelope,
                         // not just a clone of the violet demo clip. Native events
                         // have no PCM waveform; draw the actual authored gain
@@ -3260,7 +3067,7 @@ impl App {
                                 let l=to_x(clip.start).max(x0);
                                 let r=to_x(clip_end).min(right);
                                 if r<=l {continue;}
-                                let y=draw.top()+ruler_h+row as f32*lane_h;
+                                let y=geometry.row_y(row as f32);
                                 let rect=egui::Rect::from_min_max(egui::pos2(l,y+3.0),
                                     egui::pos2(r,y+lane_h-4.0));
                                 let muted=clip.audio.mute;
@@ -3450,13 +3257,13 @@ impl App {
                         self.egui_studio_audio_clips(ui,draw,ruler_h,lane_h,x0,right,zoom,scroll,locked);
                         // Director live shots are clips on the Camera row, under its keys.
                         self.egui_studio_light_timeline(ui,&painter,draw,x0,right,ruler_h,lane_h,zoom,scroll,locked);
-                        let camera_row=egui::Rect::from_min_size(egui::pos2(x0,draw.top()+ruler_h),egui::vec2(right-x0,lane_h));
+                        let camera_row=egui::Rect::from_min_size(egui::pos2(x0,geometry.row_origin()),egui::vec2(right-x0,lane_h));
                         self.egui_studio_director_spans(ui,&painter,camera_row,x0,right,zoom,scroll,locked);
                         // Camera diamonds use exactly the same anchored drag model.
                         let camera_keys:Vec<_>=self.render_studio.timeline.camera.iter().enumerate().map(|(i,k)|(i,k.time)).collect();
                         for (i,time) in camera_keys {
                             let x=to_x(time);if x<x0-12.0||x>right+12.0 {continue;}
-                            let y=draw.top()+ruler_h+lane_h/2.0;
+                            let y=geometry.row_origin()+lane_h/2.0;
                             let selected=self.render_studio.timeline.is_selected(StudioItem::Camera(i));
                             if selected {
                                 painter.circle_filled(egui::pos2(x,y),15.0,egui::Color32::from_rgb(248,218,117).gamma_multiply(0.25));
@@ -3516,7 +3323,7 @@ impl App {
                         for (number,(i,k,time)) in keys.into_iter().enumerate() {
                             let x=to_x(time);if x<x0-10.0||x>right+10.0 {continue;}
                             let lane=self.render_studio.timeline.clips[i].lane;
-                            let y=draw.top()+ruler_h+(self.render_studio.timeline.motion_row(lane) as f32+0.5)*lane_h;
+                            let y=geometry.row_y(self.render_studio.timeline.motion_row(lane) as f32+0.5);
                             let selected=self.render_studio.timeline.is_selected(StudioItem::Motion(i,k));
                             let tint=studio_layer_color(lane);
                             if selected {
@@ -3600,7 +3407,7 @@ impl App {
                                     StudioDemoDragKind::Move => {
                                         // Dragging over another demo layer (or below the tracks)
                                         // moves the clip there.
-                                        let row=((pos.y-draw.top()-ruler_h)/lane_h).floor() as isize;
+                                        let row=geometry.row_at(pos.y) as isize;
                                         let layer=if row>=rows as isize {Some(self.render_studio.timeline.demo_layer_for_drop())}
                                             else if row>=0 {self.render_studio.timeline.demo_layer_for_row(row as usize)} else {None};
                                         match layer {
@@ -3635,7 +3442,7 @@ impl App {
                                 let desired=d.initial_time+shift;
                                 match d.kind {
                                     StudioDragKind::Clip => {
-                                        let row=((pos.y-draw.top()-ruler_h)/lane_h).floor() as isize;
+                                        let row=geometry.row_at(pos.y) as isize;
                                         let target=if row>=0 {
                                             self.render_studio.timeline.lane_for_row(row as usize)
                                         } else {None};
@@ -3680,7 +3487,7 @@ impl App {
                         if !locked && ui.ctx().input(|i|i.pointer.any_released()) {
                             if let Some(asset)=self.render_studio.media_drag.take() {
                                 if let Some(p)=ui.ctx().input(|i|i.pointer.latest_pos()) {
-                                    let row=((p.y-draw.top()-ruler_h)/lane_h).floor() as isize;
+                                    let row=geometry.row_at(p.y) as isize;
                                     let inside=ui.clip_rect().contains(p) && p.x>=x0 && p.x<=right;
                                     let new_track=row>=rows as isize;
                                     let lane=if row>=0 {self.render_studio.timeline.lane_for_row(row as usize)}else{None};
@@ -3724,6 +3531,180 @@ impl App {
                 self.render_studio.status=format!("Deleted character layer {} and its clips",lane+1);
                 self.profile_preview_key=None;
             }
+        }
+    }
+
+    /// Register speed curves, then keys, then apply the captured drag/delete,
+    /// in the same position in the timeline's hit-registration order.
+    fn egui_studio_speed_timeline(&mut self, ui: &mut egui::Ui, painter: &egui::Painter,
+        geometry: &StudioTimelineGeometry, locked: bool, ctrl: bool, shift: bool) {
+        let x0=geometry.x0;
+        let right=geometry.draw.right();
+        let lane_h=geometry.lane_h;
+        let zoom=geometry.zoom;
+        let scroll=geometry.scroll;
+        let to_x=|t:f64|geometry.time_x(t);
+        let from_x=|x:f32|geometry.time_at(x);
+        // Expanded clip-owned Speed rows. Every curve is drawn
+        // from the *source* speed function projected through the
+        // inverse source clock into the actual timeline. This
+        // is the same function used by pose/demo playback.
+        use crate::app::render_studio_timeline::{studio_speed_at,studio_add_speed_key,StudioSpeedSelection};
+        let mut add_speed_keys=Vec::new();
+        for (i,clip) in self.render_studio.timeline.clips.iter().enumerate() {
+            let Some(row)=self.render_studio.timeline.speed_row(clip.lane) else {continue;};
+            let start=clip.start;let end=clip.end();
+            let source_in=clip.source_in_seconds();let source_out=clip.source_out_seconds();
+            let Some(speed_rect)=studio_paint_speed_curve(painter,geometry,row,
+                [start,end],[source_in,source_out],&clip.speed_keys) else {continue};
+            if !locked {
+                let response=ui.interact(speed_rect,ui.make_persistent_id(("studio_speed_curve",i)),egui::Sense::click());
+                if response.double_clicked() {
+                    if let Some(pos)=response.interact_pointer_pos(){add_speed_keys.push((false,i,from_x(pos.x)));}
+                }
+                response.on_hover_text("Speed curve: double-click to add a key · drag diamonds to time/rate");
+            }
+        }
+        {
+            for (i,clip) in self.render_studio.timeline.demos.iter().enumerate() {
+                let Some(row)=self.render_studio.timeline.demo_speed_row(clip.layer) else {continue};
+                let start=clip.start;let end=clip.end();
+                let source_in=f64::from(clip.in_ms)/1000.0;
+                let source_out=f64::from(clip.out_ms)/1000.0;
+                let Some(speed_rect)=studio_paint_speed_curve(painter,geometry,row,
+                    [start,end],[source_in,source_out],&clip.speed_keys) else {continue};
+                if !locked {
+                    let response=ui.interact(speed_rect,ui.make_persistent_id(("studio_demo_speed_curve",i)),egui::Sense::click());
+                    if response.double_clicked() {
+                        if let Some(pos)=response.interact_pointer_pos(){add_speed_keys.push((true,i,from_x(pos.x)));}
+                    }
+                    response.on_hover_text("Demo speed: double-click to add a key · drag diamonds to time/rate");
+                }
+            }
+        }
+        for (demo,i,time) in add_speed_keys {
+            if demo {
+                if let Some(clip)=self.render_studio.timeline.demos.get_mut(i) {
+                    let source=clip.source_time_ms(time).max(0) as f64/1000.0;
+                    let rate=studio_speed_at(&clip.speed_keys,source);
+                    studio_add_speed_key(&mut clip.speed_keys,source,rate);
+                    if let Some(k)=clip.speed_keys.iter().position(|k|(k.time-source).abs()<0.00001) {
+                        self.render_studio.timeline.select_speed_key(StudioSpeedSelection::Demo(i,k));
+                    }
+                }
+            } else if let Some(clip)=self.render_studio.timeline.clips.get_mut(i) {
+                let source=clip.source_key_time(time);
+                let rate=studio_speed_at(&clip.speed_keys,source);
+                studio_add_speed_key(&mut clip.speed_keys,source,rate);
+                if let Some(k)=clip.speed_keys.iter().position(|k|(k.time-source).abs()<0.00001) {
+                    self.render_studio.timeline.select_speed_key(StudioSpeedSelection::Animation(i,k));
+                }
+            }
+            self.profile_preview_key=None;
+        }
+        // Clip-owned SPEED keyframes. Unlike the former decorative
+        // vertical ticks, these are proper selectable timeline
+        // diamonds with per-key Inspector editing and Delete.
+        // Keep speed on its source clip rather than a global
+        // speed track: animation and demo clocks are independent.
+        let mut speed_markers=Vec::new();
+        for (i,c) in self.render_studio.timeline.clips.iter().enumerate() {
+            let row=self.render_studio.timeline.character_row(c.lane);
+            let top=geometry.row_y(row as f32)+4.0;
+            let block=egui::Rect::from_min_max(egui::pos2(to_x(c.start).max(x0),top),
+                egui::pos2(to_x(c.end()).min(right),top+lane_h-8.0));
+            if block.width()<24.0 {continue;}
+            for (k,key) in c.speed_keys.iter().enumerate() {
+                if key.time<c.source_in_seconds()-0.000001 || key.time>c.source_out_seconds()+0.000001 {continue;}
+                let time=c.timeline_at_source(key.time);
+                let x=to_x(time).clamp(block.left()+10.0,block.right()-10.0);
+                let y=if let Some(speed_row)=self.render_studio.timeline.speed_row(c.lane) {
+                    studio_speed_curve_y(key.rate,geometry.row_y(speed_row as f32),lane_h)
+                } else {block.bottom()-7.0};
+                speed_markers.push((StudioSpeedSelection::Animation(i,k),x,y,time,key.time,key.rate));
+            }
+        }
+        for (i,c) in self.render_studio.timeline.demos.iter().enumerate() {
+            let top=geometry.row_y(self.render_studio.timeline.demo_row(c.layer) as f32)+4.0;
+            let block=egui::Rect::from_min_max(egui::pos2(to_x(c.start).max(x0),top),
+                egui::pos2(to_x(c.end()).min(right),top+lane_h-8.0));
+            if block.width()<24.0 {continue;}
+            for (k,key) in c.speed_keys.iter().enumerate() {
+                if key.time<f64::from(c.in_ms)/1000.0-0.000001 || key.time>f64::from(c.out_ms)/1000.0+0.000001 {continue;}
+                let time=c.start+crate::app::render_studio_timeline::studio_speed_span(
+                    &c.speed_keys,f64::from(c.in_ms)/1000.0,key.time);
+                let x=to_x(time).clamp(block.left()+10.0,block.right()-10.0);
+                let y=if let Some(speed_row)=self.render_studio.timeline.demo_speed_row(c.layer) {
+                    studio_speed_curve_y(key.rate,geometry.row_y(speed_row as f32),lane_h)
+                } else {block.bottom()-7.0};
+                speed_markers.push((StudioSpeedSelection::Demo(i,k),x,y,time,key.time,key.rate));
+            }
+        }
+        let mut remove_speed=None;
+        for (speed,x,y,time,source,rate) in speed_markers {
+            let selected=self.render_studio.timeline.selected_speed==Some(speed);
+            let center=egui::pos2(x,y);
+            let fill=if selected {egui::Color32::from_rgb(255,218,130)}
+                else {egui::Color32::from_rgb(246,152,231)};
+            if selected {painter.circle_stroke(center,10.0,egui::Stroke::new(2.0,egui::Color32::WHITE));}
+            painter.add(egui::Shape::convex_polygon(vec![
+                center+egui::vec2(0.0,-6.5),center+egui::vec2(6.5,0.0),
+                center+egui::vec2(0.0,6.5),center+egui::vec2(-6.5,0.0)],
+                fill,egui::Stroke::new(1.0,egui::Color32::from_rgb(35,20,44))));
+            if !locked {
+                let r=ui.interact(egui::Rect::from_center_size(center,egui::vec2(17.0,17.0)),
+                    ui.make_persistent_id(("studio_speed_key",speed)),egui::Sense::click_and_drag());
+                if r.clicked() {
+                    self.render_studio.timeline.select_speed_key(speed);
+                    self.render_studio.selected_background=false;
+                    if !ctrl&&!shift {self.render_studio.timeline.seek(time);}
+                    self.profile_preview_key=None;
+                }
+                if r.drag_started() {
+                    let (keys,source_in,source_out)=match speed {
+                        StudioSpeedSelection::Animation(i,_)=>{
+                            let c=&self.render_studio.timeline.clips[i];
+                            (c.speed_keys.clone(),c.source_in_seconds(),c.source_out_seconds())
+                        }
+                        StudioSpeedSelection::Demo(i,_)=>{
+                            let c=&self.render_studio.timeline.demos[i];
+                            (c.speed_keys.clone(),f64::from(c.in_ms)/1000.0,f64::from(c.out_ms)/1000.0)
+                        }
+                    };
+                    self.render_studio.timeline.select_speed_key(speed);
+                    self.render_studio.timeline.speed_drag=Some(crate::app::render_studio_timeline::StudioSpeedDrag{
+                        key:speed,pointer_x:r.interact_pointer_pos().map_or(x,|p|p.x),
+                        pointer_y:r.interact_pointer_pos().map_or(y,|p|p.y),scroll,
+                        keys,source_in,source_out,source_time:source,rate,
+                    });
+                }
+                r.context_menu(|ui| { sui::editor_style(ui);
+                    if ui.button("Edit speed key").clicked() {
+                        self.render_studio.timeline.select_speed_key(speed);ui.close();
+                    }
+                    if ui.button("Delete speed key").clicked() {remove_speed=Some(speed);ui.close();}
+                });
+                r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Speed key: {:.2}x | source {:.3}s | timeline {:.3}s | click to select; Del removes",
+                    rate,source,time));
+            }
+        }
+        if let Some(drag)=self.render_studio.timeline.speed_drag.clone() {
+            let (down,pos)=ui.ctx().input(|i|(i.pointer.primary_down(),i.pointer.interact_pos()));
+            if !down {self.render_studio.timeline.speed_drag=None;}
+            else if let Some(pos)=pos {
+                let dx=f64::from((pos.x-drag.pointer_x)/zoom
+                    + self.render_studio.timeline.scroll-drag.scroll);
+                if self.render_studio.timeline.move_speed_key(&drag,dx,pos.y-drag.pointer_y) {
+                    self.profile_preview_key=None;
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+        if let Some(key)=remove_speed {
+            self.render_studio.timeline.select_speed_key(key);
+            if self.render_studio.timeline.delete_selected_speed_key() {
+                self.profile_preview_key=None;
+            } else {self.render_studio.status="Removing the speed key would overlap another clip".into();}
         }
     }
 
@@ -4856,6 +4837,103 @@ impl App {
             } else if close {self.render_studio.show_open_project=false;}
         }
     }
+}
+
+/// Geometry for one scrolled timeline pass. Capture zoom and scroll before
+/// interactions so painting and hit testing use the same coordinates even if
+/// a drag updates the timeline for the next frame.
+struct StudioTimelineGeometry {
+    draw: egui::Rect,
+    x0: f32,
+    ruler_h: f32,
+    lane_h: f32,
+    zoom: f32,
+    scroll: f32,
+}
+
+impl StudioTimelineGeometry {
+    fn time_x(&self, time: f64) -> f32 {
+        self.x0 + (time as f32 - self.scroll) * self.zoom
+    }
+
+    fn time_at(&self, x: f32) -> f64 {
+        ((x - self.x0) / self.zoom + self.scroll).max(0.0) as f64
+    }
+
+    fn row_origin(&self) -> f32 {
+        self.draw.top() + self.ruler_h
+    }
+
+    fn row_y(&self, row: f32) -> f32 {
+        self.row_origin() + row * self.lane_h
+    }
+
+    // Callers choose whether to clamp negative rows (empty-space context)
+    // or retain them (drag/drop outside the timeline).
+    fn row_at(&self, y: f32) -> f32 {
+        ((y - self.draw.top() - self.ruler_h) / self.lane_h).floor()
+    }
+}
+
+#[cfg(test)]
+mod timeline_geometry_tests {
+    use super::StudioTimelineGeometry;
+
+    #[test]
+    fn scrolled_rows_and_times_use_the_same_coordinates() {
+        let geometry = StudioTimelineGeometry {
+            draw: egui::Rect::from_min_size(egui::pos2(20.0, -40.0), egui::vec2(800.0, 500.0)),
+            x0: 180.0,
+            ruler_h: 0.0,
+            lane_h: 24.0,
+            zoom: 80.0,
+            scroll: 3.0,
+        };
+        assert_eq!(geometry.row_y(3.0), 32.0);
+        assert_eq!(geometry.row_at(32.0), 3.0);
+        assert_eq!(geometry.row_at(31.0), 2.0);
+        assert_eq!(geometry.row_at(-41.0), -1.0);
+        assert_eq!(geometry.time_x(4.5), 300.0);
+        assert_eq!(geometry.time_at(300.0), 4.5);
+        assert_eq!(geometry.time_at(-100.0), 0.0);
+    }
+}
+
+/// Paint the clip-owned source speed curve and return its exact hit rectangle.
+/// Animation and demo clocks supply their own source span, and callers keep
+/// their own interaction IDs, tooltips and selection semantics.
+fn studio_paint_speed_curve(
+    painter: &egui::Painter,
+    geometry: &StudioTimelineGeometry,
+    row: usize,
+    [start, end]: [f64; 2],
+    [source_in, source_out]: [f64; 2],
+    keys: &[crate::app::render_studio_timeline::StudioSpeedKey],
+) -> Option<egui::Rect> {
+    use crate::app::render_studio_timeline::{studio_speed_at, studio_speed_span};
+    let top = geometry.row_y(row as f32);
+    let lane_h = geometry.lane_h;
+    let x1 = geometry.time_x(start).max(geometry.x0);
+    let x2 = geometry.time_x(end).min(geometry.draw.right());
+    if x2 <= x1 { return None; }
+    let speed_rect = egui::Rect::from_min_max(egui::pos2(x1, top + 2.0), egui::pos2(x2, top + lane_h - 2.0));
+    let painter = painter.with_clip_rect(speed_rect.intersect(painter.clip_rect()));
+    painter.rect_filled(speed_rect, egui::CornerRadius::ZERO, sui::WELL().lerp_to_gamma(sui::SPEED, 0.12));
+    let baseline = studio_speed_curve_y(1.0, top, lane_h);
+    painter.line_segment([egui::pos2(x1, baseline), egui::pos2(x2, baseline)],
+        egui::Stroke::new(0.7, egui::Color32::from_gray(90)));
+    let samples = ((x2 - x1) / 8.0).ceil().clamp(2.0, 200.0) as usize;
+    // Accumulate spans between samples using the same source clock as playback.
+    let (mut previous, mut elapsed) = (source_in, 0.0);
+    let line = (0..=samples).map(|n| {
+        let source = source_in + (source_out - source_in) * n as f64 / samples as f64;
+        elapsed += studio_speed_span(keys, previous, source);
+        previous = source;
+        let x = geometry.time_x(start + elapsed);
+        egui::pos2(x, studio_speed_curve_y(studio_speed_at(keys, source), top, lane_h))
+    }).collect::<Vec<_>>();
+    painter.add(egui::Shape::line(line, egui::Stroke::new(2.0, sui::SPEED)));
+    Some(speed_rect)
 }
 
 /// Graph vertical coordinate; logarithmic so 0.5x, 1x, 2x, 4x and 8x

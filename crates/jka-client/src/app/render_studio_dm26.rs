@@ -248,7 +248,7 @@ fn player_entity(ps: &PlayerState, events: &mut HashMap<u16, (i32, u32, u32)>) -
 
 /// A free spectator at the Studio camera: PM_SPECTATOR forces cgame first
 /// person, no weapon, no view bob/damage kicks, and no viewheight offset.
-fn camera_player_state(origin: [f32; 3], angles: [f32; 3], slot: u16, time: i32) -> PlayerState {
+pub(crate) fn camera_player_state(origin: [f32; 3], angles: [f32; 3], slot: u16, time: i32) -> PlayerState {
     let mut ps = PlayerState::default();
     ps.set_field_bits("commandTime", time as u32);
     for i in 0..3 {

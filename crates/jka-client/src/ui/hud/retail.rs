@@ -6,7 +6,7 @@
 //! Textures come from the mounted retail `gfx/hud` and `gfx/2d/numbers` art.
 use crate::ui::{
     glyph_quad_sized, hud_element_rect, textured_rect_with_source, HudElementId, HudRectContext,
-    HudState, UiSnapshot, UiVertex,
+    UiSnapshot, UiVertex,
 };
 use super::extensions::{
     EXT_IMAGE_SHADER_SOURCE_BASE, EXT_IMAGE_TEXTURE_SOURCE,
@@ -75,11 +75,7 @@ pub(crate) fn append_retail_hud_images(images: &mut Vec<String>, style: u8) {
         .chain(FORCE.iter().map(|p| p.0))
         .chain(STYLES.iter().map(|p| p.0))
         .chain(NUMBERS.iter().copied());
-    for name in names {
-        if !images.iter().any(|present| present == name) {
-            images.push(name.to_owned());
-        }
-    }
+    super::append_unique_hud_images(images, names);
 }
 
 struct Painter<'a> {
@@ -231,6 +227,7 @@ pub(in crate::ui) fn build(out: &mut Vec<UiVertex>, ui: &UiSnapshot, w: u32, h: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::HudState;
 
     #[test]
     fn stock_hud_requires_exactly_31_names_and_preserves_extensions() {

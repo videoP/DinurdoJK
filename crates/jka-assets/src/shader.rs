@@ -881,577 +881,9 @@ fn parse_tokens_strict(tokens: &[String]) -> Result<BTreeMap<String, Shader>, St
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
             if let Some(stage) = &mut stage {
-                // Do not treat a misspelled/unsupported generator as authored.
-                // This also preserves alphaGen identity authored before rgbGen vertex.
-                if key == "alphagen" && matches!(first.as_str(),
-                    "const" | "identity" | "entity" | "oneminusentity" | "vertex" |
-                    "oneminusvertex" | "wave" | "portal" | "lightingspecular" | "dot" | "oneminusdot")
-                { stage.alpha_gen_explicit = true; }
-                if key == "rgbgen" && matches!(first.as_str(),
-                    "const" | "identity" | "identitylighting" | "vertex" | "vertexlit" |
-                    "exactvertex" | "exactvertexlit" | "oneminusvertex" | "entity" |
-                    "oneminusentity" | "wave" | "lightingdiffuse" | "lightingdiffuseentity")
-                { stage.rgb_gen_explicit = true; }
-                match key.as_str() {
-                    "map" | "clampmap" => {
-                        stage.image = first;
-                        stage.clamp = key == "clampmap";
-                    }
-                    "videomap" => {
-                        stage.image = first;
-                        stage.video = true;
-                    }
-                    "animmap" | "oneshotanimmap" | "clampanimmap" => {
-                        // TaystJK tr_shader.cpp: at most 32 images, sampled in
-                        // authored order; the number preceding them is frames/sec.
-                        stage.clamp = key == "clampanimmap";
-                        if let Some(fps) = args.first().and_then(|s| s.parse::<f32>().ok()) {
-                            let frames = args.iter().skip(1).take(32).cloned().collect::<Vec<_>>();
-                            if fps.is_finite() && fps > 0.0 && !frames.is_empty() {
-                                stage.image = frames[0].clone();
-                                stage.animation = Some(ImageAnimation {
-                                    fps,
-                                    frames,
-                                    one_shot: key == "oneshotanimmap",
-                                });
-                            } else {
-                                stage.unsupported.push(format!("{key} (invalid animation)"));
-                            }
-                        } else {
-                            stage.unsupported.push(format!("{key} (missing frequency)"));
-                        }
-                    }
-                    "normalmap" => stage.normal_map = args.first().cloned(),
-                    "normalheightmap" => stage.normal_height_map = args.first().cloned(),
-                    "normalscale" => {
-                        let values = numbers(args)?;
-                        if let Some(&x) = values.first() {
-                            let y = values.get(1).copied().unwrap_or(x);
-                            if x.is_finite() && y.is_finite() {
-                                stage.normal_scale = Some([x, y]);
-                            }
-                            // Rend2 allows a third normalScale component to set
-                            // parallax height. Because parsing is ordered, a later
-                            // parallaxDepth still correctly overrides it.
-                            if let Some(&height) = values.get(2) {
-                                if height.is_finite() {
-                                    stage.parallax_depth = Some(height.max(0.0));
-                                }
-                            }
-                        }
-                    }
-                    "rmomap" | "rmosmap" => {
-                        stage.rmo_map = args.first().cloned();
-                        stage.rmo_specular_alpha = key == "rmosmap";
-                    }
-                    "specmap" | "specularmap" => stage.specular_map = args.first().cloned(),
-                    "gloss" => {
-                        stage.roughness = args
-                            .first()
-                            .and_then(|value| value.parse::<f32>().ok())
-                            .filter(|value| value.is_finite())
-                            .map(|value| 1.0 - value.clamp(0.0, 1.0));
-                    }
-                    "roughness" => {
-                        stage.roughness = args
-                            .first()
-                            .and_then(|value| value.parse::<f32>().ok())
-                            .filter(|value| value.is_finite())
-                            .map(|value| value.clamp(0.0, 1.0));
-                    }
-                    "specularreflectance" => {
-                        stage.specular_reflectance = args
-                            .first()
-                            .and_then(|value| value.parse::<f32>().ok())
-                            .filter(|value| value.is_finite())
-                            .map(|value| [value.clamp(0.0, 1.0); 3]);
-                    }
-                    "specularscale" => {
-                        let values = numbers(args)?;
-                        match values.as_slice() {
-                            [r, g, b] if r.is_finite() && g.is_finite() && b.is_finite() => {
-                                stage.specular_reflectance = Some([
-                                    r.clamp(0.0, 1.0),
-                                    g.clamp(0.0, 1.0),
-                                    b.clamp(0.0, 1.0),
-                                ]);
-                            }
-                            [r, g, b, gloss]
-                                if r.is_finite() && g.is_finite() && b.is_finite() && gloss.is_finite() =>
-                            {
-                                stage.specular_reflectance = Some([
-                                    r.clamp(0.0, 1.0),
-                                    g.clamp(0.0, 1.0),
-                                    b.clamp(0.0, 1.0),
-                                ]);
-                                stage.roughness = Some(1.0 - gloss.clamp(0.0, 1.0));
-                            }
-                            _ => stage.unsupported.push("specularScale (invalid arguments)".into()),
-                        }
-                    }
-                    "parallaxdepth" => {
-                        stage.parallax_depth = args
-                            .first()
-                            .and_then(|value| value.parse::<f32>().ok())
-                            .filter(|value| value.is_finite())
-                            .map(|value| value.max(0.0));
-                    }
-                    "blendfunc" => stage.blend = args.join(" ").to_ascii_lowercase(),
-                    "alphafunc" => stage.alpha_test = first,
-                    "alphagen" if first == "const" => {
-                        stage.alpha = args
-                            .get(1)
-                            .and_then(|a| a.parse::<f32>().ok())
-                            .filter(|a| a.is_finite())
-                            .map(|a| a.clamp(0.0, 1.0));
-                        if stage.alpha.is_some() {
-                            stage.alpha_gen = AlphaGen::Const;
-                        } else {
-                            stage
-                                .unsupported
-                                .push("alphagen const (invalid argument)".into());
-                        }
-                    }
-                    "alphagen" if first == "vertex" => stage.alpha_gen = AlphaGen::Vertex,
-                    "alphagen" if first == "oneminusvertex" => {
-                        stage.alpha_gen = AlphaGen::OneMinusVertex
-                    }
-                    "alphagen" if first == "portal" => {
-                        // tr_shader.cpp: alphaGen portal <range> sets shader.portalRange.
-                        shader.portal_range = Some(args.get(1).and_then(|s| s.parse::<f32>().ok())
-                            .filter(|v| v.is_finite() && *v > 0.0).unwrap_or(256.0));
-                        stage.alpha_portal = true;
-                        stage.alpha_gen = AlphaGen::Portal(shader.portal_range.unwrap_or(256.0));
-                    }
-                    "alphagen" if first == "identity" => stage.alpha_gen = AlphaGen::Identity,
-                    "alphagen" if first == "lightingspecular" => {
-                        stage.alpha_gen = AlphaGen::LightingSpecular
-                    }
-                    "alphagen" if first == "wave" => match parse_wave(&args[1..]) {
-                        Some(wave) => stage.alpha_gen = AlphaGen::Wave(wave),
-                        None => stage
-                            .unsupported
-                            .push(format!("alphagen {}", args.join(" "))),
-                    },
-                    "alphagen" => stage
-                        .unsupported
-                        .push(format!("alphagen {}", args.join(" "))),
-                    "rgbgen" if first == "vertex" || first == "vertexlit" => {
-                        // TaystJK only inherits vertex alpha when alphaGen has
-                        // not already been explicitly specified.
-                        stage.rgb_gen = RgbGen::Vertex;
-                        if !stage.alpha_gen_explicit { stage.alpha_gen = AlphaGen::Vertex; }
-                    }
-                    "rgbgen" if first == "exactvertex" || first == "exactvertexlit" => {
-                        // exactVertexLit is the Rend2 counterpart of exactVertex.
-                        stage.rgb_gen = RgbGen::ExactVertex
-                    }
-                    "rgbgen" if first == "oneminusvertex" => {
-                        stage.rgb_gen = RgbGen::OneMinusVertex
-                    }
-                    "rgbgen" if first == "wave" => match parse_wave(&args[1..]) {
-                        Some(wave) => stage.rgb_gen = RgbGen::Wave(wave),
-                        None => stage
-                            .unsupported
-                            .push(format!("rgbgen {}", args.join(" "))),
-                    },
-                    "rgbgen" if first == "const" => {
-                        let v = vec3(&args[1..])?;
-                        stage.color = Some(v.map(|n| n.clamp(0.0, 1.0)));
-                        stage.rgb_gen = RgbGen::Const;
-                    }
-                    "rgbgen" if first == "lightingdiffuseentity" => {
-                        stage.entity_rgb = true;
-                        stage.rgb_gen = RgbGen::LightingDiffuseEntity;
-                    }
-                    "rgbgen" if first == "entity" => {
-                        stage.entity_rgb = true;
-                        stage.rgb_gen = RgbGen::Identity;
-                    }
-                    "rgbgen" if first == "lightingdiffuse" => {
-                        stage.rgb_gen = RgbGen::LightingDiffuse;
-                    }
-                    "rgbgen" if first == "identitylighting" => {
-                        stage.rgb_gen = RgbGen::IdentityLighting;
-                    }
-                    "rgbgen" if first == "identity" => {
-                        stage.rgb_gen = RgbGen::Identity;
-                    }
-                    "rgbgen" => stage
-                        .unsupported
-                        .push(format!("rgbgen {}", args.join(" "))),
-                    "tcgen" | "texgen" => match first.as_str() {
-                        "base" | "texture" => stage.tc_gen = TcGen::Base,
-                        "lightmap" => stage.tc_gen = TcGen::Lightmap,
-                        "environment" | "environmentmapped" => stage.tc_gen = TcGen::Environment,
-                        "vector" => {
-                            let v = numbers(&args[1..])?;
-                            if v.len() != 6 || v.iter().any(|n| !n.is_finite()) {
-                                return Err("invalid tcGen vector".into());
-                            }
-                            stage.tc_gen = TcGen::Vector([v[0], v[1], v[2]], [v[3], v[4], v[5]]);
-                        }
-                        _ => stage.unsupported.push(format!("tcgen {first}")),
-                    },
-                    "tcmod" => {
-                        let modifier = match first.as_str() {
-                            "scroll" => {
-                                let v = numbers(&args[1..])?;
-                                (v.len() == 2).then(|| TcMod::Scroll(v[0], v[1]))
-                            }
-                            "scale" => {
-                                let v = numbers(&args[1..])?;
-                                (v.len() == 2).then(|| TcMod::Scale(v[0], v[1]))
-                            }
-                            "rotate" => {
-                                let v = numbers(&args[1..])?;
-                                (v.len() == 1).then(|| TcMod::Rotate(v[0]))
-                            }
-                            "transform" => {
-                                let v = numbers(&args[1..])?;
-                                (v.len() == 6)
-                                    .then(|| TcMod::Transform([v[0], v[1], v[2], v[3], v[4], v[5]]))
-                            }
-                            "stretch" => parse_wave(&args[1..]).map(TcMod::Stretch),
-                            "turb" => {
-                                let v = numbers(&args[1..])?;
-                                (v.len() == 4).then(|| TcMod::Turb {
-                                    base: v[0],
-                                    amplitude: v[1],
-                                    phase: v[2],
-                                    frequency: v[3],
-                                })
-                            }
-                            _ => None,
-                        };
-                        if let Some(modifier) = modifier {
-                            stage.tc_mods.push(modifier);
-                        } else {
-                            stage.unsupported.push(format!("tcmod {}", args.join(" ")));
-                        }
-                    }
-                    "surfacesprites" => {
-                        stage.surface_sprite = Some(parse_surface_sprite(args)?);
-                    }
-                    "ssfademax" => {
-                        let value = surface_sprite_value(args, "ssFadeMax")?;
-                        if let Some(sprite) = &mut stage.surface_sprite {
-                            if value > sprite.fade_dist {
-                                sprite.fade_max = value;
-                            } else {
-                                stage.unsupported.push(format!(
-                                    "ssFadeMax {value} (must exceed fadeDist {})",
-                                    sprite.fade_dist
-                                ));
-                            }
-                        } else {
-                            stage
-                                .unsupported
-                                .push("ssFadeMax before surfaceSprites".into());
-                        }
-                    }
-                    "ssfadescale" => {
-                        let value = surface_sprite_value(args, "ssFadeScale")?;
-                        if let Some(sprite) = &mut stage.surface_sprite {
-                            sprite.fade_scale = value.max(0.0);
-                        }
-                    }
-                    "ssvariance" => {
-                        let values = numbers(args)?;
-                        if values.len() == 2 && values.iter().all(|value| value.is_finite()) {
-                            if let Some(sprite) = &mut stage.surface_sprite {
-                                sprite.variance = [values[0].max(0.0), values[1].max(0.0)];
-                            }
-                        } else {
-                            stage
-                                .unsupported
-                                .push(format!("ssVariance {}", args.join(" ")));
-                        }
-                    }
-                    "sswind" => {
-                        let value = surface_sprite_value(args, "ssWind")?;
-                        if let Some(sprite) = &mut stage.surface_sprite {
-                            sprite.wind = value.max(0.0);
-                            // TaystJK copies ssWind to ssWindIdle unless the
-                            // latter has already been set to a positive value.
-                            if sprite.wind_idle <= 0.0 {
-                                sprite.wind_idle = sprite.wind;
-                            }
-                        }
-                    }
-                    "sswindidle" => {
-                        let value = surface_sprite_value(args, "ssWindIdle")?;
-                        if let Some(sprite) = &mut stage.surface_sprite {
-                            sprite.wind_idle = value.max(0.0);
-                        }
-                    }
-                    "ssvertskew" => {
-                        let value = surface_sprite_value(args, "ssVertSkew")?;
-                        if let Some(sprite) = &mut stage.surface_sprite {
-                            sprite.vert_skew = value;
-                        }
-                    }
-                    "ssfxduration" => {
-                        let value = surface_sprite_value(args, "ssFXDuration")?;
-                        if let Some(sprite) = &mut stage.surface_sprite {
-                            if value > 0.0 {
-                                sprite.fx_duration = value;
-                            } else {
-                                stage
-                                    .unsupported
-                                    .push(format!("ssFXDuration {value} (must be > 0)"));
-                            }
-                        } else {
-                            stage
-                                .unsupported
-                                .push("ssFXDuration before surfaceSprites".into());
-                        }
-                    }
-                    "ssfxgrow" => {
-                        let values = numbers(args)?;
-                        if values.len() == 2 && values.iter().all(|value| value.is_finite() && *value >= 0.0) {
-                            if let Some(sprite) = &mut stage.surface_sprite {
-                                sprite.fx_grow = [values[0], values[1]];
-                            }
-                        } else {
-                            stage.unsupported.push(format!("ssFXGrow {}", args.join(" ")));
-                        }
-                    }
-                    "ssfxalpharange" => {
-                        let values = numbers(args)?;
-                        if values.len() == 2
-                            && values.iter().all(|value| value.is_finite() && (0.0..=1.0).contains(value))
-                        {
-                            if let Some(sprite) = &mut stage.surface_sprite {
-                                sprite.fx_alpha_start = values[0];
-                                sprite.fx_alpha_end = values[1];
-                            }
-                        } else {
-                            stage
-                                .unsupported
-                                .push(format!("ssFXAlphaRange {}", args.join(" ")));
-                        }
-                    }
-                    "sshangdown" => {
-                        if let Some(sprite) = &mut stage.surface_sprite {
-                            sprite.facing = SurfaceSpriteFacing::HangDown;
-                        }
-                    }
-                    "ssanyangle" => {
-                        if let Some(sprite) = &mut stage.surface_sprite {
-                            sprite.facing = SurfaceSpriteFacing::AnyAngle;
-                        }
-                    }
-                    "ssfaceup" => {
-                        if let Some(sprite) = &mut stage.surface_sprite {
-                            sprite.facing = SurfaceSpriteFacing::FaceUp;
-                        }
-                    }
-                    "depthwrite" => stage.depth_write = true,
-                    "glow" => stage.glow = true,
-                    "depthfunc" if first == "equal" => {
-                        stage.depth_equal = true;
-                        stage.depth_test_disabled = false;
-                    },
-                    // The ordinary LEQUAL comparison is already the WGPU default.
-                    "depthfunc" if first == "lequal" => {
-                        stage.depth_equal = false;
-                        stage.depth_test_disabled = false;
-                    },
-                    "depthfunc" if first == "disable" => {
-                        stage.depth_equal = false;
-                        stage.depth_test_disabled = true;
-                    },
-                    "depthfunc" => stage.unsupported.push(format!("depthfunc {first}")),
-                    "detail" => stage.detail = true,
-                    _ => stage.unsupported.push(key),
-                }
+                parse_stage_directive(&mut shader, stage, key, first, args)?;
             } else {
-                match key.as_str() {
-                    "cull" => shader.cull = first,
-                    "material" | "q3map_material" if !first.is_empty() => {
-                        shader.material_name = Some(first);
-                    }
-                    // tr_shader.cpp: `portal` sets shader.sort = SS_PORTAL (a later
-                    // `sort` keyword still overrides it).
-                    "portal" => {
-                        shader.portal = true;
-                        shader.sort = Some(1.0);
-                    }
-                    "sun" | "q3map_sun" => shader.suns.push(parse_sun(args, false)?),
-                    "sunext" | "q3map_sunext" => shader.suns.push(parse_sun(args, true)?),
-                    "surfaceparm" => {
-                        apply_ja_collision_surfaceparm(&mut shader, first.as_str());
-                        match first.as_str() {
-                        "sky" => shader.sky = true,
-                        "nodraw" => shader.nodraw = true,
-                        "nonsolid" => shader.nonsolid = true,
-                        "playerclip" => { shader.player_clip = true; shader.nonsolid = true; },
-                        "monsterclip" => { shader.monster_clip = true; shader.nonsolid = true; },
-                        "botclip" => { shader.bot_clip = true; shader.nonsolid = true; },
-                        "shotclip" | "weaponclip" => { shader.shot_clip = true; shader.nonsolid = true; },
-                        "trigger" => { shader.trigger = true; shader.nonsolid = true; },
-                        "water" => {
-                            shader.translucent = true;
-                            shader.water = true;
-                            shader.nonsolid = true;
-                        }
-                        "lava" => {
-                            shader.translucent = true;
-                            shader.lava = true;
-                            shader.nonsolid = true;
-                        }
-                        "slime" => {
-                            shader.translucent = true;
-                            shader.slime = true;
-                            shader.nonsolid = true;
-                        }
-                        "fog" => { shader.fog = true; shader.nonsolid = true; },
-                        "ladder" => shader.ladder = true,
-                        "slick" => shader.slick = true,
-                        "trans" | "nonopaque" => shader.translucent = true,
-                        "alphashadow" => shader.alpha_shadow = true,
-                        "lightfilter" => {
-                            shader.light_filter = true;
-                            shader.translucent = true;
-                        }
-                        _ => (),
-                        }
-                    },
-                    "skyparms" => {
-                        shader.sky = true;
-                        shader.sky_parms = true;
-                        if first != "-" {
-                            shader.sky_box = Some(first);
-                        }
-                        // R_InitSkyTexCoords is only reached when the cloud
-                        // height token is present.
-                        if let Some(token) = args.get(1) {
-                            let height = token.parse::<f32>().unwrap_or(0.0);
-                            shader.sky_cloud_height = if height.is_finite() && height != 0.0 {
-                                height
-                            } else {
-                                512.0
-                            };
-                        }
-                    }
-                    "fogparms" => {
-                        let values = numbers(args)?;
-                        if values.len() != 4 || values.iter().any(|value| !value.is_finite()) {
-                            return Err("expected fogparms (r g b) depth-to-opaque".into());
-                        }
-                        shader.fogparms = Some(FogParameters {
-                            color: [values[0], values[1], values[2]],
-                            depth_for_opaque: values[3].max(0.001),
-                        });
-                    }
-                    "polygonoffset" => shader.polygon_offset = true,
-                    "q3map_surfacelight" => {
-                        shader.surface_light = args
-                            .first()
-                            .and_then(|value| value.parse::<f32>().ok())
-                            .filter(|value| value.is_finite())
-                            .unwrap_or(0.0)
-                            .max(0.0);
-                    }
-                    "q3map_lightimage" => shader.light_image = args.first().cloned(),
-                    "q3map_lightsubdivide" => {
-                        shader.light_subdivide = args
-                            .first()
-                            .and_then(|value| value.parse::<f32>().ok())
-                            .filter(|value| value.is_finite() && *value > 0.0);
-                    }
-                    "q3map_nofog" => shader.no_fog = true,
-                    "q3map_dinurdopromoted" if !first.is_empty() => {
-                        // A second token other than `none`/`-` is the
-                        // replacement shader; keep its authored spelling.
-                        let target = args.get(1).filter(|name| {
-                            !name.eq_ignore_ascii_case("none") && name.as_str() != "-"
-                        }).cloned();
-                        shader.promotion_overrides.push(PromotionOverride { system: first, target });
-                    }
-                    "noglfog" => shader.no_gl_fog = true,
-                    "nomipmaps" => { shader.no_mipmaps = true; shader.no_picmip = true; },
-                    "nopicmip" => shader.no_picmip = true,
-                    "notc" => shader.no_tc = true,
-                    "entitymergable" => shader.entity_mergable = true,
-                    "clamptime" => {
-                        shader.clamp_time = args.first().and_then(|arg| arg.parse::<f32>().ok())
-                            .filter(|value| value.is_finite() && *value > 0.0);
-                    },
-                    "sort" => {
-                        // The `portal` keyword is only shorthand for `sort portal`
-                        // in the original renderer. Accept both authoring styles
-                        // so mirror shaders from stock/custom JKA content are
-                        // recognized consistently.
-                        let rank = match first.as_str() {
-                            "portal" => Some(1.0),
-                            "sky" => Some(2.0),
-                            "opaque" => Some(3.0),
-                            "decal" => Some(4.0),
-                            "seethrough" => Some(5.0),
-                            "banner" => Some(6.0),
-                            "inside" => Some(7.0),
-                            "mid_inside" => Some(8.0),
-                            "middle" => Some(9.0),
-                            "mid_outside" => Some(10.0),
-                            "outside" => Some(11.0),
-                            "underwater" => Some(13.0),
-                            "additive" => Some(15.0), // TaystJK SS_BLEND1
-                            "nearest" => Some(21.0),
-                            // TaystJK also accepts numeric sort values.
-                            _ => first.parse::<f32>().ok().filter(|v| v.is_finite()),
-                        };
-                        if let Some(rank) = rank {
-                            shader.sort = Some(rank);
-                            if rank == 1.0 { shader.portal = true; }
-                        } else {
-                            shader.unsupported.push(format!("sort {first}"));
-                        }
-                    }
-                    "deformvertexes" | "deform" if first == "bulge" => {
-                        let values = numbers(&args[1..])?;
-                        if values.len() == 3 && values.iter().all(|value| value.is_finite()) {
-                            shader.bulge = Some(Bulge { width: values[0], height: values[1], speed: values[2] });
-                        } else {
-                            shader.unsupported.push(format!("deformvertexes bulge {}", args[1..].join(" ")));
-                        }
-                    }
-                    "deformvertexes" | "deform" if first == "wave" => {
-                        let div = args.get(1).and_then(|value| value.parse::<f32>().ok());
-                        let wave = args.get(2..).and_then(parse_wave);
-                        match (div, wave) {
-                            (Some(div), Some(wave)) if div.is_finite() && div != 0.0 => {
-                                shader.vertex_wave = Some(VertexWave { div, wave });
-                            }
-                            _ => shader.unsupported.push(format!("deformvertexes wave {}", args[1..].join(" "))),
-                        }
-                    }
-                    "deformvertexes" | "deform" if first == "move" => {
-                        // TaystJK ParseDeform reads exactly three vector values
-                        // followed by the usual five-token waveform.
-                        if args.len() == 9 {
-                            let vector = args[1..4].iter().map(|s| s.parse::<f32>()).collect::<Result<Vec<_>, _>>();
-                            let wave = parse_wave(&args[4..]);
-                            match (vector, wave) {
-                                (Ok(v), Some(wave)) if v.iter().all(|n| n.is_finite()) && shader.move_deform.is_none() => {
-                                    shader.move_deform = Some(MoveDeform { vector: [v[0], v[1], v[2]], wave });
-                                }
-                                _ => shader.unsupported.push(format!("deformvertexes move {}", args[1..].join(" "))),
-                            }
-                        } else {
-                            shader.unsupported.push(format!("deformvertexes move {}", args[1..].join(" ")));
-                        }
-                    }
-                    "deformvertexes" | "deform" if first == "autosprite" && args.len() == 1 => {
-                        shader.auto_sprite = true;
-                    }
-                    "deformvertexes" | "deform" if first == "autosprite2" && args.len() == 1 => {
-                        shader.auto_sprite2 = true;
-                    }
-                    "deformvertexes" | "deform" => shader.unsupported.push(format!("deformvertexes {}", args.join(" "))),
-                    _ => (),
-                }
+                parse_shader_directive(&mut shader, key, first, args)?;
             }
         }
         if !closed {
@@ -1472,6 +904,596 @@ fn parse_tokens_strict(tokens: &[String]) -> Result<BTreeMap<String, Shader>, St
         result.entry(name).or_insert(shader);
     }
     Ok(result)
+}
+
+// alphaGen portal updates both the stage and its owning shader.
+fn parse_stage_directive(
+    shader: &mut Shader,
+    stage: &mut Stage,
+    key: String,
+    first: String,
+    args: &[String],
+) -> Result<(), String> {
+    // Do not treat a misspelled/unsupported generator as authored.
+    // This also preserves alphaGen identity authored before rgbGen vertex.
+    if key == "alphagen" && matches!(first.as_str(),
+        "const" | "identity" | "entity" | "oneminusentity" | "vertex" |
+        "oneminusvertex" | "wave" | "portal" | "lightingspecular" | "dot" | "oneminusdot")
+    { stage.alpha_gen_explicit = true; }
+    if key == "rgbgen" && matches!(first.as_str(),
+        "const" | "identity" | "identitylighting" | "vertex" | "vertexlit" |
+        "exactvertex" | "exactvertexlit" | "oneminusvertex" | "entity" |
+        "oneminusentity" | "wave" | "lightingdiffuse" | "lightingdiffuseentity")
+    { stage.rgb_gen_explicit = true; }
+    match key.as_str() {
+        "map" | "clampmap" => {
+            stage.image = first;
+            stage.clamp = key == "clampmap";
+        }
+        "videomap" => {
+            stage.image = first;
+            stage.video = true;
+        }
+        "animmap" | "oneshotanimmap" | "clampanimmap" => {
+            // TaystJK tr_shader.cpp: at most 32 images, sampled in
+            // authored order; the number preceding them is frames/sec.
+            stage.clamp = key == "clampanimmap";
+            if let Some(fps) = args.first().and_then(|s| s.parse::<f32>().ok()) {
+                let frames = args.iter().skip(1).take(32).cloned().collect::<Vec<_>>();
+                if fps.is_finite() && fps > 0.0 && !frames.is_empty() {
+                    stage.image = frames[0].clone();
+                    stage.animation = Some(ImageAnimation {
+                        fps,
+                        frames,
+                        one_shot: key == "oneshotanimmap",
+                    });
+                } else {
+                    stage.unsupported.push(format!("{key} (invalid animation)"));
+                }
+            } else {
+                stage.unsupported.push(format!("{key} (missing frequency)"));
+            }
+        }
+        "normalmap" => stage.normal_map = args.first().cloned(),
+        "normalheightmap" => stage.normal_height_map = args.first().cloned(),
+        "normalscale" => {
+            let values = numbers(args)?;
+            if let Some(&x) = values.first() {
+                let y = values.get(1).copied().unwrap_or(x);
+                if x.is_finite() && y.is_finite() {
+                    stage.normal_scale = Some([x, y]);
+                }
+                // Rend2 allows a third normalScale component to set
+                // parallax height. Because parsing is ordered, a later
+                // parallaxDepth still correctly overrides it.
+                if let Some(&height) = values.get(2) {
+                    if height.is_finite() {
+                        stage.parallax_depth = Some(height.max(0.0));
+                    }
+                }
+            }
+        }
+        "rmomap" | "rmosmap" => {
+            stage.rmo_map = args.first().cloned();
+            stage.rmo_specular_alpha = key == "rmosmap";
+        }
+        "specmap" | "specularmap" => stage.specular_map = args.first().cloned(),
+        "gloss" => {
+            stage.roughness = args
+                .first()
+                .and_then(|value| value.parse::<f32>().ok())
+                .filter(|value| value.is_finite())
+                .map(|value| 1.0 - value.clamp(0.0, 1.0));
+        }
+        "roughness" => {
+            stage.roughness = args
+                .first()
+                .and_then(|value| value.parse::<f32>().ok())
+                .filter(|value| value.is_finite())
+                .map(|value| value.clamp(0.0, 1.0));
+        }
+        "specularreflectance" => {
+            stage.specular_reflectance = args
+                .first()
+                .and_then(|value| value.parse::<f32>().ok())
+                .filter(|value| value.is_finite())
+                .map(|value| [value.clamp(0.0, 1.0); 3]);
+        }
+        "specularscale" => {
+            let values = numbers(args)?;
+            match values.as_slice() {
+                [r, g, b] if r.is_finite() && g.is_finite() && b.is_finite() => {
+                    stage.specular_reflectance = Some([
+                        r.clamp(0.0, 1.0),
+                        g.clamp(0.0, 1.0),
+                        b.clamp(0.0, 1.0),
+                    ]);
+                }
+                [r, g, b, gloss]
+                    if r.is_finite() && g.is_finite() && b.is_finite() && gloss.is_finite() =>
+                {
+                    stage.specular_reflectance = Some([
+                        r.clamp(0.0, 1.0),
+                        g.clamp(0.0, 1.0),
+                        b.clamp(0.0, 1.0),
+                    ]);
+                    stage.roughness = Some(1.0 - gloss.clamp(0.0, 1.0));
+                }
+                _ => stage.unsupported.push("specularScale (invalid arguments)".into()),
+            }
+        }
+        "parallaxdepth" => {
+            stage.parallax_depth = args
+                .first()
+                .and_then(|value| value.parse::<f32>().ok())
+                .filter(|value| value.is_finite())
+                .map(|value| value.max(0.0));
+        }
+        "blendfunc" => stage.blend = args.join(" ").to_ascii_lowercase(),
+        "alphafunc" => stage.alpha_test = first,
+        "alphagen" if first == "const" => {
+            stage.alpha = args
+                .get(1)
+                .and_then(|a| a.parse::<f32>().ok())
+                .filter(|a| a.is_finite())
+                .map(|a| a.clamp(0.0, 1.0));
+            if stage.alpha.is_some() {
+                stage.alpha_gen = AlphaGen::Const;
+            } else {
+                stage
+                    .unsupported
+                    .push("alphagen const (invalid argument)".into());
+            }
+        }
+        "alphagen" if first == "vertex" => stage.alpha_gen = AlphaGen::Vertex,
+        "alphagen" if first == "oneminusvertex" => {
+            stage.alpha_gen = AlphaGen::OneMinusVertex
+        }
+        "alphagen" if first == "portal" => {
+            // tr_shader.cpp: alphaGen portal <range> sets shader.portalRange.
+            shader.portal_range = Some(args.get(1).and_then(|s| s.parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0).unwrap_or(256.0));
+            stage.alpha_portal = true;
+            stage.alpha_gen = AlphaGen::Portal(shader.portal_range.unwrap_or(256.0));
+        }
+        "alphagen" if first == "identity" => stage.alpha_gen = AlphaGen::Identity,
+        "alphagen" if first == "lightingspecular" => {
+            stage.alpha_gen = AlphaGen::LightingSpecular
+        }
+        "alphagen" if first == "wave" => match parse_wave(&args[1..]) {
+            Some(wave) => stage.alpha_gen = AlphaGen::Wave(wave),
+            None => stage
+                .unsupported
+                .push(format!("alphagen {}", args.join(" "))),
+        },
+        "alphagen" => stage
+            .unsupported
+            .push(format!("alphagen {}", args.join(" "))),
+        "rgbgen" if first == "vertex" || first == "vertexlit" => {
+            // TaystJK only inherits vertex alpha when alphaGen has
+            // not already been explicitly specified.
+            stage.rgb_gen = RgbGen::Vertex;
+            if !stage.alpha_gen_explicit { stage.alpha_gen = AlphaGen::Vertex; }
+        }
+        "rgbgen" if first == "exactvertex" || first == "exactvertexlit" => {
+            // exactVertexLit is the Rend2 counterpart of exactVertex.
+            stage.rgb_gen = RgbGen::ExactVertex
+        }
+        "rgbgen" if first == "oneminusvertex" => {
+            stage.rgb_gen = RgbGen::OneMinusVertex
+        }
+        "rgbgen" if first == "wave" => match parse_wave(&args[1..]) {
+            Some(wave) => stage.rgb_gen = RgbGen::Wave(wave),
+            None => stage
+                .unsupported
+                .push(format!("rgbgen {}", args.join(" "))),
+        },
+        "rgbgen" if first == "const" => {
+            let v = vec3(&args[1..])?;
+            stage.color = Some(v.map(|n| n.clamp(0.0, 1.0)));
+            stage.rgb_gen = RgbGen::Const;
+        }
+        "rgbgen" if first == "lightingdiffuseentity" => {
+            stage.entity_rgb = true;
+            stage.rgb_gen = RgbGen::LightingDiffuseEntity;
+        }
+        "rgbgen" if first == "entity" => {
+            stage.entity_rgb = true;
+            stage.rgb_gen = RgbGen::Identity;
+        }
+        "rgbgen" if first == "lightingdiffuse" => {
+            stage.rgb_gen = RgbGen::LightingDiffuse;
+        }
+        "rgbgen" if first == "identitylighting" => {
+            stage.rgb_gen = RgbGen::IdentityLighting;
+        }
+        "rgbgen" if first == "identity" => {
+            stage.rgb_gen = RgbGen::Identity;
+        }
+        "rgbgen" => stage
+            .unsupported
+            .push(format!("rgbgen {}", args.join(" "))),
+        "tcgen" | "texgen" => match first.as_str() {
+            "base" | "texture" => stage.tc_gen = TcGen::Base,
+            "lightmap" => stage.tc_gen = TcGen::Lightmap,
+            "environment" | "environmentmapped" => stage.tc_gen = TcGen::Environment,
+            "vector" => {
+                let v = numbers(&args[1..])?;
+                if v.len() != 6 || v.iter().any(|n| !n.is_finite()) {
+                    return Err("invalid tcGen vector".into());
+                }
+                stage.tc_gen = TcGen::Vector([v[0], v[1], v[2]], [v[3], v[4], v[5]]);
+            }
+            _ => stage.unsupported.push(format!("tcgen {first}")),
+        },
+        "tcmod" => {
+            let modifier = match first.as_str() {
+                "scroll" => {
+                    let v = numbers(&args[1..])?;
+                    (v.len() == 2).then(|| TcMod::Scroll(v[0], v[1]))
+                }
+                "scale" => {
+                    let v = numbers(&args[1..])?;
+                    (v.len() == 2).then(|| TcMod::Scale(v[0], v[1]))
+                }
+                "rotate" => {
+                    let v = numbers(&args[1..])?;
+                    (v.len() == 1).then(|| TcMod::Rotate(v[0]))
+                }
+                "transform" => {
+                    let v = numbers(&args[1..])?;
+                    (v.len() == 6)
+                        .then(|| TcMod::Transform([v[0], v[1], v[2], v[3], v[4], v[5]]))
+                }
+                "stretch" => parse_wave(&args[1..]).map(TcMod::Stretch),
+                "turb" => {
+                    let v = numbers(&args[1..])?;
+                    (v.len() == 4).then(|| TcMod::Turb {
+                        base: v[0],
+                        amplitude: v[1],
+                        phase: v[2],
+                        frequency: v[3],
+                    })
+                }
+                _ => None,
+            };
+            if let Some(modifier) = modifier {
+                stage.tc_mods.push(modifier);
+            } else {
+                stage.unsupported.push(format!("tcmod {}", args.join(" ")));
+            }
+        }
+        "surfacesprites" => {
+            stage.surface_sprite = Some(parse_surface_sprite(args)?);
+        }
+        "ssfademax" => {
+            let value = surface_sprite_value(args, "ssFadeMax")?;
+            if let Some(sprite) = &mut stage.surface_sprite {
+                if value > sprite.fade_dist {
+                    sprite.fade_max = value;
+                } else {
+                    stage.unsupported.push(format!(
+                        "ssFadeMax {value} (must exceed fadeDist {})",
+                        sprite.fade_dist
+                    ));
+                }
+            } else {
+                stage
+                    .unsupported
+                    .push("ssFadeMax before surfaceSprites".into());
+            }
+        }
+        "ssfadescale" => {
+            let value = surface_sprite_value(args, "ssFadeScale")?;
+            if let Some(sprite) = &mut stage.surface_sprite {
+                sprite.fade_scale = value.max(0.0);
+            }
+        }
+        "ssvariance" => {
+            let values = numbers(args)?;
+            if values.len() == 2 && values.iter().all(|value| value.is_finite()) {
+                if let Some(sprite) = &mut stage.surface_sprite {
+                    sprite.variance = [values[0].max(0.0), values[1].max(0.0)];
+                }
+            } else {
+                stage
+                    .unsupported
+                    .push(format!("ssVariance {}", args.join(" ")));
+            }
+        }
+        "sswind" => {
+            let value = surface_sprite_value(args, "ssWind")?;
+            if let Some(sprite) = &mut stage.surface_sprite {
+                sprite.wind = value.max(0.0);
+                // TaystJK copies ssWind to ssWindIdle unless the
+                // latter has already been set to a positive value.
+                if sprite.wind_idle <= 0.0 {
+                    sprite.wind_idle = sprite.wind;
+                }
+            }
+        }
+        "sswindidle" => {
+            let value = surface_sprite_value(args, "ssWindIdle")?;
+            if let Some(sprite) = &mut stage.surface_sprite {
+                sprite.wind_idle = value.max(0.0);
+            }
+        }
+        "ssvertskew" => {
+            let value = surface_sprite_value(args, "ssVertSkew")?;
+            if let Some(sprite) = &mut stage.surface_sprite {
+                sprite.vert_skew = value;
+            }
+        }
+        "ssfxduration" => {
+            let value = surface_sprite_value(args, "ssFXDuration")?;
+            if let Some(sprite) = &mut stage.surface_sprite {
+                if value > 0.0 {
+                    sprite.fx_duration = value;
+                } else {
+                    stage
+                        .unsupported
+                        .push(format!("ssFXDuration {value} (must be > 0)"));
+                }
+            } else {
+                stage
+                    .unsupported
+                    .push("ssFXDuration before surfaceSprites".into());
+            }
+        }
+        "ssfxgrow" => {
+            let values = numbers(args)?;
+            if values.len() == 2 && values.iter().all(|value| value.is_finite() && *value >= 0.0) {
+                if let Some(sprite) = &mut stage.surface_sprite {
+                    sprite.fx_grow = [values[0], values[1]];
+                }
+            } else {
+                stage.unsupported.push(format!("ssFXGrow {}", args.join(" ")));
+            }
+        }
+        "ssfxalpharange" => {
+            let values = numbers(args)?;
+            if values.len() == 2
+                && values.iter().all(|value| value.is_finite() && (0.0..=1.0).contains(value))
+            {
+                if let Some(sprite) = &mut stage.surface_sprite {
+                    sprite.fx_alpha_start = values[0];
+                    sprite.fx_alpha_end = values[1];
+                }
+            } else {
+                stage
+                    .unsupported
+                    .push(format!("ssFXAlphaRange {}", args.join(" ")));
+            }
+        }
+        "sshangdown" => {
+            if let Some(sprite) = &mut stage.surface_sprite {
+                sprite.facing = SurfaceSpriteFacing::HangDown;
+            }
+        }
+        "ssanyangle" => {
+            if let Some(sprite) = &mut stage.surface_sprite {
+                sprite.facing = SurfaceSpriteFacing::AnyAngle;
+            }
+        }
+        "ssfaceup" => {
+            if let Some(sprite) = &mut stage.surface_sprite {
+                sprite.facing = SurfaceSpriteFacing::FaceUp;
+            }
+        }
+        "depthwrite" => stage.depth_write = true,
+        "glow" => stage.glow = true,
+        "depthfunc" if first == "equal" => {
+            stage.depth_equal = true;
+            stage.depth_test_disabled = false;
+        },
+        // The ordinary LEQUAL comparison is already the WGPU default.
+        "depthfunc" if first == "lequal" => {
+            stage.depth_equal = false;
+            stage.depth_test_disabled = false;
+        },
+        "depthfunc" if first == "disable" => {
+            stage.depth_equal = false;
+            stage.depth_test_disabled = true;
+        },
+        "depthfunc" => stage.unsupported.push(format!("depthfunc {first}")),
+        "detail" => stage.detail = true,
+        _ => stage.unsupported.push(key),
+    }
+    Ok(())
+}
+
+fn parse_shader_directive(
+    shader: &mut Shader,
+    key: String,
+    first: String,
+    args: &[String],
+) -> Result<(), String> {
+    match key.as_str() {
+        "cull" => shader.cull = first,
+        "material" | "q3map_material" if !first.is_empty() => {
+            shader.material_name = Some(first);
+        }
+        // tr_shader.cpp: `portal` sets shader.sort = SS_PORTAL (a later
+        // `sort` keyword still overrides it).
+        "portal" => {
+            shader.portal = true;
+            shader.sort = Some(1.0);
+        }
+        "sun" | "q3map_sun" => shader.suns.push(parse_sun(args, false)?),
+        "sunext" | "q3map_sunext" => shader.suns.push(parse_sun(args, true)?),
+        "surfaceparm" => {
+            apply_ja_collision_surfaceparm(shader, first.as_str());
+            match first.as_str() {
+            "sky" => shader.sky = true,
+            "nodraw" => shader.nodraw = true,
+            "nonsolid" => shader.nonsolid = true,
+            "playerclip" => { shader.player_clip = true; shader.nonsolid = true; },
+            "monsterclip" => { shader.monster_clip = true; shader.nonsolid = true; },
+            "botclip" => { shader.bot_clip = true; shader.nonsolid = true; },
+            "shotclip" | "weaponclip" => { shader.shot_clip = true; shader.nonsolid = true; },
+            "trigger" => { shader.trigger = true; shader.nonsolid = true; },
+            "water" => {
+                shader.translucent = true;
+                shader.water = true;
+                shader.nonsolid = true;
+            }
+            "lava" => {
+                shader.translucent = true;
+                shader.lava = true;
+                shader.nonsolid = true;
+            }
+            "slime" => {
+                shader.translucent = true;
+                shader.slime = true;
+                shader.nonsolid = true;
+            }
+            "fog" => { shader.fog = true; shader.nonsolid = true; },
+            "ladder" => shader.ladder = true,
+            "slick" => shader.slick = true,
+            "trans" | "nonopaque" => shader.translucent = true,
+            "alphashadow" => shader.alpha_shadow = true,
+            "lightfilter" => {
+                shader.light_filter = true;
+                shader.translucent = true;
+            }
+            _ => (),
+            }
+        },
+        "skyparms" => {
+            shader.sky = true;
+            shader.sky_parms = true;
+            if first != "-" {
+                shader.sky_box = Some(first);
+            }
+            // R_InitSkyTexCoords is only reached when the cloud
+            // height token is present.
+            if let Some(token) = args.get(1) {
+                let height = token.parse::<f32>().unwrap_or(0.0);
+                shader.sky_cloud_height = if height.is_finite() && height != 0.0 {
+                    height
+                } else {
+                    512.0
+                };
+            }
+        }
+        "fogparms" => {
+            let values = numbers(args)?;
+            if values.len() != 4 || values.iter().any(|value| !value.is_finite()) {
+                return Err("expected fogparms (r g b) depth-to-opaque".into());
+            }
+            shader.fogparms = Some(FogParameters {
+                color: [values[0], values[1], values[2]],
+                depth_for_opaque: values[3].max(0.001),
+            });
+        }
+        "polygonoffset" => shader.polygon_offset = true,
+        "q3map_surfacelight" => {
+            shader.surface_light = args
+                .first()
+                .and_then(|value| value.parse::<f32>().ok())
+                .filter(|value| value.is_finite())
+                .unwrap_or(0.0)
+                .max(0.0);
+        }
+        "q3map_lightimage" => shader.light_image = args.first().cloned(),
+        "q3map_lightsubdivide" => {
+            shader.light_subdivide = args
+                .first()
+                .and_then(|value| value.parse::<f32>().ok())
+                .filter(|value| value.is_finite() && *value > 0.0);
+        }
+        "q3map_nofog" => shader.no_fog = true,
+        "q3map_dinurdopromoted" if !first.is_empty() => {
+            // A second token other than `none`/`-` is the
+            // replacement shader; keep its authored spelling.
+            let target = args.get(1).filter(|name| {
+                !name.eq_ignore_ascii_case("none") && name.as_str() != "-"
+            }).cloned();
+            shader.promotion_overrides.push(PromotionOverride { system: first, target });
+        }
+        "noglfog" => shader.no_gl_fog = true,
+        "nomipmaps" => { shader.no_mipmaps = true; shader.no_picmip = true; },
+        "nopicmip" => shader.no_picmip = true,
+        "notc" => shader.no_tc = true,
+        "entitymergable" => shader.entity_mergable = true,
+        "clamptime" => {
+            shader.clamp_time = args.first().and_then(|arg| arg.parse::<f32>().ok())
+                .filter(|value| value.is_finite() && *value > 0.0);
+        },
+        "sort" => {
+            // The `portal` keyword is only shorthand for `sort portal`
+            // in the original renderer. Accept both authoring styles
+            // so mirror shaders from stock/custom JKA content are
+            // recognized consistently.
+            let rank = match first.as_str() {
+                "portal" => Some(1.0),
+                "sky" => Some(2.0),
+                "opaque" => Some(3.0),
+                "decal" => Some(4.0),
+                "seethrough" => Some(5.0),
+                "banner" => Some(6.0),
+                "inside" => Some(7.0),
+                "mid_inside" => Some(8.0),
+                "middle" => Some(9.0),
+                "mid_outside" => Some(10.0),
+                "outside" => Some(11.0),
+                "underwater" => Some(13.0),
+                "additive" => Some(15.0), // TaystJK SS_BLEND1
+                "nearest" => Some(21.0),
+                // TaystJK also accepts numeric sort values.
+                _ => first.parse::<f32>().ok().filter(|v| v.is_finite()),
+            };
+            if let Some(rank) = rank {
+                shader.sort = Some(rank);
+                if rank == 1.0 { shader.portal = true; }
+            } else {
+                shader.unsupported.push(format!("sort {first}"));
+            }
+        }
+        "deformvertexes" | "deform" if first == "bulge" => {
+            let values = numbers(&args[1..])?;
+            if values.len() == 3 && values.iter().all(|value| value.is_finite()) {
+                shader.bulge = Some(Bulge { width: values[0], height: values[1], speed: values[2] });
+            } else {
+                shader.unsupported.push(format!("deformvertexes bulge {}", args[1..].join(" ")));
+            }
+        }
+        "deformvertexes" | "deform" if first == "wave" => {
+            let div = args.get(1).and_then(|value| value.parse::<f32>().ok());
+            let wave = args.get(2..).and_then(parse_wave);
+            match (div, wave) {
+                (Some(div), Some(wave)) if div.is_finite() && div != 0.0 => {
+                    shader.vertex_wave = Some(VertexWave { div, wave });
+                }
+                _ => shader.unsupported.push(format!("deformvertexes wave {}", args[1..].join(" "))),
+            }
+        }
+        "deformvertexes" | "deform" if first == "move" => {
+            // TaystJK ParseDeform reads exactly three vector values
+            // followed by the usual five-token waveform.
+            if args.len() == 9 {
+                let vector = args[1..4].iter().map(|s| s.parse::<f32>()).collect::<Result<Vec<_>, _>>();
+                let wave = parse_wave(&args[4..]);
+                match (vector, wave) {
+                    (Ok(v), Some(wave)) if v.iter().all(|n| n.is_finite()) && shader.move_deform.is_none() => {
+                        shader.move_deform = Some(MoveDeform { vector: [v[0], v[1], v[2]], wave });
+                    }
+                    _ => shader.unsupported.push(format!("deformvertexes move {}", args[1..].join(" "))),
+                }
+            } else {
+                shader.unsupported.push(format!("deformvertexes move {}", args[1..].join(" ")));
+            }
+        }
+        "deformvertexes" | "deform" if first == "autosprite" && args.len() == 1 => {
+            shader.auto_sprite = true;
+        }
+        "deformvertexes" | "deform" if first == "autosprite2" && args.len() == 1 => {
+            shader.auto_sprite2 = true;
+        }
+        "deformvertexes" | "deform" => shader.unsupported.push(format!("deformvertexes {}", args.join(" "))),
+        _ => (),
+    }
+    Ok(())
 }
 
 /// Formats one tokenized shader definition in the conventional id Tech 3

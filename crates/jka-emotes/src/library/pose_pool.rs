@@ -225,8 +225,7 @@ pub fn run(input: &Path, output: &Path) -> Result<(), String> {
         .write_all(&serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     report_file.sync_all().map_err(|e| e.to_string())?;
-    fs::hard_link(&temporary, output).map_err(|e| e.to_string())?;
-    fs::remove_file(&temporary).map_err(|e| e.to_string())?;
+    crate::package::publish_completed_package(&temporary, output)?;
     println!(
         "Validated {} bundles ({selected} selected), archive {} -> {after} bytes; report {}",
         report["bundles"].as_array().unwrap().len(),

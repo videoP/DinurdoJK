@@ -1,4 +1,5 @@
 //! Execute exported Niagara systems with the native CPU host.
+use crate::effect_bake::asset_lookup;
 use jka_ue_runtime::niagara_sim::{
     NoSkeleton, SystemAsset, SystemInstance, TickContext, Transform,
 };
@@ -34,9 +35,10 @@ pub fn audit(
     filter: Option<&str>,
 ) -> Result<(), String> {
     let report = load(&directory.join("report.json"))?;
-    let rows = report["assets"]
+    let assets = report["assets"]
         .as_array()
-        .ok_or("export report missing assets")?
+        .ok_or("export report missing assets")?;
+    let rows = assets
         .iter()
         .filter(|r| r["type"] == "NiagaraSystem" && r["status"] != "failed")
         .filter(|r| {
@@ -48,17 +50,7 @@ pub fn audit(
         })
         .cloned()
         .collect::<Vec<_>>();
-    let lookup = report["assets"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|r| {
-            Some((
-                r["asset"].as_str()?.to_lowercase(),
-                r["id"].as_str()?.to_owned(),
-            ))
-        })
-        .collect();
+    let lookup = asset_lookup(assets);
     let fields = crate::effect_bake::FieldStore::new(directory, lookup);
     let next = AtomicUsize::new(0);
     let records = Mutex::new(Vec::new());
@@ -195,9 +187,10 @@ fn run_one(
 /// Contact sheet of one system: front view (Unreal Y right, Z up), 8 frames.
 pub fn preview(directory: &Path, filter: &str, output: &Path, seconds: f32) -> Result<(), String> {
     let report = load(&directory.join("report.json"))?;
-    let row = report["assets"]
+    let assets = report["assets"]
         .as_array()
-        .ok_or("export report missing assets")?
+        .ok_or("export report missing assets")?;
+    let row = assets
         .iter()
         .find(|r| {
             r["type"] == "NiagaraSystem"
@@ -211,17 +204,7 @@ pub fn preview(directory: &Path, filter: &str, output: &Path, seconds: f32) -> R
             .join("Objects")
             .join(format!("{}.json", row["id"].as_str().unwrap_or(""))),
     )?;
-    let lookup = report["assets"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|r| {
-            Some((
-                r["asset"].as_str()?.to_lowercase(),
-                r["id"].as_str()?.to_owned(),
-            ))
-        })
-        .collect();
+    let lookup = asset_lookup(assets);
     let fields = crate::effect_bake::FieldStore::new(directory, lookup);
     let asset = Arc::new(SystemAsset::parse_with(&package, &|p| fields.get(p))?);
     let mut instance = SystemInstance::new(asset.clone(), 1);

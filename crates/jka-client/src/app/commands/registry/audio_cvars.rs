@@ -424,33 +424,16 @@ app_cvars! {
                     self.audio.game.draw_rewards.to_string()
                 }
                 fn cvar_set_cg_drawrewards(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "cg_drawrewards".to_owned();
-                    {
-                        let max = match lower.as_str() {
-                            "cg_killsounds" | "cg_drawrewards" => 2.0,
-                            "cg_hitsounds" => 6.0,
-                            _ => 3.0,
-                        };
-                        let level = Self::parse_cvar_finite(name, value)?.clamp(0.0, max) as u8;
-                        match lower.as_str() {
-                            "cg_jumpsounds" => self.audio.game.jump = level,
-                            "cg_rollsounds" => self.audio.game.roll = level,
-                            "cg_duelsounds" => self.audio.game.duel = level,
-                            "cg_killsounds" => self.audio.game.kill = level,
-                            "cg_killmessage" => self.audio.game.kill_message = level,
-                            "cg_drawrewards" => {
-                                self.audio.game.draw_rewards = level;
-                                if let Some(session) = &mut self.game_session {
-                                    session.reward_active = None;
-                                    session.reward_queue.clear();
-                                }
-                            }
-                            _ => self.audio.game.hit = level,
-                        }
-                        self.apply_game_sounds();
-                        self.mark_config_dirty();
-                        self.publish_ui();
+                    let max = 2.0;
+                    let level = Self::parse_cvar_finite(name, value)?.clamp(0.0, max) as u8;
+                    self.audio.game.draw_rewards = level;
+                    if let Some(session) = &mut self.game_session {
+                        session.reward_active = None;
+                        session.reward_queue.clear();
                     }
+                    self.apply_game_sounds();
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -533,33 +516,12 @@ app_cvars! {
                     self.audio.game.duel.to_string()
                 }
                 fn cvar_set_cg_duelsounds(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "cg_duelsounds".to_owned();
-                    {
-                        let max = match lower.as_str() {
-                            "cg_killsounds" | "cg_drawrewards" => 2.0,
-                            "cg_hitsounds" => 6.0,
-                            _ => 3.0,
-                        };
-                        let level = Self::parse_cvar_finite(name, value)?.clamp(0.0, max) as u8;
-                        match lower.as_str() {
-                            "cg_jumpsounds" => self.audio.game.jump = level,
-                            "cg_rollsounds" => self.audio.game.roll = level,
-                            "cg_duelsounds" => self.audio.game.duel = level,
-                            "cg_killsounds" => self.audio.game.kill = level,
-                            "cg_killmessage" => self.audio.game.kill_message = level,
-                            "cg_drawrewards" => {
-                                self.audio.game.draw_rewards = level;
-                                if let Some(session) = &mut self.game_session {
-                                    session.reward_active = None;
-                                    session.reward_queue.clear();
-                                }
-                            }
-                            _ => self.audio.game.hit = level,
-                        }
-                        self.apply_game_sounds();
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let max = 3.0;
+                    let level = Self::parse_cvar_finite(name, value)?.clamp(0.0, max) as u8;
+                    self.audio.game.duel = level;
+                    self.apply_game_sounds();
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -665,33 +627,12 @@ app_cvars! {
                     self.audio.game.hit.to_string()
                 }
                 fn cvar_set_cg_hitsounds(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "cg_hitsounds".to_owned();
-                    {
-                        let max = match lower.as_str() {
-                            "cg_killsounds" | "cg_drawrewards" => 2.0,
-                            "cg_hitsounds" => 6.0,
-                            _ => 3.0,
-                        };
-                        let level = Self::parse_cvar_finite(name, value)?.clamp(0.0, max) as u8;
-                        match lower.as_str() {
-                            "cg_jumpsounds" => self.audio.game.jump = level,
-                            "cg_rollsounds" => self.audio.game.roll = level,
-                            "cg_duelsounds" => self.audio.game.duel = level,
-                            "cg_killsounds" => self.audio.game.kill = level,
-                            "cg_killmessage" => self.audio.game.kill_message = level,
-                            "cg_drawrewards" => {
-                                self.audio.game.draw_rewards = level;
-                                if let Some(session) = &mut self.game_session {
-                                    session.reward_active = None;
-                                    session.reward_queue.clear();
-                                }
-                            }
-                            _ => self.audio.game.hit = level,
-                        }
-                        self.apply_game_sounds();
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let max = 6.0;
+                    let level = Self::parse_cvar_finite(name, value)?.clamp(0.0, max) as u8;
+                    self.audio.game.hit = level;
+                    self.apply_game_sounds();
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -716,33 +657,12 @@ app_cvars! {
                     self.audio.game.jump.to_string()
                 }
                 fn cvar_set_cg_jumpsounds(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "cg_jumpsounds".to_owned();
-                    {
-                        let max = match lower.as_str() {
-                            "cg_killsounds" | "cg_drawrewards" => 2.0,
-                            "cg_hitsounds" => 6.0,
-                            _ => 3.0,
-                        };
-                        let level = Self::parse_cvar_finite(name, value)?.clamp(0.0, max) as u8;
-                        match lower.as_str() {
-                            "cg_jumpsounds" => self.audio.game.jump = level,
-                            "cg_rollsounds" => self.audio.game.roll = level,
-                            "cg_duelsounds" => self.audio.game.duel = level,
-                            "cg_killsounds" => self.audio.game.kill = level,
-                            "cg_killmessage" => self.audio.game.kill_message = level,
-                            "cg_drawrewards" => {
-                                self.audio.game.draw_rewards = level;
-                                if let Some(session) = &mut self.game_session {
-                                    session.reward_active = None;
-                                    session.reward_queue.clear();
-                                }
-                            }
-                            _ => self.audio.game.hit = level,
-                        }
-                        self.apply_game_sounds();
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let max = 3.0;
+                    let level = Self::parse_cvar_finite(name, value)?.clamp(0.0, max) as u8;
+                    self.audio.game.jump = level;
+                    self.apply_game_sounds();
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -769,33 +689,12 @@ app_cvars! {
                     self.audio.game.kill_message.to_string()
                 }
                 fn cvar_set_cg_killmessage(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "cg_killmessage".to_owned();
-                    {
-                        let max = match lower.as_str() {
-                            "cg_killsounds" | "cg_drawrewards" => 2.0,
-                            "cg_hitsounds" => 6.0,
-                            _ => 3.0,
-                        };
-                        let level = Self::parse_cvar_finite(name, value)?.clamp(0.0, max) as u8;
-                        match lower.as_str() {
-                            "cg_jumpsounds" => self.audio.game.jump = level,
-                            "cg_rollsounds" => self.audio.game.roll = level,
-                            "cg_duelsounds" => self.audio.game.duel = level,
-                            "cg_killsounds" => self.audio.game.kill = level,
-                            "cg_killmessage" => self.audio.game.kill_message = level,
-                            "cg_drawrewards" => {
-                                self.audio.game.draw_rewards = level;
-                                if let Some(session) = &mut self.game_session {
-                                    session.reward_active = None;
-                                    session.reward_queue.clear();
-                                }
-                            }
-                            _ => self.audio.game.hit = level,
-                        }
-                        self.apply_game_sounds();
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let max = 3.0;
+                    let level = Self::parse_cvar_finite(name, value)?.clamp(0.0, max) as u8;
+                    self.audio.game.kill_message = level;
+                    self.apply_game_sounds();
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -820,33 +719,12 @@ app_cvars! {
                     self.audio.game.kill.to_string()
                 }
                 fn cvar_set_cg_killsounds(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "cg_killsounds".to_owned();
-                    {
-                        let max = match lower.as_str() {
-                            "cg_killsounds" | "cg_drawrewards" => 2.0,
-                            "cg_hitsounds" => 6.0,
-                            _ => 3.0,
-                        };
-                        let level = Self::parse_cvar_finite(name, value)?.clamp(0.0, max) as u8;
-                        match lower.as_str() {
-                            "cg_jumpsounds" => self.audio.game.jump = level,
-                            "cg_rollsounds" => self.audio.game.roll = level,
-                            "cg_duelsounds" => self.audio.game.duel = level,
-                            "cg_killsounds" => self.audio.game.kill = level,
-                            "cg_killmessage" => self.audio.game.kill_message = level,
-                            "cg_drawrewards" => {
-                                self.audio.game.draw_rewards = level;
-                                if let Some(session) = &mut self.game_session {
-                                    session.reward_active = None;
-                                    session.reward_queue.clear();
-                                }
-                            }
-                            _ => self.audio.game.hit = level,
-                        }
-                        self.apply_game_sounds();
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let max = 2.0;
+                    let level = Self::parse_cvar_finite(name, value)?.clamp(0.0, max) as u8;
+                    self.audio.game.kill = level;
+                    self.apply_game_sounds();
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -973,33 +851,12 @@ app_cvars! {
                     self.audio.game.roll.to_string()
                 }
                 fn cvar_set_cg_rollsounds(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "cg_rollsounds".to_owned();
-                    {
-                        let max = match lower.as_str() {
-                            "cg_killsounds" | "cg_drawrewards" => 2.0,
-                            "cg_hitsounds" => 6.0,
-                            _ => 3.0,
-                        };
-                        let level = Self::parse_cvar_finite(name, value)?.clamp(0.0, max) as u8;
-                        match lower.as_str() {
-                            "cg_jumpsounds" => self.audio.game.jump = level,
-                            "cg_rollsounds" => self.audio.game.roll = level,
-                            "cg_duelsounds" => self.audio.game.duel = level,
-                            "cg_killsounds" => self.audio.game.kill = level,
-                            "cg_killmessage" => self.audio.game.kill_message = level,
-                            "cg_drawrewards" => {
-                                self.audio.game.draw_rewards = level;
-                                if let Some(session) = &mut self.game_session {
-                                    session.reward_active = None;
-                                    session.reward_queue.clear();
-                                }
-                            }
-                            _ => self.audio.game.hit = level,
-                        }
-                        self.apply_game_sounds();
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let max = 3.0;
+                    let level = Self::parse_cvar_finite(name, value)?.clamp(0.0, max) as u8;
+                    self.audio.game.roll = level;
+                    self.apply_game_sounds();
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }

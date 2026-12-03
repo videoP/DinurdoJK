@@ -58,6 +58,7 @@ use super::egui_menu::{
     SETUP_TAB_PK3, SETUP_TAB_STREAMER, SETUP_TAB_VIDEO, VideoSection,
 };
 use super::*;
+use crate::ui::color_picker::{self, Part};
 use crate::ui::kit::{EditResult, FieldEdit, FieldView, Tone};
 use crate::ui::settings_packages::PackagesHit;
 use crate::ui::menu_bar::{self as bar, MenuBarView};
@@ -105,6 +106,8 @@ pub(in crate::app) enum Value {
     Bool(bool),
     Index(usize),
     Number(f32),
+    /// Display RGB 0..1 from a colour row (`Rows::color`).
+    Color([f32; 3]),
     Press,
 }
 
@@ -112,6 +115,11 @@ pub(in crate::app) enum Value {
 /// (no option selected) when none does.
 fn option_index(options: &[(&str, &str)], current: &str) -> usize {
     options.iter().position(|(value, _)| super::quality::cvar_values_match(value, current)).unwrap_or(usize::MAX)
+}
+
+/// Item `i` is a colour row (its popup is the picker).
+fn is_color(view: &SettingsView, i: usize) -> bool {
+    matches!(view.items.get(i).map(|it| &it.kind), Some(ItemKind::Row { control: Control::Color { .. }, .. }))
 }
 
 /// Cvar text read as a switch.
@@ -192,7 +200,8 @@ impl Rows {
                     options.get(*selected).cloned().unwrap_or_else(|| "Custom".to_owned())
                 }
                 Control::Slider { text, .. } => text.clone(),
-                Control::Status { .. } | Control::Text { .. } | Control::Swatches { .. }
+                Control::Color { rgb, .. } => color_picker::hex(*rgb),
+                Control::Status { .. } | Control::Text { .. }
                 | Control::Toggles { .. } | Control::Action { .. } | Control::Actions(_) => String::new(),
             },
             _ => String::new(),
@@ -240,6 +249,7 @@ impl Rows {
                 let decimals = text.split('.').nth(1).map_or(0, str::len);
                 Some(format!("{n:.decimals$}"))
             }
+            (Control::Color { .. }, Some(Value::Color(rgb))) => Some(color_picker::hex(rgb)),
             _ => None,
         };
         item.values.resettable = text.is_some();
@@ -486,12 +496,14 @@ impl Rows {
         }
     }
 
-    /// Colour swatches; `current` is highlighted when it is one of them.
-    pub(in crate::app) fn swatches(&mut self, id: impl Into<Id>, label: &str, help: &str, cvar: &str,
-        colors: &[[u8; 3]], current: [u8; 3]) {
-        let selected = colors.iter().position(|rgb| *rgb == current);
-        let colors = colors.iter().map(|rgb| rgb.map(|v| f32::from(v) / 255.0)).collect();
-        self.row(id, label, help, cvar, Control::Swatches { colors, selected });
+    /// Colour field that opens the shared picker; applies `Value::Color`
+    /// (display RGB 0..1). `presets` show under the picker.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::app) fn color(&mut self, id: impl Into<Id>, label: &str, help: &str, cvar: &str,
+        rgb: [f32; 3], presets: &[[f32; 3]]) {
+        let rgb = rgb.map(|c| c.clamp(0.0, 1.0));
+        let hsv = color_picker::rgb_to_hsv(rgb, 0.0);
+        self.row(id, label, help, cvar, Control::Color { rgb, hsv, presets: presets.to_vec() });
     }
 
     /// Independent on/off chips; applies `Value::Index(k)` to toggle chip k.
@@ -537,6 +549,25 @@ impl Rows {
     }
 }
 
+/// The open colour picker: the HSV it shows (keeps the hue through grey
+/// and black) and the part being dragged.
+#[derive(Clone, Copy, Debug)]
+struct PickerState {
+    item: usize,
+    hsv: [f32; 3],
+    part: Option<Part>,
+    /// A deferred row's drag: `hsv` applies on release.
+    staged: bool,
+}
+
+/// A slider value being typed into its value box (`Hit::Value`).
+#[derive(Clone, Debug)]
+struct NumberEditing {
+    item: usize,
+    text: String,
+    edit: FieldEdit,
+}
+
 /// A user's way out of Setup, held while it asks about staged video changes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::app) enum SetupExit {
@@ -568,6 +599,8 @@ pub(in crate::app) struct SettingsPageUi {
     text: Option<TextEditing>,
     /// Whether a translation API key is stored (read lazily by the tick).
     translation_key_saved: bool,
+    /// Colour editor group filter (0 = all colours).
+    palette_group: usize,
     /// The item the detail column keeps describing.
     detail: Option<usize>,
     bar_hover: Option<bar::BarHit>,
@@ -575,6 +608,10 @@ pub(in crate::app) struct SettingsPageUi {
     exit_open: bool,
     /// A deferred slider's dragged value, applied on release.
     staged: Option<(usize, f32)>,
+    /// The colour picker of the open colour row.
+    picker: Option<PickerState>,
+    /// A slider value being typed.
+    number: Option<NumberEditing>,
     /// Quality preset level whose scope dialog is open (Video).
     preset_dialog: Option<usize>,
     /// The way out of Setup held by the unapplied-changes dialog.
@@ -728,6 +765,20 @@ impl App {
                 }
             }
         }
+        let picker = ui.picker.filter(|pick| ui.open == Some(pick.item));
+        if let Some(pick) = picker {
+            if let Some(Item { kind: ItemKind::Row { control: Control::Color { rgb, hsv, .. }, .. }, values, .. }) =
+                rows.items.get_mut(pick.item)
+            {
+                if pick.staged {
+                    *rgb = color_picker::hsv_to_rgb(pick.hsv);
+                    values.current = color_picker::hex(*rgb);
+                    *hsv = pick.hsv;
+                } else {
+                    *hsv = color_picker::hsv_for(*rgb, Some(pick.hsv));
+                }
+            }
+        }
         let (preset_bar, dialog) = if video && query.is_empty() && studio_section.is_none() {
             self.video_preset_bar(&mut rows)
         } else {
@@ -795,6 +846,8 @@ impl App {
             focus: ui.drag.or(ui.open).or(ui.detail).filter(|&i| i < count),
             open: ui.open,
             drag: ui.drag,
+            number_edit: ui.number.as_ref().map(|n| (n.item, n.edit.view(&n.text))),
+            picking: picker.and_then(|pick| pick.part),
             flash,
             reveal: ui.reveal,
             top,
@@ -861,6 +914,8 @@ impl App {
         ui.exit_prompt = Some(exit);
         ui.preset_dialog = None;
         ui.open = None;
+        ui.picker = None;
+        ui.number = None;
         ui.drag = None;
         ui.focus = false;
         ui.text = None;
@@ -945,6 +1000,8 @@ impl App {
             if ui.active {
                 ui.active = false;
                 ui.open = None;
+                ui.picker = None;
+                ui.number = None;
                 ui.drag = None;
                 ui.focus = false;
                 ui.hover = None;
@@ -1038,12 +1095,14 @@ impl App {
             ui.text = None;
             ui.scroll = 0.0;
             ui.open = None;
+            ui.picker = None;
+            ui.number = None;
             ui.drag = None;
             publish = true;
         }
         let dt = ui.last_tick.map_or(0.0, |at| now.duration_since(at).as_secs_f32()).min(0.1);
         ui.last_tick = Some(now);
-        let hold = ui.inside || ui.drag.is_some() || ui.open.is_some() || ui.focus
+        let hold = ui.inside || ui.drag.is_some() || ui.open.is_some() || ui.focus || ui.number.is_some()
             || ui.exit_prompt.is_some()
             || ui.left_at.is_some_and(|at| now.duration_since(at) < LEAVE_GRACE);
         let before = ui.reveal;
@@ -1091,6 +1150,9 @@ impl App {
                 if let Some(i) = self.settings_page.drag {
                     self.settings_drag_to(i);
                 }
+                if self.settings_page.picker.is_some_and(|pick| pick.part.is_some()) {
+                    self.settings_picker_drag();
+                }
                 self.settings_refresh_hover();
                 false
             }
@@ -1108,6 +1170,17 @@ impl App {
                 self.settings_click()
             }
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+                if let Some(pick) = self.settings_page.picker.filter(|pick| pick.part.is_some()) {
+                    self.settings_page.picker = Some(PickerState { part: None, staged: false, ..pick });
+                    if pick.staged && self.settings_page.open == Some(pick.item) {
+                        if let Some((_, rows)) = self.settings_model() {
+                            self.settings_apply_row(&rows, pick.item, Value::Color(color_picker::hsv_to_rgb(pick.hsv)));
+                        }
+                    }
+                    self.settings_refresh_hover();
+                    self.publish_ui();
+                    return true;
+                }
                 if let Some(i) = self.settings_page.drag.take() {
                     if let Some((staged, value)) = self.settings_page.staged.take() {
                         if staged == i {
@@ -1166,6 +1239,10 @@ impl App {
     fn settings_click(&mut self) -> bool {
         let Some((view, rows, l)) = self.settings_layout() else { return false };
         let hit = page::hit(&l, &view, self.settings_page.pointer);
+        // Clicking anywhere but the value box being typed into applies it.
+        if self.settings_page.number.as_ref().is_some_and(|n| hit != Some(Hit::Value(n.item))) {
+            self.settings_commit_number(&rows);
+        }
         let open_before = self.settings_page.open.take();
         if !matches!(hit, Some(Hit::Search | Hit::SearchClear)) {
             self.settings_page.focus = false;
@@ -1199,7 +1276,8 @@ impl App {
             }
         }
         // An open list swallows the click that closes it.
-        if open_before.is_some() && !matches!(hit, Some(Hit::Option(..) | Hit::Dropdown(_))) {
+        if open_before.is_some() && !matches!(hit, Some(Hit::Option(..) | Hit::Dropdown(_) | Hit::Picker(..))) {
+            self.settings_page.picker = None;
             self.publish_ui();
             return true;
         }
@@ -1247,11 +1325,41 @@ impl App {
                     self.settings_apply_row(&rows, i, Value::Bool(!on));
                 }
             }
+            Hit::Option(i, k) if is_color(&view, i) => {
+                // A preset: apply it and keep the picker open on it.
+                if let Some(ItemKind::Row { control: Control::Color { presets, .. }, .. }) = view.items.get(i).map(|it| &it.kind) {
+                    if let Some(&rgb) = presets.get(k) {
+                        self.settings_apply_row(&rows, i, Value::Color(rgb));
+                    }
+                }
+                self.settings_page.open = Some(i);
+                self.settings_page.picker = None;
+            }
             Hit::Segment(i, k) | Hit::Option(i, k) => self.settings_apply_row(&rows, i, Value::Index(k)),
             Hit::Dropdown(i) => {
+                self.settings_page.picker = None;
                 if open_before != Some(i) {
                     self.settings_page.open = Some(i);
                 }
+            }
+            Hit::Value(i) => {
+                if self.settings_page.number.as_ref().is_none_or(|n| n.item != i) {
+                    if let Some(Some((_, _, step, current))) = rows.ranges.get(i).copied() {
+                        let decimals = step_decimals(step);
+                        let text = format!("{current:.decimals$}");
+                        let edit = FieldEdit { caret: text.len(), all_selected: true };
+                        self.settings_page.number = Some(NumberEditing { item: i, text, edit });
+                    }
+                }
+            }
+            Hit::Picker(i, part) => {
+                self.settings_page.open = Some(i);
+                let hsv = match view.items.get(i).map(|it| &it.kind) {
+                    Some(ItemKind::Row { control: Control::Color { hsv, .. }, .. }) => *hsv,
+                    _ => [0.0; 3],
+                };
+                self.settings_page.picker = Some(PickerState { item: i, hsv, part: Some(part), staged: false });
+                self.settings_picker_drag();
             }
             Hit::Slider(i) => {
                 self.settings_page.drag = Some(i);
@@ -1322,6 +1430,50 @@ impl App {
         self.publish_ui();
     }
 
+    /// Apply the typed slider value (clamped to the slider's range) and end
+    /// typing; text that is not a number is dropped.
+    fn settings_commit_number(&mut self, rows: &Rows) {
+        let Some(number) = self.settings_page.number.take() else { return };
+        let (Some(value), Some(Some((min, max, _, current)))) =
+            (crate::ui::kit::parse_number(&number.text), rows.ranges.get(number.item).copied())
+        else {
+            return;
+        };
+        let value = value.clamp(min.min(max), max.max(min));
+        if value != current {
+            self.settings_apply_row(rows, number.item, Value::Number(value));
+        }
+        self.publish_ui();
+    }
+
+    /// Drag the open picker's held part to the pointer.
+    fn settings_picker_drag(&mut self) {
+        let Some(mut pick) = self.settings_page.picker else { return };
+        let Some(part) = pick.part else { return };
+        if self.settings_page.open != Some(pick.item) {
+            self.settings_page.picker = None;
+            return;
+        }
+        let Some((view, rows, l)) = self.settings_layout() else { return };
+        let (Some(pl), Some(ItemKind::Row { control: Control::Color { hsv, .. }, .. })) =
+            (page::picker_layout(&l, &view, pick.item), view.items.get(pick.item).map(|it| &it.kind))
+        else {
+            return;
+        };
+        let next = color_picker::drag(&pl, part, self.settings_page.pointer, *hsv);
+        if next == *hsv && pick.hsv == next {
+            return;
+        }
+        let deferred = rows.deferred.get(pick.item).copied().unwrap_or(false);
+        pick.hsv = next;
+        pick.staged = deferred;
+        self.settings_page.picker = Some(pick);
+        if !deferred {
+            self.settings_apply_row(&rows, pick.item, Value::Color(color_picker::hsv_to_rgb(next)));
+        }
+        self.publish_ui();
+    }
+
     fn settings_wheel(&mut self, delta: &MouseScrollDelta) -> bool {
         let Some((view, _, l)) = self.settings_layout() else { return false };
         let p = self.settings_page.pointer;
@@ -1358,8 +1510,38 @@ impl App {
 
     fn settings_key(&mut self, key: &KeyEvent) -> bool {
         let searchable = !self.native_single_page();
-        let PhysicalKey::Code(code) = key.physical_key else { return searchable && self.settings_page.focus };
+        let PhysicalKey::Code(code) = key.physical_key else {
+            return (searchable && self.settings_page.focus) || self.settings_page.number.is_some();
+        };
         let control = self.modifiers.control_key();
+        if self.settings_page.number.is_some() {
+            if key.state != ElementState::Pressed {
+                return code != KeyCode::Backquote;
+            }
+            match code {
+                KeyCode::Backquote => return false,
+                KeyCode::Escape => self.settings_page.number = None,
+                KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Tab => {
+                    if let Some((_, rows)) = self.settings_model() {
+                        self.settings_commit_number(&rows);
+                    }
+                }
+                _ => {
+                    let alt = self.modifiers.alt_key();
+                    if let Some(number) = self.settings_page.number.as_mut() {
+                        let mut edit = number.edit;
+                        if edit.key(&mut number.text, code, control) == EditResult::Ignored && !control && !alt {
+                            if let Some(typed) = key.text.as_ref() {
+                                edit.insert(&mut number.text, typed);
+                            }
+                        }
+                        number.edit = edit;
+                    }
+                }
+            }
+            self.publish_ui();
+            return true;
+        }
         if self.settings_page.text.as_ref().is_some_and(|e| e.focused) {
             if key.state != ElementState::Pressed {
                 return code != KeyCode::Backquote;
@@ -1645,6 +1827,7 @@ impl App {
                 let decimals = rows.ranges.get(i).copied().flatten().map_or(2, |(_, _, step, _)| step_decimals(step));
                 format!("{n:.decimals$}")
             }
+            Value::Color([r, g, b]) => format!("{r:.3} {g:.3} {b:.3}"),
             Value::Press => return,
         };
         if let Err(error) = self.set_console_cvar(cvar, &text) {

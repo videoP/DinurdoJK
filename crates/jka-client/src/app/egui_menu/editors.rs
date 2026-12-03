@@ -76,23 +76,47 @@ fn reset_offscreen_native_hud(
     changed
 }
 
-impl App {
-    pub(in crate::app::egui_menu) fn egui_hud_editor(&mut self, root: &mut egui::Ui) {
-        let Some(window) = self.window.as_ref() else {
-            return;
-        };
-        let size = window.inner_size();
-        if size.width == 0 || size.height == 0 {
-            return;
+fn draw_hud_edit_grid(painter: &egui::Painter, full: egui::Rect, pixels_per_point: f32, layout: &HudLayout) {
+    let to_points = |value: f32| value / pixels_per_point;
+    // The editor's grid and pointer input are in physical pixels; only
+    // HUD layout offsets are stored in fixed 1280x720 reference units.
+    if layout.snap_to_grid {
+        let spacing_px = layout.grid_size.clamp(1.0, 64.0);
+        let spacing = to_points(spacing_px);
+        let line = crate::app::egui_theme::pick(egui::Color32::from_rgba_premultiplied(128, 180, 220, 24), egui::Color32::from_rgba_premultiplied(105, 128, 102, 24));
+        let major = crate::app::egui_theme::pick(egui::Color32::from_rgba_premultiplied(128, 180, 220, 42), egui::Color32::from_rgba_premultiplied(105, 128, 102, 42));
+        let mut x = full.left();
+        let mut column = 0usize;
+        while x <= full.right() {
+            painter.line_segment(
+                [egui::pos2(x, full.top()), egui::pos2(x, full.bottom())],
+                egui::Stroke::new(1.0_f32, if column % 4 == 0 { major } else { line }),
+            );
+            x += spacing;
+            column += 1;
         }
-        let pixels_per_point = root.ctx().pixels_per_point().max(0.001);
-        let to_points = |value: f32| value / pixels_per_point;
-        let painter = root.painter().clone();
-        let full = egui::Rect::from_min_size(
-            root.max_rect().min,
-            egui::vec2(to_points(size.width as f32), to_points(size.height as f32)),
-        );
+        let mut y = full.top();
+        let mut row = 0usize;
+        while y <= full.bottom() {
+            painter.line_segment(
+                [egui::pos2(full.left(), y), egui::pos2(full.right(), y)],
+                egui::Stroke::new(1.0_f32, if row % 4 == 0 { major } else { line }),
+            );
+            y += spacing;
+            row += 1;
+        }
+    }
+}
 
+impl App {
+    fn hud_edit_snapshot(&self) -> hud_edit_history::HudEditState {
+        hud_edit_history::HudEditState {
+            layout: self.hud_layout,
+            extension_placements: self.extensions.hud_layouts.clone(),
+        }
+    }
+
+    fn handle_hud_edit_history_shortcuts(&mut self, root: &egui::Ui) {
         // HUD Edit owns these shortcuts while the overlay is open.
         let (undo_key, redo_key) = root.input(|input| {
             let ctrl = input.modifiers.ctrl && !input.modifiers.alt;
@@ -101,10 +125,7 @@ impl App {
                  || (input.modifiers.shift && input.key_pressed(egui::Key::Z))))
         });
         if undo_key || redo_key {
-            let current = hud_edit_history::HudEditState {
-                layout: self.hud_layout,
-                extension_placements: self.extensions.hud_layouts.clone(),
-            };
+            let current = self.hud_edit_snapshot();
             let restored = if undo_key {
                 self.hud_edit_history.undo(current)
             } else {
@@ -122,11 +143,27 @@ impl App {
                 self.hud_edit_chat_resize_corner = None;
             }
         }
-        // Snapshot prior to this frame's drag, resize, toolbar, and reset edits.
-        let frame_before = hud_edit_history::HudEditState {
-            layout: self.hud_layout,
-            extension_placements: self.extensions.hud_layouts.clone(),
+    }
+
+    pub(in crate::app::egui_menu) fn egui_hud_editor(&mut self, root: &mut egui::Ui) {
+        let Some(window) = self.window.as_ref() else {
+            return;
         };
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        let pixels_per_point = root.ctx().pixels_per_point().max(0.001);
+        let to_points = |value: f32| value / pixels_per_point;
+        let painter = root.painter().clone();
+        let full = egui::Rect::from_min_size(
+            root.max_rect().min,
+            egui::vec2(to_points(size.width as f32), to_points(size.height as f32)),
+        );
+
+        self.handle_hud_edit_history_shortcuts(root);
+        // Snapshot prior to this frame's drag, resize, toolbar, and reset edits.
+        let frame_before = self.hud_edit_snapshot();
 
         // Recover from a drag that was interrupted by focus loss, reset, or an
         // egui ownership change. A stale resize state must never disable chat
@@ -138,34 +175,7 @@ impl App {
             self.hud_edit_chat_resize_corner = None;
         }
 
-        // The editor's grid and pointer input are in physical pixels; only
-        // HUD layout offsets are stored in fixed 1280x720 reference units.
-        if self.hud_layout.snap_to_grid {
-            let spacing_px = self.hud_layout.grid_size.clamp(1.0, 64.0);
-            let spacing = to_points(spacing_px);
-            let line = crate::app::egui_theme::pick(egui::Color32::from_rgba_premultiplied(128, 180, 220, 24), egui::Color32::from_rgba_premultiplied(105, 128, 102, 24));
-            let major = crate::app::egui_theme::pick(egui::Color32::from_rgba_premultiplied(128, 180, 220, 42), egui::Color32::from_rgba_premultiplied(105, 128, 102, 42));
-            let mut x = full.left();
-            let mut column = 0usize;
-            while x <= full.right() {
-                painter.line_segment(
-                    [egui::pos2(x, full.top()), egui::pos2(x, full.bottom())],
-                    egui::Stroke::new(1.0_f32, if column % 4 == 0 { major } else { line }),
-                );
-                x += spacing;
-                column += 1;
-            }
-            let mut y = full.top();
-            let mut row = 0usize;
-            while y <= full.bottom() {
-                painter.line_segment(
-                    [egui::pos2(full.left(), y), egui::pos2(full.right(), y)],
-                    egui::Stroke::new(1.0_f32, if row % 4 == 0 { major } else { line }),
-                );
-                y += spacing;
-                row += 1;
-            }
-        }
+        draw_hud_edit_grid(&painter, full, pixels_per_point, &self.hud_layout);
 
         let mut rect_ctx = ui::HudRectContext::new(
             self.movement_keys_hud,
@@ -855,10 +865,7 @@ impl App {
         // A slider, pointer drag, or corner resize is a single undo action,
         // no matter how many rendered frames it takes. Resets and key nudges
         // are recorded exactly like extension widget edits.
-        let frame_after = hud_edit_history::HudEditState {
-            layout: self.hud_layout,
-            extension_placements: self.extensions.hud_layouts.clone(),
-        };
+        let frame_after = self.hud_edit_snapshot();
         if frame_after != frame_before {
             self.hud_edit_history.mark_changed(frame_before);
         }

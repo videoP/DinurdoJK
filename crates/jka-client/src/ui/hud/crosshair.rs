@@ -142,7 +142,7 @@ pub(in crate::ui) fn build_force_select(
         (left, hold_count - left)
     };
 
-    let (sx, sy) = (w as f32 / 640.0, h as f32 / 480.0);
+    let sy = h as f32 / 480.0;
     let small = 30.0;
     let big = 60.0;
     let pad = 12.0;

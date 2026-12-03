@@ -2748,6 +2748,17 @@ pub struct AudioBackend {
     music_level: f32,
 }
 
+// Construction-only output description; the backend retains its original fields.
+struct BackendOutput {
+    device: Option<DeviceOutput>,
+    channels: u16,
+    sample_rate: u32,
+    sample_format: String,
+    buffer_size: String,
+    overload_samples: Arc<AtomicU64>,
+    peak_bits: Arc<AtomicU32>,
+}
+
 impl AudioBackend {
     pub fn open(
         steam_audio_enabled: bool,
@@ -2814,6 +2825,47 @@ impl AudioBackend {
         };
         let device = device.start(tap)?;
 
+        Ok(Self::with_mixers(
+            mixer, music_mixer, underwater_control,
+            BackendOutput {
+                device: Some(device), channels: output_channels,
+                sample_rate: output_sample_rate.get(), sample_format: output_sample_format,
+                buffer_size: output_buffer_size, overload_samples, peak_bits,
+            },
+            steam_audio_enabled, steam_audio_binaural_enabled, steam_audio_environmental_enabled,
+        ))
+    }
+
+    fn from_mixer(master_mixer: Mixer, rate: source::SampleRate) -> Self {
+        let (mixer, mut game_output) = native_mixer::mixer(rate);
+        game_output.enable_acoustic_stems();
+        let (music_mixer, music_output) = native_mixer::mixer(rate);
+        let underwater_control = Arc::new(AtomicU8::new(0));
+        master_mixer.add(UnderwaterSource::new(game_output, Arc::clone(&underwater_control)));
+        master_mixer.add(DryMusicSource::new(music_output));
+        Self::with_mixers(
+            mixer, music_mixer, underwater_control,
+            BackendOutput {
+                device: None, channels: 2, sample_rate: rate.get(),
+                sample_format: "offline f32 (48 kHz capture)".into(), buffer_size: "offline".into(),
+                overload_samples: Arc::new(AtomicU64::new(0)),
+                peak_bits: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
+            },
+            false, true, true,
+        )
+    }
+
+    // The buses and physical output are already configured. Initialize the
+    // shared voice/acoustic state once, with the caller's Steam Audio policy.
+    fn with_mixers(
+        mixer: Mixer,
+        music_mixer: Mixer,
+        underwater_control: UnderwaterControl,
+        output: BackendOutput,
+        steam_audio_enabled: bool,
+        steam_audio_binaural_enabled: bool,
+        steam_audio_environmental_enabled: bool,
+    ) -> Self {
         // Build the fixed-block Steam Audio signal runtime whenever the master
         // feature is enabled. HRTF is optional inside this runtime; direct wall
         // filtering can still work on a device where HRTF creation fails.
@@ -2821,13 +2873,13 @@ impl AudioBackend {
         let steam_audio_hrtf_interpolation = Arc::new(AtomicU8::new(0));
         let steam_audio_environmental_switch = Arc::new(AtomicBool::new(false));
         let (steam_audio_signal_runtime, steam_audio_hrtf_error) = if steam_audio_enabled {
-            let runtime = SteamAudioSignalRuntime::new(output_sample_rate.get());
+            let runtime = SteamAudioSignalRuntime::new(output.sample_rate);
             let hrtf_error = runtime.hrtf_error.clone();
             if runtime.hrtf.is_some() {
                 devprintln!(
                     1,
                     "STEAM AUDIO SIGNAL DSP: ready at {} Hz / {}-sample blocks (HRTF available)",
-                    output_sample_rate.get(),
+                    output.sample_rate,
                     runtime.settings.frame_size,
                 );
                 steam_audio_binaural_switch.store(steam_audio_binaural_enabled, Ordering::Relaxed);
@@ -2839,98 +2891,6 @@ impl AudioBackend {
             (None, None)
         };
 
-        Ok(Self {
-            variometer: None,
-            voices: Vec::new(),
-            channel_replacements: 0,
-            capacity_kicks: 0,
-            last_capacity_kick: None,
-            loops: Vec::new(),
-            river_loops: Vec::new(),
-            loop_voices: HashMap::new(),
-            mixer,
-            music_mixer,
-            underwater_control,
-            underwater_mode: 0,
-            _device: Some(device),
-            origins: HashMap::new(),
-            listener: Listener { entity: 0, origin: [0.0; 3], ahead: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], left: [0.0, 1.0, 0.0] },
-            effects_volume: 0.5,
-            emote_music_volume: 0.5,
-            voice_volume: 1.0,
-            separation: 0.5,
-            jk2_mode: false,
-            rate: 1.0,
-            output_channels,
-            output_sample_rate: output_sample_rate.get(),
-            output_sample_format,
-            output_buffer_size,
-            overload_samples,
-            peak_bits,
-            largest_gain_step: 0.0,
-            mix_log: Vec::new(),
-            steam_audio_enabled,
-            steam_audio_binaural_enabled,
-            steam_audio_environmental_enabled,
-            steam_audio_binaural_switch,
-            steam_audio_hrtf_interpolation,
-            steam_audio_environmental_switch,
-            steam_audio_signal_runtime,
-            steam_audio_hrtf_error,
-            steam_audio_environmental_runtime: None,
-            steam_audio_environmental_error: None,
-            last_environment_submit: Instant::now(),
-            steam_audio_acoustic_mesh: None,
-            steam_audio_bake: None,
-            steam_audio_room: None,
-            steam_audio_room_link: None,
-            steam_audio_room_cell: Arc::new(RoomLinkCell::default()),
-            steam_audio_reverb_player: None,
-            steam_audio_room_error: None,
-            steam_audio_listener: Arc::new(ListenerAtomics::default()),
-            steam_audio_room_slots: Vec::new(),
-            steam_movers: Arc::from(Vec::new()),
-            steam_mover_bounds: HashMap::new(),
-            steam_doppler: HashMap::new(),
-            steam_doppler_listener: None,
-            bench_disable_doppler: false,
-            eal_map: None,
-            echo_bsp: None,
-            echo_ambience_assets: None,
-            echo_active: false,
-            echo_settings: crate::EchoSettings::default(),
-            last_echo_movers: None,
-            ambience: echofield::Ambience::default(),
-            eal_file: None,
-            eal_environment: None,
-            eal_environment_id: None,
-            eal_bus: None,
-            eal_wet_player: None,
-            eal_zone_switch: Arc::new(AtomicI32::new(-1)),
-            eal_effects_error: None,
-            eal_enabled: Arc::new(AtomicBool::new(false)),
-            eal_reverb: false,
-            eal_bsp_only: false,
-            echo_eal: false,
-            steam_eal: false,
-            vercidium: false,
-            vercidium_eal: false,
-            eal_hrtf_enabled: false,
-            eal_debug_mode: Arc::new(AtomicU32::new(0)),
-            eal_worker_status: None,
-            music: None,
-            music_retiring: Vec::new(),
-            music_level: 0.25,
-        })
-    }
-
-    fn from_mixer(master_mixer: Mixer, rate: source::SampleRate) -> Self {
-        let (mixer, mut game_output) = native_mixer::mixer(rate);
-        game_output.enable_acoustic_stems();
-        let (music_mixer, music_output) = native_mixer::mixer(rate);
-        let underwater_control = Arc::new(AtomicU8::new(0));
-        master_mixer.add(UnderwaterSource::new(game_output, Arc::clone(&underwater_control)));
-        master_mixer.add(DryMusicSource::new(music_output));
         Self {
             variometer: None,
             voices: Vec::new(),
@@ -2944,7 +2904,7 @@ impl AudioBackend {
             music_mixer,
             underwater_control,
             underwater_mode: 0,
-            _device: None,
+            _device: output.device,
             origins: HashMap::new(),
             listener: Listener { entity: 0, origin: [0.0; 3], ahead: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], left: [0.0, 1.0, 0.0] },
             effects_volume: 0.5,
@@ -2953,22 +2913,22 @@ impl AudioBackend {
             separation: 0.5,
             jk2_mode: false,
             rate: 1.0,
-            output_channels: 2,
-            output_sample_rate: rate.get(),
-            output_sample_format: "offline f32 (48 kHz capture)".into(),
-            output_buffer_size: "offline".into(),
-            overload_samples: Arc::new(AtomicU64::new(0)),
-            peak_bits: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
+            output_channels: output.channels,
+            output_sample_rate: output.sample_rate,
+            output_sample_format: output.sample_format,
+            output_buffer_size: output.buffer_size,
+            overload_samples: output.overload_samples,
+            peak_bits: output.peak_bits,
             largest_gain_step: 0.0,
             mix_log: Vec::new(),
-            steam_audio_enabled: false,
-            steam_audio_binaural_enabled: true,
-            steam_audio_environmental_enabled: true,
-            steam_audio_binaural_switch: Arc::new(AtomicBool::new(false)),
-            steam_audio_hrtf_interpolation: Arc::new(AtomicU8::new(0)),
-            steam_audio_environmental_switch: Arc::new(AtomicBool::new(false)),
-            steam_audio_signal_runtime: None,
-            steam_audio_hrtf_error: None,
+            steam_audio_enabled,
+            steam_audio_binaural_enabled,
+            steam_audio_environmental_enabled,
+            steam_audio_binaural_switch,
+            steam_audio_hrtf_interpolation,
+            steam_audio_environmental_switch,
+            steam_audio_signal_runtime,
+            steam_audio_hrtf_error,
             steam_audio_environmental_runtime: None,
             steam_audio_environmental_error: None,
             last_environment_submit: Instant::now(),
@@ -3050,8 +3010,8 @@ impl AudioBackend {
     }
 
     /// Build the offline mixer with the audible mix controls of the current backend.
-    /// Runtime Steam Audio/device state is intentionally not copied: export is a pure
-    /// software mixer at the live rate, converted to 48 kHz stereo at the capture boundary.
+    /// Rebuild the DSP against the same immutable map inputs. Each mixer owns
+    /// its own workers, voices and convolution history.
     pub fn offline_like(&self) -> (Self, OfflineOutput) {
         let (mut backend, output) = Self::offline_at_rate(self.output_sample_rate);
         backend.effects_volume = self.effects_volume;
@@ -3064,6 +3024,14 @@ impl AudioBackend {
         backend.set_underwater(self.underwater_mode, false);
         backend.echo_settings = self.echo_settings;
         backend.ambience.weather = self.ambience.weather;
+        backend.echo_ambience_assets = self.echo_ambience_assets.as_ref().map(AssetSearchPath::fork);
+        backend.set_steam_audio_binaural_enabled(self.steam_audio_binaural_enabled);
+        backend.set_steam_audio_hrtf_interpolation(self.steam_audio_hrtf_interpolation.load(Ordering::Relaxed));
+        backend.set_steam_audio_environmental_enabled(self.steam_audio_environmental_enabled);
+        backend.set_steam_audio_enabled(self.steam_audio_enabled);
+        backend.set_steam_audio_map(self.steam_audio_acoustic_mesh.clone(), self.steam_audio_bake.clone());
+        backend.steam_movers = Arc::clone(&self.steam_movers);
+        backend.set_eal_debug_mode(self.eal_debug_mode.load(Ordering::Relaxed) as u8);
         backend.set_eal_hrtf_enabled(self.eal_hrtf_enabled);
         backend.set_acoustic_map_routed(
             self.eal_file.clone(), self.eal_map.clone(), self.echo_bsp.clone(),
@@ -3545,7 +3513,7 @@ impl AudioBackend {
         let mut priority = std::collections::HashSet::new();
         let movers = Arc::clone(&self.steam_movers);
         let bounds = &self.steam_mover_bounds;
-        let mut push = |gains: &Arc<Gains>, channel: i32, sources: &mut Vec<EnvironmentalSourceFrame>| {
+        let push = |gains: &Arc<Gains>, channel: i32, sources: &mut Vec<EnvironmentalSourceFrame>| {
             let Some(origin) = gains.environment_source() else { return };
             // The cgame puts the sounds of a door or a lift in its middle,
             // inside its own walls: the simulation takes them out of its bounds

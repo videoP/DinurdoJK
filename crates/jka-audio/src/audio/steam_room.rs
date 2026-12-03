@@ -740,6 +740,22 @@ pub(super) fn game_fade(distance: f32, channel: i32, jk2: bool) -> f32 {
     distance_fade(distance, full, attenuation)
 }
 
+/// The baked paths of the level. A batch of fewer than two probes is never
+/// handed to the simulator: a lookup in it has no tree to ask.
+fn load_path_probes(context: &Context, bake: Option<&SteamAudioBakeData>) -> Result<Option<ProbeBatch>, String> {
+    Ok(match bake {
+        Some(bake) => {
+            let mut serialized = SerializedObject::try_with_buffer(context, bake.probe_batch_bytes.to_vec())
+                .map_err(|error| format!("could not wrap the baked probes: {error}"))?;
+            let batch = ProbeBatch::load(context, &mut serialized)
+                .map_err(|error| format!("could not load the baked probes: {error}"))?;
+            let pathing = batch.data_size(BakedDataIdentifier::Pathing { variation: BakedDataVariation::Dynamic });
+            (batch.num_probes() >= 2 && pathing > 0).then_some(batch)
+        }
+        None => None,
+    })
+}
+
 fn run_room(
     mesh: Arc<jka_assets::bsp::AcousticMesh>,
     bake: Option<Arc<SteamAudioBakeData>>,
@@ -781,19 +797,7 @@ fn run_room(
         .map_err(|error| format!("could not create the room simulator: {error}"))?;
     simulator.set_scene(&scene);
 
-    // The baked paths of the level. A batch of fewer than two probes is never
-    // handed to the simulator: a lookup in it has no tree to ask.
-    let probes = match &bake {
-        Some(bake) => {
-            let mut serialized = SerializedObject::try_with_buffer(&context, bake.probe_batch_bytes.to_vec())
-                .map_err(|error| format!("could not wrap the baked probes: {error}"))?;
-            let batch = ProbeBatch::load(&context, &mut serialized)
-                .map_err(|error| format!("could not load the baked probes: {error}"))?;
-            let pathing = batch.data_size(BakedDataIdentifier::Pathing { variation: BakedDataVariation::Dynamic });
-            (batch.num_probes() >= 2 && pathing > 0).then_some(batch)
-        }
-        None => None,
-    };
+    let probes = load_path_probes(&context, bake.as_deref())?;
     if let Some(batch) = &probes {
         batch.commit();
         simulator.add_probe_batch(batch);

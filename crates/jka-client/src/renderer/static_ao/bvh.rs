@@ -72,21 +72,15 @@ pub(in crate::renderer) fn rasterize_static_ao_texels(
     rasterize_lightmap_texels(&source.lightmap_triangles, &source.lightmap_sizes, scale)
 }
 
-pub(in crate::renderer) fn rasterize_lightmap_texels(
+// Both consumers use exactly the same texel centers, coverage tolerance and
+// triangle order, but keep their own acceptance/overwrite policy.
+#[inline]
+fn visit_lightmap_coverage(
     triangles: &[crate::renderer::StaticAoLightmapTriangle],
     lightmap_sizes: &[[u32; 2]],
     scale: u32,
-) -> Vec<Vec<Option<StaticAoTexelSample>>> {
-    let scale = scale.max(1);
-    let mut texels = lightmap_sizes
-        .iter()
-        .map(|&[width, height]| {
-            let width = width.saturating_mul(scale);
-            let height = height.saturating_mul(scale);
-            vec![None; width as usize * height as usize]
-        })
-        .collect::<Vec<_>>();
-
+    mut visit: impl FnMut(&crate::renderer::StaticAoLightmapTriangle, usize, [f32; 3]),
+) {
     for triangle in triangles.iter() {
         let Some(&[base_width, base_height]) = lightmap_sizes.get(triangle.texture) else {
             continue;
@@ -120,26 +114,46 @@ pub(in crate::renderer) fn rasterize_lightmap_texels(
                 if w0 < -0.001 || w1 < -0.001 || w2 < -0.001 {
                     continue;
                 }
-                let position = Vec3::from_array(triangle.positions[0]) * w0
-                    + Vec3::from_array(triangle.positions[1]) * w1
-                    + Vec3::from_array(triangle.positions[2]) * w2;
-                let normal = (Vec3::from_array(triangle.normals[0]) * w0
-                    + Vec3::from_array(triangle.normals[1]) * w1
-                    + Vec3::from_array(triangle.normals[2]) * w2)
-                    .normalize_or_zero();
-                if normal.length_squared() < 0.5 {
-                    continue;
-                }
                 let index = y as usize * width as usize + x as usize;
-                if texels[triangle.texture][index].is_none() {
-                    texels[triangle.texture][index] = Some(StaticAoTexelSample {
-                        position: position.to_array(),
-                        normal: normal.to_array(),
-                    });
-                }
+                visit(triangle, index, [w0, w1, w2]);
             }
         }
     }
+}
+
+pub(in crate::renderer) fn rasterize_lightmap_texels(
+    triangles: &[crate::renderer::StaticAoLightmapTriangle],
+    lightmap_sizes: &[[u32; 2]],
+    scale: u32,
+) -> Vec<Vec<Option<StaticAoTexelSample>>> {
+    let scale = scale.max(1);
+    let mut texels = lightmap_sizes
+        .iter()
+        .map(|&[width, height]| {
+            let width = width.saturating_mul(scale);
+            let height = height.saturating_mul(scale);
+            vec![None; width as usize * height as usize]
+        })
+        .collect::<Vec<_>>();
+
+    visit_lightmap_coverage(triangles, lightmap_sizes, scale, |triangle, index, [w0, w1, w2]| {
+        let position = Vec3::from_array(triangle.positions[0]) * w0
+            + Vec3::from_array(triangle.positions[1]) * w1
+            + Vec3::from_array(triangle.positions[2]) * w2;
+        let normal = (Vec3::from_array(triangle.normals[0]) * w0
+            + Vec3::from_array(triangle.normals[1]) * w1
+            + Vec3::from_array(triangle.normals[2]) * w2)
+            .normalize_or_zero();
+        if normal.length_squared() < 0.5 {
+            return;
+        }
+        if texels[triangle.texture][index].is_none() {
+            texels[triangle.texture][index] = Some(StaticAoTexelSample {
+                position: position.to_array(),
+                normal: normal.to_array(),
+            });
+        }
+    });
     texels
 }
 
@@ -292,46 +306,11 @@ pub(in crate::renderer) fn rasterize_lightmap_owners(
         })
         .collect::<Vec<_>>();
 
-    for triangle in triangles.iter() {
-        let Some(&[base_width, base_height]) = lightmap_sizes.get(triangle.texture) else {
-            continue;
-        };
-        let width = base_width.saturating_mul(scale);
-        let height = base_height.saturating_mul(scale);
-        if width == 0 || height == 0 {
-            continue;
+    visit_lightmap_coverage(triangles, lightmap_sizes, scale, |triangle, index, _| {
+        if owners[triangle.texture][index] == 0 {
+            owners[triangle.texture][index] = triangle.owner;
         }
-        let size = Vec2::new(width as f32, height as f32);
-        let p = triangle
-            .uvs
-            .map(|uv| Vec2::from_array(uv) * size - Vec2::splat(0.5));
-        let denominator = cross2(p[1] - p[0], p[2] - p[0]);
-        if denominator.abs() < 1.0e-8 {
-            continue;
-        }
-        let min = p[0].min(p[1]).min(p[2]).floor();
-        let max = p[0].max(p[1]).max(p[2]).ceil();
-        let min_x = min.x.max(0.0) as u32;
-        let min_y = min.y.max(0.0) as u32;
-        let max_x = max.x.min(width.saturating_sub(1) as f32) as u32;
-        let max_y = max.y.min(height.saturating_sub(1) as f32) as u32;
-
-        for y in min_y..=max_y {
-            for x in min_x..=max_x {
-                let q = Vec2::new(x as f32, y as f32);
-                let w1 = cross2(q - p[0], p[2] - p[0]) / denominator;
-                let w2 = cross2(p[1] - p[0], q - p[0]) / denominator;
-                let w0 = 1.0 - w1 - w2;
-                if w0 < -0.001 || w1 < -0.001 || w2 < -0.001 {
-                    continue;
-                }
-                let index = y as usize * width as usize + x as usize;
-                if owners[triangle.texture][index] == 0 {
-                    owners[triangle.texture][index] = triangle.owner;
-                }
-            }
-        }
-    }
+    });
     owners
 }
 
@@ -984,4 +963,37 @@ pub(in crate::renderer) fn bake_static_structural_vertex_ao(
         workers
     );
     values
+}
+
+#[cfg(test)]
+mod lightmap_coverage_tests {
+    use super::*;
+    use crate::renderer::StaticAoLightmapTriangle;
+
+    #[test]
+    fn coverage_preserves_first_owner_and_first_valid_sample() {
+        let triangle = |owner, normal, z| StaticAoLightmapTriangle {
+            material: 0,
+            texture: 0,
+            owner,
+            positions: [[0.0, 0.0, z], [2.0, 0.0, z], [0.0, 2.0, z]],
+            normals: [normal; 3],
+            uvs: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+        };
+        let triangles = [
+            triangle(7, [0.0; 3], 1.0),
+            triangle(9, [0.0, 0.0, 1.0], 2.0),
+            triangle(11, [0.0, 0.0, 1.0], 3.0),
+        ];
+        let owners = rasterize_lightmap_owners(&triangles, &[[2, 2]], 0);
+        let samples = rasterize_lightmap_texels(&triangles, &[[2, 2]], 0);
+        // Three centers lie on/inside this triangle; the fourth lies outside.
+        assert_eq!(owners[0], [7, 7, 7, 0]);
+        for sample in &samples[0][..3] {
+            let sample = sample.as_ref().expect("later valid normal supplies the sample");
+            assert_eq!(sample.position[2], 2.0);
+            assert_eq!(sample.normal, [0.0, 0.0, 1.0]);
+        }
+        assert!(samples[0][3].is_none());
+    }
 }

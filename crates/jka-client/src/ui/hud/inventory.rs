@@ -3,7 +3,7 @@
 use crate::ui::{
     fixed_charset_text, proportional_text_uniform, proportional_text_width,
     textured_rect_with_source, ProportionalFont, UiInventorySelect, UiSnapshot,
-    UiVertex, ICON_TEXTURE_SOURCE,
+    UiVertex,
 };
 use super::movement::ICON_INVENTORY_BASE;
 
@@ -95,6 +95,7 @@ pub(in crate::ui) fn build_inventory_select(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::ICON_TEXTURE_SOURCE;
     #[test]
     fn inventory_neighbours_skip_unselectable_items() {
         let items = visible_items(UiInventorySelect {

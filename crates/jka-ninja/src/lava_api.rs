@@ -83,6 +83,10 @@ pub struct LavaTrailFrame<'a> {
 ///   Inputs also carry optional crust_flow (0 = upstream flow).
 ///   BaseColor, Emissive, tangent-space Normal, Roughness, Specular
 ///   (BLEND_Opaque, MSM_DefaultLit, two-sided).
+/// - `ninja_lava_surface_with_sim(flow_tex, flow_sampler, tile_tex, tile_sampler,
+///   sim: vec4<f32>, sim_normal: vec3<f32>, inputs)`: the same graph with the
+///   VelocityDensityBuffer sample (RG velocity, B density) and its height normal
+///   supplied by the host (`inputs.sim_uv` unused).
 ///
 /// Sample the tile map with the explicit level 0 (render target, no mips).
 pub const LAVA_MATERIAL_CONTRACT: () = ();

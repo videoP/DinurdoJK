@@ -1,6 +1,6 @@
 //! Setup > Video > Lava and Slime, natively (egui `egui_lava`,
 //! `egui_slime`). Every row writes its registered cvar.
-use super::video::act_n;
+use super::video::act;
 use super::{Rows, Value};
 use crate::app::App;
 use crate::renderer as r;
@@ -63,17 +63,13 @@ impl App {
             "r_slimeSourceHints", hints);
         let color = r::slime_color();
         const DEFAULT: [f32; 3] = [0.34, 0.66, 0.03];
-        for (channel, label) in ["Acid color red", "Acid color green", "Acid color blue"].into_iter().enumerate() {
-            rows.slider(act_n(|app, channel, value| if let Value::Number(n) = value {
-                    let mut c = r::slime_color();
-                    c[channel as usize] = n;
-                    app.set_cv("r_slimeColor", &format!("{} {} {}", c[0], c[1], c[2]));
-                }, channel as u32),
-                label, "Bright acid colour. While Source shader hints is on, only its brightness is used. The original brighter green is 0.48 0.92 0.035.",
-                "r_slimeColor", color[channel], 0.0, 1.0, 0.01);
-            rows.set_default(Some(Value::Number(DEFAULT[channel])));
-            rows.disable_last(hints);
-        }
+        rows.color(act(|app, value| if let Value::Color(c) = value {
+                app.set_cv("r_slimeColor", &format!("{} {} {}", c[0], c[1], c[2]));
+            }),
+            "Acid color", "Bright acid colour. While Source shader hints is on, only its brightness is used. The original brighter green is 0.48 0.92 0.035.",
+            "r_slimeColor", color, &[DEFAULT, [0.48, 0.92, 0.035]]);
+        rows.set_default(Some(Value::Color(DEFAULT)));
+        rows.disable_last(hints);
 
         rows.section("Activity");
         rows.cvar_slider("Acid bubbles", "Local bubble and upwell amplitude. 0 leaves only the autonomous circulation.", "r_slimeBubbles", r::slime_bubbles(), 0.0, 1.0, 0.01);

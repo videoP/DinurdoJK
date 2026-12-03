@@ -53,12 +53,12 @@ pub(in crate::renderer) fn get_or_upload(
         entries.misses = 0;
     }
     let uploaded = upload();
-    let image = Arc::new(GpuImageInner {
-        _texture: uploaded._texture.clone(), view: uploaded.view.clone(),
-        // Keep the canonical source allocation/identity valid while its GPU
-        // image is live. This is shared storage, not another decoded copy.
-        _pixels: Some(pixels), _cache: Some(Arc::clone(&cache)),
-    });
+    // Keep the canonical source allocation/identity valid while its GPU
+    // image is live. This is shared storage, not another decoded copy.
+    let image = Arc::new(GpuImageInner::new(
+        uploaded._texture.clone(), uploaded.view.clone(),
+        Some(pixels), Some(Arc::clone(&cache)), uploaded.encoded_format,
+    ));
     entries.images.insert(key, Arc::downgrade(&image));
     GpuImage(image)
 }

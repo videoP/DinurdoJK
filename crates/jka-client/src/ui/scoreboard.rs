@@ -891,6 +891,12 @@ fn draw_row(
                     draw(out, badge_x);
                     badge_x += width_px + 6.0 * s;
                 };
+                if let Some(&(_, busy)) = board.chrome.model_downloads.iter().find(|(client, _)| *client == entry.client) {
+                    let label = if busy { "DOWNLOADING" } else { "GET MODEL" };
+                    let small = size::CAPTION * s;
+                    badge(out, txt.width(label, small), &|out, x0| txt.draw(out, label, x0,
+                        ry + (rh + txt.cap(small)) * 0.5, small, if busy { pal::TEXT_FAINT() } else { pal::ACCENT() }));
+                }
                 if entry.muted {
                     let icon = 14.0 * s;
                     badge(out, icon * 1.15, &|out, x0| glyphs::muted(out, [x0, ry + (rh - icon) * 0.5, icon * 1.15, icon], 1.0, w, h));

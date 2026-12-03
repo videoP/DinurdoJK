@@ -5,6 +5,7 @@
 //! network source both feed the same decoded `Snapshot` values into this layer.
 
 mod player_animation;
+
 pub(crate) mod remote_smoothing;
 #[allow(dead_code)]
 pub(crate) mod player_state;
@@ -18,6 +19,7 @@ pub(crate) mod cloth_body;
 pub(crate) mod cloth_remesh;
 pub(crate) mod jiggle;
 mod saber_throw;
+
 pub mod item_presenter;
 pub mod weapon_fx;
 pub(crate) mod grapple;
@@ -48,6 +50,89 @@ use jka_protocol::{
     server::{PlayerState, ServerCommand, Snapshot},
 };
 
+
+/// OpenJK AnglesToAxis: degrees (pitch, yaw, roll), basis [forward, left, up].
+#[inline]
+pub(crate) fn jka_angles_to_axis(angles: [f32; 3]) -> [[f32; 3]; 3] {
+    jka_assets::angles::angles_to_axis(angles)
+}
+
+/// AngleVectors uses right (not model-left); retain that basis for FX.
+#[inline]
+pub(crate) fn jka_angle_vectors(angles: [f32; 3]) -> [[f32; 3]; 3] {
+    jka_assets::angles::angle_vectors(angles)
+}
+
+/// Signed shortest turn from `from` to `to`, in [-180, 180).
+#[inline]
+pub(crate) fn signed_angle_delta(from: f32, to: f32) -> f32 {
+    (to - from + 180.0).rem_euclid(360.0) - 180.0
+}
+
+#[cfg(test)]
+mod wp17_math_tests {
+    use super::{jka_angles_to_axis, signed_angle_delta};
+
+    #[test]
+    fn axis_is_forward_left_up() {
+        for (angles, expected) in [
+            ([0.0, 0.0, 0.0], [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+            ([0.0, 90.0, 0.0], [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]),
+            ([90.0, 0.0, 0.0], [[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]),
+            ([0.0, 0.0, 90.0], [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]]),
+        ] {
+            let actual = jka_angles_to_axis(angles);
+            for i in 0..3 {
+                for j in 0..3 {
+                    assert!((actual[i][j] - expected[i][j]).abs() < 1.0e-5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn signed_turn_wrap_and_half_turn() {
+        assert_eq!(signed_angle_delta(350.0, 10.0), 20.0);
+        assert_eq!(signed_angle_delta(10.0, 350.0), -20.0);
+        assert_eq!(signed_angle_delta(0.0, 180.0), -180.0);
+        assert_eq!(signed_angle_delta(180.0, 0.0), -180.0);
+    }
+}
+
+/// Resolve the authored saber and blade style for both impact audio and FX.
+fn impact_saber_definition(
+    saber_definitions: &jka_assets::saber::SaberDefinitions,
+    event: &PresentationEvent,
+    game: &ClientGameState,
+    siege_classes: &[SiegeClassVisual],
+) -> Option<(jka_assets::saber::SaberDefinition, bool)> {
+    let owner = event.state.field_i32("otherEntityNum2")?;
+    if !(0..1023).contains(&owner) {
+        return None;
+    }
+    let owner = u16::try_from(owner).ok()?;
+    let info = game
+        .entity_state(owner)
+        .and_then(|state| {
+            if state.field_i32("eType").unwrap_or(0) == ET_NPC {
+                game.npc_client_info(state).ok()
+            } else {
+                game.client_info(usize::from(owner), siege_classes)
+            }
+        })
+        .or_else(|| game.client_info(usize::from(owner), siege_classes))?;
+    let saber_num = event.state.field_i32("weapon").unwrap_or(0);
+    let saber_name = match saber_num {
+        0 => &info.saber_name,
+        1 => &info.saber2_name,
+        _ => return None,
+    };
+    let definition = saber_definitions.get(saber_name)?.clone();
+    let blade_num = event.state.field_i32("legsAnim").unwrap_or(0).max(0) as usize;
+    let second_style = definition.blade_style2_start > 0
+        && blade_num >= definition.blade_style2_start;
+    Some((definition, second_style))
+}
 
 // OpenJK `bg_public.h` / q_shared configstring layout. CS_PLAYERS evaluates to 1131 in
 // protocol 26 (CS_ICONS + MAX_ICONS). Keep these wire-visible indexes fixed.

@@ -235,6 +235,14 @@ pub enum Thumb {
     Ready { uv0: [f32; 2], uv1: [f32; 2], aspect: f32, source: f32 },
 }
 
+/// A typed slider value: the leading number, ignoring a unit or suffix the
+/// readout showed ("50%", "12°", "1.5x").
+pub(crate) fn parse_number(text: &str) -> Option<f32> {
+    let t = text.trim();
+    let end = t.find(|c: char| !(c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E'))).unwrap_or(t.len());
+    t[..end].parse::<f32>().ok().filter(|n| n.is_finite())
+}
+
 pub(crate) fn contains(b: Bounds, p: [f32; 2]) -> bool {
     super::flex::contains(b, p)
 }
@@ -479,6 +487,32 @@ impl<'a> Painter<'a> {
     }
 
     /// Console field: dark well, amber caret, cyan underline while focused.
+    /// A slider's value box while it is typed into: compact, no clear
+    /// button, the caret kept in view.
+    pub fn number_field(&mut self, b: Bounds, field: &FieldView, size: f32) {
+        let c = self.c;
+        let s = self.scale;
+        self.fill(b, c.field);
+        self.outline(b, 1.0, alpha(c.cyan, 0.75));
+        let inner = inset(b, 5.0 * s, 0.0);
+        let caret = field.caret.unwrap_or(field.text.len()).min(field.text.len());
+        let mut start = 0;
+        while start < caret && self.width(&field.text[start..caret], size) > inner[2] - 2.0 * s {
+            start += field.text[start..].chars().next().map_or(1, char::len_utf8);
+        }
+        let shown = &field.text[start..];
+        if field.all_selected && !shown.is_empty() {
+            let w = self.width(shown, size).min(inner[2]);
+            self.fill([inner[0] - 1.0 * s, b[1] + 4.0 * s, w + 2.0 * s, b[3] - 8.0 * s], alpha(c.cyan, 0.30));
+        }
+        self.text(inner, shown, size, c.bright);
+        if !field.all_selected {
+            let x = inner[0] + self.width(&field.text[start..caret], size);
+            self.fill([x, b[1] + 5.0 * s, 1.5 * s, b[3] - 10.0 * s], c.amber);
+        }
+        self.fill([b[0], b[1] + b[3] - 2.0 * s, b[2], 2.0 * s], c.cyan);
+    }
+
     pub fn field(&mut self, b: Bounds, field: &FieldView, hint: &str, invalid: bool) {
         let c = self.c;
         let s = self.scale;

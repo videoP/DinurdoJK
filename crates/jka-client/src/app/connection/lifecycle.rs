@@ -65,56 +65,9 @@ impl App {
         self.spectator_broadcast = Default::default();
         self.game_session = None;
         self.select_demo_asset_game(None); // also unmount server-scoped dl_ archives
-        self.weapon_select_until = None;
-        self.inventory_select_until = None;
-        self.force_select_until = None;
-        self.reset_world_effects();
-        self.live_without_world = false;
-        self.demo_without_world = false;
-        self.server_password_prompt = None;
-        self.connection_saved_password = None;
-        self.missing_map_prompt = None;
-        self.demo_missing_map_prompt = None;
-        self.live_missing_map_authorized = false;
-        self.live_auto_download_requested = false;
-        self.live_http_base = None;
-        self.live_download = None;
-        self.live_join_ui = None;
-        self.cancel_live_cgame_prep();
-        self.pending_live_gamestate = false;
-        self.pending_live_server_commands.clear();
-        self.live_join_timing = None;
+        self.reset_disconnected_join_state();
         self.restore_startup_game();
-        if let Some(mut net) = self.net.take() {
-            net.disconnect();
-        }
-        self.predictor.reset();
-        self.live_input = crate::net::LiveInput::default();
-        self.render_command(RenderCommand::SetOverbrightBits {
-            bits: self.video.effective_overbright_bits(false),
-            jk2_mode: false,
-        });
-        self.scoreboard = None;
-        for guess in &mut self.spectator_ping_guesses {
-            guess.reset();
-        }
-        self.scores_showing = false;
-        self.last_scores_request = None;
-        self.mark_companion_dirty();
-        self.center_print = None;
-
-        self.local_server = None;
-        self.map_collision = None;
-        self.map_mark_surfaces = None;
-        self.map_static_models = Arc::default();
-        self.map_visibility = None;
-        self.map_physics_collision = PhysicsMapMesh::default();
-        self.map_movement = None;
-        self.third_person_camera.reset();
-        self.reset_falling_death();
-        self.solo_dynamic_models = Arc::new(Vec::new());
-        self.spawns.clear();
-        self.spawn_index = 0;
+        self.reset_disconnected_session_state();
         self.map_name = "MAIN MENU".into();
         self.triangles = 0;
         self.map_distance_cull = crate::camera::DEFAULT_DISTANCE_CULL;
@@ -176,6 +129,26 @@ impl App {
         // A demo can carry a different referenced-PK3 set from the live server.
         // Do not expose the previous server's downloads during demo probing.
         jka_assets::pk3::set_server_referenced_paks(&[]);
+        self.reset_disconnected_join_state();
+        self.reset_disconnected_session_state();
+        self.triangles = 0;
+        self.map_distance_cull = crate::camera::DEFAULT_DISTANCE_CULL;
+        self.map_authored_sun = None;
+        self.map_authored_oceans.clear();
+        self.authored_oceans.clear();
+        self.authored_ocean_preview = false;
+        jka_movement::sailing_reset();
+        self.sailing_ocean_states = Default::default();
+        self.sailing_weather_states = Default::default();
+        self.forget_trace();
+        self.keys.clear();
+        self.movement_keys.clear();
+        self.mouse_buttons_down.clear();
+        self.noclip_primary_down = false;
+        self.noclip_alt_down = false;
+    }
+
+    fn reset_disconnected_join_state(&mut self) {
         self.weapon_select_until = None;
         self.inventory_select_until = None;
         self.force_select_until = None;
@@ -195,6 +168,9 @@ impl App {
         self.pending_live_gamestate = false;
         self.pending_live_server_commands.clear();
         self.live_join_timing = None;
+    }
+
+    fn reset_disconnected_session_state(&mut self) {
         if let Some(mut net) = self.net.take() {
             net.disconnect();
         }
@@ -225,20 +201,5 @@ impl App {
         self.solo_dynamic_models = Arc::new(Vec::new());
         self.spawns.clear();
         self.spawn_index = 0;
-        self.triangles = 0;
-        self.map_distance_cull = crate::camera::DEFAULT_DISTANCE_CULL;
-        self.map_authored_sun = None;
-        self.map_authored_oceans.clear();
-        self.authored_oceans.clear();
-        self.authored_ocean_preview = false;
-        jka_movement::sailing_reset();
-        self.sailing_ocean_states = Default::default();
-        self.sailing_weather_states = Default::default();
-        self.forget_trace();
-        self.keys.clear();
-        self.movement_keys.clear();
-        self.mouse_buttons_down.clear();
-        self.noclip_primary_down = false;
-        self.noclip_alt_down = false;
     }
 }

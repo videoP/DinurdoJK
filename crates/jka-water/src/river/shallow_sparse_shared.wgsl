@@ -68,13 +68,7 @@ fn prepare_surface_shared(
             let n = surface_neighbour(origin, at + vec2<i32>(x, y));
             if n.y > 1e-5 {
                 let distance = length(vec2<f32>(position - at));
-                var weight = 0.0;
-                if extrap { weight = distance; }
-                else if method != 0 {
-                    weight = 1.0 - smoothstep(0.0, f32(radius), distance);
-                    if method == 1 { weight *= 1.0 - smoothstep(0.0, presentation.smoothing.y, abs(n.x - input.x)); }
-                    else if method == 2 { weight *= smoothstep(0.0, presentation.smoothing.y, abs(n.x - input.x)); }
-                }
+                let weight = surface_neighbour_weight(distance, radius, method, extrap, n.x, input.x);
                 height += n.x * weight;
                 weight_height += weight;
                 if abs(x) <= depth_radius && abs(y) <= depth_radius {

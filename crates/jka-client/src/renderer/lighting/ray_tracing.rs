@@ -754,6 +754,36 @@ pub(in crate::renderer) fn rt_dynamic_scene_signature(
     hasher.finish()
 }
 
+// Validate the opaque static scene before allocating any acceleration structures.
+fn static_rt_capacity(world: &WorldGpu, limits: &wgpu::Limits) -> Option<(usize, u64, usize)> {
+    let geometry_count = world.rt_shadow_ranges.len();
+    let triangle_count = world
+        .rt_shadow_ranges
+        .iter()
+        .map(|range| u64::from(range.end.saturating_sub(range.start) / 3))
+        .sum::<u64>();
+    if geometry_count > limits.max_blas_geometry_count as usize {
+        println!(
+            "RT Shadows: map requires {geometry_count} opaque BLAS geometries, adapter limit is {}; leaving RT shadows inactive",
+            limits.max_blas_geometry_count
+        );
+        return None;
+    }
+    if triangle_count > u64::from(limits.max_blas_primitive_count) {
+        println!(
+            "RT Shadows: map requires {triangle_count} opaque BLAS triangles, adapter limit is {}; leaving RT shadows inactive",
+            limits.max_blas_primitive_count
+        );
+        return None;
+    }
+    let max_tlas_instances = limits.max_tlas_instance_count as usize;
+    if max_tlas_instances == 0 {
+        println!("RT Shadows: adapter reports max_tlas_instance_count=0; leaving RT shadows inactive");
+        return None;
+    }
+    Some((geometry_count, triangle_count, max_tlas_instances))
+}
+
 impl Renderer {
     /// Build the static BSP BLAS/TLAS and the matching ray-query BSP shader.
     /// Opaque geometry stays on the fast auto-commit path. Authored mask stages
@@ -776,32 +806,12 @@ impl Renderer {
             return false;
         }
 
-        let geometry_count = world.rt_shadow_ranges.len();
-        let triangle_count = world
-            .rt_shadow_ranges
-            .iter()
-            .map(|range| u64::from(range.end.saturating_sub(range.start) / 3))
-            .sum::<u64>();
         let limits = self.device.limits();
-        if geometry_count > limits.max_blas_geometry_count as usize {
-            println!(
-                "RT Shadows: map requires {geometry_count} opaque BLAS geometries, adapter limit is {}; leaving RT shadows inactive",
-                limits.max_blas_geometry_count
-            );
+        let Some((geometry_count, triangle_count, max_tlas_instances)) =
+            static_rt_capacity(world, &limits)
+        else {
             return false;
-        }
-        if triangle_count > u64::from(limits.max_blas_primitive_count) {
-            println!(
-                "RT Shadows: map requires {triangle_count} opaque BLAS triangles, adapter limit is {}; leaving RT shadows inactive",
-                limits.max_blas_primitive_count
-            );
-            return false;
-        }
-        let max_tlas_instances = limits.max_tlas_instance_count as usize;
-        if max_tlas_instances == 0 {
-            println!("RT Shadows: adapter reports max_tlas_instance_count=0; leaving RT shadows inactive");
-            return false;
-        }
+        };
 
         let geometry_sizes = world
             .rt_shadow_ranges
@@ -2232,81 +2242,104 @@ pub(in crate::renderer) fn create_rt_receiver_bind_group(
         alpha_textures: alpha_texture_buffer,
         alpha_texels: alpha_texel_buffer,
     } = scene;
+    let [shadow_depth, shadow_sampling, shadow_params, fog,
+        weather_height, weather_surface, weather_sampling, sky] = shadow_receiver_entries(
+        shadow_array_view, shadow_sampler, sky_array_view, receiver_buffer,
+        fog_control_buffer, weather_height_view, weather_sampler, weather_surface_buffer,
+    );
     let entries = [
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(shadow_array_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(shadow_sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: receiver_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: fog_control_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: wgpu::BindingResource::TextureView(weather_height_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: weather_surface_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 6,
-                resource: wgpu::BindingResource::Sampler(weather_sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 7,
-                resource: wgpu::BindingResource::TextureView(sky_array_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 8,
-                resource: tlas.as_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 9,
-                resource: alpha_vertex_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 10,
-                resource: alpha_index_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 11,
-                resource: alpha_geometry_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 12,
-                resource: alpha_material_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 13,
-                resource: alpha_texture_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 14,
-                resource: alpha_texel_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 15,
-                resource: receiver.flags_uniform.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 17,
-                resource: wgpu::BindingResource::TextureView(&receiver.local.published),
-            },
+        shadow_depth, shadow_sampling, shadow_params, fog,
+        weather_height, weather_surface, weather_sampling, sky,
+        wgpu::BindGroupEntry {
+            binding: 8,
+            resource: tlas.as_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 9,
+            resource: alpha_vertex_buffer.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 10,
+            resource: alpha_index_buffer.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 11,
+            resource: alpha_geometry_buffer.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 12,
+            resource: alpha_material_buffer.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 13,
+            resource: alpha_texture_buffer.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 14,
+            resource: alpha_texel_buffer.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 15,
+            resource: receiver.flags_uniform.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 17,
+            resource: wgpu::BindingResource::TextureView(&receiver.local.published),
+        },
     ];
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("JKA hardware ray-traced lighting/weather receiver bind group"),
         layout,
         entries: &entries,
     })
+}
+
+// The raster and RT receivers share only bindings 0..=7. RT adds its own
+// acceleration structure, candidate buffers and cache bindings after this prefix.
+fn shadow_receiver_entries<'a>(
+    shadow_array_view: &'a wgpu::TextureView,
+    shadow_sampler: &'a wgpu::Sampler,
+    sky_array_view: &'a wgpu::TextureView,
+    receiver_buffer: &'a wgpu::Buffer,
+    fog_control_buffer: &'a wgpu::Buffer,
+    weather_height_view: &'a wgpu::TextureView,
+    weather_sampler: &'a wgpu::Sampler,
+    weather_surface_buffer: &'a wgpu::Buffer,
+) -> [wgpu::BindGroupEntry<'a>; 8] {
+    [
+        wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(shadow_array_view),
+        },
+        wgpu::BindGroupEntry {
+            binding: 1,
+            resource: wgpu::BindingResource::Sampler(shadow_sampler),
+        },
+        wgpu::BindGroupEntry {
+            binding: 2,
+            resource: receiver_buffer.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 3,
+            resource: fog_control_buffer.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 4,
+            resource: wgpu::BindingResource::TextureView(weather_height_view),
+        },
+        wgpu::BindGroupEntry {
+            binding: 5,
+            resource: weather_surface_buffer.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 6,
+            resource: wgpu::BindingResource::Sampler(weather_sampler),
+        },
+        wgpu::BindGroupEntry {
+            binding: 7,
+            resource: wgpu::BindingResource::TextureView(sky_array_view),
+        },
+    ]
 }
 
 pub(in crate::renderer) fn create_shadow_receiver_bind_group(
@@ -2324,40 +2357,10 @@ pub(in crate::renderer) fn create_shadow_receiver_bind_group(
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("JKA cascaded sun/weather receiver bind group"),
         layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(shadow_array_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(shadow_sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: receiver_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: fog_control_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: wgpu::BindingResource::TextureView(weather_height_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: weather_surface_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 6,
-                resource: wgpu::BindingResource::Sampler(weather_sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 7,
-                resource: wgpu::BindingResource::TextureView(sky_array_view),
-            },
-        ],
+        entries: &shadow_receiver_entries(
+            shadow_array_view, shadow_sampler, sky_array_view, receiver_buffer,
+            fog_control_buffer, weather_height_view, weather_sampler, weather_surface_buffer,
+        ),
     })
 }
 

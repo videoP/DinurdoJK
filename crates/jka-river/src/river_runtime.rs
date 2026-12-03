@@ -338,6 +338,7 @@ use jka_water::river::capture::{Camera, Channel, Settings};
 use jka_water::river::control::{Controls, Frame, Grid};
 use jka_water::river::grid_mesh::GridMesh;
 use jka_water::river::{Presentation, Transport, CENTIMETRES_PER_MAP_UNIT};
+pub use jka_water::river::Hydraulics;
 
 /// Authored inlet control, independent of whether the inlet has a flow limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -347,9 +348,42 @@ pub enum SourceMode {
     Discharge,
 }
 
+/// Identity of one independent hydraulic patch. Material dispatch is separate
+/// from the solver; non-water kinds currently use the hydraulic preview draw.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FluidKind {
+    #[default]
+    Water,
+    Slime,
+    Lava,
+}
+
+impl FluidKind {
+    pub const ALL: [Self; 3] = [Self::Water, Self::Slime, Self::Lava];
+    pub const fn index(self) -> usize {
+        match self { Self::Water => 0, Self::Slime => 1, Self::Lava => 2 }
+    }
+    pub const fn label(self) -> &'static str {
+        match self { Self::Water => "Water", Self::Slime => "Slime", Self::Lava => "Lava" }
+    }
+    pub const fn command(self) -> &'static str {
+        match self { Self::Water => "spawnriver", Self::Slime => "spawnslime", Self::Lava => "spawnlava" }
+    }
+    pub const fn hydraulics(self) -> Hydraulics {
+        match self {
+            Self::Water => Hydraulics::WATER,
+            // Experimental gameplay-visual presets, not SI viscosities.
+            Self::Slime => Hydraulics { friction: 0.02, velocity_dissipation: 0.9995 },
+            Self::Lava => Hydraulics { friction: 0.08, velocity_dissipation: 0.998 },
+        }
+    }
+}
+
 /// One test source, in JKA map units (Z up).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LocalSource {
+    pub kind: FluidKind,
+    pub hydraulics: Hydraulics,
     /// Where the water comes in (e.g. the crosshair hit point).
     pub center: [f32; 3],
     /// Half the side of the square simulated patch around `center`.
@@ -433,6 +467,9 @@ pub fn sim_rate_substeps(native: u32) -> u32 {
 
 impl LocalSource {
     pub fn validate(self) -> Result<(), String> {
+        if !self.hydraulics.is_valid() {
+            return Err("fluid friction and velocity retention must be finite and between 0 and 1".into());
+        }
         let finite = self
             .center
             .iter()
@@ -570,8 +607,19 @@ impl LiveRiver {
         !self.promotion_replaces || self.promotion_active
     }
 
+    /// Fixed at spawn; promoted/authored rivers are always water.
+    pub fn kind(&self) -> FluidKind {
+        self.source.kind
+    }
+
+    /// Water-only presentation (foam, whitewater, Ninja river inputs,
+    /// underwater optics, audio) applies to water patches only.
+    pub fn is_water(&self) -> bool {
+        self.source.kind == FluidKind::Water
+    }
+
     pub fn audio_enabled(&self) -> bool {
-        !crate::river_promotion::is_promoted(self.id) || self.promotion_active
+        self.is_water() && (!crate::river_promotion::is_promoted(self.id) || self.promotion_active)
     }
 
     /// Replace this river's developer drains (at most river_tiles::MAX_DRAINS).
@@ -948,6 +996,7 @@ impl LiveRiver {
         // real time (times `rate`).
         let controls = Controls {
             speed: 1.0,
+            hydraulics: source.hydraulics,
             ..Controls::default()
         };
         let frame = Frame::new(grid, controls, 1.0 / 60.0)?;
@@ -1269,6 +1318,8 @@ impl LiveRiver {
                 | wgpu::BufferUsages::COPY_SRC,
         });
         let source = LocalSource {
+            kind: FluidKind::Water,
+            hydraulics: Hydraulics::WATER,
             center,
             radius: size[0].max(size[1]) * 0.5,
             water_level: high,
@@ -1380,7 +1431,7 @@ impl LiveRiver {
             world_size: dims.map(|n| n as f32 * dx_cm),
             cell_size: [dx_cm; 2],
         };
-        let controls = Controls { speed: 1.0, ..Controls::default() };
+        let controls = Controls { speed: 1.0, hydraulics: source.hydraulics, ..Controls::default() };
         let frame = Frame::new(lattice_grid, controls, 1.0 / 60.0)?;
         // The native Rebuild source-box conversion, local to the lattice corner.
         let top_cm = f64::from(zmax.max(source.water_level)) * cm + 8.0 * cm;
@@ -1662,21 +1713,18 @@ impl LiveRiver {
         self.encode_frame_with_ninja(device, encoder, engine_delta, world_time, water, solve_timestamp, None)
     }
 
-    /// Same native frame, with the authoritative presentation clock and the
-    /// existing render snapshot's actor samples when FNL is active.
-    pub fn encode_frame_with_ninja(
+    /// Maintain input validity, live render controls and diagnostic state even
+    /// while hydraulics are paused. No solver dispatch occurs in this phase.
+    fn refresh_frame_inputs(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
-        engine_delta: f32,
-        world_time: f64,
-        water: Option<&crate::river_surface::RiverSurface>,
-        solve_timestamp: &mut dyn FnMut(&mut wgpu::CommandEncoder, bool),
         ninja_source: Option<crate::river_ninja::FrameSource<'_>>,
-    ) -> Result<(), String> {
+    ) -> (bool, u8) {
         // Before the zero-delta return, release disabled/invalidated FNL inputs.
         // Never clear the hydraulic solver or its Unreal presentation here.
-        let ninja_requested = crate::river_ninja::actor_capture_requested();
+        // The FNL river field presents water only; lava/slime use their own material.
+        let ninja_requested = crate::river_ninja::actor_capture_requested() && self.is_water();
         if !ninja_requested {
             if self.ninja_inputs.is_some() || self.ninja_failed {
                 self.ninja_inputs = None;
@@ -1724,6 +1772,23 @@ impl LiveRiver {
             eprintln!("[RIVER SOLVE] STABLE: {}x solve speed -> 1x real-time flow; solver stays active", self.source.rate);
         }
         if diag == 0 { self.debug.active = false; }
+        (ninja_requested, diag)
+    }
+
+    /// Same native frame, with the authoritative presentation clock and the
+    /// existing render snapshot's actor samples when FNL is active.
+    pub fn encode_frame_with_ninja(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        engine_delta: f32,
+        world_time: f64,
+        water: Option<&crate::river_surface::RiverSurface>,
+        solve_timestamp: &mut dyn FnMut(&mut wgpu::CommandEncoder, bool),
+        ninja_source: Option<crate::river_ninja::FrameSource<'_>>,
+    ) -> Result<(), String> {
+        let (ninja_requested, diag) = self.refresh_frame_inputs(device, encoder, ninja_source);
+        let is_water = self.is_water();
         let start = (diag >= 2).then(Instant::now);
         if !(engine_delta > 0.0) || !engine_delta.is_finite() {
             if diag > 0 { self.debug.record(0, 0.0, 0.0); }
@@ -1896,8 +1961,9 @@ impl LiveRiver {
             Solver::Sparse(_) => 0,
         };
         // While Fluid Ninja presents this river (mode 1) the native foam is not
-        // drawn, so it is not simulated either.
-        if self.body_ninja.is_none() {
+        // drawn, so it is not simulated either. Thick fluids never draw foam;
+        // their field exists only to complete the shared body bind group.
+        if self.body_ninja.is_none() && is_water {
             foam.encode_frame(device, encoder, state_index, frame)?;
         }
         // Phase 2: prepare the native solid/dry mask in command order. FNL
@@ -1968,7 +2034,7 @@ impl LiveRiver {
         }
         // Whitewater (SW_River_Secondary_Emitter) over the foam stage's reader
         // fields, on the real frame clock (particles are presentation).
-        if !whitewater() {
+        if !whitewater() || !is_water {
             self.spray = None;
             self.spray_group = None;
         } else if let Some(view) = self.spray_view {
@@ -2084,7 +2150,7 @@ impl LiveRiver {
     }
 
     pub fn uses_ninja_underwater(&self) -> bool {
-        self.underwater_optics.get() >= crate::river_settings::FLUID_NINJA_UNDERWATER
+        self.is_water() && self.underwater_optics.get() >= crate::river_settings::FLUID_NINJA_UNDERWATER
     }
 
     /// This frame's camera for the whitewater ViewRecycler (None: not run).
@@ -2134,6 +2200,17 @@ impl LiveRiver {
         if crate::river_promotion::is_promoted(self.id) { return Err("authored river boundaries are map-owned".into()); }
         let source = controls.apply(self.source)?;
         if source == self.source { return Ok(()); }
+        // A resistance-only change is a CPU-side parameter edit. It needs no
+        // inlet update, GPU upload, recapture, or reset. An in-flight sliced
+        // frame retains its immutable Frame; the next begin uploads the edit.
+        let inlet_unchanged = source.mode == self.source.mode
+            && source.discharge_cfs == self.source.discharge_cfs
+            && source.rate == self.source.rate;
+        if inlet_unchanged {
+            self.controls.hydraulics = source.hydraulics;
+            self.source = source;
+            return Ok(());
+        }
         let cm = f64::from(CENTIMETRES_PER_MAP_UNIT);
         let frame = Frame::new(self.grid, self.controls, 1.0 / 60.0)?;
         let mut rise_limit = 0.0;
@@ -2175,6 +2252,7 @@ impl LiveRiver {
                 }
             }
         }
+        self.controls.hydraulics = source.hydraulics;
         self.source = source;
         self.settled = false;
         let Solver::Dense(simulation) = &self.solver else {

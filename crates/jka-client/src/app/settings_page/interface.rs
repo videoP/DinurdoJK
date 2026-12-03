@@ -9,12 +9,19 @@ use crate::app::egui_menu::SetupSection;
 use crate::app::{App, OverlayMode};
 use crate::chat_llm::{self as cl, engine, ModelState};
 use crate::chat_translation::{lang, Codepage, Mode, ProviderKind};
+use crate::ui::color_picker;
 use crate::ui::kit::Tone;
 use crate::ui::{movement_components as components, HudElementId};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::app) enum InterfaceId {
     Palette,
+    PaletteOpen,
+    PaletteColor(crate::palette::Token),
+    PaletteGroup,
+    PaletteSave,
+    PaletteLoad,
+    PaletteReload,
     EditHud,
     Component(HudElementId),
     XonoticCenter,
@@ -22,8 +29,6 @@ pub(in crate::app) enum InterfaceId {
     HelperDirections,
     HelperOffset,
     HelperColor,
-    /// Red, green or blue of `ColorTarget`.
-    Channel(ColorTarget, u8),
     SpeedometerBit(u8),
     Crosshair,
     CrosshairColor,
@@ -44,12 +49,6 @@ pub(in crate::app) enum InterfaceId {
     Prompt(PromptKind),
     PromptApply(PromptKind),
     PromptDefault(PromptKind),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(in crate::app) enum ColorTarget {
-    Crosshair,
-    Helper,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -83,7 +82,7 @@ impl From<InterfaceId> for Id {
     }
 }
 
-/// Neon-friendly swatches for colour rows; the RGB sliders cover the rest.
+/// Neon-friendly presets under the colour picker.
 const SWATCHES: [[u8; 3]; 8] = [
     [255, 255, 255], [255, 64, 64], [64, 255, 96], [64, 220, 255],
     [255, 230, 64], [255, 80, 220], [255, 160, 40], [0, 0, 0],
@@ -120,6 +119,10 @@ impl App {
                 self.hud_rows(rows);
                 ("HUD & appearance", "HUD style and layout, crosshair and targeting.")
             }
+            Some(SetupSection::InterfacePalette) => {
+                self.palette_rows(rows);
+                ("Colour palette", "Edit the active colours, restore a preset, or save and load your own palettes.")
+            }
             Some(SetupSection::InterfaceMovement) => {
                 self.movement_hud_rows(rows);
                 ("Movement HUD", "Strafehelper, movement readouts and jump metrics. Move enabled components with Edit HUD.")
@@ -136,28 +139,23 @@ impl App {
         (title.to_owned(), summary.to_owned())
     }
 
-    fn color_rows(&self, rows: &mut Rows, target: ColorTarget, label: &str, help: &str, cvar: &str, rgba: [u8; 4]) {
-        let id = match target {
-            ColorTarget::Crosshair => InterfaceId::CrosshairColor,
-            ColorTarget::Helper => InterfaceId::HelperColor,
-        };
-        rows.swatches(id, label, help, cvar, &SWATCHES, [rgba[0], rgba[1], rgba[2]]);
-        rows.set_default(None);
-        for (channel, name) in ["Red", "Green", "Blue"].iter().enumerate() {
-            rows.slider(InterfaceId::Channel(target, channel as u8), name, "One channel of the colour above, 0 to 255.",
-                "", f32::from(rgba[channel]), 0.0, 255.0, 1.0);
-        }
+    /// A byte RGBA cvar's colour row; alpha is kept as stored.
+    fn color_row(&self, rows: &mut Rows, id: InterfaceId, label: &str, help: &str, cvar: &str, rgba: [u8; 4]) {
+        let presets = SWATCHES.map(color_picker::from_bytes);
+        rows.color(id, label, help, cvar, color_picker::from_bytes([rgba[0], rgba[1], rgba[2]]), &presets);
+        let default = crate::console::find(cvar).and_then(|entry| {
+            let bytes: Vec<u8> = entry.default.split_whitespace().filter_map(|v| v.parse::<f32>().ok())
+                .map(|v| v.round().clamp(0.0, 255.0) as u8).collect();
+            (bytes.len() >= 3).then(|| color_picker::from_bytes([bytes[0], bytes[1], bytes[2]]))
+        });
+        rows.set_default(default.map(Value::Color));
     }
 
     fn hud_rows(&self, rows: &mut Rows) {
         rows.section("Palette");
-        let active = crate::palette::active();
-        let schemes: Vec<&str> = crate::palette::Scheme::ALL.iter().map(|scheme| scheme.label()).collect();
-        let selected = crate::palette::Scheme::ALL.iter().position(|scheme| *scheme == active).unwrap_or(0);
-        rows.choice(InterfaceId::Palette, "Colour palette",
-            "Colours of the menus, scoreboard, kill feed, chat and console. Classic is the original blue slate; Celadon is warm stone with green and rose.",
-            "ui_palette", &schemes, selected);
-        rows.note(active.description(), Tone::Faint);
+        rows.action(InterfaceId::PaletteOpen, "Edit colour palette",
+            "Open the complete colour selector for menus, HUD, console and Render Studio.",
+            "Edit palette", false, true);
 
         rows.section("HUD");
         rows.cvar_choice("HUD style",
@@ -194,7 +192,7 @@ impl App {
             "Crosshair opacity and strength. 100% is as authored; below fades it, above draws faint stock images stronger.",
             "cg_crosshairStrength", ch.strength, 0.0, crate::ui::CROSSHAIR_STRENGTH_MAX, 0.01);
         rows.display_last(&percent(ch.strength));
-        self.color_rows(rows, ColorTarget::Crosshair, "Color",
+        self.color_row(rows, InterfaceId::CrosshairColor, "Color",
             "Crosshair colour. Stored as R G B A, 0 to 255.", "cg_crosshairColor", ch.color);
         let line = ch.is_line_shape();
         rows.cvar_choice("Dynamic crosshair",
@@ -268,6 +266,52 @@ impl App {
         rows.set_default(Some(Value::Index(0)));
     }
 
+    fn palette_rows(&self, rows: &mut Rows) {
+        use crate::palette::{self, Group, Scheme, Token};
+        rows.section("Presets");
+        let scheme = palette::active();
+        let custom = palette::is_custom();
+        let schemes = Scheme::ALL.map(Scheme::label);
+        rows.choice(InterfaceId::Palette, "Colour palette",
+            "Select a built-in palette. This restores all of its original colours; save your custom palette first if you want to keep it.",
+            "ui_palette", &schemes, if custom { usize::MAX } else { scheme.index() as usize });
+        let state = if custom { format!("Custom · based on {}", scheme.label()) }
+            else { format!("{} · {}", scheme.label(), scheme.description()) };
+        rows.note(&state, Tone::Faint);
+        rows.section("Custom palettes");
+        rows.text(InterfaceId::PaletteSave, "Save custom palette",
+            "Save the current colours under a name. Using the same name replaces that saved palette.",
+            "", "", "Palette name", Some("Save / replace"), false);
+        let names = self.palette_library.names();
+        let mut options = vec!["Choose a saved palette…"];
+        options.extend(names);
+        rows.dropdown(InterfaceId::PaletteLoad, "Load custom palette",
+            "Restore the saved base preset and all of its custom colours immediately.", "", &options, 0);
+        rows.action(InterfaceId::PaletteReload, "Reload palette library",
+            "Read ui-palettes.json again after editing or copying it on disk.", "Reload", false, true);
+        if let Some((message, error)) = self.palette_library.status() {
+            rows.note(message, if error { Tone::Warning } else { Tone::Faint });
+        }
+        rows.note("Colours update live. Click a swatch for the RGB picker; Reset restores that colour from the base preset. Original opacity is preserved. Recovery: /ui_palette 0 restores Classic.", Tone::Faint);
+        rows.dropdown(InterfaceId::PaletteGroup, "Colour group",
+            "Show all active colours or focus on one part of the interface.", "",
+            &["All colours", "Menus", "Console & native setup", "HUD & overlays", "Render Studio"],
+            self.settings_page.palette_group);
+        let groups = [(Group::Menu, "Menus"), (Group::Console, "Console & native setup"),
+            (Group::Hud, "HUD, scoreboard & kill feed"), (Group::Studio, "Render Studio")];
+        for (index, (group, title)) in groups.into_iter().enumerate() {
+            if self.settings_page.palette_group != 0 && self.settings_page.palette_group != index + 1 { continue; }
+            rows.section(title);
+            for &token in Token::ALL.iter().filter(|token| token.group() == group) {
+                let presets = Scheme::ALL.map(|s| color_picker::from_bytes(token.preset_rgb(s)));
+                rows.color(InterfaceId::PaletteColor(token), token.label(),
+                    "Edit this individual UI colour. The two swatches in the picker are Classic and Celadon.",
+                    "", color_picker::from_bytes(token.current_rgb()), &presets);
+                rows.set_default(Some(Value::Color(color_picker::from_bytes(token.preset_rgb(scheme)))));
+            }
+        }
+    }
+
     fn movement_hud_rows(&self, rows: &mut Rows) {
         let helper = &self.strafe_helper;
         rows.section("Movement components");
@@ -318,7 +362,7 @@ impl App {
                 "cg_strafeHelperCutoff", helper.cutoff, 0.0, 480.0, 1.0);
             rows.cvar_slider("Inactive alpha", "Opacity of guides you are not using, 0 to 255.",
                 "cg_strafeHelperInactiveAlpha", f32::from(helper.inactive_alpha), 0.0, 255.0, 1.0);
-            self.color_rows(rows, ColorTarget::Helper, "Active color", "Colour of the guide you are on.",
+            self.color_row(rows, InterfaceId::HelperColor, "Active color", "Colour of the guide you are on.",
                 "cg_strafeHelperActiveColor", helper.active_color);
         }
         if style != 0 {
@@ -703,6 +747,32 @@ impl App {
                     set(self, "ui_palette", scheme.index().to_string());
                 }
             }
+            (PaletteOpen, Value::Press) => {
+                crate::app::egui_menu::select_setup_section(&self.egui_ctx, SetupSection::InterfacePalette);
+                self.egui_repaint_requested = true;
+                self.publish_ui();
+            }
+            (PaletteGroup, Value::Index(k)) if k <= 4 => {
+                self.settings_page.palette_group = k;
+                self.settings_page.scroll = 0.0;
+                self.settings_page.open = None;
+                self.settings_page.picker = None;
+                self.settings_page.detail = None;
+            }
+            (PaletteColor(token), Value::Color(rgb)) => {
+                let rgb = color_picker::to_bytes(rgb);
+                if token.current_rgb() != rgb {
+                    token.set_rgb(rgb);
+                    self.refresh_ui_palette();
+                }
+            }
+            (PaletteLoad, Value::Index(k)) if k > 0 => {
+                if let Some(profile) = self.palette_library.select(k - 1) {
+                    profile.apply();
+                    self.refresh_ui_palette();
+                }
+            }
+            (PaletteReload, Value::Press) => self.palette_library.reload(),
             (EditHud, Value::Press) if !self.front_end => {
                 self.hud_edit_selected = None;
                 self.hud_edit_drag_origin = None;
@@ -734,22 +804,14 @@ impl App {
                 }
             }
             (HelperOffset, Value::Number(n)) => set(self, "cg_strafeHelperOffset", format!("{}", n.round())),
-            (CrosshairColor | HelperColor, Value::Index(k)) => {
-                let Some(rgb) = SWATCHES.get(k) else { return };
+            (CrosshairColor | HelperColor, Value::Color(rgb)) => {
+                let rgb = color_picker::to_bytes(rgb);
                 let (cvar, alpha) = if id == CrosshairColor {
                     ("cg_crosshairColor", self.crosshair.color[3])
                 } else {
                     ("cg_strafeHelperActiveColor", self.strafe_helper.active_color[3])
                 };
                 set(self, cvar, format!("{} {} {} {}", rgb[0], rgb[1], rgb[2], alpha));
-            }
-            (Channel(target, channel), Value::Number(n)) => {
-                let (cvar, mut rgba) = match target {
-                    ColorTarget::Crosshair => ("cg_crosshairColor", self.crosshair.color),
-                    ColorTarget::Helper => ("cg_strafeHelperActiveColor", self.strafe_helper.active_color),
-                };
-                rgba[usize::from(channel).min(2)] = n.round().clamp(0.0, 255.0) as u8;
-                set(self, cvar, format!("{} {} {} {}", rgba[0], rgba[1], rgba[2], rgba[3]));
             }
             (SpeedometerBit(bit), Value::Bool(_)) => {
                 // 256/512 and 4096/8192 are radio pairs: one clears its partner.
@@ -833,6 +895,7 @@ impl App {
 
     pub(super) fn apply_interface_text(&mut self, id: InterfaceId, text: String) {
         match id {
+            InterfaceId::PaletteSave => self.palette_library.save(&text, crate::palette::Profile::snapshot()),
             InterfaceId::TranslateUrl => {
                 if text != self.chat_translation.settings.libre_url {
                     if let Err(error) = self.set_console_cvar("cg_chatTranslateUrl", &text) {
@@ -850,6 +913,19 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// One live refresh path for presets, individual colours and saved profiles.
+    pub(in crate::app) fn refresh_ui_palette(&mut self) {
+        crate::app::egui_theme::apply(&self.egui_ctx);
+        if let Some(companion) = self.companion.as_mut() {
+            crate::app::egui_theme::apply(&companion.egui_ctx);
+            companion.repaint_requested = true;
+        }
+        self.egui_repaint_requested = true;
+        self.mark_config_dirty();
+        self.publish_ui();
+        self.publish_transient_ui();
     }
 
     /// Test hook: build the chat filter rows and press their visible

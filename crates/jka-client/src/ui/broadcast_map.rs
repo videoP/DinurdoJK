@@ -310,7 +310,8 @@ fn clip_polygon(points: &[Vec2; 3], low: Vec2, high: Vec2, out: &mut Vec<Vec2>) 
     }
 }
 
-fn clip_line(a: Vec2, b: Vec2, low: Vec2, high: Vec2) -> Option<(Vec2, Vec2)> {
+/// Clip a screen-space segment to an axis-aligned panel. Callers own finite-input policy.
+pub(super) fn clip_line(a: Vec2, b: Vec2, low: Vec2, high: Vec2) -> Option<(Vec2, Vec2)> {
     let d = b - a;
     let (mut begin, mut end) = (0.0_f32, 1.0_f32);
     for axis in 0..2 {
@@ -359,6 +360,18 @@ mod tests {
         let tri = |z: f32| [Vec3::new(0.0, 0.0, z), Vec3::new(1000.0, 0.0, z), Vec3::new(0.0, 1000.0, z)];
         BroadcastMinimap::new(vec![tri(100.0), tri(0.0)], vec![[Vec3::new(0.0, 0.0, 0.0), Vec3::new(1000.0, 0.0, 0.0)]],
             Vec3::new(0.0, 0.0, 0.0), Vec3::new(1000.0, 1000.0, 100.0))
+    }
+
+    #[test]
+    fn segment_clipping_keeps_direction_and_rejects_parallel_outside() {
+        let low = Vec2::ZERO;
+        let high = Vec2::splat(10.0);
+        let a = Vec2::new(15.0, 5.0);
+        let b = Vec2::new(-5.0, 5.0);
+        assert_eq!(clip_line(a, b, low, high), Some((Vec2::new(10.0, 5.0), Vec2::new(0.0, 5.0))));
+        assert_eq!(clip_line(Vec2::new(2.0, -1.0), Vec2::new(8.0, -1.0), low, high), None);
+        let point = Vec2::new(10.0, 5.0);
+        assert_eq!(clip_line(point, point, low, high), Some((point, point)));
     }
 
     #[test]

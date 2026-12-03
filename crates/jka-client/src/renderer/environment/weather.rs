@@ -180,24 +180,31 @@ impl Renderer {
         self.rebuild_world_froxel_bind_group();
     }
 
+    pub(in crate::renderer) fn world_froxel_bind_group_for(&self, world: &crate::renderer::WorldGpu) -> wgpu::BindGroup {
+        create_world_froxel_bind_group(
+            &self.device,
+            &self.weather.fog.resources.layout,
+            &self.weather.fog.resources.uniform_buffer,
+            &self.weather.fog.resources.buffer,
+            &self.shadow_resources._array_view,
+            &self.shadow_resources.sky_array_view,
+            &world.light_buffer,
+            &world._cluster_buffer,
+            &self.lighting_settings_buffer,
+            &world.local_shadows.cube_view,
+            &world.local_shadows.sampler,
+            self.weather.rain.collision_view(),
+            &self.weather.rain.gpu.wind_noise_view,
+            &self.weather.rain.gpu.wind_noise_sampler,
+        )
+    }
+
     pub(in crate::renderer) fn rebuild_world_froxel_bind_group(&mut self) {
-        if let Some(world) = self.world.as_mut() {
-            world.froxel_bind_group = Some(create_world_froxel_bind_group(
-                &self.device,
-                &self.weather.fog.resources.layout,
-                &self.weather.fog.resources.uniform_buffer,
-                &self.weather.fog.resources.buffer,
-                &self.shadow_resources._array_view,
-                &self.shadow_resources.sky_array_view,
-                &world.light_buffer,
-                &world._cluster_buffer,
-                &self.lighting_settings_buffer,
-                &world.local_shadows.cube_view,
-                &world.local_shadows.sampler,
-                self.weather.rain.collision_view(),
-                &self.weather.rain.gpu.wind_noise_view,
-                &self.weather.rain.gpu.wind_noise_sampler,
-            ));
+        if let Some(world) = self.world.as_ref() {
+            let group = self.world_froxel_bind_group_for(world);
+            if let Some(world) = self.world.as_mut() {
+                world.froxel_bind_group = Some(group);
+            }
         }
     }
 

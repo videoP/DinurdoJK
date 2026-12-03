@@ -93,13 +93,7 @@ impl App {
             revealed: true,
             live_scene_blend: self.frontend_scene_handoff(now),
         };
-        if self.neon_menu.sent.as_ref() != Some(&frame) {
-            self.render_command(RenderCommand::SetNeonMenu(Some(frame.clone())));
-            self.neon_menu.sent = Some(frame.clone());
-        }
-        if frame.live_scene_blend > 0.0 && frame.live_scene_blend < 1.0 {
-            ui.ctx().request_repaint();
-        }
+        self.publish_neon_menu_frame(ui, frame);
         if let Some((pending_page, index, since)) = self.neon_menu.submenu_pending {
             if pending_page == page_kind && now.duration_since(since) >= ACTIVATE_DELAY {
                 self.neon_menu.submenu_pending = None;
