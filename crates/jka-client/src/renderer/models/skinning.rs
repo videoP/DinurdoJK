@@ -1,10 +1,10 @@
 //! Models skinning.
 use crate::renderer::{
-    classic_vertex_illumination, ghoul2_specular_light, ghoul2_specular_viewer, scene,
+    scene,
     storage_buffer_entry, Arc, DynamicModelAlphaMode, DynamicModelRenderer, DynamicModelSurface,
-    DynamicModelVertex, DynamicPreparedDraw, EntityAmbientLightingMode, EntityLightMemo, Entry, Ghoul2GpuDrawUniform, Ghoul2RtComputeBatch,
+    DynamicModelVertex, DynamicPreparedDraw, EntityAmbientLightingMode, EntityLightMemo, Entry, Ghoul2RtComputeBatch,
     Ghoul2RtComputeMesh, Ghoul2RtInputVertex, Ghoul2RtSkinningResources, HashMap, PipelineJobKey,
-    PipelineJobManager, RayTracedSkinnedMeshKey, RayTracedSkinnedPrepared, Vec3,
+    PipelineJobManager, RayTracedSkinnedMeshKey, RayTracedSkinnedPrepared,
     DYNAMIC_MODEL_VERTEX_WORDS,
 };
 use bytemuck::Zeroable;
@@ -13,6 +13,53 @@ use wgpu::util::DeviceExt;
 #[cfg(test)]
 #[path = "state_tests.rs"]
 mod state_tests;
+
+/// Publish raster-visible ranges and independent RT casters after geometry packing.
+/// The indices remain local to each surface, and only opaque/masked stages cast.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn record_rt_surface_ranges(
+    draws: &mut Vec<DynamicPreparedDraw>,
+    rt_casters: &mut Vec<RayTracedSkinnedPrepared>,
+    surface: &DynamicModelSurface,
+    texture_key: Option<Arc<str>>,
+    base_vertex: u32,
+    first_index: u32,
+    vertex_count: usize,
+    index_count: usize,
+) {
+    if surface.raster_visible {
+        draws.push(DynamicPreparedDraw {
+            entity_num: surface.entity_num, portal_only: surface.portal_only,
+            first_index,
+            index_count: u32::try_from(index_count).unwrap_or(u32::MAX),
+            base_vertex: i32::try_from(base_vertex).unwrap_or(i32::MAX),
+            texture_key,
+            alpha_mode: surface.alpha_mode,
+            wireframe_class: surface.wireframe_class,
+            authored_glow: surface.authored_glow,
+        });
+    }
+    if matches!(
+        surface.alpha_mode,
+        DynamicModelAlphaMode::Opaque | DynamicModelAlphaMode::Mask
+    ) {
+        if let Some(mesh_key) = surface.rt_skinned_key.as_ref() {
+            rt_casters.push(RayTracedSkinnedPrepared {
+                key: RayTracedSkinnedMeshKey {
+                    entity_num: surface.entity_num,
+                    mesh_key: Arc::clone(mesh_key),
+                    non_opaque: surface.alpha_mode == DynamicModelAlphaMode::Mask,
+                },
+                first_vertex: base_vertex,
+                vertex_count: u32::try_from(vertex_count).unwrap_or(u32::MAX),
+                first_index,
+                index_count: u32::try_from(index_count).unwrap_or(u32::MAX),
+                alpha_texture: surface.texture.clone(),
+            });
+        }
+    }
+}
 
 impl DynamicModelRenderer {
     pub(in crate::renderer) fn ensure_rt_skinning_resources(
@@ -166,24 +213,7 @@ impl DynamicModelRenderer {
             });
         }
         if vertex_changed {
-            rt.global_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("JKA Ghoul2 RT compute global bind group"),
-                layout: &rt.global_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.skin_bone_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: self.skin_draw_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: rt.vertex_buffer.as_entire_binding(),
-                    },
-                ],
-            });
+            self.rebuild_rt_skinning_global_bind_group(device);
         }
     }
 
@@ -350,17 +380,7 @@ impl DynamicModelRenderer {
             let classic_light = if surface.raster_visible
                 && (self.entity_ambient_lighting == EntityAmbientLightingMode::BspLightgridClassic
                     || (surface.authored_lighting && self.entity_ambient_lighting == EntityAmbientLightingMode::Off))
-                && !matches!(
-                    surface.alpha_mode,
-                    DynamicModelAlphaMode::AdditiveOne
-                        | DynamicModelAlphaMode::Additive
-                        | DynamicModelAlphaMode::BlendUnlit
-                        | DynamicModelAlphaMode::Modulate
-                        | DynamicModelAlphaMode::DstColorAdd
-                        | DynamicModelAlphaMode::Modulate2x
-                        | DynamicModelAlphaMode::Darken
-                        | DynamicModelAlphaMode::Screen
-                ) {
+                && super::prepare::classic_light_alpha_allowed(surface.alpha_mode) {
                 match (surface.lighting_origin, classic_grid) {
                     (Some(origin), Some(grid)) => light_memo.light(
                         grid,
@@ -396,37 +416,10 @@ impl DynamicModelRenderer {
                     .then(|| self.entity_water.get(&surface.entity_num).copied())
                     .flatten();
                 self.cloth_gpu.record(cloth, base_vertex, classic_light, water);
-                if surface.raster_visible {
-                    self.draws.push(DynamicPreparedDraw {
-                        entity_num: surface.entity_num, portal_only: surface.portal_only,
-                        first_index,
-                        index_count: u32::try_from(surface.indices.len()).unwrap_or(u32::MAX),
-                        base_vertex: i32::try_from(base_vertex).unwrap_or(i32::MAX),
-                        texture_key,
-                        alpha_mode: surface.alpha_mode,
-                        wireframe_class: surface.wireframe_class,
-                        authored_glow: surface.authored_glow,
-                    });
-                }
-                if matches!(
-                    surface.alpha_mode,
-                    DynamicModelAlphaMode::Opaque | DynamicModelAlphaMode::Mask
-                ) {
-                    if let Some(mesh_key) = surface.rt_skinned_key.as_ref() {
-                        rt_casters.push(RayTracedSkinnedPrepared {
-                            key: RayTracedSkinnedMeshKey {
-                                entity_num: surface.entity_num,
-                                mesh_key: Arc::clone(mesh_key),
-                                non_opaque: surface.alpha_mode == DynamicModelAlphaMode::Mask,
-                            },
-                            first_vertex: base_vertex,
-                            vertex_count: u32::try_from(count).unwrap_or(u32::MAX),
-                            first_index,
-                            index_count: u32::try_from(surface.indices.len()).unwrap_or(u32::MAX),
-                            alpha_texture: surface.texture.clone(),
-                        });
-                    }
-                }
+                record_rt_surface_ranges(
+                    &mut self.draws, &mut rt_casters, surface, texture_key,
+                    base_vertex, first_index, count, surface.indices.len(),
+                );
                 continue;
             }
 
@@ -507,111 +500,23 @@ impl DynamicModelRenderer {
                     }
                 };
                 let draw_index = u32::try_from(gpu_draw_data.len()).unwrap_or(u32::MAX);
-                gpu_draw_data.push(Ghoul2GpuDrawUniform {
-                    axis0: [skin.axis[0][0], skin.axis[0][1], skin.axis[0][2], if skin.foliage_wind { crate::foliage::model_tag(skin.origin) } else { 0.0 }],
-                    axis1: [skin.axis[1][0], skin.axis[1][1], skin.axis[1][2], 0.0],
-                    axis2: [skin.axis[2][0], skin.axis[2][1], skin.axis[2][2], 0.0],
-                    // w: thermal heat-source matrix index (ghoul2_skin.wgsl thermal_body_heat).
-                    origin: [skin.origin[0], skin.origin[1], skin.origin[2], skin.heat_bone as f32],
-                    color: skin.color,
-                    params: [
-                        bone_base,
-                        // bit 1: JK2MV encoded-space light multiply.
-                        u32::from(classic_light.is_some())
-                            | (u32::from(classic_light.is_some() && super::types::jk2_encoded_entity_light()) << 1),
-                        base_vertex,
-                        u32::from(skin.env_map),
-                    ],
-                    classic_ambient: classic_light
-                        .map(|light| [light.ambient[0], light.ambient[1], light.ambient[2], 0.0])
-                        .unwrap_or([0.0; 4]),
-                    classic_directed: classic_light
-                        .map(|light| [light.directed[0], light.directed[1], light.directed[2], 0.0])
-                        .unwrap_or([0.0; 4]),
-                    classic_direction: classic_light
-                        .map(|light| {
-                            [
-                                light.direction[0],
-                                light.direction[1],
-                                light.direction[2],
-                                0.0,
-                            ]
-                        })
-                        .unwrap_or([0.0; 4]),
-                    classic_sun_directed: classic_light
-                        .map(|light| {
-                            [
-                                light.sun_directed[0],
-                                light.sun_directed[1],
-                                light.sun_directed[2],
-                                0.0,
-                            ]
-                        })
-                        .unwrap_or([0.0; 4]),
-                    classic_sun_direction: classic_light
-                        .map(|light| {
-                            [
-                                light.sun_direction[0],
-                                light.sun_direction[1],
-                                light.sun_direction[2],
-                                0.0,
-                            ]
-                        })
-                        .unwrap_or([0.0; 4]),
-                    uv_xform: skin.uv_xform,
-                    uv_cross: skin.uv_cross,
-                    spec_light: ghoul2_specular_light(skin.specular),
-                    spec_viewer: ghoul2_specular_viewer(skin.specular, skin.bulge_height),
-                    jiggle0: skin.jiggle_offsets[0],
-                    jiggle1: skin.jiggle_offsets[1],
-                    jiggle2: skin.jiggle_offsets[2],
-                    jiggle3: skin.jiggle_offsets[3],
-                    jiggle4: skin.jiggle_offsets[4],
-                    // See the ensure_texture call above: this path never selects
-                    // a Source material pipeline.
-                    source_phong: [0.0; 4],
-                    source_fresnel: [0.0; 4],
-                    water_bands0: self.entity_water.get(&surface.entity_num).map_or([0.0; 4], |p| [p.bands[0],p.bands[1],p.bands[2],p.bands[3]]),
-                    water_bands1: self.entity_water.get(&surface.entity_num).map_or([0.0; 4], |p| [p.bands[4],p.bands[5],p.bands[6],p.bands[7]]),
-                    water_base: self.entity_water.get(&surface.entity_num).map_or([0.0; 4], |p| [p.first_z, 0.0, 0.0, 1.0]),
-                });
+                // This path never selects a Source material pipeline (see ensure_texture above).
+                gpu_draw_data.push(super::prepare::pack_ghoul2_uniform(
+                    skin, classic_light, bone_base, base_vertex, false, None,
+                    self.entity_water.get(&surface.entity_num),
+                ));
                 mesh_draw_indices
                     .entry(Arc::clone(&mesh_key))
                     .or_default()
                     .push(draw_index);
                 self.ghoul2_input_instances = self.ghoul2_input_instances.saturating_add(1);
 
+                record_rt_surface_ranges(
+                    &mut self.draws, &mut rt_casters, surface, texture_key,
+                    base_vertex, first_index, skin.vertices.len(), skin.indices.len(),
+                );
                 if surface.raster_visible {
-                    self.draws.push(DynamicPreparedDraw {
-                        entity_num: surface.entity_num, portal_only: surface.portal_only,
-                        first_index,
-                        index_count: u32::try_from(skin.indices.len()).unwrap_or(u32::MAX),
-                        base_vertex: i32::try_from(base_vertex).unwrap_or(i32::MAX),
-                        texture_key,
-                        alpha_mode: surface.alpha_mode,
-                        wireframe_class: surface.wireframe_class,
-                        authored_glow: surface.authored_glow,
-                    });
                     visible_gpu_draws = visible_gpu_draws.saturating_add(1);
-                }
-                if matches!(
-                    surface.alpha_mode,
-                    DynamicModelAlphaMode::Opaque | DynamicModelAlphaMode::Mask
-                ) {
-                    if let Some(mesh_key) = surface.rt_skinned_key.as_ref() {
-                        rt_casters.push(RayTracedSkinnedPrepared {
-                            key: RayTracedSkinnedMeshKey {
-                                entity_num: surface.entity_num,
-                                mesh_key: Arc::clone(mesh_key),
-                                non_opaque: surface.alpha_mode == DynamicModelAlphaMode::Mask,
-                            },
-                            first_vertex: base_vertex,
-                            vertex_count: u32::try_from(skin.vertices.len()).unwrap_or(u32::MAX),
-                            first_index,
-                            index_count: u32::try_from(skin.indices.len()).unwrap_or(u32::MAX),
-                            alpha_texture: surface.texture.clone(),
-                        });
-                    }
                 }
                 continue;
             }
@@ -625,19 +530,9 @@ impl DynamicModelRenderer {
             if rt_receivers {
                 raw_colors.extend(surface.vertices.iter().map(|vertex| vertex.color));
             }
-            if let Some(light) = classic_light {
-                for source in surface.vertices.iter() {
-                    let normal = Vec3::from_array(source.normal).normalize_or_zero();
-                    let illumination = classic_vertex_illumination(&light, normal);
-                    let mut vertex = *source;
-                    for channel in 0..3 {
-                        vertex.color[channel] *= illumination[channel];
-                    }
-                    vertices.push(vertex);
-                }
-            } else {
-                vertices.extend_from_slice(surface.vertices.as_slice());
-            }
+            super::prepare::append_classic_lit_vertices(
+                &mut vertices, surface.vertices.as_slice(), classic_light,
+            );
             if let Some(offset) = surface.vertex_translation() {
                 super::prepare::translate_vertices(&mut vertices[base_vertex as usize..], offset);
             }
@@ -652,37 +547,10 @@ impl DynamicModelRenderer {
             // base_vertex at raster time. The same ranges can therefore feed a
             // BLAS without repacking another index stream.
             indices.extend_from_slice(surface.indices.as_slice());
-            if surface.raster_visible {
-                self.draws.push(DynamicPreparedDraw {
-                    entity_num: surface.entity_num, portal_only: surface.portal_only,
-                    first_index,
-                    index_count: u32::try_from(surface.indices.len()).unwrap_or(u32::MAX),
-                    base_vertex: i32::try_from(base_vertex).unwrap_or(i32::MAX),
-                    texture_key,
-                    alpha_mode: surface.alpha_mode,
-                    wireframe_class: surface.wireframe_class,
-                    authored_glow: surface.authored_glow,
-                });
-            }
-            if matches!(
-                surface.alpha_mode,
-                DynamicModelAlphaMode::Opaque | DynamicModelAlphaMode::Mask
-            ) {
-                if let Some(mesh_key) = surface.rt_skinned_key.as_ref() {
-                    rt_casters.push(RayTracedSkinnedPrepared {
-                        key: RayTracedSkinnedMeshKey {
-                            entity_num: surface.entity_num,
-                            mesh_key: Arc::clone(mesh_key),
-                            non_opaque: surface.alpha_mode == DynamicModelAlphaMode::Mask,
-                        },
-                        first_vertex: base_vertex,
-                        vertex_count: u32::try_from(surface.vertices.len()).unwrap_or(u32::MAX),
-                        first_index,
-                        index_count: u32::try_from(surface.indices.len()).unwrap_or(u32::MAX),
-                        alpha_texture: surface.texture.clone(),
-                    });
-                }
-            }
+            record_rt_surface_ranges(
+                &mut self.draws, &mut rt_casters, surface, texture_key,
+                base_vertex, first_index, surface.vertices.len(), surface.indices.len(),
+            );
         }
 
         // Material shell/custom clones can reference the same physical Ghoul2

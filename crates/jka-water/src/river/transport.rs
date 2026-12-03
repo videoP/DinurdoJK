@@ -4,6 +4,8 @@
 //! Storage may be dense or sparse-tiled (`sparse::Residency`); both present
 //! the same virtual dense grid, so every stage's arithmetic is identical.
 
+use super::lerp;
+
 use super::sparse::{Residency, UNRESIDENT_GEOMETRY};
 use super::{Geometry, Parameters, Presentation, Transport, Water};
 
@@ -477,9 +479,6 @@ fn basic_cubic([fm1, f0, f1, f2]: [f32; 4], t: f32) -> f32 {
     a3 * t * t * t + a2 * t * t + a1 * t + f0
 }
 
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + t * (b - a)
-}
 fn length(v: [f32; 2]) -> f32 {
     (v[0] * v[0] + v[1] * v[1]).sqrt()
 }

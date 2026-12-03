@@ -334,24 +334,7 @@ impl BloodGpu {
         .map_err(|e| e.to_string())?;
         let mut decoded = Vec::with_capacity(BLOOD_SIM_IMAGES);
         for spec in specs {
-            let asset = search
-                .read(spec.qpath, 16 * 1024 * 1024)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("required local texture missing: {}", spec.qpath))?;
-            let image = crate::materials::decode_texture_data_with_color_space(
-                spec.qpath,
-                &asset.bytes,
-                false,
-                spec.mipmaps,
-                spec.srgb,
-            )?;
-            if [image.width, image.height] != spec.size {
-                return Err(format!(
-                    "{} is {}x{}, expected {}x{}",
-                    spec.qpath, image.width, image.height, spec.size[0], spec.size[1]
-                ));
-            }
-            decoded.push(image);
+            decoded.push(super::textures::decode_ninja_fluid_image(&mut search, spec)?);
         }
         let atlas = ink::InkMasks::load(&mut search);
         let device = &renderer.device;

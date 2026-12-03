@@ -5,6 +5,19 @@ use crate::renderer::{
 };
 use wgpu::util::DeviceExt;
 
+fn light_volume_descriptor(label: &'static str, size: wgpu::Extent3d) -> wgpu::TextureDescriptor<'static> {
+    wgpu::TextureDescriptor {
+        label: Some(label),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    }
+}
+
 pub(in crate::renderer) fn upload_reflection_probes(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -156,16 +169,7 @@ pub(in crate::renderer) fn upload_voxel_probe_gi(
         )
     };
 
-    let descriptor = |label: &'static str| wgpu::TextureDescriptor {
-        label: Some(label),
-        size,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D3,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    };
+    let descriptor = |label| light_volume_descriptor(label, size);
     let point_texture = device.create_texture_with_data(
         queue,
         &descriptor("JKA voxel GI point probes"),
@@ -329,16 +333,7 @@ pub(in crate::renderer) fn upload_static_light_grid(
         )
     };
 
-    let descriptor = |label: &'static str| wgpu::TextureDescriptor {
-        label: Some(label),
-        size,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D3,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    };
+    let descriptor = |label| light_volume_descriptor(label, size);
     let direction_texture = device.create_texture_with_data(
         queue,
         &descriptor("JKA static lightgrid direction"),
@@ -353,16 +348,9 @@ pub(in crate::renderer) fn upload_static_light_grid(
     );
     let direction_view = direction_texture.create_view(&Default::default());
     let lighting_view = lighting_texture.create_view(&Default::default());
-    let irradiance_descriptor = wgpu::TextureDescriptor {
-        label: Some("Bevy irradiance volume ambient-cube atlas"),
-        size: irradiance_size,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D3,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    };
+    let irradiance_descriptor = light_volume_descriptor(
+        "Bevy irradiance volume ambient-cube atlas", irradiance_size,
+    );
     let irradiance_volume_texture = device.create_texture_with_data(
         queue,
         &irradiance_descriptor,

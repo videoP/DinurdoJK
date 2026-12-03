@@ -2,7 +2,7 @@
 //! The server owns targeting and zoom state; this module draws only the artwork.
 //! The render thread projects lock targets with its latest view-projection matrix.
 
-use super::{geometry::{rect, textured_rect_with_source, glyph_quad_sized}, hud::movement::{ICON_COMBAT_BASE, ICON_FORCE_BASE, ICON_RAGE_RECOVERY, ICON_TEXTURE_SOURCE}, UiSnapshot, UiVertex};
+use super::{geometry::{rect, textured_rect_with_source, glyph_quad_sized}, hud::movement::{ICON_COMBAT_BASE, ICON_FORCE_BASE, ICON_RAGE_RECOVERY}, UiSnapshot, UiVertex};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct UiZoomScope {
@@ -231,6 +231,7 @@ pub(crate) fn build_combat_hud_vertices(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::hud::movement::ICON_TEXTURE_SOURCE;
     #[test]
     fn no_state_adds_no_draws() {
         let mut out = Vec::new();

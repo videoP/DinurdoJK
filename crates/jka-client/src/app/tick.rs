@@ -91,37 +91,21 @@ impl App {
         }
     }
 
-    pub(in crate::app) fn tick(&mut self) {
-        self.studio_cfg_check_exit();
-        self.restore_frontend_world_after_studio();
+    fn poll_extension_hud(&mut self) {
         if self.extensions.poll() {
-            self.render_command(RenderCommand::SetExtensionHud(self.extensions.placed_widgets(), self.extensions.native_hidden, { let mut images = self.extensions.hud_images.clone();
-                ui::append_native_hud_images(&mut images, self.video.hud_style,
-                    self.fs_roots.active_jk2.is_some() || self.live_input.is_jk2());
-                if self.fs_roots.active_jk2.is_some() || self.live_input.is_jk2() {
-                    ui::append_jk2_ctf_images(&mut images);
-                } else if self.video.jk2_enhanced_flag_status != 0 {
-                    ui::append_flag_status_images(&mut images);
-                }
-                if self.japro_cg.spec_hud >= 2 {
-                    ui::append_broadcast_flag_images(&mut images);
-                }
-                ui::append_mp_timer_image(&mut images, self.siege_timer_menu.as_ref());
-                images }, self.extensions.hud_shaders.clone()));
+            self.render_command(RenderCommand::SetExtensionHud(
+                self.extensions.placed_widgets(),
+                self.extensions.native_hidden,
+                self.extension_hud_image_paths(),
+                self.extensions.hud_shaders.clone(),
+            ));
             if self.overlay == OverlayMode::HudEdit {
                 self.egui_repaint_requested = true;
             }
         }
-        self.poll_background_results();
-        self.poll_chat_translations();
-        self.poll_chat_llm();
-        // Still drain map-worker results needed to make the replacement frame,
-        // but do not run CGame, local Pmove, demo advancement, audio or network
-        // usercmd generation while the graphics subsystem is unavailable.
-        if self.renderer_restart_suspended {
-            self.previous_tick = Instant::now();
-            return;
-        }
+    }
+
+    fn drain_input_and_console_notices(&mut self) {
         let input_diag_notices = self
             .render
             .as_ref()
@@ -134,6 +118,44 @@ impl App {
         if console_changed && self.overlay == OverlayMode::Console {
             self.publish_ui();
         }
+    }
+
+    fn poll_pre_simulation_updates(&mut self) {
+        self.poll_race_ghost_loads();
+        self.poll_race_ghost_web();
+        self.sync_coastal_debug();
+        self.sync_coastal_live();
+        self.sync_shader_promotion();
+        let trail_lines = self.strafe_trails.poll();
+        let trail_changed = !trail_lines.is_empty();
+        for line in trail_lines {
+            self.push_console_line(line);
+        }
+        if trail_changed
+            && matches!(
+                self.overlay,
+                OverlayMode::Console | OverlayMode::StrafeTrails
+            )
+        {
+            self.publish_ui();
+        }
+    }
+
+    pub(in crate::app) fn tick(&mut self) {
+        self.studio_cfg_check_exit();
+        self.restore_frontend_world_after_studio();
+        self.poll_extension_hud();
+        self.poll_background_results();
+        self.poll_chat_translations();
+        self.poll_chat_llm();
+        // Still drain map-worker results needed to make the replacement frame,
+        // but do not run CGame, local Pmove, demo advancement, audio or network
+        // usercmd generation while the graphics subsystem is unavailable.
+        if self.renderer_restart_suspended {
+            self.previous_tick = Instant::now();
+            return;
+        }
+        self.drain_input_and_console_notices();
         // TaystJK mouse4/5 hold repeats; time-gated so 2000 render FPS
         // cannot spam the command queue. Repeats keep +buttons latched.
         self.tick_mouse_repeat();
@@ -154,24 +176,7 @@ impl App {
         if commands_executed && self.overlay == OverlayMode::Console {
             self.publish_ui();
         }
-        self.poll_race_ghost_loads();
-        self.poll_race_ghost_web();
-        self.sync_coastal_debug();
-        self.sync_coastal_live();
-        self.sync_shader_promotion();
-        let trail_lines = self.strafe_trails.poll();
-        let trail_changed = !trail_lines.is_empty();
-        for line in trail_lines {
-            self.push_console_line(line);
-        }
-        if trail_changed
-            && matches!(
-                self.overlay,
-                OverlayMode::Console | OverlayMode::StrafeTrails
-            )
-        {
-            self.publish_ui();
-        }
+        self.poll_pre_simulation_updates();
         let _activity = crate::thread_activity::activity(
             crate::thread_activity::ThreadSlot::Main,
             crate::thread_activity::Task::MainTick,
@@ -667,7 +672,9 @@ impl App {
         self.tick_match_stats(now);
         let refresh_chat_anim = self.tick_chat_anim(now);
         let refresh_killfeed = self.tick_killfeed(now);
-        let refresh_scoreboard = self.tick_scoreboard_ui();
+        let refresh_models = self.tick_model_downloads(now);
+        let refresh_scoreboard = self.tick_scoreboard_ui()
+            || (refresh_models && self.scoreboard_should_show());
         if refresh_chat || refresh_center || refresh_console_notify || refresh_demo_timeline
             || refresh_killfeed || refresh_scoreboard || refresh_chat_anim
         {

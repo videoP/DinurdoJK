@@ -9,7 +9,7 @@
 pub mod lang;
 pub mod provider;
 pub mod text;
-mod http;
+pub mod http;
 
 pub use provider::{ProviderConfig, ProviderKind, Request, Translated};
 pub use text::Codepage;

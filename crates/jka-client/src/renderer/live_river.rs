@@ -573,7 +573,10 @@ impl super::Renderer {
                     river.grid.dimensions[1],
                     river.grid.cell_size[0] / jka_water::river::CENTIMETRES_PER_MAP_UNIT
                 );
-                crate::river_runtime::set_audio_rivers_present(true);
+                // Lava and slime have no water audio or ambience.
+                if river.audio_enabled() {
+                    crate::river_runtime::set_audio_rivers_present(true);
+                }
                 if let Some(existing) = self.live_rivers.iter_mut().find(|r| r.id == definition.id)
                 {
                     *existing = river;
@@ -832,7 +835,9 @@ impl super::Renderer {
         area_mask: Option<&[u8; 32]>,
     ) {
         let has_rivers = self.river_surface.is_some() && !self.live_rivers.is_empty();
-        let ninja_requested = has_rivers && jka_river::river_ninja::actor_capture_requested();
+        // The FNL river presentation is water-only (LiveRiver gates it per patch).
+        let ninja_requested = has_rivers && self.live_rivers.iter().any(LiveRiver::is_water)
+            && jka_river::river_ninja::actor_capture_requested();
         let underwater_specs = if has_rivers && copyable && self.live_rivers.iter().any(LiveRiver::uses_ninja_underwater) {
             jka_river::river_ninja::river_underwater_images()
         } else {
@@ -894,25 +899,37 @@ impl super::Renderer {
         } else {
             None
         };
-        if let Err(error) = water.encode_ocean(&self.device, encoder, clock as f32) {
-            eprintln!("[RIVER] FFT detail failed, patches removed: {error}");
-            self.refresh_river_ownership(false, None);
-            self.river_promotion_claims.clear();
-            self.live_rivers.clear();
-            if let Some(surface) = &mut self.river_surface { surface.reset_audio_probe(); }
-            crate::river_runtime::set_audio_rivers_present(false);
-            return;
+        // Lava/slime patches share the solve and geometry, not the water
+        // material: no FFT detail, SLW pipelines or scene copy unless some
+        // patch is presented as water (including a thick-fluid fallback preview).
+        let water_count = self.live_rivers.iter()
+            .filter(|river| self.fluid_drawn_as_water(river.kind())).count();
+        let water = self.river_surface.as_mut().expect("checked above");
+        if water_count > 0 {
+            if let Err(error) = water.encode_ocean(&self.device, encoder, clock as f32) {
+                eprintln!("[RIVER] FFT detail failed, water patches removed: {error}");
+                self.refresh_river_ownership(false, None);
+                self.river_promotion_claims.clear();
+                let renderer = &*self;
+                let keep: Vec<bool> = renderer.live_rivers.iter().map(|r| !renderer.fluid_drawn_as_water(r.kind())).collect();
+                let mut keep = keep.into_iter();
+                self.live_rivers.retain(|_| keep.next().unwrap_or(false));
+                if let Some(surface) = &mut self.river_surface { surface.reset_audio_probe(); }
+                crate::river_runtime::set_audio_rivers_present(false);
+                if self.live_rivers.is_empty() { return; }
+            } else {
+                water.ensure_pipeline(
+                    &self.device,
+                    &self.camera_layout,
+                    &self.shadow_receiver_layout,
+                    scene_format,
+                    self.msaa_samples,
+                    super::depth_format(),
+                    super::camera_depth_compare(),
+                    water_count == 1 && crate::river_runtime::fused_material(),
+                );
+            }
         }
-        water.ensure_pipeline(
-            &self.device,
-            &self.camera_layout,
-            &self.shadow_receiver_layout,
-            scene_format,
-            self.msaa_samples,
-            super::depth_format(),
-            super::camera_depth_compare(),
-            self.live_rivers.len() == 1 && crate::river_runtime::fused_material(),
-        );
         let size = [
             self.targets._scene_texture.width(),
             self.targets._scene_texture.height(),
@@ -946,10 +963,15 @@ impl super::Renderer {
                 view.ninja_debug[0] = jka_river::river_ninja::material_debug();
             }
             let water = self.river_surface.as_mut().expect("checked above");
-            water.prepare(&self.device, &self.queue, size, self.msaa_samples, &view);
+            if water_count > 0 {
+                water.prepare(&self.device, &self.queue, size, self.msaa_samples, &view);
+            } else {
+                // Thick fluids only: the window block culling still needs this view.
+                water.set_cull_view(&view);
+            }
         }
         let water = self.river_surface.as_mut().expect("checked above");
-        if !copyable && !water.warned_unsampleable {
+        if water_count > 0 && !copyable && !water.warned_unsampleable {
             water.warned_unsampleable = true;
             eprintln!("[RIVER] the water look needs post-processing or MSAA (the scene must be copyable); not drawn");
         }

@@ -1836,50 +1836,7 @@ impl App {
                 .player_presenter
                 .set_lod_scale(self.video.lod_scale);
             playback.player_presenter.set_hair_physics_mode(self.video.hair_physics);
-            playback.player_presenter.set_jiggle_config(
-                self.video.client_physics && self.video.jiggle_physics != 0,
-                self.video.jiggle_physics,
-                self.video.client_physics_hz,
-                self.video.client_physics_max_substeps,
-                crate::cgame::jiggle::JiggleTuning {
-                    solver: crate::cgame::jiggle::JiggleSolver::from_u8(self.video.jiggle_solver),
-                    overall_strength: self.video.jiggle_strength,
-                    breast_strength: self.video.jiggle_breast_strength,
-                    glute_strength: self.video.jiggle_glute_strength,
-                    stomach_strength: self.video.jiggle_stomach_strength,
-                    stiffness_scale: self.video.jiggle_stiffness,
-                    damping_scale: self.video.jiggle_damping,
-                    glute_jiggle_bottom_z: self.video.jiggle_glute_jiggle_bottom_z,
-                    glute_jiggle_top_z: self.video.jiggle_glute_jiggle_top_z,
-                    jp_stiffness: self.video.jiggle_jp_stiffness,
-                    jp_drag: self.video.jiggle_jp_drag,
-                    jp_air_drag: self.video.jiggle_jp_air_drag,
-                    jp_stretch: self.video.jiggle_jp_stretch,
-                    jp_soften: self.video.jiggle_jp_soften,
-                    jp_gravity: self.video.jiggle_jp_gravity,
-                    locomotion: self.video.jiggle_locomotion,
-                    impulse_cap: self.video.jiggle_impulse_cap,
-                    swirl: self.video.jiggle_swirl,
-                    breast_stiffness: self.video.jiggle_breast_stiffness,
-                    breast_damping: self.video.jiggle_breast_damping,
-                    glute_stiffness: self.video.jiggle_glute_stiffness,
-                    glute_damping: self.video.jiggle_glute_damping,
-                    stomach_damping: self.video.jiggle_stomach_damping,
-                    stomach_stiffness: self.video.jiggle_stomach_stiffness,
-                    breast_size: self.video.jiggle_breast_size,
-                    glute_size: self.video.jiggle_glute_size,
-                },
-                crate::cgame::jiggle::JiggleRemeshTuning {
-                    body_shape: self.video.body_shape_params(),
-                    body_details: self.video.body_details,
-                    breast_bottom_z: self.video.jiggle_breast_remesh_bottom_z,
-                    breast_top_z: self.video.jiggle_breast_remesh_top_z,
-                    glute_bottom_z: self.video.jiggle_glute_remesh_bottom_z,
-                    glute_top_z: self.video.jiggle_glute_remesh_top_z,
-                    breast_size: self.video.jiggle_breast_size,
-                    glute_size: self.video.jiggle_glute_size,
-                },
-            );
+            Self::apply_video_jiggle_config(&self.video, &mut playback.player_presenter);
             playback.player_presenter.set_cloth_config(ClothConfig {
                 enabled: self.video.client_physics && self.video.cloth_physics,
                 hz: self.video.client_physics_hz,

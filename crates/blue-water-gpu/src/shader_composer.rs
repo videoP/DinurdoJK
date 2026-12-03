@@ -1690,7 +1690,7 @@ pub fn ninja_coast_capture_module(material: &str) -> Result<wgpu::naga::Module, 
 fn ninja_capture_module(material: &str, host: &str) -> Result<wgpu::naga::Module, String> {
     let mut c = composer().map_err(|e| format!("Ninja ocean capture imports: {e:?}"))?;
     // Imports need to precede declarations in naga_oil's preprocessor.
-    let source = format!("{}\n{}\n{}\n{}", host, crate::CREST_CONTROL_WGSL, material, include_str!("surface_boundary.wgsl"));
+    let source = format!("{}\n{}\n{}\n{}\n{}", host, include_str!("ninja_capture_crest.wgsl"), crate::CREST_CONTROL_WGSL, material, include_str!("surface_boundary.wgsl"));
     c.make_naga_module(NagaModuleDescriptor { source: &source, file_path: "jka_ninja_ocean_capture.wgsl",
         shader_type: ShaderType::Wgsl,
         shader_defs: [("CASCADES".to_owned(), ShaderDefValue::UInt(3))].into_iter().collect(), ..Default::default() })

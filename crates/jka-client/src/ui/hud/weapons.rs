@@ -4,7 +4,6 @@
 use crate::ui::{
     fixed_charset_text, proportional_text_uniform, proportional_text_width,
     textured_rect_with_source, ProportionalFont, UiSnapshot, UiVertex, UiWeaponSelect,
-    ICON_TEXTURE_SOURCE,
 };
 use crate::ui::hud::movement::{
     ICON_WEAPON_BASE, ICON_WEAPON_DUAL, ICON_WEAPON_NO_AMMO_BASE, ICON_WEAPON_STAFF,
@@ -136,6 +135,7 @@ pub(in crate::ui) fn build_weapon_select(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::ICON_TEXTURE_SOURCE;
     fn selector(owned: &[u8], selected: u8) -> UiWeaponSelect {
         let bits = owned.iter().fold(0_u32, |bits, weapon| bits | (1_u32 << *weapon));
         UiWeaponSelect { selected, owned_bits: bits, selectable_bits: bits,

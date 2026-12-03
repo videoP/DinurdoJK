@@ -246,6 +246,28 @@ pub struct PipelineKey {
     pub depth_test_disabled: bool,
 }
 
+impl PipelineKey {
+    /// Authored ocean batches and the renderer's ocean lookup must use the
+    /// same PSO key, including depth, culling and special-stage flags.
+    pub(crate) fn authored_ocean() -> Self {
+        Self {
+            legacy_srgb_three_stage: false,
+            additive_fusion_count: 0,
+            auto_sprite: false,
+            auto_sprite2: false,
+            deform_move: false,
+            sky_outer: false,
+            class: DrawClass::Transparent,
+            blend: BlendMode::Opaque,
+            cull: CullMode::None,
+            offset: false,
+            depth_write: true,
+            depth_equal: false,
+            depth_test_disabled: false,
+        }
+    }
+}
+
 impl DrawBatch {
     /// Batch form of `SurfaceMaterial::resolve_exclusive_liquid` (slime > lava > water),
     /// for flags merged after stage batching (shader remaps).
@@ -323,6 +345,31 @@ impl DrawBatch {
             return LegacyRgbCompositing::EncodedAdditiveSource;
         }
         LegacyRgbCompositing::Linear
+    }
+
+    /// TaystJK ComputeColors + GL_MODULATE multiply the stored texel bytes by
+    /// the stage's rgbGen bytes (tr_shade.cpp CGEN_VERTEX etc.). For a
+    /// non-identity generator that product must be taken in encoded space; a
+    /// product of sRGB-decoded factors diverges toward black. Identity stages
+    /// are the texel itself and keep the hardware-decoded path.
+    /// Stages whose source is substituted (planar/environment, glass, promoted
+    /// ocean, lightmap) or composed elsewhere (exact three-stage) stay linear.
+    pub(crate) fn legacy_encoded_modulation(&self) -> bool {
+        let rgb = &self.color[..3];
+        let non_identity = match self.rgb_gen {
+            RgbGen::Identity | RgbGen::LightingDiffuse | RgbGen::LightingDiffuseEntity => false,
+            RgbGen::IdentityLighting | RgbGen::Const => rgb != [1.0; 3],
+            RgbGen::Vertex | RgbGen::ExactVertex | RgbGen::OneMinusVertex | RgbGen::Wave(_) => true,
+        };
+        non_identity
+            && self.pipeline.class != DrawClass::Sky
+            && !self.texture_is_lightmap
+            && !matches!(self.tc_gen, TcGen::Lightmap | TcGen::Environment)
+            && !self.planar_reflection
+            && !self.planar_environment_candidate
+            && !self.glass_primary
+            && !self.pipeline.legacy_srgb_three_stage
+            && self.authored_ocean.is_none()
     }
 }
 

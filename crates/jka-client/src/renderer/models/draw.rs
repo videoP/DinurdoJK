@@ -1,10 +1,9 @@
 //! Models draw.
 use crate::renderer::{
-    classic_vertex_illumination, dynamic_model_writes_depth, ghoul2_specular_light,
-    ghoul2_specular_viewer, rt_models, scene, Arc, DynamicModelAlphaMode, DynamicModelRenderer,
+    dynamic_model_writes_depth, rt_models, scene, Arc, DynamicModelAlphaMode, DynamicModelRenderer,
     DynamicModelSurface, DynamicPreparedDraw, EntityAmbientLightingMode, EntityLightMemo, Entry, FxGpuSpritePreparedDraw, Ghoul2BatchMode,
-    Ghoul2GpuDrawUniform, Ghoul2GpuMesh, Ghoul2PendingDraw, Ghoul2PreparedDraw, GpuPass,
-    GpuProfiler, PipelineJobManager, Vec3, source_fresnel, source_phong,
+    Ghoul2GpuMesh, Ghoul2PendingDraw, Ghoul2PreparedDraw, GpuPass,
+    GpuProfiler, PipelineJobManager, Vec3,
     DYNAMIC_MODEL_ALPHA_ORDER,
 };
 use wgpu::util::DeviceExt;
@@ -382,17 +381,7 @@ impl DynamicModelRenderer {
             let classic_light = if (skin_gore.is_some() || self.entity_ambient_lighting
                 == EntityAmbientLightingMode::BspLightgridClassic
                 || (surface.authored_lighting && self.entity_ambient_lighting == EntityAmbientLightingMode::Off))
-                && !matches!(
-                    surface.alpha_mode,
-                    DynamicModelAlphaMode::AdditiveOne
-                        | DynamicModelAlphaMode::Additive
-                        | DynamicModelAlphaMode::BlendUnlit
-                        | DynamicModelAlphaMode::Modulate
-                        | DynamicModelAlphaMode::DstColorAdd
-                        | DynamicModelAlphaMode::Modulate2x
-                        | DynamicModelAlphaMode::Darken
-                        | DynamicModelAlphaMode::Screen
-                ) {
+                && super::prepare::classic_light_alpha_allowed(surface.alpha_mode) {
                 match (surface.lighting_origin, classic_grid) {
                     (Some(origin), Some(grid)) => light_memo.light(
                         grid,
@@ -480,72 +469,10 @@ impl DynamicModelRenderer {
                         base
                     }
                 };
-                let uniform = Ghoul2GpuDrawUniform {
-                    axis0: [skin.axis[0][0], skin.axis[0][1], skin.axis[0][2], if skin.foliage_wind { crate::foliage::model_tag(skin.origin) } else { 0.0 }],
-                    axis1: [skin.axis[1][0], skin.axis[1][1], skin.axis[1][2], 0.0],
-                    axis2: [skin.axis[2][0], skin.axis[2][1], skin.axis[2][2], f32::from(u8::from(gore_has_probe))],
-                    // w: thermal heat-source matrix index (ghoul2_skin.wgsl thermal_body_heat).
-                    origin: [skin.origin[0], skin.origin[1], skin.origin[2], skin.heat_bone as f32],
-                    color: skin.color,
-                    params: [
-                        bone_base,
-                        // bit 1: JK2MV encoded-space light multiply.
-                        u32::from(classic_light.is_some())
-                            | (u32::from(classic_light.is_some() && super::types::jk2_encoded_entity_light()) << 1),
-                        0,
-                        u32::from(skin.env_map),
-                    ],
-                    classic_ambient: classic_light
-                        .map(|light| [light.ambient[0], light.ambient[1], light.ambient[2], 0.0])
-                        .unwrap_or([0.0; 4]),
-                    classic_directed: classic_light
-                        .map(|light| [light.directed[0], light.directed[1], light.directed[2], 0.0])
-                        .unwrap_or([0.0; 4]),
-                    classic_direction: classic_light
-                        .map(|light| {
-                            [
-                                light.direction[0],
-                                light.direction[1],
-                                light.direction[2],
-                                0.0,
-                            ]
-                        })
-                        .unwrap_or([0.0; 4]),
-                    classic_sun_directed: classic_light
-                        .map(|light| {
-                            [
-                                light.sun_directed[0],
-                                light.sun_directed[1],
-                                light.sun_directed[2],
-                                0.0,
-                            ]
-                        })
-                        .unwrap_or([0.0; 4]),
-                    classic_sun_direction: classic_light
-                        .map(|light| {
-                            [
-                                light.sun_direction[0],
-                                light.sun_direction[1],
-                                light.sun_direction[2],
-                                0.0,
-                            ]
-                        })
-                        .unwrap_or([0.0; 4]),
-                    uv_xform: skin.uv_xform,
-                    uv_cross: skin.uv_cross,
-                    spec_light: ghoul2_specular_light(skin.specular),
-                    spec_viewer: ghoul2_specular_viewer(skin.specular, skin.bulge_height),
-                    jiggle0: skin.jiggle_offsets[0],
-                    jiggle1: skin.jiggle_offsets[1],
-                    jiggle2: skin.jiggle_offsets[2],
-                    jiggle3: skin.jiggle_offsets[3],
-                    jiggle4: skin.jiggle_offsets[4],
-                    source_phong: source_phong(source_material),
-                    source_fresnel: source_fresnel(source_material),
-                    water_bands0: self.entity_water.get(&surface.entity_num).map_or([0.0; 4], |p| [p.bands[0],p.bands[1],p.bands[2],p.bands[3]]),
-                    water_bands1: self.entity_water.get(&surface.entity_num).map_or([0.0; 4], |p| [p.bands[4],p.bands[5],p.bands[6],p.bands[7]]),
-                    water_base: self.entity_water.get(&surface.entity_num).map_or([0.0; 4], |p| [p.first_z, 0.0, 0.0, 1.0]),
-                };
+                let uniform = super::prepare::pack_ghoul2_uniform(
+                    skin, classic_light, bone_base, 0, gore_has_probe, source_material,
+                    self.entity_water.get(&surface.entity_num),
+                );
                 let texture_binding_id = if self.ghoul2_batch_draws == Ghoul2BatchMode::Off {
                     0
                 } else {
@@ -622,19 +549,9 @@ impl DynamicModelRenderer {
                         .filter(|_| surface.wireframe_class == crate::renderer::DynamicWireframeClass::Player),
                 });
             } else {
-                if let Some(light) = classic_light {
-                    for source in surface.vertices.iter() {
-                        let normal = Vec3::from_array(source.normal).normalize_or_zero();
-                        let illumination = classic_vertex_illumination(&light, normal);
-                        let mut vertex = *source;
-                        for channel in 0..3 {
-                            vertex.color[channel] *= illumination[channel];
-                        }
-                        vertices.push(vertex);
-                    }
-                } else {
-                    vertices.extend_from_slice(surface.vertices.as_slice());
-                }
+                super::prepare::append_classic_lit_vertices(
+                    &mut vertices, surface.vertices.as_slice(), classic_light,
+                );
                 if let Some(offset) = surface.vertex_translation() {
                     translate_vertices(&mut vertices[base_vertex as usize..], offset);
                 }

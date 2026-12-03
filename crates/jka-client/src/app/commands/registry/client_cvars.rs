@@ -3109,28 +3109,7 @@ app_cvars! {
                     self.server_browser_for(server_browser::BrowserProtocol::Jka).master_servers[0].clone()
                 }
                 fn cvar_set_sv_master1(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "sv_master1".to_owned();
-                    {
-                        let slot = lower
-                            .strip_prefix("sv_master")
-                            .and_then(|number| number.parse::<usize>().ok())
-                            .and_then(|number| number.checked_sub(1))
-                            .filter(|slot| *slot < server_browser::MAX_MASTER_SLOTS)
-                            .ok_or_else(|| format!("{name}: invalid master slot"))?;
-                        let master = value.trim();
-                        if master.len() > 255 {
-                            return Err(format!("{name}: master address is too long"));
-                        }
-                        self.server_browser_for_mut(server_browser::BrowserProtocol::Jka).master_servers[slot] = master.to_owned();
-                        if !master.is_empty() {
-                            self.server_browser_for_mut(server_browser::BrowserProtocol::Jka).master_drafts[slot] = master.to_owned();
-                        }
-                        self.server_browser_for_mut(server_browser::BrowserProtocol::Jka).status_text =
-                            "Master server settings changed â€” press Refresh to query them".to_owned();
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
-                    Ok(())
+                    self.set_master_server_slot(0, name, value)
                 }
             }
         ]
@@ -3165,28 +3144,7 @@ app_cvars! {
                     self.server_browser_for(server_browser::BrowserProtocol::Jka).master_servers[1].clone()
                 }
                 fn cvar_set_sv_master2(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "sv_master2".to_owned();
-                    {
-                        let slot = lower
-                            .strip_prefix("sv_master")
-                            .and_then(|number| number.parse::<usize>().ok())
-                            .and_then(|number| number.checked_sub(1))
-                            .filter(|slot| *slot < server_browser::MAX_MASTER_SLOTS)
-                            .ok_or_else(|| format!("{name}: invalid master slot"))?;
-                        let master = value.trim();
-                        if master.len() > 255 {
-                            return Err(format!("{name}: master address is too long"));
-                        }
-                        self.server_browser_for_mut(server_browser::BrowserProtocol::Jka).master_servers[slot] = master.to_owned();
-                        if !master.is_empty() {
-                            self.server_browser_for_mut(server_browser::BrowserProtocol::Jka).master_drafts[slot] = master.to_owned();
-                        }
-                        self.server_browser_for_mut(server_browser::BrowserProtocol::Jka).status_text =
-                            "Master server settings changed â€” press Refresh to query them".to_owned();
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
-                    Ok(())
+                    self.set_master_server_slot(1, name, value)
                 }
             }
         ]
@@ -3221,28 +3179,7 @@ app_cvars! {
                     self.server_browser_for(server_browser::BrowserProtocol::Jka).master_servers[2].clone()
                 }
                 fn cvar_set_sv_master3(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "sv_master3".to_owned();
-                    {
-                        let slot = lower
-                            .strip_prefix("sv_master")
-                            .and_then(|number| number.parse::<usize>().ok())
-                            .and_then(|number| number.checked_sub(1))
-                            .filter(|slot| *slot < server_browser::MAX_MASTER_SLOTS)
-                            .ok_or_else(|| format!("{name}: invalid master slot"))?;
-                        let master = value.trim();
-                        if master.len() > 255 {
-                            return Err(format!("{name}: master address is too long"));
-                        }
-                        self.server_browser_for_mut(server_browser::BrowserProtocol::Jka).master_servers[slot] = master.to_owned();
-                        if !master.is_empty() {
-                            self.server_browser_for_mut(server_browser::BrowserProtocol::Jka).master_drafts[slot] = master.to_owned();
-                        }
-                        self.server_browser_for_mut(server_browser::BrowserProtocol::Jka).status_text =
-                            "Master server settings changed â€” press Refresh to query them".to_owned();
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
-                    Ok(())
+                    self.set_master_server_slot(2, name, value)
                 }
             }
         ]
@@ -3277,28 +3214,7 @@ app_cvars! {
                     self.server_browser_for(server_browser::BrowserProtocol::Jka).master_servers[3].clone()
                 }
                 fn cvar_set_sv_master4(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "sv_master4".to_owned();
-                    {
-                        let slot = lower
-                            .strip_prefix("sv_master")
-                            .and_then(|number| number.parse::<usize>().ok())
-                            .and_then(|number| number.checked_sub(1))
-                            .filter(|slot| *slot < server_browser::MAX_MASTER_SLOTS)
-                            .ok_or_else(|| format!("{name}: invalid master slot"))?;
-                        let master = value.trim();
-                        if master.len() > 255 {
-                            return Err(format!("{name}: master address is too long"));
-                        }
-                        self.server_browser_for_mut(server_browser::BrowserProtocol::Jka).master_servers[slot] = master.to_owned();
-                        if !master.is_empty() {
-                            self.server_browser_for_mut(server_browser::BrowserProtocol::Jka).master_drafts[slot] = master.to_owned();
-                        }
-                        self.server_browser_for_mut(server_browser::BrowserProtocol::Jka).status_text =
-                            "Master server settings changed â€” press Refresh to query them".to_owned();
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
-                    Ok(())
+                    self.set_master_server_slot(3, name, value)
                 }
             }
         ]
@@ -3333,28 +3249,7 @@ app_cvars! {
                     self.server_browser_for(server_browser::BrowserProtocol::Jka).master_servers[4].clone()
                 }
                 fn cvar_set_sv_master5(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "sv_master5".to_owned();
-                    {
-                        let slot = lower
-                            .strip_prefix("sv_master")
-                            .and_then(|number| number.parse::<usize>().ok())
-                            .and_then(|number| number.checked_sub(1))
-                            .filter(|slot| *slot < server_browser::MAX_MASTER_SLOTS)
-                            .ok_or_else(|| format!("{name}: invalid master slot"))?;
-                        let master = value.trim();
-                        if master.len() > 255 {
-                            return Err(format!("{name}: master address is too long"));
-                        }
-                        self.server_browser_for_mut(server_browser::BrowserProtocol::Jka).master_servers[slot] = master.to_owned();
-                        if !master.is_empty() {
-                            self.server_browser_for_mut(server_browser::BrowserProtocol::Jka).master_drafts[slot] = master.to_owned();
-                        }
-                        self.server_browser_for_mut(server_browser::BrowserProtocol::Jka).status_text =
-                            "Master server settings changed â€” press Refresh to query them".to_owned();
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
-                    Ok(())
+                    self.set_master_server_slot(4, name, value)
                 }
             }
         ]
@@ -3406,5 +3301,26 @@ app_cvars! {
                 }
             }
         ]
+    }
+}
+
+impl App {
+    fn set_master_server_slot(&mut self, slot: usize, name: &str, value: &str) -> Result<(), String> {
+        if slot >= server_browser::MAX_MASTER_SLOTS {
+            return Err(format!("{name}: invalid master slot"));
+        }
+        let master = value.trim();
+        if master.len() > 255 {
+            return Err(format!("{name}: master address is too long"));
+        }
+        self.server_browser_for_mut(server_browser::BrowserProtocol::Jka).master_servers[slot] = master.to_owned();
+        if !master.is_empty() {
+            self.server_browser_for_mut(server_browser::BrowserProtocol::Jka).master_drafts[slot] = master.to_owned();
+        }
+        self.server_browser_for_mut(server_browser::BrowserProtocol::Jka).status_text =
+            "Master server settings changed â€” press Refresh to query them".to_owned();
+        self.mark_config_dirty();
+        self.publish_ui();
+        Ok(())
     }
 }

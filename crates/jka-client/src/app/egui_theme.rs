@@ -13,170 +13,44 @@
 // at Setup -> Interface -> PALETTE (`ui_palette`). Each token below is a
 // function so a scheme change repaints the very next frame; they are named in
 // capitals because they stand in for the constants every menu page reads.
-// Classic is the original blue-slate menu; Celadon derives every tone from
-// the five base colours in `crate::palette`.
+// Classic and Celadon are immutable presets; users can override each token.
 
-use crate::palette::{mix, Scheme, CELADON, INK, SILVER, SMOKY_ROSE, STONE_BROWN, WHITE_SMOKE};
-
-const fn rgb(c: [u8; 3]) -> egui::Color32 {
-    egui::Color32::from_rgb(c[0], c[1], c[2])
-}
-
-const fn premul(r: u8, g: u8, b: u8, a: u8) -> egui::Color32 {
-    egui::Color32::from_rgba_premultiplied(r, g, b, a)
-}
-
-pub(super) struct Colors {
-    /// Window chrome behind the top bar and tab strip.
-    chrome: egui::Color32,
-    /// Body surface for panels and pages.
-    surface: egui::Color32,
-    /// Slightly lifted surface used for sidebars and grouped blocks.
-    surface_alt: egui::Color32,
-    /// Sunken surface for text fields and slider rails.
-    inset: egui::Color32,
-    /// Resting fill for interactive controls.
-    control: egui::Color32,
-    control_hover: egui::Color32,
-    /// Selected fill. Kept dark on purpose so the label above it stays light.
-    control_selected: egui::Color32,
-    control_selected_hover: egui::Color32,
-    hairline: egui::Color32,
-    line: egui::Color32,
-    line_strong: egui::Color32,
-    accent: egui::Color32,
-    accent_deep: egui::Color32,
-    accent_hover: egui::Color32,
-    text: egui::Color32,
-    text_dim: egui::Color32,
-    text_faint: egui::Color32,
-    text_disabled: egui::Color32,
-    warning: egui::Color32,
-    /// Deeper warning tone used for controls whose value is staged for Apply.
-    warning_deep: egui::Color32,
-    danger: egui::Color32,
-    /// Drop shadow painted behind menu captions so they stay readable over the
-    /// live, un-blurred world on the Video page.
-    shadow: egui::Color32,
-    /// Scrim behind the Video page column. Deliberately thin: the whole point
-    /// of leaving that page un-blurred is to watch a setting take effect, so
-    /// the scrim only has to lift text off the world, not hide it.
-    video_scrim: egui::Color32,
-    /// Video-page rail. Translucent so the world stays partly visible beside
-    /// the settings it is controlling.
-    rail_fill: egui::Color32,
-    /// Panel body for the pages that sit over the renderer's blurred menu
-    /// backdrop. The Video page does not use this: it stays transparent so the
-    /// world behind it shows the effect of each setting as it changes.
-    panel_fill: egui::Color32,
-}
-
-static CLASSIC: Colors = Colors {
-    chrome: rgb([0x0B, 0x0F, 0x15]),
-    surface: rgb([0x13, 0x18, 0x20]),
-    surface_alt: rgb([0x17, 0x1D, 0x26]),
-    inset: rgb([0x0D, 0x11, 0x17]),
-    control: rgb([0x20, 0x28, 0x33]),
-    control_hover: rgb([0x2B, 0x35, 0x43]),
-    control_selected: rgb([0x1C, 0x3E, 0x63]),
-    control_selected_hover: rgb([0x24, 0x4D, 0x79]),
-    hairline: rgb([0x1E, 0x25, 0x2F]),
-    line: rgb([0x2A, 0x33, 0x40]),
-    line_strong: rgb([0x3C, 0x49, 0x5A]),
-    accent: rgb([0x59, 0xA9, 0xFF]),
-    accent_deep: rgb([0x2C, 0x63, 0xA8]),
-    accent_hover: rgb([0x3A, 0x7C, 0xCB]),
-    text: rgb([0xEB, 0xF0, 0xF6]),
-    text_dim: rgb([0xAD, 0xBA, 0xC9]),
-    text_faint: rgb([0x8B, 0x99, 0xAA]),
-    text_disabled: rgb([0x55, 0x5F, 0x6C]),
-    warning: rgb([0xFF, 0xB8, 0x3C]),
-    warning_deep: rgb([0x8D, 0x59, 0x13]),
-    danger: rgb([0xFF, 0x74, 0x66]),
-    shadow: premul(0x01, 0x03, 0x08, 0xE6),
-    video_scrim: premul(0x06, 0x09, 0x0E, 0x99),
-    rail_fill: premul(0x0B, 0x0F, 0x15, 0xE0),
-    panel_fill: premul(0x11, 0x16, 0x1D, 0xF7),
-};
-
-/// Surfaces are Stone Brown pulled toward near-black so they keep its warm
-/// undertone; Celadon is the single accent and Smoky Rose the warm
-/// secondary/danger tone.
-static CELADON_SCHEME: Colors = Colors {
-    chrome: rgb(INK),
-    surface: rgb(mix(INK, STONE_BROWN, 0.16)),
-    surface_alt: rgb(mix(INK, STONE_BROWN, 0.26)),
-    inset: rgb(mix(INK, [0, 0, 0], 0.25)),
-    control: rgb(mix(INK, STONE_BROWN, 0.38)),
-    control_hover: rgb(mix(INK, STONE_BROWN, 0.58)),
-    // Celadon pushed deep enough that White Smoke text on top of it keeps a
-    // comfortable contrast ratio.
-    control_selected: rgb(mix(INK, CELADON, 0.30)),
-    control_selected_hover: rgb(mix(INK, CELADON, 0.40)),
-    hairline: rgb(mix(INK, STONE_BROWN, 0.36)),
-    line: rgb(mix(INK, STONE_BROWN, 0.62)),
-    line_strong: rgb(STONE_BROWN),
-    accent: rgb(CELADON),
-    accent_deep: rgb(mix(CELADON, INK, 0.45)),
-    accent_hover: rgb(mix(CELADON, INK, 0.25)),
-    text: rgb(WHITE_SMOKE),
-    text_dim: rgb(mix(WHITE_SMOKE, SILVER, 0.55)),
-    text_faint: rgb(SILVER),
-    text_disabled: rgb(mix(SILVER, INK, 0.50)),
-    warning: rgb([0xE6, 0xC2, 0x6E]),
-    warning_deep: rgb(mix([0xE6, 0xC2, 0x6E], INK, 0.55)),
-    danger: rgb(mix(SMOKY_ROSE, WHITE_SMOKE, 0.30)),
-    shadow: premul(0x05, 0x04, 0x03, 0xE6),
-    video_scrim: premul(0x0C, 0x0B, 0x09, 0x99),
-    rail_fill: premul(0x12, 0x10, 0x0E, 0xE0),
-    panel_fill: premul(0x1A, 0x18, 0x14, 0xF7),
-};
-
-fn colors() -> &'static Colors {
-    match crate::palette::active() {
-        Scheme::Classic => &CLASSIC,
-        Scheme::Celadon => &CELADON_SCHEME,
-    }
-}
+use crate::palette::{Scheme, Token};
 
 macro_rules! tokens {
-    ($($name:ident => $field:ident),* $(,)?) => {
-        $(
-            #[allow(non_snake_case)]
-            #[inline]
-            pub(super) fn $name() -> egui::Color32 {
-                colors().$field
-            }
-        )*
-    };
+    ($($name:ident => $token:ident),* $(,)?) => { $(
+        #[allow(non_snake_case)]
+        #[inline]
+        pub(super) fn $name() -> egui::Color32 { Token::$token.egui() }
+    )* };
 }
 
 tokens! {
-    CHROME => chrome,
-    SURFACE => surface,
-    SURFACE_ALT => surface_alt,
-    INSET => inset,
-    CONTROL => control,
-    CONTROL_HOVER => control_hover,
-    CONTROL_SELECTED => control_selected,
-    CONTROL_SELECTED_HOVER => control_selected_hover,
-    HAIRLINE => hairline,
-    LINE => line,
-    LINE_STRONG => line_strong,
-    ACCENT => accent,
-    ACCENT_DEEP => accent_deep,
-    ACCENT_HOVER => accent_hover,
-    TEXT => text,
-    TEXT_DIM => text_dim,
-    TEXT_FAINT => text_faint,
-    TEXT_DISABLED => text_disabled,
-    WARNING => warning,
-    WARNING_DEEP => warning_deep,
-    DANGER => danger,
-    SHADOW => shadow,
-    VIDEO_SCRIM => video_scrim,
-    RAIL_FILL => rail_fill,
-    PANEL_FILL => panel_fill,
+    CHROME => MenuChrome,
+    SURFACE => MenuSurface,
+    SURFACE_ALT => MenuSurfaceAlt,
+    INSET => MenuInset,
+    CONTROL => MenuControl,
+    CONTROL_HOVER => MenuControlHover,
+    CONTROL_SELECTED => MenuControlSelected,
+    CONTROL_SELECTED_HOVER => MenuControlSelectedHover,
+    HAIRLINE => MenuHairline,
+    LINE => MenuLine,
+    LINE_STRONG => MenuLineStrong,
+    ACCENT => MenuAccent,
+    ACCENT_DEEP => MenuAccentDeep,
+    ACCENT_HOVER => MenuAccentHover,
+    TEXT => MenuText,
+    TEXT_DIM => MenuTextDim,
+    TEXT_FAINT => MenuTextFaint,
+    TEXT_DISABLED => MenuTextDisabled,
+    WARNING => MenuWarning,
+    WARNING_DEEP => MenuWarningDeep,
+    DANGER => MenuDanger,
+    SHADOW => MenuShadow,
+    VIDEO_SCRIM => MenuVideoScrim,
+    RAIL_FILL => MenuRailFill,
+    PANEL_FILL => MenuPanelFill,
 }
 
 /// `classic` under the Classic scheme and `other` under any other: for the few
@@ -557,7 +431,7 @@ pub(super) fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     // high-contrast pairing (~10:1), and the button reads as the one bright
     // object on an otherwise warm-dark page.
     let fill = if response.hovered() {
-        rgb(crate::palette::mix(CELADON, WHITE_SMOKE, 0.35))
+        Token::MenuPrimaryHover.egui()
     } else {
         ACCENT()
     };

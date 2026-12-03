@@ -1502,7 +1502,7 @@ impl App {
                 .find(|c|c.name==key.0 && c.game==key.1).and_then(|c|c.source_path.clone())
                 .or_else(||self.render_studio.timeline.demos.iter().flat_map(|c|&c.race_overlays)
                     .find(|o|o.name==key.0 && o.game==key.1).and_then(|o|o.source_path.clone()));
-            let (name,game) = key.clone();
+            let name = key.0.clone();
             let worker = std::thread::Builder::new()
                 .name(format!("studio-race:{}", name.chars().take(24).collect::<String>()))
                 .spawn(move || {

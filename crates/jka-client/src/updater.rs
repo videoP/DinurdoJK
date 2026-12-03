@@ -1162,41 +1162,18 @@ fn process_exited(pid: u32) -> bool {
     unsafe { CloseHandle(handle) };
     status == WAIT_OBJECT_0
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 unsafe extern "C" { fn kill(pid: i32, signal: i32) -> i32; }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn process_exited(pid: u32) -> bool {
     if pid == 0 || pid > i32::MAX as u32 { return false; }
     if unsafe { kill(pid as i32, 0) } == 0 { return false; }
-    // ESRCH is 3 on Darwin. EPERM is NOT evidence of termination.
+    // ESRCH is 3 on both Darwin and Linux. EPERM is NOT evidence of termination.
     std::io::Error::last_os_error().raw_os_error() == Some(3)
 }
 
-#[cfg(target_os = "macos")]
-fn wait_for_process(pid: u32) -> Result<(), String> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while !process_exited(pid) {
-        if std::time::Instant::now() >= deadline {
-            return Err("game did not exit within 60 seconds".into());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-unsafe extern "C" { fn kill(pid: i32, signal: i32) -> i32; }
-
-#[cfg(target_os = "linux")]
-fn process_exited(pid: u32) -> bool {
-    if pid == 0 || pid > i32::MAX as u32 { return false; }
-    if unsafe { kill(pid as i32, 0) } == 0 { return false; }
-    // ESRCH=3 on Linux; EPERM means still running, not exited.
-    std::io::Error::last_os_error().raw_os_error() == Some(3)
-}
-
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn wait_for_process(pid: u32) -> Result<(), String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while !process_exited(pid) {

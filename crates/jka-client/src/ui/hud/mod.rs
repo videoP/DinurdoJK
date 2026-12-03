@@ -13,3 +13,12 @@ pub(in crate::ui) mod team;
 pub(in crate::ui) mod siege;
 
 pub(in crate::ui) mod extensions;
+
+/// Keep existing atlas slots stable: append only the first occurrence of each name.
+fn append_unique_hud_images<'a>(images: &mut Vec<String>, names: impl IntoIterator<Item = &'a str>) {
+    for name in names {
+        if !images.iter().any(|present| present == name) {
+            images.push(name.to_owned());
+        }
+    }
+}

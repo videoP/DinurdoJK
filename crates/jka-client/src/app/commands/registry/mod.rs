@@ -617,7 +617,7 @@ mod tests {
     #[test]
     fn summary_and_river_commands_expose_only_their_current_names() {
         let registry = command_registry();
-        for name in ["chatQRD", "spawnriver"] {
+        for name in ["chatQRD", "spawnriver", "spawnslime", "spawnlava", "clearslime", "clearlava"] {
             let def = registry.find(name).expect("new command registered");
             assert_eq!(def.scope, CommandScope::Always);
             assert_eq!(crate::console::find_command(name, false).unwrap().name, name);

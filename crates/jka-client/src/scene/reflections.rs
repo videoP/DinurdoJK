@@ -5,6 +5,32 @@ use crate::scene::{
     REFLECTION_CACHE_PROBE, REFLECTION_CACHE_SSR,
 };
 
+/// Both map sources report the same authored portal outcomes after their
+/// respective reflection assignment/retention passes.
+pub(in crate::scene) fn append_portal_warnings(
+    batches: &[DrawBatch],
+    authored_portal_batch_count: usize,
+    planar_reflections: bool,
+    camera_portal_count: usize,
+    warnings: &mut Vec<String>,
+) {
+    let planar_mirror_batch_count = batches
+        .iter()
+        .filter(|batch| batch.planar_reflection)
+        .count();
+    if authored_portal_batch_count != 0 && planar_mirror_batch_count == 0 {
+        warnings.push(
+            "portal shader surfaces found, but none has a valid misc_portal_surface within 64 units; no authored portal views enabled"
+                .into(),
+        );
+    }
+    if planar_reflections && camera_portal_count != 0 {
+        warnings.push(format!(
+            "{camera_portal_count} targeted misc_portal_surface camera portal(s) parsed for remote portal views"
+        ));
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(in crate::scene) struct ReflectionProbeDescriptor {
     pub(in crate::scene) name: Option<String>,

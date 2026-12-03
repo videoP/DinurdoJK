@@ -1452,6 +1452,12 @@ impl FxSystem {
             return;
         }
         self.next_visual_id = self.next_visual_id.wrapping_add(1);
+        self.stage_gpu_spawn(&mut primitive, class);
+        self.active.push(primitive);
+    }
+
+    /// Publish an eligible GPU staging record after the CPU primitive is complete.
+    fn stage_gpu_spawn(&mut self, primitive: &mut Primitive, class: FxClass) {
         if self.gpu_staging && !(crate::ninja_fire_debug::promote()
             && matches!(class, FxClass::MapRunner(_))
             && crate::ninja_fire_debug::original_flame_shader(&primitive.shader))
@@ -1493,7 +1499,6 @@ impl FxSystem {
                 self.gpu_pending_spawns.push(spawn);
             }
         }
-        self.active.push(primitive);
     }
 }
 
@@ -1994,12 +1999,7 @@ fn vectoangles(value: [f32; 3]) -> [f32; 3] {
 }
 
 pub(crate) fn angles_to_axis(angles: [f32; 3]) -> Axis {
-    let (sp, cp) = angles[0].to_radians().sin_cos();
-    let (sy, cy) = angles[1].to_radians().sin_cos();
-    let (sr, cr) = angles[2].to_radians().sin_cos();
-    let forward = [cp * cy, cp * sy, -sp];
-    let right = [-sr * sp * cy + cr * sy, -sr * sp * sy - cr * cy, -sr * cp];
-    let up = [cr * sp * cy + sr * sy, cr * sp * sy - sr * cy, cr * cp];
+    let [forward, right, up] = crate::cgame::jka_angle_vectors(angles);
     [forward, scale(right, -1.0), up]
 }
 

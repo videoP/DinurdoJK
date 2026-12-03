@@ -30,6 +30,12 @@ pub mod water_body;
 pub mod water_info;
 pub mod wave_advection;
 
+// The scalar interpolation used by the CPU reference stages and material.
+#[inline]
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + t * (b - a)
+}
+
 /// Stages 6..14 over the native single dense rectangle.
 pub const SHALLOW_SHADER: &str = concat!(
     include_str!("shallow.wgsl"),
@@ -56,6 +62,8 @@ pub const SPARSE_WORKLIST_SHALLOW_SHADER: &str = concat!(
 /// Octahedral 2x16 snorm normal codec of the packed sparse pool
 /// (r_riverStorageMode 2): `river_pack_normal` / `river_unpack_normal`.
 pub const NORMAL_CODEC: &str = include_str!("normal_codec.wgsl");
+/// Smooth wet edge of drawn river/fluid sheets (`river_edge_*`, not Unreal).
+pub const EDGE: &str = include_str!("edge.wgsl");
 /// Sparse stages with derived history and WaterInfo (r_riverStorageMode 1),
 /// plus the workgroup-memory stage variants (shallow_sparse_shared.wgsl).
 pub const SPARSE_LEAN_SHALLOW_SHADER: &str = concat!(
@@ -176,6 +184,27 @@ pub struct Parameters {
     pub fade_speed: f32,
 }
 
+/// Existing hydraulic resistance terms, not a physical viscosity model.
+/// Dissipation is the fraction of velocity retained per hydraulic substep.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hydraulics {
+    pub friction: f32,
+    pub velocity_dissipation: f32,
+}
+
+impl Hydraulics {
+    pub const WATER: Self = Self { friction: 0.001, velocity_dissipation: 1.0 - 1e-5 };
+
+    pub fn is_valid(self) -> bool {
+        (0.0..=1.0).contains(&self.friction)
+            && (0.0..=1.0).contains(&self.velocity_dissipation)
+    }
+}
+
+impl Default for Hydraulics {
+    fn default() -> Self { Self::WATER }
+}
+
 impl Parameters {
     /// UpdateSimAttributes computes this reciprocal in two steps, with the
     /// selected WorldScale of one. Keep that expression in the port.
@@ -198,8 +227,8 @@ impl Parameters {
             gravity,
             max_velocity,
             max_depth,
-            friction: 0.001,
-            velocity_dissipation: 1.0 - 1e-5,
+            friction: Hydraulics::WATER.friction,
+            velocity_dissipation: Hydraulics::WATER.velocity_dissipation,
             integration_depth_max: 200.0,
             fade_start: 0.1,
             fade_speed: 0.1,

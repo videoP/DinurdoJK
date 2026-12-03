@@ -92,6 +92,35 @@ fn hidden_vertex() -> VertexOut {
     return out;
 }
 
+// Shared quad geometry only; caller-specific particle dynamics and fades
+// remain in their respective vertex paths.
+struct SprayBillboardVertex {
+    clip_position: vec4<f32>,
+    uv: vec2<f32>,
+};
+
+fn spray_billboard_vertex(centre: vec3<f32>, particle_scale: vec3<f32>, vertex_index: u32) -> SprayBillboardVertex {
+    let forward = normalize(camera.camera_forward.xyz);
+    var right = cross(forward, vec3<f32>(0.0, 1.0, 0.0));
+    if (dot(right, right) < 1.0e-5) {
+        right = vec3<f32>(1.0, 0.0, 0.0);
+    } else {
+        right = normalize(right);
+    }
+    let up = normalize(cross(right, forward));
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(-0.5, -0.5), vec2<f32>(0.5, -0.5), vec2<f32>(-0.5, 0.5),
+        vec2<f32>(-0.5, 0.5), vec2<f32>(0.5, -0.5), vec2<f32>(0.5, 0.5)
+    );
+    var uvs = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 0.0),
+        vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(1.0, 0.0)
+    );
+    let corner = corners[vertex_index];
+    let world = centre + right * corner.x * particle_scale.x + up * corner.y * particle_scale.y;
+    return SprayBillboardVertex(camera.view_proj * vec4<f32>(world, 1.0), uvs[vertex_index]);
+}
+
 fn splash_vertex(vertex_index: u32, splash_instance: u32) -> VertexOut {
     let mode = u32(splash.controls.y + 0.5);
     let event_count = min(u32(splash.controls.z + 0.5), 32u);
@@ -197,27 +226,10 @@ fn splash_vertex(vertex_index: u32, splash_instance: u32) -> VertexOut {
             + launch * age - vec3<f32>(0.0, 80.0 * age * age, 0.0);
     }
 
-    let forward = normalize(camera.camera_forward.xyz);
-    var right = cross(forward, vec3<f32>(0.0, 1.0, 0.0));
-    if (dot(right, right) < 1.0e-5) {
-        right = vec3<f32>(1.0, 0.0, 0.0);
-    } else {
-        right = normalize(right);
-    }
-    let up = normalize(cross(right, forward));
-    var corners = array<vec2<f32>, 6>(
-        vec2<f32>(-0.5, -0.5), vec2<f32>(0.5, -0.5), vec2<f32>(-0.5, 0.5),
-        vec2<f32>(-0.5, 0.5), vec2<f32>(0.5, -0.5), vec2<f32>(0.5, 0.5)
-    );
-    var uvs = array<vec2<f32>, 6>(
-        vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 0.0),
-        vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(1.0, 0.0)
-    );
-    let corner = corners[vertex_index];
-    let world = centre + right * corner.x * particle_scale.x + up * corner.y * particle_scale.y;
+    let billboard = spray_billboard_vertex(centre, particle_scale, vertex_index);
     var out: VertexOut;
-    out.clip_position = camera.view_proj * vec4<f32>(world, 1.0);
-    out.uv = uvs[vertex_index];
+    out.clip_position = billboard.clip_position;
+    out.uv = billboard.uv;
     out.dissolve_factor = random.x;
     out.alpha_fade = 1.0 - clamp(age / life, 0.0, 1.0);
     out.distance_m = distance(centre.xz, camera.camera_pos_time.xz) / units_per_meter;
@@ -388,29 +400,10 @@ fn ocean_mask_contains(slot: i32, p: vec2<f32>) -> bool {
         * scale_modifier;
     let particle_scale = particle_scale_m * units_per_meter * ocean.wind_motion.z * (0.15 + wind_strength) * activity;
 
-    var forward = normalize(camera.camera_forward.xyz);
-    var right = cross(forward, vec3<f32>(0.0, 1.0, 0.0));
-    if (dot(right, right) < 1e-5) {
-        right = vec3<f32>(1.0, 0.0, 0.0);
-    } else {
-        right = normalize(right);
-    }
-    let up = normalize(cross(right, forward));
-
-    var corners = array<vec2<f32>, 6>(
-        vec2<f32>(-0.5, -0.5), vec2<f32>( 0.5, -0.5), vec2<f32>(-0.5,  0.5),
-        vec2<f32>(-0.5,  0.5), vec2<f32>( 0.5, -0.5), vec2<f32>( 0.5,  0.5)
-    );
-    var uvs = array<vec2<f32>, 6>(
-        vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 0.0),
-        vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(1.0, 0.0)
-    );
-    let corner = corners[vertex_index];
-    let world = centre + right * corner.x * particle_scale.x + up * corner.y * particle_scale.y;
-
+    let billboard = spray_billboard_vertex(centre, particle_scale, vertex_index);
     var out: VertexOut;
-    out.clip_position = camera.view_proj * vec4<f32>(world, 1.0);
-    out.uv = uvs[vertex_index];
+    out.clip_position = billboard.clip_position;
+    out.uv = billboard.uv;
     out.dissolve_factor = base_rand.x;
     out.alpha_fade = exp_impulse(t, 10.0);
     out.distance_m = distance(centre.xz, camera.camera_pos_time.xz) / units_per_meter;

@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::pk3::AssetSearchPath;
+use crate::{pk3::AssetSearchPath, com_parser::{ComFileKind, ComParser}};
 
 const VEHICLE_DIRECTORY: &str = "ext_data/vehicles/";
 const VEHICLE_EXTENSION: &str = ".veh";
@@ -153,7 +153,7 @@ fn parse_weapon_file(
     bytes: &[u8],
     out: &mut BTreeMap<String, VehicleWeaponDefinition>,
 ) -> Result<(), String> {
-    let mut parser = ComParser::new(bytes);
+    let mut parser = ComParser::new(bytes, ComFileKind::Vehicle);
     while let Some(name) = parser.token(true)? {
         if parser.token(true)?.as_deref() != Some("{") {
             return Err(format!("vehicle weapon {name:?} missing opening '{{'"));
@@ -182,7 +182,7 @@ fn parse_vehicle_file(
     bytes: &[u8],
     definitions: &mut BTreeMap<String, VehicleDefinition>,
 ) -> Result<(), String> {
-    let mut parser = ComParser::new(bytes);
+    let mut parser = ComParser::new(bytes, ComFileKind::Vehicle);
     while let Some(name) = parser.token(true)? {
         if name == "{" || name == "}" {
             return Err(format!("unexpected vehicle token {name:?}"));
@@ -313,110 +313,6 @@ fn parse_camera_float(parser: &mut ComParser<'_>, target: &mut f32) -> Result<()
         }
     }
     Ok(())
-}
-
-struct ComParser<'a> {
-    data: &'a [u8],
-    cursor: usize,
-}
-
-impl<'a> ComParser<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, cursor: 0 }
-    }
-
-    fn token(&mut self, allow_line_breaks: bool) -> Result<Option<String>, String> {
-        loop {
-            let mut crossed_line = false;
-            while self.cursor < self.data.len() && self.data[self.cursor] <= b' ' {
-                crossed_line |= self.data[self.cursor] == b'\n';
-                self.cursor += 1;
-            }
-            if crossed_line && !allow_line_breaks {
-                return Ok(None);
-            }
-            if self.cursor >= self.data.len() || self.data[self.cursor] == 0 {
-                return Ok(None);
-            }
-            if self.starts_with(b"//") {
-                self.skip_rest_of_line();
-                if !allow_line_breaks {
-                    return Ok(None);
-                }
-                continue;
-            }
-            if self.starts_with(b"/*") {
-                self.cursor += 2;
-                while self.cursor + 1 < self.data.len() && !self.starts_with(b"*/") {
-                    self.cursor += 1;
-                }
-                if self.cursor + 1 >= self.data.len() {
-                    return Err("unterminated block comment in vehicle file".to_owned());
-                }
-                self.cursor += 2;
-                continue;
-            }
-            break;
-        }
-
-        if self.data[self.cursor] == b'"' {
-            self.cursor += 1;
-            let start = self.cursor;
-            while self.cursor < self.data.len()
-                && self.data[self.cursor] != b'"'
-                && self.data[self.cursor] != 0
-            {
-                self.cursor += 1;
-            }
-            if self.cursor >= self.data.len() || self.data[self.cursor] != b'"' {
-                return Err("unterminated quoted string in vehicle file".to_owned());
-            }
-            let token = ascii_token(&self.data[start..self.cursor])?;
-            self.cursor += 1;
-            return Ok(Some(token));
-        }
-
-        if matches!(self.data[self.cursor], b'{' | b'}') {
-            let token = (self.data[self.cursor] as char).to_string();
-            self.cursor += 1;
-            return Ok(Some(token));
-        }
-
-        let start = self.cursor;
-        while self.cursor < self.data.len()
-            && self.data[self.cursor] > b' '
-            && !matches!(self.data[self.cursor], b'{' | b'}')
-        {
-            if self.starts_with(b"//") || self.starts_with(b"/*") {
-                break;
-            }
-            self.cursor += 1;
-        }
-        if self.cursor == start {
-            return Err("empty vehicle token".to_owned());
-        }
-        Ok(Some(ascii_token(&self.data[start..self.cursor])?))
-    }
-
-    fn skip_rest_of_line(&mut self) {
-        while self.cursor < self.data.len()
-            && self.data[self.cursor] != b'\n'
-            && self.data[self.cursor] != 0
-        {
-            self.cursor += 1;
-        }
-    }
-
-    fn starts_with(&self, needle: &[u8]) -> bool {
-        self.data.get(self.cursor..self.cursor + needle.len()) == Some(needle)
-    }
-}
-
-fn ascii_token(bytes: &[u8]) -> Result<String, String> {
-    if !bytes.is_ascii() {
-        return Err("vehicle token is not ASCII".to_owned());
-    }
-    Ok(String::from_utf8(bytes.to_vec()).expect("ASCII is UTF-8"))
 }
 
 #[cfg(test)]

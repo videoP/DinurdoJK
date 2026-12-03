@@ -21,7 +21,9 @@ pub(super) fn split_boundary(previous: (i32, i32), next: (i32, i32)) -> bool {
 }
 
 const SPINE: [&str; 3] = ["lower_lumbar", "upper_lumbar", "thoracic"];
-fn angle_delta(from: f32, to: f32) -> f32 { (from - to + 180.0).rem_euclid(360.0) - 180.0 }
+fn angle_delta(from: f32, to: f32) -> f32 {
+    crate::cgame::signed_angle_delta(to, from)
+}
 
 #[derive(Clone, Default)]
 pub(super) struct SpineTransition {

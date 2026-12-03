@@ -136,7 +136,9 @@ mod platform {
         if session.0.is_null() {
             return Err("WinHTTP open failed".to_owned());
         }
-        unsafe { WinHttpSetTimeouts(session.0, timeout_ms, timeout_ms, timeout_ms, timeout_ms) };
+        if unsafe { WinHttpSetTimeouts(session.0, timeout_ms, timeout_ms, timeout_ms, timeout_ms) } == 0 {
+            return Err("WinHTTP could not set translation timeouts".to_owned());
+        }
         let host = wide(&url.host);
         let connect = Handle(unsafe { WinHttpConnect(session.0, host.as_ptr(), url.port, 0) });
         if connect.0.is_null() {
@@ -144,6 +146,11 @@ mod platform {
         }
         let verb = wide(method);
         let path = wide(&url.path);
+        // WinHTTP can retain the optional body until receive completes or the
+        // request closes. Declare it before the request handle so even an
+        // early error closes the handle before freeing the body.
+        let mut body = body.to_vec();
+        let length = u32::try_from(body.len()).map_err(|_| "request body too large".to_owned())?;
         let request = Handle(unsafe {
             WinHttpOpenRequest(
                 connect.0,
@@ -161,21 +168,22 @@ mod platform {
         // A redirect could forward the chat text (and an API key header) to
         // another host; translation endpoints never need one.
         let mut policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-        unsafe {
+        if unsafe {
             WinHttpSetOption(
                 request.0,
                 WINHTTP_OPTION_REDIRECT_POLICY,
                 (&mut policy as *mut u32).cast(),
                 std::mem::size_of::<u32>() as u32,
             )
-        };
+        } == 0
+        {
+            return Err("WinHTTP could not disable redirects for translation request".to_owned());
+        }
         let mut header_text = String::from("Accept-Encoding: identity\r\n");
         for (name, value) in headers {
             header_text.push_str(&format!("{name}: {value}\r\n"));
         }
         let header_wide = wide(&header_text);
-        let mut body = body.to_vec();
-        let length = u32::try_from(body.len()).map_err(|_| "request body too large".to_owned())?;
         let sent = unsafe {
             WinHttpSendRequest(
                 request.0,

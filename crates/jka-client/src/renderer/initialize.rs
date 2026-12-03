@@ -72,6 +72,22 @@ impl StartupUiAssets {
     }
 }
 
+// Primary, planar and sky-portal cameras start with identical matrices and
+// defaults; planar reflections keep their distinct render flag.
+fn initial_camera_uniform(render_flags: [u32; 4]) -> CameraUniform {
+    CameraUniform {
+        view_proj: [[0.0; 4]; 4],
+        camera_pos_time: [0.0; 4],
+        clip_plane: [0.0; 4],
+        render_flags,
+        camera_forward: [0.0, 0.0, -1.0, 0.0],
+        unjittered_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+        previous_unjittered_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+        jump_shade: [0.0; 4],
+        foliage_wind: [0.0; 4],
+    }
+}
+
 impl Renderer {
     pub(in crate::renderer) async fn new(
         window: Arc<Window>,
@@ -587,34 +603,14 @@ impl Renderer {
         init_mark!("surface config+caps");
         let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("JKA camera uniform"),
-            contents: bytemuck::bytes_of(&CameraUniform {
-                view_proj: [[0.0; 4]; 4],
-                camera_pos_time: [0.0; 4],
-                clip_plane: [0.0; 4],
-                render_flags: [0; 4],
-                camera_forward: [0.0, 0.0, -1.0, 0.0],
-                unjittered_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
-                previous_unjittered_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
-                jump_shade: [0.0; 4],
-                foliage_wind: [0.0; 4],
-            }),
+            contents: bytemuck::bytes_of(&initial_camera_uniform([0; 4])),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let planar_camera_buffers: Vec<wgpu::Buffer> = (0..PLANAR_REFLECTION_SLOTS)
             .map(|slot| {
                 device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some(&format!("JKA planar reflection camera uniform {slot}")),
-                    contents: bytemuck::bytes_of(&CameraUniform {
-                        view_proj: [[0.0; 4]; 4],
-                        camera_pos_time: [0.0; 4],
-                        clip_plane: [0.0; 4],
-                        render_flags: [1, 0, 0, 0],
-                        camera_forward: [0.0, 0.0, -1.0, 0.0],
-                        unjittered_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
-                        previous_unjittered_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
-                        jump_shade: [0.0; 4],
-                        foliage_wind: [0.0; 4],
-                    }),
+                    contents: bytemuck::bytes_of(&initial_camera_uniform([1, 0, 0, 0])),
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 })
             })
@@ -734,17 +730,7 @@ impl Renderer {
         let sky_portal_camera_buffer =
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("JKA sky portal camera uniform"),
-                contents: bytemuck::bytes_of(&CameraUniform {
-                    view_proj: [[0.0; 4]; 4],
-                    camera_pos_time: [0.0; 4],
-                    clip_plane: [0.0; 4],
-                    render_flags: [0; 4],
-                    camera_forward: [0.0, 0.0, -1.0, 0.0],
-                    unjittered_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
-                    previous_unjittered_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
-                    jump_shade: [0.0; 4],
-                    foliage_wind: [0.0; 4],
-                }),
+                contents: bytemuck::bytes_of(&initial_camera_uniform([0; 4])),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
         let planar_reflection_layout_entries = [
@@ -2553,7 +2539,7 @@ impl Renderer {
             ninja_snow_drift: Default::default(),
             ninja_snow_berms: Default::default(),
             ninja_lava: Default::default(),
-            ninja_slime: Default::default(),
+            ninja_slime: crate::renderer::ninja_lava::NinjaLavaState::slime(),
             ninja_lava_steam: Default::default(),
             ninja_lava_embers: Default::default(),
             river_drains: Vec::new(),

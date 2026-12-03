@@ -1236,9 +1236,6 @@ pub(in crate::scene) fn prepare_internal(
     let invisible_render_culled_batches = AtomicUsize::new(0);
     let invisible_render_culled_triangles = AtomicUsize::new(0);
     let invisible_render_culled_vertices = AtomicUsize::new(0);
-    // JK2MV modulates vertex color bytes in encoded framebuffer space. The
-    // scene here is linear, so decode them: tex_lin * decode(vc) = decode(tex * vc).
-    let jk2_encoded_vertex_color = assets.jk2_version().is_some();
     // One BSP mesh batch -> its material/lightmap group and render vertices.
     // Shared by the world and inline models so a mover's surfaces resolve
     // lightmaps, vertex lighting and fog exactly like the world's.
@@ -1334,13 +1331,12 @@ pub(in crate::scene) fn prepare_internal(
                 };
                 let raw = vertex.color[color_slot as usize];
                 let shifted = overbright_rgb([raw[0], raw[1], raw[2]], options.map_overbright_bits, options.overbright_bits);
-                let mut color = [shifted[0], shifted[1], shifted[2], raw[3]]
+                // Authored bytes, as TaystJK/JK2MV ComputeColors (CGEN_VERTEX)
+                // passes them to GL_MODULATE. Legacy stages multiply them with
+                // the encoded texel (MATERIAL_FLAG_ENCODED_MODULATION); decoding
+                // here instead would diverge toward black on dark products.
+                let color = [shifted[0], shifted[1], shifted[2], raw[3]]
                     .map(|v| f32::from(v) / 255.0);
-                if jk2_encoded_vertex_color {
-                    for channel in 0..3 {
-                        color[channel] = super::vegetation::srgb_u8_to_linear(shifted[channel]);
-                    }
-                }
                 geometry.push(GpuVertex {
                     position: render_position(vertex.position),
                     uv: vertex.texcoord,
@@ -1974,21 +1970,10 @@ pub(in crate::scene) fn prepare_internal(
     cache_reflection_decisions(&mut batches);
     cache_reflection_decisions(&mut pvs_batches);
     log_reflection_cache(name, &batches);
-    let planar_mirror_batch_count = batches
-        .iter()
-        .filter(|batch| batch.planar_reflection)
-        .count();
-    if authored_portal_batch_count != 0 && planar_mirror_batch_count == 0 {
-        warnings.push(
-            "portal shader surfaces found, but none has a valid misc_portal_surface within 64 units; no authored portal views enabled"
-                .into(),
-        );
-    }
-    if options.planar_reflections && camera_portal_count != 0 {
-        warnings.push(format!(
-            "{camera_portal_count} targeted misc_portal_surface camera portal(s) parsed for remote portal views"
-        ));
-    }
+    crate::scene::reflections::append_portal_warnings(
+        &batches, authored_portal_batch_count, options.planar_reflections,
+        camera_portal_count, &mut warnings,
+    );
     load_timings.geometry_ms = geometry_stage.elapsed().as_secs_f64() * 1000.0;
     if let Some(jobs) = jobs {
         jobs.mark_done(Task::MapGeometry);
@@ -2143,7 +2128,7 @@ pub(in crate::scene) fn prepare_internal(
     // map workers while the queued/running GI job occupies at most one worker.
     let mut grass_groups = BTreeMap::<GrassPatchKey, Vec<GrassInstance>>::new();
     let mut grass_blades = 0usize;
-    if let Some((groups, blades)) = grass_sync {
+    let mut merge_grass_result = |groups: std::collections::HashMap<crate::scene::GrassWorkerPatchKey, Vec<GrassInstance>>, blades| {
         grass_blades += blades;
         for (worker_key, mut instances) in groups {
             let key = GrassPatchKey {
@@ -2163,29 +2148,14 @@ pub(in crate::scene) fn prepare_internal(
                 }
             }
         }
+    };
+    if let Some((groups, blades)) = grass_sync {
+        merge_grass_result(groups, blades);
     }
     for handle in grass_jobs {
         let ((groups, blades), cpu_ms) = handle.join()?;
         load_timings.grass_cpu_ms += cpu_ms;
-        grass_blades += blades;
-        for (worker_key, mut instances) in groups {
-            let key = GrassPatchKey {
-                cell_x: worker_key.cell_x,
-                cell_z: worker_key.cell_z,
-                pvs_signature: grass_signatures
-                    .get(worker_key.signature_id as usize)
-                    .cloned()
-                    .unwrap_or_default(),
-            };
-            match grass_groups.entry(key) {
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(instances);
-                }
-                std::collections::btree_map::Entry::Occupied(mut entry) => {
-                    entry.get_mut().append(&mut instances);
-                }
-            }
-        }
+        merge_grass_result(groups, blades);
     }
     let grass_patches = if let Some((patches, blades)) = grass_memo_hit {
         grass_blades = blades;

@@ -5,6 +5,205 @@ use crate::renderer::{
 };
 
 #[allow(clippy::too_many_arguments)]
+fn select_base_texture<'a>(
+    source: &DrawBatch,
+    explicit_lightmap: &'a GpuImage,
+    white: &'a GpuImage,
+    missing: &'a GpuImage,
+    textures: &'a [GpuImage],
+    texture_clamp: &[bool],
+    lightmap_sampler: &'a wgpu::Sampler,
+    clamp_sampler: &'a wgpu::Sampler,
+    repeat_sampler: &'a wgpu::Sampler,
+) -> (&'a GpuImage, &'a wgpu::Sampler) {
+    if source.texture_is_lightmap {
+        (explicit_lightmap, lightmap_sampler)
+    } else if source.texture_is_white {
+        (white, clamp_sampler)
+    } else {
+        let base = source
+            .texture
+            .and_then(|index| textures.get(index))
+            .unwrap_or(missing);
+        let sampler = source
+            .texture
+            .and_then(|index| texture_clamp.get(index))
+            .map(|clamp| {
+                if *clamp {
+                    clamp_sampler
+                } else {
+                    repeat_sampler
+                }
+            })
+            .unwrap_or(clamp_sampler);
+        (base, sampler)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_sky_faces<'a>(
+    source: &DrawBatch,
+    textures: &'a [GpuImage],
+    missing: &'a GpuImage,
+    texture_clamp: &[bool],
+    fallback_skybox: Option<[usize; 6]>,
+    clamp_sampler: &'a wgpu::Sampler,
+    repeat_sampler: &'a wgpu::Sampler,
+    sky_sampler: &'a wgpu::Sampler,
+) -> (&'a wgpu::Sampler, [&'a GpuImage; 6]) {
+    // This authored overlay is not a sky texture. Bind its own sampler
+    // so GL_CLAMP_TO_EDGE/GL_REPEAT remains correct even if the rock differs.
+    let overlay_sampler = source.legacy_srgb_overlay
+        .and_then(|index| texture_clamp.get(index).copied())
+        .map(|clamp| if clamp { clamp_sampler } else { repeat_sampler })
+        .unwrap_or(sky_sampler);
+    let sky_faces: [&GpuImage; 6] = std::array::from_fn(|face| {
+        if face < source.additive_companions.len() {
+            return source.additive_companions[face].texture
+                .and_then(|i| textures.get(i)).unwrap_or(missing);
+        }
+        if face == 0 {
+            if let Some(overlay) = source.legacy_srgb_overlay.and_then(|index| textures.get(index)) {
+                return overlay;
+            }
+        }
+        source
+            .skybox
+            .or(fallback_skybox)
+            .and_then(|indices| textures.get(indices[face]))
+            .unwrap_or(missing)
+    });
+    (overlay_sampler, sky_faces)
+}
+
+/// Stages with encoded rgbGen modulation sample the stored (encoded) texel;
+/// see `DrawBatch::legacy_encoded_modulation` and the shaders' legacy_encoded_modulate.
+fn legacy_base_view<'a>(source: &DrawBatch, base: &'a GpuImage) -> &'a wgpu::TextureView {
+    if source.legacy_encoded_modulation() { base.encoded_view() } else { &base.view }
+}
+
+/// Fixed binding recipe shared by both surface layouts; the full layout
+/// adds its own PBR, fog and reflection resources without touching this set.
+#[allow(clippy::too_many_arguments)]
+fn common_surface_entries<'a>(
+    local_view: &'a wgpu::TextureView,
+    sun_aux_view: &'a wgpu::TextureView,
+    base_view: &'a wgpu::TextureView,
+    base_sampler: &'a wgpu::Sampler,
+    explicit_lightmap: &'a GpuImage,
+    lightmap_sampler: &'a wgpu::Sampler,
+    material_buffer: &'a UniformSlot,
+    sky_faces: [&'a GpuImage; 6],
+    overlay_sampler: &'a wgpu::Sampler,
+    additive_uniforms: &'a [UniformSlot; 2],
+    repeat_sampler: &'a wgpu::Sampler,
+    surface_deformation_buffer: &'a wgpu::Buffer,
+    footprint_marks: &[&'a wgpu::TextureView; 2],
+    clamp_sampler: &'a wgpu::Sampler,
+    deformation_field_views: [&'a wgpu::TextureView; 2],
+    deformation_field_sampler: &'a wgpu::Sampler,
+) -> [wgpu::BindGroupEntry<'a>; 24] {
+    [
+        wgpu::BindGroupEntry {
+            binding: 34,
+            resource: wgpu::BindingResource::TextureView(local_view),
+        },
+        wgpu::BindGroupEntry {
+            binding: 35,
+            resource: wgpu::BindingResource::TextureView(sun_aux_view),
+        },
+        wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(base_view),
+        },
+        wgpu::BindGroupEntry {
+            binding: 1,
+            resource: wgpu::BindingResource::Sampler(base_sampler),
+        },
+        wgpu::BindGroupEntry {
+            binding: 2,
+            resource: wgpu::BindingResource::TextureView(&explicit_lightmap.view),
+        },
+        wgpu::BindGroupEntry {
+            binding: 3,
+            resource: wgpu::BindingResource::Sampler(lightmap_sampler),
+        },
+        wgpu::BindGroupEntry {
+            binding: 4,
+            resource: material_buffer.binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 5,
+            resource: wgpu::BindingResource::TextureView(&sky_faces[0].view),
+        },
+        wgpu::BindGroupEntry {
+            binding: 6,
+            resource: wgpu::BindingResource::TextureView(&sky_faces[1].view),
+        },
+        wgpu::BindGroupEntry {
+            binding: 7,
+            resource: wgpu::BindingResource::TextureView(&sky_faces[2].view),
+        },
+        wgpu::BindGroupEntry {
+            binding: 8,
+            resource: wgpu::BindingResource::TextureView(&sky_faces[3].view),
+        },
+        wgpu::BindGroupEntry {
+            binding: 9,
+            resource: wgpu::BindingResource::TextureView(&sky_faces[4].view),
+        },
+        wgpu::BindGroupEntry {
+            binding: 10,
+            resource: wgpu::BindingResource::TextureView(&sky_faces[5].view),
+        },
+        wgpu::BindGroupEntry {
+            binding: 11,
+            resource: wgpu::BindingResource::Sampler(overlay_sampler),
+        },
+        wgpu::BindGroupEntry {
+            binding: 32,
+            resource: additive_uniforms[0].binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 33,
+            resource: additive_uniforms[1].binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 31,
+            resource: wgpu::BindingResource::Sampler(repeat_sampler),
+        },
+        wgpu::BindGroupEntry {
+            binding: 21,
+            resource: surface_deformation_buffer.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 22,
+            resource: wgpu::BindingResource::TextureView(footprint_marks[0]),
+        },
+        wgpu::BindGroupEntry {
+            binding: 23,
+            resource: wgpu::BindingResource::TextureView(footprint_marks[1]),
+        },
+        wgpu::BindGroupEntry {
+            binding: 24,
+            resource: wgpu::BindingResource::Sampler(clamp_sampler),
+        },
+        wgpu::BindGroupEntry {
+            binding: 25,
+            resource: wgpu::BindingResource::TextureView(deformation_field_views[0]),
+        },
+        wgpu::BindGroupEntry {
+            binding: 26,
+            resource: wgpu::BindingResource::TextureView(deformation_field_views[1]),
+        },
+        wgpu::BindGroupEntry {
+            binding: 27,
+            resource: wgpu::BindingResource::Sampler(deformation_field_sampler),
+        },
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(in crate::renderer) fn create_fast_world_bind_group(
     device: &wgpu::Device,
     surface_layout: &wgpu::BindGroupLayout,
@@ -37,151 +236,23 @@ pub(in crate::renderer) fn create_fast_world_bind_group(
         .lightmap
         .and_then(|index| lightmaps.get(index))
         .unwrap_or(white);
-    let (base, base_sampler) = if source.texture_is_lightmap {
-        (explicit_lightmap, lightmap_sampler)
-    } else if source.texture_is_white {
-        (white, clamp_sampler)
-    } else {
-        let base = source
-            .texture
-            .and_then(|index| textures.get(index))
-            .unwrap_or(missing);
-        let sampler = source
-            .texture
-            .and_then(|index| texture_clamp.get(index))
-            .map(|clamp| {
-                if *clamp {
-                    clamp_sampler
-                } else {
-                    repeat_sampler
-                }
-            })
-            .unwrap_or(clamp_sampler);
-        (base, sampler)
-    };
-    // This authored overlay is not a sky texture. Bind its own sampler
-    // so GL_CLAMP_TO_EDGE/GL_REPEAT remains correct even if the rock differs.
-    let overlay_sampler = source.legacy_srgb_overlay
-        .and_then(|index| texture_clamp.get(index).copied())
-        .map(|clamp| if clamp { clamp_sampler } else { repeat_sampler })
-        .unwrap_or(sky_sampler);
-    let sky_faces: [&GpuImage; 6] = std::array::from_fn(|face| {
-        if face < source.additive_companions.len() {
-            return source.additive_companions[face].texture
-                .and_then(|i| textures.get(i)).unwrap_or(missing);
-        }
-        if face == 0 {
-            if let Some(overlay) = source.legacy_srgb_overlay.and_then(|index| textures.get(index)) {
-                return overlay;
-            }
-        }
-        source
-            .skybox
-            .or(fallback_skybox)
-            .and_then(|indices| textures.get(indices[face]))
-            .unwrap_or(missing)
-    });
+    let (base, base_sampler) = select_base_texture(
+        source, explicit_lightmap, white, missing, textures, texture_clamp,
+        lightmap_sampler, clamp_sampler, repeat_sampler,
+    );
+    let (overlay_sampler, sky_faces) = select_sky_faces(
+        source, textures, missing, texture_clamp, fallback_skybox,
+        clamp_sampler, repeat_sampler, sky_sampler,
+    );
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("JKA fast BSP surface bind group"),
         layout: surface_layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 34,
-                resource: wgpu::BindingResource::TextureView(local_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 35,
-                resource: wgpu::BindingResource::TextureView(sun_aux_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&base.view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(base_sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::TextureView(&explicit_lightmap.view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::Sampler(lightmap_sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: material_buffer.binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: wgpu::BindingResource::TextureView(&sky_faces[0].view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 6,
-                resource: wgpu::BindingResource::TextureView(&sky_faces[1].view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 7,
-                resource: wgpu::BindingResource::TextureView(&sky_faces[2].view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 8,
-                resource: wgpu::BindingResource::TextureView(&sky_faces[3].view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 9,
-                resource: wgpu::BindingResource::TextureView(&sky_faces[4].view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 10,
-                resource: wgpu::BindingResource::TextureView(&sky_faces[5].view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 11,
-                resource: wgpu::BindingResource::Sampler(overlay_sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 32,
-                resource: additive_uniforms[0].binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 33,
-                resource: additive_uniforms[1].binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 31,
-                resource: wgpu::BindingResource::Sampler(repeat_sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 21,
-                resource: surface_deformation_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 22,
-                resource: wgpu::BindingResource::TextureView(footprint_marks[0]),
-            },
-            wgpu::BindGroupEntry {
-                binding: 23,
-                resource: wgpu::BindingResource::TextureView(footprint_marks[1]),
-            },
-            wgpu::BindGroupEntry {
-                binding: 24,
-                resource: wgpu::BindingResource::Sampler(clamp_sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 25,
-                resource: wgpu::BindingResource::TextureView(deformation_field_views[0]),
-            },
-            wgpu::BindGroupEntry {
-                binding: 26,
-                resource: wgpu::BindingResource::TextureView(deformation_field_views[1]),
-            },
-            wgpu::BindGroupEntry {
-                binding: 27,
-                resource: wgpu::BindingResource::Sampler(deformation_field_sampler),
-            },
-        ],
+        entries: &common_surface_entries(
+            local_view, sun_aux_view, legacy_base_view(source, base), base_sampler, explicit_lightmap,
+            lightmap_sampler, material_buffer, sky_faces, overlay_sampler,
+            additive_uniforms, repeat_sampler, surface_deformation_buffer,
+            footprint_marks, clamp_sampler, deformation_field_views, deformation_field_sampler,
+        ),
     })
 }
 
@@ -229,28 +300,10 @@ pub(in crate::renderer) fn create_world_bind_group(
         .lightmap
         .and_then(|index| deluxemaps.get(index))
         .unwrap_or_else(|| &deluxemaps[0]);
-    let (base, base_sampler) = if source.texture_is_lightmap {
-        (explicit_lightmap, lightmap_sampler)
-    } else if source.texture_is_white {
-        (white, clamp_sampler)
-    } else {
-        let base = source
-            .texture
-            .and_then(|index| textures.get(index))
-            .unwrap_or(missing);
-        let sampler = source
-            .texture
-            .and_then(|index| texture_clamp.get(index))
-            .map(|clamp| {
-                if *clamp {
-                    clamp_sampler
-                } else {
-                    repeat_sampler
-                }
-            })
-            .unwrap_or(clamp_sampler);
-        (base, sampler)
-    };
+    let (base, base_sampler) = select_base_texture(
+        source, explicit_lightmap, white, missing, textures, texture_clamp,
+        lightmap_sampler, clamp_sampler, repeat_sampler,
+    );
     let companion_clamp = [
         source.normal_texture,
         source.roughness_texture,
@@ -301,88 +354,34 @@ pub(in crate::renderer) fn create_world_bind_group(
         .reflection_probe
         .and_then(|index| reflection_probes.probes.get(index))
         .unwrap_or(&reflection_probes.probes[0]);
-    // This authored overlay is not a sky texture. Bind its own sampler
-    // so GL_CLAMP_TO_EDGE/GL_REPEAT remains correct even if the rock differs.
-    let overlay_sampler = source.legacy_srgb_overlay
-        .and_then(|index| texture_clamp.get(index).copied())
-        .map(|clamp| if clamp { clamp_sampler } else { repeat_sampler })
-        .unwrap_or(sky_sampler);
-    let sky_faces: [&GpuImage; 6] = std::array::from_fn(|face| {
-        if face < source.additive_companions.len() {
-            return source.additive_companions[face].texture
-                .and_then(|i| textures.get(i)).unwrap_or(missing);
-        }
-        if face == 0 {
-            if let Some(overlay) = source.legacy_srgb_overlay.and_then(|index| textures.get(index)) {
-                return overlay;
-            }
-        }
-        source
-            .skybox
-            .or(fallback_skybox)
-            .and_then(|indices| textures.get(indices[face]))
-            .unwrap_or(missing)
-    });
+    let (overlay_sampler, sky_faces) = select_sky_faces(
+        source, textures, missing, texture_clamp, fallback_skybox,
+        clamp_sampler, repeat_sampler, sky_sampler,
+    );
+    let [b34, b35, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b32, b33, b31, b21, b22, b23, b24, b25, b26, b27] = common_surface_entries(
+        local_view, sun_aux_view, legacy_base_view(source, base), base_sampler, explicit_lightmap,
+        lightmap_sampler, material_buffer, sky_faces, overlay_sampler,
+        additive_uniforms, repeat_sampler, surface_deformation_buffer,
+        footprint_marks, clamp_sampler, deformation_field_views, deformation_field_sampler,
+    );
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("BSP surface bind group"),
         layout: surface_layout,
         entries: &[
-            wgpu::BindGroupEntry {
-                binding: 34,
-                resource: wgpu::BindingResource::TextureView(local_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 35,
-                resource: wgpu::BindingResource::TextureView(sun_aux_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&base.view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(base_sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::TextureView(&explicit_lightmap.view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::Sampler(lightmap_sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: material_buffer.binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: wgpu::BindingResource::TextureView(&sky_faces[0].view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 6,
-                resource: wgpu::BindingResource::TextureView(&sky_faces[1].view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 7,
-                resource: wgpu::BindingResource::TextureView(&sky_faces[2].view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 8,
-                resource: wgpu::BindingResource::TextureView(&sky_faces[3].view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 9,
-                resource: wgpu::BindingResource::TextureView(&sky_faces[4].view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 10,
-                resource: wgpu::BindingResource::TextureView(&sky_faces[5].view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 11,
-                resource: wgpu::BindingResource::Sampler(overlay_sampler),
-            },
+            b34,
+            b35,
+            b0,
+            b1,
+            b2,
+            b3,
+            b4,
+            b5,
+            b6,
+            b7,
+            b8,
+            b9,
+            b10,
+            b11,
             wgpu::BindGroupEntry {
                 binding: 12,
                 resource: wgpu::BindingResource::TextureView(&normal.view),
@@ -423,42 +422,15 @@ pub(in crate::renderer) fn create_world_bind_group(
                 binding: 36,
                 resource: wgpu::BindingResource::TextureView(&reflection_probes.brdf_view),
             },
-            wgpu::BindGroupEntry {
-                binding: 32,
-                resource: additive_uniforms[0].binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 33,
-                resource: additive_uniforms[1].binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 21,
-                resource: surface_deformation_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 22,
-                resource: wgpu::BindingResource::TextureView(footprint_marks[0]),
-            },
-            wgpu::BindGroupEntry {
-                binding: 23,
-                resource: wgpu::BindingResource::TextureView(footprint_marks[1]),
-            },
-            wgpu::BindGroupEntry {
-                binding: 24,
-                resource: wgpu::BindingResource::Sampler(clamp_sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 25,
-                resource: wgpu::BindingResource::TextureView(deformation_field_views[0]),
-            },
-            wgpu::BindGroupEntry {
-                binding: 26,
-                resource: wgpu::BindingResource::TextureView(deformation_field_views[1]),
-            },
-            wgpu::BindGroupEntry {
-                binding: 27,
-                resource: wgpu::BindingResource::Sampler(deformation_field_sampler),
-            },
+            b32,
+            b33,
+            b21,
+            b22,
+            b23,
+            b24,
+            b25,
+            b26,
+            b27,
             wgpu::BindGroupEntry {
                 binding: 28,
                 resource: wgpu::BindingResource::Sampler(pbr_sampler),
@@ -471,10 +443,7 @@ pub(in crate::renderer) fn create_world_bind_group(
                 binding: 30,
                 resource: wgpu::BindingResource::TextureView(&detail_texture.view),
             },
-            wgpu::BindGroupEntry {
-                binding: 31,
-                resource: wgpu::BindingResource::Sampler(repeat_sampler),
-            },
+            b31,
         ],
     })
 }

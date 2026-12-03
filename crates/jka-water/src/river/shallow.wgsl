@@ -400,6 +400,19 @@ fn match_spline(@builtin(global_invocation_id) id: vec3<u32>) {
     write_water(at, water);
 }
 
+// Shared distance weighting for global and workgroup-staged neighbours.
+// Keep the caller's collider, residency, and border policy separate.
+fn surface_neighbour_weight(distance: f32, radius: i32, method: i32, extrap: bool, n_height: f32, input_height: f32) -> f32 {
+    var weight = 0.0;
+    if extrap { weight = distance; }
+    else if method != 0 {
+        weight = 1.0 - smoothstep(0.0, f32(radius), distance);
+        if method == 1 { weight *= 1.0 - smoothstep(0.0, presentation.smoothing.y, abs(n_height - input_height)); }
+        else if method == 2 { weight *= smoothstep(0.0, presentation.smoothing.y, abs(n_height - input_height)); }
+    }
+    return weight;
+}
+
 @compute @workgroup_size(8, 8)
 fn prepare_surface(@builtin(global_invocation_id) id: vec3<u32>) {
     let at = invocation_cell(id);
@@ -423,13 +436,7 @@ fn prepare_surface(@builtin(global_invocation_id) id: vec3<u32>) {
             let n = read_water(position);
             if read_geometry(position).y < 1.0 - 1e-5 && n.y > 1e-5 {
                 let distance = length(vec2<f32>(position - at));
-                var weight = 0.0;
-                if extrap { weight = distance; }
-                else if method != 0 {
-                    weight = 1.0 - smoothstep(0.0, f32(radius), distance);
-                    if method == 1 { weight *= 1.0 - smoothstep(0.0, presentation.smoothing.y, abs(n.x - input.x)); }
-                    else if method == 2 { weight *= smoothstep(0.0, presentation.smoothing.y, abs(n.x - input.x)); }
-                }
+                let weight = surface_neighbour_weight(distance, radius, method, extrap, n.x, input.x);
                 height += n.x * weight;
                 weight_height += weight;
                 if abs(x) <= depth_radius && abs(y) <= depth_radius {

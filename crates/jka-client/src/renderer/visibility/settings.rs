@@ -198,27 +198,34 @@ impl Renderer {
         );
     }
 
+    pub(in crate::renderer) fn world_cull_bind_group_for(&self, world: &crate::renderer::WorldGpu) -> wgpu::BindGroup {
+        create_gpu_cull_bind_group(
+            &self.device,
+            &self.gpu_cull_layout,
+            &world.cull_records_buffer,
+            &world.indirect_buffer,
+            &self.targets.hiz_view,
+            &self.gpu_cull_settings_buffer,
+            &world.active_cull_indices_buffer,
+            &world.compact_indirect_buffer,
+            &world.compact_count_buffer,
+            &world.cull_debug_reason_buffer,
+            &world.cull_debug_count_buffer,
+            &world.early_indirect_buffer,
+        )
+    }
+
     pub(in crate::renderer) fn rebuild_gpu_visibility_resources(&mut self) {
         self.hiz_build_bind_group =
             create_hiz_build_bind_group(&self.device, &self.hiz_build_layout, &self.targets);
         self.hiz_reduce_bind_groups =
             create_hiz_reduce_bind_groups(&self.device, &self.hiz_reduce_layout, &self.targets);
         self.update_gpu_cull_settings();
-        if let Some(world) = &mut self.world {
-            world.cull_bind_group = Some(create_gpu_cull_bind_group(
-                &self.device,
-                &self.gpu_cull_layout,
-                &world.cull_records_buffer,
-                &world.indirect_buffer,
-                &self.targets.hiz_view,
-                &self.gpu_cull_settings_buffer,
-                &world.active_cull_indices_buffer,
-                &world.compact_indirect_buffer,
-                &world.compact_count_buffer,
-                &world.cull_debug_reason_buffer,
-                &world.cull_debug_count_buffer,
-                &world.early_indirect_buffer,
-            ));
+        if let Some(world) = self.world.as_ref() {
+            let group = self.world_cull_bind_group_for(world);
+            if let Some(world) = self.world.as_mut() {
+                world.cull_bind_group = Some(group);
+            }
         }
     }
 }

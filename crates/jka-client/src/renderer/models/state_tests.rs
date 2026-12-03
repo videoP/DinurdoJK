@@ -1,7 +1,7 @@
 use super::*;
 use crate::renderer::{
     block_on, uniform_entry, upload_texture, DynamicWireframeClass, FxGpuSpriteInstance,
-    FxGpuSprites, Ghoul2GpuBone, TextureData,
+    FxGpuSprites, Ghoul2GpuBone, Ghoul2GpuDrawUniform, TextureData,
 };
 
 /// Rasterize the production vertex/fragment functions and actual alpha blend
@@ -567,4 +567,57 @@ fn cached_ghoul2_grouping_honors_wireframe_class_and_alpha() {
     ));
     assert_eq!(order, [0, 1, 2]);
     assert_eq!(groups[0].indices.as_slice(), &[0, 1]);
+}
+
+/// RT-only geometry must keep casting without publishing a raster draw.
+#[test]
+fn rt_surface_ranges_keep_raster_and_caster_visibility_independent() {
+    let mut surface = DynamicModelSurface {
+        geometry_source: crate::renderer::ModelGeometrySource::Fx,
+        authored_lighting: false,
+        material_trace: None,
+        entity_num: 7,
+        wireframe_class: DynamicWireframeClass::Entity,
+        raster_visible: false,
+        portal_only: true,
+        vertices: Arc::new(Vec::new()),
+        indices: Arc::new(Vec::new()),
+        lighting_origin: None,
+        rt_rigid: None,
+        rt_skinned_key: Some(Arc::from("mesh")),
+        ghoul2_gpu: None,
+        cloth_gpu: None,
+        fx_gpu_sprites: None,
+        texture: None,
+        alpha_mode: DynamicModelAlphaMode::Mask,
+        authored_glow: true,
+    };
+    let mut draws = Vec::new();
+    let mut casters = Vec::new();
+    record_rt_surface_ranges(&mut draws, &mut casters, &surface, None, 17, 23, 5, 9);
+    assert!(draws.is_empty());
+    assert_eq!(casters.len(), 1);
+    assert!(casters[0].key.non_opaque);
+    assert_eq!(casters[0].key.entity_num, 7);
+    assert_eq!(casters[0].key.mesh_key.as_ref(), "mesh");
+    assert_eq!((casters[0].first_vertex, casters[0].vertex_count), (17, 5));
+    assert_eq!((casters[0].first_index, casters[0].index_count), (23, 9));
+
+    surface.raster_visible = true;
+    surface.alpha_mode = DynamicModelAlphaMode::Blend;
+    record_rt_surface_ranges(&mut draws, &mut casters, &surface, Some(Arc::from("skin")), 29, 32, 3, 6);
+    assert_eq!(casters.len(), 1, "blended surface must not cast");
+    assert_eq!(draws.len(), 1);
+    assert_eq!((draws[0].base_vertex, draws[0].first_index, draws[0].index_count), (29, 32, 6));
+    assert_eq!(draws[0].texture_key.as_deref(), Some("skin"));
+    assert!(draws[0].portal_only && draws[0].authored_glow);
+
+    surface.alpha_mode = DynamicModelAlphaMode::Opaque;
+    record_rt_surface_ranges(&mut draws, &mut casters, &surface, None, 40, 50, 4, 6);
+    assert_eq!((draws.len(), casters.len()), (2, 2));
+    assert!(!casters[1].key.non_opaque);
+
+    surface.rt_skinned_key = None;
+    record_rt_surface_ranges(&mut draws, &mut casters, &surface, None, 60, 70, 4, 6);
+    assert_eq!((draws.len(), casters.len()), (3, 2));
 }

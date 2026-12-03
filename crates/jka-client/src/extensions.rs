@@ -20,6 +20,7 @@ use crate::cgame::{ClientGameState, PresentationEvent};
 use jka_protocol::entity_event::EntityEvent;
 use serde::{Deserialize, Serialize};
 
+
 const MAX_EXTENSIONS: usize = 64;
 /// Maximum number of distinct JKA weapons in an extension-defined scroll order.
 const MAX_WEAPON_CYCLE: usize = 16;
@@ -1030,35 +1031,15 @@ struct ExtensionPreferences {
 }
 
 /// Write the complete preference set before changing the in-memory state.
-/// Keep the previous JSON intact if the replacement fails, including on Windows
-/// (where rename cannot replace an existing destination).
+/// A failed replacement leaves the previous preferences at their original path.
 fn save_extension_preferences(path: &Path, enabled: &BTreeSet<String>) -> Result<(), String> {
     let mut json = serde_json::to_vec_pretty(&ExtensionPreferences { enabled: enabled.clone() })
         .map_err(|e| e.to_string())?;
     json.push(b'\n');
     let parent = path.parent().ok_or("Missing extension preferences parent")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let suffix = format!("{}-{}", std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| e.to_string())?.as_nanos());
-    let temporary = parent.join(format!(".extensions-{suffix}.tmp"));
-    let backup = parent.join(format!(".extensions-{suffix}.bak"));
-    fs::write(&temporary, json).map_err(|e| e.to_string())?;
-    let result = if path.exists() {
-        fs::rename(path, &backup).and_then(|()| {
-            if let Err(error) = fs::rename(&temporary, path) {
-                let _ = fs::rename(&backup, path);
-                Err(error)
-            } else {
-                let _ = fs::remove_file(&backup);
-                Ok(())
-            }
-        })
-    } else {
-        fs::rename(&temporary, path)
-    };
-    if result.is_err() { let _ = fs::remove_file(&temporary); }
-    result.map_err(|e| e.to_string())
+    jka_assets::persistence::replace_bytes(path, &json, true)
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 struct Worker {

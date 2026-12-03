@@ -15,6 +15,7 @@ use super::egui_menu::TOP_PROFILE;
 use super::shader_remap_editor::ThumbSlots;
 use super::{ui_catalog, App, FrontendPage, OverlayMode};
 use crate::renderer::RenderCommand;
+use crate::ui::color_picker::{self, Part};
 use crate::ui::flex::{contains, Bounds};
 use crate::ui::kit::{EditResult, FieldEdit, FieldView, Tone};
 use crate::ui::profile_page::{Align, HitId, ProfileView, Widget};
@@ -66,8 +67,6 @@ pub(in crate::app) enum PopupKind {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::app) enum SliderId {
-    ModelColor(usize),
-    SaberRgb(usize, usize),
     Breast,
     Glute,
     Macro(usize),
@@ -83,6 +82,8 @@ pub(in crate::app) enum Action {
     Clear(FieldId),
     Open(PopupKind),
     Slider(SliderId),
+    /// The colour picker of the model or a blade.
+    Picker(PickerTarget),
     /// Pointer over the character stage: orbit, zoom, pick.
     Stage,
     /// A click on a surface that must not fall through.
@@ -132,6 +133,25 @@ pub(in crate::app) enum Action {
     EmoteVariantSet(usize),
 }
 
+/// What a colour picker edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum PickerTarget {
+    /// char_color_red/green/blue.
+    Model,
+    /// Blade 0 or 1: custom RGB (`cp_sbRGB1/2`).
+    Saber(usize),
+}
+
+/// The colour picker last used: the HSV it shows (keeps the hue through
+/// grey and black), its bounds and the part being dragged.
+#[derive(Clone, Copy, Debug)]
+struct PickerDrag {
+    target: PickerTarget,
+    hsv: [f32; 3],
+    bounds: Bounds,
+    part: Option<Part>,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SliderDrag {
     id: SliderId,
@@ -177,9 +197,12 @@ pub(in crate::app) struct ProfilePageUi {
     category_text: String,
     popup: Option<(PopupKind, Bounds)>,
     drag: Option<SliderDrag>,
+    picker: Option<PickerDrag>,
     stage_drag: Option<StageDrag>,
     /// Last slider-label click, for double-click reset.
     label_click: Option<(SliderId, Instant)>,
+    /// A slider value being typed into its value box.
+    number: Option<(SliderId, String, FieldEdit)>,
     last_tick: Option<Instant>,
     status: Option<(String, Tone, Instant)>,
     // Scroll positions (first row or item).
@@ -248,6 +271,8 @@ pub(super) struct Build {
     pub popup: Option<usize>,
     /// Portrait keys to request from the catalog worker: (key, model, skin).
     pub requests: Vec<(String, String, String)>,
+    /// The slider whose value is being typed, and its text.
+    pub number: Option<(SliderId, FieldView)>,
 }
 
 impl Build {
@@ -314,7 +339,8 @@ impl Build {
         let fraction = if spec.max > spec.min { (spec.value - spec.min) / (spec.max - spec.min) } else { 0.0 };
         let modified = (spec.value - spec.default).abs() > spec.step * 0.5;
         let hit = self.act(Action::Slider(id));
-        self.add(Widget::Slider { b, track, label: label.to_owned(), fraction, value: text, modified, hit });
+        let editing = self.number.as_ref().filter(|(at, _)| *at == id).map(|(_, field)| field.clone());
+        self.add(Widget::Slider { b, track, label: label.to_owned(), fraction, value: text, modified, hit, editing });
     }
 
     /// Wheel target for a scrolling list.
@@ -425,6 +451,7 @@ impl App {
             s: frame.s,
             popup: None,
             requests: Vec::new(),
+            number: self.profile_page.number.as_ref().map(|(id, text, edit)| (*id, edit.view(text))),
         };
         let s = frame.s;
         // The stage comes first so every panel drawn over it wins hit tests.
@@ -589,6 +616,7 @@ impl App {
                 ui.popup = None;
                 ui.focus = None;
                 ui.drag = None;
+                ui.number = None;
                 ui.stage_drag = None;
                 ui.hover = None;
                 ui.presets = None;
@@ -762,6 +790,9 @@ impl App {
                 if let Some(drag) = self.profile_page.drag {
                     self.profile_slider_drag(drag, p[0]);
                 }
+                if self.profile_page.picker.is_some_and(|pick| pick.part.is_some()) {
+                    self.profile_picker_drag(p);
+                }
                 if let Some(mut drag) = self.profile_page.stage_drag {
                     let dx = (p[0] - drag.last[0]) / self.profile_frame_scale();
                     let dt = drag.at.elapsed().as_secs_f32().max(0.0001);
@@ -795,6 +826,10 @@ impl App {
             }
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
                 let mut used = false;
+                if let Some(pick) = self.profile_page.picker.as_mut().filter(|pick| pick.part.is_some()) {
+                    pick.part = None;
+                    used = true;
+                }
                 if let Some(drag) = self.profile_page.drag.take() {
                     if let Some(value) = drag.staged {
                         self.profile_slider_set(drag.id, value);
@@ -837,11 +872,16 @@ impl App {
             self.publish_ui();
             return true;
         }
+        // A click anywhere but the slider being typed into applies its value.
+        let typing = self.profile_page.number.as_ref().map(|(id, ..)| *id);
+        if typing.is_some() && !matches!(focus_action, Some(Action::Slider(id)) if Some(id) == typing) {
+            self.profile_commit_number();
+        }
         let Some((hit, bounds)) = hit else { return inside };
         let Some(action) = self.profile_page.actions.get(hit as usize).cloned() else { return inside };
         // Selecting from a list popup closes it.
         let from_popup = self.profile_page.view.as_ref().and_then(|v| v.popup).is_some();
-        if from_popup && !matches!(action, Action::Block | Action::Slider(_)) {
+        if from_popup && !matches!(action, Action::Block | Action::Slider(_) | Action::Picker(_)) {
             self.profile_page.popup = None;
         }
         match action {
@@ -852,9 +892,19 @@ impl App {
                         _ => None,
                     }))
                     .unwrap_or(bounds);
-                // Only the track drags; the label resets on a double click.
+                // Only the track drags; the value box takes a typed number;
+                // the label resets on a double click.
                 let s = self.profile_frame_scale();
-                if p[0] >= track[0] - 10.0 * s {
+                if contains(crate::ui::profile_page::slider_value_box(bounds, track, s), p) {
+                    if self.profile_page.number.as_ref().is_none_or(|(at, ..)| *at != id) {
+                        let spec = self.profile_slider_spec(id);
+                        let decimals = if spec.step >= 1.0 { 0 } else if spec.step >= 0.1 { 1 } else { 2 };
+                        let text = format!("{:.decimals$}", spec.value);
+                        let edit = FieldEdit { caret: text.len(), all_selected: true };
+                        self.profile_page.number = Some((id, text, edit));
+                    }
+                } else if p[0] >= track[0] - 10.0 * s {
+                    self.profile_page.number = None;
                     let drag = SliderDrag { id, hit, track, staged: None };
                     self.profile_page.drag = Some(drag);
                     self.profile_slider_drag(drag, p[0]);
@@ -869,6 +919,19 @@ impl App {
                         self.profile_page.label_click = Some((id, Instant::now()));
                     }
                 }
+            }
+            Action::Picker(target) => {
+                let b = self.profile_page.view.as_ref()
+                    .and_then(|v| v.widgets.iter().find_map(|w| match w {
+                        Widget::ColorPicker { b, hit: h, .. } if *h == hit => Some(*b),
+                        _ => None,
+                    }))
+                    .unwrap_or(bounds);
+                let s = self.profile_frame_scale();
+                let part = color_picker::part_at(&color_picker::layout(b, s), p, s);
+                let hsv = self.profile_picker_hsv(target);
+                self.profile_page.picker = Some(PickerDrag { target, hsv, bounds: b, part });
+                self.profile_picker_drag(p);
             }
             Action::Stage => {
                 self.profile_page.stage_drag = Some(StageDrag { start: p, last: p, at: Instant::now(), moved: false });
@@ -940,7 +1003,33 @@ impl App {
     }
 
     fn profile_key(&mut self, key: &KeyEvent) -> bool {
-        let PhysicalKey::Code(code) = key.physical_key else { return self.profile_page.focus.is_some() };
+        let PhysicalKey::Code(code) = key.physical_key else {
+            return self.profile_page.focus.is_some() || self.profile_page.number.is_some();
+        };
+        if self.profile_page.number.is_some() {
+            if key.state != ElementState::Pressed {
+                return code != KeyCode::Backquote;
+            }
+            let control = self.modifiers.control_key();
+            let alt = self.modifiers.alt_key();
+            match code {
+                KeyCode::Backquote => return false,
+                KeyCode::Escape => self.profile_page.number = None,
+                KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Tab => self.profile_commit_number(),
+                _ => {
+                    if let Some((_, text, edit)) = self.profile_page.number.as_mut() {
+                        if edit.key(text, code, control) == EditResult::Ignored && !control && !alt {
+                            if let Some(typed) = key.text.as_ref() {
+                                edit.insert(text, typed);
+                            }
+                        }
+                    }
+                }
+            }
+            self.refresh_profile_view();
+            self.publish_ui();
+            return true;
+        }
         if let Some(id) = self.profile_page.focus {
             if key.state != ElementState::Pressed {
                 return code != KeyCode::Backquote;
@@ -1056,6 +1145,36 @@ impl App {
         self.refresh_profile_view();
     }
 
+    /// Apply the typed slider value (clamped to its range) and end typing;
+    /// text that is not a number is dropped.
+    fn profile_commit_number(&mut self) {
+        let Some((id, text, _)) = self.profile_page.number.take() else { return };
+        if let Some(value) = crate::ui::kit::parse_number(&text) {
+            let spec = self.profile_slider_spec(id);
+            let value = value.clamp(spec.min.min(spec.max), spec.max.max(spec.min));
+            if (value - spec.value).abs() > f32::EPSILON {
+                self.profile_slider_set(id, value);
+            }
+        }
+        self.refresh_profile_view();
+        self.publish_ui();
+    }
+
+    /// Drag the held colour-picker part to `p` and apply the colour.
+    fn profile_picker_drag(&mut self, p: [f32; 2]) {
+        let Some(mut pick) = self.profile_page.picker else { return };
+        let Some(part) = pick.part else { return };
+        let s = self.profile_frame_scale();
+        let shown = self.profile_picker_hsv(pick.target);
+        pick.hsv = color_picker::drag(&color_picker::layout(pick.bounds, s), part, p, shown);
+        self.profile_page.picker = Some(pick);
+        if pick.hsv != shown {
+            self.profile_picker_set(pick.target, color_picker::hsv_to_rgb(pick.hsv));
+        }
+        self.refresh_profile_view();
+        self.publish_ui();
+    }
+
     /// The slider's spec, showing a deferred drag's staged value.
     pub(super) fn profile_slider_shown(&self, id: SliderId) -> SliderSpec {
         let mut spec = self.profile_slider_spec(id);
@@ -1075,7 +1194,8 @@ impl App {
                     self.apply_profile_changes();
                 }
             }
-            Action::Stage | Action::Block | Action::Open(_) | Action::Focus(_) | Action::Clear(_) | Action::Slider(_) => {}
+            Action::Stage | Action::Block | Action::Open(_) | Action::Focus(_) | Action::Clear(_) | Action::Slider(_)
+            | Action::Picker(_) => {}
             Action::ForceSide(_) | Action::ForcePower(..) | Action::PresetStep(_) | Action::PresetLoad(_)
             | Action::PresetSave | Action::PresetDelete => self.profile_force_action(action),
             Action::EmoteCubic | Action::EmoteEffects | Action::EmoteStop | Action::EmoteRefresh

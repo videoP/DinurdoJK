@@ -2,6 +2,129 @@
 use crate::renderer::{classic_vertex_illumination, scene, DynamicModelVertex, Vec3};
 use std::ops::Range;
 
+/// These authored blend modes bypass classic vertex lighting in both paths.
+/// Visibility, SkinGore and the light-grid/dlight selection remain caller policy.
+#[inline]
+pub(super) fn classic_light_alpha_allowed(alpha_mode: crate::renderer::DynamicModelAlphaMode) -> bool {
+    use crate::renderer::DynamicModelAlphaMode;
+    !matches!(
+        alpha_mode,
+        DynamicModelAlphaMode::AdditiveOne
+            | DynamicModelAlphaMode::Additive
+            | DynamicModelAlphaMode::BlendUnlit
+            | DynamicModelAlphaMode::Modulate
+            | DynamicModelAlphaMode::DstColorAdd
+            | DynamicModelAlphaMode::Modulate2x
+            | DynamicModelAlphaMode::Darken
+            | DynamicModelAlphaMode::Screen
+    )
+}
+
+/// Append the same CPU-lit vertex stream for raster or RT. Index rebasing,
+/// raw-color capture and translation remain specific to each caller.
+#[inline]
+pub(super) fn append_classic_lit_vertices(
+    vertices: &mut Vec<DynamicModelVertex>,
+    source_vertices: &[DynamicModelVertex],
+    classic_light: Option<scene::ClassicEntityLight>,
+) {
+    if let Some(light) = classic_light {
+        for source in source_vertices.iter() {
+            let normal = Vec3::from_array(source.normal).normalize_or_zero();
+            let illumination = classic_vertex_illumination(&light, normal);
+            let mut vertex = *source;
+            for channel in 0..3 {
+                vertex.color[channel] *= illumination[channel];
+            }
+            vertices.push(vertex);
+        }
+    } else {
+        vertices.extend_from_slice(source_vertices);
+    }
+}
+
+/// Pack the shared GPU draw ABI. Raster supplies the probe and Source material;
+/// RT compute supplies its output vertex offset and disables those features.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pack_ghoul2_uniform(
+    skin: &crate::renderer::Ghoul2GpuSkinning,
+    classic_light: Option<scene::ClassicEntityLight>,
+    bone_base: u32,
+    base_vertex: u32,
+    gore_has_probe: bool,
+    source_material: Option<&crate::renderer::SourceMaterialParams>,
+    water: Option<&crate::water_wetness::WaterProfile>,
+) -> crate::renderer::Ghoul2GpuDrawUniform {
+    use crate::renderer::{ghoul2_specular_light, ghoul2_specular_viewer, source_fresnel, source_phong, Ghoul2GpuDrawUniform};
+    Ghoul2GpuDrawUniform {
+        axis0: [skin.axis[0][0], skin.axis[0][1], skin.axis[0][2], if skin.foliage_wind { crate::foliage::model_tag(skin.origin) } else { 0.0 }],
+        axis1: [skin.axis[1][0], skin.axis[1][1], skin.axis[1][2], 0.0],
+        axis2: [skin.axis[2][0], skin.axis[2][1], skin.axis[2][2], f32::from(u8::from(gore_has_probe))],
+        // w: thermal heat-source matrix index (ghoul2_skin.wgsl thermal_body_heat).
+        origin: [skin.origin[0], skin.origin[1], skin.origin[2], skin.heat_bone as f32],
+        color: skin.color,
+        params: [
+            bone_base,
+            // bit 1: JK2MV encoded-space light multiply.
+            u32::from(classic_light.is_some())
+                | (u32::from(classic_light.is_some() && super::types::jk2_encoded_entity_light()) << 1),
+            base_vertex,
+            u32::from(skin.env_map),
+        ],
+        classic_ambient: classic_light
+            .map(|light| [light.ambient[0], light.ambient[1], light.ambient[2], 0.0])
+            .unwrap_or([0.0; 4]),
+        classic_directed: classic_light
+            .map(|light| [light.directed[0], light.directed[1], light.directed[2], 0.0])
+            .unwrap_or([0.0; 4]),
+        classic_direction: classic_light
+            .map(|light| {
+                [
+                    light.direction[0],
+                    light.direction[1],
+                    light.direction[2],
+                    0.0,
+                ]
+            })
+            .unwrap_or([0.0; 4]),
+        classic_sun_directed: classic_light
+            .map(|light| {
+                [
+                    light.sun_directed[0],
+                    light.sun_directed[1],
+                    light.sun_directed[2],
+                    0.0,
+                ]
+            })
+            .unwrap_or([0.0; 4]),
+        classic_sun_direction: classic_light
+            .map(|light| {
+                [
+                    light.sun_direction[0],
+                    light.sun_direction[1],
+                    light.sun_direction[2],
+                    0.0,
+                ]
+            })
+            .unwrap_or([0.0; 4]),
+        uv_xform: skin.uv_xform,
+        uv_cross: skin.uv_cross,
+        spec_light: ghoul2_specular_light(skin.specular),
+        spec_viewer: ghoul2_specular_viewer(skin.specular, skin.bulge_height),
+        jiggle0: skin.jiggle_offsets[0],
+        jiggle1: skin.jiggle_offsets[1],
+        jiggle2: skin.jiggle_offsets[2],
+        jiggle3: skin.jiggle_offsets[3],
+        jiggle4: skin.jiggle_offsets[4],
+        source_phong: source_phong(source_material),
+        source_fresnel: source_fresnel(source_material),
+        water_bands0: water.map_or([0.0; 4], |p| [p.bands[0],p.bands[1],p.bands[2],p.bands[3]]),
+        water_bands1: water.map_or([0.0; 4], |p| [p.bands[4],p.bands[5],p.bands[6],p.bands[7]]),
+        water_base: water.map_or([0.0; 4], |p| [p.first_z, 0.0, 0.0, 1.0]),
+    }
+}
+
 #[derive(Default)]
 pub(in crate::renderer) struct BatchKeyCache {
     keys: std::collections::HashMap<(usize, u64, bool, Option<bool>), u64>,

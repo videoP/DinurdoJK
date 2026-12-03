@@ -2,6 +2,8 @@
 //! resource sampling/boundary policy is tested separately from the equations.
 //! No timestep scheduler or replacement hydraulic algorithm is provided here.
 
+use super::lerp;
+
 use super::{Geometry, Parameters, Water};
 
 #[derive(Clone, Copy, Debug)]
@@ -16,9 +18,6 @@ pub struct VelocityStencil {
 
 fn length(value: [f32; 2]) -> f32 {
     (value[0] * value[0] + value[1] * value[1]).sqrt()
-}
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + t * (b - a)
 }
 
 /// Grid2D_SW_UpdateVelocity, upwind friction variant in the river system.

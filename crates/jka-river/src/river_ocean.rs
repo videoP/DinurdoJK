@@ -1,5 +1,6 @@
 //! Shared native FFT normal/height texture producer, independent of hydraulics.
 //! Original algorithms Copyright Epic Games, Inc. All Rights Reserved.
+use crate::texture_helpers::{rgba16_storage_texture, single_mip_view as view};
 use jka_water::river::{
     material,
     ocean::{self, Parameters, SIZE},
@@ -10,31 +11,6 @@ struct Pass {
     pipeline: wgpu::ComputePipeline,
     group: wgpu::BindGroup,
     groups: [u32; 2],
-}
-fn texture(device: &wgpu::Device, mips: u32, label: &str) -> wgpu::Texture {
-    device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size: wgpu::Extent3d {
-            width: SIZE,
-            height: SIZE,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: mips,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba16Float,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::STORAGE_BINDING
-            | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    })
-}
-fn view(texture: &wgpu::Texture, mip: u32) -> wgpu::TextureView {
-    texture.create_view(&wgpu::TextureViewDescriptor {
-        base_mip_level: mip,
-        mip_level_count: Some(1),
-        ..Default::default()
-    })
 }
 fn pipeline(
     device: &wgpu::Device,
@@ -138,17 +114,19 @@ impl Ocean {
             label: Some("native ocean post-simulate mips"),
             source: wgpu::ShaderSource::Wgsl(material::OUTPUT_SHADER.into()),
         });
-        let x = texture(
+        let x = rgba16_storage_texture(
             device,
+            [SIZE, SIZE],
             1,
             "native ocean X grid, two half attributes packed in RG",
         );
-        let y = texture(
+        let y = rgba16_storage_texture(
             device,
+            [SIZE, SIZE],
             1,
             "native ocean Y grid, two half attributes packed in RG",
         );
-        let texture = texture(device, 10, "shared native OceanNormalRT RGBA16f");
+        let texture = rgba16_storage_texture(device, [SIZE, SIZE], 10, "shared native OceanNormalRT RGBA16f");
         let x_view = view(&x, 0);
         let y_view = view(&y, 0);
         let output_view = view(&texture, 0);

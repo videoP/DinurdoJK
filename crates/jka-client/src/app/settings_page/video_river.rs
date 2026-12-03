@@ -6,7 +6,7 @@ use super::video::{act, act_n, act_text};
 use super::{Rows, Value};
 use crate::app::App;
 use crate::river_authoring::{DrainParameters, SourceParameters};
-use crate::river_runtime::SourceMode;
+use crate::river_runtime::{FluidKind, SourceMode};
 use crate::river_settings::Settings as RiverSettings;
 use crate::ui::kit::Tone;
 
@@ -20,7 +20,7 @@ fn number(text: &str) -> Option<f64> {
     text.trim().trim_end_matches("ft³/s").trim_end_matches('×').trim().parse().ok()
 }
 
-/// River colours as `color * 3 + channel`.
+/// River colour channels as `color * 3 + channel`.
 fn river_color(s: &mut RiverSettings, n: u32) -> Option<&mut f32> {
     let channel = (n % 3) as usize;
     Some(match n / 3 {
@@ -82,7 +82,7 @@ impl App {
         let previous = params.live();
         edit(&mut params);
         let Some(id) = self.river_editor.selected else {
-            self.river_editor.defaults = params;
+            self.river_editor.set_defaults(params);
             return;
         };
         if let Some(entry) = self.river_editor.entry_mut(id) {
@@ -140,15 +140,18 @@ impl App {
     pub(super) fn river_rows(&self, rows: &mut Rows) -> (String, String) {
         self.river_target_rows(rows);
         self.river_drain_rows(rows);
-        rows.note("Sunlight and the reflection environment follow the scene's Sky settings.", Tone::Faint);
-        self.river_appearance_rows(rows);
-        ("River".to_owned(), "Select a river to edit its appearance and rebuild its water source.".to_owned())
+        // Water appearance does not apply to lava/slime, which use their own material.
+        if self.river_source_view().0.kind == FluidKind::Water {
+            rows.note("Sunlight and the reflection environment follow the scene's Sky settings.", Tone::Faint);
+            self.river_appearance_rows(rows);
+        }
+        ("Fluids".to_owned(), "Select a fluid to edit its hydraulic resistance, appearance and source.".to_owned())
     }
 
     fn river_target_rows(&self, rows: &mut Rows) {
         let editor = &self.river_editor;
-        rows.section("River");
-        let mut labels = vec!["New river defaults".to_owned()];
+        rows.section("Fluids");
+        let mut labels = vec!["New fluid defaults".to_owned()];
         labels.extend(editor.entries.iter().map(|entry| {
             let p = entry.definition.source.center;
             format!("{} ({:.0}, {:.0}, {:.0})", entry.name, p[0], p[1], p[2])
@@ -158,7 +161,7 @@ impl App {
         rows.dropdown(act(|app, value| if let Value::Index(k) = value {
                 app.river_editor.selected = if k == 0 { None } else { app.river_editor.entries.get(k - 1).map(|e| e.definition.id) };
             }),
-            "River", "A placed river, or the defaults for the next source.", "", &refs, selected);
+            "Fluid", "A placed fluid, or the defaults for the next source.", "", &refs, selected);
         let entry = editor.selected.and_then(|id| editor.entries.iter().find(|e| e.definition.id == id));
         if let Some(entry) = entry {
             rows.text(act_text(|app, text| if let Some(id) = app.river_editor.selected {
@@ -170,9 +173,43 @@ impl App {
             rows.note(&format!("Source at {:.0}, {:.0}, {:.0}", p[0], p[1], p[2]), Tone::Faint);
         }
 
-        rows.section("Water source");
-        rows.note("Mode, CFS and solve speed apply live and keep water and foam; height, width, radius and resolution need Rebuild river.", Tone::Faint);
+        rows.section("Fluid source");
+        rows.note("Mode, CFS, solve speed and hydraulic resistance apply live; height, width, radius and resolution need Rebuild fluid.", Tone::Faint);
         let (p, pending, error) = self.river_source_view();
+        if entry.is_none() {
+            rows.choice(act(|app, value| if let Value::Index(k) = value {
+                    if let Some(&kind) = FluidKind::ALL.get(k) {
+                        app.river_editor.select_default_kind(kind);
+                    }
+                }),
+                "Fluid type", "Select the next source's resistance preset. The console commands always select their own fluid type.",
+                "", &["Water", "Slime", "Lava"], p.kind.index());
+        } else {
+            rows.note(&format!("Fluid type: {}", p.kind.label()), Tone::Faint);
+        }
+        match p.kind {
+            FluidKind::Water => {}
+            FluidKind::Lava => rows.note("Drawn with the Fluid Ninja lava material; its crust settings follow Video > Lava. Without Fluid Ninja it falls back to the water preview.", Tone::Faint),
+            FluidKind::Slime => rows.note("Drawn with the Fluid Ninja slime material: colour and emission follow Video > Slime. Without Fluid Ninja it falls back to the water preview.", Tone::Faint),
+        }
+        rows.text(act_text(|app, text| if let Some(v) = number(text).filter(|v| v.is_finite()) {
+                app.edit_river_source(|p| p.hydraulics.friction = v.clamp(0.0, 1.0) as f32);
+            }),
+            "Flow friction", "Manning friction. Larger values resist flow, especially in shallow cells. Applies at the next hydraulic frame.",
+            "", &format!("{:.5}", p.hydraulics.friction), "", None, false);
+        rows.current_last(&format!("{:.5}", p.hydraulics.friction));
+        rows.disable_last(pending);
+        rows.text(act_text(|app, text| if let Some(v) = number(text).filter(|v| v.is_finite()) {
+                app.edit_river_source(|p| p.hydraulics.velocity_dissipation = v.clamp(0.0, 1.0) as f32);
+            }),
+            "Velocity retention", "Fraction of velocity retained per hydraulic substep. Lower values damp flow more; the native 60 Hz solver uses ten substeps per frame.",
+            "", &format!("{:.6}", p.hydraulics.velocity_dissipation), "", None, false);
+        rows.current_last(&format!("{:.6}", p.hydraulics.velocity_dissipation));
+        rows.disable_last(pending);
+        rows.buttons("Restore this fluid type's original resistance values without resetting its simulation.", &[
+            (act(|app, _| app.edit_river_source(|p| p.hydraulics = p.kind.hydraulics())).into(), "Reset resistance", false),
+        ]);
+        rows.button_enabled(0, !pending);
         rows.choice(act(|app, value| if let Value::Index(k) = value {
                 app.edit_river_source(|p| if k == 0 {
                     p.mode = SourceMode::WaterLevel;
@@ -252,17 +289,21 @@ impl App {
                     rows.note(error, Tone::Warning);
                 }
                 rows.buttons("Rebuild applies height, width, radius and resolution.", &[
-                    (act(|app, _| if let Some(id) = app.river_editor.selected { app.rebuild_river(id) }).into(), "Rebuild river", true),
+                    (act(|app, _| if let Some(id) = app.river_editor.selected { app.rebuild_river(id) }).into(), "Rebuild fluid", true),
                     (act(|app, _| if let Some(id) = app.river_editor.selected {
                         app.river_editor.entries.retain(|e| e.definition.id != id);
                         app.river_editor.selected = None;
                         app.render_command(crate::renderer::RenderCommand::RiverRemove(id));
-                    }).into(), "Remove river", false),
+                    }).into(), "Remove fluid", false),
                 ]);
                 rows.button_enabled(0, !pending && valid.is_ok());
             }
-            None => rows.buttons("Place a new river source where you aim.", &[
-                (act(|app, _| { let _ = app.cmd_spawnriver("spawnriver"); }).into(), "Place at crosshair", true),
+            None => rows.buttons("Place a new fluid source where you aim.", &[
+                (act(|app, _| { match app.river_editor.defaults.kind {
+                    FluidKind::Water => { let _ = app.cmd_spawnriver("spawnriver"); }
+                    FluidKind::Slime => { let _ = app.cmd_spawnslime("spawnslime"); }
+                    FluidKind::Lava => { let _ = app.cmd_spawnlava("spawnlava"); }
+                } }).into(), "Place at crosshair", true),
             ]),
         }
     }
@@ -346,13 +387,13 @@ impl App {
             };
         }
         let color = |rows: &mut Rows, color: u32, name: &str, help: &str, value: [f32; 3], default: [f32; 3]| {
-            for (channel, suffix) in ["red", "green", "blue"].into_iter().enumerate() {
-                rows.slider(act_n(|app, n, value| if let Value::Number(v) = value {
-                        app.edit_river(|s| if let Some(slot) = river_color(s, n) { *slot = v });
-                    }, color * 3 + channel as u32),
-                    &format!("{name} {suffix}"), help, "", value[channel], 0.0, 1.0, 0.01);
-                rows.set_default(Some(Value::Number(default[channel])));
-            }
+            rows.color(act_n(|app, n, value| if let Value::Color(rgb) = value {
+                    app.edit_river(|s| for (channel, v) in rgb.into_iter().enumerate() {
+                        if let Some(slot) = river_color(s, n * 3 + channel as u32) { *slot = v }
+                    });
+                }, color),
+                name, help, "", value, &[]);
+            rows.set_default(Some(Value::Color(default)));
         };
 
         rows.section("Underwater");

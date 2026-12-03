@@ -181,81 +181,15 @@ impl App {
         if inherit_map { session
             .player_presenter
             .set_collision_world(self.map_collision.clone()); }
-        session
-            .player_presenter
-            .set_head_look_mode(self.head_look);
-        session.player_presenter.set_swim_tilt(self.swim_tilt);
-        session.player_presenter.set_swim_turn_bank(self.swim_turn_bank);
-        session.player_presenter.set_move_lean(self.move_lean);
-        session.player_presenter.set_jk2_lean_fix(self.jk2_lean_fix);
-        session
-            .player_presenter
-            .set_saber_team_colors(self.saber_team_colors);
-        session
-            .player_presenter
-            .set_saber_staff_multi_color(self.saber_staff_multi_color);
-        session.weapon_fx.set_saber_trail(self.saber_trail);
-        session.player_presenter.set_speed_trail(self.speed_trail);
-        session.weapon_fx.set_simulated_projectiles(self.simulated_projectiles);
-        session.weapon_fx.set_fx_fps_settings(
-            self.video.fx_fps, self.video.fx_fps_scope, self.video.fx_fps_game,
-        );
-        session.weapon_fx.set_fx_physics(self.video.fx_physics);
-        session.weapon_fx.set_fx_lod(
-            self.video.fx_lod,
-            self.video.fx_count_scale,
-            self.video.fx_lod_scale,
-        );
-        session.weapon_fx.set_fx_smoke_duration_scale(self.video.fx_smoke_duration_scale);
-        session.promote_fx_lights = self.video.promote_fx_lights;
-        session.apply_client_options(
-            self.screen_shake,
-            self.audio.game,
-            self.video.footprints,
-            self.japro_cg,
-            self.network.plugin_disable,
-        );
+        self.apply_session_motion_fx_settings(session);
+        self.apply_session_fx_lod_and_client_options(session);
         if let Err(error) = session.weapon_fx.reload_blood_assets(&self.base, game) {
             log::warn!("[BLOOD] {error}");
         }
         session
             .client_game
             .set_predicted_event_correction(self.network.correct_predicted_events);
-        match jka_assets::pk3::AssetSearchPath::open_game(&self.base, game) {
-            Ok(assets) => {
-                let mut sound = crate::cgame::sound_presenter::SoundPresenter::new(
-                    assets,
-                    self.audio.mix_khz,
-                    self.audio.may_use_steam(),
-                    self.audio.steam_audio_binaural,
-                    self.audio.steam_audio_environmental,
-                );
-                sound.set_steam_audio_hrtf_interpolation(self.audio.steam_audio_hrtf_interpolation);
-                sound.set_eal_hrtf_enabled(self.audio.eal_hrtf);
-                sound.set_echofield_settings(self.audio.echofield_settings);
-                sound.set_positional_audio(self.audio.positional_audio, self.audio.eal_fallback, self.audio.acoustic_data_eal, None);
-                sound.set_eal_debug_mode(self.audio.eal_debug_mode);
-                let (effects, voice, separation) = self.effective_audio_mix();
-                sound.set_mix(effects, voice, separation);
-                sound.set_game_sounds(self.audio.game);
-                sound.set_music_volume(self.effective_music_volume());
-                sound.set_emote_music_volume(self.effective_emote_music_volume());
-                sound.set_underwater_mode(self.audio.underwater);
-                sound.set_river_volume(self.audio.river_volume);
-                sound.set_ambient_volume(self.audio.ambient_volume);
-                sound.set_underwater_oceans(&self.authored_oceans);
-                if inherit_map { sound.set_steam_audio_map(
-                    self.steam_audio_acoustic_mesh.clone(),
-                    self.steam_audio_bake.clone(),
-                ); }
-                if let Some(map_name) = session.map_name.as_deref() {
-                    let geometry = self.cached_echo_geometry(map_name, &sound);
-                    sound.set_prepared_eal_map(map_name, geometry, None);
-                }
-                session.sound_presenter = Some(sound);
-            }
-            Err(error) => eprintln!("AUDIO ASSET PATH UNAVAILABLE: {error}"),
-        }
+        self.attach_session_sound_presenter(session, game, inherit_map);
         if inherit_map { if let Err(error) = session
             .player_presenter
             .set_physics_map_mesh(&self.map_physics_collision)
@@ -373,8 +307,52 @@ impl App {
         }
     }
 
+    pub(in crate::app) fn apply_session_motion_fx_settings(&self, session: &mut GameSession) {
+        session
+            .player_presenter
+            .set_head_look_mode(self.head_look);
+        session.player_presenter.set_swim_tilt(self.swim_tilt);
+        session.player_presenter.set_swim_turn_bank(self.swim_turn_bank);
+        session.player_presenter.set_move_lean(self.move_lean);
+        session.player_presenter.set_jk2_lean_fix(self.jk2_lean_fix);
+        session
+            .player_presenter
+            .set_saber_team_colors(self.saber_team_colors);
+        session
+            .player_presenter
+            .set_saber_staff_multi_color(self.saber_staff_multi_color);
+        session.weapon_fx.set_saber_trail(self.saber_trail);
+        session.player_presenter.set_speed_trail(self.speed_trail);
+        session.weapon_fx.set_simulated_projectiles(self.simulated_projectiles);
+        session.weapon_fx.set_fx_fps_settings(
+            self.video.fx_fps, self.video.fx_fps_scope, self.video.fx_fps_game,
+        );
+        session.weapon_fx.set_fx_physics(self.video.fx_physics);
+    }
+
+    pub(in crate::app) fn apply_session_fx_lod_and_client_options(&self, session: &mut GameSession) {
+        session.weapon_fx.set_fx_lod(
+            self.video.fx_lod,
+            self.video.fx_count_scale,
+            self.video.fx_lod_scale,
+        );
+        session.weapon_fx.set_fx_smoke_duration_scale(self.video.fx_smoke_duration_scale);
+        session.promote_fx_lights = self.video.promote_fx_lights;
+        session.apply_client_options(
+            self.screen_shake,
+            self.audio.game,
+            self.video.footprints,
+            self.japro_cg,
+            self.network.plugin_disable,
+        );
+    }
+
     pub(in crate::app) fn attach_live_sound_presenter(&self, session: &mut GameSession) {
-        match jka_assets::pk3::AssetSearchPath::open_game(&self.base, self.game.as_deref()) {
+        self.attach_session_sound_presenter(session, self.game.as_deref(), true);
+    }
+
+    fn attach_session_sound_presenter(&self, session: &mut GameSession, game: Option<&Path>, inherit_map: bool) {
+        match jka_assets::pk3::AssetSearchPath::open_game(&self.base, game) {
             Ok(assets) => {
                 let mut sound = crate::cgame::sound_presenter::SoundPresenter::new(
                     assets,
@@ -397,10 +375,10 @@ impl App {
                 sound.set_river_volume(self.audio.river_volume);
                 sound.set_ambient_volume(self.audio.ambient_volume);
                 sound.set_underwater_oceans(&self.authored_oceans);
-                sound.set_steam_audio_map(
+                if inherit_map { sound.set_steam_audio_map(
                     self.steam_audio_acoustic_mesh.clone(),
                     self.steam_audio_bake.clone(),
-                );
+                ); }
                 if let Some(map_name) = session.map_name.as_deref() {
                     let geometry = self.cached_echo_geometry(map_name, &sound);
                     sound.set_prepared_eal_map(map_name, geometry, None);

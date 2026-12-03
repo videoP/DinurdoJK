@@ -563,11 +563,17 @@ pub(in crate::renderer) fn material_uniform(
     // source approximation. The exact fusion uses its existing opaque shader
     // entry point; only the additive mode needs a fragment-uniform bit.
     // No new pipeline variant, render pass, or draw is introduced here.
+    // General encoded rgbGen modulation; supersedes the constant-tint case below.
+    let encoded_modulation = source.legacy_encoded_modulation();
+    if encoded_modulation {
+        out.header[3] |= MATERIAL_FLAG_ENCODED_MODULATION;
+    }
     if matches!(source.legacy_rgb_compositing(),
         scene::LegacyRgbCompositing::EncodedAdditiveSource)
     {
         out.header[2] |= MATERIAL_FLAG_LEGACY_SRGB;
-        if source.pipeline.class == DrawClass::Transparent
+        if !encoded_modulation
+            && source.pipeline.class == DrawClass::Transparent
             && matches!(source.rgb_gen, RgbGen::Const)
             && source.color[..3] != [1.0; 3]
             && !source.modulate_lightmap
@@ -2115,21 +2121,7 @@ pub(in crate::renderer) fn create_legacy_fog_pass_pipelines(
 }
 
 pub(in crate::renderer) fn ocean_pipeline_key() -> PipelineKey {
-    PipelineKey {
-        legacy_srgb_three_stage: false,
-        additive_fusion_count: 0,
-        auto_sprite: false,
-        auto_sprite2: false,
-        deform_move: false,
-        sky_outer: false,
-        class: DrawClass::Transparent,
-        blend: BlendMode::Opaque,
-        cull: CullMode::None,
-        offset: false,
-        depth_write: true,
-        depth_equal: false,
-        depth_test_disabled: false,
-    }
+    PipelineKey::authored_ocean()
 }
 
 pub(in crate::renderer) fn create_reflection_pipelines(
@@ -2219,7 +2211,29 @@ pub(in crate::renderer) fn create_depth_prepass_pipeline_with_entry(
     shader: &wgpu::ShaderModule,
     fragment_entry: &str,
 ) -> wgpu::RenderPipeline {
-    let sky = fragment_entry == "fs_sky";
+    create_world_mrt_prepass_pipeline(device, layout, shader, fragment_entry, false)
+}
+
+// Camera depth convention is shared; light-space shadow casters keep their
+// own bias and comparison policy.
+fn camera_prepass_depth_state() -> wgpu::DepthStencilState {
+    wgpu::DepthStencilState {
+        format: depth_format(),
+        depth_write_enabled: Some(true),
+        depth_compare: Some(camera_depth_compare()),
+        stencil: wgpu::StencilState::default(),
+        bias: wgpu::DepthBiasState::default(),
+    }
+}
+
+fn create_world_mrt_prepass_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    fragment_entry: &str,
+    alpha_test: bool,
+) -> wgpu::RenderPipeline {
+    let sky = fragment_entry == if alpha_test { "fs_sky_mask" } else { "fs_sky" };
     let mut buffers = vec![Some(wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<GpuVertex>() as wgpu::BufferAddress,
         step_mode: wgpu::VertexStepMode::Vertex, attributes: &VERTEX_ATTRIBUTES,
@@ -2237,11 +2251,16 @@ pub(in crate::renderer) fn create_depth_prepass_pipeline_with_entry(
         format: wgpu::TextureFormat::Rg16Float, blend: None, write_mask: wgpu::ColorWrites::ALL,
     })); }
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("JKA AO depth prepass pipeline"),
+        label: Some(if alpha_test { "JKA alpha-tested depth prepass pipeline" } else { "JKA AO depth prepass pipeline" }),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
-            entry_point: Some(if sky { "vs_sky" } else { "vs_main" }),
+            entry_point: Some(match (sky, alpha_test) {
+                (true, true) => "vs_sky_mask",
+                (true, false) => "vs_sky",
+                (false, true) => "vs_mask",
+                (false, false) => "vs_main",
+            }),
             compilation_options: Default::default(),
             buffers: &buffers,
         },
@@ -2250,13 +2269,7 @@ pub(in crate::renderer) fn create_depth_prepass_pipeline_with_entry(
             cull_mode: None,
             ..Default::default()
         },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: depth_format(),
-            depth_write_enabled: Some(true),
-            depth_compare: Some(camera_depth_compare()),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
+        depth_stencil: Some(camera_prepass_depth_state()),
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {
             module: shader,
@@ -2300,13 +2313,7 @@ pub(in crate::renderer) fn create_rain_depth_prepass_pipeline(
             cull_mode: None,
             ..Default::default()
         },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: depth_format(),
-            depth_write_enabled: Some(true),
-            depth_compare: Some(camera_depth_compare()),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
+        depth_stencil: Some(camera_prepass_depth_state()),
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {
             module: shader,
@@ -2353,13 +2360,7 @@ pub(in crate::renderer) fn create_hiz_prepass_pipeline(
             cull_mode: None,
             ..Default::default()
         },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: depth_format(),
-            depth_write_enabled: Some(true),
-            depth_compare: Some(camera_depth_compare()),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
+        depth_stencil: Some(camera_prepass_depth_state()),
         multisample: wgpu::MultisampleState::default(),
         fragment: alpha_test.then(|| wgpu::FragmentState {
             module: shader,
@@ -2388,54 +2389,7 @@ pub(in crate::renderer) fn create_depth_prepass_mask_pipeline_with_entry(
     shader: &wgpu::ShaderModule,
     fragment_entry: &str,
 ) -> wgpu::RenderPipeline {
-    let sky = fragment_entry == "fs_sky_mask";
-    let mut buffers = vec![Some(wgpu::VertexBufferLayout {
-        array_stride: std::mem::size_of::<GpuVertex>() as wgpu::BufferAddress,
-        step_mode: wgpu::VertexStepMode::Vertex, attributes: &VERTEX_ATTRIBUTES,
-    })];
-    if sky { buffers.push(Some(wgpu::VertexBufferLayout {
-        array_stride: 12, step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &[wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 6 }],
-    })); }
-    let mut targets = vec![
-        Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R32Float, blend: None, write_mask: wgpu::ColorWrites::ALL }),
-        Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rg16Float, blend: None, write_mask: wgpu::ColorWrites::ALL }),
-        Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL }),
-    ];
-    if sky { targets.push(Some(wgpu::ColorTargetState {
-        format: wgpu::TextureFormat::Rg16Float, blend: None, write_mask: wgpu::ColorWrites::ALL,
-    })); }
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("JKA alpha-tested depth prepass pipeline"),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: shader,
-            entry_point: Some(if sky { "vs_sky_mask" } else { "vs_mask" }),
-            compilation_options: Default::default(),
-            buffers: &buffers,
-        },
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            cull_mode: None,
-            ..Default::default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: depth_format(),
-            depth_write_enabled: Some(true),
-            depth_compare: Some(camera_depth_compare()),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
-        multisample: wgpu::MultisampleState::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some(fragment_entry),
-            compilation_options: Default::default(),
-            targets: &targets,
-        }),
-        multiview_mask: None,
-        cache: crate::pipeline_cache::get().as_ref(),
-    })
+    create_world_mrt_prepass_pipeline(device, layout, shader, fragment_entry, true)
 }
 
 pub(in crate::renderer) fn create_entity_prepass_pipeline(
@@ -2464,13 +2418,7 @@ pub(in crate::renderer) fn create_entity_prepass_pipeline(
             cull_mode: Some(wgpu::Face::Back),
             ..Default::default()
         },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: depth_format(),
-            depth_write_enabled: Some(true),
-            depth_compare: Some(camera_depth_compare()),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
+        depth_stencil: Some(camera_prepass_depth_state()),
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {
             module: shader,
@@ -2534,13 +2482,7 @@ pub(in crate::renderer) fn create_entity_rain_prepass_pipeline(
             cull_mode: Some(wgpu::Face::Back),
             ..Default::default()
         },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: depth_format(),
-            depth_write_enabled: Some(true),
-            depth_compare: Some(camera_depth_compare()),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
+        depth_stencil: Some(camera_prepass_depth_state()),
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {
             module: shader,

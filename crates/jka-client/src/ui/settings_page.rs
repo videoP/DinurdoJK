@@ -38,8 +38,9 @@ pub enum Control {
     Status { text: String, tone: Tone },
     /// Single-line text field; `action` is an optional button beside it.
     Text { field: FieldView, hint: String, action: Option<String> },
-    /// Colour swatches (linear 0..1 RGB); `selected` is the matching one.
-    Swatches { colors: Vec<[f32; 3]>, selected: Option<usize> },
+    /// Colour field that opens the shared picker (`ui::color_picker`):
+    /// display RGB 0..1, the HSV the picker shows, and preset swatches.
+    Color { rgb: [f32; 3], hsv: [f32; 3], presets: Vec<[f32; 3]> },
     /// Independent on/off chips (bit flags).
     Toggles { options: Vec<String>, on: Vec<bool> },
     /// One button in the control column.
@@ -144,6 +145,10 @@ pub struct SettingsView {
     pub focus: Option<usize>,
     pub open: Option<usize>,
     pub drag: Option<usize>,
+    /// The slider whose value box is being typed into, and its text.
+    pub number_edit: Option<(usize, FieldView)>,
+    /// The colour-picker part being dragged (in the open picker).
+    pub picking: Option<super::color_picker::Part>,
     /// Item briefly highlighted after a search jump.
     pub flash: Option<usize>,
     /// 0 = ghosted (pointer away), 1 = solid.
@@ -177,6 +182,10 @@ pub enum Hit {
     Dropdown(usize),
     Option(usize, usize),
     Slider(usize),
+    /// A slider's value box: click to type a value.
+    Value(usize),
+    /// The open colour picker of item `.0`.
+    Picker(usize, super::color_picker::Part),
     Button(usize, usize),
     Result(usize),
     /// A text field or text area.
@@ -200,7 +209,7 @@ impl Hit {
     pub fn item(self) -> Option<usize> {
         match self {
             Hit::Row(i) | Hit::Switch(i) | Hit::Segment(i, _) | Hit::Dropdown(i) | Hit::Option(i, _)
-            | Hit::Slider(i) | Hit::Button(i, _) | Hit::Result(i) | Hit::Text(i) => Some(i),
+            | Hit::Slider(i) | Hit::Value(i) | Hit::Picker(i, _) | Hit::Button(i, _) | Hit::Result(i) | Hit::Text(i) => Some(i),
             _ => None,
         }
     }
@@ -324,7 +333,11 @@ fn item_height(item: &Item) -> f32 {
 
 /// Text-area line height (nominal points).
 const TEXT_LINE: f32 = 19.0;
-const SWATCH: f32 = 24.0;
+/// Colour field width, and the picker popup's width, padding and presets.
+const COLOR_FIELD_W: f32 = 150.0;
+const PICKER_W: f32 = 280.0;
+const PICKER_PAD: f32 = 12.0;
+const PRESET: f32 = 22.0;
 
 pub(crate) fn button_width(label: &str, s: f32) -> f32 {
     approx_width(&label.to_uppercase(), BUTTON_TEXT, s) + label.chars().count() as f32 * BUTTON_TRACKING * s + 44.0 * s
@@ -502,16 +515,9 @@ pub fn layout(v: &SettingsView, width: u32, height: u32) -> Layout {
                             il.parts.push([right - action_w, control[1], action_w, control[3]]);
                         }
                     }
-                    Control::Swatches { colors, .. } => {
-                        let n = colors.len() as f32;
-                        let gap = 8.0 * s;
-                        let size = SWATCH * s;
-                        let mut px = right - n * size - (n - 1.0).max(0.0) * gap;
-                        il.control = [px, control[1], right - px, control[3]];
-                        for _ in colors {
-                            il.parts.push([px, control[1] + (control[3] - size) * 0.5, size, size]);
-                            px += size + gap;
-                        }
+                    Control::Color { .. } => {
+                        let fw = (COLOR_FIELD_W * s).min(control_w);
+                        il.control = [right - fw, control[1], fw, control[3]];
                     }
                     Control::Toggles { options, .. } => {
                         let pw = control[2] / options.len().max(1) as f32;
@@ -588,9 +594,28 @@ pub fn layout(v: &SettingsView, width: u32, height: u32) -> Layout {
     });
 
     let popup = v.open.and_then(|i| {
-        let (ItemKind::Row { control: Control::Dropdown { options, .. }, .. }, Some(il)) =
-            (&v.items.get(i)?.kind, items.get(i)) else { return None };
+        let (ItemKind::Row { control, .. }, Some(il)) = (&v.items.get(i)?.kind, items.get(i)) else { return None };
         let c = il.control;
+        if let Control::Color { presets, .. } = control {
+            // The picker area first, then one row of preset swatches.
+            let pad = PICKER_PAD * s;
+            let pw = PICKER_W * s;
+            let picker_h = super::color_picker::HEIGHT * s;
+            let preset_h = if presets.is_empty() { 0.0 } else { (PRESET + 10.0) * s };
+            let ph = 2.0 * pad + picker_h + preset_h;
+            let below = c[1] + c[3] + 4.0 * s;
+            let py = if below + ph <= v.bottom - 8.0 * s { below } else { (c[1] - 4.0 * s - ph).max(card[1]) };
+            let px = (c[0] + c[2] - pw).max(card[0]);
+            let mut parts = vec![[px + pad, py + pad, pw - 2.0 * pad, picker_h]];
+            let gap = 6.0 * s;
+            let n = presets.len() as f32;
+            let size = (PRESET * s).min((pw - 2.0 * pad - gap * (n - 1.0).max(0.0)) / n.max(1.0));
+            for k in 0..presets.len() {
+                parts.push([px + pad + k as f32 * (size + gap), py + ph - pad - size, size, size]);
+            }
+            return Some((i, [px, py, pw, ph], parts));
+        }
+        let Control::Dropdown { options, .. } = control else { return None };
         // Long lists wrap into columns rather than running off the screen.
         let room = (v.bottom - card[1] - 24.0 * s).max(OPTION_H * s);
         let per_column = ((room - 8.0 * s) / (OPTION_H * s)).floor().max(1.0) as usize;
@@ -666,7 +691,15 @@ pub fn hit(l: &Layout, v: &SettingsView, p: [f32; 2]) -> Option<Hit> {
             .map_or(Hit::Card, Hit::Dialog));
     }
     if let Some((i, pb, rows)) = &l.popup {
-        if let Some(k) = rows.iter().position(|b| on(*b)) {
+        if let Some(pl) = picker_layout(l, v, *i) {
+            if let Some(part) = super::color_picker::part_at(&pl, p, l.scale) {
+                return Some(Hit::Picker(*i, part));
+            }
+            // Preset swatches follow the picker area.
+            if let Some(k) = rows.iter().skip(1).position(|b| on(*b)) {
+                return Some(Hit::Option(*i, k));
+            }
+        } else if let Some(k) = rows.iter().position(|b| on(*b)) {
             return Some(Hit::Option(*i, k));
         }
         if on(*pb) {
@@ -717,9 +750,10 @@ pub fn hit(l: &Layout, v: &SettingsView, p: [f32; 2]) -> Option<Hit> {
                     Control::Segmented { .. } => {
                         il.parts.iter().position(|b| on(*b)).map_or(Hit::Row(i), |k| Hit::Segment(i, k))
                     }
-                    Control::Dropdown { .. } if on(il.control) => Hit::Dropdown(i),
-                    // The value box beside the track is a readout: a click
-                    // there must not drag the slider to its end.
+                    Control::Dropdown { .. } | Control::Color { .. } if on(il.control) => Hit::Dropdown(i),
+                    // The value box beside the track takes a typed value; a
+                    // click there must not drag the slider to its end.
+                    Control::Slider { .. } if il.parts.get(1).is_some_and(|b| on(*b)) => Hit::Value(i),
                     Control::Slider { .. } if on(inset(il.control, 0.0, -4.0 * l.scale))
                         && !il.parts.get(1).is_some_and(|b| on(*b)) => Hit::Slider(i),
                     Control::Text { .. } => {
@@ -731,7 +765,7 @@ pub fn hit(l: &Layout, v: &SettingsView, p: [f32; 2]) -> Option<Hit> {
                             Hit::Row(i)
                         }
                     }
-                    Control::Swatches { .. } | Control::Toggles { .. } => {
+                    Control::Toggles { .. } => {
                         il.parts.iter().position(|b| on(*b)).map_or(Hit::Row(i), |k| Hit::Segment(i, k))
                     }
                     Control::Action { enabled: true, .. } if il.parts.first().is_some_and(|b| on(*b)) => Hit::Button(i, 0),
@@ -754,6 +788,13 @@ pub fn hit(l: &Layout, v: &SettingsView, p: [f32; 2]) -> Option<Hit> {
         }
     }
     Some(Hit::Card)
+}
+
+/// The colour picker's square and hue strip while item `i` has it open.
+pub fn picker_layout(l: &Layout, v: &SettingsView, i: usize) -> Option<super::color_picker::Picker> {
+    let (open, _, parts) = l.popup.as_ref()?;
+    let is_color = matches!(v.items.get(i)?.kind, ItemKind::Row { control: Control::Color { .. }, .. });
+    (*open == i && is_color).then(|| parts.first().map(|b| super::color_picker::layout(*b, l.scale)))?
 }
 
 /// Fraction 0..1 along item `i`'s slider track for pointer x.
@@ -1326,9 +1367,15 @@ fn draw_control(p: &mut Painter, v: &SettingsView, il: &ItemLayout, i: usize, co
             }
             p.dot(knob, 7.5 * s, if enabled { c.bright } else { c.faint });
             p.dot(knob, 3.0 * s, if enabled { c.cyan } else { c.field });
-            p.fill(value, alpha(c.field, 0.7));
-            p.outline(value, 1.0, alpha(c.faint, 0.3));
-            p.text_center(value, text, size::SMALL + 0.5, if active { c.bright } else { c.text });
+            match v.number_edit.as_ref().filter(|(at, _)| *at == i) {
+                Some((_, field)) => p.number_field(value, field, size::SMALL + 0.5),
+                None => {
+                    let typing = enabled && v.hover == Some(Hit::Value(i));
+                    p.fill(value, alpha(c.field, 0.7));
+                    p.outline(value, 1.0, if typing { alpha(c.cyan, 0.6) } else { alpha(c.faint, 0.3) });
+                    p.text_center(value, text, size::SMALL + 0.5, if active || typing { c.bright } else { c.text });
+                }
+            }
         }
         Control::Status { text, tone } => {
             p.text_right(b, text, size::SMALL + 0.5, c.tone(*tone));
@@ -1341,18 +1388,10 @@ fn draw_control(p: &mut Painter, v: &SettingsView, il: &ItemLayout, i: usize, co
                 neon_button(p, ab, label, false, enabled, v.hover == Some(Hit::Button(i, 0)));
             }
         }
-        Control::Swatches { colors, selected } => {
-            for (k, (sb, rgb)) in il.parts.iter().zip(colors).enumerate() {
-                let sel = *selected == Some(k);
-                let hot = enabled && v.hover == Some(Hit::Segment(i, k));
-                if sel {
-                    p.outline(inset(*sb, -4.0 * s, -4.0 * s), (2.0 * s).max(1.0), c.bright);
-                } else if hot {
-                    p.outline(inset(*sb, -3.0 * s, -3.0 * s), 1.0, alpha(c.cyan, 0.8));
-                }
-                p.fill(*sb, [rgb[0], rgb[1], rgb[2], if enabled { 1.0 } else { 0.35 }]);
-                p.outline(*sb, 1.0, [0.0, 0.0, 0.0, 0.5]);
-            }
+        Control::Color { rgb, .. } => {
+            let open = v.open == Some(i);
+            let hot = enabled && v.hover == Some(Hit::Dropdown(i));
+            super::color_picker::draw_field(p, b, *rgb, &super::color_picker::hex(*rgb), open, hot, enabled);
         }
         Control::Toggles { options, on } => {
             p.fill(b, c.field);
@@ -1606,13 +1645,33 @@ fn draw_dialog(p: &mut Painter, v: &SettingsView, d: &DialogView, (b, buttons): 
 
 fn draw_popup(p: &mut Painter, v: &SettingsView, l: &Layout) {
     let Some((i, pb, rows)) = &l.popup else { return };
-    let Some(ItemKind::Row { control: Control::Dropdown { options, selected }, .. }) = v.items.get(*i).map(|it| &it.kind)
-    else { return };
+    let Some(ItemKind::Row { control, .. }) = v.items.get(*i).map(|it| &it.kind) else { return };
     let c = p.c;
     let s = p.scale;
     p.fill([pb[0] + 6.0 * s, pb[1] + 8.0 * s, pb[2], pb[3]], [0.0, 0.0, 0.0, 0.40]);
     p.fill(inset(*pb, -1.0, -1.0), alpha(c.cyan, 0.55));
     p.fill(*pb, c.card);
+    if let Control::Color { rgb, hsv, presets } = control {
+        let active = match v.picking {
+            Some(part) => Some(part),
+            None => match v.hover { Some(Hit::Picker(at, part)) if at == *i => Some(part), _ => None },
+        };
+        if let Some(pl) = picker_layout(l, v, *i) {
+            super::color_picker::draw(p, &pl, *hsv, active);
+        }
+        let current = super::color_picker::hex(*rgb);
+        for (k, (sb, preset)) in rows.iter().skip(1).zip(presets).enumerate() {
+            if super::color_picker::hex(*preset) == current {
+                p.outline(inset(*sb, -3.0 * s, -3.0 * s), (2.0 * s).max(1.0), c.bright);
+            } else if v.hover == Some(Hit::Option(*i, k)) {
+                p.outline(inset(*sb, -3.0 * s, -3.0 * s), 1.0, alpha(c.cyan, 0.8));
+            }
+            p.fill(*sb, [preset[0], preset[1], preset[2], 1.0]);
+            p.outline(*sb, 1.0, [0.0, 0.0, 0.0, 0.5]);
+        }
+        return;
+    }
+    let Control::Dropdown { options, selected } = control else { return };
     for (k, (rb, option)) in rows.iter().zip(options).enumerate() {
         let sel = k == *selected;
         let hot = v.hover == Some(Hit::Option(*i, k));
@@ -1683,6 +1742,8 @@ mod tests {
             focus: None,
             open: None,
             drag: None,
+            number_edit: None,
+            picking: None,
             flash: None,
             reveal: 1.0,
             top: 80.0,

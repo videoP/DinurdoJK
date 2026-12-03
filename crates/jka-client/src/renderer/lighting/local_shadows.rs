@@ -569,6 +569,35 @@ impl Renderer {
     }
 }
 
+// Negative emitter.w carries source-map q3map point metadata; positive
+// values encode one-/two-sided area emitters. Keep this identical for the
+// shadow caster catalog and the runtime light upload.
+#[inline]
+pub(super) fn gpu_light_emitter(light: &scene::DynamicLight) -> [f32; 4] {
+    [
+        light.emitter_normal[0],
+        light.emitter_normal[1],
+        light.emitter_normal[2],
+        if light.emitter_normal.iter().any(|value| value.abs() > 1e-6) {
+            if light.emitter_two_sided {
+                2.0
+            } else {
+                1.0
+            }
+        } else if light.falloff.shader_value() > 0.5 {
+            if !light.angle_attenuation {
+                -1.0
+            } else if light.angle_scale != 0.0 {
+                -(2.0 + light.angle_scale.abs())
+            } else {
+                -2.0
+            }
+        } else {
+            0.0
+        },
+    ]
+}
+
 pub(in crate::renderer) fn gpu_point_lights(
     lights: &[scene::DynamicLight],
     shadow_slot_by_light: &[u32],
@@ -589,28 +618,7 @@ pub(in crate::renderer) fn gpu_point_lights(
                 light.color[2],
                 light.intensity,
             ],
-            emitter: [
-                light.emitter_normal[0],
-                light.emitter_normal[1],
-                light.emitter_normal[2],
-                if light.emitter_normal.iter().any(|value| value.abs() > 1e-6) {
-                    if light.emitter_two_sided {
-                        2.0
-                    } else {
-                        1.0
-                    }
-                } else if light.falloff.shader_value() > 0.5 {
-                    if !light.angle_attenuation {
-                        -1.0
-                    } else if light.angle_scale != 0.0 {
-                        -(2.0 + light.angle_scale.abs())
-                    } else {
-                        -2.0
-                    }
-                } else {
-                    0.0
-                },
-            ],
+            emitter: gpu_light_emitter(light),
             shape: [
                     0.0,
                     0.0,
@@ -786,7 +794,7 @@ pub(in crate::renderer) fn select_relevant_shadow_lights(
             *enabled |= super::lightmap_local::shadow_source_enabled(light, baked_sources);
         }
     }
-    let mut candidates = world
+    let candidates = world
         .dynamic_lights
         .iter()
         .copied()
@@ -1134,12 +1142,9 @@ impl ClipFrustum {
     }
 }
 
-pub(in crate::renderer) fn aabb_intersects_clip_frustum(
-    minimum: [f32; 3],
-    maximum: [f32; 3],
-    view_proj: Mat4,
-) -> bool {
-    let corners = [
+#[inline]
+fn aabb_corners(minimum: [f32; 3], maximum: [f32; 3]) -> [Vec3; 8] {
+    [
         Vec3::new(minimum[0], minimum[1], minimum[2]),
         Vec3::new(maximum[0], minimum[1], minimum[2]),
         Vec3::new(minimum[0], maximum[1], minimum[2]),
@@ -1148,7 +1153,15 @@ pub(in crate::renderer) fn aabb_intersects_clip_frustum(
         Vec3::new(maximum[0], minimum[1], maximum[2]),
         Vec3::new(minimum[0], maximum[1], maximum[2]),
         Vec3::new(maximum[0], maximum[1], maximum[2]),
-    ];
+    ]
+}
+
+pub(in crate::renderer) fn aabb_intersects_clip_frustum(
+    minimum: [f32; 3],
+    maximum: [f32; 3],
+    view_proj: Mat4,
+) -> bool {
+    let corners = aabb_corners(minimum, maximum);
     let clip = corners.map(|corner| view_proj * corner.extend(1.0));
 
     let outside_left = clip.iter().all(|point| point.x < -point.w);
@@ -1176,16 +1189,7 @@ pub(in crate::renderer) fn aabb_screen_rect(
     width: u32,
     height: u32,
 ) -> Option<(f32, f32, f32, f32)> {
-    let corners = [
-        Vec3::new(minimum[0], minimum[1], minimum[2]),
-        Vec3::new(maximum[0], minimum[1], minimum[2]),
-        Vec3::new(minimum[0], maximum[1], minimum[2]),
-        Vec3::new(maximum[0], maximum[1], minimum[2]),
-        Vec3::new(minimum[0], minimum[1], maximum[2]),
-        Vec3::new(maximum[0], minimum[1], maximum[2]),
-        Vec3::new(minimum[0], maximum[1], maximum[2]),
-        Vec3::new(maximum[0], maximum[1], maximum[2]),
-    ];
+    let corners = aabb_corners(minimum, maximum);
     let (width, height) = (width as f32, height as f32);
     let mut lo = [f32::INFINITY; 2];
     let mut hi = [f32::NEG_INFINITY; 2];
@@ -1219,16 +1223,7 @@ pub(in crate::renderer) fn aabb_intersects_shadow_frustum(
     view_proj: Mat4,
     reverse_z: bool,
 ) -> bool {
-    let corners = [
-        Vec3::new(minimum[0], minimum[1], minimum[2]),
-        Vec3::new(maximum[0], minimum[1], minimum[2]),
-        Vec3::new(minimum[0], maximum[1], minimum[2]),
-        Vec3::new(maximum[0], maximum[1], minimum[2]),
-        Vec3::new(minimum[0], minimum[1], maximum[2]),
-        Vec3::new(maximum[0], minimum[1], maximum[2]),
-        Vec3::new(minimum[0], maximum[1], maximum[2]),
-        Vec3::new(maximum[0], maximum[1], maximum[2]),
-    ];
+    let corners = aabb_corners(minimum, maximum);
     let clip = corners.map(|corner| view_proj * corner.extend(1.0));
 
     let outside_left = clip.iter().all(|point| point.x < -point.w);

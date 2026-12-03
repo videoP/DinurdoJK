@@ -101,6 +101,19 @@ impl App {
             revealed: true,
             live_scene_blend: self.frontend_scene_handoff(now),
         };
+        self.publish_neon_menu_frame(ui, frame);
+        if let Some((item, at)) = self.neon_menu.pending {
+            if now.duration_since(at) >= ACTIVATE_DELAY {
+                self.neon_menu.pending = None;
+                self.activate_neon_item(item);
+            } else {
+                ui.ctx().request_repaint_after(ACTIVATE_DELAY.saturating_sub(now.duration_since(at)));
+            }
+        }
+    }
+
+    /// Submit only changed renderer frames, while advancing the live-scene handoff.
+    pub(super) fn publish_neon_menu_frame(&mut self, ui: &egui::Ui, frame: MenuFrame) {
         if self.neon_menu.sent.as_ref() != Some(&frame) {
             self.render_command(RenderCommand::SetNeonMenu(Some(frame.clone())));
             self.neon_menu.sent = Some(frame.clone());
@@ -109,14 +122,6 @@ impl App {
         // its background. Keep advancing the scene handoff even then.
         if frame.live_scene_blend > 0.0 && frame.live_scene_blend < 1.0 {
             ui.ctx().request_repaint();
-        }
-        if let Some((item, at)) = self.neon_menu.pending {
-            if now.duration_since(at) >= ACTIVATE_DELAY {
-                self.neon_menu.pending = None;
-                self.activate_neon_item(item);
-            } else {
-                ui.ctx().request_repaint_after(ACTIVATE_DELAY.saturating_sub(now.duration_since(at)));
-            }
         }
     }
 

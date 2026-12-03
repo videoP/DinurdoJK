@@ -3058,50 +3058,71 @@ pub(in crate::renderer) fn create_world_lighting_bind_groups(
     voxel_probe_gi: &super::types::VoxelProbeGiGpu,
     legacy_dlight_surface_mask_buffer: &wgpu::Buffer,
 ) -> (wgpu::BindGroup, wgpu::BindGroup) {
+    let common_entries = || [
+        wgpu::BindGroupEntry {
+            binding: 0,
+            resource: light_buffer.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 1,
+            resource: cluster_buffer.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 2,
+            resource: lighting_settings_buffer.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 3,
+            resource: pbr_settings_buffer.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 4,
+            resource: wgpu::BindingResource::TextureView(&local_shadows.cube_view),
+        },
+        wgpu::BindGroupEntry {
+            binding: 5,
+            resource: wgpu::BindingResource::Sampler(&local_shadows.sampler),
+        },
+        wgpu::BindGroupEntry {
+            binding: 6,
+            resource: wgpu::BindingResource::TextureView(&static_light_grid_gpu.direction_view),
+        },
+        wgpu::BindGroupEntry {
+            binding: 7,
+            resource: wgpu::BindingResource::TextureView(&static_light_grid_gpu.lighting_view),
+        },
+        wgpu::BindGroupEntry {
+            binding: 8,
+            resource: wgpu::BindingResource::Sampler(&static_light_grid_gpu.sampler),
+        },
+        wgpu::BindGroupEntry {
+            binding: 9,
+            resource: static_light_grid_gpu.uniform_buffer.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 16,
+            resource: legacy_dlight_surface_mask_buffer.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 17,
+            resource: local_shadows.glass_buffer.as_entire_binding(),
+        },
+    ];
+    let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b16, b17] = common_entries();
     let lighting_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("JKA clustered-light render bind group"),
         layout: lighting_layout,
         entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: light_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: cluster_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: lighting_settings_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: pbr_settings_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: wgpu::BindingResource::TextureView(&local_shadows.cube_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: wgpu::BindingResource::Sampler(&local_shadows.sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 6,
-                resource: wgpu::BindingResource::TextureView(&static_light_grid_gpu.direction_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 7,
-                resource: wgpu::BindingResource::TextureView(&static_light_grid_gpu.lighting_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 8,
-                resource: wgpu::BindingResource::Sampler(&static_light_grid_gpu.sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 9,
-                resource: static_light_grid_gpu.uniform_buffer.as_entire_binding(),
-            },
+            b0,
+            b1,
+            b2,
+            b3,
+            b4,
+            b5,
+            b6,
+            b7,
+            b8,
+            b9,
             wgpu::BindGroupEntry {
                 binding: 10,
                 resource: wgpu::BindingResource::TextureView(&voxel_probe_gi.point_view),
@@ -3126,70 +3147,15 @@ pub(in crate::renderer) fn create_world_lighting_bind_groups(
                     .irradiance_volume_uniform_buffer
                     .as_entire_binding(),
             },
-            wgpu::BindGroupEntry {
-                binding: 16,
-                resource: legacy_dlight_surface_mask_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 17,
-                resource: local_shadows.glass_buffer.as_entire_binding(),
-            },
+            b16,
+            b17,
         ],
     });
 
     let lighting_bind_group_lean = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("JKA clustered-light render bind group (lean baseline)"),
         layout: lighting_layout_lean,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: light_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: cluster_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: lighting_settings_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: pbr_settings_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: wgpu::BindingResource::TextureView(&local_shadows.cube_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: wgpu::BindingResource::Sampler(&local_shadows.sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 6,
-                resource: wgpu::BindingResource::TextureView(&static_light_grid_gpu.direction_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 7,
-                resource: wgpu::BindingResource::TextureView(&static_light_grid_gpu.lighting_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 8,
-                resource: wgpu::BindingResource::Sampler(&static_light_grid_gpu.sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 9,
-                resource: static_light_grid_gpu.uniform_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 16,
-                resource: legacy_dlight_surface_mask_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 17,
-                resource: local_shadows.glass_buffer.as_entire_binding(),
-            },
-        ],
+        entries: &common_entries(),
     });
     (lighting_bind_group, lighting_bind_group_lean)
 }

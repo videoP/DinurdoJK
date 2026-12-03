@@ -1007,63 +1007,19 @@ commands! {
         CommandResult::Handled
     }
 
-    cmd_spawnriver ["spawnriver", ] ("spawnriver [height above ground] [patch radius] [source width] [cells] [simulation speed] [CFS|level|discharge:<CFS>]", "Developer test: pour water in at the crosshair using the native Unreal river solver (simulation-first, no spline). Defaults come from Video > River > New river defaults. Optional CFS caps supply while filling toward the target level; level selects unlimited held-water-level mode. Simulation speed is the fast-solve rate and automatically returns to 1x after steady-flow detection. Draws the ported Single Layer Water body with sky and screen-space reflections; foam uses textures/japro/river_foam_detail. 'spawndrain' adds drains; 'riverclear' removes all rivers and drains.", CommandScope::Always) |self, command| {
-        let words: Vec<_> = command.split_whitespace().collect();
-        let defaults=self.river_editor.defaults;
-        let parsed=(||->Result<crate::river_authoring::SourceParameters,String> {
-            let number=|i:usize,default:f32|->Result<f32,String> {
-                words.get(i).map_or(Ok(default),|w|w.parse::<f32>().map_err(|_|format!("invalid source parameter: {w}")))
-            };
-            let cells=number(4,defaults.cells as f32)?;
-            if !cells.is_finite()||cells.fract()!=0.0||!(16.0..=1024.0).contains(&cells) {return Err("cells must be an integer from 16 to 1024".into());}
-            let (mode, discharge_cfs)=match words.get(6) {
-                Some(w) if w.eq_ignore_ascii_case("level") =>
-                    (crate::river_runtime::SourceMode::WaterLevel, None),
-                Some(w) if w.to_ascii_lowercase().starts_with("discharge:") =>
-                    (crate::river_runtime::SourceMode::Discharge,
-                        Some(w["discharge:".len()..].parse::<f32>().map_err(|_|"discharge CFS must be numeric".to_owned())?)),
-                Some(w) => (crate::river_runtime::SourceMode::WaterLevel,
-                    Some(w.parse::<f32>().map_err(|_|"CFS must be numeric, 'level', or 'discharge:<CFS>'".to_owned())?)),
-                None => (defaults.mode, defaults.discharge_cfs),
-            };
-            Ok(crate::river_authoring::SourceParameters {height:number(1,defaults.height)?,radius:number(2,defaults.radius)?,width:number(3,defaults.width)?,cells:cells as u32,speed:number(5,defaults.speed)?,mode,discharge_cfs})
-        })();
-        let params=match parsed {Ok(p)=>p,Err(error)=>{self.push_console_line(format!("^1spawnriver: {error}"));return CommandResult::Handled;}};
-        if let Err(error)=params.at([0.0;3]).validate() {self.push_console_line(format!("^1spawnriver: {error}"));return CommandResult::Handled;}
-        let Some(trace) = self.river_crosshair_trace("spawnriver") else { return CommandResult::Handled; };
-        if crate::river_runtime::debug_mode() >= 2 {
-            self.push_console_line(format!(
-                "[RIVER DBG HIT] normal=({:.3},{:.3},{:.3}) flags=0x{:x} contents=0x{:x} trace_fraction={:.5} {}",
-                trace.normal[0], trace.normal[1], trace.normal[2], trace.surface_flags,
-                trace.contents, trace.fraction,
-                if trace.normal[2] < 0.6 { "WARNING: steep/vertical face, not a floor" } else { "floor-like face" }
-            ));
-        }
-        let collision = match self.river_collision() {
-            Ok(collision) => collision,
-            Err(error) => {
-                self.push_console_line(format!("^1spawnriver: {error}"));
-                return CommandResult::Handled;
-            }
-        };
-        let source = params.at(trace.end);
-        if let Err(error) = source.validate() {
-            self.push_console_line(format!("^1spawnriver: {error}"));
-            return CommandResult::Handled;
-        }
-        let definition=self.river_editor.add(source,self.video.river_settings);
-        let supply=match (source.mode, source.discharge_cfs) {
-            (crate::river_runtime::SourceMode::WaterLevel, Some(q)) => format!("water level {:.0}, max {q} CFS", source.water_level),
-            (crate::river_runtime::SourceMode::WaterLevel, None) => format!("unlimited water level {:.0}", source.water_level),
-            (crate::river_runtime::SourceMode::Discharge, Some(q)) => format!("discharge {q} CFS (unclamped)",),
-            (crate::river_runtime::SourceMode::Discharge, None) => unreachable!("validated discharge source must have CFS"),
-        };
-        self.push_console_line(format!("River {} at ({:.0} {:.0} {:.0}), {supply}, patch +/-{:.0}, {} cells, {}x simulation speed",definition.id,trace.end[0],trace.end[1],trace.end[2],source.radius,source.resolution,source.rate));
-        self.render_command(RenderCommand::RiverSpawn(definition, collision));
-        CommandResult::Handled
+    cmd_spawnriver ["spawnriver", ] ("spawnriver [height above ground] [patch radius] [source width] [cells] [simulation speed] [CFS|level|discharge:<CFS>]", "Developer test: pour water in at the crosshair using the native Unreal river solver (simulation-first, no spline). Defaults come from Video > Fluids > New fluid defaults. Optional CFS caps supply while filling toward the target level; level selects unlimited held-water-level mode. Simulation speed is the fast-solve rate and automatically returns to 1x after steady-flow detection. Draws the ported Single Layer Water body with sky and screen-space reflections; foam uses textures/japro/river_foam_detail. 'spawndrain' adds drains; 'clearriver' removes rivers, 'clearfluids' all fluids and drains.", CommandScope::Always) |self, command| {
+        self.spawn_fluid(command, crate::river_runtime::FluidKind::Water)
     }
 
-    cmd_spawndrain ["spawndrain", ] ("spawndrain [radius] [overflow height|floor] [max CFS|unlimited]", "Developer river drain at the crosshair (not Unreal): water inside the radius (map units) leaves every river. 'floor' (default) empties the cells; a number is an overflow drain that holds water at that height above the crosshair point. Max CFS caps the removal rate per simulated second. Defaults come from Video > River > Drains, which also edits placed drains live. 'riverclear' removes rivers and drains.", CommandScope::Always) |self, command| {
+    cmd_spawnslime ["spawnslime", ] ("spawnslime [height above ground] [patch radius] [source width] [cells] [simulation speed] [CFS|level|discharge:<CFS>]", "Developer test: pour slime in at the crosshair. The shared river solver with the slime resistance preset (Video > Fluids), drawn with the Fluid Ninja slime material (Video > Slime); without Fluid Ninja it draws as the water preview. Same source arguments as spawnriver.", CommandScope::Always) |self, command| {
+        self.spawn_fluid(command, crate::river_runtime::FluidKind::Slime)
+    }
+
+    cmd_spawnlava ["spawnlava", ] ("spawnlava [height above ground] [patch radius] [source width] [cells] [simulation speed] [CFS|level|discharge:<CFS>]", "Developer test: pour lava in at the crosshair. The shared river solver with the lava resistance preset (Video > Fluids), drawn with the Fluid Ninja lava material (Video > Lava); without Fluid Ninja it draws as the water preview. Same source arguments as spawnriver.", CommandScope::Always) |self, command| {
+        self.spawn_fluid(command, crate::river_runtime::FluidKind::Lava)
+    }
+
+    cmd_spawndrain ["spawndrain", ] ("spawndrain [radius] [overflow height|floor] [max CFS|unlimited]", "Developer river drain at the crosshair (not Unreal): water inside the radius (map units) leaves every river. 'floor' (default) empties the cells; a number is an overflow drain that holds water at that height above the crosshair point. Max CFS caps the removal rate per simulated second. Defaults come from Video > Fluids > Drains, which also edits placed drains live. 'clearfluids' removes fluids and drains.", CommandScope::Always) |self, command| {
         let words: Vec<_> = command.split_whitespace().collect();
         let defaults = self.river_editor.drain_defaults;
         let parsed = (|| -> Result<crate::river_authoring::DrainParameters, String> {
@@ -1108,11 +1064,23 @@ commands! {
         CommandResult::Handled
     }
 
-    cmd_clearriver ["clearriver", ] ("clearriver", "Remove all developer rivers (spawnriver) and drains (spawndrain).", CommandScope::Always) |self, _command| {
+    cmd_clearriver ["clearriver", ] ("clearriver", "Remove every developer water river (spawnriver). Lava, slime and drains stay; 'clearfluids' removes everything.", CommandScope::Always) |self, _command| {
+        self.clear_fluid_kind(crate::river_runtime::FluidKind::Water)
+    }
+
+    cmd_clearfluids ["clearfluids", ] ("clearfluids", "Remove all developer fluids (spawnriver, spawnslime, spawnlava) and drains (spawndrain).", CommandScope::Always) |self, _command| {
         self.river_editor.clear();
         self.render_command(RenderCommand::RiverClear);
-        self.push_console_line("clearriver: removed rivers and drains".to_owned());
+        self.push_console_line("clearfluids: removed all fluids and drains".to_owned());
         CommandResult::Handled
+    }
+
+    cmd_clearslime ["clearslime", ] ("clearslime", "Remove every developer slime patch (spawnslime). Other fluids and drains stay.", CommandScope::Always) |self, _command| {
+        self.clear_fluid_kind(crate::river_runtime::FluidKind::Slime)
+    }
+
+    cmd_clearlava ["clearlava", ] ("clearlava", "Remove every developer lava patch (spawnlava). Other fluids and drains stay.", CommandScope::Always) |self, _command| {
+        self.clear_fluid_kind(crate::river_runtime::FluidKind::Lava)
     }
 
     cmd_perfsample ["perfsample", ] ("perfsample [arguments]", "perfsample <seconds> [label]: hold the command buffer, then print the average render FPS.", CommandScope::Always) |self, command| {
@@ -1476,6 +1444,93 @@ commands! {
 }
 
 impl App {
+    fn clear_fluid_kind(&mut self, kind: crate::river_runtime::FluidKind) -> CommandResult {
+        let ids: Vec<_> = self.river_editor.entries.iter()
+            .filter(|entry| entry.definition.source.kind == kind)
+            .map(|entry| entry.definition.id)
+            .collect();
+        self.river_editor.entries.retain(|entry| entry.definition.source.kind != kind);
+        if self.river_editor.selected.is_some_and(|id| ids.contains(&id)) {
+            self.river_editor.selected = None;
+        }
+        for &id in &ids {
+            self.render_command(RenderCommand::RiverRemove(id));
+        }
+        let (verb, noun) = match kind {
+            crate::river_runtime::FluidKind::Water => ("clearriver", "river"),
+            crate::river_runtime::FluidKind::Slime => ("clearslime", "slime patch"),
+            crate::river_runtime::FluidKind::Lava => ("clearlava", "lava patch"),
+        };
+        let plural = match (ids.len(), kind) {
+            (1, _) => "",
+            (_, crate::river_runtime::FluidKind::Water) => "s",
+            _ => "es",
+        };
+        self.push_console_line(format!("{verb}: removed {} {noun}{plural}", ids.len()));
+        CommandResult::Handled
+    }
+
+    fn spawn_fluid(&mut self, command: &str, kind: crate::river_runtime::FluidKind) -> CommandResult {
+        let words: Vec<_> = command.split_whitespace().collect();
+        let defaults = self.river_editor.defaults_for(kind);
+        let verb = kind.command();
+        let parsed=(||->Result<crate::river_authoring::SourceParameters,String> {
+            let number=|i:usize,default:f32|->Result<f32,String> {
+                words.get(i).map_or(Ok(default),|w|w.parse::<f32>().map_err(|_|format!("invalid source parameter: {w}")))
+            };
+            let cells=number(4,defaults.cells as f32)?;
+            if !cells.is_finite()||cells.fract()!=0.0||!(16.0..=1024.0).contains(&cells) {return Err("cells must be an integer from 16 to 1024".into());}
+            let (mode, discharge_cfs)=match words.get(6) {
+                Some(w) if w.eq_ignore_ascii_case("level") =>
+                    (crate::river_runtime::SourceMode::WaterLevel, None),
+                Some(w) if w.to_ascii_lowercase().starts_with("discharge:") =>
+                    (crate::river_runtime::SourceMode::Discharge,
+                        Some(w["discharge:".len()..].parse::<f32>().map_err(|_|"discharge CFS must be numeric".to_owned())?)),
+                Some(w) => (crate::river_runtime::SourceMode::WaterLevel,
+                    Some(w.parse::<f32>().map_err(|_|"CFS must be numeric, 'level', or 'discharge:<CFS>'".to_owned())?)),
+                None => (defaults.mode, defaults.discharge_cfs),
+            };
+            Ok(crate::river_authoring::SourceParameters {kind, hydraulics: defaults.hydraulics, height:number(1,defaults.height)?,radius:number(2,defaults.radius)?,width:number(3,defaults.width)?,cells:cells as u32,speed:number(5,defaults.speed)?,mode,discharge_cfs})
+        })();
+        let params=match parsed {Ok(p)=>p,Err(error)=>{self.push_console_line(format!("^1{verb}: {error}"));return CommandResult::Handled;}};
+        if let Err(error)=params.at([0.0;3]).validate() {self.push_console_line(format!("^1{verb}: {error}"));return CommandResult::Handled;}
+        let Some(trace) = self.river_crosshair_trace(verb) else { return CommandResult::Handled; };
+        if crate::river_runtime::debug_mode() >= 2 {
+            self.push_console_line(format!(
+                "[RIVER DBG HIT] normal=({:.3},{:.3},{:.3}) flags=0x{:x} contents=0x{:x} trace_fraction={:.5} {}",
+                trace.normal[0], trace.normal[1], trace.normal[2], trace.surface_flags,
+                trace.contents, trace.fraction,
+                if trace.normal[2] < 0.6 { "WARNING: steep/vertical face, not a floor" } else { "floor-like face" }
+            ));
+        }
+        let collision = match self.river_collision() {
+            Ok(collision) => collision,
+            Err(error) => {
+                self.push_console_line(format!("^1{verb}: {error}"));
+                return CommandResult::Handled;
+            }
+        };
+        let source = params.at(trace.end);
+        if let Err(error) = source.validate() {
+            self.push_console_line(format!("^1{verb}: {error}"));
+            return CommandResult::Handled;
+        }
+        let definition=self.river_editor.add(source,self.video.river_settings);
+        let supply=match (source.mode, source.discharge_cfs) {
+            (crate::river_runtime::SourceMode::WaterLevel, Some(q)) => format!("water level {:.0}, max {q} CFS", source.water_level),
+            (crate::river_runtime::SourceMode::WaterLevel, None) => format!("unlimited water level {:.0}", source.water_level),
+            (crate::river_runtime::SourceMode::Discharge, Some(q)) => format!("discharge {q} CFS (unclamped)",),
+            (crate::river_runtime::SourceMode::Discharge, None) => unreachable!("validated discharge source must have CFS"),
+        };
+        let label = if kind == crate::river_runtime::FluidKind::Water { "River" } else { kind.label() };
+        self.push_console_line(format!("{label} {} at ({:.0} {:.0} {:.0}), {supply}, patch +/-{:.0}, {} cells, {}x simulation speed",definition.id,trace.end[0],trace.end[1],trace.end[2],source.radius,source.resolution,source.rate));
+        if kind != crate::river_runtime::FluidKind::Water {
+            self.push_console_line(format!("{verb}: friction {:.5}, velocity retention {:.5} per substep", source.hydraulics.friction, source.hydraulics.velocity_dissipation));
+        }
+        self.render_command(RenderCommand::RiverSpawn(definition, collision));
+        CommandResult::Handled
+    }
+
     pub(super) fn ensure_ninja_fire_brushes(&mut self, map: &str) {
         if !crate::ninja_fire_debug::brushes_wanted() || crate::ninja_fire_debug::world_brushes_loaded(map) {
             return;

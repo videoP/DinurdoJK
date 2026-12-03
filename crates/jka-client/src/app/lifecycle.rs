@@ -251,21 +251,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::GammaPrepared(generation) => self.on_gamma_prepared(generation),
             UserEvent::HardwareGamma(status) => self.on_hardware_gamma(status),
             UserEvent::ConsoleCommand(command) => {
-                // Route terminal input through the exact in-game console parser while
-                // preserving any partially typed line in the graphical console.
-                let pending_input = std::mem::replace(&mut self.console_input, command);
-                let pending_cursor = std::mem::replace(&mut self.console_cursor, 0);
-                let pending_selection = self.console_input_selection_anchor;
-                let pending_focus = self.console_input_focused;
-                self.console_cursor = self.console_input.len();
-                let pending_history_index = self.console_history_index;
-                self.execute_console();
-                self.console_input = pending_input;
-                self.console_cursor = pending_cursor.min(self.console_input.len());
-                self.console_input_selection_anchor = pending_selection;
-                self.console_input_focused = pending_focus;
-                self.console_history_index = pending_history_index;
-                self.publish_ui();
+                self.execute_terminal_console_command(command);
             }
             UserEvent::StudioSourceReady {id,error,vram,scenes} => {
                 if self.render_studio.bsp_world.as_ref().is_some_and(|world|world.id==id) {
@@ -1447,19 +1433,7 @@ impl ApplicationHandler<UserEvent> for App {
                     } else {
                         self.frontend_cinematic = None;
                     }
-                    self.keys.clear();
-                    self.movement_keys.clear();
-                    self.live_buttons.clear();
-                    self.live_button_sources.clear();
-                    self.japro_zoom_transition_at = None;
-                    self.japro_flipkick_frames = 0;
-                    self.japro_flipkick_jumps = 0;
-                    self.japro_flipkick_moveup = false;
-                    self.mouse_buttons_down.clear();
-                    self.noclip_primary_down = false;
-                    self.noclip_alt_down = false;
-                    self.last_mouse_motion_at = None;
-                    self.previous_tick = Instant::now();
+                    self.reset_input_after_world_upload();
                     self.console_status = format!("MAIN MENU BACKGROUND: {name}");
                     println!("Frontend cinematic: loaded {name} with no local player/session");
                     rverbose!(1, "[MENU SCENE] map={name} player={} static_placements={} fx_runners={}",
@@ -1581,19 +1555,7 @@ impl ApplicationHandler<UserEvent> for App {
                             }
                         }
                         self.apply_pending_screenshot_jump(&name);
-                        self.keys.clear();
-                        self.movement_keys.clear();
-                        self.live_buttons.clear();
-                        self.live_button_sources.clear();
-                        self.japro_zoom_transition_at = None;
-                        self.japro_flipkick_frames = 0;
-                        self.japro_flipkick_jumps = 0;
-                        self.japro_flipkick_moveup = false;
-                        self.mouse_buttons_down.clear();
-                        self.noclip_primary_down = false;
-                        self.noclip_alt_down = false;
-                        self.last_mouse_motion_at = None;
-                        self.previous_tick = Instant::now();
+                        self.reset_input_after_world_upload();
                     }
                 }
                 prepared_laps.lap("frontend/local game setup");
@@ -2259,37 +2221,7 @@ impl ApplicationHandler<UserEvent> for App {
             _ => {}
         }
 
-        if self.renderer_restart_suspended {
-            // Still service native window/display events so wgpu surface
-            // replacement and CloseRequested continue working. Ignore ALL
-            // gameplay/UI keyboard, mouse and wheel actions (including Alt+Enter).
-            if let WindowEvent::Focused(focused) = &event {
-                self.window_focused = *focused;
-                self.sync_gamma_focus();
-                self.set_capture(false);
-                return;
-            }
-            if matches!(&event,
-                WindowEvent::KeyboardInput { .. }
-                | WindowEvent::MouseInput { .. }
-                | WindowEvent::MouseWheel { .. }
-                | WindowEvent::CursorMoved { .. }
-                | WindowEvent::ModifiersChanged(..)
-            ) {
-                return;
-            }
-        }
-
-        if self.video_confirmation.is_some()
-            && matches!(&event,
-                WindowEvent::MouseInput { .. }
-                | WindowEvent::MouseWheel { .. }
-                | WindowEvent::CursorMoved { .. }
-            )
-        {
-            // The confirmation dialog owns pointer input. Forward it to
-            // egui rather than dropping it, then stop it reaching game binds.
-            let _ = self.route_egui_window_event(&event);
+        if self.route_display_transition_input(&event) {
             return;
         }
 
@@ -2403,15 +2335,7 @@ impl ApplicationHandler<UserEvent> for App {
         if self.overlay == OverlayMode::EmoteRadial && self.emote_radial_search.pinned {
             if let WindowEvent::MouseInput { state: ElementState::Released, button, .. } = &event {
                 if self.mouse_button_bound_to_emote(*button) {
-                    let number = match button {
-                        MouseButton::Left => Some(1), MouseButton::Right => Some(2),
-                        MouseButton::Middle => Some(3), MouseButton::Back => Some(4),
-                        MouseButton::Forward => Some(5), _ => None,
-                    };
-                    if let Some(number) = number {
-                        self.mouse_buttons_down.remove(&number);
-                        self.execute_binding_release(BindKey::Mouse(number));
-                    }
+                    self.release_radial_mouse_binding(*button);
                 }
             }
             if matches!(&event, WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }) {
@@ -2425,18 +2349,7 @@ impl ApplicationHandler<UserEvent> for App {
         if self.overlay == OverlayMode::EmoteRadial && !self.emote_radial_search.pinned {
             if let WindowEvent::MouseInput { state, button, .. } = &event {
                 if *state == ElementState::Released && self.mouse_button_bound_to_emote(*button) {
-                    let number = match button {
-                        MouseButton::Left => Some(1),
-                        MouseButton::Right => Some(2),
-                        MouseButton::Middle => Some(3),
-                        MouseButton::Back => Some(4),
-                        MouseButton::Forward => Some(5),
-                        _ => None,
-                    };
-                    if let Some(number) = number {
-                        self.mouse_buttons_down.remove(&number);
-                        self.execute_binding_release(BindKey::Mouse(number));
-                    }
+                    self.release_radial_mouse_binding(*button);
                     self.close_emote_radial();
                 } else if *state == ElementState::Pressed && *button == MouseButton::Left
                     && !self.mouse_button_bound_to_emote(*button)
@@ -2455,18 +2368,7 @@ impl ApplicationHandler<UserEvent> for App {
         if self.overlay == OverlayMode::DevRadial {
             if let WindowEvent::MouseInput { state, button, .. } = &event {
                 if *state == ElementState::Released && self.mouse_button_bound_to_dev(*button) {
-                    let number = match button {
-                        MouseButton::Left => Some(1),
-                        MouseButton::Right => Some(2),
-                        MouseButton::Middle => Some(3),
-                        MouseButton::Back => Some(4),
-                        MouseButton::Forward => Some(5),
-                        _ => None,
-                    };
-                    if let Some(number) = number {
-                        self.mouse_buttons_down.remove(&number);
-                        self.execute_binding_release(BindKey::Mouse(number));
-                    }
+                    self.release_radial_mouse_binding(*button);
                     self.close_dev_radial();
                 } else if *state == ElementState::Pressed
                     && *button == MouseButton::Left
@@ -3536,7 +3438,7 @@ impl ApplicationHandler<UserEvent> for App {
             if let Some(render) = &self.render {
                 render.begin_input_diagnostic_mouse(event_at);
             }
-            if self.spectator_orbit_follow_active() {
+            let camera_motion_handled = if self.spectator_orbit_follow_active() {
                 let yaw_degrees =
                     delta.0 as f32 * self.mouse_input.sensitivity * self.mouse_input.yaw;
                 let pitch_degrees =
@@ -3558,23 +3460,8 @@ impl ApplicationHandler<UserEvent> for App {
                 .unwrap_or([0.0; 3]);
                 self.spectator_camera_state
                     .apply_orbit_mouse(yaw_degrees, pitch_degrees, fallback);
-                if let Some(render) = &self.render {
-                    render.finish_input_diagnostic_mouse(
-                        event_at,
-                        None,
-                        Instant::now(),
-                        delta.0,
-                        delta.1,
-                        None,
-                        device_id_hash,
-                        diag_window_focused,
-                        diag_captured,
-                        diag_grab_mode,
-                    );
-                }
-                return;
-            }
-            if (self.demo_playback_active() && self.demo_view_mode == DemoViewMode::Free)
+                true
+            } else if (self.demo_playback_active() && self.demo_view_mode == DemoViewMode::Free)
                 || self.spectator_broadcast.free_active()
             {
                 let yaw_degrees =
@@ -3585,6 +3472,11 @@ impl ApplicationHandler<UserEvent> for App {
                 self.camera.pitch = (self.camera.pitch - pitch_degrees.to_radians())
                     .clamp((-89.0_f32).to_radians(), 89.0_f32.to_radians());
                 self.publish_snapshot();
+                true
+            } else {
+                false
+            };
+            if camera_motion_handled {
                 if let Some(render) = &self.render {
                     render.finish_input_diagnostic_mouse(
                         event_at,
@@ -3770,6 +3662,93 @@ pub(in crate::app) static BENCH_TURN_PERIOD: std::sync::atomic::AtomicI32 =
 static BENCH_TURN_STEP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 impl App {
+    fn execute_terminal_console_command(&mut self, command: String) {
+        // Route terminal input through the exact in-game console parser while
+        // preserving any partially typed line in the graphical console.
+        let pending_input = std::mem::replace(&mut self.console_input, command);
+        let pending_cursor = std::mem::replace(&mut self.console_cursor, 0);
+        let pending_selection = self.console_input_selection_anchor;
+        let pending_focus = self.console_input_focused;
+        self.console_cursor = self.console_input.len();
+        let pending_history_index = self.console_history_index;
+        self.execute_console();
+        self.console_input = pending_input;
+        self.console_cursor = pending_cursor.min(self.console_input.len());
+        self.console_input_selection_anchor = pending_selection;
+        self.console_input_focused = pending_focus;
+        self.console_history_index = pending_history_index;
+        self.publish_ui();
+    }
+
+    /// Reset held input only on the two world-upload paths that replace local state.
+    fn reset_input_after_world_upload(&mut self) {
+        self.keys.clear();
+        self.movement_keys.clear();
+        self.live_buttons.clear();
+        self.live_button_sources.clear();
+        self.japro_zoom_transition_at = None;
+        self.japro_flipkick_frames = 0;
+        self.japro_flipkick_jumps = 0;
+        self.japro_flipkick_moveup = false;
+        self.mouse_buttons_down.clear();
+        self.noclip_primary_down = false;
+        self.noclip_alt_down = false;
+        self.last_mouse_motion_at = None;
+        self.previous_tick = Instant::now();
+    }
+
+    // Wheel release deliberately does not run ordinary gameplay mouse-repeat handling.
+    fn release_radial_mouse_binding(&mut self, button: MouseButton) {
+        let number = match button {
+            MouseButton::Left => 1,
+            MouseButton::Right => 2,
+            MouseButton::Middle => 3,
+            MouseButton::Back => 4,
+            MouseButton::Forward => 5,
+            _ => return,
+        };
+        self.mouse_buttons_down.remove(&number);
+        self.execute_binding_release(BindKey::Mouse(number));
+    }
+
+    /// Renderer replacement and video confirmation take priority over all modal input.
+    fn route_display_transition_input(&mut self, event: &WindowEvent) -> bool {
+        if self.renderer_restart_suspended {
+            // Still service native window/display events so wgpu surface
+            // replacement and CloseRequested continue working. Ignore ALL
+            // gameplay/UI keyboard, mouse and wheel actions (including Alt+Enter).
+            if let WindowEvent::Focused(focused) = event {
+                self.window_focused = *focused;
+                self.sync_gamma_focus();
+                self.set_capture(false);
+                return true;
+            }
+            if matches!(event,
+                WindowEvent::KeyboardInput { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::CursorMoved { .. }
+                | WindowEvent::ModifiersChanged(..)
+            ) {
+                return true;
+            }
+        }
+
+        if self.video_confirmation.is_some()
+            && matches!(event,
+                WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::CursorMoved { .. }
+            )
+        {
+            // The confirmation dialog owns pointer input. Forward it to
+            // egui rather than dropping it, then stop it reaching game binds.
+            let _ = self.route_egui_window_event(event);
+            return true;
+        }
+        false
+    }
+
     /// Flush what must survive and end the process without orderly teardown.
     pub(in crate::app) fn exit_process(&mut self) -> ! {
         self.restore_gamma_before_exit();

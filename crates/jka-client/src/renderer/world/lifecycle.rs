@@ -1,7 +1,7 @@
 //! World lifecycle.
 use crate::{materials::VideoSourceData, renderer::{
-    build_auto_detail_by_base_texture, build_world, create_gpu_cull_bind_group,
-    create_world_froxel_bind_group, Arc, DrawClass, EntityLegacyFog, GrassMapGpu, Instant,
+    build_auto_detail_by_base_texture, build_world,
+    Arc, DrawClass, EntityLegacyFog, GrassMapGpu, Instant,
     Mat4, PreparedMap, MATERIAL_SNOW, Renderer, WorldShaderFamily, WorldUploadTimings, WorldVideoPlayer,
     PBR_PROFILE_COMPANION_COMPRESSION, VideoDecoder, Mp4Video, RoqWorker,
 }};
@@ -13,6 +13,26 @@ pub(in crate::renderer) struct StudioCachedWorld {
 }
 
 impl Renderer {
+    /// Map identity and surface recreation invalidate these temporal histories.
+    pub(in crate::renderer) fn reset_temporal_history(&mut self) {
+        self.history_valid = false;
+        self.camera_history_valid = false;
+        self.dof_focus_valid = false;
+        self.previous_frame_time = 0.0;
+        self.previous_unjittered_view_proj = Mat4::IDENTITY;
+        self.previous_cloud_view_proj = Mat4::IDENTITY;
+        self.cloud_history_valid = false;
+        self.cloud_history_read_index = 0;
+        self.cloud_temporal_frame_index = 0;
+        self.taa_frame_index = 0;
+        self.history_read_index = 0;
+        self.ssao_history_valid = false;
+        self.ssao_history_read_index = 0;
+        self.ssr_history_valid = false;
+        self.ssr_history_read_index = 0;
+        self.ssr_frame_index = 0;
+    }
+
     pub(in crate::renderer) fn load_map(&mut self, map: PreparedMap) -> WorldUploadTimings {
         self.load_studio_map(map, None)
     }
@@ -139,22 +159,7 @@ impl Renderer {
             footprint_mask,
             map.footprint_mark_blend_modes,
         );
-        self.history_valid = false;
-        self.camera_history_valid = false;
-        self.dof_focus_valid = false;
-        self.previous_frame_time = 0.0;
-        self.previous_unjittered_view_proj = Mat4::IDENTITY;
-        self.previous_cloud_view_proj = Mat4::IDENTITY;
-        self.cloud_history_valid = false;
-        self.cloud_history_read_index = 0;
-        self.cloud_temporal_frame_index = 0;
-        self.taa_frame_index = 0;
-        self.history_read_index = 0;
-        self.ssao_history_valid = false;
-        self.ssao_history_read_index = 0;
-        self.ssr_history_valid = false;
-        self.ssr_history_read_index = 0;
-        self.ssr_frame_index = 0;
+        self.reset_temporal_history();
         let scene_format_before_fog = self.scene_format();
         self.weather.fog.install_map(
             map.global_fog,
@@ -321,36 +326,8 @@ impl Renderer {
         upload_timings.segments.laps.insert(0, ("load_map pre-build", pre_build_ms));
         upload_timings.segments.lap("bind-group rebuild + PSO slots/catalog");
         let post_bind_started = Instant::now();
-        world.cull_bind_group = Some(create_gpu_cull_bind_group(
-            &self.device,
-            &self.gpu_cull_layout,
-            &world.cull_records_buffer,
-            &world.indirect_buffer,
-            &self.targets.hiz_view,
-            &self.gpu_cull_settings_buffer,
-            &world.active_cull_indices_buffer,
-            &world.compact_indirect_buffer,
-            &world.compact_count_buffer,
-            &world.cull_debug_reason_buffer,
-            &world.cull_debug_count_buffer,
-            &world.early_indirect_buffer,
-        ));
-        world.froxel_bind_group = Some(create_world_froxel_bind_group(
-            &self.device,
-            &self.weather.fog.resources.layout,
-            &self.weather.fog.resources.uniform_buffer,
-            &self.weather.fog.resources.buffer,
-            &self.shadow_resources._array_view,
-            &self.shadow_resources.sky_array_view,
-            &world.light_buffer,
-            &world._cluster_buffer,
-            &self.lighting_settings_buffer,
-            &world.local_shadows.cube_view,
-            &world.local_shadows.sampler,
-            self.weather.rain.collision_view(),
-            &self.weather.rain.gpu.wind_noise_view,
-            &self.weather.rain.gpu.wind_noise_sampler,
-        ));
+        world.cull_bind_group = Some(self.world_cull_bind_group_for(&world));
+        world.froxel_bind_group = Some(self.world_froxel_bind_group_for(&world));
         upload_timings.post_bind_groups_ms = post_bind_started.elapsed().as_secs_f64() * 1000.0;
         upload_timings.segments.lap("cull+froxel bind groups");
         let post_misc_started = Instant::now();
@@ -634,22 +611,7 @@ impl Renderer {
         self.weather.fog.write_legacy_control(&self.queue);
         self.sync_self_legacy_fog();
 
-        self.history_valid = false;
-        self.camera_history_valid = false;
-        self.dof_focus_valid = false;
-        self.previous_frame_time = 0.0;
-        self.previous_unjittered_view_proj = Mat4::IDENTITY;
-        self.previous_cloud_view_proj = Mat4::IDENTITY;
-        self.cloud_history_valid = false;
-        self.cloud_history_read_index = 0;
-        self.cloud_temporal_frame_index = 0;
-        self.taa_frame_index = 0;
-        self.history_read_index = 0;
-        self.ssao_history_valid = false;
-        self.ssao_history_read_index = 0;
-        self.ssr_history_valid = false;
-        self.ssr_history_read_index = 0;
-        self.ssr_frame_index = 0;
+        self.reset_temporal_history();
 
         self.rebuild_planar_reflection_resources();
         self.rebuild_weather_surface_receiver_bind_group();

@@ -161,7 +161,7 @@ impl App {
             Value::Bool(on) => if on { "1" } else { "0" }.to_owned(),
             Value::Index(k) => k.to_string(),
             Value::Number(n) => format!("{}", (n * 1000.0).round() / 1000.0),
-            Value::Press => return,
+            Value::Color(_) | Value::Press => return,
         };
         let _ = self.set_console_cvar(cvar, &text);
     }

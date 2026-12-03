@@ -226,13 +226,13 @@ pub(in crate::renderer) fn upload_encoded_texture(
             dimension: wgpu::TextureDimension::D2,
             format: encoded.format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
+            view_formats: crate::renderer::encoded_view_format(encoded.format).as_slice(),
         },
         wgpu::util::TextureDataOrder::LayerMajor,
         &encoded.bytes,
     );
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    GpuImage::new(texture, view)
+    GpuImage::new_encodable(texture, view)
 }
 
 fn squared_error(a: [u8; 4], b: [u8; 3]) -> u32 {

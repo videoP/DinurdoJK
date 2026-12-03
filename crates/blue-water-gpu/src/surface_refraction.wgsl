@@ -10,6 +10,21 @@ fn jka_refraction_uv(point:vec3<f32>)->vec3<f32> {
     let ndc=clip.xy/max(clip.w,1e-6);
     return vec3<f32>(ndc.x*0.5+0.5,0.5-ndc.y*0.5,clip.w);
 }
+// Refine a depth crossing using the same five bisections for transmission
+// and underwater reflection. The caller still owns hit acceptance and color.
+fn jka_refraction_crossing(origin:vec3<f32>,direction:vec3<f32>,previous:f32,along:f32)->f32 {
+    var low=previous;var high=along;
+    for(var step=0u;step<5u;step+=1u) {
+        let middle=(low+high)*0.5;
+        let probe=origin+direction*middle;
+        let screen=jka_refraction_uv(probe);
+        let d=jka_refraction_depth(screen.xy);
+        let receiver=camera.near*camera.far/(d*(camera.far-camera.near)+camera.near);
+        let probe_depth=-(camera.view*vec4<f32>(curved(probe),1.0)).z;
+        if d>0.0 && probe_depth>=receiver {high=middle;} else {low=middle;}
+    }
+    return high;
+}
 fn jka_refracted_scene(origin:vec3<f32>,incident:vec3<f32>,normal:vec3<f32>,eta:f32,reach:f32,below:bool)->vec4<f32> {
     if surface.reflections.w < 0.5 || surface.reflections.z <= 0.0 {
         return vec4<f32>(0.0,0.0,0.0,-1.0);
@@ -49,16 +64,7 @@ fn jka_refracted_scene(origin:vec3<f32>,incident:vec3<f32>,normal:vec3<f32>,eta:
         let scene=camera.near*camera.far/(depth*(camera.far-camera.near)+camera.near);
         let ray=-(camera.view*vec4<f32>(curved(point),1.0)).z;
         if depth>0.0 && ray>=scene {
-            var low=previous;var high=along;
-            for(var step=0u;step<5u;step+=1u) {
-                let middle=(low+high)*0.5;
-                let probe=origin+direction*middle;
-                let screen=jka_refraction_uv(probe);
-                let d=jka_refraction_depth(screen.xy);
-                let receiver=camera.near*camera.far/(d*(camera.far-camera.near)+camera.near);
-                let probe_depth=-(camera.view*vec4<f32>(curved(probe),1.0)).z;
-                if d>0.0 && probe_depth>=receiver {high=middle;} else {low=middle;}
-            }
+            let high=jka_refraction_crossing(origin,direction,previous,along);
             let hit=origin+direction*high;
             let screen=jka_refraction_uv(hit);
             let d=jka_refraction_depth(screen.xy);
@@ -109,16 +115,7 @@ fn jka_underwater_reflection(origin:vec3<f32>,view:vec3<f32>,up:vec3<f32>)->vec4
         let scene=camera.near*camera.far/(depth*(camera.far-camera.near)+camera.near);
         let ray=-(camera.view*vec4<f32>(curved(point),1.0)).z;
         if depth>0.0 && ray>=scene {
-            var low=previous;var high=along;
-            for(var step=0u;step<5u;step+=1u) {
-                let middle=(low+high)*0.5;
-                let probe=origin+direction*middle;
-                let screen=jka_refraction_uv(probe);
-                let d=jka_refraction_depth(screen.xy);
-                let receiver=camera.near*camera.far/(d*(camera.far-camera.near)+camera.near);
-                let probe_depth=-(camera.view*vec4<f32>(curved(probe),1.0)).z;
-                if d>0.0 && probe_depth>=receiver {high=middle;} else {low=middle;}
-            }
+            let high=jka_refraction_crossing(origin,direction,previous,along);
             let screen=jka_refraction_uv(origin+direction*high);
             let d=jka_refraction_depth(screen.xy);
             let receiver=camera.near*camera.far/(d*(camera.far-camera.near)+camera.near);

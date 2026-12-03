@@ -22,6 +22,62 @@ fn shitter_saber_color(info: &crate::cgame::ClientInfo) -> i32 {
     3 // SABER_GREEN in the OpenJK saber-colour enum.
 }
 
+/// OpenJK blade 0 alone may fall back to the legacy *flash bolt. A failed
+/// timed query remains an error; only a missing tag triggers fallback.
+fn resolve_blade_bolt<'a>(
+    blade_index: usize,
+    tag_name: &'a str,
+    mut lookup: impl FnMut(&str) -> Result<Option<Matrix3x4>, String>,
+) -> Result<Option<(Matrix3x4, &'a str)>, String> {
+    if let Some(matrix) = lookup(tag_name)? {
+        return Ok(Some((matrix, tag_name)));
+    }
+    if blade_index == 0 {
+        return Ok(lookup("*flash")?.map(|matrix| (matrix, "*flash")));
+    }
+    Ok(None)
+}
+
+/// Public G2API_GetBoltMatrix applies a historical column fix. CG_Player's
+/// NEGATIVE_Y is therefore -column0 of the low/internal matrix used here.
+#[inline]
+fn blade_bolt_origin_direction(bolt: &Matrix3x4) -> ([f32; 3], [f32; 3]) {
+    let origin = [bolt[0][3], bolt[1][3], bolt[2][3]];
+    let direction = normalize_vec3([-bolt[0][0], -bolt[1][0], -bolt[2][0]]);
+    (origin, direction)
+}
+
+#[cfg(test)]
+mod wp17_blade_bolt_tests {
+    use super::*;
+
+    #[test]
+    fn flash_is_only_a_missing_primary_blade_fallback() {
+        let matrix = [[0.0; 4]; 3];
+        let mut queried = Vec::new();
+        let result = resolve_blade_bolt(0, "*blade1", |tag| {
+            queried.push(tag.to_owned());
+            Ok((tag == "*flash").then_some(matrix))
+        }).unwrap();
+        assert_eq!(result, Some((matrix, "*flash")));
+        assert_eq!(queried, ["*blade1", "*flash"]);
+        queried.clear();
+        let result = resolve_blade_bolt(1, "*blade2", |tag| {
+            queried.push(tag.to_owned());
+            Ok(None)
+        }).unwrap();
+        assert_eq!(result, None);
+        assert_eq!(queried, ["*blade2"]);
+        queried.clear();
+        let result = resolve_blade_bolt(0, "*blade1", |tag| {
+            queried.push(tag.to_owned());
+            Err("bolt error".to_owned())
+        });
+        assert_eq!(result.unwrap_err(), "bolt error");
+        assert_eq!(queried, ["*blade1"]);
+    }
+}
+
 impl PlayerPresenter {
     /// The `clientInfo_t::saber[]` pair `WP_SetSaber` produces for this client.
     pub(in crate::cgame::player_presenter) fn equipped_sabers(
@@ -214,24 +270,10 @@ impl PlayerPresenter {
             // is what clears WeaponFx trail/contact history.
             for blade_index in 0..definition.num_blades {
                 let tag_name = format!("*blade{}", blade_index + 1);
-                let (blade_bolt, resolved_tag) = if let Some(matrix) = model_bolt_matrix_timed(
-                    &mut self.perf,
-                    &hilt.glm,
-                    &hilt.gla,
-                    &hilt_pose,
-                    &tag_name,
-                )? {
-                    (matrix, tag_name.as_str())
-                } else if blade_index == 0 {
-                    if let Some(matrix) = model_bolt_matrix_timed(
-                        &mut self.perf,
-                        &hilt.glm,
-                        &hilt.gla,
-                        &hilt_pose,
-                        "*flash",
-                    )? {
-                        (matrix, "*flash")
-                    } else {
+                let Some((blade_bolt, resolved_tag)) = resolve_blade_bolt(blade_index, &tag_name, |tag| {
+                    model_bolt_matrix_timed(&mut self.perf, &hilt.glm, &hilt.gla, &hilt_pose, tag)
+                })? else {
+                    if blade_index == 0 {
                         self.report_saber_diagnostic_once(
                             format!(
                                 "held:{}:{}:{}:missing-bolt",
@@ -243,26 +285,21 @@ impl PlayerPresenter {
                             ),
                         );
                         continue;
+                    } else {
+                        self.report_saber_diagnostic_once(
+                            format!(
+                                "held:{}:{}:{}:missing-bolt",
+                                entity.number, saber_num, blade_index
+                            ),
+                            format!(
+                                "SABER PRESENT FAILED ent={} saber={} name={} stage=bladeBolt tried={}",
+                                entity.number, saber_num, saber_name, tag_name
+                            ),
+                        );
+                        continue;
                     }
-                } else {
-                    self.report_saber_diagnostic_once(
-                        format!(
-                            "held:{}:{}:{}:missing-bolt",
-                            entity.number, saber_num, blade_index
-                        ),
-                        format!(
-                            "SABER PRESENT FAILED ent={} saber={} name={} stage=bladeBolt tried={}",
-                            entity.number, saber_num, saber_name, tag_name
-                        ),
-                    );
-                    continue;
                 };
-                let origin_model = [blade_bolt[0][3], blade_bolt[1][3], blade_bolt[2][3]];
-                // Public G2API_GetBoltMatrix applies its historical 90-degree
-                // column fix.  CG_Player then requests NEGATIVE_Y, which reduces
-                // to -column0 of the low/internal bolt matrix used here.
-                let dir_model =
-                    normalize_vec3([-blade_bolt[0][0], -blade_bolt[1][0], -blade_bolt[2][0]]);
+                let (origin_model, dir_model) = blade_bolt_origin_direction(&blade_bolt);
                 let origin_world =
                     transform_jka_model_point(origin_model, player_axis, player_origin);
                 let dir_world = normalize_vec3(transform_jka_model_vector(dir_model, player_axis));
@@ -558,24 +595,10 @@ impl PlayerPresenter {
                 continue;
             }
             let tag_name = format!("*blade{}", blade_index + 1);
-            let (blade_bolt, resolved_tag) = if let Some(matrix) = model_bolt_matrix_timed(
-                &mut self.perf,
-                &hilt.glm,
-                &hilt.gla,
-                &hilt_pose,
-                &tag_name,
-            )? {
-                (matrix, tag_name.as_str())
-            } else if blade_index == 0 {
-                if let Some(matrix) = model_bolt_matrix_timed(
-                    &mut self.perf,
-                    &hilt.glm,
-                    &hilt.gla,
-                    &hilt_pose,
-                    "*flash",
-                )? {
-                    (matrix, "*flash")
-                } else {
+            let Some((blade_bolt, resolved_tag)) = resolve_blade_bolt(blade_index, &tag_name, |tag| {
+                model_bolt_matrix_timed(&mut self.perf, &hilt.glm, &hilt.gla, &hilt_pose, tag)
+            })? else {
+                if blade_index == 0 {
                     self.report_saber_diagnostic_once(
                         format!("throw:{}:{}:missing-bolt", owner.number, blade_index),
                         format!(
@@ -584,21 +607,19 @@ impl PlayerPresenter {
                         ),
                     );
                     continue;
+                } else {
+                    self.report_saber_diagnostic_once(
+                        format!("throw:{}:{}:missing-bolt", owner.number, blade_index),
+                        format!(
+                            "SABER THROW FAILED owner={} saberEnt={} model={} stage=bladeBolt tried={}",
+                            owner.number, saber_entity.number, definition.model, tag_name
+                        ),
+                    );
+                    continue;
                 }
-            } else {
-                self.report_saber_diagnostic_once(
-                    format!("throw:{}:{}:missing-bolt", owner.number, blade_index),
-                    format!(
-                        "SABER THROW FAILED owner={} saberEnt={} model={} stage=bladeBolt tried={}",
-                        owner.number, saber_entity.number, definition.model, tag_name
-                    ),
-                );
-                continue;
             };
 
-            let origin_model = [blade_bolt[0][3], blade_bolt[1][3], blade_bolt[2][3]];
-            let dir_model =
-                normalize_vec3([-blade_bolt[0][0], -blade_bolt[1][0], -blade_bolt[2][0]]);
+            let (origin_model, dir_model) = blade_bolt_origin_direction(&blade_bolt);
             let origin_world =
                 transform_jka_model_point(origin_model, blade_axis, saber_entity.origin);
             let dir_world = normalize_vec3(transform_jka_model_vector(dir_model, blade_axis));

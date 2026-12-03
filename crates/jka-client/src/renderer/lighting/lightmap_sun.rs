@@ -955,14 +955,14 @@ fn trace(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: &BakePro
     trace_reusing(geometry, key, cancel, progress, cached_transport, Reuse::default())
 }
 
-fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: &BakeProgress,
-    cached_transport: Option<&Arc<TransportBake>>, reuse: Reuse) -> Result<BakeOutput, String> {
-    if cancel.load(Ordering::Relaxed) {
-        return Err("cancelled".into());
-    }
-    let mut stage_marks: Vec<(&'static str, Instant)> = vec![("", Instant::now())];
-    progress.set(1, 5);
-    let cached_transport = cached_transport.filter(|c| key.sky_transport && c.matches(key));
+struct SunTraceCasters {
+    triangles: Vec<StaticAoRenderTriangle>,
+    filters: Vec<Option<(usize, [GpuVertex; 3], bool)>>,
+    bounce_normals: Vec<Vec3>,
+    sky: Vec<StaticAoRenderTriangle>,
+}
+
+fn collect_sun_trace_casters(geometry: &Geometry, key: &Key) -> Result<SunTraceCasters, String> {
     let mut triangles = Vec::new();
     let mut filters = Vec::new();
     let mut bounce_normals = Vec::new();
@@ -1023,6 +1023,19 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
             }
         }
     }
+    Ok(SunTraceCasters { triangles, filters, bounce_normals, sky })
+}
+
+fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: &BakeProgress,
+    cached_transport: Option<&Arc<TransportBake>>, reuse: Reuse) -> Result<BakeOutput, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    let mut stage_marks: Vec<(&'static str, Instant)> = vec![("", Instant::now())];
+    progress.set(1, 5);
+    let cached_transport = cached_transport.filter(|c| key.sky_transport && c.matches(key));
+    let SunTraceCasters { triangles, filters, bounce_normals, sky } =
+        collect_sun_trace_casters(geometry, key)?;
     // Sky-openness disk-cache inputs: occluders, sky surfaces and the alpha /
     // translucent filters. Receivers and normals are hashed from the samples.
     let openness_inputs = (key.sky == 2 && geometry.disk_cache.is_some()).then(|| {
@@ -1714,6 +1727,35 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
     }
 }
 
+// Flux pages share a storage format; sky normals and transport deliberately do not.
+fn upload_sun_flux_page(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    [width, height, depth_or_array_layers]: [u32; 3],
+    dimension: Option<wgpu::TextureViewDimension>,
+    pixels: &[u8],
+) -> GpuImage {
+    use wgpu::util::DeviceExt;
+    let texture = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        pixels,
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor { dimension, ..Default::default() });
+    GpuImage::new(texture, view)
+}
+
 impl Renderer {
     /// Common frame-boundary entry: commands only change inputs. Old results
     /// cannot be used after a sun/material change, even while a worker finishes.
@@ -1939,105 +1981,29 @@ impl Renderer {
                         state.transport = None;
                         state.sky_transport.clear();
                     }
-                    state.flux = pages
-                        .sun
-                        .iter()
-                        .zip(&key.sizes)
-                        .map(|(pixels, size)| {
-                            use wgpu::util::DeviceExt;
-                            let texture = self.device.create_texture_with_data(
-                                &self.queue,
-                                &wgpu::TextureDescriptor {
-                                    label: Some("static sunlight incident flux"),
-                                    size: wgpu::Extent3d {
-                                        width: size[0],
-                                        height: size[1] * 2,
-                                        depth_or_array_layers: 1,
-                                    },
-                                    mip_level_count: 1,
-                                    sample_count: 1,
-                                    dimension: wgpu::TextureDimension::D2,
-                                    format: wgpu::TextureFormat::R32Float,
-                                    usage: wgpu::TextureUsages::TEXTURE_BINDING
-                                        | wgpu::TextureUsages::COPY_DST,
-                                    view_formats: &[],
-                                },
-                                wgpu::util::TextureDataOrder::LayerMajor,
-                                bytemuck::cast_slice(pixels),
-                            );
-                            let view = texture.create_view(&Default::default());
-                            GpuImage::new(texture, view)
-                        })
-                        .collect();
+                    state.flux = pages.sun.iter().zip(&key.sizes).map(|(pixels, size)| {
+                        upload_sun_flux_page(
+                            &self.device, &self.queue, "static sunlight incident flux",
+                            [size[0], size[1] * 2, 1], None, bytemuck::cast_slice(pixels),
+                        )
+                    }).collect();
                     // Reused pages stay installed (their inputs are unchanged).
                     if !reuse.local {
-                    state.local_flux = pages
-                        .local
-                        .iter()
-                        .zip(&key.local_sizes)
-                        .map(|(pixels, size)| {
-                            use wgpu::util::DeviceExt;
-                            let texture = self.device.create_texture_with_data(
-                                &self.queue,
-                                &wgpu::TextureDescriptor {
-                                    label: Some("baked per-light local irradiance"),
-                                    size: wgpu::Extent3d {
-                                        width: size[0],
-                                        height: size[1],
-                                        depth_or_array_layers: (key.locals.len() + 3) as u32,
-                                    },
-                                    mip_level_count: 1,
-                                    sample_count: 1,
-                                    dimension: wgpu::TextureDimension::D2,
-                                    format: wgpu::TextureFormat::R32Float,
-                                    usage: wgpu::TextureUsages::TEXTURE_BINDING
-                                        | wgpu::TextureUsages::COPY_DST,
-                                    view_formats: &[],
-                                },
-                                wgpu::util::TextureDataOrder::LayerMajor,
-                                bytemuck::cast_slice(pixels),
-                            );
-                            let view = texture.create_view(&wgpu::TextureViewDescriptor {
-                                dimension: Some(wgpu::TextureViewDimension::D2Array),
-                                ..Default::default()
-                            });
-                            GpuImage::new(texture, view)
-                        })
-                        .collect();
-                    state.local_totals = pages
-                        .local_totals
-                        .iter()
-                        .zip(&key.local_total_sizes)
-                        .map(|(pixels, size)| {
-                            use wgpu::util::DeviceExt;
-                            let texture = self.device.create_texture_with_data(
-                                &self.queue,
-                                &wgpu::TextureDescriptor {
-                                    label: Some("baked local irradiance RGB sum"),
-                                    size: wgpu::Extent3d {
-                                        width: size[0],
-                                        height: size[1],
-                                        depth_or_array_layers: 3,
-                                    },
-                                    mip_level_count: 1,
-                                    sample_count: 1,
-                                    dimension: wgpu::TextureDimension::D2,
-                                    format: wgpu::TextureFormat::R32Float,
-                                    usage: wgpu::TextureUsages::TEXTURE_BINDING
-                                        | wgpu::TextureUsages::COPY_DST,
-                                    view_formats: &[],
-                                },
-                                wgpu::util::TextureDataOrder::LayerMajor,
-                                bytemuck::cast_slice(pixels),
-                            );
-                            let view = texture.create_view(&wgpu::TextureViewDescriptor {
-                                dimension: Some(wgpu::TextureViewDimension::D2Array),
-                                ..Default::default()
-                            });
-                            GpuImage::new(texture, view)
-                        })
-                        .collect();
-                    state.local_from = Some(key.clone());
+                        state.local_flux = pages.local.iter().zip(&key.local_sizes).map(|(pixels, size)| {
+                            upload_sun_flux_page(
+                                &self.device, &self.queue, "baked per-light local irradiance",
+                                [size[0], size[1], (key.locals.len() + 3) as u32],
+                                Some(wgpu::TextureViewDimension::D2Array), bytemuck::cast_slice(pixels),
+                            )
+                        }).collect();
+                        state.local_totals = pages.local_totals.iter().zip(&key.local_total_sizes).map(|(pixels, size)| {
+                            upload_sun_flux_page(
+                                &self.device, &self.queue, "baked local irradiance RGB sum",
+                                [size[0], size[1], 3],
+                                Some(wgpu::TextureViewDimension::D2Array), bytemuck::cast_slice(pixels),
+                            )
+                        }).collect();
+                        state.local_from = Some(key.clone());
                     }
                     if !reuse.sky {
                     state.sky_normals = pages.sky.iter().zip(&key.sizes).map(|(packed, size)| {

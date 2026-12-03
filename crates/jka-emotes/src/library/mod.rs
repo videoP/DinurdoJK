@@ -38,3 +38,48 @@ pub(crate) use std::{
     fs,
     path::{Path, PathBuf},
 };
+
+// Library repair and shipping commands share bounded worker fan-out and report
+// collection. The caller retains its own per-bundle work and publication rules.
+fn run_bundle_jobs(
+    files: &[PathBuf],
+    jobs: usize,
+    progress_label: &str,
+    work: impl Fn(&Path) -> Result<Value, String> + Sync,
+    finish: impl FnOnce(Vec<Value>, Vec<String>) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let next = AtomicUsize::new(0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.clamp(1, 8) {
+            let tx = tx.clone();
+            let next = &next;
+            let work = &work;
+            scope.spawn(move || loop {
+                let n = next.fetch_add(1, Ordering::Relaxed);
+                let Some(path) = files.get(n) else { break };
+                let result = work(path);
+                if tx.send((path.clone(), result)).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(tx);
+        let mut records = Vec::new();
+        let mut errors = Vec::new();
+        for (path, result) in rx {
+            match result {
+                Ok(v) => records.push(v),
+                Err(e) => errors.push(format!("{}: {e}", path.display())),
+            }
+            let done = records.len() + errors.len();
+            if done % 25 == 0 || done == files.len() {
+                println!("{progress_label} {done}/{} ({} errors)", files.len(), errors.len());
+            }
+        }
+        records.sort_by_key(|r| r["id"].as_str().unwrap_or("").to_owned());
+        finish(records, errors)
+    })
+}

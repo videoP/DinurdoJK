@@ -88,33 +88,10 @@ app_cvars! {
                     self.video.cloth_air_resistance.to_string()
                 }
                 fn cvar_set_r_clothairresistance(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_clothairresistance".to_owned();
-                    {
-                        let amount = value
-                            .trim()
-                            .parse::<f32>()
-                            .map_err(|_| format!("{name}: expected a finite number"))?;
-                        if !amount.is_finite() {
-                            return Err(format!("{name}: expected a finite number"));
-                        }
-                        match lower.as_str() {
-                            "r_clothbodyclearance" => {
-                                self.video.cloth_body_clearance = amount.clamp(0.0, 4.0)
-                            }
-                            "r_clothairresistance" => {
-                                self.video.cloth_air_resistance = amount.clamp(0.0, 4.0)
-                            }
-                            "r_clothturnresponse" => {
-                                self.video.cloth_turn_response = amount.clamp(0.0, 4.0)
-                            }
-                            "r_clothanimationinfluence" => {
-                                self.video.cloth_animation_influence = amount.clamp(0.0, 1.0)
-                            }
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let amount = Self::parse_cvar_finite(name, value)?;
+                    self.video.cloth_air_resistance = amount.clamp(0.0, 4.0);
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -145,33 +122,10 @@ app_cvars! {
                     name: &str,
                     value: &str,
                 ) -> Result<(), String> {
-                    let lower = "r_clothanimationinfluence".to_owned();
-                    {
-                        let amount = value
-                            .trim()
-                            .parse::<f32>()
-                            .map_err(|_| format!("{name}: expected a finite number"))?;
-                        if !amount.is_finite() {
-                            return Err(format!("{name}: expected a finite number"));
-                        }
-                        match lower.as_str() {
-                            "r_clothbodyclearance" => {
-                                self.video.cloth_body_clearance = amount.clamp(0.0, 4.0)
-                            }
-                            "r_clothairresistance" => {
-                                self.video.cloth_air_resistance = amount.clamp(0.0, 4.0)
-                            }
-                            "r_clothturnresponse" => {
-                                self.video.cloth_turn_response = amount.clamp(0.0, 4.0)
-                            }
-                            "r_clothanimationinfluence" => {
-                                self.video.cloth_animation_influence = amount.clamp(0.0, 1.0)
-                            }
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let amount = Self::parse_cvar_finite(name, value)?;
+                    self.video.cloth_animation_influence = amount.clamp(0.0, 1.0);
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -215,33 +169,10 @@ app_cvars! {
                     self.video.cloth_body_clearance.to_string()
                 }
                 fn cvar_set_r_clothbodyclearance(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_clothbodyclearance".to_owned();
-                    {
-                        let amount = value
-                            .trim()
-                            .parse::<f32>()
-                            .map_err(|_| format!("{name}: expected a finite number"))?;
-                        if !amount.is_finite() {
-                            return Err(format!("{name}: expected a finite number"));
-                        }
-                        match lower.as_str() {
-                            "r_clothbodyclearance" => {
-                                self.video.cloth_body_clearance = amount.clamp(0.0, 4.0)
-                            }
-                            "r_clothairresistance" => {
-                                self.video.cloth_air_resistance = amount.clamp(0.0, 4.0)
-                            }
-                            "r_clothturnresponse" => {
-                                self.video.cloth_turn_response = amount.clamp(0.0, 4.0)
-                            }
-                            "r_clothanimationinfluence" => {
-                                self.video.cloth_animation_influence = amount.clamp(0.0, 1.0)
-                            }
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let amount = Self::parse_cvar_finite(name, value)?;
+                    self.video.cloth_body_clearance = amount.clamp(0.0, 4.0);
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -284,34 +215,10 @@ app_cvars! {
                     bool_value(self.video.cloth_body_collision)
                 }
                 fn cvar_set_r_clothbodycollision(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_clothbodycollision".to_owned();
-                    {
-                        let enabled = Self::parse_cvar_bool(name, value)?;
-                        match lower.as_str() {
-                            "r_physics" => self.video.client_physics = enabled,
-                            "r_physicsccd" => self.video.client_physics_ccd = enabled,
-                            "r_physicssleeping" => self.video.client_physics_sleeping = enabled,
-                            "r_ragdolls" => self.video.ragdolls = enabled,
-                            "r_ragdollselfcollision" => self.video.ragdoll_self_collision = enabled,
-                            "r_clothphysics" => self.video.cloth_physics = enabled,
-                            "r_clothbodycollision" => self.video.cloth_body_collision = enabled,
-                            "r_clothwind" => self.video.cloth_wind = enabled,
-                            "r_physicsprops" => self.video.physics_props = enabled,
-                            "r_physicsdebris" => self.video.physics_debris = enabled,
-                            "r_physicsplayerpush" => self.video.physics_player_push = enabled,
-                            "r_physicsweaponimpulses" => self.video.physics_weapon_impulses = enabled,
-                            "r_physicsexplosionimpulses" => self.video.physics_explosion_impulses = enabled,
-                            "r_physicsforceimpulses" => self.video.physics_force_impulses = enabled,
-                            "r_physicsdebug" => self.video.physics_debug_draw = enabled,
-                            "r_physicsstats" => self.video.physics_stats = enabled,
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        if lower == "r_physics" {
-                            self.ensure_map_physics_mesh();
-                        }
-                        self.publish_ui();
-                    }
+                    let enabled = Self::parse_cvar_bool(name, value)?;
+                    self.video.cloth_body_collision = enabled;
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -377,34 +284,10 @@ app_cvars! {
                     bool_value(self.video.cloth_physics)
                 }
                 fn cvar_set_r_clothphysics(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_clothphysics".to_owned();
-                    {
-                        let enabled = Self::parse_cvar_bool(name, value)?;
-                        match lower.as_str() {
-                            "r_physics" => self.video.client_physics = enabled,
-                            "r_physicsccd" => self.video.client_physics_ccd = enabled,
-                            "r_physicssleeping" => self.video.client_physics_sleeping = enabled,
-                            "r_ragdolls" => self.video.ragdolls = enabled,
-                            "r_ragdollselfcollision" => self.video.ragdoll_self_collision = enabled,
-                            "r_clothphysics" => self.video.cloth_physics = enabled,
-                            "r_clothbodycollision" => self.video.cloth_body_collision = enabled,
-                            "r_clothwind" => self.video.cloth_wind = enabled,
-                            "r_physicsprops" => self.video.physics_props = enabled,
-                            "r_physicsdebris" => self.video.physics_debris = enabled,
-                            "r_physicsplayerpush" => self.video.physics_player_push = enabled,
-                            "r_physicsweaponimpulses" => self.video.physics_weapon_impulses = enabled,
-                            "r_physicsexplosionimpulses" => self.video.physics_explosion_impulses = enabled,
-                            "r_physicsforceimpulses" => self.video.physics_force_impulses = enabled,
-                            "r_physicsdebug" => self.video.physics_debug_draw = enabled,
-                            "r_physicsstats" => self.video.physics_stats = enabled,
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        if lower == "r_physics" {
-                            self.ensure_map_physics_mesh();
-                        }
-                        self.publish_ui();
-                    }
+                    let enabled = Self::parse_cvar_bool(name, value)?;
+                    self.video.cloth_physics = enabled;
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -448,33 +331,10 @@ app_cvars! {
                     self.video.cloth_turn_response.to_string()
                 }
                 fn cvar_set_r_clothturnresponse(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_clothturnresponse".to_owned();
-                    {
-                        let amount = value
-                            .trim()
-                            .parse::<f32>()
-                            .map_err(|_| format!("{name}: expected a finite number"))?;
-                        if !amount.is_finite() {
-                            return Err(format!("{name}: expected a finite number"));
-                        }
-                        match lower.as_str() {
-                            "r_clothbodyclearance" => {
-                                self.video.cloth_body_clearance = amount.clamp(0.0, 4.0)
-                            }
-                            "r_clothairresistance" => {
-                                self.video.cloth_air_resistance = amount.clamp(0.0, 4.0)
-                            }
-                            "r_clothturnresponse" => {
-                                self.video.cloth_turn_response = amount.clamp(0.0, 4.0)
-                            }
-                            "r_clothanimationinfluence" => {
-                                self.video.cloth_animation_influence = amount.clamp(0.0, 1.0)
-                            }
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let amount = Self::parse_cvar_finite(name, value)?;
+                    self.video.cloth_turn_response = amount.clamp(0.0, 4.0);
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -510,34 +370,10 @@ app_cvars! {
                     bool_value(self.video.cloth_wind)
                 }
                 fn cvar_set_r_clothwind(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_clothwind".to_owned();
-                    {
-                        let enabled = Self::parse_cvar_bool(name, value)?;
-                        match lower.as_str() {
-                            "r_physics" => self.video.client_physics = enabled,
-                            "r_physicsccd" => self.video.client_physics_ccd = enabled,
-                            "r_physicssleeping" => self.video.client_physics_sleeping = enabled,
-                            "r_ragdolls" => self.video.ragdolls = enabled,
-                            "r_ragdollselfcollision" => self.video.ragdoll_self_collision = enabled,
-                            "r_clothphysics" => self.video.cloth_physics = enabled,
-                            "r_clothbodycollision" => self.video.cloth_body_collision = enabled,
-                            "r_clothwind" => self.video.cloth_wind = enabled,
-                            "r_physicsprops" => self.video.physics_props = enabled,
-                            "r_physicsdebris" => self.video.physics_debris = enabled,
-                            "r_physicsplayerpush" => self.video.physics_player_push = enabled,
-                            "r_physicsweaponimpulses" => self.video.physics_weapon_impulses = enabled,
-                            "r_physicsexplosionimpulses" => self.video.physics_explosion_impulses = enabled,
-                            "r_physicsforceimpulses" => self.video.physics_force_impulses = enabled,
-                            "r_physicsdebug" => self.video.physics_debug_draw = enabled,
-                            "r_physicsstats" => self.video.physics_stats = enabled,
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        if lower == "r_physics" {
-                            self.ensure_map_physics_mesh();
-                        }
-                        self.publish_ui();
-                    }
+                    let enabled = Self::parse_cvar_bool(name, value)?;
+                    self.video.cloth_wind = enabled;
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -1133,34 +969,11 @@ app_cvars! {
                     bool_value(self.video.client_physics)
                 }
                 fn cvar_set_r_physics(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_physics".to_owned();
-                    {
-                        let enabled = Self::parse_cvar_bool(name, value)?;
-                        match lower.as_str() {
-                            "r_physics" => self.video.client_physics = enabled,
-                            "r_physicsccd" => self.video.client_physics_ccd = enabled,
-                            "r_physicssleeping" => self.video.client_physics_sleeping = enabled,
-                            "r_ragdolls" => self.video.ragdolls = enabled,
-                            "r_ragdollselfcollision" => self.video.ragdoll_self_collision = enabled,
-                            "r_clothphysics" => self.video.cloth_physics = enabled,
-                            "r_clothbodycollision" => self.video.cloth_body_collision = enabled,
-                            "r_clothwind" => self.video.cloth_wind = enabled,
-                            "r_physicsprops" => self.video.physics_props = enabled,
-                            "r_physicsdebris" => self.video.physics_debris = enabled,
-                            "r_physicsplayerpush" => self.video.physics_player_push = enabled,
-                            "r_physicsweaponimpulses" => self.video.physics_weapon_impulses = enabled,
-                            "r_physicsexplosionimpulses" => self.video.physics_explosion_impulses = enabled,
-                            "r_physicsforceimpulses" => self.video.physics_force_impulses = enabled,
-                            "r_physicsdebug" => self.video.physics_debug_draw = enabled,
-                            "r_physicsstats" => self.video.physics_stats = enabled,
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        if lower == "r_physics" {
-                            self.ensure_map_physics_mesh();
-                        }
-                        self.publish_ui();
-                    }
+                    let enabled = Self::parse_cvar_bool(name, value)?;
+                    self.video.client_physics = enabled;
+                    self.mark_config_dirty();
+                    self.ensure_map_physics_mesh();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -1198,34 +1011,10 @@ app_cvars! {
                     bool_value(self.video.client_physics_ccd)
                 }
                 fn cvar_set_r_physicsccd(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_physicsccd".to_owned();
-                    {
-                        let enabled = Self::parse_cvar_bool(name, value)?;
-                        match lower.as_str() {
-                            "r_physics" => self.video.client_physics = enabled,
-                            "r_physicsccd" => self.video.client_physics_ccd = enabled,
-                            "r_physicssleeping" => self.video.client_physics_sleeping = enabled,
-                            "r_ragdolls" => self.video.ragdolls = enabled,
-                            "r_ragdollselfcollision" => self.video.ragdoll_self_collision = enabled,
-                            "r_clothphysics" => self.video.cloth_physics = enabled,
-                            "r_clothbodycollision" => self.video.cloth_body_collision = enabled,
-                            "r_clothwind" => self.video.cloth_wind = enabled,
-                            "r_physicsprops" => self.video.physics_props = enabled,
-                            "r_physicsdebris" => self.video.physics_debris = enabled,
-                            "r_physicsplayerpush" => self.video.physics_player_push = enabled,
-                            "r_physicsweaponimpulses" => self.video.physics_weapon_impulses = enabled,
-                            "r_physicsexplosionimpulses" => self.video.physics_explosion_impulses = enabled,
-                            "r_physicsforceimpulses" => self.video.physics_force_impulses = enabled,
-                            "r_physicsdebug" => self.video.physics_debug_draw = enabled,
-                            "r_physicsstats" => self.video.physics_stats = enabled,
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        if lower == "r_physics" {
-                            self.ensure_map_physics_mesh();
-                        }
-                        self.publish_ui();
-                    }
+                    let enabled = Self::parse_cvar_bool(name, value)?;
+                    self.video.client_physics_ccd = enabled;
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -1265,34 +1054,10 @@ app_cvars! {
                     bool_value(self.video.physics_debris)
                 }
                 fn cvar_set_r_physicsdebris(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_physicsdebris".to_owned();
-                    {
-                        let enabled = Self::parse_cvar_bool(name, value)?;
-                        match lower.as_str() {
-                            "r_physics" => self.video.client_physics = enabled,
-                            "r_physicsccd" => self.video.client_physics_ccd = enabled,
-                            "r_physicssleeping" => self.video.client_physics_sleeping = enabled,
-                            "r_ragdolls" => self.video.ragdolls = enabled,
-                            "r_ragdollselfcollision" => self.video.ragdoll_self_collision = enabled,
-                            "r_clothphysics" => self.video.cloth_physics = enabled,
-                            "r_clothbodycollision" => self.video.cloth_body_collision = enabled,
-                            "r_clothwind" => self.video.cloth_wind = enabled,
-                            "r_physicsprops" => self.video.physics_props = enabled,
-                            "r_physicsdebris" => self.video.physics_debris = enabled,
-                            "r_physicsplayerpush" => self.video.physics_player_push = enabled,
-                            "r_physicsweaponimpulses" => self.video.physics_weapon_impulses = enabled,
-                            "r_physicsexplosionimpulses" => self.video.physics_explosion_impulses = enabled,
-                            "r_physicsforceimpulses" => self.video.physics_force_impulses = enabled,
-                            "r_physicsdebug" => self.video.physics_debug_draw = enabled,
-                            "r_physicsstats" => self.video.physics_stats = enabled,
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        if lower == "r_physics" {
-                            self.ensure_map_physics_mesh();
-                        }
-                        self.publish_ui();
-                    }
+                    let enabled = Self::parse_cvar_bool(name, value)?;
+                    self.video.physics_debris = enabled;
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -1456,34 +1221,10 @@ app_cvars! {
                     bool_value(self.video.physics_debug_draw)
                 }
                 fn cvar_set_r_physicsdebug(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_physicsdebug".to_owned();
-                    {
-                        let enabled = Self::parse_cvar_bool(name, value)?;
-                        match lower.as_str() {
-                            "r_physics" => self.video.client_physics = enabled,
-                            "r_physicsccd" => self.video.client_physics_ccd = enabled,
-                            "r_physicssleeping" => self.video.client_physics_sleeping = enabled,
-                            "r_ragdolls" => self.video.ragdolls = enabled,
-                            "r_ragdollselfcollision" => self.video.ragdoll_self_collision = enabled,
-                            "r_clothphysics" => self.video.cloth_physics = enabled,
-                            "r_clothbodycollision" => self.video.cloth_body_collision = enabled,
-                            "r_clothwind" => self.video.cloth_wind = enabled,
-                            "r_physicsprops" => self.video.physics_props = enabled,
-                            "r_physicsdebris" => self.video.physics_debris = enabled,
-                            "r_physicsplayerpush" => self.video.physics_player_push = enabled,
-                            "r_physicsweaponimpulses" => self.video.physics_weapon_impulses = enabled,
-                            "r_physicsexplosionimpulses" => self.video.physics_explosion_impulses = enabled,
-                            "r_physicsforceimpulses" => self.video.physics_force_impulses = enabled,
-                            "r_physicsdebug" => self.video.physics_debug_draw = enabled,
-                            "r_physicsstats" => self.video.physics_stats = enabled,
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        if lower == "r_physics" {
-                            self.ensure_map_physics_mesh();
-                        }
-                        self.publish_ui();
-                    }
+                    let enabled = Self::parse_cvar_bool(name, value)?;
+                    self.video.physics_debug_draw = enabled;
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -1532,34 +1273,10 @@ app_cvars! {
                     name: &str,
                     value: &str,
                 ) -> Result<(), String> {
-                    let lower = "r_physicsexplosionimpulses".to_owned();
-                    {
-                        let enabled = Self::parse_cvar_bool(name, value)?;
-                        match lower.as_str() {
-                            "r_physics" => self.video.client_physics = enabled,
-                            "r_physicsccd" => self.video.client_physics_ccd = enabled,
-                            "r_physicssleeping" => self.video.client_physics_sleeping = enabled,
-                            "r_ragdolls" => self.video.ragdolls = enabled,
-                            "r_ragdollselfcollision" => self.video.ragdoll_self_collision = enabled,
-                            "r_clothphysics" => self.video.cloth_physics = enabled,
-                            "r_clothbodycollision" => self.video.cloth_body_collision = enabled,
-                            "r_clothwind" => self.video.cloth_wind = enabled,
-                            "r_physicsprops" => self.video.physics_props = enabled,
-                            "r_physicsdebris" => self.video.physics_debris = enabled,
-                            "r_physicsplayerpush" => self.video.physics_player_push = enabled,
-                            "r_physicsweaponimpulses" => self.video.physics_weapon_impulses = enabled,
-                            "r_physicsexplosionimpulses" => self.video.physics_explosion_impulses = enabled,
-                            "r_physicsforceimpulses" => self.video.physics_force_impulses = enabled,
-                            "r_physicsdebug" => self.video.physics_debug_draw = enabled,
-                            "r_physicsstats" => self.video.physics_stats = enabled,
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        if lower == "r_physics" {
-                            self.ensure_map_physics_mesh();
-                        }
-                        self.publish_ui();
-                    }
+                    let enabled = Self::parse_cvar_bool(name, value)?;
+                    self.video.physics_explosion_impulses = enabled;
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -1608,34 +1325,10 @@ app_cvars! {
                     name: &str,
                     value: &str,
                 ) -> Result<(), String> {
-                    let lower = "r_physicsforceimpulses".to_owned();
-                    {
-                        let enabled = Self::parse_cvar_bool(name, value)?;
-                        match lower.as_str() {
-                            "r_physics" => self.video.client_physics = enabled,
-                            "r_physicsccd" => self.video.client_physics_ccd = enabled,
-                            "r_physicssleeping" => self.video.client_physics_sleeping = enabled,
-                            "r_ragdolls" => self.video.ragdolls = enabled,
-                            "r_ragdollselfcollision" => self.video.ragdoll_self_collision = enabled,
-                            "r_clothphysics" => self.video.cloth_physics = enabled,
-                            "r_clothbodycollision" => self.video.cloth_body_collision = enabled,
-                            "r_clothwind" => self.video.cloth_wind = enabled,
-                            "r_physicsprops" => self.video.physics_props = enabled,
-                            "r_physicsdebris" => self.video.physics_debris = enabled,
-                            "r_physicsplayerpush" => self.video.physics_player_push = enabled,
-                            "r_physicsweaponimpulses" => self.video.physics_weapon_impulses = enabled,
-                            "r_physicsexplosionimpulses" => self.video.physics_explosion_impulses = enabled,
-                            "r_physicsforceimpulses" => self.video.physics_force_impulses = enabled,
-                            "r_physicsdebug" => self.video.physics_debug_draw = enabled,
-                            "r_physicsstats" => self.video.physics_stats = enabled,
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        if lower == "r_physics" {
-                            self.ensure_map_physics_mesh();
-                        }
-                        self.publish_ui();
-                    }
+                    let enabled = Self::parse_cvar_bool(name, value)?;
+                    self.video.physics_force_impulses = enabled;
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -1792,34 +1485,10 @@ app_cvars! {
                     bool_value(self.video.physics_player_push)
                 }
                 fn cvar_set_r_physicsplayerpush(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_physicsplayerpush".to_owned();
-                    {
-                        let enabled = Self::parse_cvar_bool(name, value)?;
-                        match lower.as_str() {
-                            "r_physics" => self.video.client_physics = enabled,
-                            "r_physicsccd" => self.video.client_physics_ccd = enabled,
-                            "r_physicssleeping" => self.video.client_physics_sleeping = enabled,
-                            "r_ragdolls" => self.video.ragdolls = enabled,
-                            "r_ragdollselfcollision" => self.video.ragdoll_self_collision = enabled,
-                            "r_clothphysics" => self.video.cloth_physics = enabled,
-                            "r_clothbodycollision" => self.video.cloth_body_collision = enabled,
-                            "r_clothwind" => self.video.cloth_wind = enabled,
-                            "r_physicsprops" => self.video.physics_props = enabled,
-                            "r_physicsdebris" => self.video.physics_debris = enabled,
-                            "r_physicsplayerpush" => self.video.physics_player_push = enabled,
-                            "r_physicsweaponimpulses" => self.video.physics_weapon_impulses = enabled,
-                            "r_physicsexplosionimpulses" => self.video.physics_explosion_impulses = enabled,
-                            "r_physicsforceimpulses" => self.video.physics_force_impulses = enabled,
-                            "r_physicsdebug" => self.video.physics_debug_draw = enabled,
-                            "r_physicsstats" => self.video.physics_stats = enabled,
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        if lower == "r_physics" {
-                            self.ensure_map_physics_mesh();
-                        }
-                        self.publish_ui();
-                    }
+                    let enabled = Self::parse_cvar_bool(name, value)?;
+                    self.video.physics_player_push = enabled;
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -1914,34 +1583,10 @@ app_cvars! {
                     bool_value(self.video.physics_props)
                 }
                 fn cvar_set_r_physicsprops(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_physicsprops".to_owned();
-                    {
-                        let enabled = Self::parse_cvar_bool(name, value)?;
-                        match lower.as_str() {
-                            "r_physics" => self.video.client_physics = enabled,
-                            "r_physicsccd" => self.video.client_physics_ccd = enabled,
-                            "r_physicssleeping" => self.video.client_physics_sleeping = enabled,
-                            "r_ragdolls" => self.video.ragdolls = enabled,
-                            "r_ragdollselfcollision" => self.video.ragdoll_self_collision = enabled,
-                            "r_clothphysics" => self.video.cloth_physics = enabled,
-                            "r_clothbodycollision" => self.video.cloth_body_collision = enabled,
-                            "r_clothwind" => self.video.cloth_wind = enabled,
-                            "r_physicsprops" => self.video.physics_props = enabled,
-                            "r_physicsdebris" => self.video.physics_debris = enabled,
-                            "r_physicsplayerpush" => self.video.physics_player_push = enabled,
-                            "r_physicsweaponimpulses" => self.video.physics_weapon_impulses = enabled,
-                            "r_physicsexplosionimpulses" => self.video.physics_explosion_impulses = enabled,
-                            "r_physicsforceimpulses" => self.video.physics_force_impulses = enabled,
-                            "r_physicsdebug" => self.video.physics_debug_draw = enabled,
-                            "r_physicsstats" => self.video.physics_stats = enabled,
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        if lower == "r_physics" {
-                            self.ensure_map_physics_mesh();
-                        }
-                        self.publish_ui();
-                    }
+                    let enabled = Self::parse_cvar_bool(name, value)?;
+                    self.video.physics_props = enabled;
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -1984,34 +1629,10 @@ app_cvars! {
                     bool_value(self.video.client_physics_sleeping)
                 }
                 fn cvar_set_r_physicssleeping(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_physicssleeping".to_owned();
-                    {
-                        let enabled = Self::parse_cvar_bool(name, value)?;
-                        match lower.as_str() {
-                            "r_physics" => self.video.client_physics = enabled,
-                            "r_physicsccd" => self.video.client_physics_ccd = enabled,
-                            "r_physicssleeping" => self.video.client_physics_sleeping = enabled,
-                            "r_ragdolls" => self.video.ragdolls = enabled,
-                            "r_ragdollselfcollision" => self.video.ragdoll_self_collision = enabled,
-                            "r_clothphysics" => self.video.cloth_physics = enabled,
-                            "r_clothbodycollision" => self.video.cloth_body_collision = enabled,
-                            "r_clothwind" => self.video.cloth_wind = enabled,
-                            "r_physicsprops" => self.video.physics_props = enabled,
-                            "r_physicsdebris" => self.video.physics_debris = enabled,
-                            "r_physicsplayerpush" => self.video.physics_player_push = enabled,
-                            "r_physicsweaponimpulses" => self.video.physics_weapon_impulses = enabled,
-                            "r_physicsexplosionimpulses" => self.video.physics_explosion_impulses = enabled,
-                            "r_physicsforceimpulses" => self.video.physics_force_impulses = enabled,
-                            "r_physicsdebug" => self.video.physics_debug_draw = enabled,
-                            "r_physicsstats" => self.video.physics_stats = enabled,
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        if lower == "r_physics" {
-                            self.ensure_map_physics_mesh();
-                        }
-                        self.publish_ui();
-                    }
+                    let enabled = Self::parse_cvar_bool(name, value)?;
+                    self.video.client_physics_sleeping = enabled;
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -2051,34 +1672,10 @@ app_cvars! {
                     bool_value(self.video.physics_stats)
                 }
                 fn cvar_set_r_physicsstats(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_physicsstats".to_owned();
-                    {
-                        let enabled = Self::parse_cvar_bool(name, value)?;
-                        match lower.as_str() {
-                            "r_physics" => self.video.client_physics = enabled,
-                            "r_physicsccd" => self.video.client_physics_ccd = enabled,
-                            "r_physicssleeping" => self.video.client_physics_sleeping = enabled,
-                            "r_ragdolls" => self.video.ragdolls = enabled,
-                            "r_ragdollselfcollision" => self.video.ragdoll_self_collision = enabled,
-                            "r_clothphysics" => self.video.cloth_physics = enabled,
-                            "r_clothbodycollision" => self.video.cloth_body_collision = enabled,
-                            "r_clothwind" => self.video.cloth_wind = enabled,
-                            "r_physicsprops" => self.video.physics_props = enabled,
-                            "r_physicsdebris" => self.video.physics_debris = enabled,
-                            "r_physicsplayerpush" => self.video.physics_player_push = enabled,
-                            "r_physicsweaponimpulses" => self.video.physics_weapon_impulses = enabled,
-                            "r_physicsexplosionimpulses" => self.video.physics_explosion_impulses = enabled,
-                            "r_physicsforceimpulses" => self.video.physics_force_impulses = enabled,
-                            "r_physicsdebug" => self.video.physics_debug_draw = enabled,
-                            "r_physicsstats" => self.video.physics_stats = enabled,
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        if lower == "r_physics" {
-                            self.ensure_map_physics_mesh();
-                        }
-                        self.publish_ui();
-                    }
+                    let enabled = Self::parse_cvar_bool(name, value)?;
+                    self.video.physics_stats = enabled;
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -2127,34 +1724,10 @@ app_cvars! {
                     name: &str,
                     value: &str,
                 ) -> Result<(), String> {
-                    let lower = "r_physicsweaponimpulses".to_owned();
-                    {
-                        let enabled = Self::parse_cvar_bool(name, value)?;
-                        match lower.as_str() {
-                            "r_physics" => self.video.client_physics = enabled,
-                            "r_physicsccd" => self.video.client_physics_ccd = enabled,
-                            "r_physicssleeping" => self.video.client_physics_sleeping = enabled,
-                            "r_ragdolls" => self.video.ragdolls = enabled,
-                            "r_ragdollselfcollision" => self.video.ragdoll_self_collision = enabled,
-                            "r_clothphysics" => self.video.cloth_physics = enabled,
-                            "r_clothbodycollision" => self.video.cloth_body_collision = enabled,
-                            "r_clothwind" => self.video.cloth_wind = enabled,
-                            "r_physicsprops" => self.video.physics_props = enabled,
-                            "r_physicsdebris" => self.video.physics_debris = enabled,
-                            "r_physicsplayerpush" => self.video.physics_player_push = enabled,
-                            "r_physicsweaponimpulses" => self.video.physics_weapon_impulses = enabled,
-                            "r_physicsexplosionimpulses" => self.video.physics_explosion_impulses = enabled,
-                            "r_physicsforceimpulses" => self.video.physics_force_impulses = enabled,
-                            "r_physicsdebug" => self.video.physics_debug_draw = enabled,
-                            "r_physicsstats" => self.video.physics_stats = enabled,
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        if lower == "r_physics" {
-                            self.ensure_map_physics_mesh();
-                        }
-                        self.publish_ui();
-                    }
+                    let enabled = Self::parse_cvar_bool(name, value)?;
+                    self.video.physics_weapon_impulses = enabled;
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -2306,34 +1879,10 @@ app_cvars! {
                     bool_value(self.video.ragdolls)
                 }
                 fn cvar_set_r_ragdolls(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_ragdolls".to_owned();
-                    {
-                        let enabled = Self::parse_cvar_bool(name, value)?;
-                        match lower.as_str() {
-                            "r_physics" => self.video.client_physics = enabled,
-                            "r_physicsccd" => self.video.client_physics_ccd = enabled,
-                            "r_physicssleeping" => self.video.client_physics_sleeping = enabled,
-                            "r_ragdolls" => self.video.ragdolls = enabled,
-                            "r_ragdollselfcollision" => self.video.ragdoll_self_collision = enabled,
-                            "r_clothphysics" => self.video.cloth_physics = enabled,
-                            "r_clothbodycollision" => self.video.cloth_body_collision = enabled,
-                            "r_clothwind" => self.video.cloth_wind = enabled,
-                            "r_physicsprops" => self.video.physics_props = enabled,
-                            "r_physicsdebris" => self.video.physics_debris = enabled,
-                            "r_physicsplayerpush" => self.video.physics_player_push = enabled,
-                            "r_physicsweaponimpulses" => self.video.physics_weapon_impulses = enabled,
-                            "r_physicsexplosionimpulses" => self.video.physics_explosion_impulses = enabled,
-                            "r_physicsforceimpulses" => self.video.physics_force_impulses = enabled,
-                            "r_physicsdebug" => self.video.physics_debug_draw = enabled,
-                            "r_physicsstats" => self.video.physics_stats = enabled,
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        if lower == "r_physics" {
-                            self.ensure_map_physics_mesh();
-                        }
-                        self.publish_ui();
-                    }
+                    let enabled = Self::parse_cvar_bool(name, value)?;
+                    self.video.ragdolls = enabled;
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -2417,34 +1966,10 @@ app_cvars! {
                     name: &str,
                     value: &str,
                 ) -> Result<(), String> {
-                    let lower = "r_ragdollselfcollision".to_owned();
-                    {
-                        let enabled = Self::parse_cvar_bool(name, value)?;
-                        match lower.as_str() {
-                            "r_physics" => self.video.client_physics = enabled,
-                            "r_physicsccd" => self.video.client_physics_ccd = enabled,
-                            "r_physicssleeping" => self.video.client_physics_sleeping = enabled,
-                            "r_ragdolls" => self.video.ragdolls = enabled,
-                            "r_ragdollselfcollision" => self.video.ragdoll_self_collision = enabled,
-                            "r_clothphysics" => self.video.cloth_physics = enabled,
-                            "r_clothbodycollision" => self.video.cloth_body_collision = enabled,
-                            "r_clothwind" => self.video.cloth_wind = enabled,
-                            "r_physicsprops" => self.video.physics_props = enabled,
-                            "r_physicsdebris" => self.video.physics_debris = enabled,
-                            "r_physicsplayerpush" => self.video.physics_player_push = enabled,
-                            "r_physicsweaponimpulses" => self.video.physics_weapon_impulses = enabled,
-                            "r_physicsexplosionimpulses" => self.video.physics_explosion_impulses = enabled,
-                            "r_physicsforceimpulses" => self.video.physics_force_impulses = enabled,
-                            "r_physicsdebug" => self.video.physics_debug_draw = enabled,
-                            "r_physicsstats" => self.video.physics_stats = enabled,
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        if lower == "r_physics" {
-                            self.ensure_map_physics_mesh();
-                        }
-                        self.publish_ui();
-                    }
+                    let enabled = Self::parse_cvar_bool(name, value)?;
+                    self.video.ragdoll_self_collision = enabled;
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }

@@ -97,19 +97,16 @@ impl BigConfigString {
     }
 }
 
+/// Complete key/value pairs, skipping exactly one optional leading delimiter.
+/// Empty fields and original bytes are retained; an unpaired final key is ignored.
+pub(crate) fn info_pairs(info: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    let mut fields = info.strip_prefix(b"\\").unwrap_or(info).split(|&b| b == b'\\');
+    std::iter::from_fn(move || Some((fields.next()?, fields.next()?)))
+}
+
 /// Info_ValueForKey over a backslash-separated info string (case-insensitive).
 pub fn info_value<'a>(info: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
-    let mut fields = info.split(|&b| b == b'\\');
-    if info.first() == Some(&b'\\') {
-        let _ = fields.next();
-    }
-    loop {
-        let candidate = fields.next()?;
-        let value = fields.next()?;
-        if candidate.eq_ignore_ascii_case(key) {
-            return Some(value);
-        }
-    }
+    info_pairs(info).find_map(|(candidate, value)| candidate.eq_ignore_ascii_case(key).then_some(value))
 }
 
 /// C `atoi`: optional sign and leading digits; anything else yields 0.
@@ -151,6 +148,17 @@ mod tests {
         assert_eq!(text, b"cs 1 \"\\sv_serverid\\1234\\sv_pure\\0\"");
         let args = tokenize(&text);
         assert_eq!(info_value(&args[2], b"SV_SERVERID"), Some(b"1234".as_slice()));
+    }
+
+    #[test]
+    fn info_lookup_preserves_bytes_and_pair_boundaries() {
+        assert_eq!(info_value(br"\Name\first\name\second", b"NAME"), Some(b"first".as_slice()));
+        assert_eq!(info_value(br"name\value", b"name"), Some(b"value".as_slice()));
+        assert_eq!(info_value(br"\empty\", b"empty"), Some(b"".as_slice()));
+        assert_eq!(info_value(br"\dangling", b"dangling"), None);
+        assert_eq!(info_value(br"\\value\key\other", b""), Some(b"value".as_slice()));
+        assert_eq!(info_value(b"\\name\\\xff", b"name"), Some(b"\xff".as_slice()));
+        assert_eq!(info_value(b"", b""), None);
     }
 
     #[test]

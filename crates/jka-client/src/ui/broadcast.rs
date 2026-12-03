@@ -72,7 +72,7 @@ fn fade(color: [f32; 4], alpha: f32) -> [f32; 4] {
     [color[0], color[1], color[2], color[3] * alpha]
 }
 
-fn strip_colors(value: &str) -> String {
+pub(crate) fn strip_colors(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut chars = value.chars().peekable();
     while let Some(c) = chars.next() {
@@ -295,6 +295,7 @@ fn top_bar(out: &mut Vec<UiVertex>, p: &Paint, b: &SpectatorBroadcastUi) -> f32 
         score: NodeId,
         score_box: NodeId,
         count_text: String,
+        score_text: String,
     }
     let mut teams = Vec::new();
     for side in SIDES {
@@ -326,7 +327,7 @@ fn top_bar(out: &mut Vec<UiVertex>, p: &Paint, b: &SpectatorBroadcastUi) -> f32 
             Container::row().width(score_w).height(bar_h).justify(JustifyContent::CENTER),
             &[score],
         );
-        teams.push(TeamNodes { block, name, count, pips, score, score_box, count_text });
+        teams.push(TeamNodes { block, name, count, pips, score, score_box, count_text, score_text });
     }
     let clock_text = b.clock.clone().unwrap_or_else(|| "--:--".to_owned());
     let sub_text = match b.score_limit.filter(|limit| *limit > 0) {
@@ -369,8 +370,7 @@ fn top_bar(out: &mut Vec<UiVertex>, p: &Paint, b: &SpectatorBroadcastUi) -> f32 
         let deep = fade(side.color, 0.55);
         let (from, to) = if side.mirrored { (fade(side.color, 0.92), deep) } else { (deep, fade(side.color, 0.92)) };
         p.ramp(out, score_box, from, to);
-        let score_text = b.team_scores[if side.mirrored { 1 } else { 0 }].to_string();
-        p.text_centered(out, &score_text, flex.bounds(nodes.score), score_px, INK);
+        p.text_centered(out, &nodes.score_text, flex.bounds(nodes.score), score_px, INK);
     }
     let center_b = flex.bounds(center);
     p.fill(out, center_b, PLATE_DEEP);
@@ -473,8 +473,11 @@ fn player_stacks(out: &mut Vec<UiVertex>, p: &Paint, b: &SpectatorBroadcastUi, t
         for player in &players {
             let alive = player.alive != Some(false);
             let name_max = body_w - hp_w - icon_w - 28.0 * s;
-            let base_name = if alive { player.name.clone() } else { strip_colors(&player.name) };
-            let name_text = p.fit(&base_name, name_px, name_max);
+            let name_text = if alive {
+                p.fit(&player.name, name_px, name_max)
+            } else {
+                p.fit(&strip_colors(&player.name), name_px, name_max)
+            };
             let hp = flex.leaf(hp_w, top_h);
             let name = p.text_leaf(&mut flex, &name_text, name_px);
             let spring = flex.spring();
@@ -697,6 +700,7 @@ mod tests {
     fn strip_colors_keeps_plain_carets() {
         assert_eq!(strip_colors("^1Bro^7die"), "Brodie");
         assert_eq!(strip_colors("a^ b"), "a^ b");
+        assert_eq!(strip_colors("^A^xF80 ^^2é^"), "F80 ^é^");
     }
 
     #[test]

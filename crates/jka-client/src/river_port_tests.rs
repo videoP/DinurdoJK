@@ -1290,6 +1290,8 @@ fn check_live_river(device: &wgpu::Device, queue: &wgpu::Queue) {
         }
     }
     let source = LocalSource {
+        kind: crate::river_runtime::FluidKind::Water,
+        hydraulics: crate::river_runtime::Hydraulics::WATER,
         center: [0.0, 0.0, 0.0],
         radius: 512.0,
         water_level: 24.0,
@@ -1346,12 +1348,21 @@ fn check_live_river(device: &wgpu::Device, queue: &wgpu::Queue) {
         (crate::river_runtime::SourceMode::Discharge, Some(120.0), 2.0),
         (crate::river_runtime::SourceMode::WaterLevel, None, 1.0),
     ] {
-        discharge.set_live_controls(device, queue, crate::river_authoring::LiveControls { mode, discharge_cfs: cfs, speed }).unwrap();
+        discharge.set_live_controls(device, queue, crate::river_authoring::LiveControls { mode, discharge_cfs: cfs, speed, hydraulics: discharge.source.hydraulics }).unwrap();
         assert_eq!(read_state(device, queue, discharge.state()), discharge_state, "live source edits must preserve water and velocity exactly");
         assert_eq!(discharge.simulated_seconds, seconds, "editing controls must not reset hydraulic time");
         assert_eq!(discharge.source.rate, speed);
         assert_eq!(discharge.source.discharge_cfs, cfs);
     }
+    let mut resistance = crate::river_authoring::LiveControls::from_source(discharge.source);
+    resistance.hydraulics = crate::river_runtime::FluidKind::Lava.hydraulics();
+    discharge.set_live_controls(device, queue, resistance).unwrap();
+    assert_eq!(discharge.source.hydraulics, resistance.hydraulics);
+    assert_eq!(read_state(device, queue, discharge.state()), discharge_state, "resistance-only edit must not reset depth or velocity");
+    assert_eq!(discharge.simulated_seconds, seconds);
+    resistance.hydraulics.friction = f32::NAN;
+    assert!(discharge.set_live_controls(device, queue, resistance).is_err());
+    assert_eq!(discharge.source.hydraulics, crate::river_runtime::FluidKind::Lava.hydraulics());
     drop(discharge);
 
     assert!(river.surface().is_none());

@@ -10,6 +10,7 @@ use crate::app::egui_settings::{
 use crate::app::egui_theme::Reset as R;
 use crate::app::App;
 use crate::ocean::{links, OceanSettings};
+use crate::ui::color_picker::hex;
 use crate::ui::kit::Tone;
 
 const RENDERERS: [&str; 5] = ["Off / JKA", "Godot", "Blue Water", "Hybrid", "Lakes / ponds"];
@@ -54,14 +55,16 @@ fn cascade_field(c: &mut crate::ocean::CascadeSettings, field: usize) -> Option<
 
 /// Water (0), foam (1) and underwater fog (2) colour channels of the
 /// Godot ocean, as `color * 3 + channel`.
-fn godot_color(s: &mut OceanSettings, n: u32) -> Option<&mut f32> {
-    let channel = (n % 3) as usize;
-    Some(match n / 3 {
-        0 => &mut s.water_color[channel],
-        1 => &mut s.foam_color[channel],
-        2 => &mut s.optics.fog_color[channel],
-        _ => return None,
-    })
+/// The picker row action for Godot colour `n`: water, foam (their fourth
+/// value is kept) or optics fog.
+fn godot_color_row(n: u32) -> VideoId {
+    act_n(|app, n, value| if let Value::Color(rgb) = value {
+        app.edit_ocean(|s: &mut OceanSettings, _| match n {
+            0 => s.water_color[..3].copy_from_slice(&rgb),
+            1 => s.foam_color[..3].copy_from_slice(&rgb),
+            _ => s.optics.fog_color = rgb,
+        });
+    }, n)
 }
 
 impl App {
@@ -188,14 +191,12 @@ impl App {
         lake!("Cubemap fade (m)", "Distance where reflections fade to the sky cubemap. Fully at 1.5x (HL2 canals: 50/75 m); 0 keeps real reflections everywhere.", source_cubemap_fade, 0.0, 500.0, 1.0);
         lake!("Fog distance (feet)", "One fog distance above and below the surface. From above: underwater distance where the bed reaches the fog color (Source $fogend), also the depth below which submerged geometry is culled. Underwater (Source effects): where fog reaches 95%.", opaque_depth, 0.25, 100.0, 0.25);
         lake!("Distortion", "Scales HL2 refraction and reflection amounts. Canal 2.1/0.3, open water 0.5/0.25; the default 0.026 is exactly HL2. Fades out in shallow water.", cheap_refraction, 0.0, 0.05, 0.001);
-        for (channel, label) in ["Water color red", "Water color green", "Water color blue"].into_iter().enumerate() {
-            rows.slider(act_n(|app, channel, value| if let Value::Number(n) = value {
-                    app.edit_shared_ocean(|o| o.lake.deep_color[channel as usize] = n);
-                }, channel as u32),
-                label, "The lake's color above and below the surface. What deep or distant water fades to from above (Source $fogcolor), and the underwater fog in every mode.",
-                "r_lakeDeepColor", lake.deep_color[channel], 0.0, 1.0, 0.01);
-            rows.set_default(Some(Value::Number(d.deep_color[channel])));
-        }
+        rows.color(act(|app, value| if let Value::Color(rgb) = value {
+                app.edit_shared_ocean(|o| o.lake.deep_color = rgb);
+            }),
+            "Water color", "The lake's color above and below the surface. What deep or distant water fades to from above (Source $fogcolor), and the underwater fog in every mode.",
+            "r_lakeDeepColor", lake.deep_color, &[]);
+        rows.set_default(Some(Value::Color(d.deep_color)));
         let source_underwater = lake.underwater_mode == crate::ocean::SOURCE_UNDERWATER_MODE;
         if !source_underwater {
             lake!("Underwater visibility", "How far you see while submerged. For Godot fog and Fluid Ninja; also their cull distance. Higher is clearer.", transparency, 0.1, 10.0, 0.05);
@@ -410,20 +411,16 @@ impl App {
                 (3, "Foam color", o.foam_color, d.foam_color)]
         };
         for &(target, name, value, default) in colors {
-            for (channel, suffix) in ["red", "green", "blue"].into_iter().enumerate() {
-                rows.slider(act_n(|app, n, value| if let Value::Number(v) = value {
-                        let channel = (n % 3) as usize;
-                        app.edit_shared_ocean(|o| match n / 3 {
-                            0 => o.hybrid_water_color[channel] = v,
-                            1 => o.blue_water_optics.water_color[channel] = v,
-                            2 => o.blue_water_optics.fog_color[channel] = v,
-                            _ => o.foam_color[channel] = v,
-                        });
-                    }, target * 3 + channel as u32),
-                    &format!("{name} {suffix}"), "Surface and underwater tint. Applies live above and below the surface.",
-                    "", value[channel], 0.0, 1.0, 0.01);
-                rows.set_default(Some(Value::Number(default[channel])));
-            }
+            rows.color(act_n(|app, n, value| if let Value::Color(rgb) = value {
+                    app.edit_shared_ocean(|o| match n {
+                        0 => o.hybrid_water_color = rgb,
+                        1 => o.blue_water_optics.water_color = rgb,
+                        2 => o.blue_water_optics.fog_color = rgb,
+                        _ => o.foam_color = rgb,
+                    });
+                }, target),
+                name, "Surface and underwater tint. Applies live above and below the surface.", "", value, &[]);
+            rows.set_default(Some(Value::Color(default)));
         }
         rows.buttons("Restore transparency and water colours.", &[(act(|app, _| app.edit_shared_ocean(|o| if o.backend == 2 {
             o.hybrid_transparency = 1.0;
@@ -668,24 +665,18 @@ impl App {
             (0u32, "Water color", s.water_color, d.water_color, OCEAN_WATER_COLOR),
             (1, "Foam color", s.foam_color, d.foam_color, OCEAN_FOAM_COLOR),
         ] {
-            for (channel, suffix) in ["red", "green", "blue"].into_iter().enumerate() {
-                rows.slider(act_n(|app, n, value| if let Value::Number(v) = value {
-                        app.edit_ocean(|s, _| if let Some(slot) = godot_color(s, n) { *slot = v });
-                    }, color * 3 + channel as u32),
-                    &format!("{name} {suffix}"), "Water body and foam tint. Before reflection.", "", value[channel], 0.0, 1.0, 0.01);
-                if shared { rows.reset_by(&text_for(default[channel], 0.01), VideoId::Reset(R::Ocean(field))); }
-            }
+            rows.color(godot_color_row(color), name, "Water body and foam tint. Before reflection.", "",
+                [value[0], value[1], value[2]], &[]);
+            if shared { rows.reset_by(&hex([default[0], default[1], default[2]]), VideoId::Reset(R::Ocean(field))); }
         }
 
         rows.section("Water optics");
-        for (channel, suffix) in ["red", "green", "blue"].into_iter().enumerate() {
-            rows.slider(act_n(|app, n, value| if let Value::Number(v) = value {
-                    app.edit_ocean(|s, _| if let Some(slot) = godot_color(s, n) { *slot = v });
-                }, 6 + channel as u32),
-                &format!("Fog color {suffix}"), "Scattered underwater light. Converted to linear color.", "", s.optics.fog_color[channel], 0.0, 1.0, 0.01);
-            if shared { rows.reset_by(&text_for(d.optics.fog_color[channel], 0.01), VideoId::Reset(R::Ocean(9))); }
-            rows.disable_last(!shared);
-        }
+        let fog = s.optics.fog_color;
+        rows.color(godot_color_row(2), "Fog color", "Scattered underwater light. Converted to linear color.", "",
+            [fog[0], fog[1], fog[2]], &[]);
+        let fog = d.optics.fog_color;
+        if shared { rows.reset_by(&hex([fog[0], fog[1], fog[2]]), VideoId::Reset(R::Ocean(9))); }
+        rows.disable_last(!shared);
         macro_rules! optic {
             ($label:literal, $help:literal, $field:ident, $reset:expr, $lo:expr, $hi:expr, $step:expr) => {
                 rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_ocean(|s, _| s.optics.$field = n) }),

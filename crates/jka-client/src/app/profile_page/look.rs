@@ -3,9 +3,10 @@
 //! control writes the real userinfo/renderer cvars; the model itself is
 //! staged and committed when Profile closes (`sync_profile_preview_mode`).
 use super::{
-    cycle, plain, rgb_f, Action, Build, FieldId, Frame, ListId, PopupKind, SliderId, SliderSpec,
+    cycle, plain, rgb_f, Action, Build, FieldId, Frame, ListId, PickerTarget, PopupKind, SliderId, SliderSpec,
 };
 use crate::app::{App, ProfileModelEntry};
+use crate::ui::color_picker;
 use crate::ui::flex::Bounds;
 use crate::ui::kit::{Thumb, Tone};
 use crate::ui::profile_page::{Align, Widget};
@@ -647,13 +648,13 @@ impl App {
         }
     }
 
-    /// Model colour or blade colour: preset swatches and RGB sliders.
+    /// Model colour or blade colour: preset swatches and the colour picker.
     pub(super) fn profile_color_popup(&mut self, b: &mut Build, f: &Frame, kind: &PopupKind, anchor: Bounds) {
         let s = f.s;
         let w = 320.0 * s;
         let saber = match kind { PopupKind::SaberColor(hand) => Some(*hand), _ => None };
         let swatch_rows = if saber.is_some() { 1.0 } else { 2.0 };
-        let h = 12.0 * s + 24.0 * s + swatch_rows * 34.0 * s + 28.0 * s + 3.0 * 30.0 * s + 10.0 * s;
+        let h = 12.0 * s + 24.0 * s + swatch_rows * 34.0 * s + 26.0 * s + color_picker::HEIGHT * s + 14.0 * s;
         let mut x = anchor[0] + anchor[2] - w;
         if x < f.region[0] {
             x = anchor[0];
@@ -694,13 +695,43 @@ impl App {
                 cy += 68.0 * s;
             }
         }
-        b.heading([ix, cy, iw, 20.0 * s], "CUSTOM RGB", "");
+        let target = saber.map_or(PickerTarget::Model, PickerTarget::Saber);
+        let rgb = color_picker::from_bytes(self.profile_picker_rgb(target));
+        b.heading([ix, cy, iw, 20.0 * s], "CUSTOM", color_picker::hex(rgb));
         cy += 26.0 * s;
-        for (ch, label) in ["Red", "Green", "Blue"].into_iter().enumerate() {
-            let id = match saber { Some(hand) => SliderId::SaberRgb(hand, ch), None => SliderId::ModelColor(ch) };
-            let spec = self.profile_slider_shown(id);
-            b.slider([ix, cy, iw, 28.0 * s], id, label, spec, format!("{:.0}", spec.value));
-            cy += 30.0 * s;
+        let hsv = self.profile_picker_hsv(target);
+        let hit = b.act(Action::Picker(target));
+        b.add(Widget::ColorPicker { b: [ix, cy, iw, color_picker::HEIGHT * s], hsv, hit });
+    }
+
+    /// The colour a picker edits, as bytes.
+    pub(super) fn profile_picker_rgb(&self, target: PickerTarget) -> [u8; 3] {
+        match target {
+            PickerTarget::Model => self.network.char_color,
+            PickerTarget::Saber(hand) => self.profile_saber_color(hand).1,
+        }
+    }
+
+    /// The HSV a picker shows: its last pick while that still matches.
+    pub(super) fn profile_picker_hsv(&self, target: PickerTarget) -> [f32; 3] {
+        let memo = self.profile_page.picker.filter(|pick| pick.target == target).map(|pick| pick.hsv);
+        color_picker::hsv_for(color_picker::from_bytes(self.profile_picker_rgb(target)), memo)
+    }
+
+    /// Apply a picked colour (display RGB 0..1); unchanged bytes write nothing.
+    pub(super) fn profile_picker_set(&mut self, target: PickerTarget, rgb: [f32; 3]) {
+        let bytes = color_picker::to_bytes(rgb);
+        // A stock blade still switches to custom RGB on its first pick.
+        let stock_blade = match target {
+            PickerTarget::Saber(hand) => self.profile_saber_color(hand).0 != crate::net::SABER_RGB,
+            PickerTarget::Model => false,
+        };
+        if bytes == self.profile_picker_rgb(target) && !stock_blade {
+            return;
+        }
+        match target {
+            PickerTarget::Model => self.profile_action(Action::ModelColorSet(bytes)),
+            PickerTarget::Saber(hand) => self.profile_saber_custom(hand, bytes),
         }
     }
 
@@ -708,11 +739,6 @@ impl App {
 
     pub(super) fn profile_slider_spec(&self, id: SliderId) -> SliderSpec {
         let (min, max, step, default, value, defer) = match id {
-            SliderId::ModelColor(ch) => (0.0, 255.0, 1.0, 255.0, f32::from(self.network.char_color[ch]), false),
-            SliderId::SaberRgb(hand, ch) => {
-                let (_, rgb) = self.profile_saber_color(hand);
-                (0.0, 255.0, 1.0, f32::from(rgb[ch]), f32::from(rgb[ch]), false)
-            }
             SliderId::Breast => (-2.0, 3.0, 0.1, 0.0, self.video.jiggle_breast_size, false),
             SliderId::Glute => (-2.0, 4.0, 0.1, 0.0, self.video.jiggle_glute_size, false),
             SliderId::Macro(k) => {
@@ -737,16 +763,6 @@ impl App {
 
     pub(super) fn profile_slider_set(&mut self, id: SliderId, value: f32) {
         let result = match id {
-            SliderId::ModelColor(ch) => {
-                let cvar = ["char_color_red", "char_color_green", "char_color_blue"][ch];
-                self.profile_set_cvar(cvar, &(value.round().clamp(0.0, 255.0) as u8).to_string())
-            }
-            SliderId::SaberRgb(hand, ch) => {
-                let (_, mut rgb) = self.profile_saber_color(hand);
-                rgb[ch] = value.round().clamp(0.0, 255.0) as u8;
-                self.profile_saber_custom(hand, rgb);
-                Ok(())
-            }
             SliderId::Breast => self.set_console_cvar("r_jiggleBreastSize", &value.to_string()),
             SliderId::Glute => self.set_console_cvar("r_jiggleGluteSize", &value.to_string()),
             SliderId::Macro(k) => self.set_console_cvar(MACROS[k].1, &value.to_string()),

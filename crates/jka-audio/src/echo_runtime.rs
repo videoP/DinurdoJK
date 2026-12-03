@@ -157,6 +157,72 @@ struct Request {
     hrtf: bool,
     voices: [Voice; MAX_SOURCES],
 }
+// Geometry-worker-only pitch history, separate from propagation caches.
+struct DopplerState {
+    previous: Option<([f64; 3], u64)>,
+    motion: [(u64, [f64; 3], f32); MAX_SOURCES],
+}
+
+impl DopplerState {
+    fn new() -> Self {
+        Self { previous: None, motion: [(0, [0.0; 3], 1.0); MAX_SOURCES] }
+    }
+
+    fn update(&mut self, req: &Request, listener: [f64; 3], enabled: bool, was_enabled: bool,
+        status: &crate::eal_worker::WorkerStatus) {
+        // The player's position: the listener's doppler speed.
+        // The camera (`listener`) only gives the direction to each
+        // sound, so a third-person camera swinging round or
+        // zooming shifts no pitch.
+        let motion_now = status
+            .listener_motion
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map_or(listener, |motion| to_upstream(motion.map(f64::from)));
+        if enabled {
+            let mut pitch = HashMap::new();
+            if let Some((last_motion, last_tick)) =
+                self.previous
+            {
+                let seconds = req.tick.saturating_sub(last_tick) as f64 / 20.0;
+                // The camera as if it had moved only as the player did.
+                let moved = profile::sub(motion_now, last_motion);
+                let last_listener = profile::sub(listener, moved);
+                for (voice, sample) in req.voices.iter().zip(&mut self.motion) {
+                    let position = to_upstream(voice.position.map(f64::from));
+                    let ratio = if voice.id != 0 && voice.id == sample.0 {
+                        let target = doppler_ratio(
+                            last_listener,
+                            listener,
+                            sample.1,
+                            position,
+                            seconds,
+                        );
+                        let smoothed = sample.2 + (target - sample.2) * 0.5;
+                        if (smoothed - 1.0).abs() < 0.0005 {
+                            1.0
+                        } else {
+                            smoothed
+                        }
+                    } else {
+                        1.0
+                    };
+                    if ratio != 1.0 {
+                        pitch.insert(voice.id, ratio);
+                    }
+                    *sample = (voice.id, position, ratio);
+                }
+            }
+            *status.doppler.lock().unwrap_or_else(|e| e.into_inner()) = Some(pitch);
+        } else if was_enabled {
+            *status.doppler.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(HashMap::new());
+            self.motion.fill((0, [0.0; 3], 1.0));
+        }
+        self.previous = Some((motion_now, req.tick));
+    }
+}
+
 #[derive(Default)]
 struct Mailbox {
     request: Mutex<Option<Request>>,
@@ -381,9 +447,7 @@ impl EchoRuntime {
                 let mut path_listener = None;
                 let mut previous_listener = None;
                 let mut authored_room_active = false;
-                let mut previous_motion = None;
-                let mut previous_tick = None;
-                let mut motion = [(0_u64, [0.0; 3], 1.0_f32); MAX_SOURCES];
+                let mut doppler = DopplerState::new();
                 let mut previous_hrtf = false;
                 let mut round_robin = 0;
                 let mut next_scan = 0;
@@ -411,57 +475,10 @@ impl EchoRuntime {
                         .echo_settings
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    // The player's position: the listener's doppler speed.
-                    // The camera (`listener`) only gives the direction to each
-                    // sound, so a third-person camera swinging round or
-                    // zooming shifts no pitch.
-                    let motion_now = status
-                        .listener_motion
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .map_or(listener, |motion| to_upstream(motion.map(f64::from)));
-                    if settings.acoustic_enhancements && settings.doppler {
-                        let mut pitch = HashMap::new();
-                        if let Some((last_motion, last_tick)) =
-                            previous_motion.zip(previous_tick)
-                        {
-                            let seconds = req.tick.saturating_sub(last_tick) as f64 / 20.0;
-                            // The camera as if it had moved only as the player did.
-                            let moved = profile::sub(motion_now, last_motion);
-                            let last_listener = profile::sub(listener, moved);
-                            for (voice, sample) in req.voices.iter().zip(&mut motion) {
-                                let position = to_upstream(voice.position.map(f64::from));
-                                let ratio = if voice.id != 0 && voice.id == sample.0 {
-                                    let target = doppler_ratio(
-                                        last_listener,
-                                        listener,
-                                        sample.1,
-                                        position,
-                                        seconds,
-                                    );
-                                    let smoothed = sample.2 + (target - sample.2) * 0.5;
-                                    if (smoothed - 1.0).abs() < 0.0005 {
-                                        1.0
-                                    } else {
-                                        smoothed
-                                    }
-                                } else {
-                                    1.0
-                                };
-                                if ratio != 1.0 {
-                                    pitch.insert(voice.id, ratio);
-                                }
-                                *sample = (voice.id, position, ratio);
-                            }
-                        }
-                        *status.doppler.lock().unwrap_or_else(|e| e.into_inner()) = Some(pitch);
-                    } else if previous_settings.doppler && previous_settings.acoustic_enhancements {
-                        *status.doppler.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(HashMap::new());
-                        motion.fill((0, [0.0; 3], 1.0));
-                    }
-                    previous_tick = Some(req.tick);
-                    previous_motion = Some(motion_now);
+                    doppler.update(&req, listener,
+                        settings.acoustic_enhancements && settings.doppler,
+                        previous_settings.acoustic_enhancements && previous_settings.doppler,
+                        &status);
                     if settings != previous_settings {
                         for routes in &mut route_cache {
                             routes.clear();
@@ -1185,10 +1202,11 @@ impl GeometryInput {
     /// Attaches the level's clip-map solids (they come from the collision
     /// world the game plays on, not from the sound VFS).
     pub fn with_solids(mut self, solids: Option<VercidiumSolids>) -> Self {
-        if let (Self::Asset { solids: slot, .. } | Self::Prepared(_, _, slot)) = &mut self {
-            if slot.is_none() {
-                *slot = solids;
-            }
+        let slot = match &mut self {
+            Self::Asset { solids, .. } | Self::Prepared(_, _, solids) => solids,
+        };
+        if slot.is_none() {
+            *slot = solids;
         }
         self
     }

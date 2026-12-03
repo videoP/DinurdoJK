@@ -290,6 +290,135 @@ fn ocean_promotion_report(
     lines
 }
 
+fn pick_world_triangle(
+    world: &crate::renderer::WorldGpu,
+    ray_origin: Vec3,
+    ray_direction: Vec3,
+) -> Option<(f32, usize, u32, Vec3)> {
+    // Pick from the *render* triangles, not the collision world. In
+    // particular `surfaceparm nonsolid` / translucent / water surfaces
+    // have no MASK_SHOT collision hit, but are still selectable here.
+    // Inline brush models must be sampled in their presented pose: the
+    // inspector_vertices array is an immutable copy of the *compiled*
+    // geometry, whereas their GPU buffer is moved by CGame each frame.
+    let mut best: Option<(f32, usize, u32, Vec3)> = None;
+    for (batch_index, batch) in world.coarse_batches.iter().enumerate() {
+        let inline_pose = if batch.inline_model_slot == u32::MAX {
+            None
+        } else {
+            let Some(model) = world.inline_models.get(batch.inline_model_slot as usize) else {
+                continue;
+            };
+            match model.uploaded {
+                Some(None) => continue, // explicitly absent in this snapshot
+                Some(Some(pose)) => Some(pose),
+                None => None, // compiled pose, before the first CGame update
+            }
+        };
+        if !ray_hits_aabb(
+            ray_origin,
+            ray_direction,
+            Vec3::from_array(batch.bounds_min),
+            Vec3::from_array(batch.bounds_max),
+        ) {
+            continue;
+        }
+        let start = usize::try_from(batch.source.vertices.start).unwrap_or(usize::MAX);
+        let end = usize::try_from(batch.source.vertices.end)
+            .unwrap_or(usize::MAX)
+            .min(world.inspector_vertices.len());
+        if start >= end || end - start < 3 {
+            continue;
+        }
+        for (triangle_index, triangle) in world.inspector_vertices[start..end]
+            .chunks_exact(3)
+            .enumerate()
+        {
+            let position = |vertex: &InspectorVertex| {
+                Vec3::from_array(inline_pose.map_or(vertex.position, |pose| {
+                    pose.transform_point(vertex.position)
+                }))
+            };
+            let a = position(&triangle[0]);
+            let b = position(&triangle[1]);
+            let c = position(&triangle[2]);
+            let Some(distance) = ray_triangle_distance(ray_origin, ray_direction, a, b, c)
+            else {
+                continue;
+            };
+            let replace = match best {
+                None => true,
+                Some((best_distance, best_index, _, _)) => {
+                    distance + 0.001 < best_distance
+                        || ((distance - best_distance).abs() <= 0.001
+                            && batch.source.texture.is_some()
+                            && world.coarse_batches[best_index].source.texture.is_none())
+                }
+            };
+            if replace {
+                best = Some((
+                    distance,
+                    batch_index,
+                    batch.source.vertices.start + (triangle_index as u32) * 3,
+                    ray_origin + ray_direction * distance,
+                ));
+            }
+        }
+    }
+    best
+}
+
+fn pick_dynamic_triangle(
+    dynamic_models: &[DynamicModelSurface],
+    ray_origin: Vec3,
+    ray_direction: Vec3,
+) -> Option<(f32, usize, usize, Vec3)> {
+    // Dynamic entity geometry is not part of the BSP CPU inspector copy.
+    // Trace the final CPU-presented MD3/GLM triangles too so `trace` can
+    // identify visible entities and their material instead of always
+    // falling through to the wall behind them. GPU-skinned Ghoul2 surfaces
+    // are intentionally not guessed from bind-pose data; the CGame collision
+    // hint below still identifies those entities.
+    let mut dynamic_best: Option<(f32, usize, usize, Vec3)> = None;
+    for (surface_index, surface) in dynamic_models.iter().enumerate() {
+        if !surface.raster_visible || surface.wireframe_class == DynamicWireframeClass::Effect {
+            continue;
+        }
+        if surface.ghoul2_gpu.is_some() || surface.fx_gpu_sprites.is_some() {
+            continue;
+        }
+        for (triangle_index, triangle) in surface.indices.chunks_exact(3).enumerate() {
+            let Some(a) = surface.vertices.get(triangle[0] as usize) else {
+                continue;
+            };
+            let Some(b) = surface.vertices.get(triangle[1] as usize) else {
+                continue;
+            };
+            let Some(c) = surface.vertices.get(triangle[2] as usize) else {
+                continue;
+            };
+            let Some(distance) = ray_triangle_distance(
+                ray_origin,
+                ray_direction,
+                Vec3::from_array(a.position),
+                Vec3::from_array(b.position),
+                Vec3::from_array(c.position),
+            ) else {
+                continue;
+            };
+            if dynamic_best.is_none_or(|(best_distance, _, _, _)| distance < best_distance) {
+                dynamic_best = Some((
+                    distance,
+                    surface_index,
+                    triangle_index,
+                    ray_origin + ray_direction * distance,
+                ));
+            }
+        }
+    }
+    dynamic_best
+}
+
 impl Renderer {
     pub(in crate::renderer) fn inspect_surface(
         &mut self,
@@ -333,120 +462,8 @@ impl Renderer {
             return None;
         }
 
-        // Pick from the *render* triangles, not the collision world. In
-        // particular `surfaceparm nonsolid` / translucent / water surfaces
-        // have no MASK_SHOT collision hit, but are still selectable here.
-        // Inline brush models must be sampled in their presented pose: the
-        // inspector_vertices array is an immutable copy of the *compiled*
-        // geometry, whereas their GPU buffer is moved by CGame each frame.
-        let mut best: Option<(f32, usize, u32, Vec3)> = None;
-        for (batch_index, batch) in world.coarse_batches.iter().enumerate() {
-            let inline_pose = if batch.inline_model_slot == u32::MAX {
-                None
-            } else {
-                let Some(model) = world.inline_models.get(batch.inline_model_slot as usize) else {
-                    continue;
-                };
-                match model.uploaded {
-                    Some(None) => continue, // explicitly absent in this snapshot
-                    Some(Some(pose)) => Some(pose),
-                    None => None, // compiled pose, before the first CGame update
-                }
-            };
-            if !ray_hits_aabb(
-                ray_origin,
-                ray_direction,
-                Vec3::from_array(batch.bounds_min),
-                Vec3::from_array(batch.bounds_max),
-            ) {
-                continue;
-            }
-            let start = usize::try_from(batch.source.vertices.start).unwrap_or(usize::MAX);
-            let end = usize::try_from(batch.source.vertices.end)
-                .unwrap_or(usize::MAX)
-                .min(world.inspector_vertices.len());
-            if start >= end || end - start < 3 {
-                continue;
-            }
-            for (triangle_index, triangle) in world.inspector_vertices[start..end]
-                .chunks_exact(3)
-                .enumerate()
-            {
-                let position = |vertex: &InspectorVertex| {
-                    Vec3::from_array(inline_pose.map_or(vertex.position, |pose| {
-                        pose.transform_point(vertex.position)
-                    }))
-                };
-                let a = position(&triangle[0]);
-                let b = position(&triangle[1]);
-                let c = position(&triangle[2]);
-                let Some(distance) = ray_triangle_distance(ray_origin, ray_direction, a, b, c)
-                else {
-                    continue;
-                };
-                let replace = match best {
-                    None => true,
-                    Some((best_distance, best_index, _, _)) => {
-                        distance + 0.001 < best_distance
-                            || ((distance - best_distance).abs() <= 0.001
-                                && batch.source.texture.is_some()
-                                && world.coarse_batches[best_index].source.texture.is_none())
-                    }
-                };
-                if replace {
-                    best = Some((
-                        distance,
-                        batch_index,
-                        batch.source.vertices.start + (triangle_index as u32) * 3,
-                        ray_origin + ray_direction * distance,
-                    ));
-                }
-            }
-        }
-
-        // Dynamic entity geometry is not part of the BSP CPU inspector copy.
-        // Trace the final CPU-presented MD3/GLM triangles too so `trace` can
-        // identify visible entities and their material instead of always
-        // falling through to the wall behind them. GPU-skinned Ghoul2 surfaces
-        // are intentionally not guessed from bind-pose data; the CGame collision
-        // hint below still identifies those entities.
-        let mut dynamic_best: Option<(f32, usize, usize, Vec3)> = None;
-        for (surface_index, surface) in dynamic_models.iter().enumerate() {
-            if !surface.raster_visible || surface.wireframe_class == DynamicWireframeClass::Effect {
-                continue;
-            }
-            if surface.ghoul2_gpu.is_some() || surface.fx_gpu_sprites.is_some() {
-                continue;
-            }
-            for (triangle_index, triangle) in surface.indices.chunks_exact(3).enumerate() {
-                let Some(a) = surface.vertices.get(triangle[0] as usize) else {
-                    continue;
-                };
-                let Some(b) = surface.vertices.get(triangle[1] as usize) else {
-                    continue;
-                };
-                let Some(c) = surface.vertices.get(triangle[2] as usize) else {
-                    continue;
-                };
-                let Some(distance) = ray_triangle_distance(
-                    ray_origin,
-                    ray_direction,
-                    Vec3::from_array(a.position),
-                    Vec3::from_array(b.position),
-                    Vec3::from_array(c.position),
-                ) else {
-                    continue;
-                };
-                if dynamic_best.is_none_or(|(best_distance, _, _, _)| distance < best_distance) {
-                    dynamic_best = Some((
-                        distance,
-                        surface_index,
-                        triangle_index,
-                        ray_origin + ray_direction * distance,
-                    ));
-                }
-            }
-        }
+        let best = pick_world_triangle(world, ray_origin, ray_direction);
+        let dynamic_best = pick_dynamic_triangle(dynamic_models, ray_origin, ray_direction);
 
         let world_distance = best.map_or(f32::INFINITY, |entry| entry.0);
         let dynamic_distance = dynamic_best.map_or(f32::INFINITY, |entry| entry.0);
@@ -921,9 +938,11 @@ impl Renderer {
         ));
         if let Some(color) = hit_vertex_color {
             lines.push(format!(
-                "BSP VERTEX RGBA AT HIT: {:.3}, {:.3}, {:.3}, {:.3} (interpolated)",
+                "BSP VERTEX RGBA AT HIT: {:.3}, {:.3}, {:.3}, {:.3} (interpolated authored bytes/255)",
                 color[0], color[1], color[2], color[3],
             ));
+            lines.push(format!("ENCODED RGBGEN MODULATION: {} (raw texel view x rgbGen bytes, decoded once)",
+                source.legacy_encoded_modulation()));
         }
         if let Some(uv) = hit_base_uv {
             lines.push(format!("BASE UV HIT: {:.5}, {:.5}", uv.x, uv.y));

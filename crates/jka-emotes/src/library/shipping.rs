@@ -1,9 +1,5 @@
 //! Playback-only packing; authoring bundles remain the reproducible source.
 use super::*;
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
-};
 
 pub fn run(
     source: &Path,
@@ -32,65 +28,34 @@ pub fn run(
         return Err("no authoring bundles found".into());
     }
     fs::create_dir_all(output).map_err(|e| e.to_string())?;
-    let files = Arc::new(files);
-    let next = AtomicUsize::new(0);
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::scope(|scope| {
-        for _ in 0..jobs.clamp(1, 8) {
-            let tx = tx.clone();
-            let files = files.clone();
-            let next = &next;
-            scope.spawn(move || loop {
-                let n = next.fetch_add(1, Ordering::Relaxed);
-                let Some(path) = files.get(n) else {
-                    break;
-                };
-                let result = pack(
-                    source,
-                    path,
-                    &output.join(path.file_name().unwrap()),
-                    profile,
-                );
-                if tx.send((path.clone(), result)).is_err() {
-                    break;
+    run_bundle_jobs(
+        &files,
+        jobs,
+        "Packed",
+        |path| pack(source, path, &output.join(path.file_name().unwrap()), profile),
+        |records, errors| {
+            let before: u64 = records.iter().filter_map(|r| r["before"].as_u64()).sum();
+            let after: u64 = records.iter().filter_map(|r| r["after"].as_u64()).sum();
+            fs::write(output.join("shipping-report.json"), serde_json::to_vec_pretty(&json!({
+                "profile":profile,"before_bytes":before,"after_bytes":after,"bundles":records,"errors":errors,
+                "animation":if profile == "tiny" {"bounded fixed-point precision and Zstandard"} else {"lossless float prediction and Zstandard; redundant GLA frames omitted"},
+                "audio":if profile == "tiny" {"copied unchanged from input (Vorbis or FLAC)"} else if profile == "lossless" {"lossless FLAC"} else {"mono Vorbis VBR target 48 kbps"}
+            })).unwrap()).map_err(|e| e.to_string())?;
+            println!("Shipping library: {before} -> {after} bytes");
+            if errors.is_empty() {
+                let links = input.join("catalog-links.json");
+                if links.is_file() {
+                    fs::copy(links, output.join("catalog-links.json")).map_err(|e| e.to_string())?;
                 }
-            });
-        }
-        drop(tx);
-        let mut records = Vec::new();
-        let mut errors = Vec::new();
-        for (path, result) in rx {
-            match result {
-                Ok(record) => records.push(record),
-                Err(e) => errors.push(format!("{}: {e}", path.display())),
+                Ok(())
+            } else {
+                Err(format!(
+                    "{} bundles failed; see shipping-report.json",
+                    errors.len()
+                ))
             }
-            let done = records.len() + errors.len();
-            if done % 25 == 0 || done == files.len() {
-                println!("Packed {done}/{} ({} errors)", files.len(), errors.len());
-            }
-        }
-        records.sort_by_key(|r| r["id"].as_str().unwrap_or("").to_owned());
-        let before: u64 = records.iter().filter_map(|r| r["before"].as_u64()).sum();
-        let after: u64 = records.iter().filter_map(|r| r["after"].as_u64()).sum();
-        fs::write(output.join("shipping-report.json"), serde_json::to_vec_pretty(&json!({
-            "profile":profile,"before_bytes":before,"after_bytes":after,"bundles":records,"errors":errors,
-            "animation":if profile == "tiny" {"bounded fixed-point precision and Zstandard"} else {"lossless float prediction and Zstandard; redundant GLA frames omitted"},
-            "audio":if profile == "tiny" {"copied unchanged from input (Vorbis or FLAC)"} else if profile == "lossless" {"lossless FLAC"} else {"mono Vorbis VBR target 48 kbps"}
-        })).unwrap()).map_err(|e| e.to_string())?;
-        println!("Shipping library: {before} -> {after} bytes");
-        if errors.is_empty() {
-            let links = input.join("catalog-links.json");
-            if links.is_file() {
-                fs::copy(links, output.join("catalog-links.json")).map_err(|e| e.to_string())?;
-            }
-            Ok(())
-        } else {
-            Err(format!(
-                "{} bundles failed; see shipping-report.json",
-                errors.len()
-            ))
-        }
-    })
+        },
+    )
 }
 
 pub(super) fn pack(

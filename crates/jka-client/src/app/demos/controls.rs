@@ -408,32 +408,14 @@ impl App {
     }
 
     pub(in crate::app) fn cycle_demo_speed_ui(&mut self) {
-        const RATES: [f64; 5] = [0.25, 0.5, 1.0, 2.0, 4.0];
-        let Some(session) = self.game_session.as_mut().filter(|session| !session.live) else {
-            return;
-        };
-        let current = session
-            .timeline
-            .map(|timeline| {
-                if timeline.rate > 0.0 {
-                    timeline.rate
-                } else {
-                    timeline.resume_rate
-                }
-            })
-            .unwrap_or(1.0);
-        let next = RATES
-            .iter()
-            .copied()
-            .find(|rate| *rate > current + 0.001)
-            .unwrap_or(RATES[0]);
-        if session.set_playback_speed(Instant::now(), next).is_ok() {
-            self.console_status = format!("DEMO SPEED: {next}X");
-            self.publish_transient_ui();
-        }
+        self.change_demo_speed_ui(true);
     }
 
     pub(in crate::app) fn lower_demo_speed_ui(&mut self) {
+        self.change_demo_speed_ui(false);
+    }
+
+    fn change_demo_speed_ui(&mut self, increase: bool) {
         const RATES: [f64; 5] = [0.25, 0.5, 1.0, 2.0, 4.0];
         let Some(session) = self.game_session.as_mut().filter(|session| !session.live) else {
             return;
@@ -448,12 +430,13 @@ impl App {
                 }
             })
             .unwrap_or(1.0);
-        let next = RATES
-            .iter()
-            .copied()
-            .rev()
-            .find(|rate| *rate < current - 0.001)
-            .unwrap_or(*RATES.last().unwrap());
+        let next = if increase {
+            RATES.iter().copied().find(|rate| *rate > current + 0.001)
+                .unwrap_or(RATES[0])
+        } else {
+            RATES.iter().copied().rev().find(|rate| *rate < current - 0.001)
+                .unwrap_or(RATES[RATES.len() - 1])
+        };
         if session.set_playback_speed(Instant::now(), next).is_ok() {
             self.console_status = format!("DEMO SPEED: {next}X");
             self.publish_transient_ui();

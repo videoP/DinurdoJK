@@ -152,6 +152,27 @@ pub struct SurfaceSpriteChunk {
 pub const MAX_RESIDENT_INSTANCES: usize = 4 * 1024 * 1024;
 pub const RESIDENT_CHUNK_SIZE: f32 = 512.0;
 
+/// Raven's twice-XY-area spacing and triangle-local RNG seed. Both the
+/// resident bake and camera-dependent CPU path start from these exact values.
+#[inline]
+pub(crate) fn vegetation_triangle_seed(v: [Vec3; 3], density: f32) -> Option<(f32, u8, u8)> {
+    let v12 = v[1] - v[0];
+    let v13 = v[2] - v[0];
+    let triarea = (v13.x * v12.y - v13.y * v12.x).abs();
+    if !triarea.is_finite() || triarea <= 1.0 {
+        return None;
+    }
+    let step = density / triarea.sqrt();
+    if !step.is_finite() || step <= 0.0 {
+        return None;
+    }
+    let random_index = surface_sprite_byte(
+        v[0].x + v[0].y + v[1].x + v[1].y + v[2].x + v[2].y
+    );
+    let random_interval = surface_sprite_byte(v[0].x + v[1].y + v[2].z) | 0x03;
+    Some((step, random_index, random_interval))
+}
+
 /// The static half of `append_jka_vegetation_surface_sprites`: the same
 /// triangle walk and Raven RNG sequence, without the camera-dependent fade test
 /// (a faded sprite never advances the RNG differently).
@@ -186,20 +207,9 @@ pub fn build_vegetation_instances(
             continue;
         }
         let v = triangle.positions_jka.map(Vec3::from_array);
-        let v12 = v[1] - v[0];
-        let v13 = v[2] - v[0];
-        let triarea = (v13.x * v12.y - v13.y * v12.x).abs();
-        if !triarea.is_finite() || triarea <= 1.0 {
+        let Some((step, mut random_index, random_interval)) = vegetation_triangle_seed(v, sprite.density) else {
             continue;
-        }
-        let step = sprite.density / triarea.sqrt();
-        if !step.is_finite() || step <= 0.0 {
-            continue;
-        }
-        let mut random_index = surface_sprite_byte(
-            v[0].x + v[0].y + v[1].x + v[1].y + v[2].x + v[2].y
-        );
-        let random_interval = surface_sprite_byte(v[0].x + v[1].y + v[2].z) | 0x03;
+        };
         let mut right_index = 0usize;
         let mut sprites = 0usize;
         let mut cells = 0usize;

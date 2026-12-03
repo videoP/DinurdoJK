@@ -77,6 +77,7 @@ pub fn shader_source() -> String {
         wave_advection::SHADER,
         wave_advection::VERTEX_SHADER,
         surface::SHADER,
+        jka_water::river::EDGE,
         foam::SHADER,
         jka_water::river::slw::SHADER,
         crate::river_slw::ADAPTER_SHADER,
@@ -904,6 +905,18 @@ impl RiverSurface {
         &self.far_layout
     }
 
+    /// Group layout of `LiveRiver::body_group` (SimGridRT, NormalsRT, classic
+    /// indirect field, live block list), for non-water material pipelines.
+    pub fn body_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.body_layout
+    }
+
+    /// The view for block frustum culling only, when no water patch needs the
+    /// scene copy, view uniform or frame group (`prepare`).
+    pub fn set_cull_view(&mut self, view: &ViewUniform) {
+        self.cpu_view = *view;
+    }
+
     /// The water-mesh quadtree tiles beyond the camera window (base pass).
     pub fn draw_far<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, camera: &'a wgpu::BindGroup, shadow_receiver: &'a wgpu::BindGroup, environment: Option<&'a wgpu::BindGroup>, river: &'a crate::river_runtime::LiveRiver) {
         if let Some(pipeline) = &self.far_pipeline {
@@ -1095,7 +1108,8 @@ impl RiverSurface {
         });
         pass.set_pipeline(&self.eye_pipeline);
         pass.set_bind_group(3, frame, &[]);
-        for river in rivers.iter().filter(|r| r.draw_enabled()) {
+        // Standing in lava or slime is not underwater.
+        for river in rivers.iter().filter(|r| r.draw_enabled() && r.is_water()) {
             let (Some(body), Some(eye)) = (river.body_group(), river.eye_state()) else { continue; };
             pass.set_bind_group(0, &eye.classify, &[]);
             pass.set_bind_group(1, body, &[]);

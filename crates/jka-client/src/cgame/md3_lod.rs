@@ -1,7 +1,7 @@
 //! Optional, local-only MD3 fallback LODs. TaystJK authored _1/_2 files win.
 //! Geometry simplification/cache I/O run only on this worker, never on draw.
 use jka_assets::md3::{Model, Surface};
-use std::{collections::HashMap, fs, hash::{Hash, Hasher}, io::{Read, Write}, path::PathBuf,
+use std::{collections::HashMap, fs, hash::{Hash, Hasher}, io::Read, path::PathBuf,
     sync::{mpsc::{self, Receiver, SyncSender}, Arc}, thread};
 
 pub(super) const LODS: usize = 3; // TaystJK / Quake 3 MD3_MAX_LODS
@@ -94,10 +94,15 @@ fn write_cache(path: &PathBuf, indices: &[Vec<u32>]) {
         for index in surface { data.extend_from_slice(&index.to_le_bytes()); }
     }
     if data.len() as u64 > CACHE_MAX_BYTES { return; }
-    let tmp = path.with_extension("tmp");
-    if fs::File::create(&tmp).and_then(|mut f| f.write_all(&data)).is_ok() {
-        let _ = fs::rename(&tmp, path);
-    } else { let _ = fs::remove_file(tmp); }
+    if let Err(error) = jka_assets::persistence::replace_bytes(path, &data, false) {
+        // Best effort only; report at most once per process while developer is enabled.
+        static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if crate::logging::developer_enabled(1)
+            && !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            devprintln!(1, "MD3 LOD cache write failed: {}: {error}", path.display());
+        }
+    }
 }
 /// meshoptimizer's own extent: the largest axis span of the positions.
 fn extent(positions: impl Iterator<Item = [f32; 3]>) -> f32 {

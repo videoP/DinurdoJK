@@ -1011,6 +1011,11 @@ pub(in crate::renderer) fn create_ghoul2_wireframe_pipeline(
 pub(in crate::renderer) fn fx_sprite_blend(
     alpha_mode: DynamicModelAlphaMode,
 ) -> Option<wgpu::BlendState> {
+    model_blend(alpha_mode)
+}
+
+/// Authored model blend equations, shared by CPU models, Ghoul2 and FX sprites.
+fn model_blend(alpha_mode: DynamicModelAlphaMode) -> Option<wgpu::BlendState> {
     match alpha_mode {
         DynamicModelAlphaMode::AdditiveOne => Some(wgpu::BlendState {
             color: wgpu::BlendComponent {
@@ -1065,6 +1070,7 @@ pub(in crate::renderer) fn fx_sprite_blend(
             },
         }),
         DynamicModelAlphaMode::Modulate2x => Some(wgpu::BlendState {
+            // Exact GL_DST_COLOR GL_SRC_COLOR: 2 * src * dst.
             color: wgpu::BlendComponent {
                 src_factor: wgpu::BlendFactor::Dst,
                 dst_factor: wgpu::BlendFactor::Src,
@@ -1098,6 +1104,29 @@ pub(in crate::renderer) fn fx_sprite_blend(
             },
         }),
         _ => None,
+    }
+}
+
+/// Shared model material entry points; SkinGore overrides this at its call site.
+fn model_fragment_entry(alpha_mode: DynamicModelAlphaMode) -> &'static str {
+    match alpha_mode {
+        DynamicModelAlphaMode::Mask | DynamicModelAlphaMode::MaskBlend => "fs_mask",
+        DynamicModelAlphaMode::StageMaskBlend => "fs_stage_mask_blend",
+        DynamicModelAlphaMode::Glass => "fs_glass",
+        // OpenJK GLFOGOVERRIDE_BLACK for GL_ONE GL_ONE and
+        // GL_DST_COLOR GL_ZERO stages under r_drawfog 2.
+        DynamicModelAlphaMode::AdditiveOne | DynamicModelAlphaMode::Modulate => {
+            "fs_unlit_fog_black"
+        }
+        DynamicModelAlphaMode::Additive
+        | DynamicModelAlphaMode::SightShellNoDepth
+        | DynamicModelAlphaMode::BlendUnlit
+        | DynamicModelAlphaMode::BlendUnlitDepthWrite
+        | DynamicModelAlphaMode::DstColorAdd
+        | DynamicModelAlphaMode::Modulate2x
+        | DynamicModelAlphaMode::Darken
+        | DynamicModelAlphaMode::Screen => "fs_unlit",
+        _ => "fs_main",
     }
 }
 
@@ -1457,96 +1486,7 @@ fn create_dynamic_model_pipeline_inner_winding(
             attributes: &RT_RECEIVER_RAW_COLOR_ATTRIBUTES,
         }),
     ];
-    let blend = match alpha_mode {
-        DynamicModelAlphaMode::AdditiveOne => Some(wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        }),
-        DynamicModelAlphaMode::Additive | DynamicModelAlphaMode::SightShellNoDepth => Some(wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::SrcAlpha,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        }),
-        DynamicModelAlphaMode::Blend
-        | DynamicModelAlphaMode::BlendDepthWrite
-        | DynamicModelAlphaMode::BlendUnlitDepthWrite
-        | DynamicModelAlphaMode::MaskBlend
-        | DynamicModelAlphaMode::StageMaskBlend
-        | DynamicModelAlphaMode::BlendUnlit => Some(wgpu::BlendState::ALPHA_BLENDING),
-        DynamicModelAlphaMode::Modulate => Some(wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Dst,
-                dst_factor: wgpu::BlendFactor::Zero,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent::OVER,
-        }),
-        DynamicModelAlphaMode::DstColorAdd => Some(wgpu::BlendState {
-            // Exact GL_DST_COLOR GL_ONE fixed-function equation:
-            // src * dst + dst.
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Dst,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::DstAlpha,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        }),
-        DynamicModelAlphaMode::Modulate2x => Some(wgpu::BlendState {
-            // Exact GL_DST_COLOR GL_SRC_COLOR fixed-function equation:
-            // src * dst + dst * src = 2 * src * dst.
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Dst,
-                dst_factor: wgpu::BlendFactor::Src,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::DstAlpha,
-                dst_factor: wgpu::BlendFactor::SrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            },
-        }),
-        DynamicModelAlphaMode::Darken => Some(wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Zero,
-                dst_factor: wgpu::BlendFactor::OneMinusSrc,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent::OVER,
-        }),
-        DynamicModelAlphaMode::Screen => Some(wgpu::BlendState {
-            // OpenJK GL_ONE GL_ONE_MINUS_SRC_COLOR, NOT alpha blending.
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::OneMinusSrc,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            },
-        }),
-        _ => None,
-    };
+    let blend = model_blend(alpha_mode);
     let blend=studio_capture_blend(alpha_mode,blend,studio_capture);
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(match alpha_mode {
@@ -1608,25 +1548,7 @@ fn create_dynamic_model_pipeline_inner_winding(
         },
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some(match alpha_mode {
-                DynamicModelAlphaMode::Mask | DynamicModelAlphaMode::MaskBlend => "fs_mask",
-                DynamicModelAlphaMode::StageMaskBlend => "fs_stage_mask_blend",
-                DynamicModelAlphaMode::Glass => "fs_glass",
-                // OpenJK GLFOGOVERRIDE_BLACK for GL_ONE GL_ONE and
-                // GL_DST_COLOR GL_ZERO stages under r_drawfog 2.
-                DynamicModelAlphaMode::AdditiveOne | DynamicModelAlphaMode::Modulate => {
-                    "fs_unlit_fog_black"
-                }
-                DynamicModelAlphaMode::Additive
-                | DynamicModelAlphaMode::SightShellNoDepth
-                | DynamicModelAlphaMode::BlendUnlit
-                | DynamicModelAlphaMode::BlendUnlitDepthWrite
-                | DynamicModelAlphaMode::DstColorAdd
-                | DynamicModelAlphaMode::Modulate2x
-                | DynamicModelAlphaMode::Darken
-                | DynamicModelAlphaMode::Screen => "fs_unlit",
-                _ => "fs_main",
-            }),
+            entry_point: Some(model_fragment_entry(alpha_mode)),
             compilation_options: wgpu::PipelineCompilationOptions {
                 constants: &fragment_constants,
                 ..Default::default()
@@ -1682,96 +1604,7 @@ fn create_ghoul2_skin_pipeline_winding(
     mirror_view: bool,
     skin_gore: bool,
 ) -> wgpu::RenderPipeline {
-    let blend = match alpha_mode {
-        DynamicModelAlphaMode::AdditiveOne => Some(wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        }),
-        DynamicModelAlphaMode::Additive | DynamicModelAlphaMode::SightShellNoDepth => Some(wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::SrcAlpha,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        }),
-        DynamicModelAlphaMode::Blend
-        | DynamicModelAlphaMode::BlendDepthWrite
-        | DynamicModelAlphaMode::BlendUnlitDepthWrite
-        | DynamicModelAlphaMode::MaskBlend
-        | DynamicModelAlphaMode::StageMaskBlend
-        | DynamicModelAlphaMode::BlendUnlit => Some(wgpu::BlendState::ALPHA_BLENDING),
-        DynamicModelAlphaMode::Modulate => Some(wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Dst,
-                dst_factor: wgpu::BlendFactor::Zero,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent::OVER,
-        }),
-        DynamicModelAlphaMode::DstColorAdd => Some(wgpu::BlendState {
-            // Exact GL_DST_COLOR GL_ONE fixed-function equation:
-            // src * dst + dst.
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Dst,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::DstAlpha,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        }),
-        DynamicModelAlphaMode::Modulate2x => Some(wgpu::BlendState {
-            // Exact GL_DST_COLOR GL_SRC_COLOR fixed-function equation:
-            // src * dst + dst * src = 2 * src * dst.
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Dst,
-                dst_factor: wgpu::BlendFactor::Src,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::DstAlpha,
-                dst_factor: wgpu::BlendFactor::SrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            },
-        }),
-        DynamicModelAlphaMode::Darken => Some(wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Zero,
-                dst_factor: wgpu::BlendFactor::OneMinusSrc,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent::OVER,
-        }),
-        DynamicModelAlphaMode::Screen => Some(wgpu::BlendState {
-            // OpenJK GL_ONE GL_ONE_MINUS_SRC_COLOR, NOT alpha blending.
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::OneMinusSrc,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            },
-        }),
-        _ => None,
-    };
+    let blend = model_blend(alpha_mode);
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(match alpha_mode {
             DynamicModelAlphaMode::Opaque => "JKA Ghoul2 GPU skin opaque pipeline",
@@ -1847,25 +1680,7 @@ fn create_ghoul2_skin_pipeline_winding(
         },
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some(if skin_gore { "fs_skin_gore" } else { match alpha_mode {
-                DynamicModelAlphaMode::Mask | DynamicModelAlphaMode::MaskBlend => "fs_mask",
-                DynamicModelAlphaMode::StageMaskBlend => "fs_stage_mask_blend",
-                DynamicModelAlphaMode::Glass => "fs_glass",
-                // OpenJK GLFOGOVERRIDE_BLACK for GL_ONE GL_ONE and
-                // GL_DST_COLOR GL_ZERO stages under r_drawfog 2.
-                DynamicModelAlphaMode::AdditiveOne | DynamicModelAlphaMode::Modulate => {
-                    "fs_unlit_fog_black"
-                }
-                DynamicModelAlphaMode::Additive
-                | DynamicModelAlphaMode::SightShellNoDepth
-                | DynamicModelAlphaMode::BlendUnlit
-                | DynamicModelAlphaMode::BlendUnlitDepthWrite
-                | DynamicModelAlphaMode::DstColorAdd
-                | DynamicModelAlphaMode::Modulate2x
-                | DynamicModelAlphaMode::Darken
-                | DynamicModelAlphaMode::Screen => "fs_unlit",
-                _ => "fs_main",
-            }}),
+            entry_point: Some(if skin_gore { "fs_skin_gore" } else { model_fragment_entry(alpha_mode) }),
             compilation_options: wgpu::PipelineCompilationOptions {
                 constants: &[
                     ("ENABLE_LEGACY_FOG", f64::from(u8::from(legacy_fog))),

@@ -737,6 +737,12 @@ impl Renderer {
         self.rebuild_ui_bind_group();
     }
 
+    pub(in crate::renderer) fn reload_ui_avatars(&mut self) {
+        self.invalidate_ui_avatars();
+        self.rebuild_ui_bind_group();
+        self.rebuild_dynamic_ui();
+    }
+
     pub(in crate::renderer) fn invalidate_ui_avatars(&mut self) {
         self.ui_avatar_job = None;
         self.ui_avatar_loaded_keys.clear();

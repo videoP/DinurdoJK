@@ -1574,10 +1574,7 @@ fn save_internet_cache(
     let parent = path.parent().ok_or("Internet server cache path has no parent")?;
     std::fs::create_dir_all(parent)
         .map_err(|error| format!("{}: {error}", parent.display()))?;
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, bytes)
-        .map_err(|error| format!("{}: {error}", temporary.display()))?;
-    std::fs::rename(&temporary, path)
+    jka_assets::persistence::replace_bytes(path, &bytes, false)
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 
@@ -1809,6 +1806,17 @@ mod tests {
                 "10.20.30.40:29071".parse().unwrap(),
             ]
         );
+    }
+
+    #[test]
+    fn status_info_retains_complete_pairs_only() {
+        assert_eq!(parse_info_string(r"\\empty\\Name\Alice\name\Bob\tail"), vec![
+            ("empty".to_owned(), "".to_owned()),
+            ("Name".to_owned(), "Alice".to_owned()),
+            ("name".to_owned(), "Bob".to_owned()),
+        ]);
+        assert_eq!(parse_info_string(r"key\value"), vec![("key".to_owned(), "value".to_owned())]);
+        assert!(parse_info_string(r"\tail").is_empty());
     }
 
     #[test]

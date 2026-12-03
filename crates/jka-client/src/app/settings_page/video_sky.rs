@@ -215,18 +215,14 @@ impl App {
         rows.switch(act_n(|app, bit, value| if let Value::Bool(on) = value { app.set_sun_time_lock(bit as u8, on) }, SUN_INTENSITY),
             "Intensity follows time", "Locked intensity follows daylight. Unlock to hold a fixed value.",
             "", locks & SUN_INTENSITY != 0);
-        for (channel, label) in ["Sun color red", "Sun color green", "Sun color blue"].into_iter().enumerate() {
-            rows.slider(act_n(|app, channel, value| if let Value::Number(n) = value {
-                    let mut color = app.video.sun_color;
-                    color[channel as usize] = n;
-                    app.environment_selected = u::ENV_ROW_SUN_COLOR;
-                    app.set_sun_color(color);
-                }, channel as u32),
-                label, "Sun chromaticity, normalized like q3map_sun. Affects the visual sun even without relighting.",
-                "", v.sun_color[channel], 0.0, 1.0, 0.01);
-            rows.reset_by(&format!("{:.2}", d.sun_color[channel]),
-                super::video::VideoId::Reset(crate::app::egui_theme::Reset::Environment(u::ENV_ROW_SUN_COLOR)));
-        }
+        rows.color(act(|app, value| if let Value::Color(color) = value {
+                app.environment_selected = u::ENV_ROW_SUN_COLOR;
+                app.set_sun_color(color);
+            }),
+            "Sun color", "Sun chromaticity, normalized like q3map_sun. Affects the visual sun even without relighting.",
+            "", v.sun_color, &[]);
+        rows.reset_by(&crate::ui::color_picker::hex(d.sun_color),
+            super::video::VideoId::Reset(crate::app::egui_theme::Reset::Environment(u::ENV_ROW_SUN_COLOR)));
     }
 
     fn moon_rows(&self, rows: &mut Rows) {

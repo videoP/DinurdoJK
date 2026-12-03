@@ -94,81 +94,18 @@ app_cvars! {
                     bool_value(self.video.fxaa)
                 }
                 fn cvar_set_r_fxaa(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_fxaa".to_owned();
-                    {
-                        let enabled = Self::parse_cvar_bool(name, value)?;
-                        match lower.as_str() {
-                            "r_tonemap" => self.video.tone_mapping = if enabled { 1.0 } else { 0.0 },
-                            "r_autoexposure" => self.video.auto_exposure = if enabled { 1.0 } else { 0.0 },
-                            "r_halation" => self.video.halation = enabled,
-                            "r_ssao" => {
-                                self.video.ssao = enabled;
-                                if enabled {
-                                    self.video.static_bsp_ao = false;
-                                }
-                            }
-                            "r_staticbspao" => {
-                                self.video.static_bsp_ao = enabled;
-                                if enabled {
-                                    self.video.ssao = false;
-                                }
-                            }
-                            "r_fxaa" => {
-                                self.video.fxaa = enabled;
-                                if enabled {
-                                    self.video.dlss = false;
-                                    self.video.smaa = false;
-                                    self.video.taa = false;
-                                    self.video.msaa_samples = 1;
-                                    self.render_command(RenderCommand::SetMsaa(1));
-                                }
-                            }
-                            "r_smaa" => {
-                                self.video.smaa = enabled;
-                                if enabled {
-                                    self.video.dlss = false;
-                                    self.video.fxaa = false;
-                                    self.video.taa = false;
-                                    self.video.msaa_samples = 1;
-                                    self.render_command(RenderCommand::SetMsaa(1));
-                                }
-                            }
-                            "r_taa" => {
-                                self.video.taa = enabled;
-                                if enabled {
-                                    self.video.dlss = false;
-                                    self.video.fxaa = false;
-                                    self.video.smaa = false;
-                                    self.video.msaa_samples = 1;
-                                    self.render_command(RenderCommand::SetMsaa(1));
-                                }
-                            }
-                            "r_contactshadows" => self.video.contact_shadows = enabled,
-                            "r_cloudshadows" => self.video.cloud_shadows = enabled,
-                            "r_cloudtemporal" => self.video.cloud_temporal = enabled,
-                            "r_cloudtemporaldepthfix" => self.video.cloud_temporal_depth_fix = enabled,
-                            "r_cloudshapeevolution" => self.video.cloud_shape_evolution = enabled,
-                            "r_cloudterraininteraction" => self.video.cloud_terrain_interaction = enabled,
-                            "r_cloudemptyskip" => self.video.cloud_empty_skip = enabled,
-                            "r_rain" => self.video.rain = enabled,
-                            "r_sunoverride" => {
-                                self.set_sun_override(enabled, enabled);
-                                return Ok(());
-                            }
-                            "r_entitysunlighting" => self.video.entity_sun_lighting = enabled,
-                            "r_reflectiondebug" => self.video.reflection_debug = enabled,
-                            "r_vignette" => self.video.vignette = enabled,
-                            _ => unreachable!(),
-                        }
-                        self.sync_post_effects();
-                        if lower != "r_reflectiondebug" {
-                            self.mark_config_dirty();
-                        }
-                        // r_floatLightmap is only effective while HDR is active, matching
-                        // Rend2. If that changes the prepared lightmap representation,
-                        // video_restart_required() exposes the normal renderer-restart path.
-                        self.publish_ui();
+                    let enabled = Self::parse_cvar_bool(name, value)?;
+                    self.video.fxaa = enabled;
+                    if enabled {
+                        self.video.dlss = false;
+                        self.video.smaa = false;
+                        self.video.taa = false;
+                        self.video.msaa_samples = 1;
+                        self.render_command(RenderCommand::SetMsaa(1));
                     }
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }

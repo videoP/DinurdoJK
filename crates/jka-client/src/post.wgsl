@@ -3176,6 +3176,34 @@ fn post_feature(bit: u32) -> bool {
     return (POST_FEATURES & bit) != 0u;
 }
 
+// Shared by full, rain-only and temporal post. Unlike the TAA history pixel
+// helper, this retains the original depth-pixel conversion before clamping.
+fn post_depth_pixel(uv: vec2<f32>) -> vec2<i32> {
+    let dims = textureDimensions(linear_depth_texture);
+    let dims_f = vec2<f32>(f32(dims.x), f32(dims.y));
+    let max_pixel = vec2<i32>(i32(dims.x) - 1, i32(dims.y) - 1);
+    let raw_pixel = vec2<i32>(
+        i32(uv.x * dims_f.x),
+        i32(uv.y * dims_f.y)
+    );
+    return clamp(raw_pixel, vec2<i32>(0), max_pixel);
+}
+
+fn post_exposed_display(input_color: vec3<f32>) -> vec3<f32> {
+    var color = input_color;
+    color *= exp2(settings.grain.w + (auto_exposure_state.exposure_ev * settings.exposure_controls.x));
+    return display_mapping(color);
+}
+
+fn post_vignette(input_color: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
+    var color = input_color;
+    if (settings.film.z > 0.5) {
+        let edge = smoothstep(0.28, 0.78, distance(uv, vec2<f32>(0.5)));
+        color *= 1.0 - edge * 0.28;
+    }
+    return color;
+}
+
 fn full_post_common(input: VertexOut) -> vec4<f32> {
     let gamma = max(settings.color.x, 0.05);
     let bloom_enabled = settings.color.z > 0.5;
@@ -3185,14 +3213,7 @@ fn full_post_common(input: VertexOut) -> vec4<f32> {
     let viewport = max(settings.aa.yz, vec2<f32>(1.0));
     let texel = 1.0 / viewport;
 
-    let dims = textureDimensions(linear_depth_texture);
-    let dims_f = vec2<f32>(f32(dims.x), f32(dims.y));
-    let max_pixel = vec2<i32>(i32(dims.x) - 1, i32(dims.y) - 1);
-    let raw_pixel = vec2<i32>(
-        i32(input.uv.x * dims_f.x),
-        i32(input.uv.y * dims_f.y)
-    );
-    let pixel = clamp(raw_pixel, vec2<i32>(0), max_pixel);
+    let pixel = post_depth_pixel(input.uv);
     let centre_depth = depth_at_pixel(pixel);
 
     var color = scene(input.uv);
@@ -3267,17 +3288,13 @@ fn full_post_common(input: VertexOut) -> vec4<f32> {
     if (post_feature(POST_FEATURE_NIGHT)) {
         color = native_night_scene(color, input.uv);
     }
-    color *= exp2(settings.grain.w + (auto_exposure_state.exposure_ev * settings.exposure_controls.x));
-    color = display_mapping(color);
+    color = post_exposed_display(color);
 
     color = output_gamma_color(color, gamma);
     color = purple_fringe_color(input.uv, color);
     color = apply_rain_grade(color, settings.weather_look.y);
     color = apply_color_lut(color);
-    if (settings.film.z > 0.5) {
-        let edge = smoothstep(0.28, 0.78, distance(input.uv, vec2<f32>(0.5)));
-        color *= 1.0 - edge * 0.28;
-    }
+    color = post_vignette(color, input.uv);
     color = film_grain(color, input.uv);
     // Final framebuffer overbright after all color transforms, as in #1349.
     color = post_overbright_gain(color);
@@ -3315,14 +3332,7 @@ fn fs_main_nir(input: VertexOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_rain_only(input: VertexOut) -> @location(0) vec4<f32> {
     let gamma = max(settings.color.x, 0.05);
-    let dims = textureDimensions(linear_depth_texture);
-    let dims_f = vec2<f32>(f32(dims.x), f32(dims.y));
-    let max_pixel = vec2<i32>(i32(dims.x) - 1, i32(dims.y) - 1);
-    let raw_pixel = vec2<i32>(
-        i32(input.uv.x * dims_f.x),
-        i32(input.uv.y * dims_f.y)
-    );
-    let pixel = clamp(raw_pixel, vec2<i32>(0), max_pixel);
+    let pixel = post_depth_pixel(input.uv);
     let centre_depth = depth_at_pixel(pixel);
 
     var color = scene(input.uv);
@@ -3341,15 +3351,11 @@ fn fs_rain_only(input: VertexOut) -> @location(0) vec4<f32> {
     color = apply_legacy_weather_air(color, input.uv, centre_depth);
 
     color = native_night_scene(color, input.uv);
-    color *= exp2(settings.grain.w + (auto_exposure_state.exposure_ev * settings.exposure_controls.x));
-    color = display_mapping(color);
+    color = post_exposed_display(color);
     color = output_gamma_color(color, gamma);
     color = apply_rain_grade(color, settings.weather_look.y);
     color = apply_color_lut(color);
-    if (settings.film.z > 0.5) {
-        let edge = smoothstep(0.28, 0.78, distance(input.uv, vec2<f32>(0.5)));
-        color *= 1.0 - edge * 0.28;
-    }
+    color = post_vignette(color, input.uv);
     color = post_overbright_gain(color);
     if (abs(settings.color.y - 3.0) > 0.25) {
         color = output_dither_srgb8(color, input.position.xy);
@@ -3371,14 +3377,7 @@ fn taa_post_common(input: VertexOut) -> TaaFragmentOut {
     let viewport = max(settings.aa.yz, vec2<f32>(1.0));
     let texel = 1.0 / viewport;
 
-    let dims = textureDimensions(linear_depth_texture);
-    let dims_f = vec2<f32>(f32(dims.x), f32(dims.y));
-    let max_pixel = vec2<i32>(i32(dims.x) - 1, i32(dims.y) - 1);
-    let raw_pixel = vec2<i32>(
-        i32(input.uv.x * dims_f.x),
-        i32(input.uv.y * dims_f.y)
-    );
-    let pixel = clamp(raw_pixel, vec2<i32>(0), max_pixel);
+    let pixel = post_depth_pixel(input.uv);
     let centre_depth = depth_at_pixel(pixel);
 
     if (settings.taa_params.y > 0.5) {
@@ -3445,17 +3444,13 @@ fn taa_post_common(input: VertexOut) -> TaaFragmentOut {
     }
 
     color = native_night_scene(color, input.uv);
-    color *= exp2(settings.grain.w + (auto_exposure_state.exposure_ev * settings.exposure_controls.x));
-    color = display_mapping(color);
+    color = post_exposed_display(color);
 
     color = output_gamma_color(color, gamma);
     color = purple_fringe_color(input.uv, color);
     color = apply_rain_grade(color, settings.weather_look.y);
     color = apply_color_lut(color);
-    if (settings.film.z > 0.5) {
-        let edge = smoothstep(0.28, 0.78, distance(input.uv, vec2<f32>(0.5)));
-        color *= 1.0 - edge * 0.28;
-    }
+    color = post_vignette(color, input.uv);
     color = film_grain(color, input.uv);
     color = post_overbright_gain(color);
     var out: TaaFragmentOut;

@@ -2797,7 +2797,34 @@ impl PlayerPresenter {
             self.last_gpu.insert(entity.number, snaps);
             self.append_gore(entity.number, current_time, body_surfaces, body_lod, &mut draws);
         }
-        let shells = self.force_shells(entity, info.team, current_time);
+        self.append_force_shell_surfaces(entity, info.team, current_time, &mut draws);
+        if show_body_attachments {
+            self.queue_cosmetics(
+                entity,
+                info,
+                &model,
+                &pose,
+                render_axis,
+                render_origin,
+                look.ghost,
+                entity_alpha,
+            );
+        }
+        if !raster_visible {
+            for surface in &mut draws {
+                surface.raster_visible = false;
+            }
+        }
+        Ok(draws)
+    }
+
+    /// Submit force shells after gore and before cosmetic requests, using the
+    /// same body snapshot and per-shell mesh de-duplication as the main path.
+    fn append_force_shell_surfaces(
+        &mut self, entity: &PresentedEntity, team: i32, current_time: i32,
+        draws: &mut Vec<DynamicModelSurface>,
+    ) {
+        let shells = self.force_shells(entity, team, current_time);
         if !shells.is_empty() {
             let body = draws.clone();
             let seconds = self.stage_time_ms as f32 * 0.001;
@@ -2865,24 +2892,6 @@ impl PlayerPresenter {
                 }
             }
         }
-        if show_body_attachments {
-            self.queue_cosmetics(
-                entity,
-                info,
-                &model,
-                &pose,
-                render_axis,
-                render_origin,
-                look.ghost,
-                entity_alpha,
-            );
-        }
-        if !raster_visible {
-            for surface in &mut draws {
-                surface.raster_visible = false;
-            }
-        }
-        Ok(draws)
     }
 }
 

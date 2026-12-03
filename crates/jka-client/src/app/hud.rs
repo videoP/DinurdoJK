@@ -1,10 +1,24 @@
 //! Hud.
 use crate::app::{
-    playerstate_vec3, scene, ui, App, Arc, ConsolePathLinkUi, ConsolePoint, ConsoleSearchMatch,
+    playerstate_vec3, scene, ui, App, Arc, ConsolePathLinkUi, ConsoleSearchMatch,
     ConsoleSelection, DemoViewMode, Duration, HashMap, HudState, Instant, JoinMode, MapLoadingBar,
     OverlayMode, PredictionDebugUi, SurfaceInspectorInfo, UiScoreboard,
     UiSnapshot, ET_PLAYER,
 };
+
+// Owned projection of the bounded visible console rows, not a new persistent cache.
+struct ConsoleRowsSnapshot {
+    console_lines: Vec<String>,
+    console_line_kinds: Vec<crate::logging::ConsoleLineKind>,
+    console_demo_rows: Vec<bool>,
+    console_translate_checked: Vec<Option<bool>>,
+    console_selection: Option<ConsoleSelection>,
+    console_search_matches: Vec<ConsoleSearchMatch>,
+    console_search_active: Option<ConsoleSearchMatch>,
+    console_search_active_spans: Vec<ConsoleSearchMatch>,
+    console_path_links: Vec<ConsolePathLinkUi>,
+    total_rows: usize,
+}
 
 impl App {
     /// Editor handles follow configuration, including transient components
@@ -54,12 +68,28 @@ impl App {
         })
     }
 
-    pub(in crate::app) fn ui_snapshot(&self) -> UiSnapshot {
-        // Keep the retained UI snapshot bounded even after a very long console session.
-        // Full-screen 4K needs far fewer than 384 atlas-text rows, so this leaves
-        // ample scroll context without cloning the entire 10k-line ring every keypress.
-        let console_scroll = self.console_scroll.min(self.console_max_scroll());
-        let layout = self.console_wrap_layout();
+    /// Image paths for both full UI snapshots and extension-only refreshes.
+    pub(in crate::app) fn extension_hud_image_paths(&self) -> Vec<String> {
+        let mut images = self.extensions.hud_images.clone();
+        ui::append_native_hud_images(&mut images, self.video.hud_style,
+            self.fs_roots.active_jk2.is_some() || self.live_input.is_jk2());
+        if self.fs_roots.active_jk2.is_some() || self.live_input.is_jk2() {
+            ui::append_jk2_ctf_images(&mut images);
+        } else if self.video.jk2_enhanced_flag_status != 0 {
+            ui::append_flag_status_images(&mut images);
+        }
+        if self.japro_cg.spec_hud >= 2 {
+            ui::append_broadcast_flag_images(&mut images);
+        }
+        ui::append_mp_timer_image(&mut images, self.siege_timer_menu.as_ref());
+        images
+    }
+
+    fn console_rows_snapshot(
+        &self,
+        layout: &super::console_state::ConsoleReflow,
+        console_scroll: usize,
+    ) -> ConsoleRowsSnapshot {
         let total_rows = layout.rows.len();
         let console_end = total_rows.saturating_sub(console_scroll);
         let console_start = console_end.saturating_sub(384);
@@ -151,6 +181,38 @@ impl App {
             }
         }
         let console_search_active = console_search_active_spans.first().copied();
+        ConsoleRowsSnapshot {
+            console_lines,
+            console_line_kinds,
+            console_demo_rows,
+            console_translate_checked,
+            console_selection,
+            console_search_matches,
+            console_search_active,
+            console_search_active_spans,
+            console_path_links,
+            total_rows,
+        }
+    }
+
+    pub(in crate::app) fn ui_snapshot(&self) -> UiSnapshot {
+        // Keep the retained UI snapshot bounded even after a very long console session.
+        // Full-screen 4K needs far fewer than 384 atlas-text rows, so this leaves
+        // ample scroll context without cloning the entire 10k-line ring every keypress.
+        let console_scroll = self.console_scroll.min(self.console_max_scroll());
+        let layout = self.console_wrap_layout();
+        let ConsoleRowsSnapshot {
+            console_lines,
+            console_line_kinds,
+            console_demo_rows,
+            console_translate_checked,
+            console_selection,
+            console_search_matches,
+            console_search_active,
+            console_search_active_spans,
+            console_path_links,
+            total_rows,
+        } = self.console_rows_snapshot(&layout, console_scroll);
 
         let (mut chat_lines, mut center_print) = self.transient_ui_snapshot();
         let console_notify_lines = self.console_notify_ui_snapshot();
@@ -297,21 +359,7 @@ impl App {
             studio_crosshair_name: false,
             extension_hud: self.extensions.placed_widgets(),
             native_hidden: self.extensions.native_hidden,
-            extension_images: {
-                let mut images = self.extensions.hud_images.clone();
-                ui::append_native_hud_images(&mut images, self.video.hud_style,
-                    self.fs_roots.active_jk2.is_some() || self.live_input.is_jk2());
-                if self.fs_roots.active_jk2.is_some() || self.live_input.is_jk2() {
-                    ui::append_jk2_ctf_images(&mut images);
-                } else if self.video.jk2_enhanced_flag_status != 0 {
-                    ui::append_flag_status_images(&mut images);
-                }
-                if self.japro_cg.spec_hud >= 2 {
-                    ui::append_broadcast_flag_images(&mut images);
-                }
-                ui::append_mp_timer_image(&mut images, self.siege_timer_menu.as_ref());
-                images
-            },
+            extension_images: self.extension_hud_image_paths(),
             extension_image_dimensions: Vec::new(), // renderer-owned, preserved in set_ui()
             extension_image_uvs: Vec::new(),
             crosshair: if in_studio || (self.model_placement.active && self.overlay == OverlayMode::None) {

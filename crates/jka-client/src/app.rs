@@ -9,6 +9,7 @@ mod chat_emoji_picker;
 mod chat_llm;
 mod chat_translation;
 mod scoreboard_cursor;
+mod model_downloads;
 mod spectator_broadcast;
 mod spectator_broadcast_map;
 mod spectator_broadcast_bars;
@@ -65,6 +66,7 @@ mod restrictions;
 mod positional_audio_debug;
 mod render_studio_demo;
 mod render_studio_dm26;
+pub(crate) use render_studio_dm26::camera_player_state;
 mod session;
 mod settings;
 mod siege;
@@ -1005,6 +1007,7 @@ pub struct App {
     muted_clients: std::collections::HashMap<i32, String>,
     /// +altattack on the scoreboard: free cursor, hover and player popup.
     scoreboard_cursor: scoreboard_cursor::ScoreboardCursor,
+    model_downloads: model_downloads::ModelDownloads,
     /// When the current session reached the game (wall clock, monotonic).
     session_joined: Option<(String, Instant)>,
     vgs_menu: crate::vgs::Menu,
@@ -1278,6 +1281,7 @@ pub struct App {
     puddle_sky_blend: (f32, f32),
     dof_focus_target: f32,
     config_path: PathBuf,
+    palette_library: crate::palette::library::Library,
     relighting_profiles: relighting_profiles::RelightingProfiles,
     config_dirty: bool,
     background_jobs: background_jobs::BackgroundJobs,

@@ -1,6 +1,7 @@
 //! Bake source bone/socket transforms and montage notify lifetimes without
 //! changing existing character poses or sound tracks.
 use super::*;
+use crate::effect_bake::ue_vec;
 use glam::{Mat3, Mat4, Quat, Vec3};
 use std::{collections::HashMap, io::Write};
 
@@ -13,19 +14,6 @@ fn reference(v: &Value) -> Option<String> {
         .rsplit(':')
         .next()?;
     Some(format!("{}.{}", path.rsplit_once('.')?.0, name))
-}
-fn vec(v: &Value, default: Vec3) -> Vec3 {
-    if v.is_null() {
-        default
-    } else if let Some(n) = v.as_f64() {
-        Vec3::splat(n as f32)
-    } else {
-        Vec3::new(
-            v["X"].as_f64().unwrap_or(default.x as f64) as f32,
-            v["Y"].as_f64().unwrap_or(default.y as f64) as f32,
-            v["Z"].as_f64().unwrap_or(default.z as f64) as f32,
-        )
-    }
 }
 fn rotation(v: &Value) -> Quat {
     let pitch = v["Pitch"].as_f64().unwrap_or(0.) as f32;
@@ -211,6 +199,33 @@ pub fn intervals(spans: &Value, start: f64, end: f64) -> Vec<[f32; 2]> {
     }
     out
 }
+fn load_skeleton_sockets(
+    export_dir: &Path,
+    export_lookup: &HashMap<String, String>,
+) -> Result<HashMap<String, Value>, String> {
+    let mut sockets = HashMap::<String, Value>::new();
+    if let Some((_, key)) = export_lookup.iter().find(|(asset, _)| {
+        asset.ends_with("fortnite_m_avg_player_skeleton.fortnite_m_avg_player_skeleton")
+    }) {
+        let objects: Value = serde_json::from_slice(&read(
+            &export_dir.join("Objects").join(format!("{key}.json")),
+            MAX_MEMBER_BYTES,
+        )?)
+        .map_err(|e| e.to_string())?;
+        for o in objects
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|o| o["Type"] == "SkeletalMeshSocket")
+        {
+            if let Some(name) = o["Properties"]["SocketName"].as_str() {
+                sockets.insert(name.to_lowercase(), o["Properties"].clone());
+            }
+        }
+    }
+    Ok(sockets)
+}
+
 pub fn run(
     source: &Path,
     metadata: &Path,
@@ -267,26 +282,7 @@ pub fn run(
         .collect::<HashMap<_, _>>();
     let export_dir = &context.export_dir;
     let export_lookup = &context.export_lookup;
-    let mut sockets = HashMap::<String, Value>::new();
-    if let Some((_, key)) = export_lookup.iter().find(|(asset, _)| {
-        asset.ends_with("fortnite_m_avg_player_skeleton.fortnite_m_avg_player_skeleton")
-    }) {
-        let objects: Value = serde_json::from_slice(&read(
-            &export_dir.join("Objects").join(format!("{key}.json")),
-            MAX_MEMBER_BYTES,
-        )?)
-        .map_err(|e| e.to_string())?;
-        for o in objects
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|o| o["Type"] == "SkeletalMeshSocket")
-        {
-            if let Some(name) = o["Properties"]["SocketName"].as_str() {
-                sockets.insert(name.to_lowercase(), o["Properties"].clone());
-            }
-        }
-    }
+    let sockets = load_skeleton_sockets(export_dir, export_lookup)?;
     let systems = crate::effect_bake::SystemCache::default();
     let used_materials = std::sync::Mutex::new(std::collections::BTreeSet::new());
     let mesh_materials = std::sync::Mutex::new(std::collections::BTreeSet::new());
@@ -588,19 +584,19 @@ pub fn run(
                         .get(&target)
                         .and_then(Value::as_str)
                         .is_some_and(|s| s.eq_ignore_ascii_case(&psa.bones[anchor].name));
-                    let offset = vec(&props["LocationOffset"], Vec3::ZERO);
+                    let offset = ue_vec(&props["LocationOffset"], Vec3::ZERO);
                     let offset = Vec3::new(offset.x, -offset.y, offset.z);
                     let socket_rotation = socket_def
                         .map(|s| rotation(&s["RelativeRotation"]))
                         .unwrap_or(Quat::IDENTITY);
                     let socket_location = socket_def
-                        .map(|s| vec(&s["RelativeLocation"], Vec3::ZERO))
+                        .map(|s| ue_vec(&s["RelativeLocation"], Vec3::ZERO))
                         .unwrap_or(Vec3::ZERO);
                     let socket_location =
                         Vec3::new(socket_location.x, -socket_location.y, socket_location.z);
                     let offset = socket_location + socket_rotation * offset;
                     let offset_rotation = socket_rotation * rotation(&props["RotationOffset"]);
-                    let sizing = vec(
+                    let sizing = ue_vec(
                         props
                             .get("Scale")
                             .or_else(|| props.get("Scale3D"))
@@ -819,7 +815,7 @@ mod tests {
     }
     #[test]
     fn scalar_scale_and_partial_vectors_keep_their_defaults() {
-        assert_eq!(vec(&json!(0.5), Vec3::ONE), Vec3::splat(0.5));
-        assert_eq!(vec(&json!({"X":2}), Vec3::ONE), Vec3::new(2., 1., 1.));
+        assert_eq!(ue_vec(&json!(0.5), Vec3::ONE), Vec3::splat(0.5));
+        assert_eq!(ue_vec(&json!({"X":2}), Vec3::ONE), Vec3::new(2., 1., 1.));
     }
 }

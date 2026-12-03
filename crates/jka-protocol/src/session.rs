@@ -13,7 +13,7 @@
 use std::{collections::VecDeque, net::SocketAddr};
 
 use crate::{
-    commands::{atoi, info_value, tokenize, BigConfigOutcome, BigConfigString},
+    commands::{atoi, info_pairs, info_value, tokenize, BigConfigOutcome, BigConfigString},
     netchan::{
         self, ClientMoves, ClientPacket, Netchan, UserCmd, MAX_PACKET_USERCMDS,
         MAX_RELIABLE_COMMANDS, MAX_STRING_CHARS,
@@ -1006,11 +1006,7 @@ pub fn set_info_value(info: &mut Vec<u8>, key: &[u8], value: &[u8]) -> bool {
         return false;
     }
     let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    let mut fields = info.split(|&b| b == b'\\');
-    if info.first() == Some(&b'\\') {
-        let _ = fields.next();
-    }
-    while let (Some(k), Some(v)) = (fields.next(), fields.next()) {
+    for (k, v) in info_pairs(info) {
         if !k.is_empty() && !k.eq_ignore_ascii_case(key) {
             pairs.push((k.to_vec(), v.to_vec()));
         }
@@ -1403,6 +1399,13 @@ mod tests {
         assert!(!set_info_value(&mut info, b"name", b"a;quit"));
         assert!(set_info_value(&mut info, b"name", b""));
         assert_eq!(info, br"\challenge\-3\QPORT\9");
+    }
+
+    #[test]
+    fn info_replacement_preserves_complete_nonmatching_pairs() {
+        let mut info = b"\\\\ignored\\empty\\\\Name\\old\\name\\old2\\legacy\\\xff\\dangling".to_vec();
+        assert!(set_info_value(&mut info, b"NAME", b"new"));
+        assert_eq!(info, b"\\NAME\\new\\empty\\\\legacy\\\xff");
     }
 
     #[test]

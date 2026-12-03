@@ -277,21 +277,7 @@ impl ModelSource for WorkerModelSource<'_> {
         let stages = layers
             .stages
             .iter()
-            .map(|&(stage, mode)| {
-                let (texture, _) = self.load_stage(&StageMaterial {
-                    image: stage.image.as_str(),
-                    animation: stage.animation.as_ref(),
-                    clamp: stage.clamp,
-                    alpha_mode: mode,
-                    authored_glow: stage.glow,
-                });
-                let mut resolved = resolved_stage(stage, mode, texture);
-                resolved.animation = resolve_stage_animation(stage.animation.as_ref(), |image| {
-                    self.load_stage(&StageMaterial { image, animation: None,
-                        clamp: stage.clamp, alpha_mode: mode, authored_glow: stage.glow }).0
-                });
-                resolved
-            })
+            .map(|&(stage, mode)| resolve_model_stage(stage, mode, |material| self.load_stage(material)))
             .collect::<Vec<_>>();
         if let Some(first) = stages.first() {
             texture = first.texture.clone();
@@ -347,6 +333,28 @@ impl WorkerModelSource<'_> {
             .clone();
         (texture, alpha_mode)
     }
+}
+
+/// Resolve authored base and animation frames in their original order; the
+/// loader retains its own cache, missing-image policy and ownership.
+fn resolve_model_stage(
+    stage: &jka_assets::shader::Stage,
+    mode: DynamicModelAlphaMode,
+    mut load: impl FnMut(&StageMaterial<'_>) -> (Option<Arc<TextureData>>, DynamicModelAlphaMode),
+) -> ResolvedStage {
+    let (texture, _) = load(&StageMaterial {
+        image: stage.image.as_str(),
+        animation: stage.animation.as_ref(),
+        clamp: stage.clamp,
+        alpha_mode: mode,
+        authored_glow: stage.glow,
+    });
+    let mut resolved = resolved_stage(stage, mode, texture);
+    resolved.animation = resolve_stage_animation(stage.animation.as_ref(), |image| {
+        load(&StageMaterial { image, animation: None,
+            clamp: stage.clamp, alpha_mode: mode, authored_glow: stage.glow }).0
+    });
+    resolved
 }
 
 /// Load every frame on the model-load path, never from the render thread.
@@ -1725,7 +1733,7 @@ impl PlayerPresenter {
         let mut shader_warnings = Vec::new();
         let (shaders, diagnostics) =
             materials::shader_library(&mut self.assets, &mut shader_warnings, self.pbr)?;
-        self.shaders = Arc::new(shaders);
+        self.shaders = jka_assets::downloaded::merge_shaders(&self.assets, &Arc::new(shaders));
         for warning in shader_warnings {
             rverbose!(1, "PLAYER MATERIAL REFRESH WARNING: {warning}");
         }
@@ -1997,6 +2005,30 @@ impl PlayerPresenter {
         }, jk2)
     }
 
+    /// Whether the player already has `model` without the download layer. JK2
+    /// sessions never use downloads, so every model counts as present there.
+    pub fn model_installed(&self, model: &str) -> bool {
+        self.assets.jk2_version().is_some()
+            || ["model.glm", "source_model.json"].iter()
+                .any(|file| self.assets.contains_installed(&format!("models/players/{model}/{file}")))
+    }
+
+    /// New packs entered the download layer: add their shaders and retry the
+    /// registrations that failed without them. Loaded models stay resident.
+    pub fn adopt_downloaded_models(&mut self) {
+        let shaders = jka_assets::downloaded::merge_shaders(&self.assets, &self.shaders);
+        if !Arc::ptr_eq(&shaders, &self.shaders) {
+            self.shaders = shaders;
+            self.load_shared = Arc::new(ModelLoadShared::new(
+                Arc::clone(&self.shaders),
+                self.shader_remaps.clone(),
+            ));
+        }
+        self.async_models.retry_failed();
+        self.async_static_models.retry_failed();
+        self.failed_models.clear();
+    }
+
     pub(in crate::cgame::player_presenter) fn resolve_surface_material(
         &mut self,
         shader_name: &str,
@@ -2028,21 +2060,7 @@ impl PlayerPresenter {
         let stages = layers
             .stages
             .iter()
-            .map(|&(stage, mode)| {
-                let (texture, _) = self.load_stage_texture(&StageMaterial {
-                    image: stage.image.as_str(),
-                    animation: stage.animation.as_ref(),
-                    clamp: stage.clamp,
-                    alpha_mode: mode,
-                    authored_glow: stage.glow,
-                });
-                let mut resolved = resolved_stage(stage, mode, texture);
-                resolved.animation = resolve_stage_animation(stage.animation.as_ref(), |image| {
-                    self.load_stage_texture(&StageMaterial { image, animation: None,
-                        clamp: stage.clamp, alpha_mode: mode, authored_glow: stage.glow }).0
-                });
-                resolved
-            })
+            .map(|&(stage, mode)| resolve_model_stage(stage, mode, |material| self.load_stage_texture(material)))
             .collect::<Vec<_>>();
         if let Some(first) = stages.first() {
             texture = first.texture.clone();

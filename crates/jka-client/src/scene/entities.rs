@@ -4,7 +4,7 @@ use crate::scene::{
     Q3MAP_POINT_SCALE,
 };
 use crate::scene::{
-    render_position, AssetSearchPath, BTreeMap, BlendMode, Bsp, CullMode, DrawBatch, DrawClass,
+    render_position, AssetSearchPath, BTreeMap, Bsp, DrawBatch,
     DynamicLight, DynamicLightFalloff, GpuVertex, MapBrushEntity, MapFxRunner, PipelineKey,
     TrainCorner, Vec3,
 };
@@ -273,21 +273,7 @@ pub(crate) fn append_authored_ocean_planes(
         b.tc_mods.clear();
         b.color = [1.0; 4];
         b.alpha_cutoff = 0.0;
-        b.pipeline = PipelineKey {
-            legacy_srgb_three_stage: false,
-        additive_fusion_count: 0,
-            auto_sprite: false,
-            auto_sprite2: false,
-            deform_move: false,
-            sky_outer: false,
-            class: DrawClass::Transparent,
-            blend: BlendMode::Opaque,
-            cull: CullMode::None,
-            offset: false,
-            depth_write: true,
-            depth_equal: false,
-        depth_test_disabled: false,
-        };
+        b.pipeline = PipelineKey::authored_ocean();
         b.pvs_signature = Vec::new().into();
         b.area_signature = [0; 4];
         b.planar_reflection = false;

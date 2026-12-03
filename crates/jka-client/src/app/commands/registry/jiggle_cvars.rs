@@ -43,39 +43,10 @@ app_cvars! {
                     name: &str,
                     value: &str,
                 ) -> Result<(), String> {
-                    let lower = "r_jigglebreaststrength".to_owned();
-                    {
-                        let amount = value
-                            .trim()
-                            .parse::<f32>()
-                            .map_err(|_| format!("{name}: expected a finite number"))?;
-                        if !amount.is_finite() {
-                            return Err(format!("{name}: expected a finite number"));
-                        }
-                        match lower.as_str() {
-                            "r_jigglestrength" => self.video.jiggle_strength = amount.clamp(0.0, 2.0),
-                            "r_jigglebreaststrength" => {
-                                self.video.jiggle_breast_strength = amount.clamp(0.0, 2.0)
-                            }
-                            "r_jiggleglutestrength" => {
-                                self.video.jiggle_glute_strength = amount.clamp(0.0, 2.0)
-                            }
-                            "r_jigglestiffness" => self.video.jiggle_stiffness = amount.clamp(0.0, 3.0),
-                            "r_jiggledamping" => self.video.jiggle_damping = amount.clamp(0.0, 3.0),
-                            "r_jiggleglutelift" => self.video.jiggle_glute_lift = amount.clamp(-0.4, 0.6),
-                            "r_jigglejpstiffness" => {
-                                self.video.jiggle_jp_stiffness = amount.clamp(0.0, 1.0)
-                            }
-                            "r_jigglejpdrag" => self.video.jiggle_jp_drag = amount.clamp(0.0, 1.0),
-                            "r_jigglejpairdrag" => self.video.jiggle_jp_air_drag = amount.clamp(0.0, 1.0),
-                            "r_jigglejpstretch" => self.video.jiggle_jp_stretch = amount.clamp(0.0, 1.0),
-                            "r_jigglejpsoften" => self.video.jiggle_jp_soften = amount.clamp(0.0, 1.0),
-                            "r_jigglejpgravity" => self.video.jiggle_jp_gravity = amount.clamp(0.0, 2.0),
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let amount = Self::parse_cvar_finite(name, value)?;
+                    self.video.jiggle_breast_strength = amount.clamp(0.0, 2.0);
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -115,39 +86,10 @@ app_cvars! {
                     format!("{:.3}", self.video.jiggle_damping)
                 }
                 fn cvar_set_r_jiggledamping(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_jiggledamping".to_owned();
-                    {
-                        let amount = value
-                            .trim()
-                            .parse::<f32>()
-                            .map_err(|_| format!("{name}: expected a finite number"))?;
-                        if !amount.is_finite() {
-                            return Err(format!("{name}: expected a finite number"));
-                        }
-                        match lower.as_str() {
-                            "r_jigglestrength" => self.video.jiggle_strength = amount.clamp(0.0, 2.0),
-                            "r_jigglebreaststrength" => {
-                                self.video.jiggle_breast_strength = amount.clamp(0.0, 2.0)
-                            }
-                            "r_jiggleglutestrength" => {
-                                self.video.jiggle_glute_strength = amount.clamp(0.0, 2.0)
-                            }
-                            "r_jigglestiffness" => self.video.jiggle_stiffness = amount.clamp(0.0, 3.0),
-                            "r_jiggledamping" => self.video.jiggle_damping = amount.clamp(0.0, 3.0),
-                            "r_jiggleglutelift" => self.video.jiggle_glute_lift = amount.clamp(-0.4, 0.6),
-                            "r_jigglejpstiffness" => {
-                                self.video.jiggle_jp_stiffness = amount.clamp(0.0, 1.0)
-                            }
-                            "r_jigglejpdrag" => self.video.jiggle_jp_drag = amount.clamp(0.0, 1.0),
-                            "r_jigglejpairdrag" => self.video.jiggle_jp_air_drag = amount.clamp(0.0, 1.0),
-                            "r_jigglejpstretch" => self.video.jiggle_jp_stretch = amount.clamp(0.0, 1.0),
-                            "r_jigglejpsoften" => self.video.jiggle_jp_soften = amount.clamp(0.0, 1.0),
-                            "r_jigglejpgravity" => self.video.jiggle_jp_gravity = amount.clamp(0.0, 2.0),
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let amount = Self::parse_cvar_finite(name, value)?;
+                    self.video.jiggle_damping = amount.clamp(0.0, 3.0);
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -248,39 +190,10 @@ app_cvars! {
                     format!("{:.3}", self.video.jiggle_glute_lift)
                 }
                 fn cvar_set_r_jiggleglutelift(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_jiggleglutelift".to_owned();
-                    {
-                        let amount = value
-                            .trim()
-                            .parse::<f32>()
-                            .map_err(|_| format!("{name}: expected a finite number"))?;
-                        if !amount.is_finite() {
-                            return Err(format!("{name}: expected a finite number"));
-                        }
-                        match lower.as_str() {
-                            "r_jigglestrength" => self.video.jiggle_strength = amount.clamp(0.0, 2.0),
-                            "r_jigglebreaststrength" => {
-                                self.video.jiggle_breast_strength = amount.clamp(0.0, 2.0)
-                            }
-                            "r_jiggleglutestrength" => {
-                                self.video.jiggle_glute_strength = amount.clamp(0.0, 2.0)
-                            }
-                            "r_jigglestiffness" => self.video.jiggle_stiffness = amount.clamp(0.0, 3.0),
-                            "r_jiggledamping" => self.video.jiggle_damping = amount.clamp(0.0, 3.0),
-                            "r_jiggleglutelift" => self.video.jiggle_glute_lift = amount.clamp(-0.4, 0.6),
-                            "r_jigglejpstiffness" => {
-                                self.video.jiggle_jp_stiffness = amount.clamp(0.0, 1.0)
-                            }
-                            "r_jigglejpdrag" => self.video.jiggle_jp_drag = amount.clamp(0.0, 1.0),
-                            "r_jigglejpairdrag" => self.video.jiggle_jp_air_drag = amount.clamp(0.0, 1.0),
-                            "r_jigglejpstretch" => self.video.jiggle_jp_stretch = amount.clamp(0.0, 1.0),
-                            "r_jigglejpsoften" => self.video.jiggle_jp_soften = amount.clamp(0.0, 1.0),
-                            "r_jigglejpgravity" => self.video.jiggle_jp_gravity = amount.clamp(0.0, 2.0),
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let amount = Self::parse_cvar_finite(name, value)?;
+                    self.video.jiggle_glute_lift = amount.clamp(-0.4, 0.6);
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -328,39 +241,10 @@ app_cvars! {
                     name: &str,
                     value: &str,
                 ) -> Result<(), String> {
-                    let lower = "r_jiggleglutestrength".to_owned();
-                    {
-                        let amount = value
-                            .trim()
-                            .parse::<f32>()
-                            .map_err(|_| format!("{name}: expected a finite number"))?;
-                        if !amount.is_finite() {
-                            return Err(format!("{name}: expected a finite number"));
-                        }
-                        match lower.as_str() {
-                            "r_jigglestrength" => self.video.jiggle_strength = amount.clamp(0.0, 2.0),
-                            "r_jigglebreaststrength" => {
-                                self.video.jiggle_breast_strength = amount.clamp(0.0, 2.0)
-                            }
-                            "r_jiggleglutestrength" => {
-                                self.video.jiggle_glute_strength = amount.clamp(0.0, 2.0)
-                            }
-                            "r_jigglestiffness" => self.video.jiggle_stiffness = amount.clamp(0.0, 3.0),
-                            "r_jiggledamping" => self.video.jiggle_damping = amount.clamp(0.0, 3.0),
-                            "r_jiggleglutelift" => self.video.jiggle_glute_lift = amount.clamp(-0.4, 0.6),
-                            "r_jigglejpstiffness" => {
-                                self.video.jiggle_jp_stiffness = amount.clamp(0.0, 1.0)
-                            }
-                            "r_jigglejpdrag" => self.video.jiggle_jp_drag = amount.clamp(0.0, 1.0),
-                            "r_jigglejpairdrag" => self.video.jiggle_jp_air_drag = amount.clamp(0.0, 1.0),
-                            "r_jigglejpstretch" => self.video.jiggle_jp_stretch = amount.clamp(0.0, 1.0),
-                            "r_jigglejpsoften" => self.video.jiggle_jp_soften = amount.clamp(0.0, 1.0),
-                            "r_jigglejpgravity" => self.video.jiggle_jp_gravity = amount.clamp(0.0, 2.0),
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let amount = Self::parse_cvar_finite(name, value)?;
+                    self.video.jiggle_glute_strength = amount.clamp(0.0, 2.0);
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -404,39 +288,10 @@ app_cvars! {
                     format!("{:.3}", self.video.jiggle_jp_air_drag)
                 }
                 fn cvar_set_r_jigglejpairdrag(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_jigglejpairdrag".to_owned();
-                    {
-                        let amount = value
-                            .trim()
-                            .parse::<f32>()
-                            .map_err(|_| format!("{name}: expected a finite number"))?;
-                        if !amount.is_finite() {
-                            return Err(format!("{name}: expected a finite number"));
-                        }
-                        match lower.as_str() {
-                            "r_jigglestrength" => self.video.jiggle_strength = amount.clamp(0.0, 2.0),
-                            "r_jigglebreaststrength" => {
-                                self.video.jiggle_breast_strength = amount.clamp(0.0, 2.0)
-                            }
-                            "r_jiggleglutestrength" => {
-                                self.video.jiggle_glute_strength = amount.clamp(0.0, 2.0)
-                            }
-                            "r_jigglestiffness" => self.video.jiggle_stiffness = amount.clamp(0.0, 3.0),
-                            "r_jiggledamping" => self.video.jiggle_damping = amount.clamp(0.0, 3.0),
-                            "r_jiggleglutelift" => self.video.jiggle_glute_lift = amount.clamp(-0.4, 0.6),
-                            "r_jigglejpstiffness" => {
-                                self.video.jiggle_jp_stiffness = amount.clamp(0.0, 1.0)
-                            }
-                            "r_jigglejpdrag" => self.video.jiggle_jp_drag = amount.clamp(0.0, 1.0),
-                            "r_jigglejpairdrag" => self.video.jiggle_jp_air_drag = amount.clamp(0.0, 1.0),
-                            "r_jigglejpstretch" => self.video.jiggle_jp_stretch = amount.clamp(0.0, 1.0),
-                            "r_jigglejpsoften" => self.video.jiggle_jp_soften = amount.clamp(0.0, 1.0),
-                            "r_jigglejpgravity" => self.video.jiggle_jp_gravity = amount.clamp(0.0, 2.0),
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let amount = Self::parse_cvar_finite(name, value)?;
+                    self.video.jiggle_jp_air_drag = amount.clamp(0.0, 1.0);
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -476,39 +331,10 @@ app_cvars! {
                     format!("{:.3}", self.video.jiggle_jp_drag)
                 }
                 fn cvar_set_r_jigglejpdrag(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_jigglejpdrag".to_owned();
-                    {
-                        let amount = value
-                            .trim()
-                            .parse::<f32>()
-                            .map_err(|_| format!("{name}: expected a finite number"))?;
-                        if !amount.is_finite() {
-                            return Err(format!("{name}: expected a finite number"));
-                        }
-                        match lower.as_str() {
-                            "r_jigglestrength" => self.video.jiggle_strength = amount.clamp(0.0, 2.0),
-                            "r_jigglebreaststrength" => {
-                                self.video.jiggle_breast_strength = amount.clamp(0.0, 2.0)
-                            }
-                            "r_jiggleglutestrength" => {
-                                self.video.jiggle_glute_strength = amount.clamp(0.0, 2.0)
-                            }
-                            "r_jigglestiffness" => self.video.jiggle_stiffness = amount.clamp(0.0, 3.0),
-                            "r_jiggledamping" => self.video.jiggle_damping = amount.clamp(0.0, 3.0),
-                            "r_jiggleglutelift" => self.video.jiggle_glute_lift = amount.clamp(-0.4, 0.6),
-                            "r_jigglejpstiffness" => {
-                                self.video.jiggle_jp_stiffness = amount.clamp(0.0, 1.0)
-                            }
-                            "r_jigglejpdrag" => self.video.jiggle_jp_drag = amount.clamp(0.0, 1.0),
-                            "r_jigglejpairdrag" => self.video.jiggle_jp_air_drag = amount.clamp(0.0, 1.0),
-                            "r_jigglejpstretch" => self.video.jiggle_jp_stretch = amount.clamp(0.0, 1.0),
-                            "r_jigglejpsoften" => self.video.jiggle_jp_soften = amount.clamp(0.0, 1.0),
-                            "r_jigglejpgravity" => self.video.jiggle_jp_gravity = amount.clamp(0.0, 2.0),
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let amount = Self::parse_cvar_finite(name, value)?;
+                    self.video.jiggle_jp_drag = amount.clamp(0.0, 1.0);
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -535,39 +361,10 @@ app_cvars! {
                     format!("{:.3}", self.video.jiggle_jp_gravity)
                 }
                 fn cvar_set_r_jigglejpgravity(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_jigglejpgravity".to_owned();
-                    {
-                        let amount = value
-                            .trim()
-                            .parse::<f32>()
-                            .map_err(|_| format!("{name}: expected a finite number"))?;
-                        if !amount.is_finite() {
-                            return Err(format!("{name}: expected a finite number"));
-                        }
-                        match lower.as_str() {
-                            "r_jigglestrength" => self.video.jiggle_strength = amount.clamp(0.0, 2.0),
-                            "r_jigglebreaststrength" => {
-                                self.video.jiggle_breast_strength = amount.clamp(0.0, 2.0)
-                            }
-                            "r_jiggleglutestrength" => {
-                                self.video.jiggle_glute_strength = amount.clamp(0.0, 2.0)
-                            }
-                            "r_jigglestiffness" => self.video.jiggle_stiffness = amount.clamp(0.0, 3.0),
-                            "r_jiggledamping" => self.video.jiggle_damping = amount.clamp(0.0, 3.0),
-                            "r_jiggleglutelift" => self.video.jiggle_glute_lift = amount.clamp(-0.4, 0.6),
-                            "r_jigglejpstiffness" => {
-                                self.video.jiggle_jp_stiffness = amount.clamp(0.0, 1.0)
-                            }
-                            "r_jigglejpdrag" => self.video.jiggle_jp_drag = amount.clamp(0.0, 1.0),
-                            "r_jigglejpairdrag" => self.video.jiggle_jp_air_drag = amount.clamp(0.0, 1.0),
-                            "r_jigglejpstretch" => self.video.jiggle_jp_stretch = amount.clamp(0.0, 1.0),
-                            "r_jigglejpsoften" => self.video.jiggle_jp_soften = amount.clamp(0.0, 1.0),
-                            "r_jigglejpgravity" => self.video.jiggle_jp_gravity = amount.clamp(0.0, 2.0),
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let amount = Self::parse_cvar_finite(name, value)?;
+                    self.video.jiggle_jp_gravity = amount.clamp(0.0, 2.0);
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -607,39 +404,10 @@ app_cvars! {
                     format!("{:.3}", self.video.jiggle_jp_soften)
                 }
                 fn cvar_set_r_jigglejpsoften(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_jigglejpsoften".to_owned();
-                    {
-                        let amount = value
-                            .trim()
-                            .parse::<f32>()
-                            .map_err(|_| format!("{name}: expected a finite number"))?;
-                        if !amount.is_finite() {
-                            return Err(format!("{name}: expected a finite number"));
-                        }
-                        match lower.as_str() {
-                            "r_jigglestrength" => self.video.jiggle_strength = amount.clamp(0.0, 2.0),
-                            "r_jigglebreaststrength" => {
-                                self.video.jiggle_breast_strength = amount.clamp(0.0, 2.0)
-                            }
-                            "r_jiggleglutestrength" => {
-                                self.video.jiggle_glute_strength = amount.clamp(0.0, 2.0)
-                            }
-                            "r_jigglestiffness" => self.video.jiggle_stiffness = amount.clamp(0.0, 3.0),
-                            "r_jiggledamping" => self.video.jiggle_damping = amount.clamp(0.0, 3.0),
-                            "r_jiggleglutelift" => self.video.jiggle_glute_lift = amount.clamp(-0.4, 0.6),
-                            "r_jigglejpstiffness" => {
-                                self.video.jiggle_jp_stiffness = amount.clamp(0.0, 1.0)
-                            }
-                            "r_jigglejpdrag" => self.video.jiggle_jp_drag = amount.clamp(0.0, 1.0),
-                            "r_jigglejpairdrag" => self.video.jiggle_jp_air_drag = amount.clamp(0.0, 1.0),
-                            "r_jigglejpstretch" => self.video.jiggle_jp_stretch = amount.clamp(0.0, 1.0),
-                            "r_jigglejpsoften" => self.video.jiggle_jp_soften = amount.clamp(0.0, 1.0),
-                            "r_jigglejpgravity" => self.video.jiggle_jp_gravity = amount.clamp(0.0, 2.0),
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let amount = Self::parse_cvar_finite(name, value)?;
+                    self.video.jiggle_jp_soften = amount.clamp(0.0, 1.0);
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -683,39 +451,10 @@ app_cvars! {
                     format!("{:.3}", self.video.jiggle_jp_stiffness)
                 }
                 fn cvar_set_r_jigglejpstiffness(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_jigglejpstiffness".to_owned();
-                    {
-                        let amount = value
-                            .trim()
-                            .parse::<f32>()
-                            .map_err(|_| format!("{name}: expected a finite number"))?;
-                        if !amount.is_finite() {
-                            return Err(format!("{name}: expected a finite number"));
-                        }
-                        match lower.as_str() {
-                            "r_jigglestrength" => self.video.jiggle_strength = amount.clamp(0.0, 2.0),
-                            "r_jigglebreaststrength" => {
-                                self.video.jiggle_breast_strength = amount.clamp(0.0, 2.0)
-                            }
-                            "r_jiggleglutestrength" => {
-                                self.video.jiggle_glute_strength = amount.clamp(0.0, 2.0)
-                            }
-                            "r_jigglestiffness" => self.video.jiggle_stiffness = amount.clamp(0.0, 3.0),
-                            "r_jiggledamping" => self.video.jiggle_damping = amount.clamp(0.0, 3.0),
-                            "r_jiggleglutelift" => self.video.jiggle_glute_lift = amount.clamp(-0.4, 0.6),
-                            "r_jigglejpstiffness" => {
-                                self.video.jiggle_jp_stiffness = amount.clamp(0.0, 1.0)
-                            }
-                            "r_jigglejpdrag" => self.video.jiggle_jp_drag = amount.clamp(0.0, 1.0),
-                            "r_jigglejpairdrag" => self.video.jiggle_jp_air_drag = amount.clamp(0.0, 1.0),
-                            "r_jigglejpstretch" => self.video.jiggle_jp_stretch = amount.clamp(0.0, 1.0),
-                            "r_jigglejpsoften" => self.video.jiggle_jp_soften = amount.clamp(0.0, 1.0),
-                            "r_jigglejpgravity" => self.video.jiggle_jp_gravity = amount.clamp(0.0, 2.0),
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let amount = Self::parse_cvar_finite(name, value)?;
+                    self.video.jiggle_jp_stiffness = amount.clamp(0.0, 1.0);
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -742,39 +481,10 @@ app_cvars! {
                     format!("{:.3}", self.video.jiggle_jp_stretch)
                 }
                 fn cvar_set_r_jigglejpstretch(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_jigglejpstretch".to_owned();
-                    {
-                        let amount = value
-                            .trim()
-                            .parse::<f32>()
-                            .map_err(|_| format!("{name}: expected a finite number"))?;
-                        if !amount.is_finite() {
-                            return Err(format!("{name}: expected a finite number"));
-                        }
-                        match lower.as_str() {
-                            "r_jigglestrength" => self.video.jiggle_strength = amount.clamp(0.0, 2.0),
-                            "r_jigglebreaststrength" => {
-                                self.video.jiggle_breast_strength = amount.clamp(0.0, 2.0)
-                            }
-                            "r_jiggleglutestrength" => {
-                                self.video.jiggle_glute_strength = amount.clamp(0.0, 2.0)
-                            }
-                            "r_jigglestiffness" => self.video.jiggle_stiffness = amount.clamp(0.0, 3.0),
-                            "r_jiggledamping" => self.video.jiggle_damping = amount.clamp(0.0, 3.0),
-                            "r_jiggleglutelift" => self.video.jiggle_glute_lift = amount.clamp(-0.4, 0.6),
-                            "r_jigglejpstiffness" => {
-                                self.video.jiggle_jp_stiffness = amount.clamp(0.0, 1.0)
-                            }
-                            "r_jigglejpdrag" => self.video.jiggle_jp_drag = amount.clamp(0.0, 1.0),
-                            "r_jigglejpairdrag" => self.video.jiggle_jp_air_drag = amount.clamp(0.0, 1.0),
-                            "r_jigglejpstretch" => self.video.jiggle_jp_stretch = amount.clamp(0.0, 1.0),
-                            "r_jigglejpsoften" => self.video.jiggle_jp_soften = amount.clamp(0.0, 1.0),
-                            "r_jigglejpgravity" => self.video.jiggle_jp_gravity = amount.clamp(0.0, 2.0),
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let amount = Self::parse_cvar_finite(name, value)?;
+                    self.video.jiggle_jp_stretch = amount.clamp(0.0, 1.0);
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -951,39 +661,10 @@ app_cvars! {
                     format!("{:.3}", self.video.jiggle_stiffness)
                 }
                 fn cvar_set_r_jigglestiffness(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_jigglestiffness".to_owned();
-                    {
-                        let amount = value
-                            .trim()
-                            .parse::<f32>()
-                            .map_err(|_| format!("{name}: expected a finite number"))?;
-                        if !amount.is_finite() {
-                            return Err(format!("{name}: expected a finite number"));
-                        }
-                        match lower.as_str() {
-                            "r_jigglestrength" => self.video.jiggle_strength = amount.clamp(0.0, 2.0),
-                            "r_jigglebreaststrength" => {
-                                self.video.jiggle_breast_strength = amount.clamp(0.0, 2.0)
-                            }
-                            "r_jiggleglutestrength" => {
-                                self.video.jiggle_glute_strength = amount.clamp(0.0, 2.0)
-                            }
-                            "r_jigglestiffness" => self.video.jiggle_stiffness = amount.clamp(0.0, 3.0),
-                            "r_jiggledamping" => self.video.jiggle_damping = amount.clamp(0.0, 3.0),
-                            "r_jiggleglutelift" => self.video.jiggle_glute_lift = amount.clamp(-0.4, 0.6),
-                            "r_jigglejpstiffness" => {
-                                self.video.jiggle_jp_stiffness = amount.clamp(0.0, 1.0)
-                            }
-                            "r_jigglejpdrag" => self.video.jiggle_jp_drag = amount.clamp(0.0, 1.0),
-                            "r_jigglejpairdrag" => self.video.jiggle_jp_air_drag = amount.clamp(0.0, 1.0),
-                            "r_jigglejpstretch" => self.video.jiggle_jp_stretch = amount.clamp(0.0, 1.0),
-                            "r_jigglejpsoften" => self.video.jiggle_jp_soften = amount.clamp(0.0, 1.0),
-                            "r_jigglejpgravity" => self.video.jiggle_jp_gravity = amount.clamp(0.0, 2.0),
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let amount = Self::parse_cvar_finite(name, value)?;
+                    self.video.jiggle_stiffness = amount.clamp(0.0, 3.0);
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }
@@ -1023,39 +704,10 @@ app_cvars! {
                     format!("{:.3}", self.video.jiggle_strength)
                 }
                 fn cvar_set_r_jigglestrength(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let lower = "r_jigglestrength".to_owned();
-                    {
-                        let amount = value
-                            .trim()
-                            .parse::<f32>()
-                            .map_err(|_| format!("{name}: expected a finite number"))?;
-                        if !amount.is_finite() {
-                            return Err(format!("{name}: expected a finite number"));
-                        }
-                        match lower.as_str() {
-                            "r_jigglestrength" => self.video.jiggle_strength = amount.clamp(0.0, 2.0),
-                            "r_jigglebreaststrength" => {
-                                self.video.jiggle_breast_strength = amount.clamp(0.0, 2.0)
-                            }
-                            "r_jiggleglutestrength" => {
-                                self.video.jiggle_glute_strength = amount.clamp(0.0, 2.0)
-                            }
-                            "r_jigglestiffness" => self.video.jiggle_stiffness = amount.clamp(0.0, 3.0),
-                            "r_jiggledamping" => self.video.jiggle_damping = amount.clamp(0.0, 3.0),
-                            "r_jiggleglutelift" => self.video.jiggle_glute_lift = amount.clamp(-0.4, 0.6),
-                            "r_jigglejpstiffness" => {
-                                self.video.jiggle_jp_stiffness = amount.clamp(0.0, 1.0)
-                            }
-                            "r_jigglejpdrag" => self.video.jiggle_jp_drag = amount.clamp(0.0, 1.0),
-                            "r_jigglejpairdrag" => self.video.jiggle_jp_air_drag = amount.clamp(0.0, 1.0),
-                            "r_jigglejpstretch" => self.video.jiggle_jp_stretch = amount.clamp(0.0, 1.0),
-                            "r_jigglejpsoften" => self.video.jiggle_jp_soften = amount.clamp(0.0, 1.0),
-                            "r_jigglejpgravity" => self.video.jiggle_jp_gravity = amount.clamp(0.0, 2.0),
-                            _ => unreachable!(),
-                        }
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
+                    let amount = Self::parse_cvar_finite(name, value)?;
+                    self.video.jiggle_strength = amount.clamp(0.0, 2.0);
+                    self.mark_config_dirty();
+                    self.publish_ui();
                     Ok(())
                 }
             }

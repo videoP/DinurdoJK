@@ -448,6 +448,31 @@ impl<'a> FrameMaterials<'a> {
     }
 }
 
+/// Resolve ordinary FX draws, preserving the special blade and lit-mesh paths.
+#[inline]
+fn resolve_draw_material<'a>(draw: &'a FxDraw, view: &FxView,
+    material_cache: &mut FrameMaterials<'a>, materials: &mut dyn FnMut(&str) -> Vec<FxMaterial>,
+    shitter_blades: &mut Batch, lit_surfaces: &mut Vec<DynamicModelSurface>,
+) -> Option<usize> {
+    if append_shitter_blade(draw, view, shitter_blades) { return None; }
+    let shader = match draw {
+        FxDraw::Sprite { shader, .. }
+        | FxDraw::SaberGlow { shader, .. }
+        | FxDraw::OrientedQuad { shader, .. }
+        | FxDraw::Lightning { shader, .. }
+        | FxDraw::Quad { shader, .. }
+        | FxDraw::Mesh { shader, .. }
+        | FxDraw::Cylinder { shader, .. }
+        | FxDraw::Billboard { shader, .. } => shader.as_ref(),
+        FxDraw::Line { shader, .. } | FxDraw::Rope { shader, .. } => shader.as_ref(),
+        FxDraw::LitMesh { .. } | FxDraw::BakedLitMesh { .. } => {
+            lit_surfaces.extend(lit_mesh_surface(draw));
+            return None;
+        }
+    };
+    Some(material_cache.resolve(shader, materials))
+}
+
 /// Build per-shader/per-stage FX surfaces for this view. `materials` resolves
 /// every renderable stage of a shader. This matters for stock JKA effects such
 /// as `gfx/effects/sabers/saberBlur`, whose glow and hot core are two additive
@@ -477,23 +502,8 @@ fn tessellate_impl<const FILTER: bool, D: FxDrawSource + ?Sized>(
     let mut shitter_blades = Batch::default();
     for (draw_index, draw) in draws.iter().enumerate() {
         if FILTER && visible.get(draw_index) == Some(&false) { continue; }
-        if append_shitter_blade(draw, view, &mut shitter_blades) { continue; }
-        let shader = match draw {
-            FxDraw::Sprite { shader, .. }
-            | FxDraw::SaberGlow { shader, .. }
-            | FxDraw::OrientedQuad { shader, .. }
-            | FxDraw::Lightning { shader, .. }
-            | FxDraw::Quad { shader, .. }
-            | FxDraw::Mesh { shader, .. }
-            | FxDraw::Cylinder { shader, .. }
-            | FxDraw::Billboard { shader, .. } => shader.as_ref(),
-            FxDraw::Line { shader, .. } | FxDraw::Rope { shader, .. } => shader.as_ref(),
-            FxDraw::LitMesh { .. } | FxDraw::BakedLitMesh { .. } => {
-                lit_surfaces.extend(lit_mesh_surface(draw));
-                continue;
-            }
-        };
-        let shader_index = material_cache.resolve(shader, materials);
+        let Some(shader_index) = resolve_draw_material(draw, view, &mut material_cache,
+            materials, &mut shitter_blades, &mut lit_surfaces) else { continue; };
         let stages = &material_cache.stages[shader_index];
         for (stage_index, mat) in stages.iter().enumerate() {
             let entry = batches
@@ -572,23 +582,8 @@ fn tessellate_workers_impl<const FILTER: bool, D: FxDrawSource + ?Sized>(
 
     for (draw_index, draw) in draws.iter().enumerate() {
         if FILTER && visible.get(draw_index) == Some(&false) { continue; }
-        if append_shitter_blade(draw, view, &mut shitter_blades) { continue; }
-        let shader = match draw {
-            FxDraw::Sprite { shader, .. }
-            | FxDraw::SaberGlow { shader, .. }
-            | FxDraw::OrientedQuad { shader, .. }
-            | FxDraw::Lightning { shader, .. }
-            | FxDraw::Quad { shader, .. }
-            | FxDraw::Mesh { shader, .. }
-            | FxDraw::Cylinder { shader, .. }
-            | FxDraw::Billboard { shader, .. } => shader.as_ref(),
-            FxDraw::Line { shader, .. } | FxDraw::Rope { shader, .. } => shader.as_ref(),
-            FxDraw::LitMesh { .. } | FxDraw::BakedLitMesh { .. } => {
-                lit_surfaces.extend(lit_mesh_surface(draw));
-                continue;
-            }
-        };
-        let shader_index = material_cache.resolve(shader, materials);
+        let Some(shader_index) = resolve_draw_material(draw, view, &mut material_cache,
+            materials, &mut shitter_blades, &mut lit_surfaces) else { continue; };
         let stages = &material_cache.stages[shader_index];
         for (stage_index, mat) in stages.iter().enumerate() {
             groups
@@ -723,23 +718,8 @@ fn tessellate_gpu_particles_impl<const FILTER: bool, D: FxDrawSource + ?Sized>(
 
     for (draw_index, draw) in draws.iter().enumerate() {
         if FILTER && visible.get(draw_index) == Some(&false) { continue; }
-        if append_shitter_blade(draw, view, &mut shitter_blades) { continue; }
-        let shader = match draw {
-            FxDraw::Sprite { shader, .. }
-            | FxDraw::SaberGlow { shader, .. }
-            | FxDraw::OrientedQuad { shader, .. }
-            | FxDraw::Lightning { shader, .. }
-            | FxDraw::Quad { shader, .. }
-            | FxDraw::Mesh { shader, .. }
-            | FxDraw::Cylinder { shader, .. }
-            | FxDraw::Billboard { shader, .. } => shader.as_ref(),
-            FxDraw::Line { shader, .. } | FxDraw::Rope { shader, .. } => shader.as_ref(),
-            FxDraw::LitMesh { .. } | FxDraw::BakedLitMesh { .. } => {
-                lit_surfaces.extend(lit_mesh_surface(draw));
-                continue;
-            }
-        };
-        let shader_index = material_cache.resolve(shader, materials);
+        let Some(shader_index) = resolve_draw_material(draw, view, &mut material_cache,
+            materials, &mut shitter_blades, &mut lit_surfaces) else { continue; };
         let stages = &material_cache.stages[shader_index];
 
         for (stage_index, mat) in stages.iter().enumerate() {

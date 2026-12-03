@@ -167,6 +167,19 @@ pub(in crate::app) fn normalize_anti_aliasing(video: &mut VideoSettings) -> bool
 }
 
 impl App {
+    fn report_video_applied(&mut self, applied: AppliedVideoMode) {
+        self.console_status = format!(
+            "VIDEO APPLIED: {}X{} {} / {}",
+            applied.resolution[0],
+            applied.resolution[1],
+            applied.fullscreen.label(),
+            applied.renderer_backend.label()
+        );
+        self.push_console_line(format!("^2{}", self.console_status));
+        self.mark_config_dirty();
+        self.flush_config();
+    }
+
     /// The desktop pixel dimensions must be captured *before* switching the
     /// monitor to an exclusive video mode. monitor.size() may otherwise report
     /// the lower exclusive mode rather than the user's actual desktop setting.
@@ -1366,16 +1379,7 @@ impl App {
             self.set_capture(false);
             self.begin_pending_video_confirmation();
         } else {
-            self.console_status = format!(
-                "VIDEO APPLIED: {}X{} {} / {}",
-                applied.resolution[0],
-                applied.resolution[1],
-                applied.fullscreen.label(),
-                applied.renderer_backend.label()
-            );
-            self.push_console_line(format!("^2{}", self.console_status));
-            self.mark_config_dirty();
-            self.flush_config();
+            self.report_video_applied(applied);
         }
         self.normalize_video_selection();
         self.egui_repaint_requested = true;
@@ -1587,16 +1591,7 @@ impl App {
                     );
                     self.push_console_line(format!("^5{}", self.console_status));
                 } else {
-                    self.console_status = format!(
-                        "VIDEO APPLIED: {}X{} {} / {}",
-                        applied.resolution[0],
-                        applied.resolution[1],
-                        applied.fullscreen.label(),
-                        applied.renderer_backend.label()
-                    );
-                    self.push_console_line(format!("^2{}", self.console_status));
-                    self.mark_config_dirty();
-                    self.flush_config();
+                    self.report_video_applied(applied);
                 }
                 self.normalize_video_selection();
                 self.publish_ui();

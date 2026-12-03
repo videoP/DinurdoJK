@@ -40,13 +40,6 @@ fn capture_wet(uv:vec2<f32>)->f32 {
     let bed=textureSampleLevel(terrain,clamp_sampler,uv,0.0);
     return mix(1.0,select(1.0,smoothstep(0.0,100.0,-bed.x),bed.w>0.5),share);
 }
-// Share the FFT displacements needed by the central-difference Jacobian
-// across each 8x8 output tile. The 1-cell halo preserves both +/- samples.
-// Original: five displacement() evaluations per output texel.
-// Tiled: 100 displacement() evaluations per 64 output texels, at the same
-// spacing and with the same central-difference / spilling equations.
-// Workgroup f32 values avoid intermediate f16 texture quantization.
-var<workgroup> crest_stencil: array<vec3<f32>, 100>;
 @compute @workgroup_size(8,8)
 fn crest(
     @builtin(global_invocation_id) id:vec3<u32>,
@@ -56,27 +49,13 @@ fn crest(
     let dims=textureDimensions(output_crest);
     let h=capture.domain.z/f32(max(dims.x,dims.y));
     if capture.config.x > 0.5 {
-        // All 64 lanes participate, including at a partial boundary tile.
-        // This is required before the workgroup barrier below.
-        for (var n=lane; n<100u; n+=64u) {
-            let local=vec2<i32>(i32(n%10u)-1,i32(n/10u)-1);
-            let sample_pixel=vec2<i32>(tile.xy*8u)+local;
-            let uv=(vec2<f32>(sample_pixel)+0.5)/vec2<f32>(dims)-0.5;
-            let xz=capture.domain.xy+vec2<f32>(uv.x,-uv.y)*capture.domain.z;
-            crest_stencil[n]=displacement(xz,h);
-        }
+        capture_fill_crest_stencil(lane,tile,dims,h);
     }
     workgroupBarrier();
     if any(id.xy>=dims) {return;}
     var density=0.0;
     if capture.config.x > 0.5 {
-        let cell=(id.y%8u+1u)*10u+(id.x%8u+1u);
-        let center=crest_stencil[cell];
-        let a=(crest_stencil[cell+1u].xz-crest_stencil[cell-1u].xz)/(2.0*h);
-        // Texture V increases toward negative world Z; reverse the Y texel delta.
-        let b=(crest_stencil[cell-10u].xz-crest_stencil[cell+10u].xz)/(2.0*h);
-        let jac=(1.0+a.x)*(1.0+b.y)-a.y*b.x;
-        density=jka_crest_spilling_cue(jac,center.y,waves.sea.x)*capture_wet((vec2<f32>(id.xy)+0.5)/vec2<f32>(dims));
+        density=capture_crest_density(id,h)*capture_wet((vec2<f32>(id.xy)+0.5)/vec2<f32>(dims));
     }
     textureStore(output_crest,vec2<i32>(id.xy),vec4<f32>(0.0,0.0,density,0.0));
 }

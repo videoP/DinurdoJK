@@ -10,6 +10,28 @@ use crate::app::{
     DEMO_EXPORT_DEFAULT_FPS, DEMO_FREE_SPEED_DEFAULT_INDEX, DemoVideoPreset,
 };
 
+fn migrate_portable_config(
+    base: &std::path::Path,
+    game: Option<&std::path::Path>,
+    settings_dir: &std::path::Path,
+    config_path: &std::path::Path,
+) -> Result<(), String> {
+    // First-time relocation must not silently reset an existing user's
+    // config. Migrate the old portable config exactly once; all subsequent
+    // reads/writes use the new writable root.
+    if !config_path.exists() {
+        let old_dir = jka_assets::pk3::active_game_directory(base, game);
+        let old_config = old_dir.join("DinurdoJK.cfg");
+        if old_config.as_path() != config_path && old_config.is_file() {
+            std::fs::create_dir_all(settings_dir)
+                .map_err(|e| format!("Couldn't create homepath directory: {e}"))?;
+            std::fs::copy(&old_config, config_path)
+                .map_err(|e| format!("Couldn't migrate {}: {e}", old_config.display()))?;
+        }
+    }
+    Ok(())
+}
+
 impl App {
     pub fn new(
         base: PathBuf,
@@ -45,19 +67,7 @@ impl App {
         crate::color_lut::scan_external(&base, game.as_deref());
         crate::startup_timeline::mark(crate::startup_timeline::Milestone::LutScanReady);
         let config_path = settings_dir.join("DinurdoJK.cfg");
-        // First-time relocation must not silently reset an existing user's
-        // config. Migrate the old portable config exactly once; all subsequent
-        // reads/writes use the new writable root.
-        if !config_path.exists() {
-            let old_dir = jka_assets::pk3::active_game_directory(&base, game.as_deref());
-            let old_config = old_dir.join("DinurdoJK.cfg");
-            if old_config != config_path && old_config.is_file() {
-                std::fs::create_dir_all(&settings_dir)
-                    .map_err(|e| format!("Couldn't create homepath directory: {e}"))?;
-                std::fs::copy(&old_config, &config_path)
-                    .map_err(|e| format!("Couldn't migrate {}: {e}", old_config.display()))?;
-            }
-        }
+        migrate_portable_config(&base, game.as_deref(), &settings_dir, &config_path)?;
         let mut video = config::load_video_settings(&config_path);
         // These cvars keep real, independently archived values. Restore the
         // global renderer switches (especially RGB565/D16) before the first
@@ -75,6 +85,8 @@ impl App {
         crate::ninja_blood::set_enabled(audio.game.blood != 0);
         let mut presentation =
             config::load_client_presentation_settings(&config_path);
+        presentation.palette.apply();
+        let palette_library = crate::palette::library::Library::load(settings_dir.join("ui-palettes.json"));
         crate::cgame::remote_smoothing::set_mode(presentation.smooth_clients);
         ui::movement_components::normalize(&mut presentation.strafe_helper.flags,
             &mut presentation.japro.speedometer.flags);
@@ -722,6 +734,7 @@ impl App {
             chat_settings: presentation.chat,
             chat_anim: Default::default(),
             scoreboard_cursor: Default::default(),
+            model_downloads: Default::default(),
             session_joined: None,
             vgs_menu: crate::vgs::Menu::Main,
             log_rx,
@@ -911,6 +924,7 @@ impl App {
             ),
             dof_focus_target: 4096.0,
             config_path,
+            palette_library,
             relighting_profiles: Default::default(),
             config_dirty,
             background_jobs,

@@ -291,25 +291,7 @@ pub(super) fn fetch_demo_cached(base_url: &str, url: &str, cache_root: &Path) ->
     let cache_path = cache_root.join(format!("{}-{hash:016x}.dm_26", sanitize_filename(&basename)));
     let meta_path = cache_path.with_extension("dm_26.meta.json");
     let meta = read_cache_meta(&meta_path);
-    let metadata_matches_url = meta.get("url").and_then(Value::as_str) == Some(url);
-    let mut cached_bytes = None;
-    if cache_path.is_file() && metadata_matches_url {
-        match fs::read(&cache_path) {
-            Ok(bytes) if validate_demo_bytes(&bytes).is_ok() => cached_bytes = Some(bytes),
-            Ok(_) | Err(_) => {
-                // A partial/corrupt cache entry is never trusted simply because
-                // its filename ends in .dm_26. Remove it and fetch a fresh copy.
-                let _ = fs::remove_file(&cache_path);
-                let _ = fs::remove_file(&meta_path);
-            }
-        }
-    } else if cache_path.is_file() {
-        // The URL hash is only a cache key, not a security boundary. If metadata
-        // does not bind this file to the exact URL, discard it rather than risk
-        // a collision/stale rename being treated as the requested demo.
-        let _ = fs::remove_file(&cache_path);
-        let _ = fs::remove_file(&meta_path);
-    }
+    let cached_bytes = read_cached_demo(&cache_path, &meta_path, &meta, url);
 
     let mut conditional = Vec::<(String, String)>::new();
     if cached_bytes.is_some() {
@@ -398,6 +380,25 @@ pub(super) fn demo_basename(url: &str) -> String {
         .and_then(|name| name.strip_suffix(".dm_26").map(str::to_owned).or(Some(name)))
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "remote-race".to_owned())
+}
+
+// The URL hash is a cache key, not a security boundary. Require exact URL
+// metadata and a valid protocol-26 stream before returning cached bytes.
+fn read_cached_demo(cache_path: &Path, meta_path: &Path, meta: &Value, url: &str) -> Option<Vec<u8>> {
+    let metadata_matches_url = meta.get("url").and_then(Value::as_str) == Some(url);
+    if cache_path.is_file() && metadata_matches_url {
+        if let Ok(bytes) = fs::read(cache_path) {
+            if validate_demo_bytes(&bytes).is_ok() {
+                return Some(bytes);
+            }
+        }
+    } else if !cache_path.is_file() {
+        return None;
+    }
+    // A partial/corrupt or mismatched entry must be fetched again.
+    let _ = fs::remove_file(cache_path);
+    let _ = fs::remove_file(meta_path);
+    None
 }
 
 fn read_cache_meta(path: &Path) -> Value {
@@ -765,7 +766,9 @@ mod platform {
             WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, ptr::null(), ptr::null(), 0)
         });
         if session.0.is_null() { return Err("WinHTTP open failed".to_owned()); }
-        unsafe { WinHttpSetTimeouts(session.0, 15_000, 15_000, 15_000, 15_000); }
+        if unsafe { WinHttpSetTimeouts(session.0, 15_000, 15_000, 15_000, 15_000) } == 0 {
+            return Err("WinHTTP could not set race-ghost timeouts".to_owned());
+        }
         let connect = Handle(unsafe { WinHttpConnect(session.0, host.as_ptr(), parsed.port, 0) });
         if connect.0.is_null() { return Err(format!("WinHTTP connect to {}:{} failed", parsed.host, parsed.port)); }
         let request = Handle(unsafe {

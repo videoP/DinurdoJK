@@ -137,10 +137,7 @@ impl App {
                 egui::vec2(browser_width, body_height),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    egui::Frame::new()
-                        .fill(theme::RAIL_FILL())
-                        .stroke(egui::Stroke::new(1.0_f32, theme::LINE()))
-                        .inner_margin(egui::Margin::symmetric(10, 10))
+                    Self::browser_rail_frame(egui::Margin::symmetric(10, 10))
                         .show(ui, |ui| {
                             ui.set_min_size(egui::vec2(
                                 (browser_width - 20.0).max(1.0),

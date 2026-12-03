@@ -313,10 +313,8 @@ impl App {
             area.min + egui::vec2(r[0]*w,r[1]*h),
             area.min + egui::vec2(r[2]*w,r[3]*h));
         let mut back_hovered=false;
-        let mut quit_hovered=false;
         let mut apply_hovered=false;
         let mut activate_back=false;
-        let mut activate_quit=false;
         let mut activate_apply=false;
         if let Some((_,r))=footer.apply {
             let response=ui.interact(rect(r),ui.make_persistent_id("neon_footer_apply"),egui::Sense::click())
@@ -342,7 +340,8 @@ impl App {
             back_hovered=response.hovered(); activate_back=response.clicked();
         }
         let response=ui.interact(rect(footer.quit.1),ui.make_persistent_id("neon_footer_quit"),egui::Sense::click());
-        quit_hovered=response.hovered(); activate_quit=response.clicked();
+        let quit_hovered=response.hovered();
+        let activate_quit=response.clicked();
         if back_hovered || quit_hovered || apply_hovered || discard_hovered { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
         let mut lines=Vec::new();
         let mut add=|text: &str, position: crate::neon_menu::layout::TextLine,

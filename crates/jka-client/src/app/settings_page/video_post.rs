@@ -8,6 +8,7 @@ use super::{Rows, Value};
 use crate::app::egui_theme::Reset as R;
 use crate::app::App;
 use crate::ui as u;
+use crate::ui::color_picker;
 use crate::ui::{ColorLutPreset, CrtMask, CrtQuality, CrtReferenceResolution, CrtScope, CrtStyle, DofMode, DofQuality, GlowMode};
 
 fn percent(value: f32) -> String {
@@ -16,6 +17,25 @@ fn percent(value: f32) -> String {
 
 fn position<T: PartialEq>(options: &[T], value: &T, fallback: usize) -> usize {
     options.iter().position(|o| o == value).unwrap_or(fallback)
+}
+
+impl App {
+    /// Split-toning tint from a picked colour: its hue and saturation (grey
+    /// keeps the current hue, as the egui picker did).
+    fn set_split_toning_tint(&mut self, highlight: bool, rgb: [f32; 3]) {
+        let tone = self.video.split_toning;
+        let (hue, cvars) = if highlight {
+            (tone.highlight_hue, ["r_splitToningHighlightHue", "r_splitToningHighlightSaturation"])
+        } else {
+            (tone.shadow_hue, ["r_splitToningShadowHue", "r_splitToningShadowSaturation"])
+        };
+        let [h, s, _] = color_picker::rgb_to_hsv(rgb, hue / 360.0);
+        for (cvar, value) in cvars.into_iter().zip([h * 360.0, s]) {
+            if let Err(error) = self.set_console_cvar(cvar, &format!("{value:.3}")) {
+                self.console_status = error;
+            }
+        }
+    }
 }
 
 const VISION: [&str; 7] = ["Off", "Predator", "White hot", "Black hot", "Ironbow", "Heat debug", "Photo IR"];
@@ -150,24 +170,24 @@ impl App {
         rows.display_last(&if tone.strength == 0.0 { "Off".to_owned() } else { percent(tone.strength) });
         rows.defer_last();
         let off = tone.strength <= 0.0;
-        rows.cvar_slider("Shadow hue", "Tint hue for dark areas. Blue and cyan make cool shadows.",
-            "r_splitToningShadowHue", tone.shadow_hue, 0.0, 360.0, 1.0);
-        rows.display_last(&format!("{:.0}°", tone.shadow_hue));
+        // Hue and saturation as one colour (full value), committed on release:
+        // each commit rebuilds the grading LUT.
+        let toning = |hue: f32, saturation: f32| color_picker::hsv_to_rgb([hue / 360.0, saturation, 1.0]);
+        let ds = d.split_toning;
+        rows.color(act(|app, value| if let Value::Color(rgb) = value {
+                app.set_split_toning_tint(false, rgb);
+            }),
+            "Shadow tint", "Tint for dark areas: hue and saturation. Blue and cyan make cool shadows.",
+            "r_splitToningShadowHue", toning(tone.shadow_hue, tone.shadow_saturation), &[]);
+        rows.set_default(Some(Value::Color(toning(ds.shadow_hue, ds.shadow_saturation))));
         rows.defer_last();
         rows.disable_last(off);
-        rows.cvar_slider("Shadow saturation", "How strongly shadows take the tint.",
-            "r_splitToningShadowSaturation", tone.shadow_saturation, 0.0, 1.0, 0.01);
-        rows.display_last(&percent(tone.shadow_saturation));
-        rows.defer_last();
-        rows.disable_last(off);
-        rows.cvar_slider("Highlight hue", "Tint hue for bright areas. Yellow and orange make warm highlights.",
-            "r_splitToningHighlightHue", tone.highlight_hue, 0.0, 360.0, 1.0);
-        rows.display_last(&format!("{:.0}°", tone.highlight_hue));
-        rows.defer_last();
-        rows.disable_last(off);
-        rows.cvar_slider("Highlight saturation", "How strongly highlights take the tint.",
-            "r_splitToningHighlightSaturation", tone.highlight_saturation, 0.0, 1.0, 0.01);
-        rows.display_last(&percent(tone.highlight_saturation));
+        rows.color(act(|app, value| if let Value::Color(rgb) = value {
+                app.set_split_toning_tint(true, rgb);
+            }),
+            "Highlight tint", "Tint for bright areas: hue and saturation. Yellow and orange make warm highlights.",
+            "r_splitToningHighlightHue", toning(tone.highlight_hue, tone.highlight_saturation), &[]);
+        rows.set_default(Some(Value::Color(toning(ds.highlight_hue, ds.highlight_saturation))));
         rows.defer_last();
         rows.disable_last(off);
         rows.cvar_slider("Balance", "Which tones the tint favors. Negative favors highlights; positive favors shadows; zero balances both.",

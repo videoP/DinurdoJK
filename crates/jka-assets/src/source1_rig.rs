@@ -1309,6 +1309,59 @@ fn source_rig_geometry(
     Ok(RigGeometry { surfaces, lods })
 }
 
+fn inherit_unmapped_bones(
+    model_qpath: &str,
+    skeleton: &SourceSkeleton,
+    gla: &GlaAnimation,
+    gla_for_bone: &mut [Option<usize>],
+) -> Result<Vec<(String, String)>, String> {
+    // Where an orphan Source root lands. `_humanoid`'s own root is `model_root`;
+    // finding it by structure rather than by name keeps this working for any
+    // animation skeleton a descriptor points at.
+    let gla_root = gla
+        .skeleton
+        .iter()
+        .position(|bone| bone.parent < 0)
+        .ok_or_else(|| format!("{model_qpath}: animation skeleton has no root bone"))?;
+    let mut inherited_bones = Vec::new();
+    for index in 0..skeleton.bones.len() {
+        if gla_for_bone[index].is_some() {
+            continue;
+        }
+        let mut cursor = skeleton.bones[index].parent;
+        while let Some(parent) = cursor {
+            if let Some(found) = gla_for_bone[parent] {
+                gla_for_bone[index] = Some(found);
+                inherited_bones.push((
+                    skeleton.bones[index].name.clone(),
+                    gla.skeleton[found].name.clone(),
+                ));
+                break;
+            }
+            cursor = skeleton.bones[parent].parent;
+        }
+        if gla_for_bone[index].is_none() {
+            // A parentless bone has no ancestor to inherit from, and Source
+            // models routinely carry a second one: an exporter's stray `root`
+            // at the origin alongside `ValveBiped.Bip01_Pelvis`, usually with
+            // no vertices on it at all. Rejecting the model over that threw away
+            // a character that was otherwise entirely loadable, so an orphan
+            // root falls back to the GLA root - the structural counterpart of a
+            // parentless Source bone. Anything weighted to it then rides the
+            // model origin, which is the honest answer for a bone that is not
+            // attached to the character's skeleton. A genuinely wrong skeleton
+            // is still caught, earlier and with a better message, by
+            // `fit_skeletons` refusing to fit too few anchors.
+            gla_for_bone[index] = Some(gla_root);
+            inherited_bones.push((
+                skeleton.bones[index].name.clone(),
+                gla.skeleton[gla_root].name.clone(),
+            ));
+        }
+    }
+    Ok(inherited_bones)
+}
+
 /// Fit, rebind and reweight any skeleton plus geometry onto `gla`. The
 /// skeleton's bone names select the mapping (ValveBiped names, or the GLA's own).
 pub fn build_rig(
@@ -1395,50 +1448,7 @@ pub fn build_rig(
     }
 
     let mapped_bones = gla_for_bone.iter().filter(|slot| slot.is_some()).count();
-    // Where an orphan Source root lands. `_humanoid`'s own root is `model_root`;
-    // finding it by structure rather than by name keeps this working for any
-    // animation skeleton a descriptor points at.
-    let gla_root = gla
-        .skeleton
-        .iter()
-        .position(|bone| bone.parent < 0)
-        .ok_or_else(|| format!("{model_qpath}: animation skeleton has no root bone"))?;
-    let mut inherited_bones = Vec::new();
-    for index in 0..skeleton.bones.len() {
-        if gla_for_bone[index].is_some() {
-            continue;
-        }
-        let mut cursor = skeleton.bones[index].parent;
-        while let Some(parent) = cursor {
-            if let Some(found) = gla_for_bone[parent] {
-                gla_for_bone[index] = Some(found);
-                inherited_bones.push((
-                    skeleton.bones[index].name.clone(),
-                    gla.skeleton[found].name.clone(),
-                ));
-                break;
-            }
-            cursor = skeleton.bones[parent].parent;
-        }
-        if gla_for_bone[index].is_none() {
-            // A parentless bone has no ancestor to inherit from, and Source
-            // models routinely carry a second one: an exporter's stray `root`
-            // at the origin alongside `ValveBiped.Bip01_Pelvis`, usually with
-            // no vertices on it at all. Rejecting the model over that threw away
-            // a character that was otherwise entirely loadable, so an orphan
-            // root falls back to the GLA root - the structural counterpart of a
-            // parentless Source bone. Anything weighted to it then rides the
-            // model origin, which is the honest answer for a bone that is not
-            // attached to the character's skeleton. A genuinely wrong skeleton
-            // is still caught, earlier and with a better message, by
-            // `fit_skeletons` refusing to fit too few anchors.
-            gla_for_bone[index] = Some(gla_root);
-            inherited_bones.push((
-                skeleton.bones[index].name.clone(),
-                gla.skeleton[gla_root].name.clone(),
-            ));
-        }
-    }
+    let inherited_bones = inherit_unmapped_bones(model_qpath, skeleton, gla, &mut gla_for_bone)?;
 
     // An authored scale replaces the fitted one. Rebuild the similarity around the
     // anchor centroids instead of scaling the matrix wholesale, which would scale

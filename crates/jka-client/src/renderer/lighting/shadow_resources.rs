@@ -208,20 +208,36 @@ pub(in crate::renderer) struct LocalShadowResources {
     pub(in crate::renderer) glass_buffer: wgpu::Buffer,
 }
 
-pub(in crate::renderer) fn create_shadow_pipeline(
+fn shadow_caster_bias(bevy_reverse_z: bool) -> wgpu::DepthBiasState {
+    if bevy_reverse_z {
+        wgpu::DepthBiasState::default()
+    } else {
+        wgpu::DepthBiasState {
+            constant: 2,
+            slope_scale: 2.0,
+            clamp: 0.0,
+        }
+    }
+}
+
+fn create_shadow_caster_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
+    label: &str,
+    vertex_entry: &str,
+    fragment_entry: Option<&str>,
     bevy_reverse_z: bool,
     cull_mode: Option<wgpu::Face>,
     unclipped_depth: bool,
+    bias: wgpu::DepthBiasState,
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("JKA cascaded-shadow caster pipeline"),
+        label: Some(label),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
-            entry_point: Some("vs_main"),
+            entry_point: Some(vertex_entry),
             compilation_options: Default::default(),
             buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<GpuVertex>() as wgpu::BufferAddress,
@@ -245,21 +261,33 @@ pub(in crate::renderer) fn create_shadow_pipeline(
                 wgpu::CompareFunction::LessEqual
             }),
             stencil: wgpu::StencilState::default(),
-            bias: if bevy_reverse_z {
-                wgpu::DepthBiasState::default()
-            } else {
-                wgpu::DepthBiasState {
-                    constant: 2,
-                    slope_scale: 2.0,
-                    clamp: 0.0,
-                }
-            },
+            bias,
         }),
         multisample: wgpu::MultisampleState::default(),
-        fragment: None,
+        fragment: fragment_entry.map(|entry_point| wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(entry_point),
+            compilation_options: Default::default(),
+            targets: &[],
+        }),
         multiview_mask: None,
         cache: crate::pipeline_cache::get().as_ref(),
     })
+}
+
+pub(in crate::renderer) fn create_shadow_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    bevy_reverse_z: bool,
+    cull_mode: Option<wgpu::Face>,
+    unclipped_depth: bool,
+) -> wgpu::RenderPipeline {
+    create_shadow_caster_pipeline(
+        device, layout, shader,
+        "JKA cascaded-shadow caster pipeline", "vs_main", None,
+        bevy_reverse_z, cull_mode, unclipped_depth, shadow_caster_bias(bevy_reverse_z),
+    )
 }
 
 pub(in crate::renderer) fn create_shadow_translucent_pipeline(
@@ -269,55 +297,11 @@ pub(in crate::renderer) fn create_shadow_translucent_pipeline(
     bevy_reverse_z: bool,
     unclipped_depth: bool,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("JKA filtered translucent sun-shadow caster pipeline"),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: shader,
-            entry_point: Some("vs_mask"),
-            compilation_options: Default::default(),
-            buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<GpuVertex>() as wgpu::BufferAddress,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &VERTEX_ATTRIBUTES,
-            })],
-        },
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            front_face: wgpu::FrontFace::Ccw,
-            cull_mode: None,
-            unclipped_depth,
-            ..Default::default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: depth_format(),
-            depth_write_enabled: Some(true),
-            depth_compare: Some(if bevy_reverse_z {
-                wgpu::CompareFunction::GreaterEqual
-            } else {
-                wgpu::CompareFunction::LessEqual
-            }),
-            stencil: wgpu::StencilState::default(),
-            bias: if bevy_reverse_z {
-                wgpu::DepthBiasState::default()
-            } else {
-                wgpu::DepthBiasState {
-                    constant: 2,
-                    slope_scale: 2.0,
-                    clamp: 0.0,
-                }
-            },
-        }),
-        multisample: wgpu::MultisampleState::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some("fs_translucent_shadow"),
-            compilation_options: Default::default(),
-            targets: &[],
-        }),
-        multiview_mask: None,
-        cache: crate::pipeline_cache::get().as_ref(),
-    })
+    create_shadow_caster_pipeline(
+        device, layout, shader,
+        "JKA filtered translucent sun-shadow caster pipeline", "vs_mask", Some("fs_translucent_shadow"),
+        bevy_reverse_z, None, unclipped_depth, shadow_caster_bias(bevy_reverse_z),
+    )
 }
 
 pub(in crate::renderer) fn create_sky_admission_pipeline(
@@ -326,41 +310,11 @@ pub(in crate::renderer) fn create_sky_admission_pipeline(
     shader: &wgpu::ShaderModule,
     bevy_reverse_z: bool,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("JKA shader-sun sky admission pipeline"),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: shader,
-            entry_point: Some("vs_sky"),
-            compilation_options: Default::default(),
-            buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<GpuVertex>() as wgpu::BufferAddress,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &VERTEX_ATTRIBUTES,
-            })],
-        },
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            front_face: wgpu::FrontFace::Ccw,
-            cull_mode: None,
-            ..Default::default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: depth_format(),
-            depth_write_enabled: Some(true),
-            depth_compare: Some(if bevy_reverse_z {
-                wgpu::CompareFunction::GreaterEqual
-            } else {
-                wgpu::CompareFunction::LessEqual
-            }),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
-        multisample: wgpu::MultisampleState::default(),
-        fragment: None,
-        multiview_mask: None,
-        cache: crate::pipeline_cache::get().as_ref(),
-    })
+    create_shadow_caster_pipeline(
+        device, layout, shader,
+        "JKA shader-sun sky admission pipeline", "vs_sky", None,
+        bevy_reverse_z, None, false, wgpu::DepthBiasState::default(),
+    )
 }
 
 pub(in crate::renderer) fn create_shadow_mask_pipeline(
@@ -370,58 +324,12 @@ pub(in crate::renderer) fn create_shadow_mask_pipeline(
     bevy_reverse_z: bool,
     unclipped_depth: bool,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("JKA alpha-tested shadow caster pipeline"),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: shader,
-            entry_point: Some("vs_mask"),
-            compilation_options: Default::default(),
-            buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<GpuVertex>() as wgpu::BufferAddress,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &VERTEX_ATTRIBUTES,
-            })],
-        },
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            front_face: wgpu::FrontFace::Ccw,
-            // Alpha-tested foliage/fences are commonly authored two-sided.
-            // Matching their visible silhouette is more important than saving a
-            // small amount of shadow-map raster work here.
-            cull_mode: None,
-            unclipped_depth,
-            ..Default::default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: depth_format(),
-            depth_write_enabled: Some(true),
-            depth_compare: Some(if bevy_reverse_z {
-                wgpu::CompareFunction::GreaterEqual
-            } else {
-                wgpu::CompareFunction::LessEqual
-            }),
-            stencil: wgpu::StencilState::default(),
-            bias: if bevy_reverse_z {
-                wgpu::DepthBiasState::default()
-            } else {
-                wgpu::DepthBiasState {
-                    constant: 2,
-                    slope_scale: 2.0,
-                    clamp: 0.0,
-                }
-            },
-        }),
-        multisample: wgpu::MultisampleState::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some("fs_mask"),
-            compilation_options: Default::default(),
-            targets: &[],
-        }),
-        multiview_mask: None,
-        cache: crate::pipeline_cache::get().as_ref(),
-    })
+    // Preserve two-sided silhouettes for alpha-tested foliage and fences.
+    create_shadow_caster_pipeline(
+        device, layout, shader,
+        "JKA alpha-tested shadow caster pipeline", "vs_mask", Some("fs_mask"),
+        bevy_reverse_z, None, unclipped_depth, shadow_caster_bias(bevy_reverse_z),
+    )
 }
 
 /// Cascaded receiver depth and shader-sun sky admission arrays. A parked

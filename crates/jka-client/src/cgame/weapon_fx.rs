@@ -3,6 +3,7 @@
 //! entity events: EV_MISSILE_HIT/MISS/MISS_METAL and EV_PLAY_EFFECT[_ID].
 //! Vanilla branches only (JA+/JAPRO "tribes" substitutions are not ported).
 
+use super::impact_saber_definition;
 use super::{
     custom_saber_rgb, event_presenter::EventDispatchResult, ClientGameState, PresentationEvent,
     PresentedEntity, SABER_BLACK,
@@ -20,7 +21,7 @@ use crate::{
 use jka_assets::{
     pk3::AssetSearchPath,
     vehicle::{load_vehicle_definitions, VehicleDefinitions},
-    saber::{load_saber_definitions, SaberDefinition, SaberDefinitions},
+    saber::{load_saber_definitions, SaberDefinitions},
     siege::SiegeClassVisual,
 };
 use jka_protocol::entity_event::EntityEvent;
@@ -5020,39 +5021,6 @@ const WHITE: [f32; 3] = [1.0; 3];
 const PLAYER_HULL_MINS: [f32; 3] = [-15.0, -15.0, -24.0 + 8.0]; // DEFAULT_MINS_2 + 8
 const PLAYER_HULL_MAXS: [f32; 3] = [15.0, 15.0, 40.0]; // DEFAULT_MAXS_2
 
-fn impact_saber_definition(
-    saber_definitions: &SaberDefinitions,
-    event: &PresentationEvent,
-    game: &ClientGameState,
-    siege_classes: &[SiegeClassVisual],
-) -> Option<(SaberDefinition, bool)> {
-    let owner = event.state.field_i32("otherEntityNum2")?;
-    if !(0..1023).contains(&owner) {
-        return None;
-    }
-    let owner = u16::try_from(owner).ok()?;
-    let info = game
-        .entity_state(owner)
-        .and_then(|state| {
-            if state.field_i32("eType").unwrap_or(0) == super::ET_NPC {
-                game.npc_client_info(state).ok()
-            } else {
-                game.client_info(usize::from(owner), siege_classes)
-            }
-        })
-        .or_else(|| game.client_info(usize::from(owner), siege_classes))?;
-    let saber_num = event.state.field_i32("weapon").unwrap_or(0);
-    let saber_name = match saber_num {
-        0 => &info.saber_name,
-        1 => &info.saber2_name,
-        _ => return None,
-    };
-    let definition = saber_definitions.get(saber_name)?.clone();
-    let blade_num = event.state.field_i32("legsAnim").unwrap_or(0).max(0) as usize;
-    let second_style = definition.blade_style2_start > 0
-        && blade_num >= definition.blade_style2_start;
-    Some((definition, second_style))
-}
 
 fn saber_event_direction(event: &PresentationEvent) -> [f32; 3] {
     let mut dir = super::entity_vec3(&event.state, "angles").unwrap_or([0.0; 3]);

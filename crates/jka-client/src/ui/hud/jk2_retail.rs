@@ -211,26 +211,18 @@ const AMMO_TICS: [Piece; 14] = [
 /// JKA reuses the stock red/blue flag-status shaders without registering JK2
 /// inventory and weapon art in the JKA atlas.
 pub(crate) fn append_flag_status_images(images: &mut Vec<String>) {
-    for name in JK2_FLAG_ICONS[..2].iter() {
-        if !images.iter().any(|present| present == name) {
-            images.push((*name).to_owned());
-        }
-    }
+    super::append_unique_hud_images(images, JK2_FLAG_ICONS[..2].iter().copied());
 }
 
 pub(crate) fn append_jk2_ctf_images(images: &mut Vec<String>) {
-    for name in JK2_FLAG_ICONS.into_iter().chain(JK2_FLAG_TAKEN)
+    let names = JK2_FLAG_ICONS.into_iter().chain(JK2_FLAG_TAKEN)
         .chain(JK2_FLAG_YSAL)
         .chain(JK2_ITEM_ICONS.into_iter().filter(|name| !name.is_empty()))
         .chain([JK2_WEAPON_ICONS[12]])
         // MVSDK CG_DrawInventory uses CG_DrawNumField(NUM_FONT_SMALL)
         // in every HUD style, not just the retail status-panel style.
-        .chain(NUMBERS)
-    {
-        if !images.iter().any(|present| present == name) {
-            images.push(name.to_owned());
-        }
-    }
+        .chain(NUMBERS);
+    super::append_unique_hud_images(images, names);
 }
 
 pub(crate) fn append_jk2_hud_images(images: &mut Vec<String>, style: u8) {
@@ -248,20 +240,12 @@ pub(crate) fn append_jk2_hud_images(images: &mut Vec<String>, style: u8) {
             .chain(AMMO_TICS.iter().map(|piece| piece.0))
             .chain(NUMBERS)
             .chain(SELECT_ART);
-        for name in retail {
-            if !images.iter().any(|present| present == name) {
-                images.push(name.to_owned());
-            }
-        }
+        super::append_unique_hud_images(images, retail);
     }
     let selectors = JK2_WEAPON_ICONS.iter().copied().filter(|name| !name.is_empty())
         .chain(JK2_WEAPON_ICONS_EMPTY.iter().copied().filter(|name| !name.is_empty()))
         .chain(JK2_ITEM_ICONS.iter().copied().filter(|name| !name.is_empty()));
-    for name in selectors {
-        if !images.iter().any(|present| present == name) {
-            images.push(name.to_owned());
-        }
-    }
+    super::append_unique_hud_images(images, selectors);
 }
 
 struct Painter<'a> {

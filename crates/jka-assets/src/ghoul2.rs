@@ -266,61 +266,7 @@ pub fn parse_glm_with_mode(data: &[u8], mode: GlmLoadMode) -> Result<GlmModel, S
         return Err("GLM hierarchy offset outside file".into());
     }
 
-    // OpenJK walks hierarchy records consecutively from ofsSurfHierarchy. The offset table
-    // directly after mdxmHeader_t exists for random access but is not needed to decode them.
-    checked_end(
-        MDXM_HEADER_SIZE,
-        num_surfaces.checked_mul(4).ok_or("GLM hierarchy offset table overflow")?,
-        data.len(),
-        "GLM hierarchy offset table",
-    )?;
-    let mut hierarchy = Vec::with_capacity(num_surfaces);
-    let mut cursor = ofs_hierarchy;
-    for surface_index in 0..num_surfaces {
-        checked_end(cursor, MDXM_HIERARCHY_PREFIX, data.len(), "GLM surface hierarchy")?;
-        let surface_name = cstr(bytes_at(data, cursor, 64, "GLM hierarchy name")?);
-        let flags = u32_at(data, cursor + 64, "GLM hierarchy flags")?;
-        let shader = cstr(bytes_at(data, cursor + 68, 64, "GLM hierarchy shader")?);
-        let parent_index = i32_at(data, cursor + 136, "GLM hierarchy parent")?;
-        if parent_index < -1 || parent_index >= num_surfaces as i32 {
-            return Err(format!(
-                "GLM hierarchy surface {surface_index} has invalid parent {parent_index}"
-            ));
-        }
-        let child_count = bounded_count(
-            i32_at(data, cursor + 140, "GLM child count")?,
-            num_surfaces,
-            "GLM child count",
-        )?;
-        let children_bytes = child_count.checked_mul(4).ok_or("GLM child list overflow")?;
-        let record_end = checked_end(
-            cursor,
-            MDXM_HIERARCHY_PREFIX + children_bytes,
-            data.len(),
-            "GLM child list",
-        )?;
-        let mut children = Vec::with_capacity(child_count);
-        for child in 0..child_count {
-            let index = usize_i32(
-                i32_at(data, cursor + MDXM_HIERARCHY_PREFIX + child * 4, "GLM child index")?,
-                "GLM child index",
-            )?;
-            if index >= num_surfaces {
-                return Err(format!(
-                    "GLM hierarchy surface {surface_index} has invalid child {index}"
-                ));
-            }
-            children.push(index);
-        }
-        hierarchy.push(GlmSurfaceHierarchy {
-            name: surface_name,
-            flags,
-            shader,
-            parent_index,
-            children,
-        });
-        cursor = record_end;
-    }
+    let hierarchy = parse_glm_hierarchy(data, ofs_hierarchy, num_surfaces)?;
 
     let mut lods = Vec::with_capacity(num_lods);
     let mut lod_cursor = ofs_lods;
@@ -569,6 +515,69 @@ pub fn parse_glm_with_mode(data: &[u8], mode: GlmLoadMode) -> Result<GlmModel, S
         hierarchy,
         lods,
     })
+}
+
+fn parse_glm_hierarchy(
+    data: &[u8],
+    ofs_hierarchy: usize,
+    num_surfaces: usize,
+) -> Result<Vec<GlmSurfaceHierarchy>, String> {
+    // OpenJK walks hierarchy records consecutively from ofsSurfHierarchy. The offset table
+    // directly after mdxmHeader_t exists for random access but is not needed to decode them.
+    checked_end(
+        MDXM_HEADER_SIZE,
+        num_surfaces.checked_mul(4).ok_or("GLM hierarchy offset table overflow")?,
+        data.len(),
+        "GLM hierarchy offset table",
+    )?;
+    let mut hierarchy = Vec::with_capacity(num_surfaces);
+    let mut cursor = ofs_hierarchy;
+    for surface_index in 0..num_surfaces {
+        checked_end(cursor, MDXM_HIERARCHY_PREFIX, data.len(), "GLM surface hierarchy")?;
+        let surface_name = cstr(bytes_at(data, cursor, 64, "GLM hierarchy name")?);
+        let flags = u32_at(data, cursor + 64, "GLM hierarchy flags")?;
+        let shader = cstr(bytes_at(data, cursor + 68, 64, "GLM hierarchy shader")?);
+        let parent_index = i32_at(data, cursor + 136, "GLM hierarchy parent")?;
+        if parent_index < -1 || parent_index >= num_surfaces as i32 {
+            return Err(format!(
+                "GLM hierarchy surface {surface_index} has invalid parent {parent_index}"
+            ));
+        }
+        let child_count = bounded_count(
+            i32_at(data, cursor + 140, "GLM child count")?,
+            num_surfaces,
+            "GLM child count",
+        )?;
+        let children_bytes = child_count.checked_mul(4).ok_or("GLM child list overflow")?;
+        let record_end = checked_end(
+            cursor,
+            MDXM_HIERARCHY_PREFIX + children_bytes,
+            data.len(),
+            "GLM child list",
+        )?;
+        let mut children = Vec::with_capacity(child_count);
+        for child in 0..child_count {
+            let index = usize_i32(
+                i32_at(data, cursor + MDXM_HIERARCHY_PREFIX + child * 4, "GLM child index")?,
+                "GLM child index",
+            )?;
+            if index >= num_surfaces {
+                return Err(format!(
+                    "GLM hierarchy surface {surface_index} has invalid child {index}"
+                ));
+            }
+            children.push(index);
+        }
+        hierarchy.push(GlmSurfaceHierarchy {
+            name: surface_name,
+            flags,
+            shader,
+            parent_index,
+            children,
+        });
+        cursor = record_end;
+    }
+    Ok(hierarchy)
 }
 
 /// Parse a Ghoul2 GLA/MDXA version 6 animation/skeleton file.
@@ -1090,7 +1099,7 @@ impl Ghoul2Animator {
         // OpenJK adds 180 degrees to pitch for a POSITIVE_Y left axis.
         let mut angles = angles;
         if left == G2_POSITIVE_Y { angles[0] += 180.0; }
-        let axis = q3_angles_to_axis(angles);
+        let axis = crate::angles::angles_to_axis(angles);
         let created = [
             [axis[0][0], axis[1][0], axis[2][0], 0.0],
             [axis[0][1], axis[1][1], axis[2][1], 0.0],
@@ -1846,7 +1855,7 @@ fn g2_generate_postmult_matrix(
 
     // OpenJK `Create_Matrix`: AnglesToAxis followed by writing the axis vectors
     // into the matrix columns.
-    let axis = q3_angles_to_axis(new_angles);
+    let axis = crate::angles::angles_to_axis(new_angles);
     let generated = [
         [axis[0][0], axis[1][0], axis[2][0], 0.0],
         [axis[0][1], axis[1][1], axis[2][1], 0.0],
@@ -1856,23 +1865,6 @@ fn g2_generate_postmult_matrix(
     Ok(multiply_3x4(base_pose, &temp))
 }
 
-fn q3_angles_to_axis(angles: [f32; 3]) -> [[f32; 3]; 3] {
-    let (sp, cp) = angles[0].to_radians().sin_cos();
-    let (sy, cy) = angles[1].to_radians().sin_cos();
-    let (sr, cr) = angles[2].to_radians().sin_cos();
-    let forward = [cp * cy, cp * sy, -sp];
-    let right = [
-        -sr * sp * cy + cr * sy,
-        -sr * sp * sy - cr * cy,
-        -sr * cp,
-    ];
-    let up = [
-        cr * sp * cy + sr * sy,
-        cr * sp * sy - sr * cy,
-        cr * cp,
-    ];
-    [forward, [-right[0], -right[1], -right[2]], up]
-}
 
 /// Row-major affine 3x4 multiply matching OpenJK's `Multiply_3x4Matrix` use
 /// in Ghoul2 bone composition: `out = parent * local`.

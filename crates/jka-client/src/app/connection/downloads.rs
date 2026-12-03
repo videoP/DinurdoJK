@@ -21,6 +21,23 @@ fn download_ui_bucket(state: Option<&LiveDownloadState>) -> Option<(usize, bool,
 }
 
 impl App {
+    fn send_live_download_command(&mut self, command: &str) -> bool {
+        let send_result = self
+            .net
+            .as_mut()
+            .map_or(Ok(()), |net| net.send_reliable_now(command.as_bytes()));
+        if let Err(error) = send_result {
+            let map = self
+                .live_download
+                .as_ref()
+                .map(|state| state.map_name.clone())
+                .unwrap_or_default();
+            self.fail_live_autodownload(&map, error);
+            return false;
+        }
+        true
+    }
+
     /// CL_InitDownloads / FS_ComparePaks. The gamestate supplies the complete
     /// referenced-PK3 list, so this starts only after the pre-connect dialog's
     /// autodownload choice has allowed the gameplay handshake to reach CA_CONNECTED.
@@ -217,17 +234,7 @@ impl App {
             };
         }
         let command = format!("download {}", spec.remote_name);
-        let send_result = self
-            .net
-            .as_mut()
-            .map_or(Ok(()), |net| net.send_reliable_now(command.as_bytes()));
-        if let Err(error) = send_result {
-            let map = self
-                .live_download
-                .as_ref()
-                .map(|state| state.map_name.clone())
-                .unwrap_or_default();
-            self.fail_live_autodownload(&map, error);
+        if !self.send_live_download_command(&command) {
             return;
         }
         self.console_status = format!(
@@ -391,17 +398,7 @@ impl App {
         }
         if let Some(block) = ack {
             let command = format!("nextdl {block}");
-            let send_result = self
-                .net
-                .as_mut()
-                .map_or(Ok(()), |net| net.send_reliable_now(command.as_bytes()));
-            if let Err(error) = send_result {
-                let map = self
-                    .live_download
-                    .as_ref()
-                    .map(|state| state.map_name.clone())
-                    .unwrap_or_default();
-                self.fail_live_autodownload(&map, error);
+            if !self.send_live_download_command(&command) {
                 return;
             }
         }
