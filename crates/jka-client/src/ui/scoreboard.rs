@@ -11,6 +11,7 @@
 //! renderer and the app's pointer hit testing both call.
 use crate::palette::hud as pal;
 use crate::ui::flex::{contains, Bounds, Container, Flex};
+use crate::ui::kit::{alpha, mix, Painter, Palette};
 use crate::ui::text::UiText;
 use crate::ui::{
     glyphs, player_icon_atlas_cell, rect, rect_gradient, rect_outline,
@@ -19,12 +20,6 @@ use crate::ui::{
     UiSnapshot, UiVertex,
 };
 use taffy::prelude::{AlignItems, JustifyContent};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Side {
-    Left,
-    Right,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Slot {
@@ -81,7 +76,6 @@ impl Slot {
 }
 
 pub(crate) struct Half {
-    pub side: Side,
     /// Team shown in this half (0 for free-for-all).
     pub team: i32,
     pub panel: Bounds,
@@ -107,7 +101,7 @@ pub(crate) struct BoardLayout {
     pub spectators: Vec<(Bounds, usize)>,
     pub players: usize,
     pub max_scroll: usize,
-    pub scrollbar: Option<(Bounds, Bounds)>,
+    pub scrollbar: Option<super::kit::Scrollbar>,
     pub stats_open: bool,
     pub footer: Bounds,
     pub footer_left: Bounds,
@@ -125,16 +119,24 @@ pub(crate) struct MenuLayout {
 
 /// Line heights in pixels at 1080p; multiplied by `scale`.
 mod size {
-    pub const SERVER: f32 = 30.0;
-    pub const SUBTITLE: f32 = 15.0;
-    pub const CAPTION: f32 = 13.0;
-    pub const HALF_TITLE: f32 = 16.0;
-    pub const ROW: f32 = 20.0;
+    pub const SERVER: f32 = 26.0;
+    pub const SUBTITLE: f32 = 14.0;
+    pub const CAPTION: f32 = 12.0;
+    pub const HALF_TITLE: f32 = 15.0;
+    pub const ROW: f32 = 19.0;
+    /// Every numeric column, so a row never mixes number sizes.
+    pub const NUM: f32 = 16.0;
     pub const SMALL: f32 = 13.0;
-    pub const META: f32 = 15.0;
-    pub const TEAM_SCORE: f32 = 30.0;
+    pub const META: f32 = 14.0;
+    /// "RED" / "BLUE" and the team score in each half's header.
+    pub const TEAM_NAME: f32 = 24.0;
+    pub const TEAM_SCORE: f32 = 28.0;
     pub const STAT_VALUE: f32 = 30.0;
 }
+
+/// The one content inset (at 1080p): header title, list columns, spectator
+/// label and footer text all start on this line.
+const PAD: f32 = 24.0;
 
 fn scale(h: u32) -> f32 {
     (h as f32 / 1080.0).clamp(0.72, 2.0)
@@ -212,25 +214,26 @@ pub(crate) fn board_layout(board: &UiScoreboard, w: u32, h: u32) -> BoardLayout 
     // Team boards need room for two lists. A single FFA/duel list should be
     // compact, but expand if optional award columns would squeeze player names.
     let list_min_width = order.iter().map(|&slot| slot_width(slot, s)).sum::<f32>()
-        + (order.len().saturating_sub(1) as f32 * 4.0 + 28.0 + 220.0 + 20.0) * s;
+        + (order.len().saturating_sub(1) as f32 * 4.0 + 2.0 * PAD + 220.0) * s;
     // The personal match breakdown has two internal columns even in FFA.
     let target_width = if board.team_game {
         1480.0 * s
     } else if stats_open {
         (1180.0 * s).max(list_min_width)
     } else {
-        (960.0 * s).max(list_min_width)
+        (880.0 * s).max(list_min_width)
     };
     let width = target_width.min((sw - 48.0 * s).max(360.0 * s));
     let x = ((sw - width) * 0.5).max(16.0 * s);
     let y = (sh * 0.06).max(24.0 * s);
-    let pad = 24.0 * s;
-    let header_pad_y = 16.0 * s;
-    let server_h = 38.0 * s;
+    let pad = PAD * s;
+    let header_pad_y = 14.0 * s;
+    let server_h = 34.0 * s;
     let subtitle_h = 20.0 * s;
-    let half_header_h = 38.0 * s;
-    let row_h = 44.0 * s;
-    let footer_h = 42.0 * s;
+    // Team halves carry their name and score in the header, so it is taller.
+    let half_header_h = if board.team_game { 46.0 } else { 34.0 } * s;
+    let row_h = 38.0 * s;
+    let footer_h = 44.0 * s;
     let divider_w = 18.0 * s;
     let header_h = header_pad_y * 2.0 + server_h + 4.0 * s + subtitle_h;
 
@@ -241,9 +244,9 @@ pub(crate) fn board_layout(board: &UiScoreboard, w: u32, h: u32) -> BoardLayout 
     let spectator_label_w = 110.0 * s;
     let spectator_available = (width - 2.0 * pad - spectator_label_w).max(1.0);
     let spectator_cols = ((spectator_available / (170.0 * s)).floor() as usize).clamp(1, 6);
-    let spectator_step = 44.0 * s;
+    let spectator_step = 34.0 * s;
     let spectator_rows = if spectators.is_empty() || stats_open { 0 } else { spectators.len().div_ceil(spectator_cols) };
-    let spectator_h = if spectator_rows == 0 { 0.0 } else { 14.0 * s + spectator_rows as f32 * spectator_step };
+    let spectator_h = if spectator_rows == 0 { 0.0 } else { 12.0 * s + spectator_rows as f32 * spectator_step };
     let available = (sh - y - 18.0 * s - header_h - footer_h - spectator_h).max(half_header_h + row_h);
     let visible = (((available - half_header_h) / row_h).floor() as usize).max(1);
     let longest = left.len().max(right.len());
@@ -265,7 +268,7 @@ pub(crate) fn board_layout(board: &UiScoreboard, w: u32, h: u32) -> BoardLayout 
         body_children.extend([divider, half_nodes[1]]);
     }
     let body = flex.node(
-        Container::row().height(body_h).align(AlignItems::STRETCH).pad(10.0 * s, 0.0),
+        Container::row().height(body_h).align(AlignItems::STRETCH),
         &body_children,
     );
     let spectator_band = (spectator_h > 0.0).then(|| flex.band(spectator_h));
@@ -290,7 +293,7 @@ pub(crate) fn board_layout(board: &UiScoreboard, w: u32, h: u32) -> BoardLayout 
     flex.compute(screen, sw, sh);
 
     // One column template, used by both halves.
-    let make_half = |side: Side, node, members: &Vec<usize>, team: i32| -> Half {
+    let make_half = |node, members: &Vec<usize>, team: i32| -> Half {
         let panel = flex.bounds(node);
         let header = [panel[0], panel[1], panel[2], half_header_h];
         let mut columns = Flex::new();
@@ -299,7 +302,7 @@ pub(crate) fn board_layout(board: &UiScoreboard, w: u32, h: u32) -> BoardLayout 
             .iter()
             .map(|&slot| if slot == Slot::Name { columns.spring() } else { columns.leaf(slot_width(slot, s), 1.0) })
             .collect();
-        let row = columns.node(Container::row().width(panel[2]).pad(14.0 * s, 0.0).gap(4.0 * s), &nodes);
+        let row = columns.node(Container::row().width(panel[2]).pad(pad, 0.0).gap(4.0 * s), &nodes);
         columns.compute(row, panel[2], 1.0);
         let slots = kinds
             .iter()
@@ -316,15 +319,15 @@ pub(crate) fn board_layout(board: &UiScoreboard, w: u32, h: u32) -> BoardLayout 
             .enumerate()
             .map(|(i, &entry)| ([panel[0], panel[1] + half_header_h + i as f32 * row_h, panel[2], row_h], entry))
             .collect();
-        Half { side, team, panel, header, slots, rows, members: members.clone() }
+        Half { team, panel, header, slots, rows, members: members.clone() }
     };
-    let mut halves = vec![make_half(Side::Left, half_nodes[0], &left, teams[0])];
+    let mut halves = vec![make_half(half_nodes[0], &left, teams[0])];
     if board.team_game {
-        halves.push(make_half(Side::Right, half_nodes[1], &right, teams[1]));
+        halves.push(make_half(half_nodes[1], &right, teams[1]));
     }
 
     let divider_b = divider.map(|node| flex.bounds(node));
-    let scrollbar = (max_scroll > 0).then(|| {
+    let scrollbar = if max_scroll > 0 {
         // The FFA list has no divider; place its scrollbar at the right edge.
         let track_panel = divider_b.unwrap_or(halves[0].panel);
         let track_x = if divider_b.is_some() {
@@ -338,10 +341,10 @@ pub(crate) fn board_layout(board: &UiScoreboard, w: u32, h: u32) -> BoardLayout 
             4.0 * s,
             (track_panel[3] - half_header_h - 12.0 * s).max(8.0),
         ];
-        let thumb_h = (track[3] * visible as f32 / longest.max(1) as f32).max(18.0 * s).min(track[3]);
-        let thumb_y = track[1] + (track[3] - thumb_h) * scroll as f32 / max_scroll.max(1) as f32;
-        (track, [track[0], thumb_y, track[2], thumb_h])
-    });
+        super::kit::Scrollbar::rows(track, 18.0 * s, scroll, longest, visible)
+    } else {
+        None
+    };
 
     // Spectators: two-line chips, responsive column count shared with the
     // band-height calculation above (also used for pointer hit testing).
@@ -354,7 +357,7 @@ pub(crate) fn board_layout(board: &UiScoreboard, w: u32, h: u32) -> BoardLayout 
                 .enumerate()
                 .map(|(i, &entry)| {
                     let (col, line) = ((i % spectator_cols) as f32, (i / spectator_cols) as f32);
-                    ([band[0] + pad + spectator_label_w + col * chip_w, band[1] + 8.0 * s + line * spectator_step, chip_w - 6.0 * s, 40.0 * s], entry)
+                    ([band[0] + pad + spectator_label_w + col * chip_w, band[1] + 8.0 * s + line * spectator_step, chip_w - 6.0 * s, 30.0 * s], entry)
                 })
                 .collect()
         })
@@ -419,19 +422,19 @@ fn translate_icon_bounds(x: f32, row: Bounds, s: f32) -> Bounds {
     [x, row[1] + (row[3] - edge) * 0.5, edge, edge]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_translate_icon(out: &mut Vec<UiVertex>, bounds: Bounds, checked: bool,
-    hovered: bool, txt: &UiText, w: u32, h: u32)
+    hovered: bool, txt: &UiText, c: &Palette, w: u32, h: u32)
 {
     let [x, y, edge, _] = bounds;
-    let tone = if checked { pal::ACCENT() } else { pal::TEXT_FAINT() };
+    let tone = if checked { c.cyan } else { c.faint };
     if checked || hovered {
-        rect(out, x, y, edge, edge, pal::fade(tone, if checked { 0.25 } else { 0.12 }), w, h);
+        rect(out, x, y, edge, edge, alpha(tone, if checked { 0.25 } else { 0.12 }), w, h);
     }
-    rect_outline(out, x, y, edge, edge, 1.0, if hovered { pal::TEXT() } else { tone }, w, h);
-    txt.draw_centered(out, "A", [x + edge * 0.08, y, edge * 0.62, edge], edge * 0.72,
-        if hovered { pal::TEXT() } else { tone });
-    txt.draw_centered(out, "a", [x + edge * 0.52, y + edge * 0.27, edge * 0.43, edge * 0.64],
-        edge * 0.48, if hovered { pal::TEXT() } else { tone });
+    let ink = if hovered { c.bright } else { tone };
+    rect_outline(out, x, y, edge, edge, 1.0, ink, w, h);
+    txt.draw_centered(out, "A", [x + edge * 0.08, y, edge * 0.62, edge], edge * 0.72, ink);
+    txt.draw_centered(out, "a", [x + edge * 0.52, y + edge * 0.27, edge * 0.43, edge * 0.64], edge * 0.48, ink);
 }
 
 /// What is under `pointer` (physical pixels). The open menu wins over rows.
@@ -487,30 +490,66 @@ pub(crate) fn hit_test(board: &UiScoreboard, w: u32, h: u32, pointer: [f32; 2]) 
     row_hit.and_then(|&(_, index)| board.entries.get(index)).map(|entry| ScoreboardHit::Row(entry.client))
 }
 
+pub(crate) fn grab_scrollbar(board: &UiScoreboard, w: u32, h: u32, pointer: [f32; 2]) -> Option<super::kit::ScrollDrag> {
+    board_layout(board, w, h).scrollbar?.grab(pointer, 4.0 * scale(h))
+}
+
 /// Largest useful scroll offset for this board on a `w` x `h` framebuffer.
 pub(crate) fn max_scroll(board: &UiScoreboard, w: u32, h: u32) -> usize {
     board_layout(board, w, h).max_scroll
 }
 
-fn team_tone(team: i32) -> [f32; 4] {
+fn team_tone(team: i32, c: &Palette) -> [f32; 4] {
     match team {
         1 => pal::TEAM_RED(),
         2 => pal::TEAM_BLUE(),
-        _ => pal::ACCENT(),
+        _ => c.cyan,
     }
 }
 
 /// Keep spectator and player ping colours / disconnected labels identical.
+/// Good pings stay quiet; only slow ones draw the eye.
 fn ping_readout(ping: i32) -> (String, [f32; 4]) {
+    let c = Palette::console();
     if ping < 0 {
-        ("CNCT".to_owned(), pal::TEXT_FAINT())
+        ("CNCT".to_owned(), c.faint)
     } else if ping <= 60 {
-        (ping.to_string(), pal::ACCENT())
+        (ping.to_string(), mix(c.dim, c.cyan, 0.55))
     } else if ping <= 120 {
-        (ping.to_string(), pal::GOLD())
+        (ping.to_string(), c.amber)
     } else {
         (ping.to_string(), pal::ROSE_LIGHT())
     }
+}
+
+const KEYS_NONE: &[&str] = &[];
+// Cursor mode is entered only by double-tapping the scores key, and left by
+// tapping it again or Escape (app/scoreboard_cursor.rs).
+const KEYS_RELEASE: &[&str] = &["TAP", "ESC"];
+const KEYS_WHEEL: &[&str] = &["WHEEL"];
+const KEYS_CURSOR: &[&str] = &["DOUBLE TAP"];
+const HINTS_MENU: &[(&[&str], &str)] = &[(KEYS_NONE, "CLICK OUTSIDE TO CLOSE")];
+const HINTS_CURSOR: &[(&[&str], &str)] = &[(KEYS_NONE, "CLICK A PLAYER FOR OPTIONS"), (KEYS_RELEASE, "CLOSE")];
+const HINTS_SCROLL: &[(&[&str], &str)] = &[(KEYS_WHEEL, "SCROLL"), (KEYS_CURSOR, "CURSOR")];
+const HINTS_IDLE: &[(&[&str], &str)] = &[(KEYS_CURSOR, "CURSOR")];
+
+/// A keyboard key drawn as a console chip, right-aligned at `right` and
+/// centred on `line`. Returns its width.
+#[allow(clippy::too_many_arguments)]
+fn key_chip(out: &mut Vec<UiVertex>, txt: &UiText, key: &str, right: f32, line: Bounds, s: f32, c: &Palette, w: u32, h: u32) -> f32 {
+    let size = size::CAPTION * s;
+    let width = txt.width(key, size) + 14.0 * s;
+    let height = 20.0 * s;
+    let b = [right - width, line[1] + (line[3] - height) * 0.5, width, height];
+    rect(out, b[0], b[1], b[2], b[3], c.chip, w, h);
+    rect_outline(out, b[0], b[1], b[2], b[3], 1.0, alpha(c.faint, 0.5), w, h);
+    txt.draw_centered(out, key, b, size, c.text);
+    width
+}
+
+/// The console's magenta title tick, vertically centred on `line`.
+fn title_tick(out: &mut Vec<UiVertex>, x: f32, line: Bounds, height: f32, color: [f32; 4], s: f32, w: u32, h: u32) {
+    rect(out, x, line[1] + (line[3] - height) * 0.5, (3.0 * s).max(2.0), height, color, w, h);
 }
 
 pub(in crate::ui) fn build_scoreboard(
@@ -523,226 +562,249 @@ pub(in crate::ui) fn build_scoreboard(
     let Some(board) = &ui.scoreboard else { return };
     let layout = board_layout(board, w, h);
     let s = layout.s;
+    let c = Palette::console();
     let hairline = (1.0 * s).max(1.0);
     let cursor = board.chrome.cursor.as_ref();
     let hovered = cursor.and_then(|cursor| cursor.hovered);
     let menu_client = cursor.and_then(|cursor| cursor.menu.as_ref()).map(|menu| menu.client);
+    let pointer = cursor.and_then(|cursor| cursor.pointer).map_or([-1.0e6; 2], |p| [p[0] as f32, p[1] as f32]);
     let txt = UiText::new(ui, small_font, w, h);
     let px = |size: f32| size * s;
 
-    // ---- header slab -------------------------------------------------------
+    // ---- one continuous console panel -------------------------------------
+    // Header, rows, spectators and footer share a single body, so nothing
+    // floats over the world at a different opacity.
     let [px0, py, pw, _] = layout.panel;
-    let slab_bottom = layout.body[1];
-    rect(out, px0 - 3.0 * s, py + 4.0 * s, pw + 6.0 * s, slab_bottom - py, pal::SHADOW(), w, h);
-    rect_gradient(out, px0, py, pw, slab_bottom - py, pal::SLAB_TOP(), pal::SLAB_TOP(), pal::SLAB_BOTTOM(), pal::SLAB_BOTTOM(), w, h);
-    rect(out, px0, py, pw, (2.0 * s).max(1.0), pal::ACCENT(), w, h);
+    let header = [px0, py, pw, layout.body[1] - py];
+    {
+        let mut p = Painter::new(out, ui, s, pointer, w, h);
+        p.panel(layout.panel);
+        p.header_band(header);
+    }
+
+    // ---- header -------------------------------------------------------------
+    let title_x = layout.server[0] + 12.0 * s;
+    title_tick(out, layout.server[0], layout.server, 22.0 * s, c.magenta, s, w, h);
     let server_name = if board.chrome.server_name.is_empty() { "SCOREBOARD" } else { board.chrome.server_name.as_str() };
+    let room = layout.server[2] - 12.0 * s;
     let mut chars = 48usize;
     let mut server = truncate_jka_text(server_name, chars);
-    while chars > 8 && txt.width(&server, px(size::SERVER)) > layout.server[2] {
+    while chars > 8 && txt.width(&server, px(size::SERVER)) > room {
         chars -= 2;
         server = truncate_jka_text(server_name, chars);
     }
-    txt.draw(out, &server, layout.server[0], txt.baseline_in(layout.server, px(size::SERVER)), px(size::SERVER), pal::TEXT());
+    txt.draw(out, &server, title_x, txt.baseline_in(layout.server, px(size::SERVER)), px(size::SERVER), c.bright);
     let subtitle = if board.siege && board.siege_win_team != 0 {
         format!("{}  ·  {} TEAM WINS", board.chrome.subtitle, if board.siege_win_team == 1 { "RED" } else { "BLUE" })
     } else {
         board.chrome.subtitle.clone()
     };
-    txt.draw(out, &subtitle, layout.subtitle[0], txt.baseline_in(layout.subtitle, px(size::SUBTITLE)), px(size::SUBTITLE), pal::TEXT_DIM());
+    txt.draw(out, &subtitle, title_x, txt.baseline_in(layout.subtitle, px(size::SUBTITLE)), px(size::SUBTITLE), c.dim);
     let block = layout.score_block;
     let score_right = block[0] + block[2];
     if board.entries.is_empty() {
-        txt.draw_right(out, "AWAITING SCORES", score_right, txt.baseline_in(block, px(size::META)), px(size::META), pal::TEXT_FAINT());
-    } else if board.team_game {
-        let size = px(size::TEAM_SCORE);
-        let baseline = txt.baseline_in(block, size);
-        let sabers = block[3] * 0.95;
-        let blue = format!("{}  BLUE", board.team_scores[1]);
-        let red = format!("RED  {}", board.team_scores[0]);
-        let blue_x = score_right - txt.width(&blue, size);
-        let sabers_x = blue_x - 10.0 * s - sabers;
-        let red_x = sabers_x - 10.0 * s - txt.width(&red, size);
-        txt.draw(out, &red, red_x, baseline, size, pal::TEAM_RED());
-        // Blades in full saber colours; the muted team tones read grey at this size.
-        glyphs::crossed_sabers(out, [sabers_x, block[1] + (block[3] - sabers) * 0.5, sabers, sabers], [1.0, 0.22, 0.16, 1.0], [0.24, 0.55, 1.0, 1.0], w, h);
-        txt.draw(out, &blue, blue_x, baseline, size, pal::TEAM_BLUE());
+        txt.draw_right(out, "AWAITING SCORES", score_right, txt.baseline_in(block, px(size::META)), px(size::META), c.faint);
     } else {
+        // Team scores sit over their own halves (`draw_half`), not up here.
         let label = format!("{} PLAYER{}", layout.players, if layout.players == 1 { "" } else { "S" });
-        txt.draw_right(out, &label, score_right, txt.baseline_in(block, px(size::META)), px(size::META), pal::TEXT_DIM());
+        txt.draw_right(out, &label, score_right, txt.baseline_in(block, px(size::META)), px(size::META), c.dim);
     }
 
     // ---- body ---------------------------------------------------------------
     if layout.stats_open {
         if let Some(stats) = &board.chrome.stats {
-            draw_stats(out, stats, layout.body, s, &txt, w, h);
+            draw_stats(out, stats, layout.body, s, &txt, &c, w, h);
         }
     } else {
         for half in &layout.halves {
-            draw_half(out, board, ui, half, &layout, hovered, menu_client, &txt, w, h);
+            draw_half(out, board, ui, half, &layout, hovered, menu_client, &txt, &c, w, h);
         }
         // A centre divider only separates teams; FFA uses the full width.
         if let Some(d) = layout.divider {
-            rect(out, d[0] + d[2] * 0.5 - hairline * 0.5, d[1], hairline, d[3], pal::fade(pal::RULE(), 0.6), w, h);
+            rect(out, d[0] + d[2] * 0.5 - hairline * 0.5, d[1], hairline, d[3], alpha(c.cyan, 0.12), w, h);
         }
-        if let Some((track, thumb)) = layout.scrollbar {
-            rect(out, track[0], track[1], track[2], track[3], pal::fade(pal::RULE(), 0.55), w, h);
-            rect(out, thumb[0], thumb[1], thumb[2], thumb[3], pal::fade(pal::ACCENT(), 0.9), w, h);
+        if let Some(bar) = layout.scrollbar {
+            let (track, thumb) = (bar.track, bar.thumb);
+            rect(out, track[0], track[1], track[2], track[3], alpha(c.faint, 0.20), w, h);
+            rect(out, thumb[0], thumb[1], thumb[2], thumb[3], alpha(c.cyan, 0.60), w, h);
         }
         if let Some(band) = layout.spectator_band {
-            rect(out, band[0], band[1], band[2], band[3], pal::fade(pal::SLAB_BOTTOM(), 0.55), w, h);
-            txt.draw(out, "SPECTATORS", band[0] + 24.0 * s, band[1] + 8.0 * s + txt.cap(px(size::CAPTION)) + 6.0 * s, px(size::CAPTION), pal::TEXT_FAINT());
-            for &(chip, index) in &layout.spectators {
-                let Some(entry) = board.entries.get(index) else { continue };
-                let lit = hovered == Some(ScoreboardHit::Row(entry.client)) || menu_client == Some(entry.client);
-                rect(out, chip[0], chip[1], chip[2], chip[3], pal::fade(if lit { pal::ACCENT() } else { pal::TEXT() }, if lit { 0.18 } else { 0.05 }), w, h);
-                let size = px(size::SMALL);
-                let left = chip[0] + if entry.translate_checked.is_some() { 29.0 * s } else { 8.0 * s };
-                if let Some(checked) = entry.translate_checked {
-                    draw_translate_icon(out, translate_icon_bounds(chip[0] + 7.0 * s, chip, s), checked,
-                        hovered == Some(ScoreboardHit::TranslateMenu(entry.client)), &txt, w, h);
-                }
-                let right = chip[0] + chip[2] - 8.0 * s;
-                let name_line = [chip[0], chip[1] + 2.0 * s, chip[2], 19.0 * s];
-                let status_line = [chip[0], chip[1] + 21.0 * s, chip[2], 17.0 * s];
-
-                // The scores reply already supplies each spectator's ping.
-                // Reserve its width before truncating names, so a long colored
-                // name cannot obscure the readout on narrow scoreboards.
-                let (ping, ping_color) = ping_readout(entry.ping);
-                let ping_text = if entry.ping < 0 { ping } else { format!("PING {ping}") };
-                txt.draw_right(out, &ping_text, right, txt.baseline_in(name_line, size), size, ping_color);
-                let lang_reserved = if entry.translate_source.is_some() { 26.0 * s } else { 0.0 };
-                let room = (right - left - txt.width(&ping_text, size) - 8.0 * s - lang_reserved).max(0.0);
-                let mut chars = 24usize;
-                let mut name = truncate_jka_text(&entry.name, chars);
-                while chars > 0 && txt.width(&name, size) > room {
-                    chars -= 1;
-                    name = truncate_jka_text(&entry.name, chars);
-                }
-                txt.draw(out, &name, left, txt.baseline_in(name_line, size), size, pal::fade(pal::TEXT(), 0.8));
-                if let Some(code) = entry.translate_source {
-                    let code = code.to_ascii_uppercase();
-                    let label_x = left + txt.width(&name, size) + 5.0 * s;
-                    if label_x + txt.width(&code, size) < right - txt.width(&ping_text, size) - 3.0 * s {
-                        txt.draw(out, &code, label_x, txt.baseline_in(name_line, size), size, pal::ACCENT());
-                    }
-                }
-
-                // Preserve the existing three-distinct-ping-samples heuristic:
-                // it is computed on receipt of scores, never inferred here.
-                if entry.spectating_you {
-                    let status_size = px(size::CAPTION);
-                    txt.draw(out, "WATCHING YOU", left, txt.baseline_in(status_line, status_size), status_size, pal::ACCENT());
-                }
-                if entry.muted {
-                    let icon = 12.0 * s;
-                    glyphs::muted(out, [right - icon * 1.15, status_line[1] + (status_line[3] - icon) * 0.5, icon * 1.15, icon], 1.0, w, h);
-                }
-            }
+            draw_spectators(out, board, &layout, band, hovered, menu_client, &txt, &c, w, h);
         }
     }
 
-    // ---- footer slab ------------------------------------------------------
-    let [fx, fy, fw, fh] = layout.footer;
-    rect(out, fx - 3.0 * s, fy + 4.0 * s, fw + 6.0 * s, fh, pal::SHADOW(), w, h);
-    rect_gradient(out, fx, fy, fw, fh, pal::SLAB_TOP(), pal::SLAB_TOP(), pal::SLAB_BOTTOM(), pal::SLAB_BOTTOM(), w, h);
-    rect(out, fx, fy, fw, hairline, pal::fade(pal::ACCENT(), 0.55), w, h);
+    // ---- footer -------------------------------------------------------------
+    let [fx, fy, fw, _] = layout.footer;
+    rect(out, fx, fy, fw, hairline, alpha(c.cyan, 0.14), w, h);
     let meta = px(size::META);
     let footer_baseline = txt.baseline_in(layout.footer, meta);
     let mut left_x = layout.footer_left[0];
     for (label, value) in [("JOINED", board.chrome.joined.as_deref()), ("PLAYTIME", board.chrome.playtime.as_deref())] {
         let Some(value) = value else { continue };
-        txt.draw(out, label, left_x, footer_baseline, meta, pal::TEXT_FAINT());
+        txt.draw(out, label, left_x, footer_baseline, meta, c.faint);
         left_x += txt.width(label, meta) + 8.0 * s;
-        txt.draw(out, value, left_x, footer_baseline, meta, pal::ACCENT());
+        txt.draw(out, value, left_x, footer_baseline, meta, c.text);
         left_x += txt.width(value, meta) + 26.0 * s;
     }
-    let hint = match cursor {
-        Some(cursor) if cursor.menu.is_some() => "CLICK OUTSIDE TO CLOSE",
-        Some(_) => "CLICK A PLAYER FOR OPTIONS   ·   ALT ATTACK / ESC  RELEASE",
-        None if layout.max_scroll > 0 => "WHEEL  SCROLL   ·   ALT ATTACK  MOUSE",
-        None => "ALT ATTACK  MOUSE",
+    let hints = match cursor {
+        Some(cursor) if cursor.menu.is_some() => HINTS_MENU,
+        Some(_) => HINTS_CURSOR,
+        None if layout.max_scroll > 0 => HINTS_SCROLL,
+        None => HINTS_IDLE,
     };
-    txt.draw_right(out, hint, layout.footer_right[0] + layout.footer_right[2], footer_baseline, meta, pal::TEXT_FAINT());
+    let hint_size = px(size::CAPTION);
+    let mut right = layout.footer_right[0] + layout.footer_right[2];
+    for &(keys, label) in hints.iter().rev() {
+        txt.draw_right(out, label, right, txt.baseline_in(layout.footer, hint_size), hint_size, c.faint);
+        right -= txt.width(label, hint_size) + 7.0 * s;
+        for key in keys.iter().rev() {
+            right -= key_chip(out, &txt, key, right, layout.footer, s, &c, w, h) + 4.0 * s;
+        }
+        right -= 16.0 * s;
+    }
     if board.chrome.stats.is_some() {
-        let b = layout.stats_toggle;
-        let lit = hovered == Some(ScoreboardHit::StatsToggle);
         let label = if layout.stats_open { "PLAYERS" } else { "MY MATCH" };
-        rect(out, b[0], b[1], b[2], b[3], pal::fade(pal::GOLD(), if lit { 0.30 } else { 0.12 }), w, h);
-        rect_outline(out, b[0], b[1], b[2], b[3], hairline, pal::fade(pal::GOLD(), if lit { 1.0 } else { 0.55 }), w, h);
-        txt.draw_centered(out, label, b, px(size::CAPTION), if lit { pal::TEXT() } else { pal::GOLD() });
+        Painter::new(out, ui, s, pointer, w, h).button(layout.stats_toggle, label, false, true, c.cyan);
     }
     if let (Some(yes), Some(no)) = (layout.vote_yes, layout.vote_no) {
-        for (bounds, label, hit, tone) in [
-            (yes, "VOTE YES", ScoreboardHit::VoteYes, pal::ACCENT()),
-            (no, "VOTE NO", ScoreboardHit::VoteNo, pal::ROSE_LIGHT()),
-        ] {
-            let lit = hovered == Some(hit);
-            rect(out, bounds[0], bounds[1], bounds[2], bounds[3], pal::fade(tone, if lit { 0.32 } else { 0.14 }), w, h);
-            rect_outline(out, bounds[0], bounds[1], bounds[2], bounds[3], hairline, pal::fade(tone, if lit { 1.0 } else { 0.6 }), w, h);
-            txt.draw_centered(out, label, bounds, px(size::CAPTION), if lit { pal::TEXT() } else { tone });
+        {
+            let mut p = Painter::new(out, ui, s, pointer, w, h);
+            p.button(yes, "VOTE YES", true, true, c.cyan);
+            p.button(no, "VOTE NO", false, true, c.danger);
         }
         if let Some(vote) = &board.chrome.vote {
-            let x = layout.vote_yes.map_or(fx, |b| b[0]);
-            txt.draw_right(out, &truncate_jka_text(vote, 60), x - 12.0 * s, footer_baseline, meta, pal::TEXT());
+            txt.draw_right(out, &truncate_jka_text(vote, 60), yes[0] - 12.0 * s, footer_baseline, meta, c.text);
         }
     }
 
-    // ---- player popup -----------------------------------------------------
+    // ---- player popup -------------------------------------------------------
     if let Some(menu) = cursor.and_then(|cursor| cursor.menu.as_ref()) {
         let popup = menu_layout(menu, w, h);
         let [mx, my, mw, mh] = popup.panel;
         rect(out, mx + 3.0 * s, my + 5.0 * s, mw, mh, [0.0, 0.0, 0.0, 0.40], w, h);
-        rect_gradient(out, mx, my, mw, mh, pal::SLAB_TOP(), pal::SLAB_TOP(), pal::SLAB_BOTTOM(), pal::SLAB_BOTTOM(), w, h);
-        rect_outline(out, mx, my, mw, mh, hairline, pal::RULE(), w, h);
-        rect(out, mx, my, mw, (2.0 * s).max(1.0), pal::ACCENT(), w, h);
+        Painter::new(out, ui, s, pointer, w, h).panel(popup.panel);
         let title_size = px(size::ROW) * 0.95;
         let name = match &menu.title {
             Some(title) => truncate_jka_text(title, 26),
             None => truncate_jka_text(&menu.name, 22),
         };
+        let text_x = popup.title[0] + 18.0 * s;
+        let heading = [popup.title[0], popup.title[1] + 2.0 * s, popup.title[2], 27.0 * s];
+        let subheading = [popup.title[0], popup.title[1] + 29.0 * s, popup.title[2], 22.0 * s];
+        let single = [popup.title[0], popup.title[1], popup.title[2], popup.title[3]];
+        let first = if menu.confirm_kick || menu.detail.is_some() { heading } else { single };
+        title_tick(out, popup.title[0] + 6.0 * s, first, 16.0 * s, if menu.confirm_kick { c.danger } else { c.magenta }, s, w, h);
+        // The client number lives here, not on every scoreboard row.
+        let tag = format!("#{:02}", menu.client);
+        txt.draw_right(out, &tag, popup.title[0] + popup.title[2] - 8.0 * s, txt.baseline_in(first, px(size::SMALL)), px(size::SMALL), c.faint);
         if menu.confirm_kick {
-            let heading = [popup.title[0], popup.title[1] + 2.0 * s, popup.title[2], 27.0 * s];
-            let detail = [popup.title[0], popup.title[1] + 29.0 * s, popup.title[2], 22.0 * s];
-            txt.draw(out, "ARE YOU SURE?", heading[0] + 8.0 * s, txt.baseline_in(heading, title_size), title_size, pal::ROSE_LIGHT());
+            txt.draw(out, "ARE YOU SURE?", text_x, txt.baseline_in(heading, title_size), title_size, pal::ROSE_LIGHT());
             let target = truncate_jka_text(&format!("Vote to kick {}?", menu.name), 30);
-            txt.draw(out, &target, detail[0] + 8.0 * s, txt.baseline_in(detail, px(size::META)), px(size::META), pal::TEXT());
+            txt.draw(out, &target, text_x, txt.baseline_in(subheading, px(size::META)), px(size::META), c.text);
         } else if let Some(detail) = &menu.detail {
-            let heading = [popup.title[0], popup.title[1], popup.title[2], 27.0 * s];
-            let subheading = [popup.title[0], popup.title[1] + 27.0 * s, popup.title[2], 22.0 * s];
-            txt.draw(out, &name, heading[0] + 8.0 * s, txt.baseline_in(heading, title_size), title_size, pal::TEXT());
-            txt.draw(out, detail, subheading[0] + 8.0 * s, txt.baseline_in(subheading, px(size::META)), px(size::META), pal::ACCENT());
+            txt.draw(out, &name, text_x, txt.baseline_in(heading, title_size), title_size, c.bright);
+            txt.draw(out, detail, text_x, txt.baseline_in(subheading, px(size::META)), px(size::META), c.cyan);
         } else {
-            txt.draw(out, &name, popup.title[0] + 8.0 * s, txt.baseline_in(popup.title, title_size), title_size, pal::TEXT());
+            txt.draw(out, &name, text_x, txt.baseline_in(single, title_size), title_size, c.bright);
         }
+        rect(out, popup.title[0], popup.title[1] + popup.title[3] - 1.0, popup.title[2], 1.0, alpha(c.cyan, 0.14), w, h);
         for (index, (&bounds, &action)) in popup.buttons.iter().zip(&menu.actions).enumerate() {
             let lit = hovered == Some(ScoreboardHit::Action(index));
             let selected = matches!(action, ScoreAction::TranslateHint(_, true));
-            let tone = match action {
-                ScoreAction::VoteKick | ScoreAction::ConfirmVoteKick | ScoreAction::ForceSpectate => pal::ROSE_LIGHT(),
-                _ => pal::ACCENT(),
-            };
+            let destructive = matches!(action, ScoreAction::VoteKick | ScoreAction::ConfirmVoteKick | ScoreAction::ForceSpectate);
+            let tone = if destructive { pal::ROSE_LIGHT() } else { c.cyan };
             if lit || selected {
-                rect(out, bounds[0], bounds[1], bounds[2], bounds[3],
-                    pal::fade(tone, if lit { 0.22 } else { 0.13 }), w, h);
+                rect(out, bounds[0], bounds[1], bounds[2], bounds[3], alpha(tone, if lit { 0.16 } else { 0.10 }), w, h);
                 rect(out, bounds[0], bounds[1], (3.0 * s).max(2.0), bounds[3], tone, w, h);
             }
             // A right-edge mark identifies the chosen language at a glance.
             if selected {
                 let mark = 5.0 * s;
-                rect(out, bounds[0] + bounds[2] - 17.0 * s,
-                    bounds[1] + (bounds[3] - mark) * 0.5, mark, mark,
-                    pal::ACCENT(), w, h);
+                rect(out, bounds[0] + bounds[2] - 17.0 * s, bounds[1] + (bounds[3] - mark) * 0.5, mark, mark, c.cyan, w, h);
             }
             let size = px(size::CAPTION) * 1.1;
             let is_translate = matches!(action, ScoreAction::Translate(_));
             if let ScoreAction::Translate(checked) = action {
-                draw_translate_icon(out, translate_icon_bounds(bounds[0] + 12.0 * s, bounds, s),
-                    checked, lit, &txt, w, h);
+                draw_translate_icon(out, translate_icon_bounds(bounds[0] + 12.0 * s, bounds, s), checked, lit, &txt, &c, w, h);
             }
-            txt.draw(out, action.label(), bounds[0] + if is_translate { 38.0 * s } else { 14.0 * s },
-                txt.baseline_in(bounds, size), size, if lit { pal::TEXT() } else { tone });
+            let color = if lit { c.bright } else if destructive { tone } else { c.text };
+            txt.draw(out, action.label(), bounds[0] + if is_translate { 38.0 * s } else { 14.0 * s }, txt.baseline_in(bounds, size), size, color);
+        }
+    }
+}
+
+/// Single-line spectator chips: name on the left, ping on the right, and the
+/// muted / watching-you status between them when there is room.
+#[allow(clippy::too_many_arguments)]
+fn draw_spectators(
+    out: &mut Vec<UiVertex>,
+    board: &UiScoreboard,
+    layout: &BoardLayout,
+    band: Bounds,
+    hovered: Option<ScoreboardHit>,
+    menu_client: Option<i32>,
+    txt: &UiText,
+    c: &Palette,
+    w: u32,
+    h: u32,
+) {
+    let s = layout.s;
+    rect(out, band[0] + PAD * s, band[1], band[2] - 2.0 * PAD * s, 1.0, alpha(c.cyan, 0.10), w, h);
+    if let Some(&(first, _)) = layout.spectators.first() {
+        let caption = size::CAPTION * s;
+        txt.draw(out, "SPECTATORS", band[0] + PAD * s, txt.baseline_in(first, caption), caption, c.faint);
+    }
+    for &(chip, index) in &layout.spectators {
+        let Some(entry) = board.entries.get(index) else { continue };
+        let lit = hovered == Some(ScoreboardHit::Row(entry.client)) || menu_client == Some(entry.client);
+        rect(out, chip[0], chip[1], chip[2], chip[3], if lit { mix(c.chip, c.cyan, 0.16) } else { c.chip }, w, h);
+        rect_outline(out, chip[0], chip[1], chip[2], chip[3], 1.0, if lit { alpha(c.cyan, 0.60) } else { alpha(c.faint, 0.35) }, w, h);
+        if entry.spectating_you {
+            rect(out, chip[0], chip[1], (2.0 * s).max(2.0), chip[3], c.cyan, w, h);
+        }
+        let size = size::SMALL * s;
+        let baseline = txt.baseline_in(chip, size);
+        let left = chip[0] + if entry.translate_checked.is_some() { 29.0 * s } else { 10.0 * s };
+        if let Some(checked) = entry.translate_checked {
+            draw_translate_icon(out, translate_icon_bounds(chip[0] + 7.0 * s, chip, s), checked,
+                hovered == Some(ScoreboardHit::TranslateMenu(entry.client)), txt, c, w, h);
+        }
+        // Reserve the right-hand readouts before truncating the name, so a
+        // long coloured name never covers them.
+        let mut right = chip[0] + chip[2] - 10.0 * s;
+        let (ping, ping_color) = ping_readout(entry.ping);
+        let ping_text = if entry.ping < 0 { ping } else { format!("{ping} ms") };
+        txt.draw_right(out, &ping_text, right, baseline, size, ping_color);
+        right -= txt.width(&ping_text, size) + 8.0 * s;
+        if entry.muted {
+            let icon = 12.0 * s;
+            glyphs::muted(out, [right - icon * 1.15, chip[1] + (chip[3] - icon) * 0.5, icon * 1.15, icon], 1.0, w, h);
+            right -= icon * 1.15 + 6.0 * s;
+        }
+        if entry.spectating_you {
+            let caption = size::CAPTION * s;
+            let tag = "WATCHING YOU";
+            let tag_w = txt.width(tag, caption);
+            if right - tag_w - left > 56.0 * s {
+                txt.draw_right(out, tag, right, txt.baseline_in(chip, caption), caption, c.cyan);
+                right -= tag_w + 8.0 * s;
+            }
+        }
+        let lang_reserved = if entry.translate_source.is_some() { 26.0 * s } else { 0.0 };
+        let room = (right - left - lang_reserved).max(0.0);
+        let mut chars = 24usize;
+        let mut name = truncate_jka_text(&entry.name, chars);
+        while chars > 0 && txt.width(&name, size) > room {
+            chars -= 1;
+            name = truncate_jka_text(&entry.name, chars);
+        }
+        txt.draw(out, &name, left, baseline, size, c.text);
+        if let Some(code) = entry.translate_source {
+            let code = code.to_ascii_uppercase();
+            let label_x = left + txt.width(&name, size) + 5.0 * s;
+            if label_x + txt.width(&code, size) < right {
+                txt.draw(out, &code, label_x, baseline, size, c.cyan);
+            }
         }
     }
 }
@@ -757,47 +819,64 @@ fn draw_half(
     hovered: Option<ScoreboardHit>,
     menu_client: Option<i32>,
     txt: &UiText,
+    c: &Palette,
     w: u32,
     h: u32,
 ) {
     let s = layout.s;
-    let tone = team_tone(half.team);
+    let team = half.team != 0;
+    let tone = team_tone(half.team, c);
     let [hx, hy, hw, hh] = half.panel;
-    // A light team wash over the whole half, a stronger band for its header.
-    rect(out, hx, hy, hw, hh, pal::fade(tone, 0.07), w, h);
     let [bx, by, bw, bh] = half.header;
-    let (l, r) = (pal::fade(tone, 0.42), pal::fade(tone, 0.10));
-    rect_gradient(out, bx, by, bw, bh, l, r, l, r, w, h);
-    rect(out, bx, by + bh - 1.0, bw, (1.5 * s).max(1.0), pal::fade(tone, 0.8), w, h);
-    let title = match (half.team, half.side) {
-        (1, _) => "RED TEAM".to_owned(),
-        (2, _) => "BLUE TEAM".to_owned(),
-        _ => "PLAYERS".to_owned(),
-    };
-    let count = half.members.len();
-    let heading = format!("{title}   ·   {count}");
-    let size = size::HALF_TITLE * s;
-    let baseline = txt.baseline_in(half.header, size);
+    if team {
+        // Team identity: a faint wash and a tinted header, nothing louder.
+        rect(out, hx, hy, hw, hh, alpha(tone, 0.05), w, h);
+        let (l, r) = (alpha(tone, 0.28), alpha(tone, 0.03));
+        rect_gradient(out, bx, by, bw, bh, l, r, l, r, w, h);
+        rect(out, bx, by + bh - 1.0, bw, 1.0, alpha(tone, 0.70), w, h);
+    } else {
+        rect(out, bx, by + bh - 1.0, bw, 1.0, alpha(c.cyan, 0.14), w, h);
+    }
+    // Tick on the shared content edge: the same line as the server title.
+    let left = hx + PAD * s;
+    let players = half.members.len();
+    if team {
+        // Team name in its colour (lifted so it reads on the dark panel),
+        // then the team score over its own list, then the head count.
+        let name = if half.team == 1 { "RED" } else { "BLUE" };
+        let score = board.team_scores[if half.team == 1 { 0 } else { 1 }];
+        title_tick(out, left, half.header, 24.0 * s, tone, s, w, h);
+        let name_size = size::TEAM_NAME * s;
+        let mut x = left + 12.0 * s;
+        txt.draw(out, name, x, txt.baseline_in(half.header, name_size), name_size, mix(tone, c.bright, 0.35));
+        x += txt.width(name, name_size) + 14.0 * s;
+        let score_size = size::TEAM_SCORE * s;
+        let score = score.to_string();
+        txt.draw(out, &score, x, txt.baseline_in(half.header, score_size), score_size, c.bright);
+        x += txt.width(&score, score_size) + 16.0 * s;
+        let meta = size::META * s;
+        let count = format!("{players} PLAYER{}", if players == 1 { "" } else { "S" });
+        txt.draw(out, &count, x, txt.baseline_in(half.header, meta), meta, c.dim);
+    } else {
+        let size = size::HALF_TITLE * s;
+        let baseline = txt.baseline_in(half.header, size);
+        title_tick(out, left, half.header, 16.0 * s, c.magenta, s, w, h);
+        txt.draw(out, "PLAYERS", left + 11.0 * s, baseline, size, c.bright);
+        let count = players.to_string();
+        txt.draw(out, &count, left + 11.0 * s + txt.width("PLAYERS", size) + 10.0 * s, baseline, size, c.dim);
+    }
     let caption = size::CAPTION * s;
-    // The title starts at the row's left edge, over the avatars.
-    let title_x = half.slots.first().map_or(bx, |slot| slot.1) + 4.0 * s;
-    txt.draw(out, &heading, title_x, baseline, size, pal::TEXT());
     for &(slot, x, width) in &half.slots {
-        match slot {
-            Slot::Name | Slot::Avatar => {}
-            _ => {
-                let label = slot.caption();
-                if !label.is_empty() {
-                    txt.draw_centered(out, label, [x, by, width, bh], caption, pal::fade(pal::TEXT(), 0.75));
-                }
-            }
+        let label = slot.caption();
+        if !label.is_empty() {
+            txt.draw_right(out, label, x + width, txt.baseline_in(half.header, caption), caption, c.dim);
         }
     }
 
     for &(bounds, index) in &half.rows {
         let Some(entry) = board.entries.get(index) else { continue };
         let lit = hovered == Some(ScoreboardHit::Row(entry.client)) || menu_client == Some(entry.client);
-        draw_row(out, board, ui, entry, half, bounds, layout, lit, txt, w, h);
+        draw_row(out, board, ui, entry, half, bounds, layout, lit, txt, c, w, h);
     }
 }
 
@@ -812,62 +891,66 @@ fn draw_row(
     layout: &BoardLayout,
     lit: bool,
     txt: &UiText,
+    c: &Palette,
     w: u32,
     h: u32,
 ) {
     let s = layout.s;
     let [rx, ry, rw, rh] = bounds;
     let row = size::ROW * s;
+    let num = size::NUM * s;
     let cap = txt.cap(row);
     let baseline = ry + (rh + cap) * 0.5;
-    let tone = team_tone(entry.team);
-    // You (or whoever you follow) in gold, so the row never blends into its
-    // team wash; the pointer/menu row gets a neutral light outline instead.
+    let baseline_for = |px: f32| ry + (rh + txt.cap(px)) * 0.5;
+    // You (or whoever you follow) get the console's cyan selection; the
+    // pointer/menu row gets a neutral outline. Every highlight shares one
+    // inset so their edges line up down the list.
     let focused = ui.scoreboard_focus_client == Some(entry.client);
-    let (bx, by, bw, bh) = (rx + 4.0 * s, ry + 2.0 * s, rw - 8.0 * s, rh - 3.0 * s);
+    let inset = 8.0 * s;
+    let (bx, by, bw, bh) = (rx + inset, ry + 1.0 * s, rw - 2.0 * inset, rh - 2.0 * s);
+    rect(out, rx + PAD * s, ry + rh - 1.0, rw - 2.0 * PAD * s, 1.0, alpha(c.cyan, 0.06), w, h);
     if focused {
-        let strong = pal::fade(pal::GOLD(), 0.30);
-        let faint = pal::fade(pal::GOLD(), 0.06);
+        let (strong, faint) = (alpha(c.cyan, 0.16), alpha(c.cyan, 0.03));
         rect_gradient(out, bx, by, bw, bh, strong, faint, strong, faint, w, h);
-        rect_outline(out, bx, by, bw, bh, (2.0 * s).max(1.5), pal::fade(pal::GOLD(), 0.95), w, h);
-        rect(out, bx, by, 5.0 * s, bh, pal::GOLD(), w, h);
+        rect_outline(out, bx, by, bw, bh, 1.0, alpha(c.cyan, 0.40), w, h);
     }
     if lit {
-        rect(out, bx, by, bw, bh, pal::fade(pal::TEXT(), 0.08), w, h);
-        rect_outline(out, bx, by, bw, bh, (1.0 * s).max(1.0), pal::fade(pal::TEXT(), 0.7), w, h);
+        rect(out, bx, by, bw, bh, alpha(c.bright, 0.06), w, h);
+        rect_outline(out, bx, by, bw, bh, 1.0, alpha(c.bright, 0.35), w, h);
     }
-    rect(out, rx + 12.0 * s, ry + rh - 1.0, rw - 24.0 * s, 1.0, pal::fade(pal::RULE(), 0.35), w, h);
-    rect(out, rx + 4.0 * s, ry + rh * 0.24, (3.0 * s).max(2.0), rh * 0.52, pal::fade(tone, 0.9), w, h);
+    if entry.team == 1 || entry.team == 2 {
+        let tone = team_tone(entry.team, c);
+        rect(out, bx, ry + rh * 0.22, (3.0 * s).max(2.0), rh * 0.56, alpha(tone, 0.9), w, h);
+    } else if focused {
+        rect(out, bx, by, (3.0 * s).max(2.0), bh, c.cyan, w, h);
+    }
 
-    let center = |x: f32, width: f32| [x, ry, width, rh];
+    // Numbers share one size and right-align on their caption's edge.
+    let number = |out: &mut Vec<UiVertex>, x: f32, width: f32, text: &str, color: [f32; 4]| {
+        txt.draw_right(out, text, x + width, baseline_for(num), num, color);
+    };
     for &(slot, x, width) in &half.slots {
         match slot {
             Slot::Name => {
-                let id_size = size::SMALL * s;
-                let client_tag = format!("#{:02}", entry.client);
-                let id_width = txt.width(&client_tag, id_size);
                 let mut chars = 32usize;
                 let mut name = truncate_jka_text(&entry.name, chars);
                 // Reserve the trailing translation badge without moving the
-                // client number or player name. It never overlaps the avatar.
+                // player name. It never overlaps the avatar.
                 let icon_reserved = if entry.translate_checked.is_some() { 27.0 * s } else { 0.0 };
                 let lang_reserved = if entry.translate_source.is_some() { 31.0 * s } else { 0.0 };
-                let room = (width - id_width - 18.0 * s - icon_reserved - lang_reserved).max(0.0);
+                let name_x = x + 6.0 * s;
+                let room = (width - 12.0 * s - icon_reserved - lang_reserved).max(0.0);
                 while chars > 6 && txt.width(&name, row) > room {
                     chars -= 2;
                     name = truncate_jka_text(&entry.name, chars);
                 }
                 let name_w = txt.width(&name, row);
                 if let Some(checked) = entry.translate_checked {
-                    draw_translate_icon(out,
-                        translate_icon_bounds(x + width - 24.0 * s, [rx, ry, rw, rh], s), checked,
+                    draw_translate_icon(out, translate_icon_bounds(x + width - 24.0 * s, [rx, ry, rw, rh], s), checked,
                         board.chrome.cursor.as_ref().and_then(|cursor| cursor.hovered)
-                            == Some(ScoreboardHit::TranslateMenu(entry.client)), txt, w, h);
+                            == Some(ScoreboardHit::TranslateMenu(entry.client)), txt, c, w, h);
                 }
-                let id_x = x + 6.0 * s;
-                txt.draw(out, &client_tag, id_x, ry + (rh + txt.cap(id_size)) * 0.5, id_size, pal::TEXT_FAINT());
-                let name_x = id_x + id_width + 6.0 * s;
-                let color = if entry.ping == -1 { pal::TEXT_FAINT() } else { pal::TEXT() };
+                let color = if entry.ping == -1 { c.faint } else if focused { c.bright } else { c.text };
                 txt.draw(out, &name, name_x, baseline, row, color);
                 if entry.crowned {
                     let crown = glyphs::crown_over([name_x, baseline - cap, name_w, cap], s);
@@ -882,8 +965,7 @@ fn draw_row(
                     let small = size::SMALL * s;
                     let code_width = txt.width(&code, small);
                     if badge_x + code_width <= x + width - icon_reserved - 3.0 * s {
-                        txt.draw(out, &code, badge_x, ry + (rh + txt.cap(small)) * 0.5,
-                            small, pal::ACCENT());
+                        txt.draw(out, &code, badge_x, baseline_for(small), small, c.cyan);
                         badge_x += code_width + 6.0 * s;
                     }
                 }
@@ -891,11 +973,14 @@ fn draw_row(
                     draw(out, badge_x);
                     badge_x += width_px + 6.0 * s;
                 };
-                if let Some(&(_, busy)) = board.chrome.model_downloads.iter().find(|(client, _)| *client == entry.client) {
-                    let label = if busy { "DOWNLOADING" } else { "GET MODEL" };
+                if let Some(&(_, offer)) = board.chrome.model_downloads.iter().find(|(client, _)| *client == entry.client) {
+                    let (label, color) = match offer {
+                        crate::ui::ModelOffer::Download => ("GET MODEL", c.cyan),
+                        crate::ui::ModelOffer::Update => ("MODEL UPDATE", c.amber),
+                        crate::ui::ModelOffer::Downloading => ("DOWNLOADING", c.faint),
+                    };
                     let small = size::CAPTION * s;
-                    badge(out, txt.width(label, small), &|out, x0| txt.draw(out, label, x0,
-                        ry + (rh + txt.cap(small)) * 0.5, small, if busy { pal::TEXT_FAINT() } else { pal::ACCENT() }));
+                    badge(out, txt.width(label, small), &|out, x0| txt.draw(out, label, x0, baseline_for(small), small, color));
                 }
                 if entry.muted {
                     let icon = 14.0 * s;
@@ -905,12 +990,12 @@ fn draw_row(
                 if ready {
                     let small = size::SMALL * s;
                     let tw = txt.width("READY", small);
-                    badge(out, tw, &|out, x0| txt.draw(out, "READY", x0, ry + (rh + txt.cap(small)) * 0.5, small, pal::ACCENT()));
+                    badge(out, tw, &|out, x0| txt.draw(out, "READY", x0, baseline_for(small), small, c.cyan));
                 }
                 if entry.spectating_you {
                     let small = size::SMALL * s;
                     let tw = txt.width("WATCHING YOU", small);
-                    badge(out, tw, &|out, x0| txt.draw(out, "WATCHING YOU", x0, ry + (rh + txt.cap(small)) * 0.5, small, pal::ACCENT()));
+                    badge(out, tw, &|out, x0| txt.draw(out, "WATCHING YOU", x0, baseline_for(small), small, c.cyan));
                 }
                 if board.siege {
                     let icon = 24.0 * s;
@@ -921,47 +1006,47 @@ fn draw_row(
             }
             Slot::Score => {
                 let value = if entry.ping == -1 && board.ctf { "-".to_owned() } else { entry.score.to_string() };
-                txt.draw_centered(out, &value, center(x, width), row, pal::TEXT());
+                number(out, x, width, &value, c.bright);
             }
             Slot::Deaths => {
                 if let Some(deaths) = entry.deaths {
-                    txt.draw_centered(out, &deaths.to_string(), center(x, width), row, pal::TEXT_DIM());
+                    number(out, x, width, &deaths.to_string(), c.dim);
                 }
             }
-            Slot::Captures => txt.draw_centered(out, &entry.captures.to_string(), center(x, width), row, pal::TEXT_DIM()),
-            Slot::Accuracy => txt.draw_centered(out, &format!("{}%", entry.accuracy.max(0)), center(x, width), size::SMALL * s * 1.1, pal::TEXT_DIM()),
+            Slot::Captures => number(out, x, width, &entry.captures.to_string(), c.dim),
+            Slot::Accuracy => number(out, x, width, &format!("{}%", entry.accuracy.max(0)), c.dim),
             Slot::Perfect => {
-                let label = if entry.perfect > 0 { "YES" } else { "-" };
-                let color = if entry.perfect > 0 { pal::GOLD() } else { pal::TEXT_FAINT() };
-                txt.draw_centered(out, label, center(x, width), size::SMALL * s * 1.1, color);
+                let (label, color) = if entry.perfect > 0 { ("YES", c.text) } else { ("-", c.faint) };
+                number(out, x, width, label, color);
             }
             Slot::Excellent | Slot::Baton | Slot::Powerups | Slot::Defends | Slot::Assists => {
                 let value = slot.counter(entry).unwrap_or(0).max(0);
-                let color = if value > 0 { pal::TEXT_DIM() } else { pal::TEXT_FAINT() };
-                txt.draw_centered(out, &value.to_string(), center(x, width), size::SMALL * s * 1.1, color);
+                number(out, x, width, &value.to_string(), if value > 0 { c.dim } else { c.faint });
             }
             Slot::Time => {
                 // `scores` time is whole minutes on the server.
                 if entry.ping >= 0 {
-                    txt.draw_centered(out, &format!("{}m", entry.time.max(0)), center(x, width), size::SMALL * s * 1.1, pal::TEXT_DIM());
+                    let minutes = entry.time.max(0);
+                    let text = if minutes == 0 { "<1m".to_owned() } else { format!("{minutes}m") };
+                    number(out, x, width, &text, c.dim);
                 }
             }
             Slot::Ping => {
                 let (value, color) = ping_readout(entry.ping);
-                txt.draw_centered(out, &value, center(x, width), size::SMALL * s * 1.1, color);
+                number(out, x, width, &value, color);
             }
             Slot::HeadToHead => {
-                let Some((kills, deaths)) = entry.h2h else { continue };
-                let small = size::SMALL * s * 1.1;
+                let Some((kills, deaths)) = entry.h2h else {
+                    number(out, x, width, "-", c.faint);
+                    continue;
+                };
                 let text = format!("{kills}/{deaths}");
-                let tw = txt.width(&text, small);
+                let tw = txt.width(&text, num);
                 let cup = 14.0 * s;
-                let total = cup + 5.0 * s + tw;
-                let start = x + (width - total) * 0.5;
-                let text_color = if kills > deaths { pal::GOLD() } else if kills < deaths { pal::ROSE_LIGHT() } else { pal::TEXT_DIM() };
-                let cup_y = ry + (rh - cup) * 0.5;
-                glyphs::cup(out, [start, cup_y, cup, cup], 0.95, w, h);
-                txt.draw(out, &text, start + cup + 5.0 * s, ry + (rh + txt.cap(small)) * 0.5, small, text_color);
+                let start = x + width - tw - 5.0 * s - cup;
+                let text_color = if kills > deaths { c.amber } else if kills < deaths { pal::ROSE_LIGHT() } else { c.dim };
+                glyphs::cup(out, [start, ry + (rh - cup) * 0.5, cup, cup], 0.95, w, h);
+                number(out, x, width, &text, text_color);
             }
             Slot::Avatar => {
                 let Some(atlas) = ui.avatar_atlas.as_ref() else { continue };
@@ -969,7 +1054,7 @@ fn draw_row(
                 // draws for it, dimmed so it reads as "not the real one".
                 let Some(((uv0, uv1), alpha)) = atlas.uv(&entry.model).map(|uv| (uv, 0.78))
                     .or_else(|| atlas.uv(&entry.model_fallback).map(|uv| (uv, 0.38))) else { continue };
-                let radius = (rh * 0.5 - 2.0 * s).min(width * 0.5);
+                let radius = (rh * 0.5 - 3.0 * s).min(width * 0.5);
                 glyphs::avatar(out, [x + width * 0.5, ry + rh * 0.5], radius, uv0, uv1, alpha, w, h);
             }
         }
@@ -978,40 +1063,41 @@ fn draw_row(
 
 /// The personal match breakdown: headline numbers and averages on the left,
 /// every opponent faced on the right.
-fn draw_stats(out: &mut Vec<UiVertex>, stats: &UiMatchStats, body: Bounds, s: f32, txt: &UiText, w: u32, h: u32) {
+#[allow(clippy::too_many_arguments)]
+fn draw_stats(out: &mut Vec<UiVertex>, stats: &UiMatchStats, body: Bounds, s: f32, txt: &UiText, c: &Palette, w: u32, h: u32) {
     let [bx, by, bw, bh] = body;
-    rect(out, bx, by, bw, bh, pal::fade(pal::SLAB_BOTTOM(), 0.55), w, h);
-    let pad = 28.0 * s;
     let mut flex = Flex::new();
     let left = flex.spring();
     let right = flex.spring();
-    let row = flex.node(Container::row().width(bw).height(bh).pad(pad, 18.0 * s).gap(36.0 * s).align(AlignItems::STRETCH), &[left, right]);
+    let row = flex.node(Container::row().width(bw).height(bh).pad(PAD * s, 18.0 * s).gap(36.0 * s).align(AlignItems::STRETCH), &[left, right]);
     flex.compute(row, bw, bh);
     let at = |b: Bounds| [bx + b[0], by + b[1], b[2], b[3]];
     let (left, right) = (at(flex.bounds(left)), at(flex.bounds(right)));
     let caption = size::CAPTION * s;
     let value = size::STAT_VALUE * s;
+    let rule = alpha(c.cyan, 0.08);
 
     // Headline tiles: four to a line.
     let kdr = if stats.deaths == 0 { stats.kills as f32 } else { stats.kills as f32 / stats.deaths as f32 };
     let tiles: [(&str, String, [f32; 4]); 8] = [
-        ("KILLS", stats.kills.to_string(), pal::ACCENT()),
+        ("KILLS", stats.kills.to_string(), c.cyan),
         ("DEATHS", stats.deaths.to_string(), pal::ROSE_LIGHT()),
-        ("K / D", format!("{kdr:.2}"), pal::GOLD()),
-        ("BEST STREAK", stats.best_streak.to_string(), pal::TEXT()),
-        ("AIR KILLS", stats.aerial_kills.to_string(), pal::TEXT()),
-        ("SABER KILLS", stats.saber_kills.to_string(), pal::TEXT()),
-        ("HITS LANDED", stats.hits.to_string(), pal::TEXT()),
-        ("DAMAGE TAKEN", stats.damage_taken.to_string(), pal::TEXT()),
+        ("K / D", format!("{kdr:.2}"), c.amber),
+        ("BEST STREAK", stats.best_streak.to_string(), c.bright),
+        ("AIR KILLS", stats.aerial_kills.to_string(), c.bright),
+        ("SABER KILLS", stats.saber_kills.to_string(), c.bright),
+        ("HITS LANDED", stats.hits.to_string(), c.bright),
+        ("DAMAGE TAKEN", stats.damage_taken.to_string(), c.bright),
     ];
     let tile_w = left[2] / 4.0;
     let tile_h = 70.0 * s;
     for (i, (label, number, color)) in tiles.iter().enumerate() {
         let (col, line) = ((i % 4) as f32, (i / 4) as f32);
         let tile = [left[0] + col * tile_w, left[1] + line * (tile_h + 8.0 * s), tile_w - 8.0 * s, tile_h];
-        rect(out, tile[0], tile[1], tile[2], tile[3], pal::fade(pal::TEXT(), 0.04), w, h);
-        rect(out, tile[0], tile[1], (2.0 * s).max(1.0), tile[3], pal::fade(*color, 0.8), w, h);
-        txt.draw(out, label, tile[0] + 12.0 * s, tile[1] + 10.0 * s + txt.cap(caption), caption, pal::TEXT_FAINT());
+        rect(out, tile[0], tile[1], tile[2], tile[3], c.chip, w, h);
+        rect_outline(out, tile[0], tile[1], tile[2], tile[3], 1.0, alpha(c.faint, 0.25), w, h);
+        rect(out, tile[0], tile[1], (2.0 * s).max(1.0), tile[3], alpha(*color, 0.8), w, h);
+        txt.draw(out, label, tile[0] + 12.0 * s, tile[1] + 10.0 * s + txt.cap(caption), caption, c.faint);
         txt.draw(out, number, tile[0] + 12.0 * s, tile[1] + tile[3] - 12.0 * s, value, *color);
     }
     // Averages and team totals as label / value lines.
@@ -1019,47 +1105,49 @@ fn draw_stats(out: &mut Vec<UiVertex>, stats: &UiMatchStats, body: Bounds, s: f3
     let line_h = 30.0 * s;
     let small = size::META * s;
     let mut line = |out: &mut Vec<UiVertex>, label: &str, value: String, color: [f32; 4]| {
-        txt.draw(out, label, left[0], y + txt.cap(small), small, pal::TEXT_DIM());
+        txt.draw(out, label, left[0], y + txt.cap(small), small, c.dim);
         txt.draw_right(out, &value, left[0] + left[2] - 8.0 * s, y + txt.cap(small), small, color);
-        rect(out, left[0], y + line_h - 8.0 * s, left[2] - 8.0 * s, 1.0, pal::fade(pal::RULE(), 0.4), w, h);
+        rect(out, left[0], y + line_h - 8.0 * s, left[2] - 8.0 * s, 1.0, rule, w, h);
         y += line_h;
     };
     let or_dash = |v: Option<String>| v.unwrap_or_else(|| "-".to_owned());
-    line(out, "Force spent per kill", or_dash(stats.avg_force_per_kill.map(|v| format!("{v} pts"))), pal::TEXT());
-    line(out, "Time to kill from first sight", or_dash(stats.avg_ttk_ms.map(|v| format!("{:.1} s", v as f32 / 1000.0))), pal::TEXT());
-    line(out, "Damage taken per death", or_dash(stats.avg_damage_per_death.map(|v| v.to_string())), pal::TEXT());
+    line(out, "Force spent per kill", or_dash(stats.avg_force_per_kill.map(|v| format!("{v} pts"))), c.text);
+    line(out, "Time to kill from first sight", or_dash(stats.avg_ttk_ms.map(|v| format!("{:.1} s", v as f32 / 1000.0))), c.text);
+    line(out, "Damage taken per death", or_dash(stats.avg_damage_per_death.map(|v| v.to_string())), c.text);
     if stats.suicides > 0 {
         line(out, "Suicides and falls", stats.suicides.to_string(), pal::ROSE_LIGHT());
     }
     if let Some(accuracy) = stats.accuracy {
-        line(out, "Accuracy (server)", format!("{accuracy}%"), pal::TEXT());
+        line(out, "Accuracy (server)", format!("{accuracy}%"), c.text);
     }
     if stats.excellent > 0 {
-        line(out, "Excellent: two kills in 3 s", stats.excellent.to_string(), pal::GOLD());
+        line(out, "Excellent: two kills in 3 s", stats.excellent.to_string(), c.amber);
     }
     if stats.gauntlet > 0 {
-        line(out, "Stun baton kills", stats.gauntlet.to_string(), pal::GOLD());
+        line(out, "Stun baton kills", stats.gauntlet.to_string(), c.amber);
     }
     if stats.team_kills.iter().chain(&stats.team_deaths).any(|&v| v > 0) {
-        line(out, "Kills  RED / BLUE", format!("{} / {}", stats.team_kills[0], stats.team_kills[1]), pal::TEXT());
-        line(out, "Deaths  RED / BLUE", format!("{} / {}", stats.team_deaths[0], stats.team_deaths[1]), pal::TEXT());
+        line(out, "Kills  RED / BLUE", format!("{} / {}", stats.team_kills[0], stats.team_kills[1]), c.text);
+        line(out, "Deaths  RED / BLUE", format!("{} / {}", stats.team_deaths[0], stats.team_deaths[1]), c.text);
     }
 
     // Matchups: best and worst first, then everyone faced.
     let mut y = right[1];
     let head = size::HALF_TITLE * s;
-    txt.draw(out, "MATCHUPS", right[0], y + txt.cap(head), head, pal::TEXT());
+    let head_line = [right[0], y, right[2], 22.0 * s];
+    title_tick(out, right[0], head_line, 16.0 * s, c.magenta, s, w, h);
+    txt.draw(out, "MATCHUPS", right[0] + 11.0 * s, txt.baseline_in(head_line, head), head, c.bright);
     y += 30.0 * s;
-    for (label, who, color) in [("BEST", &stats.best, pal::GOLD()), ("NEMESIS", &stats.nemesis, pal::ROSE_LIGHT())] {
+    for (label, who, color) in [("BEST", &stats.best, c.amber), ("NEMESIS", &stats.nemesis, pal::ROSE_LIGHT())] {
         let Some(name) = who else { continue };
         txt.draw(out, label, right[0], y + txt.cap(caption), caption, color);
-        txt.draw(out, &truncate_jka_text(name, 26), right[0] + 90.0 * s, y + txt.cap(caption), caption, pal::TEXT());
+        txt.draw(out, &truncate_jka_text(name, 26), right[0] + 90.0 * s, y + txt.cap(caption), caption, c.text);
         y += 24.0 * s;
     }
     y += 8.0 * s;
     let columns = [("OPPONENT", 0.0), ("YOU : THEM", 0.46), ("WIN %", 0.68), ("DMG TAKEN", 0.84)];
     for (label, at) in columns {
-        txt.draw(out, label, right[0] + right[2] * at, y + txt.cap(caption), caption, pal::TEXT_FAINT());
+        txt.draw(out, label, right[0] + right[2] * at, y + txt.cap(caption), caption, c.faint);
     }
     y += 24.0 * s;
     let row_h = 30.0 * s;
@@ -1067,26 +1155,26 @@ fn draw_stats(out: &mut Vec<UiVertex>, stats: &UiMatchStats, body: Bounds, s: f3
         if y + row_h > right[1] + right[3] {
             break;
         }
-        let tone = team_tone(matchup.team);
-        rect(out, right[0], y + 6.0 * s, (3.0 * s).max(2.0), row_h - 12.0 * s, pal::fade(tone, 0.8), w, h);
+        let tone = team_tone(matchup.team, c);
+        rect(out, right[0], y + 6.0 * s, (3.0 * s).max(2.0), row_h - 12.0 * s, alpha(tone, 0.8), w, h);
         let base = y + (row_h + txt.cap(small)) * 0.5;
-        txt.draw(out, &truncate_jka_text(&matchup.name, 22), right[0] + 10.0 * s, base, small, pal::TEXT());
+        txt.draw(out, &truncate_jka_text(&matchup.name, 22), right[0] + 10.0 * s, base, small, c.text);
         let cup = 13.0 * s;
         let x = right[0] + right[2] * 0.46;
         if matchup.kills > matchup.deaths {
             glyphs::cup(out, [x, y + (row_h - cup) * 0.5, cup, cup], 0.95, w, h);
         }
-        let score_color = if matchup.kills > matchup.deaths { pal::GOLD() } else if matchup.kills < matchup.deaths { pal::ROSE_LIGHT() } else { pal::TEXT_DIM() };
+        let score_color = if matchup.kills > matchup.deaths { c.amber } else if matchup.kills < matchup.deaths { pal::ROSE_LIGHT() } else { c.dim };
         txt.draw(out, &format!("{} : {}", matchup.kills, matchup.deaths), x + cup + 6.0 * s, base, small, score_color);
         let total = u32::from(matchup.kills) + u32::from(matchup.deaths);
         let win = if total == 0 { "-".to_owned() } else { format!("{}%", u32::from(matchup.kills) * 100 / total) };
-        txt.draw(out, &win, right[0] + right[2] * 0.68, base, small, pal::TEXT_DIM());
-        txt.draw(out, &matchup.damage_taken.to_string(), right[0] + right[2] * 0.84, base, small, pal::TEXT_DIM());
-        rect(out, right[0], y + row_h - 1.0, right[2], 1.0, pal::fade(pal::RULE(), 0.35), w, h);
+        txt.draw(out, &win, right[0] + right[2] * 0.68, base, small, c.dim);
+        txt.draw(out, &matchup.damage_taken.to_string(), right[0] + right[2] * 0.84, base, small, c.dim);
+        rect(out, right[0], y + row_h - 1.0, right[2], 1.0, rule, w, h);
         y += row_h;
     }
     if stats.matchups.is_empty() {
-        txt.draw(out, "Nobody faced yet.", right[0], y + txt.cap(small), small, pal::TEXT_FAINT());
+        txt.draw(out, "Nobody faced yet.", right[0], y + txt.cap(small), small, c.faint);
     }
 }
 
@@ -1152,7 +1240,7 @@ mod tests {
         let ffa_layout = board_layout(&ffa, 1920, 1080);
         assert_eq!(ffa_layout.halves.len(), 1);
         assert!(ffa_layout.divider.is_none());
-        assert!(ffa_layout.halves[0].panel[2] > board_layout(&teams, 1920, 1080).halves[0].panel[2] * 1.8);
+        assert!(ffa_layout.halves[0].panel[2] > board_layout(&teams, 1920, 1080).halves[0].panel[2]);
         assert_eq!(ffa_layout.halves[0].rows.len(), 5);
         for (index, (row, entry)) in ffa_layout.halves[0].rows.iter().enumerate() {
             assert_eq!(*entry, index);
@@ -1165,7 +1253,7 @@ mod tests {
         let mut ffa = board(vec![entry(0, 0, 4), entry(1, 0, 2)], false);
         let base = board_layout(&ffa, 1920, 1080);
         let team = board_layout(&board(vec![entry(0, 1, 4), entry(1, 2, 2)], true), 1920, 1080);
-        assert!((base.panel[2] - 960.0).abs() < 0.5);
+        assert!((base.panel[2] - 880.0).abs() < 0.5);
         assert!((team.panel[2] - 1480.0).abs() < 0.5);
         assert!((base.panel[0] - (1920.0 - base.panel[2]) * 0.5).abs() < 0.5);
         assert_eq!(base.halves.len(), 1);
@@ -1266,10 +1354,10 @@ mod tests {
         ffa.entries[0].spectating_you = true;
         let layout = board_layout(&ffa, 1920, 1080);
         assert_eq!(layout.spectators.len(), 12);
-        // Compact FFA fits four two-line chips per row, not six tiny names.
+        // Compact FFA fits four single-line chips per row, not six tiny names.
         assert_eq!(layout.spectators[0].0[1], layout.spectators[3].0[1]);
         assert!(layout.spectators[4].0[1] > layout.spectators[0].0[1]);
-        assert!(layout.spectators[0].0[3] >= 40.0);
+        assert!(layout.spectators[0].0[3] >= 30.0);
         let box0 = layout.spectators[0].0;
         assert_eq!(hit_test(&ffa, 1920, 1080, [box0[0] + 10.0, box0[1] + box0[3] - 5.0]), Some(ScoreboardHit::Row(0)));
         assert_eq!(ping_readout(75).0, "75");

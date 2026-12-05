@@ -1,7 +1,34 @@
 //! Ordered authored BSP stages blend in display space, as in TaystJK.
 //! Keep material stages and their fog redraws in one attachment scope.
-use crate::renderer::{BlendFactor, BlendMode, PipelineKey, WorldGpu};
-use std::collections::BTreeMap;
+use crate::renderer::{
+    BlendFactor, BlendMode, DrawClass, PipelineKey, WorldBatch, WorldGpu, WorldShaderVariantKey,
+};
+use crate::material_flags::MATERIAL_FLAG_HEIGHT_MAP;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
+
+/// Ordered encoded draws use uploaded BSP vertices. The ocean has its own
+/// pipeline and draw pass. Remove its fragment calls before Naga compacts the
+/// entry point so the driver never sees the clipmap shading call graph here.
+pub(in crate::renderer) fn bsp_fragment_source() -> &'static str {
+    static SOURCE: OnceLock<String> = OnceLock::new();
+    SOURCE.get_or_init(|| {
+        let base = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl"));
+        let mut bsp = String::with_capacity(base.len());
+        let mut remaining = base;
+        for _ in 0..3 {
+            let (before, ocean) = remaining.split_once("    // BEGIN OCEAN-ONLY FRAGMENT")
+                .expect("BSP ocean fragment block");
+            let (_, after) = ocean.split_once("    // END OCEAN-ONLY FRAGMENT")
+                .expect("end of BSP ocean fragment block");
+            bsp.push_str(before);
+            remaining = after;
+        }
+        assert!(!remaining.contains("BEGIN OCEAN-ONLY FRAGMENT"));
+        bsp.push_str(remaining);
+        crate::renderer::compose_world_shader(&bsp)
+    })
+}
 
 pub(in crate::renderer) fn additive_pipeline(key: PipelineKey) -> bool {
     matches!(
@@ -17,6 +44,55 @@ pub(in crate::renderer) fn encoded_format(scene: wgpu::TextureFormat) -> wgpu::T
     if scene.is_srgb() { scene.remove_srgb_suffix() } else { wgpu::TextureFormat::Rgba16Float }
 }
 
+pub(super) fn ordinary_fragment(key: PipelineKey) -> bool {
+    key.class != DrawClass::Sky && key.additive_fusion_count < 2 && !key.legacy_srgb_three_stage
+}
+
+/// A shared encoded pipeline may drop POM only when every uploaded batch
+/// that can bind it lacks a height map. This includes inline and AUTO4 batches.
+pub(super) fn no_height_keys<'a>(
+    batches: impl Iterator<Item = &'a WorldBatch>,
+) -> BTreeSet<PipelineKey> {
+    let mut uses_height = BTreeMap::<PipelineKey, bool>::new();
+    for batch in batches {
+        let key = batch.source.pipeline;
+        if ordinary_fragment(key) {
+            *uses_height.entry(key).or_default() |=
+                batch.fragment_key.flags & MATERIAL_FLAG_HEIGHT_MAP != 0;
+        }
+    }
+    uses_height.into_iter().filter_map(|(key, uses_height)| (!uses_height).then_some(key)).collect()
+}
+
+pub(super) fn effective_variant(
+    mut variant: WorldShaderVariantKey, key: PipelineKey, no_height: &BTreeSet<PipelineKey>,
+) -> WorldShaderVariantKey {
+    // In the ordinary main fragment, parallax_uv returns the original UV
+    // without HEIGHT_MAP, and the shared tangent-frame guard checks it too.
+    if !variant.ray_traced_shadows && no_height.contains(&key) {
+        variant.pom = false;
+        variant.pom_mip_aware = false;
+        variant.pom_adaptive_steps = false;
+    }
+    variant
+}
+
+pub(super) fn create_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+    samples: u32,
+    key: PipelineKey,
+    variant: WorldShaderVariantKey,
+    fragment_shader: Option<&OnceLock<wgpu::ShaderModule>>,
+) -> wgpu::RenderPipeline {
+    crate::renderer::create_world_pipeline_specialized(
+        device, layout, shader, format, key, samples, variant.legacy_fog,
+        false, Some(variant), false, None, None, false, false, true, fragment_shader, None,
+    )
+}
+
 pub(in crate::renderer) fn pipelines(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
@@ -25,32 +101,35 @@ pub(in crate::renderer) fn pipelines(
     samples: u32,
     keys: impl Iterator<Item = PipelineKey>,
     variant: crate::renderer::WorldShaderVariantKey,
+    parallel: bool,
 ) -> BTreeMap<PipelineKey, wgpu::RenderPipeline> {
     let encoded_format = encoded_format(format);
     let keys = keys.collect::<std::collections::BTreeSet<_>>();
     if !keys.iter().any(|key| additive_pipeline(*key)) {
         return BTreeMap::new();
     }
+    if parallel {
+        // Map load: no per-stage HUD tracking, so fan out like the other
+        // world passes instead of compiling one PSO at a time (~300 ms on ctf4).
+        let jobs = keys.into_iter().filter(|key| key.class != crate::renderer::DrawClass::Sky)
+            .collect::<Vec<_>>();
+        let compiled = super::pipelines::compile_pipeline_jobs("encoded-world", jobs.clone(), |&key|
+            create_pipeline(device, layout, shader, encoded_format, samples, key, variant, None));
+        return jobs.into_iter().zip(compiled).collect();
+    }
+    let total = keys.iter().filter(|key| key.class != crate::renderer::DrawClass::Sky).count() as u32;
     keys.into_iter().filter(|key| key.class != crate::renderer::DrawClass::Sky)
-        .into_iter()
-        .map(|key| {
-            let pipeline = crate::renderer::create_world_pipeline_specialized(
-                device,
-                layout,
-                shader,
-                encoded_format,
-                key,
-                samples,
-                variant.legacy_fog,
-                false,
-                Some(variant),
-                false,
-                None,
-                None,
-                false,
-                false,
-                true,
-            );
+        .enumerate()
+        .map(|(index, key)| {
+            let stage = crate::pipeline_jobs::WorldPipelineStageGuard::begin_if_tracked(index as u32 + 1, total);
+            let create = || create_pipeline(device, layout, shader, encoded_format, samples, key, variant, None);
+            let pipeline = if let Some(stage) = stage {
+                let pipeline = stage.build(create);
+                stage.finish("encoded-world", &key, false);
+                pipeline
+            } else {
+                create()
+            };
             (key, pipeline)
         })
         .collect()
@@ -64,23 +143,54 @@ pub(in crate::renderer) fn fog_pipelines(
     samples: u32,
     keys: impl Iterator<Item = PipelineKey>,
     variant: crate::renderer::WorldShaderVariantKey,
+    parallel: bool,
 ) -> BTreeMap<(PipelineKey, bool), wgpu::RenderPipeline> {
     let keys = keys.collect::<std::collections::BTreeSet<_>>();
     if !variant.legacy_fog || !keys.iter().any(|key| additive_pipeline(*key)) {
         return BTreeMap::new();
     }
     let encoded_format = encoded_format(format);
+    if parallel {
+        // Same jobs and dedup as the serial path below, compiled concurrently.
+        let jobs = keys.into_iter().filter(|key| key.class != crate::renderer::DrawClass::Sky)
+            .flat_map(|key| [false, true].map(move |depth| (key, depth)))
+            .collect::<Vec<_>>();
+        let unique = jobs.iter()
+            .map(|&(original, depth)| super::pipelines::legacy_fog_pass_pipeline_key(original, depth))
+            .collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+        let compiled = super::pipelines::compile_pipeline_jobs("encoded-fog", unique.clone(), |&key|
+            crate::renderer::create_world_pipeline_specialized(
+                device, layout, shader, encoded_format, key, samples,
+                true, true, Some(variant), false, None, None, false, false, true, None, None,
+            ));
+        let by_key = unique.into_iter().zip(compiled).collect::<BTreeMap<_, _>>();
+        return jobs.into_iter().map(|(original, depth)| {
+            let key = super::pipelines::legacy_fog_pass_pipeline_key(original, depth);
+            ((original, depth), by_key[&key].clone())
+        }).collect();
+    }
     let mut compiled = BTreeMap::new();
+    let total = 2 * keys.iter().filter(|key| key.class != crate::renderer::DrawClass::Sky).count() as u32;
     keys.into_iter().filter(|key| key.class != crate::renderer::DrawClass::Sky)
         .flat_map(|key| [false, true].map(move |depth| (key, depth)))
-        .map(|(original, depth)| {
+        .enumerate()
+        .map(|(index, (original, depth))| {
             let key = super::pipelines::legacy_fog_pass_pipeline_key(original, depth);
-            let pipeline = compiled.entry(key).or_insert_with(||
+            let stage = crate::pipeline_jobs::WorldPipelineStageGuard::begin_if_tracked(index as u32 + 1, total);
+            let reused = compiled.contains_key(&key);
+            let mut create = || compiled.entry(key).or_insert_with(||
                 crate::renderer::create_world_pipeline_specialized(
                     device, layout, shader, encoded_format, key, samples,
-                    true, true, Some(variant), false, None, None, false, false, true,
-                ));
-            ((original, depth), pipeline.clone())
+                    true, true, Some(variant), false, None, None, false, false, true, None, None,
+                )).clone();
+            let pipeline = if let Some(stage) = stage {
+                let pipeline = stage.build(create);
+                stage.finish("encoded-fog", &(original, depth), reused);
+                pipeline
+            } else {
+                create()
+            };
+            ((original, depth), pipeline)
         }).collect()
 }
 

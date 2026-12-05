@@ -86,7 +86,7 @@ fn stop_for_device_loss(
 fn apply_snapshot_overlays(renderer: &mut Renderer, snapshot: &RenderSnapshot) {
     // HUD input/velocity/health are mailbox state just like the camera:
     // update only the tiny hot vertex buffer when they actually change.
-    renderer.set_dynamic_hud(snapshot.hud, snapshot.movement_hud);
+    renderer.set_dynamic_hud(snapshot.hud, snapshot.vehicle_hud.as_ref(), snapshot.movement_hud);
     renderer.set_player_names(snapshot.player_names.clone());
     renderer.set_jump_shade(snapshot.jump_shade);
     renderer.set_screen_fx(&snapshot.screen_fx);
@@ -234,7 +234,6 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::SetDrawInlineModels(..) => "SetDrawInlineModels",
         RenderCommand::SetInlineTransformMode(..) => "SetInlineTransformMode",
         RenderCommand::SetFragmentShaderMode(..) => "SetFragmentShaderMode",
-        RenderCommand::SetShaderInputMode(..) => "SetShaderInputMode",
         RenderCommand::SetWorldSortMode(..) => "SetWorldSortMode",
         RenderCommand::SetPostSpecialize(..) => "SetPostSpecialize",
         RenderCommand::SetColorClearMode(..) => "SetColorClearMode",
@@ -928,7 +927,7 @@ pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, v
     renderer.set_draw_inline_models(video.draw_inline_models);
     renderer.set_inline_transform_mode(video.inline_transform_mode);
     renderer.set_fragment_shader_mode(video.fragment_shader_mode);
-    renderer.set_shader_input_mode(video.shader_input_mode);
+    renderer.set_shader_input_mode(5);
     renderer.world_sort_mode = video.world_sort_mode.min(1);
     renderer.post_specialize = video.post_specialize;
     renderer.color_clear_mode = video.color_clear_mode.min(2);
@@ -983,6 +982,10 @@ pub(in crate::renderer) fn render_thread_main(
     detail_texture_path: String,
 ) {
     let renderer_init_started = Instant::now();
+    #[cfg(any(windows, target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    {
+        super::world::shader_input::register_fragment_probe();
+    }
     let mut renderer = match block_on(Renderer::new(
         window,
         instance,
@@ -1005,6 +1008,7 @@ pub(in crate::renderer) fn render_thread_main(
         "[RENDER INIT] base device/resources/pipelines {:.1} ms",
         renderer_init_started.elapsed().as_secs_f64() * 1000.0
     );
+    renderer.world_pipeline_catalog.encoded_specialization = initial_ui.video.encoded_world_specialization;
     renderer.set_vsync(initial_ui.video.vsync);
     {
         let info = renderer.adapter.get_info();
@@ -1040,7 +1044,7 @@ pub(in crate::renderer) fn render_thread_main(
     let mut perf_trace = initial_ui.video.perf_trace;
     crate::renderer::diagnostics::perf_capture::set_live_trace(perf_trace);
     renderer.set_ui(initial_ui);
-    renderer.set_dynamic_hud(snapshot.hud, snapshot.movement_hud);
+    renderer.set_dynamic_hud(snapshot.hud, snapshot.vehicle_hud.as_ref(), snapshot.movement_hud);
     renderer.set_player_names(snapshot.player_names.clone());
     renderer.set_jump_shade(snapshot.jump_shade);
     renderer.set_screen_fx(&snapshot.screen_fx);
@@ -1115,6 +1119,9 @@ pub(in crate::renderer) fn render_thread_main(
     let mut last_frontend_scene_presented = None;
     let mut frontend_capture: Option<(PathBuf, bool, crate::renderer::FrontendSceneToken)> = None;
     let mut frontend_capture_token = None;
+    let mut pending_background_present: Option<(u64, String)> = None;
+    let mut surface_retry_at: Option<Instant> = None;
+    let mut was_preparation_only = false;
     let mut pending_world_uploaded: Option<(
         u64,
         Instant,
@@ -1668,7 +1675,6 @@ pub(in crate::renderer) fn render_thread_main(
                     Ok(RenderCommand::SetDrawInlineModels(enabled)) => renderer.set_draw_inline_models(enabled),
                     Ok(RenderCommand::SetInlineTransformMode(mode)) => renderer.set_inline_transform_mode(mode),
                     Ok(RenderCommand::SetFragmentShaderMode(mode)) => renderer.set_fragment_shader_mode(mode),
-                    Ok(RenderCommand::SetShaderInputMode(mode)) => renderer.set_shader_input_mode(mode),
                     Ok(RenderCommand::SetWorldSortMode(mode)) => renderer.world_sort_mode = mode.min(1),
                     Ok(RenderCommand::SetPostSpecialize(enabled)) => renderer.post_specialize = enabled,
                     Ok(RenderCommand::SetColorClearMode(mode)) => renderer.color_clear_mode = mode.min(2),
@@ -2396,6 +2402,9 @@ pub(in crate::renderer) fn render_thread_main(
                     Ok(RenderCommand::UnloadMap) => {
                         renderer.unload_map();
                         world_request_id = None;
+                        pending_world_uploaded = None;
+                        pending_first_world_phases = None;
+                        pending_background_present = None;
                         last_baked_sun_auto_status = None;
                     },
                     Ok(RenderCommand::GrowInlineInstances { map }) => {
@@ -2533,9 +2542,29 @@ pub(in crate::renderer) fn render_thread_main(
             }
             loop_sections.mailbox_ms = lap(&mut loop_mark);
         }
-        if renderer.size.width == 0 || renderer.size.height == 0 {
-            thread::sleep(Duration::from_millis(8));
-            continue;
+        let zero_surface = renderer.size.width == 0 || renderer.size.height == 0;
+        // A visible companion/stream and explicit Studio/export work must keep
+        // their existing rendering behavior. The main surface itself may still
+        // be unavailable; in that case do not try to acquire it at zero size.
+        let external_consumer = snapshot.companion_scene.is_some()
+            || renderer.stream_output.enabled() || renderer.studio_export_size.is_some()
+            || !renderer.studio_capture_queue.is_empty();
+        // Some backends report Occluded without a corresponding winit event.
+        // Probe again periodically; focus regain immediately bypasses this backoff.
+        let surface_backoff = !snapshot.window_focused
+            && surface_retry_at.is_some_and(|retry| Instant::now() < retry);
+        let preparation_only = zero_surface
+            || ((snapshot.window_hidden || surface_backoff) && !external_consumer);
+        if was_preparation_only && !preparation_only {
+            renderer.reset_temporal_history();
+            renderer.ocean_visibility.primed = false;
+            frame_pace_anchor = Instant::now();
+        }
+        was_preparation_only = preparation_only;
+        let background_pace = preparation_only || (!snapshot.window_focused && !external_consumer);
+        if preparation_only {
+            // Poll callbacks even if no frame will be submitted (e.g. readbacks).
+            let _ = renderer.device.poll(wgpu::PollType::Poll);
         }
         // Validate against the mailbox AFTER commands and resize have been
         // applied. A queued capture must never read a later preview page/map.
@@ -2589,7 +2618,7 @@ pub(in crate::renderer) fn render_thread_main(
         }
 
         let frame_loop_started = Instant::now();
-        renderer.frame_time_graph.sample(
+        if !preparation_only { renderer.frame_time_graph.sample(
             frame_loop_started,
             previous_graph_frame_complete.then_some(&last_info),
             renderer.gpu_profiler.latest,
@@ -2599,9 +2628,9 @@ pub(in crate::renderer) fn render_thread_main(
             renderer.size.width, renderer.size.height,
             renderer.world.as_ref(),
             renderer.ocean_visibility.latest_samples,
-        );
+        ); }
         previous_graph_frame_complete = false;
-        if let Some((_, _, _, uploaded_at)) = pending_first_world_phases.as_ref() {
+        if let Some((_, _, _, uploaded_at)) = pending_first_world_phases.as_ref().filter(|_| !preparation_only) {
             let post_upload_ms = frame_loop_started
                 .saturating_duration_since(*uploaded_at).as_secs_f64() * 1000.0;
             let measured_ms = first_world_command_drain_ms
@@ -2647,14 +2676,14 @@ pub(in crate::renderer) fn render_thread_main(
         // Existing per-pass CPU counters are opt-in. Enable just for this one
         // first-world frame, so first-use pipeline and ocean costs can be located
         // without a 2s + 120-frame warmed-up performance capture.
-        let first_world_profile = pending_first_world_phases.is_some();
+        let first_world_profile = !preparation_only && pending_first_world_phases.is_some();
         if first_world_profile {
             crate::renderer::diagnostics::perf_capture::set_first_world_frame_trace(true);
         }
         let render_result = {
             prepare_frame_snapshot(&mut renderer, &snapshot);
-            if let Some(probe) = tile_probe.as_mut() {
-                probe.begin_frame(&mut renderer);
+            if !preparation_only {
+                if let Some(probe) = tile_probe.as_mut() { probe.begin_frame(&mut renderer); }
             }
             let _activity = crate::thread_activity::activity(
                 crate::thread_activity::ThreadSlot::Render,
@@ -2669,6 +2698,12 @@ pub(in crate::renderer) fn render_thread_main(
             // process through __fastfail - no minidump, no log tail, and the
             // original message buried under the fallout.
             loop_sections.pre_render_ms = lap(&mut loop_mark);
+            // Resize(0,0) retains the last valid targets/configuration. Use
+            // their dimensions only for preparation, never configure a surface.
+            let actual_size = renderer.size;
+            if zero_surface {
+                renderer.size = winit::dpi::PhysicalSize::new(renderer.config.width.max(1), renderer.config.height.max(1));
+            }
             let frame_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if shader_progress_polled_at.elapsed() >= Duration::from_millis(90) {
                     shader_progress_polled_at = Instant::now();
@@ -2679,6 +2714,14 @@ pub(in crate::renderer) fn render_thread_main(
                     if renderer.ui_state.loading.as_ref().is_some_and(|loading| loading.started_at.is_some()) {
                         renderer.rebuild_retained_ui();
                     }
+                }
+                if preparation_only && (snapshot.studio_scene.is_some()
+                    || renderer.studio_world_viewport.is_some()
+                    || !renderer.studio_capture_queue.is_empty()) {
+                    renderer.sync_runtime_variant_flags();
+                    renderer.ensure_lazy_scene_pipelines();
+                    renderer.flush_staged_queue_writes();
+                    return Err(RenderError::Timeout);
                 }
                 // One queued export capture per loop: it delivers this iteration.
                 if let Some(capture) = renderer.studio_capture_queue.pop_front() {
@@ -2709,8 +2752,10 @@ pub(in crate::renderer) fn render_thread_main(
                     motion_camera_changed_at.elapsed().as_secs_f32(),
                     snapshot.view_latch,
                     input_latelatch.then_some(latest_view.as_ref()),
+                    preparation_only,
                 )
             }));
+            renderer.size = actual_size;
             loop_sections.render_call_ms = lap(&mut loop_mark);
             last_render_returned = loop_mark;
             if first_world_profile {
@@ -2800,6 +2845,12 @@ pub(in crate::renderer) fn render_thread_main(
         }
         match render_result {
             Ok(info) => {
+                surface_retry_at = None;
+                if let Some((request_id, name)) = pending_background_present.take() {
+                    if world_request_id == Some(request_id) {
+                        let _ = proxy.send_event(UserEvent::WorldFirstPresentedAfterBackground { request_id, name });
+                    }
+                }
                 #[cfg(test)]
                 if let Some(scene)=snapshot.studio_scene.as_ref().filter(|_|renderer.studio_world_viewport.is_some()) {
                     let _=proxy.send_event(UserEvent::StudioTestScenePresented {overlap:scene.incoming.is_some()});
@@ -3170,6 +3221,7 @@ pub(in crate::renderer) fn render_thread_main(
                             last_info.perf_deferred_bundle_hit);
                     }
                     let _ = proxy.send_event(UserEvent::WorldUploaded {
+                        presented: true,
                         request_id,
                         name,
                         triangles,
@@ -3186,6 +3238,27 @@ pub(in crate::renderer) fn render_thread_main(
                 // unknown-map frame has completed present().
                 renderer.resolve_pending_ui_levelshot();
             }
+            Err(RenderError::PreparationOnly) => {
+                // For a remote multiplayer map, loading must not depend on the
+                // compositor accepting a frame. Keep demo/Studio/restart and
+                // frontend presentation contracts intact.
+                if renderer.world.is_some() && pending_world_uploaded.as_ref().is_some_and(|pending|
+                    world_request_id == Some(pending.0)
+                        && snapshot.background_world_ready_request == Some(pending.0)) {
+                    if let Some((request_id, started, name, triangles, batches, upload_ms,
+                        upload_timings, timings, bsp_stats)) = pending_world_uploaded.take() {
+                        pending_first_world_phases = None;
+                        pending_background_present = Some((request_id, name.clone()));
+                        rverbose!(1, "[MAP BACKGROUND READY] {name}: GPU world prepared without presenting");
+                        let _ = proxy.send_event(UserEvent::WorldUploaded {
+                            presented: false, request_id, name, triangles, batches,
+                            upload_ms, upload_timings,
+                            first_frame_ms: started.elapsed().as_secs_f64() * 1000.0,
+                            timings, bsp_stats,
+                        });
+                    }
+                }
+            }
             Err(RenderError::DeviceLost) => {
                 stop_for_device_loss(&proxy, renderer, companion_renderers);
                 return;
@@ -3195,6 +3268,9 @@ pub(in crate::renderer) fn render_thread_main(
             }
             Err(RenderError::Timeout) => {}
             Err(RenderError::Occluded) => {
+                if !snapshot.window_focused && !external_consumer {
+                    surface_retry_at = Some(Instant::now() + Duration::from_secs(1));
+                }
                 // An occluded/minimized/hidden surface cannot make forward progress
                 // by spinning at uncapped render speed. In particular, startup used
                 // to hold the HWND hidden until the first successful present, making
@@ -3431,7 +3507,7 @@ pub(in crate::renderer) fn render_thread_main(
             let actual_surface = crate::renderer::context::presentation_config(
                 &renderer.config, renderer.surface_linear_present);
             println!(
-                "[JKA PERF PRESENT/FORMATS] rgb565_requested={} rgb565_effective={} actual_swapchain={:?} render_target={:?} depth={:?} samples={} display={}x{} early_submit={} present_copy={} shitter={} shitter_texture={} vsync={} present={:?} latency={} profiler={} (the requested format is NOT evidence it is active)",
+                "[JKA PERF PRESENT/FORMATS] rgb565_requested={} rgb565_effective={} actual_swapchain={:?} render_target={:?} depth={:?} samples={} display={}x{} early_submit={} present_copy={} shitter={} vsync={} present={:?} latency={} profiler={} (the requested format is NOT evidence it is active)",
                 crate::renderer::rgb565_requested(),
                 u8::from(crate::renderer::rgb565_effective()),
                 actual_surface.format, renderer.config.format,
@@ -3439,7 +3515,6 @@ pub(in crate::renderer) fn render_thread_main(
                 renderer.config.width, renderer.config.height,
                 u8::from(last_info.early_submit), u8::from(last_info.present_copy),
                 u8::from(crate::renderer::collision_world_only()),
-                u8::from(crate::renderer::shitter_texture_enabled()),
                 renderer.vsync.label(), renderer.config.present_mode,
                 renderer.config.desired_maximum_frame_latency,
                 renderer.gpu_profiler.enabled(),
@@ -3953,8 +4028,11 @@ pub(in crate::renderer) fn render_thread_main(
         let mut diag_pace_anchor_reset = false;
         // A Studio export is a serial request/readback loop: pacing would add
         // up to a whole frame to each exported frame. Its preview is throttled.
-        if fps_cap > 0 && renderer.studio_export_size.is_none() {
-            let target = Duration::from_secs_f64(1.0 / fps_cap as f64);
+        let effective_fps_cap = if preparation_only { 10 } else if background_pace {
+            if fps_cap == 0 { 30 } else { fps_cap.min(30) }
+        } else { fps_cap };
+        if preparation_only || (effective_fps_cap > 0 && renderer.studio_export_size.is_none()) {
+            let target = Duration::from_secs_f64(1.0 / effective_fps_cap as f64);
             let deadline = frame_pace_anchor + target;
             let before_wait = Instant::now();
             let missed_deadline = before_wait > deadline;
@@ -3962,7 +4040,13 @@ pub(in crate::renderer) fn render_thread_main(
                 diag_pace_target_ms = target.as_secs_f64() * 1000.0;
                 diag_pace_late_before_wait_ms = signed_instant_delta_ms(before_wait, deadline);
             }
-            precise_frame_wait(deadline);
+            if background_pace {
+                // Do not busy-spin for an invisible window. Keep the normal
+                // precise foreground pacing unchanged.
+                thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            } else {
+                precise_frame_wait(deadline);
+            }
             // On time: keep the exact cadence. Late (frame slower than the cap,
             // cap changed, menu/pause transition): restart it rather than
             // shortening the next frame to catch up. The old code only reset

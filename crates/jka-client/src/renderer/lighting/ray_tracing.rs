@@ -1134,10 +1134,10 @@ impl Renderer {
                     immediate_size: 0,
                 });
 
-        let world_shader_source = ray_traced_world_shader_source(include_str!("../../bsp.wgsl"))
+        let world_shader_source = ray_traced_world_shader_source(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl")))
             .expect("RT Shadows: bsp.wgsl transform must match the renderer shader");
         let world_shader_lean_source =
-            ray_traced_world_shader_source(include_str!("../../bsp_lean.wgsl"))
+            ray_traced_world_shader_source(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl")))
                 .expect("RT Shadows: bsp_lean.wgsl transform must match the renderer shader");
         let world_shader_source = compose_world_shader(&world_shader_source);
         let world_shader_lean_source = compose_world_shader(&world_shader_lean_source);
@@ -1183,6 +1183,16 @@ impl Renderer {
             .map_or(0, |mask| u64::from(mask.triangle_count));
         let masked_geometry_count = static_mask_geometry_count + inline_mask_geometry_count;
         let masked_triangle_count = static_mask_triangle_count + inline_mask_triangle_count;
+
+        if self.device.adapter_info().backend == wgpu::Backend::Vulkan
+            && self.device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS | wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+        {
+            crate::renderer::world::shader_input::register_rt_layouts(
+                &world_pipeline_layout_lean, &self.world_pipeline_layout_lean,
+                &world_pipeline_layout, &self.world_pipeline_layout,
+                &rt_receiver_layout_entries(rt_diagnostics::config().receiver),
+            );
+        }
 
         self.ray_traced_shadows = Some(RayTracedShadowResources {
             receiver,

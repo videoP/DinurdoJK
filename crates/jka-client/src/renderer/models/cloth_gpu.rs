@@ -158,7 +158,7 @@ fn dynamic_uniform_entry(binding: u32, size: u64) -> wgpu::BindGroupLayoutEntry 
 }
 
 fn build_pipelines(device: &wgpu::Device) -> ClothGpuPipelines {
-    let source = include_str!("../../cloth_gpu.wgsl");
+    let source = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/cloth_gpu.wgsl"));
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("JKA GPU cloth shader"),
         source: wgpu::ShaderSource::Wgsl(source.into()),

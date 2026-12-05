@@ -1,5 +1,6 @@
 //! Diagnostics.
-use crate::ui::{rect, text, UiSnapshot, UiVertex};
+use crate::ui::hud::font::HudFont;
+use crate::ui::{rect, UiSnapshot, UiVertex};
 
 pub(in crate::ui) fn build_reflection_debug_legend(
     out: &mut Vec<UiVertex>,
@@ -12,16 +13,9 @@ pub(in crate::ui) fn build_reflection_debug_legend(
     let width = 246.0;
     let height = 112.0;
     rect(out, x, y, width, height, [0.01, 0.015, 0.022, 0.88], w, h);
-    text(
-        out,
-        &format!("REFLECTIONS: {}", ui.video.reflection_quality.label()),
-        x + 10.0,
-        y + 8.0,
-        1.15,
-        [0.92, 0.95, 1.0, 1.0],
-        w,
-        h,
-    );
+    let font = HudFont::new(ui, w, h);
+    font.draw(out, &format!("REFLECTIONS: {}", ui.video.reflection_quality.label()), x + 10.0, y + 8.0, 8.0 * 1.15,
+        [0.92, 0.95, 1.0, 1.0]);
     let rows = [
         ("PLANAR", [1.0, 0.05, 0.85, 1.0]),
         ("SSR HIT", [0.05, 1.0, 0.18, 1.0]),
@@ -32,38 +26,14 @@ pub(in crate::ui) fn build_reflection_debug_legend(
     for (index, (label, color)) in rows.into_iter().enumerate() {
         let row_y = y + 29.0 + index as f32 * 15.0;
         rect(out, x + 10.0, row_y + 1.0, 10.0, 10.0, color, w, h);
-        text(
-            out,
-            label,
-            x + 27.0,
-            row_y,
-            0.92,
-            [0.82, 0.88, 0.95, 1.0],
-            w,
-            h,
-        );
+        font.draw(out, label, x + 27.0, row_y, 8.0 * 0.92, [0.82, 0.88, 0.95, 1.0]);
     }
 }
 
 pub(in crate::ui) fn build_fps_simple(out: &mut Vec<UiVertex>, ui: &UiSnapshot, w: u32, h: u32) {
     let label = format!("{:.0} FPS", ui.perf.fps);
-    let scale = 1.55;
-    let glyph_w = 6.0 * scale;
-    // Anchor the right edge, not the first digit, as the FPS count changes.
-    let x = (w as f32 - 12.0 - label.chars().count() as f32 * glyph_w).max(12.0);
-    // Keep the simple FPS counter readable like the chat text, but with a
-    // tight screen-space shadow instead of a resolution-scaled offset.
-    text(
-        out,
-        &label,
-        x + 1.0,
-        13.0,
-        scale,
-        [0.0, 0.0, 0.0, 0.72],
-        w,
-        h,
-    );
-    text(out, &label, x, 12.0, scale, [1.0; 4], w, h);
+    // Right edge anchored, so the label does not shift as the count changes.
+    HudFont::new(ui, w, h).draw_right(out, &label, w as f32 - 12.0, 12.0, 8.0 * 1.55 * 1.5, [1.0; 4]);
 }
 
 pub(in crate::ui) fn compact_thread_name(name: &str) -> String {

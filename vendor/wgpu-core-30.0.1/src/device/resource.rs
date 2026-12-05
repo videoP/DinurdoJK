@@ -2367,9 +2367,38 @@ impl Device {
     ) -> Result<Arc<pipeline::ShaderModule>, pipeline::CreateShaderModuleError> {
         self.check_is_valid()?;
 
+        // Only WGSL parsed by this exact frontend can supply an early cache
+        // identity. Never infer provenance from a label or arbitrary Naga IR.
+        #[cfg(all(feature = "std", feature = "wgsl"))]
+        let djk_cache_requested = {
+            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            self.adapter.backend() == wgt::Backend::Vulkan
+                && *ENABLED.get_or_init(|| std::env::var_os("DINURDOJK_SPIRV_LINK_CACHE").is_some())
+                && matches!(&source, pipeline::ShaderModuleSource::Wgsl(_))
+        };
+        #[cfg(not(all(feature = "std", feature = "wgsl")))]
+        let djk_cache_requested = false;
+        #[cfg(feature = "wgsl")]
+        let capture_wgsl = matches!(&source, pipeline::ShaderModuleSource::Wgsl(_));
+        #[cfg(not(feature = "wgsl"))]
+        let capture_wgsl = false;
+        #[cfg(feature = "spirv")]
+        let imported_spirv_id = if hal::djk_slang_capture::enabled() {
+            match &source {
+                pipeline::ShaderModuleSource::SpirV(words, _) => {
+                    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    hal::djk_slang_capture::save("imported", "spv", &bytes, &alloc::format!("kind=validated-route-spirv-input\nlabel={:?}\nbackend={:?}", desc.label, self.backend()))
+                }
+                _ => None,
+            }
+        } else { None };
+        #[cfg(not(feature = "spirv"))]
+        let imported_spirv_id = None;
         let (module, source) = match source {
             #[cfg(feature = "wgsl")]
             pipeline::ShaderModuleSource::Wgsl(code) => {
+                hal::djk_slang_capture::naga_use("WGSL parse", "WGPU received a WGSL shader module",
+                    format_args!("label={:?}, backend={:?}", desc.label, self.backend()));
                 profiling::scope!("naga::front::wgsl::parse");
                 let capabilities =
                     features_to_naga_capabilities(self.features, self.downlevel.flags);
@@ -2387,6 +2416,8 @@ impl Device {
             }
             #[cfg(feature = "spirv")]
             pipeline::ShaderModuleSource::SpirV(spv, options) => {
+                hal::djk_slang_capture::naga_use("SPIR-V import", "WGPU received SPIR-V through its validated input API",
+                    format_args!("label={:?}, backend={:?}", desc.label, self.backend()));
                 let parser = naga::front::spv::Frontend::new(spv.iter().cloned(), &options);
                 profiling::scope!("naga::front::spv::Frontend");
                 let module = parser.parse().map_err(|inner| {
@@ -2400,6 +2431,8 @@ impl Device {
             }
             #[cfg(feature = "glsl")]
             pipeline::ShaderModuleSource::Glsl(code, options) => {
+                hal::djk_slang_capture::naga_use("GLSL parse", "WGPU received a GLSL shader module",
+                    format_args!("label={:?}, backend={:?}", desc.label, self.backend()));
                 let mut parser = naga::front::glsl::Frontend::default();
                 profiling::scope!("naga::front::glsl::Frontend.parse");
                 let module = parser.parse(&options, &code).map_err(|inner| {
@@ -2428,6 +2461,8 @@ impl Device {
         }
 
         profiling::scope!("naga::validate");
+        hal::djk_slang_capture::naga_use("validation", "WGPU shader module uses Naga IR",
+            format_args!("label={:?}, backend={:?}", desc.label, self.backend()));
         let debug_source =
             if self.instance_flags.contains(wgt::InstanceFlags::DEBUG) && !source.is_empty() {
                 Some(hal::DebugSource {
@@ -2442,25 +2477,46 @@ impl Device {
                 None
             };
 
-        let info = create_validator(
+        let info = match create_validator(
             self.features,
             self.downlevel.flags,
             naga::valid::ValidationFlags::all(),
-        )
-        .validate(&module)
-        .map_err(|inner| {
-            pipeline::CreateShaderModuleError::Validation(naga::error::ShaderError {
+        ).validate(&module) {
+            Ok(info) => info,
+            Err(inner) => return Err(pipeline::CreateShaderModuleError::Validation(naga::error::ShaderError {
                 source,
                 label: desc.label.as_ref().map(|l| l.to_string()),
                 inner: Box::new(inner),
-            })
-        })?;
+            })),
+        };
 
         let interface = validation::Interface::new(&module, &info, self.limits.clone());
+        let djk_slang_capture_id = if capture_wgsl && hal::djk_slang_capture::enabled() {
+            let entries: Vec<_> = module.entry_points.iter().map(|ep| (&ep.name, ep.stage, ep.workgroup_size)).collect();
+            hal::djk_slang_capture::save("wgsl", "wgsl", source.as_bytes(), &alloc::format!(
+                "kind=validated-wgsl\nbackend={:?}\nlabel={:?}\nentries={entries:?}\nfeatures={:?}\nruntime_checks={:?}",
+                self.backend(), desc.label, self.features, desc.runtime_checks))
+        } else if imported_spirv_id.is_some() {
+            imported_spirv_id
+        } else if hal::djk_slang_capture::enabled() {
+            // naga_oil composers (ocean, clouds, sky, rivers, baked sun) pass
+            // an already-composed IR rather than WGSL text. Retain an audit
+            // handle for the actual module and correlate both backend exports.
+            // Debug IR is evidence, NOT portable or compilable shader source.
+            let ir = alloc::format!("{module:#?}");
+            hal::djk_slang_capture::save("composed-ir", "txt", ir.as_bytes(), &alloc::format!(
+                "kind=validated-composed-ir\nbackend={:?}\nlabel={:?}\nfeatures={:?}\nruntime_checks={:?}",
+                self.backend(), desc.label, self.features, desc.runtime_checks))
+        } else { None };
+        let djk_cache_identity = if djk_cache_requested && source.len() <= 2 * 1024 * 1024 {
+            Some((source, alloc::format!("features={:?}|downlevel={:?}|limits={:?}", self.features, self.downlevel, self.limits)))
+        } else { None };
         let hal_shader = hal::ShaderInput::Naga(hal::NagaShader {
             module,
             info,
             debug_source,
+            djk_cache_identity,
+            djk_slang_capture_id: djk_slang_capture_id.clone(),
         });
         let hal_desc = hal::ShaderModuleDescriptor {
             label: desc.label.to_hal(self.instance_flags),
@@ -2485,6 +2541,7 @@ impl Device {
             raw: ManuallyDrop::new(raw),
             device: self.clone(),
             interface: ShaderMetaData::Interface(interface),
+            djk_slang_capture_id,
             label: desc.label.to_string(),
         };
 
@@ -2510,6 +2567,19 @@ impl Device {
             return Err(pipeline::CreateShaderModuleError::IncorrectPassthroughEntryPointCount);
         }
 
+        let djk_slang_capture_id = if hal::djk_slang_capture::enabled() {
+            let metadata = alloc::format!("kind=passthrough-input\nbackend={:?}\nlabel={:?}\nentries={:?}", self.backend(), descriptor.label, descriptor.entry_points);
+            match self.backend() {
+                wgt::Backend::Vulkan => descriptor.spirv.as_ref().and_then(|words| {
+                    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    hal::djk_slang_capture::save("native", "spv", &bytes, &metadata)
+                }),
+                wgt::Backend::Dx12 => if let Some(bytes) = &descriptor.dxil {
+                    hal::djk_slang_capture::save("native", "dxil", bytes, &metadata)
+                } else { descriptor.hlsl.as_ref().and_then(|s| hal::djk_slang_capture::save("native", "hlsl", s.as_bytes(), &metadata)) },
+                _ => None,
+            }
+        } else { None };
         let entry_point_hashmap = || {
             descriptor
                 .entry_points
@@ -2584,6 +2654,7 @@ impl Device {
         let module = pipeline::ShaderModule {
             raw: ManuallyDrop::new(raw),
             device: self.clone(),
+            djk_slang_capture_id,
             interface: ShaderMetaData::Passthrough(PassthroughInterface {
                 entry_point_names: descriptor
                     .entry_points
@@ -4033,6 +4104,19 @@ impl Device {
         (compute_pipeline, error)
     }
 
+    fn djk_capture_stage(
+        &self, label: &crate::Label, layout: &binding_model::PipelineLayout,
+        module: &pipeline::ShaderModule, stage: &str, entry: &str,
+        constants: &naga::back::PipelineConstants, zero_init: bool, render_state: &str,
+    ) {
+        if !hal::djk_slang_capture::enabled() { return; }
+        let groups: Vec<_> = layout.bind_group_layouts.iter().map(|g| g.as_ref().map(|g| &g.entries)).collect();
+        let record = alloc::format!("kind=pipeline-request\nbackend={:?}\npipeline={label:?}\nmodule_label={:?}\nsource_id={:?}\nstage={stage}\nentry={entry}\nconstants_bits={}\nzero_initialize_workgroup_memory={zero_init}\nimmediate_size={}\ngroups={groups:?}\nrender_state={render_state}\n",
+            self.backend(), module.label, module.djk_slang_capture_id,
+            hal::djk_slang_capture::constants(constants), layout.immediate_size);
+        let _ = hal::djk_slang_capture::save("pipeline", "txt", record.as_bytes(), "");
+    }
+
     pub fn create_compute_pipeline_inner(
         self: &Arc<Self>,
         desc: pipeline::ResolvedComputePipelineDescriptor,
@@ -4108,6 +4192,8 @@ impl Device {
             None => None,
         };
 
+        self.djk_capture_stage(&desc.label, &pipeline_layout, &shader_module, "compute", &final_entry_point_name,
+            &desc.stage.constants, desc.stage.zero_initialize_workgroup_memory, "compute");
         let pipeline_desc = hal::ComputePipelineDescriptor {
             label: desc.label.to_hal(self.instance_flags),
             layout: pipeline_layout.raw()?,
@@ -4120,6 +4206,16 @@ impl Device {
             cache: cache.as_ref().map(|it| it.raw()),
         };
 
+        {
+            use hal::djk_shader_progress::{self as progress, Inputs, Origin};
+            let mut inputs = Inputs::default();
+            inputs.add(if shader_module.interface.interface().is_some() {
+                Origin::Naga
+            } else {
+                Origin::Unknown
+            });
+            progress::report(inputs);
+        }
         let raw =
             unsafe { self.raw().create_compute_pipeline(&pipeline_desc) }.map_err(
                 |err| match err {
@@ -4961,6 +5057,23 @@ impl Device {
             None => None,
         };
 
+        if hal::djk_slang_capture::enabled() {
+            let render_state = alloc::format!("primitive={:?}; depth={:?}; multisample={:?}; targets={:?}; multiview={:?}; vertex_buffers={:?}", desc.primitive, desc.depth_stencil, desc.multisample, color_targets, desc.multiview_mask, hal_vertex_buffer_layouts);
+            let emit = |stage: &pipeline::ResolvedProgrammableStageDescriptor<'_>, kind, entry: &str| {
+                self.djk_capture_stage(&desc.label, &pipeline_layout, &stage.module, kind, entry,
+                    &stage.constants, stage.zero_initialize_workgroup_memory, &render_state);
+            };
+            match &desc.vertex {
+                pipeline::RenderPipelineVertexProcessor::Vertex(vertex) => emit(&vertex.stage, "vertex", &_vertex_entry_point_name),
+                pipeline::RenderPipelineVertexProcessor::Mesh(task, mesh) => {
+                    if let Some(task) = task { emit(&task.stage, "task", &_task_entry_point_name); }
+                    emit(&mesh.stage, "mesh", &_mesh_entry_point_name);
+                }
+            }
+            if let Some(fragment) = &desc.fragment {
+                if let Some(stage) = &fragment_stage { emit(&fragment.stage, "fragment", stage.entry_point); }
+            }
+        }
         let is_mesh = mesh_stage.is_some();
         let has_task_shader = task_stage.is_some();
         let raw = {
@@ -4985,6 +5098,30 @@ impl Device {
                 multiview_mask: desc.multiview_mask,
                 cache: cache.as_ref().map(|it| it.raw()),
             };
+            {
+                use hal::djk_shader_progress::{self as progress, Inputs, Origin};
+                let mut inputs = Inputs::default();
+                let (native_vertex, native_fragment) = progress::native_pair()
+                    .unwrap_or((Origin::Unknown, Origin::Unknown));
+                let origin = |module: &pipeline::ShaderModule, native| {
+                    if module.interface.interface().is_some() { Origin::Naga } else { native }
+                };
+                match &desc.vertex {
+                    pipeline::RenderPipelineVertexProcessor::Vertex(vertex) => {
+                        inputs.add(origin(&vertex.stage.module, native_vertex));
+                    }
+                    pipeline::RenderPipelineVertexProcessor::Mesh(task, mesh) => {
+                        if let Some(task) = task {
+                            inputs.add(origin(&task.stage.module, Origin::Unknown));
+                        }
+                        inputs.add(origin(&mesh.stage.module, Origin::Unknown));
+                    }
+                }
+                if let Some(fragment) = &desc.fragment {
+                    inputs.add(origin(&fragment.stage.module, native_fragment));
+                }
+                progress::report(inputs);
+            }
             unsafe { self.raw().create_render_pipeline(&pipeline_desc) }.map_err(
                 |err| match err {
                     hal::PipelineError::Device(error) => {

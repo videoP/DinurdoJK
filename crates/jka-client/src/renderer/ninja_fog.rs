@@ -812,7 +812,7 @@ impl VolumePipelines {
             ..Default::default()
         });
         let hvol = blue_noise.map(|blue_noise| {
-            let source = volume_shader_source(&[include_str!("ninja_fog_hvol.wgsl"), hvol::STAGE_WGSL].join("\n"));
+            let source = volume_shader_source(&[include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/renderer/ninja_fog_hvol.wgsl")), hvol::STAGE_WGSL].join("\n"));
             hvol::Pipeline::new(device, froxel_layout, material_layout, scene_format, blue_noise, source, HVOL_CACHE_SIZE)
         });
         Self { scatter, scatter_layout, integrate, integrate_layout, apply, apply_layout, depth_multisampled, params, linear, hvol }
@@ -1026,7 +1026,7 @@ const VOLUME_COMMON_WGSL: &str = include_str!("ninja_fog_volume_common.wgsl");
 /// bridge and private material, then the UE-stage entry point.
 fn volume_shader_source(stage: &str) -> String {
     [
-        include_str!("../froxel_fog.wgsl"),
+        include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/froxel_fog.wgsl")),
         include_str!("ninja_fog_froxel.wgsl"),
         jka_ninja::fog_volume_wgsl(),
         jka_ninja::fog_mist_wgsl(),

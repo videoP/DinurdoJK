@@ -1,6 +1,6 @@
 use crate::{feature_info::with_feature_info, nvsdk_ngx::*};
 use ash::{Entry, vk::PhysicalDevice};
-use std::{ffi::CStr, ptr, slice};
+use std::{ffi::{CStr, CString}, path::Path, ptr, slice};
 use uuid::Uuid;
 use wgpu::{
     Adapter, Device, DeviceDescriptor, Instance, InstanceDescriptor, Limits, Queue,
@@ -82,6 +82,27 @@ pub fn request_device(
     feature_support: &mut FeatureSupport,
     limits: Option<Limits>,
 ) -> Result<(Device, Queue), InitializationError> {
+    request_device_cached(project_id, adapter, device_descriptor, feature_support, limits, None)
+}
+
+/// DinurdoJK patch: [`request_device`] that skips the NGX device-extension
+/// query (~1.3 s per feature on an RTX 3060 / driver 621) when `cache_path`
+/// holds the answer for this exact adapter, driver and SDK. Only Super
+/// Resolution is queried; Ray Reconstruction is reported unsupported because
+/// the client never uses it. A stale or unreadable file just re-queries.
+pub fn request_device_cached(
+    project_id: Uuid,
+    adapter: &Adapter,
+    device_descriptor: &DeviceDescriptor,
+    feature_support: &mut FeatureSupport,
+    limits: Option<Limits>,
+    cache_path: Option<&Path>,
+) -> Result<(Device, Queue), InitializationError> {
+    let info = adapter.get_info();
+    let key = format!(
+        "dlss-device-ext-v1|{project_id}|{}|{:#x}|{:#x}|{}|{}",
+        env!("CARGO_PKG_VERSION"), info.vendor, info.device, info.driver, info.driver_info,
+    );
     unsafe {
         let raw_adapter = adapter
             .as_hal::<Vulkan>()
@@ -92,11 +113,12 @@ pub fn request_device(
             &limits.unwrap_or(adapter.limits()),
             &device_descriptor.memory_hints,
             Some(Box::new(|mut args| {
-                result = register_device_extensions(
+                result = register_super_resolution_device_extensions(
                     project_id,
                     &mut args,
                     &raw_adapter,
                     feature_support,
+                    cache_path.map(|path| (path, key.as_str())),
                 );
             })),
         )?;
@@ -104,6 +126,81 @@ pub fn request_device(
 
         Ok(adapter.create_device_from_hal::<Vulkan>(open_device, device_descriptor)?)
     }
+}
+
+/// Cache file: line 1 = key, line 2 = `1`/`0` (Super Resolution supported),
+/// then one device extension name per line.
+fn read_device_cache(path: &Path, key: &str) -> Option<(bool, Vec<CString>)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != key {
+        return None;
+    }
+    let supported = match lines.next()? {
+        "1" => true,
+        "0" => false,
+        _ => return None,
+    };
+    let names = lines
+        .filter(|line| !line.is_empty())
+        .map(|line| CString::new(line).ok())
+        .collect::<Option<Vec<_>>>()?;
+    Some((supported, names))
+}
+
+fn write_device_cache(path: &Path, key: &str, supported: bool, names: &[&CStr]) {
+    let mut text = format!("{key}\n{}\n", if supported { 1 } else { 0 });
+    for name in names {
+        text.push_str(&name.to_string_lossy());
+        text.push('\n');
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let temp = path.with_extension("tmp");
+    if std::fs::write(&temp, text).and_then(|()| std::fs::rename(&temp, path)).is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+}
+
+fn register_super_resolution_device_extensions(
+    project_id: Uuid,
+    args: &mut CreateDeviceCallbackArgs,
+    raw_adapter: &wgpu::hal::vulkan::Adapter,
+    feature_support: &mut FeatureSupport,
+    cache: Option<(&Path, &str)>,
+) -> Result<(), RegisterInstanceExtensionsError> {
+    feature_support.ray_reconstruction_supported = false;
+    let capabilities = raw_adapter.physical_device_capabilities();
+    if let Some((supported, names)) = cache.and_then(|(path, key)| read_device_cache(path, key)) {
+        if !supported {
+            feature_support.super_resolution_supported = false;
+            return Ok(());
+        }
+        if names.iter().all(|name| capabilities.supports_extension(name)) {
+            // Once per device creation; the names must outlive the device.
+            args.extensions.extend(names.into_iter().map(|name| &*Box::leak(name.into_boxed_c_str())));
+            return Ok(());
+        }
+    }
+    let raw_instance = raw_adapter.shared_instance().raw_instance();
+    let (extensions, supported) = required_device_extensions(
+        project_id,
+        NVSDK_NGX_Feature_NVSDK_NGX_Feature_SuperSampling,
+        raw_adapter,
+        raw_instance.handle(),
+        raw_adapter.raw_physical_device(),
+    )?;
+    let extensions = extensions.collect::<Vec<_>>();
+    if let Some((path, key)) = cache {
+        write_device_cache(path, key, supported, &extensions);
+    }
+    if supported {
+        args.extensions.extend(extensions);
+    } else {
+        feature_support.super_resolution_supported = false;
+    }
+    Ok(())
 }
 
 /// Call this inside of [`wgpu::hal::vulkan::Instance::init_with_callback`] to register wgpu instance extensions

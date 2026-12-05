@@ -390,6 +390,7 @@ fn skeletal_binding_keeps_stock_pose_exact_and_native_models_use_72_gpu_matrices
     // Omitting it leaves weighted hair/accessory vertices without matrices.
     let parent = Ghoul2Animator::bone_index(&model.gla, "cranium").unwrap();
     model.source_jiggles = Some(Arc::new(vec![jka_assets::source1_rig::SourceJiggleBinding {
+        source_sdk_scale: None,
         name: "test_hair".into(), parent_gla: parent, parent_jiggle: None,
         rest_frame: expected[parent], length: 1.0,
         parameters: jka_assets::source1::SourceJiggleParams { flags: 0, length: 0.0, tip_mass: 0.0, yaw_stiffness: 0.0, yaw_damping: 0.0, pitch_stiffness: 0.0, pitch_damping: 0.0, along_stiffness: 0.0, along_damping: 0.0, angle_limit: 0.0, min_yaw: 0.0, max_yaw: 0.0, yaw_friction: 0.0, yaw_bounce: 0.0, min_pitch: 0.0, max_pitch: 0.0, pitch_friction: 0.0, pitch_bounce: 0.0, base_mass: 0.0, base_stiffness: 0.0, base_damping: 0.0, base_min_left: 0.0, base_max_left: 0.0, base_left_friction: 0.0, base_min_up: 0.0, base_max_up: 0.0, base_up_friction: 0.0, base_min_forward: 0.0, base_max_forward: 0.0, base_forward_friction: 0.0, boing_impact_speed: 0.0, boing_impact_angle: 0.0, boing_damping_rate: 0.0, boing_frequency: 0.0, boing_amplitude: 0.0 },
@@ -733,6 +734,46 @@ fn ghoul2_multipass_keeps_authored_modulation_stages() {
     assert!(!resolved_stage(material.stages[0].0, material.stages[0].1, None).unlit);
     assert!(resolved_stage(material.stages[1].0, material.stages[1].1, None).unlit,
         "identity modulation must not be multiplied by entity lighting again");
+}
+
+#[test]
+fn additive_stage_under_later_blend_stays_in_order() {
+    // [SJO]loda torso_blue: the env add is painted over by the opaque-alpha
+    // `blend` repaint, so it must not move to the later encoded pass.
+    let shaders = jka_assets::shader::parse(
+        "models/players/test/torso_blue
+{
+    {
+        map models/players/test/torso_blue
+        rgbGen lightingDiffuse
+    }
+    {
+        map models/players/test/red_reflect
+        blendfunc add
+        rgbGen lightingDiffuse
+        tcGen environment
+    }
+    {
+        map models/players/test/torso_blue
+        blendfunc blend
+        rgbGen lightingDiffuse
+    }
+    {
+        map models/players/test/blue_tint
+        blendfunc filter
+        rgbGen identityLighting
+        tcGen environment
+    }
+}",
+    ).unwrap();
+    let material = material_layers(&shaders, "models/players/test/torso_blue");
+    let modes = material.stages.iter().map(|(_, mode)| *mode).collect::<Vec<_>>();
+    assert_eq!(modes, [
+        DynamicModelAlphaMode::Opaque,
+        DynamicModelAlphaMode::Additive,
+        DynamicModelAlphaMode::Blend,
+        DynamicModelAlphaMode::Modulate,
+    ]);
 }
 
 #[test]

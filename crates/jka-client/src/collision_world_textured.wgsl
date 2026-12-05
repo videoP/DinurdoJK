@@ -1,17 +1,7 @@
 // Native ShitteR grid: slope classification was cached per *triangle* on
 // activation, and the CPU draw list submits each class through its own PSO.
 // No normal-based color branching (or per-fragment triangle slope math).
-struct Camera {
-    view_proj: mat4x4<f32>,
-    camera_pos_time: vec4<f32>,
-    clip_plane: vec4<f32>,
-    render_flags: vec4<u32>,
-    camera_forward: vec4<f32>,
-    unjittered_view_proj: mat4x4<f32>,
-    previous_unjittered_view_proj: mat4x4<f32>,
-    jump_shade: vec4<f32>,
-    foliage_wind: vec4<f32>,
-};
+// @djk-include geometry/world_model_camera.wgsl#Camera
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(1) @binding(0) var orange_grid: texture_2d<f32>;
 @group(1) @binding(1) var gray_grid: texture_2d<f32>;
@@ -37,6 +27,17 @@ fn vs_main(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>) -> 
     } else {
         output.uv = position.xy * (1.0 / 128.0);
     }
+    return output;
+}
+
+// Static BSP only: the CPU supplies the original projection and brightness.
+@vertex
+fn vs_precomputed(@location(0) position: vec3<f32>, @location(1) shade: f32,
+                  @location(2) uv: vec2<f32>) -> TexturedVertexOut {
+    var output: TexturedVertexOut;
+    output.position = camera.view_proj * vec4<f32>(position, 1.0);
+    output.shade = shade;
+    output.uv = uv;
     return output;
 }
 

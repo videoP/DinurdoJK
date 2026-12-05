@@ -11,6 +11,8 @@ param(
     # DLL in this folder. Created if missing; relative paths resolve against
     # the current directory.
     [Alias('OutDir')][string]$Output,
+    # Optional source directory for the matched Slang 2026.8 DLLs.
+    [string]$SlangDirectory,
     # Stage the separate, local-only Vercidium SDK viewer alongside the production DLL.
     [switch]$VercidiumViewer
 )
@@ -298,6 +300,21 @@ function Sync-IfDifferent([string]$Source, [string]$Destination) {
     Copy-Item -LiteralPath $Source -Destination $Destination -Force
 }
 
+function Sync-SlangRuntime {
+    if (-not $SlangDirectory) { return }
+    $files = 'slang-compiler.dll', 'slang-glslang.dll'
+    foreach ($file in $files) {
+        if (-not (Test-Path -LiteralPath (Join-Path $SlangDirectory $file) -PathType Leaf)) {
+            throw "Missing $file in Slang directory '$SlangDirectory'."
+        }
+    }
+    $destination = Join-Path $runtimeDirectory 'DinurdoJK\dependencies'
+    New-Item -ItemType Directory -Force -Path $destination | Out-Null
+    foreach ($file in $files) {
+        Sync-IfDifferent -Source (Join-Path $SlangDirectory $file) -Destination (Join-Path $destination $file)
+    }
+}
+
 # Keep the two profiles' incremental settings deterministic and independent of
 # the caller's environment. Original values are restored in finally.
 $previousCargoIncremental = $env:CARGO_INCREMENTAL
@@ -390,6 +407,7 @@ try {
     }
     # Pruning runs at the very end (finally block), after the exe is copied.
     $buildSucceeded = $true
+    Sync-SlangRuntime
     $vercidiumDll = Join-Path (Split-Path -Parent $PSScriptRoot) 'vericidium audio\3d\native\production\windows\vaudionative.dll'
     if (Test-Path -LiteralPath $vercidiumDll -PathType Leaf) {
         $vercidiumDependencies = Join-Path $runtimeDirectory 'DinurdoJK\dependencies'

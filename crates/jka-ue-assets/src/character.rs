@@ -9,7 +9,10 @@
 //! differs from the body's is re-placed into the body's bind pose first.
 use crate::transform::local;
 use glam::{Mat4, Vec3};
-use jka_assets::source1::{SourceBone, SourceSkeleton};
+use jka_assets::source1::{
+    SourceBone, SourceJiggleParams, SourceSkeleton, JIGGLE_HAS_ANGLE_CONSTRAINT,
+    JIGGLE_IS_FLEXIBLE,
+};
 use jka_assets::source1_rig::{RigDraw, RigGeometry, RigSurfaceSpec, RigVertex};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -168,6 +171,138 @@ fn rows3(m: &Mat4) -> [[f32; 4]; 3] {
     [0, 1, 2].map(|r| [c[0][r], c[1][r], c[2][r], c[3][r]])
 }
 
+/// Name hints are deliberately conservative: facial hair and rigid headwear
+/// are not ponytail springs. A custom humanoid mapping takes precedence.
+fn hair_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let compact: String = lower.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    !excluded_hair_name(&lower)
+        && (compact.contains("ponytail") || compact.contains("pigtail")
+            || lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|token| {
+                ["hair", "braid", "bangs"].iter().any(|prefix| token.starts_with(*prefix))
+            }))
+}
+
+fn excluded_hair_name(name: &str) -> bool {
+    let compact: String = name.to_ascii_lowercase().chars()
+        .filter(|c| c.is_ascii_alphanumeric()).collect();
+    ["eyebrow", "brow", "eyelash", "beard", "mustache", "moustache", "sideburn",
+        "hairline", "haircap", "scalp", "hairpin", "hairclip", "hairtie", "face",
+        "helmet", "socket", "earring", "jaw", "tongue", "lip", "cheek", "eyelid"].iter().any(|word| compact.contains(*word))
+}
+
+fn head_name(name: &str) -> bool {
+    matches!(name.to_ascii_lowercase().as_str(),
+        "head" | "head1" | "cranium" | "forward" | "valvebiped.bip01_head1")
+}
+
+/// Promote existing, skin-relevant hair chains before the shared rebind can
+/// merge their weights into Head. Unweighted intermediate joints are kept
+/// when they drive weighted descendants; unused terminal markers are not.
+fn promote_hair_bones(
+    names: &[String],
+    socket_attached: &[bool],
+    rigid: &[Mat4],
+    geometry: &RigGeometry,
+    bone_map: &HashMap<String, String>,
+    bones: &mut [SourceBone],
+) {
+    let count = bones.len();
+    let mut under_head = vec![false; count];
+    let mut hair = vec![false; count];
+    for i in 0..count {
+        let parent = bones[i].parent;
+        let is_head = head_name(&bones[i].name);
+        under_head[i] = is_head || parent.is_some_and(|p| under_head[p]);
+        let explicit_map = bone_map.contains_key(&names[i].to_ascii_lowercase());
+        let humanoid = explicit_map || valvebiped_name(&names[i]).is_some() || is_head;
+        hair[i] = under_head[i] && !humanoid && !socket_attached[i]
+            && !excluded_hair_name(&names[i])
+            && (hair_name(&names[i]) || parent.is_some_and(|p| hair[p]));
+    }
+    if !hair.iter().any(|&v| v) { return; }
+
+    // Accumulate direct vertex influences (not just dominant weights). The
+    // centroid gives leaf joints with no authored tip marker a useful lever.
+    // Only vertices in drawable sections participate; count shared vertices once.
+    let mut mass = vec![0.0f32; count];
+    let mut weighted_position = vec![Vec3::ZERO; count];
+    for (pool, draws) in &geometry.lods {
+        let mut used = vec![false; pool.len()];
+        for draw in draws {
+            for &index in &draw.indices { used[index as usize] = true; }
+        }
+        for (vertex, used) in pool.iter().zip(used) {
+            if !used { continue; }
+            for &(i, w) in &vertex.influences {
+                if hair[i] && w.is_finite() && w > 0.0 {
+                    mass[i] += w;
+                    weighted_position[i] += Vec3::from_array(vertex.position) * w;
+                }
+            }
+        }
+    }
+    let mut subtree = mass.clone();
+    let mut subtree_position = weighted_position.clone();
+    let mut best_child: Vec<Option<usize>> = vec![None; count];
+    let origin = |i: usize| rigid[i].w_axis.truncate();
+    let valid_span = |span: Vec3| span.is_finite() && span.length_squared() > 1e-6;
+    for i in (0..count).rev() {
+        if !hair[i] { continue; }
+        if let Some(p) = bones[i].parent.filter(|&p| hair[p]) {
+            subtree[p] += subtree[i];
+            let child_position = subtree_position[i];
+            subtree_position[p] += child_position;
+            // Prefer the child with the most actual skin influence. A bare
+            // end marker still provides a direction if no weighted child does.
+            let span = origin(i) - origin(p);
+            if valid_span(span) && best_child[p].is_none_or(|old| {
+                subtree[i] > subtree[old] || (subtree[i] == subtree[old]
+                    && span.length_squared() > (origin(old) - origin(p)).length_squared())
+            }) {
+                best_child[p] = Some(i);
+            }
+        }
+    }
+    for i in 0..count {
+        if !hair[i] || subtree[i] <= 0.0 { continue; }
+        let mut span = best_child[i].map_or(Vec3::ZERO, |child| origin(child) - origin(i));
+        if !valid_span(span) && mass[i] > 0.0 {
+            span = weighted_position[i] / mass[i] - origin(i);
+        }
+        if !valid_span(span) {
+            // A coincident intermediate joint can still use the weighted
+            // downstream geometry to determine a useful spring direction.
+            span = subtree_position[i] / subtree[i] - origin(i);
+        }
+        if !valid_span(span) {
+            // An actual weighted leaf at its pivot has no geometric tip;
+            // extend the preceding hair segment, but never invent a head axis.
+            if let Some(p) = bones[i].parent.filter(|&p| hair[p]) {
+                span = origin(i) - origin(p);
+            }
+        }
+        if !valid_span(span) { continue; }
+        let length = span.length();
+        let axis = rigid[i].inverse().transform_vector3(span / length).normalize_or_zero();
+        if !length.is_finite() || !valid_span(axis) { continue; }
+        bones[i].jiggle_axis = Some(axis.to_array());
+        // Same bending spring family as native GLM hair, with a modest cone
+        // for chains. These are generated defaults, not Unreal AnimDynamics.
+        bones[i].jiggle = Some(SourceJiggleParams {
+            flags: JIGGLE_IS_FLEXIBLE | JIGGLE_HAS_ANGLE_CONSTRAINT,
+            length,
+            tip_mass: 15.0,
+            yaw_stiffness: 28.0,
+            pitch_stiffness: 28.0,
+            yaw_damping: 7.0,
+            pitch_damping: 7.0,
+            angle_limit: 35.0f32.to_radians(),
+            ..Default::default()
+        });
+    }
+}
+
 /// [`character_rig_input_mapped`] for the standard UE mannequin skeleton.
 pub fn character_rig_input(
     model_name: &str,
@@ -192,6 +327,7 @@ pub fn character_rig_input_mapped(
     let mut names: Vec<String> = Vec::new();
     let mut parents: Vec<Option<usize>> = Vec::new();
     let mut worlds: Vec<Mat4> = Vec::new();
+    let mut socket_attached = Vec::new();
     let mut index_of: HashMap<String, usize> = HashMap::new();
     let mut geometry = RigGeometry::default();
     let mut pool: Vec<RigVertex> = Vec::new();
@@ -231,6 +367,7 @@ pub fn character_rig_input_mapped(
                 names.push(format!("{}_{}", part.name, bones.names[i]));
                 parents.push(Some(parent));
                 worlds.push(worlds[parent] * local);
+                socket_attached.push(true);
                 merged.push(names.len() - 1);
                 continue;
             }
@@ -244,6 +381,7 @@ pub fn character_rig_input_mapped(
                     names.push(bones.names[i].clone());
                     parents.push(parent);
                     worlds.push(world);
+                    socket_attached.push(false);
                     index_of.insert(key, names.len() - 1);
                     names.len() - 1
                 }
@@ -360,7 +498,7 @@ pub fn character_rig_input_mapped(
             Mat4::from_rotation_translation(rotation, translation)
         })
         .collect();
-    let bones = (0..names.len())
+    let mut bones: Vec<SourceBone> = (0..names.len())
         .map(|i| {
             let local = parents[i].map_or(rigid[i], |p| rigid[p].inverse() * rigid[i]);
             let (_, rotation, translation) = local.to_scale_rotation_translation();
@@ -375,9 +513,13 @@ pub fn character_rig_input_mapped(
                 bind_quaternion: rotation.to_array(),
                 pose_to_bone: rows3(&rigid[i].inverse()),
                 jiggle: None,
+                jiggle_axis: None,
             }
         })
         .collect();
+    // Use only the original UE skeleton for hair recognition, never surface
+    // height, scalp geometry or newly generated bones.
+    promote_hair_bones(&names, &socket_attached, &rigid, &geometry, bone_map, &mut bones);
     Ok((
         SourceSkeleton {
             model_name: model_name.to_owned(),
@@ -442,7 +584,55 @@ mod tests {
         );
     }
 
-    use super::valvebiped_name;
+    #[test]
+    fn hair_chain_uses_authored_pivots_and_local_axes_without_reweighting() {
+        let bone = |name: &str, parent: i32, x: f32, z: f32| json!({
+            "Name": name, "ParentIndex": parent,
+            "Transform": {"Translation": {"X": x, "Y": 0.0, "Z": z}}
+        });
+        let vertex = |bone: usize, x: f32, z: f32| json!({
+            "Position": {"X": x, "Y": 0.0, "Z": z},
+            "Normal": {"X": 0.0, "Y": 0.0, "Z": 1.0},
+            "Influences": [{"Bone": bone, "Weight": 1.0}]
+        });
+        let mesh = serde_json::to_vec(&json!({
+            "bones": [
+                bone("pelvis", -1, 0., 0.),
+                bone("head", 0, 0., 10.),
+                bone("dyn_hair_01", 1, 0., 2.),
+                bone("segment_02", 2, 4., 0.),
+                bone("end", 3, 0., -3.),
+                bone("eyebrow_hair", 1, 1., 1.),
+                bone("hair_other", 0, 1., 0.),
+                bone("hair_unused", 1, 0., 1.)
+            ],
+            "vertices": [vertex(3, 4., 11.), vertex(5, 1., 11.), vertex(6, 1., 0.)],
+            "indices": [0, 1, 2],
+            "sections": [{"first_index": 0, "triangles": 1}]
+        })).unwrap();
+        let shaders = vec!["skin".to_owned()];
+        let (skeleton, geometry) = character_rig_input("hair_test", &[CharacterPart {
+            name: "body", mesh: &mesh, shaders: &shaders, attach: None,
+        }]).unwrap();
+        let bones = &skeleton.bones;
+        let root = &bones[2];
+        let child = &bones[3];
+        assert_eq!(root.parent, Some(1));
+        assert_eq!(child.parent, Some(2));
+        assert_eq!(root.bind_position, [0., 0., 2.]);
+        assert_eq!(child.bind_position, [4., 0., 0.]);
+        // Unweighted root still drives its weighted descendant. Its spring
+        // goes sideways, not along Source's default local +Z.
+        assert!((root.jiggle.unwrap().length - 4.).abs() < 1e-5);
+        assert!((Vec3::from_array(root.jiggle_axis.unwrap()) - Vec3::X).length() < 1e-5);
+        assert!((child.jiggle.unwrap().length - 3.).abs() < 1e-5);
+        assert!((Vec3::from_array(child.jiggle_axis.unwrap()) + Vec3::Z).length() < 1e-5);
+        for i in [0, 1, 4, 5, 6, 7] {
+            assert!(bones[i].jiggle.is_none(), "unexpected spring: {}", bones[i].name);
+        }
+        assert_eq!(geometry.lods[0].0[0].influences, vec![(3, 1.0)]);
+    }
+
     #[test]
     fn fortnite_bones_take_valvebiped_names() {
         assert_eq!(

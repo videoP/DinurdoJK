@@ -174,6 +174,7 @@ impl ApplicationHandler<UserEvent> for App {
         // confine its visible pointer if the new window actually has focus.
         // Do not trust App's optimistic initial window_focused value here.
         self.window_focused = window.has_focus();
+        self.window_occluded = false;
         self.window = Some(window);
         self.set_capture(false);
         self.render = Some(render);
@@ -187,7 +188,13 @@ impl ApplicationHandler<UserEvent> for App {
         // result arriving before the first egui-presented frame is held below;
         // it cannot preempt the first clickable menu with GPU uploads.
         if self.front_end && !self.startup_first_frame_seen && self.asset_mapping.is_none() {
-            self.request_frontend_background();
+            self.startup_frontend_deferred = self.has_immediate_startup_map()
+                && std::env::var_os("JKA_DEFER_STARTUP_MENU_MAP").is_some_and(|value| value == "1");
+            if self.startup_frontend_deferred {
+                crate::pipeline_jobs::trace_readiness(format_args!("phase=frontend-prep-deferred"));
+            } else {
+                self.request_frontend_background();
+            }
         }
     }
 
@@ -492,8 +499,12 @@ impl ApplicationHandler<UserEvent> for App {
                     self.check_for_updates(false);
                 }
                 if self.front_end {
-                    self.console_status = "MAIN MENU".into();
-                    self.publish_ui();
+                    // A console map request may already own startup, even while
+                    // front_end remains true during CPU preparation.
+                    if !self.pending_frontend_map_launch && self.loading.is_none() {
+                        self.console_status = "MAIN MENU".into();
+                        self.publish_ui();
+                    }
                     // Frontend prep was already requested in resumed(). Any
                     // subsequent +map/+connect cancels the speculative request
                     // through the existing monotonically increasing request ID.
@@ -1721,7 +1732,17 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.publish_ui();
             }
+            UserEvent::WorldFirstPresentedAfterBackground { request_id, name } => {
+                if request_id == self.latest_request_id {
+                    if let Some(timing) = self.live_join_timing.as_mut() {
+                        let elapsed = timing.elapsed_ms();
+                        timing.first_world_frame_ms = Some(elapsed);
+                        rverbose!(1, "[JOIN] connect -> first rendered world frame {elapsed:.1} ms ({name})");
+                    }
+                }
+            }
             UserEvent::WorldUploaded {
+                presented,
                 request_id,
                 name,
                 triangles,
@@ -1771,11 +1792,10 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     return;
                 }
-                // The new GPU world is now resident. Track upload-only settings
-                // independently of CPU map preparation and end the restart
-                // loading overlay only after a successful world presentation.
+                // The GPU world is resident. Remote live maps may complete
+                // in the background; restart maps still require presentation.
                 self.applied_texture_compression = self.video.texture_compression;
-                self.renderer_restart_loading = false;
+                if presented { self.renderer_restart_loading = false; }
                 // The renderer clears map-relative debug geometry on every
                 // upload, including reloads whose promoted descriptors match.
                 self.coastal_debug_sent = None;
@@ -1846,7 +1866,7 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     self.egui_repaint_requested = true;
                 }
-                let join_first_world = self.live_join_timing.is_some()
+                let join_first_world = presented && self.live_join_timing.is_some()
                     && (self
                         .live_join_timing
                         .as_ref()
@@ -1899,8 +1919,9 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 if crate::logging::renderer_verbose_enabled(1) {
                     self.push_console_line(format!(
-                        "^5[MAP LOAD]^7 {name} {:.1} ms first-frame | prep {:.1} | bsp {:.1} | collision {:.1} | shaders {:.1} | textures decode {:.1} | geometry {:.1} | renderer setup {:.1} | workers {}",
+                        "^5[MAP LOAD]^7 {name} {:.1} ms {} | prep {:.1} | bsp {:.1} | collision {:.1} | shaders {:.1} | textures decode {:.1} | geometry {:.1} | renderer setup {:.1} | workers {}",
                         first_frame_ms,
+                        if presented { "first-frame" } else { "background-ready" },
                         timings.prepare_wall_ms,
                         timings.bsp_parse_ms,
                         timings.collision_ms,
@@ -1916,7 +1937,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // not just GPU queue or swapchain presentation waits.
                 let first_frame_unattributed_ms =
                     (first_frame_ms - timings.prepare_wall_ms - upload_ms).max(0.0);
-                if crate::logging::renderer_verbose_enabled(2) {
+                if presented && crate::logging::renderer_verbose_enabled(2) {
                     self.push_console_line(format!(
                         "^6[MAP FIRST FRAME]^7 prep wall {:.1} ms | renderer setup {:.1} ms | unaccounted/overlap {:.1} ms (includes connection/UI, NOT GPU wait)",
                         timings.prepare_wall_ms,
@@ -2155,19 +2176,19 @@ impl ApplicationHandler<UserEvent> for App {
                 // latency. Our equivalent boundary is WorldUploaded: the render
                 // thread has produced the first real world frame, so initialize
                 // the demo clock from the first snapshot now.
-                self.start_demo_after_map_load(&name);
+                if presented { self.start_demo_after_map_load(&name); }
                 if self.studio_demo_scene_active() {
                     self.render_command(RenderCommand::SetAssetPreviewMode(false));
                 }
 
-                // The world is now actually visible. Restore gameplay/audio
-                // before the separate keep/revert confirmation window begins.
-                self.resume_client_after_video_restart();
+                // Restart maps still require a visible frame before restoring
+                // gameplay/audio and beginning the keep/revert confirmation.
+                if presented { self.resume_client_after_video_restart(); }
                 // Start the keep/revert clock only after a real world frame has
                 // been rendered. This gives the user the full timeout to inspect
                 // the new mode instead of spending it on adapter/device/pipeline
                 // creation and map upload.
-                self.begin_pending_video_confirmation();
+                if presented { self.begin_pending_video_confirmation(); }
                 self.publish_ui();
 
                 // A shader remap can arrive before the pristine world exists or
@@ -2506,6 +2527,7 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             WindowEvent::CloseRequested => self.request_quit(),
             WindowEvent::Resized(size) => {
+                self.console_scroll_drag = None;
                 if self.pending_renderer_restart.is_none()
                     && !self.display_transition_active()
                     && self.applied_fullscreen.is_windowed()
@@ -2676,8 +2698,14 @@ impl ApplicationHandler<UserEvent> for App {
                 self.scroll_console(rows);
                 self.publish_ui();
             }
+            WindowEvent::Occluded(occluded) => {
+                self.window_occluded = occluded;
+                self.publish_snapshot();
+            }
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused;
+                if focused { self.window_occluded = false; }
+                self.publish_snapshot();
                 // Focus loss is cancellation, never a tool commit. Otherwise
                 // Alt+Tab could leave a hidden/locked wheel stranded.
                 if !focused && self.overlay == OverlayMode::DevRadial {
@@ -2686,6 +2714,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.close_emote_radial();
                 }
                 if !focused {
+                    self.console_scroll_drag = None;
                     self.demo_speed_dragging = false;
                     self.demo_speed_last_click = None;
                 }
@@ -2728,6 +2757,7 @@ impl ApplicationHandler<UserEvent> for App {
                     if let Some(window) = self.window.as_ref() {
                         window.set_minimized(true);
                     }
+                    self.publish_snapshot();
                 }
 
                 self.release_all_pressed_bindings();
@@ -2746,6 +2776,11 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_position = (position.x, position.y);
                 if self.overlay == OverlayMode::Console {
+                    if let Some(drag) = self.console_scroll_drag {
+                        self.console_drag_to(drag, position.y as f32);
+                        self.publish_ui();
+                        return;
+                    }
                     let width = self
                         .window
                         .as_ref()
@@ -2933,6 +2968,19 @@ impl ApplicationHandler<UserEvent> for App {
                     .as_ref()
                     .map(|window| window.inner_size())
                     .unwrap_or_default();
+                let pointer = [self.cursor_position.0 as f32, self.cursor_position.1 as f32];
+                if pointer[0] >= size.width as f32 - 13.0 {
+                    let total = self.console_wrap_layout().rows.len();
+                    let bar = ui::console_scrollbar(
+                        size.width, size.height, self.console_size, self.console_scale, total, self.console_scroll,
+                    );
+                    if let Some(drag) = bar.and_then(|bar| bar.grab(pointer, 4.0)) {
+                        self.console_scroll_drag = Some(drag);
+                        self.console_drag_to(drag, pointer[1]);
+                        self.publish_ui();
+                        return;
+                    }
+                }
                 if let Some(col) = ui::console_input_hit(
                     size.width, size.height, self.console_size, self.console_scale,
                     self.cursor_position.0, self.cursor_position.1,
@@ -2980,6 +3028,7 @@ impl ApplicationHandler<UserEvent> for App {
                 button: MouseButton::Left,
                 ..
             } if self.overlay == OverlayMode::Console && !self.console_hl2 => {
+                self.console_scroll_drag = None;
                 self.finish_console_selection();
                 self.finish_console_input_selection();
                 self.publish_ui();

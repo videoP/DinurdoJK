@@ -13,8 +13,9 @@
 //! | Smoky Rose  | `8c6057` | warm secondary accent, danger         |
 //!
 //! The original resolved menu, native UI and Studio tokens are the immutable
-//! presets below. Custom palettes override individual RGB values, preserving
-//! the original opacity and exact unedited preset values.
+//! presets below. A custom palette normally changes only the main colours: the
+//! other shades follow them, keeping their preset offsets. Any single token can
+//! also be set on its own. Opacity and unedited preset values stay original.
 
 pub(crate) const CELADON: [u8; 3] = [0xAF, 0xD5, 0xAA];
 pub(crate) const WHITE_SMOKE: [u8; 3] = [0xF0, 0xF2, 0xEF];
@@ -74,13 +75,6 @@ impl Scheme {
             Scheme::Celadon => "Celadon",
         }
     }
-
-    pub(crate) const fn description(self) -> &'static str {
-        match self {
-            Scheme::Classic => "Blue slate surfaces with a sky-blue accent: the original menu look.",
-            Scheme::Celadon => "Warm Stone Brown surfaces with Celadon green and Smoky Rose.",
-        }
-    }
 }
 
 static ACTIVE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -103,10 +97,10 @@ const SKY: [u8; 3] = [0x59, 0xA9, 0xFF];
 const CORAL: [u8; 3] = [0xFF, 0x74, 0x66];
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Group { Menu, Hud, Console, Studio }
+pub(crate) enum Group { Main, Menu, Hud, Console, Studio }
 
 // Keep the original representation of every preset: native colours are
 // straight floats, while egui's translucent colours are premultiplied bytes.
@@ -152,6 +146,17 @@ macro_rules! palette_tokens {
 }
 
 palette_tokens! {
+    MainBackground, Main, "Background" => rgb(SLATE_INK), rgb(INK);
+    MainBorders, Main, "Borders" => rgb(SLATE_LINE), rgb(STONE_BROWN);
+    MainText, Main, "Text" => rgb(SLATE_TEXT), rgb(WHITE_SMOKE);
+    MainMutedText, Main, "Muted text" => rgb(SLATE_DIM), rgb(SILVER);
+    MainAccent, Main, "Accent" => rgb(SKY), rgb(CELADON);
+    MainSecondary, Main, "Secondary accent" => rgb(CORAL), rgb(SMOKY_ROSE);
+    MainWarning, Main, "Warning" => rgb([0xFF, 0xB8, 0x3C]), rgb([0xE6, 0xC2, 0x6E]);
+    MainNeonAccent, Main, "Neon accent" => rgb(px(71, 219, 242)), rgb(CELADON);
+    MainNeonSecondary, Main, "Neon secondary" => rgb(px(255, 77, 143)), rgb(SMOKY_ROSE);
+    MainTeamRed, Main, "Team red" => rgb([0xFF, 0x56, 0x4C]), rgb(mix(SMOKY_ROSE, [0xE0, 0x4A, 0x3E], 0.6));
+    MainTeamBlue, Main, "Team blue" => rgb([0x4C, 0x8C, 0xFF]), rgb(mix([0x5A, 0x8C, 0xD8], WHITE_SMOKE, 0.12));
     MenuChrome, Menu, "Chrome" => rgb([0x0B, 0x0F, 0x15]), rgb(INK);
     MenuSurface, Menu, "Surface" => rgb([0x13, 0x18, 0x20]), rgb(mix(INK, STONE_BROWN, 0.16));
     MenuSurfaceAlt, Menu, "Alternate surface" => rgb([0x17, 0x1D, 0x26]), rgb(mix(INK, STONE_BROWN, 0.26));
@@ -236,10 +241,81 @@ palette_tokens! {
     StudioLaneB, Studio, "Lane B" => rgb(px(23, 27, 43)), rgb(px(0x22, 0x1F, 0x1B));
 }
 
-// One atomic lookup per token; no heap allocation, lock or palette generation
-// on native draw paths. RGB is 24 bits; bit 24 denotes an unedited token.
+impl Token {
+    /// The main colours a shade follows, each with how much of it is in the
+    /// shade (the Celadon mix ratios, which Classic's slate tones sit close to).
+    const fn sources(self) -> &'static [(Token, f32)] {
+        use Token::*;
+        match self {
+            MainBackground | MainBorders | MainText | MainMutedText | MainAccent | MainSecondary
+            | MainWarning | MainNeonAccent | MainNeonSecondary | MainTeamRed | MainTeamBlue
+            | HudShadow => &[],
+
+            MenuChrome | MenuVideoScrim | MenuRailFill | MenuPanelFill | HudSlabBottom | HudStrip
+            | HudHudInkBottom | HudConsoleBodyTop | HudConsoleBodyBottom | HudConsoleChip
+            | HudConsoleField | HudConsoleBar | HudConsoleCard | HudConsoleSuggestCard => &[(MainBackground, 1.0)],
+            MenuShadow => &[(MainBackground, 0.35)],
+            StudioChrome => &[(MainBackground, 0.85)],
+            MenuInset => &[(MainBackground, 0.75)],
+            StudioInset => &[(MainBackground, 0.70)],
+            StudioSurface => &[(MainBackground, 0.86), (MainBorders, 0.14)],
+            MenuSurface => &[(MainBackground, 0.84), (MainBorders, 0.16)],
+            StudioLaneB => &[(MainBackground, 0.81), (MainBorders, 0.19)],
+            HudHudInkTop => &[(MainBackground, 0.78), (MainBorders, 0.22)],
+            MenuSurfaceAlt | StudioSurfaceAlt => &[(MainBackground, 0.74), (MainBorders, 0.26)],
+            HudSlabTop | StudioLaneA => &[(MainBackground, 0.70), (MainBorders, 0.30)],
+            MenuHairline | StudioHairline => &[(MainBackground, 0.64), (MainBorders, 0.36)],
+            MenuControl => &[(MainBackground, 0.62), (MainBorders, 0.38)],
+            StudioControl => &[(MainBackground, 0.60), (MainBorders, 0.40)],
+            MenuControlHover => &[(MainBackground, 0.42), (MainBorders, 0.58)],
+            StudioControlHover => &[(MainBackground, 0.40), (MainBorders, 0.60)],
+            MenuLine | StudioLine => &[(MainBackground, 0.38), (MainBorders, 0.62)],
+            MenuLineStrong | HudRule | StudioLineStrong => &[(MainBorders, 1.0)],
+
+            MenuText | HudText | HudHudValue | HudConsoleBright | StudioTextBright => &[(MainText, 1.0)],
+            StudioText => &[(MainText, 0.75), (MainMutedText, 0.25)],
+            HudConsoleText => &[(MainText, 0.65), (MainMutedText, 0.35)],
+            MenuTextDim => &[(MainText, 0.45), (MainMutedText, 0.55)],
+            MenuTextFaint | HudTextDim | HudHudLabel | HudConsoleDim | StudioTextDim => &[(MainMutedText, 1.0)],
+            StudioTextFaint => &[(MainMutedText, 0.70), (MainBackground, 0.30)],
+            HudTextFaint | HudConsoleFaint => &[(MainMutedText, 0.55), (MainBorders, 0.45)],
+            HudParchment => &[(MainMutedText, 0.45), (MainBorders, 0.55)],
+            MenuTextDisabled => &[(MainMutedText, 0.50), (MainBackground, 0.50)],
+            StudioTextDisabled => &[(MainMutedText, 0.45), (MainBackground, 0.55)],
+
+            MenuAccent | HudAccent => &[(MainAccent, 1.0)],
+            MenuAccentHover => &[(MainAccent, 0.75), (MainBackground, 0.25)],
+            MenuAccentDeep => &[(MainAccent, 0.55), (MainBackground, 0.45)],
+            MenuControlSelectedHover => &[(MainAccent, 0.40), (MainBackground, 0.60)],
+            MenuControlSelected => &[(MainAccent, 0.30), (MainBackground, 0.70)],
+            MenuPrimaryHover => &[(MainAccent, 0.65), (MainText, 0.35)],
+
+            MenuDanger | HudRose => &[(MainSecondary, 1.0)],
+            HudRoseLight => &[(MainSecondary, 0.65), (MainText, 0.35)],
+
+            MenuWarning | HudGold | HudConsoleAmber | StudioWarning => &[(MainWarning, 1.0)],
+            MenuWarningDeep => &[(MainWarning, 0.45), (MainBackground, 0.55)],
+
+            HudConsoleCyan | StudioAccent => &[(MainNeonAccent, 1.0)],
+            StudioAccentHover => &[(MainNeonAccent, 0.65), (MainBackground, 0.35)],
+            StudioAccentDeep => &[(MainNeonAccent, 0.45), (MainBackground, 0.55)],
+            StudioControlSelected => &[(MainNeonAccent, 0.30), (MainBackground, 0.70)],
+            HudConsoleMagenta | StudioMagenta | StudioDanger => &[(MainNeonSecondary, 1.0)],
+
+            HudTeamRed => &[(MainTeamRed, 1.0)],
+            HudTeamBlue => &[(MainTeamBlue, 1.0)],
+        }
+    }
+}
+
+// EXPLICIT holds what the user set; RESOLVED holds what is drawn, including the
+// shades that follow a changed main colour. RESOLVED is rebuilt on edits only,
+// so native draw paths keep one atomic lookup per token with no allocation or
+// lock. RGB is 24 bits; bit 24 denotes the untouched preset.
 const INHERIT: u32 = 1 << 24;
-static OVERRIDES: [AtomicU32; Token::ALL.len()] =
+static EXPLICIT: [AtomicU32; Token::ALL.len()] =
+    [const { AtomicU32::new(INHERIT) }; Token::ALL.len()];
+static RESOLVED: [AtomicU32; Token::ALL.len()] =
     [const { AtomicU32::new(INHERIT) }; Token::ALL.len()];
 
 fn pack(rgb: [u8; 3]) -> u32 {
@@ -249,12 +325,136 @@ fn unpack(value: u32) -> [u8; 3] {
     let [_, r, g, b] = value.to_be_bytes();
     [r, g, b]
 }
+fn load(slot: &AtomicU32) -> Option<[u8; 3]> {
+    let value = slot.load(Ordering::Relaxed);
+    (value != INHERIT).then(|| unpack(value))
+}
+
+static LIGHT: AtomicBool = AtomicBool::new(false);
+
+/// The main background is light. Menus, setup pages and the console turn
+/// light; the in-game HUD and Render Studio stay dark in the theme's colours.
+#[inline]
+pub(crate) fn is_light() -> bool {
+    LIGHT.load(Ordering::Relaxed)
+}
+
+fn brightness(c: [u8; 3]) -> f32 {
+    (0.2126 * f32::from(c[0]) + 0.7152 * f32::from(c[1]) + 0.0722 * f32::from(c[2])) / 255.0
+}
+
+/// `c` mixed toward white or black until it has the target brightness.
+fn with_brightness(c: [u8; 3], target: f32) -> [u8; 3] {
+    let now = brightness(c);
+    if now < target {
+        mix(c, [255; 3], (target - now) / (1.0 - now))
+    } else {
+        mix(c, [0; 3], 1.0 - target / now.max(f32::EPSILON))
+    }
+}
+
+fn resolve() {
+    LIGHT.store(brightness(Token::MainBackground.inherited_or_explicit_rgb()) > 0.5, Ordering::Relaxed);
+    for &token in Token::ALL {
+        let value = token.explicit_rgb().or_else(|| token.followed_rgb()).map_or(INHERIT, pack);
+        RESOLVED[token as usize].store(value, Ordering::Relaxed);
+    }
+}
 
 impl Token {
+    fn explicit_rgb(self) -> Option<[u8; 3]> {
+        load(&EXPLICIT[self as usize])
+    }
+
     #[inline]
-    fn override_rgb(self) -> Option<[u8; 3]> {
-        let value = OVERRIDES[self as usize].load(Ordering::Relaxed);
-        (value != INHERIT).then(|| unpack(value))
+    fn resolved_rgb(self) -> Option<[u8; 3]> {
+        load(&RESOLVED[self as usize])
+    }
+
+    /// Draws ordinary, uncoloured text on a dark page. HUD and Studio views
+    /// stay dark under every theme; menus and the console turn `light`.
+    const fn is_regular_text(self, light: bool) -> bool {
+        match self {
+            Self::HudText | Self::HudHudValue | Self::StudioText | Self::StudioTextBright => true,
+            Self::MenuText | Self::HudConsoleText | Self::HudConsoleBright => !light,
+            _ => false,
+        }
+    }
+
+    /// What this token takes from the colours it follows, or `None` while
+    /// they leave it at its preset value.
+    fn followed_rgb(self) -> Option<[u8; 3]> {
+        let scheme = active();
+        if self.group() == Group::Main {
+            // Celadon uses one colour family for both; Classic's neon is its own.
+            return match (self, scheme) {
+                (Self::MainNeonAccent, Scheme::Celadon) => Self::MainAccent.explicit_rgb(),
+                (Self::MainNeonSecondary, Scheme::Celadon) => Self::MainSecondary.explicit_rgb(),
+                _ => None,
+            };
+        }
+        let light = is_light();
+        // Regular text on a dark page is JKA's `^7` white whatever the theme's
+        // text colour, so uncoloured and `^7` text match. Setting one of these
+        // tokens individually still wins.
+        if self.is_regular_text(light) {
+            return Some([255; 3]);
+        }
+        let dark_view = light && matches!(self.group(), Group::Hud | Group::Studio);
+        let sources = self.sources();
+        if sources.iter().all(|&(main, _)| main.seen_as(dark_view) == main.preset_rgb(scheme)) {
+            return None;
+        }
+        if light && !dark_view {
+            // Darkening toward black reads as a grey slab on a light page.
+            let page = Self::MainBackground.inherited_or_explicit_rgb();
+            match self {
+                Self::MenuInset => return Some(mix(page, Self::MainBorders.inherited_or_explicit_rgb(), 0.18)),
+                Self::MenuShadow => return Some(page),
+                _ => {}
+            }
+        }
+        // Classic's primary hover is a Celadon green, so it has no offset to keep.
+        if self == Self::MenuPrimaryHover {
+            return Some(mix(Self::MainAccent.seen_as(dark_view), Self::MainText.seen_as(dark_view), 0.35));
+        }
+        let mut rgb = self.preset_rgb(scheme).map(f32::from);
+        for &(main, weight) in sources {
+            let (now, was) = (main.seen_as(dark_view), main.preset_rgb(scheme));
+            for k in 0..3 {
+                rgb[k] += weight * (f32::from(now[k]) - f32::from(was[k]));
+            }
+        }
+        Some(rgb.map(|v| v.round().clamp(0.0, 255.0) as u8))
+    }
+
+    /// A main colour as a shade sees it. Under a light theme the dark views
+    /// swap page and ink, and lift the accents so they read on the dark side.
+    fn seen_as(self, dark_view: bool) -> [u8; 3] {
+        let value = self.inherited_or_explicit_rgb();
+        if !dark_view {
+            return value;
+        }
+        let page = Self::MainBackground.inherited_or_explicit_rgb();
+        let ink = Self::MainText.inherited_or_explicit_rgb();
+        let night = if brightness(ink) > 0.09 { with_brightness(ink, 0.09) } else { ink };
+        match self {
+            Self::MainBackground => night,
+            Self::MainText => page,
+            Self::MainMutedText => mix(page, night, 0.30),
+            Self::MainBorders => mix(night, page, 0.22),
+            _ if brightness(value) < 0.45 => with_brightness(value, 0.45),
+            _ => value,
+        }
+    }
+
+    fn inherited_or_explicit_rgb(self) -> [u8; 3] {
+        self.explicit_rgb().unwrap_or_else(|| self.inherited_rgb())
+    }
+
+    /// The colour the token has when the user has not set it: what Reset restores.
+    pub(crate) fn inherited_rgb(self) -> [u8; 3] {
+        self.followed_rgb().unwrap_or_else(|| self.preset_rgb(active()))
     }
 
     pub(crate) fn preset_rgb(self, scheme: Scheme) -> [u8; 3] {
@@ -268,18 +468,20 @@ impl Token {
     }
 
     pub(crate) fn current_rgb(self) -> [u8; 3] {
-        self.override_rgb().unwrap_or_else(|| self.preset_rgb(active()))
+        self.resolved_rgb().unwrap_or_else(|| self.preset_rgb(active()))
     }
 
+    /// Set one colour; setting it to its inherited value makes it follow again.
     pub(crate) fn set_rgb(self, rgb: [u8; 3]) {
-        let value = if rgb == self.preset_rgb(active()) { INHERIT } else { pack(rgb) };
-        OVERRIDES[self as usize].store(value, Ordering::Relaxed);
+        let value = if rgb == self.inherited_rgb() { INHERIT } else { pack(rgb) };
+        EXPLICIT[self as usize].store(value, Ordering::Relaxed);
+        resolve();
     }
 
     #[inline]
     pub(crate) fn egui(self) -> egui::Color32 {
         let PresetColor::Egui(base) = self.baseline(active()) else { unreachable!("egui palette token") };
-        match self.override_rgb() {
+        match self.resolved_rgb() {
             Some([r, g, b]) => egui::Color32::from_rgba_unmultiplied(r, g, b, base.a()),
             None => base,
         }
@@ -288,14 +490,14 @@ impl Token {
     #[inline]
     pub(crate) fn hud(self) -> [f32; 4] {
         let PresetColor::Hud(base) = self.baseline(active()) else { unreachable!("native palette token") };
-        match self.override_rgb() {
+        match self.resolved_rgb() {
             Some(rgb) => rgba(rgb, base[3]),
             None => base,
         }
     }
 }
 
-/// An immutable-preset base plus independently edited RGB tokens. Used by
+/// An immutable-preset base plus the colours the user set. Used by
 /// config snapshots and the named library (never consulted during drawing).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Profile {
@@ -308,18 +510,26 @@ impl Profile {
         Self { scheme, colors: BTreeMap::new() }
     }
 
+    /// An authored scheme as the eleven main colours over the Classic base.
+    pub(crate) fn authored(entry: &schemes::Authored) -> Self {
+        let colors = Token::ALL.iter().filter(|token| token.group() == Group::Main).zip(entry.main)
+            .map(|(&token, value)| (token, unpack(value)))
+            .filter(|&(token, rgb)| rgb != token.preset_rgb(Scheme::Classic))
+            .collect();
+        Self { scheme: Scheme::Classic, colors }
+    }
+
     pub(crate) fn snapshot() -> Self {
-        Self { scheme: active(), colors: Token::ALL.iter().filter_map(|&t| t.override_rgb().map(|c| (t, c))).collect() }
+        Self { scheme: active(), colors: Token::ALL.iter().filter_map(|&t| t.explicit_rgb().map(|c| (t, c))).collect() }
     }
 
     pub(crate) fn apply(&self) {
         set_scheme(self.scheme);
         for &token in Token::ALL {
-            match self.colors.get(&token) {
-                Some(&rgb) => token.set_rgb(rgb),
-                None => OVERRIDES[token as usize].store(INHERIT, Ordering::Relaxed),
-            }
+            let value = self.colors.get(&token).map_or(INHERIT, |&rgb| pack(rgb));
+            EXPLICIT[token as usize].store(value, Ordering::Relaxed);
         }
+        resolve();
     }
 
     /// Quake cfg values cannot contain embedded quotes. Stable keys, ASCII hex
@@ -348,8 +558,33 @@ impl Profile {
     }
 }
 
+/// A random index into `schemes::AUTHORED`: any (0), dark (1) or light (2),
+/// never `avoid`.
+pub(crate) fn random_authored(filter: usize, avoid: Option<usize>) -> Option<usize> {
+    let pool: Vec<usize> = schemes::AUTHORED.iter().enumerate()
+        .filter(|(index, entry)| Some(*index) != avoid && match filter {
+            1 => !entry.light,
+            2 => entry.light,
+            _ => true,
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if pool.is_empty() {
+        return None;
+    }
+    static ROLLS: AtomicU64 = AtomicU64::new(0);
+    let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos() as u64);
+    // SplitMix64 finaliser: enough to spread clock ticks across the pool.
+    let mut x = time ^ ROLLS.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    Some(pool[(x % pool.len() as u64) as usize])
+}
+
 pub(crate) fn is_custom() -> bool {
-    OVERRIDES.iter().any(|slot| slot.load(Ordering::Relaxed) != INHERIT)
+    EXPLICIT.iter().any(|slot| slot.load(Ordering::Relaxed) != INHERIT)
 }
 
 /// Gameplay UI compatibility wrappers. All consumers now read the same token
@@ -406,6 +641,7 @@ pub(crate) mod hud {
 }
 
 pub(crate) mod library;
+pub(crate) mod schemes;
 
 #[cfg(test)]
 mod tests {

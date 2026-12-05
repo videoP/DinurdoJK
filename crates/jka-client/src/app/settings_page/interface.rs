@@ -16,9 +16,11 @@ use crate::ui::{movement_components as components, HudElementId};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::app) enum InterfaceId {
     Palette,
-    PaletteOpen,
     PaletteColor(crate::palette::Token),
-    PaletteGroup,
+    PaletteAll,
+    PaletteFilter,
+    PaletteRandom,
+    PalettePrevious,
     PaletteSave,
     PaletteLoad,
     PaletteReload,
@@ -112,6 +114,32 @@ fn choices_for(id: HudElementId) -> &'static [(u32, &'static str)] {
     }
 }
 
+/// One palette swatch; the picker offers the token's two preset colours.
+fn palette_color_row(rows: &mut Rows, token: crate::palette::Token, help: &str) {
+    let presets = crate::palette::Scheme::ALL.map(|s| color_picker::from_bytes(token.preset_rgb(s)));
+    rows.color(InterfaceId::PaletteColor(token), token.label(), help, "",
+        color_picker::from_bytes(token.current_rgb()), &presets);
+    rows.set_default(Some(Value::Color(color_picker::from_bytes(token.inherited_rgb()))));
+}
+
+fn main_color_help(token: crate::palette::Token) -> &'static str {
+    use crate::palette::Token;
+    match token {
+        Token::MainBackground => "Window, panel and control surfaces, console body and HUD slabs.",
+        Token::MainBorders => "Rules and outlines; also tints raised surfaces and controls.",
+        Token::MainText => "Text on light themes; tints secondary text on dark ones, where regular text is white.",
+        Token::MainMutedText => "Dim, faint and disabled text, and HUD labels.",
+        Token::MainAccent => "Menu and HUD highlights, hover and selection.",
+        Token::MainSecondary => "Menu and HUD danger and rose tones.",
+        Token::MainWarning => "Warnings, gold and amber.",
+        Token::MainNeonAccent => "Console, native setup pages and Render Studio highlights. In Celadon it follows Accent until set.",
+        Token::MainNeonSecondary => "Console and Render Studio magenta and danger. In Celadon it follows Secondary accent until set.",
+        Token::MainTeamRed => "Red team on the HUD and scoreboard.",
+        Token::MainTeamBlue => "Blue team on the HUD and scoreboard.",
+        _ => "",
+    }
+}
+
 impl App {
     pub(super) fn interface_rows(&self, rows: &mut Rows, section: Option<SetupSection>) -> (String, String) {
         let (title, summary) = match section {
@@ -152,11 +180,6 @@ impl App {
     }
 
     fn hud_rows(&self, rows: &mut Rows) {
-        rows.section("Palette");
-        rows.action(InterfaceId::PaletteOpen, "Edit colour palette",
-            "Open the complete colour selector for menus, HUD, console and Render Studio.",
-            "Edit palette", false, true);
-
         rows.section("HUD");
         rows.cvar_choice("HUD style",
             "Look of the heads-up display. Native uses Jedi Outcast artwork in JK2 mode and Jedi Academy artwork in JKA mode, drawn without extensions.",
@@ -270,14 +293,30 @@ impl App {
         use crate::palette::{self, Group, Scheme, Token};
         rows.section("Presets");
         let scheme = palette::active();
-        let custom = palette::is_custom();
         let schemes = Scheme::ALL.map(Scheme::label);
         rows.choice(InterfaceId::Palette, "Colour palette",
-            "Select a built-in palette. This restores all of its original colours; save your custom palette first if you want to keep it.",
-            "ui_palette", &schemes, if custom { usize::MAX } else { scheme.index() as usize });
-        let state = if custom { format!("Custom · based on {}", scheme.label()) }
-            else { format!("{} · {}", scheme.label(), scheme.description()) };
-        rows.note(&state, Tone::Faint);
+            "Select a built-in palette. This restores all of its original colours, so save yours first to keep it. /ui_palette 0 in the console restores Classic.",
+            "ui_palette", &schemes, if palette::is_custom() { usize::MAX } else { scheme.index() as usize });
+
+        rows.section("Random");
+        rows.choice(InterfaceId::PaletteFilter, "Random from",
+            "Which authored schemes Randomize chooses between.", "", &["Any", "Dark", "Light"],
+            self.settings_page.palette_filter);
+        rows.actions("Random palette",
+            "Apply an authored colour scheme from the tinted-theming collection. Previous steps back, also after loading a preset or saved palette.",
+            &[(InterfaceId::PaletteRandom.into(), "Randomize", true, true),
+                (InterfaceId::PalettePrevious.into(), "Previous", false, !self.settings_page.palette_history.is_empty())]);
+        if let Some(entry) = self.settings_page.palette_rolled.and_then(|index| palette::schemes::AUTHORED.get(index)) {
+            if palette::Profile::snapshot() == palette::Profile::authored(entry) {
+                rows.note(&format!("{} by {}", entry.name, entry.author), Tone::Faint);
+            }
+        }
+
+        rows.section("Colours");
+        for &token in Token::ALL.iter().filter(|token| token.group() == Group::Main) {
+            palette_color_row(rows, token, main_color_help(token));
+        }
+
         rows.section("Custom palettes");
         rows.text(InterfaceId::PaletteSave, "Save custom palette",
             "Save the current colours under a name. Using the same name replaces that saved palette.",
@@ -292,22 +331,21 @@ impl App {
         if let Some((message, error)) = self.palette_library.status() {
             rows.note(message, if error { Tone::Warning } else { Tone::Faint });
         }
-        rows.note("Colours update live. Click a swatch for the RGB picker; Reset restores that colour from the base preset. Original opacity is preserved. Recovery: /ui_palette 0 restores Classic.", Tone::Faint);
-        rows.dropdown(InterfaceId::PaletteGroup, "Colour group",
-            "Show all active colours or focus on one part of the interface.", "",
-            &["All colours", "Menus", "Console & native setup", "HUD & overlays", "Render Studio"],
-            self.settings_page.palette_group);
+
+        rows.section("Advanced");
+        rows.switch(InterfaceId::PaletteAll, "Show all colours",
+            "List every single shade. A shade set here stops following the main colours until you reset it.",
+            "", self.settings_page.palette_all);
+        if !self.settings_page.palette_all {
+            return;
+        }
         let groups = [(Group::Menu, "Menus"), (Group::Console, "Console & native setup"),
             (Group::Hud, "HUD, scoreboard & kill feed"), (Group::Studio, "Render Studio")];
-        for (index, (group, title)) in groups.into_iter().enumerate() {
-            if self.settings_page.palette_group != 0 && self.settings_page.palette_group != index + 1 { continue; }
+        for (group, title) in groups {
             rows.section(title);
             for &token in Token::ALL.iter().filter(|token| token.group() == group) {
-                let presets = Scheme::ALL.map(|s| color_picker::from_bytes(token.preset_rgb(s)));
-                rows.color(InterfaceId::PaletteColor(token), token.label(),
-                    "Edit this individual UI colour. The two swatches in the picker are Classic and Celadon.",
-                    "", color_picker::from_bytes(token.current_rgb()), &presets);
-                rows.set_default(Some(Value::Color(color_picker::from_bytes(token.preset_rgb(scheme)))));
+                palette_color_row(rows, token,
+                    "Follows the main colours until set here; Reset makes it follow again.");
             }
         }
     }
@@ -744,17 +782,29 @@ impl App {
         match (id, value) {
             (Palette, Value::Index(k)) => {
                 if let Some(scheme) = crate::palette::Scheme::ALL.get(k) {
+                    self.remember_palette();
                     set(self, "ui_palette", scheme.index().to_string());
                 }
             }
-            (PaletteOpen, Value::Press) => {
-                crate::app::egui_menu::select_setup_section(&self.egui_ctx, SetupSection::InterfacePalette);
-                self.egui_repaint_requested = true;
-                self.publish_ui();
+            (PaletteFilter, Value::Index(k)) if k <= 2 => self.settings_page.palette_filter = k,
+            (PaletteRandom, Value::Press) => {
+                let page = &self.settings_page;
+                if let Some(index) = crate::palette::random_authored(page.palette_filter, page.palette_rolled) {
+                    self.remember_palette();
+                    crate::palette::Profile::authored(&crate::palette::schemes::AUTHORED[index]).apply();
+                    self.settings_page.palette_rolled = Some(index);
+                    self.refresh_ui_palette();
+                }
             }
-            (PaletteGroup, Value::Index(k)) if k <= 4 => {
-                self.settings_page.palette_group = k;
-                self.settings_page.scroll = 0.0;
+            (PalettePrevious, Value::Press) => {
+                if let Some((profile, rolled)) = self.settings_page.palette_history.pop() {
+                    profile.apply();
+                    self.settings_page.palette_rolled = rolled;
+                    self.refresh_ui_palette();
+                }
+            }
+            (PaletteAll, Value::Bool(on)) => {
+                self.settings_page.palette_all = on;
                 self.settings_page.open = None;
                 self.settings_page.picker = None;
                 self.settings_page.detail = None;
@@ -768,6 +818,7 @@ impl App {
             }
             (PaletteLoad, Value::Index(k)) if k > 0 => {
                 if let Some(profile) = self.palette_library.select(k - 1) {
+                    self.remember_palette();
                     profile.apply();
                     self.refresh_ui_palette();
                 }
@@ -913,6 +964,15 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Keep the colours about to be replaced for the Previous button.
+    fn remember_palette(&mut self) {
+        let page = &mut self.settings_page;
+        if page.palette_history.len() >= 32 {
+            page.palette_history.remove(0);
+        }
+        page.palette_history.push((crate::palette::Profile::snapshot(), page.palette_rolled));
     }
 
     /// One live refresh path for presets, individual colours and saved profiles.

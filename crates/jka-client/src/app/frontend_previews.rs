@@ -300,10 +300,9 @@ impl App {
                 .map_err(|error| format!("SOLO PLAYER ASSET PATH ERROR: {error}"))?;
         assets.set_allow_asset_overrides(self.video.allow_asset_overrides);
         let shaders = self.prepared_frontend_shaders(&assets);
-        self.local_player_presenter = Some(
-            PlayerPresenter::new_with_shared_shaders(assets, self.video.pbr, shaders)
-                .map_err(|error| format!("SOLO PLAYER ASSET ERROR: {error}"))?,
-        );
+        let presenter = PlayerPresenter::new_with_shared_shaders(assets, self.video.pbr, shaders)
+            .map_err(|error| format!("SOLO PLAYER ASSET ERROR: {error}"))?;
+        self.local_player_presenter = Some(presenter);
         Ok(())
     }
 
@@ -614,8 +613,20 @@ impl App {
         } else {
             force_animation.or(profile_ready_name).unwrap_or(walk_animation)
         };
+        let paused_at = if studio_eval.is_none() {
+            self.profile_page.preview_paused_at
+        } else {
+            None
+        };
+        let preview_emote = if let Some((_, emote, _, _)) = studio_eval.as_ref() {
+            emote.clone()
+        } else if paused_at.is_none() {
+            crate::emotes::active_preview()
+        } else {
+            None
+        };
         let with_sabers = (studio_saber || matches!(force_power, Some(15) | Some(16) | Some(17)))
-            && (self.frontend_page == FrontendPage::RenderStudio || crate::emotes::active_preview().is_none());
+            && (studio_eval.is_some() || preview_emote.is_none());
 
         // The Ghoul2 evaluator already interpolates between authored GLA frames.
         // Feed it continuous millisecond time: rounding the preview clock to
@@ -624,7 +635,8 @@ impl App {
         let animation_elapsed = if force_power.is_some() {
             self.profile_force_preview_started.elapsed()
         } else {
-            self.profile_preview_started.elapsed()
+            paused_at.unwrap_or_else(Instant::now)
+                .saturating_duration_since(self.profile_preview_started)
         };
         // Preview the staged skin without mutating the live model cvar or
         // sending any userinfo until Profile actually closes.
@@ -641,7 +653,9 @@ impl App {
         } else {
             profile_preview_time_ms(animation_elapsed)
         };
-        let studio_emote = studio_eval.as_ref().and_then(|eval| eval.1.clone());
+        let emote_tag = preview_emote.as_ref().map(|preview| {
+            if studio_eval.is_some() { preview.emote.id.as_str() } else { "profile emote" }
+        });
         let studio_range = studio_eval.as_ref().and_then(|eval| eval.2);
         // Include all actor-lane animation clocks in the preview cache key.
         // Otherwise a secondary character can freeze while the lead stands idle.
@@ -661,7 +675,7 @@ impl App {
         let key = (
             format!(
                 "{}:{}:{}:{}:{}:{}:{}:{}:{}:{:?}:{}:{:.2}:{:.2}:{:.2}:{:.2}:{:?}",
-                format!("{animation_name}:{:?}:{:?}:{studio_range:?}", studio_emote.as_ref().map(|p| p.emote.id.as_str()).or_else(|| crate::emotes::active_preview().map(|_| "profile emote")), self.profile_body_highlight),
+                format!("{animation_name}:{emote_tag:?}:{:?}:{studio_range:?}", self.profile_body_highlight),
                 preview_model,
                 self.network.saber1,
                 self.network.saber2,
@@ -746,11 +760,19 @@ impl App {
                 presenter.set_early_frustum_cull(false);
                 presenter.set_lod_bias(self.video.ghoul2_lod_bias);
                 presenter.set_lod_scale(self.video.lod_scale);
-                presenter.set_ghoul2_anim_smooth(if self.frontend_page == FrontendPage::RenderStudio { 0.0 } else { self.video.ghoul2_anim_smooth });
+                presenter.set_ghoul2_anim_smooth(if studio_eval.is_some() || paused_at.is_some() {
+                    0.0
+                } else {
+                    self.video.ghoul2_anim_smooth
+                });
                 // Profile and Render Studio have their own presenter, but use
-                // the same jiggle enablement, sex filter and tuning as gameplay.
-                // Their animation clocks never advance the live player's state.
-                presenter.set_hair_physics_mode(self.video.hair_physics);
+                // gameplay's shape tuning. Let hair follow the frozen skeleton
+                // during inspection so orbiting can't pull at world-space springs.
+                presenter.set_hair_physics_mode(if paused_at.is_some() {
+                    0
+                } else {
+                    self.video.hair_physics
+                });
                 Self::apply_video_jiggle_config(&self.video, presenter);
                 // No stale requests from a prior Profile frame should leak into
                 // the current isolated saber preview.
@@ -768,11 +790,7 @@ impl App {
                     cosmetics,
                     self.profile_studio_head_look,
                     true,
-                    if self.frontend_page == FrontendPage::RenderStudio {
-                        studio_emote.clone()
-                    } else {
-                        crate::emotes::active_preview()
-                    },
+                    preview_emote,
                     studio_range,
                 )?;
                 let requests = presenter.drain_fx_requests();

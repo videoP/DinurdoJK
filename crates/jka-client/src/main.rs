@@ -55,6 +55,7 @@ mod cvar_compatibility;
 mod console;
 mod crash;
 mod dependency_dll;
+mod slang_runtime;
 mod download;
 mod updater;
 mod entity_graph;
@@ -449,6 +450,9 @@ fn main() -> std::process::ExitCode {
     ) {
         return startup_error::fatal(format!("Invalid filesystem startup setting: {error}"));
     }
+    // Applied above for this launch; replaying them as console sets would
+    // also save them to DinurdoJK-paths.ini.
+    options.startup_commands.retain(|command| !filesystem_paths::is_root_override(command));
     if !options.base_overridden {
         if let Some(root) = &fs_roots.basepath { options.base = root.join("base"); }
     }

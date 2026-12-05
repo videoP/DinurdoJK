@@ -24,6 +24,7 @@ mod mod_tab;
 mod movement;
 mod network;
 mod packages;
+pub(super) mod downloads;
 mod screenshot;
 mod streamer;
 mod studio;
@@ -60,7 +61,9 @@ use super::egui_menu::{
 use super::*;
 use crate::ui::color_picker::{self, Part};
 use crate::ui::kit::{EditResult, FieldEdit, FieldView, Tone};
+use crate::ui::kit::ScrollDrag;
 use crate::ui::settings_packages::PackagesHit;
+use crate::ui::settings_downloads::DownloadsHit;
 use crate::ui::menu_bar::{self as bar, MenuBarView};
 use crate::ui::settings_page::{self as page, ButtonView, Control, FooterView, Hit, Item, ItemKind, ItemValues,
     SettingsView};
@@ -92,6 +95,7 @@ pub(in crate::app) enum Id {
     Video(video::VideoId),
     Extensions(extensions::ExtensionsId),
     Packages(packages::PackagesId),
+    Downloads(downloads::DownloadsId),
     Studio(studio::StudioId),
     Screenshot(screenshot::ShotId),
     Join(join::JoinId),
@@ -579,6 +583,13 @@ pub(in crate::app) enum SetupExit {
     TopMenu(usize),
 }
 
+#[derive(Clone, Copy)]
+enum SettingsScroll {
+    Rows,
+    Packages(usize),
+    Downloads,
+}
+
 #[derive(Default)]
 pub(in crate::app) struct SettingsPageUi {
     active: bool,
@@ -586,6 +597,7 @@ pub(in crate::app) struct SettingsPageUi {
     hover: Option<Hit>,
     open: Option<usize>,
     drag: Option<usize>,
+    scroll_drag: Option<(SettingsScroll, ScrollDrag)>,
     scroll: f32,
     page_key: Option<(usize, Option<SetupSection>, Option<VideoSection>, Option<studio::StudioSection>, bool)>,
     search: String,
@@ -599,8 +611,14 @@ pub(in crate::app) struct SettingsPageUi {
     text: Option<TextEditing>,
     /// Whether a translation API key is stored (read lazily by the tick).
     translation_key_saved: bool,
-    /// Colour editor group filter (0 = all colours).
-    palette_group: usize,
+    /// The colour editor also lists every single shade.
+    palette_all: bool,
+    /// Random palette pool: any, dark or light.
+    palette_filter: usize,
+    /// Replaced palettes, newest last, with the scheme each had been rolled from.
+    palette_history: Vec<(crate::palette::Profile, Option<usize>)>,
+    /// Index of the last rolled scheme, for its credit line.
+    palette_rolled: Option<usize>,
     /// The item the detail column keeps describing.
     detail: Option<usize>,
     bar_hover: Option<bar::BarHit>,
@@ -645,7 +663,7 @@ impl App {
                 | SETUP_TAB_EXTENSIONS | SETUP_TAB_PK3)
                 || (self.setup_selected == SETUP_TAB_VIDEO && self.native_video_section()));
         (setup || self.studio_graphics_native() || self.native_screenshot_visible() || self.native_join_visible()
-            || self.native_vote_visible() || self.native_controls_visible())
+            || self.native_vote_visible() || self.native_controls_visible() || self.native_downloads_visible())
             && self.video_confirmation.is_none()
             && self.loading.is_none()
             && !self.video.skip_ui
@@ -656,7 +674,7 @@ impl App {
     /// (no Setup tabs, no Settings search).
     fn native_single_page(&self) -> bool {
         self.native_screenshot_visible() || self.native_join_visible() || self.native_vote_visible()
-            || self.native_controls_visible()
+            || self.native_controls_visible() || self.native_downloads_visible()
     }
 
     pub(in crate::app) fn settings_page_snapshot(&self) -> Option<SettingsView> {
@@ -685,7 +703,8 @@ impl App {
         let join = !studio && !screenshot && self.native_join_visible();
         let vote = !studio && self.native_vote_visible();
         let controls = !studio && self.native_controls_visible();
-        let single = screenshot || join || vote || controls;
+        let downloads = !studio && self.native_downloads_visible();
+        let single = screenshot || join || vote || controls || downloads;
         let tab = if studio { SETUP_TAB_VIDEO } else if single { usize::MAX } else { self.setup_selected };
         let sections = setup_sections(tab);
         let section = selected_setup_section(&self.egui_ctx, tab);
@@ -707,6 +726,8 @@ impl App {
             self.vote_rows(&mut rows)
         } else if controls {
             self.controls_rows(&mut rows)
+        } else if downloads {
+            self.downloads_rows(&mut rows)
         } else {
             match tab {
                 SETUP_TAB_GAME => self.game_rows(&mut rows, section),
@@ -813,6 +834,8 @@ impl App {
                 vec!["VOTE".to_owned()]
             } else if controls {
                 vec!["CONTROLS".to_owned()]
+            } else if downloads {
+                vec!["DOWNLOADS".to_owned()]
             } else if join {
                 Vec::new()
             } else {
@@ -853,13 +876,14 @@ impl App {
             top,
             bottom,
             header_sign: (self.front_end && !studio).then(|| if controls { "Controls" } else { "Settings" }.to_owned()),
-            footer: (!self.front_end || studio).then(|| if join || vote || controls { self.join_footer() }
+            footer: (!self.front_end || studio).then(|| if join || vote || controls || downloads { self.join_footer() }
                 else { self.settings_footer() }),
             preset_bar,
             dialog,
             pending_note: if video { "Takes effect when you press Apply Video Settings." }
                 else { "Staged: takes effect when you press Apply." }.to_owned(),
             packages: (tab == SETUP_TAB_PK3 && query.is_empty()).then(|| self.packages_view()),
+            downloads: downloads.then(|| self.downloads_view()),
         };
         Some((view, rows))
     }
@@ -1003,6 +1027,7 @@ impl App {
                 ui.picker = None;
                 ui.number = None;
                 ui.drag = None;
+                ui.scroll_drag = None;
                 ui.focus = false;
                 ui.hover = None;
                 ui.text = None;
@@ -1016,7 +1041,8 @@ impl App {
         let join = !studio && !screenshot && self.native_join_visible();
         let vote = !studio && self.native_vote_visible();
         let controls = !studio && self.native_controls_visible();
-        if screenshot || join || vote || controls {
+        let downloads = !studio && self.native_downloads_visible();
+        if screenshot || join || vote || controls || downloads {
             self.settings_page.focus = false;
             self.settings_page.search.clear();
         }
@@ -1032,6 +1058,10 @@ impl App {
             }
         } else if vote {
             if self.tick_vote_page() {
+                self.publish_ui();
+            }
+        } else if downloads {
+            if self.tick_downloads_page() {
                 self.publish_ui();
             }
         } else if !controls {
@@ -1060,6 +1090,8 @@ impl App {
             usize::MAX - 2
         } else if vote {
             usize::MAX - 3
+        } else if downloads {
+            usize::MAX - 4
         } else if controls {
             // Each rail entry is its own page (scroll and detail reset).
             usize::MAX - 8 - self.controls_section_index()
@@ -1098,11 +1130,12 @@ impl App {
             ui.picker = None;
             ui.number = None;
             ui.drag = None;
+            ui.scroll_drag = None;
             publish = true;
         }
         let dt = ui.last_tick.map_or(0.0, |at| now.duration_since(at).as_secs_f32()).min(0.1);
         ui.last_tick = Some(now);
-        let hold = ui.inside || ui.drag.is_some() || ui.open.is_some() || ui.focus || ui.number.is_some()
+        let hold = ui.inside || ui.drag.is_some() || ui.scroll_drag.is_some() || ui.open.is_some() || ui.focus || ui.number.is_some()
             || ui.exit_prompt.is_some()
             || ui.left_at.is_some_and(|at| now.duration_since(at) < LEAVE_GRACE);
         let before = ui.reveal;
@@ -1131,7 +1164,7 @@ impl App {
     pub(in crate::app) fn native_settings_event(&mut self, event: &WindowEvent) -> bool {
         let controls = self.native_controls_visible();
         if (self.overlay != OverlayMode::Video && !self.studio_graphics_native() && !self.native_screenshot_visible()
-            && !self.native_join_visible() && !self.native_vote_visible() && !controls)
+            && !self.native_join_visible() && !self.native_vote_visible() && !self.native_downloads_visible() && !controls)
             || !self.native_settings_visible()
         {
             return false;
@@ -1147,6 +1180,11 @@ impl App {
             WindowEvent::CursorMoved { position, .. } => {
                 let p = [position.x as f32, position.y as f32];
                 self.settings_page.pointer = p;
+                if let Some((target, drag)) = self.settings_page.scroll_drag {
+                    self.cursor_position = (position.x, position.y);
+                    self.settings_scroll_to(target, drag, p[1]);
+                    return true;
+                }
                 if let Some(i) = self.settings_page.drag {
                     self.settings_drag_to(i);
                 }
@@ -1154,6 +1192,10 @@ impl App {
                     self.settings_picker_drag();
                 }
                 self.settings_refresh_hover();
+                false
+            }
+            WindowEvent::Focused(false) | WindowEvent::Resized(_) => {
+                self.settings_page.scroll_drag = None;
                 false
             }
             WindowEvent::CursorLeft { .. } => {
@@ -1170,6 +1212,9 @@ impl App {
                 self.settings_click()
             }
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+                if self.settings_page.scroll_drag.take().is_some() {
+                    return true;
+                }
                 if let Some(pick) = self.settings_page.picker.filter(|pick| pick.part.is_some()) {
                     self.settings_page.picker = Some(PickerState { part: None, staged: false, ..pick });
                     if pick.staged && self.settings_page.open == Some(pick.item) {
@@ -1256,6 +1301,12 @@ impl App {
             Some(Hit::Packages(PackagesHit::EntryFilter | PackagesHit::EntryFilterClear)) => {
                 Some(Id::Packages(packages::PackagesId::EntriesFilter))
             }
+            Some(Hit::Downloads(DownloadsHit::Search | DownloadsHit::SearchClear)) => {
+                Some(Id::Downloads(downloads::DownloadsId::Search))
+            }
+            Some(Hit::Downloads(DownloadsHit::Repository)) => {
+                Some(Id::Downloads(downloads::DownloadsId::Repository))
+            }
             _ => None,
         };
         let blurred = self.settings_page.text.as_ref()
@@ -1280,6 +1331,27 @@ impl App {
             self.settings_page.picker = None;
             self.publish_ui();
             return true;
+        }
+        if open_before.is_none() && l.dialog.is_none() {
+            let p = self.settings_page.pointer;
+            let slop = 4.0 * l.scale;
+            let grabbed = if let (Some(layout), Some(packages)) = (&l.packages, &view.packages) {
+                (0..3).find_map(|k| {
+                    layout.scrollbar(packages, k, l.scale)?.grab(p, slop)
+                        .map(|drag| (SettingsScroll::Packages(k), drag))
+                })
+            } else if let (Some(layout), Some(downloads)) = (&l.downloads, &view.downloads) {
+                layout.scrollbar(downloads).and_then(|bar| bar.grab(p, slop))
+                    .map(|drag| (SettingsScroll::Downloads, drag))
+            } else {
+                page::scrollbar(&view, &l).and_then(|bar| bar.grab(p, slop))
+                    .map(|drag| (SettingsScroll::Rows, drag))
+            };
+            if let Some((target, drag)) = grabbed {
+                self.settings_page.scroll_drag = Some((target, drag));
+                self.settings_scroll_to(target, drag, p[1]);
+                return true;
+            }
         }
         let Some(hit) = hit else { return false };
         let studio = self.studio_graphics_native();
@@ -1378,6 +1450,7 @@ impl App {
             }
             Hit::Text(i) => self.settings_start_text(&rows, i, true),
             Hit::Packages(hit) => self.packages_hit(hit),
+            Hit::Downloads(hit) => self.downloads_hit(hit),
             Hit::Result(i) => self.settings_apply(rows.ids[i], Value::Press),
             Hit::Reset => {
                 if let Some(i) = view.focus {
@@ -1474,6 +1547,16 @@ impl App {
         self.publish_ui();
     }
 
+    fn settings_scroll_to(&mut self, target: SettingsScroll, drag: ScrollDrag, y: f32) {
+        match target {
+            SettingsScroll::Rows => self.settings_page.scroll = drag.offset(y),
+            SettingsScroll::Packages(k) => self.settings_page.pk3_first[k] = drag.first(y),
+            SettingsScroll::Downloads => self.downloads_page.first_row = drag.first(y),
+        }
+        self.settings_refresh_hover();
+        self.publish_ui();
+    }
+
     fn settings_wheel(&mut self, delta: &MouseScrollDelta) -> bool {
         let Some((view, _, l)) = self.settings_layout() else { return false };
         let p = self.settings_page.pointer;
@@ -1491,6 +1574,17 @@ impl App {
                 MouseScrollDelta::PixelDelta(d) => (d.y / 40.0) as f32,
             };
             self.packages_wheel(k, notches, pl.visible(k));
+            self.settings_refresh_hover();
+            return true;
+        }
+        if let (Some(dl), Some(Hit::Downloads(DownloadsHit::Grid | DownloadsHit::Tile(_) | DownloadsHit::Remove(_)))) =
+            (&l.downloads, page::hit(&l, &view, p))
+        {
+            let notches = match delta {
+                MouseScrollDelta::LineDelta(_, y) => *y,
+                MouseScrollDelta::PixelDelta(d) => (d.y / 40.0) as f32,
+            };
+            self.downloads_wheel(notches, dl.visible_rows());
             self.settings_refresh_hover();
             return true;
         }
@@ -1789,6 +1883,7 @@ impl App {
             Id::Video(id) => self.apply_video_text(id, &text),
             Id::Extensions(id) => self.apply_extensions_text(id, &text),
             Id::Packages(id) => self.apply_packages_text(id, &text),
+            Id::Downloads(id) => self.apply_downloads_text(id, &text),
             Id::Studio(id) => self.apply_studio_text(id, &text),
             Id::Screenshot(id) => self.apply_screenshot_text(id, &text),
             Id::Join(id) => self.apply_join_text(id, &text),
@@ -1849,6 +1944,7 @@ impl App {
             Id::Video(id) => self.apply_video_setting(id, value),
             Id::Extensions(id) => self.apply_extensions_setting(id, value),
             Id::Packages(id) => self.apply_packages_setting(id, value),
+            Id::Downloads(id) => self.apply_downloads_setting(id, value),
             Id::Studio(id) => self.apply_studio_setting(id, value),
             Id::Screenshot(id) => self.apply_screenshot_setting(id, value),
             Id::Join(id) => self.apply_join_setting(id, value),

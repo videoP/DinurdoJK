@@ -164,7 +164,7 @@ fn pbr_regression_lightgrid_and_rend2_baked_lighting_on_gpu() {
         let adapter = instance.request_adapter(&Default::default()).await.unwrap();
         println!("PBR regression GPU: {}", adapter.get_info().name);
         let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
-        for base in [include_str!("../src/bsp.wgsl"), include_str!("../src/bsp_lean.wgsl")] {
+        for base in [include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl")), include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl"))] {
             let start = base.find("fn pbr_lightgrid_uvw(").unwrap();
             let end = base.find("fn sample_vertex_static_lightgrid(").unwrap();
             let lighting_start = base.find("fn rend2_baked_color(").unwrap();

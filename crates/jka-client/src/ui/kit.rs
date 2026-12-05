@@ -11,6 +11,75 @@ use super::{
     UiSnapshot, UiVertex,
 };
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Scrollbar {
+    pub track: Bounds,
+    pub thumb: Bounds,
+    max_offset: f32,
+}
+
+impl Scrollbar {
+    pub fn new(track: Bounds, thumb_height: f32, offset: f32, max_offset: f32) -> Option<Self> {
+        if max_offset <= 0.0 || track[3] <= 0.0 {
+            return None;
+        }
+        let height = thumb_height.min(track[3]);
+        let y = track[1] + (track[3] - height) * (offset / max_offset).clamp(0.0, 1.0);
+        Some(Self { track, thumb: [track[0], y, track[2], height], max_offset })
+    }
+
+    pub fn rows(track: Bounds, min_thumb: f32, first: usize, total: usize, visible: usize) -> Option<Self> {
+        let height = (track[3] * visible as f32 / total.max(1) as f32).max(min_thumb);
+        Self::new(track, height, first as f32, total.saturating_sub(visible) as f32)
+    }
+
+    pub fn list(list: Bounds, scale: f32, first: usize, total: usize, visible: usize) -> Option<Self> {
+        let track = [list[0] + list[2] - 5.0 * scale, list[1], 3.0 * scale, list[3]];
+        Self::rows(track, 20.0 * scale, first, total, visible)
+    }
+
+    /// Enlarge the horizontal hit area without changing the painted gutter.
+    pub fn grab(self, pointer: [f32; 2], slop: f32) -> Option<ScrollDrag> {
+        let [x, y, w, h] = self.track;
+        let travel = h - self.thumb[3];
+        if travel <= 0.0 || !contains([x - slop, y, w + 2.0 * slop, h], pointer) {
+            return None;
+        }
+        Some(self.drag(pointer[1]))
+    }
+
+    pub fn drag(self, y: f32) -> ScrollDrag {
+        let within_thumb = y - self.thumb[1];
+        let grab = if (0.0..=self.thumb[3]).contains(&within_thumb) {
+            within_thumb
+        } else {
+            self.thumb[3] * 0.5
+        };
+        ScrollDrag { origin: self.track[1] + grab, travel: self.track[3] - self.thumb[3], max_offset: self.max_offset }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ScrollDrag {
+    origin: f32,
+    travel: f32,
+    max_offset: f32,
+}
+
+impl ScrollDrag {
+    pub fn fraction(self, y: f32) -> f32 {
+        ((y - self.origin) / self.travel.max(f32::EPSILON)).clamp(0.0, 1.0)
+    }
+
+    pub fn offset(self, y: f32) -> f32 {
+        self.fraction(y) * self.max_offset
+    }
+
+    pub fn first(self, y: f32) -> usize {
+        self.offset(y).round() as usize
+    }
+}
+
 pub(crate) type Rgba = [f32; 4];
 
 pub(crate) fn alpha(color: Rgba, a: f32) -> Rgba {
@@ -594,20 +663,23 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// A model portrait from the shared avatar atlas, when it holds `key`.
+    pub fn portrait(&mut self, b: Bounds, key: &str) -> bool {
+        let Some((uv0, uv1)) = self.ui.avatar_atlas.as_ref().and_then(|atlas| atlas.uv(key)) else { return false };
+        textured_rect_with_source(self.out, b[0], b[1], b[2], b[3], uv0, uv1, [1.0; 4],
+            super::glyphs::AVATAR_SOURCE, self.w, self.h);
+        true
+    }
+
     /// Thin scroll indicator inside the right gutter of `b`.
     pub fn scrollbar(&mut self, b: Bounds, first: usize, total: usize, visible: usize) {
-        if total <= visible || total == 0 {
-            return;
-        }
+        let Some(bar) = Scrollbar::list(b, self.scale, first, total, visible) else { return };
         let c = self.c;
         let s = self.scale;
-        let track = [b[0] + b[2] - 5.0 * s, b[1], 3.0 * s, b[3]];
-        self.fill(track, alpha(c.faint, 0.20));
-        let h = (b[3] * visible as f32 / total as f32).max(20.0 * s).min(b[3]);
-        let max_first = total - visible;
-        let y = b[1] + (b[3] - h) * (first.min(max_first) as f32 / max_first.max(1) as f32);
-        let hot = self.hovered([track[0] - 6.0 * s, b[1], track[2] + 10.0 * s, b[3]]);
-        self.fill([track[0], y, track[2], h], alpha(c.cyan, if hot { 0.95 } else { 0.60 }));
+        let [x, y, w, h] = bar.track;
+        self.fill(bar.track, alpha(c.faint, 0.20));
+        let hot = self.hovered([x - 6.0 * s, y, w + 10.0 * s, h]);
+        self.fill(bar.thumb, alpha(c.cyan, if hot { 0.95 } else { 0.60 }));
     }
 
     /// One flat triangle in physical pixels.

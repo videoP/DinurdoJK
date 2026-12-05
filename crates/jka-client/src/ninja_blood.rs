@@ -1,8 +1,11 @@
 //! Opt-in fluid blood for stock saber impacts and on-demand testing.
 #[path = "ninja_blood_walk.rs"]
 mod walk;
+#[path = "ninja_blood_liquid.rs"]
+mod liquid;
 pub(crate) use walk::Droplet;
 use walk::Walker;
+use liquid::{LiquidBlood, LiquidContact, LiquidPlacement};
 use jka_movement::{TraceQuery, TraceResult, TraceWorld, ENTITY_WORLD};
 use crate::ninja_fire_debug::CM_PER_MAP_UNIT;
 use bytemuck::{Pod, Zeroable};
@@ -17,6 +20,7 @@ use std::sync::{
 // Recycle oldest fading slots rather than rejecting new hits when full.
 const MAX_POOLS: usize = 32;
 const MAX_FADING_POOLS: usize = 8;
+const MAX_LIQUID_POOLS: usize = 8;
 const FADE_MS: i32 = 5000;
 // An emitter injects airborne droplets, never a half-second ground blob.
 pub(crate) const EMIT_INTERVAL_MS: i32 = 33;
@@ -165,6 +169,8 @@ pub(crate) struct BloodPool {
     pub stamps: Arc<Vec<BloodStamp>>,
     /// Append-only, like `trail`; the renderer acknowledges the consumed prefix.
     pub smears: SmearLog,
+    pub(crate) liquid: Option<LiquidBlood>,
+    pub(crate) cloud_top: Option<f32>,
     extent: Vec2,
 }
 
@@ -174,11 +180,12 @@ impl BloodPool {
         surfaces: &jka_assets::bsp::MarkSurfaces,
         impact_direction: Option<[f32; 3]>,
     ) -> Option<Self> {
-        Self::project_surface(floor.end, floor.normal, surfaces, impact_direction)
+        Self::project_surface(floor.end, floor.normal, surfaces, impact_direction, None)
     }
 
     fn project_surface(point: [f32; 3], surface_normal: [f32; 3],
-        surfaces: &jka_assets::bsp::MarkSurfaces, impact_direction: Option<[f32; 3]>) -> Option<Self> {
+        surfaces: &jka_assets::bsp::MarkSurfaces, impact_direction: Option<[f32; 3]>,
+        liquid: Option<LiquidBlood>) -> Option<Self> {
         let center = Vec3::from_array(point);
         let normal = Vec3::from_array(surface_normal).try_normalize()?;
         if !normal.is_finite() || !center.is_finite() {
@@ -200,7 +207,11 @@ impl BloodPool {
         ]
         .map(|p| p.to_array());
         let mut projected = jka_assets::bsp::MarkBuffer::default();
-        surfaces.project_blood(&corners, (-normal * 20.0).to_array(), &mut projected);
+        if let Some(liquid) = liquid.filter(|liquid| !liquid.is_cloud()) {
+            surfaces.project_liquid_blood(&corners, normal.to_array(), liquid.contents, &mut projected);
+        } else if liquid.is_none() {
+            surfaces.project_blood(&corners, (-normal * 20.0).to_array(), &mut projected);
+        }
         let mut vertices = Vec::new();
         for (fragment, surface_normal) in projected.iter() {
             let surface_normal = Vec3::from_array(surface_normal);
@@ -233,7 +244,18 @@ impl BloodPool {
                 }));
             }
         }
-        if vertices.is_empty() {
+        if vertices.is_empty() && liquid.is_some_and(|liquid| liquid.placement == LiquidPlacement::BrushSurface) {
+            // A brush may have no render triangle tagged as liquid.
+            let center = center + normal * 0.15;
+            let (u, v) = (u * 0.48, v * 0.48);
+            let corners = [center - u - v, center + u - v, center + u + v, center - u + v];
+            let uvs = [[0.26, 0.26], [0.74, 0.26], [0.74, 0.74], [0.26, 0.74]];
+            vertices.extend([0, 1, 2, 0, 2, 3].map(|i| BloodVertex {
+                position: crate::scene::render_position(corners[i].to_array()),
+                uv: uvs[i],
+            }));
+        }
+        if vertices.is_empty() && !liquid.is_some_and(LiquidBlood::is_cloud) {
             return None;
         }
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -266,11 +288,17 @@ impl BloodPool {
             kind: SplatKind::Ordinary,
             stamps: Arc::new(Vec::new()),
             smears: SmearLog::default(),
+            liquid,
+            cloud_top: None,
             extent,
         })
     }
 
     pub fn opacity(&self, time_ms: i32) -> f32 {
+        if let Some(liquid) = self.liquid {
+            let progress = time_ms.saturating_sub(self.last_ink_ms).max(0) as f32 / liquid.lifetime_ms();
+            return (1.0 - progress).max(0.0).powi(2);
+        }
         self.fade_started_ms.map_or(1.0, |start| {
             1.0 - time_ms.saturating_sub(start).clamp(0, FADE_MS) as f32 / FADE_MS as f32
         })
@@ -291,7 +319,7 @@ impl BloodPool {
     // sites, rather than treating an entire 5m Ninja field as covered in blood.
     // The physical density still belongs exclusively to the GPU Ninja field.
     fn wet_contact(&self, foot: Vec3, surface_normal: Vec3) -> bool {
-        if self.fade_started_ms.is_some() || self.normal.dot(surface_normal) < 0.97
+        if self.liquid.is_some() || self.fade_started_ms.is_some() || self.normal.dot(surface_normal) < 0.97
             || (foot - Vec3::from_array(self.origin)).dot(self.normal).abs() > 2.5
         { return false; }
         let uv = self.uv(foot);
@@ -432,6 +460,11 @@ impl BloodEvents {
             .pools
             .get_or_insert_with(|| Arc::new(Vec::with_capacity(MAX_POOLS + MAX_FADING_POOLS)));
         let pools = Arc::make_mut(pools);
+        if pool.liquid.is_some() && pools.iter().filter(|pool| pool.liquid.is_some()).count() >= MAX_LIQUID_POOLS {
+            if let Some(oldest) = pools.iter().position(|pool| pool.liquid.is_some()) {
+                pools.remove(oldest);
+            }
+        }
         // Keep a fixed GPU slot budget. If the fading reserve is full,
         // retire its oldest member so new blood can still land. The renderer
         // reuses that slot on the next scene handoff.
@@ -439,16 +472,16 @@ impl BloodEvents {
             let oldest_fading = pools.iter().enumerate()
                 .filter_map(|(i, p)| p.fade_started_ms.map(|t| (i, t)))
                 .min_by_key(|&(_, t)| t).map(|(i, _)| i);
-            if let Some(i) = oldest_fading {
+            if let Some(i) = pools.iter().position(|pool| pool.liquid.is_some()).or(oldest_fading) {
                 pools.remove(i);
             } else {
                 // Defensive fallback for a fully live set (also bounded).
                 pools.remove(0);
             }
         }
-        let live_count = pools.iter().filter(|p| p.fade_started_ms.is_none()).count();
-        if live_count >= MAX_POOLS {
-            if let Some(oldest) = pools.iter_mut().find(|p| p.fade_started_ms.is_none()) {
+        let live_count = pools.iter().filter(|p| p.liquid.is_none() && p.fade_started_ms.is_none()).count();
+        if pool.liquid.is_none() && live_count >= MAX_POOLS {
+            if let Some(oldest) = pools.iter_mut().find(|p| p.liquid.is_none() && p.fade_started_ms.is_none()) {
                 oldest.fade_started_ms = Some(time_ms);
                 oldest.motion = None;
             }
@@ -661,6 +694,14 @@ impl BloodEvents {
                 drop.remaining -= STEP;
                 let trace = world.trace(TraceQuery { start: old.to_array(), end: drop.pos.to_array(),
                     mins: [0.0; 3], maxs: [0.0; 3], pass_entity: -1, mask: CONTENTS_SOLID });
+                if let Some(contact) = liquid::first_contact(world, surfaces, old, drop.pos, trace) {
+                    let drop = self.drops.swap_remove(i);
+                    if let Some(id) = drop.spurt {
+                        self.spurts.finish(id, None, time_ms);
+                    }
+                    self.liquid_impact(contact, drop.velocity, drop.size_cm, time_ms, world, surfaces);
+                    continue;
+                }
                 if trace.fraction < 1.0 || trace.start_solid != 0 || drop.remaining <= 0.0 {
                     let drop = self.drops.swap_remove(i);
                     let deposited = legal_hit(trace)
@@ -710,7 +751,7 @@ impl BloodEvents {
         // A cluster of particles on the same plane shares its density field.
         // A new plane or a hit outside the usable footprint gets a new slot.
         let found = self.pools.as_ref().and_then(|pools| pools.iter().rposition(|pool|
-            pool.fade_started_ms.is_none() && pool.stamps.len() < MAX_STAMPS && pool.contains(p, normal)));
+            pool.liquid.is_none() && pool.fade_started_ms.is_none() && pool.stamps.len() < MAX_STAMPS && pool.contains(p, normal)));
         if let Some(index) = found {
             let pool = &mut Arc::make_mut(self.pools.as_mut().unwrap())[index];
             let seed = jka_ninja::BloodSeed { point_size_cm: size_cm,
@@ -733,6 +774,48 @@ impl BloodEvents {
             }
         }
         true
+    }
+
+    pub(crate) fn impact_segment(&mut self, world: &mut impl TraceWorld, surfaces: &jka_assets::bsp::MarkSurfaces,
+        start: [f32; 3], end: [f32; 3], trace: TraceResult, velocity: Vec3, size_cm: f32, time_ms: i32) -> bool {
+        self.begin_frame(time_ms);
+        if self.control & ENABLED_BIT == 0 { return false; }
+        if let Some(contact) = liquid::first_contact(world, surfaces, Vec3::from_array(start), Vec3::from_array(end), trace) {
+            self.liquid_impact(contact, velocity, size_cm, time_ms, world, surfaces);
+            return true;
+        }
+        self.impact(trace, velocity, size_cm, true, SplatKind::Ordinary, surfaces, time_ms)
+    }
+
+    fn liquid_impact(&mut self, contact: LiquidContact, velocity: Vec3, size_cm: f32,
+        time_ms: i32, world: &mut impl TraceWorld, surfaces: &jka_assets::bsp::MarkSurfaces) {
+        let Some(liquid) = LiquidBlood::new(contact.contents, contact.placement) else { return; };
+        let point = Vec3::from_array(contact.point);
+        let normal = Vec3::from_array(contact.normal);
+        let size_cm = size_cm.clamp(6.0, 48.0);
+        if let Some(pools) = self.pools.as_mut() {
+            if let Some(index) = pools.iter().rposition(|pool| pool.liquid == Some(liquid)
+                && time_ms.saturating_sub(pool.birth_ms) < 180 && pool.stamps.len() < 12
+                && Vec3::from_array(pool.origin).distance_squared(point) < 25.0 && pool.contains(point, normal))
+            {
+                let pool = &mut Arc::make_mut(pools)[index];
+                let seed = jka_ninja::BloodSeed {
+                    point_size_cm: size_cm, variation: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+                    direction_uv: [0.0; 2], high_quality: false,
+                };
+                let stamp = BloodStamp { uv: pool.uv(point).to_array(), seed, stretch: 1.0, kind: SplatKind::Ordinary };
+                Arc::make_mut(&mut pool.stamps).push(stamp);
+                pool.last_ink_ms = time_ms;
+                return;
+            }
+        }
+        let Some(mut pool) = BloodPool::project_surface(contact.point, contact.normal, surfaces,
+            Some(velocity.to_array()), Some(liquid)) else { return; };
+        pool.seed.point_size_cm = size_cm;
+        if liquid.is_cloud() {
+            pool.cloud_top = liquid::cloud_top(world, point, liquid.contents);
+        }
+        self.record(pool, time_ms);
     }
 
     /// Grounded Rapier/legacy motion uses *two original Ninja inputs*:
@@ -786,13 +869,13 @@ impl BloodEvents {
     /// than stacking a second overlapping GPU field on the same floor.
     fn add_smear(&mut self, a: Vec3, b: Vec3, n: Vec3, width_cm: f32, strength: f32,
         surfaces: &jka_assets::bsp::MarkSurfaces, time: i32) -> bool {
-        let covering = |p: &BloodPool| p.fade_started_ms.is_none() && p.contains(a, n) && p.contains(b, n);
+        let covering = |p: &BloodPool| p.liquid.is_none() && p.fade_started_ms.is_none() && p.contains(a, n) && p.contains(b, n);
         let found = self.pools.as_ref().and_then(|pools| pools.iter().rposition(covering));
         let index = match found {
             Some(i) if self.pools.as_ref().unwrap()[i].smears.len() >= MAX_SMEAR_SEGMENTS => return false,
             Some(i) => i,
             None => {
-                let Some(mut pool) = BloodPool::project_surface(((a + b) * 0.5).to_array(), n.to_array(), surfaces, None)
+                let Some(mut pool) = BloodPool::project_surface(((a + b) * 0.5).to_array(), n.to_array(), surfaces, None, None)
                 else { return false; };
                 pool.seeded_impact = false;
                 if !self.record(pool, time) { return false; }
@@ -809,9 +892,9 @@ impl BloodEvents {
     fn add_trail(&mut self, a: Vec3, b: Vec3, n: Vec3, surfaces: &jka_assets::bsp::MarkSurfaces, time: i32) {
         if a.distance_squared(b) < 1.0e-8 { return; }
         let found = self.pools.as_ref().and_then(|pools| pools.iter().rposition(|p|
-            p.fade_started_ms.is_none() && p.trail.len() < MAX_TRAIL_SEGMENTS && p.contains(a, n) && p.contains(b, n)));
+            p.liquid.is_none() && p.fade_started_ms.is_none() && p.trail.len() < MAX_TRAIL_SEGMENTS && p.contains(a, n) && p.contains(b, n)));
         let index = if let Some(i) = found { i } else {
-            let Some(mut pool) = BloodPool::project_surface(((a+b)*0.5).to_array(), n.to_array(), surfaces, None) else { return; };
+            let Some(mut pool) = BloodPool::project_surface(((a+b)*0.5).to_array(), n.to_array(), surfaces, None, None) else { return; };
             pool.seeded_impact = false;
             if !self.record(pool, time) { return; }
             self.pools.as_ref().unwrap().len()-1
@@ -860,6 +943,9 @@ impl BloodEvents {
 // not simply some floor far underneath. Use the same JKA trace world and
 // markability restrictions as ordinary Ninja blood impacts.
 fn gib_floor_contact(point: Vec3, world: &mut impl TraceWorld) -> Option<TraceResult> {
+    if world.point_contents(point.to_array(), jka_movement::ENTITY_NONE) as u32
+        & jka_assets::bsp::LIQUID_CONTENTS != 0
+    { return None; }
     let trace = world.trace(TraceQuery {
         // Begin far enough above a slightly penetrated sleeping capsule.
         start: (point + Vec3::Z * 6.0).to_array(),
@@ -899,6 +985,8 @@ mod blood_contact_tests {
             motion: None, fade_started_ms: None, seeded_impact: true, birth_ms: 0,
             last_ink_ms: 0, trail: Arc::new(Vec::new()), stretch: 1.0,
             kind: SplatKind::Ordinary, stamps: Arc::new(Vec::new()), smears: SmearLog::default(),
+            liquid: None,
+            cloud_top: None,
             extent: Vec2::splat(500.0 / CM_PER_MAP_UNIT),
         }
     }

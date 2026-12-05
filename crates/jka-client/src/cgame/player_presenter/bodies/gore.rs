@@ -31,7 +31,7 @@ pub(in crate::cgame::player_presenter) struct SaberGoreBlade {
 
 impl PlayerPresenter {
     pub(in crate::cgame::player_presenter) fn note_saber_gore_hit(
-        &mut self, event: &PresentationEvent, now: i32,
+        &mut self, event: &PresentationEvent, now: i32, mechanical_vehicle: bool,
     ) {
         if !self.gore_marks_enabled() || self.assets.jk2_version().is_some() {
             return;
@@ -48,9 +48,13 @@ impl PlayerPresenter {
         if attacker == target {
             return;
         }
+        if mechanical_vehicle && self.skin_gore_enabled {
+            self.saber_gore_hits.remove(&attacker);
+            return;
+        }
         devprintln!(2, "SABER GORE: hit attacker={attacker} target={target} parm={}", event.parm);
         let time = now.max(event.server_time);
-        let flesh_hit_time = (event.parm != 0).then_some(event.server_time);
+        let flesh_hit_time = (event.parm != 0 && !mechanical_vehicle).then_some(event.server_time);
         let hit = self.saber_gore_hits.entry(attacker).or_insert(SaberGoreHit {
             target,
             time,

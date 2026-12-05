@@ -120,7 +120,7 @@ impl WindVisualSystem {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("JKA atmospheric wind visual shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../wind_visuals.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/wind_visuals.wgsl")).into()),
         });
         Self {
             uniform_buffer,
@@ -360,7 +360,7 @@ mod tests {
     #[test]
     fn wind_visual_uniform_matches_wgsl() {
         let (size, members) =
-            wgsl_struct_layout(include_str!("../wind_visuals.wgsl"), "WindVisualUniform");
+            wgsl_struct_layout(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/wind_visuals.wgsl")), "WindVisualUniform");
         assert_eq!(size as usize, size_of::<WindVisualUniform>());
         for (name, rust_offset) in [
             ("wind_time", offset_of!(WindVisualUniform, wind_time)),

@@ -250,7 +250,7 @@ impl App {
         }
         let grid = [a[0], y, a[2] + 14.0 * s, grid_h];
         b.list(grid, ListId::Emotes);
-        b.add(Widget::Scroll { b: grid, first, total: total_rows, visible: visible_rows });
+        b.scrollbar(ListId::Emotes, grid, first, total_rows, visible_rows);
     }
 
     fn profile_category_editor(&mut self, b: &mut Build, f: &Frame, mut y: f32, bottom: f32) {
@@ -275,7 +275,7 @@ impl App {
         }
         let list = [a[0], y, a[2] + 14.0 * s, visible as f32 * row];
         b.list(list, ListId::Categories);
-        b.add(Widget::Scroll { b: list, first, total: count, visible });
+        b.scrollbar(ListId::Categories, list, first, count, visible);
         let by = y + visible.min(count) as f32 * row + 8.0 * s;
         b.button([a[0], by, 180.0 * s, 32.0 * s], "+ Add category", false, count < 32, Action::CategoryAdd);
     }

@@ -83,7 +83,7 @@ pub(in crate::renderer) struct WorldShaderVariantKey {
 // MaterialUniform header.z bits that are never read by the world WGSL (CPU,
 // depth-prepass or RT only). Fixing them would only split pipelines.
 const MATERIAL_FLAGS_UNREAD: u32 = MATERIAL_FLAG_PLANAR_ENVIRONMENT | MATERIAL_FLAG_SSR | MATERIAL_FLAG_GLOBAL_FOG | MATERIAL_FLAG_WATER_PRIMARY;
-const MATERIAL_FLAGS_PBR: u32 = MATERIAL_FLAG_NORMAL_MAP | MATERIAL_FLAG_ROUGHNESS_MAP | MATERIAL_FLAG_HEIGHT_MAP | MATERIAL_FLAG_METALLIC_MAP | MATERIAL_FLAG_SPECULAR_MAP | MATERIAL_FLAG_EMISSIVE_MAP | MATERIAL_FLAG_PACKED_RMO | MATERIAL_FLAG_HEIGHT_FROM_ALPHA | MATERIAL_FLAG_REFLECTION_PROBE | MATERIAL_FLAG_RMO_SPECULAR_ALPHA;
+pub(super) const MATERIAL_FLAGS_PBR: u32 = MATERIAL_FLAG_NORMAL_MAP | MATERIAL_FLAG_ROUGHNESS_MAP | MATERIAL_FLAG_HEIGHT_MAP | MATERIAL_FLAG_METALLIC_MAP | MATERIAL_FLAG_SPECULAR_MAP | MATERIAL_FLAG_EMISSIVE_MAP | MATERIAL_FLAG_PACKED_RMO | MATERIAL_FLAG_HEIGHT_FROM_ALPHA | MATERIAL_FLAG_REFLECTION_PROBE | MATERIAL_FLAG_RMO_SPECULAR_ALPHA;
 const MATERIAL_FLAGS_PLANAR: u32 = MATERIAL_FLAG_PLANAR_REFLECTION | MATERIAL_FLAG_PLANAR_DEBUG | MATERIAL_FLAG_BLENDED_ENVIRONMENT;
 const MATERIAL_FLAGS_VERTEX_COLOR: u32 = MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_RGB_ONE_MINUS_VERTEX | MATERIAL_FLAG_ALPHA_VERTEX | MATERIAL_FLAG_ALPHA_ONE_MINUS_VERTEX;
 const MATERIAL_FLAGS_WAVES: u32 = MATERIAL_FLAG_RGB_WAVE | MATERIAL_FLAG_ALPHA_WAVE;
@@ -113,6 +113,10 @@ pub(in crate::renderer) struct MaterialFragmentKey {
     /// Structural vertex operations; numeric parameters remain uniforms.
     pub(in crate::renderer) vertex_recipe: VertexRecipe,
     pub(in crate::renderer) program: StageProgram,
+    /// Effective (not removed) feature bits for a specialized base-pass program.
+    /// None is the unclassified/default key. This is part of the PSO identity,
+    /// not a WGSL material override or a runtime uniform.
+    pub(in crate::renderer) specialized_features: Option<u8>,
 }
 
 impl MaterialFragmentKey {
@@ -131,8 +135,12 @@ impl MaterialFragmentKey {
             } else {
                 1
             },
-            vertex_recipe: VertexRecipe::default(),
+            vertex_recipe: VertexRecipe {
+                surface_material: ((header[3] & MATERIAL_SURFACE_KIND_MASK) >> MATERIAL_SURFACE_KIND_SHIFT) as u8,
+                ..VertexRecipe::default()
+            },
             program: StageProgram::Specialized,
+            specialized_features: None,
         }
     }
 
@@ -157,12 +165,20 @@ impl MaterialFragmentKey {
         let (keep, keep_w, fix_tc_gen) = Self::relevant_bits(variant, alpha_test);
         self.vertex_recipe = VertexRecipe::default();
         self.program = StageProgram::Specialized;
+        self.specialized_features = None;
         self.flags &= keep;
         self.flags_mask &= keep;
         self.flags_w &= keep_w;
         self.flags_w_mask &= keep_w;
         if !fix_tc_gen {
             self.tc_gen = MATERIAL_TC_GEN_DYNAMIC;
+        } else if !variant.ray_traced_shadows
+            && self.tc_gen != MATERIAL_TC_GEN_DYNAMIC
+            && self.tc_gen != 3
+        {
+            // Authored environment compositing only gates promotion of tcGen
+            // Environment. Leave the bit specialized, with a canonical value.
+            self.flags_w &= !MATERIAL_FLAG_AUTHORED_ENVIRONMENT;
         }
         if !alpha_test {
             self.alpha_func = 0;
@@ -236,6 +252,36 @@ impl MaterialFragmentKey {
         }
         keep_w |= MATERIAL_FLAG_VANILLA_WATER_WAKE;
         (keep, keep_w, fix_tc_gen)
+    }
+
+    /// The ordinary raster world vertex entries use these bits for the baked
+    /// lightgrid, foliage wind, baked additive color, and snow deformation.
+    /// Keep tcGen and the specialization policy for every bit they read.
+    pub(in crate::renderer) fn for_ordinary_vertex(mut self) -> Self {
+        let lightgrid = MATERIAL_FLAG_NORMAL_MAP
+            | MATERIAL_FLAG_ROUGHNESS_MAP
+            | MATERIAL_FLAG_METALLIC_MAP
+            | MATERIAL_FLAG_SPECULAR_MAP
+            | MATERIAL_FLAG_IMPLICIT_LIGHTMAP
+            | MATERIAL_FLAG_VERTEX_LIT;
+        let geometry = MATERIAL_FLAG_FOLIAGE_WIND | MATERIAL_FLAG_BAKED_ADDITIVE
+            | MATERIAL_SURFACE_KIND_MASK;
+        self.flags_mask &= lightgrid;
+        self.flags &= self.flags_mask;
+        self.flags_w_mask &= geometry;
+        self.flags_w &= self.flags_w_mask;
+        self.alpha_func = 0;
+        self
+    }
+
+    /// Texture and vector tcGen differ in the vertex UV calculation. The
+    /// ordinary raster fragment entries consume the interpolated UV and only
+    /// distinguish lightmap and environment tcGen in their material checks.
+    pub(in crate::renderer) fn for_ordinary_fragment(mut self) -> Self {
+        if self.tc_gen == 2 {
+            self.tc_gen = 0;
+        }
+        self
     }
 
     pub(in crate::renderer) fn compilation_constants(self) -> [(&'static str, f64); 6] {
@@ -454,6 +500,7 @@ impl WorldShaderVariantKey {
             2 => enabled.push("spv-native"),
             3 => enabled.push("spv-native-opt"),
             4 => enabled.push("spv-opt"),
+            5 => enabled.push("slang-preferred"),
             _ => {}
         }
         if self.jk2_legacy_color {

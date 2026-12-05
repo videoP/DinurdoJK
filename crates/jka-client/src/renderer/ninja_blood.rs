@@ -23,6 +23,9 @@ struct BloodGpu {
     target: Target,
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
+    pipeline_layout: wgpu::PipelineLayout,
+    shader: wgpu::ShaderModule,
+    cloud_pipeline: Option<wgpu::RenderPipeline>,
     sampler: wgpu::Sampler,
     images: [GpuImage; BLOOD_SIM_IMAGES],
     atlas: Option<ink::InkMasks>,
@@ -38,7 +41,8 @@ struct BloodDraw {
     field: BloodField,
     uniform: wgpu::Buffer,
     group: Option<wgpu::BindGroup>,
-    mesh: (wgpu::Buffer, u32),
+    /// Clouds generate their proxy box in the vertex shader.
+    mesh: Option<(wgpu::Buffer, u32)>,
     last_ms: Option<i32>,
     motion_ms: Option<i32>,
     coast_ticks: u16,
@@ -62,6 +66,9 @@ struct BloodUniform {
     directed: [f32; 4],
     direction: [f32; 4],
     pigment: [f32; 4],
+    liquid: [f32; 4],
+    cloud_centre: [f32; 4],
+    cloud_shape: [f32; 4],
 }
 impl NinjaBloodState {
     fn set_scene(&mut self, scene: Option<BloodScene>) {
@@ -82,25 +89,41 @@ impl NinjaBloodState {
             && self.control == crate::ninja_blood::token()
             && self.scene.as_ref().is_some_and(|s| !s.pools.is_empty())
     }
-    pub(in crate::renderer) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) -> bool {
+    pub(in crate::renderer) fn has_clouds(&self) -> bool {
+        self.wants_frame() && self.gpu.as_ref().is_some_and(|gpu| {
+            gpu.cloud_pipeline.is_some() && gpu.slots.iter().any(|slot| slot.id.is_some() && slot.mesh.is_none())
+        })
+    }
+
+    pub(in crate::renderer) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, clouds: bool) -> bool {
         if !self.wants_frame() {
             return false;
         }
         let Some(gpu) = self.gpu.as_ref() else {
             return false;
         };
+        let pipeline = if clouds {
+            let Some(pipeline) = gpu.cloud_pipeline.as_ref() else { return false; };
+            pipeline
+        } else {
+            &gpu.pipeline
+        };
         let mut drawn = false;
-        for slot in gpu.slots.iter().filter(|s| s.id.is_some()) {
+        for slot in gpu.slots.iter().filter(|s| s.id.is_some() && s.mesh.is_none() == clouds) {
             let Some(group) = slot.group.as_ref() else {
                 continue;
             };
             if !drawn {
-                pass.set_pipeline(&gpu.pipeline);
+                pass.set_pipeline(pipeline);
                 drawn = true;
             }
             pass.set_bind_group(0, group, &[]);
-            pass.set_vertex_buffer(0, slot.mesh.0.slice(..));
-            pass.draw(0..slot.mesh.1, 0..1);
+            if let Some((buffer, count)) = &slot.mesh {
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw(0..*count, 0..1);
+            } else {
+                pass.draw(0..36, 0..1);
+            }
         }
         drawn
     }
@@ -144,6 +167,13 @@ impl Renderer {
                 .gpu
                 .as_mut()
                 .expect("blood GPU initialized");
+            if gpu.cloud_pipeline.is_none() && scene.pools.iter().any(|pool| pool.vertices.is_empty()) {
+                let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+                let pipeline = blood_pipeline(&self.device, &gpu.pipeline_layout, &gpu.shader, target, true);
+                resolve_scopes(memory, validation)?;
+                gpu.cloud_pipeline = Some(pipeline);
+            }
             let light_grid = self
                 .world
                 .as_ref()
@@ -196,7 +226,7 @@ impl Renderer {
                     .filter(|(time, _)| previous.is_some() && slot.motion_ms != Some(*time));
                 let new_trails = pool.trail.len() > slot.trail_count;
                 let new_seed = !slot.seeded;
-                let atlas_seed = new_seed && pool.seeded_impact && gpu.atlas.is_some();
+                let atlas_seed = new_seed && pool.seeded_impact && pool.liquid.is_none() && gpu.atlas.is_some();
                 let new_stamps = pool.stamps.len() > slot.stamp_count
                     || pool.smears.len() > slot.smear_count;
                 let need_ink = atlas_seed || new_trails || new_stamps;
@@ -204,7 +234,8 @@ impl Renderer {
                 // drying. Older stains may still be moved by new foot contact;
                 // the simulation coasts only when disturbed, then idles.
                 if (new_seed || pool.fade_started_ms.is_none())
-                    && (new_seed || slot.coast_ticks > 0 || motion.is_some() || new_trails || new_stamps)
+                    && (new_seed || slot.coast_ticks > 0 || motion.is_some() || new_trails || new_stamps
+                        || (pool.liquid.is_some() && scene.time_ms.saturating_sub(pool.last_ink_ms) < 650))
                 {
                     let delta = previous.map_or(FIRST_TICK_SECONDS, |last| {
                         f64::from(scene.time_ms.saturating_sub(last).clamp(0, 33)) / 1000.0
@@ -213,7 +244,8 @@ impl Renderer {
                     // time (now zero), instead of clearing/uploading 512².
                     let mut drawn = None;
                     let upload = if need_ink {
-                        drawn = ink::fill(&mut gpu.scratch, pool, gpu.atlas.as_ref(), atlas_seed,
+                        let atlas = gpu.atlas.as_ref().filter(|_| pool.liquid.is_none());
+                        drawn = ink::fill(&mut gpu.scratch, pool, atlas, atlas_seed,
                             slot.trail_count, slot.stamp_count, slot.smear_count);
                         let rect = ink::union(drawn, slot.ink_rect);
                         if let Some(rect) = rect { ink::take(&mut gpu.scratch, rect, &mut gpu.upload); }
@@ -277,6 +309,12 @@ impl Renderer {
                     .unwrap_or_default();
                 let wetness = 1.0 - (scene.time_ms.saturating_sub(pool.last_ink_ms).max(0) as f32
                     / 10_000.0).clamp(0.0, 1.0);
+                let liquid = pool.liquid.map_or([0.0; 4], |liquid| [
+                    (scene.time_ms.saturating_sub(pool.birth_ms).max(0) as f32 / liquid.lifetime_ms()).min(1.0),
+                    liquid.spread(), 0.0, 0.0,
+                ]);
+                let cloud_radius = (7.0 + 16.0 * liquid[0].sqrt()) * (0.75 + pool.seed.point_size_cm / 85.0);
+                let cloud_height = 0.7 * cloud_radius;
                 let u = BloodUniform {
                     view_proj: view_proj.to_cols_array_2d(),
                     tangent: render_vector(pool.tangent.to_array())
@@ -295,6 +333,11 @@ impl Renderer {
                         .to_array(),
                     direction: Vec3::from_array(lighting.direction).extend(0.0).to_array(),
                     pigment: Vec3::from_array(blood_pigment(wetness)).extend(pool.opacity(scene.time_ms)).to_array(),
+                    liquid,
+                    cloud_centre: centre.extend(pool.cloud_top.unwrap_or(centre.y + cloud_height + 2.0)).to_array(),
+                    cloud_shape: [cloud_radius, cloud_height,
+                        crate::ninja_fire_debug::CM_PER_MAP_UNIT / gpu.desc.extent_cm[0],
+                        crate::ninja_fire_debug::CM_PER_MAP_UNIT / gpu.desc.extent_cm[1]],
                 };
                 slot.distance2 = camera.position.distance_squared(centre);
                 self.queue
@@ -393,49 +436,15 @@ impl BloodGpu {
                 format!("{}\n{material}", include_str!("ninja_blood.wgsl")).into(),
             ),
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Ninja Blood1 translucent surface"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("blood_vertex"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<BloodVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2],
-                })],
-                compilation_options: Default::default(),
-            },
-            primitive: Default::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: target.2,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(super::camera_depth_compare()),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: target.1,
-                ..Default::default()
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("blood_fragment"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target.0,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipeline = blood_pipeline(device, &pipeline_layout, &shader, target, false);
         resolve_scopes(memory, validation)?;
         Ok(Self {
             target,
             layout,
             pipeline,
+            pipeline_layout,
+            shader,
+            cloud_pipeline: None,
             sampler,
             images,
             atlas,
@@ -445,6 +454,52 @@ impl BloodGpu {
             slots: Vec::new(),
         })
     }
+}
+
+fn blood_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule, target: Target, cloud: bool) -> wgpu::RenderPipeline {
+    let surface_layout = [Some(wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<BloodVertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2],
+    })];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(if cloud { "Ninja submerged blood cloud" } else { "Ninja Blood1 translucent surface" }),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some(if cloud { "blood_cloud_vertex" } else { "blood_vertex" }),
+            buffers: if cloud { &[] } else { &surface_layout },
+            compilation_options: Default::default(),
+        },
+        primitive: wgpu::PrimitiveState {
+            cull_mode: cloud.then_some(wgpu::Face::Front),
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: target.2,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(super::camera_depth_compare()),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: target.1,
+            ..Default::default()
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(if cloud { "blood_cloud_fragment" } else { "blood_fragment" }),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target.0,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 impl BloodDraw {
     fn new(
@@ -484,12 +539,13 @@ impl BloodDraw {
         })
     }
 
-    fn mesh(device: &wgpu::Device, pool: &BloodPool) -> (wgpu::Buffer, u32) {
+    fn mesh(device: &wgpu::Device, pool: &BloodPool) -> Option<(wgpu::Buffer, u32)> {
+        if pool.vertices.is_empty() { return None; }
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Projected blood surface"),
             contents: bytemuck::cast_slice(&pool.vertices),
             usage: wgpu::BufferUsages::VERTEX,
         });
-        (buffer, pool.vertices.len() as u32)
+        Some((buffer, pool.vertices.len() as u32))
     }
 }

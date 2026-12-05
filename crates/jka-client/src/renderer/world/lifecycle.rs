@@ -145,7 +145,9 @@ impl Renderer {
         // Acceleration structures point at the previous world's buffers. Drop
         // them before replacing the world; they are rebuilt lazily below only
         // when RT Shadows is actually selected.
-        self.ray_traced_shadows = None;
+        if let Some(rt) = self.ray_traced_shadows.take() {
+            super::shader_input::unregister_rt_layouts(&rt.world_pipeline_layout_lean, &rt.world_pipeline_layout);
+        }
         self.surface_deformation.clear(&self.queue);
         let footprint_mask = map
             .footprint_mark_textures
@@ -242,6 +244,11 @@ impl Renderer {
         if self.detail_textures_enabled {
             self.ensure_auto_detail_textures_for_plan(&detail_texture_by_base);
         }
+        // Same conditions draw.rs uses for the box sky (minus per-frame debug
+        // toggles); a mismatch only wastes the background build.
+        if self.sky_backend == 0 && self.cloud_backend == 0 && self.fast_sky == 0 {
+            self.prewarm_sky_box_pipelines(initial_shader_variant.family() == WorldShaderFamily::Enhanced);
+        }
         let (world_pipeline_layout, world_shader) = match initial_shader_variant.family() {
             WorldShaderFamily::Enhanced => (&self.world_pipeline_layout, &self.world_shader),
             WorldShaderFamily::Lean => (&self.world_pipeline_layout_lean, &self.world_shader_lean),
@@ -319,6 +326,11 @@ impl Renderer {
             self.rebuild_world_surface_bind_groups(&mut world);
         }
         world.refresh_pso_slots();
+        let active = world.active_pipeline_variant;
+        let (slang, naga) = super::shader_input::compiler_counts();
+        eprintln!("[SHADER INPUT MAP] requested={} installed={} backend={:?} minimal_entries={} successful Slang requests={} Naga requests={} [session totals]",
+            self.shader_input_mode, active.shader_input_mode, self.device.adapter_info().backend,
+            active.minimal_entries, slang, naga);
         self.world_pipeline_catalog.extend_from_variants(
             &world.pipeline_variants, world.remap_scene_format, world.remap_msaa_samples,
         );
@@ -578,7 +590,9 @@ impl Renderer {
         self.studio_active_world = None;
         self.studio_cached_worlds.clear();
         // BLAS/TLAS resources refer to the current world's static geometry.
-        self.ray_traced_shadows = None;
+        if let Some(rt) = self.ray_traced_shadows.take() {
+            super::shader_input::unregister_rt_layouts(&rt.world_pipeline_layout_lean, &rt.world_pipeline_layout);
+        }
         // Returning to the front end is a real world teardown, not just another
         // overlay over the last gameplay frame. Drop all map-owned GPU state so
         // the renderer returns to the same world-less state used at startup.

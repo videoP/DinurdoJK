@@ -117,7 +117,7 @@ impl Renderer {
         self.world_pipeline_catalog.extend_from_variants(
             &world.pipeline_variants, world.remap_scene_format, world.remap_msaa_samples,
         );
-        let plan = WorldPipelineCompilePlan::from_world(world);
+        let plan = WorldPipelineCompilePlan::from_world(world, self.world_pipeline_catalog.encoded_specialization);
         let never_cancel = std::sync::atomic::AtomicBool::new(false);
         let compiled = create_world_pipeline_variant_from_plan(
             &self.device, layout, shader, &self.world_shader_lean,
@@ -186,7 +186,7 @@ impl Renderer {
                 // original fast module and incurs no new shader cost.
                 let jk2_shader = jk2_legacy_color.then(|| {
                     let source = format!("{}\n{}\n{}",
-                        include_str!("../../bsp_fast.wgsl"),
+                        include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_fast.wgsl")),
                         crate::foliage::surface_shader(),
                         include_str!("../../sky_fractal.wgsl")).replace(
                         "override JK2_LEGACY_COLOR: bool = false;",
@@ -835,6 +835,7 @@ pub(in crate::renderer) enum WorldPipelinePass {
     Base { authored_fog: bool },
     LegacyDlight,
     LegacyFog,
+    EncodedWorld,
     Reflection { authored_fog: bool },
     ReflectionFog,
 }
@@ -888,7 +889,7 @@ impl WorldPassPipelineIdentity {
             // Reusing that native PSO in the Lean family caused the missing
             // group-2 bindings 10..14 validation panic on switching to JKA.
             layout_enhanced: variant.family() == super::variants::WorldShaderFamily::Enhanced,
-            ..Self::new(super::programs::program_variant(variant, material), WorldPipelinePass::Base { authored_fog }, native_key,
+            ..Self::new(super::programs::program_variant(variant, material), WorldPipelinePass::Base { authored_fog }, specialized_native_key(native_key),
                 target_format, samples)
         }
     }
@@ -1011,7 +1012,7 @@ pub(in crate::renderer) fn create_ocean_native_mesh_pipeline(
     let mut constants = variant.base_pass_key().compilation_constants();
     constants.push(("ENABLE_ALPHA_TEST", 1.0));
     let vertex_constants = constants.iter().copied()
-        .filter(|(name, _)| !matches!(*name, "ENABLE_RAY_TRACED_SHADOWS" | "JK2_LEGACY_COLOR"))
+        .filter(|(name, _)| !matches!(*name, "ENABLE_RAY_TRACED_SHADOWS" | "JK2_LEGACY_COLOR" | "ENABLE_ALPHA_TEST"))
         .collect::<Vec<_>>();
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(if wireframe { "JKA submerged native ocean wireframe" } else { "JKA submerged native ocean mesh" }),
@@ -1109,7 +1110,10 @@ pub(in crate::renderer) fn create_sky_box_pipelines(
     format: wgpu::TextureFormat,
     samples: u32,
 ) -> [wgpu::RenderPipeline; 6] {
-    ["rt", "bk", "lf", "ft", "up", "dn"].map(|face| {
+    // Built on the render thread before the first world frame. Each face
+    // re-specializes the whole BSP WGSL module, so compile the six concurrently.
+    let faces = vec!["rt", "bk", "lf", "ft", "up", "dn"];
+    let pipelines = compile_pipeline_jobs("sky-box-faces", faces, |face| {
         let vertex = format!("vs_sky_box_{face}");
         let fragment = format!("fs_sky_box_{face}");
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1150,7 +1154,8 @@ pub(in crate::renderer) fn create_sky_box_pipelines(
             multiview_mask: None,
             cache: crate::pipeline_cache::get().as_ref(),
         })
-    })
+    });
+    pipelines.try_into().unwrap_or_else(|_| unreachable!("six sky box faces"))
 }
 
 /// One cloud-layer PSO (`vs_sky_cloud` / `fs_sky_cloud`) for an authored blend.
@@ -1232,7 +1237,12 @@ impl Renderer {
             (&self.world_pipeline_layout_lean, &self.world_shader_lean)
         };
         if !self.sky_box_pipelines.as_ref().is_some_and(|(built, _)| *built == key) {
-            let pipelines = create_sky_box_pipelines(&self.device, layout, shader, key.0, key.1);
+            // Normally finished by the time the first world frame needs it.
+            let prewarmed = self.sky_box_prewarm.take()
+                .filter(|(pending, _)| *pending == key)
+                .and_then(|(_, handle)| handle.join().ok());
+            let pipelines = prewarmed.unwrap_or_else(||
+                create_sky_box_pipelines(&self.device, layout, shader, key.0, key.1));
             self.sky_box_pipelines = Some((key, pipelines));
             self.sky_cloud_pipelines.clear();
             self.sky_cloud_world = None;
@@ -1248,6 +1258,28 @@ impl Renderer {
             });
         }
         self.sky_cloud_world = Some(world.index_buffer.clone());
+    }
+
+    /// Start building the sky box faces off the render thread during map upload.
+    /// They depend only on scene format, MSAA and shader family, not the map.
+    pub(in crate::renderer) fn prewarm_sky_box_pipelines(&mut self, enhanced: bool) {
+        let key = (self.scene_format(), self.msaa_samples, enhanced);
+        if self.sky_box_pipelines.as_ref().is_some_and(|(built, _)| *built == key)
+            || self.sky_box_prewarm.as_ref().is_some_and(|(pending, _)| *pending == key)
+        {
+            return;
+        }
+        let (layout, shader) = if enhanced {
+            (self.world_pipeline_layout.clone(), self.world_shader.clone())
+        } else {
+            (self.world_pipeline_layout_lean.clone(), self.world_shader_lean.clone())
+        };
+        let device = self.device.clone();
+        self.sky_box_prewarm = std::thread::Builder::new()
+            .name("sky-box-prewarm".into())
+            .spawn(move || create_sky_box_pipelines(&device, &layout, &shader, key.0, key.1))
+            .ok()
+            .map(|handle| (key, handle));
     }
 
     /// The six sky box faces for lake planar captures (planar colour format,
@@ -1309,6 +1341,28 @@ pub(in crate::renderer) type SpecializedWorldPipelines = std::collections::HashM
     std::hash::BuildHasherDefault<crate::scene::FoldHasher>,
 >;
 
+/// Canonical descriptor identity for eligible specialized base passes only.
+/// `create_world_pipeline_specialized` uses Mask and Transparent identically:
+/// both select ENABLE_ALPHA_TEST=true, with blend/depth/cull taken separately.
+/// Non-sky stages ignore sky_outer; fusion counts 0 and 1 select the same
+/// ordinary entries/blend. Disabled depth always means Always + no writes.
+/// Never canonicalize the authored key used by batching, lookups or the builder.
+fn specialized_native_key(mut key: PipelineKey) -> PipelineKey {
+    if !material_specialization_eligible(&key) {
+        return key;
+    }
+    if key.class == DrawClass::Mask {
+        key.class = DrawClass::Transparent;
+    }
+    key.sky_outer = false;
+    key.additive_fusion_count = 0;
+    if key.depth_test_disabled {
+        key.depth_write = false;
+        key.depth_equal = false;
+    }
+    key
+}
+
 /// Narrows each (pipeline, full material key) job for `variant` and returns the
 /// distinct PSOs to build plus, per job, the index of its PSO.
 fn specialized_pipeline_plan(
@@ -1317,16 +1371,28 @@ fn specialized_pipeline_plan(
 ) -> (Vec<(PipelineKey, MaterialFragmentKey)>, Vec<usize>) {
     let mut unique = Vec::new();
     let mut index = std::collections::HashMap::new();
+    let traced = crate::pipeline_jobs::pipeline_trace_enabled();
+    let mut original_identities = BTreeSet::new();
     let slots = jobs
         .iter()
         .map(|&(key, material)| {
             let narrowed = super::programs::program_key(variant, key, material);
-            *index.entry((key, narrowed)).or_insert_with(|| {
+            let native_key = specialized_native_key(key);
+            let slot = *index.entry((native_key, narrowed)).or_insert_with(|| {
                 unique.push((key, narrowed));
                 unique.len() - 1
-            })
+            });
+            if traced {
+                original_identities.insert((key, narrowed));
+                println!("[WORLD SPECIALIZED PLAN] slot={slot} key={key:?} native_key={native_key:?} material={narrowed:?}");
+            }
+            slot
         })
         .collect();
+    if traced {
+        println!("[WORLD SPECIALIZED PLAN SUMMARY] jobs={} original_unique={} unique={} descriptor_aliases={} variant={variant:?}",
+            jobs.len(), original_identities.len(), unique.len(), original_identities.len() - unique.len());
+    }
     (unique, slots)
 }
 
@@ -1423,6 +1489,10 @@ const MAX_RESIDENT_WORLD_PSOS: usize = 384;
 
 #[derive(Default, Clone)]
 pub(in crate::renderer) struct WorldPipelineReuseCatalog {
+    pub(in crate::renderer) encoded_specialization: bool,
+    // Shared with the compile-only snapshots; lifetime follows this renderer.
+    final_identity: std::sync::Arc<super::shader_input::FinalIdentityCache>,
+    encoded_fragment: std::sync::Arc<std::sync::OnceLock<wgpu::ShaderModule>>,
     pipelines: std::collections::HashMap<WorldPassPipelineIdentity, wgpu::RenderPipeline>,
     insertion_order: std::collections::VecDeque<WorldPassPipelineIdentity>,
 }
@@ -1438,6 +1508,9 @@ impl WorldPipelineReuseCatalog {
     }
 
     pub fn extend_from_catalog(&mut self, other: &Self) {
+        self.encoded_specialization = other.encoded_specialization;
+        self.final_identity = std::sync::Arc::clone(&other.final_identity);
+        self.encoded_fragment = std::sync::Arc::clone(&other.encoded_fragment);
         for key in &other.insertion_order {
             if let Some(pipeline) = other.pipelines.get(key) {
                 self.insert(*key, pipeline);
@@ -1451,6 +1524,15 @@ impl WorldPipelineReuseCatalog {
         format: wgpu::TextureFormat, samples: u32,
     ) {
         for (&variant, set) in variants {
+            if let Some(no_height) = &set.encoded_no_height_keys {
+                let encoded_format = super::legacy_blend::encoded_format(format);
+                for (&key, pipeline) in &set.encoded_world_pipelines {
+                    self.insert(WorldPassPipelineIdentity::new(
+                        super::legacy_blend::effective_variant(variant, key, no_height),
+                        WorldPipelinePass::EncodedWorld, key, encoded_format, samples,
+                    ), pipeline);
+                }
+            }
             for (&key, pipeline) in &set.pipelines {
                 let fog = variant.legacy_fog
                     && !(variant.ocean && key == ocean_pipeline_key());
@@ -1598,26 +1680,28 @@ fn compile_cached_world_pass<K: Sync + std::fmt::Debug>(
             rverbose!(1, "Renderer pipeline compile [{label}]: cancelled after {created} new / {reused} reused PSO(s)");
             return None;
         }
+        let stage = crate::pipeline_jobs::WorldPipelineStageGuard::begin(
+            (i + 1) as u32, jobs.len() as u32,
+        );
         let key = identity(job);
         if let Some(existing) = catalog.pipelines.get(&key)
             .or_else(|| created_cache.get(&key))
         {
             reused += 1;
             outputs.push(existing.clone());
+            stage.finish(label, job, true);
             continue;
         }
         let detail = format!("{job:?}");
         let concise = detail.split("class: ").nth(1)
             .and_then(|rest| rest.split(", cull:").next())
             .unwrap_or("world pipeline");
-        let _stage = crate::pipeline_jobs::WorldPipelineStageGuard::begin(
-            (i + 1) as u32, jobs.len() as u32, format!("{label}: {concise}"),
-        );
         let began = Instant::now();
         // This worker's own job is one of the active compiles.
         let others_at_start = crate::pipeline_jobs::active_compiles().saturating_sub(1);
-        let pipeline = create(job);
+        let pipeline = stage.build(|| create(job));
         let elapsed = began.elapsed();
+        stage.finish(label, job, false);
         if elapsed.as_secs_f32() >= 1.0 {
             eprintln!("[SLOW WORLD PIPELINE] {label} {}/{} {} {:.1} ms (other compiles: {} at start, {} at end)",
                 i + 1, jobs.len(), concise, elapsed.as_secs_f64() * 1000.0, others_at_start,
@@ -1627,6 +1711,10 @@ fn compile_cached_world_pass<K: Sync + std::fmt::Debug>(
         outputs.push(pipeline);
         created += 1;
     }
+    crate::pipeline_jobs::trace_readiness(format_args!(
+        "phase=serial-pass pass={label:?} new={created} reused={reused} wall_ms={:.3}",
+        start.elapsed().as_secs_f64() * 1000.0,
+    ));
     rverbose!(1, "Renderer pipeline compile [{label}]: {} new / {} reused in {:.1} ms wall",
         created, reused, start.elapsed().as_secs_f64() * 1000.0);
     Some(outputs)
@@ -1657,16 +1745,20 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
     }
     // The variant's enabled features, so a slow-compile line says what it built.
     let base_label = format!("world-runtime [{}]", shader_variant.short_label());
-    let pipelines = compile_cached_world_pass(&base_label, &base_jobs, reusable, cancelled,
+    // Each pass group below is an independent closure. Map loads run them
+    // concurrently (the join then waits for the slowest group, not the sum);
+    // runtime variant jobs keep the serial order their progress HUD tracks.
+    let base_group = || -> Option<_> { Some(compile_cached_world_pass(&base_label, &base_jobs, reusable, cancelled,
         |&(key, fog)| WorldPassPipelineIdentity::new(
             shader_variant, WorldPipelinePass::Base { authored_fog: fog },
             key, surface_format, msaa_samples),
         |&(key, fog)| create_world_pipeline(
             device, layout, shader, surface_format, key, msaa_samples,
             fog, false, Some(shader_variant.base_pass_key()), false, None), parallel_load)?
-        .into_iter().zip(base_jobs).map(|(pipeline,(key,_))| (key,pipeline)).collect();
+        .into_iter().zip(base_jobs.iter().copied()).map(|(pipeline,(key,_))| (key,pipeline))
+        .collect::<BTreeMap<_, _>>()) };
 
-    let legacy_dlight_pipelines = if shader_variant.legacy_dlights {
+    let legacy_dlight_group = || -> Option<_> { Some(if shader_variant.legacy_dlights {
         let originals = &plan.legacy_dlight_keys;
         compile_cached_world_pass("legacy-dlight-runtime", originals, reusable, cancelled,
             |&original| {
@@ -1684,9 +1776,9 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
                     key, msaa_samples, false, false, Some(shader_variant), true, None)
             }, parallel_load)?.into_iter().zip(originals.iter().copied())
             .map(|(pipeline,key)| (key,pipeline)).collect()
-    } else { BTreeMap::new() };
+    } else { BTreeMap::new() }) };
 
-    let fog_pass_pipelines = if shader_variant.legacy_fog {
+    let fog_pass_group = || -> Option<_> { Some(if shader_variant.legacy_fog {
         let jobs = &plan.fog_jobs;
         compile_cached_world_pass("legacy-fog-runtime", jobs, reusable, cancelled,
             |&(original, writes_depth)| WorldPassPipelineIdentity::new(
@@ -1698,9 +1790,9 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
                 msaa_samples, true, true, Some(shader_variant), false, None), parallel_load)?
             .into_iter().zip(jobs.iter().copied())
             .map(|(pipeline,key)| (key,pipeline)).collect()
-    } else { BTreeMap::new() };
+    } else { BTreeMap::new() }) };
 
-    let reflection_pipelines = if plan.has_planar_reflectors && shader_variant.planar_reflections {
+    let reflection_group = || -> Option<_> { Some(if plan.has_planar_reflectors && shader_variant.planar_reflections {
         let originals = &plan.base_keys;
         compile_cached_world_pass("reflection-runtime", originals, reusable, cancelled,
             |&original| WorldPassPipelineIdentity::new(
@@ -1711,9 +1803,9 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
                 shader_variant.legacy_fog, shader_variant), parallel_load)?
             .into_iter().zip(originals.iter().copied())
             .map(|(pipeline,key)| (key,pipeline)).collect()
-    } else { BTreeMap::new() };
+    } else { BTreeMap::new() }) };
 
-    let reflection_fog_pass_pipelines = if shader_variant.legacy_fog
+    let reflection_fog_group = || -> Option<_> { Some(if shader_variant.legacy_fog
         && plan.has_planar_reflectors && shader_variant.planar_reflections {
         let jobs = &plan.fog_jobs;
         compile_cached_world_pass("reflection-fog-runtime", jobs, reusable, cancelled,
@@ -1727,12 +1819,12 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
                 1, true, true, Some(shader_variant), false, None), parallel_load)?
             .into_iter().zip(jobs.iter().copied())
             .map(|(pipeline,key)| (key,pipeline)).collect()
-    } else { BTreeMap::new() };
+    } else { BTreeMap::new() }) };
 
     // TaystJK: a remote misc_portal_camera view has ordinary (non-mirrored)
     // winding. Match all authored material/depth/fog states, but compile this
     // second family only for maps actually containing targeted camera portals.
-    let camera_portal_pipelines = if plan.has_camera_portals && shader_variant.planar_reflections {
+    let camera_portal_group = || -> Option<_> { Some(if plan.has_camera_portals && shader_variant.planar_reflections {
         let originals = &plan.base_keys;
         compile_cached_world_pass("camera-portal-runtime", originals, reusable, cancelled,
             |&original| WorldPassPipelineIdentity::new(shader_variant,
@@ -1741,9 +1833,9 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
             |&original| create_reflection_world_pipeline(device, layout, shader,
                 original, shader_variant.legacy_fog, shader_variant), parallel_load)?
             .into_iter().zip(originals.iter().copied()).map(|(p,k)| (k,p)).collect()
-    } else { BTreeMap::new() };
+    } else { BTreeMap::new() }) };
 
-    let camera_portal_fog_pass_pipelines = if plan.has_camera_portals
+    let camera_portal_fog_group = || -> Option<_> { Some(if plan.has_camera_portals
         && shader_variant.legacy_fog && shader_variant.planar_reflections {
         let jobs = &plan.fog_jobs;
         compile_cached_world_pass("camera-portal-fog-runtime", jobs, reusable, cancelled,
@@ -1754,12 +1846,13 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
                 PLANAR_COLOR_FORMAT, legacy_fog_pass_pipeline_key(original, writes_depth),
                 1, true, true, Some(shader_variant), false, None), parallel_load)?
             .into_iter().zip(jobs.iter().copied()).map(|(p,k)| (k,p)).collect()
-    } else { BTreeMap::new() };
+    } else { BTreeMap::new() }) };
 
-    let specialized_pipelines = if shader_variant.material_specialization {
+    let specialized_group = || -> Option<_> { Some(if shader_variant.material_specialization {
         let started = Instant::now();
         let (unique, slots) = specialized_pipeline_plan(&plan.material_jobs, shader_variant);
-        let modules = super::programs::ProgramModules::default();
+        let modules = super::programs::ProgramModules::with_final_identity(
+            std::sync::Arc::clone(&reusable.final_identity));
         let label = format!("world-specialized-runtime [{}]", shader_variant.short_label());
         let compiled = compile_cached_world_pass(&label, &unique, reusable, cancelled,
             |&(key, material)| WorldPassPipelineIdentity::specialized(
@@ -1776,15 +1869,92 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
         specialized_pipeline_map(&plan.material_jobs, &unique, &slots, compiled)
     } else {
         Default::default()
+    }) };
+
+    let encoded_fog_group = || -> Option<_> {
+        let encoded_fog_start = Instant::now();
+        let encoded_fog_pipelines = super::legacy_blend::fog_pipelines(
+            device, layout, shader, surface_format, msaa_samples,
+            plan.base_keys.iter().copied(), shader_variant, parallel_load);
+        if !parallel_load {
+            crate::pipeline_jobs::trace_readiness(format_args!(
+                "phase=encoded-fog count={} wall_ms={:.3}",
+                encoded_fog_pipelines.len(), encoded_fog_start.elapsed().as_secs_f64() * 1000.0,
+            ));
+        }
+        Some(encoded_fog_pipelines)
     };
+    let encoded_world_group = || -> Option<_> { Some(if let Some(no_height) = &plan.encoded_no_height_keys {
+        if plan.base_keys.iter().copied().any(super::legacy_blend::additive_pipeline) {
+            let encoded_format = super::legacy_blend::encoded_format(surface_format);
+            let jobs: Vec<_> = plan.base_keys.iter().copied().filter(|key| key.class != DrawClass::Sky)
+                .map(|key| (key, super::legacy_blend::effective_variant(shader_variant, key, no_height)))
+                .collect();
+            if crate::pipeline_jobs::pipeline_trace_enabled() {
+                let with_pom = jobs.iter().filter(|(_, variant)| variant.pom).count();
+                eprintln!("[WORLD ENCODED SPECIALIZATION] pipelines={} height_free={} pom={} with_pom={with_pom}",
+                    jobs.len(), no_height.len(), shader_variant.pom);
+            }
+            compile_cached_world_pass("encoded-world-runtime", &jobs, reusable, cancelled,
+                |&(key, effective)| WorldPassPipelineIdentity::new(
+                    effective, WorldPipelinePass::EncodedWorld, key, encoded_format, msaa_samples),
+                |&(key, effective)| {
+                    let fragment = (effective.family() == WorldShaderFamily::Enhanced
+                        && !effective.ray_traced_shadows
+                        && super::legacy_blend::ordinary_fragment(key))
+                        .then_some(reusable.encoded_fragment.as_ref());
+                    super::legacy_blend::create_pipeline(
+                        device, layout, shader, encoded_format, msaa_samples, key, effective, fragment)
+                },
+                parallel_load)?
+                .into_iter().zip(jobs).map(|(pipeline, (key, _))| (key, pipeline)).collect()
+        } else {
+            BTreeMap::new()
+        }
+    } else {
+        super::legacy_blend::pipelines(
+            device, layout, shader, surface_format, msaa_samples,
+            plan.base_keys.iter().copied(), shader_variant, parallel_load)
+    }) };
+
+    let (pipelines, legacy_dlight_pipelines, fog_pass_pipelines, reflection_pipelines,
+        reflection_fog_pass_pipelines, camera_portal_pipelines, camera_portal_fog_pass_pipelines,
+        specialized_pipelines, encoded_fog_pipelines, encoded_world_pipelines) = if parallel_load {
+        std::thread::scope(|scope| {
+            let spawn = |name: &str| std::thread::Builder::new().name(format!("map-world-pso-{name}"));
+            let base = spawn("base").spawn_scoped(scope, &base_group).expect("spawn PSO group");
+            let dlight = spawn("dlight").spawn_scoped(scope, &legacy_dlight_group).expect("spawn PSO group");
+            let fog = spawn("fog").spawn_scoped(scope, &fog_pass_group).expect("spawn PSO group");
+            let reflection = spawn("reflection").spawn_scoped(scope, &reflection_group).expect("spawn PSO group");
+            let reflection_fog = spawn("reflection-fog").spawn_scoped(scope, &reflection_fog_group).expect("spawn PSO group");
+            let portal = spawn("portal").spawn_scoped(scope, &camera_portal_group).expect("spawn PSO group");
+            let portal_fog = spawn("portal-fog").spawn_scoped(scope, &camera_portal_fog_group).expect("spawn PSO group");
+            let specialized = spawn("specialized").spawn_scoped(scope, &specialized_group).expect("spawn PSO group");
+            let encoded_fog = spawn("encoded-fog").spawn_scoped(scope, &encoded_fog_group).expect("spawn PSO group");
+            let encoded_world = spawn("encoded-world").spawn_scoped(scope, &encoded_world_group).expect("spawn PSO group");
+            const PANIC: &str = "map world PSO group panicked";
+            (base.join().expect(PANIC), dlight.join().expect(PANIC), fog.join().expect(PANIC),
+                reflection.join().expect(PANIC), reflection_fog.join().expect(PANIC),
+                portal.join().expect(PANIC), portal_fog.join().expect(PANIC),
+                specialized.join().expect(PANIC), encoded_fog.join().expect(PANIC),
+                encoded_world.join().expect(PANIC))
+        })
+    } else {
+        (base_group(), legacy_dlight_group(), fog_pass_group(), reflection_group(),
+            reflection_fog_group(), camera_portal_group(), camera_portal_fog_group(),
+            specialized_group(), encoded_fog_group(), encoded_world_group())
+    };
+    let (pipelines, legacy_dlight_pipelines, fog_pass_pipelines, reflection_pipelines,
+        reflection_fog_pass_pipelines, camera_portal_pipelines, camera_portal_fog_pass_pipelines,
+        specialized_pipelines, encoded_fog_pipelines, encoded_world_pipelines) = (
+        pipelines?, legacy_dlight_pipelines?, fog_pass_pipelines?, reflection_pipelines?,
+        reflection_fog_pass_pipelines?, camera_portal_pipelines?, camera_portal_fog_pass_pipelines?,
+        specialized_pipelines?, encoded_fog_pipelines?, encoded_world_pipelines?);
 
     Some(WorldPipelineVariant {
-        encoded_fog_pipelines: super::legacy_blend::fog_pipelines(
-            device, layout, shader, surface_format, msaa_samples,
-            plan.base_keys.iter().copied(), shader_variant),
-        encoded_world_pipelines: super::legacy_blend::pipelines(
-            device, layout, shader, surface_format, msaa_samples,
-            plan.base_keys.iter().copied(), shader_variant),
+        encoded_fog_pipelines,
+        encoded_world_pipelines,
+        encoded_no_height_keys: plan.encoded_no_height_keys.clone(),
         ocean_far_pipeline: None,
         ocean_native_mesh_pipeline: None,
         ocean_native_mesh_wireframe_pipeline: None,
@@ -1813,7 +1983,7 @@ pub(in crate::renderer) fn create_shader_complexity_pipelines(
     // worker job. Normal BSP modules never see these declarations.
     let complexity_fragment = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("BSP shader complexity (diagnostics only)"),
-        source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", crate::material_flags::shader_constants(), include_str!("../../bsp_complexity.wgsl")).into()),
+        source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", crate::material_flags::shader_constants(), include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_complexity.wgsl"))).into()),
     });
     let jobs = keys.to_vec();
     let pipelines = compile_pipeline_jobs("bsp-shader-complexity", jobs.clone(), |&key| {
@@ -1885,7 +2055,7 @@ pub(in crate::renderer) fn pipeline_compile_workers(jobs: usize) -> usize {
                 thread::available_parallelism()
                     .map_or(4, |count| count.get())
                     .saturating_sub(1)
-                    .clamp(1, 12)
+                    .clamp(1, 16)
             })
     });
     configured.min(jobs).max(1)
@@ -1908,15 +2078,19 @@ where
         return Vec::new();
     }
     let started = Instant::now();
-    // Runtime-lazy world variants already execute inside the bounded persistent
-    // pipeline pool. Do not fan one such job back out to 8-12 temporary threads
-    // and steal every CPU core from a live 1000+ FPS game. Loading/rebuild-time
-    // callers retain the wide parallel compiler.
+    // Runtime-lazy jobs already execute inside the bounded persistent pipeline
+    // pool. A general worker already holds a runtime permit, so it stays serial.
+    // The world worker fans its PSOs out to the runtime limit (16 loading, 8 in
+    // menus, 4 in game), taking one shared permit per native compile so the total stays
+    // bounded. Loading/rebuild-time callers retain the wide parallel compiler.
     let current_thread = thread::current();
-    let on_runtime_pipeline_worker = current_thread
-        .name()
-        .is_some_and(|name| name.starts_with("pipeline-compile-"));
-    let workers = if on_runtime_pipeline_worker {
+    let thread_name = current_thread.name();
+    let on_runtime_pipeline_worker = thread_name
+        .is_some_and(|name| name.starts_with("pipeline-compile-") || name == "pipeline-world-scoped");
+    let on_world_worker = thread_name == Some("pipeline-compile-world");
+    let workers = if on_world_worker {
+        crate::pipeline_jobs::runtime_compile_limit().min(jobs.len()).max(1)
+    } else if on_runtime_pipeline_worker {
         1
     } else {
         pipeline_compile_workers(jobs.len())
@@ -1929,24 +2103,31 @@ where
             let Some(job) = jobs.get(index) else {
                 break;
             };
+            let _permit = on_world_worker
+                .then(crate::pipeline_jobs::RuntimeCompilePermit::acquire);
             let _active = (!on_runtime_pipeline_worker)
                 .then(crate::pipeline_jobs::ActiveCompileGuard::begin);
             let job_started = Instant::now();
             // The single world worker compiles a whole set of native PSOs as
-            // one outer job. Publish the inner index and material class while
+            // one outer job. Publish the inner index while
             // the driver is inside create_render_pipeline. This is diagnostics
             // only: it never changes the shader, ordering or pipeline key.
             let detail = format!("{job:?}");
             let concise = detail.split("class: ").nth(1)
                 .and_then(|rest| rest.split(", cull:").next())
                 .unwrap_or("world pipeline");
-            let _stage_guard = (current_thread.name() == Some("pipeline-compile-world"))
-                .then(|| crate::pipeline_jobs::WorldPipelineStageGuard::begin(
-                    (index + 1) as u32, jobs.len() as u32,
-                    format!("{label}: {concise}"),
-                ));
-            let value = create(job);
+            let stage = crate::pipeline_jobs::WorldPipelineStageGuard::begin_if_tracked(
+                (index + 1) as u32, jobs.len() as u32,
+            );
+            let value = if let Some(stage) = &stage {
+                stage.build(|| create(job))
+            } else {
+                create(job)
+            };
             let elapsed = job_started.elapsed();
+            if let Some(stage) = stage {
+                stage.finish(label, job, false);
+            }
             if on_runtime_pipeline_worker && elapsed.as_secs_f32() >= 1.0 {
                 eprintln!("[SLOW WORLD PIPELINE] {label} {}/{} {} {:.1} ms",
                     index + 1, jobs.len(), concise, elapsed.as_secs_f64() * 1000.0);
@@ -2571,6 +2752,66 @@ pub(in crate::renderer) fn create_entity_shadow_pipeline(
 #[cfg(test)]
 mod ocean_dry_layout_reuse_tests {
     use super::*;
+    fn ordinary_key() -> PipelineKey {
+        let mut key = ocean_pipeline_key();
+        key.class = DrawClass::Mask;
+        key.blend = BlendMode::Custom(BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha);
+        key
+    }
+
+    #[test]
+    fn specialized_planner_coalesces_only_equivalent_descriptor_state() {
+        let variant = WorldShaderVariantKey {
+            material_specialization: true,
+            program_mode: super::super::programs::WorldProgramMode::Hybrid,
+            ..Default::default()
+        };
+        let key = ordinary_key();
+        let material = MaterialFragmentKey::from_material([0, 0, 0, 0], 0.5);
+        let alias = PipelineKey { class: DrawClass::Transparent, sky_outer: true,
+            additive_fusion_count: 1, ..key };
+        let changed = PipelineKey { depth_equal: !key.depth_equal, ..key };
+        let opaque = PipelineKey { class: DrawClass::Opaque, ..key };
+        let changed_alpha = MaterialFragmentKey::from_material([0, 0, 0, 0], -0.5);
+        let jobs = [(key, material), (alias, material), (changed, material),
+            (opaque, material), (key, changed_alpha)];
+        let (unique, slots) = specialized_pipeline_plan(&jobs, variant);
+        assert_eq!(slots, vec![0, 0, 1, 2, 3]);
+        assert_eq!(unique.len(), 4);
+        assert_eq!(unique[0].0, key, "builder retains the original representative");
+        let identity = |p| WorldPassPipelineIdentity::specialized(variant, false, p,
+            unique[0].1, true, wgpu::TextureFormat::Rgba8Unorm, 1);
+        assert_eq!(identity(key), identity(alias));
+        assert_ne!(identity(key), identity(changed));
+    }
+
+    #[test]
+    fn disabled_depth_alias_does_not_erase_live_descriptor_state() {
+        let key = PipelineKey { depth_test_disabled: true, depth_write: true,
+            depth_equal: true, ..ordinary_key() };
+        let canonical = specialized_native_key(key);
+        assert!(canonical.depth_test_disabled);
+        assert!(!canonical.depth_write && !canonical.depth_equal);
+        assert_eq!(canonical, specialized_native_key(PipelineKey {
+            depth_write: false, depth_equal: false, ..key
+        }));
+        for distinct in [
+            PipelineKey { depth_test_disabled: false, ..key },
+            PipelineKey { cull: CullMode::Front, ..key },
+            PipelineKey { offset: !key.offset, ..key },
+            PipelineKey { blend: BlendMode::Opaque, ..key },
+            PipelineKey { auto_sprite: true, ..key },
+            PipelineKey { legacy_srgb_three_stage: true, ..key },
+        ] {
+            assert_ne!(canonical, specialized_native_key(distinct));
+        }
+        let sky = PipelineKey { class: DrawClass::Sky, ..key };
+        let fused = PipelineKey { additive_fusion_count: 2, ..key };
+        assert_eq!(specialized_native_key(sky), sky);
+        assert_eq!(specialized_native_key(fused), fused);
+        assert_eq!(specialized_native_key(ocean_pipeline_key()), ocean_pipeline_key());
+    }
+
     #[test]
     fn ocean_dry_specialized_pso_cannot_alias_lean_layout() {
         let lean = WorldShaderVariantKey::default();

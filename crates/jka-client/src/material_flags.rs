@@ -146,12 +146,12 @@ pub(crate) fn shader_constants() -> &'static str {
 
 pub(crate) fn depth_shader() -> &'static str {
     static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    SOURCE.get_or_init(|| format!("{}\n{}", shader_constants(), include_str!("depth_prepass.wgsl")))
+    SOURCE.get_or_init(|| format!("{}\n{}", shader_constants(), include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/depth_prepass.wgsl"))))
 }
 
 pub(crate) fn shadow_shader() -> &'static str {
     static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    SOURCE.get_or_init(|| format!("{}\n{}", shader_constants(), include_str!("shadow.wgsl")))
+    SOURCE.get_or_init(|| format!("{}\n{}", shader_constants(), include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/shadow.wgsl"))))
 }
 
 #[cfg(test)]

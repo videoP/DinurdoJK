@@ -50,19 +50,7 @@ const RAIN_WEATHER_WIND_INHERITANCE: f32 = 1.00;
 // 2.4x average density at the centre falling to 0.83x at the rim.
 const RAIN_RADIAL_BIAS: f32 = 1.25;
 
-fn hash_u32(x0: u32) -> u32 {
-    var x = x0;
-    x = x ^ (x >> 16u);
-    x = x * 0x7feb352du;
-    x = x ^ (x >> 15u);
-    x = x * 0x846ca68bu;
-    x = x ^ (x >> 16u);
-    return x;
-}
-
-fn hash01(seed: u32) -> f32 {
-    return f32(hash_u32(seed) & 0x00ffffffu) / 16777215.0;
-}
+// @djk-include common/hash.wgsl#hash_u32
 
 fn rain_group_count() -> u32 {
     return max((sim.counts.x + RAIN_GROUP_SIZE - 1u) / RAIN_GROUP_SIZE, 1u);
@@ -133,9 +121,7 @@ fn rain_group_center(group_index: u32) -> vec2<f32> {
     return rain_cell_point(rain_cell(group_index), vec2<f32>(0.5));
 }
 
-fn weather_wind_offset_jka(time: f32) -> vec2<f32> {
-    return sim.weather.xy * time;
-}
+// @djk-include weather/simulation.wgsl#weather_wind_offset_jka
 
 fn godot_grass_wind(world_xz: vec2<f32>) -> vec2<f32> {
     // Shared Weather wind is the prevailing atmospheric flow. The GodotGrass

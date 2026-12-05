@@ -203,7 +203,9 @@ pub(super) struct ProfileSaberEntry {
 pub(super) fn scan_profile_catalog(
     assets: &mut AssetSearchPath,
 ) -> Result<(Vec<ProfileModelEntry>, Vec<ProfileSaberEntry>), String> {
-    let models = profile_model_entries(assets.names());
+    // Downloaded models are not part of the search path's names.
+    let downloaded = jka_assets::downloaded::names();
+    let models = profile_model_entries(assets.names().chain(downloaded.iter().map(String::as_str)));
 
     let saber_definitions = jka_assets::saber::load_saber_definitions(assets)?;
     let mut sabers = saber_definitions

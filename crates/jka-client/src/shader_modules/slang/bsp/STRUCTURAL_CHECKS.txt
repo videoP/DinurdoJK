@@ -1,0 +1,2 @@
+PASS: 61 manifest route references; 8 static module inventories; 4 deterministic generated fixtures; 672 generated shape source checks plus 2 no-wave cases.
+No shader compilation, backend validation, rendering or performance measurement performed.

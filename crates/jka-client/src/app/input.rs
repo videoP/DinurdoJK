@@ -291,6 +291,7 @@ impl App {
         // console catcher, so console command/output rows do not leak back onto
         // gameplay after opening or closing the solid console.
         if toggling_console {
+            self.console_scroll_drag = None;
             self.console_notify.clear();
             self.last_console_notify_refresh = Instant::now();
         }
@@ -559,12 +560,10 @@ impl App {
         {
             self.sync_demo_camera_capture();
         }
-        if !self.scores_showing && was_scores_showing {
-            // Letting go of the scores key closes the board, and with it the
-            // +altattack mouse mode, even while the cursor is up.
-            self.close_scoreboard_cursor();
-        }
+        // Releasing the scores key does not close cursor mode: a double tap
+        // pins the board until Escape or another tap.
         if self.scores_showing && !was_scores_showing {
+            self.scoreboard_scores_press();
             // TaystJK's CG_ScoresDown_f does not send `score` or clear the
             // cached board during demo playback. Rebuild from the demo index;
             // live play keeps the normal ~2 second score request cadence.
@@ -611,13 +610,6 @@ impl App {
                 self.execute_input_button_command(&format!("+altattack {redirect_source}"));
                 return true;
             }
-        }
-
-        // While viewing the scoreboard, +altattack toggles its free cursor
-        // instead of firing the weapon or changing demo POV. The -altattack
-        // release stays inert; this is a toggle, just like the old M3 mode.
-        if plus_verb == "+altattack" && is_down && self.scoreboard_altattack_press() {
-            return true;
         }
 
         // Demo mouse attack bindings are POV controls in this client. Keep the

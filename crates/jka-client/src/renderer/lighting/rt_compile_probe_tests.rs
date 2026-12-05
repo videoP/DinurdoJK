@@ -23,14 +23,14 @@ fn rt_local_csm_variant() -> WorldShaderVariantKey {
 /// The composed RT world source. `nonce` perturbs one ray tmin literal so the
 /// SPIR-V differs per run and the NVIDIA driver's own shader cache misses.
 fn rt_source(nonce: u32) -> String {
-    let source = ray_traced_world_shader_source(include_str!("../../bsp.wgsl")).unwrap();
+    let source = ray_traced_world_shader_source(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl"))).unwrap();
     let source = compose_world_shader(&source);
     let tmin = format!("{:.7}", 0.25 + f64::from(nonce % 997 + 1) * 1e-6);
     source.replace("RayDesc(ray_flags, 0x03u, 0.25,", &format!("RayDesc(ray_flags, 0x03u, {tmin},"))
 }
 
 fn raster_source() -> String {
-    compose_world_shader(include_str!("../../bsp.wgsl"))
+    compose_world_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl")))
 }
 
 fn constants(variant: WorldShaderVariantKey, material: Option<MaterialFragmentKey>) -> Vec<(&'static str, f64)> {
@@ -323,7 +323,7 @@ fn rt_world_pipeline_levers_probe() {
             started.elapsed().as_secs_f64() * 1000.0
         };
         let nonce_glass_off = |nonce: u32| {
-            let source = ray_traced_world_shader_source_with_features(include_str!("../../bsp.wgsl"), ReceiverFeatures { glass: false }).unwrap();
+            let source = ray_traced_world_shader_source_with_features(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl")), ReceiverFeatures { glass: false }).unwrap();
             let tmin = format!("{:.7}", 0.25 + f64::from(nonce % 997 + 1) * 1e-6);
             compose_world_shader(&source).replace("RayDesc(ray_flags, 0x03u, 0.25,", &format!("RayDesc(ray_flags, 0x03u, {tmin},"))
         };

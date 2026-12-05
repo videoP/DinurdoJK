@@ -130,7 +130,7 @@ impl SurfaceSpriteEffectRenderer {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("JKA surfaceSprites effect shader"),
             source: wgpu::ShaderSource::Wgsl(
-                include_str!("../../surface_sprite_effect.wgsl").into(),
+                include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/surface_sprite_effect.wgsl")).into(),
             ),
         });
         let resident_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -149,7 +149,7 @@ impl SurfaceSpriteEffectRenderer {
         let resident_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("JKA surfaceSprites resident shader"),
             source: wgpu::ShaderSource::Wgsl(
-                include_str!("../../surface_sprite_resident.wgsl").into(),
+                include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/surface_sprite_resident.wgsl")).into(),
             ),
         });
         let resident_frame = device.create_buffer(&wgpu::BufferDescriptor {

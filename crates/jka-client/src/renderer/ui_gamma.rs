@@ -77,7 +77,7 @@ impl Renderer {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("HW scene-only native UI shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../ui_scene_gamma.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ui_scene_gamma.wgsl")).into()),
         });
         let pipeline = create_ui_pipeline(device, &layout, &shader, self.config.format);
         let fx_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -87,7 +87,7 @@ impl Renderer {
         });
         let fx_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("HW scene-only encoded screen FX shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../screen_fx_scene_gamma.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/screen_fx_scene_gamma.wgsl")).into()),
         });
         self.queue.write_buffer(&uniform, 0,
             bytemuck::cast_slice(&uniform_values(self.gamma, self.config.format.is_srgb())));
@@ -156,7 +156,7 @@ impl Renderer {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("HW scene-only egui composite shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("ui_gamma_composite.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/renderer/ui_gamma_composite.wgsl")).into()),
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("HW scene-only egui composite"), layout: Some(&pipeline_layout),

@@ -3,7 +3,7 @@ use super::*;
 // Execute the production transform and reservoir with a counted RGB traversal
 // oracle. Keep candidate rejection, emitter normalization, and material shading.
 fn counted_source() -> String {
-    let mut source = rt_models::declaration(include_str!("../../bsp.wgsl"), "struct PointLight ")
+    let mut source = rt_models::declaration(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl")), "struct PointLight ")
         .unwrap().to_owned();
     source.push_str(";\n");
     source.push_str(rt_models::declaration(include_str!("../../rt_core.wgsl"), "fn rt_rand_f(").unwrap());

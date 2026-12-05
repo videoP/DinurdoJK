@@ -56,7 +56,7 @@ pub(in crate::renderer) fn compile_guard(is_rt: bool) -> Option<MutexGuard<'stat
 pub(in crate::renderer) fn world_shader_hash(enhanced: bool) -> u64 {
     static HASHES: OnceLock<[u64; 2]> = OnceLock::new();
     HASHES.get_or_init(|| std::array::from_fn(|index| {
-        let base = if index == 1 { include_str!("../../bsp.wgsl") } else { include_str!("../../bsp_lean.wgsl") };
+        let base = if index == 1 { include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl")) } else { include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl")) };
         let source = super::ray_tracing::ray_traced_world_shader_source(base).expect("RT world shader anchors");
         crate::pipeline_jobs::hash_config(&super::ray_tracing::compose_world_shader(&source))
     }))[usize::from(enhanced)]

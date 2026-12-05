@@ -107,7 +107,7 @@ impl DynamicModelRenderer {
             // DYNAMIC_MODEL_VERTEX_WORDS; this pins the shader to the same
             // number, because a silent desync writes every skinned vertex at the
             // wrong offset instead of failing.
-            let source = include_str!("../../ghoul2_skin_compute.wgsl");
+            let source = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ghoul2_skin_compute.wgsl"));
             assert!(
                 source.contains(&format!("output_vertex * {DYNAMIC_MODEL_VERTEX_WORDS}u")),
                 "ghoul2_skin_compute.wgsl write_vertex stride must be {DYNAMIC_MODEL_VERTEX_WORDS} words"

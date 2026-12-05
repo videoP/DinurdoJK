@@ -188,9 +188,9 @@ impl SmokeVolume {
             ],
         });
         let source = [
-            include_str!("../../froxel_fog.wgsl"),
+            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/froxel_fog.wgsl")),
             hvol::COMMON_WGSL,
-            include_str!("../ninja_fire_hvol.wgsl"),
+            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/renderer/ninja_fire_hvol.wgsl")),
             material_wgsl,
             hvol::STAGE_WGSL,
         ].join("\n");

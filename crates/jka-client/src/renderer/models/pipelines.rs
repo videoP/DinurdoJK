@@ -581,7 +581,7 @@ impl DynamicModelRenderer {
                 jobs.request(key, "grappling rope shader", move || {
                     device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some("JKA grappling rope procedural ribbon"),
-                        source: wgpu::ShaderSource::Wgsl(include_str!("../../fx_rope.wgsl").into()),
+                        source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/fx_rope.wgsl")).into()),
                     })
                 });
                 return;
@@ -633,7 +633,7 @@ impl DynamicModelRenderer {
                     device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some("JKA GPU FX sprite shader"),
                         source: wgpu::ShaderSource::Wgsl(
-                            include_str!("../../fx_sprite.wgsl").into(),
+                            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/fx_sprite.wgsl")).into(),
                         ),
                     })
                 });
@@ -1783,7 +1783,7 @@ pub(in crate::renderer) fn create_world_pipeline(
     complexity_fragment: Option<&wgpu::ShaderModule>,
 ) -> wgpu::RenderPipeline {
     create_world_pipeline_specialized(device, layout, shader, surface_format, key, msaa_samples,
-        legacy_fog, fog_pass, shader_variant, legacy_dlight_pass, complexity_fragment, None, false, false, false)
+        legacy_fog, fog_pass, shader_variant, legacy_dlight_pass, complexity_fragment, None, false, false, false, None, None)
 }
 
 /// The planar capture shares the ordinary world shader and authored RGB blends,
@@ -1798,7 +1798,7 @@ pub(in crate::renderer) fn create_reflection_world_pipeline(
     shader_variant: WorldShaderVariantKey,
 ) -> wgpu::RenderPipeline {
     create_world_pipeline_specialized(device, layout, shader, PLANAR_COLOR_FORMAT, key, 1,
-        legacy_fog, false, Some(shader_variant), false, None, None, false, true, false)
+        legacy_fog, false, Some(shader_variant), false, None, None, false, true, false, None, None)
 }
 
 /// In a reflected lake view the unrendered sky has alpha=-1. The lake later
@@ -1871,6 +1871,8 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
     minimal_entry: bool,
     reflection_capture: bool,
     encoded_blend: bool,
+    encoded_bsp_fragment: Option<&std::sync::OnceLock<wgpu::ShaderModule>>,
+    final_cache: Option<&crate::renderer::world::shader_input::FinalIdentityCache>,
 ) -> wgpu::RenderPipeline {
     let shader_complexity = complexity_fragment.is_some();
     let blend = if shader_complexity {
@@ -1944,7 +1946,7 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
     // ENABLE_ALPHA_TEST is per pipeline rather than per variant: an Opaque stage
     // never has an alpha cutoff, and leaving the discard out keeps early depth
     // rejection for ordinary walls and floors.
-    let shader_constants = shader_variant.map(|variant| {
+    let global_shader_constants = shader_variant.map(|variant| {
         let mut constants = variant.compilation_constants();
         if encoded_blend {
             constants.push(("LEGACY_WORLD_ENCODED_BLEND", 1.0));
@@ -1953,43 +1955,8 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
             "ENABLE_ALPHA_TEST",
             f64::from(u8::from(key.class != DrawClass::Opaque)),
         ));
-        if let Some(material) = material_key {
-            constants.extend(material.compilation_constants());
-        }
         constants
     });
-    // wgpu validates specialization constants per entry point, not merely per
-    // WGSL module. ENABLE_RAY_TRACED_SHADOWS is intentionally fragment-only, so
-    // do not submit it while specializing vs_main. The remaining world overrides
-    // are still fed to both stages because several existing variants consume them
-    // in vertex work.
-    let vertex_shader_constants = shader_constants.as_ref().map(|constants| {
-        constants
-            .iter()
-            .copied()
-            .filter(|(name, _)| {
-                !matches!(*name, "ENABLE_RAY_TRACED_SHADOWS" | "LEGACY_WORLD_ENCODED_BLEND" | "JK2_LEGACY_COLOR")
-            })
-            .collect::<Vec<_>>()
-    });
-    let vertex_compilation_options = match vertex_shader_constants.as_ref() {
-        Some(constants) => wgpu::PipelineCompilationOptions {
-            constants,
-            ..Default::default()
-        },
-        None => Default::default(),
-    };
-    let fragment_compilation_options = if shader_complexity {
-        Default::default()
-    } else {
-        match shader_constants.as_ref() {
-            Some(constants) => wgpu::PipelineCompilationOptions {
-                constants,
-                ..Default::default()
-            },
-            None => Default::default(),
-        }
-    };
     let legacy_dlight_vertex_stream = shader_variant.is_some_and(|variant|
         variant.legacy_dlights || variant.baked_sun_relight);
     // Select the fused UV vertex interface only when paired with a fused
@@ -2028,6 +1995,63 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
             (_, false) => "vs_main",
         }
     };
+    let fragment_entry_point = if shader_complexity {
+        "fs_cost"
+    } else if legacy_dlight_pass {
+        "fs_legacy_dlight_pass"
+    } else if fog_pass {
+        "fs_legacy_fog_pass"
+    } else if generated_entry {
+        "fs_generated"
+    } else if minimal_entry {
+        "fs_world_minimal"
+    } else {
+        world_base_fragment_entry(key, legacy_fog, shader_variant.is_some())
+    };
+    let is_rt = shader_variant.is_some_and(|variant| variant.ray_traced_shadows);
+    let ordinary_vertex = !is_rt && matches!(vertex_entry_point, "vs_main" | "vs_main_legacy");
+    let ordinary_fragment = !is_rt && matches!(fragment_entry_point, "fs_main" | "fs_main_legacy_fog");
+    let vertex_shader_constants = global_shader_constants.as_ref().map(|global| {
+        let mut constants: Vec<_> = global.iter().copied()
+            .filter(|(name, _)| {
+                !matches!(*name, "ENABLE_RAY_TRACED_SHADOWS" | "LEGACY_WORLD_ENCODED_BLEND" | "JK2_LEGACY_COLOR" | "ENABLE_ALPHA_TEST")
+            })
+            .collect();
+        if let Some(mut material) = material_key {
+            if ordinary_vertex {
+                material = material.for_ordinary_vertex();
+            }
+            constants.extend(material.compilation_constants());
+        }
+        constants
+    });
+    let shader_constants = global_shader_constants.map(|mut constants| {
+        if let Some(mut material) = material_key {
+            if ordinary_fragment {
+                material = material.for_ordinary_fragment();
+            }
+            constants.extend(material.compilation_constants());
+        }
+        constants
+    });
+    let vertex_compilation_options = match vertex_shader_constants.as_ref() {
+        Some(constants) => wgpu::PipelineCompilationOptions {
+            constants,
+            ..Default::default()
+        },
+        None => Default::default(),
+    };
+    let fragment_compilation_options = if shader_complexity {
+        Default::default()
+    } else {
+        match shader_constants.as_ref() {
+            Some(constants) => wgpu::PipelineCompilationOptions {
+                constants,
+                ..Default::default()
+            },
+            None => Default::default(),
+        }
+    };
     let base_vertex_layout = wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<GpuVertex>() as wgpu::BufferAddress,
         step_mode: wgpu::VertexStepMode::Vertex,
@@ -2043,26 +2067,12 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
     } else {
         vec![Some(base_vertex_layout)]
     };
-    let fragment_entry_point = if shader_complexity {
-        "fs_cost"
-    } else if legacy_dlight_pass {
-        "fs_legacy_dlight_pass"
-    } else if fog_pass {
-        "fs_legacy_fog_pass"
-    } else if generated_entry {
-        "fs_generated"
-    } else if minimal_entry {
-        "fs_world_minimal"
-    } else {
-        world_base_fragment_entry(key, legacy_fog, shader_variant.is_some())
-    };
-    let is_rt = shader_variant.is_some_and(|variant| variant.ray_traced_shadows);
     let _compile_guard = rt_diagnostics::compile_guard(is_rt);
     let traced = crate::pipeline_jobs::pipeline_trace_enabled()
         || (is_rt && rt_diagnostics::config().trace);
     let fingerprint = pipeline_hash(&(key, shader_variant, surface_format, msaa_samples,
         legacy_fog, fog_pass, legacy_dlight_pass, vertex_entry_point, fragment_entry_point,
-        material_key, reflection_capture, encoded_blend));
+        material_key, reflection_capture, (encoded_blend, encoded_bsp_fragment.is_some())));
     // This line is flushed by the logger BEFORE entering the native compiler.
     // BEGIN without a matching END identifies an in-flight compilation on crash.
     let compile_id = if traced {
@@ -2082,23 +2092,34 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
     let input_modules = if !shader_complexity {
         shader_variant.and_then(|variant| {
             crate::renderer::world::shader_input::prepare(
-                device, layout, variant, material_key,
+                device, layout, shader, variant, material_key,
                 vertex_entry_point, fragment_entry_point,
                 vertex_shader_constants.as_deref().unwrap_or(&[]),
                 shader_constants.as_deref().unwrap_or(&[]),
+                encoded_bsp_fragment.is_some(),
+                final_cache,
             )
         })
     } else { None };
     // wgpu can reject a structurally valid SPIR-V program at final pipeline
     // layout or stage-interface validation. Catch recoverable errors on the
     // SPIR-V path. A native driver fault cannot be caught by this scope.
-    let input_error_scope = input_modules.as_ref().map(|_| device.push_error_scope(wgpu::ErrorFilter::Validation));
-    let native_compile_started = std::time::Instant::now();
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let explicit_cache = crate::pipeline_cache::get();
+    let targets = [Some(wgpu::ColorTargetState {
+        format: if shader_complexity { wgpu::TextureFormat::Rgba16Float } else { surface_format },
+        blend,
+        write_mask: color_write,
+    })];
+    let descriptor = wgpu::RenderPipelineDescriptor {
         label: Some(if legacy_dlight_pass {
             "JKA BSP Legacy projected-dlight pass pipeline"
         } else if fog_pass {
             "JKA BSP legacy fog-pass pipeline"
+        } else if encoded_blend && !is_rt && key.additive_fusion_count < 2
+            && matches!(key.class, DrawClass::Opaque | DrawClass::Mask)
+            && matches!(fragment_entry_point, "fs_main" | "fs_main_legacy_fog")
+        {
+            "JKA encoded BSP pipeline"
         } else {
             "JKA BSP pipeline"
         }),
@@ -2106,7 +2127,7 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
         vertex: wgpu::VertexState {
             module: input_modules.as_ref().map_or(shader, |modules| &modules.vertex),
             entry_point: Some(vertex_entry_point),
-            compilation_options: if input_modules.is_some() { Default::default() } else { vertex_compilation_options },
+            compilation_options: if input_modules.as_ref().is_some_and(|modules| modules.vertex_baked) { Default::default() } else { vertex_compilation_options },
             buffers: &vertex_buffers,
         },
         primitive: wgpu::PrimitiveState {
@@ -2152,38 +2173,93 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
             ..Default::default()
         },
         fragment: Some(wgpu::FragmentState {
-            module: input_modules.as_ref().map_or(complexity_fragment.unwrap_or(shader), |modules| &modules.fragment),
+            module: input_modules.as_ref().map(|modules| &modules.fragment)
+                .or(complexity_fragment)
+                .or_else(|| encoded_bsp_fragment.map(|fallback| fallback.get_or_init(|| {
+                    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("JKA encoded BSP fragment shader"),
+                        source: wgpu::ShaderSource::Wgsl(
+                            crate::renderer::world::legacy_blend::bsp_fragment_source().into(),
+                        ),
+                    })
+                })))
+                .unwrap_or(shader),
             entry_point: Some(fragment_entry_point),
             compilation_options: if input_modules.is_some() { Default::default() } else { fragment_compilation_options },
-            targets: &[Some(wgpu::ColorTargetState {
-                format: if shader_complexity { wgpu::TextureFormat::Rgba16Float } else { surface_format },
-                blend,
-                write_mask: color_write,
-            })],
+            targets: &targets,
         }),
         multiview_mask: None,
-        cache: crate::pipeline_cache::get().as_ref(),
+        cache: explicit_cache.as_ref(),
+    };
+    let final_slot = final_cache.zip(input_modules.as_ref())
+        .and_then(|(cache, modules)| cache.pipeline_slot(modules, &descriptor));
+    // Single-flight per exact descriptor, not a global driver compile lock.
+    let mut final_guard = final_slot.as_ref().map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(existing) = final_guard.as_ref().and_then(|guard| guard.as_ref()) {
+        if let Some(id) = compile_id {
+            println!("[BSP pipeline END] id={id} hash={fingerprint:016x} result=final-identity-hit");
+        }
+        if shader_variant.is_some_and(|v| v.shader_input_mode == 5) {
+            crate::renderer::world::shader_input::record_compiler(input_modules.as_ref().is_some_and(|m| m.slang), vertex_entry_point, fragment_entry_point, "exact pipeline reuse");
+        }
+        return existing.clone();
+    }
+    let input_internal_scope = input_modules.as_ref().map(|_| device.push_error_scope(wgpu::ErrorFilter::Internal));
+    let input_error_scope = input_modules.as_ref().map(|_| device.push_error_scope(wgpu::ErrorFilter::Validation));
+    let native_compile_started = std::time::Instant::now();
+    use wgpu::hal::djk_shader_progress::{self as shader_progress, Origin};
+    // Selected modules, not r_shaderInputMode. The current Slang recipes
+    // replace only the fragment; the paired vertex is still Naga.
+    let native_pair = input_modules.as_ref().map(|modules| (
+        Origin::Naga,
+        if modules.slang { Origin::Slang } else { Origin::Naga },
+    ));
+    let pipeline = shader_progress::with_native_pair(native_pair, || {
+        device.create_render_pipeline(&descriptor)
     });
     if let Some(scope) = input_error_scope {
-        if let Some(error) = futures_lite::future::block_on(scope.pop()) {
-            let reason = format!("SPIR-V pipeline validation rejected vs={vertex_entry_point} fs={fragment_entry_point}: {error}; retrying WGSL");
+        let validation_error = futures_lite::future::block_on(scope.pop());
+        let internal_error = input_internal_scope.and_then(|scope| futures_lite::future::block_on(scope.pop()));
+        if let Some(error) = validation_error.or(internal_error) {
+            let mut fallback_variant = shader_variant.expect("experimental shader pipeline requires a variant");
+            let retry_naga = input_modules.as_ref().is_some_and(|modules| modules.slang);
+            fallback_variant.shader_input_mode = if retry_naga { 3 } else { 0 };
+            let fallback = if retry_naga { "Naga" } else { "WGSL" };
+            let reason = format!("experimental shader pipeline rejected vs={vertex_entry_point} fs={fragment_entry_point}: {error}; retrying {fallback}");
             // Layout and stage-interface failures apply to this pipeline.
             // Other recipes can reuse either stage.
-            crate::renderer::world::shader_input::log_fallback(&reason);
-            if let Some(id) = compile_id {
-                println!("[BSP pipeline END] id={id} hash={fingerprint:016x} result=WGSL-fallback");
+            if retry_naga {
+                crate::renderer::world::shader_input::log_slang_fallback(&reason);
+            } else {
+                crate::renderer::world::shader_input::log_fallback(&reason);
             }
-            // Re-run the same pipeline recipe, but with the original WGSL
-            // program and its original override constants. The recursive
-            // invocation cannot reselect SPIR-V because its variant mode is 0.
-            let mut wgsl_variant = shader_variant.expect("SPIR-V pipeline requires a variant");
-            wgsl_variant.shader_input_mode = 0;
-            return create_world_pipeline_specialized(
+            if let Some(id) = compile_id {
+                println!("[BSP pipeline END] id={id} hash={fingerprint:016x} result={fallback}-fallback");
+            }
+            // Release the exact pipeline slot before preparing the fallback,
+            // which can reuse an already compiled Naga pipeline.
+            drop(final_guard);
+            let pipeline = create_world_pipeline_specialized(
                 device, layout, shader, surface_format, key, msaa_samples,
-                legacy_fog, fog_pass, Some(wgsl_variant), legacy_dlight_pass,
-                complexity_fragment, material_key, minimal_entry, reflection_capture, encoded_blend,
+                legacy_fog, fog_pass, Some(fallback_variant), legacy_dlight_pass,
+                complexity_fragment, material_key, minimal_entry, reflection_capture,
+                encoded_blend, encoded_bsp_fragment, final_cache,
             );
+            if shader_variant.is_some_and(|variant| variant.shader_input_mode == 5) {
+                crate::renderer::world::shader_input::record_compiler(
+                    false, vertex_entry_point, fragment_entry_point, "pipeline fallback",
+                );
+            }
+            return pipeline;
         }
+    }
+    if let Some(guard) = final_guard.as_mut() {
+        **guard = Some(pipeline.clone());
+    }
+    if shader_variant.is_some_and(|v| v.shader_input_mode == 5) {
+        let slang = input_modules.as_ref().is_some_and(|m| m.slang);
+        crate::renderer::world::shader_input::record_compiler(slang, vertex_entry_point, fragment_entry_point,
+            if slang { "trusted fragment; Naga vertex" } else { "no accepted Slang fragment for this pass/backend" });
     }
     if let Some(id) = compile_id {
         let kind = if is_rt { "RT" } else { "BSP" };

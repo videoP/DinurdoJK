@@ -87,7 +87,7 @@ impl AtmosphereSystem {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("JKA legacy atmosphere shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../atmosphere.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/atmosphere.wgsl")).into()),
         });
         Self {
             uniform_buffer,

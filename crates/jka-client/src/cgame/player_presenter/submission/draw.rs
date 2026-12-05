@@ -274,7 +274,7 @@ impl PlayerPresenter {
             let mut cloth_frames = Vec::<ClothSurfaceFrame>::new();
             let mut cloth_remeshes = HashMap::<usize, Arc<ClothRemesh>>::new();
             let hair_cloth = self.hair_cloth_active();
-            for (_, surface, gpu_mesh) in &jobs {
+            for (asset, surface, gpu_mesh) in &jobs {
                 let cloth_candidate = !rigid_piece && self.cloth.enabled()
                     && gpu_cloth.is_none()
                     && Self::is_cloth_surface(glm, surface, hair_cloth);
@@ -309,7 +309,7 @@ impl PlayerPresenter {
                 }
                 if cloth_candidate {
                     if let Some(frame) =
-                        Self::cloth_surface_frame(glm, skin_source, &skinned, pose, hair_cloth)
+                        Self::cloth_surface_frame(glm, skin_source, &skinned, pose, hair_cloth, asset.scalp_hair, gla.skeleton.len())
                     {
                         cloth_frames.push(frame);
                     }
@@ -605,9 +605,10 @@ impl PlayerPresenter {
             skin_sources
                 .iter()
                 .zip(skinned.iter())
-                .filter_map(|(surface, skinned)| {
+                .zip(&jobs)
+                .filter_map(|((surface, skinned), (asset, _, _))| {
                     let skinned = skinned.as_ref().ok()?;
-                    Self::cloth_surface_frame(glm, surface, skinned, pose, hair_cloth)
+                    Self::cloth_surface_frame(glm, surface, skinned, pose, hair_cloth, asset.scalp_hair, gla.skeleton.len())
                 })
                 .collect::<Vec<_>>()
         } else {

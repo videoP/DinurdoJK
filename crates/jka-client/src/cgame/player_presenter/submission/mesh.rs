@@ -964,6 +964,7 @@ pub(in crate::cgame::player_presenter) fn build_gpu_mesh_source(
     jiggle_profile: Option<&JiggleProfile>,
     jiggle_remesh: JiggleRemeshTuning,
     joined_breast_bake: Option<&BreastBake>,
+    scalp_hair: bool,
 ) -> Result<Arc<Ghoul2GpuMeshSource>, String> {
     if surface.vertices.len() != surface.texcoords.len() {
         return Err(format!(
@@ -1066,13 +1067,17 @@ pub(in crate::cgame::player_presenter) fn build_gpu_mesh_source(
     // Keep capacity tight after midpoint generation; these Arcs live with the
     // model asset for its whole residency.
     indices.shrink_to_fit();
+    let qpath = model_qpath.replace('\\', "/").to_ascii_lowercase();
+    // The renderer keeps meshes by key: an updated download needs a new one.
+    let download = jka_assets::downloaded::serial(&qpath)
+        .map_or_else(String::new, |serial| format!("#download{serial}"));
     let base_key = Arc::<str>::from(format!(
-        "{}#lod{}#surface{}{}",
-        model_qpath.replace('\\', "/").to_ascii_lowercase(),
+        "{qpath}#lod{}#surface{}{}{download}",
         lod_index,
         surface.surface_index,
         if two_sided { "#twosided" } else { "" },
     ));
+    let base_key = if scalp_hair { Arc::<str>::from(format!("{base_key}#hair_scalp_v1")) } else { base_key };
     let base_key = if jiggle_remesh.body_shape.is_neutral() && jiggle_remesh.body_details.is_neutral() {
         base_key
     } else {
@@ -1122,6 +1127,7 @@ pub(in crate::cgame::player_presenter) fn build_lod_gpu_meshes(
     jiggle_profile: Option<&JiggleProfile>,
     jiggle_remesh: JiggleRemeshTuning,
     joined_breast_bakes: &JoinedBreastBakes,
+    scalp_hair: bool,
 ) -> Result<Vec<Option<Arc<Ghoul2GpuMeshSource>>>, String> {
     glm.lods
         .iter()
@@ -1141,6 +1147,7 @@ pub(in crate::cgame::player_presenter) fn build_lod_gpu_meshes(
                         joined_breast_bakes
                             .get(&(lod_index, surface_index))
                             .map(Arc::as_ref),
+                        scalp_hair,
                     )
                 })
                 .transpose()

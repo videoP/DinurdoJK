@@ -3,34 +3,91 @@
 //! A single `VkPipelineCache` blob is opaque and append-only: stale entries from
 //! old builds are never evicted, so it could only be deleted whole once it grew
 //! too large, after which every pipeline compiled cold again (a hardware-RT world
-//! PSO costs seconds in the NVIDIA driver). Instead, each pipeline gets its own
-//! small cache file, keyed by the SPIR-V of its stages, its entry points, its
-//! fixed-function state and the device/driver validation key. Reading a file
-//! refreshes its modified time and the least recently used files are deleted
-//! when the directory exceeds `MAX_BYTES`.
+//! PSO costs seconds in the NVIDIA driver). Each pipeline keeps its own lookup
+//! key and eviction age, but keys with byte-identical driver data share a
+//! payload. Entries of 512 KiB or more are split into content-defined chunks,
+//! so repeated ranges across opaque driver blobs are stored once. Legacy inline
+//! and whole references remain readable and migrate lazily.
 //!
 //! Used only for pipelines created without an explicit `cache` while
 //! `DINURDOJK_VK_PIPELINE_CACHE` names a directory. The key is only a lookup
 //! hint: the driver still validates every entry against the full create info,
 //! so a collision or a driver update costs a compile, never a wrong pipeline.
 //! A checksum trailer rejects torn files before the driver sees them.
-use alloc::{format, vec::Vec};
+use alloc::{format, string::String, vec::Vec};
 use ash::vk;
-use std::collections::hash_map::DefaultHasher;
+use std::collections::{hash_map::DefaultHasher, HashMap};
+use std::fs::{self, File, OpenOptions};
 use std::hash::{Hash, Hasher};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use super::pipeline_cache_progress::{Operation, Progress};
 
 const VERSION: u8 = 1;
+const REFERENCE_MAGIC: &[u8; 8] = b"DJKVKREF";
+const REFERENCE_LEN: usize = 24;
+const PAYLOADS: &str = "payloads";
+// Versioned separately from lookup keys. Old inline and DJKVKREF entries
+// stay readable. New writers share the same payload namespace with native parts.
+const CHUNK_MAGIC: &[u8; 8] = b"DJKVKC01";
+const CHUNK_HEADER: usize = 28; // magic, full checksum, full length, count
+const CHUNK_MIN: usize = 8 << 10;
+const CHUNK_MAX: usize = 64 << 10;
+const CHUNK_MASK: u64 = (1 << 14) - 1;
+const CHUNK_THRESHOLD: usize = 512 << 10;
+const MAX_ENTRY_BYTES: usize = MAX_BYTES as usize;
+const MAX_CHUNKS: usize = MAX_ENTRY_BYTES / CHUNK_MIN + 1;
+const MAX_MANIFEST: usize = CHUNK_HEADER + MAX_CHUNKS * 16 + 8;
+
+// Fixed, deterministic Gear table. The low 14 bits depend on at most the
+// previous 14 bytes, so boundary candidates resynchronize after offset shifts.
+const fn gear_table() -> [u64; 256] {
+    let mut table = [0; 256];
+    let mut i = 0;
+    let mut state = 0x243f6a8885a308d3u64;
+    while i < 256 {
+        state = state.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        table[i] = z ^ (z >> 31);
+        i += 1;
+    }
+    table
+}
+const GEAR: [u64; 256] = gear_table();
+
+fn chunks(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = data;
+    core::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let limit = rest.len().min(CHUNK_MAX);
+        let mut end = limit;
+        let mut hash = 0u64;
+        for (i, &byte) in rest[..limit].iter().enumerate() {
+            hash = (hash << 1).wrapping_add(GEAR[byte as usize]);
+            if i + 1 >= CHUNK_MIN && hash & CHUNK_MASK == 0 {
+                end = i + 1;
+                break;
+            }
+        }
+        let (chunk, tail) = rest.split_at(end);
+        rest = tail;
+        Some(chunk)
+    })
+}
 /// Least-recently-used files are deleted past this many bytes, down to 3/4.
 /// Hardware-RT settings make even model pipelines ~1.4-2 MB each, and one cold
 /// session of them wrote ~255 MiB; a smaller cap evicted entries still in use.
 const MAX_BYTES: u64 = 1 << 30;
-/// Re-run eviction after this many bytes were written in one process.
+/// Re-run eviction after this much write/retirement activity in one process.
 const EVICT_AFTER_WRITTEN: u64 = 32 << 20;
 
-static WRITTEN: AtomicU64 = AtomicU64::new(0);
+static EVICT_ACTIVITY: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn spirv_hash(words: &[u32]) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -38,43 +95,305 @@ pub(super) fn spirv_hash(words: &[u32]) -> u64 {
     hasher.finish()
 }
 
-/// Delete the oldest files until the directory fits `MAX_BYTES`.
-fn evict_oldest(dir: &Path) {
-    let Ok(read) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut files: Vec<_> = read
-        .filter_map(Result::ok)
-        .filter_map(|e| {
-            let meta = e.metadata().ok()?;
-            meta.is_file().then_some(())?;
-            Some((meta.modified().ok()?, meta.len(), e.path()))
-        })
-        .collect();
-    let mut total: u64 = files.iter().map(|f| f.1).sum();
-    if total <= MAX_BYTES {
-        return;
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PayloadId {
+    checksum: u64,
+    len: u64,
+}
+
+impl PayloadId {
+    fn new(data: &[u8]) -> Self {
+        Self { checksum: checksum(data), len: data.len() as u64 }
     }
-    files.sort_by_key(|f| f.0);
-    for (_, len, path) in files {
-        if total <= MAX_BYTES * 3 / 4 {
-            break;
+
+    fn name(self) -> String {
+        format!("{:016x}-{:016x}.bin", self.checksum, self.len)
+    }
+
+    fn append(self, bytes: &mut Vec<u8>) {
+        bytes.extend_from_slice(&self.checksum.to_le_bytes());
+        bytes.extend_from_slice(&self.len.to_le_bytes());
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let id = Self {
+            checksum: u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?),
+            len: u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?),
+        };
+        (id.len > 0 && id.len <= MAX_ENTRY_BYTES as u64).then_some(id)
+    }
+
+    fn reference(self) -> [u8; REFERENCE_LEN] {
+        let mut bytes = [0; REFERENCE_LEN];
+        bytes[..8].copy_from_slice(REFERENCE_MAGIC);
+        bytes[8..16].copy_from_slice(&self.checksum.to_le_bytes());
+        bytes[16..].copy_from_slice(&self.len.to_le_bytes());
+        bytes
+    }
+
+    fn from_reference(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != REFERENCE_LEN || &bytes[..8] != REFERENCE_MAGIC {
+            return None;
         }
-        if std::fs::remove_file(&path).is_ok() {
-            total -= len;
-        }
+        Self::decode(&bytes[8..])
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    Inline,
+    Whole,
+    Chunked,
+}
+
+struct ChunkManifest {
+    full: PayloadId,
+    parts: Vec<PayloadId>,
+}
+
+impl ChunkManifest {
+    fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(CHUNK_HEADER + self.parts.len() * 16 + 8);
+        bytes.extend_from_slice(CHUNK_MAGIC);
+        self.full.append(&mut bytes);
+        bytes.extend_from_slice(&(self.parts.len() as u32).to_le_bytes());
+        for part in &self.parts {
+            part.append(&mut bytes);
+        }
+        // Domain-separate from the old inline checksum. An older reader
+        // must reject this reference rather than hand manifest bytes to Vulkan.
+        let check = !checksum(&bytes);
+        bytes.extend_from_slice(&check.to_le_bytes());
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if !bytes.starts_with(CHUNK_MAGIC) || bytes.len() < CHUNK_HEADER + 8 {
+            return None;
+        }
+        let full = PayloadId::decode(&bytes[8..24])?;
+        let count = u32::from_le_bytes(bytes[24..28].try_into().ok()?) as usize;
+        if count == 0 || count > MAX_CHUNKS || bytes.len() != CHUNK_HEADER + count * 16 + 8 {
+            return None;
+        }
+        let end = bytes.len() - 8;
+        if !checksum(&bytes[..end]) != u64::from_le_bytes(bytes[end..].try_into().ok()?) {
+            return None;
+        }
+        let mut parts = Vec::with_capacity(count);
+        let mut total = 0u64;
+        for (i, encoded) in bytes[CHUNK_HEADER..end].chunks_exact(16).enumerate() {
+            let part = PayloadId::decode(encoded)?;
+            if part.len > CHUNK_MAX as u64 || (i + 1 < count && part.len < CHUNK_MIN as u64) {
+                return None;
+            }
+            total = total.checked_add(part.len)?;
+            if total > full.len {
+                return None;
+            }
+            parts.push(part);
+        }
+        (total == full.len).then_some(Self { full, parts })
+    }
+}
+
+// Never allocate from a cache-provided length without a ceiling. An exact
+// read plus EOF check also rejects files that change length during reading.
+fn read_bounded(path: &Path, max: usize) -> io::Result<Vec<u8>> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if len > max as u64 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "oversize Vulkan cache entry"));
+    }
+    let mut data = Vec::new();
+    data.try_reserve_exact(len as usize).map_err(|_| io::Error::other("Vulkan cache allocation"))?;
+    data.resize(len as usize, 0);
+    file.read_exact(&mut data)?;
+    if file.read(&mut [0u8; 1])? != 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Vulkan cache entry grew during read"));
+    }
+    Ok(data)
+}
+
+// Only inspect potential references during GC; don't load every inline blob.
+// An unreadable key aborts collection, rather than orphaning live payloads.
+fn referenced_payloads(path: &Path, len: u64) -> io::Result<Vec<String>> {
+    if len < 8 || len > MAX_MANIFEST as u64 {
+        return Ok(Vec::new());
+    }
+    let mut file = File::open(path)?;
+    let mut magic = [0; 8];
+    file.read_exact(&mut magic)?;
+    if &magic == CHUNK_MAGIC {
+        let data = read_bounded(path, MAX_MANIFEST)?;
+        return Ok(ChunkManifest::decode(&data).map_or_else(Vec::new, |manifest| {
+            manifest.parts.into_iter().map(PayloadId::name).collect()
+        }));
+    }
+    if len == REFERENCE_LEN as u64 && &magic == REFERENCE_MAGIC {
+        let data = read_bounded(path, REFERENCE_LEN)?;
+        return Ok(PayloadId::from_reference(&data).map_or_else(Vec::new, |id| {
+            alloc::vec![id.name()]
+        }));
+    }
+    Ok(Vec::new())
+}
+
+// Publication of references and payload collection use the same lock across
+// processes. Reads can race with eviction as they did with inline entries.
+fn lock_payloads(dir: &Path) -> io::Result<File> {
+    fs::create_dir_all(dir)?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(".lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+/// Count shared storage once and remove it only after its last key is gone.
+/// The caller holds the payload lock.
+fn evict_oldest(dir: &Path, payloads: &Path) -> io::Result<()> {
+    evict_to_budget(dir, payloads, MAX_BYTES)
+}
+
+fn evict_to_budget(dir: &Path, payloads: &Path, budget: u64) -> io::Result<()> {
+    let mut files = Vec::new();
+    let mut shared = HashMap::<_, (usize, u64)>::new();
+    let mut total = 0;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = entry.metadata()?;
+        if !meta.is_file() {
+            continue;
+        }
+        let len = meta.len();
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some("tmp") => {
+                // All publishers hold this same lock, including inline writes.
+                if fs::remove_file(path).is_err() {
+                    total += len;
+                }
+            }
+            Some("bin") => {
+                let blobs = referenced_payloads(&path, len)?;
+                for name in &blobs {
+                    shared.entry(name.clone()).or_default().0 += 1;
+                }
+                total += len;
+                files.push((meta.modified().ok(), len, path, blobs));
+            }
+            _ => {}
+        }
+    }
+    for entry in fs::read_dir(payloads)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = entry.metadata()?;
+        if !meta.is_file() {
+            continue;
+        }
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some("tmp") => {
+                // No writer can be using a payload temporary while we hold the lock.
+                if fs::remove_file(path).is_err() {
+                    total += meta.len();
+                }
+            }
+            Some("bin") => {
+                if let Some((_, len)) = entry.file_name().to_str().and_then(|name| shared.get_mut(name)) {
+                    *len = meta.len();
+                    total += *len;
+                } else if fs::remove_file(&path).is_err() {
+                    total += meta.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    if total <= budget {
+        return Ok(());
+    }
+    files.sort_by_key(|f| f.0);
+    for (_, len, path, blobs) in files {
+        if total <= budget * 3 / 4 {
+            break;
+        }
+        if fs::remove_file(&path).is_err() {
+            continue;
+        }
+        total -= len;
+        for name in blobs {
+            let (keys, blob_len) = shared.get_mut(&name).unwrap();
+            *keys -= 1;
+            if *keys == 0 && fs::remove_file(payloads.join(name)).is_ok() {
+                total -= *blob_len;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn directory() -> Option<&'static PathBuf> {
-    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let dir = PathBuf::from(std::env::var_os("DINURDOJK_VK_PIPELINE_CACHE")?);
-        std::fs::create_dir_all(&dir).ok()?;
-        evict_oldest(&dir);
-        Some(dir)
-    })
-    .as_ref()
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(dir) = DIR.get() {
+        return Some(dir);
+    }
+    // Pipelines can be created before the game installs its adapter cache.
+    // Leave the directory unset so that subsequent lookups can use it.
+    let dir = PathBuf::from(std::env::var_os("DINURDOJK_VK_PIPELINE_CACHE")?);
+    fs::create_dir_all(&dir).ok()?;
+    Some(DIR.get_or_init(|| {
+        if std::env::var_os("DINURDOJK_VK_CACHE_TEST_ROOT").is_some() || super::graphics_libraries::trace() {
+            eprintln!("[VK DISK CACHE] resolved directory={}", dir.display());
+        }
+        let payloads = dir.join(PAYLOADS);
+        if let Ok(_lock) = lock_payloads(&payloads) {
+            let _ = evict_oldest(&dir, &payloads);
+        }
+        dir
+    }))
+}
+
+// Native binaries use driver-provided exact keys, not the legacy hash lookup.
+// Keep them in the same directory, payload store, checksum format and budget.
+// Callers generate names using only fixed prefixes and hex key bytes.
+pub(super) fn binary_directory_available() -> bool {
+    directory().is_some()
+}
+
+pub(super) fn read_binary_bounded(name: &str, max: usize) -> Option<Vec<u8>> {
+    let dir = directory()?;
+    read_entry_bounded(&dir.join(name), &dir.join(PAYLOADS), max).map(|(data, _, _)| data)
+}
+
+pub(super) fn write_binary(name: &str, data: &[u8]) -> io::Result<()> {
+    let dir = directory().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Vulkan cache directory"))?;
+    let path = dir.join(name);
+    if data.is_empty() || data.len() > MAX_ENTRY_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid Vulkan cache payload size"));
+    }
+    let migrate = match read_entry_bounded(&path, &dir.join(PAYLOADS), data.len()) {
+        Some((old, _, kind)) if old == data => {
+            if !should_chunk(data.len()) || kind == EntryKind::Chunked {
+                return Ok(());
+            }
+            true
+        }
+        _ => false,
+    };
+    let id = PayloadId::new(data);
+    let mut bytes = data.to_vec();
+    bytes.extend_from_slice(&id.checksum.to_le_bytes());
+    if store(&path, &bytes, id, migrate)?
+        || read_entry_bounded(&path, &dir.join(PAYLOADS), data.len()).is_some_and(|(old, _, _)| old == data) {
+        Ok(())
+    } else {
+        Err(io::Error::other("Vulkan cache key changed during publication"))
+    }
 }
 
 fn checksum(bytes: &[u8]) -> u64 {
@@ -87,7 +406,77 @@ fn checksum(bytes: &[u8]) -> u64 {
 pub(super) struct Slot {
     pub(super) cache: vk::PipelineCache,
     path: PathBuf,
-    loaded: Option<u64>,
+    loaded: Option<PayloadId>,
+    kind: Option<EntryKind>,
+}
+
+impl Slot {
+
+    pub(super) fn file_name(&self) -> &str {
+        self.path.file_name().and_then(|name| name.to_str()).unwrap_or("-")
+    }
+    pub(super) fn seeded(&self) -> bool {
+        self.loaded.is_some()
+    }
+}
+
+fn checked_payload(mut bytes: Vec<u8>, expected: Option<PayloadId>) -> Option<(Vec<u8>, PayloadId)> {
+    let len = bytes.len().checked_sub(8)?;
+    if len == 0 || len > MAX_ENTRY_BYTES {
+        return None;
+    }
+    let stored_checksum = u64::from_le_bytes(bytes[len..].try_into().ok()?);
+    bytes.truncate(len);
+    let id = PayloadId::new(&bytes);
+    (stored_checksum == id.checksum && expected.is_none_or(|expected| expected == id))
+        .then_some((bytes, id))
+}
+
+fn read_payload(payloads: &Path, id: PayloadId) -> Option<Vec<u8>> {
+    let bytes = read_bounded(&payloads.join(id.name()), id.len as usize + 8).ok()?;
+    checked_payload(bytes, Some(id)).map(|(data, _)| data)
+}
+
+fn read_entry(path: &Path, payloads: &Path) -> Option<(Vec<u8>, PayloadId, EntryKind)> {
+    read_entry_bounded(path, payloads, MAX_ENTRY_BYTES)
+}
+
+fn read_entry_bounded(path: &Path, payloads: &Path, max: usize) -> Option<(Vec<u8>, PayloadId, EntryKind)> {
+    let max = max.min(MAX_ENTRY_BYTES);
+    // Bound reference metadata by the maximum possible number of chunks for
+    // this caller's payload, not the global legacy limit.
+    let manifest_max = CHUNK_HEADER + (max / CHUNK_MIN + 1) * 16 + 8;
+    let entry = read_bounded(path, (max + 8).max(REFERENCE_LEN).max(manifest_max)).ok()?;
+    let manifest = if entry.starts_with(CHUNK_MAGIC) {
+        ChunkManifest::decode(&entry)
+    } else {
+        None
+    };
+    let (data, id, kind) = if let Some(manifest) = manifest {
+        if manifest.full.len > max as u64 { return None; }
+        let mut data = Vec::new();
+        data.try_reserve_exact(manifest.full.len as usize).ok()?;
+        for part in manifest.parts {
+            data.extend_from_slice(&read_payload(payloads, part)?);
+        }
+        // Per-chunk checks alone cannot detect a wrong order or missing part.
+        if PayloadId::new(&data) != manifest.full {
+            return None;
+        }
+        (data, manifest.full, EntryKind::Chunked)
+    } else if let Some(id) = PayloadId::from_reference(&entry) {
+        if id.len > max as u64 { return None; }
+        (read_payload(payloads, id)?, id, EntryKind::Whole)
+    } else {
+        if entry.len() > max + 8 { return None; }
+        let (data, id) = checked_payload(entry, None)?;
+        (data, id, EntryKind::Inline)
+    };
+    // Update the key's age independently even when other keys share the bytes.
+    if let Ok(file) = OpenOptions::new().write(true).open(path) {
+        let _ = file.set_modified(std::time::SystemTime::now());
+    }
+    Some((data, id, kind))
 }
 
 /// `key` must hash everything that selects the pipeline: stage SPIR-V hashes,
@@ -102,58 +491,374 @@ pub(super) fn open(raw: &ash::Device, validation_key: [u8; 16], key: impl Hash) 
         *lane = hasher.finish();
     }
     let path = dir.join(format!("{:016x}{:016x}.bin", lanes[0], lanes[1]));
-    let mut data = std::fs::read(&path).ok().filter(|bytes| bytes.len() > 8);
-    if let Some(bytes) = data.as_mut() {
-        let tail = bytes.split_off(bytes.len() - 8);
-        if u64::from_le_bytes(tail.try_into().unwrap()) != checksum(bytes) {
-            data = None;
-        } else if let Ok(file) = std::fs::File::options().write(true).open(&path) {
-            // Mark as recently used so eviction drops what nothing needs any more.
-            let _ = file.set_modified(std::time::SystemTime::now());
-        }
-    }
+    let loaded = read_entry(&path, &dir.join(PAYLOADS));
     let mut info = vk::PipelineCacheCreateInfo::default();
-    if let Some(bytes) = data.as_deref() {
+    if let Some((bytes, _, _)) = &loaded {
         info = info.initial_data(bytes);
     }
     let cache = unsafe { raw.create_pipeline_cache(&info, None) }.ok()?;
     Some(Slot {
         cache,
         path,
-        loaded: data.as_deref().map(checksum),
+        loaded: loaded.as_ref().map(|(_, id, _)| *id),
+        kind: loaded.map(|(_, _, kind)| kind),
     })
 }
 
 /// Persist the cache if the driver added to it (a miss), then destroy it.
-pub(super) fn close(raw: &ash::Device, slot: Slot, pipeline_created: bool) {
+pub(super) fn close_reported(
+    raw: &ash::Device,
+    slot: Slot,
+    pipeline_created: bool,
+    progress: Progress,
+) {
+    let start = progress.begin("Saving to Vulkan disk cache");
+    if let Some(operation) = persist(raw, slot, pipeline_created) {
+        progress.end(start, operation);
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8], durable: bool) -> io::Result<()> {
+    let thread = format!("{:?}", std::thread::current().id()).replace(['(', ')'], "");
+    let temp = path.with_extension(format!("{}-{thread}.tmp", std::process::id()));
+    let result = (|| {
+        let mut file = File::create(&temp)?;
+        file.write_all(bytes)?;
+        if durable {
+            file.sync_all()?;
+        }
+        drop(file); // Windows rename must not depend on an open temporary handle.
+        fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn should_chunk(len: usize) -> bool {
+    len >= CHUNK_THRESHOLD && len <= MAX_ENTRY_BYTES
+}
+
+// Caller holds the cross-process lock. Every reused chunk must compare equal
+// byte-for-byte, not merely have the same checksum and length. A collision or
+// unavailable chunk aborts this representation; the legacy path still works.
+fn publish_chunks(path: &Path, payloads: &Path, data: &[u8], id: PayloadId,
+                  written: &mut u64) -> io::Result<()> {
+    let mut parts = Vec::new();
+    for chunk in chunks(data) {
+        let part = PayloadId::new(chunk);
+        let blob = payloads.join(part.name());
+        match read_bounded(&blob, chunk.len() + 8) {
+            Ok(existing) if existing.len() == chunk.len() + 8
+                && &existing[..chunk.len()] == chunk
+                && existing[chunk.len()..] == part.checksum.to_le_bytes() => {}
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "Vulkan chunk collision or corruption")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let mut bytes = chunk.to_vec();
+                bytes.extend_from_slice(&part.checksum.to_le_bytes());
+                write_atomic(&blob, &bytes, true)?;
+                *written += bytes.len() as u64;
+            }
+            Err(error) => return Err(error),
+        }
+        parts.push(part);
+    }
+    // Persist the new directory entries before publishing the reference on
+    // Unix. Windows has no portable std directory fsync; a power-loss gap is
+    // handled as a cache miss by reconstruction, not as trusted driver bytes.
+    #[cfg(unix)]
+    if *written != 0 {
+        File::open(payloads)?.sync_all()?;
+    }
+    let manifest = ChunkManifest { full: id, parts }.encode();
+    write_atomic(path, &manifest, true)?;
+    *written += manifest.len() as u64;
+    Ok(())
+}
+
+/// Publish payload(s) before their reference. An interrupted write leaves
+/// unreferenced files for the next GC, never trusted partial driver data.
+fn store(path: &Path, bytes: &[u8], id: PayloadId, migrate: bool) -> io::Result<bool> {
+    store_with_policy(path, bytes, id, migrate, should_chunk(id.len as usize))
+}
+
+fn store_with_policy(path: &Path, bytes: &[u8], id: PayloadId, migrate: bool,
+                     chunked: bool) -> io::Result<bool> {
+    if id.len == 0 || id.len > MAX_ENTRY_BYTES as u64 || bytes.len() != id.len as usize + 8 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid Vulkan cache payload size"));
+    }
+    let dir = path.parent().unwrap();
+    let payloads = dir.join(PAYLOADS);
+    let _lock = lock_payloads(&payloads)?;
+    let data = &bytes[..id.len as usize];
+    let mut old_kind = None;
+    if migrate {
+        // Another process may have replaced the key while Vulkan was using it.
+        // Compare reconstructed bytes while holding the publication lock.
+        let Some((old, _, kind)) = read_entry(path, &payloads) else { return Ok(false); };
+        if old != data || kind == EntryKind::Chunked || (!chunked && kind != EntryKind::Inline) {
+            return Ok(false);
+        }
+        old_kind = Some(kind);
+    }
+    let mut written = 0;
+    let mut result = Ok(true);
+    let mut published = false;
+    if chunked {
+        published = publish_chunks(path, &payloads, data, id, &mut written).is_ok();
+    }
+    if !published {
+        // If a migration to chunks failed, keep an already-valid old key.
+        // A miss still has the existing whole-payload/inline fallback.
+        if migrate && chunked {
+            result = Ok(false);
+        } else {
+            let blob = payloads.join(id.name());
+            let share = match read_bounded(&blob, bytes.len()) {
+                Ok(existing) => existing == bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound
+                    && old_kind == Some(EntryKind::Inline)
+                    && fs::hard_link(path, &blob).is_ok() => true,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if write_atomic(&blob, bytes, false).is_ok() {
+                        written += bytes.len() as u64;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Err(_) => false,
+            };
+            if share {
+                result = write_atomic(path, &id.reference(), false).map(|()| {
+                    written += REFERENCE_LEN as u64;
+                    true
+                });
+            } else if migrate {
+                result = Ok(false);
+            } else {
+                result = write_atomic(path, bytes, false).map(|()| {
+                    written += bytes.len() as u64;
+                    true
+                });
+            }
+        }
+    }
+    // Account for successful orphan writes too, even if the key failed.
+    // Lazy migration can retire a large whole blob while writing only a tiny
+    // manifest. Count that activity too so orphaned whole blobs are reclaimed
+    // during a session instead of waiting indefinitely for 32 MiB of writes.
+    let retired = if published && old_kind == Some(EntryKind::Whole) { id.len + 8 } else { 0 };
+    let activity = written + retired;
+    let previous = EVICT_ACTIVITY.fetch_add(activity, Ordering::Relaxed);
+    if (previous + activity) / EVICT_AFTER_WRITTEN != previous / EVICT_AFTER_WRITTEN {
+        let _ = evict_oldest(dir, &payloads);
+    }
+    result
+}
+
+fn persist(raw: &ash::Device, slot: Slot, pipeline_created: bool) -> Option<Operation> {
     let data = pipeline_created.then(|| unsafe { raw.get_pipeline_cache_data(slot.cache) });
     unsafe { raw.destroy_pipeline_cache(slot.cache, None) };
     let Some(data) = data else {
-        return;
+        return None;
     };
     let Ok(mut data) = data else {
-        return;
+        return Some(Operation::SaveFailed);
     };
-    let sum = checksum(&data);
-    if data.is_empty() || slot.loaded == Some(sum) {
-        return;
+    if data.is_empty() {
+        return Some(Operation::NoDataToSave);
     }
-    data.extend_from_slice(&sum.to_le_bytes());
-    // Unique per thread: several pipeline workers may compile the same pipeline.
-    let temp = slot.path.with_extension(
-        format!("{:?}.tmp", std::thread::current().id()).replace(['(', ')'], ""),
-    );
-    if std::fs::write(&temp, &data)
-        .and_then(|()| std::fs::rename(&temp, &slot.path))
-        .is_err()
-    {
-        let _ = std::fs::remove_file(&temp);
-        return;
+    let id = PayloadId::new(&data);
+    let unchanged = slot.loaded == Some(id);
+    if unchanged && slot.kind != Some(EntryKind::Inline)
+        && !(slot.kind == Some(EntryKind::Whole) && should_chunk(data.len())) {
+        return None;
     }
-    let written = WRITTEN.fetch_add(data.len() as u64, Ordering::Relaxed) + data.len() as u64;
-    if written / EVICT_AFTER_WRITTEN != (written - data.len() as u64) / EVICT_AFTER_WRITTEN {
-        if let Some(dir) = directory() {
-            evict_oldest(dir);
+    data.extend_from_slice(&id.checksum.to_le_bytes());
+    match store(&slot.path, &data, id, unchanged) {
+        Ok(true) => Some(Operation::Saved),
+        Ok(false) => None,
+        Err(_) => Some(Operation::SaveFailed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!("djk-vk-cache-wp05-{}-{}",
+                std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            // Refuse an existing directory rather than deleting anything in it.
+            fs::create_dir(&dir).unwrap();
+            fs::create_dir(dir.join(PAYLOADS)).unwrap();
+            Self(dir)
         }
+        fn key(&self, name: &str) -> PathBuf { self.0.join(name) }
+        fn payloads(&self) -> PathBuf { self.0.join(PAYLOADS) }
+        fn gc(&self, budget: u64) {
+            let _lock = lock_payloads(&self.payloads()).unwrap();
+            evict_to_budget(&self.0, &self.payloads(), budget).unwrap();
+        }
+        fn footprint(&self) -> u64 {
+            [&self.0, &self.payloads()].into_iter().flat_map(|dir| {
+                fs::read_dir(dir).unwrap().map(|entry| entry.unwrap())
+            }).filter_map(|entry| {
+                let meta = entry.metadata().unwrap();
+                meta.is_file().then_some(meta.len())
+            }).sum()
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    fn random_bytes(len: usize, mut state: u64) -> Vec<u8> {
+        // Deterministic xorshift64, independent from the chunk-boundary table.
+        (0..len).map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        }).collect()
+    }
+    fn encoded(data: &[u8]) -> (PayloadId, Vec<u8>) {
+        let id = PayloadId::new(data);
+        let mut bytes = data.to_vec();
+        bytes.extend_from_slice(&id.checksum.to_le_bytes());
+        (id, bytes)
+    }
+    fn save(fixture: &Fixture, name: &str, data: &[u8], chunked: bool, migrate: bool) -> bool {
+        let (id, bytes) = encoded(data);
+        store_with_policy(&fixture.key(name), &bytes, id, migrate, chunked).unwrap()
+    }
+    fn read(fixture: &Fixture, name: &str) -> Option<Vec<u8>> {
+        read_entry(&fixture.key(name), &fixture.payloads()).map(|(data, _, _)| data)
+    }
+
+    #[test]
+    fn bounded_reader_rejects_oversize_in_every_format() {
+        let fixture = Fixture::new();
+        let data = random_bytes(CHUNK_THRESHOLD + 123, 41);
+        fs::write(fixture.key("inline.bin"), encoded(&data).1).unwrap();
+        assert!(save(&fixture, "whole.bin", &data, false, false));
+        assert!(save(&fixture, "chunks.bin", &data, true, false));
+        for name in ["inline.bin", "whole.bin", "chunks.bin"] {
+            assert!(read_entry_bounded(&fixture.key(name), &fixture.payloads(), data.len() - 1).is_none());
+            assert_eq!(read_entry_bounded(&fixture.key(name), &fixture.payloads(), data.len()).unwrap().0, data);
+        }
+    }
+
+    #[test]
+    fn shifted_shared_block_and_native_part() {
+        let fixture = Fixture::new();
+        let block = random_bytes(2 << 20, 0xabcdef123);
+        let native = "native-part-v1-fixture.bin";
+        assert!(save(&fixture, native, &block, true, false));
+        let mut distinct = 0u64;
+        for i in 0..32 {
+            let mut data = random_bytes(113 + i * 517, 19 + i as u64);
+            distinct += data.len() as u64;
+            data.extend_from_slice(&block);
+            let suffix = random_bytes(57 + i * 31, 1000 + i as u64);
+            distinct += suffix.len() as u64;
+            data.extend_from_slice(&suffix);
+            let key = format!("legacy-{i}.bin");
+            assert!(save(&fixture, &key, &data, true, false));
+            assert!(read(&fixture, &key).unwrap() == data);
+        }
+        assert!(read(&fixture, native).unwrap() == block);
+        let extra = 32 * block.len() as u64;
+        let ideal = block.len() as u64 + distinct;
+        assert!(fixture.footprint() <= ideal + extra / 20);
+    }
+
+    #[test]
+    fn old_formats_and_lazy_migration() {
+        let fixture = Fixture::new();
+        let data = random_bytes(CHUNK_THRESHOLD + 123, 99);
+        let (_, bytes) = encoded(&data);
+        fs::write(fixture.key("inline.bin"), &bytes).unwrap();
+        let magic_inline = b"DJKVKC01 legacy opaque native bytes";
+        fs::write(fixture.key("magic-inline.bin"), encoded(magic_inline).1).unwrap();
+        assert!(read(&fixture, "magic-inline.bin").unwrap() == magic_inline);
+        assert!(save(&fixture, "whole.bin", &data, false, false));
+        assert!(read(&fixture, "inline.bin").unwrap() == data);
+        assert!(read(&fixture, "whole.bin").unwrap() == data);
+        assert!(save(&fixture, "inline.bin", &data, true, true));
+        assert!(save(&fixture, "whole.bin", &data, true, true));
+        fixture.gc(MAX_BYTES);
+        assert!(read(&fixture, "inline.bin").unwrap() == data);
+        assert!(read(&fixture, "whole.bin").unwrap() == data);
+        assert!(!save(&fixture, "whole.bin", b"new data", true, true));
+    }
+
+    #[test]
+    fn missing_corrupt_and_misordered_chunks_are_misses() {
+        let fixture = Fixture::new();
+        let data = random_bytes(CHUNK_THRESHOLD + 123, 98);
+        assert!(save(&fixture, "key.bin", &data, true, false));
+        let key = fixture.key("key.bin");
+        let original = fs::read(&key).unwrap();
+        assert!(checked_payload(original.clone(), None).is_none());
+        let mut manifest = ChunkManifest::decode(&original).unwrap();
+        let part = fixture.payloads().join(manifest.parts[0].name());
+        let bytes = fs::read(&part).unwrap();
+        fs::remove_file(&part).unwrap();
+        assert!(read(&fixture, "key.bin").is_none());
+        let mut corrupt = bytes.clone();
+        corrupt[0] ^= 1;
+        fs::write(&part, &corrupt).unwrap();
+        assert!(read(&fixture, "key.bin").is_none());
+        // Publishing with this occupied chunk name must fall back without
+        // replacing the conflicting file or exposing a wrong reconstructed blob.
+        assert!(save(&fixture, "fallback.bin", &data, true, false));
+        assert!(read(&fixture, "fallback.bin").unwrap() == data);
+        assert!(fs::read(&part).unwrap() == corrupt);
+        fs::write(&part, &bytes).unwrap();
+        manifest.parts.swap(0, 1);
+        fs::write(&key, manifest.encode()).unwrap();
+        assert!(read(&fixture, "key.bin").is_none());
+        fs::write(&key, &original[..original.len() - 1]).unwrap();
+        assert!(read(&fixture, "key.bin").is_none());
+        fs::write(&key, original).unwrap();
+        assert!(read(&fixture, "key.bin").unwrap() == data);
+    }
+
+    #[test]
+    fn collection_keeps_native_and_chunk_references_until_last_key() {
+        let fixture = Fixture::new();
+        let data = random_bytes(CHUNK_THRESHOLD + 1, 177);
+        assert!(save(&fixture, "native-part-v1-fixture.bin", &data, false, false));
+        assert!(save(&fixture, "legacy.bin", &data, true, false));
+        let (_, orphan) = encoded(b"unpublished chunk");
+        let orphan_path = fixture.payloads().join(PayloadId::new(b"unpublished chunk").name());
+        fs::write(&orphan_path, orphan).unwrap();
+        let tmp = fixture.key("stale.tmp");
+        fs::write(&tmp, b"interrupted reference").unwrap();
+        fixture.gc(MAX_BYTES);
+        assert!(!orphan_path.exists() && !tmp.exists());
+        assert!(read(&fixture, "native-part-v1-fixture.bin").unwrap() == data);
+        let manifest = ChunkManifest::decode(&fs::read(fixture.key("legacy.bin")).unwrap()).unwrap();
+        // Give a native key a direct whole-reference to a chunk also used by
+        // the legacy manifest, exercising a cross-format shared payload.
+        let shared = manifest.parts[0];
+        fs::write(fixture.key("native-part-v1-shared.bin"), shared.reference()).unwrap();
+        let shared_path = fixture.payloads().join(shared.name());
+        fs::remove_file(fixture.key("legacy.bin")).unwrap();
+        fixture.gc(MAX_BYTES);
+        assert!(shared_path.exists());
+        fs::remove_file(fixture.key("native-part-v1-shared.bin")).unwrap();
+        fixture.gc(MAX_BYTES);
+        assert!(!shared_path.exists());
+        // Exercise real budget eviction with the native whole entry remaining.
+        fixture.gc(1);
+        assert!(read(&fixture, "native-part-v1-fixture.bin").is_none());
+        assert_eq!(fixture.footprint(), 0);
     }
 }

@@ -39,7 +39,7 @@ fn pane(
 
 fn acceptance_shader() -> String {
     let donor = ray_traced_world_shader_source_with_features(
-        include_str!("../../bsp.wgsl"),
+        include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl")),
         ReceiverFeatures {
             glass: true,
         },
@@ -453,7 +453,7 @@ fn raster_glass_gpu_transmission_acceptance() {
             })
             .await
             .unwrap();
-        let base = include_str!("../../bsp.wgsl");
+        let base = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl"));
         let mut source = String::new();
         for name in ["PointLight", "RasterGlassTriangle", "RasterGlassSlot"] {
             source.push_str(rt_models::declaration(base, &format!("struct {name} ")).unwrap());

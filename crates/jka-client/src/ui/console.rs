@@ -65,6 +65,19 @@ pub fn console_visible_line_capacity(w: u32, h: u32, size: ConsoleSize, scale: f
     (((input_y - CONSOLE_FIRST_Y - 8.0) / line_step).floor().max(0.0)) as usize
 }
 
+pub(crate) fn console_scrollbar(
+    w: u32, h: u32, size: ConsoleSize, scale: f32, total: usize, scrolled: usize,
+) -> Option<super::kit::Scrollbar> {
+    let visible = console_visible_line_capacity(w, h, size, scale);
+    if visible == 0 {
+        return None;
+    }
+    let y = CONSOLE_FIRST_Y - 2.0;
+    let rail_h = (console_input_y(w, h, size, scale) - 8.0 - y).max(1.0);
+    let first = total.saturating_sub(visible).saturating_sub(scrolled);
+    super::kit::Scrollbar::rows([w as f32 - 9.0, y, 4.0, rail_h], 18.0, first, total, visible)
+}
+
 pub fn console_text_hit(
     w: u32,
     h: u32,
@@ -799,30 +812,15 @@ pub(in crate::ui) fn build_console(out: &mut Vec<UiVertex>, ui: &UiSnapshot, w: 
     }
 
     // Scroll position: a thin rail on the right plus a "newer output below" pill.
-    let rail_top = first_y - 2.0;
-    let rail_h = (input_y - 8.0 - rail_top).max(1.0);
-    if max_lines > 0 && ui.console_total_lines > max_lines {
-        let total = ui.console_total_lines as f32;
-        let thumb_h = (rail_h * max_lines as f32 / total).clamp(18.0, rail_h);
-        let travel = rail_h - thumb_h;
-        let max_scroll = (ui.console_total_lines - max_lines) as f32;
-        let from_top = 1.0 - (ui.console_scrolled as f32 / max_scroll).clamp(0.0, 1.0);
+    if let Some(bar) = console_scrollbar(w, h, ui.console_size, ui.console_scale, ui.console_total_lines, ui.console_scrolled) {
+        let [x, y, _, rail_h] = bar.track;
+        rect(out, x + 1.0, y, 2.0, rail_h, with_alpha(CON_CYAN(), 0.07), w, h);
         rect(
             out,
-            wf - 8.0,
-            rail_top,
-            2.0,
-            rail_h,
-            with_alpha(CON_CYAN(), 0.07),
-            w,
-            h,
-        );
-        rect(
-            out,
-            wf - 9.0,
-            rail_top + travel * from_top,
-            4.0,
-            thumb_h,
+            bar.thumb[0],
+            bar.thumb[1],
+            bar.thumb[2],
+            bar.thumb[3],
             with_alpha(
                 if ui.console_scrolled > 0 {
                     CON_MAGENTA()

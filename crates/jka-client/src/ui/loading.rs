@@ -2,7 +2,7 @@
 use super::loading_layout::{self, ConnectionPromptUi};
 use crate::ui::{
     lighten, rect, rect_gradient, text, textured_rect_with_source, with_alpha, MapLoadingBar,
-    MapLoadingPhase, MapLoadingUi, UiVertex, HUD_INK_BOTTOM, HUD_INK_TOP, HUD_VALUE,
+    MapLoadingPhase, MapLoadingUi, ShaderCompileHud, UiVertex, HUD_INK_BOTTOM, HUD_INK_TOP, HUD_VALUE,
 };
 
 /// Neon edge (cyan to magenta) with a soft glow on `glow_dir` (+1 below, -1 above).
@@ -17,13 +17,13 @@ pub(in crate::ui) fn neon_edge(
     w: u32,
     h: u32,
 ) {
-    let l = with_alpha(LOAD_CYAN, 0.95);
-    let r = with_alpha(LOAD_MAGENTA, 0.95);
+    let l = with_alpha(LOAD_CYAN(), 0.95);
+    let r = with_alpha(LOAD_MAGENTA(), 0.95);
     rect_gradient(out, x, y, width, thickness, l, r, l, r, w, h);
     let mut offset = if glow_dir > 0.0 { thickness } else { 0.0 };
     for (height, alpha) in [(3.0, 0.16), (4.0, 0.07), (6.0, 0.025)] {
-        let gl = with_alpha(LOAD_CYAN, alpha);
-        let gr = with_alpha(LOAD_MAGENTA, alpha);
+        let gl = with_alpha(LOAD_CYAN(), alpha);
+        let gr = with_alpha(LOAD_MAGENTA(), alpha);
         let top = if glow_dir > 0.0 {
             y + offset
         } else {
@@ -48,7 +48,7 @@ pub(in crate::ui) fn progress_track(
     w: u32,
     h: u32,
 ) {
-    rect(out, x, y, width, height, [0.05, 0.08, 0.14, 0.96], w, h);
+    rect(out, x, y, width, height, surface(pal::CONSOLE_BAR(), 0.96), w, h);
     let fill = width * fraction.clamp(0.0, 1.0);
     if fill > 0.5 {
         rect_gradient(out, x, y, fill, height, from, to, from, to, w, h);
@@ -112,8 +112,8 @@ pub(in crate::ui) fn build_background_progress(
         h,
     );
     rect(out, x, y, panel_w, panel_h, [0.0, 0.0, 0.0, 0.10], w, h);
-    let l = with_alpha(LOAD_CYAN, 0.9);
-    let r = with_alpha(LOAD_MAGENTA, 0.9);
+    let l = with_alpha(LOAD_CYAN(), 0.9);
+    let r = with_alpha(LOAD_MAGENTA(), 0.9);
     rect_gradient(out, x, y, panel_w, 1.5, l, r, l, r, w, h);
     let fraction = loading_fraction(progress);
     text(
@@ -122,7 +122,7 @@ pub(in crate::ui) fn build_background_progress(
         x + 12.0,
         y + 9.0,
         1.1,
-        LOAD_LABEL,
+        LOAD_LABEL(),
         w,
         h,
     );
@@ -145,8 +145,8 @@ pub(in crate::ui) fn build_background_progress(
         panel_w - 24.0,
         5.0,
         fraction,
-        with_alpha(LOAD_CYAN, 0.55),
-        LOAD_CYAN,
+        with_alpha(LOAD_CYAN(), 0.55),
+        LOAD_CYAN(),
         w,
         h,
     );
@@ -330,56 +330,57 @@ fn paint_button(txt: &UiText<'_>, out: &mut Vec<UiVertex>, bounds: B, label: &st
     main: bool, enabled: bool, hovered: bool, s: f32, w: u32, h: u32)
 {
     let [x, y, bw, bh] = bounds;
-    let bg = if !enabled { [0.055, 0.071, 0.103, 0.82] }
-        else if hovered && main { [0.08, 0.30, 0.39, 0.99] }
-        else if hovered { [0.16, 0.20, 0.32, 0.99] }
-        else if main { [0.050, 0.19, 0.25, 0.95] }
-        else { [0.071, 0.087, 0.14, 0.95] };
+    let chip = pal::CONSOLE_CHIP();
+    let mix = super::kit::mix;
+    let bg = if !enabled { surface(chip, 0.82) }
+        else if hovered && main { surface(mix(chip, LOAD_CYAN(), 0.32), 0.99) }
+        else if hovered { surface(mix(chip, pal::CONSOLE_TEXT(), 0.14), 0.99) }
+        else if main { surface(mix(chip, LOAD_CYAN(), 0.18), 0.95) }
+        else { surface(chip, 0.95) };
     rect(out, x, y, bw, bh, bg, w, h);
     rect_gradient(out, x, y, bw, if hovered { 2.0 } else { 1.0 },
-        if main { LOAD_CYAN } else { LOAD_LABEL },
-        if main { LOAD_MAGENTA } else { LOAD_FAINT },
-        if main { LOAD_CYAN } else { LOAD_LABEL },
-        if main { LOAD_MAGENTA } else { LOAD_FAINT }, w, h);
+        if main { LOAD_CYAN() } else { LOAD_LABEL() },
+        if main { LOAD_MAGENTA() } else { LOAD_FAINT() },
+        if main { LOAD_CYAN() } else { LOAD_LABEL() },
+        if main { LOAD_MAGENTA() } else { LOAD_FAINT() }, w, h);
     if hovered && enabled {
         // Visible feedback on both primary and secondary choices.
-        super::rect_outline(out, x, y, bw, bh, 1.3, with_alpha(LOAD_CYAN, 0.73), w, h);
-        rect(out, x + 1.0, y + bh - 3.0, bw - 2.0, 2.0, with_alpha(LOAD_CYAN, 0.4), w, h);
+        super::rect_outline(out, x, y, bw, bh, 1.3, with_alpha(LOAD_CYAN(), 0.73), w, h);
+        rect(out, x + 1.0, y + bh - 3.0, bw - 2.0, 2.0, with_alpha(LOAD_CYAN(), 0.4), w, h);
     }
     let px = 14.0 * s;
     let text = ellipsize(txt, label, px, (bw - 20.0 * s).max(1.0));
-    txt.draw_centered(out, &text, bounds, px, if !enabled { LOAD_FAINT }
-        else if hovered { [1.0, 1.0, 1.0, 1.0] }
-        else if main { [0.90, 0.98, 1.0, 1.0] } else { LOAD_LABEL });
+    txt.draw_centered(out, &text, bounds, px, if !enabled { LOAD_FAINT() }
+        else if hovered || main { pal::CONSOLE_BRIGHT() } else { LOAD_LABEL() });
 }
 
 fn paint_connection_prompt(txt: &UiText<'_>, out: &mut Vec<UiVertex>, prompt: &ConnectionPromptUi,
     g: &loading_layout::DialogLayout, hovered: Option<ConnectionAction>, s: f32, w: u32, h: u32)
 {
-    rect(out, 0.0, 0.0, w as f32, h as f32, [0.002, 0.004, 0.014, 0.69], w, h);
+    rect(out, 0.0, 0.0, w as f32, h as f32, surface(pal::CONSOLE_BODY_TOP(), 0.69), w, h);
     let [x, y, bw, bh] = g.panel;
-    rect_gradient(out, x, y, bw, bh, [0.018, 0.028, 0.063, 0.99], [0.018, 0.028, 0.063, 0.99],
-        [0.025, 0.037, 0.072, 0.99], [0.025, 0.037, 0.072, 0.99], w, h);
+    let (top, bottom) = (surface(pal::CONSOLE_BODY_TOP(), 0.99), surface(pal::CONSOLE_BODY_BOTTOM(), 0.99));
+    rect_gradient(out, x, y, bw, bh, top, top, bottom, bottom, w, h);
     neon_edge(out, x, y, bw, 2.0, -1.0, w, h);
     match prompt {
         ConnectionPromptUi::MissingMap { map_name, reason, can_download } => {
             let missing_paks = reason.starts_with("Missing server-referenced PK3");
             draw_line(txt, out, if missing_paks { "SERVER-REFERENCED CONTENT IS MISSING" }
                 else { "THE SERVER USES A MAP NOT INSTALLED LOCALLY" },
-                g.kicker, 12.5*s, LOAD_CYAN, w, h);
+                g.kicker, 12.5*s, LOAD_CYAN(), w, h);
             title(txt, out, if missing_paks { "SERVER PACKAGES MISSING" } else { "MAP NOT FOUND" },
-                g.title, 24.0*s, [0.90, 0.97, 1.0, 1.0], w, h);
-            rect(out, g.subject[0], g.subject[1], g.subject[2], g.subject[3], [0.045, 0.065, 0.12, 0.99], w, h);
+                g.title, 24.0*s, pal::CONSOLE_BRIGHT(), w, h);
+            rect(out, g.subject[0], g.subject[1], g.subject[2], g.subject[3], surface(pal::CONSOLE_FIELD(), 0.99), w, h);
             draw_line(txt, out, map_name, [g.subject[0]+13.0*s, g.subject[1], g.subject[2]-26.0*s, g.subject[3]],
-                18.0*s, LOAD_AMBER, w, h);
-            draw_two_lines(txt, out, reason, g.explanation, 14.0*s, LOAD_LABEL);
+                18.0*s, LOAD_AMBER(), w, h);
+            draw_two_lines(txt, out, reason, g.explanation, 14.0*s, LOAD_LABEL());
             // Help is two separate lines within the one Taffy reserved cell.
             let half = g.help[3] * 0.5;
-            draw_line(txt, out, "Choose how to continue:", [g.help[0],g.help[1],g.help[2],half], 13.0*s, LOAD_LABEL, w, h);
+            draw_line(txt, out, "Choose how to continue:", [g.help[0],g.help[1],g.help[2],half], 13.0*s, LOAD_LABEL(), w, h);
             draw_line(txt, out, if *can_download { "HTTP preferred; legacy UDP used when enabled." }
                 else { "No enabled download transport is available." },
                 [g.help[0],g.help[1]+half,g.help[2],half], 12.0*s,
-                if *can_download { LOAD_FAINT } else { LOAD_AMBER }, w, h);
+                if *can_download { LOAD_FAINT() } else { LOAD_AMBER() }, w, h);
             paint_button(txt, out, g.primary, "AUTO-DOWNLOAD & CONNECT", true, *can_download,
                 hovered == Some(ConnectionAction::Download), s, w, h);
             paint_button(txt, out, g.secondary, "CONNECT ANYWAY", false, true,
@@ -388,17 +389,17 @@ fn paint_connection_prompt(txt: &UiText<'_>, out: &mut Vec<UiVertex>, prompt: &C
                 hovered == Some(ConnectionAction::Abort), s, w, h);
         }
         ConnectionPromptUi::Password { target, message, masked_len } => {
-            draw_line(txt, out, "AUTHENTICATION REQUIRED", g.kicker, 12.5*s, LOAD_CYAN, w, h);
-            title(txt, out, "SERVER PASSWORD", g.title, 24.0*s, [0.90, 0.97, 1.0, 1.0], w, h);
-            rect(out,g.subject[0],g.subject[1],g.subject[2],g.subject[3],[0.05,0.08,0.14,0.99],w,h);
+            draw_line(txt, out, "AUTHENTICATION REQUIRED", g.kicker, 12.5*s, LOAD_CYAN(), w, h);
+            title(txt, out, "SERVER PASSWORD", g.title, 24.0*s, pal::CONSOLE_BRIGHT(), w, h);
+            rect(out,g.subject[0],g.subject[1],g.subject[2],g.subject[3],surface(pal::CONSOLE_FIELD(), 0.99),w,h);
             let max = (g.subject[2] / (10.0*s)).floor().max(1.0) as usize;
             let bullets = "*".repeat((*masked_len).min(max.saturating_sub(1)));
             draw_line(txt, out, if bullets.is_empty() {"PASSWORD"} else {&bullets},
                 [g.subject[0]+13.0*s,g.subject[1],g.subject[2]-26.0*s,g.subject[3]],
-                17.0*s, if bullets.is_empty() {LOAD_FAINT} else {[0.95,0.98,1.0,1.0]},w,h);
-            draw_line(txt, out, target, g.explanation, 14.0*s, LOAD_LABEL, w, h);
+                17.0*s, if bullets.is_empty() {LOAD_FAINT()} else {pal::CONSOLE_BRIGHT()},w,h);
+            draw_line(txt, out, target, g.explanation, 14.0*s, LOAD_LABEL(), w, h);
             draw_two_lines(txt, out, message.as_deref().unwrap_or("Enter the password to connect."),
-                g.help, 13.5*s, if message.is_some() {LOAD_AMBER} else {LOAD_LABEL});
+                g.help, 13.5*s, if message.is_some() {LOAD_AMBER()} else {LOAD_LABEL()});
             paint_button(txt, out, g.primary, "CONNECT", true, true,
                 hovered == Some(ConnectionAction::PasswordConnect), s, w, h);
             paint_button(txt, out, g.secondary, "CANCEL", false, true,
@@ -415,20 +416,20 @@ pub(in crate::ui) fn build_loading_screen(
     build_splash_background(out,w,h,splash_size);
     let fade_h = h as f32 * 0.59;
     rect_gradient(out, 0.0, h as f32-fade_h, w as f32, fade_h,
-        [0.0,0.0,0.02,0.0], [0.0,0.0,0.02,0.0],
-        [0.0,0.0,0.02,0.79], [0.0,0.0,0.02,0.79], w, h);
+        surface(pal::CONSOLE_BODY_TOP(), 0.0), surface(pal::CONSOLE_BODY_TOP(), 0.0),
+        surface(pal::CONSOLE_BODY_TOP(), 0.79), surface(pal::CONSOLE_BODY_TOP(), 0.79), w, h);
     let g = loading_layout::layout(loading,w,h);
     let hovered = loading.pointer.and_then(|p| g.hit_test(p, loading.connection_prompt.as_ref()));
     let txt = UiText::new(ui, small_font, w, h);
     let s = g.text_scale;
     let [x,y,pw,ph] = g.panel;
-    rect_gradient(out,x,y,pw,ph,[0.012,0.016,0.038,0.94],[0.012,0.016,0.038,0.94],
-        [0.022,0.028,0.064,0.96],[0.022,0.028,0.064,0.96],w,h);
+    let (top, bottom) = (surface(pal::CONSOLE_BODY_TOP(), 0.94), surface(pal::CONSOLE_BODY_BOTTOM(), 0.96));
+    rect_gradient(out,x,y,pw,ph,top,top,bottom,bottom,w,h);
     neon_edge(out,x,y,pw,2.0,-1.0,w,h);
     title(&txt,out,if loading.joining_server {"JOINING SERVER"} else {"LOADING MAP"},
-        g.kicker,14.0*s,LOAD_CYAN,w,h);
+        g.kicker,14.0*s,LOAD_CYAN(),w,h);
     let heading = loading.map_name.to_ascii_uppercase();
-    title(&txt,out,&heading,g.heading,25.0*s,[0.92,0.98,1.0,1.0],w,h);
+    title(&txt,out,&heading,g.heading,25.0*s,pal::CONSOLE_BRIGHT(),w,h);
     // Count completed work units, not estimated seconds. A cold shader
     // compile can dominate wall time; the header deliberately says TASKS.
     let visible: Vec<&MapLoadingBar> = loading.bars.iter().filter(|bar| !bar.skipped).collect();
@@ -442,9 +443,9 @@ pub(in crate::ui) fn build_loading_screen(
     };
     let count = format!("{completed}/{total} TASKS");
     txt.draw_right(out, &count, g.percentage[0] + g.percentage[2],
-        txt.baseline_in(g.percentage, 14.0*s), 14.0*s, LOAD_AMBER);
+        txt.baseline_in(g.percentage, 14.0*s), 14.0*s, LOAD_AMBER());
     progress_track(out, g.overall_track[0],g.overall_track[1],g.overall_track[2],
-        g.overall_track[3],overall,LOAD_CYAN,LOAD_MAGENTA,w,h);
+        g.overall_track[3],overall,LOAD_CYAN(),LOAD_MAGENTA(),w,h);
     if let (Some(status), Some(bounds)) = (loading.status_line.as_deref(), g.operation_status) {
         let px = 12.0*s;
         let mut x = bounds[0];
@@ -465,14 +466,14 @@ pub(in crate::ui) fn build_loading_screen(
                 let glyph_w = txt.width(&glyph, px);
                 let cell = if ch.is_ascii_digit() { digit_w } else { glyph_w };
                 cx -= cell;
-                txt.draw(out, &glyph, cx + (cell - glyph_w) * 0.5, baseline, px, LOAD_LABEL);
+                txt.draw(out, &glyph, cx + (cell - glyph_w) * 0.5, baseline, px, LOAD_LABEL());
             }
             let separator = "  |  ";
-            txt.draw(out, separator, x + slot, baseline, px, LOAD_LABEL);
+            txt.draw(out, separator, x + slot, baseline, px, LOAD_LABEL());
             x += slot + txt.width(separator, px);
         }
         let rest = [x, bounds[1], (bounds[0] + bounds[2] - x).max(1.0), bounds[3]];
-        draw_line(&txt, out, status, rest, px, LOAD_LABEL, w, h);
+        draw_line(&txt, out, status, rest, px, LOAD_LABEL(), w, h);
     }
 
     for (idx, phase) in MapLoadingPhase::ALL.iter().copied().enumerate() {
@@ -487,11 +488,11 @@ pub(in crate::ui) fn build_loading_screen(
         for (bar, bounds) in group.iter().zip(layout.bars.iter()) {
             let complete = bar.total > 0 && bar.completed >= bar.total;
             let (from,to) = if bar.no_work {
-                (with_alpha(LOAD_FAINT,0.45), LOAD_FAINT)
+                (with_alpha(LOAD_FAINT(),0.45), LOAD_FAINT())
             } else if complete {
-                (with_alpha(LOAD_DONE,0.72), LOAD_DONE)
+                (with_alpha(LOAD_DONE(),0.72), LOAD_DONE())
             } else {
-                (with_alpha(LOAD_CYAN,0.60), LOAD_CYAN)
+                (with_alpha(LOAD_CYAN(),0.60), LOAD_CYAN())
             };
             progress_track(out, bounds[0],bounds[1],bounds[2],bounds[3],
                 loading_fraction(bar),from,to,w,h);
@@ -505,16 +506,16 @@ pub(in crate::ui) fn build_loading_screen(
                     (bounds[2]-2.0*inset).max(1.0), bounds[3]];
                 let label = task_bar_caption(&txt, bar, loading.download_file_name.as_deref(),
                     px, cell[2]);
-                let ink = if bar.no_work { LOAD_LABEL }
-                    else if complete { [0.025, 0.10, 0.13, 1.0] }
-                    else { [0.89, 0.96, 1.0, 1.0] };
+                let ink = if bar.no_work { LOAD_LABEL() }
+                    else if complete { surface(pal::CONSOLE_CARD(), 1.0) }
+                    else { pal::CONSOLE_BRIGHT() };
                 txt.draw(out, &label, cell[0], txt.baseline_in(cell, px), px, ink);
             }
         }
         let name = format!("{}. {}", idx+1, phase.title());
         let finished = !group.is_empty() && done == group.len();
         txt.draw_centered(out, &name, layout.heading, 12.5*s,
-            if finished { LOAD_DONE } else if blocked { LOAD_FAINT } else { LOAD_LABEL });
+            if finished { LOAD_DONE() } else if blocked { LOAD_FAINT() } else { LOAD_LABEL() });
         let stage_status = if group.is_empty() { "NOT NEEDED".to_owned() }
             else if finished { "COMPLETE".to_owned() }
             else if blocked || (phase == MapLoadingPhase::Ready && !previous_complete) {
@@ -523,10 +524,10 @@ pub(in crate::ui) fn build_loading_screen(
                 format!("{active} ACTIVE")
             } else { "PENDING".to_owned() };
         txt.draw_centered(out, &stage_status, layout.status, 10.5*s,
-            if finished { LOAD_DONE }
+            if finished { LOAD_DONE() }
             else if active > 0 && !blocked
-                && !(phase == MapLoadingPhase::Ready && !previous_complete) { LOAD_CYAN }
-            else { LOAD_FAINT });
+                && !(phase == MapLoadingPhase::Ready && !previous_complete) { LOAD_CYAN() }
+            else { LOAD_FAINT() });
     }
     if let Some(cancel) = g.cancel {
         paint_button(&txt,out,cancel,"CANCEL CONNECTION",false,true,
@@ -549,52 +550,113 @@ pub(in crate::ui) fn build_loading_modal(
     }
 }
 
-pub(in crate::ui) const LOAD_CYAN: [f32; 4] = [0.28, 0.86, 0.95, 1.0];
+// Loading colours are the console palette (`palette::hud::CONSOLE_*`), so the
+// connecting screen follows the active UI scheme like every native page.
+use crate::palette::hud as pal;
 
-pub(in crate::ui) const LOAD_MAGENTA: [f32; 4] = [1.0, 0.30, 0.56, 1.0];
+#[allow(non_snake_case)]
+pub(in crate::ui) fn LOAD_CYAN() -> [f32; 4] { pal::CONSOLE_CYAN() }
 
-pub(in crate::ui) const LOAD_AMBER: [f32; 4] = [1.0, 0.72, 0.28, 1.0];
+#[allow(non_snake_case)]
+pub(in crate::ui) fn LOAD_MAGENTA() -> [f32; 4] { pal::CONSOLE_MAGENTA() }
 
-pub(in crate::ui) const LOAD_DONE: [f32; 4] = [0.30, 0.85, 0.66, 1.0];
+#[allow(non_snake_case)]
+pub(in crate::ui) fn LOAD_AMBER() -> [f32; 4] { pal::CONSOLE_AMBER() }
 
-pub(in crate::ui) const LOAD_LABEL: [f32; 4] = [0.62, 0.72, 0.84, 1.0];
+/// Completed work. Semantic success green: the console has no such token.
+#[allow(non_snake_case)]
+pub(in crate::ui) fn LOAD_DONE() -> [f32; 4] { [0.30, 0.85, 0.66, 1.0] }
 
-pub(in crate::ui) const LOAD_FAINT: [f32; 4] = [0.38, 0.46, 0.58, 1.0];
+#[allow(non_snake_case)]
+pub(in crate::ui) fn LOAD_LABEL() -> [f32; 4] { super::kit::mix(pal::CONSOLE_DIM(), pal::CONSOLE_TEXT(), 0.4) }
 
-/// Compact, noninteractive top-right indicator for live pipeline compilation.
+#[allow(non_snake_case)]
+pub(in crate::ui) fn LOAD_FAINT() -> [f32; 4] { pal::CONSOLE_FAINT() }
+
+/// A console surface token with its alpha replaced.
+fn surface(token: [f32; 4], alpha: f32) -> [f32; 4] { [token[0], token[1], token[2], alpha] }
+
+/// Noninteractive top-right indicator for live pipeline compilation and reuse.
 /// Uses the existing legacy UI draw list, so it works during gameplay even
 /// when the egui menu is closed and has no dependency on a freshly built PSO.
 pub(in crate::ui) fn build_shader_compile_progress(
     out: &mut Vec<UiVertex>,
-    progress: &MapLoadingBar,
-    stage: Option<&str>,
+    ui: &crate::ui::UiSnapshot,
+    small_font: Option<&crate::ui::ProportionalFont>,
+    status: &ShaderCompileHud,
     w: u32,
     h: u32,
 ) {
-    let panel_w = 340.0;
-    let panel_h = if stage.is_some() { 61.0 } else { 43.0 };
-    let x = (w as f32 - panel_w - 16.0).max(8.0);
-    // Below the top-right FPS/timer readouts rather than on top of them.
-    let y = 60.0;
-    rect(out, x, y, panel_w, panel_h, [0.025, 0.04, 0.07, 0.82], w, h);
-    rect_gradient(
-        out, x, y, panel_w, 1.5,
-        with_alpha(LOAD_CYAN, 0.9), with_alpha(LOAD_MAGENTA, 0.9),
-        with_alpha(LOAD_CYAN, 0.9), with_alpha(LOAD_MAGENTA, 0.9), w, h,
-    );
-    text(out, progress.label, x + 12.0, y + 9.0, 1.0, LOAD_LABEL, w, h);
-    let value = format!("{}/{}", progress.completed, progress.total);
-    let value_w = value.len() as f32 * 6.0 * 1.1;
-    text(out, &value, x + panel_w - 12.0 - value_w, y + 9.0, 1.1, HUD_VALUE(), w, h);
-    if let Some(stage) = stage {
-        // Width-limited so diagnostic labels cannot run into the game view.
-        let short = stage.chars().take(52).collect::<String>();
-        text(out, &short, x + 12.0, y + 27.0, 0.82, LOAD_LABEL, w, h);
+    let txt = UiText::new(ui, small_font, w, h);
+    let scale = (h as f32 / 900.0).clamp(0.75, 1.5).min(w as f32 / 380.0);
+    let panel_w = 340.0 * scale;
+    let panel_h = 47.0 * scale;
+    let x = w as f32 - panel_w - 16.0 * scale;
+    let y = 60.0 * scale;
+    let left = x + 12.0 * scale;
+    let right = x + panel_w - 12.0 * scale;
+    let bar_w = right - left;
+    let pending = surface(super::kit::mix(pal::CONSOLE_BAR(), pal::CONSOLE_FAINT(), 0.35), 1.0);
+    rect(out, x, y, panel_w, panel_h, surface(pal::CONSOLE_BODY_BOTTOM(), 0.94), w, h);
+    rect_gradient(out, x, y, panel_w, scale,
+        with_alpha(LOAD_CYAN(), 0.8), with_alpha(LOAD_MAGENTA(), 0.8),
+        with_alpha(LOAD_CYAN(), 0.8), with_alpha(LOAD_MAGENTA(), 0.8), w, h);
+    let finished = status.finished;
+    let total = status.total;
+    let row = [left, y + 5.0 * scale, bar_w, 19.0 * scale];
+    let px = 16.0 * scale;
+    let baseline = txt.baseline_in(row, px);
+    txt.draw(out, "Preparing shaders", left, baseline, px, HUD_VALUE());
+    txt.draw_right(out, &format!("{finished}/{total}"), right, baseline, px, LOAD_LABEL());
+
+    let bar_y = y + 29.0 * scale;
+    let bar_h = 8.0 * scale;
+    let segment = bar_w / total.max(1) as f32;
+    let gap = (1.0 * scale).min(segment * 0.2);
+    use crate::pipeline_jobs::HudSegmentState;
+    for (i, item) in status.segments.iter().enumerate() {
+        let color = match item.state {
+            HudSegmentState::Reused => LOAD_DONE(),
+            HudSegmentState::Built => LOAD_AMBER(),
+            HudSegmentState::Unconfirmed => LOAD_LABEL(),
+            HudSegmentState::Active => LOAD_CYAN(),
+            HudSegmentState::Pending => pending,
+        };
+        let x = left + i as f32 * segment;
+        let width = segment - gap;
+        rect(out, x, bar_y, width, bar_h, color, w, h);
+        if item.naga_fallback && item.state != HudSegmentState::Pending {
+            shader_fallback_x(out, x, bar_y, width, bar_h, scale, w, h);
+        }
     }
-    progress_track(
-        out, x + 12.0, y + panel_h - 15.0, panel_w - 24.0, 5.0,
-        loading_fraction(progress), with_alpha(LOAD_CYAN, 0.6), LOAD_CYAN, w, h,
-    );
+
+}
+
+/// Warning-colored X confined to one segment. For very narrow segments, keep
+/// the upper half of its original status color and use a warning lower half.
+fn shader_fallback_x(out: &mut Vec<UiVertex>, x: f32, y: f32, bw: f32, bh: f32,
+    scale: f32, w: u32, h: u32) {
+    let warning = LOAD_MAGENTA();
+    if bw < 3.0 * scale {
+        rect(out, x, y + bh * 0.5, bw, bh * 0.5, warning, w, h);
+        return;
+    }
+    let t = (1.25 * scale / bw).min(0.35);
+    let vertex = |u: f32, v: f32| UiVertex {
+        position: [(x + u * bw) / w.max(1) as f32 * 2.0 - 1.0,
+            1.0 - (y + v * bh) / h.max(1) as f32 * 2.0],
+        uv: [0.0, 0.0], color: UiVertex::pack_color(warning), textured: 0.0,
+    };
+    for mirror in [false, true] {
+        let u = |u: f32| if mirror { 1.0 - u } else { u };
+        let a = vertex(u(0.0), 0.0);
+        let b = vertex(u(t), 0.0);
+        let c = vertex(u(1.0), 1.0);
+        let d = vertex(u(1.0 - t), 1.0);
+        // Match the UI rect winding for both diagonals.
+        if mirror { out.extend_from_slice(&[a, b, c, a, c, d]); }
+        else { out.extend_from_slice(&[a, c, b, a, d, c]); }
+    }
 }
 
 #[cfg(test)]
@@ -607,7 +669,7 @@ mod download_label_tests {
     fn loading_headings_reuse_neon_menu_vector_letterforms() {
         let mut out = Vec::new();
         neon_heading(&mut out, "MAP NOT FOUND", [20.0, 10.0, 360.0, 38.0],
-            24.0, LOAD_CYAN, 1280, 720);
+            24.0, LOAD_CYAN(), 1280, 720);
         assert!(!out.is_empty());
         assert!(out.iter().all(|v| v.textured == 0.0));
     }

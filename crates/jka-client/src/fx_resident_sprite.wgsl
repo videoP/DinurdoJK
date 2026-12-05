@@ -9,11 +9,7 @@ struct Camera {
     render_flags: vec4<u32>,
     camera_forward: vec4<f32>,
 };
-struct EntityLightingSettings {
-    values: vec4<u32>,
-    legacy_fog_color_depth: vec4<f32>,
-    legacy_fog_params: vec4<f32>,
-};
+// @djk-include effects/sprites.wgsl#EntityLightingSettings
 struct ResidentSpark {
     origin_birth: vec4<f32>,
     velocity_death: vec4<f32>,
@@ -148,9 +144,7 @@ fn apply_self_legacy_fog(rgb: vec3<f32>, world_position: vec3<f32>, fog_to_black
     return mix(rgb, fog_color, clamp(amount, 0.0, 1.0));
 }
 
-fn fogged(color: vec4<f32>, world_position: vec3<f32>, fog_to_black: bool) -> vec4<f32> {
-    return vec4<f32>(apply_self_legacy_fog(color.rgb, world_position, fog_to_black || FORCE_FOG_BLACK), color.a);
-}
+// @djk-include lighting/entity_fog.wgsl#fogged
 
 @fragment
 fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {

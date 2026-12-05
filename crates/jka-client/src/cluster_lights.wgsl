@@ -11,18 +11,9 @@ struct Camera {
     camera_pos_time: vec4<f32>,
 };
 
-struct PointLight {
-    position_radius: vec4<f32>,
-    color_intensity: vec4<f32>,
-    emitter: vec4<f32>, // xyz normal/direction; w: -1 segment, 0 point, 1/2 area, 3 spot
-    shape: vec4<f32>,   // spot: x inner cone cos, y outer cone cos
-    shadow: vec4<f32>,
-};
+// @djk-include lighting/light_interface.wgsl#PointLight
 
-struct ClusterRecord {
-    count: u32,
-    indices: array<u32, 32>,
-};
+// @djk-include lighting/light_interface.wgsl#ClusterRecord
 
 struct LightingSettings {
     values: vec4<u32>, // enabled, light count, viewport width, viewport height

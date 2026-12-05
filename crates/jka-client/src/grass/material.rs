@@ -144,13 +144,13 @@ impl GrassRenderer {
         let draw_paths = [
             draw_path(
                 &self.map_layout,
-                include_str!("../grass.wgsl"),
+                include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/grass.wgsl")),
                 "vertex_m += ninja_grass_offset(height_factor, wind_strength_turbulence, vec2<f32>(sin_turn, cos_turn)) * world_scale;",
                 "out.blade_tangent = vec2<f32>(cos_turn, -sin_turn);",
             ),
             draw_path(
                 &self.prepared_layout,
-                include_str!("../grass_prepared.wgsl"),
+                include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/grass_prepared.wgsl")),
                 "vertex_m += ninja_grass_offset(height_factor, turbulence, vec2<f32>(instance.sin_turn, instance.cos_turn)) * (world_scale * instance.crushed_factor);",
                 "out.blade_tangent = vec2<f32>(instance.cos_turn, -instance.sin_turn);",
             ),
@@ -160,7 +160,7 @@ impl GrassRenderer {
             bind_group_layouts: &[Some(shadow_caster_layout), Some(&self.prepared_layout), Some(&layout)],
             immediate_size: 0,
         });
-        let mut shadow_wgsl = include_str!("../grass_shadow.wgsl").replace(
+        let mut shadow_wgsl = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/grass_shadow.wgsl")).replace(
             "/* BLADE_MATERIAL_OFFSET */",
             "+ ninja_grass_offset(height_factor, turbulence, turn) * (range_fade * camera_crush.y)",
         );

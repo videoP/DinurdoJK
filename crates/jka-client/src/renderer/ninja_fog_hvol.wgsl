@@ -6,12 +6,10 @@ const HV_RESOLUTION: vec3<f32> = vec3<f32>(512.0, 240.0, 512.0);
 const HV_HEIGHT_SUPPORT_CM: f32 = 0.01 * 1500.0 + (0.05 + 0.01) * 3200.0;
 
 fn hv_box_centre() -> vec3<f32> { return ninja_fog.sim_centre.xyz; }
-fn hv_box_axes() -> mat3x3<f32> {
-    return mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
-}
+// @djk-include effects/volume.wgsl#hv_box_axes
 fn hv_box_half_extent() -> vec3<f32> { return HV_HALF_EXTENT; }
 fn hv_box_resolution() -> vec3<f32> { return HV_RESOLUTION; }
-fn hv_max_steps() -> f32 { return 196.0; }
+// @djk-include effects/volume.wgsl#hv_max_steps
 fn hv_max_distance() -> f32 { return 30000.0 / NINJA_CM_PER_MAP_UNIT; }
 
 fn hv_support(world: vec3<f32>, pad: f32) -> bool {

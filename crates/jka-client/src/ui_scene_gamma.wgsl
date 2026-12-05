@@ -1,16 +1,6 @@
-struct VertexIn {
-    @location(0) position: vec2<f32>,
-    @location(1) uv: vec2<f32>,
-    @location(2) color: vec4<f32>,
-    @location(3) textured: f32,
-};
+// @djk-include ui/composite.wgsl#VertexIn
 
-struct VertexOut {
-    @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-    @location(1) color: vec4<f32>,
-    @location(2) textured: f32,
-};
+// @djk-include ui/composite.wgsl#VertexOut_2
 
 @group(0) @binding(0) var ui_font: texture_2d<f32>;
 @group(0) @binding(1) var ui_font_sampler: sampler;
@@ -31,13 +21,7 @@ struct VertexOut {
 // Same source controls both ordinary sRGB and encoded UNORM output.
 // In encoded mode the RGB sampled from the atlas is already encoded.
 @group(1) @binding(0) var<uniform> ui_gamma: vec4<f32>;
-fn encode_srgb(v: vec3<f32>) -> vec3<f32> {
-    let c = clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
-    return select(c * 12.92, 1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055, c > vec3<f32>(0.0031308));
-}
-fn decode_srgb(v: vec3<f32>) -> vec3<f32> {
-    return select(v / 12.92, pow((v + 0.055) / 1.055, vec3<f32>(2.4)), v > vec3<f32>(0.04045));
-}
+// @djk-include ui/composite.wgsl#encode_srgb
 fn compensate_ui(v: vec4<f32>) -> vec4<f32> {
     let encoded = select(v.rgb, encode_srgb(v.rgb), ui_gamma.y > 0.5);
     let corrected = pow(clamp(encoded, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(ui_gamma.x));
@@ -45,14 +29,7 @@ fn compensate_ui(v: vec4<f32>) -> vec4<f32> {
 }
 
 @vertex
-fn vs_main(input: VertexIn) -> VertexOut {
-    var out: VertexOut;
-    out.position = vec4<f32>(input.position, 0.0, 1.0);
-    out.uv = input.uv;
-    out.color = input.color;
-    out.textured = input.textured;
-    return out;
-}
+// @djk-include ui/composite.wgsl#vs_main_2
 
 @fragment
 fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {

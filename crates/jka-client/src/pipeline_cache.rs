@@ -57,11 +57,40 @@ fn read_blob(path: &Path) -> Option<(Vec<u8>, u64)> {
 
 /// Create the cache for this device. Call once per device, right after it is
 /// created; a later call (backend restart) replaces the slot.
-pub(crate) fn install(device: &wgpu::Device, info: &wgpu::AdapterInfo, base: &Path) {
+pub(crate) fn install(device: &wgpu::Device, info: &wgpu::AdapterInfo, base: &Path) -> Result<(), String> {
+    // Explicit diagnostic-only override; require an existing absolute directory
+    // outside the canonical live game data tree. Never silently fall back to
+    // the production cache when an isolation request fails.
+    let test_root = if let Some(path) = std::env::var_os("DINURDOJK_VK_CACHE_TEST_ROOT") {
+        let path = PathBuf::from(path);
+        if info.backend != wgpu::Backend::Vulkan || !path.is_absolute() || !path.is_dir() {
+            return Err("DINURDOJK_VK_CACHE_TEST_ROOT requires Vulkan and an existing absolute directory".into());
+        }
+        let isolated = path.canonicalize().map_err(|e| format!("Vulkan test cache: {e}"))?;
+        let install = base.canonicalize().map_err(|e| format!("Cannot verify live install directory: {e}"))?;
+        if isolated.starts_with(&install) || install.starts_with(&isolated) {
+            return Err("Vulkan test cache overlaps the live install tree".into());
+        }
+        let live = jka_assets::pk3::dinurdojk_cache_directory(base);
+        let game_data = live.parent().ok_or("Vulkan cache has no game data parent")?
+            .canonicalize().map_err(|e| format!("Cannot verify live game data directory: {e}"))?;
+        if isolated.starts_with(&game_data) || game_data.starts_with(&isolated) {
+            return Err("Vulkan test cache overlaps the live game data tree".into());
+        }
+        if live.exists() {
+            let live = live.canonicalize().map_err(|e| format!("Cannot verify live Vulkan cache: {e}"))?;
+            if isolated.starts_with(&live) || live.starts_with(&isolated) {
+                return Err("Vulkan test cache overlaps the canonical live cache".into());
+            }
+        }
+        Some(isolated)
+    } else { None };
     if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
-        return;
+        return if test_root.is_some() { Err("Vulkan test cache unavailable on this device".into()) } else { Ok(()) };
     }
-    let Some(key) = wgpu::util::pipeline_cache_key(info) else { return; };
+    let Some(key) = wgpu::util::pipeline_cache_key(info) else {
+        return if test_root.is_some() { Err("Vulkan test cache adapter key unavailable".into()) } else { Ok(()) };
+    };
     // Default: the patched wgpu-hal keeps one small cache file per pipeline in
     // DinurdoJK/cache/vulkan/<adapter> and deletes the least recently used
     // ones past its size cap, instead of this single blob, which could only be
@@ -72,13 +101,23 @@ pub(crate) fn install(device: &wgpu::Device, info: &wgpu::AdapterInfo, base: &Pa
     if info.backend == wgpu::Backend::Vulkan
         && std::env::var("JKA_PIPELINE_CACHE_BLOB").map_or(true, |value| value.trim() != "1")
     {
-        let dir = jka_assets::pk3::dinurdojk_cache_directory(base).join("vulkan").join(&key);
+        let dir = test_root.clone().unwrap_or_else(|| jka_assets::pk3::dinurdojk_cache_directory(base).join("vulkan").join(&key));
         rverbose!(1, "[PIPELINE CACHE] per-pipeline files in {}", dir.display());
+        if test_root.is_some() {
+            eprintln!("[PIPELINE CACHE] isolated Vulkan test directory={}", dir.display());
+        }
         std::env::set_var("DINURDOJK_VK_PIPELINE_CACHE", dir);
         *SLOT.write().unwrap_or_else(|e| e.into_inner()) = None;
-        return;
+        return Ok(());
     }
-    let path = jka_assets::pk3::dinurdojk_cache_directory(base).join(format!("{key}.bin"));
+    let path = test_root.clone().unwrap_or_else(|| jka_assets::pk3::dinurdojk_cache_directory(base)).join(format!("{key}.bin"));
+    if test_root.is_some() {
+        // Some pipeline descriptors have no explicit cache even in blob mode.
+        // Give them an isolated per-pipeline directory too.
+        let dir = test_root.as_ref().unwrap();
+        std::env::set_var("DINURDOJK_VK_PIPELINE_CACHE", dir);
+        eprintln!("[PIPELINE CACHE] isolated Vulkan blob={} per-pipeline directory={}", path.display(), dir.display());
+    }
     let started = std::time::Instant::now();
     let mut loaded = read_blob(&path);
     if loaded.as_ref().is_some_and(|(bytes, _)| bytes.len() > MAX_BLOB_BYTES) {
@@ -104,6 +143,7 @@ pub(crate) fn install(device: &wgpu::Device, info: &wgpu::AdapterInfo, base: &Pa
     DIRTY.store(false, Ordering::Relaxed);
     let slot = Slot { cache, path, on_disk: loaded.map(|(_, sum)| sum) };
     *SLOT.write().unwrap_or_else(|e| e.into_inner()) = Some(slot);
+    Ok(())
 }
 
 /// The cache to put in a pipeline descriptor (`cache: pipeline_cache::get().as_ref()`).

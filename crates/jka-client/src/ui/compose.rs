@@ -43,8 +43,8 @@ pub fn build_vertices(
     }
     if let Some(loading) = &ui.loading {
         build_loading_screen(&mut out, ui, loading, small_font, width, height, splash_size);
-        if let Some(progress) = &ui.shader_compile_progress {
-            build_shader_compile_progress(&mut out, progress, ui.shader_compile_stage.as_deref(), width, height);
+        if let Some(status) = &ui.shader_compile_hud {
+            build_shader_compile_progress(&mut out, ui, small_font, status, width, height);
         }
         // Keep the console usable during background map preparation/upload.
         // It is intentionally layered over the loading screen rather than
@@ -126,8 +126,8 @@ pub fn build_vertices(
         let offset = if ui.static_ao_progress.is_some() { 52 } else { 0 };
         build_background_progress(&mut out, progress, width, height.saturating_sub(offset));
     }
-    if let Some(progress) = &ui.shader_compile_progress {
-        build_shader_compile_progress(&mut out, progress, ui.shader_compile_stage.as_deref(), width, height);
+    if let Some(status) = &ui.shader_compile_hud {
+        build_shader_compile_progress(&mut out, ui, small_font, status, width, height);
     }
     // The release notice is above the menu world/chrome, not an egui area.
     // Drawing and hitboxes both come from ui::update_notice::layout.

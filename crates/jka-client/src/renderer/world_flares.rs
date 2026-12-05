@@ -457,7 +457,7 @@ impl WorldFlareRenderer {
         }));
         }
         if !self.compute_pipeline.as_ref().is_some_and(|(s, _)| *s == samples) {
-            let source = include_str!("../world_flare_occlusion.wgsl");
+            let source = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/world_flare_occlusion.wgsl"));
             let load = if samples > 1 {
                 format!("var d = 0.0; for (var i = 0; i < {samples}; i = i + 1) {{ d = max(d, textureLoad(scene_depth, pixel, i)); }} return d;")
             } else {
@@ -495,7 +495,7 @@ impl WorldFlareRenderer {
         if need_legacy && self.stage_pipeline.is_empty() {
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("RBSP legacy world flares"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("../world_flares.wgsl").into()),
+                source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/world_flares.wgsl")).into()),
             });
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("RBSP world flare material layout"),
@@ -544,7 +544,7 @@ impl WorldFlareRenderer {
         if enhanced && self.enhanced_pipeline.is_none() {
             // Reuse authored material binding layout and the legacy shader's
             // color/wave/fog helpers, but render a procedural screen-space lens.
-            let source = format!("{}\n{}", include_str!("../world_flares.wgsl"),
+            let source = format!("{}\n{}", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/world_flares.wgsl")),
                 include_str!("../world_flares_enhanced.wgsl"));
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("RBSP enhanced screen-space lens flares"),
@@ -868,7 +868,7 @@ mod tests {
         for entry in &entries[1..] {
             assert!(entry.visibility.contains(wgpu::ShaderStages::VERTEX));
         }
-        let source = include_str!("../world_flares.wgsl");
+        let source = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/world_flares.wgsl"));
         assert!(source.contains("@group(0) @binding(0) var<uniform> camera: FlareCamera;"));
         let fragment = source.split_once("@fragment fn fs").unwrap().1;
         assert!(fragment.contains("camera.viewport_time"));
@@ -919,7 +919,7 @@ mod tests {
 
     #[test]
     fn world_flare_depth_probe_has_matching_compute_bindings() {
-        let source = include_str!("../world_flare_occlusion.wgsl");
+        let source = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/world_flare_occlusion.wgsl"));
         for binding in 0..=3 {
             assert!(source.contains(&format!("@group(0) @binding({binding})")));
         }

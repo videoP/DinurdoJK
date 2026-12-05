@@ -326,9 +326,9 @@ impl Gpu {
             ..Default::default()
         });
         let source = [
-            include_str!("../froxel_fog.wgsl"),
+            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/froxel_fog.wgsl")),
             hvol::COMMON_WGSL,
-            include_str!("ninja_lava_steam_hvol.wgsl"),
+            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/renderer/ninja_lava_steam_hvol.wgsl")),
             material,
             hvol::STAGE_WGSL,
         ].join("\n");

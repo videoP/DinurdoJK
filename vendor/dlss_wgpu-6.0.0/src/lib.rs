@@ -75,7 +75,7 @@ pub mod super_resolution;
 #[cfg(not(feature = "mock"))]
 pub use initialization::{
     FeatureSupport, InitializationError, create_instance, register_device_extensions,
-    register_instance_extensions, request_device,
+    register_instance_extensions, request_device, request_device_cached,
 };
 #[cfg(not(feature = "mock"))]
 pub use nvsdk_ngx::{DlssError, DlssFeatureFlags, DlssPerfQualityMode, DlssRenderPreset};

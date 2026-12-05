@@ -138,6 +138,8 @@ pub(in crate::app) struct GameSession {
     pub(in crate::app) duck_view_height: super::sampling::DuckViewHeight,
     /// Local EV_NOAMMO eventParms as received, for JK2's CGame decoding.
     pub(in crate::app) pending_raw_out_of_ammo: Vec<i32>,
+    /// cg_vehicleAmmoWarning / cg_vehicleAmmoWarningTime (EV_NOAMMO in a vehicle).
+    pub(in crate::app) vehicle_ammo_warning: Option<(i32, i32)>,
     /// Client-side TaystJK optical zoom, separate from Pmove's networked zoomFov.
     pub(in crate::app) scope_zoom: super::sampling::ScopeZoomState,
     pub(in crate::app) client_game: ClientGameState,

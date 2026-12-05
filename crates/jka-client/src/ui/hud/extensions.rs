@@ -1,6 +1,7 @@
 //! Fast, read-only Rhai HUD draw-command consumer. Shares the existing UI pass.
 use crate::extensions::{hud_widget_origin, HudCommand, NativeHud, NativeHudMask, PlacedHudWidget, MAX_HUD_COMMANDS};
-use crate::ui::{disc, rect, text, textured_rect_with_source, HudElementId, UiSnapshot, UiVertex};
+use super::font::HudFont;
+use crate::ui::{disc, rect, textured_rect_with_source, HudElementId, UiSnapshot, UiVertex};
 
 impl HudElementId {
     /// The extension-replaceable group this element belongs to, if any.
@@ -66,6 +67,7 @@ pub(in crate::ui) fn build_extension_hud(
     let gpu_capacity = UI_DYNAMIC_BUFFER_BYTES / std::mem::size_of::<UiVertex>();
     let available = gpu_capacity.saturating_sub(extension_start);
     let limit = MAX_EXTENSION_VERTICES.min(available - available % 3);
+    let font = HudFont::new(ui, width, height);
     for (widget_index, placed) in widgets.iter().take(64).enumerate() {
         if out.len() - extension_start >= limit { break; }
         let p = placed.placement;
@@ -78,13 +80,18 @@ pub(in crate::ui) fn build_extension_hud(
             if out.len() - extension_start >= limit { break; }
             match command {
                 HudCommand::Text { text: value, x, y, size, color } => {
-                    if *x < 0.0 || *y < 0.0 || *x >= max_x || *y + 8.0 * size > max_y { continue; }
-                    // The HUD atlas is a 6px monospace font. Clip text by chars
-                    // before emitting geometry, including UTF-8/JKA safety.
-                    let max_chars = ((max_x - x) / (6.0 * size)).max(0.0) as usize;
-                    if max_chars == 0 { continue; }
-                    let clipped: String = value.chars().take(max_chars.min(256)).collect();
-                    text(out, &clipped, *x, *y, *size, *color, width, height);
+                    // `size` keeps its meaning: an 8*size line from (x, y).
+                    let line_h = 8.0 * size;
+                    if *x < 0.0 || *y < 0.0 || *x >= max_x || *y + line_h > max_y { continue; }
+                    // Clip by measured width before emitting geometry, so text
+                    // never leaves the widget rectangle.
+                    let room = max_x - x;
+                    let mut clipped: String = value.chars().take(256).collect();
+                    while !clipped.is_empty() && font.width(&clipped, line_h) > room {
+                        clipped.pop();
+                    }
+                    if clipped.is_empty() { continue; }
+                    font.draw(out, &clipped, *x, *y, line_h, *color);
                 }
                 HudCommand::Rect { x, y, w, h, color } => {
                     let x0 = x.max(0.0); let y0 = y.max(0.0);

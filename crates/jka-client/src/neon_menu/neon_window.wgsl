@@ -30,19 +30,10 @@ struct Window {
 // The street before the rain-glass pass: what a wiped pane shows.
 @group(0) @binding(8) var dry_street: texture_2d<f32>;
 
-struct Out {
-    @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-};
+// @djk-include ui/neon.wgsl#Out
 
 @vertex
-fn vs_main(@builtin(vertex_index) index: u32) -> Out {
-    let p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -3.0), vec2<f32>(-1.0, 1.0), vec2<f32>(3.0, 1.0))[index];
-    var out: Out;
-    out.position = vec4<f32>(p, 0.0, 1.0);
-    out.uv = p * vec2<f32>(0.5, -0.5) + 0.5;
-    return out;
-}
+// @djk-include ui/neon.wgsl#vs_main
 
 // Snapshot frames: the cached menu photograph must be the plain scene.
 @fragment
@@ -156,10 +147,7 @@ fn street_at(uv: vec2<f32>, dispersion: vec2<f32>) -> vec3<f32> {
     return vec3<f32>(r, g.g, b);
 }
 
-fn rounded_box(p: vec2<f32>, half: vec2<f32>, radius: f32) -> f32 {
-    let q = abs(p) - half + vec2<f32>(radius);
-    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
-}
+// @djk-include ui/neon.wgsl#rounded_box
 
 fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     return select(1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3<f32>(0.0031308));

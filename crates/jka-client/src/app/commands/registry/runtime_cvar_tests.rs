@@ -215,8 +215,9 @@ fn local_game_loads_eal_before_live_toggles_and_sound_restart() {
     assert!(info.eal_effects_active, "{:?}", info.eal_effects_error);
     assert_eq!(info.eal_file.as_deref(), Some("eagle/ffa3.eal"));
     app.flush_config();
-    assert!(crate::config::load_audio_settings(&fixture.0.join("DinurdoJK.cfg")).echofield);
-    assert!(crate::config::load_audio_settings(&fixture.0.join("DinurdoJK.cfg")).eal_hrtf);
+    let saved_audio = crate::config::load_audio_settings(&fixture.0.join("DinurdoJK.cfg"));
+    assert_eq!(saved_audio.positional_audio, jka_audio::audio::PositionalAudio::Eal);
+    assert!(saved_audio.eal_hrtf);
 }
 
 #[test]

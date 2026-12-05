@@ -746,6 +746,30 @@ impl App {
         }
     }
 
+    /// First panel lines for every engine: which optional layers this run
+    /// has on (Echofield soundscape/supplements, authored EAL data), so a
+    /// capture states its own settings.
+    fn audio_layer_status_lines(&self, info: Option<&AudioInfo>) -> Vec<(String, egui::Color32)> {
+        let status = egui::Color32::from_rgb(120, 230, 255);
+        let echo = &self.audio.echofield_settings;
+        let on = |enabled: bool| if enabled { "ON" } else { "OFF" };
+        let wind = self.world_effects.wind_override().unwrap_or(self.video.weather_wind);
+        let eal_file = info.and_then(|info| info.eal_file.as_deref());
+        vec![
+            (format!(
+                "ECHOFIELD EFFECTS {} (s_echoFieldEnhancements) | acoustic supplements {} | emitters {} | weather {:?}, wind {:.1} m/s",
+                on(echo.enhancements), on(echo.acoustic_enhancements), on(echo.emitters),
+                self.effective_weather_type(), wind.speed / crate::ocean::OCEAN_UNITS_PER_METER,
+            ), status),
+            (format!(
+                "EAL DATA {} (s_acousticData) | {} | fallback {:?}",
+                on(self.audio.acoustic_data_eal),
+                eal_file.map_or_else(|| "no .eal for this map".to_owned(), |file| format!("map has {file}")),
+                self.audio.eal_fallback,
+            ), status),
+        ]
+    }
+
     pub(in crate::app) fn egui_positional_audio_debug(&mut self, ui: &mut egui::Ui) {
         let mask = debug_mask();
         if mask == 0 { return; }
@@ -996,7 +1020,7 @@ impl App {
             let white = egui::Color32::WHITE;
             let yellow = egui::Color32::from_rgb(255, 225, 80);
             let red = egui::Color32::from_rgb(255, 110, 80);
-            let mut lines: Vec<(String, egui::Color32)> = Vec::new();
+            let mut lines: Vec<(String, egui::Color32)> = self.audio_layer_status_lines(info);
             lines.push(("Steam Audio | SDK results vs host geometry previews".to_owned(), white));
             if mask & DEBUG_LABELS != 0 {
                 lines.push(("2 Playback: pink main bearing / thick pink aggregate pathing bearing (not ray paths)".to_owned(), rgb(PLAYBACK_MAIN, 1.0)));
@@ -1763,7 +1787,7 @@ impl App {
         }
 
         if mask & DEBUG_PANEL != 0 {
-            let mut lines: Vec<(String, egui::Color32)> = Vec::new();
+            let mut lines: Vec<(String, egui::Color32)> = self.audio_layer_status_lines(info);
             match snapshot.engine {
                 AudioDebugEngine::Eal => lines.push((format!("Positional audio: EAL, {}",
                     info.and_then(|info| info.eal_file.as_deref()).unwrap_or("authored .eal")), white)),
@@ -2074,7 +2098,7 @@ impl App {
             debug.listener_reverb.0, debug.listener_reverb.1, debug.reverb.0, debug.reverb.1, debug.pending_tails));
         for (i, slot) in debug.reverb_slots.iter().enumerate() {
             if let Some([effect, relative, decay, early, late]) = slot {
-                lines.push(format!("vercidium slot {i}: effect gain {effect:.4}, slot gain {relative:.4}, decay {decay:.3}s, early {early:.3}, late {late:.3}"));
+                lines.push(format!("vercidium slot {i}: effect gain {effect:.4}, relative send {relative:.4}, decay {decay:.3}s, early {early:.3}, late {late:.3}"));
             }
         }
         lines.push(format!("vercidium mix: distance {}, effects volume {:.0}%",

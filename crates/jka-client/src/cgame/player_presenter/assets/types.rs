@@ -101,6 +101,7 @@ pub(in crate::cgame::player_presenter) struct ResolvedMaterial {
 #[derive(Clone)]
 pub(in crate::cgame::player_presenter) struct PlayerSurfaceAsset {
     pub(in crate::cgame::player_presenter) surface_index: usize,
+    pub(in crate::cgame::player_presenter) scalp_hair: bool,
     /// Ghoul2/skin default state. Dismemberment keeps authored `*off` cap
     /// surfaces resident and force-enables them only after a server sever event.
     pub(in crate::cgame::player_presenter) default_visible: bool,

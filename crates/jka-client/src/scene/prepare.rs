@@ -54,15 +54,8 @@ fn steam_audio_material_table(assets: &mut AssetSearchPath) -> std::collections:
     }
 }
 
-/// Steam Audio's scene, as the clip map has the solid world: every solid
-/// brush side cut down by its brush, hidden caulk/clip sides taking the
-/// brush's drawn shader, and solid curves as their collision facets; no brush
-/// models. A material comes from the table first, then the BSP surface flags;
-/// sky surfaces get the absorbing sky. None when the clip map cannot export
-/// (JK2/Source maps): callers keep the BSP acoustic mesh.
-/// The clip map's solid world brushes for Vercidium 3D: every side of each
-/// solid brush (a closed convex shell, OpenJK cm windings) and curve facets,
-/// with each triangle's brush index, surface material and sky flag.
+/// Vercidium's closed clip-map brushes and open curve facets, including the
+/// model ranges needed to place doors and lifts independently of the world.
 pub(crate) fn vercidium_solid_mesh(collision: &jka_movement::CollisionWorld) -> Option<Result<jka_assets::bsp::AcousticMesh, String>> {
     const MATERIAL_MASK: i32 = 0x1f;
     const SURF_SKY: i32 = 0x2000;
@@ -81,19 +74,38 @@ pub(crate) fn vercidium_solid_mesh(collision: &jka_movement::CollisionWorld) -> 
         submodels: Vec::new(),
         brushes: Vec::with_capacity(triangles.len()),
     };
-    for triangle in &triangles {
+    let append = |mesh: &mut jka_assets::bsp::AcousticMesh, triangle: &jka_movement::SolidTriangle| -> Result<(), String> {
         let Ok(base) = u32::try_from(mesh.vertices.len()) else {
-            return Some(Err("Vercidium solid mesh vertex index overflow".into()));
+            return Err("Vercidium solid mesh vertex index overflow".into());
         };
         mesh.vertices.extend(triangle.points.chunks_exact(3).map(|p| [p[0], p[1], p[2]]));
         mesh.triangles.push([base, base + 1, base + 2]);
         mesh.materials.push((triangle.surface_flags & MATERIAL_MASK) as u8);
         mesh.acoustic_flags.push(if triangle.surface_flags & SURF_SKY != 0 { jka_assets::bsp::ACOUSTIC_SKY } else { 0 });
         mesh.brushes.push(triangle.brush);
+        Ok(())
+    };
+    for triangle in &triangles {
+        if let Err(error) = append(&mut mesh, triangle) { return Some(Err(error)); }
+    }
+    match collision.export_model_triangles() {
+        Some(Ok(models)) => for (model, triangles) in models {
+            let first = mesh.triangles.len() as u32;
+            for triangle in &triangles {
+                if let Err(error) = append(&mut mesh, triangle) { return Some(Err(error)); }
+            }
+            mesh.submodels.push(jka_assets::bsp::AcousticSubmodel {
+                model: model as u32, first, count: mesh.triangles.len() as u32 - first,
+            });
+        },
+        Some(Err(error)) => eprintln!("Vercidium: brush models left out of the acoustic scene: {error}"),
+        None => {}
     }
     Some(Ok(mesh))
 }
 
+/// Steam Audio's clip-map scene with material table overrides, absorbing sky,
+/// and separate brush model ranges. Callers use the BSP mesh if export fails.
 fn steam_audio_scene_mesh(
     collision: &jka_movement::CollisionWorld,
     bsp: &Bsp,

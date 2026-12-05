@@ -15,19 +15,7 @@ struct AtmosphereUniform {
 @group(0) @binding(0) var<uniform> camera: CameraUniform;
 @group(1) @binding(0) var<uniform> atmosphere: AtmosphereUniform;
 
-fn hash_u32(x0: u32) -> u32 {
-    var x = x0;
-    x = x ^ (x >> 16u);
-    x = x * 0x7feb352du;
-    x = x ^ (x >> 15u);
-    x = x * 0x846ca68bu;
-    x = x ^ (x >> 16u);
-    return x;
-}
-
-fn hash01(seed: u32) -> f32 {
-    return f32(hash_u32(seed) & 0x00ffffffu) / 16777215.0;
-}
+// @djk-include common/hash.wgsl#hash_u32
 
 fn nearest_periodic(base: vec3<f32>, period: vec3<f32>) -> vec3<f32> {
     let cell = floor((camera.camera_pos_time.xyz - base) / period + vec3<f32>(0.5));

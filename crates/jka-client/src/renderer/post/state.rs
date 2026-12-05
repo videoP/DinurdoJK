@@ -88,7 +88,7 @@ impl Renderer {
             self.pipeline_jobs.request(key, entry, move || {
                 let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("JKA lazy glow/bloom shader"),
-                    source: wgpu::ShaderSource::Wgsl(include_str!("../../bloom.wgsl").into()),
+                    source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bloom.wgsl")).into()),
                 });
                 create_bloom_pipeline(&device, &layout, &shader, entry)
             });

@@ -414,15 +414,53 @@ impl App {
     pub(in crate::app) fn native_demo_browser_event(&mut self, event: &winit::event::WindowEvent) -> bool {
         use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
         use winit::keyboard::{KeyCode, PhysicalKey};
-        use crate::ui::{demo_browser, flex};
+        use crate::ui::{demo_browser::{self, DemoScroll}, flex};
         if !self.front_end || self.frontend_page != crate::app::FrontendPage::PlayDemo
             || self.overlay != crate::ui::OverlayMode::Game || self.video_confirmation.is_some()
             || self.loading.is_some() || self.connection_modal_active()
-        { return false; }
+        {
+            self.demo_scroll_drag = None;
+            return false;
+        }
         let Some(window) = &self.window else { return false; };
         let size = window.inner_size();
         let l = demo_browser::layout(size.width, size.height);
         let point = [self.cursor_position.0 as f32, self.cursor_position.1 as f32];
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some((pane, drag)) = self.demo_scroll_drag {
+                    self.cursor_position = (position.x, position.y);
+                    self.demo_scroll_to(pane, drag.first(position.y as f32));
+                    self.publish_ui();
+                    return true;
+                }
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+                let [lx, ly, lw, lh] = l.list_rows();
+                let [dx, dy, dw, dh] = l.detail_rows();
+                // Building the detail view can be expensive, so only do it near the gutters.
+                if flex::contains([lx + lw - 9.0, ly, 12.0, lh], point)
+                    || flex::contains([dx + dw - 9.0, dy, 12.0, dh], point)
+                {
+                    let view = if self.demo_browser_jk2 { self.native_jk2_demo_browser_ui() }
+                        else { self.native_demo_browser_ui() };
+                    if !view.folder_open {
+                        let grabbed = [DemoScroll::Recordings, DemoScroll::Details].into_iter()
+                            .find_map(|pane| l.scrollbar(&view, pane)?.grab(point, 4.0).map(|drag| (pane, drag)));
+                        if let Some((pane, drag)) = grabbed {
+                            self.demo_scroll_drag = Some((pane, drag));
+                            self.demo_scroll_to(pane, drag.first(point[1]));
+                            self.publish_ui();
+                            return true;
+                        }
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. }
+                if self.demo_scroll_drag.take().is_some() => return true,
+            WindowEvent::Focused(false) | WindowEvent::Resized(_) => self.demo_scroll_drag = None,
+            _ => {}
+        }
         if self.demo_browser_jk2 { return self.native_jk2_demo_browser_event(event, l, point); }
         match event {
             WindowEvent::CursorMoved { position, .. } => {
@@ -562,6 +600,16 @@ impl App {
 }
 
 impl App {
+    fn demo_scroll_to(&mut self, pane: crate::ui::demo_browser::DemoScroll, first: usize) {
+        use crate::ui::demo_browser::DemoScroll;
+        match (self.demo_browser_jk2, pane) {
+            (false, DemoScroll::Recordings) => self.demo_native_list_scroll = first,
+            (false, DemoScroll::Details) => self.demo_native_detail_scroll = first,
+            (true, DemoScroll::Recordings) => self.jk2_demo_browser.list_scroll = first,
+            (true, DemoScroll::Details) => self.jk2_demo_browser.detail_scroll = first,
+        }
+    }
+
     /// Native input uses the same Taffy hitboxes for either archive.
     fn native_jk2_demo_browser_event(
         &mut self, event: &winit::event::WindowEvent,

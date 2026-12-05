@@ -124,6 +124,7 @@ pub(super) struct AssetMappingState {
     forcegame:String, jk2forcegame:String,
     picker:Option<FolderPicker>, feedback:Option<String>, allow_close:bool,
     /// 0..5 input fields, 6 is the folder picker address.
+    scroll_drag: Option<crate::ui::kit::ScrollDrag>,
     focus:Option<usize>, caret:usize, selection_anchor:Option<usize>, drag_text:bool, text_start:usize, scroll:f32,
 }
 impl AssetMappingState {
@@ -137,7 +138,7 @@ impl AssetMappingState {
             jk2basepath:show_path(roots.jk2basepath.as_deref()),
             forcegame:roots.forcegame.clone().unwrap_or_default(),
             jk2forcegame:roots.jk2forcegame.clone().unwrap_or_default(),
-            picker:None,feedback:None,allow_close:false,focus:None,caret:0,selection_anchor:None,drag_text:false,text_start:0,scroll:0.0,
+            picker:None,feedback:None,allow_close:false,focus:None,caret:0,selection_anchor:None,drag_text:false,text_start:0,scroll:0.0,scroll_drag:None,
         }
     }
     /// Startup found the configured roots unusable and fell back to the
@@ -408,6 +409,13 @@ impl App {
             WindowEvent::ModifiersChanged(modifiers)=>{self.modifiers=modifiers.state();return true;}
             WindowEvent::CursorMoved {position,..}=>{
                 let next=[position.x as f32,position.y as f32];
+                let state = self.asset_mapping.as_mut().expect("mapping");
+                if let Some(drag) = state.scroll_drag {
+                    state.drag_scroll_to(drag, next[1]);
+                    self.cursor_position = (position.x, position.y);
+                    self.publish_ui();
+                    return true;
+                }
                 let ui=self.asset_mapping.as_ref().expect("mapping");
                 let old=geometry.as_ref().and_then(|l|l.hit(point,&ui.hit_ui()));
                 let new=geometry.as_ref().and_then(|l|l.hit(next,&ui.hit_ui()));
@@ -452,11 +460,31 @@ impl App {
                 }
                 self.publish_ui();return true;
             }
+            WindowEvent::Focused(false) | WindowEvent::Resized(_) => {
+                self.asset_mapping.as_mut().unwrap().scroll_drag = None;
+                return false;
+            }
             WindowEvent::MouseInput{state:ElementState::Released,button:MouseButton::Left,..}=>{
-                self.asset_mapping.as_mut().unwrap().drag_text=false;
+                let state = self.asset_mapping.as_mut().unwrap();
+                state.drag_text = false;
+                state.scroll_drag = None;
                 return true;
             }
             WindowEvent::MouseInput{state:ElementState::Pressed,button:MouseButton::Left,..}=>{
+                if let Some(layout) = &geometry {
+                    let state = self.asset_mapping.as_mut().expect("mapping");
+                    let bar = if let Some(picker) = &state.picker {
+                        layout.picker_scrollbar(picker.scroll, picker.entries.len())
+                    } else {
+                        layout.mapping_scrollbar()
+                    };
+                    if let Some(drag) = bar.and_then(|bar| bar.grab(point, 4.0 * layout.scale)) {
+                        state.scroll_drag = Some(drag);
+                        state.drag_scroll_to(drag, point[1]);
+                        self.publish_ui();
+                        return true;
+                    }
+                }
                 let hit=geometry.as_ref().and_then(|l|l.hit(point,&self.asset_mapping.as_ref().expect("mapping").hit_ui()));
                 match hit {
                     Some(Hit::Edit(i))=>{
@@ -632,6 +660,14 @@ impl App {
 }
 impl AssetMappingState {
     /// Minimal hit-test data; never touches disks on every hover event.
+    fn drag_scroll_to(&mut self, drag: crate::ui::kit::ScrollDrag, y: f32) {
+        if let Some(picker) = self.picker.as_mut() {
+            picker.scroll = drag.first(y);
+        } else {
+            self.scroll = drag.offset(y);
+        }
+    }
+
     fn hit_ui(&self)->AssetMappingUi {
         AssetMappingUi {allow_close:self.allow_close,scroll:self.scroll,
             picker:self.picker.as_ref().map(|p|FolderUi {scroll:p.scroll,entries:vec![Default::default();p.entries.len()],..Default::default()}),

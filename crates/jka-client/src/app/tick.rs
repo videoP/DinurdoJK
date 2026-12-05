@@ -295,6 +295,7 @@ impl App {
             self.set_overlay(OverlayMode::Game);
         }
 
+        self.poll_demo_auto_export(now);
         let session_is_playing = self
             .game_session
             .as_ref()

@@ -1,10 +1,7 @@
 @group(0) @binding(0) var reflection_texture: texture_2d_array<f32>;
 @group(0) @binding(1) var reflection_sampler: sampler;
 
-struct VertexOut {
-    @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-};
+// @djk-include post/fullscreen.wgsl#VertexOut
 
 @vertex
 fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {

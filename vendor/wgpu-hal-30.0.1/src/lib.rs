@@ -264,6 +264,10 @@ pub mod noop;
 pub mod vulkan;
 
 pub mod auxil;
+#[doc(hidden)]
+pub mod djk_shader_progress;
+#[doc(hidden)]
+pub mod djk_slang_capture;
 pub mod api {
     #[cfg(dx12)]
     pub use super::dx12::Api as Dx12;
@@ -2512,6 +2516,12 @@ pub struct NagaShader {
     pub info: naga::valid::ModuleInfo,
     /// Source codes for debug
     pub debug_source: Option<DebugSource>,
+    /// DinurdoJK opt-in trusted-local cache identity: original WGSL and the
+    /// frontend validation context, retained only when explicitly requested.
+    /// Non-WGSL or directly constructed IR must leave this as None.
+    pub djk_cache_identity: Option<(String, String)>,
+    /// Local source-capture handle, never a cache or trust identity.
+    pub djk_slang_capture_id: Option<String>,
 }
 
 // Custom implementation avoids the need to generate Debug impl code

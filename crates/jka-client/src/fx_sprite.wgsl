@@ -16,11 +16,7 @@ override FORCE_FOG_BLACK: bool = false;
 @group(1) @binding(0) var base_texture: texture_2d<f32>;
 @group(1) @binding(1) var base_sampler: sampler;
 
-struct EntityLightingSettings {
-    values: vec4<u32>,
-    legacy_fog_color_depth: vec4<f32>,
-    legacy_fog_params: vec4<f32>,
-};
+// @djk-include effects/sprites.wgsl#EntityLightingSettings
 @group(1) @binding(2) var<uniform> entity_lighting: EntityLightingSettings;
 
 struct InstanceIn {
@@ -195,9 +191,7 @@ fn apply_self_legacy_fog(rgb: vec3<f32>, world_position: vec3<f32>, fog_to_black
     return mix(rgb, fog_color, clamp(amount, 0.0, 1.0));
 }
 
-fn fogged(color: vec4<f32>, world_position: vec3<f32>, fog_to_black: bool) -> vec4<f32> {
-    return vec4<f32>(apply_self_legacy_fog(color.rgb, world_position, fog_to_black || FORCE_FOG_BLACK), color.a);
-}
+// @djk-include lighting/entity_fog.wgsl#fogged
 
 // A lightning surface is deliberately NOT just a fully opaque line texture.
 // Each radial energy field fades continuously, giving a bright conductor,
@@ -225,9 +219,7 @@ fn energy_color(input: VertexOut, tex: vec4<f32>, fog_black: bool) -> vec4<f32> 
 }
 
 @fragment
-fn fs_wireframe() -> @location(0) vec4<f32> {
-    return vec4<f32>(0.0, 1.0, 0.0, 1.0);
-}
+// @djk-include diagnostics/wireframe.wgsl#fs_wireframe
 
 @fragment
 fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {

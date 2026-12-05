@@ -3,6 +3,7 @@ use crate::material_flags::*;
 use crate::renderer::{
     MaterialFragmentKey, MaterialUniform, PipelineKey, WorldShaderFamily, WorldShaderVariantKey,
 };
+use super::variants::MATERIAL_FLAGS_PBR;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(in crate::renderer) enum WorldProgramMode {
@@ -111,6 +112,23 @@ fn baked_relight_live(m: MaterialFragmentKey) -> bool {
         || (m.flags_w & (MATERIAL_FLAG_SKY_OVERLAY | MATERIAL_FLAG_VERTEX_OVERLAY)) != 0
 }
 
+fn disable_pom_features(v: &mut WorldShaderVariantKey) {
+    v.pom = false;
+    v.pom_mip_aware = false;
+    v.pom_adaptive_steps = false;
+}
+
+fn disable_pbr_features(v: &mut WorldShaderVariantKey) {
+    v.pbr = false;
+    v.deluxe = false;
+    v.deluxe_specular = false;
+    v.pbr_shared_material_eval = false;
+    v.pbr_shared_tangent_frame = false;
+    v.pbr_companion_sampler = false;
+    v.pbr_vertex_lightgrid = false;
+    disable_pom_features(v);
+}
+
 /// Exact material-side eliminations in the main base pass. Reflection/fog/dlight
 /// redraws retain their original pipelines, including clipping and deformation.
 pub(in crate::renderer) fn effective_stage_variant(
@@ -119,17 +137,8 @@ pub(in crate::renderer) fn effective_stage_variant(
 ) -> WorldShaderVariantKey {
     v = v.base_pass_key();
     let ninja_capable_snow = v.surface_deformation && m.vertex_recipe.surface_material == 14;
-    if !ninja_capable_snow && m.flags & (MATERIAL_FLAG_NORMAL_MAP | MATERIAL_FLAG_ROUGHNESS_MAP | MATERIAL_FLAG_HEIGHT_MAP | MATERIAL_FLAG_METALLIC_MAP | MATERIAL_FLAG_SPECULAR_MAP | MATERIAL_FLAG_EMISSIVE_MAP | MATERIAL_FLAG_PACKED_RMO | MATERIAL_FLAG_HEIGHT_FROM_ALPHA | MATERIAL_FLAG_REFLECTION_PROBE | MATERIAL_FLAG_RMO_SPECULAR_ALPHA) == 0 {
-        v.pbr = false;
-        v.pom = false;
-        v.deluxe = false;
-        v.deluxe_specular = false;
-        v.pbr_shared_material_eval = false;
-        v.pbr_shared_tangent_frame = false;
-        v.pom_mip_aware = false;
-        v.pom_adaptive_steps = false;
-        v.pbr_companion_sampler = false;
-        v.pbr_vertex_lightgrid = false;
+    if !ninja_capable_snow && m.flags & MATERIAL_FLAGS_PBR == 0 {
+        disable_pbr_features(&mut v);
     }
     if m.flags_w & MATERIAL_FLAG_DETAIL == 0 {
         v.detail_textures_enabled = false;
@@ -144,6 +153,129 @@ pub(in crate::renderer) fn effective_stage_variant(
         v.baked_sun_relight = false;
     }
     v
+}
+
+// Only the ordinary specialized base pass uses this policy. Keep generated,
+// shared and minimal entry selection unchanged. Store the *live* bits (rather
+// than a mask of removed global flags) so an irrelevant settings toggle yields
+// the same material and native pipeline identity.
+const SPECIALIZED_PBR: u8 = 1 << 0;
+const SPECIALIZED_POM: u8 = 1 << 1;
+const SPECIALIZED_DETAIL: u8 = 1 << 2;
+const SPECIALIZED_PLANAR: u8 = 1 << 3;
+const SPECIALIZED_DEFORMATION: u8 = 1 << 4;
+const SPECIALIZED_RELIGHT: u8 = 1 << 5;
+
+fn specialized_feature_bits(v: WorldShaderVariantKey) -> u8 {
+    (u8::from(v.pbr) * SPECIALIZED_PBR)
+        | (u8::from(v.pom) * SPECIALIZED_POM)
+        | (u8::from(v.detail_textures_enabled) * SPECIALIZED_DETAIL)
+        | (u8::from(v.planar_reflections) * SPECIALIZED_PLANAR)
+        | (u8::from(v.surface_deformation) * SPECIALIZED_DEFORMATION)
+        | (u8::from(v.baked_sun_relight) * SPECIALIZED_RELIGHT)
+}
+
+fn apply_specialized_features(mut v: WorldShaderVariantKey, features: u8) -> WorldShaderVariantKey {
+    // These are only eliminations; a narrowed key must never turn on a
+    // feature not requested by the enclosing world variant.
+    if v.pbr && features & SPECIALIZED_PBR == 0 {
+        disable_pbr_features(&mut v);
+    }
+    if v.pom && features & SPECIALIZED_POM == 0 {
+        disable_pom_features(&mut v);
+    }
+    v.detail_textures_enabled &= features & SPECIALIZED_DETAIL != 0;
+    v.planar_reflections &= features & SPECIALIZED_PLANAR != 0;
+    v.surface_deformation &= features & SPECIALIZED_DEFORMATION != 0;
+    v.baked_sun_relight &= features & SPECIALIZED_RELIGHT != 0;
+    v
+}
+
+/// Classify from the raw uploaded material, before for_variant discards any
+/// flags, tcGen or the surface recipe. The full Enhanced module's GI and
+/// irradiance paths can use PBR even without a BRDF companion map. This is
+/// intentionally stricter than the existing Lean generated-stage policy.
+fn ordinary_specialized_features(
+    v: WorldShaderVariantKey,
+    p: PipelineKey,
+    m: MaterialFragmentKey,
+) -> Option<u8> {
+    if !super::pipelines::material_specialization_eligible(&p)
+        || p.auto_sprite || p.auto_sprite2 || p.deform_move || p.legacy_srgb_three_stage
+        || m.tc_gen > 3
+        || m.flags_w & (MATERIAL_FLAG_GLASS | MATERIAL_FLAG_BAKED_ADDITIVE | MATERIAL_FLAG_VANILLA_WATER_WAKE) != 0
+        || v.ray_traced_shadows || v.ocean
+    {
+        return None;
+    }
+    let mut features = specialized_feature_bits(v);
+    let snow = v.surface_deformation && u32::from(m.vertex_recipe.surface_material) == crate::renderer::MATERIAL_SNOW;
+    let gi_receiver = m.flags & MATERIAL_FLAG_DYNAMIC_RECEIVER != 0
+        && (v.voxel_gi || v.irradiance_volume);
+    if !snow && !gi_receiver && m.flags & MATERIAL_FLAGS_PBR == 0 {
+        features &= !(SPECIALIZED_PBR | SPECIALIZED_POM);
+    }
+    // parallax_uv is an identity without HEIGHT_MAP, even on a normal-mapped
+    // material. Keep tangent-frame and material evaluation options if PBR lives.
+    if m.flags & MATERIAL_FLAG_HEIGHT_MAP == 0 {
+        features &= !SPECIALIZED_POM;
+    }
+    if m.flags_w & MATERIAL_FLAG_DETAIL == 0 {
+        features &= !SPECIALIZED_DETAIL;
+    }
+    // Only main-view specialized PSOs reach here. Planar capture and portal
+    // redraw PSOs retain their original clipping constants and layout.
+    if !v.planar_debug && m.tc_gen != 3 && m.flags & MATERIAL_FLAG_PLANAR_REFLECTION == 0 {
+        features &= !SPECIALIZED_PLANAR;
+    }
+    if !snow {
+        features &= !SPECIALIZED_DEFORMATION;
+    }
+    // Extra static styles also read the fully-realtime relight debug bit even
+    // if they are not classified as ordinary lightmap/vertex-light receivers.
+    if !baked_relight_live(m) && m.flags & MATERIAL_FLAG_EXTRA_STATIC_LIGHTSTYLE == 0 {
+        features &= !SPECIALIZED_RELIGHT;
+    }
+    Some(features)
+}
+
+fn specialized_reductions_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // Smaller individual shaders can split formerly shared pipelines. Keep the
+    // policy opt-in until both rendering and driver work have been compared.
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("DINURDOJK_WORLD_MATERIAL_REDUCTION").is_some_and(|value| value == "1")
+    })
+}
+
+fn specialized_fallback_key(
+    v: WorldShaderVariantKey,
+    p: PipelineKey,
+    m: MaterialFragmentKey,
+    alpha: bool,
+    reduce: bool,
+) -> MaterialFragmentKey {
+    let full_features = specialized_feature_bits(v);
+    let features = if reduce {
+        ordinary_specialized_features(v, p, m).unwrap_or(full_features)
+    } else {
+        full_features
+    };
+    let effective = apply_specialized_features(v, features);
+    // Even unreduced fallbacks carry their live bits. Otherwise Some(bits)
+    // versus None could split identical PSOs when a special entry cannot
+    // participate in reduction, or prevent reuse after a settings toggle.
+    let mut key = m.for_variant(effective, alpha);
+    key.specialized_features = Some(features);
+    if effective.pbr && v.program_mode == WorldProgramMode::Hybrid
+        && v.family() == WorldShaderFamily::Enhanced && !v.ray_traced_shadows
+    {
+        // Preserve the existing Enhanced hybrid emissive-map sharing policy.
+        // Classification above must see the real flag before it is unmasked.
+        key.flags &= !MATERIAL_FLAG_EMISSIVE_MAP;
+        key.flags_mask &= !MATERIAL_FLAG_EMISSIVE_MAP;
+    }
+    key
 }
 
 fn basic(v: WorldShaderVariantKey) -> bool {
@@ -197,16 +329,50 @@ fn hybrid_program(
     }
 }
 
+fn shared_pbr_stage(v: WorldShaderVariantKey, p: PipelineKey, m: MaterialFragmentKey) -> bool {
+    v.pbr && v.point_lights
+        && !(v.ray_traced_shadows || v.source_map_world || v.classic_render_flags
+            || v.dynamic_light_debug || v.planar_debug || v.surface_deformation)
+        && p.class == crate::renderer::DrawClass::Opaque
+        && super::pipelines::material_specialization_eligible(&p)
+        && !(p.auto_sprite || p.auto_sprite2 || p.deform_move || p.legacy_srgb_three_stage)
+        && m.tc_gen <= 3
+        && m.flags_w & (MATERIAL_FLAG_GLASS | MATERIAL_FLAG_BAKED_ADDITIVE | MATERIAL_FLAG_VANILLA_WATER_WAKE) == 0
+        && !(v.baked_sun_relight && baked_relight_live(m))
+}
+
+#[path = "fragment_sharing.rs"]
+mod fragment_sharing;
+
 pub(in crate::renderer) fn program_key(
     v: WorldShaderVariantKey,
     p: PipelineKey,
     m: MaterialFragmentKey,
 ) -> MaterialFragmentKey {
+    let key = program_key_with_reduction(v, p, m, specialized_reductions_enabled());
+    fragment_sharing::apply_configured(v, p, m, key)
+}
+
+fn program_key_with_reduction(
+    v: WorldShaderVariantKey,
+    p: PipelineKey,
+    m: MaterialFragmentKey,
+    reduce: bool,
+) -> MaterialFragmentKey {
     if let Some(dry) = dry_variant(v) {
-        let mut key = program_key(dry, p, m);
+        let mut key = program_key_with_reduction(dry, p, m, reduce);
         if key.program == StageProgram::Specialized {
             key.program = StageProgram::SpecializedLean;
         }
+        return key;
+    }
+    if v.program_mode == WorldProgramMode::Shared && shared_pbr_stage(v, p, m) {
+        let mut key = m.for_variant(v, false);
+        // The Enhanced BSP shader reads unmasked options from the material
+        // uniform. Keep one program across the PBR companion texture choices.
+        key.flags &= !MATERIAL_FLAGS_PBR;
+        key.flags_mask &= !MATERIAL_FLAGS_PBR;
+        key.program = StageProgram::SharedEnhanced;
         return key;
     }
     let alpha = p.class != crate::renderer::DrawClass::Opaque;
@@ -226,11 +392,12 @@ pub(in crate::renderer) fn program_key(
     if !supported_variant(v) || !ordinary || shared_relight || baked_additive
         || v.program_mode == WorldProgramMode::Specialized
     {
-        let mut key = m.for_variant(v, alpha);
         if !glass && !baked_additive && super::pipelines::material_minimal_entry(v, &p) {
+            let mut key = m.for_variant(v, alpha);
             key.program = StageProgram::Minimal;
+            return key;
         }
-        return key;
+        return specialized_fallback_key(v, p, m, alpha, reduce);
     }
     let effective = effective_stage_variant(v, m);
     let hybrid = (v.program_mode == WorldProgramMode::Hybrid)
@@ -253,8 +420,11 @@ pub(in crate::renderer) fn program_key(
             } else {
                 StageProgram::GeneratedEnhanced
             });
-            // Specialized/minimal fallback must retain mode-1 material masks
-            // from the *full* variant, not the reduced generated variant.
+            if choice == StageProgram::Specialized {
+                return specialized_fallback_key(v, p, m, alpha, reduce);
+            }
+            // Minimal keeps the original mode-1 masks. Generated entries retain
+            // their existing material-specific reduction and source policy.
             let mut key = m.for_variant(
                 if matches!(choice, StageProgram::GeneratedBasic | StageProgram::GeneratedEnhanced) {
                     effective
@@ -304,6 +474,9 @@ pub(in crate::renderer) fn stage_rejection_reasons(
     }
     if p == crate::renderer::ocean_pipeline_key() {
         reasons.push("reserved ocean pipeline uses its own shader path");
+    }
+    if mode == 3 && shared_pbr_stage(v, p, m) {
+        return reasons;
     }
     if mode == 2 {
         if !v.material_specialization || !v.minimal_entries {
@@ -485,6 +658,9 @@ pub(in crate::renderer) fn program_variant(
         StageProgram::GeneratedBasic | StageProgram::GeneratedEnhanced => {
             effective_stage_variant(v, m)
         }
+        StageProgram::Specialized | StageProgram::SpecializedLean => {
+            m.specialized_features.map_or(v, |bits| apply_specialized_features(v, bits)).base_pass_key()
+        }
         _ => v.base_pass_key(),
     }
 }
@@ -499,18 +675,23 @@ fn function_body<'a>(source: &'a str, name: &str) -> &'a str {
         + source[start..]
             .find('{')
             .expect("world shader function body");
+    braced_body(&source[open + 1..]).expect("unterminated world shader function")
+}
+
+/// The source starts immediately after an opening brace.
+pub(super) fn braced_body(source: &str) -> Option<&str> {
     let mut depth = 1;
-    for (offset, byte) in source.as_bytes()[open + 1..].iter().enumerate() {
+    for (offset, byte) in source.bytes().enumerate() {
         match byte {
             b'{' => depth += 1,
             b'}' => depth -= 1,
             _ => {}
         }
         if depth == 0 {
-            return &source[open + 1..open + 1 + offset];
+            return Some(&source[..offset]);
         }
     }
-    panic!("unterminated world shader function {name}");
+    None
 }
 
 fn replace_function_body(source: &mut String, name: &str, replacement: &str) {
@@ -573,7 +754,7 @@ pub(in crate::renderer) fn generated_source(
     m: MaterialFragmentKey,
 ) -> String {
     use std::fmt::Write;
-    let mut source = crate::renderer::compose_world_shader(include_str!("../../bsp_lean.wgsl"))
+    let mut source = crate::renderer::compose_world_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl")))
         .replace("\r\n", "\n");
     let mods = specialized_tc_mods(&source, m.vertex_recipe);
     replace_function_body(&mut source, "apply_tc_mods", &mods);
@@ -604,46 +785,10 @@ pub(in crate::renderer) fn generated_source(
             &format!("{}u", m.vertex_recipe.wave_funcs[1]),
         );
 
-    let enhanced = m.program == StageProgram::GeneratedEnhanced;
-    let has_wave = m.flags & (MATERIAL_FLAG_RGB_WAVE | MATERIAL_FLAG_ALPHA_WAVE) != 0;
-    let needs_color = (m.flags & (MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_RGB_ONE_MINUS_VERTEX) != 0 && m.flags & MATERIAL_FLAG_RGB_WAVE == 0)
-        || (m.flags & (MATERIAL_FLAG_ALPHA_VERTEX | MATERIAL_FLAG_ALPHA_ONE_MINUS_VERTEX) != 0 && m.flags & MATERIAL_FLAG_ALPHA_WAVE == 0);
-    let needs_lm = enhanced || m.flags & MATERIAL_FLAG_IMPLICIT_LIGHTMAP != 0;
-    let needs_position = enhanced || v.legacy_fog || v.jump_shade;
-    let mut fields = vec![("uv", "vec2<f32>")];
-    if needs_lm {
-        fields.push(("lightmap_uv", "vec2<f32>"));
-    }
-    if needs_color {
-        fields.push(("color", "vec4<f32>"));
-    }
-    if needs_position {
-        fields.push(("world_position", "vec3<f32>"));
-    }
-    if v.static_bsp_ao {
-        fields.push(("sky_dir_ao", "vec4<f32>"));
-    }
-    if enhanced {
-        fields.push(("world_normal", "vec3<f32>"));
-    }
-    if v.surface_deformation {
-        fields.extend([("shell_kind", "u32"), ("shell_coverage", "f32")]);
-    }
+    let GeneratedInterface { enhanced, has_wave, needs_color, needs_lm, needs_position, baked, fields } =
+        GeneratedInterface::new(v, m);
     // Baked relight reads the per-surface sun fit resolved in the vertex stage
     // from the surface-id stream (`world_vertex`), exactly like vs_main_legacy.
-    let baked = enhanced && v.baked_sun_relight;
-    if baked {
-        fields.push(("baked_sun_fit", "vec4<f32>"));
-    }
-    if v.pbr && v.deluxe && v.pbr_vertex_lightgrid {
-        fields.extend([
-            ("pbr_lightgrid_direction", "vec4<f32>"),
-            ("pbr_lightgrid_lighting", "vec4<f32>"),
-        ]);
-    }
-    if has_wave {
-        fields.push(("wave_color", "vec4<f32>"));
-    }
     if has_wave {
         // Additive source modulation uses the same rgbGen waveform already
         // carried from the vertex shader. Do not re-run wave_value in the FS:
@@ -665,7 +810,7 @@ pub(in crate::renderer) fn generated_source(
         "\nstruct GeneratedVertexOut {\n@builtin(position) @invariant clip_position: vec4<f32>,\n",
     );
     for (location, (name, ty)) in fields.iter().enumerate() {
-        let flat = if *ty == "u32" || *name == "wave_color" || *name == "baked_sun_fit" {
+        let flat = if GeneratedInterface::flat(name, ty) {
             "@interpolate(flat) "
         } else {
             ""
@@ -754,6 +899,52 @@ pub(in crate::renderer) fn generated_source(
     source
 }
 
+/// Both compilers must agree on the ordered locations and interpolation.
+pub(super) struct GeneratedInterface {
+    pub enhanced: bool,
+    pub has_wave: bool,
+    pub needs_color: bool,
+    pub needs_lm: bool,
+    pub needs_position: bool,
+    pub baked: bool,
+    pub fields: Vec<(&'static str, &'static str)>,
+}
+
+impl GeneratedInterface {
+    pub(super) fn new(v: WorldShaderVariantKey, m: MaterialFragmentKey) -> Self {
+        let shape = GeneratedShape::new(v, m);
+        let enhanced = m.program == StageProgram::GeneratedEnhanced;
+        let needs_position = enhanced || v.legacy_fog || v.jump_shade;
+        let baked = enhanced && v.baked_sun_relight;
+        let mut fields = vec![("uv", "vec2<f32>")];
+        for (enabled, field) in [
+            (shape.lightmap_uv, ("lightmap_uv", "vec2<f32>")),
+            (shape.vertex_color, ("color", "vec4<f32>")),
+            (needs_position, ("world_position", "vec3<f32>")),
+            (v.static_bsp_ao, ("sky_dir_ao", "vec4<f32>")),
+            (enhanced, ("world_normal", "vec3<f32>")),
+            (v.surface_deformation, ("shell_kind", "u32")),
+            (v.surface_deformation, ("shell_coverage", "f32")),
+            (baked, ("baked_sun_fit", "vec4<f32>")),
+            (v.pbr && v.deluxe && v.pbr_vertex_lightgrid, ("pbr_lightgrid_direction", "vec4<f32>")),
+            (v.pbr && v.deluxe && v.pbr_vertex_lightgrid, ("pbr_lightgrid_lighting", "vec4<f32>")),
+            (shape.wave, ("wave_color", "vec4<f32>")),
+        ] {
+            if enabled {
+                fields.push(field);
+            }
+        }
+        Self {
+            enhanced, has_wave: shape.wave, needs_color: shape.vertex_color,
+            needs_lm: shape.lightmap_uv, needs_position, baked, fields,
+        }
+    }
+
+    pub(super) fn flat(name: &str, ty: &str) -> bool {
+        ty == "u32" || matches!(name, "wave_color" | "baked_sun_fit")
+    }
+}
+
 /// Source-shape key: exactly the properties `generated_source` reads. This
 /// allows cheap reuse before formatting the complete ~world WGSL module for
 /// another material that differs only in uniforms/PSO override constants.
@@ -787,6 +978,7 @@ impl GeneratedShape {
 
 #[derive(Default)]
 pub(in crate::renderer) struct ProgramModules {
+    final_identity: std::sync::Arc<super::shader_input::FinalIdentityCache>,
     /// Stage 1: structural cache, avoids rebuilding WGSL source altogether.
     shapes: std::sync::Mutex<std::collections::HashMap<GeneratedShape, wgpu::ShaderModule>>,
     /// Stage 2: *exact* generated WGSL. Different structural keys can still
@@ -795,9 +987,10 @@ pub(in crate::renderer) struct ProgramModules {
 }
 
 impl ProgramModules {
-    /// `original` is the variant family's module; `lean` is bsp_lean.wgsl. Only
-    /// `Specialized` uses the family module: every other program is Lean source
-    /// (identical to `original` unless Hybrid Ocean selected the Enhanced family).
+    pub fn with_final_identity(final_identity: std::sync::Arc<super::shader_input::FinalIdentityCache>) -> Self {
+        Self { final_identity, ..Self::default() }
+    }
+    /// `original` is the variant family's module and `lean` is bsp_lean.wgsl.
     pub fn shader(
         &self,
         device: &wgpu::Device,
@@ -808,6 +1001,7 @@ impl ProgramModules {
     ) -> wgpu::ShaderModule {
         match m.program {
             StageProgram::Specialized => return original.clone(),
+            StageProgram::SharedEnhanced if v.family() == WorldShaderFamily::Enhanced => return original.clone(),
             StageProgram::GeneratedBasic | StageProgram::GeneratedEnhanced => {}
             _ => return lean.clone(),
         }
@@ -854,7 +1048,13 @@ impl ProgramModules {
         let effective = program_variant(variant, material);
         let shader = self.shader(device, original, lean, effective, material);
         let minimal = uses_minimal_entry(material);
-        crate::renderer::create_world_pipeline_specialized(
+        let traced = crate::pipeline_jobs::pipeline_trace_enabled();
+        let thread_id = std::thread::current().id();
+        if traced {
+            println!("[WORLD SPECIALIZED REQUEST BEGIN] thread={thread_id:?} key={key:?} material={material:?} variant={effective:?} layout_enhanced={} format={format:?} samples={samples} minimal={minimal}",
+                variant.family() == WorldShaderFamily::Enhanced);
+        }
+        let pipeline = crate::renderer::create_world_pipeline_specialized(
             device,
             layout,
             &shader,
@@ -870,7 +1070,13 @@ impl ProgramModules {
             minimal,
             false,
             false,
-        )
+            None,
+            Some(&self.final_identity),
+        );
+        if traced {
+            println!("[WORLD SPECIALIZED REQUEST END] thread={thread_id:?}");
+        }
+        pipeline
     }
 }
 

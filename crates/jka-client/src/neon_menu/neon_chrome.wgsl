@@ -5,10 +5,7 @@
 @group(0) @binding(1) var halo: texture_2d<f32>;
 @group(0) @binding(2) var linear_sampler: sampler;
 
-struct Out {
-    @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-};
+// @djk-include ui/neon.wgsl#Out
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> Out {
     let p = array<vec2<f32>, 3>(vec2<f32>(-1.0,-3.0), vec2<f32>(-1.0,1.0), vec2<f32>(3.0,1.0))[index];

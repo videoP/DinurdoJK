@@ -2921,12 +2921,19 @@ impl super::Adapter {
                 external_memory_fd: external_memory_fd_fn,
             },
             pipeline_cache_validation_key,
+            pipeline_creation_feedback: self.instance.instance_api_version >= vk::API_VERSION_1_3
+                && self.phd_capabilities.device_api_version >= vk::API_VERSION_1_3,
             vendor_id: self.phd_capabilities.properties.vendor_id,
             timestamp_period: self.phd_capabilities.properties.limits.timestamp_period,
             private_caps: self.private_caps.clone(),
             features,
             workarounds: self.workarounds,
             render_passes: Mutex::new(Default::default()),
+            graphics_libraries: Default::default(),
+            pipeline_binaries: Default::default(),
+            ordinary_pipeline_identity: Default::default(),
+            graphics_layout_identity: super::ResourceIdentityFactory::new(),
+            graphics_shader_identity: super::ResourceIdentityFactory::new(),
             sampler_cache: Mutex::new(super::sampler::SamplerCache::new(
                 self.private_caps.maximum_samplers,
             )),
@@ -3021,6 +3028,24 @@ impl super::Adapter {
             pre_info = pre_info.push_next(&mut executable_info);
         }
 
+        let mut library_features = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
+        let mut library_properties = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
+        let graphics_libraries = !shader_stats
+            && self.phd_capabilities.device_api_version >= vk::API_VERSION_1_3
+            && self.phd_capabilities.supports_extension(ext::graphics_pipeline_library::NAME)
+            && self.phd_capabilities.supports_extension(khr::pipeline_library::NAME)
+            && {
+                unsafe {
+                    self.instance.raw.get_physical_device_features2(self.raw,
+                        &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut library_features));
+                    self.instance.raw.get_physical_device_properties2(self.raw,
+                        &mut vk::PhysicalDeviceProperties2::default().push_next(&mut library_properties));
+                }
+                library_features.graphics_pipeline_library != 0
+                    && library_properties.graphics_pipeline_library_fast_linking != 0
+            };
+        // DinurdoJK patch: one "[VK DEVICE]" line splits device-request time.
+        let callback_started = std::time::Instant::now();
         if let Some(callback) = callback {
             callback(super::CreateDeviceCallbackArgs {
                 extensions: &mut enabled_extensions,
@@ -3029,6 +3054,58 @@ impl super::Adapter {
                 create_info: &mut pre_info,
                 _phantom: PhantomData,
             })
+        }
+        let callback_ms = callback_started.elapsed().as_secs_f64() * 1000.0;
+        if graphics_libraries {
+            for extension in [ext::graphics_pipeline_library::NAME, khr::pipeline_library::NAME] {
+                if !enabled_extensions.contains(&extension) {
+                    enabled_extensions.push(extension);
+                }
+            }
+            pre_info = pre_info.push_next(&mut library_features);
+        }
+
+        // This backend advertises Vulkan 1.3 in VkApplicationInfo (instance.rs),
+        // even when the loader/physical device reports 1.4. Promoted core 1.4
+        // maintenance5 is not legal on that application API; use its KHR path.
+        // Do not infer the core path from instance_api_version (loader version).
+        let binary_prerequisite = if shader_stats {
+            Err("shader-statistics-mode")
+        } else if self.phd_capabilities.device_api_version < vk::API_VERSION_1_3
+            || self.instance.instance_api_version < vk::API_VERSION_1_3 {
+            Err("Vulkan-1.3-required")
+        } else if !self.phd_capabilities.supports_extension(super::pipeline_binaries::NAME) {
+            Err("VK_KHR_pipeline_binary-not-advertised")
+        } else if !self.phd_capabilities.supports_extension(khr::maintenance5::NAME) {
+            Err("VK_KHR_maintenance5-not-advertised (application targets Vulkan 1.3)")
+        } else {
+            let mut maintenance5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
+            let mut binary_feature = super::pipeline_binaries::BinaryFeature::new(false);
+            let mut query = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut maintenance5)
+                .push_next(&mut binary_feature);
+            unsafe { self.instance.raw.get_physical_device_features2(self.raw, &mut query) };
+            if binary_feature.enabled == 0 {
+                Err("pipelineBinaries-feature-unavailable")
+            } else if maintenance5.maintenance5 == 0 {
+                Err("maintenance5-feature-unavailable")
+            } else {
+                Ok(())
+            }
+        };
+        let binary_enabled = binary_prerequisite.is_ok();
+        // Fresh feature structures; queried nodes still have pNext links.
+        let mut maintenance5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
+        let mut binary_feature = super::pipeline_binaries::BinaryFeature::new(true);
+        if binary_enabled {
+            for extension in [super::pipeline_binaries::NAME, khr::maintenance5::NAME] {
+                if !enabled_extensions.contains(&extension) {
+                    enabled_extensions.push(extension);
+                }
+            }
+            pre_info = pre_info.push_next(&mut maintenance5).push_next(&mut binary_feature);
+        } else {
+            eprintln!("[VK BINARY] unavailable: {}; using existing pipeline path", binary_prerequisite.unwrap_err());
         }
 
         let str_pointers = enabled_extensions
@@ -3043,6 +3120,7 @@ impl super::Adapter {
             .queue_create_infos(&family_infos)
             .enabled_extension_names(&str_pointers);
         let info = enabled_phd_features.add_to_device_create(pre_info);
+        let create_started = std::time::Instant::now();
         let raw_device = {
             profiling::scope!("vkCreateDevice");
             unsafe {
@@ -3062,8 +3140,10 @@ impl super::Adapter {
                 other => super::map_host_device_oom_and_lost_err(other),
             }
         }
+        let create_ms = create_started.elapsed().as_secs_f64() * 1000.0;
+        let from_raw_started = std::time::Instant::now();
 
-        unsafe {
+        let opened = unsafe {
             self.device_from_raw(
                 raw_device,
                 None,
@@ -3074,7 +3154,30 @@ impl super::Adapter {
                 family_info.queue_family_index,
                 0,
             )
+        }?;
+        // log::warn so the game's latest.log captures it (raw stderr is not).
+        log::warn!(
+            "[VK DEVICE] ext callback (NGX queries) {callback_ms:.1} ms | vkCreateDevice {create_ms:.1} ms ({} extensions) | hal device_from_raw {:.1} ms",
+            enabled_extensions.len(),
+            from_raw_started.elapsed().as_secs_f64() * 1000.0,
+        );
+        if graphics_libraries {
+            let _ = opened.device.shared.graphics_libraries.set(Default::default());
+            eprintln!("[VK FAST LINK] enabled for BSP pipelines");
         }
+        if binary_enabled {
+            if let Some(binary) = super::pipeline_binaries::BinaryCache::load(&opened.device.shared) {
+                if binary.active() {
+                    eprintln!("[VK BINARY] enabled for graphics and compute pipelines; GPL={graphics_libraries}");
+                } else {
+                    eprintln!("[VK BINARY] validation-layer key collision bypass; using existing cache");
+                }
+                let _ = opened.device.shared.pipeline_binaries.set(binary);
+            } else {
+                eprintln!("[VK BINARY] entry points/global key unavailable; using existing cache");
+            }
+        }
+        Ok(opened)
     }
 }
 

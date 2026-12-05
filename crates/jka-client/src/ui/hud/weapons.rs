@@ -1,10 +1,8 @@
 //! TaystJK `CG_DrawWeaponSelect` (cg_weapons.c): weapon cycling strip.
 //! This is deliberately separate from the status/ammo HUD; it uses the original
 //! JKA weapon art already packed into the shared UI icon atlas.
-use crate::ui::{
-    fixed_charset_text, proportional_text_uniform, proportional_text_width,
-    textured_rect_with_source, ProportionalFont, UiSnapshot, UiVertex, UiWeaponSelect,
-};
+use crate::ui::{textured_rect_with_source, ProportionalFont, UiSnapshot, UiVertex, UiWeaponSelect};
+use super::font::HudFont;
 use crate::ui::hud::movement::{
     ICON_WEAPON_BASE, ICON_WEAPON_DUAL, ICON_WEAPON_NO_AMMO_BASE, ICON_WEAPON_STAFF,
 };
@@ -119,17 +117,7 @@ pub(in crate::ui) fn build_weapon_select(
     // {0.875, 0.718, 0.121, 1}). Same amber and baseline, centered.
     let name = WEAPON_NAMES[usize::from(selector.selected)];
     let color = [0.875, 0.718, 0.121, 1.0];
-    let text_y = 455.0 * s;
-    if let Some(font) = small_font {
-        let scale = 0.55;
-        let width = proportional_text_width(name, font, scale) * h as f32 / 480.0;
-        proportional_text_uniform(out, name, font, cx - width / 2.0, text_y, scale, color, true, w, h);
-    } else {
-        let glyph_width = 8.0 * s;
-        let x = cx - name.len() as f32 * glyph_width * 0.5;
-        fixed_charset_text(out, name, x, text_y, glyph_width, 12.0 * s,
-            glyph_width, color, true, w, h);
-    }
+    HudFont::new(ui, w, h).draw_centered(out, name, cx, 455.0 * s, HudFont::legacy_line(small_font, 0.55, s), color);
 }
 
 #[cfg(test)]

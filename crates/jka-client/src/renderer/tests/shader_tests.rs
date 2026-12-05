@@ -6,12 +6,12 @@ fn foliage_world_camera_uniform_matches_shader_layouts() {
     use crate::weather::rain_layout::{offset_of_member, wgsl_struct_layout};
     use std::mem::{offset_of, size_of};
     for source in [
-        compose_world_shader(include_str!("../../bsp.wgsl")),
-        compose_world_shader(include_str!("../../bsp_lean.wgsl")),
-        format!("{}\n{}\n{}", include_str!("../../bsp_fast.wgsl"),
+        compose_world_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl"))),
+        compose_world_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl"))),
+        format!("{}\n{}\n{}", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_fast.wgsl")),
             crate::foliage::surface_shader(), include_str!("../../sky_fractal.wgsl")),
-        crate::glass::model_shader(include_str!("../../md3.wgsl"), 2),
-        crate::glass::model_shader(include_str!("../../ghoul2_skin.wgsl"), 3),
+        crate::glass::model_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/md3.wgsl")), 2),
+        crate::glass::model_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ghoul2_skin.wgsl")), 3),
     ] {
         let (size, members) = wgsl_struct_layout(&source, "Camera");
         assert_eq!(size as usize, size_of::<CameraUniform>());
@@ -102,7 +102,7 @@ fn foliage_wind_vertex_gpu_moves_only_promoted_cards() {
 #[test]
 fn csm_coverage_ab_variants_specialize_and_emit_spirv() {
     use wgpu::naga;
-    for base in [include_str!("../../bsp.wgsl"), include_str!("../../bsp_lean.wgsl")] {
+    for base in [include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl")), include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl"))] {
         let source = compose_world_shader(base);
         let module = naga::front::wgsl::parse_str(&source).unwrap();
         let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(),
@@ -127,16 +127,16 @@ fn promoted_glass_shader_variants_validate() {
         ("glass", crate::glass::world_shader()),
         ("glass boundaries", include_str!("../../glass_edges.wgsl").to_owned()),
         ("glass Gaussian", include_str!("../../glass_blur.wgsl").to_owned()),
-        ("ui", include_str!("../../ui.wgsl").to_owned()),
-        ("ui scene gamma", include_str!("../../ui_scene_gamma.wgsl").to_owned()),
-        ("world", compose_world_shader(include_str!("../../bsp.wgsl"))),
-        ("lean", compose_world_shader(include_str!("../../bsp_lean.wgsl"))),
+        ("ui", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ui.wgsl")).to_owned()),
+        ("ui scene gamma", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ui_scene_gamma.wgsl")).to_owned()),
+        ("world", compose_world_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl")))),
+        ("lean", compose_world_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl")))),
         ("fast", format!("{}\n{}\n{}",
-            include_str!("../../bsp_fast.wgsl"),
+            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_fast.wgsl")),
             crate::foliage::surface_shader(),
             include_str!("../../sky_fractal.wgsl"))),
-        ("md3", crate::glass::model_shader(include_str!("../../md3.wgsl"), 2)),
-        ("ghoul2", crate::glass::model_shader(include_str!("../../ghoul2_skin.wgsl"), 3)),
+        ("md3", crate::glass::model_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/md3.wgsl")), 2)),
+        ("ghoul2", crate::glass::model_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ghoul2_skin.wgsl")), 3)),
     ] {
         let module = wgpu::naga::front::wgsl::parse_str(&source)
             .unwrap_or_else(|error| panic!("{name}: {}", error.emit_to_string(&source)));
@@ -151,7 +151,7 @@ fn promoted_glass_shader_variants_validate() {
 
 #[test]
 fn promoted_ocean_edge_fast_path_skips_fft_and_stays_lod_independent() {
-    let shader = include_str!("../../bsp.wgsl");
+    let shader = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl"));
     let edge_begin = shader.find("fn promoted_ocean_edge_weight(").unwrap();
     let sample_begin = shader.find("fn sample_ocean_displacement(").unwrap();
     let next_function = shader[sample_begin..].find("struct VertexLightgridSample").unwrap()
@@ -171,9 +171,9 @@ fn legacy_rgb_transfer_is_shared_by_fused_and_additive_bsp_paths() {
     // Both zero-pass implementations must use the same exact-sRGB transfer.
     // Keep fast, lean and full variants in sync without another pipeline.
     for (name, shader) in [
-        ("world", include_str!("../../bsp.wgsl")),
-        ("lean", include_str!("../../bsp_lean.wgsl")),
-        ("fast", include_str!("../../bsp_fast.wgsl")),
+        ("world", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl"))),
+        ("lean", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl"))),
+        ("fast", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_fast.wgsl"))),
     ] {
         assert!(shader.contains("fn legacy_rgb_encode("), "{name}: missing shared encoder");
         assert!(shader.contains("fn legacy_rgb_decode("), "{name}: missing fused decoder");
@@ -195,9 +195,9 @@ fn world_tcmods_match_taystjk_scroll_wrap_and_rotation_sign() {
     // scroll - floor(scroll), and RB_CalcRotateTexCoords negates the angle.
     // World, lean, fast, RT, shadow and depth paths must agree.
     for (name, wgsl) in [
-        ("world", include_str!("../../bsp.wgsl")),
-        ("world-fast", include_str!("../../bsp_fast.wgsl")),
-        ("world-lean", include_str!("../../bsp_lean.wgsl")),
+        ("world", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl"))),
+        ("world-fast", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_fast.wgsl"))),
+        ("world-lean", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl"))),
         ("rt-core", include_str!("../../rt_core.wgsl")),
         ("shadow", crate::material_flags::shadow_shader()),
         ("depth", crate::material_flags::depth_shader()),
@@ -230,7 +230,7 @@ fn rt_isolation_variants_validate_and_match_receiver_layouts() {
         rt_receiver_layout_entries}, rt_diagnostics::ReceiverFeatures};
         for glass in [false, true] {
             let features = ReceiverFeatures { glass };
-            for base in [include_str!("../../bsp.wgsl"), include_str!("../../bsp_lean.wgsl")] {
+            for base in [include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl")), include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl"))] {
                 let source = compose_world_shader(&ray_traced_world_shader_source_with_features(base, features).unwrap());
                 let module = wgpu::naga::front::wgsl::parse_str(&source)
                     .unwrap_or_else(|e| panic!("{features:?}: {}", e.emit_to_string(&source)));
@@ -270,8 +270,8 @@ fn rt_isolation_world_gpu_pipelines() {
             ..Default::default()
         }).await.unwrap();
         let minimal = std::env::var_os("JKA_RT_GPU_PROBE_MINIMAL").is_some();
-        for (family, base) in [("bsp-rt-enhanced", include_str!("../../bsp.wgsl")),
-            ("bsp-rt-lean", include_str!("../../bsp_lean.wgsl"))] {
+        for (family, base) in [("bsp-rt-enhanced", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl"))),
+            ("bsp-rt-lean", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl")))] {
             if minimal && family != "bsp-rt-enhanced" { continue; }
             let source = if let Some(path) = std::env::var_os("JKA_RT_GPU_PROBE_SOURCE") {
                 std::fs::read_to_string(path).expect("GPU probe WGSL override")
@@ -573,8 +573,8 @@ fn rt_empty_alpha_tables_satisfy_shader_binding_sizes() {
     ];
     let entries = rt_alpha_storage_entries();
     for base in [
-        include_str!("../../bsp.wgsl"),
-        include_str!("../../bsp_lean.wgsl"),
+        include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl")),
+        include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl")),
     ] {
         let source = compose_world_shader(&ray_traced_world_shader_source(base).unwrap());
         let module = wgpu::naga::front::wgsl::parse_str(&source).unwrap();
@@ -949,8 +949,8 @@ fn wave_color_and_alpha_generators_are_packed_for_the_shader() {
 fn jump_shade_world_variants_specialize_and_validate() {
     use wgpu::naga;
     for (name, base) in [
-        ("bsp", include_str!("../../bsp.wgsl")),
-        ("bsp_lean", include_str!("../../bsp_lean.wgsl")),
+        ("bsp", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl"))),
+        ("bsp_lean", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl"))),
     ] {
         let source = compose_world_shader(base);
         let module = naga::front::wgsl::parse_str(&source)
@@ -986,8 +986,8 @@ fn jump_shade_world_variants_specialize_and_validate() {
 fn rt_shader_variants_specialize_and_emit_spirv() {
     use wgpu::naga;
     for base in [
-        include_str!("../../bsp.wgsl"),
-        include_str!("../../bsp_lean.wgsl"),
+        include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl")),
+        include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl")),
     ] {
         let source = compose_world_shader(&ray_traced_world_shader_source(base).unwrap());
         let module = naga::front::wgsl::parse_str(&source).unwrap();
@@ -1354,7 +1354,7 @@ fn hiz_occlusion_shaders_validate() {
         ("depth_prepass", crate::material_flags::depth_shader()),
         ("studio_lens", include_str!("../../studio_lens.wgsl")),
         ("shadow", crate::material_flags::shadow_shader()),
-        ("world_flares", include_str!("../../world_flares.wgsl")),
+        ("world_flares", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/world_flares.wgsl"))),
         ("gpu_cull", include_str!("../../gpu_cull.wgsl")),
         ("hiz_build", include_str!("../../hiz_build.wgsl")),
         ("hiz_reduce", include_str!("../../hiz_reduce.wgsl")),
@@ -1375,7 +1375,7 @@ fn hiz_occlusion_shaders_validate() {
 fn lamp_receiver_culling_guard_resolves_for_raster_and_rt_shader_variants() {
     // Regression: an undeclared RT-only override in the shared lamp WGSL
     // used to crash Vulkan on startup while creating the raster BSP module.
-    for base in [include_str!("../../bsp.wgsl"), include_str!("../../bsp_lean.wgsl")] {
+    for base in [include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl")), include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl"))] {
         let raster = compose_world_shader(base);
         assert!(raster.contains(
             "fn lamp_raster_receiver_culling_safe() -> bool { return true; }"
@@ -1392,53 +1392,51 @@ fn lamp_receiver_culling_guard_resolves_for_raster_and_rt_shader_variants() {
 
 #[test]
 fn all_renderer_shaders_validate() {
-    let bsp = compose_world_shader(include_str!("../../bsp.wgsl"));
-    let bsp_lean = compose_world_shader(include_str!("../../bsp_lean.wgsl"));
+    let bsp = compose_world_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl")));
+    let bsp_lean = compose_world_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl")));
     let bsp_fast = format!(
         "{}\n{}\n{}",
-        include_str!("../../bsp_fast.wgsl"),
+        include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_fast.wgsl")),
         crate::foliage::surface_shader(),
         include_str!("../../sky_fractal.wgsl")
     );
-    let post = weather::with_weather_surface(&weather::with_post_settings(include_str!(
-        "../../post.wgsl"
-    )));
-    let ssr_temporal = weather::with_bound_weather_surface(include_str!("../../ssr_temporal.wgsl"));
+    let post = weather::with_weather_surface(&weather::with_post_settings(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/post.wgsl"))));
+    let ssr_temporal = weather::with_bound_weather_surface(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ssr_temporal.wgsl")));
     let rain = weather::with_weather_surface(include_str!("../../rain.wgsl"));
-    let rain_haze_mask = weather::with_post_settings(include_str!("../../rain_haze_mask.wgsl"));
-    let md3 = crate::glass::model_shader(include_str!("../../md3.wgsl"), 2);
-    let ghoul2_skin = crate::glass::model_shader(include_str!("../../ghoul2_skin.wgsl"), 3);
+    let rain_haze_mask = weather::with_post_settings(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/rain_haze_mask.wgsl")));
+    let md3 = crate::glass::model_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/md3.wgsl")), 2);
+    let ghoul2_skin = crate::glass::model_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ghoul2_skin.wgsl")), 3);
     for (name, source) in [
         ("bsp", bsp.as_str()),
         ("bsp_lean", bsp_lean.as_str()),
         ("bsp_fast", bsp_fast.as_str()),
         ("post", post.as_str()),
         ("rain", rain.as_str()),
-        ("atmosphere", include_str!("../../atmosphere.wgsl")),
-        ("rain_sim", include_str!("../../rain_sim.wgsl")),
-        ("wind_visuals", include_str!("../../wind_visuals.wgsl")),
+        ("atmosphere", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/atmosphere.wgsl"))),
+        ("rain_sim", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/rain_sim.wgsl"))),
+        ("wind_visuals", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/wind_visuals.wgsl"))),
         (
             "rain_glass",
-            include_str!("../../weather/rain_glass.wgsl"),
+            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/weather/rain_glass.wgsl")),
         ),
         ("rain_haze_mask", rain_haze_mask.as_str()),
-        ("post_gamma", include_str!("../../post_gamma.wgsl")),
-        ("crt_lottes_fast", include_str!("../../crt_lottes_fast.wgsl")),
-        ("crt_lottes", include_str!("../../crt_lottes.wgsl")),
+        ("post_gamma", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/post_gamma.wgsl"))),
+        ("crt_lottes_fast", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/crt_lottes_fast.wgsl"))),
+        ("crt_lottes", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/crt_lottes.wgsl"))),
         ("depth_prepass", crate::material_flags::depth_shader()),
         ("ssr_temporal", ssr_temporal.as_str()),
-        ("ssr_visibility", include_str!("../../ssr_visibility.wgsl")),
+        ("ssr_visibility", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ssr_visibility.wgsl"))),
         (
             "ssr_visibility_msaa",
-            include_str!("../../ssr_visibility_msaa.wgsl"),
+            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ssr_visibility_msaa.wgsl")),
         ),
         ("gpu_cull", include_str!("../../gpu_cull.wgsl")),
         ("cull_debug", include_str!("../../cull_debug.wgsl")),
         ("hiz_build", include_str!("../../hiz_build.wgsl")),
         ("hiz_reduce", include_str!("../../hiz_reduce.wgsl")),
         ("entity_hiz_probe", include_str!("../../entity_hiz_probe.wgsl")),
-        ("cluster_lights", include_str!("../../cluster_lights.wgsl")),
-        ("froxel_fog", include_str!("../../froxel_fog.wgsl")),
+        ("cluster_lights", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/cluster_lights.wgsl"))),
+        ("froxel_fog", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/froxel_fog.wgsl"))),
         ("ocean_windrow", include_str!("../../ocean_windrow.wgsl")),
         ("ocean_interaction", include_str!("../../ocean_interaction.wgsl")),
         ("coastal_compute", include_str!("../../coastal_compute.wgsl")),
@@ -1447,10 +1445,10 @@ fn all_renderer_shaders_validate() {
         ("ghoul2_skin", ghoul2_skin.as_str()),
         (
             "ghoul2_skin_compute",
-            include_str!("../../ghoul2_skin_compute.wgsl"),
+            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ghoul2_skin_compute.wgsl")),
         ),
-        ("grass", include_str!("../../grass.wgsl")),
-        ("grass_prepared", include_str!("../../grass_prepared.wgsl")),
+        ("grass", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/grass.wgsl"))),
+        ("grass_prepared", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/grass_prepared.wgsl"))),
         (
             "snowflow_deformation_sim",
             include_str!("../../snowflow_deformation_sim.wgsl"),
@@ -1472,8 +1470,8 @@ fn all_renderer_shaders_validate() {
     // transformed WGSL here too so candidate-intersection alpha handling
     // cannot silently drift from Naga/wgpu's current ray-query grammar.
     for (name, base) in [
-        ("bsp_rt", include_str!("../../bsp.wgsl")),
-        ("bsp_lean_rt", include_str!("../../bsp_lean.wgsl")),
+        ("bsp_rt", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl"))),
+        ("bsp_lean_rt", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl"))),
     ] {
         let transformed = ray_traced_world_shader_source(base)
             .unwrap_or_else(|error| panic!("{name}: RT source transform failed: {error}"));
@@ -1491,7 +1489,7 @@ fn all_renderer_shaders_validate() {
 
 #[test]
 fn ocean_interaction_shaders_validate() {
-    let bsp = compose_world_shader(include_str!("../../bsp.wgsl"));
+    let bsp = compose_world_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl")));
     for (name, source) in [("interactive ocean BSP", bsp.as_str()),
         ("interactive ocean compute", include_str!("../../ocean_interaction.wgsl"))] {
         let module = wgpu::naga::front::wgsl::parse_str(source)
@@ -1810,8 +1808,8 @@ fn blob_shadow_request_projects_onto_a_render_space_floor() {
 fn ghoul2_draw_uniform_matches_the_skin_draw_wgsl_struct() {
     use crate::weather::rain_layout::{offset_of_member, wgsl_struct_layout};
     use std::mem::{offset_of, size_of};
-    for source in [crate::glass::model_shader(include_str!("../../ghoul2_skin.wgsl"), 3),
-        include_str!("../../ghoul2_skin_compute.wgsl").to_string()] {
+    for source in [crate::glass::model_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ghoul2_skin.wgsl")), 3),
+        include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ghoul2_skin_compute.wgsl")).to_string()] {
     let (size, members) = wgsl_struct_layout(&source, "SkinDraw");
     assert_eq!(size as usize, size_of::<Ghoul2GpuDrawUniform>());
     for (name, rust_offset) in [
@@ -1852,9 +1850,9 @@ fn ocean_material_uniform_matches_world_shader_layouts() {
     use crate::weather::rain_layout::{offset_of_member, wgsl_struct_layout};
     use std::mem::{offset_of, size_of};
     let shaders = [
-        compose_world_shader(include_str!("../../bsp.wgsl")),
-        compose_world_shader(include_str!("../../bsp_lean.wgsl")),
-        format!("{}\n{}\n{}", include_str!("../../bsp_fast.wgsl"), crate::foliage::surface_shader(), include_str!("../../sky_fractal.wgsl")),
+        compose_world_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl"))),
+        compose_world_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl"))),
+        format!("{}\n{}\n{}", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_fast.wgsl")), crate::foliage::surface_shader(), include_str!("../../sky_fractal.wgsl")),
     ];
     for shader in shaders {
         let (size, members) = wgsl_struct_layout(&shader, "Material");
@@ -1908,7 +1906,7 @@ fn ocean_render_uniform_matches_water_and_spray_layouts() {
     use crate::ocean::OceanRenderUniform;
     use crate::weather::rain_layout::{offset_of_member,wgsl_struct_layout};
     use std::mem::{offset_of,size_of};
-    for shader in [compose_world_shader(include_str!("../../bsp.wgsl")),
+    for shader in [compose_world_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl"))),
         include_str!("../../coastal_compute.wgsl").to_string(),
         include_str!("../../ocean_spray.wgsl").to_string()] {
         let (size,members) = wgsl_struct_layout(&shader,"OceanRenderSettings");
@@ -2028,7 +2026,7 @@ fn promoted_water_blends_match_authored_hardware_blending() {
             required_limits:adapter.limits(),..Default::default()
         }).await.unwrap();
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let bsp = include_str!("../../bsp.wgsl");
+        let bsp = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl"));
         let begin = bsp.find("fn ocean_authored_blend_factor").unwrap();
         let end = bsp.find("fn ocean_surface_sample").unwrap();
         let helpers = &bsp[begin..end];
@@ -2115,7 +2113,7 @@ fn painted_water(p:vec4<f32>)->vec4<f32> {
 /// a hard bright-water/dark-water boundary at the original BSP footprint.
 #[test]
 fn ocean_sky_extension_does_not_force_raw_fog_transmission() {
-    let shader = include_str!("../../bsp.wgsl");
+    let shader = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl"));
     let begin = shader.find("fn ocean_surface_sample(").unwrap();
     let end = shader[begin..].find("fn shade_surface(").unwrap() + begin;
     let surface = &shader[begin..end];
@@ -2131,7 +2129,7 @@ fn ocean_sky_extension_does_not_force_raw_fog_transmission() {
 #[test]
 fn ocean_infinite_tail_uses_reserved_radius_and_draws_after_mesh() {
     let ocean_source = include_str!("../../ocean.rs");
-    let shader = include_str!("../../bsp.wgsl");
+    let shader = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl"));
     let draws = include_str!("../frame/draw.rs");
     assert!(ocean_source.contains("local.appearance_c[3]=self.promoted_far_radii"));
     assert!(!ocean_source.contains("local.clipmap[2]=self.promoted_far_radii"));
@@ -2146,7 +2144,7 @@ fn ocean_infinite_tail_uses_reserved_radius_and_draws_after_mesh() {
 
 #[test]
 fn ocean_shading_does_not_sample_the_authored_base_texture() {
-    let source = compose_world_shader(include_str!("../../bsp.wgsl"));
+    let source = compose_world_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl")));
     let module = wgpu::naga::front::wgsl::parse_str(&source).unwrap();
     let base = module.global_variables.iter().find(|(_,g)| g.name.as_deref()==Some("base_texture")).unwrap().0;
     let root = module.functions.iter().find(|(_,f)| f.name.as_deref()==Some("ocean_surface_sample")).unwrap().0;
@@ -2207,7 +2205,7 @@ fn specialized_post_pipelines_validate() {
             ..Default::default()
         }).await.unwrap();
         let source = crate::weather::with_weather_surface(&crate::weather::with_post_settings(
-            include_str!("../../post.wgsl"),
+            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/post.wgsl")),
         ));
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {

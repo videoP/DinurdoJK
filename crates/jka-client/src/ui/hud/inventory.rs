@@ -1,10 +1,7 @@
 //! TaystJK `CG_DrawInvenSelect` (cg_draw.c): scrollable holdable-item strip.
 //! Reuses the shared, native-resolution UI icon atlas (no per-frame texture IO).
-use crate::ui::{
-    fixed_charset_text, proportional_text_uniform, proportional_text_width,
-    textured_rect_with_source, ProportionalFont, UiInventorySelect, UiSnapshot,
-    UiVertex,
-};
+use crate::ui::{textured_rect_with_source, ProportionalFont, UiInventorySelect, UiSnapshot, UiVertex};
+use super::font::HudFont;
 use super::movement::ICON_INVENTORY_BASE;
 
 const HI_NUM_HOLDABLE: usize = 12;
@@ -78,18 +75,7 @@ pub(in crate::ui) fn build_inventory_select(
     // Stock inventory captions use a green tint instead of the weapon amber.
     let label = ITEM_NAMES[selected];
     let tint = [0.312, 0.75, 0.621, 1.0];
-    let y = 455.0 * scale;
-    if let Some(font) = small_font {
-        let font_scale = 0.55;
-        let width = proportional_text_width(label, font, font_scale) * h as f32 / 480.0;
-        proportional_text_uniform(out, label, font, cx - width / 2.0, y,
-            font_scale, tint, true, w, h);
-    } else {
-        let glyph_width = 8.0 * scale;
-        let x = cx - label.len() as f32 * glyph_width / 2.0;
-        fixed_charset_text(out, label, x, y, glyph_width, 12.0 * scale,
-            glyph_width, tint, true, w, h);
-    }
+    HudFont::new(ui, w, h).draw_centered(out, label, cx, 455.0 * scale, HudFont::legacy_line(small_font, 0.55, scale), tint);
 }
 
 #[cfg(test)]

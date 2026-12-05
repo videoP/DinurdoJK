@@ -460,7 +460,8 @@ impl TileCostOverlay {
     }
 
     /// Rebuild the vertex buffer when the shown pass or the window size changed.
-    pub(in crate::renderer) fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) {
+    pub(in crate::renderer) fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32,
+        font: Option<&crate::ui::ProportionalFont>) {
         if !self.visible {
             return;
         }
@@ -485,6 +486,7 @@ impl TileCostOverlay {
             rows: self.report.rows,
             costs: &entry.cost_ms,
             header: &header,
+            font,
         }, width, height);
         self.vertex_count = self.vertices.len() as u32;
         if self.vertices.len() > self.buffer_vertices {

@@ -1,5 +1,5 @@
 //! Competitive world A/B. Shitter reuses the normal world BSP GPU geometry,
-//! PVS, index ranges and indirect draw calls, with a flat no-texture shader.
+//! PVS, index ranges and indirect draw calls, with two specialized grid pipelines.
 //! Steam Audio and gameplay collision are independent of this path.
 use super::{depth_format, PvsMode, Renderer};
 use crate::scene;
@@ -11,7 +11,7 @@ use wgpu::util::DeviceExt;
 
 /// One tiny indirect stream for the native BSP geometry. Allocated lazily only
 /// while Shitter is active. No duplicate vertex/index mesh is ever uploaded.
-pub(in crate::renderer) struct NativeFlatDraw {
+pub(in crate::renderer) struct NativeGridDraw {
     pub buffer: wgpu::Buffer,
     pub capacity: usize,
     pub count: u32,
@@ -21,10 +21,10 @@ pub(in crate::renderer) struct NativeFlatDraw {
 /// The original BSP PVS/area/frustum-selected draw list is already available.
 /// Only the draw arguments are compacted, never the geometry itself. Skip the
 /// queue upload when the list is unchanged, including stationary-camera frames.
-pub(in crate::renderer) fn update_native_flat_draw(
+pub(in crate::renderer) fn update_native_grid_draw(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    cached: &mut Option<NativeFlatDraw>,
+    cached: &mut Option<NativeGridDraw>,
     draws: &[super::DrawIndexedIndirectArgs],
 ) {
     let Ok(count) = u32::try_from(draws.len()) else { return; };
@@ -41,9 +41,9 @@ pub(in crate::renderer) fn update_native_flat_draw(
             usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        *cached = Some(NativeFlatDraw { buffer, capacity, count: 0, uploaded: Vec::new() });
+        *cached = Some(NativeGridDraw { buffer, capacity, count: 0, uploaded: Vec::new() });
     }
-    let cached = cached.as_mut().expect("native flat indirect buffer allocated");
+    let cached = cached.as_mut().expect("native grid indirect buffer allocated");
     if cached.uploaded.as_slice() != bytes {
         queue.write_buffer(&cached.buffer, 0, bytes);
         cached.uploaded.clear();
@@ -432,11 +432,56 @@ pub(in crate::renderer) fn cache_active_shitter_lod(world: &mut super::WorldGpu)
     }
 }
 
-// The original flat pipeline remains completely separate from the optional
-// textured variant, so /r_shitterTexture 0 executes no texture sampling.
+/// Same indexed static prefix as the native BSP stream, but no normals or
+/// authored material attributes. Inline/moving vertices are deliberately excluded.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ShitterPrecomputedVertex {
+    position: [f32; 3],
+    shade: f32,
+    uv: [f32; 2],
+}
+
+fn shitter_precomputed_vertex(vertex: &scene::GpuVertex) -> ShitterPrecomputedVertex {
+    let [x, y, z] = vertex.position;
+    let [nx, ny, nz] = vertex.normal.map(f32::abs);
+    let uv = (if ny >= nx && ny >= nz {
+        [x, z]
+    } else if nx >= nz {
+        [z, y]
+    } else {
+        [x, y]
+    }).map(|v| v * (1.0 / 128.0));
+    ShitterPrecomputedVertex {
+        position: vertex.position,
+        shade: 0.16 + 0.20 * ny + 0.06 * nz,
+        uv,
+    }
+}
+
+pub(in crate::renderer) fn upload_shitter_precomputed(
+    device: &wgpu::Device, vertices: &[scene::GpuVertex],
+) -> Option<wgpu::Buffer> {
+    if vertices.is_empty() { return None; }
+    let started = std::time::Instant::now();
+    let byte_count = vertices.len().checked_mul(std::mem::size_of::<ShitterPrecomputedVertex>())?;
+    if byte_count as u64 > device.limits().max_buffer_size { return None; }
+    let packed: Vec<_> = vertices.iter().map(shitter_precomputed_vertex).collect();
+    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("Shitter precomputed static BSP position/shade/UV"),
+        contents: bytemuck::cast_slice(&packed),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    println!("[SHITTER PRECOMPUTE] {} static vertices, {} bytes, {:.2} ms CPU pack/upload",
+        packed.len(), byte_count, started.elapsed().as_secs_f64() * 1000.0);
+    Some(buffer)
+}
+
+// The two grid pipelines share the image bind group.
 pub(in crate::renderer) struct CollisionWorldTexturedPipeline {
     pub pipeline: wgpu::RenderPipeline,
     pub gray_pipeline: wgpu::RenderPipeline,
+    pub precomputed: Option<[wgpu::RenderPipeline; 2]>, // orange, gray
     pub bind_group: wgpu::BindGroup,
     // Retain the layout and images so changing r_textureMode can rebind the
     // live sampler without reloading textures or recompiling the pipeline.
@@ -445,7 +490,6 @@ pub(in crate::renderer) struct CollisionWorldTexturedPipeline {
 }
 
 pub(in crate::renderer) struct CollisionWorldPipeline {
-    pub pipeline: wgpu::RenderPipeline,
     pub textured: Option<CollisionWorldTexturedPipeline>,
     format: wgpu::TextureFormat,
     samples: u32,
@@ -530,21 +574,19 @@ fn shitter_grid_bind_group(
 fn create_shitter_world_pipeline(
     device: &wgpu::Device,
     camera_layout: &wgpu::BindGroupLayout,
-    image_layout: Option<&wgpu::BindGroupLayout>,
+    image_layout: &wgpu::BindGroupLayout,
     format: wgpu::TextureFormat,
     samples: u32,
     shader_source: &str,
     label: &'static str,
     gray: bool,
+    precomputed: bool,
 ) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(shader_source.into()),
     });
-    let mut layouts = vec![Some(camera_layout)];
-    if let Some(layout) = image_layout {
-        layouts.push(Some(layout));
-    }
+    let layouts = [Some(camera_layout), Some(image_layout)];
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label),
         bind_group_layouts: &layouts,
@@ -553,34 +595,29 @@ fn create_shitter_world_pipeline(
     // Hold specialization constants until create_render_pipeline has consumed the descriptor.
     // An array literal inside the conditional constants field would be dropped too early.
     let grid_constants = [("GRID_GRAY", if gray { 1.0 } else { 0.0 })];
-    let fragment_constants: &[(&str, f64)] = if image_layout.is_some() {
-        &grid_constants
+    let fragment_constants = &grid_constants;
+    let normal_attributes = [
+        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
+        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3,
+            offset: std::mem::offset_of!(scene::GpuVertex, normal) as u64, shader_location: 1 },
+    ];
+    let precomputed_attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x2];
+    let (stride, attributes): (usize, &[wgpu::VertexAttribute]) = if precomputed {
+        (std::mem::size_of::<ShitterPrecomputedVertex>(), &precomputed_attributes)
     } else {
-        &[]
+        (std::mem::size_of::<scene::GpuVertex>(), &normal_attributes)
     };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
         layout: Some(&layout),
         vertex: wgpu::VertexState {
             module: &shader,
-            entry_point: Some("vs_main"),
+            entry_point: Some(if precomputed { "vs_precomputed" } else { "vs_main" }),
             compilation_options: Default::default(),
-            // Both shaders read the original BSP buffers, never upload a new mesh.
             buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<scene::GpuVertex>() as u64,
+                array_stride: stride as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &[
-                    wgpu::VertexAttribute {
-                        format: wgpu::VertexFormat::Float32x3,
-                        offset: 0,
-                        shader_location: 0,
-                    },
-                    wgpu::VertexAttribute {
-                        format: wgpu::VertexFormat::Float32x3,
-                        offset: std::mem::offset_of!(scene::GpuVertex, normal) as u64,
-                        shader_location: 1,
-                    },
-                ],
+                attributes,
             })],
         },
         primitive: wgpu::PrimitiveState {
@@ -624,18 +661,29 @@ impl Renderer {
             cached.format == format && cached.samples == samples
                 && cached.game == self.detail_texture_game);
         if !reusable {
-            let pipeline = create_shitter_world_pipeline(
-                &self.device, &self.camera_layout, None, format, samples,
-                include_str!("../collision_world.wgsl"), "Native BSP flat Shitter pipeline", false,
-            );
             self.collision_world_pipeline = Some(CollisionWorldPipeline {
-                pipeline, textured: None, format, samples,
+                textured: None, format, samples,
                 game: self.detail_texture_game.clone(),
                 texture_requested: false, texture_job: None,
             });
         }
-        if super::shitter_texture_enabled() {
-            self.ensure_shitter_textured_pipeline();
+        self.ensure_shitter_textured_pipeline();
+        if super::shitter_precompute_enabled()
+            && self.world.as_ref().is_some_and(|world| world.shitter_prepared)
+        {
+            if let Some(textured) = self.collision_world_pipeline.as_mut()
+                .and_then(|cached| cached.textured.as_mut())
+            {
+                if textured.precomputed.is_none() {
+                    let shader = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/collision_world_textured.wgsl"));
+                    textured.precomputed = Some([false, true].map(|gray| {
+                        create_shitter_world_pipeline(&self.device, &self.camera_layout,
+                            &textured.image_layout, format, samples, shader,
+                            if gray { "Shitter precomputed gray" } else { "Shitter precomputed orange" },
+                            gray, true)
+                    }));
+                }
+            }
         }
     }
 
@@ -712,18 +760,18 @@ impl Renderer {
         );
         let format = self.scene_format();
         let pipeline = create_shitter_world_pipeline(
-            &self.device, &self.camera_layout, Some(&image_layout), format, self.msaa_samples,
-            include_str!("../collision_world_textured.wgsl"),
-            "Native BSP orange-grid Shitter pipeline", false,
+            &self.device, &self.camera_layout, &image_layout, format, self.msaa_samples,
+            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/collision_world_textured.wgsl")),
+            "Native BSP orange-grid Shitter pipeline", false, false,
         );
         let gray_pipeline = create_shitter_world_pipeline(
-            &self.device, &self.camera_layout, Some(&image_layout), format, self.msaa_samples,
-            include_str!("../collision_world_textured.wgsl"),
-            "Native BSP gray-grid Shitter pipeline", true,
+            &self.device, &self.camera_layout, &image_layout, format, self.msaa_samples,
+            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/collision_world_textured.wgsl")),
+            "Native BSP gray-grid Shitter pipeline", true, false,
         );
         if let Some(cached) = self.collision_world_pipeline.as_mut() {
             cached.textured = Some(CollisionWorldTexturedPipeline {
-                pipeline, gray_pipeline, bind_group, image_layout, _images: images,
+                pipeline, gray_pipeline, precomputed: None, bind_group, image_layout, _images: images,
             });
         }
         println!("[SHITTER TEXTURE] orange={} ({}x{}), walkable-gray={} ({}x{}), picmip {}, one bind group, one sample per world fragment",
@@ -835,6 +883,26 @@ mod collision_pvs_tests {
 #[cfg(test)]
 mod shitter_grid_tests {
     use super::{ShitterSlopeCache, shitter_face_gray, shitter_runs_from_indices};
+
+    #[test]
+    fn precomputed_grid_matches_shader_axis_ties_and_shade() {
+        use bytemuck::Zeroable;
+        let mut vertex = crate::scene::GpuVertex::zeroed();
+        vertex.position = [128.0, 256.0, -384.0];
+        for (normal, uv, shade) in [
+            ([1., 1., 1.], [1., -3.], 0.42),
+            ([-1., 0., 1.], [-3., 2.], 0.22),
+            ([0., 0., -1.], [1., 2.], 0.22),
+            ([0., -1., 0.], [1., -3.], 0.36),
+        ] {
+            vertex.normal = normal;
+            let packed = super::shitter_precomputed_vertex(&vertex);
+            assert_eq!(packed.position, vertex.position);
+            assert_eq!(packed.uv, uv);
+            assert!((packed.shade - shade).abs() < 1e-6);
+        }
+        assert_eq!(std::mem::size_of::<super::ShitterPrecomputedVertex>(), 24);
+    }
 
     #[test]
     fn true_triangle_planes_define_walkable_grids() {

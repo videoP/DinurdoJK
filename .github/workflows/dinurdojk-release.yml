@@ -73,7 +73,7 @@ jobs:
             if ($LASTEXITCODE -ne 0 -or $info.targetCommitish -ne $env:GITHUB_SHA) {
               throw "Existing release $tag points to another commit; refusing to modify."
             }
-            if (@($info.assets | Where-Object { $_.name -eq 'release-manifest.sig' }).Count -gt 0) {
+            if (@($info.assets | Where-Object { $_.name -eq 'release-manifest-win.sig' }).Count -gt 0) {
               Write-Host "$tag already includes signed Windows assets; skipping Windows compilation."
               'publish=false' >> $env:GITHUB_OUTPUT
               exit 0
@@ -221,7 +221,7 @@ jobs:
                                'DXC-ThirdPartyNotices.txt', 'Jura-OFL.txt',
                               'Noto-CJK-copyright.txt', 'Noto-core-copyright.txt',
                               'Noto-extra-copyright.txt', 'Noto-ui-copyright.txt',
-                              'PresentMon-MIT.txt')) {
+                              'Slang-LICENSE.txt', 'PresentMon-MIT.txt')) {
             if (-not (Test-Path -LiteralPath (Join-Path 'release-licenses' $name) -PathType Leaf)) {
               throw "Missing committed release-licenses/$name. Run release-licenses/Fetch-Official-Notices.cmd locally, then commit the files."
             }
@@ -419,6 +419,44 @@ jobs:
           path: ${{ runner.temp }}/dxc_2026_09_29.zip
           key: ${{ steps.dxc_cache.outputs.cache-primary-key }}
 
+      # The native BSP path loads slang-compiler.dll + slang-glslang.dll from
+      # DinurdoJK/dependencies/ and requires build tag 2026.8 exactly. Pin the
+      # official shader-slang release archive by its published SHA-256.
+      - name: Stage pinned Slang 2026.8 x64 runtime
+        if: steps.version.outputs.publish == 'true'
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/shader-slang/slang/releases/download/v2026.8/slang-2026.8-windows-x86_64.zip'
+          $expectedSha256 = '7a3ffcbd267dbddb4818f68ade13da37e2d394dd305c7276fef964933388f184'
+          $archive = Join-Path $env:RUNNER_TEMP 'slang-2026.8-windows-x86_64.zip'
+          $unpacked = Join-Path $env:RUNNER_TEMP 'slang-2026.8-windows-x86_64'
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+              Invoke-WebRequest -Uri $url -OutFile $archive -ErrorAction Stop
+              break
+            } catch {
+              if ($attempt -eq 3) { throw }
+              Write-Warning "Slang download attempt $attempt failed; retrying..."
+              Start-Sleep -Seconds (2 * $attempt)
+            }
+          }
+          $actualSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
+          if ($actualSha256 -cne $expectedSha256) {
+            throw "Slang archive SHA-256 mismatch: expected $expectedSha256, got $actualSha256"
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $unpacked -Force
+          $deps = 'target/release/DinurdoJK/dependencies'
+          New-Item -ItemType Directory -Force $deps | Out-Null
+          foreach ($name in @('slang-compiler.dll', 'slang-glslang.dll')) {
+            $source = Join-Path $unpacked "bin/$name"
+            if (-not (Test-Path -LiteralPath $source -PathType Leaf) -or
+                (Get-Item -LiteralPath $source).Length -lt 1000000) {
+              throw "Pinned Slang archive is missing or truncated: $name"
+            }
+            Copy-Item -LiteralPath $source -Destination (Join-Path $deps $name) -Force -ErrorAction Stop
+          }
+          Write-Host 'Staged checksum-verified Slang 2026.8 x64 DLLs.'
+
       # Fail fast on signer dependencies before the expensive compilation.
       # The PRIVATE signing key is supplied only to the later signing step.
       - name: Install Ed25519 signer
@@ -483,13 +521,13 @@ jobs:
                               'FFmpeg-SOURCE-NOTICE.txt', 'Jura-OFL.txt',
                               'Noto-CJK-copyright.txt', 'Noto-core-copyright.txt',
                               'Noto-extra-copyright.txt', 'Noto-ui-copyright.txt',
-                              'PresentMon-MIT.txt')) {
+                              'Slang-LICENSE.txt', 'PresentMon-MIT.txt')) {
             Copy-Item -LiteralPath (Join-Path 'release-licenses' $name) -Destination (Join-Path $licenseDir $name) -ErrorAction Stop
           }
           Copy-Item (Join-Path $env:DLSS_SDK 'LICENSE.txt') (Join-Path $licenseDir 'NVIDIA-DLSS-SDK-LICENSE.txt') -ErrorAction Stop
-          foreach ($name in @('dxcompiler.dll', 'dxil.dll')) {
+          foreach ($name in @('dxcompiler.dll', 'dxil.dll', 'slang-compiler.dll', 'slang-glslang.dll')) {
             if (-not (Test-Path -LiteralPath (Join-Path 'target/release/DinurdoJK/dependencies' $name) -PathType Leaf)) {
-              throw "Missing Microsoft DXC runtime before signing: $name"
+              throw "Missing DXC/Slang runtime before signing: $name"
             }
           }
           if (-not (Test-Path -LiteralPath 'target/release/DinurdoJK/dependencies/ffmpeg.exe' -PathType Leaf)) {
@@ -497,13 +535,14 @@ jobs:
           }
           python scripts/make_signed_release.py --runtime target/release --out dist/release --tag '${{ steps.version.outputs.tag }}'
           if ($LASTEXITCODE -ne 0) { throw 'Release signing failed.' }
-          if ((Get-Item 'dist/release/release-manifest.sig').Length -ne 64) {
+          if ((Get-Item 'dist/release/release-manifest.sig').Length -ne 64 -or
+              (Get-Item 'dist/release/release-manifest-win.sig').Length -ne 64) {
             throw 'Signature must be 64 raw Ed25519 bytes.'
           }
           # The full ZIP is for new/manual installations. Individual assets
           # are for the updater; the signed manifest binds their exact hashes.
           $archive = "dist/release/DinurdoJK-${{ steps.version.outputs.tag }}-full.zip"
-          python -c 'import sys, json, zipfile, pathlib, hashlib; p=pathlib.Path(sys.argv[1]); d=p.parent; z=zipfile.ZipFile(p); m=json.loads((d/"release-manifest.json").read_bytes()); files=set(m["files"]); names=set(z.namelist()); notices={n for n in names if n.startswith("licenses/")}; required={"licenses/Jura-OFL.txt","licenses/Noto-CJK-copyright.txt","licenses/Noto-core-copyright.txt","licenses/Noto-extra-copyright.txt","licenses/Noto-ui-copyright.txt","licenses/FFmpeg-GPL-3.0.txt","licenses/FFmpeg-SOURCE-NOTICE.txt","licenses/OpenAL-Soft-LGPL-2.0.txt","licenses/DXC-LICENSE.txt","licenses/DXC-ThirdPartyNotices.txt","licenses/NVIDIA-DLSS-SDK-LICENSE.txt","licenses/PresentMon-MIT.txt"}; assert m["format"]==2; assert names==files|notices; assert required<=notices; assert all(not n.lower().endswith(".txt") for n in files); assert {"DinurdoJK.exe","DinurdoJK/shared/dinurdo-assets.pk4","DinurdoJK/dependencies/dxcompiler.dll","DinurdoJK/dependencies/dxil.dll","DinurdoJK/dependencies/ffmpeg.exe"}<=files; assert all(hashlib.sha256(z.read(n)).hexdigest()==f["sha256"] for n,f in m["files"].items()); print("Verified runtime-only signed manifest and full ZIP license notices")' $archive
+          python -c 'import sys, json, zipfile, pathlib, hashlib; p=pathlib.Path(sys.argv[1]); d=p.parent; z=zipfile.ZipFile(p); m=json.loads((d/"release-manifest-win.json").read_bytes()); files=set(m["files"]); names=set(z.namelist()); notices={n for n in names if n.startswith("licenses/")}; required={"licenses/Jura-OFL.txt","licenses/Noto-CJK-copyright.txt","licenses/Noto-core-copyright.txt","licenses/Noto-extra-copyright.txt","licenses/Noto-ui-copyright.txt","licenses/FFmpeg-GPL-3.0.txt","licenses/FFmpeg-SOURCE-NOTICE.txt","licenses/OpenAL-Soft-LGPL-2.0.txt","licenses/DXC-LICENSE.txt","licenses/DXC-ThirdPartyNotices.txt","licenses/NVIDIA-DLSS-SDK-LICENSE.txt","licenses/Slang-LICENSE.txt","licenses/PresentMon-MIT.txt"}; assert m["format"]==2; assert names==files|notices; assert required<=notices; assert all(not n.lower().endswith(".txt") for n in files); assert {"DinurdoJK.exe","DinurdoJK/shared/dinurdo-assets.pk4","DinurdoJK/dependencies/dxcompiler.dll","DinurdoJK/dependencies/dxil.dll","DinurdoJK/dependencies/ffmpeg.exe","DinurdoJK/dependencies/slang-compiler.dll","DinurdoJK/dependencies/slang-glslang.dll"}<=files; assert all(hashlib.sha256(z.read(n)).hexdigest()==f["sha256"] for n,f in m["files"].items()); print("Verified runtime-only signed manifest and full ZIP license notices")' $archive
           if ($LASTEXITCODE -ne 0) { throw 'Release layout, notices or hashes failed verification.' }
 
       - name: Upload signed updater artifact

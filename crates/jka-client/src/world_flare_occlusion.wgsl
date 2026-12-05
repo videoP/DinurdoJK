@@ -10,18 +10,7 @@ struct FlareCamera {
     viewport_time: vec4<f32>,  // width, height, seconds, unused
     frame: vec4<u32>,          // monotonically increasing frame number
 };
-struct Flare {
-    origin_radius: vec4<f32>,
-    color: vec4<f32>,
-    normal: vec4<f32>,
-    fog: vec4<f32>,
-};
-struct FlareState {
-    visible: u32,
-    last_frame: u32,
-    fade_start: f32,
-    pad: f32,
-};
+// @djk-include effects/flares.wgsl#Flare
 @group(0) @binding(0) var<uniform> camera: FlareCamera;
 @group(0) @binding(1) var<storage, read> flares: array<Flare>;
 @group(0) @binding(2) DEPTH_DECL;

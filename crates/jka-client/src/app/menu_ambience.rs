@@ -54,7 +54,7 @@ impl MenuAmbience {
     fn start_loop(backend: &mut AudioBackend, effects: f32, qpath: &str, sound: Arc<RegisteredSound>) {
         Self::set_mix(backend, effects);
         backend.set_loops(vec![(
-            LoopRequest {
+            LoopRequest { pitch: None,
                 emitter: 0,
                 qpath: qpath.to_owned(),
                 origin: SoundOrigin::Local,

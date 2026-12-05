@@ -1,7 +1,7 @@
 //! Hud team.
+use super::font::HudFont;
 use crate::ui::{
-    fixed_charset_text, proportional_text_uniform, proportional_text_width, rect, text,
-    shared_player_icon_count, textured_rect_with_source, truncate_jka_text, visible_jka_chars,
+    rect, shared_player_icon_count, textured_rect_with_source, truncate_jka_text, visible_jka_chars,
     ProportionalFont, UiSnapshot, UiVertex, TEAM_ICON_CELL, TEAM_ICON_COLUMNS,
     TEAM_ICON_TEXTURE_SOURCE,
 };
@@ -140,6 +140,9 @@ pub(in crate::ui) fn build_team_overlay(
     // then apply the renderer's ordinary 640x480 -> framebuffer transform.
     let ratio = crate::lagometer::width_ratio_coef(w, h);
     let draw_force = overlay.settings.force && overlay.entries.iter().any(|entry| entry.force >= 0);
+    // TaystJK's overlay geometry, drawn in the UI font. `small_font` metrics
+    // still size the rows exactly as the stock overlay does.
+    let font = HudFont::new(ui, w, h);
 
     match overlay.settings.mode {
         1 | 2 => {
@@ -191,65 +194,20 @@ pub(in crate::ui) fn build_team_overlay(
                 let name = truncate_jka_text(&entry.name, 12);
                 let location = truncate_jka_text(&entry.location, 16);
                 let cw_x = CW * ratio;
-                fixed_charset_text(
-                    out,
-                    &name,
-                    (x_v + cw_x) * sx,
-                    y,
-                    cw_x * sx,
-                    CH * sy,
-                    cw_x * sx,
-                    [1.0; 4],
-                    false,
-                    w,
-                    h,
-                );
+                let line_h = CH * sy;
+                font.draw(out, &name, (x_v + cw_x) * sx, y, line_h, [1.0; 4]);
                 if lwidth > 0 {
-                    fixed_charset_text(
-                        out,
-                        &location,
-                        (x_v + cw_x * 2.0 + pwidth as f32 * cw_x) * sx,
-                        y,
-                        cw_x * sx,
-                        CH * sy,
-                        cw_x * sx,
-                        [1.0; 4],
-                        false,
-                        w,
-                        h,
-                    );
+                    font.draw(out, &location, (x_v + cw_x * 2.0 + pwidth as f32 * cw_x) * sx, y, line_h, [1.0; 4]);
                 }
                 let stats_x_v = x_v + cw_x * 3.0 + (pwidth + lwidth) as f32 * cw_x;
-                let stats = format!("{:>3} {:>3}", entry.health.max(0), entry.armor.max(0));
-                fixed_charset_text(
-                    out,
-                    &stats,
-                    stats_x_v * sx,
-                    y,
-                    cw_x * sx,
-                    CH * sy,
-                    cw_x * sx,
-                    team_overlay_health_color(entry.health, entry.armor),
-                    false,
-                    w,
-                    h,
-                );
+                // "hhh aaa": each number right-aligned in its three-cell column.
+                let health_color = team_overlay_health_color(entry.health, entry.armor);
+                font.draw_right(out, &entry.health.max(0).to_string(), (stats_x_v + cw_x * 3.0) * sx, y, line_h, health_color);
+                font.draw_right(out, &entry.armor.max(0).to_string(), (stats_x_v + cw_x * 7.0) * sx, y, line_h, health_color);
                 let mut icon_x_v = stats_x_v + cw_x * 7.0;
                 if draw_force {
-                    let fp = format!("{:>3}", entry.force.max(0));
-                    fixed_charset_text(
-                        out,
-                        &fp,
-                        (stats_x_v + 66.0 * ratio) * sx,
-                        y,
-                        cw_x * sx,
-                        CH * sy,
-                        cw_x * sx,
-                        team_overlay_force_color(entry.force),
-                        false,
-                        w,
-                        h,
-                    );
+                    font.draw_right(out, &entry.force.max(0).to_string(), (stats_x_v + 66.0 * ratio + cw_x * 3.0) * sx, y, line_h,
+                        team_overlay_force_color(entry.force));
                     icon_x_v = stats_x_v + 66.0 * ratio + cw_x * 4.0;
                 }
                 if overlay.settings.weapons {
@@ -328,66 +286,10 @@ pub(in crate::ui) fn build_team_overlay(
                 } else {
                     y_v + card_h_v / 3.0 - text_h_v / 2.0 - 2.5
                 };
-                if let Some(font) = small_font {
-                    let name_w_v = proportional_text_width(&name, font, 0.55) * ratio;
-                    proportional_text_uniform(
-                        out,
-                        &name,
-                        font,
-                        (x_v + card_w_v / 2.0 - name_w_v / 2.0) * sx,
-                        name_y_v * sy,
-                        0.55,
-                        [1.0; 4],
-                        false,
-                        w,
-                        h,
-                    );
-                    if has_locations {
-                        let loc_w_v = proportional_text_width(&loc, font, 0.55) * ratio;
-                        proportional_text_uniform(
-                            out,
-                            &loc,
-                            font,
-                            (x_v + card_w_v / 2.0 - loc_w_v / 2.0) * sx,
-                            (y_v + card_h_v / 2.0 - text_h_v / 1.4) * sy,
-                            0.55,
-                            [1.0; 4],
-                            false,
-                            w,
-                            h,
-                        );
-                    }
-                } else {
-                    let name_w_v = visible_jka_chars(&name) as f32 * 5.0 * ratio;
-                    fixed_charset_text(
-                        out,
-                        &name,
-                        (x_v + card_w_v / 2.0 - name_w_v / 2.0) * sx,
-                        name_y_v * sy,
-                        5.0 * sy,
-                        8.0 * sy,
-                        5.0 * sy,
-                        [1.0; 4],
-                        false,
-                        w,
-                        h,
-                    );
-                    if has_locations {
-                        let loc_w_v = visible_jka_chars(&loc) as f32 * 5.0 * ratio;
-                        fixed_charset_text(
-                            out,
-                            &loc,
-                            (x_v + card_w_v / 2.0 - loc_w_v / 2.0) * sx,
-                            (y_v + card_h_v / 2.0 - text_h_v / 1.4) * sy,
-                            5.0 * sy,
-                            8.0 * sy,
-                            5.0 * sy,
-                            [1.0; 4],
-                            false,
-                            w,
-                            h,
-                        );
-                    }
+                let center = (x_v + card_w_v / 2.0) * sx;
+                font.draw_centered(out, &name, center, name_y_v * sy, text_h_v * sy, [1.0; 4]);
+                if has_locations {
+                    font.draw_centered(out, &loc, center, (y_v + card_h_v / 2.0 - text_h_v / 1.4) * sy, text_h_v * sy, [1.0; 4]);
                 }
                 let stats_y_v = if has_locations {
                     y_v + 3.0 * card_h_v / 4.0 - text_h_v / 2.0
@@ -408,41 +310,8 @@ pub(in crate::ui) fn build_team_overlay(
                     if slot == 2 && !draw_force {
                         break;
                     }
-                    let value_w_v = if let Some(font) = small_font {
-                        proportional_text_width(&value, font, 0.55) * ratio
-                    } else {
-                        visible_jka_chars(&value) as f32 * 5.0 * ratio
-                    };
-                    let tx_v =
-                        x_v + (slot as f32 + 1.0) * card_w_v / (elements + 1.0) - value_w_v / 2.0;
-                    if let Some(font) = small_font {
-                        proportional_text_uniform(
-                            out,
-                            &value,
-                            font,
-                            tx_v * sx,
-                            stats_y_v * sy,
-                            0.55,
-                            color,
-                            false,
-                            w,
-                            h,
-                        );
-                    } else {
-                        fixed_charset_text(
-                            out,
-                            &value,
-                            tx_v * sx,
-                            stats_y_v * sy,
-                            5.0 * sy,
-                            8.0 * sy,
-                            5.0 * sy,
-                            color,
-                            false,
-                            w,
-                            h,
-                        );
-                    }
+                    let center_v = x_v + (slot as f32 + 1.0) * card_w_v / (elements + 1.0);
+                    font.draw_centered(out, value.trim_start(), center_v * sx, stats_y_v * sy, text_h_v * sy, color);
                 }
                 let mut ix_v = x_v;
                 let iy_v = (y_v + card_h_v) * sy;
@@ -544,47 +413,17 @@ pub(in crate::ui) fn build_team_overlay(
                     h,
                 );
 
-                let baseline = (y_v + pad_v + text_h_v * 0.82) * sy;
+                let line_top = (y_v + pad_v) * sy;
+                let line_h = text_h_v * sy;
                 let total = entry.health.max(0).saturating_add(entry.armor.max(0));
                 let total_text = total.to_string();
-                let total_w_v = if let Some(font) = small_font {
-                    proportional_text_width(&total_text, font, text_scale) * ratio
-                } else {
-                    visible_jka_chars(&total_text) as f32 * 5.0 * scale * ratio
-                };
+                let total_w_v = font.width(&total_text, line_h) / sx;
                 let total_x_v = panel_x_v + panel_w_v - pad_x_v - total_w_v;
                 let mut text_color = [1.0; 4];
                 if entry.health < 1 {
                     text_color[3] = 0.4;
                 }
-                if let Some(font) = small_font {
-                    proportional_text_uniform(
-                        out,
-                        &total_text,
-                        font,
-                        total_x_v * sx,
-                        baseline,
-                        text_scale,
-                        text_color,
-                        false,
-                        w,
-                        h,
-                    );
-                } else {
-                    fixed_charset_text(
-                        out,
-                        &total_text,
-                        total_x_v * sx,
-                        (y_v + pad_v) * sy,
-                        5.0 * scale * sy,
-                        8.0 * scale * sy,
-                        5.0 * scale * sy,
-                        text_color,
-                        false,
-                        w,
-                        h,
-                    );
-                }
+                font.draw(out, &total_text, total_x_v * sx, line_top, line_h, text_color);
 
                 // Powerups and the optional weapon consume space from right to left,
                 // immediately before the total, exactly like CG_DrawTeamOverlay3.
@@ -625,77 +464,19 @@ pub(in crate::ui) fn build_team_overlay(
                 let mut name_len = visible_jka_chars(&entry.name).min(36);
                 let mut name = truncate_jka_text(&entry.name, name_len);
                 loop {
-                    let width_v = if let Some(font) = small_font {
-                        proportional_text_width(&name, font, text_scale) * ratio
-                    } else {
-                        visible_jka_chars(&name) as f32 * 5.0 * scale * ratio
-                    };
+                    let width_v = font.width(&name, line_h) / sx;
                     if name_len <= 1 || width_v <= name_w_v {
                         break;
                     }
                     name_len -= 1;
                     name = truncate_jka_text(&entry.name, name_len);
                 }
-                if let Some(font) = small_font {
-                    proportional_text_uniform(
-                        out,
-                        &name,
-                        font,
-                        text_x_v * sx,
-                        baseline,
-                        text_scale,
-                        text_color,
-                        true,
-                        w,
-                        h,
-                    );
-                } else {
-                    fixed_charset_text(
-                        out,
-                        &name,
-                        text_x_v * sx,
-                        (y_v + pad_v) * sy,
-                        5.0 * scale * sy,
-                        8.0 * scale * sy,
-                        5.0 * scale * sy,
-                        text_color,
-                        true,
-                        w,
-                        h,
-                    );
-                }
+                font.draw(out, &name, text_x_v * sx, line_top, line_h, text_color);
 
                 let mut bars_y_v = y_v + pad_v + text_h_v + pad_v;
                 if has_locations {
                     let loc = truncate_jka_text(&entry.location, 16);
-                    if let Some(font) = small_font {
-                        proportional_text_uniform(
-                            out,
-                            &loc,
-                            font,
-                            text_x_v * sx,
-                            (bars_y_v + text_h_v * 0.82) * sy,
-                            text_scale * 0.8,
-                            text_color,
-                            false,
-                            w,
-                            h,
-                        );
-                    } else {
-                        fixed_charset_text(
-                            out,
-                            &loc,
-                            text_x_v * sx,
-                            bars_y_v * sy,
-                            5.0 * scale * sy,
-                            8.0 * scale * sy,
-                            5.0 * scale * sy,
-                            text_color,
-                            false,
-                            w,
-                            h,
-                        );
-                    }
+                    font.draw(out, &loc, text_x_v * sx, bars_y_v * sy, line_h * 0.8, text_color);
                     bars_y_v += text_h_v + pad_v;
                 }
                 rect(
@@ -853,17 +634,9 @@ pub(in crate::ui) fn build_prediction_debug(
             )
         },
     );
-    text(out, &heading, x, y, 1.0, [1.0, 0.72, 0.45, 1.0], w, h);
+    let font = HudFont::new(ui, w, h);
+    font.draw(out, &heading, x, y, 8.0, [1.0, 0.72, 0.45, 1.0]);
     for (index, line) in debug.lines.iter().enumerate() {
-        text(
-            out,
-            line,
-            x,
-            y + 13.0 + index as f32 * line_h,
-            0.9,
-            [0.92, 0.94, 0.98, 1.0],
-            w,
-            h,
-        );
+        font.draw(out, line, x, y + 13.0 + index as f32 * line_h, 7.2, [0.92, 0.94, 0.98, 1.0]);
     }
 }

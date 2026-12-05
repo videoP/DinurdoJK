@@ -236,6 +236,7 @@ api! {
     mesh_create: unsafe extern "C" fn(i32, *const Vector, i32, Vector, Vector, *const [f32; 16], *mut Handle) -> i32 = "vaMeshPrimitiveCreate",
     mesh_destroy: unsafe extern "C" fn(Handle) -> i32 = "vaMeshPrimitiveDestroy",
     mesh_flat: unsafe extern "C" fn(Handle, bool) -> i32 = "vaMeshPrimitiveSetUseFlatTransmission",
+    mesh_transform: unsafe extern "C" fn(Handle, *const [f32; 16]) -> i32 = "vaMeshPrimitiveSetTransform",
     add_emitter: unsafe extern "C" fn(Handle, Handle) -> i32 = "vaWorldAddEmitter",
     remove_emitter: unsafe extern "C" fn(Handle, Handle) -> i32 = "vaWorldRemoveEmitter",
     emitter_create: unsafe extern "C" fn() -> Handle = "vaEmitterCreate",
@@ -543,6 +544,29 @@ const IDENTITY: [f32; 16] = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
 
+fn mover_transform(mover: &crate::EchoMover) -> [f32; 16] {
+    let [x, y, z] = mover.axis;
+    let basis = [y.map(|component| -component), z, x];
+    let mut matrix = IDENTITY;
+    for (column, [x, y, z]) in matrix.chunks_exact_mut(4).zip(basis) {
+        column[..3].copy_from_slice(&[-y, z, x]);
+    }
+    matrix[12..15].copy_from_slice(&Vector::jka(mover.origin).xyz());
+    matrix
+}
+
+struct MeshPrimitive {
+    handle: Handle,
+    in_world: bool,
+}
+
+struct Mover {
+    model: usize,
+    meshes: std::ops::Range<usize>,
+    transform: [f32; 16],
+    placed: bool,
+}
+
 #[derive(Clone, Copy, Default, PartialEq)]
 struct ObstructionCaps {
     occlusion: f32,
@@ -561,7 +585,9 @@ struct World {
     sources: [(u64, Handle); MAX_SOURCES],
     retired: Vec<Handle>,
     budgets: [(i32, i32); 2],
-    meshes: Vec<Handle>,
+    meshes: Vec<MeshPrimitive>,
+    movers: Vec<Mover>,
+    last_movers: Arc<[crate::EchoMover]>,
     visualising: [bool; 2],
     open_viewer: bool,
     authored_reverb: bool,
@@ -593,6 +619,8 @@ impl World {
             retired: Vec::new(),
             budgets: [listener_reverb(), source_reverb()],
             meshes: Vec::new(),
+            movers: Vec::new(),
+            last_movers: Arc::default(),
             visualising: [false; 2],
             open_viewer,
             authored_reverb: false,
@@ -635,45 +663,79 @@ impl World {
             "VERCIDIUM geometry: {}",
             if solid_brushes && !shared { "clip-map solid brushes (depth transmission)" } else if solid_brushes { "clip-map solid brushes (shared flat transmission)" } else { "BSP acoustic surfaces (flat transmission)" }
         );
+        let mut triangle_counts = [[0; MATERIAL_COUNT]; 2];
+        self.add_mesh_range(mesh, 0..mesh.world_triangles(), solid_brushes, shared, stopped, &mut triangle_counts)?;
+        if self.meshes.is_empty() {
+            return Err("this map has no static acoustic triangles".into());
+        }
+        for submodel in mesh.submodels.iter().filter(|_| solid_brushes) {
+            let start = submodel.first as usize;
+            let first_mesh = self.meshes.len();
+            self.add_mesh_range(mesh, start..start + submodel.count as usize, true, shared, stopped, &mut triangle_counts)?;
+            if first_mesh < self.meshes.len() {
+                self.movers.push(Mover {
+                    model: submodel.model as usize,
+                    meshes: first_mesh..self.meshes.len(),
+                    transform: IDENTITY,
+                    placed: false,
+                });
+            }
+        }
+        for (is_solid, counts) in [false, true].into_iter().zip(triangle_counts) {
+            for (material, triangles) in counts.into_iter().enumerate().filter(|&(_, count)| count > 0) {
+                let (mut lf, mut hf) = (0.1, 0.25);
+                unsafe {
+                    (self.api.material_flat_lf)(self.handle, sdk_material(material), &mut lf);
+                    (self.api.material_flat_hf)(self.handle, sdk_material(material), &mut hf);
+                }
+                self.material_triangles.push((material, triangles, lf, hf, is_solid && !shared));
+            }
+        }
+        Ok(())
+    }
+
+    fn add_mesh_range(
+        &mut self,
+        mesh: &AcousticMesh,
+        range: std::ops::Range<usize>,
+        solid_brushes: bool,
+        shared: bool,
+        stopped: &AtomicBool,
+        triangle_counts: &mut [[usize; MATERIAL_COUNT]; 2],
+    ) -> Result<(), String> {
+        let world_geometry = range.start == 0;
         // Per brush: has a sky side (left out whole, so the sky stays an
         // opening and every kept shell stays closed), and its sides' materials.
-        let mut brushes: Vec<(bool, [u32; 32])> = Vec::new();
-        for (i, &brush) in mesh.brushes.iter().enumerate() {
+        let mut brushes = std::collections::BTreeMap::<usize, (bool, [u32; 32])>::new();
+        for i in range.clone() {
+            let Some(&brush) = mesh.brushes.get(i) else { continue };
             let Ok(brush) = usize::try_from(brush) else { continue };
-            if brushes.len() <= brush {
-                brushes.resize(brush + 1, (false, [0; 32]));
-            }
-            let entry = &mut brushes[brush];
+            let entry = brushes.entry(brush).or_default();
             entry.0 |= mesh.acoustic_flags.get(i).is_some_and(|flags| flags & ACOUSTIC_SKY != 0);
             entry.1[usize::from(mesh.materials[i].min(31))] += 1;
         }
         // The SDK measures one entry/exit pair per mesh. Keep each convex
         // shell separate so distinct walls retain their own thicknesses.
-        let mut solid: Vec<Option<(usize, Vec<Vector>)>> = brushes
+        let mut solid: std::collections::BTreeMap<_, _> = brushes
             .into_iter()
-            .map(|(sky, counts)| {
+            .filter_map(|(brush, (sky, counts))| {
                 (!sky).then(|| {
                     // Use the material most triangles carry. Hidden sides
                     // already take the drawn side's shader in the export.
                     let bsp = counts.iter().enumerate().max_by_key(|(_, n)| **n).map_or(0, |(m, _)| m);
                     let triangles = counts.iter().map(|&count| count as usize).sum::<usize>();
-                    (material_index(bsp, shared), Vec::with_capacity(triangles * 3))
+                    (brush, (material_index(bsp, shared), Vec::with_capacity(triangles * 3)))
                 })
             })
             .collect();
         let mut flat: [Vec<Vector>; MATERIAL_COUNT] = std::array::from_fn(|_| Vec::new());
         let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-        for (i, triangle) in mesh
-            .triangles
-            .iter()
-            .take(mesh.world_triangles())
-            .enumerate()
-        {
+        for i in range {
             if i % 4096 == 0 && stopped.load(Ordering::Acquire) {
                 return Err("Vercidium map preparation cancelled".into());
             }
             let brush = mesh.brushes.get(i).and_then(|&b| usize::try_from(b).ok());
-            let [a, b, c] = *triangle;
+            let [a, b, c] = mesh.triangles[i];
             // Vector::jka already turns outward brush faces clockwise.
             // Preserve the established winding of the flat patch facets.
             let triangle = if solid_brushes && brush.is_none() { [a, c, b] } else { [a, b, c] };
@@ -689,7 +751,7 @@ impl World {
                 extend_bounds(point, &mut min, &mut max);
             }
             if let Some(brush) = brush {
-                if let Some((_, vertices)) = solid[brush].as_mut() {
+                if let Some((_, vertices)) = solid.get_mut(&brush) {
                     vertices.extend(points);
                 }
                 continue;
@@ -711,32 +773,19 @@ impl World {
             let material = material_index(usize::from(mesh.materials[i].min(31)), shared);
             flat[material].extend(points);
         }
-        if flat.iter().all(Vec::is_empty) && solid.iter().flatten().all(|(_, vertices)| vertices.is_empty()) {
-            return Err("this map has no static acoustic triangles".into());
+        if world_geometry && min.iter().all(|value| value.is_finite()) {
+            let min = Vector::from_xyz(min.map(|value| value - 16.0));
+            let max = Vector::from_xyz(max.map(|value| value + 16.0));
+            check(unsafe { (self.api.world_min)(self.handle, min) }, "set Vercidium minimum bounds")?;
+            check(unsafe { (self.api.world_max)(self.handle, max) }, "set Vercidium maximum bounds")?;
+            // Let rays that escape through the sky lose their energy.
+            check(unsafe { (self.api.world_bounds_absorb)(self.handle, true) }, "make world bounds absorb occlusion rays")?;
         }
-        let min = Vector::from_xyz(min.map(|value| value - 16.0));
-        let max = Vector::from_xyz(max.map(|value| value + 16.0));
-        check(
-            unsafe { (self.api.world_min)(self.handle, min) },
-            "set Vercidium minimum bounds",
-        )?;
-        check(
-            unsafe { (self.api.world_max)(self.handle, max) },
-            "set Vercidium maximum bounds",
-        )?;
-        // Sky triangles are left out as openings, so occlusion rays escape
-        // to the world bounds. The SDK default (false) reflects them back
-        // without loss, which lets sound over every outdoor wall unmuffled.
-        check(
-            unsafe { (self.api.world_bounds_absorb)(self.handle, true) },
-            "make world bounds absorb occlusion rays",
-        )?;
         let groups = flat
             .into_iter()
             .enumerate()
             .map(|(material, vertices)| (material, vertices, false))
-            .chain(solid.into_iter().flatten().map(|(material, vertices)| (material, vertices, true)));
-        let mut triangle_counts = [[0; MATERIAL_COUNT]; 2];
+            .chain(solid.into_values().map(|(material, vertices)| (material, vertices, true)));
         for (material, vertices, is_solid) in groups.filter(|(_, vertices, _)| !vertices.is_empty()) {
             if stopped.load(Ordering::Acquire) {
                 return Err("Vercidium map preparation cancelled".into());
@@ -765,7 +814,7 @@ impl World {
             if primitive.is_null() {
                 return Err("Vercidium returned an empty mesh handle".into());
             }
-            self.meshes.push(primitive);
+            self.meshes.push(MeshPrimitive { handle: primitive, in_world: false });
             check(
                 unsafe { (self.api.mesh_flat)(primitive, shared || !is_solid) },
                 "set mesh transmission mode",
@@ -774,17 +823,37 @@ impl World {
                 unsafe { (self.api.add_primitive)(self.handle, primitive) },
                 "add acoustic mesh",
             )?;
+            self.meshes.last_mut().unwrap().in_world = true;
         }
-        for (is_solid, counts) in [false, true].into_iter().zip(triangle_counts) {
-            for (material, triangles) in counts.into_iter().enumerate().filter(|&(_, count)| count > 0) {
-                let (mut lf, mut hf) = (0.1, 0.25);
-                unsafe {
-                    (self.api.material_flat_lf)(self.handle, sdk_material(material), &mut lf);
-                    (self.api.material_flat_hf)(self.handle, sdk_material(material), &mut hf);
+        Ok(())
+    }
+
+    fn update_movers(&mut self, movers: Arc<[crate::EchoMover]>) -> Result<(), String> {
+        if Arc::ptr_eq(&self.last_movers, &movers) || self.movers.is_empty() { return Ok(()); }
+        for instance in &mut self.movers {
+            let placement = movers.iter().find(|mover| mover.model == instance.model);
+            let meshes = &mut self.meshes[instance.meshes.clone()];
+            if let Some(mover) = placement {
+                let transform = mover_transform(mover);
+                for mesh in meshes {
+                    if transform != instance.transform {
+                        check(unsafe { (self.api.mesh_transform)(mesh.handle, &transform) }, "place Vercidium brush model")?;
+                    }
+                    if !mesh.in_world {
+                        check(unsafe { (self.api.add_primitive)(self.handle, mesh.handle) }, "restore Vercidium brush model")?;
+                        mesh.in_world = true;
+                    }
                 }
-                self.material_triangles.push((material, triangles, lf, hf, is_solid && !shared));
+                instance.transform = transform;
+                instance.placed = true;
+            } else if instance.placed {
+                for mesh in meshes.iter_mut().filter(|mesh| mesh.in_world) {
+                    check(unsafe { (self.api.remove_primitive)(self.handle, mesh.handle) }, "remove Vercidium brush model")?;
+                    mesh.in_world = false;
+                }
             }
         }
+        self.last_movers = movers;
         Ok(())
     }
 
@@ -1093,7 +1162,7 @@ impl World {
             reverb: if self.authored_reverb { (0, self.budgets[1].1) } else { self.budgets[1] },
             authored_reverb: results.authored_reverb,
             listener_reverb: if self.authored_reverb { (0, self.budgets[0].1) } else { self.budgets[0] },
-            reverb_slots: results.rooms.map(|room| room.map(|r| [r.effect.gain, r.slot_gain, r.effect.decay_time, r.effect.reflections_gain, r.effect.late_gain])),
+            reverb_slots: results.rooms.map(|room| room.map(|r| [r.effect.gain, r.relative_gain, r.effect.decay_time, r.effect.reflections_gain, r.effect.late_gain])),
             pending_tails: self.retired.len(),
             listener,
             sources,
@@ -1197,6 +1266,7 @@ impl World {
     }
 
     fn simulate(&mut self, request: Request, mut authored: Option<(i32, ReverbSlot)>, benchmark: bool) -> Result<Results, String> {
+        self.update_movers(Arc::clone(&request.movers))?;
         self.sync_visualisation()?;
         self.sync_wall_loss()?;
         self.sync_obstruction_caps()?;
@@ -1332,14 +1402,14 @@ impl World {
                             .map_or([0.0; 3], |v| [v.z, -v.x, v.y]);
                     *room = Some(Room {
                         effect: parameters.effect(),
-                        slot_gain: unit(gain),
+                        relative_gain: unit(gain),
                         direction,
                     });
                 }
             }
         }
         if let Some(eax) = unsafe { (self.api.emitter_eax)(self.listener).as_ref() } {
-            rooms[LISTENER_SLOT] = Some(Room { effect: eax.effect(), slot_gain: 1.0, direction: [0.0; 3] });
+            rooms[LISTENER_SLOT] = Some(Room { effect: eax.effect(), relative_gain: 1.0, direction: [0.0; 3] });
         }
         rooms
     }
@@ -1350,7 +1420,7 @@ impl World {
         results.authored_reverb_rejected = self.authored_reverb_rejected;
         if let Some((id, effect)) = authored {
             results.authored_reverb = Some(id);
-            results.rooms[0] = Some(Room { effect, slot_gain: 1.0, direction: [0.0; 3] });
+            results.rooms[0] = Some(Room { effect, relative_gain: 1.0, direction: [0.0; 3] });
         } else {
             results.rooms = self.sdk_rooms();
         }
@@ -1410,15 +1480,15 @@ impl Drop for World {
                 (a.remove_emitter)(self.handle, self.listener);
                 self.retired.push(self.listener);
             }
-            for &primitive in &self.meshes {
-                (a.remove_primitive)(self.handle, primitive);
+            for mesh in self.meshes.iter().filter(|mesh| mesh.in_world) {
+                (a.remove_primitive)(self.handle, mesh.handle);
             }
             (a.world_destroy)(self.handle);
             for &emitter in &self.retired {
                 (a.emitter_destroy)(emitter);
             }
-            for &primitive in &self.meshes {
-                (a.mesh_destroy)(primitive);
+            for mesh in &self.meshes {
+                (a.mesh_destroy)(mesh.handle);
             }
         }
     }
@@ -1476,7 +1546,7 @@ impl EaxReverb {
 #[derive(Clone, Copy)]
 struct Room {
     effect: ReverbSlot,
-    slot_gain: f32,
+    relative_gain: f32,
     direction: [f32; 3],
 }
 
@@ -1518,6 +1588,7 @@ struct Request {
     use_authored_reverb: bool,
     listener: [f32; 3],
     sources: [(u64, [f32; 3]); MAX_SOURCES],
+    movers: Arc<[crate::EchoMover]>,
 }
 
 #[derive(Default)]
@@ -1650,7 +1721,7 @@ impl Runtime {
         Ok(())
     }
 
-    pub fn update(&mut self, sequence: u64, frame: &SceneFrame, use_authored_reverb: bool) -> Result<bool, String> {
+    pub fn update(&mut self, sequence: u64, frame: &SceneFrame, use_authored_reverb: bool, movers: &Mutex<Arc<[crate::EchoMover]>>) -> Result<bool, String> {
         let world_source_id = |voice: &crate::eal_native::VoiceBlock| {
             if voice.active == 3 { 0 } else { voice.id }
         };
@@ -1684,6 +1755,7 @@ impl Runtime {
                     tick,
                     use_authored_reverb,
                     listener: frame.listener,
+                    movers: Arc::clone(&movers.lock().unwrap_or_else(|err| err.into_inner())),
                     sources: std::array::from_fn(|i| {
                         let voice = &frame.voices[i];
                         let id = world_source_id(voice);
@@ -1726,9 +1798,11 @@ impl Runtime {
         }
         let right = cross(frame.ahead, frame.up);
         let authored = self.latest.authored_reverb.is_some();
-        for (i, (slot, room)) in self.frame.slots.iter_mut().zip(self.latest.rooms).enumerate() {
-            if let Some(room) = room {
-                self.frame.slot_gain[i] = room.slot_gain;
+        // A retiring SDK group can publish zero relative gain while its
+        // OpenAL effect is still ringing. Keep that effect and its output
+        // gain in place, and apply the SDK gain to new input at each send.
+        for (slot, room) in self.frame.slots.iter_mut().zip(self.latest.rooms) {
+            if let Some(room) = room.filter(|room| room.relative_gain > 0.0) {
                 if authored {
                     *slot = room.effect;
                     continue;
@@ -1766,7 +1840,7 @@ impl Runtime {
             if input.active == 3 {
                 *output = EchoVoice { id: input.id, direct_gain: 0.0, direct_cutoff: 1.0, send_cutoff: [1.0; ROOMS], ..EchoVoice::default() };
                 let group = if authored { 0 } else { LISTENER_SLOT };
-                if self.latest.rooms[group].is_some() { output.send_gain[group] = 1.0; }
+                if let Some(room) = self.latest.rooms[group] { output.send_gain[group] = room.relative_gain; }
                 continue;
             }
             let id = world_source_id(input);
@@ -1788,9 +1862,9 @@ impl Runtime {
             output.send_gain.fill(0.0);
             output.send_cutoff.fill(1.0);
             let group = source.group as usize;
-            if self.latest.rooms.get(group).is_some_and(Option::is_some) {
+            if let Some(Some(room)) = self.latest.rooms.get(group) {
                 // Authored room sends are not the direct obstruction path.
-                output.send_gain[group] = 1.0;
+                output.send_gain[group] = room.relative_gain;
             }
         }
         Ok(self.ready)
@@ -1804,7 +1878,7 @@ impl Runtime {
             "direct_cutoff_ratio":s.hf,"reverb_group":s.group
         })).collect();
         let rooms: Vec<_> = self.latest.rooms.iter().enumerate().filter_map(|(index, r)| r.as_ref().map(|r| serde_json::json!({
-            "group":index,"slot_gain":r.slot_gain,"effect_gain":r.effect.gain,
+            "group":index,"relative_gain":r.relative_gain,"slot_gain":self.frame.slot_gain[index],"effect_gain":r.effect.gain,
             "reverb_rt60_s":r.effect.decay_time,"direction_jka":r.direction
         }))).collect();
         serde_json::json!({"ray_count":self.latest.rays_cast,
@@ -1826,7 +1900,7 @@ impl Runtime {
     pub fn room_counts(&self) -> (u32, u32) {
         let mut rooms = 0;
         let mut directional = 0;
-        for room in self.latest.rooms.iter().flatten().filter(|room| room.effect.gain * room.slot_gain > 0.0) {
+        for room in self.latest.rooms.iter().flatten().filter(|room| room.effect.gain * room.relative_gain > 0.0) {
             rooms += 1;
             let pans = if self.latest.authored_reverb.is_some() {
                 [room.effect.reflections_pan, room.effect.late_pan]

@@ -1,0 +1,84 @@
+{
+  "program": "GeneratedEnhanced",
+  "fields": [
+    [
+      "uv",
+      "float2"
+    ],
+    [
+      "lightmap_uv",
+      "float2"
+    ],
+    [
+      "world_position",
+      "float3"
+    ],
+    [
+      "sky_dir_ao",
+      "float4"
+    ],
+    [
+      "world_normal",
+      "float3"
+    ],
+    [
+      "baked_sun_fit",
+      "float4"
+    ],
+    [
+      "pbr_lightgrid_direction",
+      "float4"
+    ],
+    [
+      "pbr_lightgrid_lighting",
+      "float4"
+    ],
+    [
+      "wave_color",
+      "float4"
+    ]
+  ],
+  "surface_id": true,
+  "wave_vertex_only": true,
+  "shape": {
+    "variant": {
+      "legacy_fog": true,
+      "jump_shade": false,
+      "static_bsp_ao": true,
+      "surface_deformation": false,
+      "baked_sun_relight": true,
+      "pbr": true,
+      "deluxe": true,
+      "pbr_vertex_lightgrid": true
+    },
+    "material": {
+      "program": "GeneratedEnhanced",
+      "tc_gen": 3,
+      "flags": 134217730,
+      "vertex_recipe": {
+        "tc_mods": [
+          1,
+          6,
+          3,
+          5
+        ],
+        "stretch_funcs": [
+          0,
+          5,
+          0,
+          0
+        ],
+        "wave_funcs": [
+          3,
+          0
+        ],
+        "surface_material": 0
+      },
+      "flags_mask": 4294967295,
+      "flags_w": 0,
+      "flags_w_mask": 0,
+      "alpha_func": 1
+    }
+  },
+  "sha256": "39ec5e52b4262b008a18f210ed70c573302c6beb4508340b82d66afe0ba41922"
+}

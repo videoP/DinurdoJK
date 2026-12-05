@@ -34,8 +34,8 @@ fn hv_box_half_extent() -> vec3<f32> {
 }
 fn hv_box_resolution() -> vec3<f32> { return flame_smoke.resolution.xyz; }
 // Same march budget and trace distance as the fog HVOL instance.
-fn hv_max_steps() -> f32 { return 196.0; }
-fn hv_max_distance() -> f32 { return 30000.0 / HV_CM_PER_MAP_UNIT; }
+// @djk-include effects/volume.wgsl#hv_max_steps
+// @djk-include effects/volume.wgsl#hv_max_distance
 fn hv_support(world: vec3<f32>, pad: f32) -> bool { return true; }
 
 fn rising_smoke_uv(uv: vec2<f32>) -> vec2<f32> {

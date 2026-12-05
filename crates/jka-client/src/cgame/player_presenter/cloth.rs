@@ -154,6 +154,8 @@ impl PlayerPresenter {
         skinned: &Ghoul2SkinnedSurface,
         pose: &[Matrix3x4],
         hair_cloth: bool,
+        scalp_hair: bool,
+        gla_bones: usize,
     ) -> Option<ClothSurfaceFrame> {
         if !Self::is_cloth_surface(glm, surface, hair_cloth) {
             return None;
@@ -179,7 +181,15 @@ impl PlayerPresenter {
                 Some(matrix)
             })
             .collect::<Option<Vec<_>>>()?;
+        let hair_root_mask = if scalp_hair && hair_cloth {
+            surface.bone_references.iter().position(|&bone| bone >= gla_bones).map(|extra| {
+                surface.vertices.iter().map(|vertex| !vertex.weights.iter().any(|weight| {
+                    weight.local_bone_index == extra && weight.weight >= 0.0001
+                })).collect()
+            })
+        } else { None };
         Some(ClothSurfaceFrame {
+            hair_root_mask,
             surface_index: surface.surface_index,
             surface_name: surface_name.to_owned(),
             bind_positions: surface
@@ -313,7 +323,7 @@ impl PlayerPresenter {
                         pose,
                     )
                     .ok()
-                    .and_then(|skinned| Self::cloth_surface_frame(glm, source, &skinned, pose, false));
+                    .and_then(|skinned| Self::cloth_surface_frame(glm, source, &skinned, pose, false, false, gla.skeleton.len()));
                     let gpu_vertices = (0..source.vertices.len())
                         .map(|index| {
                             crate::cgame::player_presenter::submission::mesh::gpu_vertex_from_glm(

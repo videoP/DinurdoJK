@@ -154,7 +154,12 @@ impl PlayerPresenter {
     }
 
     /// Apply server events that affect Ghoul2 presentation and its marks.
-    pub fn apply_entity_event(&mut self, event: &PresentationEvent, current_time: i32) {
+    pub fn apply_entity_event(
+        &mut self,
+        event: &PresentationEvent,
+        current_time: i32,
+        mechanical_saber_hit: bool,
+    ) {
         self.observe_impulse_event(event);
         let state = &event.state;
         let until = event.server_time.saturating_add(1000);
@@ -223,7 +228,7 @@ impl PlayerPresenter {
                 return;
             }
             EntityEvent::EV_SABER_HIT => {
-                self.note_saber_gore_hit(event, current_time);
+                self.note_saber_gore_hit(event, current_time, mechanical_saber_hit);
                 return;
             }
             EntityEvent::EV_PAIN

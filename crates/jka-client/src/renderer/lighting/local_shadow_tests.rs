@@ -427,7 +427,7 @@ fn local_cubemap_captured_entity_blocks_baked_light_on_all_faces_on_gpu() {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let world = include_str!("../../bsp.wgsl");
+        let world = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl"));
         let sample =
             crate::renderer::rt_models::declaration(world, "fn sample_local_shadow_visibility(")
                 .unwrap();

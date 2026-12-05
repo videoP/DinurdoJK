@@ -324,11 +324,9 @@ impl Renderer {
         }
         // Likewise the clean font: loaded once by the renderer, never by the app.
         ui_state.clean_font.clone_from(&self.ui_clean_font_metrics);
-        ui_state.enemy_info_font.clone_from(&self.ui_enemy_info_font_metrics);
         ui_state.avatar_atlas.clone_from(&self.ui_avatar_atlas);
         ui_state.chat_emoji_atlas.clone_from(&self.ui_state.chat_emoji_atlas);
-        ui_state.shader_compile_progress = self.ui_state.shader_compile_progress;
-        ui_state.shader_compile_stage = self.ui_state.shader_compile_stage.clone();
+        ui_state.shader_compile_hud.clone_from(&self.ui_state.shader_compile_hud);
         self.ui_state = ui_state;
         if needs_key_atlas {
             self.load_ui_key_atlas_now();
@@ -339,6 +337,10 @@ impl Renderer {
         self.sync_ui_extension_images();
         self.sync_ui_chat_emojis();
         self.sync_ui_loading_background();
+        // The download menu's icons change with the page, not with transient state.
+        if self.ui_state.settings_page.as_ref().is_some_and(|page| page.downloads.is_some()) {
+            self.sync_ui_avatars();
+        }
         self.rebuild_ui();
     }
 
@@ -454,35 +456,13 @@ impl Renderer {
     /// Poll background shader jobs at UI cadence, not at render frame rate.
     /// Upload only the small retained HUD batch when the integer count changes.
     pub(in crate::renderer) fn refresh_shader_compile_progress(&mut self) {
-        let status = self.pipeline_jobs.progress().map(|progress| ui::MapLoadingBar {
-            phase: ui::MapLoadingPhase::Gpu,
-            label: "COMPILING SHADERS",
-            completed: progress.finished,
-            total: progress.total,
-            skipped: false,
-            no_work: false,
-        });
-        let stage = if status.is_some() {
-            crate::pipeline_jobs::world_pipeline_stage().map(|stage| format!(
-                "BSP {}/{} {} ({}s)", stage.pipeline, stage.total,
-                stage.description, stage.elapsed_seconds
-            ))
-        } else {
-            None
-        };
-        // Compile queue just drained: persist the new pipelines now, so a crash
-        // or kill later in the session does not lose them.
-        if status.is_none() && self.ui_state.shader_compile_progress.is_some() {
+        let status = self.pipeline_jobs.hud_snapshot();
+        // Persist even very short bursts that never become visible in the HUD.
+        if self.pipeline_jobs.take_cache_save_request() {
             crate::pipeline_cache::save_in_background();
         }
-        let signature = |bar: &Option<ui::MapLoadingBar>| {
-            bar.as_ref().map(|bar| (bar.completed, bar.total))
-        };
-        if signature(&self.ui_state.shader_compile_progress) != signature(&status)
-            || self.ui_state.shader_compile_stage != stage
-        {
-            self.ui_state.shader_compile_progress = status;
-            self.ui_state.shader_compile_stage = stage;
+        if self.ui_state.shader_compile_hud != status {
+            self.ui_state.shader_compile_hud = status;
             self.rebuild_retained_ui();
         }
     }
@@ -622,11 +602,18 @@ impl Renderer {
     /// Only an icon *change* does VFS/material work; the presentation clock
     /// selects the already-loaded animation frames thereafter.
     pub(in crate::renderer) fn sync_enemy_icon_shader(&mut self) {
+        self.resolve_enemy_icon_shader();
+        // `set_ui` replaces the snapshot wholesale; re-apply the cached mask.
+        self.ui_state.enemy_icon_edges = self.enemy_icon_edges;
+    }
+
+    fn resolve_enemy_icon_shader(&mut self) {
         let wanted = self.ui_state.enemy_info.as_ref()
             .and_then(|enemy| enemy.icon_paths.first()).cloned();
         if self.enemy_icon_key == wanted { return; }
         self.enemy_icon_key = wanted.clone();
         self.enemy_icon_materials.clear();
+        self.enemy_icon_edges = None;
         let Some(key) = wanted else { return; };
         if self.enemy_icon_resolver.is_none() {
             let Ok(assets) = AssetSearchPath::open_game(
@@ -674,6 +661,11 @@ impl Renderer {
         let Some(resolver) = self.enemy_icon_resolver.as_mut() else { return; };
         for candidate in candidates {
             if let Some(materials) = resolver.fx_material_stages_if_present(&candidate) {
+                // The portrait frame follows the base image's opaque edges.
+                // Measured once here, per icon change, from the CPU pixels.
+                self.enemy_icon_edges = materials.iter()
+                    .find_map(|stage| stage.texture_at_time(0.0))
+                    .and_then(|texture| ui::ImageEdgeMask::from_rgba(texture.width, texture.height, &texture.rgba));
                 self.enemy_icon_materials = materials;
                 rverbose!(2, "Enemy-info shader: {candidate} ({} stages, native resolution)",
                     self.enemy_icon_materials.len());
@@ -738,6 +730,11 @@ impl Renderer {
     }
 
     pub(in crate::renderer) fn reload_ui_avatars(&mut self) {
+        // The enemy-info resolver holds the shader library it was built with,
+        // so a model downloaded since would show its icon without its shader.
+        self.enemy_icon_resolver = None;
+        self.enemy_icon_key = None;
+        self.sync_enemy_icon_shader();
         self.invalidate_ui_avatars();
         self.rebuild_ui_bind_group();
         self.rebuild_dynamic_ui();
@@ -1361,16 +1358,22 @@ impl Renderer {
     pub(in crate::renderer) fn set_dynamic_hud(
         &mut self,
         hud: Option<ui::HudState>,
+        vehicle_hud: Option<&ui::VehicleHudState>,
         movement_hud: ui::MovementHudState,
     ) {
         let sight_before = self.ui_state.hud.as_ref().is_some_and(|hud|
             hud.force_powers_active & (1 << 14) != 0);
         let sight_after = hud.as_ref().is_some_and(|hud|
             hud.force_powers_active & (1 << 14) != 0);
-        let hud_changed = self.ui_state.hud != hud;
+        // The vehicle HUD lives in the same stable batch as the status HUD.
+        let vehicle_changed = self.ui_state.vehicle_hud.as_ref() != vehicle_hud;
+        let hud_changed = self.ui_state.hud != hud || vehicle_changed;
         let movement_changed = self.ui_state.movement_hud != movement_hud;
         if !hud_changed && !movement_changed {
             return;
+        }
+        if vehicle_changed {
+            self.ui_state.vehicle_hud = vehicle_hud.cloned();
         }
         self.ui_state.hud = hud;
         self.ui_state.movement_hud = movement_hud;
@@ -1471,7 +1474,9 @@ impl Renderer {
         self.sync_ui_team_icons();
         self.sync_enemy_icon_shader();
         self.sync_ui_extension_images();
-        if scoreboard_changed || avatars_ready {
+        if avatars_ready && self.ui_state.settings_page.as_ref().is_some_and(|page| page.downloads.is_some()) {
+            self.rebuild_ui();
+        } else if scoreboard_changed || avatars_ready {
             // Scoreboard visibility and focus are transient state. Rebuild its
             // retained batch only when either input changes.
             self.rebuild_retained_ui();
@@ -3049,6 +3054,9 @@ fn wanted_ui_avatar_icons(state: &ui::UiSnapshot) -> Vec<String> {
             add_ui_avatar_candidates(&mut keys, &player.model_fallback);
         }
     }
+    if let Some(downloads) = state.settings_page.as_ref().and_then(|page| page.downloads.as_ref()) {
+        keys.extend(downloads.tiles.iter().map(|tile| tile.icon.clone()));
+    }
     // Defensive limit against untrusted model strings, not an eagerly
     // preallocated atlas. Real multiplayer sessions are far below this.
     keys.into_iter().take(1024).collect()
@@ -3064,7 +3072,8 @@ pub(in crate::renderer) fn load_ui_avatar_atlas(
     wanted: &[String],
     cache: &mut UiAvatarIconCache,
 ) -> (TextureData, ui::AvatarAtlas) {
-    const CELL: u32 = 48;
+    // The repository's menu icons are 64 pixels.
+    const CELL: u32 = 64;
     const MAX_COLUMNS: u32 = 8;
     cache.retain(|key, _| wanted.binary_search(key).is_ok());
     // A texture for two players is two cells, not 128 columns by 8192px.
@@ -3075,6 +3084,14 @@ pub(in crate::renderer) fn load_ui_avatar_atlas(
     let mut atlas = ui::AvatarAtlas { columns, rows, cells: Default::default() };
     let mut assets: Option<AssetSearchPath> = None;
     for key in wanted {
+        // Download-menu icons come from memory, not the search path.
+        if let Some(model) = key.strip_prefix("@repo\t").filter(|_| !cache.contains_key(key)) {
+            let cell = jka_assets::downloaded::repository_icon(model)
+                .and_then(|bytes| image::load_from_memory(&bytes).ok())
+                .map(|image| image::imageops::resize(&image.to_rgba8(), CELL, CELL,
+                    image::imageops::FilterType::Triangle).into_raw());
+            cache.insert(key.clone(), cell);
+        }
         if !cache.contains_key(key) {
             if assets.is_none() {
                 assets = AssetSearchPath::open_game_as(base, game, jk2).ok();
@@ -3489,55 +3506,10 @@ pub(in crate::renderer) fn empty_ui_font_texture(label: &str) -> TextureData {
     }
 }
 
-/// Keep OCR and TaystJK's arialnb in one immutable coverage texture, without
-/// adding a texture binding or changing the font used by other HUD elements.
-pub(in crate::renderer) fn load_ui_hud_fonts(
-    base: &Path, game: Option<&Path>,
-) -> (TextureData, Option<ui::ProportionalFont>, Option<ui::ProportionalFont>) {
-    let (mut texture, mut ocr) = load_ui_proportional_font(base, game, "ocr_a");
-    let (arial_texture, arial) = load_ui_proportional_font_origin(base, game, "arialnb", true);
-    let Some(mut arial) = arial.filter(|_| arial_texture.width > 1) else {
-        return (texture, ocr, None);
-    };
-    let width = texture.width.max(arial_texture.width);
-    let height = texture.height + arial_texture.height;
-    let mut pixels = vec![0u8; width as usize * height as usize * 4];
-    for (source, top) in [(&texture, 0), (&arial_texture, texture.height)] {
-        let row_bytes = source.width as usize * 4;
-        for y in 0..source.height as usize {
-            let dest = ((top as usize + y) * width as usize) * 4;
-            pixels[dest..dest + row_bytes]
-                .copy_from_slice(&source.rgba[y * row_bytes..(y + 1) * row_bytes]);
-        }
-    }
-    let remap = |font: &mut ui::ProportionalFont, source: &TextureData, top: u32| {
-        for glyph in &mut font.glyphs {
-            glyph.s *= source.width as f32 / width as f32;
-            glyph.s2 *= source.width as f32 / width as f32;
-            glyph.t = (glyph.t * source.height as f32 + top as f32) / height as f32;
-            glyph.t2 = (glyph.t2 * source.height as f32 + top as f32) / height as f32;
-        }
-    };
-    if let Some(ocr) = &mut ocr { remap(ocr, &texture, 0); }
-    remap(&mut arial, &arial_texture, texture.height);
-    texture.label = "JKA OCR / arialnb HUD font atlas".into();
-    texture.width = width;
-    texture.height = height;
-    texture.rgba = pixels.into();
-    texture.mip_level_count = 1;
-    (texture, ocr, Some(arial))
-}
-
 pub(in crate::renderer) fn load_ui_proportional_font(
     base: &Path,
     game: Option<&Path>,
     name: &str,
-) -> (TextureData, Option<ui::ProportionalFont>) {
-    load_ui_proportional_font_origin(base, game, name, false)
-}
-
-fn load_ui_proportional_font_origin(
-    base: &Path, game: Option<&Path>, name: &str, top_origin: bool,
 ) -> (TextureData, Option<ui::ProportionalFont>) {
     let mut assets = match AssetSearchPath::open_game(base, game) {
         Ok(assets) => assets,
@@ -3554,21 +3526,7 @@ fn load_ui_proportional_font_origin(
     let metrics_path = format!("fonts/{name}.fontdat");
     let metrics = match assets.read(&metrics_path, 64 * 1024) {
         Ok(Some(asset)) => match ui::parse_fontdat(&asset.bytes) {
-            Ok(mut font) => {
-                if top_origin {
-                    // RE_Font_DrawString adds height - (descender >> 1) to
-                    // CG_Text_Paint's y. parse_fontdat validated this header.
-                    let offset = 256 * 28 + 3 * 2;
-                    let raw_height = i16::from_le_bytes([asset.bytes[offset - 4], asset.bytes[offset - 3]]);
-                    let descender = if raw_height == 0 {
-                        // Same legacy-header fallback as RE_RegisterFont.
-                        (f32::from(font.point_size) / 10.0 + 2.0).round() as i16
-                    } else {
-                        i16::from_le_bytes([asset.bytes[offset], asset.bytes[offset + 1]])
-                    };
-                    let baseline = i32::from(font.height) - i32::from(descender >> 1);
-                    for glyph in &mut font.glyphs { glyph.baseline -= baseline; }
-                }
+            Ok(font) => {
                 if crate::logging::renderer_verbose_enabled(3) {
                     crate::logging::write_line_with_path(
                         crate::logging::Level::Info,

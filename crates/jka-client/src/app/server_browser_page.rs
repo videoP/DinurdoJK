@@ -3,7 +3,7 @@
 //! input on the same Taffy rectangles. No egui.
 use super::*;
 use crate::server_browser::{BrowserEvent, BrowserSort, ServerEntry};
-use crate::ui::kit::{EditResult, FieldEdit, FieldView};
+use crate::ui::kit::{EditResult, FieldEdit, FieldView, ScrollDrag, Scrollbar};
 use crate::ui::servers::{
     self as page, DetailView, Hit, Part, PingTone, PopupItem, PopupView, ServerBrowserView, ServerRowView,
 };
@@ -84,10 +84,17 @@ enum PopupAction {
 pub(in crate::app) struct ServerBrowserPage {
     list_scroll: usize,
     player_scroll: usize,
+    scroll_drag: Option<(ServerScroll, ScrollDrag)>,
     popup: Option<(Popup, [f32; 2])>,
     focus: Option<(Focus, FieldEdit)>,
     ping_text: String,
     last_click: Option<(SocketAddr, Instant)>,
+}
+
+#[derive(Clone, Copy)]
+enum ServerScroll {
+    Servers,
+    Players,
 }
 
 fn mod_preview(filter: &str) -> String {
@@ -1183,10 +1190,21 @@ impl App {
         true
     }
 
+    fn server_scroll_drag_to(&mut self, target: ServerScroll, drag: ScrollDrag, y: f32) {
+        match target {
+            ServerScroll::Servers => self.server_page.list_scroll = drag.first(y),
+            ServerScroll::Players => self.server_page.player_scroll = drag.first(y),
+        }
+    }
+
     /// Native input for the Servers page. Runs after the in-game menu bar,
     /// so the bar keeps its own clicks.
     pub(in crate::app) fn native_server_browser_event(&mut self, event: &WindowEvent) -> bool {
-        if !self.native_server_browser_visible() || self.connection_modal_active() {
+        // The browser stays visible behind the console, but must not own input.
+        if self.overlay == OverlayMode::Console
+            || !self.native_server_browser_visible() || self.connection_modal_active()
+        {
+            self.server_page.scroll_drag = None;
             return false;
         }
         let Some(view) = self.server_browser_snapshot() else { return false };
@@ -1199,6 +1217,12 @@ impl App {
         let handled = match event {
             WindowEvent::CursorMoved { position, .. } => {
                 let next = (position.x, position.y);
+                if let Some((target, drag)) = self.server_page.scroll_drag {
+                    self.cursor_position = next;
+                    self.server_scroll_drag_to(target, drag, next.1 as f32);
+                    self.publish_ui();
+                    return true;
+                }
                 if self.cursor_position != next {
                     self.cursor_position = next;
                     self.publish_ui();
@@ -1230,6 +1254,23 @@ impl App {
                 true
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+                if view.popup.is_none() {
+                    let s = layout.scale;
+                    let servers = Scrollbar::list(layout.rows, s, view.first, view.total, layout.visible);
+                    let players = view.detail.as_ref().and_then(|detail| {
+                        let i = &layout.inspector;
+                        Scrollbar::list(i.players, s, detail.player_scroll, detail.players.len(), i.player_visible)
+                    });
+                    let grabbed = [(ServerScroll::Servers, servers), (ServerScroll::Players, players)]
+                        .into_iter().find_map(|(target, bar)| bar?.grab(point, 4.0 * s).map(|drag| (target, drag)));
+                    if let Some((target, drag)) = grabbed {
+                        self.server_blur();
+                        self.server_page.scroll_drag = Some((target, drag));
+                        self.server_scroll_drag_to(target, drag, point[1]);
+                        self.publish_ui();
+                        return true;
+                    }
+                }
                 match page::hit(&layout, &view, point) {
                     Some(hit) => self.server_hit(hit, &layout),
                     None if view.popup.is_some() => {
@@ -1254,6 +1295,12 @@ impl App {
                     }
                 }
                 true
+            }
+            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. }
+                if self.server_page.scroll_drag.take().is_some() => true,
+            WindowEvent::Focused(false) | WindowEvent::Resized(_) => {
+                self.server_page.scroll_drag = None;
+                false
             }
             WindowEvent::MouseInput { .. } => crate::ui::flex::contains(layout.frame, point),
             WindowEvent::KeyboardInput { event: key, .. } => self.server_key(key, layout.visible),

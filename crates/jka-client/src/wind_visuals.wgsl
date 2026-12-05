@@ -30,19 +30,7 @@ struct WindVisualUniform {
 const TAU: f32 = 6.28318530717958647692;
 const JKA_TO_GODOT_METERS: f32 = 1.0 / 64.0;
 
-fn hash_u32(x0: u32) -> u32 {
-    var x = x0;
-    x = x ^ (x >> 16u);
-    x = x * 0x7feb352du;
-    x = x ^ (x >> 15u);
-    x = x * 0x846ca68bu;
-    x = x ^ (x >> 16u);
-    return x;
-}
-
-fn hash01(seed: u32) -> f32 {
-    return f32(hash_u32(seed) & 0x00ffffffu) / 16777215.0;
-}
+// @djk-include common/hash.wgsl#hash_u32
 
 fn positive_mod(v: vec3<f32>, span: vec3<f32>) -> vec3<f32> {
     return v - floor(v / span) * span;

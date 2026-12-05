@@ -27,6 +27,13 @@ pub(super) enum QualityPreset {
     Ultra,
 }
 
+/// `-audiobench preset <name>`: the preset's cvars as cfg lines, for a launch
+/// whose prepared cfg must start from a preset, as a first run starts from Low.
+pub(crate) fn preset_cfg_lines(name: &str) -> Option<Vec<String>> {
+    let preset = QualityPreset::ALL.into_iter().find(|p| p.label().eq_ignore_ascii_case(name))?;
+    Some(preset.settings().into_iter().map(|(cvar, value)| format!("seta {cvar} \"{value}\"")).collect())
+}
+
 impl QualityPreset {
     pub(super) const ALL: [Self; 6] = [
         Self::Shitter,
@@ -68,9 +75,8 @@ impl QualityPreset {
                     "r_igpuAB" => *value = "19", // A/B 3 + cached main-view frustum planes
                     "r_igpuMemoryAB" => *value = "1", // Depth16Unorm (latched)
                     "r_rgb565" => *value = "1", // native RGB565 swapchain when supported (latched)
-                    "r_competitiveAB" => *value = "5", // retained for ordinary renderer A/B; the flat-world path bypasses authored stages
-                    "r_collisionWorld" => *value = "1", // native BSP flat-shaded multidraw, independent of audio
-                    "r_shitterTexture" => *value = "1", // jaPRO grid images, no material stages
+                    "r_competitiveAB" => *value = "5", // retained for ordinary renderer A/B; the grid-world path bypasses authored stages
+                    "r_collisionWorld" => *value = "1", // native BSP grid multidraw, independent of audio
                     "r_texturemode" => *value = "GL_NEAREST", // pixel-sharp low-cost ShitteR grid sampling
                     "r_fragmentShaderMode" => *value = "5", // current measured compact-world family
                     "r_subdivisions" => *value = "20", // Low curve detail
@@ -294,7 +300,6 @@ impl QualityPreset {
             ("r_fragmentShaderMode", "5"),
             ("r_competitiveAB", "0"),
             ("r_collisionWorld", "0"), // all non-Shitter presets restore authored geometry
-            ("r_shitterTexture", "0"), // no image sampling in other presets
             ("r_fullbright", "0"),
             ("r_vertexLight", "0"),
             ("r_lightmap", "0"),
@@ -639,7 +644,6 @@ mod tests {
             ("r_fragmentShaderMode", "5", "5"),
             ("r_competitiveAB", "5", "0"),
             ("r_collisionWorld", "1", "0"),
-            ("r_shitterTexture", "1", "0"),
             ("r_fullbright", "0", "0"),
             ("r_vertexLight", "0", "0"),
             ("r_lightmap", "0", "0"),

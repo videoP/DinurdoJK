@@ -254,6 +254,8 @@ impl super::Device {
                     binding_array_length_map: layout.binding_array_length_map.clone(),
                 };
 
+                crate::djk_slang_capture::naga_use("MSL generation", "Metal stage uses a Naga shader module",
+                    format_args!("entry={}", stage.entry_point));
                 let (source, info) = naga::back::msl::write_string(
                     &module,
                     &module_info,

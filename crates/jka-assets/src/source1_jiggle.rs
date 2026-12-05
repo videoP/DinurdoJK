@@ -3,8 +3,10 @@
 //! Unlike a baked animation, these are persistent per-character spring states.
 //! The Source rest rig is already rebound into JKA geometry; these *additional*
 //! palette matrices deform the preserved native Source jigglebone weights.
-//! This is a lightweight Source-compatible spring approximation, not a bit-for-
-//! bit port of Valve's proprietary per-branch solver (especially boing).
+//! StudioMDL rules use the reference-equation solver in `sdk`. Generated GLM
+//! and UE springs retain the existing approximation.
+#[path = "source1_jiggle_sdk.rs"]
+mod sdk;
 use crate::ghoul2::Matrix3x4;
 use crate::source1::{
     JIGGLE_HAS_ANGLE_CONSTRAINT, JIGGLE_HAS_BASE_SPRING, JIGGLE_HAS_PITCH_CONSTRAINT,
@@ -79,6 +81,152 @@ fn rotate_between(from: [f32; 3], to: [f32; 3]) -> Matrix3x4 {
     out
 }
 
+// Scalp mode uses bind-space head geometry, never the maximum Z of the hair.
+// The head bone selects head triangles; its origin is not the attachment point.
+type ScalpTriangle = [[f32; 3]; 3];
+
+fn scalp_triangles(glm: &crate::ghoul2::GlmModel, gla: &crate::ghoul2::GlaAnimation, head: usize) -> Vec<ScalpTriangle> {
+    let on_head = |mut bone: usize| {
+        for _ in 0..gla.skeleton.len() {
+            if bone == head { return true; }
+            let Some(b) = gla.skeleton.get(bone) else { return false; };
+            let Ok(parent) = usize::try_from(b.parent) else { return false; };
+            bone = parent;
+        }
+        false
+    };
+    let mut triangles = Vec::new();
+    for surface in glm.lods.first().into_iter().flat_map(|lod| &lod.surfaces) {
+        let Some(hierarchy) = glm.hierarchy.get(surface.surface_index) else { continue; };
+        let name = hierarchy.name.to_ascii_lowercase();
+        if name.starts_with("hair") || name.starts_with('*') || name.contains("_cap") { continue; }
+        let head_vertices: Vec<bool> = surface.vertices.iter().map(|v| {
+            v.position.iter().all(|x| x.is_finite()) && v.weights.iter().filter(|w| {
+                surface.bone_references.get(w.local_bone_index).is_some_and(|&b| on_head(b))
+            }).map(|w| w.weight).sum::<f32>() >= 0.6
+        }).collect();
+        for tri in &surface.triangles {
+            let ids = tri.map(|i| i as usize);
+            if ids.iter().all(|&i| head_vertices.get(i).copied().unwrap_or(false)) {
+                triangles.push(ids.map(|i| surface.vertices[i].position));
+            }
+        }
+    }
+    triangles
+}
+
+fn point_triangle_distance2(p: [f32; 3], [a, b, c]: ScalpTriangle) -> f32 {
+    let segment = |a, b| {
+        let edge = sub(b, a);
+        let t = (dot(sub(p, a), edge) / dot(edge, edge).max(1e-12)).clamp(0.0, 1.0);
+        let d = sub(p, add(a, scale(edge, t)));
+        dot(d, d)
+    };
+    let ab = sub(b, a);
+    let ac = sub(c, a);
+    let normal = cross(ab, ac);
+    let n2 = dot(normal, normal);
+    if n2 > 1e-12 {
+        let h = dot(sub(p, a), normal);
+        let projected = sub(p, scale(normal, h / n2));
+        if [(a, b), (b, c), (c, a)].iter().all(|&(s, e)| {
+            dot(cross(sub(e, s), sub(projected, s)), normal) >= 0.0
+        }) { return h * h / n2; }
+    }
+    segment(a, b).min(segment(b, c)).min(segment(c, a))
+}
+
+struct ScalpRoots {
+    anchor: [f32; 3],
+    distal: [f32; 3],
+    fractions: Vec<f32>,
+}
+
+fn scalp_roots(surface: &crate::ghoul2::GlmSurface, scalp: &[ScalpTriangle]) -> Option<ScalpRoots> {
+    use std::cmp::Reverse;
+    use std::collections::{BinaryHeap, HashMap, VecDeque};
+    if scalp.is_empty() || surface.vertices.len() < 3 { return None; }
+    let mut weld = HashMap::new();
+    let mut points = Vec::new();
+    let mut mapping = Vec::new();
+    for vertex in &surface.vertices {
+        let p = vertex.position;
+        if !p.iter().all(|x| x.is_finite()) { return None; }
+        let key = p.map(|x| (x * 1000.0).round() as i32);
+        let id = *weld.entry(key).or_insert_with(|| { points.push(p); points.len() - 1 });
+        mapping.push(id);
+    }
+    let mut edges = vec![Vec::new(); points.len()];
+    for tri in &surface.triangles {
+        for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+            let a = *mapping.get(a as usize)?;
+            let b = *mapping.get(b as usize)?;
+            if a != b {
+                let length = norm(sub(points[a], points[b]));
+                edges[a].push((b, length)); edges[b].push((a, length));
+            }
+        }
+    }
+    let proximity: Vec<f32> = points.iter().map(|&p| scalp.iter().map(|&tri| {
+        point_triangle_distance2(p, tri)
+    }).fold(f32::INFINITY, f32::min).sqrt()).collect();
+    let mut visited = vec![false; points.len()];
+    let mut distances = vec![f32::INFINITY; points.len()];
+    let mut fractions = vec![0.0; points.len()];
+    let mut root_sum = [0.0; 3];
+    let mut root_count = 0usize;
+    let mut distal = [0.0; 3];
+    let mut longest = 0.0f32;
+    for first in 0..points.len() {
+        if visited[first] { continue; }
+        let mut component = vec![first];
+        visited[first] = true;
+        let mut cursor = 0;
+        while cursor < component.len() {
+            let i = component[cursor]; cursor += 1;
+            for &(j, _) in &edges[i] { if !visited[j] { visited[j] = true; component.push(j); } }
+        }
+        let seed = *component.iter().min_by(|&&a, &&b| proximity[a].total_cmp(&proximity[b]))?;
+        // No plausible head attachment: preserve the original mode for this surface.
+        if proximity[seed] > 4.0 { return None; }
+        let band = proximity[seed] + 0.75;
+        let mut queue = VecDeque::from([seed]);
+        let mut heap = BinaryHeap::new();
+        distances[seed] = 0.0;
+        while let Some(i) = queue.pop_front() {
+            root_sum = add(root_sum, points[i]); root_count += 1;
+            heap.push(Reverse((0u32, i)));
+            for &(j, _) in &edges[i] {
+                if proximity[j] <= band && distances[j].is_infinite() {
+                    distances[j] = 0.0; queue.push_back(j);
+                }
+            }
+        }
+        // Multi-source Dijkstra, registration only. Nonnegative finite f32
+        // bit patterns have the same order as their numeric distances.
+        while let Some(Reverse((bits, i))) = heap.pop() {
+            let distance = f32::from_bits(bits);
+            if distance > distances[i] { continue; }
+            for &(j, length) in &edges[i] {
+                let next = distance + length;
+                if next < distances[j] {
+                    distances[j] = next;
+                    heap.push(Reverse((next.to_bits(), j)));
+                }
+            }
+        }
+        let farthest = *component.iter().max_by(|&&a, &&b| distances[a].total_cmp(&distances[b]))?;
+        let reach = distances[farthest];
+        if !reach.is_finite() { return None; }
+        if reach > longest { longest = reach; distal = points[farthest]; }
+        for i in component { fractions[i] = if reach >= 0.5 { distances[i] / reach } else { 0.0 }; }
+    }
+    if longest < 0.5 || root_count == 0 { return None; }
+    let anchor = scale(root_sum, 1.0 / root_count as f32);
+    if norm(sub(distal, anchor)) < 0.5 { return None; }
+    Some(ScalpRoots { anchor, distal, fractions: mapping.into_iter().map(|i| fractions[i]).collect() })
+}
+
 /// Promote native JKA GLM `hair*` surfaces to per-player spring simulation.
 /// Call only from the native GLM registration path: imported Source/UE
 /// models must retain their authored jigglebones without name-based guessing.
@@ -89,11 +237,13 @@ pub fn promote_named_hair_surfaces(
     glm: &mut crate::ghoul2::GlmModel,
     gla: &crate::ghoul2::GlaAnimation,
     bindings: &mut Vec<SourceJiggleBinding>,
+    scalp_surfaces: &mut std::collections::HashSet<usize>,
 ) -> usize {
     let gla_bones = gla.skeleton.len();
     let head = gla.skeleton.iter().position(|bone| bone.name.eq_ignore_ascii_case("cranium"))
         .or_else(|| gla.skeleton.iter().position(|bone| bone.name.eq_ignore_ascii_case("head")));
-    promote_named_hair_with_head(glm, gla_bones, head, bindings)
+    let scalp = head.map(|head| scalp_triangles(glm, gla, head)).unwrap_or_default();
+    promote_named_hair_with_head(glm, gla_bones, head, bindings, &scalp, scalp_surfaces)
 }
 
 fn promote_named_hair_with_head(
@@ -101,6 +251,8 @@ fn promote_named_hair_with_head(
     gla_bones: usize,
     head: Option<usize>,
     bindings: &mut Vec<SourceJiggleBinding>,
+    scalp: &[ScalpTriangle],
+    scalp_surfaces: &mut std::collections::HashSet<usize>,
 ) -> usize {
     use crate::ghoul2::GlmWeight;
     let mut added = 0;
@@ -156,13 +308,25 @@ fn promote_named_hair_with_head(
                 dist2(a.position).total_cmp(&dist2(b.position))
             }).map_or(anchor, |vertex| vertex.position)
         };
+        // All present LODs must have valid scalp attachments, otherwise keep
+        // the exact legacy behavior for the entire surface.
+        let plans = if scalp.is_empty() { None } else {
+            glm.lods.iter().map(|lod| {
+                match lod.surfaces.iter().find(|s| s.surface_index == surface_index) {
+                    Some(s) => scalp_roots(s, scalp).map(Some),
+                    None => Some(None),
+                }
+            }).collect::<Option<Vec<_>>>()
+        };
+        let plan = plans.as_ref().and_then(|plans| plans.first()).and_then(Option::as_ref);
+        let (anchor, distal) = plan.map_or((anchor, distal), |p| (p.anchor, p.distal));
         let span = sub(distal, anchor);
         let span_length = norm(span);
         if !span_length.is_finite() || span_length < 0.5 { continue; }
         let direction = unit(span);
         let max_distance = vertices.iter().map(|vertex| dot(sub(vertex.position, anchor), direction))
             .fold(0.0f32, f32::max);
-        if max_distance < 0.5 { continue; }
+        if plan.is_none() && max_distance < 0.5 { continue; }
 
         // The skull is the kinematic driver; falling back to the dominant
         // original skin bone handles otherwise valid non-humanoid models.
@@ -180,14 +344,20 @@ fn promote_named_hair_with_head(
         let Some(parent_gla) = parent_gla else { continue; };
         let extra_bone = gla_bones + bindings.len();
         let mut affected = false;
-        for lod in &mut glm.lods {
+        for (lod_index, lod) in glm.lods.iter_mut().enumerate() {
             for surface in lod.surfaces.iter_mut().filter(|s| s.surface_index == surface_index) {
                 let extra_local = surface.bone_references.len();
                 surface.bone_references.push(extra_bone);
-                for vertex in &mut surface.vertices {
-                    let distance = dot(sub(vertex.position, anchor), direction).max(0.0);
-                    let t = (distance / max_distance).clamp(0.0, 1.0);
-                    let t = ((t - 0.08) / 0.84).clamp(0.0, 1.0);
+                let scalp_plan = plans.as_ref().and_then(|p| p[lod_index].as_ref());
+                for (vertex_index, vertex) in surface.vertices.iter_mut().enumerate() {
+                    let t = if let Some(plan) = scalp_plan {
+                        // The zero-motion region is the cloth pin mask, too.
+                        ((plan.fractions[vertex_index] - 0.12) / 0.80).clamp(0.0, 1.0)
+                    } else {
+                        let distance = dot(sub(vertex.position, anchor), direction).max(0.0);
+                        let t = (distance / max_distance).clamp(0.0, 1.0);
+                        ((t - 0.08) / 0.84).clamp(0.0, 1.0)
+                    };
                     let motion_weight = (t * t * (3.0 - 2.0 * t)) * 0.85;
                     if motion_weight < 0.0001 { continue; }
                     // Ghoul2 has four GPU skin influences. Retain the three
@@ -217,6 +387,7 @@ fn promote_named_hair_with_head(
         let mut rest_frame = rotate;
         for i in 0..3 { rest_frame[i][3] = anchor[i]; }
         bindings.push(SourceJiggleBinding {
+            source_sdk_scale: None,
             name: name.clone(), parent_gla, parent_jiggle: None, rest_frame,
             length: span_length,
             parameters: crate::source1::SourceJiggleParams {
@@ -227,6 +398,7 @@ fn promote_named_hair_with_head(
                 ..Default::default()
             },
         });
+        if plans.is_some() { scalp_surfaces.insert(surface_index); }
         added += 1;
     }
     added
@@ -303,10 +475,11 @@ struct JiggleState {
 pub struct SourceJiggleAnimator {
     states: Vec<JiggleState>,
     last_time_ms: Option<i32>,
+    sdk: sdk::Animator,
 }
 
 impl SourceJiggleAnimator {
-    pub fn reset(&mut self) { self.states.clear(); self.last_time_ms = None; }
+    pub fn reset(&mut self) { self.states.clear(); self.last_time_ms = None; self.sdk.reset(); }
 
     /// Update the supplemental spring-bone palette. `pose[..gla_bones]` is
     /// untouched. The `actor_axis` has the same basis/scale as the final draw;
@@ -324,7 +497,15 @@ impl SourceJiggleAnimator {
         time_ms: i32,
         colliders: &[SpringCollider],
     ) {
-        if bindings.is_empty() || pose.len() < gla_bones + bindings.len() { return; }
+        if bindings.is_empty() || pose.len() < gla_bones + bindings.len()
+            || bindings.iter().any(|binding| binding.parent_gla >= gla_bones) { return; }
+        if bindings.iter().all(|binding| binding.source_sdk_scale.is_some()) {
+            self.states.clear();
+            self.last_time_ms = None;
+            self.sdk.update(bindings, gla_bones, pose, actor_axis, actor_origin, time_ms);
+            return;
+        }
+        self.sdk.reset();
         if self.states.len() != bindings.len() {
             self.reset();
             self.states.resize_with(bindings.len(), JiggleState::default);
@@ -346,12 +527,15 @@ impl SourceJiggleAnimator {
         let mut goals = Vec::with_capacity(bindings.len());
         let mut simulated = Vec::with_capacity(bindings.len());
         for (index, binding) in bindings.iter().enumerate() {
-            if binding.parent_gla >= gla_bones { continue; }
-            let mut goal = mul(&actor, &mul(&pose[binding.parent_gla], &binding.rest_frame));
+            let animated_goal = mul(&actor, &mul(&pose[binding.parent_gla], &binding.rest_frame));
+            let mut goal = animated_goal;
             // A ponytail's second spring inherits its first spring's physical
             // rotation, *not* just the head animation. Preserve intermediate
             // static Source rest offsets with the baked rest frames.
             if let Some(parent) = binding.parent_jiggle.filter(|&p| p < index) {
+                // The child starts from an unmodified animated frame. Its parent
+                // delta must include the entire ancestor chain, not just the
+                // parent's own local spring rotation.
                 let delta = mul(&simulated[parent], &inverse_similarity(&goals[parent]));
                 goal = mul(&delta, &goal);
             }
@@ -367,6 +551,12 @@ impl SourceJiggleAnimator {
                 state.initialized = true;
             }
             let p = &binding.parameters;
+            // With no base spring, the joint is always attached to the
+            // current animated pivot, even on a repeated millisecond tick.
+            if p.flags & JIGGLE_HAS_BASE_SPRING == 0 {
+                state.base = anchor;
+                state.base_velocity = [0.; 3];
+            }
             for _ in 0..substeps {
                 if step == 0.0 { break; }
                 // Source authored yaw/pitch spring coefficients determine the
@@ -471,7 +661,7 @@ impl SourceJiggleAnimator {
             // baked bind coordinates, just like an ordinary skin matrix.
             pose[gla_bones + index] = mul(&inverse_actor,
                 &mul(&world, &inverse_similarity(&binding.rest_frame)));
-            goals.push(goal);
+            goals.push(animated_goal);
             simulated.push(world);
         }
     }
@@ -515,10 +705,25 @@ mod tests {
     }
 
     #[test]
+    fn scalp_roots_keep_an_upward_ponytail_attached_at_the_head() {
+        let mut model = hair_glm("hair_ponytail", false);
+        let surface = &mut model.lods[0].surfaces[0];
+        surface.vertices[0].position = [0.0, 0.0, 0.0];
+        surface.vertices[1].position = [0.0, 1.0, 0.0];
+        surface.vertices[2].position = [4.0, 0.0, 6.0];
+        surface.vertices[3].position = [4.0, 1.0, 6.0];
+        let scalp = [[[0.0, -2.0, -2.0], [0.0, 3.0, -2.0], [0.0, 0.0, 3.0]]];
+        let plan = scalp_roots(surface, &scalp).expect("valid scalp contact");
+        assert_eq!(plan.anchor, [0.0, 0.5, 0.0]);
+        assert_eq!(&plan.fractions[..2], &[0.0, 0.0]);
+        assert!(plan.fractions[2..].iter().all(|&f| f > 0.9));
+    }
+
+    #[test]
     fn hair_prefix_is_case_insensitive_and_load_time_only() {
         let mut model = hair_glm("HaIr_Ponytail", false);
         let mut springs = Vec::new();
-        assert_eq!(promote_named_hair_with_head(&mut model, 2, Some(1), &mut springs), 1);
+        assert_eq!(promote_named_hair_with_head(&mut model, 2, Some(1), &mut springs, &[], &mut Default::default()), 1);
         assert_eq!(springs[0].parent_gla, 1);
         assert_eq!(springs[0].parent_jiggle, None);
         for lod in &model.lods {
@@ -530,7 +735,7 @@ mod tests {
             assert!((tip.weights.iter().map(|w| w.weight).sum::<f32>() - 1.0).abs() < 1e-5);
         }
         // Registering the same mesh again cannot append duplicate springs.
-        assert_eq!(promote_named_hair_with_head(&mut model, 2, Some(1), &mut springs), 0);
+        assert_eq!(promote_named_hair_with_head(&mut model, 2, Some(1), &mut springs, &[], &mut Default::default()), 0);
         assert_eq!(springs.len(), 1);
     }
 
@@ -540,7 +745,7 @@ mod tests {
             let mut model = hair_glm(name, authored);
             let original = model.clone();
             let mut springs = Vec::new();
-            assert_eq!(promote_named_hair_with_head(&mut model, 2, Some(1), &mut springs), 0);
+            assert_eq!(promote_named_hair_with_head(&mut model, 2, Some(1), &mut springs, &[], &mut Default::default()), 0);
             assert!(springs.is_empty());
             assert_eq!(model.lods[0].surfaces[0].bone_references,
                        original.lods[0].surfaces[0].bone_references);
@@ -550,8 +755,55 @@ mod tests {
     }
 
     #[test]
+    fn grandchild_inherits_entire_root_transform() {
+        let bindings: Vec<_> = (0usize..3).map(|i| {
+            let mut rest_frame = ident();
+            rest_frame[2][3] = i as f32 * 5.0;
+            SourceJiggleBinding {
+                source_sdk_scale: None,
+                name: format!("hair_{i}"), parent_gla: 0,
+                parent_jiggle: i.checked_sub(1), rest_frame,
+                parameters: params(), length: 5.0,
+            }
+        }).collect();
+        let mut pose = vec![ident(); 4];
+        let mut sim = SourceJiggleAnimator::default();
+        let axis = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+        sim.update(&bindings, 1, &mut pose, axis, [0.; 3], 1000, &[]);
+        sim.states[0].tip = [3., 0., 4.];
+        // The descendants have no independent deflection. Their skinning
+        // deltas must exactly match the root's complete rotation.
+        sim.states[1].initialized = false;
+        sim.states[2].initialized = false;
+        sim.update(&bindings, 1, &mut pose, axis, [0.; 3], 1000, &[]);
+        assert!(pose[1][0][2].abs() > 0.1);
+        for i in 2..4 {
+            for r in 0..3 { for c in 0..4 {
+                assert!((pose[i][r][c] - pose[1][r][c]).abs() < 1e-4);
+            }}
+        }
+    }
+
+    #[test]
+    fn fixed_base_follows_animated_pivot_on_same_tick() {
+        let binding = SourceJiggleBinding {
+            source_sdk_scale: None,
+            name: "hair".into(), parent_gla: 0, parent_jiggle: None,
+            rest_frame: ident(), parameters: params(), length: 5.0,
+        };
+        let mut pose = vec![ident(); 2];
+        let mut sim = SourceJiggleAnimator::default();
+        let axis = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+        sim.update(std::slice::from_ref(&binding), 1, &mut pose, axis, [0.; 3], 1000, &[]);
+        pose[0][0][3] = 2.0;
+        sim.update(&[binding], 1, &mut pose, axis, [0.; 3], 1000, &[]);
+        assert!((pose[1][0][3] - 2.0).abs() < 1e-5);
+    }
+
+    #[test]
     fn animated_parent_moves_static_extra_palette_and_hair_does_not_bleed() {
         let binding = SourceJiggleBinding {
+            source_sdk_scale: None,
             name: "hair".into(), parent_gla: 0, parent_jiggle: None,
             rest_frame: [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 10.]],
             parameters: params(), length: 5.0,

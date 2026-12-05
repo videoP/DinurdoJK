@@ -1,0 +1,320 @@
+//! In-process, pinned Slang compiler for generated Vulkan shader stages.
+//! Never consult PATH, the game/mod search paths, or launch an executable.
+use std::collections::BTreeMap;
+
+#[cfg(not(windows))]
+pub(crate) fn compile_fragment(
+    _source: &str,
+    _entry: &str,
+    _defines: &BTreeMap<String, String>,
+    _flags: &[&str],
+    _profile: &str,
+    _version: &str,
+) -> Result<Vec<u8>, String> {
+    Err("bundled in-process Slang is currently Windows-only".into())
+}
+
+#[cfg(windows)]
+pub(crate) use windows::compile_fragment;
+
+#[cfg(windows)]
+mod windows {
+    use super::BTreeMap;
+    use std::{
+        ffi::{c_char, c_void, CStr, CString},
+        os::windows::ffi::OsStrExt,
+        path::Path,
+        ptr::{null, null_mut},
+        sync::{Mutex, OnceLock},
+    };
+    use windows_sys::Win32::{
+        Foundation::{FreeLibrary, HMODULE},
+        System::LibraryLoader::{
+            GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        },
+    };
+
+    // These are the official C exports from the pinned v2026.8 slang.h and
+    // slang-deprecated.h, not handwritten C++ object layouts. Keep the small
+    // compatibility surface version-pinned; it is deprecated upstream.
+    type Handle = *mut c_void;
+    type ResultCode = i32;
+    const SOURCE_SLANG: i32 = 1;
+    const STAGE_FRAGMENT: u32 = 5;
+    const TARGET_SPIRV: i32 = 6;
+    const PASS_THROUGH_SPIRV_OPT: i32 = 11;
+
+    struct Dll(HMODULE);
+    impl Dll {
+        fn load(path: &Path) -> Result<Self, String> {
+            if !path.is_absolute() || !path.is_file() {
+                return Err(format!("missing Slang runtime: {}", path.display()));
+            }
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            // Resolve imports only beside the selected DLL or in System32.
+            let module = unsafe {
+                LoadLibraryExW(
+                    wide.as_ptr(),
+                    null_mut(),
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+            };
+            if module.is_null() {
+                return Err(format!(
+                    "load {}: {}",
+                    path.display(),
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(Self(module))
+        }
+    }
+    impl Drop for Dll {
+        fn drop(&mut self) {
+            unsafe {
+                FreeLibrary(self.0);
+            }
+        }
+    }
+
+    struct Api {
+        version: unsafe extern "C" fn() -> *const c_char,
+        create_session: unsafe extern "C" fn(*const c_char) -> Handle,
+        destroy_session: unsafe extern "C" fn(Handle),
+        create_request: unsafe extern "C" fn(Handle) -> Handle,
+        destroy_request: unsafe extern "C" fn(Handle),
+        add_target: unsafe extern "C" fn(Handle, i32) -> i32,
+        find_profile: unsafe extern "C" fn(Handle, *const c_char) -> u32,
+        set_target_profile: unsafe extern "C" fn(Handle, i32, u32),
+        options: unsafe extern "C" fn(Handle, *const *const c_char, i32) -> ResultCode,
+        add_unit: unsafe extern "C" fn(Handle, i32, *const c_char) -> i32,
+        add_source: unsafe extern "C" fn(Handle, i32, *const c_char, *const c_char),
+        add_entry: unsafe extern "C" fn(Handle, i32, *const c_char, u32) -> i32,
+        check_optimizer: unsafe extern "C" fn(Handle, i32) -> ResultCode,
+        compile: unsafe extern "C" fn(Handle) -> ResultCode,
+        diagnostics: unsafe extern "C" fn(Handle) -> *const c_char,
+        code: unsafe extern "C" fn(Handle, i32, *mut usize) -> *const c_void,
+    }
+    impl Api {
+        fn load(dll: &Dll) -> Result<Self, String> {
+            macro_rules! symbol {
+                ($name:literal) => {{
+                    let address = unsafe { GetProcAddress(dll.0, concat!($name, "\0").as_ptr()) }
+                        .ok_or_else(|| {
+                        concat!("Slang DLL missing export ", $name).to_owned()
+                    })?;
+                    // Exact signatures are declared above from the pinned headers.
+                    unsafe { std::mem::transmute(address) }
+                }};
+            }
+            Ok(Self {
+                version: symbol!("spGetBuildTagString"),
+                create_session: symbol!("spCreateSession"),
+                destroy_session: symbol!("spDestroySession"),
+                create_request: symbol!("spCreateCompileRequest"),
+                destroy_request: symbol!("spDestroyCompileRequest"),
+                add_target: symbol!("spAddCodeGenTarget"),
+                find_profile: symbol!("spFindProfile"),
+                set_target_profile: symbol!("spSetTargetProfile"),
+                options: symbol!("spProcessCommandLineArguments"),
+                add_unit: symbol!("spAddTranslationUnit"),
+                add_source: symbol!("spAddTranslationUnitSourceString"),
+                add_entry: symbol!("spAddEntryPoint"),
+                check_optimizer: symbol!("spSessionCheckPassThroughSupport"),
+                compile: symbol!("spCompile"),
+                diagnostics: symbol!("spGetDiagnosticOutput"),
+                code: symbol!("spGetEntryPointCode"),
+            })
+        }
+    }
+
+    struct Session {
+        api: Api,
+        handle: Handle,
+        optimizer_path: CString,
+        // Keep the loaded DLLs alive for all requests and the session.
+        _compiler: Dll,
+        _optimizer: Dll,
+    }
+    // Slang documents that a global session may be shared between threads
+    // with external synchronization. SESSION's mutex protects all access,
+    // including request creation, compilation, and destruction.
+    unsafe impl Send for Session {}
+    impl Drop for Session {
+        fn drop(&mut self) {
+            unsafe {
+                (self.api.destroy_session)(self.handle);
+            }
+        }
+    }
+    impl Session {
+        fn load(version: &str) -> Result<Self, String> {
+            let compiler_path = crate::dependency_dll::path("slang-compiler.dll")?;
+            let optimizer_path = crate::dependency_dll::path("slang-glslang.dll")?;
+            // Slang's downstream loader adds the platform extension itself.
+            let optimizer_stem = optimizer_path.with_extension("");
+            let optimizer_arg = CString::new(
+                optimizer_stem
+                    .to_str()
+                    .ok_or("Slang optimizer path is not valid UTF-8")?,
+            )
+            .map_err(|_| "invalid Slang optimizer path")?;
+            let compiler = Dll::load(&compiler_path)?;
+            let api = Api::load(&compiler)?;
+            let tag = unsafe { (api.version)() };
+            if tag.is_null() {
+                return Err("Slang DLL did not report a version".into());
+            }
+            let tag = unsafe { CStr::from_ptr(tag) }.to_string_lossy();
+            if tag.trim().trim_start_matches('v') != version {
+                return Err(format!(
+                    "native BSP requires Slang {version}; DLL reports {tag}"
+                ));
+            }
+            // Preload by absolute path and also configure Slang's own downstream
+            // lookup below. Do not silently accept missing optimizer support.
+            let optimizer = Dll::load(&optimizer_path)?;
+            let handle = unsafe { (api.create_session)(null()) };
+            if handle.is_null() {
+                return Err("could not initialize Slang global session".into());
+            }
+            Ok(Self {
+                api,
+                handle,
+                optimizer_path: optimizer_arg,
+                _compiler: compiler,
+                _optimizer: optimizer,
+            })
+        }
+
+        fn compile_fragment(
+            &mut self,
+            source: &str,
+            entry: &str,
+            defines: &BTreeMap<String, String>,
+            flags: &[&str],
+            profile: &str,
+        ) -> Result<Vec<u8>, String> {
+            let source = CString::new(source).map_err(|_| "NUL in Slang source")?;
+            let entry = CString::new(entry).map_err(|_| "NUL in Slang entry")?;
+            let profile = CString::new(profile).map_err(|_| "NUL in Slang profile")?;
+            let profile = unsafe { (self.api.find_profile)(self.handle, profile.as_ptr()) };
+            if profile == 0 {
+                return Err("Slang did not recognize the SPIR-V profile".into());
+            }
+            let mut args: Vec<CString> = flags
+                .iter()
+                .map(|flag| CString::new(*flag))
+                .collect::<Result<_, _>>()
+                .map_err(|_| "NUL in Slang flag")?;
+            for flag in ["-glslang-path", "-spirv-opt-path"] {
+                args.push(CString::new(flag).unwrap());
+                args.push(self.optimizer_path.clone());
+            }
+            for (name, value) in defines {
+                args.push(c"-D".to_owned());
+                args.push(
+                    CString::new(format!("{name}={value}")).map_err(|_| "NUL in Slang define")?,
+                );
+            }
+            let argv: Vec<_> = args.iter().map(|arg| arg.as_ptr()).collect();
+            let argc = i32::try_from(argv.len()).map_err(|_| "too many Slang arguments")?;
+            let handle = unsafe { (self.api.create_request)(self.handle) };
+            if handle.is_null() {
+                return Err("could not create Slang compile request".into());
+            }
+            let request = Request {
+                api: &self.api,
+                handle,
+            };
+            // Use the API to register the target and profile before parsing
+            // options. A CLI-style request without a positional source can
+            // otherwise compile successfully without emitting target code.
+            let target = unsafe { (self.api.add_target)(handle, TARGET_SPIRV) };
+            if target < 0 {
+                return Err("could not register Slang SPIR-V target".into());
+            }
+            unsafe {
+                (self.api.set_target_profile)(handle, target, profile);
+            }
+            let status = unsafe { (request.api.options)(handle, argv.as_ptr(), argc) };
+            request.check(status, "configure Slang request")?;
+            let status =
+                unsafe { (request.api.check_optimizer)(self.handle, PASS_THROUGH_SPIRV_OPT) };
+            if status < 0 {
+                return Err(format!("Slang SPIR-V optimizer unavailable ({status:#x})"));
+            }
+            let unit = unsafe { (request.api.add_unit)(handle, SOURCE_SLANG, null()) };
+            if unit < 0 {
+                return Err("could not register Slang translation unit".into());
+            }
+            unsafe {
+                (request.api.add_source)(handle, unit, c"world.slang".as_ptr(), source.as_ptr());
+            }
+            let entry_index =
+                unsafe { (request.api.add_entry)(handle, unit, entry.as_ptr(), STAGE_FRAGMENT) };
+            if entry_index < 0 {
+                return Err("could not register Slang fragment entry".into());
+            }
+            let status = unsafe { (request.api.compile)(handle) };
+            request.check(status, "compile Slang fragment")?;
+            let mut len = 0usize;
+            let bytes = unsafe { (request.api.code)(handle, entry_index, &mut len) };
+            if bytes.is_null() || len < 20 || len % 4 != 0 || len > isize::MAX as usize {
+                return Err("Slang returned missing or malformed SPIR-V".into());
+            }
+            // Slang owns the output; copy before the request is destroyed.
+            Ok(unsafe { std::slice::from_raw_parts(bytes.cast::<u8>(), len) }.to_vec())
+        }
+    }
+
+    struct Request<'a> {
+        api: &'a Api,
+        handle: Handle,
+    }
+    impl Request<'_> {
+        fn check(&self, status: ResultCode, operation: &str) -> Result<(), String> {
+            if status >= 0 {
+                return Ok(());
+            }
+            let diagnostic = unsafe { (self.api.diagnostics)(self.handle) };
+            let text = if diagnostic.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(diagnostic) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            Err(format!("{operation} ({status:#x}): {}", text.trim()))
+        }
+    }
+    impl Drop for Request<'_> {
+        fn drop(&mut self) {
+            unsafe {
+                (self.api.destroy_request)(self.handle);
+            }
+        }
+    }
+
+    pub(crate) fn compile_fragment(
+        source: &str,
+        entry: &str,
+        defines: &BTreeMap<String, String>,
+        flags: &[&str],
+        profile: &str,
+        version: &str,
+    ) -> Result<Vec<u8>, String> {
+        // The previous runtime compiler already serialized jobs. Reuse one
+        // global session under that same policy; no request survives a call.
+        static SESSION: OnceLock<Result<Mutex<Session>, String>> = OnceLock::new();
+        let session = SESSION
+            .get_or_init(|| Session::load(version).map(Mutex::new))
+            .as_ref()
+            .map_err(Clone::clone)?;
+        let mut session = session
+            .lock()
+            .map_err(|_| "Slang compiler session poisoned")?;
+        session.compile_fragment(source, entry, defines, flags, profile)
+    }
+}

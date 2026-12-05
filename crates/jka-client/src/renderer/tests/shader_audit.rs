@@ -673,7 +673,7 @@ fn baked_sun_relight_variant_validates() {
 }
 
 fn specialized_lean_module(key: WorldShaderVariantKey) -> Module {
-    let source = compose_world_shader(include_str!("../../bsp_lean.wgsl"));
+    let source = compose_world_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl")));
     let module = naga::front::wgsl::parse_str(&source)
         .unwrap_or_else(|e| panic!("bsp_lean: {}", e.emit_to_string(&source)));
     let info = naga::valid::Validator::new(
@@ -698,7 +698,7 @@ fn specialized_lean_module(key: WorldShaderVariantKey) -> Module {
 fn fast_module() -> Module {
     let source = format!(
         "{}\n{}\n{}",
-        include_str!("../../bsp_fast.wgsl"),
+        include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_fast.wgsl")),
         crate::foliage::surface_shader(),
         include_str!("../../sky_fractal.wgsl")
     );
@@ -831,8 +831,8 @@ fn every_declared_world_override_is_supplied_by_the_variant_key() {
         .collect();
     let mut missing = Vec::new();
     for (file, base) in [
-        ("bsp.wgsl", include_str!("../../bsp.wgsl")),
-        ("bsp_lean.wgsl", include_str!("../../bsp_lean.wgsl")),
+        ("bsp.wgsl", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl"))),
+        ("bsp_lean.wgsl", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl"))),
     ] {
         let source = compose_world_shader(base);
         for line in source.lines() {
@@ -946,8 +946,8 @@ fn material_specialized_world_shaders_validate() {
         (MaterialFragmentKey::from_material([3, 2, 134217728 | 268435456 | 536870912, 4], -0.5), true),
     ];
     for (name, base) in [
-        ("bsp_lean", include_str!("../../bsp_lean.wgsl")),
-        ("bsp", include_str!("../../bsp.wgsl")),
+        ("bsp_lean", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl"))),
+        ("bsp", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl"))),
     ] {
         let source = compose_world_shader(base);
         let module = naga::front::wgsl::parse_str(&source)
@@ -1027,7 +1027,7 @@ fn material_fragment_key_narrows_only_compiled_out_bits() {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn authored_baked_sun_removes_known_photons_on_gpu() {
-    let full = include_str!("../../bsp.wgsl");
+    let full = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl"));
     let start = full.find("fn baked_file_to_linear(").unwrap();
     let end = full.find("fn remove_baked_sun(").unwrap();
     let helpers = &full[start..end];
@@ -1125,7 +1125,7 @@ fn authored_baked_sun_removes_known_photons_on_gpu() {
     // world families. A filter lightmap must match a folded base*lightmap,
     // including zero/partial sunlight, while still supplying opaque blend alpha.
     let mut explicit_helpers = String::new();
-    for (family, shader) in [("full", full), ("lean", include_str!("../../bsp_lean.wgsl"))] {
+    for (family, shader) in [("full", full), ("lean", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl")))] {
         let alpha_start = shader.find("// Lightmap alpha carries internal sun visibility.").unwrap();
         let alpha_end = alpha_start + shader[alpha_start..].find("// Classic id Tech 3").unwrap();
         let relight_start = shader.find("let relight_explicit =").unwrap();

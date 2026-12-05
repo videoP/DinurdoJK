@@ -127,6 +127,12 @@ fn widget(fill: Color32, stroke: Color32, text: Color32) -> egui::style::WidgetV
 
 /// Console / neon palette for every egui widget inside a Studio scope.
 pub(super) fn apply_palette(v: &mut egui::Visuals) {
+    // Studio stays dark under a light theme, where the menu visuals it starts
+    // from are light.
+    if crate::palette::is_light() {
+        v.dark_mode = true;
+        v.text_cursor = egui::Visuals::dark().text_cursor;
+    }
     v.panel_fill = theme::SURFACE();
     v.window_fill = theme::SURFACE();
     v.window_stroke = Stroke::new(1.0, theme::LINE_STRONG());

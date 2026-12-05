@@ -39,14 +39,29 @@ struct WaterHistory {
 #[derive(Default)]
 pub(crate) struct WetnessTracker {
     pub(crate) snapshot_message: Option<i32>,
-    pub(crate) session_source: String,
-    pub(crate) map_name: String,
     players: HashMap<u16, WaterHistory>,
 }
 
 impl WetnessTracker {
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// A new life must never inherit the previous body's water history.
+    pub fn reset_entity(&mut self, entity: u16) {
+        self.players.remove(&entity);
+    }
+
+    /// Preserve the old body's drying timestamps, replace the previous corpse
+    /// in that slot, and reset the live player's water history.
+    pub fn body_queue_copy(&mut self, source: u16, corpse: u16) {
+        let history = self.players.remove(&source);
+        self.players.remove(&corpse);
+        if source != corpse {
+            if let Some(history) = history.filter(|state| state.last_submerged.iter().any(Option::is_some)) {
+                self.players.insert(corpse, history);
+            }
+        }
     }
 
     pub fn sample_snapshot(
@@ -61,8 +76,8 @@ impl WetnessTracker {
             let state = self.players.entry(entity).or_insert(WaterHistory {
                 last_submerged: [None; BAND_COUNT], first_z, last_present: now,
             });
-            // A respawn/teleport at a different height must not smear a previous
-            // waterline up the new body. Drying is stored in body-relative bands.
+            // Teleports retain body-relative drying bands. Respawns reset
+            // history at the CGame lifecycle boundary before this sample.
             state.first_z = first_z;
             state.last_present = now;
             for (i, last) in state.last_submerged.iter_mut().enumerate() {
@@ -102,6 +117,26 @@ mod tests {
         assert_eq!(p.wetness_at_z(120.0), 0.5);
         assert_eq!(p.wetness_at_z(140.0), 0.0);
     }
+    #[test]
+    fn body_queue_handoff_resets_player_and_replaces_old_corpse() {
+        let now = Instant::now();
+        let mut tracker = WetnessTracker::default();
+        tracker.players.insert(5, WaterHistory {
+            last_submerged: [Some(now - Duration::from_secs(6)); BAND_COUNT],
+            first_z: 0.0, last_present: now,
+        });
+        tracker.players.insert(71, WaterHistory {
+            last_submerged: [Some(now); BAND_COUNT],
+            first_z: 0.0, last_present: now,
+        });
+        tracker.body_queue_copy(5, 71);
+        assert!(!tracker.players.contains_key(&5));
+        assert_eq!(tracker.profiles(now)[&71].bands, [0.5; BAND_COUNT]);
+        // A dry source must also replace a wet corpse in a recycled slot.
+        tracker.body_queue_copy(5, 71);
+        assert!(!tracker.players.contains_key(&71));
+    }
+
     #[test]
     fn drying_is_independent_per_band() {
         let now = Instant::now();

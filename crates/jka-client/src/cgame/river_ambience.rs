@@ -395,7 +395,7 @@ impl RiverAmbience {
                 .iter()
                 .map(|v| {
                     (
-                        LoopRequest {
+                        LoopRequest { pitch: None,
                             emitter: v.emitter,
                             qpath: v.clip.path.clone(),
                             origin: SoundOrigin::Fixed(v.origin),

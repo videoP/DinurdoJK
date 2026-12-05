@@ -208,7 +208,7 @@ impl ResidentFxBackend {
                     device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some("JKA resident spark visual shader"),
                         source: wgpu::ShaderSource::Wgsl(
-                            include_str!("../../fx_resident_sprite.wgsl").into(),
+                            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/fx_resident_sprite.wgsl")).into(),
                         ),
                     })
                 });

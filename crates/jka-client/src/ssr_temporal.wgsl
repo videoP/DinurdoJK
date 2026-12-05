@@ -29,10 +29,7 @@ struct SsrTemporalSettings {
 @group(0) @binding(9) var reflection_policy_texture: texture_2d<f32>;
 @group(0) @binding(10) var ssr_visibility_texture: texture_2d<f32>;
 
-struct VertexOut {
-    @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-};
+// @djk-include post/fullscreen.wgsl#VertexOut
 
 struct SsrSample {
     radiance: vec3<f32>,
@@ -45,46 +42,13 @@ struct SsrFragmentOut {
 };
 
 @vertex
-fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
-    var positions = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -3.0),
-        vec2<f32>(-1.0, 1.0),
-        vec2<f32>(3.0, 1.0)
-    );
-    let p = positions[vertex_index];
-    var out: VertexOut;
-    out.position = vec4<f32>(p, 0.0, 1.0);
-    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
-    return out;
-}
+// @djk-include post/fullscreen.wgsl#vs_main
 
-fn valid_depth(depth: f32) -> bool {
-    return depth > 0.0 && depth < 999999.0;
-}
+// @djk-include post/depth_reconstruction.wgsl#valid_depth
 
-fn scene(uv: vec2<f32>) -> vec3<f32> {
-    return textureSample(
-        scene_texture,
-        scene_sampler,
-        clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0))
-    ).rgb;
-}
+// @djk-include post/depth_reconstruction.wgsl#scene
 
-fn depth_at_pixel(pixel: vec2<i32>) -> f32 {
-    let dims = textureDimensions(linear_depth_texture);
-    let max_pixel = vec2<i32>(i32(dims.x) - 1, i32(dims.y) - 1);
-    return textureLoad(linear_depth_texture, clamp(pixel, vec2<i32>(0), max_pixel), 0).x;
-}
-
-fn depth_at_uv(uv: vec2<f32>) -> f32 {
-    let dims = textureDimensions(linear_depth_texture);
-    let dims_f = vec2<f32>(f32(dims.x), f32(dims.y));
-    let pixel = vec2<i32>(
-        i32(clamp(uv.x, 0.0, 0.999999) * dims_f.x),
-        i32(clamp(uv.y, 0.0, 0.999999) * dims_f.y)
-    );
-    return depth_at_pixel(pixel);
-}
+// @djk-include post/depth_reconstruction.wgsl#depth_at_pixel
 
 fn reflection_policy_at_uv(uv: vec2<f32>) -> vec4<f32> {
     let dims = textureDimensions(reflection_policy_texture);
@@ -147,35 +111,13 @@ fn history_depth_at_uv(uv: vec2<f32>) -> f32 {
     return textureLoad(history_depth_texture, clamp(pixel, vec2<i32>(0), max_pixel), 0).x;
 }
 
-fn world_ray(uv: vec2<f32>) -> vec3<f32> {
-    // Reversed-Z: unproject on the far plane (see post.wgsl world_ray).
-    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
-    var world_far = settings.inv_view_proj * ndc;
-    world_far = world_far / max(abs(world_far.w), 1e-6);
-    return normalize(world_far.xyz - settings.camera_pos_time.xyz);
-}
+// @djk-include post/depth_reconstruction.wgsl#world_ray
 
-fn world_position(uv: vec2<f32>, depth: f32) -> vec3<f32> {
-    return settings.camera_pos_time.xyz + world_ray(uv) * depth;
-}
+// @djk-include post/depth_reconstruction.wgsl#world_position
 
-fn project_uv(world: vec3<f32>) -> vec3<f32> {
-    let clip = settings.view_proj * vec4<f32>(world, 1.0);
-    if (clip.w <= 1e-5) {
-        return vec3<f32>(-10.0, -10.0, -1.0);
-    }
-    let ndc = clip.xyz / clip.w;
-    return vec3<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5, ndc.z);
-}
+// @djk-include post/depth_reconstruction.wgsl#project_uv
 
-fn previous_uv(world: vec3<f32>) -> vec3<f32> {
-    let clip = settings.prev_view_proj * vec4<f32>(world, 1.0);
-    if (clip.w <= 1e-5) {
-        return vec3<f32>(-1.0, -1.0, -1.0);
-    }
-    let ndc = clip.xyz / clip.w;
-    return vec3<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5, ndc.z);
-}
+// @djk-include post/depth_reconstruction.wgsl#previous_uv
 
 fn surface_normal(uv: vec2<f32>, centre_depth: f32) -> vec3<f32> {
     let dims = textureDimensions(linear_depth_texture);

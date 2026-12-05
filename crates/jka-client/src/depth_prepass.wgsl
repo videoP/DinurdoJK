@@ -1,19 +1,6 @@
 // TaystJK RB_CalcStretchTexCoords: reciprocal waveform scaled about (0.5, 0.5).
 // Only evaluated for kind 6 (tcMod stretch).
-fn tc_stretch_wave(kind: u32, phase: f32) -> f32 {
-    let x = fract(phase);
-    if (kind == 0u) { return sin(x * 6.28318530718); }
-    if (kind == 1u) { return select(select(2.0 - 4.0*x, 4.0*x - 4.0, x >= 0.75), 4.0*x, x < 0.25); }
-    if (kind == 2u) { return select(-1.0, 1.0, x < 0.5); }
-    if (kind == 3u) { return x; }
-    if (kind == 4u) { return 1.0 - x; }
-    // Stable noise approximation for GF_NOISE, where the reference uses a LUT.
-    let n0 = floor(phase);
-    let t = fract(phase);
-    let a = fract(sin(n0 * 127.1) * 43758.5453) * 2.0 - 1.0;
-    let b = fract(sin((n0 + 1.0) * 127.1) * 43758.5453) * 2.0 - 1.0;
-    return mix(a, b, t*t*(3.0 - 2.0*t));
-}
+// @djk-include materials/stage_animation.wgsl#tc_stretch_wave
 
 struct Camera {
     view_proj: mat4x4<f32>,
@@ -50,13 +37,7 @@ struct PlanarReflectionSettings {
 @group(1) @binding(4) var<uniform> material: Material;
 @group(2) @binding(2) var<uniform> planar_reflection: PlanarReflectionSettings;
 
-struct VertexIn {
-    @location(0) position: vec3<f32>,
-    @location(1) uv: vec2<f32>,
-    @location(2) lightmap_uv: vec2<f32>,
-    @location(5) normal: vec3<f32>,
-    @location(3) color: vec4<f32>,
-};
+// @djk-include geometry/world_vertex.wgsl#VertexIn_2
 
 struct VertexOut {
     @builtin(position) clip_position: vec4<f32>,
@@ -95,10 +76,7 @@ struct SkyMaskVertexOut {
 
 // JaPro: subtract the remap offset, then apply a positive clampTime.
 // vector_t.w is reserved for the limit; zero leaves the clock unbounded.
-fn shader_stage_time() -> f32 {
-    let elapsed = camera.camera_pos_time.w - material.params.w;
-    return select(elapsed, min(elapsed, material.vector_t.w), material.vector_t.w > 0.0);
-}
+// @djk-include materials/stage_animation.wgsl#shader_stage_time
 
 fn generated_uv(input: VertexIn) -> vec2<f32> {
     var uv = input.uv;
@@ -239,21 +217,7 @@ fn sky_normal_encoded(normal: vec3<f32>) -> vec2<f32> {
         sky_normal_encoded(input.sky_normal));
 }
 
-fn material_matches_planar_plane(selected_plane: vec4<f32>) -> bool {
-    let material_len2 = dot(material.planar_plane.xyz, material.planar_plane.xyz);
-    if (material_len2 <= 0.5) {
-        return false;
-    }
-    let material_n = normalize(material.planar_plane.xyz);
-    let selected_n = normalize(selected_plane.xyz);
-    let alignment = dot(material_n, selected_n);
-    let plane_delta = select(
-        abs(material.planar_plane.w + selected_plane.w),
-        abs(material.planar_plane.w - selected_plane.w),
-        alignment >= 0.0
-    );
-    return abs(alignment) > 0.999 && plane_delta < 2.0;
-}
+// @djk-include lighting/reflections.wgsl#material_matches_planar_plane
 
 fn active_planar_for_surface(world_position: vec3<f32>) -> bool {
     let planar_candidate = (material.header.z & (MATERIAL_FLAG_PLANAR_REFLECTION | MATERIAL_FLAG_PLANAR_ENVIRONMENT)) != 0u;

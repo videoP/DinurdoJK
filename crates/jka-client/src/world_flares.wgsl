@@ -9,18 +9,7 @@ struct FlareCamera {
     viewport_time: vec4<f32>,  // width, height, seconds, legacy fog flag
     frame: vec4<u32>,
 };
-struct Flare {
-    origin_radius: vec4<f32>,
-    color: vec4<f32>,
-    normal: vec4<f32>,
-    fog: vec4<f32>,
-};
-struct FlareState {
-    visible: u32,
-    last_frame: u32,
-    fade_start: f32,
-    pad: f32,
-};
+// @djk-include effects/flares.wgsl#Flare
 struct FlareStage {
     rgb: vec4<f32>,
     alpha: vec4<f32>,

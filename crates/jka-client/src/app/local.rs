@@ -6,6 +6,20 @@ impl App {
         self.startup_commands = commands;
     }
 
+    pub(in crate::app) fn has_immediate_startup_map(&self) -> bool {
+        self.startup_commands.iter()
+            .flat_map(|line| super::split_console_script(line))
+            .find_map(|command| {
+                let mut words = command.split_whitespace();
+                let verb = words.next()?;
+                if verb.eq_ignore_ascii_case("set") || verb.eq_ignore_ascii_case("seta") {
+                    return None;
+                }
+                Some((verb.eq_ignore_ascii_case("map") || verb.eq_ignore_ascii_case("devmap"))
+                    && words.next().is_some() && words.next().is_none())
+            }).unwrap_or(false)
+    }
+
     pub fn configure_startup_demo(&mut self, path: std::path::PathBuf) {
         self.startup_demo_file = Some(path);
     }

@@ -462,14 +462,19 @@ pub enum Hit {
     ActiveRow(usize),
     ActiveToggle(usize),
     ActiveDelete(usize),
-    /// Scroll track click/drag: fraction of the scrollable range.
-    Scroll(Pane, f32),
+    Scroll(Pane),
     /// Inside the panel but on no control.
     Panel,
 }
 
-fn track_fraction(track: Bounds, p: [f32; 2]) -> f32 {
-    ((p[1] - track[1]) / track[3].max(1.0)).clamp(0.0, 1.0)
+pub(crate) fn scrollbar(l: &Layout, v: &ShaderRemapView, pane: Pane) -> Option<kit::Scrollbar> {
+    let (area, first, total, visible) = match pane {
+        Pane::Sources => (l.s_grid.area, v.source_first_row, v.source_rows, l.s_grid.rows),
+        Pane::Targets => (l.t_grid.area, v.target_first_row, v.target_rows, l.t_grid.rows),
+        Pane::Folders => (l.f_list, v.folder_first, v.folder_total, l.rail_rows()),
+        Pane::Active => (l.a_list, v.active_first, v.active_total, l.active_rows()),
+    };
+    kit::Scrollbar::list(area, l.scale, first, total, visible)
 }
 
 pub fn hit(l: &Layout, v: &ShaderRemapView, p: [f32; 2]) -> Option<Hit> {
@@ -494,7 +499,7 @@ pub fn hit(l: &Layout, v: &ShaderRemapView, p: [f32; 2]) -> Option<Hit> {
     if let Some(hit) = field(l.s_search, &v.source_search.text, Field::SourceSearch) { return Some(hit); }
     if let Some(i) = l.s_filters.iter().position(|b| inside(*b)) { return Some(Hit::SourceFilter(i)); }
     if inside(l.s_grid.track()) && v.source_rows > l.s_grid.rows {
-        return Some(Hit::Scroll(Pane::Sources, track_fraction(l.s_grid.track(), p)));
+        return Some(Hit::Scroll(Pane::Sources));
     }
     if let Some(i) = l.s_grid.hit(p, v.source_tiles.len()) { return Some(Hit::SourceTile(i)); }
     // Replacement browser.
@@ -505,12 +510,12 @@ pub fn hit(l: &Layout, v: &ShaderRemapView, p: [f32; 2]) -> Option<Hit> {
     if inside(l.f_list) {
         let track = [l.f_list[0] + l.f_list[2] - 12.0 * s, l.f_list[1], 12.0 * s, l.f_list[3]];
         if inside(track) && v.folder_total > l.rail_rows() {
-            return Some(Hit::Scroll(Pane::Folders, track_fraction(track, p)));
+            return Some(Hit::Scroll(Pane::Folders));
         }
         return (0..v.folders.len()).find(|&i| inside(l.rail_row(i))).map(Hit::Folder).or(Some(Hit::Panel));
     }
     if inside(l.t_grid.track()) && v.target_rows > l.t_grid.rows {
-        return Some(Hit::Scroll(Pane::Targets, track_fraction(l.t_grid.track(), p)));
+        return Some(Hit::Scroll(Pane::Targets));
     }
     if let Some(i) = l.t_grid.hit(p, v.target_tiles.len()) { return Some(Hit::TargetTile(i)); }
     // Inspector.
@@ -524,7 +529,7 @@ pub fn hit(l: &Layout, v: &ShaderRemapView, p: [f32; 2]) -> Option<Hit> {
     if inside(l.a_list) {
         let track = [l.a_list[0] + l.a_list[2] - 12.0 * s, l.a_list[1], 12.0 * s, l.a_list[3]];
         if inside(track) && v.active_total > l.active_rows() {
-            return Some(Hit::Scroll(Pane::Active, track_fraction(track, p)));
+            return Some(Hit::Scroll(Pane::Active));
         }
         for i in 0..v.active.len() {
             let (row, toggle, delete) = l.active_parts(i);

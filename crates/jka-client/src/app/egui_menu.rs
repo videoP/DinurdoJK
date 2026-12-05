@@ -50,7 +50,7 @@ use super::ui_catalog::CatalogPayload;
 use super::*;
 pub(in crate::app) use neon_main::NeonMenuState;
 
-const TOP_ITEMS: [&str; 7] = ["JOIN", "SERVERS", "PROFILE", "CONTROLS", "SETUP", "VOTE", "SCREENSHOT"];
+const TOP_ITEMS: [&str; 8] = ["JOIN", "SERVERS", "PROFILE", "CONTROLS", "SETUP", "VOTE", "SCREENSHOT", "DOWNLOADS"];
 const SETUP_TABS: [&str; 10] = [
     "GAME", "MOVEMENT", "CAMERA", "VIDEO", "AUDIO", "NETWORK", "INTERFACE", "EXTENSIONS", "STREAMER MODE", "PACKAGE MANAGER",
 ];
@@ -62,6 +62,7 @@ pub(in crate::app) const TOP_CONTROLS: usize = 3;
 pub(super) const TOP_SETUP: usize = 4;
 pub(in crate::app) const TOP_VOTE: usize = 5;
 pub(in crate::app) const TOP_SCREENSHOT: usize = 6;
+pub(in crate::app) const TOP_DOWNLOADS: usize = 7;
 
 pub(in crate::app) const SETUP_TAB_GAME: usize = 0;
 pub(in crate::app) const SETUP_TAB_MOVEMENT: usize = 1;
@@ -333,7 +334,7 @@ fn filesystem_refresh_icon(ui: &mut egui::Ui) -> bool {
 }
 
 fn jka_ui_color(code: char, fallback: egui::Color32) -> egui::Color32 {
-    match code {
+    let color = match code {
         '0' => egui::Color32::from_rgb(0x24, 0x28, 0x2E),
         '1' => egui::Color32::from_rgb(0xFF, 0x5C, 0x5C),
         '2' => egui::Color32::from_rgb(0x70, 0xD8, 0x78),
@@ -344,8 +345,14 @@ fn jka_ui_color(code: char, fallback: egui::Color32) -> egui::Color32 {
         '7' => theme::TEXT(),
         '8' => egui::Color32::from_rgb(0xFF, 0x9A, 0x45),
         '9' => egui::Color32::from_rgb(0xB8, 0xBE, 0xC8),
-        _ => fallback,
+        _ => return fallback,
+    };
+    // A light theme darkens the bright escapes; ^7 already is the text colour.
+    if code == '7' || !crate::palette::is_light() {
+        return color;
     }
+    let dim = |v: u8| (u16::from(v) * 3 / 5) as u8;
+    egui::Color32::from_rgb(dim(color.r()), dim(color.g()), dim(color.b()))
 }
 
 /// Render JKA `^0`..`^9` color escapes directly in egui. Server/player names

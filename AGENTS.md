@@ -12,13 +12,13 @@
 
 - Default to source inspection, reasoning, and direct edits. The user has explicitly rejected excessive testing, repeated compilation, and token-heavy verification loops (2026-11-16).
 - Do not routinely run tests, GPU checks, capture matrices, benchmarks, or builds.
-- When a brief compile-error check is useful, use `.\build.ps1 -Faster` with the existing `target/faster` cache. Batch edits first; repeat only to resolve a compile error or after a material correction.
+- When a brief compile-error check is useful, use `.\build.ps1 -Faster -Output C:\Games\JK` with the existing `target/faster` cache. Batch edits first; repeat only to resolve a compile error or after a material correction.
 - Run `-Fast`, release builds, tests, Clippy, or runtime capture/benchmark sessions only when the user explicitly requests them. Do not ask for these routinely; finish the authorized edits and state briefly what was not run.
 - Keep investigation, progress updates, and delivery concise. Prefer a direct logical fix over expanding the verification scope.
 
 ## Build artifact policy
 
-- Use `.\build.ps1 -Faster` only when a brief compile-error check is needed. If the user explicitly requests a Fast build and game-folder update, use `.\build.ps1 -Fast -Output C:\Games\JK`. Explicitly requested direct Cargo tests or Clippy use `--profile fast` and the matching existing compiler flags. `-Output` copies the executable without creating another build cache.
+- Include `-Output C:\Games\JK` on future game builds unless the user specifies another destination. Use `.\build.ps1 -Fast -Output C:\Games\JK` for an explicitly requested Fast build. Explicitly requested direct Cargo tests or Clippy use `--profile fast` and the matching existing compiler flags. `-Output` stages the runnable game without creating another build cache.
 - Do not create feature-, task-, review-, benchmark-, or session-specific target directories. Do not override `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`, or `--target-dir` to isolate work.
 - Keep existing `target/fast`, `target/faster`, and `target/release` outputs. Use full release builds only when explicitly requested for shipping or final performance measurements. Do not use debug or additional custom profiles unless the user explicitly requests them.
 - Reuse the existing build cache. If another build holds Cargo's lock, wait or coordinate rather than creating another target directory. Worktrees must reuse the main checkout's target directory instead of creating another build cache.

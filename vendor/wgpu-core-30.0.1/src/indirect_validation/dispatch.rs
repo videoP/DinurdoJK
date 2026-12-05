@@ -80,6 +80,8 @@ impl Dispatch {
         // SAFETY: The value we are passing to `new_unchecked` is not zero, so this is safe.
         const DST_BUFFER_SIZE: NonZeroU64 = NonZeroU64::new(SRC_BUFFER_SIZE.get() * 2).unwrap();
 
+        hal::djk_slang_capture::naga_use("WGSL parse", "WGPU internal indirect dispatch validation",
+            format_args!("shader=validate_dispatch"));
         #[cfg(feature = "wgsl")]
         let module = naga::front::wgsl::parse_str(&src).map_err(|inner| {
             CreateShaderModuleError::Parsing(naga::error::ShaderError {
@@ -92,6 +94,8 @@ impl Dispatch {
         #[allow(clippy::diverging_sub_expression)]
         let module = panic!("Indirect validation requires the wgsl feature flag to be enabled!");
 
+        hal::djk_slang_capture::naga_use("validation", "WGPU internal indirect dispatch validation",
+            format_args!("shader=validate_dispatch"));
         let info = crate::device::create_validator(
             wgt::Features::IMMEDIATES,
             wgt::DownlevelFlags::empty(),
@@ -109,6 +113,8 @@ impl Dispatch {
             module: alloc::borrow::Cow::Owned(module),
             info,
             debug_source: None,
+            djk_cache_identity: None,
+            djk_slang_capture_id: None,
         });
         let hal_desc = hal::ShaderModuleDescriptor {
             label: hal_label(

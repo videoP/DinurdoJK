@@ -260,7 +260,7 @@ impl App {
         }
         let grid = [a[0], y, a[2] + 14.0 * s, grid_h];
         b.list(grid, ListId::Library);
-        b.add(Widget::Scroll { b: grid, first, total: total_rows, visible: rows_visible });
+        b.scrollbar(ListId::Library, grid, first, total_rows, rows_visible);
     }
 
     /// `cg_forceModel` (off / all / ally,enemy) and the cg_stylePlayer
@@ -569,7 +569,7 @@ impl App {
             b.text([x, list[1], w, row], "No sliders match.", 11.0, Tone::Faint);
         }
         b.list(list, ListId::Body);
-        b.add(Widget::Scroll { b: [x, list[1], w + 4.0 * s, list[3]], first, total: rows.len(), visible });
+        b.scrollbar(ListId::Body, [x, list[1], w + 4.0 * s, list[3]], first, rows.len(), visible);
         let half = (w - 8.0 * s) * 0.5;
         b.button([x, buttons_y, half, 30.0 * s], "Reset part", false, true, Action::ResetPart);
         b.button([x + half + 8.0 * s, buttons_y, half, 30.0 * s], "Reset body", false, true, Action::ResetBody);

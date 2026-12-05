@@ -3,6 +3,13 @@
 //! first audionimbus call; also usable by the NGX feature on demand.
 
 #[cfg(windows)]
+pub(crate) fn path(name: &str) -> Result<std::path::PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    Ok(exe.parent().ok_or("no executable directory")?
+        .join("DinurdoJK").join("dependencies").join(name))
+}
+
+#[cfg(windows)]
 pub(crate) fn preload(name: &str) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::LibraryLoader::{
@@ -12,9 +19,7 @@ pub(crate) fn preload(name: &str) -> Result<(), String> {
     if !matches!(name, "phonon.dll" | "nvngx_dlss.dll") {
         return Err("unrecognized client dependency".into());
     }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let path = exe.parent().ok_or("no executable directory")?
-        .join("DinurdoJK").join("dependencies").join(name);
+    let path = path(name)?;
     if !path.is_file() {
         return Err(format!("missing dependency: {}", path.display()));
     }

@@ -2,14 +2,11 @@
 // Reuses the already-computed visible-blade record, but rasterizes the source
 // one-triangle low blade so close contact shadows cost only three vertices/blade.
 
-struct ShadowCaster {
-    view_proj: mat4x4<f32>,
-    camera_pos_time: vec4<f32>,
-};
+// @djk-include lighting/shadow_sampling.wgsl#ShadowCaster
 
 @group(0) @binding(0) var<uniform> shadow: ShadowCaster;
 
-struct PreparedWords { words: array<u32>, };
+// @djk-include geometry/grass.wgsl#PreparedWords
 @group(1) @binding(0) var<storage, read> prepared_instances: PreparedWords;
 
 const PI: f32 = 3.14159265358979323846;
@@ -18,11 +15,7 @@ const FULL_SHADOW_METERS: f32 = 4.0;
 const MAX_SHADOW_METERS: f32 = 6.0;
 const WORLD_SCALE: f32 = 1.0 / 64.0;
 
-struct VertexInput {
-    @location(0) position: vec3<f32>,
-    @location(1) uv: vec2<f32>,
-    @builtin(instance_index) instance_index: u32,
-};
+// @djk-include geometry/grass.wgsl#VertexInput
 
 @vertex
 fn vs_main(input: VertexInput) -> @builtin(position) vec4<f32> {

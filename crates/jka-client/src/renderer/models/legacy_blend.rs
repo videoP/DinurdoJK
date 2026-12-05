@@ -573,9 +573,9 @@ impl DynamicModelRenderer {
                 jobs.request(key, "legacy model display-space blend", move || {
                     let source = crate::glass::model_shader(
                         if skin {
-                            include_str!("../../ghoul2_skin.wgsl")
+                            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ghoul2_skin.wgsl"))
                         } else {
-                            include_str!("../../md3.wgsl")
+                            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/md3.wgsl"))
                         },
                         if skin { 3 } else { 2 },
                     )

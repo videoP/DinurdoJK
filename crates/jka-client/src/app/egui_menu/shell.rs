@@ -3,7 +3,7 @@ use crate::app::egui_menu::{
     confirmation_dialog, theme, App, ApplyVideoPath, Duration,
     EguiRenderData, ElementState, FrontendPage, Instant, KeyCode, KeyEvent, MapEditor, MouseButton,
     OverlayMode, PhysicalKey, RenderCommand, VideoSection, Window, WindowEvent, GUTTER, SETUP_TABS, SETUP_TAB_MOD, SETUP_TAB_PK3, SETUP_TAB_STREAMER, SETUP_TAB_MOVEMENT, SETUP_TAB_VIDEO, TOP_CONTROLS,
-    TOP_ITEMS, TOP_PROFILE, TOP_RESUME, TOP_SETUP, TOP_VOTE, TOP_SCREENSHOT,
+    TOP_ITEMS, TOP_PROFILE, TOP_RESUME, TOP_SETUP, TOP_VOTE, TOP_SCREENSHOT, TOP_DOWNLOADS,
 };
 
 impl App {
@@ -873,7 +873,7 @@ impl App {
                 self.setup_selected = SETUP_TAB_MOVEMENT;
                 self.set_overlay(OverlayMode::Video);
             }
-            Some(page @ ("join" | "game" | "resume" | "servers" | "profile" | "profilestudio" | "studio" | "controls" | "vote")) => {
+            Some(page @ ("join" | "game" | "resume" | "servers" | "profile" | "profilestudio" | "studio" | "controls" | "vote" | "downloads")) => {
                 if matches!(page, "profile" | "profilestudio" | "studio") {
                     self.open_profile_studio(tab.as_deref());
                 }
@@ -888,13 +888,14 @@ impl App {
                     "controls" => TOP_CONTROLS,
                     "vote" => TOP_VOTE,
                     "screenshot" => TOP_SCREENSHOT,
+                    "downloads" => TOP_DOWNLOADS,
                     _ => TOP_RESUME,
                 };
                 self.set_overlay(OverlayMode::Game);
             }
             _ => {
                 self.console_status =
-                    "USAGE: uipage join|servers|profile|controls|movement|vote|setup [game|movement|camera|video|audio|network|interface|extensions|streamer|pk3|mod]".into();
+                    "USAGE: uipage join|servers|profile|controls|movement|vote|downloads|setup [game|movement|camera|video|audio|network|interface|extensions|streamer|pk3|mod]".into();
             }
         }
     }

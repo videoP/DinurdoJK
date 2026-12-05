@@ -4,11 +4,7 @@
 // DynamicModelVertex once so both rasterization and hardware BLAS builds consume
 // the same skinned result.
 
-struct BoneMatrix {
-    row0: vec4<f32>,
-    row1: vec4<f32>,
-    row2: vec4<f32>,
-};
+// @djk-include geometry/skinning.wgsl#BoneMatrix
 
 struct SkinDraw {
     axis0: vec4<f32>,
@@ -40,21 +36,7 @@ struct SkinDraw {
     water_base: vec4<f32>,
 };
 // q3 RB_CalcSpecularAlpha: (reflected light . viewer)^4, all in JKA world space.
-fn specular_alpha(draw: SkinDraw, world: vec3<f32>, world_normal: vec3<f32>) -> f32 {
-    if (draw.spec_light.w == 0.0) {
-        return 1.0;
-    }
-    let normal = normalize(world_normal);
-    let light_dir = normalize(draw.spec_light.xyz - world);
-    let reflected = normal * (2.0 * dot(normal, light_dir)) - light_dir;
-    let viewer = normalize(draw.spec_viewer.xyz - world);
-    let l = dot(reflected, viewer);
-    if (l < 0.0) {
-        return 0.0;
-    }
-    let l2 = l * l;
-    return min(l2 * l2, 1.0);
-}
+// @djk-include lighting/model.wgsl#specular_alpha
 
 
 // Storage-friendly repack of Ghoul2GpuVertex. The normal raster path keeps its
@@ -77,15 +59,7 @@ struct InputVertex {
 // a new DynamicModelVertex field must be added to write_vertex below as well.
 @group(1) @binding(2) var<storage, read_write> output_words: array<u32>;
 
-fn transform_point(bone: BoneMatrix, point: vec3<f32>) -> vec3<f32> {
-    let p = vec4<f32>(point, 1.0);
-    return vec3<f32>(dot(bone.row0, p), dot(bone.row1, p), dot(bone.row2, p));
-}
-
-fn transform_vector(bone: BoneMatrix, vector: vec3<f32>) -> vec3<f32> {
-    let v = vec4<f32>(vector, 0.0);
-    return vec3<f32>(dot(bone.row0, v), dot(bone.row1, v), dot(bone.row2, v));
-}
+// @djk-include geometry/skinning.wgsl#transform_point
 
 fn skin_position(
     position: vec3<f32>,
@@ -120,57 +94,14 @@ fn skin_position(
         + residual * p3;
 }
 
-fn jiggle_offset(draw: SkinDraw, region: u32) -> vec3<f32> {
-    switch region {
-        case 0u: { return draw.jiggle0.xyz; }
-        case 1u: { return draw.jiggle1.xyz; }
-        case 2u: { return draw.jiggle2.xyz; }
-        case 3u: { return draw.jiggle3.xyz; }
-        case 4u: { return draw.jiggle4.xyz; }
-        default: { return vec3<f32>(0.0); }
-    }
-}
+// @djk-include geometry/skinning.wgsl#jiggle_offset
 
-fn jiggle_effective_weight(draw: SkinDraw, weight: f32, coord: f32) -> f32 {
-    if (abs(coord) < 2.0) {
-        let bottom = draw.jiggle0.w;
-        let top = draw.jiggle1.w;
-        let lower = smoothstep(-0.70 + bottom, -0.15 + bottom, coord);
-        var upper = 1.0;
-        if (top < 0.0) {
-            upper = 1.0 - smoothstep(0.65 + top, 1.0 + top, coord);
-        }
-        return weight * lower * upper;
-    }
-    return weight;
-}
-
-fn model_to_world(draw: SkinDraw, model_position: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(
-        draw.origin.x + draw.axis0.x * model_position.x + draw.axis1.x * model_position.y + draw.axis2.x * model_position.z,
-        draw.origin.y + draw.axis0.y * model_position.x + draw.axis1.y * model_position.y + draw.axis2.y * model_position.z,
-        draw.origin.z + draw.axis0.z * model_position.x + draw.axis1.z * model_position.y + draw.axis2.z * model_position.z,
-    );
-}
-
-fn jka_to_render(world: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(world.x, world.z, -world.y);
-}
+// @djk-include geometry/skinning.wgsl#jka_to_render
 
 // Same as ghoul2_skin.wgsl heat_source_alpha (AvP 1999 heat-source distance).
-fn heat_source_alpha(draw: SkinDraw, model_position: vec3<f32>) -> f32 {
-    let index = u32(draw.origin.w);
-    if (index == 0u) {
-        return -1.0;
-    }
-    let sources = bones[draw.params.x + index];
-    let nearest = min(distance(model_position, sources.row0.xyz), distance(model_position, sources.row1.xyz));
-    return min(nearest * length(draw.axis0.xyz) / 36.0, 1.0);
-}
+// @djk-include lighting/model.wgsl#heat_source_alpha
 
-fn write_f32(word: u32, value: f32) {
-    output_words[word] = bitcast<u32>(value);
-}
+// @djk-include geometry/skinning.wgsl#write_f32
 
 fn write_vertex(
     output_vertex: u32,

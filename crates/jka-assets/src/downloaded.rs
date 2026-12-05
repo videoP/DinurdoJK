@@ -3,8 +3,8 @@
 //! They are not mounted. The layer is consulted only after the ordinary search
 //! path has no file of that name, so a pack can never replace installed or
 //! retail content, and it is absent from `names()`, directory listings, pure
-//! checksums and map shader libraries. Pack shaders reach only the player
-//! presenter, through [`merge_shaders`].
+//! checksums and map shader libraries. Pack shaders reach only the player and
+//! entity presenters (character effects), through [`merge_shaders`].
 
 use crate::shader::Shader;
 use std::{
@@ -13,7 +13,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::{Arc, PoisonError, RwLock},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 const MAX_PACK_BYTES: u64 = 128 << 20;
@@ -22,23 +22,31 @@ const MAX_ENTRIES: usize = 4096;
 const MAX_SHADER_BYTES: u64 = 1 << 20;
 
 /// Everything a published pack may contain; mirrors the repository whitelist.
-const RUNTIME_TYPES: &[&str] = &["glm", "skin", "surf", "jpg", "jpeg", "png", "tga", "shader", "wav", "mp3", "ogg", "cfg", "txt"];
+const RUNTIME_TYPES: &[&str] = &["glm", "skin", "surf", "jpg", "jpeg", "png", "tga", "shader", "wav", "mp3", "ogg", "cfg", "txt", "json", "fxt", "md3",
+    "mdl", "vvd", "vtx", "vmt", "vtf"];
+/// Either one makes `models/players/<name>` a player model.
+const PLAYER_FILES: &[&str] = &["model.glm", "source_model.json"];
 const DOCUMENT_TYPES: &[&str] = &["txt", "md", "nfo", "pdf", "doc", "docx", "rtf"];
 const BARE_DOCUMENTS: &[&str] = &["readme", "license", "licence", "credits", "copying"];
 
 /// One validated pack, ready to be activated.
 pub struct DownloadedPack {
     pub model: String,
+    /// Unique per inspected pack, so caches keyed by path can tell a
+    /// replacement from the copy it replaced.
+    serial: u64,
     path: PathBuf,
-    /// Runtime-visible qpath (lower case) -> zip entry index.
-    entries: HashMap<String, usize>,
+    /// Runtime-visible qpath (lower case) -> name inside the zip. Entries are
+    /// found by name because an update replaces the file under an active pack.
+    entries: HashMap<String, String>,
     shaders: BTreeMap<String, Shader>,
 }
 
 #[derive(Default)]
 struct Layer {
     packs: Vec<Arc<DownloadedPack>>,
-    files: HashMap<String, (usize, usize)>,
+    /// Qpath -> index into `packs`.
+    files: HashMap<String, usize>,
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -55,7 +63,7 @@ fn current() -> Option<Arc<Layer>> {
 
 pub fn valid_model_id(id: &str) -> bool {
     (1..=63).contains(&id.len())
-        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-[]".contains(&b))
 }
 
 /// Whether the game may see this entry. `Err` rejects the whole archive.
@@ -71,16 +79,19 @@ fn classify(key: &str, model: &str) -> Result<bool, String> {
     }
     let own = key.strip_prefix("models/players/").and_then(|rest| rest.split_once('/'))
         .is_some_and(|(folder, _)| folder == model);
-    if extension == "glm" && key.ends_with("/model.glm") && key.starts_with("models/players/") && !own {
+    if PLAYER_FILES.contains(&leaf) && key.starts_with("models/players/") && !own {
         return Err(format!("pack contains a second player model: {key}"));
     }
     Ok(match extension {
-        // Configuration is only meaningful inside the model's own folder.
-        "cfg" => own,
+        // Configuration, descriptors and particle tracks only count in the model's own folder.
+        "cfg" | "json" | "fxt" => own,
         "txt" => own && leaf == "playerchoice.txt",
         "shader" => directory == "shaders",
-        "jpg" | "jpeg" | "png" | "tga" | "glm" | "skin" | "surf" | "wav" | "mp3" | "ogg" =>
+        "jpg" | "jpeg" | "png" | "tga" | "glm" | "md3" | "skin" | "surf" | "wav" | "mp3" | "ogg" =>
             ["models/", "textures/", "gfx/", "sound/"].iter().any(|root| key.starts_with(root)),
+        // Source engine player models (`source_model.json` with format `source1`).
+        "mdl" | "vvd" | "vtx" => key.starts_with("models/"),
+        "vmt" | "vtf" => key.starts_with("materials/"),
         _ => false,
     })
 }
@@ -133,11 +144,11 @@ pub fn inspect(path: &Path, model: &str) -> Result<DownloadedPack, String> {
                 }
                 shader_files.push(index);
             }
-            entries.insert(key, index);
+            entries.insert(key, name.to_owned());
         }
     }
-    if !entries.contains_key(&format!("models/players/{model}/model.glm")) {
-        return Err(format!("pack has no model.glm for {model}"));
+    if !PLAYER_FILES.iter().any(|file| entries.contains_key(&format!("models/players/{model}/{file}"))) {
+        return Err(format!("pack has no player model for {model}"));
     }
     let mut shaders = BTreeMap::new();
     for index in shader_files {
@@ -149,20 +160,50 @@ pub fn inspect(path: &Path, model: &str) -> Result<DownloadedPack, String> {
             shaders.entry(name).or_insert(shader);
         }
     }
-    Ok(DownloadedPack { model: model.to_owned(), path: path.to_owned(), entries, shaders })
+    static NEXT_SERIAL: AtomicU64 = AtomicU64::new(1);
+    let serial = NEXT_SERIAL.fetch_add(1, Ordering::Relaxed);
+    Ok(DownloadedPack { model: model.to_owned(), serial, path: path.to_owned(), entries, shaders })
+}
+
+/// Serial of the active pack that provides `key`, a normalized qpath.
+pub fn serial(key: &str) -> Option<u64> {
+    let layer = current()?;
+    layer.files.get(key).map(|&pack| layer.packs[pack].serial)
 }
 
 /// Replace the whole layer. Earlier packs win where two provide the same file.
 pub fn set_active(packs: Vec<Arc<DownloadedPack>>) {
     let mut files = HashMap::new();
     for (pack_index, pack) in packs.iter().enumerate() {
-        for (key, &entry) in &pack.entries {
-            files.entry(key.clone()).or_insert((pack_index, entry));
+        for key in pack.entries.keys() {
+            files.entry(key.clone()).or_insert(pack_index);
         }
     }
     let active = !packs.is_empty();
     *layer().write().unwrap_or_else(PoisonError::into_inner) = Arc::new(Layer { packs, files });
     ACTIVE.store(active, Ordering::Release);
+}
+
+/// Every qpath the layer can supply, for listings that should include
+/// downloaded models. It never takes part in the search path's own `names()`.
+pub fn names() -> Vec<String> {
+    current().map_or_else(Vec::new, |layer| layer.files.keys().cloned().collect())
+}
+
+type Icons = Arc<HashMap<String, Arc<[u8]>>>;
+
+fn icon_store() -> &'static RwLock<Icons> {
+    static ICONS: std::sync::OnceLock<RwLock<Icons>> = std::sync::OnceLock::new();
+    ICONS.get_or_init(Default::default)
+}
+
+/// Small repository pictures by model id, for the download menu.
+pub fn set_repository_icons(icons: HashMap<String, Arc<[u8]>>) {
+    *icon_store().write().unwrap_or_else(PoisonError::into_inner) = Arc::new(icons);
+}
+
+pub fn repository_icon(model: &str) -> Option<Arc<[u8]>> {
+    icon_store().read().unwrap_or_else(PoisonError::into_inner).get(model).cloned()
 }
 
 pub fn contains(key: &str) -> bool {
@@ -172,11 +213,12 @@ pub fn contains(key: &str) -> bool {
 /// Read a normalized qpath from the layer.
 pub(crate) fn read(key: &str, limit: usize) -> Result<Option<(Vec<u8>, PathBuf)>, String> {
     let Some(layer) = current() else { return Ok(None) };
-    let Some(&(pack, index)) = layer.files.get(key) else { return Ok(None) };
+    let Some(&pack) = layer.files.get(key) else { return Ok(None) };
     let pack = &layer.packs[pack];
+    let Some(name) = pack.entries.get(key) else { return Ok(None) };
     let file = File::open(&pack.path).map_err(|e| format!("{}: {e}", pack.path.display()))?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
-    let entry = archive.by_index(index).map_err(|e| e.to_string())?;
+    let entry = archive.by_name(name).map_err(|e| format!("{key}: {e}"))?;
     if entry.size() > limit as u64 {
         return Err(format!("{key} exceeds the {limit} byte read limit"));
     }

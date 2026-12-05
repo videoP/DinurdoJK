@@ -57,16 +57,14 @@ pub(crate) fn set_lamp_shadow_debug_mode(mode: u8) {
     LAMP_SHADOW_DEBUG_MODE.store(mode.min(2), std::sync::atomic::Ordering::Relaxed);
 }
 
-// One optional universal BSP image for Shitter. No materials, lightmaps or
-// extra draw calls. A separate pipeline keeps the flat 0 path sample-free.
-static SHITTER_TEXTURE: std::sync::atomic::AtomicBool =
+// Opt-in static Shitter vertex stream; ordinary rendering is unchanged.
+static SHITTER_PRECOMPUTE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-
-pub(crate) fn shitter_texture_enabled() -> bool {
-    SHITTER_TEXTURE.load(std::sync::atomic::Ordering::Relaxed)
+pub(crate) fn shitter_precompute_enabled() -> bool {
+    SHITTER_PRECOMPUTE.load(std::sync::atomic::Ordering::Relaxed)
 }
-pub(crate) fn set_shitter_texture_enabled(enabled: bool) {
-    SHITTER_TEXTURE.store(enabled, std::sync::atomic::Ordering::Relaxed);
+pub(crate) fn set_shitter_precompute_enabled(enabled: bool) {
+    SHITTER_PRECOMPUTE.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
 // Native Vulkan RGB565 swapchain A/B. No offscreen conversion or resolution change.
@@ -1125,6 +1123,9 @@ struct Renderer {
     enemy_icon_resolver: Option<crate::cgame::entity_presenter::EntityPresenter>,
     enemy_icon_key: Option<String>,
     enemy_icon_materials: Vec<crate::fx::draw::FxMaterial>,
+    /// Opaque edge runs of the resolved portrait image; recomputed only when
+    /// `enemy_icon_key` changes.
+    enemy_icon_edges: Option<ui::ImageEdgeMask>,
     /// Shader-backed native UI icons share the existing screen FX PSOs and
     /// textures. Only currently visible icons are resolved and submitted.
     ui_icon_shader_resolver: Option<crate::cgame::entity_presenter::EntityPresenter>,
@@ -1203,7 +1204,6 @@ struct Renderer {
     ui_loading_image_key: Option<String>,
     ui_pending_levelshot: Option<PendingUiLevelshot>,
     ui_small_font_metrics: Option<ui::ProportionalFont>,
-    ui_enemy_info_font_metrics: Option<Arc<ui::ProportionalFont>>,
     _ui_font_sampler: wgpu::Sampler,
     frame_time_graph: FrameTimeGraph,
     /// Finished `gputilecost` heatmap; None until a probe completes.
@@ -1508,6 +1508,7 @@ struct Renderer {
     // existing indirect buffer without per-frame allocation churn.
     cpu_compact_indirect_scratch: Vec<DrawIndexedIndirectArgs>,
     shitter_gray_draw_scratch: Vec<DrawIndexedIndirectArgs>,
+    shitter_inline_draw_scratch: [Vec<DrawIndexedIndirectArgs>; 2],
     cpu_compact_count_scratch: Vec<u32>,
     /// Bytes last uploaded by CPU compaction (indirect args, then counts) and
     /// the args buffer they went to. An unchanged frame skips both uploads: each
@@ -1565,6 +1566,9 @@ struct Renderer {
     world_sort_mode: u8,
     /// TaystJK-style sky box face PSOs, keyed by (scene format, MSAA, Enhanced).
     sky_box_pipelines: Option<((wgpu::TextureFormat, u32, bool), [wgpu::RenderPipeline; 6])>,
+    /// Background build of `sky_box_pipelines` started with the map upload,
+    /// so the first world frame does not compile them (same key).
+    sky_box_prewarm: Option<((wgpu::TextureFormat, u32, bool), std::thread::JoinHandle<[wgpu::RenderPipeline; 6]>)>,
     /// The same faces for lake planar captures (planar format, 1 sample), keyed
     /// by Enhanced; built on the first lake capture that needs them.
     planar_sky_box_pipelines: Option<(bool, [wgpu::RenderPipeline; 6])>,

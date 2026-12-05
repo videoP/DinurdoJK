@@ -245,11 +245,11 @@ const _: () = assert!(
 );
 
 fn model_shader_source(map_lights: bool) -> Result<String, String> {
-    let donor = ray_traced_world_shader_source(include_str!("../../bsp.wgsl"))?;
+    let donor = ray_traced_world_shader_source(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl")))?;
     let mut source = format!(
         "enable wgpu_ray_query;\n{}\n",
         crate::weather::with_model_weather(
-            &include_str!("../../md3.wgsl").replace("\r\n", "\n"),
+            &include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/md3.wgsl")).replace("\r\n", "\n"),
         )
     );
     source.push_str(include_str!("../../studio_lighting.wgsl"));
@@ -557,7 +557,7 @@ mod tests {
         });
     }
     fn check_emitter_sampling(device: &wgpu::Device, queue: &wgpu::Queue) {
-        let donor = ray_traced_world_shader_source(include_str!("../../bsp.wgsl")).unwrap();
+        let donor = ray_traced_world_shader_source(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl"))).unwrap();
         let mut source = String::from(
             r#"
 struct VertexOut { clip_position: vec4<f32>, world_position: vec3<f32> };

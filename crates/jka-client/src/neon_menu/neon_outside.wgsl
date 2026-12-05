@@ -25,19 +25,10 @@ struct Outside {
 // The CRT picture (crt-lottes output), shown on the scene's wall screen.
 @group(0) @binding(6) var crt: texture_2d<f32>;
 
-struct Out {
-    @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-};
+// @djk-include ui/neon.wgsl#Out
 
 @vertex
-fn vs_main(@builtin(vertex_index) index: u32) -> Out {
-    let p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -3.0), vec2<f32>(-1.0, 1.0), vec2<f32>(3.0, 1.0))[index];
-    var out: Out;
-    out.position = vec4<f32>(p, 0.0, 1.0);
-    out.uv = p * vec2<f32>(0.5, -0.5) + 0.5;
-    return out;
-}
+// @djk-include ui/neon.wgsl#vs_main
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));

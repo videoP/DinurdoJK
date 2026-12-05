@@ -46,13 +46,9 @@ impl App {
             "r_hizOcclusion", v.hiz_occlusion);
         rows.reset_by(on_off(d.hiz_occlusion), vreset(u::VIDEO_ROW_HIZ));
         rows.disable_last(!v.gpu_driven);
-        rows.cvar_choice("Fragment shader mode",
-            "World shaders: 0 general; 1 material specialization; 2 material + minimal entries; 3 shared families; 4 generated stage recipes; 5 hybrid (default): compact common stages, generated complex operations, specialized compatibility fallback. Mode changes compile in the background and preserve quality settings.",
+        rows.cvar_choice("BSP fragment program",
+            "Controls how world materials share fragment programs. Changes apply after background compilation.",
             "r_fragmentShaderMode", &[("0", "General"), ("1", "Material"), ("2", "Material + minimal"), ("3", "Shared families"), ("4", "Generated pairs"), ("5", "Hybrid")], &self.cv("r_fragmentShaderMode"));
-        rows.cvar_choice("Shader input (A/B)",
-            "Native modes use Vulkan passthrough for eligible lean BSP shaders. Unsupported devices, other shaders, and recoverable compilation errors use WGSL. This setting applies to the current session.",
-            "r_shaderInputMode", &[("0", "WGSL"), ("1", "SPIR-V"), ("2", "Native (experimental)"),
-                ("3", "Native optimized (default)"), ("4", "SPIR-V optimized")], &self.cv("r_shaderInputMode"));
         rows.cvar_choice("World colour clear",
             "0 always clears; 1 skips under authored sky when safe; 2 never clears the main world color attachment, even with fast sky. Mode 2 permits HOM/undefined pixels and may not reproduce old OpenGL framebuffer persistence on every WGPU backend. Depth and offscreen-effect clears are unchanged.",
             "r_colorClearMode", &[("0", "Always"), ("1", "Auto"), ("2", "Never (HOM)")], &self.cv("r_colorClearMode"));

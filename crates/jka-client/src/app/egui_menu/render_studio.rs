@@ -227,7 +227,7 @@ impl App {
             .map(|clip|defaults.effective(&clip.hud_overrides)).unwrap_or(defaults);
         if virtual_layout.snap_to_grid {
             let grid=virtual_layout.grid_size.clamp(1.,64.);
-            let color=crate::app::egui_theme::pick(egui::Color32::from_rgba_premultiplied(90,180,220,28), egui::Color32::from_rgba_premultiplied(20,24,19,28));
+            let color=crate::app::egui_theme::pick_dark(egui::Color32::from_rgba_premultiplied(90,180,220,28), egui::Color32::from_rgba_premultiplied(20,24,19,28));
             let step_x=grid/1280.*viewport.width();
             let step_y=grid/720.*viewport.height();
             let mut x=viewport.left();

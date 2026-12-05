@@ -70,6 +70,7 @@ pub struct ShaderModule {
     pub(crate) raw: ManuallyDrop<Box<dyn hal::DynShaderModule>>,
     pub(crate) device: Arc<Device>,
     pub(crate) interface: ShaderMetaData,
+    pub(crate) djk_slang_capture_id: Option<String>,
     /// The `label` from the descriptor used to create the resource.
     pub(crate) label: String,
 }

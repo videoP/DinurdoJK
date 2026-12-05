@@ -202,6 +202,20 @@ fn picker_layout(width:u32,height:u32,s:f32)->PickerLayout {
 }
 
 impl Layout {
+    pub(crate) fn mapping_scrollbar(&self) -> Option<super::kit::Scrollbar> {
+        let s = self.scale;
+        let [x, y, w, h] = self.viewport;
+        let thumb = (h * h / (h + self.scroll_max)).max(18.0 * s);
+        super::kit::Scrollbar::new([x + w - 4.0 * s, y, 3.0 * s, h], thumb, self.scroll, self.scroll_max)
+    }
+
+    pub(crate) fn picker_scrollbar(&self, first: usize, total: usize) -> Option<super::kit::Scrollbar> {
+        let s = self.scale;
+        let [x, y, w, h] = self.picker?.list;
+        let track = [x + w - 5.0 * s, y, 3.0 * s, h];
+        super::kit::Scrollbar::rows(track, 18.0 * s, first, total, self.picker_visible_rows())
+    }
+
     pub fn hit(&self, pointer:[f32;2],ui:&AssetMappingUi)->Option<Hit> {
         if let (Some(p),Some(picker))=(self.picker,&ui.picker) {
             for (b,hit) in [(p.address,Hit::Address),(p.parent,Hit::Parent),
@@ -230,9 +244,9 @@ impl Layout {
     }
 }
 
-/// Path fields intentionally use the native monospaced fallback glyphs. The
-/// painter and winit pointer mapping therefore share exact character advances,
-/// including on the no-PK3 asset recovery screen.
+/// Path fields lay characters out on a fixed advance (tabular, in the UI
+/// font), so the painter and the winit pointer mapping share exact character
+/// positions without font metrics, including on the no-PK3 recovery screen.
 pub(crate) fn edit_capacity(width:f32, scale:f32)->usize {
     ((width-24.0*scale).max(0.0)/(9.0*scale)).floor().max(1.0) as usize
 }
@@ -273,7 +287,12 @@ fn edit_contents(out:&mut Vec<UiVertex>,font:&UiText<'_>,b:Bounds,value:&str,
             }
         }
     }
-    font.draw(out,&value[begin..end],x,font.baseline_in(b,px),px,WHITE);
+    // The UI font, one glyph centred per fixed cell: same positions as
+    // `caret_from_x`, same typeface as the rest of the page.
+    for (i,ch) in value[begin..end].chars().enumerate() {
+        let mut buf=[0u8;4];
+        font.draw_centered(out,ch.encode_utf8(&mut buf),[x+i as f32*advance,b[1],advance,b[3]],px,WHITE);
+    }
     if active {
         let caret_char=value[..caret.min(value.len())].chars().count();
         if caret_char>=first && caret_char<=last {
@@ -459,8 +478,7 @@ pub(crate) fn build(out:&mut Vec<UiVertex>,ui:&UiSnapshot,w:u32,h:u32) {
                 _=>"Not configured",
             },18.0*s,DIM);
         } else {
-            let mono=UiText::legacy_only(None,w,h);
-            edit_contents(out,&mono,row.edit,&state.values[i],active,state.caret,
+            edit_contents(out,&font,row.edit,&state.values[i],active,state.caret,
                 if active {state.selection_anchor}else{None},state.text_start,w,h,s);
         }
         if i<4 {
@@ -544,12 +562,9 @@ pub(crate) fn build(out:&mut Vec<UiVertex>,ui:&UiSnapshot,w:u32,h:u32) {
     }
     line(out,&font,[l.footer[0],l.footer[1]+80.0*s,l.footer[2],19.0*s],
         "Saved to DinurdoJK/DinurdoJK-paths.ini  /  No asset migration   /   ` toggles console",15.0*s,DIM);
-    if l.scroll_max>0.0 {
-        let b=[l.viewport[0]+l.viewport[2]-4.0*s,l.viewport[1],3.0*s,l.viewport[3]];
-        fill(out,b,[0.16,0.26,0.35,0.8],w,h);
-        let thumb=(l.viewport[3]*l.viewport[3]/(l.viewport[3]+l.scroll_max)).max(18.0*s);
-        let y=b[1]+(l.scroll/l.scroll_max)*(b[3]-thumb).max(0.0);
-        fill(out,[b[0],y,b[2],thumb],CYAN,w,h);
+    if let Some(bar) = l.mapping_scrollbar() {
+        fill(out, bar.track, [0.16,0.26,0.35,0.8], w, h);
+        fill(out, bar.thumb, CYAN, w, h);
     }
     if let (Some(p),Some(data))=(l.picker,&state.picker) {
         fill(out,[0.0,0.0,w as f32,h as f32],[0.012,0.017,0.027,0.94],w,h);
@@ -568,8 +583,7 @@ pub(crate) fn build(out:&mut Vec<UiVertex>,ui:&UiSnapshot,w:u32,h:u32) {
         fill(out,p.address,[0.035,0.082,0.12,1.0],w,h);
         rect_outline(out,p.address[0],p.address[1],p.address[2],p.address[3],1.0,
             if state.focus==Some(6){CYAN}else{DIM},w,h);
-        let mono=UiText::legacy_only(None,w,h);
-        edit_contents(out,&mono,p.address,&data.address,state.focus==Some(6),state.caret,
+        edit_contents(out,&font,p.address,&data.address,state.focus==Some(6),state.caret,
             if state.focus==Some(6){state.selection_anchor}else{None},state.text_start,w,h,s);
         for (bounds,hit,name) in [(p.choose,Hit::Choose,"SELECT FOLDER"),(p.cancel,Hit::Cancel,"CANCEL")] {
             button(out,&font,bounds,name,l.hit(state.pointer,state)==Some(hit),hit==Hit::Choose,w,h,s);
@@ -604,13 +618,9 @@ pub(crate) fn build(out:&mut Vec<UiVertex>,ui:&UiSnapshot,w:u32,h:u32) {
             line(out,&font,[p.list[0]+15.0*s,p.list[1]+15.0*s,p.list[2]-30.0*s,36.0*s],
                 "This folder is empty",17.0*s,DIM);
         }
-        if data.entries.len()>count {
-            let b=[p.list[0]+p.list[2]-5.0*s,p.list[1],3.0*s,p.list[3]];
-            fill(out,b,[0.16,0.26,0.35,0.8],w,h);
-            let thumb=(b[3]*count as f32/data.entries.len() as f32).max(18.0*s).min(b[3]);
-            let max_scroll=data.entries.len().saturating_sub(count).max(1);
-            let y=b[1]+data.scroll as f32/max_scroll as f32*(b[3]-thumb);
-            fill(out,[b[0],y,b[2],thumb],CYAN,w,h);
+        if let Some(bar) = l.picker_scrollbar(data.scroll, data.entries.len()) {
+            fill(out, bar.track, [0.16,0.26,0.35,0.8], w, h);
+            fill(out, bar.thumb, CYAN, w, h);
         }
     }
 }

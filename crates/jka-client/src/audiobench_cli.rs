@@ -131,14 +131,50 @@ fn dispatch(args: &[String]) -> Result<u8,String> {
             }
             new_json(Path::new(required(&a,"-out")?),&json!({"schema_version":1,"baseline":BASELINE,"engines":engines}))?; Ok(0)
         }
+        Some("preset") => {
+            // Print a quality preset as cfg lines (run_video.ps1 seeds its cfg).
+            let name = args.get(1).ok_or("preset needs a name")?;
+            let lines = crate::app::preset_cfg_lines(name).ok_or_else(|| format!("unknown preset {name}"))?;
+            println!("{}", lines.join("
+"));
+            Ok(0)
+        }
         Some("demo") => {
-            let a = options(&args[1..], &["-scene", "-game", "-out"])?;
-            let scene = jka_audio::audio::audiobench::Scene::read_replay(Path::new(required(&a, "-scene")?))
-                .map_err(|e| e.to_string())?;
+            // -scene is one scene file, or a folder whose replayable *.json
+            // scenes on the first one's map are stitched in name order.
+            let a = options(&args[1..], &["-scene", "-game", "-out", "-name", "-floor-z"])?;
+            let floor = a.get("-floor-z").map(|z| z.parse::<f32>().map_err(|_| "-floor-z needs a number")).transpose()?;
+            let scene_path = Path::new(required(&a, "-scene")?);
+            let read = |path: &Path| jka_audio::audio::audiobench::Scene::read_replay(path).map_err(|e| e.to_string());
+            let scenes = if scene_path.is_dir() {
+                let mut files: Vec<_> = fs::read_dir(scene_path).map_err(|e| e.to_string())?
+                    .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                    .filter(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")))
+                    .collect();
+                files.sort();
+                let mut scenes: Vec<jka_audio::audio::audiobench::Scene> = Vec::new();
+                for file in files {
+                    let map = scenes.first().and_then(|s| s.raw["map"].as_str());
+                    match read(&file).and_then(|scene| crate::audiobench_replay::check(&scene, map).map(|()| scene)) {
+                        Ok(scene) => { println!("scene {}", scene.id); scenes.push(scene); }
+                        Err(reason) => eprintln!("skipped {}: {reason}", file.display()),
+                    }
+                }
+                scenes
+            } else {
+                vec![read(scene_path)?]
+            };
+            let name = match a.get("-name") {
+                Some(name) => name.clone(),
+                None if scenes.len() == 1 => scenes[0].id.clone(),
+                None => "audiobench".into(),
+            };
             let game = required(&a, "-game")?;
             let out = Path::new(required(&a, "-out")?);
+            if scenes.is_empty() { return Err("no replayable scenes".into()); }
             fs::create_dir(out).map_err(|e| format!("create fresh output directory: {e}"))?;
-            crate::audiobench_replay::bake(&scene, game, out).map_err(|e| e.to_string())?;
+            crate::audiobench_replay::bake(&scenes, &name, game, out, floor).map_err(|e| e.to_string())?;
+            println!("wrote {} with {} scene(s)", out.join(format!("{name}.dm_26")).display(), scenes.len());
             Ok(0)
         }
         Some("prepare") => {

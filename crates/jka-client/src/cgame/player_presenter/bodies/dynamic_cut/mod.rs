@@ -1098,7 +1098,7 @@ fn build_cut_model(
             .flatten()
             .next()
             .is_some_and(|mesh| mesh.base_key.contains("#twosided"));
-        let mesh = build_gpu_mesh_source(&tag, 0, &surface, two_sided, None, JiggleRemeshTuning::default(), None)?;
+        let mesh = build_gpu_mesh_source(&tag, 0, &surface, two_sided, None, JiggleRemeshTuning::default(), None, false)?;
         assets.push(cut_surface_asset(template, mesh));
         lod_surfaces.push(surface);
     }
@@ -1115,9 +1115,10 @@ fn build_cut_model(
         });
         cap.surface_index = index;
         // Two-sided: a cap must never vanish to back-face culling.
-        let mesh = build_gpu_mesh_source(&tag, 0, &cap, true, None, JiggleRemeshTuning::default(), None)?;
+        let mesh = build_gpu_mesh_source(&tag, 0, &cap, true, None, JiggleRemeshTuning::default(), None, false)?;
         assets.push(PlayerSurfaceAsset {
             surface_index: index,
+            scalp_hair: false,
             default_visible: true,
             surface_name: format!("dyncut_cap{cut_id}"),
             texture: cap_texture,
@@ -1171,6 +1172,7 @@ fn build_cut_model(
 fn cut_surface_asset(template: &PlayerSurfaceAsset, mesh: Arc<Ghoul2GpuMeshSource>) -> PlayerSurfaceAsset {
     let mut asset = template.clone();
     asset.default_visible = true;
+    asset.scalp_hair = false;
     asset.gpu_meshes = vec![Some(mesh)];
     asset
 }

@@ -181,6 +181,9 @@ unsafe extern "C" {
     pub fn jka_player_take_vehicle_events(player: *mut c_void, out: *mut VehicleEvent, max: i32) -> i32;
     pub fn jka_host_effect_name(handle: i32) -> *const c_char;
     pub fn jka_host_sound_name(handle: i32) -> *const c_char;
+    pub fn jka_host_shader_name(handle: i32) -> *const c_char;
+    pub fn jka_vehicle_hud_query(name: *const c_char, out: *mut VehicleHudInfo) -> i32;
+    pub fn jka_player_vehicle_timers(player: *const c_void, turbo: *mut i32, grav: *mut i32) -> i32;
     pub fn jka_vehicle_load_parms(read: Option<FileFn>, list: Option<ListFn>, context: *mut c_void) -> i32;
     pub fn jka_vehicle_bbox(
         name: *const c_char,
@@ -338,6 +341,7 @@ fn rust_bridge_layout_and_constants_match_original_headers() {
         size_of::<VehicleSetup>() as i32,
         jka_protocol::VEHICLE_ONLY_FIELDS.len() as i32,
         size_of::<VehicleEvent>() as i32,
+        size_of::<VehicleHudInfo>() as i32,
     ];
     for (i, expected) in values.into_iter().enumerate() {
         assert_eq!(

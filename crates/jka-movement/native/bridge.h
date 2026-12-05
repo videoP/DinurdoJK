@@ -154,6 +154,16 @@ typedef struct jka_vehicle_setup_s {
 /* One effect (kind 1, FX_PlayEffectID) or sound (kind 2, S_StartSound)
  * request made by BG during predicted Pmove. Handles name registrations:
  * jka_host_effect_name / jka_host_sound_name. */
+/* vehicleInfo_t fields the cgame vehicle HUD (CG_DrawVehicleHud) reads.
+ * Image fields are registered-shader handles: jka_host_shader_name. */
+typedef struct jka_vehicle_hud_info_s {
+    int32_t type, hide_rider, shields, armor, turbo_recharge;
+    float speed_max;
+    int32_t weapon_id[2], weapon_ammo_max[2], weapon_linkable[2];
+    int32_t dmg_frame, dmg_shield, dmg_background;
+    int32_t icon_front, icon_back, icon_left, icon_right;
+} jka_vehicle_hud_info;
+
 typedef struct jka_vehicle_event_s {
     int32_t kind, handle, entity, channel, has_origin;
     float origin[3], dir[3];

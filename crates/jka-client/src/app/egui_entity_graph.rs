@@ -955,7 +955,7 @@ fn plan_canvas(ui: &mut egui::Ui, graph: &EntityGraph, st: &mut EntityGraphUi, p
         let alpha = if dim { 60 } else { 255 };
         painter.circle_filled(at, radius, with_alpha(color, alpha));
         if hot {
-            painter.circle_stroke(at, radius + 3.0, Stroke::new(2.0_f32, Color32::WHITE));
+            painter.circle_stroke(at, radius + 3.0, Stroke::new(2.0_f32, crate::app::egui_theme::bright()));
         } else if neighbors[index] {
             painter.circle_stroke(at, radius + 3.0, Stroke::new(1.5_f32, with_alpha(color, 220)));
         }
@@ -1174,7 +1174,7 @@ fn flow_canvas(
         painter.rect_stroke(
             node,
             egui::CornerRadius::ZERO,
-            Stroke::new(if hot { 2.5_f32 } else { 1.2_f32 }, if hot { Color32::WHITE } else { color }),
+            Stroke::new(if hot { 2.5_f32 } else { 1.2_f32 }, if hot { crate::app::egui_theme::bright() } else { color }),
             egui::StrokeKind::Inside,
         );
         painter.rect_filled(
@@ -1199,7 +1199,7 @@ fn flow_canvas(
                 egui::Align2::CENTER_CENTER,
                 "USE",
                 egui::FontId::proportional(10.0 * scale),
-                Color32::WHITE,
+                crate::app::egui_theme::bright(),
             );
             if chip_hot {
                 use_hit = Some(entity_index);

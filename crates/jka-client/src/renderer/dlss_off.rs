@@ -14,6 +14,7 @@ pub(super) fn create_instance(desc: wgpu::InstanceDescriptor) -> wgpu::Instance 
 pub(super) fn try_request_device(
     _adapter: &wgpu::Adapter,
     _descriptor: &wgpu::DeviceDescriptor<'_>,
+    _base: &std::path::Path,
 ) -> Option<(wgpu::Device, wgpu::Queue)> {
     None
 }

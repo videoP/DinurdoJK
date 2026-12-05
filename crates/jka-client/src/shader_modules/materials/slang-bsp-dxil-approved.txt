@@ -1,0 +1,2 @@
+# recipe sha256
+# No approved DXIL in the supplied snapshot. See WP08 handoff.

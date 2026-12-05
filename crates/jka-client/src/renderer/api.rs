@@ -978,6 +978,10 @@ pub struct FrontendSceneToken {
 
 #[derive(Clone)]
 pub struct RenderSnapshot {
+    pub window_focused: bool,
+    pub window_hidden: bool,
+    /// Only a remote live map may complete loading without a presented frame.
+    pub background_world_ready_request: Option<u64>,
     pub frontend_scene: Option<FrontendSceneToken>,
     /// Presented JKA serverTime, absent outside a live/demo game session.
     pub weather_server_time_ms: Option<i32>,
@@ -1034,6 +1038,8 @@ pub struct RenderSnapshot {
     /// the existing latest-snapshot mailbox instead of the retained UI command
     /// queue, so high-rate HUD updates never clone console/menu state.
     pub hud: Option<ui::HudState>,
+    /// CG_DrawVehicleHud inputs: per-frame like `hud` (bars, flashes, timers).
+    pub vehicle_hud: Option<ui::VehicleHudState>,
     pub movement_hud: ui::MovementHudState,
     /// World-space TaystJK player labels. Visibility is app-thread sampled;
     /// projection is render-thread late-latched every frame.
@@ -1452,7 +1458,6 @@ pub enum RenderCommand {
     SetInlineTransformMode(ui::InlineTransformMode),
     /// r_fragmentShaderMode: 0 general world fragment program, 1 per-material specialized.
     SetFragmentShaderMode(u8),
-    SetShaderInputMode(u8),
     SetWorldSortMode(u8),
     SetPostSpecialize(bool),
     /// r_colorClearMode: 0 always clear, 1 skip under authored sky, 2 force no main-world color clear.
@@ -2010,6 +2015,8 @@ pub(in crate::renderer) enum RenderError {
     Outdated,
     Timeout,
     Occluded,
+    /// Normal frame preparation completed, deliberately without encoding/presenting a frame.
+    PreparationOnly,
     Validation,
     /// The WGPU device itself is gone (driver reset/TDR, removed adapter).
     /// Unlike `Lost`, which is a surface that only needs reconfiguring, nothing

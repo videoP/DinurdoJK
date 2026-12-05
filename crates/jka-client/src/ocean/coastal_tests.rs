@@ -617,7 +617,7 @@ fn sample_render_field(
     pool: f32,
 ) -> Vec<f32> {
     // Compile the production sampler, including hash/world/JKA conversion.
-    let bsp = include_str!("../bsp.wgsl");
+    let bsp = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl"));
     let compute = include_str!("../coastal_compute.wgsl");
     let uniform = &compute[compute.find("struct OceanRenderSettings").unwrap()
         ..compute.find("struct Params").unwrap()];
