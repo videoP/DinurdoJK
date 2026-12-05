@@ -281,6 +281,73 @@ pub(crate) fn record_spirv_save(saved: bool, elapsed: Duration) {
 /// One world pipeline in the dedicated runtime worker's current pass.
 pub(crate) struct WorldPipelineStageGuard;
 
+/// Reserves progress slots in request order before work fans out to helpers.
+pub(crate) struct ParallelWorldPipelinePass {
+    burst: BurstWorldProgress,
+    id: u64,
+    first: usize,
+    total: usize,
+}
+
+impl ParallelWorldPipelinePass {
+    pub(crate) fn begin(total: usize) -> Option<Self> {
+        LOCAL_JOB.with(|local| {
+            let local = local.borrow();
+            let job = local.as_ref()?;
+            let mut burst = job.burst.lock().unwrap_or_else(|e| e.into_inner());
+            let segments = burst.jobs.get_mut(&job.id)?;
+            let first = segments.nested.len();
+            segments.nested.resize(first + total, HudSegment::default());
+            burst.total += total as u32;
+            Some(Self { burst: Arc::clone(&job.burst), id: job.id, first, total })
+        })
+    }
+
+    pub(crate) fn observe<T>(
+        &self, index: usize, label: &str, job: &impl Debug, reused: bool, build: impl FnOnce() -> T,
+    ) -> T {
+        struct RestoreJob(Option<JobProgress>);
+        impl Drop for RestoreJob {
+            fn drop(&mut self) { LOCAL_JOB.with(|local| { local.replace(self.0.take()); }); }
+        }
+
+        let index_in_job = self.first + index;
+        {
+            let mut burst = self.burst.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(segments) = burst.jobs.get_mut(&self.id) {
+                segments.nested[index_in_job].state = HudSegmentState::Active;
+            }
+        }
+        let _restore = RestoreJob(LOCAL_JOB.with(|local| local.replace(Some(JobProgress {
+            burst: Arc::clone(&self.burst), pending: 1, id: self.id, current: Some(index_in_job),
+        }))));
+        let stage = WorldPipelineStageGuard::start((index + 1) as u32, self.total as u32);
+        let value = wgpu::hal::djk_shader_progress::observe(record_shader_inputs, || stage.build(build));
+        stage.finish(label, job, reused);
+        value
+    }
+}
+
+impl Drop for ParallelWorldPipelinePass {
+    fn drop(&mut self) {
+        // The scoped workers have joined. Keep completed slots and discard
+        // only this pass's unfinished slots after cancellation or panic.
+        let mut burst = self.burst.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(job) = burst.jobs.get_mut(&self.id) {
+            let mut index = 0;
+            let before = job.nested.len();
+            job.nested.retain(|segment| {
+                let keep = index < self.first
+                    || !matches!(segment.state, HudSegmentState::Pending | HudSegmentState::Active);
+                index += 1;
+                keep
+            });
+            let removed = before - job.nested.len();
+            burst.total -= removed as u32;
+        }
+    }
+}
+
 impl WorldPipelineStageGuard {
     /// For helpers shared by the runtime workers and initial map loading.
     /// Only runtime jobs have a burst to contribute to.
@@ -308,6 +375,10 @@ impl WorldPipelineStageGuard {
                 }
             }
         });
+        Self::start(pipeline, total)
+    }
+
+    fn start(pipeline: u32, total: u32) -> Self {
         LOCAL_STAGE.with(|local| {
             debug_assert!(local.borrow().is_none());
             *local.borrow_mut() = Some(Active {

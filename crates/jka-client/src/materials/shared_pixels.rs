@@ -3,7 +3,7 @@
 use std::{collections::HashMap, hash::{Hash, Hasher}, ops::{Deref, DerefMut}, sync::{Arc, Mutex, OnceLock, Weak}};
 
 pub trait Pixel: Clone + Eq + Hash + std::fmt::Debug + Send + Sync + 'static {
-    fn intern(pixels: Arc<Vec<Self>>) -> Arc<Vec<Self>>;
+    fn intern(pixels: Arc<Vec<Self>>) -> (Arc<Vec<Self>>, u64);
 }
 
 #[derive(Default)]
@@ -12,7 +12,8 @@ struct Pool<T> {
     misses: usize,
 }
 
-fn intern<T: Pixel>(pixels: Arc<Vec<T>>, pool: &Mutex<Pool<T>>) -> Arc<Vec<T>> {
+/// Returns the canonical allocation and the 64-bit content hash that keys it.
+fn intern<T: Pixel>(pixels: Arc<Vec<T>>, pool: &Mutex<Pool<T>>) -> (Arc<Vec<T>>, u64) {
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     pixels.hash(&mut hash);
     let key = hash.finish();
@@ -20,7 +21,7 @@ fn intern<T: Pixel>(pixels: Arc<Vec<T>>, pool: &Mutex<Pool<T>>) -> Arc<Vec<T>> {
     if let Some(bucket) = pool.entries.get(&key) {
         for previous in bucket.iter().filter_map(Weak::upgrade) {
             // Hashes select a bucket; exact content decides equivalence.
-            if *previous == *pixels { return previous; }
+            if *previous == *pixels { return (previous, key); }
         }
     }
     pool.misses += 1;
@@ -32,13 +33,13 @@ fn intern<T: Pixel>(pixels: Arc<Vec<T>>, pool: &Mutex<Pool<T>>) -> Arc<Vec<T>> {
         pool.misses = 0;
     }
     pool.entries.entry(key).or_default().push(Arc::downgrade(&pixels));
-    pixels
+    (pixels, key)
 }
 
 macro_rules! pixel {
     ($ty:ty) => {
         impl Pixel for $ty {
-            fn intern(pixels: Arc<Vec<Self>>) -> Arc<Vec<Self>> {
+            fn intern(pixels: Arc<Vec<Self>>) -> (Arc<Vec<Self>>, u64) {
                 static POOL: OnceLock<Mutex<Pool<$ty>>> = OnceLock::new();
                 intern(pixels, POOL.get_or_init(|| Mutex::new(Pool::default())))
             }
@@ -48,13 +49,25 @@ macro_rules! pixel {
 pixel!(u8);
 pixel!(u16);
 
+/// The second field is the content hash while the pixels are unmodified
+/// since interning; a mutable borrow clears it.
 #[derive(Clone, Debug)]
-pub struct SharedPixels<T: Pixel>(Arc<Vec<T>>, bool);
+pub struct SharedPixels<T: Pixel>(Arc<Vec<T>>, Option<u64>);
 
 impl<T: Pixel> SharedPixels<T> {
     pub(crate) fn interned(&self) -> Self {
-        if self.1 { self.clone() } else { Self(T::intern(Arc::clone(&self.0)), true) }
+        if self.1.is_some() {
+            self.clone()
+        } else {
+            let (pixels, hash) = T::intern(Arc::clone(&self.0));
+            Self(pixels, Some(hash))
+        }
     }
+    /// Content key of interned pixels: equal content gives an equal key, so
+    /// caches can recognise a later decode of the same image without keeping
+    /// this allocation alive. A 64-bit hash plus the length; a collision
+    /// between two different images is about 2^-64 per pair.
+    pub(crate) fn content_key(&self) -> Option<(u64, usize)> { self.1.map(|hash| (hash, self.0.len())) }
     pub(crate) fn identity(&self) -> usize { Arc::as_ptr(&self.0) as usize }
     pub(crate) fn ptr_eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
     pub fn into_vec(self) -> Vec<T> { Arc::try_unwrap(self.0).unwrap_or_else(|p| p.as_ref().clone()) }
@@ -63,12 +76,13 @@ impl<T: Pixel> SharedPixels<T> {
 impl<T: Pixel> From<Vec<T>> for SharedPixels<T> {
     fn from(mut pixels: Vec<T>) -> Self {
         if pixels.capacity() > pixels.len().saturating_add(pixels.len() / 8) { pixels.shrink_to_fit(); }
-        Self(T::intern(Arc::new(pixels)), true)
+        let (pixels, hash) = T::intern(Arc::new(pixels));
+        Self(pixels, Some(hash))
     }
 }
 impl<T: Pixel> Default for SharedPixels<T> { fn default() -> Self { Vec::new().into() } }
 impl<T: Pixel> Deref for SharedPixels<T> { type Target = Vec<T>; fn deref(&self) -> &Vec<T> { &self.0 } }
-impl<T: Pixel> DerefMut for SharedPixels<T> { fn deref_mut(&mut self) -> &mut Vec<T> { self.1 = false; Arc::make_mut(&mut self.0) } }
+impl<T: Pixel> DerefMut for SharedPixels<T> { fn deref_mut(&mut self) -> &mut Vec<T> { self.1 = None; Arc::make_mut(&mut self.0) } }
 impl<T: Pixel> PartialEq for SharedPixels<T> { fn eq(&self, other: &Self) -> bool { self.0 == other.0 } }
 impl<T: Pixel> Eq for SharedPixels<T> {}
 impl<T: Pixel> AsRef<[T]> for SharedPixels<T> { fn as_ref(&self) -> &[T] { &self.0 } }

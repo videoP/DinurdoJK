@@ -44,6 +44,7 @@ pub(crate) use shader_remap::{
     canonical_shader_name, prepare_remap_plan, ShaderRemapState,
 };
 use cache::{map_content_hash, static_bsp_ao_cache_info, StageFingerprint};
+pub(crate) use cache::sun_caster_texture_mask;
 pub use cache::{PrepStageKeys, StaticBspAoCacheInfo};
 use collision::bsp_physics_collision_mesh;
 pub use collision::{prepare_collision_render_mesh, prepare_physics_collision, river_collision_triangles};

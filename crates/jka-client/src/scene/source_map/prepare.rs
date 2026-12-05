@@ -287,6 +287,7 @@ pub(in crate::scene) fn prepare_map_document_with_assets_options(
     static_entity_indices.extend(grouped_world_indices.iter().copied());
     let (library, library_debug) = materials::shared_shader_library(assets, &mut warnings, jobs, options.pbr_materials)?;
     let mut textures = Textures::new();
+    textures.set_pbr_companions(options.pbr_materials);
     let mut material_lookup = BTreeMap::<String, usize>::new();
     let mut map_materials = Vec::<MapMaterial>::new();
     let mut groups = BTreeMap::<MapGroupKey, MapGeometry>::new();

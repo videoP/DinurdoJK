@@ -29,6 +29,24 @@ use crate::renderer::{
 use bytemuck::Zeroable;
 use wgpu::util::DeviceExt;
 
+/// The sun bakes (lightmap_sun traces, original_sun masks, sun_bake hash)
+/// sample texels only for alpha-tested and translucent casters and for
+/// alphaShadow/lightFilter shadow images. Every other entry keeps its label,
+/// size and flags (glass classification and cache keys read those) but no
+/// pixels, so the bakes do not keep the map's whole image set resident.
+fn sun_caster_textures(textures: &Arc<Vec<TextureData>>, batches: &[DrawBatch]) -> Arc<Vec<TextureData>> {
+    let needed = scene::sun_caster_texture_mask(textures.len(), batches);
+    if needed.iter().all(|&keep| keep) {
+        return Arc::clone(textures);
+    }
+    let empty = crate::materials::SharedPixels::<u8>::default();
+    Arc::new(textures.iter().zip(&needed).map(|(image, &keep)| if keep {
+        image.clone()
+    } else {
+        TextureData { rgba: empty.clone(), rgba16f: None, ..image.clone() }
+    }).collect())
+}
+
 /// r_colorClearMode 1 may skip the world colour clear only if every sky shader on
 /// the map draws an outer box, or the map has no sky at all (enclosed): then any
 /// pixel the world misses is a void, which vanilla never clears either (hall of
@@ -2834,6 +2852,9 @@ pub(in crate::renderer) fn build_world(
         out
     });
     segments.lap("static AO source");
+    // Both sun bakes live for the whole map; give them only the texels they
+    // read so they do not pin every decoded image after upload.
+    let texture_data = sun_caster_textures(&texture_data, &sun_bake_batches);
     let static_sun = crate::renderer::lighting::lightmap_sun::StaticSun::new(
         sun_bake_source.as_ref().filter(|_| !source_map).map(|source|
             crate::renderer::lighting::lightmap_sun::Geometry::new(

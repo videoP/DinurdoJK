@@ -446,6 +446,11 @@ impl AllocationSizes {
         const MB: u64 = 1024 * 1024;
 
         match memory_hints {
+            // DinurdoJK note (measured 2026-12-05, RTX, ctf4): host blocks are
+            // system RAM the driver zero-fills and keeps resident; gpu-allocator
+            // keeps the last empty block of each memory type. Host 8..32 MiB
+            // saved ~100 MiB resident but delayed the menu by ~0.5 s (32..32 by
+            // ~0.4 s): staging uploads then create and free many more blocks.
             wgt::MemoryHints::Performance => Self {
                 min_device_memblock_size: 128 * MB,
                 max_device_memblock_size: 256 * MB,

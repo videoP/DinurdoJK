@@ -499,9 +499,15 @@ jobs:
           $deps = 'target/release/DinurdoJK/dependencies'
           $dll = Join-Path $deps 'vaudionative.dll'
           New-Item -ItemType Directory -Force $deps | Out-Null
-          $env:VERCIDIUM_DLL_PASSPHRASE | & $gpg --batch --quiet --yes --pinentry-mode loopback --passphrase-fd 0 `
-            --decrypt --output $dll 'vendor/vercidium/vaudionative.dll.gpg'
-          if ($LASTEXITCODE -ne 0) { throw 'Vercidium DLL decryption failed.' }
+          # Piping to --passphrase-fd adds a CRLF that gpg keeps as part of the
+          # passphrase. Write the trimmed secret with no newline instead.
+          $passFile = Join-Path $env:RUNNER_TEMP 'vercidium-pass.txt'
+          [IO.File]::WriteAllText($passFile, $env:VERCIDIUM_DLL_PASSPHRASE.Trim())
+          try {
+            & $gpg --batch --quiet --yes --pinentry-mode loopback --passphrase-file $passFile `
+              --decrypt --output $dll 'vendor/vercidium/vaudionative.dll.gpg'
+            if ($LASTEXITCODE -ne 0) { throw 'Vercidium DLL decryption failed.' }
+          } finally { Remove-Item -LiteralPath $passFile -Force -ErrorAction SilentlyContinue }
           $expected = (Get-Content -LiteralPath 'vendor/vercidium/vaudionative.dll.sha256' -Raw).Trim()
           $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $dll).Hash.ToLowerInvariant()
           if ($actual -cne $expected) { throw "Vercidium DLL checksum mismatch: $actual" }

@@ -1140,18 +1140,24 @@ impl ApplicationHandler<UserEvent> for App {
 
                 prepared_laps.lap("loading rows + baselines + remap state");
                 let cache_started = Instant::now();
+                // Material pixels live on the GPU after upload and are
+                // reloadable from their pk3 (verified by content hash), so the
+                // cache keeps only the ones CPU work still reads.
+                let mut cached = map.as_ref().clone();
+                let released = cached.release_reloadable_pixels();
                     self.prepared_map_cache = Some(PreparedMapCache {
                         label: name.clone(),
                         prepare_options: self.latest_prepare_options,
                         // Keep the authored/unremapped world as the restart source.
                         // Runtime R_RemapShader changes are presentation state, not
                         // a destructive rewrite of this cache.
-                        map: Arc::new(map.as_ref().clone()),
+                        map: Arc::new(cached),
                     });
                 rverbose!(
                     2,
-                    "Map restart cache: retained prepared CPU map in {:.1} ms",
-                    cache_started.elapsed().as_secs_f64() * 1000.0
+                    "Map restart cache: retained prepared CPU map in {:.1} ms ({:.1} MiB of reloadable texture pixels released)",
+                    cache_started.elapsed().as_secs_f64() * 1000.0,
+                    released as f64 / (1024.0 * 1024.0)
                 );
                 prepared_laps.lap("restart cache clone");
 

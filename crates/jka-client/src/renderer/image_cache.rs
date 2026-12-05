@@ -1,6 +1,11 @@
 //! Device-local immutable uploads, shared by asset content rather than map.
 //! Both the device registry and image entries are weak: no unused GPU asset
 //! survives solely because it has appeared in this cache.
+//!
+//! Interned pixels are keyed by their content hash, so a cached GPU image does
+//! not keep its CPU pixels alive and a later decode of the same image still
+//! finds it. Only pixels modified since interning (no content hash) fall back
+//! to an address key, and those are pinned so the address cannot be reused.
 use super::textures::{GpuImage, GpuImageInner};
 use crate::materials::SharedPixels;
 use std::{collections::HashMap, sync::{Arc, Mutex, OnceLock, Weak}};
@@ -11,8 +16,17 @@ pub(in crate::renderer) enum Pixels {
     U16(SharedPixels<u16>),
 }
 impl Pixels {
-    fn identity(&self) -> (u8, usize, usize) {
-        match self { Self::U8(p, offset) => (0, p.identity(), *offset), Self::U16(p) => (1, p.identity(), 0) }
+    /// (kind, content hash or address, length, offset, keyed by content)
+    fn identity(&self) -> (u8, u64, usize, usize, bool) {
+        let (kind, offset) = match self { Self::U8(_, offset) => (0, *offset), Self::U16(_) => (1, 0) };
+        let (content, address, len) = match self {
+            Self::U8(p, _) => (p.content_key(), p.identity(), p.len()),
+            Self::U16(p) => (p.content_key(), p.identity(), p.len()),
+        };
+        match content {
+            Some((hash, len)) => (kind, hash, len, offset, true),
+            None => (kind, address as u64, len, offset, false),
+        }
     }
 }
 
@@ -25,7 +39,7 @@ pub(in crate::renderer) struct ImageSpec {
     pub usage: wgpu::TextureUsages,
 }
 #[derive(PartialEq, Eq, Hash)]
-struct Key { spec: ImageSpec, pixels: (u8, usize, usize) }
+struct Key { spec: ImageSpec, pixels: (u8, u64, usize, usize, bool) }
 #[derive(Default)]
 struct Entries { images: HashMap<Key, Weak<GpuImageInner>>, misses: usize }
 pub(in crate::renderer) struct DeviceImages { device: wgpu::Device, entries: Mutex<Entries> }
@@ -53,11 +67,12 @@ pub(in crate::renderer) fn get_or_upload(
         entries.misses = 0;
     }
     let uploaded = upload();
-    // Keep the canonical source allocation/identity valid while its GPU
-    // image is live. This is shared storage, not another decoded copy.
+    // An address key is only valid while that allocation lives, so pin it
+    // for as long as the GPU image does. Content keys need no pixels.
+    let pinned = (!key.pixels.4).then_some(pixels);
     let image = Arc::new(GpuImageInner::new(
         uploaded._texture.clone(), uploaded.view.clone(),
-        Some(pixels), Some(Arc::clone(&cache)), uploaded.encoded_format,
+        pinned, Some(Arc::clone(&cache)), uploaded.encoded_format,
     ));
     entries.images.insert(key, Arc::downgrade(&image));
     GpuImage(image)

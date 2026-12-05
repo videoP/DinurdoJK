@@ -233,6 +233,10 @@ struct FlameGpu {
     clamp: wgpu::Sampler,
     wrap: wgpu::Sampler,
     fields: Vec<FlameDraw>,
+    /// Compiled simulation kernels shared by every field of this preset. A new
+    /// field (each lava fire pop) then only allocates its own grids, instead of
+    /// compiling about ten shader modules on the render thread.
+    field_kernels: jka_ninja::FlameKernels,
     desc: jka_ninja::FlameDesc,
     /// Additive sprite pipeline for the GPU particle pools, built on first use.
     ember_pipeline: Option<wgpu::RenderPipeline>,
@@ -575,6 +579,15 @@ impl NinjaFireState {
             }
         }
         crate::ninja_fire_debug::publish_ready_smoke(ready);
+    }
+
+    /// Call on frames that do not encode fire. Nothing is simulating, so keep
+    /// the step clock current: otherwise the next lava pop (seconds after the
+    /// last) sees a >1 s gap, `delta` treats it as a seek and drops every
+    /// preset's GPU state, and that pop rebuilds images, pipelines and
+    /// kernels on the render thread (a visible hitch).
+    pub(in crate::renderer) fn track_idle_clock(&mut self) {
+        self.previous_ms = self.clock_ms;
     }
 
     pub(in crate::renderer) fn wants_frame(&self) -> bool {
@@ -947,6 +960,7 @@ impl Renderer {
                                 emitter.id,
                                 preset,
                                 &gpu.simulation,
+                                &gpu.field_kernels,
                             )?);
                             gpu.fields.last_mut().expect("added field")
                         }
@@ -1506,6 +1520,7 @@ impl FlameGpu {
             wgpu::BlendState::ALPHA_BLENDING,
         );
         resolve_scopes(memory, validation)?;
+        let field_kernels = jka_ninja::FlameKernels::new(device)?;
         Ok(Self {
             target,
             pipeline,
@@ -1516,6 +1531,7 @@ impl FlameGpu {
             clamp,
             wrap,
             fields: Vec::new(),
+            field_kernels,
             desc,
             ember_pipeline: None,
             shader,
@@ -1614,6 +1630,7 @@ impl FlameDraw {
         id: u64,
         preset: FlamePreset,
         simulation: &[Option<GpuImage>; FLAME_SIM_IMAGES],
+        kernels: &jka_ninja::FlameKernels,
     ) -> Result<Self, String> {
         let field = jka_ninja::FlameField::new(
             device,
@@ -1621,6 +1638,7 @@ impl FlameDraw {
             simulation
                 .each_ref()
                 .map(|image| image.as_ref().map(|image| &image.view)),
+            kernels,
         )?;
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);

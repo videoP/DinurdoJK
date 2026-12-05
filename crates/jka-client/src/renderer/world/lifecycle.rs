@@ -105,6 +105,20 @@ impl Renderer {
 
     fn load_map_internal(&mut self, mut map: PreparedMap, reuse: Option<usize>, resident: Option<StudioCachedWorld>, shared: Option<&crate::renderer::WorldGpu>) -> WorldUploadTimings {
         let load_map_started = Instant::now();
+        // Every upload path funnels here. The app restores released restart-
+        // cache pixels with its exact VFS first; this covers the rest (remap
+        // full fallback, photo capture, inline-instance growth).
+        if map.has_released_pixels() {
+            let started = Instant::now();
+            match map.restore_released_pixels(&self.base, self.detail_texture_game.as_deref()) {
+                Ok(count) => rverbose!(1, "[RESTART CACHE] reloaded {count} released image(s) in {:.1} ms",
+                    started.elapsed().as_secs_f64() * 1000.0),
+                Err(error) => {
+                    log::warn!("[RESTART CACHE] could not reload released images ({error}); using placeholders");
+                    map.placeholder_released_pixels();
+                }
+            }
+        }
         let river_plans = std::sync::Arc::clone(&map.river_plans);
         let river_mode = if map.sub_bsp_boundary.is_some() { 0 } else { map.river_promotion_mode };
         // A setting change can enqueue a costly PBR variant immediately before

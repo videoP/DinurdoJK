@@ -513,7 +513,7 @@ fn load_shitter_image(
     ) {
         return Ok((data, qpath.to_owned()));
     }
-    let (shaders, _) = crate::materials::shader_library(assets, &mut Vec::new(), false)?;
+    let (shaders, _) = crate::materials::shared_shader_library(assets, &mut Vec::new(), None, false)?;
     let shader = jka_assets::shader::find_shader(&shaders, qpath)
         .ok_or_else(|| format!("{qpath} has no raw image and no shader definition"))?;
     for stage in &shader.stages {

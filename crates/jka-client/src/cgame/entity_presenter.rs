@@ -1214,8 +1214,8 @@ impl EntityPresenter {
             .map_err(|error| format!("ENTITY ASSET REFRESH ERROR: {error}"))?;
         let mut shader_warnings = Vec::new();
         let (shaders, diagnostics) =
-            materials::shader_library(&mut self.assets, &mut shader_warnings, self.pbr)?;
-        self.shaders = jka_assets::downloaded::merge_shaders(&self.assets, &Arc::new(shaders));
+            materials::shared_shader_library(&mut self.assets, &mut shader_warnings, None, self.pbr)?;
+        self.shaders = jka_assets::downloaded::merge_shaders(&self.assets, &shaders);
         for warning in shader_warnings {
             rverbose!(1, "ENTITY MATERIAL REFRESH WARNING: {warning}");
         }

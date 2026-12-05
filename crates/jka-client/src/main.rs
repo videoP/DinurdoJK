@@ -33,6 +33,7 @@ mod audiobench_cli;
 mod audiobench_gameplay;
 mod audiobench_replay;
 mod asset_jobs;
+mod heap_profile;
 use jka_audio::{audio, eal, steam_audio};
 mod emotes;
 use jka_render_core::camera;
@@ -349,6 +350,7 @@ fn is_demo_path(path: &std::path::Path) -> bool {
 }
 
 fn main() -> std::process::ExitCode {
+    heap_profile::init();
     // Crates split out of the client print through the client logger, exactly
     // as their println!/eprintln! did in-crate; install before anything runs.
     fn write_split_crate_line(error: bool, args: std::fmt::Arguments<'_>) {
