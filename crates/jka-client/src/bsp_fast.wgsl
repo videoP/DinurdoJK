@@ -31,6 +31,7 @@ const CLASSIC_VERTEX_LIGHT: u32 = 2u;
 const CLASSIC_LIGHTMAP_ONLY: u32 = 4u;
 
 // @djk-include geometry/world_vertex.wgsl#VertexIn
+// @djk-include geometry/world_vertex.wgsl#world_specular_alpha
 struct VertexOut {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) @interpolate(perspective, centroid) uv: vec2<f32>,
@@ -143,6 +144,9 @@ fn fast_world_vertex(input: VertexIn, instance_index: u32) -> VertexOut {
     output.color = input.color;
     if ((material.header.w & MATERIAL_FLAG_BAKED_ADDITIVE) != 0u) {
         output.color = baked_additive_vertex_gain(input.color, input.lightmap_uv.x);
+    }
+    if ((material.header.w & MATERIAL_FLAG_WORLD_SPECULAR_ALPHA) != 0u) {
+        output.color.a = world_specular_alpha(world_position, input.normal, camera.camera_pos_time.xyz);
     }
     // Keep the known-fast fragment path free of the camera bind group.
     // When cached BSP AO is disabled, feed neutral AO (1.0) through the

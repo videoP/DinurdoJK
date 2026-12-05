@@ -1127,6 +1127,7 @@ impl App {
         if video.additive_stage_fusion {
             scene::fuse_additive_stage_fusion_in_place(&mut map);
         }
+        scene::apply_bsp_diffuse_lighting_in_place(&mut map, video.bsp_diffuse_lighting);
         if let Some(shared) = shared_images { map.share_immutable_images_from(&shared); }
         else { map.intern_images(); }
         source.prepared = Some(super::PreparedMapCache {

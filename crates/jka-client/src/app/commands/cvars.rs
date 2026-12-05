@@ -141,13 +141,89 @@ impl App {
         Ok(())
     }
 
+    /// TaystJK `Cvar_Set_f`: after the value, `seta`/`setu` add their flag to
+    /// the cvar. `sets` has no consumer for built-ins (no custom serverinfo).
+    pub(in crate::app) fn add_set_verb_flag(&mut self, name: &str, verb: &str) {
+        use crate::console::cvars::CvarFlags;
+        let Some(def) = super::registry::cvar_registry().find(name) else { return };
+        let name = def.entry.name;
+        if verb.eq_ignore_ascii_case("seta") {
+            if super::registry::seta_adds_archive(def) {
+                if !self.seta_cvars.contains_key(name) {
+                    let value = (def.get)(self).to_string();
+                    self.seta_cvars.insert(name.to_owned(), value);
+                }
+                self.mark_config_dirty();
+            } else if super::registry::SECRET_CVARS.iter().any(|secret| secret.eq_ignore_ascii_case(name)) {
+                self.push_console_line(format!("^3{name} is never saved to the config."));
+            }
+        } else if verb.eq_ignore_ascii_case("setu") && !def.flags.contains(CvarFlags::USERINFO) {
+            self.network.setu_cvars.entry(name.to_owned()).or_default();
+            self.refresh_setu_cvars();
+            self.request_userinfo_send();
+        }
+    }
+
+    /// Copy current values into the built-ins `setu` added to userinfo.
+    pub(in crate::app) fn refresh_setu_cvars(&mut self) {
+        if self.network.setu_cvars.is_empty() {
+            return;
+        }
+        let values: Vec<_> = self.network.setu_cvars.keys()
+            .filter_map(|name| Some((name.clone(), self.console_cvar_value(name)?)))
+            .collect();
+        self.network.setu_cvars.extend(values);
+    }
+
+    /// The `seta`-added built-ins as the config should write them: a pending
+    /// latch wins, as in `Cvar_WriteVariables`.
+    pub(in crate::app) fn seta_cvar_snapshot(&self) -> std::collections::BTreeMap<String, String> {
+        self.seta_cvars.iter().map(|(name, saved)| {
+            let value = self.latched_console_cvars.get(&name.to_ascii_lowercase()).cloned()
+                .or_else(|| self.console_cvar_value(name))
+                .unwrap_or_else(|| saved.clone());
+            (name.clone(), value)
+        }).collect()
+    }
+
+    /// Startup: apply the saved `seta` built-ins that have no config loader.
+    pub(in crate::app) fn restore_seta_cvars(&mut self) {
+        let dirty = self.config_dirty;
+        let saved: Vec<_> = self.seta_cvars.clone().into_iter().collect();
+        for (name, value) in saved {
+            if let Err(error) = self.set_console_cvar(&name, &value) {
+                self.push_console_error(format!("^1{error}"));
+            }
+        }
+        self.config_dirty = dirty;
+    }
+
+    /// TaystJK `Cvar_Print`: value, default, pending latch and description.
+    pub(in crate::app) fn describe_cvar(&self, name: &str) -> Option<String> {
+        if let Some(def) = super::registry::cvar_registry().find(name) {
+            return crate::console::find(def.entry.name).map(|entry| self.format_console_entry(entry));
+        }
+        self.network.user_cvar(name).map(|cvar| format!(
+            "^3{}^7 = \"{}\"  default: \"{}\"  (user-created)",
+            cvar.name, cvar.value, cvar.reset_value
+        ))
+    }
+
     pub(in crate::app) fn set_console_cvar(
         &mut self,
         name: &str,
         value: &str,
     ) -> Result<(), String> {
-        if super::registry::cvar_registry().find(name).is_some() {
-            return super::registry::cvar_registry().set(self, name, value);
+        if let Some(def) = super::registry::cvar_registry().find(name) {
+            super::registry::cvar_registry().set(self, name, value)?;
+            if self.seta_cvars.contains_key(def.entry.name) {
+                self.mark_config_dirty();
+            }
+            if self.network.setu_cvars.contains_key(def.entry.name) {
+                self.refresh_setu_cvars();
+                self.request_userinfo_send();
+            }
+            return Ok(());
         }
         if self.network.user_cvar(name).is_some() {
             return self.set_user_created_cvar(name, value, crate::net::UserCvarFlags::NONE);

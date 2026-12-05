@@ -1,6 +1,6 @@
 //! Native Vulkan input for ordinary BSP fragments.
 use super::{
-    CACHE_ROOT, cache_id, cache_write_lock, hex_id, module, persist_cache, read_words,
+    CACHE_ROOT, cache_write_lock, hex_id, module, persist_cache, read_words,
     validate_khronos,
 };
 use super::super::programs::{GeneratedInterface, braced_body};
@@ -276,8 +276,12 @@ pub(super) fn prepare(
         }
         _ => (Cow::Borrowed(source.text.as_str()), source.digest),
     };
+    // Key only the Slang compiler's own inputs. The descriptor remap below is
+    // a cheap word patch applied per load, so a BSP layout change elsewhere in
+    // the renderer must not invalidate the Slang output. Entries store the
+    // unmapped Slang output (v3); v2 entries stored remapped words.
     let mut identity = Sha256::new();
-    identity.update(b"dinurdojk/slang-encoded-vulkan-remap-dll-v2\0");
+    identity.update(b"dinurdojk/slang-encoded-vulkan-unmapped-v3\0");
     identity.update(VERSION.as_bytes());
     identity.update(route.profile().as_bytes());
     if route.is_rt() {
@@ -297,12 +301,17 @@ pub(super) fn prepare(
         identity.update(value.as_bytes());
         identity.update([0]);
     }
-    let digest = cache_id(&identity.finalize().into(), "", &[], 5, Some(map));
-    let path = CACHE_ROOT.get().map(|root| root.join(format!("{}.spv", hex_id(&digest))));
+    let digest: [u8; 32] = identity.finalize().into();
+    let id = hex_id(&digest);
+    let root = CACHE_ROOT.get();
+    let path = root.map(|root| root.join(format!("{id}.spv")));
     let (words, hit) = {
         let _lock = cache_write_lock(&digest);
         let existing = path.as_ref().and_then(|path| read_words(path, &digest))
-            .filter(|words| validate_fragment(words, route).is_ok());
+            .and_then(|mut words| {
+                remap_bindings(&mut words, map).ok()?;
+                validate_fragment(&words, route).is_ok().then_some(words)
+            });
         if let Some(words) = existing {
             (words, true)
         } else {
@@ -312,10 +321,12 @@ pub(super) fn prepare(
             }
             let mut words: Vec<u32> = binary.chunks_exact(4)
                 .map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect();
+            let unmapped: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
             remap_bindings(&mut words, map)?;
             validate_fragment(&words, route)?;
-            if let Some(path) = &path {
-                persist_cache(path, &digest, words.iter().flat_map(|word| word.to_le_bytes()).collect());
+            if let (Some(root), Some(path)) = (root, &path) {
+                persist_cache(path, &digest, unmapped);
+                report_miss(root, &id, &miss_record(route, entry, &source_digest, &defines));
             }
             (words, false)
         }
@@ -325,4 +336,63 @@ pub(super) fn prepare(
         eprintln!("[WORLD SLANG FRAGMENT] route={} entry={entry} shader_cache_hit={hit}", route.name());
     }
     Ok(module)
+}
+
+/// Readable cache-key inputs, written beside each new entry as `<id>.key`.
+/// The first two lines (route, entry) select comparable records.
+fn miss_record(
+    route: FragmentSource, entry: &str, source_digest: &[u8; 32], defines: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut lines = vec![
+        format!("route={}", route.name()),
+        format!("entry={entry}"),
+        format!("profile={}", route.profile()),
+        format!("slang={VERSION}"),
+        format!("flags={}", FLAGS.join(" ")),
+        format!("source={}", &hex_id(source_digest)[..16]),
+    ];
+    lines.extend(defines.iter().map(|(name, value)| format!("{name}={value}")));
+    lines
+}
+
+/// Log which key input differs from the nearest earlier entry for the same
+/// route and entry point, so a release that misses names its cause in
+/// latest.log. Runs only on a miss (a real Slang compile follows anyway).
+fn report_miss(root: &std::path::Path, id: &str, record: &[String]) {
+    fn fields<'a>(lines: impl Iterator<Item = &'a str>) -> BTreeMap<&'a str, &'a str> {
+        lines.filter_map(|line| line.split_once('=')).collect()
+    }
+    let current = fields(record.iter().map(String::as_str));
+    let mut nearest: Option<Vec<String>> = None;
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "key")
+            || path.file_stem().is_some_and(|stem| stem == id) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        if !text.lines().take(2).eq(record.iter().take(2).map(String::as_str)) {
+            continue;
+        }
+        let other = fields(text.lines());
+        let mut changed = Vec::new();
+        for name in current.keys().chain(other.keys()).collect::<std::collections::BTreeSet<_>>() {
+            let (old, new) = (other.get(name), current.get(name));
+            if old != new {
+                changed.push(format!("{name} {}->{}", old.unwrap_or(&"-"), new.unwrap_or(&"-")));
+            }
+        }
+        if nearest.as_ref().is_none_or(|best| changed.len() < best.len()) {
+            nearest = Some(changed);
+        }
+    }
+    let _ = std::fs::write(root.join(format!("{id}.key")), record.join("\n"));
+    let cause = match nearest {
+        None => "no earlier record for this route/entry".to_owned(),
+        Some(changed) if changed.is_empty() => "same inputs as an earlier entry (file missing or failed validation)".to_owned(),
+        Some(changed) => format!("changed vs nearest earlier entry: {}", changed.join("; ")),
+    };
+    eprintln!("[SLANG CACHE MISS] {} {}: {cause}", record[0], record[1]);
+    crate::logging::shader_event(crate::logging::ShaderEvent::CacheMiss,
+        &format!("Slang {} {}: {cause}", record[0], record[1]));
 }

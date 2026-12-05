@@ -19,6 +19,7 @@ struct Material {
 @group(1) @binding(4) var<uniform> material: Material;
 
 // @djk-include geometry/world_vertex.wgsl#VertexIn_2
+// @djk-include geometry/world_vertex.wgsl#world_specular_alpha
 
 struct MaskVertexOut {
     @builtin(position) position: vec4<f32>,
@@ -130,7 +131,9 @@ fn encode_sky_depth(z: f32) -> f32 {
     output.position = shadow.view_proj * vec4<f32>(input.position, 1.0);
     output.uv = generated_uv(input);
     output.alpha_multiplier = material.color.a;
-    if ((material.header.z & MATERIAL_FLAG_RGB_VERTEX) != 0u) {
+    if ((material.header.w & MATERIAL_FLAG_WORLD_SPECULAR_ALPHA) != 0u) {
+        output.alpha_multiplier *= world_specular_alpha(input.position, input.normal, shadow.camera_pos_time.xyz);
+    } else if ((material.header.z & MATERIAL_FLAG_RGB_VERTEX) != 0u) {
         output.alpha_multiplier *= input.color.a;
     }
     return output;

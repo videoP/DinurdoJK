@@ -833,7 +833,7 @@ pub(in crate::renderer) fn generated_source(
             generated.push_str("output.lightmap_uv = input.lightmap_uv;\n");
         }
         if needs_color {
-            generated.push_str("output.color = input.color;\n");
+            generated.push_str("output.color = input.color;\nif ((material_flags_w() & MATERIAL_FLAG_WORLD_SPECULAR_ALPHA) != 0u) { output.color.a = world_specular_alpha(input.position, input.normal, camera.camera_pos_time.xyz); }\n");
         }
         if needs_position {
             generated.push_str("output.world_position = input.position;\n");

@@ -38,6 +38,7 @@ struct PlanarReflectionSettings {
 @group(2) @binding(2) var<uniform> planar_reflection: PlanarReflectionSettings;
 
 // @djk-include geometry/world_vertex.wgsl#VertexIn_2
+// @djk-include geometry/world_vertex.wgsl#world_specular_alpha
 
 struct VertexOut {
     @builtin(position) clip_position: vec4<f32>,
@@ -164,7 +165,9 @@ fn vs_mask(input: VertexIn) -> MaskVertexOut {
     out.uv = generated_uv(input);
     out.world_position = input.position;
     out.alpha_multiplier = material.color.a;
-    if ((material.header.z & MATERIAL_FLAG_RGB_VERTEX) != 0u) {
+    if ((material.header.w & MATERIAL_FLAG_WORLD_SPECULAR_ALPHA) != 0u) {
+        out.alpha_multiplier *= world_specular_alpha(input.position, input.normal, camera.camera_pos_time.xyz);
+    } else if ((material.header.z & MATERIAL_FLAG_RGB_VERTEX) != 0u) {
         out.alpha_multiplier *= input.color.a;
     }
     return out;

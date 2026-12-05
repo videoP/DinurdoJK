@@ -194,6 +194,8 @@ pub struct ClientPresentationSettings {
     pub jk2_lean_fix: bool,
     /// Userinfo / network cvars (name, rate, snaps, cl_maxpackets, ...).
     pub network: crate::net::NetworkSettings,
+    /// Built-ins without an archive flag that `seta` added to the config.
+    pub seta_cvars: std::collections::BTreeMap<String, String>,
     /// jaPRO cgame options: `cg_stylePlayer`, the race timer, spectator aids.
     pub japro: crate::japro_cg::JaproCgame,
     /// TaystJK-compatible server-browser masters (`sv_master1`..`sv_master5`).
@@ -518,6 +520,7 @@ impl Default for ClientPresentationSettings {
             move_lean: 0.75,
             jk2_lean_fix: false,
             network: crate::net::NetworkSettings::default(),
+            seta_cvars: Default::default(),
             japro: crate::japro_cg::JaproCgame::default(),
             master_servers: crate::server_browser::DEFAULT_MASTER_CVARS.map(str::to_owned),
             server_filters: crate::server_browser::DEFAULT_SERVER_FILTERS.to_owned(),
@@ -551,6 +554,19 @@ pub fn load_client_presentation_settings(
         } else if crate::console::find(&assignment.name).is_none() {
             if let Some(flags) = assignment.user_flags {
                 let _ = settings.network.set_user_cvar(&assignment.name, &assignment.user_value, flags);
+            }
+        }
+        // Flags a `set*` verb adds to a built-in cvar.
+        if let Some(flags) = assignment.user_flags {
+            if let Some(def) = crate::app::cvar_registry().find(&assignment.name) {
+                let name = def.entry.name.to_owned();
+                if flags.contains(crate::net::UserCvarFlags::ARCHIVE) && crate::app::seta_adds_archive(def) {
+                    settings.seta_cvars.insert(name, assignment.user_value.clone());
+                } else if flags.contains(crate::net::UserCvarFlags::USERINFO)
+                    && !def.flags.contains(crate::console::cvars::CvarFlags::USERINFO)
+                {
+                    settings.network.setu_cvars.insert(name, assignment.user_value.clone());
+                }
             }
         }
     }
@@ -767,15 +783,17 @@ fn format_archived_config(
         .filter(|cvar| cvar.flags.contains(crate::net::UserCvarFlags::ARCHIVE)).collect();
     if !archived.is_empty() {
         let _ = writeln!(text, "\n// ===== User-defined cvars =====");
+        // Cvar_WriteVariables writes only `seta`: USERINFO and SERVERINFO
+        // come back from autoexec.cfg (or another `setu`/`sets`).
         for cvar in archived {
             let _ = writeln!(text, "seta {} \"{}\"", cvar.name, cvar.value);
-            // Unlike stock Cvar_WriteVariables, preserve all custom flags
-            // across launch, so `seta` + `setu` does not lose USERINFO.
-            if cvar.flags.contains(crate::net::UserCvarFlags::USERINFO) {
-                let _ = writeln!(text, "setu {} \"{}\"", cvar.name, cvar.value);
-            }
-            if cvar.flags.contains(crate::net::UserCvarFlags::SERVERINFO) {
-                let _ = writeln!(text, "sets {} \"{}\"", cvar.name, cvar.value);
+        }
+    }
+    if !presentation.seta_cvars.is_empty() {
+        let _ = writeln!(text, "\n// ===== User-archived cvars =====");
+        for (name, value) in &presentation.seta_cvars {
+            if !value.contains(['"', '\n', '\r']) {
+                let _ = writeln!(text, "seta {name} \"{value}\"");
             }
         }
     }
@@ -1219,7 +1237,7 @@ mod tests {
         let text = format_archived_config(VideoSettings::default(), &crate::keybinds::Bindings::default(),
             &presentation, &AudioSettings::default());
         assert!(text.contains("seta nwh \"1\""));
-        assert!(text.contains("setu nwh \"1\""));
+        assert!(!text.contains("setu nwh"));
         fs::write(&path, text).unwrap();
         let reloaded = load_client_presentation_settings(&path);
         assert_eq!(reloaded.network.user_cvar("nWh"), presentation.network.user_cvar("NWH"));

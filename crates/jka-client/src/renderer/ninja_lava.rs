@@ -67,7 +67,7 @@ pub(crate) fn crust_viscosity() -> f32 { load_unit(&CRUST_VISCOSITY) }
 pub(crate) fn set_crust_viscosity(value: f32) { store_unit(&CRUST_VISCOSITY, value) }
 
 /// Lava: three ember-linked bubbles plus one upwelling. Acid: seven bubbles plus one upwelling.
-const BUBBLE_VENTS: usize = 3;
+pub(in crate::renderer) const BUBBLE_VENTS: usize = 3;
 const LAVA_ACTIVITY_SLOTS: usize = BUBBLE_VENTS + 1;
 const ACTIVITY_SLOTS: usize = 8; // 7 acid bubbles + 1 upwell; lava uses first four
 /// Bubble lifetime at size 1; small bubbles are quicker, large ones slower.
@@ -570,6 +570,7 @@ impl Renderer {
         // The ember pools follow lava: off releases them too (and resets bubble vents).
         self.ninja_lava_embers = Default::default();
         self.ninja_fire.set_lava_bursts(&[], false);
+        self.ninja_fire.set_lava_resident(false);
         ACTIVE.store(false, Ordering::Relaxed);
     }
 
@@ -615,7 +616,10 @@ impl Renderer {
         if !wanted && !dynamic {
             let state = if acid { &mut self.ninja_slime } else { &mut self.ninja_lava };
             state.dynamic = false;
-            if !acid { self.ninja_fire.set_lava_bursts(&[], false); }
+            if !acid {
+                self.ninja_fire.set_lava_bursts(&[], false);
+                self.ninja_fire.set_lava_resident(false);
+            }
             active_slot(acid).store(false, Ordering::Relaxed);
             return false;
         }
@@ -630,7 +634,10 @@ impl Renderer {
                         eprintln!("[NINJA FLUID] {}: {} material unavailable ({error}); drawing the water hydraulic preview instead",
                             kind.command(), kind.label());
                     }
-                    if !acid { self.ninja_fire.set_lava_bursts(&[], false); }
+                    if !acid {
+                        self.ninja_fire.set_lava_bursts(&[], false);
+                        self.ninja_fire.set_lava_resident(false);
+                    }
                     return fail_fluid(state, "Promotion unavailable", &error);
                 }
             }
@@ -647,7 +654,10 @@ impl Renderer {
                 state.lights = Default::default();
                 if !acid { self.ninja_lava_embers.reset_vents(); }
             }
-            if !acid { self.ninja_fire.set_lava_bursts(&[], false); }
+            if !acid {
+                self.ninja_fire.set_lava_bursts(&[], false);
+                self.ninja_fire.set_lava_resident(false);
+            }
             active_slot(acid).store(false, Ordering::Relaxed);
             return false;
         }
@@ -664,6 +674,10 @@ impl Renderer {
             state.spurts = Default::default();
             state.lights = Default::default();
             if !acid { self.ninja_lava_embers.reset_vents(); }
+        }
+        // Map load (or promotion turned on): build the fire pop resources now.
+        if !acid && !self.ninja_fire.lava_resident() {
+            self.prewarm_lava_fire();
         }
         true
     }
@@ -743,6 +757,12 @@ impl Renderer {
         } else {
             [bytemuck::Zeroable::zeroed(); ACTIVITY_SLOTS]
         };
+        // The fire pops' local post, built for this frame format before a pop
+        // (the lava and flame formats follow the same post-path choice).
+        if !acid && authored {
+            self.prewarm_lava_fire_local_post(format);
+        }
+        let state = if acid { &mut self.ninja_slime } else { &mut self.ninja_lava };
         // Rupture fire pops: Ninja fire fields, encoded by `encode_ninja_fire` this frame.
         if !acid {
             let bursts = state.fire_bursts();

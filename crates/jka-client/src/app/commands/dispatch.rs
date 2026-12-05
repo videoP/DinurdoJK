@@ -33,8 +33,8 @@ impl App {
                     self.push_console_line(line);
                     return;
                 }
-            } else if let Some(cvar) = self.network.user_cvar(name) {
-                self.push_console_line(format!("^3{}^7 = \"{}\" (user-created)", cvar.name, cvar.value));
+            } else if let Some(line) = self.describe_cvar(name) {
+                self.push_console_line(line);
                 return;
             }
         }

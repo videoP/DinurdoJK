@@ -133,6 +133,8 @@ material_word! { HEADER_W, WGSL_W;
     MATERIAL_FLAG_LEGACY_CONSTANT_TINT = 0x08000000;
     /// Non-identity rgbGen times the raw-view texel, as vanilla GL_MODULATE (`DrawBatch::legacy_encoded_modulation`).
     MATERIAL_FLAG_ENCODED_MODULATION = 0x10000000;
+    /// Generate legacy BSP lightingSpecular in the vertex stage.
+    MATERIAL_FLAG_WORLD_SPECULAR_ALPHA = 0x20000000;
 }
 
 pub(crate) const MATERIAL_SURFACE_KIND_SHIFT: u32 = 8;

@@ -718,8 +718,8 @@ commands! {
             .map(|(verb, rest)| (verb, rest.trim())).unwrap_or((command, ""));
         let Some((name, value)) = rest.split_once(char::is_whitespace) else {
             if !rest.is_empty() {
-                if let Some(value) = self.console_cvar_value(rest) {
-                    self.push_console_line(format!("^3{rest}^7 = \"{value}\""));
+                if let Some(line) = self.describe_cvar(rest) {
+                    self.push_console_line(line);
                 } else {
                     self.push_console_error(format!("^1Cvar {rest} does not exist."));
                 }
@@ -734,9 +734,12 @@ commands! {
             .unwrap_or(value.trim());
         if crate::console::find(name).is_some() {
             match self.set_console_cvar_from_console(name, value) {
-                Ok(ConsoleCvarSetResult::Latched) => self.push_console_line(format!(
-                    "^7{name} will be changed upon restarting.")),
-                Ok(_) => {},
+                Ok(result) => {
+                    if matches!(result, ConsoleCvarSetResult::Latched) {
+                        self.push_console_line(format!("^7{name} will be changed upon restarting."));
+                    }
+                    self.add_set_verb_flag(name, verb);
+                }
                 Err(error) => self.push_console_error(format!("^1{error}")),
             }
         } else {

@@ -17,7 +17,7 @@ mod spectator_broadcast_bars;
 mod capture;
 mod chat;
 mod commands;
-pub(crate) use commands::registry::{cvar_definition, cvar_definitions, network_cvars, japro_cvars, command_registry, cvar_registry, video_cvar_registry, CommandScope, GameCommand};
+pub(crate) use commands::registry::{cvar_definition, cvar_definitions, network_cvars, japro_cvars, command_registry, cvar_registry, video_cvar_registry, seta_adds_archive, CommandScope, GameCommand};
 mod configuration;
 mod connection;
 mod console_completion;
@@ -689,6 +689,8 @@ pub struct App {
     stringed: Option<crate::cgame::stringed::StringEd>,
     /// `+command` lines from the command line, run after the first frame.
     startup_commands: Vec<String>,
+    /// autoexec.cfg commands that need a window; run before the startup commands.
+    startup_autoexec_deferred: Vec<String>,
     startup_frontend_deferred: bool,
     audio: config::AudioSettings,
     menu_emote_sound: Option<crate::cgame::sound_presenter::SoundPresenter>,
@@ -1049,6 +1051,8 @@ pub struct App {
     /// OpenJK-style CVAR_LATCH pending values. The live value remains unchanged
     /// until the owning subsystem is restarted.
     latched_console_cvars: BTreeMap<String, String>,
+    /// Built-ins without an archive flag that `seta` added to the config.
+    seta_cvars: BTreeMap<String, String>,
     /// Wrapped-row index, independent of logical lines / companion console.
     console_reflow: std::cell::RefCell<console_state::ConsoleReflow>,
     console_scroll: usize,

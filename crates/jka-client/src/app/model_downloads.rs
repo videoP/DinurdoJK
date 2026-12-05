@@ -686,7 +686,11 @@ impl App {
                 || !self.model_downloads.packs.is_empty()
                 || self.model_downloads.browsing
                 || self.scoreboard_cursor_active();
-            if wanted && self.model_downloads.last_refresh.is_none_or(|at| now.duration_since(at) >= MANIFEST_REFRESH) {
+            // Never in the middle of play: an overdue check waits for a menu.
+            let in_menu = self.front_end
+                || matches!(self.egui_display_overlay(), crate::app::OverlayMode::Game | crate::app::OverlayMode::Video)
+                || self.scoreboard_cursor_active();
+            if wanted && in_menu && self.model_downloads.last_refresh.is_none_or(|at| now.duration_since(at) >= MANIFEST_REFRESH) {
                 if let Some((jobs, _)) = self.model_downloads.worker.as_ref() {
                     let _ = jobs.send(Job::Refresh);
                     self.model_downloads.last_refresh = Some(now);
@@ -733,6 +737,7 @@ impl App {
         for error in errors {
             self.push_console_line(format!("^3Models:^7 {error}"));
         }
+        self.render_command(RenderCommand::ReloadEnemyIconShaders);
         self.render_command(RenderCommand::ReloadAvatars);
     }
 }

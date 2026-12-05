@@ -142,6 +142,7 @@ impl App {
             chat_translate: self.chat_translation.settings.clone(),
             chat_llm: self.chat_llm.settings.clone(),
             network: self.network.clone(),
+            seta_cvars: self.seta_cvar_snapshot(),
             japro: self.japro_cg,
             master_servers: self.server_browser_for(crate::server_browser::BrowserProtocol::Jka).master_servers.clone(),
             server_filters: self.server_browser_for(crate::server_browser::BrowserProtocol::Jka).filters_string(),

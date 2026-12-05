@@ -401,6 +401,37 @@ app_cvars! {
         ]
     }
 
+    APP_R_BSPDIFFUSELIGHTING {
+        runtime: CvarDef::new("r_bspDiffuseLighting", "2", "0..2", "Static BSP rgbGen lightingDiffuse: 0 old black RGB; 1 TaystJK world RGBA (identity alpha becomes zero); 2 use baked vertex RGB on vertex-lit BSP surfaces. Requires vid_restart; does not affect entity models.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::VidRestart,
+            |app: &App| CvarValue::String(app.video.bsp_diffuse_lighting.to_string()),
+            |app, value| App::cvar_set_bsp_diffuse_lighting(app, APP_R_BSPDIFFUSELIGHTING.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_bsp_diffuse_lighting, Some(|name, value| match value.trim() {
+            "0" | "1" | "2" => Ok(value.trim().to_owned()),
+            _ => Err(format!("{name}: expected 0, 1 or 2")),
+        })),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Ok(mode @ 0..=2) = value.trim().parse::<u8>() { settings.bsp_diffuse_lighting = mode; }
+            }),
+            apply_latched: Some(|settings, value| {
+                if let Ok(mode @ 0..=2) = value.parse::<u8>() { settings.bsp_diffuse_lighting = mode; }
+            }),
+            archive: Some((37392, |state| state.video.bsp_diffuse_lighting.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_bsp_diffuse_lighting(&mut self, name: &str, value: &str) -> Result<(), String> {
+                self.video.bsp_diffuse_lighting = match value.trim() {
+                    "0" => 0, "1" => 1, "2" => 2,
+                    _ => return Err(format!("{name}: expected 0, 1 or 2")),
+                };
+                self.mark_config_dirty();
+                self.publish_ui();
+                Ok(())
+            }
+        }]
+    }
+
     APP_R_GPUADAPTER {
         runtime: CvarDef::new(
             "r_gpuAdapter", "", "0..3", "Graphics processor for Unified: 0 automatic, 1 dedicated, 2 integrated/APU, 3 CPU/software. Requires vid_restart.",

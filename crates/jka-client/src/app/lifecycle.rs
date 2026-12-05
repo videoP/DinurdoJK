@@ -519,12 +519,15 @@ impl ApplicationHandler<UserEvent> for App {
                 } else {
                     let initial_source = self.initial_source.clone();
                     self.request_map(initial_source);
-                    self.console_map_barrier = !self.startup_commands.is_empty();
+                    self.console_map_barrier =
+                        !self.startup_commands.is_empty() || !self.startup_autoexec_deferred.is_empty();
                 }
                 // While the mandatory recovery UI is open, do not run launch
                 // commands that could start a map or connect with missing assets.
                 // Save & Restart replays unrelated launch arguments afterward.
                 if self.asset_mapping.is_none() {
+                    let deferred = std::mem::take(&mut self.startup_autoexec_deferred);
+                    self.append_console_commands(deferred);
                     for command in std::mem::take(&mut self.startup_commands) {
                         println!("STARTUP COMMAND: {command}");
                         self.push_console_command_echo(format!("^7] {command}"));
@@ -1206,6 +1209,7 @@ impl ApplicationHandler<UserEvent> for App {
                 } else {
                     "additive expansion REBUILD"
                 });
+                scene::apply_bsp_diffuse_lighting_in_place(map.as_mut(), self.video.bsp_diffuse_lighting);
                 if shader_remap_map_matches_session {
                     // This upload now represents the complete remap/reset state
                     // observed at MapPrepared. Later server commands can set the

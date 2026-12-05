@@ -499,6 +499,7 @@ impl App {
             fighter_pitch_controls: false,
             stringed: None,
             startup_commands: Vec::new(),
+            startup_autoexec_deferred: Vec::new(),
             startup_frontend_deferred: false,
             audio,
             menu_emote_sound: None,
@@ -755,6 +756,7 @@ impl App {
             console_map_barrier: false,
             perf_sample: None,
             latched_console_cvars: BTreeMap::new(),
+            seta_cvars: std::mem::take(&mut presentation.seta_cvars),
             console_reflow: std::cell::RefCell::new(Default::default()),
             console_scroll: 0,
             console_scroll_drag: None,
@@ -962,6 +964,10 @@ impl App {
         if fresh_install {
             app.apply_quality_preset(quality::QualityPreset::Low);
         }
+        // TaystJK Com_ExecuteCfg: the saved config, then autoexec.cfg, both
+        // before the renderer exists. +commands run later and so override them.
+        app.restore_seta_cvars();
+        app.run_startup_autoexec();
         // A direct launch can display the loading HUD before request_map runs.
         // Freeze its row set using the final active settings (including a
         // first-run quality preset), just as later map requests do.

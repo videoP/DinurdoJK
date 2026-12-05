@@ -662,6 +662,8 @@ pub struct VideoSettings {
     /// Reversible CPU-prepared composite of compatible consecutive additive world stages.
     /// Disable for exact authored multi-draw A/B comparisons (cold GPU world reupload).
     pub additive_stage_fusion: bool,
+    /// Static BSP lightingDiffuse: 0 previous black, 1 legacy RGBA, 2 baked vertex RGB.
+    pub bsp_diffuse_lighting: u8,
     /// Older r_worldFlares toggle. Effective flare mode falls back to Legacy when enabled.
     pub world_flares: bool,
     /// Screen-space saber clash flare overlay, separate from authored hit EFX.
@@ -1235,6 +1237,7 @@ impl Default for VideoSettings {
             flare_enhanced_locality: 0.70,
             stage_collapse_extra: false,
             additive_stage_fusion: true,
+            bsp_diffuse_lighting: 2,
             world_flares: false,
             saber_flares: true,
             saber_impact_fx: true,

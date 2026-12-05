@@ -63,6 +63,14 @@ pub(in crate::app) const MAX_CONSOLE_COMMAND_BUFFER_BYTES: usize = 128 * 1024;
 
 pub(in crate::app) const MAX_CONSOLE_COMMANDS_PER_FRAME: usize = 4096;
 
+const MAX_CFG_BYTES: usize = 4 * 1024 * 1024;
+const AUTOEXEC_CFG: &str = "autoexec.cfg";
+const AUTOEXEC_NEEDS_WINDOW: &[&str] = &[
+    "map", "devmap", "jk2_devmap", "menudevmap", "connect", "jk2_connect", "reconnect",
+    "demo", "jk2_demo", "vid_restart", "snd_restart", "fs_restart", "in_restart",
+    "screenshot", "screenshot_png", "screenshot_clean", "screenshot_360", "quit", "exit",
+];
+
 pub(in crate::app) fn split_console_script(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
@@ -307,6 +315,38 @@ impl App {
         }
     }
 
+    /// Run autoexec.cfg before the renderer exists, so latched cvars in it take
+    /// effect on this launch. Commands that need a window wait for the first
+    /// frame; `wait` holds back everything after it.
+    pub(in crate::app) fn run_startup_autoexec(&mut self) {
+        let present = jka_assets::pk3::AssetSearchPath::open_game(&self.base, self.game.as_deref())
+            .is_ok_and(|mut assets| matches!(assets.read(AUTOEXEC_CFG, MAX_CFG_BYTES), Ok(Some(_))));
+        if !present {
+            return;
+        }
+        self.exec_cfg_file(AUTOEXEC_CFG, false);
+        let mut deferred = Vec::new();
+        for _ in 0..MAX_CONSOLE_COMMANDS_PER_FRAME {
+            let Some(command) = self.console_command_buffer.pop_front() else { break };
+            let verb = command.split_whitespace().next().unwrap_or("")
+                .trim_start_matches(['/', '\\']);
+            if verb.eq_ignore_ascii_case("wait") {
+                deferred.push(command);
+                deferred.extend(self.console_command_buffer.drain(..));
+            } else if AUTOEXEC_NEEDS_WINDOW.iter().any(|name| name.eq_ignore_ascii_case(verb)) {
+                deferred.push(command);
+            } else {
+                self.execute_command_line(&command);
+            }
+        }
+        deferred.extend(self.console_command_buffer.drain(..));
+        self.startup_autoexec_deferred = deferred;
+        self.apply_latched_console_cvars(crate::app::ApplyLatchedScope::VidRestart);
+        // Not re-read by `resumed()` when it creates the window.
+        self.applied_hdr_output = self.video.hdr_output;
+        self.applied_texture_compression = self.video.texture_compression;
+    }
+
     pub(in crate::app) fn exec_cfg_file(&mut self, name: &str, quiet: bool) {
         let qpath = match normalize_cfg_qpath(name) {
             Ok(path) => path,
@@ -316,7 +356,6 @@ impl App {
             }
         };
         let qpath_string = qpath.to_string_lossy().replace('\\', "/");
-        const MAX_CFG_BYTES: usize = 4 * 1024 * 1024;
         let mut assets =
             match jka_assets::pk3::AssetSearchPath::open_game(&self.base, self.game.as_deref()) {
                 Ok(assets) => assets,

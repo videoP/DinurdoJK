@@ -48,7 +48,21 @@ static NAGA_PIPELINES: AtomicU64 = AtomicU64::new(0);
 
 // Log each distinct bounded Slang selection failure once even if earlier
 // unsupported world passes consumed the normal fallback log's sample budget.
-pub(in crate::renderer) fn log_slang_fallback(reason: &str) {
+/// Whether a Naga fallback followed a rejected attempt or a missing route.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::renderer) enum SlangFallback { Failed, Unported }
+
+impl SlangFallback {
+    fn event(self) -> crate::logging::ShaderEvent {
+        match self {
+            Self::Failed => crate::logging::ShaderEvent::Failed,
+            Self::Unported => crate::logging::ShaderEvent::Unported,
+        }
+    }
+}
+
+pub(in crate::renderer) fn log_slang_fallback(kind: SlangFallback, reason: &str) {
+    crate::logging::shader_event(kind.event(), &format!("Slang -> Naga: {reason}"));
     static REASONS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let mut reasons = REASONS.get_or_init(|| Mutex::new(HashSet::new()))
         .lock().unwrap_or_else(|p| p.into_inner());
@@ -64,6 +78,11 @@ pub(in crate::renderer) fn compiler_counts() -> (u64, u64) {
 // Called only after a successful PSO creation (or exact PSO reuse), not
 // after module creation. These are session request counts, not scene draws.
 pub(in crate::renderer) fn record_compiler(slang: bool, vs: &str, fs: &str, reason: &str) {
+    // Failures are recorded where they occur; this names each Naga pass.
+    if !slang && !matches!(reason, "pipeline fallback" | "exact pipeline reuse") {
+        crate::logging::shader_event(crate::logging::ShaderEvent::Unported,
+            &format!("Naga pipeline vs={vs} fs={fs}: {reason}"));
+    }
     let counter = if slang { &SLANG_PIPELINES } else { &NAGA_PIPELINES };
     let count = counter.fetch_add(1, Ordering::Relaxed) + 1;
     if count <= 4 || count.is_power_of_two() || crate::pipeline_jobs::pipeline_trace_enabled() {
@@ -755,30 +774,32 @@ pub(in crate::renderer) fn prepare(
         // Do not feed a non-RT source into the existing raster Naga cache on
         // failure. None selects the original RT WGSL module and overrides.
         if !use_slang { return None; }
-        let result = (|| -> Result<StageModules, String> {
+        let unported = |reason: String| (SlangFallback::Unported, reason);
+        let result = (|| -> Result<StageModules, (SlangFallback, String)> {
             if device.adapter_info().backend != wgpu::Backend::Vulkan {
-                return Err("RT Slang is Vulkan-only; DX12 RT stays on WGSL".into());
+                return Err(unported("RT Slang is Vulkan-only; DX12 RT stays on WGSL".into()));
             }
             if !device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS | wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
-                return Err("RT Slang requires Vulkan passthrough and EXPERIMENTAL_RAY_QUERY".into());
+                return Err(unported("RT Slang requires Vulkan passthrough and EXPERIMENTAL_RAY_QUERY".into()));
             }
             if encoded_bsp_fragment {
-                return Err("encoded RT BSP fragment has no composed Slang receiver".into());
+                return Err(unported("encoded RT BSP fragment has no composed Slang receiver".into()));
             }
             if !matches!(fragment_entry, "fs_main" | "fs_main_legacy_fog" | "fs_additive_fused2" | "fs_additive_fused3" | "fs_legacy_srgb_three_stage" | "fs_legacy_dlight_pass" | "fs_legacy_fog_pass") {
-                return Err(format!("RT BSP entry {fragment_entry} has no composed Slang receiver"));
+                return Err(unported(format!("RT BSP entry {fragment_entry} has no composed Slang receiver")));
             }
             let glass = variant.rt_receiver_glass;
             if glass != crate::renderer::lighting::rt_diagnostics::config().receiver.glass {
-                return Err("RT glass specialization differs from the original WGSL receiver".into());
+                return Err(unported("RT glass specialization differs from the original WGSL receiver".into()));
             }
             let route = match variant.family() {
                 WorldShaderFamily::Enhanced => FragmentSource::RtEnhanced(glass),
                 WorldShaderFamily::Lean => FragmentSource::RtLean(glass),
             };
-            let map = rt_registered_map(layout).ok_or_else(|| format!("{} Vulkan layout not registered", route.name()))?;
+            let map = rt_registered_map(layout)
+                .ok_or_else(|| (SlangFallback::Failed, format!("{} Vulkan layout not registered", route.name())))?;
             let fragment = slang_world::prepare(device, route, fragment_entry, fragment_constants, &map)
-                .map_err(|error| format!("{} {fragment_entry}: {error}", route.name()))?;
+                .map_err(|error| (SlangFallback::Failed, format!("{} {fragment_entry}: {error}", route.name())))?;
             Ok(StageModules {
                 vertex: original_vertex.clone(), fragment,
                 vertex_id: None, fragment_id: None, vertex_baked: false, slang: true,
@@ -786,12 +807,12 @@ pub(in crate::renderer) fn prepare(
         })();
         return match result {
             Ok(modules) => Some(modules),
-            Err(reason) => { log_slang_fallback(&reason); None }
+            Err((kind, reason)) => { log_slang_fallback(kind, &reason); None }
         };
     }
     let slang_route = if use_slang && device.adapter_info().backend == wgpu::Backend::Vulkan {
         if !device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS) {
-            log_slang_fallback("native Slang BSP requires Vulkan passthrough support");
+            log_slang_fallback(SlangFallback::Unported, "native Slang BSP requires Vulkan passthrough support");
             None
         } else {
             // Match the actual authored fragment source, not the attachment's
@@ -841,7 +862,7 @@ pub(in crate::renderer) fn prepare(
                 vertex_baked: false,
                 slang: true,
             }),
-            Err(error) => log_slang_fallback(&format!("BSP {} {fragment_entry}: {error}", route.name())),
+            Err(error) => log_slang_fallback(SlangFallback::Failed, &format!("BSP {} {fragment_entry}: {error}", route.name())),
         }
     }
     if use_slang && device.adapter_info().backend == wgpu::Backend::Dx12 {
@@ -893,29 +914,35 @@ pub(in crate::renderer) fn prepare(
         })();
         return match result {
             Ok(modules) => Some(modules),
-            Err(reason) => { log_slang_fallback(&reason); log_fallback(&reason); None }
+            Err(reason) => {
+                // A rejected approved DXIL artifact is a failure; the rest are unported cases.
+                let kind = if reason.starts_with("DXIL module rejected") { SlangFallback::Failed } else { SlangFallback::Unported };
+                log_slang_fallback(kind, &reason);
+                log_fallback(kind, &reason);
+                None
+            }
         };
     }
     if mode > 4 {
-        log_fallback("unknown shader input mode");
+        log_fallback(SlangFallback::Unported, "unknown shader input mode");
         return None;
     }
     let native_map = if is_native(mode) {
         if device.adapter_info().backend != wgpu::Backend::Vulkan
             || !device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS)
         {
-            log_fallback("native SPIR-V requires Vulkan passthrough support");
+            log_fallback(SlangFallback::Unported, "native SPIR-V requires Vulkan passthrough support");
             return None;
         }
         if variant.family() != WorldShaderFamily::Lean || material.is_none()
             || !matches!((vertex_entry, fragment_entry),
                 ("vs_generated", "fs_generated") | ("vs_world_minimal", "fs_world_minimal"))
         {
-            log_fallback("native SPIR-V not eligible for this world entry pair");
+            log_fallback(SlangFallback::Unported, "native SPIR-V not eligible for this world entry pair");
             return None;
         }
         let Some(map) = registered_map(layout) else {
-            log_fallback("native SPIR-V requires the registered lean BSP layout");
+            log_fallback(SlangFallback::Unported, "native SPIR-V requires the registered lean BSP layout");
             return None;
         };
         Some(map)
@@ -956,7 +983,7 @@ pub(in crate::renderer) fn prepare(
                 }
             }
         }
-        if use_slang { log_slang_fallback("Slang fragment recipe unavailable or not eligible; using optimized Naga SPIR-V"); }
+        if use_slang { log_slang_fallback(SlangFallback::Unported, "Slang fragment recipe unavailable or not eligible; using optimized Naga SPIR-V"); }
         let fragment_started = recipe.filter(|_| crate::pipeline_jobs::pipeline_trace_enabled())
             .map(|_| std::time::Instant::now());
         let (fragment_id, fragment) = if encoded_bsp_fragment {
@@ -1029,13 +1056,14 @@ pub(in crate::renderer) fn prepare(
             Some(modules)
         }
         Err(error) => {
-            log_fallback(&error);
+            log_fallback(SlangFallback::Failed, &error);
             None
         }
     }
 }
 
-pub(in crate::renderer) fn log_fallback(reason: &str) {
+pub(in crate::renderer) fn log_fallback(kind: SlangFallback, reason: &str) {
+    crate::logging::shader_event(kind.event(), &format!("SPIR-V -> WGSL: {reason}"));
     let count = WGSL_FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1;
     if count <= 4 || count.is_power_of_two() {
         eprintln!("[SHADER INPUT FALLBACK] using WGSL, count={count}, reason={reason}");

@@ -101,6 +101,7 @@ impl App {
         if self.network.color2_packed.is_none() {
             if let Err(error) = self.sync_packed_body_cvar() { self.push_console_error(error); }
         }
+        self.refresh_setu_cvars();
         // Resolve exactly once. A hostname can change IP between DNS lookups;
         // credential selection and the eventual UDP destination MUST agree.
         let default_port = if jk2.is_some() {

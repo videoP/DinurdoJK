@@ -50,6 +50,7 @@ commands! {
     }
 
     cmd_net_userinfo ["userinfo"] ("userinfo", "Print the userinfo sent to the server.", CommandScope::Always) |self, _line| {
+        self.refresh_setu_cvars();
         let info = self.network.userinfo(&self.solo_client_info.model_cvar());
         self.push_console_line(format!("^3userinfo:^7 {}", String::from_utf8_lossy(&info)));
         return CommandResult::Handled;

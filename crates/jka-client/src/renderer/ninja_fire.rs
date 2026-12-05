@@ -21,8 +21,11 @@ mod local_post;
 mod volume;
 use brush_collision::{BrushCapture, CaptureEncode, CapturePipeline};
 use embers::{EmberCompute, EmberFrame, ParticlePool, PoolKind};
+use super::ninja_lava::BUBBLE_VENTS;
 
 type FlameTarget = (wgpu::TextureFormat, u32, Option<wgpu::TextureFormat>);
+/// Surface presets draw into the Fire Smoke local post layer while it exists.
+const LOCAL_POST_TARGET: FlameTarget = (wgpu::TextureFormat::Rgba16Float, 1, None);
 
 /// Smooth 1D value noise in 0..1: hashed lattice values, smoothstep-blended,
 /// so the result is continuous in time and frame-rate independent.
@@ -214,6 +217,9 @@ pub(in crate::renderer) struct NinjaFireState {
     lava_bursts: Vec<LavaBurst>,
     /// r_lavaBubbles is on: keep the pop preset's GPU slot between pops.
     lava_bursts_armed: bool,
+    /// Lava promotion is on and the map has lava: the pop preset's GPU and
+    /// local post are prewarmed at map load and stay resident between pops.
+    lava_resident: bool,
 }
 
 #[derive(Default)]
@@ -233,6 +239,9 @@ struct FlameGpu {
     clamp: wgpu::Sampler,
     wrap: wgpu::Sampler,
     fields: Vec<FlameDraw>,
+    /// Retired lava pop fields (at most `BUBBLE_VENTS`), reset and reused by
+    /// the next pop instead of allocating new grids on the render thread.
+    spare: Vec<SpareField>,
     /// Compiled simulation kernels shared by every field of this preset. A new
     /// field (each lava fire pop) then only allocates its own grids, instead of
     /// compiling about ten shader modules on the render thread.
@@ -245,6 +254,12 @@ struct FlameGpu {
     volume: Option<volume::SmokeVolume>,
     /// Heat haze gather/apply pipelines, built on first use.
     haze: Option<heat_haze::HazePipelines>,
+}
+
+/// A pop field's GPU resources without its per-pop CPU state.
+struct SpareField {
+    field: jka_ninja::FlameField,
+    uniform: wgpu::Buffer,
 }
 
 struct FlameDraw {
@@ -481,7 +496,7 @@ impl NinjaFireState {
             self.player_light_level = 0.0;
         }
         // Lava fire pops run without a CGame fire scene: keep their clock and local post.
-        if scene.is_none() && !self.lava_bursts_armed {
+        if scene.is_none() && !self.lava_bursts_armed && !self.lava_resident {
             self.previous_ms = None;
             self.time = 0.0;
             self.local_post = None;
@@ -506,24 +521,38 @@ impl NinjaFireState {
         }
     }
 
+    /// Lava promotion is on and the map has lava (set at map load by the lava
+    /// prepare). Off releases the prewarmed pop GPU unless pops still use it.
+    pub(in crate::renderer) fn set_lava_resident(&mut self, resident: bool) {
+        if self.lava_resident != resident {
+            self.lava_resident = resident;
+            self.sync_slots();
+        }
+    }
+
+    pub(in crate::renderer) fn lava_resident(&self) -> bool { self.lava_resident }
+
     /// Drops fields whose source is gone and (re)starts preset slots from the current
     /// scene and lava pops.
     fn sync_slots(&mut self) {
         let scene = self.scene.as_ref();
         let lava = &self.lava_bursts;
-        let armed = self.lava_bursts_armed;
+        let keep_lava_gpu = self.lava_bursts_armed || self.lava_resident;
         for (preset, slot) in FlamePreset::ALL.into_iter().zip(&mut self.slots) {
             // Dynamic map FX can leave the current snapshot/PVS or turn off.
             // Their simulation fields must not remain drawing after their
             // source disappears while some other source keeps the preset live.
             if let Some(gpu) = slot.gpu.as_mut() {
-                gpu.fields.retain(|field| sources(scene, lava, preset).any(|(emitter, _)| emitter.id == field.id));
+                gpu.retire_fields(preset, |id| sources(scene, lava, preset).any(|(emitter, _)| emitter.id == id));
             }
             let first_id = sources(scene, lava, preset).next().map(|(emitter, _)| emitter.id);
             // Between lava pops the pop preset keeps its GPU (pipeline, images): only
             // the per-pop fields come and go.
-            let keep_gpu = armed && preset == LAVA_BURST_PRESET;
-            if slot.first_id.is_some() != first_id.is_some() && !keep_gpu {
+            let keep_gpu = keep_lava_gpu && preset == LAVA_BURST_PRESET;
+            // A kept pop GPU is released once it is no longer kept, even though
+            // its pops (the preset's sources) already ended earlier.
+            let released = !keep_gpu && first_id.is_none() && slot.gpu.is_some();
+            if (slot.first_id.is_some() != first_id.is_some() || released) && !keep_gpu {
                 // The preset just started or stopped being used.
                 *slot = FlameSlot {
                     first_id,
@@ -708,8 +737,12 @@ impl NinjaFireState {
                 if (0..=1000).contains(&elapsed) {
                     f64::from(elapsed) / 1000.0
                 } else {
-                    for slot in &mut self.slots {
-                        slot.gpu = None;
+                    // A seek restarts the simulations. The GPU assets (images,
+                    // pipelines, volume, kernels) do not depend on the clock.
+                    for (preset, slot) in FlamePreset::ALL.into_iter().zip(&mut self.slots) {
+                        if let Some(gpu) = slot.gpu.as_mut() {
+                            gpu.retire_fields(preset, |_| false);
+                        }
                     }
                     self.time = 0.0;
                     0.0
@@ -797,6 +830,90 @@ impl Renderer {
             .as_ref().map(|scene| scene.promoted_smoke.as_slice()).unwrap_or(&[]));
     }
 
+    fn ninja_fire_main_target(&self, format: wgpu::TextureFormat) -> FlameTarget {
+        (format, self.msaa_samples, Some(super::depth_format()))
+    }
+
+    fn ensure_ninja_ember_compute(&mut self) {
+        if self.ninja_fire.ember_compute_failed || self.ninja_fire.ember_compute.is_some() {
+            return;
+        }
+        match EmberCompute::new(&self.device, &self.queue) {
+            Ok(compute) => self.ninja_fire.ember_compute = Some(compute),
+            Err(error) => {
+                log::warn!("[NINJA FIRE] Embers and sparks unavailable ({error})");
+                self.ninja_fire.ember_compute_failed = true;
+            }
+        }
+    }
+
+    /// The authored Fire Smoke film and bloom always apply to the flame
+    /// layer only (r_ninjaFireLocalPost is fixed on).
+    fn ensure_ninja_fire_local_post(&mut self, main_target: FlameTarget) {
+        if self.ninja_fire.local_post_failed || self.ninja_fire.local_post.as_ref()
+            .is_some_and(|local| local.matches(main_target, self.targets.render_size))
+        {
+            return;
+        }
+        match local_post::LocalPost::new(&self.device, main_target, self.targets.render_size) {
+            Ok(local) => self.ninja_fire.local_post = Some(local),
+            Err(error) => {
+                log::warn!("[NINJA FIRE] Local post disabled ({error})");
+                self.ninja_fire.local_post = None;
+                self.ninja_fire.local_post_failed = true;
+            }
+        }
+    }
+
+    /// First frame with lava promotion on a map with lava: builds the pop
+    /// preset's GPU (images, pipelines, kernels), its pooled fields and the
+    /// ember pipelines, so a pop does not build them on the render thread.
+    /// Marks the pop GPU resident until promotion or the map's lava goes away.
+    pub(in crate::renderer) fn prewarm_lava_fire(&mut self) {
+        self.ninja_fire.set_lava_resident(true);
+        let preset = LAVA_BURST_PRESET;
+        let index = preset as usize;
+        // Without the local post the pop target follows the frame format:
+        // leave that rare fallback to the first pop.
+        if self.ninja_fire.local_post_failed || self.ninja_fire.slots[index].failed {
+            return;
+        }
+        let embers_on = crate::ninja_fire_debug::embers();
+        if embers_on {
+            self.ensure_ninja_ember_compute();
+        }
+        let result = (|| {
+            if self.ninja_fire.slots[index].gpu.as_ref().is_none_or(|gpu| gpu.target != LOCAL_POST_TARGET) {
+                self.ninja_fire.slots[index].gpu = Some(FlameGpu::new(self, LOCAL_POST_TARGET, preset)?);
+            }
+            let gpu = self.ninja_fire.slots[index].gpu.as_mut().expect("flame GPU initialized");
+            // Same condition as the encode's ember pool for this preset.
+            let compute = self.ninja_fire.ember_compute.as_ref()
+                .filter(|compute| embers_on && compute.curl32.is_some());
+            if let Some(compute) = compute.filter(|_| embers::ember_scale(preset, &gpu.desc).is_some()) {
+                gpu.ensure_ember_pipeline(&self.device, &compute.draw_layout)?;
+            }
+            while gpu.spare.len() < BUBBLE_VENTS {
+                let spare = SpareField::new(&self.device, preset, &gpu.simulation, &gpu.field_kernels)?;
+                gpu.spare.push(spare);
+            }
+            Ok::<_, String>(())
+        })();
+        if let Err(error) = result {
+            log::warn!("[NINJA FIRE] {preset:?} disabled ({error})");
+            self.ninja_fire.slots[index].gpu = None;
+            self.ninja_fire.slots[index].failed = true;
+        }
+    }
+
+    /// Each lava frame while the pop GPU is resident, with the frame's flame
+    /// format: keeps the fire local post built for it before the first pop.
+    pub(in crate::renderer) fn prewarm_lava_fire_local_post(&mut self, format: wgpu::TextureFormat) {
+        if self.ninja_fire.lava_resident && !self.ninja_fire.slots[LAVA_BURST_PRESET as usize].failed {
+            self.ensure_ninja_fire_local_post(self.ninja_fire_main_target(format));
+        }
+    }
+
     pub(in crate::renderer) fn encode_ninja_fire(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -826,16 +943,8 @@ impl Renderer {
             && !self.ninja_fire.ember_compute_failed;
         let sparks_wanted = !scene.promoted.is_empty() || (scene.player.is_some()
             && scene.player_effect.presets().contains(&FlamePreset::BurningMan));
-        if (embers_enabled || sparks_wanted) && !self.ninja_fire.ember_compute_failed
-            && self.ninja_fire.ember_compute.is_none()
-        {
-            match EmberCompute::new(&self.device, &self.queue) {
-                Ok(compute) => self.ninja_fire.ember_compute = Some(compute),
-                Err(error) => {
-                    log::warn!("[NINJA FIRE] Embers and sparks unavailable ({error})");
-                    self.ninja_fire.ember_compute_failed = true;
-                }
-            }
+        if embers_enabled || sparks_wanted {
+            self.ensure_ninja_ember_compute();
         }
         // The heat haze shares the sparks' TilingCurl64 as its noise.
         let haze_wanted = crate::ninja_fire_debug::heat_haze() && !self.ninja_fire.heat_haze_failed;
@@ -870,31 +979,16 @@ impl Renderer {
                 }
             }
         }
-        let main_target = (format, self.msaa_samples, Some(super::depth_format()));
+        let main_target = self.ninja_fire_main_target(format);
         let surface_wanted = FlamePreset::ALL.into_iter().zip(&self.ninja_fire.slots)
             .any(|(preset, slot)| {
                 slot.first_id.is_some() && !slot.failed && self.ninja_fire.draining_or_emitting(preset)
                     && jka_ninja::flame_desc(preset).is_some_and(|desc| desc.volume.is_none())
             });
-        // The authored Fire Smoke film and bloom always apply to the flame
-        // layer only (r_ninjaFireLocalPost is fixed on).
-        if surface_wanted && !self.ninja_fire.local_post_failed && self.ninja_fire.local_post.as_ref()
-            .is_none_or(|local| !local.matches(main_target, self.targets.render_size))
-        {
-            match local_post::LocalPost::new(&self.device, main_target, self.targets.render_size) {
-                Ok(local) => self.ninja_fire.local_post = Some(local),
-                Err(error) => {
-                    log::warn!("[NINJA FIRE] Local post disabled ({error})");
-                    self.ninja_fire.local_post = None;
-                    self.ninja_fire.local_post_failed = true;
-                }
-            }
+        if surface_wanted {
+            self.ensure_ninja_fire_local_post(main_target);
         }
-        let target = if self.ninja_fire.local_post.is_some() {
-            (wgpu::TextureFormat::Rgba16Float, 1, None)
-        } else {
-            main_target
-        };
+        let target = if self.ninja_fire.local_post.is_some() { LOCAL_POST_TARGET } else { main_target };
         let forward = camera.forward();
         let camera_right = forward.cross(Vec3::Y).normalize_or_zero();
         let roll = glam::Quat::from_axis_angle(forward, camera.roll);
@@ -955,13 +1049,22 @@ impl Renderer {
                     let draw = match gpu.fields.iter().position(|field| field.id == emitter.id) {
                         Some(i) => &mut gpu.fields[i],
                         None => {
-                            gpu.fields.push(FlameDraw::new(
-                                &self.device,
-                                emitter.id,
-                                preset,
-                                &gpu.simulation,
-                                &gpu.field_kernels,
-                            )?);
+                            // A pooled pop field restarts in this encoder; a field
+                            // whose reset fails is dropped and replaced.
+                            let spare = gpu.spare.pop().and_then(|mut spare| {
+                                match spare.field.reset(&self.device, encoder) {
+                                    Ok(()) => Some(spare),
+                                    Err(error) => {
+                                        log::warn!("[NINJA FIRE] pooled {preset:?} field dropped ({error})");
+                                        None
+                                    }
+                                }
+                            });
+                            let spare = match spare {
+                                Some(spare) => spare,
+                                None => SpareField::new(&self.device, preset, &gpu.simulation, &gpu.field_kernels)?,
+                            };
+                            gpu.fields.push(FlameDraw::new(emitter.id, spare));
                             gpu.fields.last_mut().expect("added field")
                         }
                     };
@@ -1531,6 +1634,7 @@ impl FlameGpu {
             clamp,
             wrap,
             fields: Vec::new(),
+            spare: Vec::new(),
             field_kernels,
             desc,
             ember_pipeline: None,
@@ -1538,6 +1642,22 @@ impl FlameGpu {
             volume,
             haze: None,
         })
+    }
+
+    /// Drops the fields `keep` rejects. Lava pop fields go to the spare pool
+    /// (at most one per bubble vent) instead, for the next pop to reset.
+    fn retire_fields(&mut self, preset: FlamePreset, mut keep: impl FnMut(u64) -> bool) {
+        let mut index = 0;
+        while index < self.fields.len() {
+            if keep(self.fields[index].id) {
+                index += 1;
+                continue;
+            }
+            let FlameDraw { field, uniform, .. } = self.fields.remove(index);
+            if preset == LAVA_BURST_PRESET && self.spare.len() < BUBBLE_VENTS {
+                self.spare.push(SpareField { field, uniform });
+            }
+        }
     }
 
     /// GPU particle sprites (turret embers, Burning Man sparks) read from
@@ -1624,10 +1744,9 @@ fn flame_pipeline(
     })
 }
 
-impl FlameDraw {
+impl SpareField {
     fn new(
         device: &wgpu::Device,
-        id: u64,
         preset: FlamePreset,
         simulation: &[Option<GpuImage>; FLAME_SIM_IMAGES],
         kernels: &jka_ninja::FlameKernels,
@@ -1649,7 +1768,15 @@ impl FlameDraw {
             mapped_at_creation: false,
         });
         resolve_scopes(memory, validation)?;
-        Ok(Self {
+        Ok(Self { field, uniform })
+    }
+}
+
+impl FlameDraw {
+    /// A new or reset field with fresh per-pop CPU state. Bindings and the
+    /// particle pools are created lazily by the encode.
+    fn new(id: u64, SpareField { field, uniform }: SpareField) -> Self {
+        Self {
             id,
             field,
             uniform,
@@ -1664,7 +1791,7 @@ impl FlameDraw {
             previous_blades: Vec::with_capacity(MAX_CLOUD_FOREGROUND_BLADES),
             previous_blades_time: None,
             motion_strokes: Vec::with_capacity(FLAME_MOTION_MAX_STROKES),
-        })
+        }
     }
 }
 

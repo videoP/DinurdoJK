@@ -25,7 +25,7 @@ mod windows {
         os::windows::ffi::OsStrExt,
         path::Path,
         ptr::{null, null_mut},
-        sync::{Mutex, OnceLock},
+        sync::{Condvar, Mutex, MutexGuard},
     };
     use windows_sys::Win32::{
         Foundation::{FreeLibrary, HMODULE},
@@ -138,8 +138,8 @@ mod windows {
         _optimizer: Dll,
     }
     // Slang documents that a global session may be shared between threads
-    // with external synchronization. SESSION's mutex protects all access,
-    // including request creation, compilation, and destruction.
+    // with external synchronization. A pool lease gives one thread exclusive
+    // use of a session for request creation, compilation, and destruction.
     unsafe impl Send for Session {}
     impl Drop for Session {
         fn drop(&mut self) {
@@ -305,16 +305,104 @@ mod windows {
         profile: &str,
         version: &str,
     ) -> Result<Vec<u8>, String> {
-        // The previous runtime compiler already serialized jobs. Reuse one
-        // global session under that same policy; no request survives a call.
-        static SESSION: OnceLock<Result<Mutex<Session>, String>> = OnceLock::new();
-        let session = SESSION
-            .get_or_init(|| Session::load(version).map(Mutex::new))
-            .as_ref()
-            .map_err(Clone::clone)?;
-        let mut session = session
-            .lock()
-            .map_err(|_| "Slang compiler session poisoned")?;
-        session.compile_fragment(source, entry, defines, flags, profile)
+        // One global session serves one compile at a time; independent
+        // sessions compile concurrently. No request survives a call.
+        let mut lease = Lease::checkout(version)?;
+        lease.session().compile_fragment(source, entry, defines, flags, profile)
+    }
+
+    /// Concurrent Slang sessions during a burst of cache misses; pipeline
+    /// workers beyond this wait for a returned session. Measured with Slang
+    /// 2026.8 on the lean world shader: ~100 ms and ~180-200 MiB private per
+    /// session (creation plus first compile), ~380 ms per compile, and the
+    /// memory returns on destroy. All sessions are freed when the burst ends.
+    const MAX_SESSIONS: usize = 6;
+    /// Before creating another session, wait this long (about one session's
+    /// creation cost) for a busy one to come back. Short compiles then share
+    /// sessions; only long ones (~380 ms) spread across new sessions.
+    const SPAWN_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+
+    struct PoolState {
+        idle: Vec<Session>,
+        live: usize,
+        waiting: usize,
+        failed: Option<String>,
+    }
+    static POOL: Mutex<PoolState> =
+        Mutex::new(PoolState { idle: Vec::new(), live: 0, waiting: 0, failed: None });
+    static RETURNED: Condvar = Condvar::new();
+
+    fn pool() -> MutexGuard<'static, PoolState> {
+        POOL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    struct Lease(Option<Session>);
+    impl Lease {
+        fn checkout(version: &str) -> Result<Self, String> {
+            let limit = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, MAX_SESSIONS);
+            let mut state = pool();
+            let mut waited = false;
+            loop {
+                if let Some(error) = &state.failed {
+                    return Err(error.clone());
+                }
+                if let Some(session) = state.idle.pop() {
+                    return Ok(Self(Some(session)));
+                }
+                if state.live < limit && (state.live == 0 || waited) {
+                    state.live += 1;
+                    drop(state);
+                    let loaded = Session::load(version);
+                    state = pool();
+                    match loaded {
+                        Ok(session) => return Ok(Self(Some(session))),
+                        Err(error) => {
+                            state.live -= 1;
+                            RETURNED.notify_all();
+                            // Without any working session this is permanent, as
+                            // before; otherwise wait for an existing session.
+                            if state.live == 0 {
+                                state.failed = Some(error.clone());
+                                return Err(error);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                state.waiting += 1;
+                if state.live < limit {
+                    let (guard, timeout) = RETURNED.wait_timeout(state, SPAWN_DELAY)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state = guard;
+                    waited = timeout.timed_out();
+                } else {
+                    state = RETURNED.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                state.waiting -= 1;
+            }
+        }
+
+        fn session(&mut self) -> &mut Session {
+            self.0.as_mut().expect("leased Slang session")
+        }
+    }
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            let Some(session) = self.0.take() else { return };
+            let mut state = pool();
+            state.idle.push(session);
+            // Burst over (nothing leased, nobody waiting): free every session,
+            // outside the lock. A warm cache never needs one, and the next
+            // miss pays ~100 ms to create it again.
+            let freed = if state.idle.len() == state.live && state.waiting == 0 {
+                state.live = 0;
+                std::mem::take(&mut state.idle)
+            } else {
+                Vec::new()
+            };
+            drop(state);
+            RETURNED.notify_one();
+            drop(freed);
+        }
     }
 }

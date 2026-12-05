@@ -2906,7 +2906,7 @@ fn shader_light_promotion(stages: &[MaterialStage], textures: &Textures) -> Opti
             && matches!(stage.alpha_gen, AlphaGen::Identity | AlphaGen::Const)
             && matches!(stage.tc_gen, TcGen::Base | TcGen::Lightmap | TcGen::Vector(..))
             && stage.tc_mods.iter().all(|m|matches!(m,TcMod::Scale(..)|TcMod::Transform(..)));
-        let additive = matches!(
+        let additive = stage.alpha_gen != AlphaGen::LightingSpecular && matches!(
             stage.blend,
             Some(BlendFunc { src: BlendFactor::One, dst: BlendFactor::One })
                 | Some(BlendFunc { src: BlendFactor::SrcAlpha, dst: BlendFactor::One })

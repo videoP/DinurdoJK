@@ -147,6 +147,7 @@ impl App {
                     .to_vec()
             })
             .unwrap_or_default();
+        self.refresh_setu_cvars();
         let mut settings = self.network.clone();
         if let Some(password) = self.connection_saved_password.as_ref() {
             settings.password.clone_from(password);
