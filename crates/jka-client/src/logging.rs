@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt,
     fs::{File, OpenOptions},
     io::{self, IsTerminal, Write},
@@ -182,6 +182,7 @@ fn log_directory() -> Result<PathBuf, String> {
 
 pub fn init() -> Result<PathBuf, String> {
     let directory = log_directory()?;
+    let _ = LOG_DIRECTORY.set(directory.clone());
     let path = directory.join("latest.log");
     // Keep the previous run's log. A crash is usually reported after the game has
     // been started again, which used to truncate the only copy of the evidence.
@@ -392,6 +393,76 @@ fn write_line_inner(
     let _ = writeln!(stream, "{plain}");
 }
 
+
+/// A shader-path event worth reviewing after days of play. Recorded in the
+/// persistent `logs/shader_fallbacks.log`, which startup never truncates.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShaderEvent {
+    /// Slang (or optimized SPIR-V) was attempted and rejected; the pipeline
+    /// fell back to Naga/WGSL. Also shown as a red console line.
+    Failed,
+    /// This pass, entry or backend has no Slang route, so it uses Naga.
+    Unported,
+    /// A Slang SPIR-V cache miss: a real compile ran (expected once per
+    /// genuinely new shader, not after every release).
+    CacheMiss,
+}
+
+static LOG_DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
+static SHADER_EVENT_MAP: Mutex<String> = Mutex::new(String::new());
+const SHADER_EVENT_LOG: &str = "shader_fallbacks.log";
+const SHADER_EVENT_LOG_MAX_BYTES: u64 = 4 << 20;
+
+/// The map being prepared, attached to later shader events.
+pub fn set_shader_event_map(map: &str) {
+    *SHADER_EVENT_MAP.lock().unwrap_or_else(|p| p.into_inner()) = map.to_owned();
+}
+
+/// Append one line per distinct event per client version:
+/// `<TAG> v<version> | <detail> | <first seen time> map=<map>`.
+pub fn shader_event(kind: ShaderEvent, detail: &str) {
+    static RECORDED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    static ALERTED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let tag = match kind {
+        ShaderEvent::Failed => "FAILED",
+        ShaderEvent::Unported => "UNPORTED",
+        ShaderEvent::CacheMiss => "MISS",
+    };
+    if kind == ShaderEvent::Failed
+        && ALERTED.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner()).insert(detail.to_owned())
+    {
+        write_console_line(
+            ConsoleLineKind::Error,
+            format_args!("^1SHADER FALLBACK^7 {detail} ^3(see DinurdoJK/logs/{SHADER_EVENT_LOG})"),
+        );
+    }
+    let Some(directory) = LOG_DIRECTORY.get() else { return };
+    let path = directory.join(SHADER_EVENT_LOG);
+    let key = format!("{tag} v{} | {detail}", env!("CARGO_PKG_VERSION"));
+    let mut recorded = RECORDED
+        .get_or_init(|| {
+            // Seed from earlier runs so a recurring issue is one line per version.
+            let earlier = std::fs::read_to_string(&path).unwrap_or_default();
+            Mutex::new(earlier.lines().filter_map(|line| line.rsplit_once(" | ")).map(|(key, _)| key.to_owned()).collect())
+        })
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if recorded.len() >= 4096 || !recorded.insert(key.clone()) {
+        return;
+    }
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > SHADER_EVENT_LOG_MAX_BYTES) {
+        let _ = std::fs::rename(&path, directory.join("shader_fallbacks.old.log"));
+    }
+    let map = SHADER_EVENT_MAP.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let line = format!(
+        "{key} | {} map={}\n",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+        if map.is_empty() { "-" } else { &map },
+    );
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
 
 #[cfg(windows)]
 pub(crate) fn local_hms() -> [u16; 3] {

@@ -109,7 +109,7 @@ pub enum AlphaGen {
     Wave(Wave),
     /// `alphaGen lightingSpecular`: per-vertex specular highlight of the entity
     /// light. Near zero away from a highlight, so a `GL_SRC_ALPHA GL_ONE` stage
-    /// using it only adds a glint. World surfaces treat it like identity.
+    /// using it only adds a glint. BSP world uses the legacy fixed light position.
     LightingSpecular,
     /// TaystJK AGEN_PORTAL: vertex alpha is the distance to the view origin
     /// divided by the authored portal range (default 256 world units).

@@ -197,6 +197,7 @@ override MATERIAL_KEY_ALPHA_FUNC: u32 = 0u;
 @group(4) @binding(2) var<uniform> planar_reflection: PlanarReflectionSettings;
 
 // @djk-include geometry/world_vertex.wgsl#VertexIn
+// @djk-include geometry/world_vertex.wgsl#world_specular_alpha
 struct VertexOut {
     @builtin(position) @invariant clip_position: vec4<f32>,
     @location(0) @interpolate(perspective, centroid) uv: vec2<f32>,
@@ -313,6 +314,9 @@ fn world_vertex(input: VertexIn, instance_index: u32, legacy_dlight_surface_id: 
         output.world_normal = surface_deformation_vertex_normal(
             input.position, input.normal, material_flags_w(), instance_index, allow_shell
         );
+    }
+    if ((material_flags_w() & MATERIAL_FLAG_WORLD_SPECULAR_ALPHA) != 0u) {
+        output.color.a = world_specular_alpha(world_position, output.world_normal, camera.camera_pos_time.xyz);
     }
     output.baked_sun_fit = vec4<f32>(0.0);
     if (ENABLE_BAKED_SUN_RELIGHT && instance_index == 0u) {
@@ -1813,6 +1817,9 @@ struct MinimalVertexOut {
     output.lightmap_uv = input.lightmap_uv;
     output.color = input.color;
     if ((material_flags_w() & MATERIAL_FLAG_BAKED_ADDITIVE) != 0u) { output.color = baked_additive_vertex_gain(input.color, input.lightmap_uv.x); }
+    if ((material_flags_w() & MATERIAL_FLAG_WORLD_SPECULAR_ALPHA) != 0u) {
+        output.color.a = world_specular_alpha(world_position, input.normal, camera.camera_pos_time.xyz);
+    }
     output.world_ao = vec4<f32>(world_position, input.static_ao);
     return output;
 }

@@ -1140,6 +1140,7 @@ impl App {
             format!("LOADING {label} ON MAP WORKER...")
         };
         rverbose!(1, "map load {label}: background preparation started");
+        crate::logging::set_shader_event_map(&label);
         let seed = self
             .prepared_map_cache
             .as_ref()
@@ -1271,6 +1272,7 @@ impl App {
         } else {
             scene::expand_additive_stage_fusion_in_place(&mut map);
         }
+        scene::apply_bsp_diffuse_lighting_in_place(&mut map, self.video.bsp_diffuse_lighting);
         map.load_timings = scene::MapLoadTimings::default();
 
         self.latest_request_id = self.latest_request_id.wrapping_add(1);
@@ -1532,6 +1534,7 @@ impl App {
         let remaps = self.shader_remaps.clone();
         let reverse_lightmap = self.video.stage_collapse_extra;
         let additive_fusion = self.video.additive_stage_fusion;
+        let bsp_diffuse_lighting = self.video.bsp_diffuse_lighting;
         let proxy = self.proxy.clone();
 
         self.latest_request_id = self.latest_request_id.wrapping_add(1);
@@ -1549,7 +1552,7 @@ impl App {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 scene::prepare_remap_plan(
                     base_map, &root, game.as_deref(), options, &remaps,
-                    reverse_lightmap, additive_fusion,
+                    reverse_lightmap, additive_fusion, bsp_diffuse_lighting,
                 ).map(Box::new)
             })).unwrap_or_else(|_| Err("shader remap preparation worker panicked".to_owned()));
             let _ = proxy.send_event(UserEvent::ShaderRemapPrepared {

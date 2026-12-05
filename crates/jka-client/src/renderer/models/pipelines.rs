@@ -2229,9 +2229,9 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
             // Layout and stage-interface failures apply to this pipeline.
             // Other recipes can reuse either stage.
             if retry_naga {
-                crate::renderer::world::shader_input::log_slang_fallback(&reason);
+                crate::renderer::world::shader_input::log_slang_fallback(crate::renderer::world::shader_input::SlangFallback::Failed, &reason);
             } else {
-                crate::renderer::world::shader_input::log_fallback(&reason);
+                crate::renderer::world::shader_input::log_fallback(crate::renderer::world::shader_input::SlangFallback::Failed, &reason);
             }
             if let Some(id) = compile_id {
                 println!("[BSP pipeline END] id={id} hash={fingerprint:016x} result={fallback}-fallback");

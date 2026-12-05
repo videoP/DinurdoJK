@@ -581,6 +581,47 @@ fn can_reuse_portal_geometry(base: &PreparedMap, coarse: &[DrawBatch], full: &[D
     })
 }
 
+/// Correct only static BSP world lightingDiffuse, not refEntity or inline model lighting.
+/// Mode 1 follows CGEN_LIGHTING_DIFFUSE + AGEN_SKIP in TaystJK; mode 2 uses
+/// the authored baked RGB instead on vertex-lit surfaces (alpha remains independent).
+fn apply_bsp_diffuse_lighting(batches: &mut [DrawBatch], mode: u8) -> bool {
+    use jka_assets::shader::{AlphaGen, RgbGen};
+    if mode == 0 {
+        return false;
+    }
+    let mut changed = false;
+    for batch in batches {
+        if batch.bsp_shader_index != u32::MAX
+            && batch.pipeline.class != super::DrawClass::Sky
+            && batch.rgb_gen == RgbGen::LightingDiffuse
+        {
+            if mode == 2 && batch.vertex_lit && batch.lightmap.is_none() {
+                batch.rgb_gen = RgbGen::ExactVertex;
+                changed = true;
+            } else if batch.alpha_gen == AlphaGen::Identity && batch.color[3] != 0.0 {
+                batch.color[3] = 0.0;
+                changed = true;
+            }
+        }
+        changed |= apply_bsp_diffuse_lighting(&mut batch.additive_companions, mode);
+    }
+    changed
+}
+
+pub(crate) fn apply_bsp_diffuse_lighting_in_place(map: &mut PreparedMap, mode: u8) {
+    let coarse = apply_bsp_diffuse_lighting(&mut map.batches, mode);
+    let full = apply_bsp_diffuse_lighting(&mut map.pvs_batches, mode);
+    if coarse || full {
+        // AUTO4 may merge stages by effective material state; recompute its
+        // material/geometry membership when the derived recipe changes.
+        map.portal_draw_plan = map.visibility.as_ref().map_or_else(Default::default, |vis| {
+            super::build_prepared_portal_draw_plan(
+                &map.batches, &map.pvs_batches, vis, &map.vertices, |_| {},
+            )
+        });
+    }
+}
+
 /// Compile a cold-path remap into a *material-only* payload. The map's
 /// collision, vertices, lightmaps, effects, ocean and PVS allocations stay in
 /// the Arc-backed pristine cache and are never cloned for shader replacement.
@@ -593,6 +634,7 @@ pub(crate) fn prepare_remap_plan(
     state: &ShaderRemapState,
     reverse_lightmap: bool,
     additive_fusion: bool,
+    bsp_diffuse_lighting: u8,
 ) -> Result<PreparedRemapPlan, String> {
     let started = std::time::Instant::now();
     let (replacements, mut textures) = if state.is_empty() {
@@ -628,6 +670,8 @@ pub(crate) fn prepare_remap_plan(
         inline = rewritten.0;
         models = rewritten.1;
     }
+    apply_bsp_diffuse_lighting(&mut coarse, bsp_diffuse_lighting);
+    apply_bsp_diffuse_lighting(&mut full, bsp_diffuse_lighting);
     let reuse_portal = can_reuse_portal_geometry(&base, &coarse, &full);
     let portal_draw_plan = if reuse_portal {
         base.portal_draw_plan.clone()

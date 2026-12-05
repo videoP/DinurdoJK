@@ -76,6 +76,9 @@ pub struct NetworkSettings {
     /// Unknown console cvars, case-insensitive by key. Kept with the network
     /// profile so both initial getchallenge/userinfo and later updates see them.
     pub user_cvars: BTreeMap<String, UserCvar>,
+    /// Built-ins that `setu` added to userinfo, name -> value. Session flags;
+    /// the app refreshes the values before each userinfo send.
+    pub setu_cvars: BTreeMap<String, String>,
     pub name: String,
     pub rate: u32,
     pub snaps: u32,
@@ -201,6 +204,7 @@ impl Default for NetworkSettings {
         });
         Self {
             user_cvars,
+            setu_cvars: BTreeMap::new(),
             name: "Padawan".into(),
             rate: 50000,
             snaps: 100,
@@ -314,6 +318,16 @@ impl NetworkSettings {
     }
 
     fn append_user_cvars(&self, info: &mut Vec<u8>, nwh_102: bool) {
+        for (name, value) in &self.setu_cvars {
+            let value = crate::cgame::text_to_jka_bytes(value);
+            if value.iter().any(|byte| matches!(byte, b'\\' | b';' | b'"'))
+                || jka_protocol::commands::info_value(info, name.as_bytes()).is_some()
+                || info.len() + name.len() + value.len() + 2 >= 1024
+            {
+                continue;
+            }
+            set_info_value(info, name.as_bytes(), &value);
+        }
         for cvar in self.user_cvars.values() {
             // NWH is specific to JK2 1.02; never send it to JKA or 1.04,
             // even if the user sets the variable globally in their config.

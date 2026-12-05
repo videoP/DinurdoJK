@@ -1620,6 +1620,8 @@ pub enum RenderCommand {
     ReloadChatEmojis,
     /// Decode scoreboard portraits again after model packs were downloaded.
     ReloadAvatars,
+    /// The set of downloaded model packs changed: reread icon shaders.
+    ReloadEnemyIconShaders,
     /// Shader Remaps: decoded RGBA for one thumbnail atlas slot.
     RemapThumb { slot: usize, size: [u32; 2], rgba: Vec<u8> },
     /// Shader Remaps: drop the thumbnail atlas (page state discarded).

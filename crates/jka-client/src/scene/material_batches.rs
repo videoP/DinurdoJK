@@ -1398,6 +1398,7 @@ fn additive_candidate(b: &DrawBatch) -> bool {
         // companions rather than extend the authored stage sequence.
         && b.pipeline.additive_fusion_count == 0 && b.additive_companions.is_empty()
         && b.alpha_cutoff == 0.0 && b.animation.is_none()
+        && b.alpha_gen != AlphaGen::LightingSpecular
         && b.texture.is_some() && !b.texture_is_white && !b.texture_is_lightmap
         // Automatic Rend2 companion-map discovery does not change transparent
         // JKA stages: material_uniform() emits the PBR map flags only for

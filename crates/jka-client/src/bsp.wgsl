@@ -382,6 +382,7 @@ fn sample_ocean_interaction(position: vec3<f32>) -> vec4<f32> {
 }
 
 // @djk-include geometry/world_vertex.wgsl#VertexIn
+// @djk-include geometry/world_vertex.wgsl#world_specular_alpha
 // With MSAA a partially covered pixel can have its center outside
 // a distant BSP triangle. Use centroid UVs to sample inside the
 // covered primitive rather than extrapolating diffuse/lightmap texels.
@@ -814,6 +815,9 @@ fn world_vertex(input: VertexIn, instance_index: u32, legacy_dlight_surface_id: 
         output.world_normal = surface_deformation_vertex_normal(
             source_position, source_normal, material_flags_w(), instance_index, allow_shell
         );
+    }
+    if ((material_flags_w() & MATERIAL_FLAG_WORLD_SPECULAR_ALPHA) != 0u) {
+        output.color.a = world_specular_alpha(world_position, output.world_normal, camera.camera_pos_time.xyz);
     }
     output.baked_sun_fit = vec4<f32>(0.0);
     if (ENABLE_BAKED_SUN_RELIGHT && instance_index == 0u) {

@@ -736,12 +736,15 @@ impl Renderer {
         self.rebuild_ui_bind_group();
     }
 
-    pub(in crate::renderer) fn reload_ui_avatars(&mut self) {
-        // The enemy-info resolver holds the shader library it was built with,
-        // so a model downloaded since would show its icon without its shader.
+    /// The enemy-info resolver holds the shader library it was built with, so a
+    /// model downloaded since would show its icon without its shader.
+    pub(in crate::renderer) fn reload_enemy_icon_shaders(&mut self) {
         self.enemy_icon_resolver = None;
         self.enemy_icon_key = None;
         self.sync_enemy_icon_shader();
+    }
+
+    pub(in crate::renderer) fn reload_ui_avatars(&mut self) {
         self.invalidate_ui_avatars();
         self.rebuild_ui_bind_group();
         self.rebuild_dynamic_ui();

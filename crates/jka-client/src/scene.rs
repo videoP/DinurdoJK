@@ -42,6 +42,7 @@ pub(crate) use shader_remap::{
     apply_shader_remaps_in_place, apply_reverse_lightmap_collapse_in_place,
     expand_additive_stage_fusion_in_place, fuse_additive_stage_fusion_in_place,
     canonical_shader_name, prepare_remap_plan, ShaderRemapState,
+    apply_bsp_diffuse_lighting_in_place,
 };
 use cache::{map_content_hash, static_bsp_ao_cache_info, StageFingerprint};
 pub(crate) use cache::sun_caster_texture_mask;

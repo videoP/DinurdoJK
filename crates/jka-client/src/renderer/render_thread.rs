@@ -332,6 +332,7 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::SetUi(..) => "SetUi",
         RenderCommand::ReloadChatEmojis => "ReloadChatEmojis",
         RenderCommand::ReloadAvatars => "ReloadAvatars",
+        RenderCommand::ReloadEnemyIconShaders => "ReloadEnemyIconShaders",
         RenderCommand::RemapThumb { .. } => "RemapThumb",
         RenderCommand::RemapThumbsRelease => "RemapThumbsRelease",
         RenderCommand::SetStreamerSettings(..) => "SetStreamerSettings",
@@ -2186,6 +2187,7 @@ pub(in crate::renderer) fn render_thread_main(
                     Ok(RenderCommand::SetUi(ui)) => renderer.set_ui(ui),
                     Ok(RenderCommand::ReloadChatEmojis) => renderer.reload_ui_chat_emojis(),
                     Ok(RenderCommand::ReloadAvatars) => renderer.reload_ui_avatars(),
+                    Ok(RenderCommand::ReloadEnemyIconShaders) => renderer.reload_enemy_icon_shaders(),
                     Ok(RenderCommand::RemapThumb { slot, size, rgba }) => renderer.set_remap_thumb(slot, size, rgba),
                     Ok(RenderCommand::RemapThumbsRelease) => renderer.release_remap_thumbs(),
                     Ok(RenderCommand::SetStreamerSettings(settings)) => {

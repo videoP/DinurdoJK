@@ -403,6 +403,30 @@ pub(crate) fn cvar_definition(name: &str) -> Option<&'static CvarDefinition> {
         .get(&name.to_ascii_lowercase())
         .copied()
 }
+/// Passwords: never written to the config, even when the user asks with `seta`.
+pub(crate) const SECRET_CVARS: &[&str] = &["rconPassword", "password", "ui_password", "cp_clanPwd"];
+
+/// Other built-ins `seta` must not add to the config: read-only mirrors, and
+/// compatibility aliases whose effect is already saved by their target cvar
+/// (replaying the alias at startup would override that target).
+const SETA_UNSAVED_CVARS: &[&str] = &[
+    "teamoverlay", "cg_displayCameraPosition", "cg_displayNetSettings",
+    "r_splitToning", "r_staticbspaomode", "r_lakeWake", "r_lakePlanar", "r_oceanBackend",
+    "r_rtResolution", "r_inlineGpuTransform", "r_bakedLocalLights", "r_promoteShaderLights",
+    "r_saberCorePulse", "r_sunOverride",
+];
+
+/// Whether `seta` can add the archive flag to a built-in that lacks it
+/// (TaystJK `Cvar_Set_f`). `fs_*` roots have their own store.
+pub(crate) fn seta_adds_archive(def: &crate::console::cvars::CvarDef<App>) -> bool {
+    use crate::console::cvars::CvarFlags;
+    let name = def.entry.name;
+    !def.flags.contains(CvarFlags::ARCHIVE)
+        && !def.flags.contains(CvarFlags::FIXED)
+        && !name.get(..3).is_some_and(|prefix| prefix.eq_ignore_ascii_case("fs_"))
+        && !SECRET_CVARS.iter().chain(SETA_UNSAVED_CVARS).any(|unsaved| unsaved.eq_ignore_ascii_case(name))
+}
+
 pub(crate) fn cvar_registry() -> &'static CvarRegistry<App> {
     static REGISTRY: OnceLock<CvarRegistry<App>> = OnceLock::new();
     REGISTRY.get_or_init(|| {

@@ -506,6 +506,11 @@ pub(in crate::renderer) fn material_uniform(
         out.header[2] |= MATERIAL_FLAG_ALPHA_VERTEX;
     } else if matches!(source.alpha_gen, AlphaGen::OneMinusVertex) {
         out.header[2] |= MATERIAL_FLAG_ALPHA_ONE_MINUS_VERTEX;
+    } else if matches!(source.alpha_gen, AlphaGen::LightingSpecular) {
+        // The vertex shader replaces only the interpolated alpha, allowing
+        // both WGSL and Slang fragment paths to use their existing alphaGen.
+        out.header[2] |= MATERIAL_FLAG_ALPHA_VERTEX;
+        out.header[3] |= MATERIAL_FLAG_WORLD_SPECULAR_ALPHA;
     }
 
     // Waveform generators replace the stage's RGB / alpha in the shader.
@@ -715,8 +720,8 @@ pub(in crate::renderer) fn material_uniform(
     // BSP world surfaces use tr.worldEntity, whose ambient/directed fields
     // are zero (unlike dynamic refEntities, which have lightgrid lighting).
     // Accordingly CGEN_LIGHTING_DIFFUSE on a world surface produces black
-    // RGB while preserving the separately authored alpha. Do NOT substitute
-    // BSP vertex color: that's the distinct CGEN_VERTEX/EXACT_VERTEX mode.
+    // RGB. The static BSP presentation policy has already handled AGEN_SKIP
+    // or the opt-in baked ExactVertex fallback on the derived draw batch.
     // Models retain their own existing lightgrid/model-lighting path.
     if matches!(source.rgb_gen, RgbGen::LightingDiffuse | RgbGen::LightingDiffuseEntity) {
         out.color[..3].fill(0.0);

@@ -86,6 +86,10 @@ impl FlameField {
         _kernels: &FlameKernels,
     ) -> Result<Self, String> { Err(NOT_INCLUDED.into()) }
 
+    pub fn reset(&mut self, _device: &wgpu::Device, _encoder: &mut wgpu::CommandEncoder) -> Result<(), String> {
+        match self.0 {}
+    }
+
     pub fn encode(
         &mut self, _queue: &wgpu::Queue, _encoder: &mut wgpu::CommandEncoder, _frame: &FlameFrame<'_>,
     ) -> Result<bool, String> { match self.0 {} }
