@@ -135,6 +135,10 @@ pub struct AcousticEngines {
 /// The VFS paths an authored `.eal` of `map` may have, in lookup order.
 pub fn eal_map_candidates(map: &str) -> Result<[String; 5], String> {
     let map = map.replace('\\', "/").to_ascii_lowercase();
+    // Map-load callers pass the display label ("mp/ffa3.bsp", "maps/x.bsp"),
+    // as echo_geometry_input accepts; the .eal is named after the bare map.
+    let map = map.strip_prefix("maps/").unwrap_or(&map);
+    let map = map.strip_suffix(".bsp").unwrap_or(map).to_owned();
     if map.is_empty() || map.contains("..") ||
        !map.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.')) {
         return Err("unsafe EAL map name".into());

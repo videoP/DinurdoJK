@@ -597,6 +597,7 @@ impl EntityPresenter {
             }
             shaders
         };
+        let shaders = jka_assets::downloaded::merge_shaders(&assets, &shaders);
         Ok(Self {
             assets,
             pbr,
@@ -688,6 +689,11 @@ impl EntityPresenter {
                 angles: openjk_vectoangles([-dir[0], -dir[1], -dir[2]]),
             },
         );
+    }
+
+    /// centity_t::damageTime of `entity` (CG_PlayerShieldHit), if any.
+    pub fn shield_hit_until(&self, entity: u16) -> Option<i32> {
+        self.shield_hits.get(&entity).map(|hit| hit.until)
     }
 
     /// `CG_DrawPlayerShield` via `CG_PlayerHitFX`: a fading half-shield facing
@@ -1209,7 +1215,7 @@ impl EntityPresenter {
         let mut shader_warnings = Vec::new();
         let (shaders, diagnostics) =
             materials::shader_library(&mut self.assets, &mut shader_warnings, self.pbr)?;
-        self.shaders = Arc::new(shaders);
+        self.shaders = jka_assets::downloaded::merge_shaders(&self.assets, &Arc::new(shaders));
         for warning in shader_warnings {
             rverbose!(1, "ENTITY MATERIAL REFRESH WARNING: {warning}");
         }
@@ -1223,6 +1229,24 @@ impl EntityPresenter {
         self.fx_materials.clear();
         self.static_props = None;
         Ok(retried)
+    }
+
+    /// Downloaded characters' particle sprites and effect meshes are drawn
+    /// here: add their shaders and retry what failed without them.
+    pub fn adopt_downloaded_models(&mut self, replaced: bool) -> Result<(), String> {
+        if replaced {
+            self.retry_failed_assets()?;
+        } else {
+            let shaders = jka_assets::downloaded::merge_shaders(&self.assets, &self.shaders);
+            if Arc::ptr_eq(&shaders, &self.shaders) {
+                return Ok(());
+            }
+            self.shaders = shaders;
+            self.failed_models.clear();
+            self.fx_materials.clear();
+        }
+        self.missing_cosmetics.clear();
+        Ok(())
     }
 
     /// `ghoul2` draws Ghoul2 world models (weapon items) through the shared

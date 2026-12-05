@@ -164,12 +164,28 @@ fn button(out:&mut Vec<UiVertex>,font:&UiText<'_>,b:[f32;4],name:&str,active:boo
     let tw=font.width(name,px);
     line(out,font,[b[0]+((b[2]-tw)*0.5).max(5.0),b[1],b[2]-9.0,b[3]],name,px,if active {WHITE}else{DIM},w,h);
 }
-fn scroll_marker(out:&mut Vec<UiVertex>,b:[f32;4],count:usize,first:usize,visible:usize,w:u32,h:u32) {
-    if count<=visible{return;}
-    let fraction=visible as f32/count as f32;
-    let y=b[1]+b[3]*(first as f32/count as f32);
-    box_fill(out,[b[0]+b[2]-5.0,b[1],3.0,b[3]],[0.17,0.25,0.32,0.7],w,h);
-    box_fill(out,[b[0]+b[2]-5.0,y,3.0,(b[3]*fraction).max(16.0).min(b[3])],CYAN,w,h);
+#[derive(Clone, Copy)]
+pub(crate) enum DemoScroll {
+    Recordings,
+    Details,
+}
+
+impl Layout {
+    pub(crate) fn scrollbar(self, view: &DemoBrowserUi, pane: DemoScroll) -> Option<super::kit::Scrollbar> {
+        let (b, first, count, visible) = match pane {
+            DemoScroll::Recordings => (self.list_rows(), view.list_scroll, view.names.len(), self.list_visible()),
+            DemoScroll::Details => (self.detail_rows(), view.detail_scroll, view.lines.len(), self.detail_visible()),
+        };
+        let track = [b[0] + b[2] - 5.0, b[1], 3.0, b[3]];
+        super::kit::Scrollbar::rows(track, 16.0, first, count, visible)
+    }
+}
+
+fn scroll_marker(out: &mut Vec<UiVertex>, bar: Option<super::kit::Scrollbar>, w: u32, h: u32) {
+    if let Some(bar) = bar {
+        box_fill(out, bar.track, [0.17, 0.25, 0.32, 0.7], w, h);
+        box_fill(out, bar.thumb, CYAN, w, h);
+    }
 }
 
 pub(crate) fn build(out:&mut Vec<UiVertex>, ui:&UiSnapshot,w:u32,h:u32) {
@@ -208,7 +224,7 @@ pub(crate) fn build(out:&mut Vec<UiVertex>, ui:&UiSnapshot,w:u32,h:u32) {
         line(out,&font,[b[0]+11.0,b[1],b[2]-20.0,b[3]],name,mid,
             if index==browser.selected {WHITE}else{DIM},w,h);
     }
-    scroll_marker(out,lr,browser.names.len(),start,lv,w,h);
+    scroll_marker(out, l.scrollbar(browser, DemoScroll::Recordings), w, h);
     // Inspector title and segmented Taffy tabs.
     let right=l.tabs[0];
     line(out,&font,[right+12.0,l.tabs[1]-68.0,l.tabs[2]-24.0,35.0],&browser.title,large,WHITE,w,h);
@@ -264,7 +280,7 @@ pub(crate) fn build(out:&mut Vec<UiVertex>, ui:&UiSnapshot,w:u32,h:u32) {
             }
         }
     }
-    scroll_marker(out,dr,browser.lines.len(),from,dv,w,h);
+    scroll_marker(out, l.scrollbar(browser, DemoScroll::Details), w, h);
     if browser.lines.is_empty() {line(out,&font,[dr[0]+7.0,dr[1],dr[2]-14.0,ROW],&browser.status,mid,DIM,w,h);}
     button(out,&font,l.play,"PLAY DEMO",true,hover(l.play),w,h);
     button(out,&font,l.refresh,"REFRESH",false,hover(l.refresh),w,h);

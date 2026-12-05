@@ -136,7 +136,7 @@ pub(super) fn create(device: &wgpu::Device, output: wgpu::TextureFormat) -> Pipe
         })]);
 
     let text_layout = b.layout("JKA neon menu text", &[uniform_entry(0, both), texture_entry(1), texture_entry(2), sampler_entry(3)]);
-    let text_shader = b.shader("JKA neon menu text WGSL", include_str!("../../neon_menu/neon_text.wgsl"));
+    let text_shader = b.shader("JKA neon menu text WGSL", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/neon_menu/neon_text.wgsl")));
     let text_buffers = [Some(wgpu::VertexBufferLayout {
         array_stride: 48,
         step_mode: wgpu::VertexStepMode::Vertex,
@@ -147,7 +147,7 @@ pub(super) fn create(device: &wgpu::Device, output: wgpu::TextureFormat) -> Pipe
     let text_crt = b.pipeline("JKA neon menu CRT text", &text_layout, &text_shader, "fs_main", CRT_FORMAT, over, &text_buffers);
 
     let blur_layout = b.layout("JKA neon menu blur", &[texture_entry(0), texture_entry(1), sampler_entry(2)]);
-    let blur_shader = b.shader("JKA neon menu blur WGSL", include_str!("../../neon_menu/neon_blur.wgsl"));
+    let blur_shader = b.shader("JKA neon menu blur WGSL", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/neon_menu/neon_blur.wgsl")));
     let blur_down = b.pipeline("JKA neon menu blur down", &blur_layout, &blur_shader, "fs_down", HDR, None, &[]);
     let blur_up = b.pipeline("JKA neon menu blur up", &blur_layout, &blur_shader, "fs_up", HDR, None, &[]);
 
@@ -155,20 +155,20 @@ pub(super) fn create(device: &wgpu::Device, output: wgpu::TextureFormat) -> Pipe
         texture_entry(0), texture_entry(1), texture_entry(2), sampler_entry(3), uniform_entry(4, fragment), texture_entry(5),
         texture_entry(6),
     ]);
-    let outside_shader = b.shader("JKA neon menu street WGSL", include_str!("../../neon_menu/neon_outside.wgsl"));
+    let outside_shader = b.shader("JKA neon menu street WGSL", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/neon_menu/neon_outside.wgsl")));
     let outside = b.pipeline("JKA neon menu street", &outside_layout, &outside_shader, "fs_main", HDR, None, &[]);
 
     let window_layout = b.layout("JKA neon menu window", &[
         texture_entry(0), texture_entry(1), texture_entry(2), sampler_entry(4),
         uniform_entry(5, fragment), uniform_entry(6, fragment), texture_entry(7), texture_entry(8),
     ]);
-    let window_shader = b.shader("JKA neon menu window WGSL", include_str!("../../neon_menu/neon_window.wgsl"));
+    let window_shader = b.shader("JKA neon menu window WGSL", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/neon_menu/neon_window.wgsl")));
     let window = b.pipeline("JKA neon menu window", &window_layout, &window_shader, "fs_main", output, None, &[]);
     let passthrough = b.pipeline("JKA neon menu scene copy", &window_layout, &window_shader, "fs_passthrough", output, None, &[]);
 
     // The stock crt-lottes port, unchanged, rendering into the menu monitor.
     let crt_layout = b.layout("JKA neon menu CRT", &[texture_entry(0), sampler_entry(1), uniform_entry(2, fragment)]);
-    let crt_shader = b.shader("JKA neon menu crt-lottes WGSL", include_str!("../../crt_lottes.wgsl"));
+    let crt_shader = b.shader("JKA neon menu crt-lottes WGSL", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/crt_lottes.wgsl")));
     let crt = b.pipeline("JKA neon menu crt-lottes", &crt_layout, &crt_shader, "fs_lottes", CRT_FORMAT, None, &[]);
 
     Pipelines {

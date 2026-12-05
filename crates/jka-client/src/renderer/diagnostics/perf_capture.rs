@@ -299,6 +299,8 @@ const FIELDS: &[&str] = &[
     "egui_paint_jobs",
     "shitter_texture_pipeline_ready",
     "shitter_native_enabled",
+    "shitter_precompute_requested",
+    "shitter_precompute_static_draws",
 ];
 
 /// Render-thread loop sections around `Renderer::render()`, measured only
@@ -639,6 +641,12 @@ impl PerfRow {
                 f64::from(u8::from(renderer.collision_world_pipeline.as_ref()
                     .is_some_and(|pipeline| pipeline.textured.is_some()))),
                 f64::from(u8::from(crate::renderer::collision_world_only())),
+                f64::from(u8::from(crate::renderer::shitter_precompute_enabled())),
+                renderer.world.as_ref().filter(|world| world.shitter_precomputed_active)
+                    .map_or(0.0, |world| {
+                        world.native_grid_draw.as_ref().map_or(0, |d| d.count) as f64
+                            + world.native_grid_draw_gray.as_ref().map_or(0, |d| d.count) as f64
+                    }),
             ],
             gpu_passes: std::array::from_fn(|pass| {
                 gpu_timing.and_then(|timing| timing.milliseconds[pass]).unwrap_or(f64::NAN)

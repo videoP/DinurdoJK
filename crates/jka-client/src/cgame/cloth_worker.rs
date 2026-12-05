@@ -472,6 +472,7 @@ mod tests {
     ) -> ClothSurfaceFrame {
         let count = positions.len();
         ClothSurfaceFrame {
+            hair_root_mask: None,
             surface_index: index,
             surface_name: name.into(),
             bind_positions: positions.clone(),

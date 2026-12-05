@@ -793,7 +793,7 @@ fn create_froxel_resources(device: &wgpu::Device) -> FroxelResources {
     });
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("JKA froxel volumetric fog shader"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("../froxel_fog.wgsl").into()),
+        source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/froxel_fog.wgsl")).into()),
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("JKA froxel volumetric fog pipeline layout"),
@@ -907,7 +907,7 @@ mod tests {
 
     #[test]
     fn froxel_fog_wgsl_parses_and_validates() {
-        let source = include_str!("../froxel_fog.wgsl");
+        let source = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/froxel_fog.wgsl"));
         let module = wgpu::naga::front::wgsl::parse_str(source)
             .unwrap_or_else(|error| panic!("froxel_fog: {}", error.emit_to_string(source)));
         wgpu::naga::valid::Validator::new(

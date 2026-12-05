@@ -857,6 +857,10 @@ impl App {
         self.console_wrap_layout().rows.len().saturating_sub(visible_lines)
     }
 
+    pub(in crate::app) fn console_drag_to(&mut self, drag: crate::ui::kit::ScrollDrag, y: f32) {
+        self.console_scroll = ((1.0 - drag.fraction(y)) * self.console_max_scroll() as f32).round() as usize;
+    }
+
     pub(in crate::app) fn scroll_console(&mut self, rows: i32) {
         if rows > 0 {
             self.console_scroll =

@@ -82,6 +82,7 @@ impl App {
             ui::append_broadcast_flag_images(&mut images);
         }
         ui::append_mp_timer_image(&mut images, self.siege_timer_menu.as_ref());
+        ui::append_vehicle_hud_images(&mut images, self.vehicle_hud.as_ref());
         images
     }
 
@@ -349,6 +350,7 @@ impl App {
                 && self.overlay == OverlayMode::Game { Some(self.native_demo_browser_ui()) } else { None },
             prediction_debug,
             hud,
+            vehicle_hud: self.vehicle_hud.clone(),
             jk2_flags: self.jk2_flags_ui(),
             jk2_inventory: self.jk2_persistent_inventory_ui(),
             team_overlay: self.team_overlay_ui(),
@@ -376,7 +378,7 @@ impl App {
             icon_shader_flags: Vec::new(),
             extension_shader_flags: Vec::new(),
             clean_font: None,
-            enemy_info_font: None,
+            enemy_icon_edges: None,
             avatar_atlas: None,
             movement_keys: self.movement_keys_hud,
             strafe_helper: if in_studio {
@@ -399,8 +401,7 @@ impl App {
             // loading HUD must never replace the editing canvas.
             loading: self.unified_loading_ui(),
             update_notice: self.native_update_notice_ui(),
-            shader_compile_progress: None, // Render thread owns worker progress.
-            shader_compile_stage: None,
+            shader_compile_hud: None, // Render thread owns worker progress.
             sun_bake_progress: self.sun_bake_progress.and_then(|(completed, stage)| {
                 (!matches!(stage, crate::renderer::SunBakeStage::Off | crate::renderer::SunBakeStage::Ready | crate::renderer::SunBakeStage::Fallback | crate::renderer::SunBakeStage::Failed))
                     .then_some(MapLoadingBar {
@@ -1205,7 +1206,7 @@ impl App {
     }
 
     pub(in crate::app) fn scoreboard_should_show(&self) -> bool {
-        self.scores_showing || self.scoreboard_forced_by_player_state()
+        self.scores_showing || self.scoreboard_cursor.active || self.scoreboard_forced_by_player_state()
     }
 
     pub(in crate::app) fn visible_scoreboard(&self) -> Option<UiScoreboard> {

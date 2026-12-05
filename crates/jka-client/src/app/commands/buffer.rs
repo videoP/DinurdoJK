@@ -276,6 +276,14 @@ impl App {
             }
         }
         self.console_buffer_running = false;
+        if executed != 0 && self.startup_first_frame_seen && self.startup_commands.is_empty()
+            && std::mem::take(&mut self.startup_frontend_deferred)
+            && self.front_end && self.loading.is_none() && self.frontend_background_request_id.is_none()
+            && !self.quit_requested
+        {
+            // Invalid or rejected startup maps still get the normal menu scene.
+            self.request_frontend_background();
+        }
         if std::mem::take(&mut self.console_userinfo_dirty) {
             self.send_userinfo();
         }

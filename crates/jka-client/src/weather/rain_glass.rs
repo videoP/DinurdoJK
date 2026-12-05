@@ -17,7 +17,7 @@ const MASK_CHANNELS: u32 = 4;
 const MASK_BYTES: usize = (MASK_SIZE * MASK_SIZE * MASK_CHANNELS) as usize;
 const DROPLET_MASK_QPATH: &str = "textures/japro/droplets.rgba";
 const RIVULET_MASK_QPATH: &str = "textures/japro/rivulets.rgba";
-const SHADER: &str = include_str!("rain_glass.wgsl");
+const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/weather/rain_glass.wgsl"));
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]

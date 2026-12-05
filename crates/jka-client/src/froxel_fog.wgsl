@@ -35,18 +35,9 @@ struct FroxelSettings {
     local_fogs: array<LocalFogVolume, 16>,
 };
 
-struct PointLight {
-    position_radius: vec4<f32>,
-    color_intensity: vec4<f32>,
-    emitter: vec4<f32>, // xyz normal/direction; w: -1 segment, 0 point, 1/2 area, 3 spot
-    shape: vec4<f32>,   // spot: x inner cone cos, y outer cone cos
-    shadow: vec4<f32>,
-};
+// @djk-include lighting/light_interface.wgsl#PointLight
 
-struct ClusterRecord {
-    count: u32,
-    indices: array<u32, 32>,
-};
+// @djk-include lighting/light_interface.wgsl#ClusterRecord
 
 struct LightingSettings {
     values: vec4<u32>, // enabled, light count, viewport width, viewport height
@@ -69,13 +60,7 @@ struct LightingSettings {
 @group(0) @binding(10) var wind_noise_sampler: sampler;
 @group(0) @binding(11) var sky_admission_texture: texture_depth_2d_array;
 
-fn world_ray(uv: vec2<f32>) -> vec3<f32> {
-    // Reversed-Z: unproject on the far plane (see post.wgsl world_ray).
-    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
-    var world_far = settings.inv_view_proj * ndc;
-    world_far = world_far / max(abs(world_far.w), 1e-6);
-    return normalize(world_far.xyz - settings.camera_pos_time.xyz);
-}
+// @djk-include post/depth_reconstruction.wgsl#world_ray
 
 fn slice_edge(slice_plus_one: u32) -> f32 {
     let z = f32(slice_plus_one) / f32(FROXEL_Z);
@@ -208,27 +193,7 @@ fn local_light_attenuation(light: PointLight, distance_to_light: f32) -> f32 {
     return edge * edge;
 }
 
-fn emitter_visibility(light: PointLight, direction_to_light: vec3<f32>) -> f32 {
-    // Runtime spot/projected light. direction_to_light points receiver->source,
-    // so -direction_to_light is the emitted ray direction source->receiver.
-    if (light.shadow.w >= 0.5 && light.emitter.w > 2.5) {
-        let cone_cos = dot(normalize(light.emitter.xyz), -direction_to_light);
-        let inner = clamp(light.shape.x, -1.0, 1.0);
-        let outer = clamp(light.shape.y, -1.0, inner);
-        if (inner - outer <= 1.0e-5) {
-            return select(0.0, 1.0, cone_cos >= inner);
-        }
-        return smoothstep(outer, inner, cone_cos);
-    }
-    if (light.emitter.w < 0.5) {
-        return 1.0;
-    }
-    let facing = dot(normalize(light.emitter.xyz), -direction_to_light);
-    if (light.emitter.w > 1.5) {
-        return abs(facing);
-    }
-    return max(facing, 0.0);
-}
+// @djk-include lighting/light_interface.wgsl#emitter_visibility
 
 fn precipitation_exposure(world: vec3<f32>) -> f32 {
     if (settings.rain_params.x <= 0.5 && settings.rain_params.w <= 0.001) {

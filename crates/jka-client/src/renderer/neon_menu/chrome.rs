@@ -96,11 +96,11 @@ fn make_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat) -> ChromeP
         include_str!("../../neon_menu/neon_signs.wgsl"), "fs_main", HDR, Some(ADDITIVE),
         &[Some(wgpu::VertexBufferLayout { array_stride: 32, step_mode: wgpu::VertexStepMode::Instance,
             attributes: &attrs })]);
-    let blur_source = include_str!("../../neon_menu/neon_blur.wgsl");
+    let blur_source = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/neon_menu/neon_blur.wgsl"));
     let blur_down = create("Frontend neon bloom down", &blur_layout, blur_source, "fs_down", HDR, None, &[]);
     let blur_up = create("Frontend neon bloom up", &blur_layout, blur_source, "fs_up", HDR, None, &[]);
     let composite = create("Frontend neon bloom composite", &composite_layout,
-        include_str!("../../neon_menu/neon_chrome.wgsl"), "fs_main", format, Some(OVER), &[]);
+        include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/neon_menu/neon_chrome.wgsl")), "fs_main", format, Some(OVER), &[]);
     ChromePipelines { footer, signs, blur_down, blur_up, composite,
         footer_layout, signs_layout, blur_layout, composite_layout }
 }

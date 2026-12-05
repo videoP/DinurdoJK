@@ -32,7 +32,7 @@ struct WeatherSurfaceSettings {
 struct GrassInstanceWords { words: array<u32>, };
 @group(1) @binding(0) var<storage, read> grass_instances: GrassInstanceWords;
 @group(1) @binding(1) var<storage, read> visible_indices: array<u32>;
-struct PreparedWords { words: array<u32>, };
+// @djk-include geometry/grass.wgsl#PreparedWords
 @group(1) @binding(2) var<storage, read_write> prepared_instances: PreparedWords;
 
 struct PrepareJob {
@@ -62,18 +62,9 @@ const PI: f32 = 3.14159265358979323846;
 const TAU: f32 = 6.28318530717958647692;
 const PREPARED_WORDS: u32 = 11u;
 
-fn hash12(x: vec2<f32>) -> f32 {
-    var p = bitcast<vec2<u32>>(x);
-    p = vec2<u32>(1103515245u) * ((p >> vec2<u32>(1u)) ^ p.yx);
-    let h32 = 1103515245u * (p.x ^ (p.y >> 3u));
-    let n = h32 ^ (h32 >> 16u);
-    return f32(n) * (1.0 / 4294967295.0);
-}
+// @djk-include common/hash.wgsl#hash12
 
-fn ease_in_quartic(x: f32) -> f32 {
-    let a = x * x;
-    return a * a;
-}
+// @djk-include geometry/grass.wgsl#ease_in_quartic
 
 struct LoadedGrassInstance {
     position: vec3<f32>,

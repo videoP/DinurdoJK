@@ -255,7 +255,7 @@ impl Default for NetworkSettings {
             plugin_disable: 1536,
             chat_bubble_self: true,
             chat_bubble_unfocused: true,
-            model_repository: String::new(),
+            model_repository: "https://s.playja.pro/jkadownload".into(),
             model_auto_download: false,
         }
     }
@@ -1871,7 +1871,7 @@ fn ridden_vehicle(
 
 /// CG_G2AnimEntModelLoad: vehicles send their vehicle type as the model name
 /// (`$swoop_mp`); only CLASS_VEHICLE NPCs with such a name get a vehicle_t.
-fn vehicle_type_name(
+pub(crate) fn vehicle_type_name(
     configstrings: &std::collections::BTreeMap<u16, Vec<u8>>,
     state: &jka_protocol::gamestate::EntityState,
 ) -> Option<String> {
@@ -2592,6 +2592,11 @@ impl Predictor {
         if origin.iter().all(|v| v.is_finite()) {
             self.vehicle_cam_pos = origin;
         }
+    }
+
+    /// The predicted vehicle_t's (m_iTurboTime, m_iGravTime), once one exists.
+    pub fn vehicle_timers(&self) -> Option<(i32, i32)> {
+        self.native.as_ref()?.vehicle_timers()
     }
 
     /// The effects and sounds BG started while predicting since the last take.
@@ -4384,11 +4389,11 @@ mod tests {
             (36, b"0x7".to_vec()),
         ]);
         let settings = predict_settings(&config, &ps);
-        assert_eq!((settings.backend, settings.server_mod, settings.cinfo, settings.jcinfo, settings.jcinfo2), (1, 1, 123, 123, 8));
+        assert_eq!((settings.server_mod, settings.cinfo, settings.jcinfo, settings.jcinfo2), (1, 123, 123, 8));
         assert_eq!((settings.pmove_msec, settings.hook_pull, settings.legacy_fixes), (1, 900, 7));
         config.insert(0, br"\gamename\basejka\jcinfo\123".to_vec());
         let settings = predict_settings(&config, &ps);
-        assert_eq!((settings.backend, settings.server_mod, settings.cinfo, settings.jcinfo, settings.jcinfo2, settings.legacy_fixes), (1, 0, 0, 0, 0, 7));
+        assert_eq!((settings.server_mod, settings.cinfo, settings.jcinfo, settings.jcinfo2, settings.legacy_fixes), (0, 0, 0, 0, 7));
         assert_eq!(settings.pmove_msec, 8);
         assert_eq!(settings.hook_pull, 0);
         config.clear();
@@ -4426,7 +4431,7 @@ mod tests {
     }
 
     #[test]
-    fn base_and_unknown_servers_always_use_taystjk_prediction() {
+    fn base_and_unknown_servers_use_stock_prediction_settings() {
         let ps = PlayerState::default();
         for serverinfo in [
             br"\gamename\basejka".as_slice(),
@@ -4435,7 +4440,6 @@ mod tests {
         ] {
             let config = std::collections::BTreeMap::from([(0, serverinfo.to_vec())]);
             let settings = predict_settings(&config, &ps);
-            assert_eq!(settings.backend, 1);
             assert_eq!(settings.server_mod, 0);
         }
     }

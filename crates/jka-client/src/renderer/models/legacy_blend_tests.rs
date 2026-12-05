@@ -12,7 +12,7 @@ fn legacy_model_blends_match_display_equations_for_overlapping_layers() {
         let adapter = instance.request_adapter(&Default::default()).await.unwrap();
         let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let md3 = include_str!("../../md3.wgsl");
+        let md3 = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/md3.wgsl"));
         let declaration = |name| crate::renderer::rt_models::declaration(md3, name).unwrap();
         // The actual unlit fragment, colour transfers and blend pipeline are
         // exercised. Only the camera/pose/fog are replaced by fixture geometry.

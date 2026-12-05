@@ -35,10 +35,7 @@ fn vs_main(in: In) -> Out {
     return out;
 }
 
-fn rounded_box(p: vec2<f32>, half: vec2<f32>, radius: f32) -> f32 {
-    let q = abs(p) - half + vec2<f32>(radius);
-    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
-}
+// @djk-include ui/neon.wgsl#rounded_box
 
 @fragment
 fn fs_main(in: Out) -> @location(0) vec4<f32> {

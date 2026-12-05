@@ -74,10 +74,7 @@ const RIVULET_STEER_STRENGTH: f32 = 1.35;
 const RIVULET_STEER_SCROLL: f32 = 0.85;
 const RIVULET_SHEAR: f32 = 0.06;
 
-struct VertexOut {
-    @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-};
+// @djk-include post/fullscreen.wgsl#VertexOut
 
 @vertex
 fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {

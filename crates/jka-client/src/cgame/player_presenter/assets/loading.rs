@@ -9,8 +9,8 @@ use crate::cgame::player_presenter::source_player::{
 };
 use crate::cgame::player_presenter::{
     asset_jobs, build_joined_breast_bakes, build_lod_gpu_meshes, materials, openjk_default_gla, parse_gla,
-    player_model_key, static_model_key, AlphaGen, Arc, AssetPriority, AssetSearchPath,
-    AssetSource, AssetState, BTreeMap, DynamicModelAlphaMode, GlaAnimation, HashMap, JiggleProfile, JiggleRemeshTuning,
+    player_model_key, static_model_key, AlphaGen, Arc, AssetPriority, AssetRegistry, AssetSearchPath,
+    AssetSource, AssetState,BTreeMap, DynamicModelAlphaMode, GlaAnimation, HashMap, JiggleProfile, JiggleRemeshTuning,
     Mutex, OnceLock, PlayerModelAsset, PlayerPresenter, PlayerSurfaceAsset, Requested,
     ResolvedMaterial, ResolvedStage, RgbGen, SaberDefinition, SaberModelAsset, Shader,
     SurfaceOverlay, TcGen, TcMod, TextureData, Textures, Vec3, Wave, WaveFunc, ASSET_PENDING,
@@ -523,6 +523,7 @@ pub(in crate::cgame::player_presenter) fn blended_stages<'a>(
                 | DynamicModelAlphaMode::StageMaskBlend))
             || (is_primary && mode == Some(DynamicModelAlphaMode::Opaque));
     }
+    keep_additive_stages_in_order(&mut stages);
     if opaque_primary {
         // The opaque base must itself be drawable, else the overlays would
         // replace it. A lone base without tcMods keeps the compact path.
@@ -554,6 +555,30 @@ pub(in crate::cgame::player_presenter) fn blended_stages<'a>(
         stages
     } else {
         Vec::new()
+    }
+}
+
+/// TaystJK draws every stage of a shader in authored order. Our renderer
+/// moves legacy-encoded modes (`renderer::models::legacy_blend::eligible`:
+/// AdditiveOne, DstColorAdd, StageMaskBlend) into a separate encoded pass that
+/// runs after the ordinary blended phase. A GL_ONE GL_ONE stage followed by a
+/// linear-pass blended stage would then land on top instead of underneath
+/// (e.g. [SJO]loda `torso_blue`: env add, then an opaque-alpha `blend` repaint
+/// and a `filter` tint; the add must be painted over). Submit such an add
+/// as the in-order `Additive` (SRC_ALPHA ONE) mode: identical for an image
+/// without alpha, approximate for an alpha-channel image.
+fn keep_additive_stages_in_order(stages: &mut [(&jka_assets::shader::Stage, DynamicModelAlphaMode)]) {
+    use DynamicModelAlphaMode as Mode;
+    let linear_blended = |mode: Mode| !matches!(mode,
+        Mode::Opaque | Mode::Mask | Mode::BlendDepthWrite | Mode::BlendUnlitDepthWrite
+            | Mode::AdditiveOne | Mode::DstColorAdd | Mode::StageMaskBlend | Mode::SightShellNoDepth);
+    let Some(last_linear) = stages.iter().rposition(|&(_, mode)| linear_blended(mode)) else {
+        return;
+    };
+    for (_, mode) in &mut stages[..last_linear] {
+        if *mode == Mode::AdditiveOne {
+            *mode = Mode::Additive;
+        }
     }
 }
 
@@ -930,11 +955,149 @@ fn normalize_character_surface_names(glm: &mut jka_assets::ghoul2::GlmModel, jk2
     }
 }
 
+const G2SURFACEFLAG_OFF: u32 = 0x0000_0002;
+const G2SURFACEFLAG_NODESCENDANTS: u32 = 0x0000_0100;
+/// TaystJK CG_ParseSurfsFile reads into `char text[20000]` and rejects
+/// `len >= sizeof(text) - 1`.
+const MAX_SURF_FILE_BYTES: usize = 20_000 - 2;
+/// TaystJK cg_players.c MAX_SURF_LIST_SIZE (buffer size incl. terminator).
+const MAX_SURF_LIST_SIZE: usize = 1024;
+
+/// One `G2API_SetSurfaceOnOff` call from a player's `.surf` file, in order.
+type SurfOverride = (String, u32);
+
+/// Minimal TaystJK `COM_ParseExt`: whitespace/comment skipping, quoted
+/// strings, and words ending at the first byte <= ' '. `None` = data_p NULL.
+fn com_parse_ext(data: &[u8], cursor: &mut Option<usize>, allow_line_breaks: bool) -> Vec<u8> {
+    let Some(mut pos) = *cursor else { return Vec::new() };
+    let mut has_new_lines = false;
+    loop {
+        while pos < data.len() && data[pos] <= b' ' {
+            has_new_lines |= data[pos] == b'\n';
+            pos += 1;
+        }
+        if pos >= data.len() {
+            *cursor = None;
+            return Vec::new();
+        }
+        if has_new_lines && !allow_line_breaks {
+            *cursor = Some(pos);
+            return Vec::new();
+        }
+        if data[pos] == b'/' && data.get(pos + 1) == Some(&b'/') {
+            pos += 2;
+            while pos < data.len() && data[pos] != b'\n' {
+                pos += 1;
+            }
+        } else if data[pos] == b'/' && data.get(pos + 1) == Some(&b'*') {
+            pos += 2;
+            while pos < data.len() && !(data[pos] == b'*' && data.get(pos + 1) == Some(&b'/')) {
+                pos += 1;
+            }
+            pos = (pos + 2).min(data.len());
+        } else {
+            break;
+        }
+    }
+    let mut token = Vec::new();
+    if data[pos] == b'"' {
+        pos += 1;
+        while pos < data.len() && data[pos] != b'"' {
+            if token.len() < 1023 {
+                token.push(data[pos]);
+            }
+            pos += 1;
+        }
+        *cursor = Some((pos + 1).min(data.len()));
+        return token;
+    }
+    while pos < data.len() && data[pos] > b' ' {
+        if token.len() < 1023 {
+            token.push(data[pos]);
+        }
+        pos += 1;
+    }
+    *cursor = Some(pos);
+    token
+}
+
+/// TaystJK CG_ParseSurfsFile + the surfOff/surfOn application in
+/// CG_RegisterClientModelname. Values are joined with ',' and the joined
+/// list is re-tokenized on whitespace only, exactly as upstream (so a
+/// comma-joined pair is one token that matches no surface). Off is applied
+/// before On.
+fn parse_player_surf_file(bytes: &[u8]) -> Vec<SurfOverride> {
+    let end = bytes.iter().position(|&byte| byte == 0).unwrap_or(bytes.len());
+    let data = &bytes[..end];
+    let (mut surf_off, mut surf_on) = (Vec::<u8>::new(), Vec::<u8>::new());
+    let mut cursor = Some(0);
+    loop {
+        let token = com_parse_ext(data, &mut cursor, true);
+        if token.is_empty() {
+            break;
+        }
+        let list = if token.eq_ignore_ascii_case(b"surfOff") {
+            &mut surf_off
+        } else if token.eq_ignore_ascii_case(b"surfOn") {
+            &mut surf_on
+        } else {
+            continue;
+        };
+        // COM_ParseString never reports failure (it tests the pointer, not
+        // the token), so an empty value still takes the copy/append path.
+        let value = com_parse_ext(data, &mut cursor, false);
+        if !list.is_empty() {
+            list.push(b',');
+        }
+        list.extend_from_slice(&value);
+        list.truncate(MAX_SURF_LIST_SIZE - 1);
+    }
+    let mut overrides = Vec::new();
+    for (list, flags) in [(surf_off, G2SURFACEFLAG_OFF), (surf_on, 0)] {
+        let mut cursor = Some(0);
+        loop {
+            let token = com_parse_ext(&list, &mut cursor, true);
+            if token.is_empty() {
+                break;
+            }
+            overrides.push((String::from_utf8_lossy(&token).to_ascii_lowercase(), flags));
+        }
+    }
+    overrides
+}
+
+/// `models/players/<model>/model_<skin>.surf`; multi-part skins never use one.
+fn player_surf_overrides(source: &mut dyn ModelSource, info: &crate::cgame::ClientInfo) -> Vec<SurfOverride> {
+    if info.skin_name.contains('|') {
+        return Vec::new();
+    }
+    let qpath = format!("models/players/{}/model_{}.surf", info.model_name, info.skin_name);
+    match source.read_optional(&qpath, MAX_SURF_FILE_BYTES) {
+        Ok(Some(bytes)) => parse_player_surf_file(&bytes),
+        Ok(None) => Vec::new(),
+        Err(error) => {
+            rverbose!(1, "PLAYER SURF FILE IGNORED: {qpath}: {error}");
+            Vec::new()
+        }
+    }
+}
+
+/// G2_SetSurfaceOnOff: only the OFF/NODESCENDANTS bits of the GLM flags are
+/// replaced, so bolt surfaces stay undrawn; the last call for a name wins.
+fn surface_flags_with_overrides(name: &str, flags: u32, overrides: &[SurfOverride]) -> u32 {
+    overrides
+        .iter()
+        .rev()
+        .find(|(surface, _)| surface.eq_ignore_ascii_case(name))
+        .map_or(flags, |&(_, off)| (flags & !(G2SURFACEFLAG_OFF | G2SURFACEFLAG_NODESCENDANTS)) | off)
+}
+
 fn build_character_model(
     source: &mut dyn ModelSource,
     model_qpath: String,
     requested_skin_qpath: Option<String>,
     fallback_skin_qpath: Option<String>,
+    surf_overrides: Vec<SurfOverride>,
     female: bool,
     npc_model: bool,
     key: String,
@@ -1027,11 +1190,12 @@ fn build_character_model(
     // Model-load-only promotion: ordinary GLM hair* surfaces get virtual
     // secondary-motion palette bones. Existing animation skeletons stay intact.
     let mut hair_jiggles = Vec::new();
+    let mut scalp_hair_surfaces = std::collections::HashSet::new();
     let promoted_hair = jka_assets::source1_jiggle::promote_named_hair_surfaces(
-        Arc::make_mut(&mut glm), &gla, &mut hair_jiggles,
+        Arc::make_mut(&mut glm), &gla, &mut hair_jiggles, &mut scalp_hair_surfaces,
     );
     if promoted_hair > 0 {
-        devprintln!(2, "PLAYER HAIR PHYSICS: {model_qpath} auto surfaces={promoted_hair}");
+        devprintln!(2, "PLAYER HAIR PHYSICS: {model_qpath} auto surfaces={promoted_hair} scalp={}", scalp_hair_surfaces.len());
     }
 
     let jiggle = if humanoid {
@@ -1099,7 +1263,9 @@ fn build_character_model(
         let skin_off = skin_shader.is_some_and(|shader| shader.eq_ignore_ascii_case("*off"));
         // TaystJK RenderSurfaces: only zero-flag surfaces are rendered.
         // ISBOLT (0x1) is attachment geometry; OFF (0x2) is hidden geometry.
-        let default_visible = !skin_off && hierarchy.flags == 0;
+        // A player `.surf` file may toggle OFF before the first render.
+        let flags = surface_flags_with_overrides(&hierarchy.name, hierarchy.flags, &surf_overrides);
+        let default_visible = !skin_off && flags == 0;
         let shader_name = if skin_off {
             hierarchy.shader.as_str()
         } else {
@@ -1112,6 +1278,7 @@ fn build_character_model(
         let two_sided = material.two_sided;
         surfaces.push(PlayerSurfaceAsset {
             surface_index: surface.surface_index,
+            scalp_hair: scalp_hair_surfaces.contains(&surface.surface_index),
             default_visible,
             surface_name: hierarchy.name.clone(),
             texture: material.texture,
@@ -1134,6 +1301,7 @@ fn build_character_model(
                 jiggle.as_deref(),
                 jiggle_remesh,
                 &joined_breast_bakes,
+                scalp_hair_surfaces.contains(&surface.surface_index),
             )?,
         });
     }
@@ -1197,11 +1365,13 @@ pub(in crate::cgame::player_presenter) fn build_player_model(
         );
     }
     let female = authored_model_is_female(source, info);
+    let surf_overrides = player_surf_overrides(source, info);
     build_character_model(
         source,
         info.model_qpath(),
         Some(info.skin_qpath()),
         Some(info.default_skin_qpath()),
+        surf_overrides,
         female,
         false,
         key,
@@ -1220,6 +1390,7 @@ pub(in crate::cgame::player_presenter) fn build_npc_model(
         request.model_qpath.clone(),
         request.skin_qpath.clone(),
         None,
+        Vec::new(),
         false,
         true,
         key,
@@ -1364,6 +1535,7 @@ pub(in crate::cgame::player_presenter) fn build_static_glm(
                     && material.texture.is_none()));
         surfaces.push(PlayerSurfaceAsset {
             surface_index: surface.surface_index,
+            scalp_hair: false,
             default_visible: true,
             surface_name: hierarchy.name.clone(),
             texture: material.texture,
@@ -1385,6 +1557,7 @@ pub(in crate::cgame::player_presenter) fn build_static_glm(
                 None,
                 JiggleRemeshTuning::default(),
                 &HashMap::new(),
+                false,
             )?,
         });
     }
@@ -2014,8 +2187,12 @@ impl PlayerPresenter {
     }
 
     /// New packs entered the download layer: add their shaders and retry the
-    /// registrations that failed without them. Loaded models stay resident.
-    pub fn adopt_downloaded_models(&mut self) {
+    /// registrations that failed without them. Loaded models stay resident
+    /// unless a pack `replaced` an older copy.
+    pub fn adopt_downloaded_models(&mut self, replaced: bool) -> Result<(), String> {
+        if replaced {
+            return self.rebuild_player_models();
+        }
         let shaders = jka_assets::downloaded::merge_shaders(&self.assets, &self.shaders);
         if !Arc::ptr_eq(&shaders, &self.shaders) {
             self.shaders = shaders;
@@ -2027,6 +2204,23 @@ impl PlayerPresenter {
         self.async_models.retry_failed();
         self.async_static_models.retry_failed();
         self.failed_models.clear();
+        Ok(())
+    }
+
+    /// Same live rebuild as a jiggle remesh, plus a fresh shader table and
+    /// texture cache. Entities keep drawing their old body until the new one
+    /// is ready.
+    fn rebuild_player_models(&mut self) -> Result<(), String> {
+        self.retry_failed_assets()?;
+        self.jiggle.clear();
+        self.models.clear();
+        self.async_models = AssetRegistry::new("player model");
+        self.last_gpu.clear();
+        for runtime in self.entities.values_mut() {
+            runtime.model_settled = false;
+        }
+        self.prime_default_player_models();
+        Ok(())
     }
 
     pub(in crate::cgame::player_presenter) fn resolve_surface_material(

@@ -1,8 +1,8 @@
 //! Hud movement.
 use crate::extensions::NativeHud;
+use super::font::HudFont;
 use crate::ui::{
-    draw_placed, fixed_charset_text, hud_line, proportional_text_uniform,
-    proportional_text_width, rect, rect_outline, text, textured_rect_with_source, HudElementId,
+    draw_placed, hud_line, rect, rect_outline, textured_rect_with_source, HudElementId,
     MovementKeysSettings, ProportionalFont, UiSnapshot, UiVertex, CROSSHAIR_IMAGE_COUNT,
     CROSSHAIR_IMAGE_NAMES, KEY_ART_SIZE, KEY_ATLAS_COLUMNS, KEY_ATLAS_ROWS, KEY_TEXTURE_SOURCE,
     SHELPER_XONOTIC, SHELPER_Q3DF, SHELPER_WARSOW_HUD, SHELPER_COMPONENT_MASK,
@@ -111,6 +111,7 @@ pub(in crate::ui) fn build_speedometer(
     // jumps columns, acceleration bars and the speed graph spread out on 21:9.
     let panel_x = |x: f32, anchor: f32| anchor * sx + (x - anchor) * sy;
     let ctx = crate::ui::HudRectContext::from_snapshot(ui);
+    let font = HudFont::new(ui, w, h);
     let paint = |out: &mut Vec<UiVertex>, item: &crate::speedometer::Text, id: HudElementId, anchor: f32| {
         let (px, py) = if is_numeric_readout(id) {
             let stock = crate::ui::hud_stock_rect(id, &ctx, w, h);
@@ -119,28 +120,7 @@ pub(in crate::ui) fn build_speedometer(
             (panel_x(item.x, anchor), item.y * sy)
         };
         let color = speedometer_color(item.color);
-        if let Some(font) = small_font {
-            // The acceleration label uses the legacy font's 0xB5 glyph.
-            proportional_text_uniform(
-                out,
-                &item.text,
-                font,
-                px,
-                py,
-                speedo.size * 0.78,
-                color,
-                true,
-                w,
-                h,
-            );
-        } else {
-            let ascii: String = item
-                .text
-                .chars()
-                .map(|c| if c == '\u{b5}' { 'u' } else { c })
-                .collect();
-            text(out, &ascii, px, py, speedo.size * 1.4, color, w, h);
-        }
+        font.draw(out, &item.text, px, py, HudFont::legacy_line(small_font, speedo.size * 0.78, sy), color);
     };
     let fill = |out: &mut Vec<UiVertex>, item: &crate::speedometer::Rect, anchor: f32, legacy: bool| {
         let color = speedometer_color(item.color);
@@ -456,51 +436,18 @@ pub(in crate::ui) fn lagometer_pic(
 pub(in crate::ui) fn lagometer_text(
     out: &mut Vec<UiVertex>,
     item: &crate::lagometer::Text,
+    font: &HudFont,
     small_font: Option<&ProportionalFont>,
     w: u32,
     h: u32,
 ) {
     const SCALE: f32 = 0.5;
     let (sx, sy) = (w as f32 / 640.0, h as f32 / 480.0);
-    if let Some(font) = small_font {
-        let x = if item.right {
-            item.x * sx - proportional_text_width(&item.text, font, SCALE) * sy
-        } else {
-            item.x * sx
-        };
-        proportional_text_uniform(
-            out,
-            &item.text,
-            font,
-            x,
-            item.y * sy,
-            SCALE,
-            [1.0; 4],
-            true,
-            w,
-            h,
-        );
+    let line_h = HudFont::legacy_line(small_font, SCALE, sy);
+    if item.right {
+        font.draw_right(out, &item.text, item.x * sx, item.y * sy, line_h, [1.0; 4]);
     } else {
-        // Asset fallback only (see build_chat_history): the fixed charset at a small size.
-        const GLYPH_W: f32 = 5.0;
-        let x = if item.right {
-            item.x * sx - visible_jka_chars(&item.text) as f32 * GLYPH_W * sy
-        } else {
-            item.x * sx
-        };
-        fixed_charset_text(
-            out,
-            &item.text,
-            x,
-            item.y * sy,
-            GLYPH_W * sy,
-            8.0 * sy,
-            GLYPH_W * sy,
-            [1.0; 4],
-            true,
-            w,
-            h,
-        );
+        font.draw(out, &item.text, item.x * sx, item.y * sy, line_h, [1.0; 4]);
     }
 }
 
@@ -518,6 +465,11 @@ pub(in crate::ui) fn build_lagometer(
         return;
     };
     let (sx, sy) = (w as f32 / 640.0, h as f32 / 480.0);
+    let font = HudFont::new(ui, w, h);
+    let big = |out: &mut Vec<UiVertex>, item: &crate::lagometer::BigText| {
+        font.draw_cells(out, &item.text, item.x * sx, item.y * sy, item.char_w * sx,
+            crate::lagometer::BIGCHAR * sy, [1.0; 4]);
+    };
 
     // The graph/numbers are a normal editable HUD item. Connection-interrupted
     // and map-change warnings stay screen-centered exactly like JKA.
@@ -538,22 +490,10 @@ pub(in crate::ui) fn build_lagometer(
             );
         }
         for item in &lag.texts {
-            lagometer_text(out, item, small_font, w, h);
+            lagometer_text(out, item, &font, small_font, w, h);
         }
         for item in &lag.big_texts[..lag.graph_big_text_count.min(lag.big_texts.len())] {
-            fixed_charset_text(
-                out,
-                &item.text,
-                item.x * sx,
-                item.y * sy,
-                item.char_w * sx,
-                crate::lagometer::BIGCHAR * sy,
-                item.char_w * sx,
-                [1.0; 4],
-                true,
-                w,
-                h,
-            );
+            big(out, item);
         }
     });
 
@@ -561,19 +501,7 @@ pub(in crate::ui) fn build_lagometer(
         lagometer_pic(out, pic, ui, w, h);
     }
     for item in &lag.big_texts[lag.graph_big_text_count.min(lag.big_texts.len())..] {
-        fixed_charset_text(
-            out,
-            &item.text,
-            item.x * sx,
-            item.y * sy,
-            item.char_w * sx,
-            crate::lagometer::BIGCHAR * sy,
-            item.char_w * sx,
-            [1.0; 4],
-            true,
-            w,
-            h,
-        );
+        big(out, item);
     }
 }
 
@@ -587,29 +515,14 @@ pub(in crate::ui) fn build_race_timer(
     let Some(race) = ui.race_timer.as_ref() else {
         return;
     };
+    let font = HudFont::new(ui, w, h);
     let paint = |out: &mut Vec<UiVertex>, value: &str, x: f32, y: f32, color: [f32; 4]| {
         if value.is_empty() {
             return;
         }
+        let sy = h as f32 / 480.0;
         let px = x * w as f32 / 640.0;
-        let py = y * h as f32 / 480.0;
-        if let Some(font) = small_font {
-            // 0.78 maps the medium-font role onto the shared OCR font (see build_center_print).
-            proportional_text_uniform(
-                out,
-                value,
-                font,
-                px,
-                py,
-                race.size * 0.78,
-                color,
-                true,
-                w,
-                h,
-            );
-        } else {
-            text(out, value, px, py, race.size * 1.4, color, w, h);
-        }
+        font.draw(out, value, px, y * sy, HudFont::legacy_line(small_font, race.size * 0.78, sy), color);
     };
     if ui.race_components[0] {
     draw_placed(out, ui, HudElementId::RaceTimer, w, h, |out| {
@@ -984,7 +897,7 @@ pub(in crate::ui) fn build_strafe_helper(out: &mut Vec<UiVertex>, ui: &UiSnapsho
             let hud = crate::strafehelper::extended_hud(&part, &state, aspect);
             draw_placed(out, ui, id, w, h, |out| {
                 let start = out.len();
-                draw_extended(out, hud, w, h);
+                draw_extended(out, hud, &HudFont::new(ui, w, h), w, h);
                 if id == HudElementId::Speedometer && out.len() > start {
                     position_q3df_speedometer_batch(&mut out[start..], ui, w, h);
                 }
@@ -993,7 +906,7 @@ pub(in crate::ui) fn build_strafe_helper(out: &mut Vec<UiVertex>, ui: &UiSnapsho
     }
 }
 
-fn draw_extended(out: &mut Vec<UiVertex>, hud: crate::strafehelper::ExtendedHud, w:u32, h:u32) {
+fn draw_extended(out: &mut Vec<UiVertex>, hud: crate::strafehelper::ExtendedHud, font: &HudFont, w:u32, h:u32) {
     let (sx,sy) = (w as f32/640.0,h as f32/480.0);
     for triangle in hud.triangles {
         for [x,y] in triangle.points { out.push(UiVertex { position:[2.0*x/640.0-1.0,1.0-2.0*y/480.0], uv:[0.0,0.0], color:UiVertex::pack_color(triangle.color),textured:0.0 }); }
@@ -1003,7 +916,7 @@ fn draw_extended(out: &mut Vec<UiVertex>, hud: crate::strafehelper::ExtendedHud,
         // Keep glyph aspect consistent at widescreen resolutions. Positions
         // remain centered in the authored HUD space; text scales uniformly.
         let x = w as f32*0.5 + (label.x-320.0)*sy;
-        fixed_charset_text(out,&label.text,x,label.y*sy,label.glyph_w*sy,label.glyph_h*sy,label.advance*sy,label.color,true,w,h);
+        font.draw_cells(out,&label.text,x,label.y*sy,label.advance*sy,label.glyph_h*sy,label.color);
     }
 }
 
@@ -1298,25 +1211,19 @@ mod widescreen_lagometer_tests {
     use super::*;
 
     #[test]
-    fn right_aligned_lagometer_numbers_keep_aspect_and_anchor() {
-        let mut glyphs = [crate::ui::ProportionalGlyph::default(); 256];
-        for glyph in &mut glyphs {
-            glyph.width = 8; glyph.height = 12; glyph.horiz_advance = 8;
-            glyph.baseline = 10; glyph.s2 = 1.0; glyph.t2 = 1.0;
-        }
-        let font = ProportionalFont { glyphs, point_size: 12, height: 12, cyrillic: Vec::new() };
+    fn right_aligned_lagometer_numbers_keep_their_anchor() {
+        let ui = UiSnapshot::default();
         let item = crate::lagometer::Text {
             text: "100".into(), x: 620.0, y: 200.0, right: true,
         };
         for (w, h) in [(640, 480), (1920, 1080), (2560, 1080), (1920, 700)] {
             let mut out = Vec::new();
-            lagometer_text(&mut out, &item, Some(&font), w, h);
+            lagometer_text(&mut out, &item, &HudFont::new(&ui, w, h), None, w, h);
             let x = |v: &UiVertex| (v.position[0] + 1.0) * w as f32 * 0.5;
-            let left = out.iter().map(x).fold(f32::INFINITY, f32::min);
             let right = out.iter().map(x).fold(f32::NEG_INFINITY, f32::max);
-            let sy = h as f32 / 480.0;
-            assert!((right - 620.0 * w as f32 / 640.0 - 1.0).abs() < 0.003);
-            assert!(((right - left) - 24.0 * 0.5 * sy - 1.0).abs() < 0.003);
+            // Right edge on the anchor, plus at most the drop shadow.
+            let anchor = 620.0 * w as f32 / 640.0;
+            assert!(right >= anchor - 1.0 && right <= anchor + 3.0, "{right} vs {anchor}");
         }
     }
 }

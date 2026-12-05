@@ -10,7 +10,7 @@ use crate::renderer::{
 #[ignore = "requires a Vulkan GPU"]
 fn classic_blob_blending_matches_legacy_display_contrast_on_gpu() {
     use wgpu::util::DeviceExt;
-    let md3 = include_str!("../../md3.wgsl");
+    let md3 = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/md3.wgsl"));
     let declaration = |name| crate::renderer::rt_models::declaration(md3, name).unwrap();
     let source = format!(r#"
 {}
@@ -182,7 +182,7 @@ fn rt_compute_reads_multiple_complete_draw_records() {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: None,
-            source: wgpu::ShaderSource::Wgsl(include_str!("../../ghoul2_skin_compute.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ghoul2_skin_compute.wgsl")).into()),
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: None,
@@ -357,6 +357,7 @@ fn ghoul2_adaptive_batching_detects_real_savings_without_sampling() {
 
     fn surface(entity: u16, mesh: &str, alpha: Alpha) -> Ghoul2PendingDraw {
         Ghoul2PendingDraw {
+            skin_gore: None,
             entity_num: entity, portal_only: false,
             mesh_key: Arc::from(mesh),
             texture_key: Some(Arc::from("common_skin")),
@@ -421,6 +422,7 @@ fn ghoul2_material_sort_keeps_instance_keys_contiguous_and_ordered() {
     use bytemuck::Zeroable;
     let make = |seq: u32, mesh: &str, texture_id: u64, source: bool, alpha: Alpha| {
         Ghoul2PendingDraw {
+            skin_gore: None,
             entity_num: seq as u16, portal_only: false,
             mesh_key: Arc::from(mesh),
             texture_key: Some(Arc::from(format!("skin{texture_id}"))),
@@ -477,6 +479,7 @@ fn cached_ghoul2_grouping_updates_every_frame_without_full_surface_sort() {
     use crate::renderer::{DynamicModelAlphaMode as Alpha, Ghoul2BatchMode, Ghoul2PendingDraw};
     use bytemuck::Zeroable;
     let make = |entity: u16, id: Option<u64>, alpha: Alpha, texture: u64| Ghoul2PendingDraw {
+        skin_gore: None,
         entity_num: entity, portal_only: false,
         mesh_key: Arc::from(format!("mesh{}", id.unwrap_or(0))),
         texture_key: Some(Arc::from(format!("texture{texture}"))),
@@ -542,6 +545,7 @@ fn cached_ghoul2_grouping_honors_wireframe_class_and_alpha() {
     use crate::renderer::{DynamicModelAlphaMode as Alpha, Ghoul2BatchMode, Ghoul2PendingDraw};
     use bytemuck::Zeroable;
     let make = |num: u16, alpha, wireframe_class, group| Ghoul2PendingDraw {
+        skin_gore: None,
         entity_num: num, portal_only: false, mesh_key: Arc::from("model#surface1"),
         texture_key: Some(Arc::from("common_skin")),
         alpha_mode: alpha, wireframe_class, authored_glow: false,

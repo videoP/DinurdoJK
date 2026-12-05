@@ -179,6 +179,7 @@ impl GameSession {
             duck_view_height: super::sampling::DuckViewHeight::default(),
             scope_zoom: super::sampling::ScopeZoomState::default(),
             pending_raw_out_of_ammo: Vec::new(),
+            vehicle_ammo_warning: None,
             client_game: ClientGameState::new(),
             remote_smoothing: crate::cgame::remote_smoothing::RemoteSmoothing::default(),
             spectator_follow_hold: super::sampling::SpectatorFollowHold::default(),

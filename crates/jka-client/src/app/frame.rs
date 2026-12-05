@@ -285,6 +285,17 @@ impl App {
             Arc::new(Vec::new())
         };
         RenderSnapshot {
+            window_focused: self.window_focused,
+            window_hidden: !self.window_focused && (self.window_occluded
+                || self.window.as_ref().and_then(|window| window.is_minimized()).unwrap_or(false)),
+            background_world_ready_request: (!self.video_restart_in_flight()
+                && !self.renderer_restart_loading && self.renderer_restart_started.is_none()
+                && !self.shader_remap_upload && !studio_demo
+                && self.frontend_background_request_id != Some(self.latest_request_id)
+                && self.map_edit_preview_request_id != Some(self.latest_request_id)
+                && (self.game_session.as_ref().is_some_and(|session| session.live && !session.local)
+                    || (self.game_session.is_none() && self.live_join_timing.is_some())))
+                .then_some(self.latest_request_id),
             frontend_scene: self.frontend_scene_token(),
             river_wake_debug_subject: if !isolated_preview && !self.front_end && jka_river::river_ninja::wake_debug_active() {
                 self.game_session.as_ref().map(|session| jka_river::river_ninja::WakeDebugSubject {
@@ -405,7 +416,9 @@ impl App {
             player_water: if isolated_preview {
                 Arc::new(Default::default())
             } else {
-                Arc::new(self.water_wetness.profiles(Instant::now()))
+                Arc::new(self.game_session.as_ref().map_or_else(
+                    Default::default, |session| session.client_game.water_wetness.profiles(Instant::now()),
+                ))
             },
             spectator_highlights,
             transient_lights: if self.profile_preview_active && !studio_demo {
@@ -442,6 +455,7 @@ impl App {
                 .as_ref()
                 .map_or_else(ClientFramePerf::default, |playback| playback.client_perf),
             hud: self.current_hud_state(),
+            vehicle_hud: self.vehicle_hud.clone(),
             movement_hud: self.current_movement_hud_state(),
             player_names: self.world_player_names(),
             jump_shade: self.current_jump_shade(),
@@ -544,6 +558,9 @@ impl App {
     }
 
     pub(in crate::app) fn publish_snapshot(&self) {
+        // Loading (16) and menus (8) can spare more cores than live play (4).
+        crate::pipeline_jobs::set_runtime_compile_mode(
+            self.loading.is_some(), self.front_end || self.egui_menu_active());
         if let Some(render) = &self.render {
             render.publish(self.render_snapshot());
         }

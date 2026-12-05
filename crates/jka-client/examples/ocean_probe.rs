@@ -140,7 +140,7 @@ async fn run(map_size: u32, frames: usize) {
         let _ = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("bsp.wgsl"),
             source: wgpu::ShaderSource::Wgsl(format!("{}
-{}", include_str!("../src/bsp.wgsl"), include_str!("../src/surface_deformation.wgsl")).into()),
+{}", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl")), include_str!("../src/surface_deformation.wgsl")).into()),
         });
         match futures_lite::future::block_on(scope.pop()) {
             Some(e) => println!("bsp.wgsl VALIDATION ERROR:

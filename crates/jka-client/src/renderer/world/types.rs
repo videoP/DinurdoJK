@@ -318,12 +318,13 @@ pub(in crate::renderer) struct WorldPipelineCompilePlan {
     pub(in crate::renderer) fog_jobs: Vec<(PipelineKey, bool)>,
     /// Every eligible (pipeline, material key) pair; see `material_specialization_eligible`.
     pub(in crate::renderer) material_jobs: Vec<(PipelineKey, MaterialFragmentKey)>,
+    pub(in crate::renderer) encoded_no_height_keys: Option<BTreeSet<PipelineKey>>,
     pub(in crate::renderer) has_planar_reflectors: bool,
     pub(in crate::renderer) has_camera_portals: bool,
 }
 
 impl WorldPipelineCompilePlan {
-    pub(in crate::renderer) fn from_world(world: &WorldGpu) -> Self {
+    pub(in crate::renderer) fn from_world(world: &WorldGpu, encoded_specialization: bool) -> Self {
         let base_keys = world
             .coarse_batches
             .iter()
@@ -344,6 +345,8 @@ impl WorldPipelineCompilePlan {
             legacy_dlight_keys,
             fog_jobs: legacy_fog_pass_jobs(&world.coarse_batches),
             material_jobs: material_specialization_jobs(world.all_world_batches()),
+            encoded_no_height_keys: encoded_specialization
+                .then(|| super::legacy_blend::no_height_keys(world.all_world_batches())),
             has_planar_reflectors: !world.planar_reflectors.is_empty(),
             has_camera_portals: world.planar_reflectors.iter().any(|r| r.portal_camera.is_some()),
         }
@@ -353,6 +356,7 @@ impl WorldPipelineCompilePlan {
 #[derive(Clone)]
 pub(in crate::renderer) struct WorldPipelineVariant {
     pub(in crate::renderer) encoded_world_pipelines: BTreeMap<PipelineKey, wgpu::RenderPipeline>,
+    pub(super) encoded_no_height_keys: Option<BTreeSet<PipelineKey>>,
     pub(in crate::renderer) encoded_fog_pipelines: BTreeMap<(PipelineKey, bool), wgpu::RenderPipeline>,
     pub(in crate::renderer) pipelines: BTreeMap<PipelineKey, wgpu::RenderPipeline>,
     /// Compiled asynchronously only on first use of r_oceanSkyExtend 2.
@@ -605,8 +609,12 @@ pub(in crate::renderer) struct WorldGpu {
     pub(in crate::renderer) collision_mesh: Option<crate::renderer::collision_world::CollisionGpuMesh>,
     /// Shitter reuses the native BSP geometry and its current PVS selection.
     /// Only this compact draw-argument stream is lazily allocated.
-    pub(in crate::renderer) native_flat_draw: Option<crate::renderer::collision_world::NativeFlatDraw>,
-    pub(in crate::renderer) native_flat_draw_gray: Option<crate::renderer::collision_world::NativeFlatDraw>,
+    pub(in crate::renderer) native_grid_draw: Option<crate::renderer::collision_world::NativeGridDraw>,
+    pub(in crate::renderer) native_grid_draw_gray: Option<crate::renderer::collision_world::NativeGridDraw>,
+    pub(in crate::renderer) shitter_inline_draw: [Option<crate::renderer::collision_world::NativeGridDraw>; 2],
+    pub(in crate::renderer) shitter_precomputed_vertices: Option<wgpu::Buffer>,
+    pub(in crate::renderer) shitter_precomputed_attempted: bool,
+    pub(in crate::renderer) shitter_precomputed_active: bool,
     pub(in crate::renderer) shitter_slope_cache: Option<crate::renderer::collision_world::ShitterSlopeCache>,
     /// Prepared with `MapPrepareOptions::shitter_world`: every drawable batch
     /// is already one gray or orange stand-in, so no slope cache is needed.

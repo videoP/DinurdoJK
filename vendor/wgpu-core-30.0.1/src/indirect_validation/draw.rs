@@ -525,6 +525,8 @@ fn create_validation_module(
 ) -> Result<Box<dyn hal::DynShaderModule>, CreateIndirectValidationPipelineError> {
     let src = include_str!("./validate_draw.wgsl");
 
+    hal::djk_slang_capture::naga_use("WGSL parse", "WGPU internal indirect draw validation",
+        format_args!("shader=validate_draw"));
     #[cfg(feature = "wgsl")]
     let module = naga::front::wgsl::parse_str(src).map_err(|inner| {
         CreateShaderModuleError::Parsing(naga::error::ShaderError {
@@ -537,6 +539,8 @@ fn create_validation_module(
     #[allow(clippy::diverging_sub_expression)]
     let module = panic!("Indirect validation requires the wgsl feature flag to be enabled!");
 
+    hal::djk_slang_capture::naga_use("validation", "WGPU internal indirect draw validation",
+        format_args!("shader=validate_draw"));
     let info = crate::device::create_validator(
         wgt::Features::IMMEDIATES,
         wgt::DownlevelFlags::empty(),
@@ -554,6 +558,8 @@ fn create_validation_module(
         module: alloc::borrow::Cow::Owned(module),
         info,
         debug_source: None,
+        djk_cache_identity: None,
+        djk_slang_capture_id: None,
     });
     let hal_desc = hal::ShaderModuleDescriptor {
         label: hal_label(

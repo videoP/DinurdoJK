@@ -1,5 +1,5 @@
-//! Scoreboard interaction: +altattack while the board is up toggles the mouse,
-//! a click on a player opens a popup (follow, mute, vote kick, vote spectate), and
+//! Scoreboard interaction: double-tapping the scores key frees the mouse and
+//! keeps the board up (another tap or Escape closes it), a click on a player opens a popup (follow, mute, vote kick, vote spectate), and
 //! the footer offers YES/NO while a vote is open. Hit testing uses the same
 //! Taffy layout the renderer draws (`ui::scoreboard_hit_test`).
 //!
@@ -25,9 +25,16 @@ pub(in crate::app) struct ScoreboardCursor {
     clock_second: Option<u64>,
     /// First visible scoreboard line; the mouse wheel moves it.
     scroll: u16,
+    scroll_drag: Option<crate::ui::kit::ScrollDrag>,
     /// Footer toggle: personal stats instead of the player list.
     stats_open: bool,
+    /// Last fresh +scores press, for double-tap detection.
+    last_tap: Option<Instant>,
 }
+
+/// Two +scores presses within this window open cursor mode, which also keeps
+/// the board up after the key is released.
+const SCORES_DOUBLE_TAP: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// `HH:MM` local wall-clock time.
 fn local_hhmm() -> String {
@@ -109,38 +116,21 @@ impl App {
         self.publish_transient_ui();
     }
 
-    /// The scoreboard borrows alternate attack as a *toggle*, not a held
-    /// gameplay attack. Only a fresh +altattack press while the board is up
-    /// changes mouse mode; the matching -altattack has no scoreboard action.
-    pub(in crate::app) fn scoreboard_altattack_press(&mut self) -> bool {
-        if self.overlay != OverlayMode::None || self.front_end
-            || self.game_session.is_none() || !self.scoreboard_should_show()
-        {
-            return false;
-        }
+    /// A fresh +scores press: the only way into cursor mode. A double tap
+    /// opens it and keeps the board up after the key is released; while it is
+    /// open, the next tap closes it (Escape also does).
+    pub(in crate::app) fn scoreboard_scores_press(&mut self) {
         if self.scoreboard_cursor.active {
             self.close_scoreboard_cursor();
-        } else {
+            return;
+        }
+        let now = Instant::now();
+        let double = self.scoreboard_cursor.last_tap
+            .is_some_and(|tap| now.saturating_duration_since(tap) <= SCORES_DOUBLE_TAP);
+        self.scoreboard_cursor.last_tap = if double { None } else { Some(now) };
+        if double && self.overlay == OverlayMode::None && !self.front_end && self.game_session.is_some() {
             self.open_scoreboard_cursor();
         }
-        true
-    }
-
-    /// While the mouse is free, normal captured-mouse binding dispatch is
-    /// disabled. Recognize only whichever mouse button the player actually
-    /// bound to +altattack, so it can also close scoreboard mouse mode.
-    fn scoreboard_altattack_mouse_button(&self, button: MouseButton) -> bool {
-        let number = match button {
-            MouseButton::Left => 1,
-            MouseButton::Right => 2,
-            MouseButton::Middle => 3,
-            MouseButton::Back => 4,
-            MouseButton::Forward => 5,
-            _ => return false,
-        };
-        self.bindings
-            .get_resolved(crate::app::BindKey::Mouse(number), self.spectator_binding_context())
-            .is_some_and(|binding| crate::app::keybinds::binding_contains_command(binding, "+altattack"))
     }
 
     pub(in crate::app) fn close_scoreboard_cursor(&mut self) {
@@ -169,19 +159,13 @@ impl App {
             return false;
         }
         match event {
-            WindowEvent::MouseInput { state, button, .. }
-                if active && self.scoreboard_altattack_mouse_button(*button) =>
-            {
-                // The released cursor bypasses normal gameplay mouse binds.
-                // Dispatch this *one* scoreboard command explicitly instead.
-                if *state == ElementState::Pressed {
-                    self.scoreboard_altattack_press();
-                }
-                true
-            }
             WindowEvent::CursorMoved { position, .. } if active => {
                 let pointer = [position.x as f32, position.y as f32];
                 self.scoreboard_cursor.pointer = Some(pointer);
+                if let Some(drag) = self.scoreboard_cursor.scroll_drag {
+                    self.scoreboard_drag_to(drag, pointer[1]);
+                    return true;
+                }
                 let hovered = self.scoreboard_hit(pointer);
                 if hovered != self.scoreboard_cursor.hovered {
                     self.scoreboard_cursor.hovered = hovered;
@@ -190,12 +174,24 @@ impl App {
                 true
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } if active => {
-                if *state == ElementState::Pressed {
-                    if let Some(pointer) = self.scoreboard_cursor.pointer {
+                if *state == ElementState::Released {
+                    self.scoreboard_cursor.scroll_drag = None;
+                } else if let Some(pointer) = self.scoreboard_cursor.pointer {
+                    let (w, h) = self.ui_framebuffer_size();
+                    let drag = self.visible_scoreboard().filter(|_| self.scoreboard_cursor.menu.is_none())
+                        .and_then(|board| crate::ui::scoreboard_grab_scrollbar(&board, w, h, pointer));
+                    if let Some(drag) = drag {
+                        self.scoreboard_cursor.scroll_drag = Some(drag);
+                        self.scoreboard_drag_to(drag, pointer[1]);
+                    } else {
                         self.scoreboard_click(pointer);
                     }
                 }
                 true
+            }
+            WindowEvent::Focused(false) | WindowEvent::Resized(_) => {
+                self.scoreboard_cursor.scroll_drag = None;
+                false
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 // The wheel scrolls a long board, with or without the cursor;
@@ -241,6 +237,15 @@ impl App {
         let board = self.visible_scoreboard()?;
         let (w, h) = self.ui_framebuffer_size();
         crate::ui::scoreboard_hit_test(&board, w, h, pointer)
+    }
+
+    fn scoreboard_drag_to(&mut self, drag: crate::ui::kit::ScrollDrag, y: f32) {
+        let next = drag.first(y) as u16;
+        if self.scoreboard_cursor.scroll != next {
+            self.scoreboard_cursor.scroll = next;
+            self.scoreboard_cursor.hovered = None;
+            self.publish_transient_ui();
+        }
     }
 
     fn scoreboard_click(&mut self, pointer: [f32; 2]) {
@@ -305,8 +310,10 @@ impl App {
             self.active_server_mod() == crate::net::mod_support::ServerMod::Japro,
             translate,
         );
-        if self.model_download_state(client) == Some(false) {
-            actions.insert(0, ScoreAction::DownloadModel);
+        match self.model_download_state(client) {
+            Some(crate::ui::ModelOffer::Download) => actions.insert(0, ScoreAction::DownloadModel),
+            Some(crate::ui::ModelOffer::Update) => actions.insert(0, ScoreAction::UpdateModel),
+            Some(crate::ui::ModelOffer::Downloading) | None => {}
         }
         (!actions.is_empty()).then(|| ScoreboardMenuUi {
             client,
@@ -358,7 +365,7 @@ impl App {
         let client = menu.client;
         let plain = crate::logging::strip_jka_colors(&menu.name);
         match action {
-            ScoreAction::DownloadModel => {
+            ScoreAction::DownloadModel | ScoreAction::UpdateModel => {
                 // Never fetch for whoever took the slot after the menu opened.
                 let same = self.game_session.as_ref()
                     .and_then(|session| session.client_game.client_name(usize::try_from(client).ok()?))

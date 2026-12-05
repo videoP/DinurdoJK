@@ -755,7 +755,7 @@ impl App {
                     paint_arc(painter, center, ring_outer, start, end,
                         egui::Stroke::new(1.5, if highlighted { theme::ACCENT() } else { theme::LINE_STRONG() }));
                     paint_arc(painter, center, inner, start, end, egui::Stroke::new(1.0, theme::LINE()));
-                    let color = if highlighted { egui::Color32::WHITE }
+                    let color = if highlighted { crate::app::egui_theme::bright() }
                         else if choice.enabled() { theme::TEXT() }
                         else { theme::TEXT_DISABLED() };
                     let max_length = width - 18.0;
@@ -789,7 +789,7 @@ impl App {
             paint_annular_sector(painter, center, ring_inner, ring_outer, start, end, fill);
             paint_arc(painter, center, ring_outer, start, end,
                 egui::Stroke::new(1.3, if highlighted { theme::ACCENT() } else { theme::LINE() }));
-            let fg = if highlighted { egui::Color32::WHITE }
+            let fg = if highlighted { crate::app::egui_theme::bright() }
                 else if dimmed || !choice.enabled() { theme::TEXT_DISABLED() }
                 else { theme::TEXT() };
             let label_radius = (ring_inner + ring_outer) * 0.5;

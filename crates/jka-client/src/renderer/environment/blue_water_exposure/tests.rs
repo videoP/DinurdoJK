@@ -146,9 +146,7 @@ fn native_exposure_preserves_night_and_limits_daylight_glare() {
 
         // Exercise the real post function: nearby world shadows lift, the sky
         // dims, distant water joins the sky, and underwater open deep stays world.
-        let mut source = weather::with_weather_surface(&weather::with_post_settings(include_str!(
-            "../../../post.wgsl"
-        )));
+        let mut source = weather::with_weather_surface(&weather::with_post_settings(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/post.wgsl"))));
         source.push_str(
             r#"
 @group(1) @binding(1) var<storage, read_write> result: array<f32>;

@@ -6,7 +6,7 @@
 
 use std::{sync::OnceLock, time::Instant};
 
-use jka_assets::{saber::SaberDefinitions, siege::SiegeClassVisual};
+use jka_assets::siege::SiegeClassVisual;
 use rayon::prelude::*;
 
 use crate::{
@@ -17,7 +17,7 @@ use crate::{
 use super::{
     event_presenter::{prepare_event_visual, PreparedEventVisual},
     sound_presenter::{prepare_sound_event, PreparedSoundEvent, SoundPrepData},
-    weapon_fx::{prepare_entity_event, PreparedFxEvent},
+    weapon_fx::{prepare_entity_event, FxEventAssets, PreparedFxEvent},
     ClientGameState, PresentationEvent,
 };
 
@@ -82,10 +82,13 @@ fn prepare_one(
     game: &ClientGameState,
     siege_classes: &[SiegeClassVisual],
     sound_prep: Option<&SoundPrepData>,
-    fx_saber_definitions: &SaberDefinitions,
+    fx_assets: FxEventAssets<'_>,
 ) -> PreparedPresentationEvent {
-    let sound = sound_prep.map(|prep| prepare_sound_event(&event, game, siege_classes, prep));
-    let fx = prepare_entity_event(&event, game, siege_classes, fx_saber_definitions);
+    let fx = prepare_entity_event(&event, game, siege_classes, fx_assets);
+    // Non-flesh saber impacts use the sound authored in the effect.
+    let sound = sound_prep
+        .filter(|_| !fx.is_mechanical_saber_hit())
+        .map(|prep| prepare_sound_event(&event, game, siege_classes, prep));
     let visual = prepare_event_visual(&event, game);
     PreparedPresentationEvent {
         event,
@@ -100,7 +103,7 @@ fn prepare_one_profiled(
     game: &ClientGameState,
     siege_classes: &[SiegeClassVisual],
     sound_prep: Option<&SoundPrepData>,
-    fx_saber_definitions: &SaberDefinitions,
+    fx_assets: FxEventAssets<'_>,
 ) -> PreparedPresentationEvent {
     // This function is only called from EVENT_WORKER_POOL. Rayon assigns a
     // stable 0-based index to each worker in that pool, so each event thread
@@ -114,7 +117,7 @@ fn prepare_one_profiled(
         game,
         siege_classes,
         sound_prep,
-        fx_saber_definitions,
+        fx_assets,
     )
 }
 
@@ -123,14 +126,14 @@ pub(crate) fn prepare_inline(
     game: &ClientGameState,
     siege_classes: &[SiegeClassVisual],
     sound_prep: Option<&SoundPrepData>,
-    fx_saber_definitions: &SaberDefinitions,
+    fx_assets: FxEventAssets<'_>,
 ) -> PreparedPresentationEvent {
     prepare_one(
         event,
         game,
         siege_classes,
         sound_prep,
-        fx_saber_definitions,
+        fx_assets,
     )
 }
 
@@ -194,7 +197,7 @@ pub(crate) fn prepare_batch(
     game: &ClientGameState,
     siege_classes: &[SiegeClassVisual],
     sound_prep: Option<&SoundPrepData>,
-    fx_saber_definitions: &SaberDefinitions,
+    fx_assets: FxEventAssets<'_>,
     workers_enabled: bool,
 ) -> PreparedEventBatch {
     let started = Instant::now();
@@ -216,7 +219,7 @@ pub(crate) fn prepare_batch(
                         game,
                         siege_classes,
                         sound_prep,
-                        fx_saber_definitions,
+                        fx_assets,
                     )
                 })
                 .collect::<Vec<_>>()
@@ -232,7 +235,7 @@ pub(crate) fn prepare_batch(
                         game,
                         siege_classes,
                         sound_prep,
-                        fx_saber_definitions,
+                        fx_assets,
                     )
                 })
                 .collect(),
@@ -259,6 +262,7 @@ pub(crate) fn prepare_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jka_assets::saber::SaberDefinitions;
     use jka_protocol::{
         entity_event::EntityEvent,
         gamestate::{EntityState, ENTITY_FIELDS},
@@ -286,14 +290,17 @@ mod tests {
     #[test]
     fn worker_batch_preserves_receive_queue_order() {
         let game = ClientGameState::new();
-        let definitions = SaberDefinitions::default();
+        let definitions = FxEventAssets {
+            sabers: &SaberDefinitions::default(),
+            vehicles: None,
+        };
         let prep = SoundPrepData::default();
         let input = vec![
             event(7, EntityEvent::EV_SABER_HIT),
             event(8, EntityEvent::EV_FOOTSTEP),
             event(9, EntityEvent::EV_SABER_BLOCK),
         ];
-        let batch = prepare_batch(input, &game, &[], Some(&prep), &definitions, true);
+        let batch = prepare_batch(input, &game, &[], Some(&prep), definitions, true);
         let sequences = batch
             .events
             .iter()
@@ -306,14 +313,17 @@ mod tests {
     #[test]
     fn one_event_never_uses_parallel_barrier() {
         let game = ClientGameState::new();
-        let definitions = SaberDefinitions::default();
+        let definitions = FxEventAssets {
+            sabers: &SaberDefinitions::default(),
+            vehicles: None,
+        };
         let prep = SoundPrepData::default();
         let batch = prepare_batch(
             vec![event(11, EntityEvent::EV_SABER_HIT)],
             &game,
             &[],
             Some(&prep),
-            &definitions,
+            definitions,
             true,
         );
         assert!(!batch.stats.parallel);

@@ -1,14 +1,4 @@
-struct Camera {
-    view_proj: mat4x4<f32>,
-    camera_pos_time: vec4<f32>,
-    clip_plane: vec4<f32>,
-    render_flags: vec4<u32>,
-    camera_forward: vec4<f32>,
-    unjittered_view_proj: mat4x4<f32>,
-    previous_unjittered_view_proj: mat4x4<f32>,
-    jump_shade: vec4<f32>,
-    foliage_wind: vec4<f32>,
-};
+// @djk-include geometry/world_model_camera.wgsl#Camera
 
 // Pipeline-specialized: false compiles the self-applied Legacy fog out entirely.
 // Rebuilt only when FogSystem::legacy_self_fog toggles, never checked per frame.
@@ -29,11 +19,7 @@ override SPEC_ERASE_DEPTH_TOLERANCE: f32 = 0.0;
 // folding it into the draw colour.
 override ENABLE_SOURCE_MATERIAL: bool = false;
 
-struct BoneMatrix {
-    row0: vec4<f32>,
-    row1: vec4<f32>,
-    row2: vec4<f32>,
-};
+// @djk-include geometry/skinning.wgsl#BoneMatrix
 
 struct SkinDraw {
     axis0: vec4<f32>,
@@ -67,21 +53,7 @@ struct SkinDraw {
     water_base: vec4<f32>,
 };
 // q3 RB_CalcSpecularAlpha: (reflected light . viewer)^4, all in JKA world space.
-fn specular_alpha(draw: SkinDraw, world: vec3<f32>, world_normal: vec3<f32>) -> f32 {
-    if (draw.spec_light.w == 0.0) {
-        return 1.0;
-    }
-    let normal = normalize(world_normal);
-    let light_dir = normalize(draw.spec_light.xyz - world);
-    let reflected = normal * (2.0 * dot(normal, light_dir)) - light_dir;
-    let viewer = normalize(draw.spec_viewer.xyz - world);
-    let l = dot(reflected, viewer);
-    if (l < 0.0) {
-        return 0.0;
-    }
-    let l2 = l * l;
-    return min(l2 * l2, 1.0);
-}
+// @djk-include lighting/model.wgsl#specular_alpha
 
 
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -99,29 +71,7 @@ fn specular_alpha(draw: SkinDraw, world: vec3<f32>, world_normal: vec3<f32>) -> 
 @group(3) @binding(10) var gore_reflection_probe: texture_cube<f32>;
 @group(3) @binding(11) var gore_clamp_sampler: sampler;
 
-struct EntityLightingSettings {
-    values: vec4<u32>,
-    // Self-applied Legacy fog: linear RGB, depthForOpaque.
-    legacy_fog_color_depth: vec4<f32>,
-    // x: 0 off, 1 authored global EXP2, 2 manual fog; y: strength scale.
-    legacy_fog_params: vec4<f32>,
-    // Cloud ground shadow: xyz = unit direction toward the sun (render space),
-    // w = 1 while projected cloud shadows are active, else 0.
-    cloud_shadow_sun: vec4<f32>,
-    // Wet weather on entities (model_weather.wgsl). xyz = the sun's travel
-    // direction in render space, w = relative sun intensity (250 = 1), matching
-    // WeatherSurfaceUniform so a model and the ground agree on the light.
-    weather_sun_direction: vec4<f32>,
-    // rgb = linear sun colour, w = model wetness 0..1, already faded by rain
-    // intensity and by the camera's own exposure to the rain.
-    weather_sun_radiance: vec4<f32>,
-    studio_lights: array<vec4<f32>, 128>,
-    studio_ambient: vec4<f32>,
-    studio_sun: vec4<f32>,
-    studio_sun_direction: vec4<f32>,
-    // Sky world light (sky_world_model_gain); w of [6] = 0 when off.
-    sky_world: array<vec4<f32>, 8>,
-};
+// @djk-include lighting/model.wgsl#EntityLightingSettings
 @group(1) @binding(2) var<uniform> entity_lighting: EntityLightingSettings;
 @group(2) @binding(0) var<storage, read> bones: array<BoneMatrix>;
 @group(2) @binding(1) var<storage, read> skin_draws: array<SkinDraw>;
@@ -166,15 +116,7 @@ struct VertexOut {
     @location(6) @interpolate(flat) predator_grid: vec2<f32>,
 };
 
-fn transform_point(bone: BoneMatrix, point: vec3<f32>) -> vec3<f32> {
-    let p = vec4<f32>(point, 1.0);
-    return vec3<f32>(dot(bone.row0, p), dot(bone.row1, p), dot(bone.row2, p));
-}
-
-fn transform_vector(bone: BoneMatrix, vector: vec3<f32>) -> vec3<f32> {
-    let v = vec4<f32>(vector, 0.0);
-    return vec3<f32>(dot(bone.row0, v), dot(bone.row1, v), dot(bone.row2, v));
-}
+// @djk-include geometry/skinning.wgsl#transform_point
 
 fn skin_position(
     position: vec3<f32>,
@@ -208,43 +150,10 @@ fn skin_position(
         + residual * p3;
 }
 
-fn jiggle_offset(draw: SkinDraw, region: u32) -> vec3<f32> {
-    switch region {
-        case 0u: { return draw.jiggle0.xyz; }
-        case 1u: { return draw.jiggle1.xyz; }
-        case 2u: { return draw.jiggle2.xyz; }
-        case 3u: { return draw.jiggle3.xyz; }
-        case 4u: { return draw.jiggle4.xyz; }
-        default: { return vec3<f32>(0.0); }
-    }
-}
-
-fn jiggle_effective_weight(draw: SkinDraw, weight: f32, coord: f32) -> f32 {
-    if (abs(coord) < 2.0) {
-        let bottom = draw.jiggle0.w;
-        let top = draw.jiggle1.w;
-        let lower = smoothstep(-0.70 + bottom, -0.15 + bottom, coord);
-        var upper = 1.0;
-        if (top < 0.0) {
-            upper = 1.0 - smoothstep(0.65 + top, 1.0 + top, coord);
-        }
-        return weight * lower * upper;
-    }
-    return weight;
-}
-
-fn model_to_world(draw: SkinDraw, model_position: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(
-        draw.origin.x + draw.axis0.x * model_position.x + draw.axis1.x * model_position.y + draw.axis2.x * model_position.z,
-        draw.origin.y + draw.axis0.y * model_position.x + draw.axis1.y * model_position.y + draw.axis2.y * model_position.z,
-        draw.origin.z + draw.axis0.z * model_position.x + draw.axis1.z * model_position.y + draw.axis2.z * model_position.z,
-    );
-}
+// @djk-include geometry/skinning.wgsl#jiggle_offset
 
 // Same JKA -> renderer conversion as scene::render_position([x,y,z]).
-fn jka_to_render(world: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(world.x, world.z, -world.y);
-}
+// @djk-include geometry/skinning.wgsl#jka_to_render
 
 @vertex
 fn vs_main(input: VertexIn, @builtin(instance_index) draw_index: u32) -> VertexOut {
@@ -387,43 +296,12 @@ fn lit_color(normal: vec3<f32>, world_position: vec3<f32>, tex_in: vec4<f32>) ->
 // player and the floor at the same distance receive identical fog.
 // Manual fog (no authored map fog) uses the same path in both Legacy modes;
 // Legacy 1 authored global fog is instead applied in post from the prepass.
-fn apply_self_legacy_fog(rgb: vec3<f32>, world_position: vec3<f32>, fog_to_black: bool) -> vec3<f32> {
-    if (!ENABLE_LEGACY_FOG) {
-        return rgb;
-    }
-    let mode = entity_lighting.legacy_fog_params.x;
-    if (mode < 0.5) {
-        return rgb;
-    }
-    let authored_depth = max(entity_lighting.legacy_fog_color_depth.a, 0.001);
-    let scale = entity_lighting.legacy_fog_params.y;
-    var amount = 0.0;
-    if (mode < 1.5) {
-        // GL_EXP2 density ln(255)^0.5 / depthForOpaque over eye-forward depth.
-        let forward_distance = max(
-            dot(world_position - camera.camera_pos_time.xyz, normalize(camera.camera_forward.xyz)),
-            0.0
-        );
-        let scaled = forward_distance / authored_depth * scale;
-        amount = 1.0 - exp(-5.5412635 * scaled * scaled);
-    } else {
-        let radial = distance(world_position, camera.camera_pos_time.xyz) / authored_depth;
-        amount = 1.0 - exp(-radial * scale * 0.26);
-    }
-    // OpenJK mGLFogColorOverride: GL_ONE GL_ONE and GL_DST_COLOR GL_ZERO stages
-    // fog toward black so the blend equation does not add/multiply fog colour.
-    let fog_color = select(entity_lighting.legacy_fog_color_depth.rgb, vec3<f32>(0.0), fog_to_black);
-    return mix(rgb, fog_color, clamp(amount, 0.0, 1.0));
-}
+// @djk-include lighting/model.wgsl#apply_self_legacy_fog
 
-fn fogged(color: vec4<f32>, world_position: vec3<f32>, fog_to_black: bool) -> vec4<f32> {
-    return vec4<f32>(apply_self_legacy_fog(color.rgb, world_position, fog_to_black || FORCE_FOG_BLACK), color.a);
-}
+// @djk-include lighting/entity_fog.wgsl#fogged
 
 @fragment
-fn fs_wireframe() -> @location(0) vec4<f32> {
-    return vec4<f32>(0.0, 1.0, 0.0, 1.0);
-}
+// @djk-include diagnostics/wireframe.wgsl#fs_wireframe
 
 // -----------------------------------------------------------------------------
 // Source 1 `VertexLitGeneric` phong, ported from the Source SDK:
@@ -624,84 +502,12 @@ fn immersion_wetness(input: VertexOut) -> f32 {
 }
 
 @fragment
-fn fs_glass(input: VertexOut) -> @location(0) vec4<f32> {
-    if (input.color.a <= -6.0) {
-        return force_shockwave_shade(input.clip_position, input.uv, input.color.rgb,
-            camera.view_proj, camera.camera_pos_time.xyz,
-            camera.camera_forward.xyz, -input.color.a - 6.0,
-            input.predator_local.y > 0.5, input.predator_local.x,
-            camera.camera_pos_time.w);
-    }
-    if (input.color.a <= -3.0) {
-        return predator_shade(input.clip_position, input.uv, input.normal, input.world_position,
-            input.predator_local, predator_position_view(input.world_position),
-            max(input.predator_grid, vec2<f32>(1.0)), -input.color.a - 3.0,
-            input.color.b,
-            camera.camera_pos_time.w, textureSampleLevel(base_texture, base_sampler, input.uv, 0.0).rgb);
-    }
-    if (input.color.a < -1.5) {
-        return force_refraction_shade(input.clip_position, input.uv, input.color.rgb,
-            camera.view_proj, camera.camera_pos_time.xyz, -input.color.a - 2.0);
-    }
-    if (input.color.a < 0.0) {
-        return cloak_shade(input.clip_position, camera.camera_pos_time.w);
-    }
-    let last_mip = f32(max(textureNumLevels(base_texture), 1u) - 1u);
-    let tint = textureSampleLevel(base_texture, base_sampler, vec2<f32>(0.5), last_mip).rgb;
-    let brightness = dot(tint, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let f0 = 0.04 + 0.08 * sqrt(clamp(brightness, 0.0, 1.0));
-    return glass_shade(input.world_position, input.normal, input.clip_position,
-        camera.view_proj, camera.camera_pos_time.xyz, camera.camera_forward.xyz,
-        camera.camera_pos_time.w, tint, f0);
-}
+// @djk-include geometry/model_passes.wgsl#fs_glass
 
 // TaystJK rd-vanilla/tr_shade_calc.cpp RB_CalcDisintegrateColors.
 // The two shader passes encode their elapsed 0..1500ms in vertex/draw alpha.
 // Their reserved ranges never overlap the existing cloak/force-refraction tags.
-fn is_disintegration(tag: f32) -> bool {
-    return (tag >= -22.01 && tag <= -20.99)
-        || (tag >= -20.01 && tag <= -18.99);
-}
-
-fn disintegration_threshold2(tag: f32) -> f32 {
-    let progress = select(tag + 22.0, tag + 20.0, tag > -20.5);
-    let radius = clamp(progress, 0.0, 1.0) * 1500.0 * 0.045;
-    return radius * radius;
-}
-
-fn disintegration_keep(tag: f32, world: vec3<f32>, hit: vec3<f32>) -> bool {
-    let diff = hit - world;
-    return dot(diff, diff) >= disintegration_threshold2(tag);
-}
-
-// RF_DISINTEGRATE1: surviving skinned body, progressively charred in the
-// original squared-distance bands (+60, +150, +180).
-fn disintegration_body_color(
-    color: vec4<f32>, tag: f32, world: vec3<f32>, hit: vec3<f32>,
-) -> vec4<f32> {
-    let diff = hit - world;
-    let d2 = dot(diff, diff);
-    let threshold2 = disintegration_threshold2(tag);
-    if (d2 < threshold2) { discard; }
-    var shade = 1.0;
-    if (d2 < threshold2 + 60.0) {
-        shade = 0.0;
-    } else if (d2 < threshold2 + 150.0) {
-        shade = 111.0 / 255.0;
-    } else if (d2 < threshold2 + 180.0) {
-        shade = 175.0 / 255.0;
-    }
-    return vec4<f32>(color.rgb * shade, 1.0);
-}
-
-// RF_DISINTEGRATE2: TaystJK's burn material is drawn wherever the expanding
-// disintegration front has not yet consumed the surface.
-fn disintegration_burn_color(
-    color: vec4<f32>, tag: f32, world: vec3<f32>, hit: vec3<f32>,
-) -> vec4<f32> {
-    if (!disintegration_keep(tag, world, hit)) { discard; }
-    return vec4<f32>(color.rgb, clamp(color.a, 0.0, 1.0));
-}
+// @djk-include materials/model_disintegration.wgsl#is_disintegration
 
 @fragment
 fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
@@ -910,14 +716,10 @@ fn fs_skin_gore(input: VertexOut) -> @location(0) vec4<f32> {
 }
 
 @fragment
-fn fs_mask(input: VertexOut) -> @location(0) vec4<f32> {
-    return masked_color(input, false);
-}
+// @djk-include geometry/model_passes.wgsl#fs_mask
 
 @fragment
-fn fs_stage_mask_blend(input: VertexOut) -> @location(0) vec4<f32> {
-    return legacy_effect_output(masked_color(input, true));
-}
+// @djk-include geometry/model_passes.wgsl#fs_stage_mask_blend
 
 @fragment
 fn fs_unlit(input: VertexOut) -> @location(0) vec4<f32> {
@@ -932,10 +734,7 @@ fn fs_unlit(input: VertexOut) -> @location(0) vec4<f32> {
 }
 
 @fragment
-fn fs_unlit_fog_black(input: VertexOut) -> @location(0) vec4<f32> {
-    let tex = textureSample(base_texture, base_sampler, input.uv);
-    return legacy_effect_output(fogged(legacy_effect_source(tex, input.color), input.world_position, true));
-}
+// @djk-include geometry/model_passes.wgsl#fs_unlit_fog_black
 
 // Scene depth prepass; see md3.wgsl. Skinning is identical to vs_main so the
 // prepass and colour pass rasterize the same surface.
@@ -958,18 +757,7 @@ struct PrepassOut {
 };
 
 // See md3.wgsl cloud_shadow_facing_code.
-fn cloud_shadow_facing_code(normal: vec3<f32>) -> f32 {
-    let sun = entity_lighting.cloud_shadow_sun;
-    if (sun.w < 0.5) {
-        return 0.0;
-    }
-    let length_sq = dot(normal, normal);
-    if (length_sq < 1.0e-6) {
-        return 0.0;
-    }
-    let facing = smoothstep(0.0, 0.3, dot(normal * inverseSqrt(length_sq), sun.xyz));
-    return (26.0 + 100.0 * facing) / 255.0;
-}
+// @djk-include lighting/model.wgsl#cloud_shadow_facing_code
 
 // AvP (1999) Predator heat vision, kshape.c PredatorThermalVisionPolygon_Construct:
 // a creature is untextured and each vertex takes its colour from the distance to
@@ -978,30 +766,13 @@ fn cloud_shadow_facing_code(normal: vec3<f32>) -> f32 {
 // i.e. saturating 1024 mm out, ~36 JKA units. The draw's origin.w holds the
 // matrix index (0 = no heat sources, returns -1). The time pulse and the
 // alpha^2 colour bands are applied in post (thermal_body_heat in post.wgsl).
-fn heat_source_alpha(draw: SkinDraw, model_position: vec3<f32>) -> f32 {
-    let index = u32(draw.origin.w);
-    if (index == 0u) {
-        return -1.0;
-    }
-    let sources = bones[draw.params.x + index];
-    let nearest = min(distance(model_position, sources.row0.xyz), distance(model_position, sources.row1.xyz));
-    return min(nearest * length(draw.axis0.xyz) / 36.0, 1.0);
-}
+// @djk-include lighting/model.wgsl#heat_source_alpha
 
 // Policy B tells thermal vision what an entity is (the thermal BSP prepass
 // keeps world materials at or below 0.8): 0.81 = a cold model, 0.83..1.0 = a
 // warm body, 1.0 at a heat source. Entities are never SSR-eligible, so nothing
 // reads B as roughness here.
-fn prepass_output(world_position: vec3<f32>, normal: vec3<f32>, heat_alpha: f32) -> PrepassOut {
-    var out: PrepassOut;
-    out.linear_depth = distance(world_position, camera.camera_pos_time.xyz);
-    out.motion_vector = vec2<f32>(0.0);
-    let thermal = select(0.81, 0.83 + 0.17 * (1.0 - clamp(heat_alpha, 0.0, 1.0)), heat_alpha >= 0.0);
-    // R 0.125 marks a model pixel (still < 0.5, never SSR): its colour shader
-    // applied the sky world light, so the Blue Water post pass skips it.
-    out.reflection_policy = vec4<f32>(0.125, cloud_shadow_facing_code(normal), thermal, 2.0 / 3.0);
-    return out;
-}
+// @djk-include geometry/model_passes.wgsl#prepass_output
 
 @vertex
 fn vs_prepass(input: VertexIn, @builtin(instance_index) draw_index: u32) -> PrepassVertexOut {
@@ -1040,9 +811,7 @@ fn prepass_vertex(input: VertexIn, draw_index: u32) -> PrepassVertexOut {
 }
 
 @fragment
-fn fs_prepass(input: PrepassVertexOut) -> PrepassOut {
-    return prepass_output(input.world_position, input.normal, input.heat_alpha);
-}
+// @djk-include geometry/model_passes.wgsl#fs_prepass
 
 // skin_position against last frame's palette.
 fn previous_skin_position(
@@ -1143,67 +912,36 @@ fn fs_prepass_mask_motion(input: PrepassMotionVertexOut) -> PrepassOut {
 }
 
 @fragment
-fn fs_prepass_mask(input: PrepassVertexOut) -> PrepassOut {
-    if (is_disintegration(input.disintegration_tag)
-        && !disintegration_keep(input.disintegration_tag,
-            input.world_position, input.disintegration_hit)) { discard; }
-
-    if textureSample(base_texture, base_sampler, input.uv).a < 0.5 {
-        discard;
-    }
-    return prepass_output(input.world_position, input.normal, input.heat_alpha);
-}
+// @djk-include geometry/model_passes.wgsl#fs_prepass_mask
 
 @fragment
-fn fs_rain_prepass(input: PrepassVertexOut) -> @location(0) f32 {
-    return distance(input.world_position, camera.camera_pos_time.xyz);
-}
+// @djk-include geometry/model_passes.wgsl#fs_rain_prepass
 
 @fragment
-fn fs_rain_prepass_mask(input: PrepassVertexOut) -> @location(0) f32 {
-    if (is_disintegration(input.disintegration_tag)
-        && !disintegration_keep(input.disintegration_tag,
-            input.world_position, input.disintegration_hit)) { discard; }
-
-    if textureSample(base_texture, base_sampler, input.uv).a < 0.5 {
-        discard;
-    }
-    return distance(input.world_position, camera.camera_pos_time.xyz);
-}
+// @djk-include geometry/model_passes.wgsl#fs_rain_prepass_mask
 
 // Entity shadow map (Dynamic shadows = Entity map): depth-only light-space pass.
 // Opaque casters use vs_prepass with no fragment stage; only alpha-tested
 // surfaces need this discard. Same 0.5 cutoff as fs_prepass_mask.
 @fragment
-fn fs_shadow_mask(input: PrepassVertexOut) {
-    if (is_disintegration(input.disintegration_tag)
-        && !disintegration_keep(input.disintegration_tag,
-            input.world_position, input.disintegration_hit)) { discard; }
-
-    if textureSample(base_texture, base_sampler, input.uv).a < 0.5 {
-        discard;
-    }
-}
+// @djk-include geometry/model_passes.wgsl#fs_shadow_mask
 
 // Spectator/demo outline mask. These deliberately ignore material/lighting; the
 // fullscreen compositor extracts only the antialiased silhouette edge.
 @fragment
-fn fs_spec_mask_red() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.045, 0.025, 1.0); }
+// @djk-include geometry/model_passes.wgsl#fs_spec_mask_red
 @fragment
-fn fs_spec_mask_blue() -> @location(0) vec4<f32> { return vec4<f32>(0.035, 0.22, 1.0, 1.0); }
+// @djk-include geometry/model_passes.wgsl#fs_spec_mask_blue
 @fragment
-fn fs_spec_mask_yellow() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.62, 0.025, 1.0); }
+// @djk-include geometry/model_passes.wgsl#fs_spec_mask_yellow
 @fragment
-fn fs_spec_mask_clear() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }
+// @djk-include geometry/model_passes.wgsl#fs_spec_mask_clear
 
 // Render Studio's visible-entity identity channels. A separate color-write
 // mask selects red for players, green for all dynamic entities.
 @fragment
-fn fs_studio_identity() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
+// @djk-include geometry/model_passes.wgsl#fs_studio_identity
 @fragment
-fn fs_studio_identity_alpha(input: VertexOut) -> @location(0) vec4<f32> {
-    if textureSample(base_texture, base_sampler, input.uv).a < 0.5 { discard; }
-    return vec4<f32>(1.0);
-}
+// @djk-include geometry/model_passes.wgsl#fs_studio_identity_alpha
 
 @fragment fn fs_glass_mask(input: VertexOut) -> @location(0) vec4<f32> { return glass_mask_value(input.world_position,input.normal,camera.camera_pos_time.xyz,camera.camera_forward.xyz); }

@@ -1117,7 +1117,7 @@ app_cvars! {
     }
 
     APP_R_FRAGMENTSHADERMODE {
-        runtime: CvarDef::new("r_fragmentShaderMode", "", "0..5", "World shaders: 0 general; 1 material specialization; 2 material + minimal entries; 3 shared families; 4 generated recipes; 5 hybrid: compact common stages, generated complex recipes, specialized compatibility fallbacks. Switches after background compilation; preserves quality settings.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+        runtime: CvarDef::new("r_fragmentShaderMode", "", "0..5", "BSP fragment program: 0 general; 1 material specialization; 2 material + minimal; 3 shared families; 4 generated recipes; 5 hybrid. Vulkan compiles supported BSP fragments with Slang, others with Naga. Switches after background compilation.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.fragment_shader_mode.to_string()),
             |app, value| App::cvar_set_r_fragmentshadermode(app, APP_R_FRAGMENTSHADERMODE.entry.name, &value.to_string()),
         ).with_text_setter(App::cvar_set_r_fragmentshadermode, None),
@@ -1159,33 +1159,35 @@ app_cvars! {
         ]
     }
 
-    APP_R_SHADERINPUTMODE {
-        runtime: CvarDef::new("r_shaderInputMode", "3", "0..4", "BSP shader input: 0 WGSL, 1 Khronos + WGPU validated SPIR-V, 2 experimental native Vulkan, 3 experimental native optimized (default), 4 WGPU validated optimized SPIR-V. Native modes use WGSL fallback outside eligible lean BSP entries on Vulkan. Session only and independent of fragment mode.", CvarType::String, CvarFlags::NONE, LatchScope::None,
-            |app: &App| CvarValue::String(app.video.shader_input_mode.to_string()),
-            |app, value| App::cvar_set_r_shaderinputmode(app, APP_R_SHADERINPUTMODE.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_r_shaderinputmode, None),
-        config: CvarBinding::NONE,
-        implementations: [
-            impl App {
-                fn cvar_set_r_shaderinputmode(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let mode = value.trim().parse::<u8>().ok().filter(|mode| *mode <= 4)
-                        .ok_or_else(|| format!("{name}: expected 0..4"))?;
-                    if self.video.shader_input_mode != mode {
-                        self.video.shader_input_mode = mode;
-                        self.render_command(RenderCommand::SetShaderInputMode(mode));
-                        self.publish_ui();
-                    }
-                    self.console_status = format!("SHADER INPUT: {} (WORLD STAGES)", match mode {
-                        1 => "SPIR-V (KHRONOS + WGPU VALIDATED)",
-                        2 => "NATIVE SPIR-V (EXPERIMENTAL; LEAN ONLY)",
-                        3 => "NATIVE SPIR-V OPTIMIZED (EXPERIMENTAL; LEAN ONLY)",
-                        4 => "SPIR-V OPTIMIZED (WGPU VALIDATED)",
-                        _ => "WGSL",
-                    });
-                    Ok(())
-                }
+    APP_R_ENCODEDWORLDSPECIALIZATION {
+        runtime: CvarDef::new("r_encodedWorldSpecialization", "0", "0..1", "Experimental material-based encoded BSP pipeline specialization. Requires vid_restart.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::VidRestart,
+            |app: &App| CvarValue::String(u8::from(app.video.encoded_world_specialization).to_string()),
+            |app, value| App::cvar_set_encoded_world_specialization(app, APP_R_ENCODEDWORLDSPECIALIZATION.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_encoded_world_specialization, Some(|name, value| match value.trim() {
+            "0" => Ok("0".into()),
+            "1" => Ok("1".into()),
+            _ => Err(format!("{name}: expected 0 or 1")),
+        })),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if matches!(value.trim(), "0" | "1") { settings.encoded_world_specialization = value.trim() == "1"; }
+            }),
+            apply_latched: Some(|settings, value| settings.encoded_world_specialization = value == "1"),
+            archive: Some((37391, |state| u8::from(state.video.encoded_world_specialization).to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_encoded_world_specialization(&mut self, name: &str, value: &str) -> Result<(), String> {
+                self.video.encoded_world_specialization = match value.trim() {
+                    "0" => false,
+                    "1" => true,
+                    _ => return Err(format!("{name}: expected 0 or 1")),
+                };
+                self.mark_config_dirty();
+                self.publish_ui();
+                Ok(())
             }
-        ]
+        }]
     }
 
     APP_R_COLORCLEARMODE {
@@ -1330,7 +1332,7 @@ app_cvars! {
     }
 
     APP_R_COLLISION_WORLD {
-        runtime: CvarDef::new("r_collisionWorld", "", "0..1", "Live competitive-world A/B: 0 authored world/materials, 1 native BSP geometry with original PVS/area/frustum culling and one indexed multidraw. Uses flat shading by default; r_shitterTexture enables two shared jaPRO grid images. No collision/acoustic mesh, lightmaps, or duplicate world buffers. Flat player team colors and gunmetal weapons/hilts retained. Legacy cvar name for live A/B. Archived.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+        runtime: CvarDef::new("r_collisionWorld", "", "0..1", "Live competitive-world A/B: 0 authored world/materials, 1 native BSP geometry with original PVS/area/frustum culling and up to two indexed multidraw groups. Always uses two shared jaPRO grid images. No collision/acoustic mesh, lightmaps, or duplicate world buffers. Flat player team colors and gunmetal weapons/hilts retained. Legacy cvar name for live A/B. Archived.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |_app: &App| CvarValue::String(u8::from(crate::renderer::collision_world_only()).to_string()),
             |app, value| App::cvar_set_collision_world(app, APP_R_COLLISION_WORLD.entry.name, &value.to_string()),
         ).with_text_setter(App::cvar_set_collision_world, Some(|name, value| {
@@ -1355,12 +1357,12 @@ app_cvars! {
                 if self.video.collision_world != enabled {
                     self.video.collision_world = enabled;
                     self.mark_config_dirty();
-                    // Native sky/post visibility changes when flat BSP takes over.
+                    // Native sky/post visibility changes when grid BSP takes over.
                     // Notify the renderer on the cvar transition, never per frame.
                     self.sync_post_effects();
                 }
                 self.console_status = format!("NATIVE BSP WORLD: {}", if enabled { "ON" } else { "OFF" });
-                self.push_console_line(format!("[NATIVE BSP WORLD] {} (original BSP geometry/PVS/multidraw, optional raw image via r_shitterTexture)", if enabled { "ON" } else { "OFF" }));
+                self.push_console_line(format!("[NATIVE BSP WORLD] {} (original BSP geometry/PVS/multidraw, jaPRO grid images)", if enabled { "ON" } else { "OFF" }));
                 // The gray/orange stand-in grouping is built by map prep.
                 self.reprepare_for_shitter_world();
                 Ok(())
@@ -1368,35 +1370,34 @@ app_cvars! {
         }]
     }
 
-    APP_R_SHITTER_TEXTURE {
-        runtime: CvarDef::new("r_shitterTexture", "", "0..1", "Shitter native BSP world only: 0 original flat shader (zero texture samples), 1 orange_grid with gray_grid on horizontal surfaces with directional lighting. Ignores the authored JKA material stages; lazily loads the two images and builds a separate pipeline. Archived.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
-            |_app: &App| CvarValue::String(u8::from(crate::renderer::shitter_texture_enabled()).to_string()),
-            |app, value| App::cvar_set_shitter_texture(app, APP_R_SHITTER_TEXTURE.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_shitter_texture, Some(|name, value| {
+    APP_R_SHITTER_PRECOMPUTE {
+        runtime: CvarDef::new("r_shitterPrecompute", "", "0..1", "Experimental Shitter static BSP vertex stream: 0 calculate grid UV/brightness in vertex shader, 1 precompute both on CPU and use compact static vertex data. Moving inline BSP retains original vertex shader. Live; archived; default 0.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app: &App| CvarValue::String(u8::from(crate::renderer::shitter_precompute_enabled()).to_string()),
+            |app, value| App::cvar_set_shitter_precompute(app, APP_R_SHITTER_PRECOMPUTE.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_shitter_precompute, Some(|name, value| {
             value.trim().parse::<u8>().ok().filter(|v| *v <= 1)
                 .map(|v| v.to_string())
                 .ok_or_else(|| format!("{name}: expected 0 or 1"))
         })),
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
-                settings.shitter_texture = parse_bool(value).unwrap_or(settings.shitter_texture);
+                settings.shitter_precompute = parse_bool(value).unwrap_or(settings.shitter_precompute);
             }),
-            archive: Some((37122, |state| u8::from(state.video.shitter_texture).to_string())),
+            archive: Some((37122, |state| u8::from(state.video.shitter_precompute).to_string())),
             ..CvarBinding::NONE
         },
         implementations: [impl App {
-            fn cvar_set_shitter_texture(&mut self, name: &str, value: &str) -> Result<(), String> {
+            fn cvar_set_shitter_precompute(&mut self, name: &str, value: &str) -> Result<(), String> {
                 let enabled = match value.trim() {
                     "0" => false, "1" => true,
                     _ => return Err(format!("{name}: expected 0 or 1")),
                 };
-                crate::renderer::set_shitter_texture_enabled(enabled);
-                if self.video.shitter_texture != enabled {
-                    self.video.shitter_texture = enabled;
+                crate::renderer::set_shitter_precompute_enabled(enabled);
+                if self.video.shitter_precompute != enabled {
+                    self.video.shitter_precompute = enabled;
                     self.mark_config_dirty();
                 }
-                self.console_status = format!("SHITTER WORLD TEXTURE: {}", if enabled { "ON" } else { "OFF" });
-                self.push_console_line(format!("[SHITTER WORLD TEXTURE] {}: {}", if enabled { "ON" } else { "OFF" }, if enabled { "japro/orange_grid + horizontal gray_grid, one sampled stage" } else { "original sample-free flat shader" }));
+                self.push_console_line(format!("[SHITTER PRECOMPUTE] requested={} (static BSP only; first enable may allocate/compile)", u8::from(enabled)));
                 Ok(())
             }
         }]

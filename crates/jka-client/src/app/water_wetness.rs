@@ -1,23 +1,13 @@
 //! CGame-side, snapshot-rate water immersion checks. No renderer-thread collision queries.
 use crate::app::{App, Instant, ET_PLAYER};
+use crate::cgame::ET_BODY;
 use std::collections::HashSet;
 
 impl App {
     pub(super) fn tick_water_wetness(&mut self, now: Instant) {
-        let Some(session) = self.game_session.as_ref() else {
-            self.water_wetness.clear();
-            return;
-        };
+        let Some(session) = self.game_session.as_mut() else { return; };
         let Some(snapshot) = session.current_snapshot.as_ref() else { return; };
-        let map = session.map_name.as_deref().unwrap_or("");
-        if self.water_wetness.session_source != session.source
-            || self.water_wetness.map_name != map
-        {
-            self.water_wetness.clear();
-            self.water_wetness.session_source.clone_from(&session.source);
-            self.water_wetness.map_name = map.to_owned();
-        }
-        if self.water_wetness.snapshot_message == Some(snapshot.message_num) { return; }
+        if session.client_game.water_wetness.snapshot_message == Some(snapshot.message_num) { return; }
         let Some(world) = self.map_collision.as_mut() else { return; };
 
         // Remote players use the current interpolated CGame origin at snapshot
@@ -25,7 +15,8 @@ impl App {
         let mut positions = Vec::with_capacity(session.presented_entities.len() + 1);
         let mut seen = HashSet::with_capacity(session.presented_entities.len() + 1);
         for e in &session.presented_entities {
-            if e.entity_type == ET_PLAYER && seen.insert(e.number) {
+            // Immersion applies to every player body, including dry corpses.
+            if matches!(e.entity_type, ET_PLAYER | ET_BODY) && seen.insert(e.number) {
                 positions.push((e.number, e.origin));
             }
         }
@@ -47,6 +38,6 @@ impl App {
                 }
             }
         }
-        self.water_wetness.sample_snapshot(world, snapshot.message_num, &positions, now);
+        session.client_game.water_wetness.sample_snapshot(world, snapshot.message_num, &positions, now);
     }
 }

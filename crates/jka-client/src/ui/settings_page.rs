@@ -167,6 +167,8 @@ pub struct SettingsView {
     pub pending_note: String,
     /// Package Manager: three panes in place of the list and detail column.
     pub packages: Option<super::settings_packages::PackagesView>,
+    /// Downloads: an icon grid in place of the list and detail column.
+    pub downloads: Option<super::settings_downloads::DownloadsView>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,6 +203,8 @@ pub enum Hit {
     Discard,
     /// Package Manager (`settings_packages`).
     Packages(super::settings_packages::PackagesHit),
+    /// Downloads (`settings_downloads`).
+    Downloads(super::settings_downloads::DownloadsHit),
     /// Inside the page but on nothing interactive.
     Card,
 }
@@ -316,6 +320,7 @@ pub struct Layout {
     /// Dialog box and its buttons.
     pub dialog: Option<(Bounds, Vec<Bounds>)>,
     pub packages: Option<super::settings_packages::PackagesLayout>,
+    pub downloads: Option<super::settings_downloads::DownloadsLayout>,
 }
 
 fn item_height(item: &Item) -> f32 {
@@ -410,7 +415,8 @@ pub fn layout(v: &SettingsView, width: u32, height: u32) -> Layout {
     };
     let rail_need = rail_fixed + v.rail.len() as f32 * rail_item_h;
     let bar_h = if v.preset_bar.is_some() { PRESET_BAR_H * s } else { 0.0 };
-    let card_h = if v.packages.is_some() { available }
+    let custom = v.packages.is_some() || v.downloads.is_some();
+    let card_h = if custom { available }
         else { (HEADER_H * s + bar_h + content_h + 30.0 * s).max(rail_need).max(MIN_CARD_H * s).min(available) };
     let join_frame = v.join.then(|| join_menu::frame(v, w, g, content_h, s));
     let card = join_frame.map_or([g, card_y, card_w, card_h], |(card, _, _)| card);
@@ -431,7 +437,7 @@ pub fn layout(v: &SettingsView, width: u32, height: u32) -> Layout {
     }
 
     // The detail column folds away when the card is too narrow for it.
-    let detail_w = if !v.join && card[2] >= 1120.0 * s && v.packages.is_none() { DETAIL_W * s } else { 0.0 };
+    let detail_w = if !v.join && card[2] >= 1120.0 * s && !custom { DETAIL_W * s } else { 0.0 };
     let content = [rail[0] + rail[2], card[1], card[2] - rail[2] - detail_w, card[3]];
     let detail = (detail_w > 0.0).then(|| [content[0] + content[2], card[1], detail_w, card[3]]);
     let (title, list) = if let Some((_, title, list)) = join_frame {
@@ -669,6 +675,7 @@ pub fn layout(v: &SettingsView, width: u32, height: u32) -> Layout {
 
     Layout {
         packages: v.packages.as_ref().map(|view| super::settings_packages::layout(view, content, card, s)),
+        downloads: v.downloads.as_ref().map(|view| super::settings_downloads::layout(view, content, card, s)),
         scale: s, strip, tabs, card, rail, search, rail_items, rail_heads, content, title, list,
         items, groups, max_scroll, detail, reset, popup, footer, apply, discard, preset_bar, dialog,
     }
@@ -727,6 +734,9 @@ pub fn hit(l: &Layout, v: &SettingsView, p: [f32; 2]) -> Option<Hit> {
     }
     if let Some(i) = l.rail_items.iter().position(|b| on(*b)) {
         return Some(Hit::Rail(i));
+    }
+    if let (Some(dl), Some(view)) = (&l.downloads, &v.downloads) {
+        return Some(super::settings_downloads::hit(dl, view, p).map_or(Hit::Card, Hit::Downloads));
     }
     if let (Some(pl), Some(view)) = (&l.packages, &v.packages) {
         return Some(super::settings_packages::hit(pl, view, p).map_or(Hit::Card, Hit::Packages));
@@ -1037,6 +1047,9 @@ pub(crate) fn build(out: &mut Vec<UiVertex>, ui: &UiSnapshot, w: u32, h: u32) {
         if let (Some(view), Some(pl)) = (&v.packages, &l.packages) {
             super::settings_packages::draw(&mut p, v, view, pl);
         }
+        if let (Some(view), Some(dl)) = (&v.downloads, &l.downloads) {
+            super::settings_downloads::draw(&mut p, v, view, dl);
+        }
         draw_popup(&mut p, v, &l);
         if let (Some(dialog), Some(dl)) = (&v.dialog, &l.dialog) {
             draw_dialog(&mut p, v, dialog, dl);
@@ -1277,17 +1290,18 @@ fn draw_content(p: &mut Painter, v: &SettingsView, l: &Layout) {
     draw_scrollbar(p, v, l);
 }
 
+pub(crate) fn scrollbar(v: &SettingsView, l: &Layout) -> Option<super::kit::Scrollbar> {
+    let s = l.scale;
+    let [x, y, w, h] = l.list;
+    let track = [x + w + 14.0 * s, y, 3.0 * s, h];
+    let thumb = (h * h / (h + l.max_scroll)).max(24.0 * s);
+    super::kit::Scrollbar::new(track, thumb, v.scroll, l.max_scroll)
+}
+
 fn draw_scrollbar(p: &mut Painter, v: &SettingsView, l: &Layout) {
-    if l.max_scroll > 0.0 {
-        let s = p.scale;
-        let c = p.c;
-        let list = l.list;
-        let track = [list[0] + list[2] + 14.0 * s, list[1], 3.0 * s, list[3]];
-        p.fill(track, alpha(c.faint, 0.18));
-        let total = list[3] + l.max_scroll;
-        let th = (list[3] * list[3] / total).max(24.0 * s);
-        let ty = list[1] + (list[3] - th) * (v.scroll / l.max_scroll).clamp(0.0, 1.0);
-        p.fill([track[0], ty, track[2], th], alpha(c.cyan, 0.7));
+    if let Some(bar) = scrollbar(v, l) {
+        p.fill(bar.track, alpha(p.c.faint, 0.18));
+        p.fill(bar.thumb, alpha(p.c.cyan, 0.7));
     }
 }
 
@@ -1752,6 +1766,7 @@ mod tests {
             footer: None,
             pending_note: String::new(),
             packages: None,
+            downloads: None,
         }
     }
 

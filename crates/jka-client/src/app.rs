@@ -3,6 +3,7 @@
 #[allow(unused_imports)]
 pub(crate) use display::AntiAliasingChoice;
 mod killfeed;
+mod vehicle_hud;
 mod match_stats;
 mod chat_anim;
 mod chat_emoji_picker;
@@ -67,6 +68,7 @@ mod positional_audio_debug;
 mod render_studio_demo;
 mod render_studio_dm26;
 pub(crate) use render_studio_dm26::camera_player_state;
+pub(crate) use quality::preset_cfg_lines;
 mod session;
 mod settings;
 mod siege;
@@ -91,7 +93,7 @@ use constants::{
 };
 use demos::probe::probe_demo_gamestate;
 use demos::recording::{demo_recording_timestamp, DemoRecording};
-use demos::video_export::{DemoVideoExport, DemoVideoPreset, DEMO_EXPORT_DEFAULT_FPS};
+use demos::video_export::{DemoAutoExport, DemoVideoExport, DemoVideoPreset, DEMO_EXPORT_DEFAULT_FPS};
 use demos::types::{
     DemoAdvance, DemoCameraSample, DemoConsoleFilter, DemoEventStat, DemoFakeView,
     DemoMetadataResult, DemoTimeline, DemoTimelineHit, DemoViewMode, RaceGhostLoadResult,
@@ -339,6 +341,7 @@ pub struct App {
     pk3_manager_entries_search: String,
     pk3_manager_entries_error: Option<String>,
     pk3_manager_status: Option<String>,
+    downloads_page: settings_page::downloads::DownloadsPage,
     asset_viewer_folder: String,
     /// Highlighted autocomplete row while the folder filter owns focus.
     asset_viewer_folder_suggestion: usize,
@@ -485,6 +488,7 @@ pub struct App {
     demo_inspector_tab: DemoInspectorTab,
     demo_assets_missing_only: bool,
     demo_native_list_scroll: usize,
+    demo_scroll_drag: Option<(crate::ui::demo_browser::DemoScroll, crate::ui::kit::ScrollDrag)>,
     demo_native_detail_scroll: usize,
     demo_native_folder_open: bool,
     demo_native_folder_scroll: usize,
@@ -554,7 +558,6 @@ pub struct App {
     other_server_browsers: [BrowserUiState; 2],
     game_session: Option<GameSession>,
     /// Snapshot-rate water brush immersion and per-body-region drying.
-    water_wetness: crate::water_wetness::WetnessTracker,
     /// Server-driven Siege briefing/class/profile/round-message surface.
     siege_dialog: Option<siege::SiegeDialog>,
     /// Text owned by `UIMENU_SIEGEMESSAGE` / `cg_siegeMessage`. Kept separate
@@ -686,10 +689,12 @@ pub struct App {
     stringed: Option<crate::cgame::stringed::StringEd>,
     /// `+command` lines from the command line, run after the first frame.
     startup_commands: Vec<String>,
+    startup_frontend_deferred: bool,
     audio: config::AudioSettings,
     menu_emote_sound: Option<crate::cgame::sound_presenter::SoundPresenter>,
     menu_ambience: menu_ambience::MenuAmbience,
     window_focused: bool,
+    window_occluded: bool,
     pending_frontend_map_launch: bool,
     /// Request id of the passive map currently being prepared for the main menu.
     /// It deliberately does not become a game session or local player.
@@ -781,6 +786,17 @@ pub struct App {
     /// Shared by dynamic-crosshair projection and DOF autofocus.
     crosshair_hit_world: Option<[f32; 3]>,
     crosshair_seen: Option<CrosshairSeen>,
+    /// cg.crosshairVehNum / cg.crosshairVehTime (CG_CheckTargetVehicle).
+    crosshair_vehicle: Option<(i32, Instant)>,
+    /// CG_DrawVehicleHud inputs for this frame (None when not riding).
+    vehicle_hud: Option<crate::ui::VehicleHudState>,
+    /// The vehicle HUD art last requested from the renderer.
+    vehicle_hud_images: Vec<String>,
+    /// cg_drawLink: last weapons-linked state, for the link sound.
+    vehicle_hud_linked: bool,
+    /// cg.VHUDFlashTime / cg.VHUDTurboFlag.
+    vhud_flash_time: i32,
+    vhud_turbo_flag: bool,
     crosshair_scan_at: Instant,
     /// `cg.forceSelectTime`: selector remains visible for OpenJK WEAPON_SELECT_TIME.
     force_select_until: Option<Instant>,
@@ -867,6 +883,8 @@ pub struct App {
     demo_export_fps: u32,
     demo_export_depth: bool,
     demo_video_export: Option<DemoVideoExport>,
+    /// `demo_export`: a whole-demo export armed before the demo is ready.
+    demo_auto_export: Option<DemoAutoExport>,
     previous_tick: Instant,
     overlay: OverlayMode,
     overlay_before_console: OverlayMode,
@@ -1034,6 +1052,7 @@ pub struct App {
     /// Wrapped-row index, independent of logical lines / companion console.
     console_reflow: std::cell::RefCell<console_state::ConsoleReflow>,
     console_scroll: usize,
+    console_scroll_drag: Option<crate::ui::kit::ScrollDrag>,
     console_size: ConsoleSize,
     console_scale: f32,
     console_hl2: bool,

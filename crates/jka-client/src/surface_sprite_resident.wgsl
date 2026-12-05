@@ -46,12 +46,7 @@ struct Emitter {
 @group(2) @binding(1) var<storage, read> instances: array<Instance>;
 @group(2) @binding(2) var<storage, read> emitters: array<Emitter>;
 
-struct VertexOutput {
-    @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-    @location(1) color: vec4<f32>,
-    @location(2) alpha_cutoff: f32,
-};
+// @djk-include effects/sprites.wgsl#VertexOutput
 
 @vertex
 fn vs_main(@builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance_index: u32) -> VertexOutput {
@@ -127,20 +122,7 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32, @builtin(instance_index) in
 }
 
 @fragment
-fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    let texel = textureSample(sprite_texture, sprite_sampler, input.uv);
-    // AlphaFunc GE192/GE128/GT0 tests sampled alpha multiplied by vertex fade.
-    // Discard *before* depth write: opaque One/Zero stages must not paint a quad.
-    if input.alpha_cutoff > 0.0 && texel.a * input.color.a < input.alpha_cutoff {
-        discard;
-    }
-    if input.alpha_cutoff < 0.0 && texel.a * input.color.a >= -input.alpha_cutoff {
-        discard;
-    }
-    return texel * input.color;
-}
+// @djk-include effects/sprites.wgsl#fs_main
 
 @fragment
-fn fs_wireframe() -> @location(0) vec4<f32> {
-    return vec4<f32>(0.0, 1.0, 0.0, 1.0);
-}
+// @djk-include diagnostics/wireframe.wgsl#fs_wireframe

@@ -332,7 +332,7 @@ pub(in crate::app) struct ShaderRemapUi {
     edit: FieldEdit,
     pointer: [f32; 2],
     hover: Option<Hit>,
-    drag: Option<Pane>,
+    drag: Option<(Pane, crate::ui::kit::ScrollDrag)>,
     last_target_click: Option<(String, Instant)>,
     /// What the page currently shows, and the lists its rows index into.
     native: Option<ShaderRemapView>,
@@ -970,6 +970,7 @@ impl App {
         let Some(l) = self.remap_layout() else { return false };
         match event {
             WindowEvent::Resized(_) => {
+                self.shader_remap_ui.drag = None;
                 self.shader_remap_ui.dirty = true;
                 false
             }
@@ -978,8 +979,8 @@ impl App {
                 let p = [position.x as f32, position.y as f32];
                 let ui = &mut self.shader_remap_ui;
                 ui.pointer = p;
-                if let Some(pane) = ui.drag {
-                    self.remap_scroll_to(pane, &l, p);
+                if let Some((pane, drag)) = ui.drag {
+                    self.remap_scroll_to(pane, drag.first(p[1]));
                     self.refresh_shader_remap_view();
                     self.publish_shader_remap();
                     return true;
@@ -1031,6 +1032,10 @@ impl App {
                 self.publish_shader_remap();
                 true
             }
+            WindowEvent::Focused(false) => {
+                self.shader_remap_ui.drag = None;
+                false
+            }
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
                 self.shader_remap_ui.drag = None;
                 true
@@ -1044,16 +1049,8 @@ impl App {
         }
     }
 
-    fn remap_scroll_to(&mut self, pane: Pane, l: &page::Layout, p: [f32; 2]) {
+    fn remap_scroll_to(&mut self, pane: Pane, first: usize) {
         let ui = &mut self.shader_remap_ui;
-        let (area, total, visible) = match pane {
-            Pane::Sources => (l.s_grid.area, ui.source_visible.len().div_ceil(l.s_grid.cols), l.s_grid.rows),
-            Pane::Targets => (l.t_grid.area, ui.view.items.len().div_ceil(l.t_grid.cols), l.t_grid.rows),
-            Pane::Folders => (l.f_list, ui.rail.len(), l.rail_rows()),
-            Pane::Active => (l.a_list, ui.active_rows.len(), l.active_rows()),
-        };
-        let fraction = ((p[1] - area[1]) / area[3].max(1.0)).clamp(0.0, 1.0);
-        let first = (fraction * total.saturating_sub(visible) as f32).round() as usize;
         match pane {
             Pane::Sources => ui.source_first_row = first,
             Pane::Targets => ui.target_first_row = first,
@@ -1145,9 +1142,12 @@ impl App {
             Some(Hit::ActiveDelete(i)) => {
                 action = ui.active_rows.get(ui.active_first + i).map(|row| RemapAction::Delete(row.0.clone()));
             }
-            Some(Hit::Scroll(pane, _)) => {
-                ui.drag = Some(pane);
-                self.remap_scroll_to(pane, l, p);
+            Some(Hit::Scroll(pane)) => {
+                if let Some(bar) = ui.native.as_ref().and_then(|view| page::scrollbar(l, view, pane)) {
+                    let drag = bar.drag(p[1]);
+                    ui.drag = Some((pane, drag));
+                    self.remap_scroll_to(pane, drag.first(p[1]));
+                }
             }
         }
         if let Some(action) = action {

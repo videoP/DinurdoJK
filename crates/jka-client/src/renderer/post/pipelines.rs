@@ -118,9 +118,9 @@ pub(in crate::renderer) fn create_ssr_visibility_resources(
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("JKA SSR frontmost visibility shader"),
         source: wgpu::ShaderSource::Wgsl(if msaa_samples > 1 {
-            include_str!("../../ssr_visibility_msaa.wgsl").into()
+            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ssr_visibility_msaa.wgsl")).into()
         } else {
-            include_str!("../../ssr_visibility.wgsl").into()
+            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ssr_visibility.wgsl")).into()
         }),
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

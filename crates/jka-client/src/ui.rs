@@ -20,6 +20,7 @@ mod compose;
 mod studio_race;
 pub use studio_race::{StudioRaceUi,StudioRaceRunnerUi};
 pub(crate) use hud::siege::{append_mp_timer_image, load_mp_timer};
+pub(crate) use hud::scores::ImageEdgeMask;
 /// Register only the stock artwork matching the active game protocol.
 /// Never mount both JK2 and JKA HUD names in a single native image atlas.
 pub(crate) use hud::jk2_retail::jk2_ammo_index;
@@ -59,6 +60,9 @@ pub(crate) fn append_flag_status_images(images: &mut Vec<String>) {
 pub(crate) use hud::jk2_retail::{flag_carrier_icon, flag_status_icon};
 pub(crate) use broadcast::append_broadcast_flag_images;
 
+pub(crate) fn append_vehicle_hud_images(images: &mut Vec<String>, hud: Option<&VehicleHudState>) {
+    hud::vehicle::append_vehicle_hud_images(images, hud);
+}
 pub(crate) fn append_native_hud_images(images: &mut Vec<String>, style: u8, jk2_mode: bool) {
     if jk2_mode {
         hud::jk2_retail::append_jk2_hud_images(images, style);
@@ -85,6 +89,7 @@ pub(crate) mod color_picker;
 pub(crate) mod shader_remap;
 pub(crate) mod settings_page;
 pub(crate) mod profile_page;
+pub(crate) mod settings_downloads;
 pub(crate) mod settings_packages;
 pub(crate) mod menu_bar;
 pub(crate) mod asset_mapping;
@@ -126,6 +131,7 @@ pub use compose::{
     build_dynamic_static_vertices, build_movement_vertices, build_perf_overlay_vertices, build_transient_vertices,
     build_vertices,
 };
+pub(crate) use console::console_scrollbar;
 use console::{build_console, rect_gradient, with_alpha, CONSOLE_CHAR_HEIGHT, CONSOLE_CHAR_WIDTH};
 pub use console::{
     console_help_hit, console_input_hit, console_input_x_to_column,
@@ -172,7 +178,10 @@ use hud::team::{build_prediction_debug, build_team_overlay, player_icon_atlas_ce
 use inspector::surface_inspector_frame;
 use loading::{build_background_progress, build_loading_modal, build_loading_screen, build_shader_compile_progress, build_splash_background};
 use scoreboard::build_scoreboard;
-pub(crate) use scoreboard::{hit_test as scoreboard_hit_test, max_scroll as scoreboard_max_scroll};
+pub(crate) use scoreboard::{
+    grab_scrollbar as scoreboard_grab_scrollbar, hit_test as scoreboard_hit_test,
+    max_scroll as scoreboard_max_scroll,
+};
 pub use settings::environment::{
     CloudRenderResolution, CloudType, FogMode, FootprintMode, PuddleQuality, RainIntensity,
     SaberMarkMode, CLOUD_HEIGHT_MAX, CLOUD_HEIGHT_MIN, CLOUD_ROW_AERIAL, CLOUD_ROW_BASE_VARIATION,
@@ -246,7 +255,7 @@ pub use text::{
     UiVertex,
 };
 use text::{
-    color_escape, console_text, fixed_charset_text, proportional_centerprint_text, proportional_text, proportional_text_uniform, proportional_text_width, text,
+    color_escape, console_text, fixed_charset_text, proportional_text_uniform, text,
     truncate_jka_text, wrap_proportional_text,
 };
 
@@ -573,8 +582,8 @@ pub struct UiScoreboard {
 /// the server banner, session clock and the clickable player menu.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScoreboardChrome {
-    /// Clients whose model is missing: `false` downloadable, `true` downloading.
-    pub model_downloads: Vec<(i32, bool)>,
+    /// Clients whose model the repository can supply or refresh.
+    pub model_downloads: Vec<(i32, ModelOffer)>,
     /// `sv_hostname`, colour codes intact.
     pub server_name: String,
     /// Game type and map, e.g. "FREE FOR ALL  ·  mp/ffa3".
@@ -736,10 +745,21 @@ pub static SCOREBOARD_TRANSLATE_LANGUAGES: [(&str, &str); 12] = [
     ("en", "ENGLISH"),
 ];
 
+/// What the model repository can do for one scoreboard row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelOffer {
+    Download,
+    /// The cached copy is older than the repository's.
+    Update,
+    Downloading,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScoreAction {
     /// Fetch this player's missing model from the model repository.
     DownloadModel,
+    /// Replace the cached copy of this player's model with the newer one.
+    UpdateModel,
     Follow,
     Mute,
     Unmute,
@@ -762,6 +782,7 @@ impl ScoreAction {
     pub fn label(self) -> &'static str {
         match self {
             Self::DownloadModel => "DOWNLOAD MODEL",
+            Self::UpdateModel => "UPDATE MODEL",
             Self::Follow => "FOLLOW",
             Self::Mute => "MUTE",
             Self::Unmute => "UNMUTE",
@@ -1087,6 +1108,51 @@ pub struct Jk2InventoryUi {
     /// Source-native JK2 holdable_t, not JKA's presentation tag numbers.
     pub owned_bits: u32,
     pub trip_mines: i32,
+}
+
+/// What TaystJK `CG_DrawVehicleHud` reads while riding (cg.predictedVehicleState,
+/// the vehicle_t timers and its vehicleInfo_t).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VehicleHudState {
+    /// cg.time.
+    pub time_ms: i32,
+    pub turbo_time: i32,
+    pub grav_time: i32,
+    pub turbo_recharge: i32,
+    /// jaPRO racemode: CG_DrawVehicleGravRecharge replaces the link light.
+    pub gravity_bar: bool,
+    pub weapons_linked: bool,
+    /// STAT_HEALTH over vehicleInfo armor (shield_tic row).
+    pub health: i32,
+    pub armor_max: i32,
+    /// STAT_ARMOR over vehicleInfo shields (armor_tic row).
+    pub shields: i32,
+    pub shields_max: i32,
+    pub speed: f32,
+    pub speed_max: f32,
+    /// cg.VHUDTurboFlag while m_iTurboTime is in the future.
+    pub turbo_flash: bool,
+    pub weapon_ids: [i32; 2],
+    pub ammo: [i32; 2],
+    pub ammo_max: [i32; 2],
+    /// cg_vehicleAmmoWarning while cg_vehicleAmmoWarningTime is running.
+    pub ammo_warning: Option<i32>,
+    /// hideRider: the own damage indicator (and no player HUD).
+    pub damage: Option<VehicleDamageHud>,
+    /// CG_CheckTargetVehicle: the targeted fighter's damage indicator.
+    pub target: Option<VehicleDamageHud>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VehicleDamageHud {
+    pub broken_limbs: i32,
+    pub shield_fraction: f32,
+    pub alpha: f32,
+    /// `1 - (damageTime - cg.time) / 2000` while a shield hit flashes.
+    pub hit_fraction: Option<f32>,
+    /// dmgIndicBackground, dmgIndicFrame, dmgIndicShield, icon_front,
+    /// icon_back, icon_left, icon_right.
+    pub images: [Option<String>; 7],
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1663,6 +1729,8 @@ pub struct MapLoadingBar {
     pub no_work: bool,
 }
 
+pub(crate) type ShaderCompileHud = crate::pipeline_jobs::PipelineHudProgress;
+
 #[derive(Debug, Clone)]
 pub struct MapLoadingUi {
     pub map_name: String,
@@ -1922,6 +1990,7 @@ pub struct UiSnapshot {
     pub asset_mapping: Option<asset_mapping::AssetMappingUi>,
     pub prediction_debug: Option<PredictionDebugUi>,
     pub hud: Option<HudState>,
+    pub vehicle_hud: Option<VehicleHudState>,
     pub jk2_flags: Vec<Jk2FlagUi>,
     pub jk2_inventory: Option<Jk2InventoryUi>,
     pub team_overlay: Option<TeamOverlayUi>,
@@ -1969,8 +2038,9 @@ pub struct UiSnapshot {
     /// Render-thread-owned clean TrueType font (texture binding 8), kept
     /// across app snapshots like `icon_atlas_uvs`.
     pub(crate) clean_font: Option<std::sync::Arc<ProportionalFont>>,
-    /// TaystJK FONT_SMALL2, packed into the shared proportional-font texture.
-    pub(crate) enemy_info_font: Option<std::sync::Arc<ProportionalFont>>,
+    /// Opaque stretches of the enemy/leader portrait's edges, for its frame.
+    /// Renderer-owned and cached per portrait image, like `clean_font`.
+    pub(crate) enemy_icon_edges: Option<ImageEdgeMask>,
     /// Render-thread-owned avatar atlas (texture binding 9).
     pub(crate) avatar_atlas: Option<std::sync::Arc<AvatarAtlas>>,
     pub movement_keys: MovementKeysSettings,
@@ -1999,10 +2069,8 @@ pub struct UiSnapshot {
     pub(crate) update_notice: Option<update_notice::UpdateNoticeUi>,
     pub static_ao_progress: Option<MapLoadingBar>,
     pub sun_bake_progress: Option<MapLoadingBar>,
-    /// Renderer-owned status of asynchronously compiled shader/PSO pipelines.
-    pub shader_compile_progress: Option<MapLoadingBar>,
-    /// Dedicated world worker: current individual BSP PSO and elapsed time.
-    pub shader_compile_stage: Option<String>,
+    /// Renderer-owned status of background pipeline builds and resident reuse.
+    pub(crate) shader_compile_hud: Option<ShaderCompileHud>,
 }
 impl Default for UiSnapshot {
     fn default() -> Self {
@@ -2078,6 +2146,7 @@ impl Default for UiSnapshot {
             asset_mapping: None,
             prediction_debug: None,
             hud: None,
+            vehicle_hud: None,
             jk2_flags: Vec::new(),
             jk2_inventory: None,
             team_overlay: None,
@@ -2104,7 +2173,7 @@ impl Default for UiSnapshot {
             icon_atlas_uvs: Vec::new(),
             icon_shader_flags: Vec::new(),
             clean_font: None,
-            enemy_info_font: None,
+            enemy_icon_edges: None,
             avatar_atlas: None,
             movement_keys: MovementKeysSettings::default(),
             strafe_helper: StrafeHelperSettings::default(),
@@ -2123,8 +2192,7 @@ impl Default for UiSnapshot {
             update_notice: None,
             static_ao_progress: None,
             sun_bake_progress: None,
-            shader_compile_progress: None,
-            shader_compile_stage: None,
+            shader_compile_hud: None,
         }
     }
 }

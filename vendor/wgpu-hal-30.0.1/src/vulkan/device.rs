@@ -249,12 +249,15 @@ impl super::DeviceShared {
     }
 }
 
-struct CompiledStage {
-    create_info: vk::PipelineShaderStageCreateInfo<'static>,
+pub(super) struct CompiledStage {
+    pub(super) create_info: vk::PipelineShaderStageCreateInfo<'static>,
     _entry_point: CString,
-    temp_raw_module: Option<vk::ShaderModule>,
+    pub(super) temp_raw_module: Option<vk::ShaderModule>,
     /// DinurdoJK patch: identity of the SPIR-V for `pipeline_disk_cache`.
-    spirv_hash: u64,
+    pub(super) spirv_hash: u64,
+    // Only retained for opt-in final Vulkan output identity.
+    pub(super) final_words: Option<Arc<[u32]>>,
+    link_lab: bool,
 }
 
 struct MemoryProperties {
@@ -736,28 +739,63 @@ impl super::Device {
         if let Some(label) = label {
             unsafe { self.shared.set_object_name(raw, label) };
         }
+        // Developer-only inventory of actual native modules, including cache
+        // hits and non-BSP stages. Never enable this during latency benchmarks.
+        super::spirv_inventory::record(spv);
 
         Ok(raw)
     }
 
-    fn compile_stage(
+    pub(super) fn compile_stage(
         &self,
         stage: &crate::ProgrammableStage<super::ShaderModule>,
         naga_stage: naga::ShaderStage,
         binding_map: &naga::back::spv::BindingMap,
     ) -> Result<CompiledStage, crate::PipelineError> {
+        self.compile_stage_with_identity(stage, naga_stage, binding_map, false, None)
+    }
+
+    pub(super) fn compile_stage_with_identity(
+        &self,
+        stage: &crate::ProgrammableStage<super::ShaderModule>,
+        naga_stage: naga::ShaderStage,
+        binding_map: &naga::back::spv::BindingMap,
+        retain_final_words: bool,
+        fragment_probe: Option<super::graphics_libraries::FragmentProbe>,
+    ) -> Result<CompiledStage, crate::PipelineError> {
         let stage_flags = crate::auxil::map_naga_stage(naga_stage);
+        let mut link_lab = false;
+        let mut final_words = None;
         let (vk_module, spirv_hash) = match *stage.module {
-            super::ShaderModule::Raw(raw, hash) => (raw, hash),
+            super::ShaderModule::Raw(raw, hash, _, ref words) => {
+                if retain_final_words { final_words = words.clone(); }
+                (raw, hash)
+            },
             super::ShaderModule::Intermediate {
                 ref naga_shader,
+                ref cache_source,
                 runtime_checks,
+                ..
             } => {
                 let pipeline_options = naga::back::spv::PipelineOptions {
                     entry_point: stage.entry_point.to_owned(),
                     shader_stage: naga_stage,
                 };
-                let needs_temp_options = !runtime_checks.bounds_checks
+                // DinurdoJK opt-in linker lab: request function names only for
+                // selected fragment stages, using the actual HAL compiler options.
+                let capture_lab = super::spirv_link_lab::enabled(
+                    naga_stage, stage.entry_point, &naga_shader.module,
+                );
+                // Capture/replay and independent compilation are distinct A/B modes.
+                let native_lab = !capture_lab && super::spirv_link_native::enabled(
+                    naga_stage, stage.entry_point, &naga_shader.module,
+                );
+                let baseline_lab = !capture_lab && !native_lab && super::spirv_link_native::baseline_enabled(
+                    naga_stage, stage.entry_point, &naga_shader.module,
+                );
+                link_lab = capture_lab || native_lab || baseline_lab;
+                let lab_started = link_lab.then(std::time::Instant::now);
+                let needs_temp_options = link_lab || !runtime_checks.bounds_checks
                     || !runtime_checks.force_loop_bounding
                     || !runtime_checks.ray_query_initialization_tracking
                     || !binding_map.is_empty()
@@ -770,6 +808,9 @@ impl super::Device {
                 let mut temp_options;
                 let options = if needs_temp_options {
                     temp_options = self.naga_options.clone();
+                    if link_lab {
+                        temp_options.flags.insert(naga::back::spv::WriterFlags::DEBUG);
+                    }
                     if !runtime_checks.bounds_checks {
                         temp_options.bounds_check_policies = naga::proc::BoundsCheckPolicies {
                             index: naga::proc::BoundsCheckPolicy::Unchecked,
@@ -811,25 +852,115 @@ impl super::Device {
                     &self.naga_options
                 };
 
-                let (module, info) = naga::back::pipeline_constants::process_overrides(
-                    &naga_shader.module,
-                    &naga_shader.info,
-                    Some((naga_stage, stage.entry_point)),
-                    stage.constants,
-                )
-                .map_err(|e| {
-                    crate::PipelineError::PipelineConstants(stage_flags, format!("{e}"))
-                })?;
+                // Capture/replay intentionally sees every emission. Ordinary
+                // cache and linked cache are distinct, including DLL contents.
+                let cache_mode = if capture_lab { None } else if native_lab {
+                    super::spirv_link_native::cache_mode()
+                } else if cache_source.is_some() {
+                    Some(alloc::string::String::from("monolithic-v3"))
+                } else { None };
+                let cache_key = cache_mode.as_deref().and_then(|mode| {
+                    super::spirv_link_cache::stage_key(cache_source.as_deref(), options,
+                        Some(&pipeline_options), Some(stage.constants), self.shared.pipeline_cache_validation_key, mode)
+                });
+                let cache_started = cache_key.as_ref().map(|_| std::time::Instant::now());
+                let cached = cache_key.as_deref().and_then(super::spirv_link_cache::get);
+                let cache_hit = cached.as_ref().map(|(_, tier)| *tier);
+                let (spv, native_success) = if let Some((spv, _)) = cached {
+                    // Exactly this WGSL/context/options/constants combination
+                    // was already specialized and emitted by this executable.
+                    (spv, native_lab)
+                } else {
+                    let (module, info) = naga::back::pipeline_constants::process_overrides(
+                        &naga_shader.module,
+                        &naga_shader.info,
+                        Some((naga_stage, stage.entry_point)),
+                        stage.constants,
+                    )
+                    .map_err(|e| {
+                        crate::PipelineError::PipelineConstants(stage_flags, format!("{e}"))
+                    })?;
 
-                let spv = {
-                    profiling::scope!("naga::spv::write_vec");
-                    naga::back::spv::write_vec(&module, &info, options, Some(&pipeline_options))
+                    let lab_emit_started = link_lab.then(std::time::Instant::now);
+                    let linked = if native_lab {
+                        super::spirv_link_native::try_compile(&module, &info, options, &pipeline_options)
+                    } else { None };
+                    let native_success = linked.is_some();
+                    let spv = match linked {
+                        Some(words) => words,
+                        None => {
+                            profiling::scope!("naga::spv::write_vec");
+                            crate::djk_slang_capture::naga_use("SPIR-V generation",
+                                "Vulkan specialized Naga stage missed the shader cache",
+                                format_args!("entry={}, stage={naga_stage:?}", stage.entry_point));
+                            naga::back::spv::write_vec(&module, &info, options, Some(&pipeline_options))
+                                .map_err(|e| crate::PipelineError::Linkage(stage_flags, format!("{e}")))?
+                        }
+                    };
+                    let spv = if let (Some(started), Some(emit)) = (lab_started, lab_emit_started) {
+                        eprintln!("[SPIRV LINK LAB] entry={} native_success={} prepare_ms={:.3} emit_or_link_ms={:.3}",
+                            stage.entry_point, native_success, (emit - started).as_secs_f64() * 1000.0,
+                            emit.elapsed().as_secs_f64() * 1000.0);
+                        if capture_lab {
+                            let io_started = std::time::Instant::now();
+                            let selected = super::spirv_link_lab::capture_or_replay(&spv, stage.entry_point)
+                                .unwrap_or(spv);
+                            eprintln!("[SPIRV LINK LAB] entry={} capture_replay_ms={:.3}",
+                                stage.entry_point, io_started.elapsed().as_secs_f64() * 1000.0);
+                            selected
+                        } else { spv }
+                    } else {
+                        spv
+                    };
+                    (spv, native_success)
+                };
+                if let Some(started) = cache_started {
+                    eprintln!("[SPIRV CACHE] entry={} hit={:?} linked={} prepare_or_lookup_ms={:.3} words={}",
+                        stage.entry_point, cache_hit, native_success, started.elapsed().as_secs_f64()*1000.0, spv.len());
                 }
-                .map_err(|e| crate::PipelineError::Linkage(stage_flags, format!("{e}")))?;
-                (
-                    self.create_shader_module_impl(&spv, &None)?,
-                    super::pipeline_disk_cache::spirv_hash(&spv),
-                )
+                if crate::djk_slang_capture::enabled() {
+                    let bytes: Vec<u8> = spv.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    let _ = crate::djk_slang_capture::save("vulkan-specialized", "spv", &bytes, &format!(
+                        "kind=vulkan-specialized-reference\nsource_id={:?}\nentry={}\nstage={:?}\nconstants_bits={}\nzero_initialize_workgroup_memory={}\noptions={:?}",
+                        naga_shader.djk_slang_capture_id, stage.entry_point, naga_stage,
+                        crate::djk_slang_capture::constants(stage.constants), stage.zero_initialize_workgroup_memory, options));
+                }
+                let lab_module_started = link_lab.then(std::time::Instant::now);
+                let mut trial = None;
+                if !link_lab {
+                    if let Some(probe) = fragment_probe {
+                        trial = probe(&spv, stage.entry_point);
+                    }
+                }
+                let vk_module = match trial.as_deref().map(|words| self.create_shader_module_impl(words, &None)) {
+                    Some(Ok(module)) => {
+                        let replacement = trial.as_ref().expect("candidate module");
+                        eprintln!("[VK FRAGMENT PROBE] accepted module entry={} baseline={:016x} candidate={:016x} thread={:?}",
+                            stage.entry_point, super::pipeline_disk_cache::spirv_hash(&spv),
+                            super::pipeline_disk_cache::spirv_hash(replacement), std::thread::current().id());
+                        module
+                    }
+                    rejected => {
+                        if let Some(Err(error)) = rejected {
+                            eprintln!("[VK FRAGMENT PROBE] rejected module: {error:?}");
+                        }
+                        trial = None;
+                        self.create_shader_module_impl(&spv, &None)?
+                    }
+                };
+                if let Some(started) = lab_module_started {
+                    eprintln!("[SPIRV LINK LAB] entry={} vk_module_ms={:.3}",
+                        stage.entry_point, started.elapsed().as_secs_f64() * 1000.0);
+                }
+                if cache_hit.is_none() && (!native_lab || native_success) {
+                    if let Some(key) = cache_key.as_deref() { super::spirv_link_cache::put(key, &spv); }
+                }
+                let spv = trial.unwrap_or(spv);
+                let hash = super::pipeline_disk_cache::spirv_hash(&spv);
+                if retain_final_words && !link_lab {
+                    final_words = Some(Arc::<[u32]>::from(spv));
+                }
+                (vk_module, hash)
             }
         };
 
@@ -855,6 +986,8 @@ impl super::Device {
                 super::ShaderModule::Intermediate { .. } => Some(vk_module),
             },
             spirv_hash,
+            final_words,
+            link_lab,
         })
     }
 
@@ -1572,6 +1705,7 @@ impl crate::Device for super::Device {
             entries: desc.entries.into(),
             binding_map,
             contains_binding_arrays,
+            graphics_partially_bound: desc.flags.contains(crate::BindGroupLayoutFlags::PARTIALLY_BOUND),
         };
 
         let result = self
@@ -1678,7 +1812,39 @@ impl crate::Device for super::Device {
         }
 
         self.counters.pipeline_layouts.add(1);
-        Ok(super::PipelineLayout { raw, binding_map })
+        let graphics_disk_key = if self.shared.graphics_libraries.get().is_some() {
+            use core::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            desc.immediate_size.hash(&mut hasher);
+            for group in desc.bind_group_layouts {
+                group.as_ref().map(|layout| &layout.entries).hash(&mut hasher);
+            }
+            hasher.finish()
+        } else {
+            0
+        };
+        let graphics_layout_key = ((self.shared.graphics_libraries.get().is_some()
+            && super::graphics_libraries::layout_reuse())
+            || super::ordinary_pipeline_identity::monolithic_single_flight()).then(|| {
+            Arc::new(super::graphics_libraries::LayoutKey {
+                immediate_size: desc.immediate_size,
+                groups: desc.bind_group_layouts.iter().map(|group| {
+                    group.map(|layout| super::graphics_libraries::GroupKey {
+                        entries: layout.entries.clone(),
+                        partially_bound: layout.graphics_partially_bound,
+                    })
+                }).collect(),
+            })
+        });
+        Ok(super::PipelineLayout {
+            raw, binding_map, graphics_disk_key, graphics_layout_key,
+            graphics_lean_world: self.shared.graphics_libraries.get().is_some()
+                && desc.label == Some("JKA BSP pipeline layout (lean baseline)")
+                && desc.bind_group_layouts.len() == 5
+                && desc.bind_group_layouts.iter().all(Option::is_some)
+                && desc.immediate_size == 0,
+            graphics_id: self.shared.graphics_layout_identity.next().id,
+        })
     }
     unsafe fn destroy_pipeline_layout(&self, pipeline_layout: super::PipelineLayout) {
         unsafe {
@@ -1906,19 +2072,26 @@ impl crate::Device for super::Device {
         shader: crate::ShaderInput,
     ) -> Result<super::ShaderModule, crate::ShaderError> {
         let shader_module = match shader {
-            crate::ShaderInput::Naga(naga_shader)
+            crate::ShaderInput::Naga(mut naga_shader)
                 if self
                     .shared
                     .workarounds
                     .contains(super::Workarounds::SEPARATE_ENTRY_POINTS)
                     || !naga_shader.module.overrides.is_empty() =>
             {
+                let cache_source = if naga_shader.debug_source.is_none() {
+                    super::spirv_link_cache::register_source(naga_shader.djk_cache_identity.take())
+                } else { None };
+                // Don't retain the full source string in the HAL after interning.
+                naga_shader.djk_cache_identity = None;
                 super::ShaderModule::Intermediate {
+                    graphics_id: self.shared.graphics_shader_identity.next().id,
                     naga_shader,
+                    cache_source,
                     runtime_checks: desc.runtime_checks,
                 }
             }
-            crate::ShaderInput::Naga(naga_shader) => {
+            crate::ShaderInput::Naga(mut naga_shader) => {
                 let mut naga_options = self.naga_options.clone();
                 naga_options.debug_info =
                     naga_shader
@@ -1937,22 +2110,49 @@ impl crate::Device for super::Device {
                         binding_array: naga::proc::BoundsCheckPolicy::Unchecked,
                     };
                 }
-                let spv = naga::back::spv::write_vec(
-                    &naga_shader.module,
-                    &naga_shader.info,
-                    &naga_options,
-                    None,
-                )
-                .map_err(|e| crate::ShaderError::Compilation(format!("{e}")))?;
-                super::ShaderModule::Raw(
-                    self.create_shader_module_impl(&spv, &desc.label)?,
-                    super::pipeline_disk_cache::spirv_hash(&spv),
-                )
+                let cache_source = if naga_options.debug_info.is_none() {
+                    super::spirv_link_cache::register_source(naga_shader.djk_cache_identity.take())
+                } else { None };
+                let key = super::spirv_link_cache::stage_key(cache_source.as_deref(),
+                    &naga_options, None, None, self.shared.pipeline_cache_validation_key, "whole-module-v3");
+                let started = key.as_ref().map(|_| std::time::Instant::now());
+                let cached = key.as_deref().and_then(super::spirv_link_cache::get);
+                let hit = cached.as_ref().map(|(_, tier)| *tier);
+                let spv = match cached {
+                    Some((words, _)) => words,
+                    None => {
+                        crate::djk_slang_capture::naga_use("SPIR-V generation",
+                            "Vulkan whole-module Naga input missed the shader cache",
+                            format_args!("label={:?}", desc.label));
+                        naga::back::spv::write_vec(&naga_shader.module, &naga_shader.info, &naga_options, None)
+                            .map_err(|e| crate::ShaderError::Compilation(format!("{e}")))?
+                    }
+                };
+                if crate::djk_slang_capture::enabled() {
+                    let bytes: Vec<u8> = spv.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    let _ = crate::djk_slang_capture::save("vulkan-module", "spv", &bytes, &format!(
+                        "kind=vulkan-whole-module-reference\nsource_id={:?}\nentries={:?}\noptions={:?}",
+                        naga_shader.djk_slang_capture_id,
+                        naga_shader.module.entry_points.iter().map(|ep| (&ep.name, ep.stage)).collect::<Vec<_>>(), naga_options));
+                }
+                let raw = self.create_shader_module_impl(&spv, &desc.label)?;
+                if let Some(started) = started {
+                    eprintln!("[SPIRV CACHE] whole-module hit={:?} prepare_or_lookup_ms={:.3} words={}",
+                        hit, started.elapsed().as_secs_f64()*1000.0, spv.len());
+                }
+                if hit.is_none() { if let Some(key) = key.as_deref() { super::spirv_link_cache::put(key, &spv); } }
+                super::ShaderModule::Raw(raw, super::pipeline_disk_cache::spirv_hash(&spv),
+                    self.shared.graphics_shader_identity.next().id, None)
             }
             crate::ShaderInput::SpirV(data) => {
                 super::ShaderModule::Raw(
                     self.create_shader_module_impl(data, &desc.label)?,
                     super::pipeline_disk_cache::spirv_hash(data),
+                    self.shared.graphics_shader_identity.next().id,
+                    ((self.shared.graphics_libraries.get().is_some() || super::ordinary_pipeline_identity::enabled()
+                        || super::ordinary_pipeline_identity::monolithic_single_flight())
+                        && desc.label == Some("DinurdoJK BSP Khronos-validated native SPIR-V"))
+                        .then(|| Arc::<[u32]>::from(data)),
                 )
             }
             crate::ShaderInput::MetalLib { .. }
@@ -1969,7 +2169,7 @@ impl crate::Device for super::Device {
 
     unsafe fn destroy_shader_module(&self, module: super::ShaderModule) {
         match module {
-            super::ShaderModule::Raw(raw, _) => {
+            super::ShaderModule::Raw(raw, ..) => {
                 unsafe { self.shared.raw.destroy_shader_module(raw, None) };
             }
             super::ShaderModule::Intermediate { .. } => {}
@@ -2037,54 +2237,6 @@ impl crate::Device for super::Device {
         let vk_input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
             .topology(conv::map_topology(desc.primitive.topology))
             .primitive_restart_enable(desc.primitive.strip_index_format.is_some());
-
-        let mut compiled_vs = None;
-        let mut compiled_ms = None;
-        let mut compiled_ts = None;
-        match &desc.vertex_processor {
-            crate::VertexProcessor::Standard {
-                vertex_buffers: _,
-                vertex_stage,
-            } => {
-                compiled_vs = Some(self.compile_stage(
-                    vertex_stage,
-                    naga::ShaderStage::Vertex,
-                    &desc.layout.binding_map,
-                )?);
-                stages.push(compiled_vs.as_ref().unwrap().create_info);
-            }
-            crate::VertexProcessor::Mesh {
-                task_stage,
-                mesh_stage,
-            } => {
-                if let Some(t) = task_stage.as_ref() {
-                    compiled_ts = Some(self.compile_stage(
-                        t,
-                        naga::ShaderStage::Task,
-                        &desc.layout.binding_map,
-                    )?);
-                    stages.push(compiled_ts.as_ref().unwrap().create_info);
-                }
-                compiled_ms = Some(self.compile_stage(
-                    mesh_stage,
-                    naga::ShaderStage::Mesh,
-                    &desc.layout.binding_map,
-                )?);
-                stages.push(compiled_ms.as_ref().unwrap().create_info);
-            }
-        }
-        let compiled_fs = match desc.fragment_stage {
-            Some(ref stage) => {
-                let compiled = self.compile_stage(
-                    stage,
-                    naga::ShaderStage::Fragment,
-                    &desc.layout.binding_map,
-                )?;
-                stages.push(compiled.create_info);
-                Some(compiled)
-            }
-            None => None,
-        };
 
         let mut vk_rasterization = vk::PipelineRasterizationStateCreateInfo::default()
             .polygon_mode(conv::map_polygon_mode(desc.primitive.polygon_mode))
@@ -2198,14 +2350,26 @@ impl crate::Device for super::Device {
         let vk_dynamic_state =
             vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
 
+        // Native binaries are device-local and independent of GPL availability.
+        // Caller-owned caches and executable-statistics probes keep their
+        // original paths; render-target and shader state are not filtered here.
+        let broad_binary = self.shared.pipeline_binaries.get();
+        let shader_stats = self.shared.enabled_extensions.contains(
+            &ash::khr::pipeline_executable_properties::NAME);
+        let encoded_binary_target = desc.label == Some("JKA encoded BSP pipeline")
+            && desc.cache.is_none() && desc.multiview_mask.is_none()
+            && !shader_stats;
+        let monolithic_trial = encoded_binary_target && {
+            static CONTROL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *CONTROL.get_or_init(|| std::env::var_os("DINURDOJK_VK_MONOLITHIC_CONTROL")
+                .is_some_and(|value| value == "1"))
+        };
+        let libraries = if monolithic_trial { None } else { self.shared.graphics_libraries.get() };
+        let library_pass = libraries.map(|_| compatible_rp_key.clone());
         let raw_pass = self.shared.make_render_pass(compatible_rp_key)?;
 
         // DinurdoJK patch: see `log_shader_stats`.
-        let shader_stats = self
-            .shared
-            .enabled_extensions
-            .contains(&ash::khr::pipeline_executable_properties::NAME);
-        let vk_infos = [{
+        let vk_info = {
             vk::GraphicsPipelineCreateInfo::default()
                 .flags(if shader_stats {
                     vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR
@@ -2213,7 +2377,6 @@ impl crate::Device for super::Device {
                     vk::PipelineCreateFlags::empty()
                 })
                 .layout(desc.layout.raw)
-                .stages(&stages)
                 .vertex_input_state(&vk_vertex_input)
                 .input_assembly_state(&vk_input_assembly)
                 .rasterization_state(&vk_rasterization)
@@ -2223,11 +2386,198 @@ impl crate::Device for super::Device {
                 .color_blend_state(&vk_color_blend)
                 .dynamic_state(&vk_dynamic_state)
                 .render_pass(raw_pass)
-        }];
+        };
+
+        let gpl_trace = super::graphics_libraries::trace();
+        let mut gpl_attempted = false;
+        if gpl_trace && libraries.is_none() {
+            let reason = if monolithic_trial { "encoded-monolithic" } else { "not-enabled" };
+            eprintln!("[VK FAST LINK] bypass={reason} thread={:?}", std::thread::current().id());
+        }
+        if let (Some(cache), Some(pass)) = (libraries, library_pass.as_ref()) {
+            if let Some((raw, libraries)) =
+                super::graphics_libraries::try_link(self, cache, desc, pass, &vk_info, &mut gpl_attempted)
+            {
+                if broad_binary.is_some() && gpl_trace {
+                    eprintln!("[VK GRAPHICS COVERAGE] label={:?} route=gpl-parts result=linked", desc.label);
+                }
+                if let Some(label) = desc.label {
+                    unsafe { self.shared.set_object_name(raw, label) };
+                }
+                self.counters.render_pipelines.add(1);
+                return Ok(super::RenderPipeline {
+                    raw,
+                    is_multiview: false,
+                    _libraries: Some(libraries),
+                    _shared_ordinary: None,
+                });
+            }
+        }
+
+        // An eligible GPL request persists parts, not a second complete PSO.
+        // A descriptor rejected before any GPL work is a complete-pipeline
+        // candidate. If building/linking GPL failed, retain the normal legacy
+        // fallback rather than capturing both representations for this request.
+        // The old encoded-monolithic control remains a legacy-only A/B route.
+        let monolithic_binary = if !gpl_attempted && !monolithic_trial && desc.cache.is_none() && !shader_stats {
+            broad_binary
+        } else {
+            None
+        };
+        if broad_binary.is_some() && gpl_trace {
+            let route = if monolithic_binary.is_some() { "complete-candidate" }
+                else if desc.cache.is_some() { "explicit-cache" }
+                else if shader_stats { "shader-statistics" }
+                else if monolithic_trial { "monolithic-control" }
+                else if gpl_attempted { "gpl-failure-legacy" }
+                else { "legacy" };
+            eprintln!("[VK GRAPHICS COVERAGE] label={:?} route={route} thread={:?}",
+                desc.label, std::thread::current().id());
+        }
+
+        use super::pipeline_cache_progress::{Operation, Progress};
+        let progress = Progress::new("World pipeline");
+        let final_identity = super::ordinary_pipeline_identity::eligible(desc, shader_stats, monolithic_trial);
+        let monolithic_single_flight = monolithic_trial
+            && super::ordinary_pipeline_identity::monolithic_single_flight();
+        let prepare = progress.begin("Preparing shader code");
+        let mut compiled_vs = None;
+        let mut compiled_ms = None;
+        let mut compiled_ts = None;
+        match &desc.vertex_processor {
+            crate::VertexProcessor::Standard {
+                vertex_buffers: _,
+                vertex_stage,
+            } => {
+                compiled_vs = Some(self.compile_stage_with_identity(
+                    vertex_stage,
+                    naga::ShaderStage::Vertex,
+                    &desc.layout.binding_map,
+                    final_identity,
+                    None,
+                )?);
+                stages.push(compiled_vs.as_ref().unwrap().create_info);
+            }
+            crate::VertexProcessor::Mesh {
+                task_stage,
+                mesh_stage,
+            } => {
+                if let Some(t) = task_stage.as_ref() {
+                    compiled_ts = Some(self.compile_stage(
+                        t,
+                        naga::ShaderStage::Task,
+                        &desc.layout.binding_map,
+                    )?);
+                    stages.push(compiled_ts.as_ref().unwrap().create_info);
+                }
+                compiled_ms = Some(self.compile_stage(
+                    mesh_stage,
+                    naga::ShaderStage::Mesh,
+                    &desc.layout.binding_map,
+                )?);
+                stages.push(compiled_ms.as_ref().unwrap().create_info);
+            }
+        }
+        let compiled_fs = match desc.fragment_stage {
+            Some(ref stage) => {
+                let compiled = self.compile_stage_with_identity(
+                    stage,
+                    naga::ShaderStage::Fragment,
+                    &desc.layout.binding_map,
+                    final_identity,
+                    monolithic_trial.then(super::graphics_libraries::fragment_probe).flatten(),
+                )?;
+                stages.push(compiled.create_info);
+                Some(compiled)
+            }
+            None => None,
+        };
+
+        progress.end(prepare, Operation::Prepare);
+        let release_temps = || {
+            for compiled in [&compiled_vs, &compiled_ts, &compiled_ms, &compiled_fs] {
+                if let Some(module) = compiled.as_ref().and_then(|stage| stage.temp_raw_module) {
+                    unsafe { self.shared.raw.destroy_shader_module(module, None) };
+                }
+            }
+        };
+        let monolithic_request = (monolithic_binary.is_some() || gpl_trace).then(|| {
+            static REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        });
+        if let Some(request) = monolithic_request.filter(|_| gpl_trace) {
+            let vertex_buffers = match &desc.vertex_processor {
+                crate::VertexProcessor::Standard { vertex_buffers, .. } => Some(vertex_buffers),
+                crate::VertexProcessor::Mesh { .. } => None,
+            };
+            eprintln!("[VK MONOLITHIC REQUEST] request={request} label={:?} layout={} layout_digest={:016x} vs={:?} fs={:?} primitive={:?} depth={:?} samples={:?} colors={:?} vertex_buffers={vertex_buffers:?}",
+                desc.label, desc.layout.graphics_id, desc.layout.graphics_disk_key,
+                compiled_vs.as_ref().map(|s| (&s._entry_point, s.spirv_hash, s.create_info.flags.as_raw())),
+                compiled_fs.as_ref().map(|s| (&s._entry_point, s.spirv_hash, s.create_info.flags.as_raw())),
+                desc.primitive, desc.depth_stencil, desc.multisample, desc.color_targets);
+        }
+        let final_lookup = if final_identity { progress.begin("Checking final native PSO identity") } else { None };
+        let final_slot = if final_identity {
+            compiled_vs.as_ref().zip(compiled_fs.as_ref()).and_then(|(vs, fs)|
+                self.shared.ordinary_pipeline_identity.slot(desc, vs, fs, monolithic_single_flight))
+        } else { None };
+        let mut final_guard = final_slot.as_ref().map(|slot| {
+            if let Some(guard) = slot.try_lock() {
+                guard
+            } else {
+                let start = std::time::Instant::now();
+                let guard = slot.lock();
+                if gpl_trace && monolithic_single_flight {
+                    eprintln!("[VK SINGLE FLIGHT] waited_ms={:.3} published={} thread={:?} layout={} vs={:?} fs={:?} monolithic_request={monolithic_request:?}",
+                        start.elapsed().as_secs_f64() * 1000.0, guard.upgrade().is_some(),
+                        std::thread::current().id(), desc.layout.graphics_id,
+                        compiled_vs.as_ref().map(|s| s.spirv_hash), compiled_fs.as_ref().map(|s| s.spirv_hash));
+                }
+                guard
+            }
+        });
+        if let Some(existing) = final_guard.as_ref().and_then(|guard| guard.upgrade()) {
+            progress.end(final_lookup, Operation::MemoryHit);
+            if gpl_trace {
+                eprintln!("[VK FINAL PSO] hit=true thread={:?} layout={} vs={:?} fs={:?} monolithic_request={monolithic_request:?}",
+                    std::thread::current().id(), desc.layout.graphics_id,
+                    compiled_vs.as_ref().map(|s| s.spirv_hash), compiled_fs.as_ref().map(|s| s.spirv_hash));
+            }
+            release_temps();
+            self.counters.render_pipelines.add(1);
+            return Ok(super::RenderPipeline {
+                raw: existing.raw, is_multiview: desc.multiview_mask.is_some(),
+                _libraries: None, _shared_ordinary: Some(existing),
+            });
+        }
+        progress.end(final_lookup, Operation::Lookup);
+        if final_identity && gpl_trace {
+            eprintln!("[VK FINAL PSO] hit=false eligible={} thread={:?} layout={} vs={:?} fs={:?}",
+                final_slot.is_some(), std::thread::current().id(), desc.layout.graphics_id,
+                compiled_vs.as_ref().map(|s| s.spirv_hash), compiled_fs.as_ref().map(|s| s.spirv_hash));
+        }
+        let mut vk_info = vk_info.stages(&stages);
+        let native_binary = monolithic_binary.zip(monolithic_request).and_then(|(binary, request)| {
+            let spv = compiled_fs.as_ref().map(|stage| stage.spirv_hash);
+            use super::pipeline_binaries::Scope;
+            // The encoded cohort keeps its existing monolithic manifests; all
+            // other complete pipelines have their own namespace.
+            let scope = if encoded_binary_target { Scope::Monolithic } else { Scope::Graphics };
+            binary.create_graphics_outcome(&self.shared.raw, &vk_info, progress,
+                request, spv, scope, desc.cache.is_some()).into_pipeline()
+        });
+
+        if broad_binary.is_some() && gpl_trace {
+            let result = if native_binary.is_some() { "native-handle" }
+                else if monolithic_binary.is_some() { "native-unavailable-legacy" }
+                else { "legacy" };
+            eprintln!("[VK GRAPHICS COVERAGE] label={:?} request={monolithic_request:?} result={result}", desc.label);
+        }
 
         // DinurdoJK patch: without an explicit cache, use this pipeline's own
         // file in `pipeline_disk_cache` (see there).
-        let disk_slot = if desc.cache.is_none() {
+        let disk_slot = if desc.cache.is_none() && native_binary.is_none() {
+            let lookup = progress.begin("Checking Vulkan disk cache");
             let stage_keys = [&compiled_vs, &compiled_ts, &compiled_ms, &compiled_fs]
                 .map(|stage| stage.as_ref().map(|s| (s.spirv_hash, s._entry_point.clone())));
             let vertex_buffers = match &desc.vertex_processor {
@@ -2239,11 +2589,13 @@ impl crate::Device for super::Device {
                 desc.primitive, desc.depth_stencil, desc.multisample, desc.color_targets,
                 desc.multiview_mask,
             );
-            super::pipeline_disk_cache::open(
+            let slot = super::pipeline_disk_cache::open(
                 &self.shared.raw,
                 self.shared.pipeline_cache_validation_key,
                 ("render", self.shared.vendor_id, stage_keys, state),
-            )
+            );
+            progress.end(lookup, Operation::Lookup);
+            slot
         } else {
             None
         };
@@ -2253,19 +2605,56 @@ impl crate::Device for super::Device {
             .or(disk_slot.as_ref().map(|slot| slot.cache))
             .unwrap_or(vk::PipelineCache::null());
 
-        let raw_vec = {
+        let seeded = disk_slot.as_ref().is_some_and(super::pipeline_disk_cache::Slot::seeded);
+        let mut feedback = vk::PipelineCreationFeedback::default();
+        let mut feedback_info = vk::PipelineCreationFeedbackCreateInfo::default()
+            .pipeline_creation_feedback(&mut feedback);
+        if self.shared.pipeline_creation_feedback && (gpl_trace || (seeded && progress.observed())) {
+            vk_info = vk_info.push_next(&mut feedback_info);
+        }
+        let vk_infos = [vk_info];
+        let driver = native_binary.is_none().then(|| progress.begin(if seeded {
+            "Cache file found, restoring"
+        } else if disk_slot.is_some() {
+            "Disk cache miss, building"
+        } else {
+            "Building without per-pipeline disk cache"
+        })).flatten();
+        let lab_driver_started = compiled_fs.as_ref().is_some_and(|fs| fs.link_lab)
+            .then(std::time::Instant::now);
+        let ordinary_started = gpl_trace.then(std::time::Instant::now);
+        let raw_vec = if let Some(raw) = native_binary {
+            Ok(alloc::vec![raw])
+        } else {
             profiling::scope!("vkCreateGraphicsPipelines");
-            unsafe {
-                self.shared
-                    .raw
-                    .create_graphics_pipelines(pipeline_cache, &vk_infos, None)
-                    .map_err(|(_, e)| super::map_pipeline_err(e))
-            }
+            super::graphics_libraries::create(&self.shared.raw, pipeline_cache, &vk_infos[0])
+                .map(|raw| alloc::vec![raw]).map_err(super::map_pipeline_err)
         };
         let succeeded = raw_vec.is_ok();
-        if let Some(slot) = disk_slot {
-            super::pipeline_disk_cache::close(&self.shared.raw, slot, succeeded);
+        if let Some(started) = ordinary_started.filter(|_| native_binary.is_none()) {
+            eprintln!("[VK FAST LINK] ordinary=true request={monolithic_request:?} label={:?} explicit_cache={} thread={:?} vs={:?} fs={:?} seeded={} feedback_valid={} disk_hit={} driver_ms={:.3} success={succeeded} encoded_monolithic={monolithic_trial} disk_file={}",
+                desc.label, desc.cache.is_some(), std::thread::current().id(),
+                compiled_vs.as_ref().map(|s| (&s._entry_point, s.spirv_hash)),
+                compiled_fs.as_ref().map(|s| (&s._entry_point, s.spirv_hash)),
+                seeded,
+                feedback.flags.contains(vk::PipelineCreationFeedbackFlags::VALID),
+                feedback.flags.contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT),
+                started.elapsed().as_secs_f64() * 1000.0,
+                disk_slot.as_ref().map_or("-", |slot| slot.file_name()));
         }
+        if succeeded && native_binary.is_none() {
+            progress.driver_result(driver, seeded, disk_slot.is_some(), feedback);
+        }
+        if let (Some(started), Some(fs)) = (lab_driver_started, compiled_fs.as_ref()) {
+            eprintln!("[SPIRV LINK LAB] driver entry={:?} final_hash={:016x} driver_ms={:.3} success={}",
+                fs._entry_point, fs.spirv_hash, started.elapsed().as_secs_f64() * 1000.0, raw_vec.is_ok());
+        }
+        if let Some(slot) = disk_slot {
+            super::pipeline_disk_cache::close_reported(&self.shared.raw, slot, succeeded, progress);
+        }
+        // Release temporary stage modules on a driver failure too. The
+        // final-code table stores words, never the temporary VkShaderModule.
+        release_temps();
         let mut raw_vec = raw_vec?;
 
         let raw = raw_vec.pop().unwrap();
@@ -2276,45 +2665,29 @@ impl crate::Device for super::Device {
             unsafe { self.log_shader_stats(raw, desc.label) };
         }
 
-        if let Some(CompiledStage {
-            temp_raw_module: Some(raw_module),
-            ..
-        }) = compiled_vs
-        {
-            unsafe { self.shared.raw.destroy_shader_module(raw_module, None) };
-        }
-        if let Some(CompiledStage {
-            temp_raw_module: Some(raw_module),
-            ..
-        }) = compiled_ts
-        {
-            unsafe { self.shared.raw.destroy_shader_module(raw_module, None) };
-        }
-        if let Some(CompiledStage {
-            temp_raw_module: Some(raw_module),
-            ..
-        }) = compiled_ms
-        {
-            unsafe { self.shared.raw.destroy_shader_module(raw_module, None) };
-        }
-        if let Some(CompiledStage {
-            temp_raw_module: Some(raw_module),
-            ..
-        }) = compiled_fs
-        {
-            unsafe { self.shared.raw.destroy_shader_module(raw_module, None) };
-        }
+        let shared_ordinary = final_guard.as_mut().map(|guard| {
+            let pipeline = Arc::new(super::ordinary_pipeline_identity::SharedOrdinaryPipeline::new(
+                raw, Arc::clone(&self.shared)));
+            **guard = Arc::downgrade(&pipeline);
+            pipeline
+        });
 
         self.counters.render_pipelines.add(1);
 
         Ok(super::RenderPipeline {
             raw,
             is_multiview: desc.multiview_mask.is_some(),
+            _libraries: None,
+            _shared_ordinary: shared_ordinary,
         })
     }
 
     unsafe fn destroy_render_pipeline(&self, pipeline: super::RenderPipeline) {
-        unsafe { self.shared.raw.destroy_pipeline(pipeline.raw, None) };
+        if pipeline._shared_ordinary.is_none() {
+            unsafe { self.shared.raw.destroy_pipeline(pipeline.raw, None) };
+        }
+        // SharedOrdinaryPipeline releases the raw handle on its final owner.
+        // Counters continue to describe HAL wrapper objects, not native builds.
 
         self.counters.render_pipelines.sub(1);
     }
@@ -2327,58 +2700,127 @@ impl crate::Device for super::Device {
             super::PipelineCache,
         >,
     ) -> Result<super::ComputePipeline, crate::PipelineError> {
+        use super::pipeline_cache_progress::{Operation, Progress};
+        let progress = Progress::new("Compute pipeline");
         let compiled = self.compile_stage(
             &desc.stage,
             naga::ShaderStage::Compute,
             &desc.layout.binding_map,
         )?;
 
-        let vk_infos = [{
-            vk::ComputePipelineCreateInfo::default()
-                .layout(desc.layout.raw)
-                .stage(compiled.create_info)
-        }];
+        let vk_info = vk::ComputePipelineCreateInfo::default()
+            .layout(desc.layout.raw)
+            .stage(compiled.create_info);
 
-        // DinurdoJK patch: see `pipeline_disk_cache`.
-        let disk_slot = if desc.cache.is_none() {
-            super::pipeline_disk_cache::open(
-                &self.shared.raw,
-                self.shared.pipeline_cache_validation_key,
-                ("compute", self.shared.vendor_id, compiled.spirv_hash, compiled._entry_point.clone()),
-            )
+        // Explicit caller caches retain their existing semantics. The binary
+        // cache owns driver keying, capture/restore and persistence. The
+        // compiled stage remains alive through both routes.
+        let binary = self.shared.pipeline_binaries.get();
+        let trace = super::graphics_libraries::trace();
+        let request = if trace || (desc.cache.is_none() && binary.is_some()) {
+            static REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         } else {
-            None
+            0
         };
-        let pipeline_cache = desc
-            .cache
-            .map(|it| it.raw)
-            .or(disk_slot.as_ref().map(|slot| slot.cache))
-            .unwrap_or(vk::PipelineCache::null());
+        if trace {
+            eprintln!("[VK COMPUTE REQUEST] request={request} label={:?} entry={:?} spv={:016x} explicit_cache={} native_available={}",
+                desc.label, desc.stage.entry_point, compiled.spirv_hash,
+                desc.cache.is_some(), binary.is_some());
+        }
+        let native = binary.and_then(|binary| {
+            binary.create_compute(&self.shared.raw, &vk_info, progress, request,
+                Some(compiled.spirv_hash), desc.cache.is_some()).into_pipeline()
+        });
 
-        let raw_vec = {
-            profiling::scope!("vkCreateComputePipelines");
-            unsafe {
-                self.shared
-                    .raw
-                    .create_compute_pipelines(pipeline_cache, &vk_infos, None)
-                    .map_err(|(_, e)| super::map_pipeline_err(e))
+        let result = if let Some(raw) = native {
+            // Even if publication failed, the shared helper returns the
+            // successfully created pipeline. Never open/write a legacy slot.
+            if trace {
+                eprintln!("[VK COMPUTE RESULT] request={request} route=native legacy_slot=false success=true");
             }
+            Ok(raw)
+        } else {
+            let lookup = progress.begin("Checking Vulkan compute disk cache");
+            // Keep the existing legacy key and caller-supplied cache path.
+            let disk_slot = if desc.cache.is_none() {
+                super::pipeline_disk_cache::open(
+                    &self.shared.raw,
+                    self.shared.pipeline_cache_validation_key,
+                    ("compute", self.shared.vendor_id, compiled.spirv_hash, compiled._entry_point.clone()),
+                )
+            } else {
+                None
+            };
+            progress.end(lookup, Operation::Lookup);
+            let pipeline_cache = desc
+                .cache
+                .map(|it| it.raw)
+                .or(disk_slot.as_ref().map(|slot| slot.cache))
+                .unwrap_or(vk::PipelineCache::null());
+
+            let seeded = disk_slot.as_ref().is_some_and(super::pipeline_disk_cache::Slot::seeded);
+            let mut feedback = vk::PipelineCreationFeedback::default();
+            let mut feedback_info = vk::PipelineCreationFeedbackCreateInfo::default()
+                .pipeline_creation_feedback(&mut feedback);
+            let mut fallback_info = vk_info;
+            if self.shared.pipeline_creation_feedback && (trace || (seeded && progress.observed())) {
+                fallback_info = fallback_info.push_next(&mut feedback_info);
+            }
+            let driver = progress.begin(if seeded {
+                "Restoring Vulkan compute cache"
+            } else {
+                "Building Vulkan compute pipeline"
+            });
+            let started = trace.then(std::time::Instant::now);
+            let created = {
+                profiling::scope!("vkCreateComputePipelines");
+                match unsafe {
+                    self.shared.raw.create_compute_pipelines(
+                        pipeline_cache, core::slice::from_ref(&fallback_info), None)
+                } {
+                    Ok(mut pipelines) => Ok(pipelines.pop().expect("one Vulkan compute pipeline")),
+                    Err((pipelines, error)) => {
+                        // Vulkan may return a valid partial result on failure.
+                        for pipeline in pipelines.into_iter().filter(|p| *p != vk::Pipeline::null()) {
+                            unsafe { self.shared.raw.destroy_pipeline(pipeline, None) };
+                        }
+                        Err(super::map_pipeline_err(error))
+                    }
+                }
+            };
+            let succeeded = created.is_ok();
+            if succeeded {
+                progress.driver_result(driver, seeded, disk_slot.is_some(), feedback);
+            } else {
+                progress.end(driver, Operation::Build);
+            }
+            if let Some(started) = started {
+                let reason = if desc.cache.is_some() { "explicit_cache" }
+                    else if binary.is_none() { "native_unavailable" }
+                    else { "native_no_pipeline" };
+                eprintln!("[VK COMPUTE RESULT] request={request} route=legacy reason={reason} legacy_slot={} seeded={seeded} feedback_valid={} disk_hit={} driver_ms={:.3} success={succeeded} disk_file={}",
+                    disk_slot.is_some(),
+                    feedback.flags.contains(vk::PipelineCreationFeedbackFlags::VALID),
+                    feedback.flags.contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT),
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    disk_slot.as_ref().map_or("-", |slot| slot.file_name()));
+            }
+            if let Some(slot) = disk_slot {
+                super::pipeline_disk_cache::close_reported(&self.shared.raw, slot, succeeded, progress);
+            }
+            created
         };
-        let succeeded = raw_vec.is_ok();
-        if let Some(slot) = disk_slot {
-            super::pipeline_disk_cache::close(&self.shared.raw, slot, succeeded);
-        }
-        let mut raw_vec = raw_vec?;
 
-        let raw = raw_vec.pop().unwrap();
-        if let Some(label) = desc.label {
-            unsafe { self.shared.set_object_name(raw, label) };
-        }
-
+        // Release temporary stage modules on both success and failure. Raw
+        // shader modules belong to their existing ShaderModule owner.
         if let Some(raw_module) = compiled.temp_raw_module {
             unsafe { self.shared.raw.destroy_shader_module(raw_module, None) };
         }
-
+        let raw = result?;
+        if let Some(label) = desc.label {
+            unsafe { self.shared.set_object_name(raw, label) };
+        }
         self.counters.compute_pipelines.add(1);
 
         Ok(super::ComputePipeline { raw })

@@ -166,6 +166,8 @@ pub struct SourceJiggleBinding {
     pub parameters: SourceJiggleParams,
     /// Authored +Z jiggle tip length converted from Source units to JKA units.
     pub length: f32,
+    /// Some only for actual StudioMDL rules; fitted JKA units per Source unit.
+    pub source_sdk_scale: Option<f32>,
 }
 
 /// One vertex of a rig input, in its source format's model space, with every
@@ -1226,7 +1228,7 @@ pub fn build_source_rig(
     options: &SourceRigOptions,
 ) -> Result<SourceRig, String> {
     let geometry = source_rig_geometry(mdl, vvd, vtx, materials, options)?;
-    build_rig(model_qpath, skeleton, &geometry, gla, options)
+    build_rig_impl(model_qpath, skeleton, &geometry, gla, options, true)
 }
 
 /// Read a Source model's bodypart/LOD geometry into the neutral rig input.
@@ -1371,6 +1373,17 @@ pub fn build_rig(
     gla: &GlaAnimation,
     options: &SourceRigOptions,
 ) -> Result<SourceRig, String> {
+    build_rig_impl(model_qpath, skeleton, geometry, gla, options, false)
+}
+
+fn build_rig_impl(
+    model_qpath: &str,
+    skeleton: &SourceSkeleton,
+    geometry: &RigGeometry,
+    gla: &GlaAnimation,
+    options: &SourceRigOptions,
+    source_sdk: bool,
+) -> Result<SourceRig, String> {
     let rest_world = source_rest_world(skeleton)?;
 
     // StudioMDL stores an independent inverse bind. Comparing it against the one
@@ -1509,19 +1522,19 @@ pub fn build_rig(
             ));
         }
     }
-    // Reserve appended skin-palette slots for *authored* Source jigglebones.
-    // They retain their own VVD weight rather than being merged into Head.
+    // Reserve appended skin-palette slots for imported procedural bones.
+    // They retain their own skin weights rather than being merged into Head.
     // A static pose for each extra slot is its owning GLA matrix, so models
     // appear unchanged until the secondary-motion animator runs.
     let mut jiggle_slot_of_source = vec![None; skeleton.bones.len()];
     let mut source_jiggles = Vec::new();
     for (source_index, bone) in skeleton.bones.iter().enumerate() {
         let Some(parameters) = bone.jiggle else { continue };
-        if parameters.flags & (crate::source1::JIGGLE_IS_FLEXIBLE
-            | crate::source1::JIGGLE_IS_RIGID) == 0 {
-            // Boing-only procedural rules do not have a bending spring.
-            continue;
+        let mut supported = crate::source1::JIGGLE_IS_FLEXIBLE | crate::source1::JIGGLE_IS_RIGID;
+        if source_sdk {
+            supported |= crate::source1::JIGGLE_HAS_BASE_SPRING | crate::source1::JIGGLE_IS_BOING;
         }
+        if parameters.flags & supported == 0 { continue; }
         let parent_gla = gla_for_bone[source_index].expect("mapped Source bone");
         let mut ancestor = bone.parent;
         let mut parent_jiggle = None;
@@ -1543,13 +1556,35 @@ pub fn build_rig(
         for row in &mut rest_frame {
             for value in &mut row[..3] { *value /= scale; }
         }
+        // Rotate only the spring frame, not the original bind hierarchy or
+        // geometry bake. The solver uses +Z and cancels this rest frame when
+        // constructing the skinning delta, so the neutral mesh is unchanged.
+        if let Some(axis) = bone.jiggle_axis {
+            rest_frame = mul(&rest_frame, &minimal_rotation([0., 0., 1.], axis));
+        }
         // `matrix_of_gla` can carry the same fitted scale; the rest frame
         // translation is already in final baked JKA coordinates.
         jiggle_slot_of_source[source_index] = Some(source_jiggles.len());
         source_jiggles.push(SourceJiggleBinding {
             name: bone.name.clone(), parent_gla, parent_jiggle, rest_frame,
             parameters, length: (parameters.length.abs() * scale).max(0.001),
+            source_sdk_scale: source_sdk.then_some(scale),
         });
+    }
+
+    // Static descendants of an MDL jigglebone inherit its transform. When
+    // both map to the same GLA driver, their baked skinning delta is identical;
+    // keep that motion instead of collapsing their weights back to the head.
+    // Do not cross a separately animated GLA mapping or alter UE bindings.
+    if source_sdk {
+        for (index, bone) in skeleton.bones.iter().enumerate() {
+            if jiggle_slot_of_source[index].is_some() { continue; }
+            if let Some(parent) = bone.parent {
+                if gla_for_bone[index] == gla_for_bone[parent] {
+                    jiggle_slot_of_source[index] = jiggle_slot_of_source[parent];
+                }
+            }
+        }
     }
 
     let rebinds: Vec<BoneRebind> = gla_for_bone.iter().map(|slot| {
@@ -1912,6 +1947,7 @@ pub fn attach_humanoid_bolts(
                     for axis in 0..3 { bone.rest_frame[axis][3] *= ratio; }
                     bone.rest_frame[2][3] += floor_offset;
                     bone.length *= ratio;
+                    if let Some(s) = &mut bone.source_sdk_scale { *s *= ratio; }
                 }
                 if let Some(pivots) = &mut rig.native_pivots {
                     for pivot in pivots {
@@ -2200,7 +2236,7 @@ mod tests {
             bones: names.iter().zip(parents).map(|(name, parent)| SourceBone {
                 name: (*name).into(), parent,
                 bind_position: [0.; 3], bind_quaternion: [0., 0., 0., 1.],
-                pose_to_bone: identity(), jiggle: None,
+                pose_to_bone: identity(), jiggle: None, jiggle_axis: None,
             }).collect(),
         };
         let rest: Vec<Matrix3x4> = source_positions.iter()

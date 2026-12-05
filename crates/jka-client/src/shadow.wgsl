@@ -1,24 +1,8 @@
 // TaystJK RB_CalcStretchTexCoords: reciprocal waveform scaled about (0.5, 0.5).
 // Only evaluated for kind 6 (tcMod stretch).
-fn tc_stretch_wave(kind: u32, phase: f32) -> f32 {
-    let x = fract(phase);
-    if (kind == 0u) { return sin(x * 6.28318530718); }
-    if (kind == 1u) { return select(select(2.0 - 4.0*x, 4.0*x - 4.0, x >= 0.75), 4.0*x, x < 0.25); }
-    if (kind == 2u) { return select(-1.0, 1.0, x < 0.5); }
-    if (kind == 3u) { return x; }
-    if (kind == 4u) { return 1.0 - x; }
-    // Stable noise approximation for GF_NOISE, where the reference uses a LUT.
-    let n0 = floor(phase);
-    let t = fract(phase);
-    let a = fract(sin(n0 * 127.1) * 43758.5453) * 2.0 - 1.0;
-    let b = fract(sin((n0 + 1.0) * 127.1) * 43758.5453) * 2.0 - 1.0;
-    return mix(a, b, t*t*(3.0 - 2.0*t));
-}
+// @djk-include materials/stage_animation.wgsl#tc_stretch_wave
 
-struct ShadowCaster {
-    view_proj: mat4x4<f32>,
-    camera_pos_time: vec4<f32>,
-};
+// @djk-include lighting/shadow_sampling.wgsl#ShadowCaster
 
 struct Material {
     header: vec4<u32>,
@@ -34,13 +18,7 @@ struct Material {
 @group(1) @binding(1) var base_sampler: sampler;
 @group(1) @binding(4) var<uniform> material: Material;
 
-struct VertexIn {
-    @location(0) position: vec3<f32>,
-    @location(1) uv: vec2<f32>,
-    @location(2) lightmap_uv: vec2<f32>,
-    @location(5) normal: vec3<f32>,
-    @location(3) color: vec4<f32>,
-};
+// @djk-include geometry/world_vertex.wgsl#VertexIn_2
 
 struct MaskVertexOut {
     @builtin(position) position: vec4<f32>,

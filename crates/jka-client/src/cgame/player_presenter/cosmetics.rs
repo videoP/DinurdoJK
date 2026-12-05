@@ -10,6 +10,9 @@ use crate::cgame::player_presenter::{
 pub(in crate::cgame::player_presenter) struct VehicleSnap {
     /// Lower-case `.veh` name.
     pub(in crate::cgame::player_presenter) vehicle: String,
+    pub(in crate::cgame::player_presenter) podracer: bool,
+    pub(in crate::cgame::player_presenter) prediction_driver: Option<[f32; 3]>,
+    pub(in crate::cgame::player_presenter) binder_shader: Option<Arc<str>>,
     pub(in crate::cgame::player_presenter) frame_time: i32,
     pub(in crate::cgame::player_presenter) owner: i32,
     pub(in crate::cgame::player_presenter) yaw: f32,
@@ -17,6 +20,12 @@ pub(in crate::cgame::player_presenter) struct VehicleSnap {
     pub(in crate::cgame::player_presenter) pose: Vec<Matrix3x4>,
     pub(in crate::cgame::player_presenter) axis: [[f32; 3]; 3],
     pub(in crate::cgame::player_presenter) origin: [f32; 3],
+    /// centity lerpAngles / lerpOrigin: what G2API_GetBoltMatrix receives in
+    /// CG_VehicleAttachDroidUnit (full angles, unlike the render axis).
+    pub(in crate::cgame::player_presenter) lerp_angles: [f32; 3],
+    pub(in crate::cgame::player_presenter) lerp_origin: [f32; 3],
+    /// centity modelScale (1 when iModelScale is 0, as G2 skips a 0 scale).
+    pub(in crate::cgame::player_presenter) scale: f32,
 }
 
 pub(in crate::cgame::player_presenter) fn model_bolt_matrix_timed(

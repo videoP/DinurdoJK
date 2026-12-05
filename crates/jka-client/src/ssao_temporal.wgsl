@@ -25,10 +25,7 @@ struct SsaoTemporalSettings {
 @group(0) @binding(2) var history_sampler: sampler;
 @group(0) @binding(3) var<uniform> settings: SsaoTemporalSettings;
 
-struct VertexOut {
-    @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-};
+// @djk-include post/fullscreen.wgsl#VertexOut
 
 const AO_RADIUS_WORLD: f32 = 96.0;
 const AO_STRENGTH: f32 = 0.88;
@@ -39,22 +36,9 @@ const SECTOR_COUNT: u32 = 32u;
 const PI: f32 = 3.14159265358979323846;
 
 @vertex
-fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
-    var positions = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -3.0),
-        vec2<f32>(-1.0, 1.0),
-        vec2<f32>(3.0, 1.0)
-    );
-    let p = positions[vertex_index];
-    var out: VertexOut;
-    out.position = vec4<f32>(p, 0.0, 1.0);
-    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
-    return out;
-}
+// @djk-include post/fullscreen.wgsl#vs_main
 
-fn valid_depth(depth: f32) -> bool {
-    return depth > 0.0 && depth < 999999.0;
-}
+// @djk-include post/depth_reconstruction.wgsl#valid_depth
 
 fn clamp_uv(uv: vec2<f32>) -> vec2<f32> {
     return clamp(uv, vec2<f32>(0.000001), vec2<f32>(0.999999));
@@ -82,9 +66,7 @@ fn world_ray(uv: vec2<f32>) -> vec3<f32> {
     return normalize(world_far.xyz - settings.camera_pos_time.xyz);
 }
 
-fn world_position(uv: vec2<f32>, depth: f32) -> vec3<f32> {
-    return settings.camera_pos_time.xyz + world_ray(uv) * depth;
-}
+// @djk-include post/depth_reconstruction.wgsl#world_position
 
 fn interleaved_gradient_noise(pixel: vec2<f32>, frame: f32) -> f32 {
     // Cheap spatiotemporal rotation. The irrational frame offset prevents a
@@ -379,14 +361,7 @@ fn current_ssao(uv: vec2<f32>, centre_depth: f32) -> f32 {
     return clamp(1.0 - (1.0 - visibility) * AO_STRENGTH, 0.0, 1.0);
 }
 
-fn previous_uv(world: vec3<f32>) -> vec3<f32> {
-    let clip = settings.prev_view_proj * vec4<f32>(world, 1.0);
-    if (clip.w <= 1e-5) {
-        return vec3<f32>(-1.0, -1.0, -1.0);
-    }
-    let ndc = clip.xyz / clip.w;
-    return vec3<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5, ndc.z);
-}
+// @djk-include post/depth_reconstruction.wgsl#previous_uv
 
 fn temporal_ssao(uv: vec2<f32>, centre_depth: f32, current: f32) -> f32 {
     if (settings.viewport_history.z <= 0.5 || !valid_depth(centre_depth)) {

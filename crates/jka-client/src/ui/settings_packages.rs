@@ -103,6 +103,18 @@ pub struct PackagesLayout {
 }
 
 impl PackagesLayout {
+    pub(crate) fn scrollbar(&self, view: &PackagesView, k: usize, scale: f32) -> Option<super::kit::Scrollbar> {
+        let (list, first, total) = if let Some(pane) = view.panes.get(k) {
+            (self.lists[k], pane.first, pane.rows.len())
+        } else {
+            let inspector = view.inspector.as_ref().filter(|i| i.error.is_none())?;
+            (self.entries, inspector.first, inspector.matched)
+        };
+        let [x, y, w, h] = list;
+        let track = [x + w + 2.0 * scale, y, 3.0 * scale, h];
+        super::kit::Scrollbar::rows(track, 20.0 * scale, first, total, self.visible(k))
+    }
+
     /// Rows that fit in list `k` (0, 1 package panes; 2 entries).
     pub fn visible(&self, k: usize) -> usize {
         let (b, h) = if k < 2 { (self.lists[k], self.row_h) } else { (self.entries, self.entry_h) };
@@ -242,18 +254,11 @@ fn arrow(p: &mut Painter, b: Bounds, right: bool, hot: bool) {
     }
 }
 
-fn scrollbar(p: &mut Painter, list: Bounds, first: usize, total: usize, visible: usize) {
-    if total <= visible {
-        return;
+fn draw_scrollbar(p: &mut Painter, bar: Option<super::kit::Scrollbar>) {
+    if let Some(bar) = bar {
+        p.fill(bar.track, alpha(p.c.faint, 0.18));
+        p.fill(bar.thumb, alpha(p.c.cyan, 0.7));
     }
-    let c = p.c;
-    let s = p.scale;
-    let track = [list[0] + list[2] + 2.0 * s, list[1], 3.0 * s, list[3]];
-    p.fill(track, alpha(c.faint, 0.18));
-    let th = (track[3] * visible as f32 / total as f32).max(20.0 * s).min(track[3]);
-    let max_first = (total - visible).max(1);
-    let ty = track[1] + (track[3] - th) * (first.min(max_first) as f32 / max_first as f32);
-    p.fill([track[0], ty, track[2], th], alpha(c.cyan, 0.7));
 }
 
 pub(in crate::ui) fn draw(p: &mut Painter, v: &SettingsView, view: &PackagesView, l: &PackagesLayout) {
@@ -314,7 +319,7 @@ pub(in crate::ui) fn draw(p: &mut Painter, v: &SettingsView, view: &PackagesView
             }
             p.fill([b[0] + 10.0 * s, b[1] + b[3], b[2] - 20.0 * s, 1.0], alpha(c.faint, 0.10));
         }
-        scrollbar(p, l.lists[k], pane.first, pane.rows.len(), l.visible(k));
+        draw_scrollbar(p, l.scrollbar(view, k, s));
     }
 
     pane_frame(p, l.panes[2], "PACKAGE INSPECTOR", "", mix(c.magenta, c.text, 0.2));
@@ -351,5 +356,5 @@ pub(in crate::ui) fn draw(p: &mut Painter, v: &SettingsView, view: &PackagesView
     if inspector.matched == 0 && inspector.total > 0 {
         p.text([list[0] + 4.0 * s, list[1], list[2], l.entry_h], "No matching entries.", size::SMALL, c.faint);
     }
-    scrollbar(p, list, inspector.first, inspector.matched, visible);
+    draw_scrollbar(p, l.scrollbar(view, 2, s));
 }

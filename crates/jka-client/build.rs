@@ -1,4 +1,5 @@
 mod settings_search_codegen;
+mod shader_source_codegen;
 use std::{
     env, fs,
     io::{BufReader, Write},
@@ -14,6 +15,13 @@ fn main() {
     // executable. If nothing changed, Cargo does not relink the binary, so the
     // previous compile time remains the correct one.
     println!("cargo:rerun-if-changed=src");
+
+    println!("cargo:rerun-if-changed=shader_source_codegen.rs");
+    shader_source_codegen::generate(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        &PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR")).join("djk_shaders"),
+    ).expect("expand shared WGSL source modules");
+    build_slang_bsp_fragment();
     // Optional local-only NWH module. Its absence must not break public builds.
     let nwh_private = Path::new("src/net/nwh_private.rs");
     println!("cargo:rerun-if-changed={}", nwh_private.display());
@@ -63,6 +71,35 @@ fn main() {
     if let Err(error) = copy_steam_audio_runtime_dll() {
         println!("cargo:warning=could not stage phonon.dll in DinurdoJK/dependencies: {error}");
     }
+}
+
+fn build_slang_bsp_fragment() {
+    const SOURCE: &str = "src/shader_modules/materials/bsp_minimal.slang";
+    println!("cargo:rerun-if-changed={SOURCE}");
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    // Normal builds never execute Slang. Refresh the reviewed SPIR-V artifacts
+    // explicitly with tools/slang_integration/compile_minimal_spirv.ps1.
+    let artifacts: Vec<_> = (0..3).map(|recipe| format!(
+        "include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/shader_modules/materials/slang-bsp-minimal-{recipe}.spv\")) as &[u8]"
+    )).collect();
+    let table = format!("const MODULES: Option<[&[u8]; 3]> = Some([{}]);", artifacts.join(", "));
+    // DXIL is not automatically trusted just because slangc compiled it.
+    // Only fixed first-party source-tree paths are embedded; the runtime
+    // requires a reviewed SHA-256 allowlist entry before passthrough.
+    // Watch the directory so adding an optional artifact triggers a rebuild
+    // without marking each missing artifact as a stale build input.
+    println!("cargo:rerun-if-changed=src/shader_modules/materials");
+    let mut dxil = Vec::new();
+    for recipe in 0..3 {
+        let filename = format!("src/shader_modules/materials/slang-bsp-minimal-{recipe}.dxil");
+        if Path::new(&filename).is_file() {
+            dxil.push(format!("Some(include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/{filename}\")) as &[u8])"));
+        } else {
+            dxil.push("None".to_owned());
+        }
+    }
+    let table = format!("{table}\nconst DXIL_MODULES: [Option<&[u8]>; 3] = [{}];", dxil.join(", "));
+    fs::write(out.join("slang_bsp_minimal.rs"), table).expect("write Slang BSP fragment table");
 }
 
 fn emit_build_timestamp() {

@@ -134,6 +134,13 @@ pub fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     make_layout(device, false, false)
 }
 fn make_layout(device: &wgpu::Device, capture: bool, msaa: bool) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("Ocean optics capture/sampling layout"),
+        entries: &layout_entries(capture, msaa),
+    })
+}
+
+pub(crate) fn layout_entries(capture: bool, msaa: bool) -> Vec<wgpu::BindGroupLayoutEntry> {
     let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
         binding, visibility: wgpu::ShaderStages::FRAGMENT, ty, count: None,
     };
@@ -158,10 +165,7 @@ fn make_layout(device: &wgpu::Device, capture: bool, msaa: bool) -> wgpu::BindGr
             entries.push(entry(binding, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }));
         }
     }
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("Ocean optics capture/sampling layout"),
-        entries: &entries,
-    })
+    entries
 }
 
 pub struct Resources {
@@ -643,7 +647,7 @@ pub fn receiver_only_source(msaa: bool) -> String {
 }
 
 pub fn shader_source(msaa: bool) -> String {
-        let bsp = include_str!("../bsp.wgsl");
+        let bsp = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl"));
         let ocean_struct = &bsp[bsp.find("struct OceanRenderSettings {").unwrap()..];
         let ocean_struct = &ocean_struct[..ocean_struct.find("};").unwrap() + 2];
         let source = include_str!("../ocean_optics.wgsl").replace("// OCEAN_STRUCT", ocean_struct);

@@ -29,14 +29,23 @@ mod command;
 pub mod conv;
 mod descriptor;
 mod device;
+mod graphics_libraries;
+mod pipeline_binaries;
+mod ordinary_pipeline_identity;
+pub mod pipeline_cache_progress;
 mod drm;
 mod instance;
 mod pipeline_disk_cache;
+mod spirv_link_lab;
+mod spirv_link_native;
+mod spirv_link_cache;
+mod spirv_inventory;
 mod sampler;
 mod semaphore_list;
 mod swapchain;
 
 pub use adapter::PhysicalDeviceFeatures;
+pub use graphics_libraries::set_fragment_probe;
 
 use alloc::{boxed::Box, ffi::CString, sync::Arc, vec::Vec};
 use core::{borrow::Borrow, ffi::CStr, fmt, marker::PhantomData, mem, num::NonZeroU32};
@@ -514,11 +523,17 @@ struct DeviceShared {
     extension_fns: DeviceExtensionFunctions,
     vendor_id: u32,
     pipeline_cache_validation_key: [u8; 16],
+    pipeline_creation_feedback: bool,
     timestamp_period: f32,
     private_caps: PrivateCapabilities,
     workarounds: Workarounds,
     features: wgt::Features,
     render_passes: Mutex<FastHashMap<RenderPassKey, vk::RenderPass>>,
+    graphics_libraries: std::sync::OnceLock<graphics_libraries::LibraryCache>,
+    pipeline_binaries: std::sync::OnceLock<pipeline_binaries::BinaryCache>,
+    ordinary_pipeline_identity: ordinary_pipeline_identity::Cache,
+    graphics_layout_identity: ResourceIdentityFactory<vk::PipelineLayout>,
+    graphics_shader_identity: ResourceIdentityFactory<vk::ShaderModule>,
     sampler_cache: Mutex<sampler::SamplerCache>,
     memory_allocations_counter: InternalCounter,
 
@@ -539,6 +554,7 @@ struct DeviceShared {
 
 impl Drop for DeviceShared {
     fn drop(&mut self) {
+        drop(self.graphics_libraries.take());
         for &raw in self.render_passes.lock().values() {
             unsafe { self.raw.destroy_render_pass(raw, None) };
         }
@@ -905,6 +921,7 @@ pub struct BindGroupLayout {
     /// array size.
     binding_map: Vec<(u32, BindingInfo)>,
     contains_binding_arrays: bool,
+    graphics_partially_bound: bool,
 }
 
 impl crate::DynBindGroupLayout for BindGroupLayout {}
@@ -913,6 +930,10 @@ impl crate::DynBindGroupLayout for BindGroupLayout {}
 pub struct PipelineLayout {
     raw: vk::PipelineLayout,
     binding_map: naga::back::spv::BindingMap,
+    graphics_id: u64,
+    graphics_disk_key: u64,
+    graphics_layout_key: Option<Arc<graphics_libraries::LayoutKey>>,
+    graphics_lean_world: bool,
 }
 
 impl crate::DynPipelineLayout for PipelineLayout {}
@@ -1147,11 +1168,22 @@ impl crate::DynCommandBuffer for CommandBuffer {}
 #[derive(Debug)]
 pub enum ShaderModule {
     /// DinurdoJK patch: the hash of its SPIR-V, for `pipeline_disk_cache`.
-    Raw(vk::ShaderModule, u64),
+    // Exact words retained only for the opt-in, game-owned native BSP route.
+    Raw(vk::ShaderModule, u64, u64, Option<Arc<[u32]>>),
     Intermediate {
+        graphics_id: u64,
         naga_shader: crate::NagaShader,
+        cache_source: Option<alloc::string::String>,
         runtime_checks: wgt::ShaderRuntimeChecks,
     },
+}
+
+impl ShaderModule {
+    fn graphics_id(&self) -> u64 {
+        match *self {
+            Self::Raw(_, _, id, _) | Self::Intermediate { graphics_id: id, .. } => id,
+        }
+    }
 }
 
 impl crate::DynShaderModule for ShaderModule {}
@@ -1160,6 +1192,9 @@ impl crate::DynShaderModule for ShaderModule {}
 pub struct RenderPipeline {
     raw: vk::Pipeline,
     is_multiview: bool,
+    // Linked libraries must stay alive even if they are evicted from the cache.
+    _libraries: Option<graphics_libraries::LinkedLibraries>,
+    _shared_ordinary: Option<Arc<ordinary_pipeline_identity::SharedOrdinaryPipeline>>,
 }
 
 impl crate::DynRenderPipeline for RenderPipeline {}

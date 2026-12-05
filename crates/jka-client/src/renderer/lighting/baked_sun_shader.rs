@@ -68,7 +68,7 @@ fn sky_world_gain(at:vec2<i32>)->vec3<f32> {
 pub(crate) fn cache_shader() -> String {
     // Both the live fallback and the bake execute the same subtraction/tone
     // functions. There is one compositor regardless of which input changed.
-    let world = include_str!("../../bsp.wgsl");
+    let world = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl"));
     let tone = world.find("fn baked_indirect_tone(").unwrap();
     let start = world.find("fn baked_file_to_linear(").unwrap();
     let end = world.find("fn sample_authored_baked_sun(").unwrap();

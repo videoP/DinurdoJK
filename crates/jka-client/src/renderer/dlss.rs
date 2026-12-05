@@ -66,6 +66,7 @@ pub(super) fn create_instance(desc: wgpu::InstanceDescriptor) -> wgpu::Instance 
 pub(super) fn try_request_device(
     adapter: &wgpu::Adapter,
     descriptor: &wgpu::DeviceDescriptor<'_>,
+    base: &std::path::Path,
 ) -> Option<(wgpu::Device, wgpu::Queue)> {
     DEVICE_SUPPORTS_NGX.store(false, Ordering::Relaxed);
     let info = adapter.get_info();
@@ -76,12 +77,16 @@ pub(super) fn try_request_device(
         return None;
     }
     let mut support = FeatureSupport::default();
-    match dlss_wgpu::request_device(
+    // The NGX extension query cost ~2.5 s per launch; its answer only changes
+    // with the driver, so it is cached under DinurdoJK/cache.
+    let cache = jka_assets::pk3::dinurdojk_cache_directory(base).join("dlss_device_extensions.txt");
+    match dlss_wgpu::request_device_cached(
         project_id(),
         adapter,
         descriptor,
         &mut support,
         Some(descriptor.required_limits.clone()),
+        Some(&cache),
     ) {
         Ok(pair) => {
             DEVICE_SUPPORTS_NGX.store(support.super_resolution_supported, Ordering::Relaxed);

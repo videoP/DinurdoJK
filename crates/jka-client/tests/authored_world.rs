@@ -11,9 +11,9 @@ fn authored_world_additive_alias_matches_tayst_equation() {
         let adapter = instance.request_adapter(&Default::default()).await.unwrap();
         let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
         for bsp in [
-            include_str!("../src/bsp.wgsl"),
-            include_str!("../src/bsp_lean.wgsl"),
-            include_str!("../src/bsp_fast.wgsl"),
+            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl")),
+            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl")),
+            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_fast.wgsl")),
         ] {
             let helpers = [
                 "legacy_rgb_encode",

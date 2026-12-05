@@ -728,7 +728,7 @@ pub(in crate::renderer) fn auto4_accept_collapse(
     // AUTO4 reuses GPU index-cache address ranges as the viewer moves. When a
     // ShitteR-only slope cache exists, classify this actual collapsed geometry
     // once at installation, not during the subsequent frame/draw path.
-    if crate::renderer::collision_world_only() && crate::renderer::shitter_texture_enabled() {
+    if crate::renderer::collision_world_only() {
         let WorldGpu { shitter_slope_cache, static_ao_gpu_vertices, inline_models, .. } = &mut *world;
         if let Some(cache) = shitter_slope_cache.as_mut() {
             cache.cache_collapsed(range.start, &result.indices, |vertex_index| {

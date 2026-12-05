@@ -51,7 +51,8 @@ use super::textures::upload_cached_texture;
 /// its adapter/device; GPU ownership and upload stay on the render thread.
 struct StartupUiAssets {
     font: TextureData,
-    hud: (TextureData, Option<ui::ProportionalFont>, Option<ui::ProportionalFont>),
+    /// `fonts/ocr_a`: JKA FONT_SMALL, still drawn by chat.
+    hud: (TextureData, Option<ui::ProportionalFont>),
     clean: (TextureData, Option<ui::ProportionalFont>),
     splash: (TextureData, Option<[u32; 2]>),
     unknown: (TextureData, Option<[u32; 2]>),
@@ -62,7 +63,7 @@ impl StartupUiAssets {
         let started = Instant::now();
         let result = Self {
             font: load_ui_font_texture(base, game),
-            hud: super::overlay::load_ui_hud_fonts(base, game),
+            hud: super::overlay::load_ui_proportional_font(base, game, "ocr_a"),
             clean: load_ui_clean_font(base, game),
             splash: load_ui_loading_texture(base, game, None, wide),
             unknown: load_ui_unknown_map_texture(base, game, wide),
@@ -256,7 +257,7 @@ impl Renderer {
         required_features |= adapter_features & wgpu::Features::PIPELINE_CACHE;
         // Request the feature at device creation so shader input modes can
         // switch at runtime. Shared devices are checked before use.
-        if !offscreen && info.backend == wgpu::Backend::Vulkan {
+        if !offscreen && matches!(info.backend, wgpu::Backend::Vulkan | wgpu::Backend::Dx12) {
             required_features |= adapter_features & wgpu::Features::PASSTHROUGH_SHADERS;
         }
         // Query support is optional and only used while the FPS diagnostic graph
@@ -351,7 +352,7 @@ impl Renderer {
         };
         let (device, queue) = if let Some((_, device, queue, _)) = &shared {
             (device.clone(), queue.clone())
-        } else if let Some(pair) = super::dlss::try_request_device(&adapter, &device_descriptor) {
+        } else if let Some(pair) = super::dlss::try_request_device(&adapter, &device_descriptor, base) {
             // NGX-capable NVIDIA Vulkan device (DX12 uses ordinary device creation).
             pair
         } else {
@@ -366,7 +367,7 @@ impl Renderer {
             "[RENDER INIT] device request {:.1} ms",
             device_started.elapsed().as_secs_f64() * 1000.0
         );
-        if !offscreen { crate::pipeline_cache::install(&device, &info, base); }
+        if !offscreen { crate::pipeline_cache::install(&device, &info, base)?; }
         super::world::shader_input::install_cache_root(base);
         init_mark!("adapter+device");
 
@@ -564,9 +565,7 @@ impl Renderer {
             wgpu::ShaderModuleDescriptor {
                 label: Some("JKA post-process shader"),
                 source: wgpu::ShaderSource::Wgsl(
-                    weather::with_weather_surface(&weather::with_post_settings(include_str!(
-                        "../post.wgsl"
-                    )))
+                    weather::with_weather_surface(&weather::with_post_settings(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/post.wgsl"))))
                     .into(),
                 ),
             },
@@ -754,7 +753,7 @@ impl Renderer {
             &device,
             wgpu::ShaderModuleDescriptor {
                 label: Some("JKA planar reflection debug preview shader"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("../planar_debug.wgsl").into()),
+                source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/planar_debug.wgsl")).into()),
             },
         );
         let planar_debug_pipeline_layout =
@@ -816,9 +815,7 @@ impl Renderer {
             label: Some("JKA clustered-light render layout (lean baseline)"),
             entries: &lighting_layout_lean_entries,
         });
-        let lighting_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("JKA clustered-light render layout"),
-            entries: &[
+        let lighting_layout_entries = [
                 storage_buffer_entry(
                     0,
                     true,
@@ -850,7 +847,10 @@ impl Renderer {
                     wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                 ),
                 storage_buffer_entry(17, true, wgpu::ShaderStages::FRAGMENT),
-            ],
+        ];
+        let lighting_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("JKA clustered-light render layout"),
+            entries: &lighting_layout_entries,
         });
         let shadow_receiver_layout_entries = [
                     depth_array_texture_entry(0),
@@ -1004,7 +1004,7 @@ impl Renderer {
             &device,
             wgpu::ShaderModuleDescriptor {
                 label: Some("JKA clustered-light builder"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("../cluster_lights.wgsl").into()),
+                source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/cluster_lights.wgsl")).into()),
             },
         );
         let cluster_pipeline_layout =
@@ -1061,7 +1061,7 @@ impl Renderer {
             wgpu::ShaderModuleDescriptor {
                 label: Some("JKA BSP shader"),
                 source: wgpu::ShaderSource::Wgsl(
-                    compose_world_shader(include_str!("../bsp.wgsl")).into(),
+                    compose_world_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl"))).into(),
                 ),
             },
         );
@@ -1070,7 +1070,7 @@ impl Renderer {
             wgpu::ShaderModuleDescriptor {
                 label: Some("JKA BSP shader (lean baseline)"),
                 source: wgpu::ShaderSource::Wgsl(
-                    compose_world_shader(include_str!("../bsp_lean.wgsl")).into(),
+                    compose_world_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl"))).into(),
                 ),
             },
         );
@@ -1081,7 +1081,7 @@ impl Renderer {
                 source: wgpu::ShaderSource::Wgsl(
                     format!(
                         "{}\n{}\n{}",
-                        include_str!("../bsp_fast.wgsl"),
+                        include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_fast.wgsl")),
                         crate::foliage::surface_shader(),
                         include_str!("../sky_fractal.wgsl")
                     )
@@ -1171,7 +1171,7 @@ impl Renderer {
                 immediate_size: 0,
             });
         if !offscreen && device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS)
-            && info.backend == wgpu::Backend::Vulkan
+            && matches!(info.backend, wgpu::Backend::Vulkan | wgpu::Backend::Dx12)
         {
             super::world::shader_input::register_native_layout(
                 &world_pipeline_layout_lean,
@@ -1179,6 +1179,20 @@ impl Renderer {
                     &camera_layout_entries, &surface_layout_entries,
                     &lighting_layout_lean_entries, &shadow_receiver_layout_entries,
                     &planar_reflection_layout_entries,
+                ],
+            );
+        }
+        if !offscreen && info.backend == wgpu::Backend::Vulkan
+            && device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS)
+        {
+            super::world::shader_input::clear_rt_layouts();
+            super::world::shader_input::register_enhanced_layout(
+                &world_pipeline_layout,
+                &[
+                    &camera_layout_entries, &surface_layout_entries, &lighting_layout_entries,
+                    &shadow_receiver_layout_entries, &planar_reflection_layout_entries,
+                    &crate::ocean::optics::layout_entries(false, false),
+                    &crate::ocean::OceanGpu::render_layout_entries(),
                 ],
             );
         }
@@ -1192,7 +1206,7 @@ impl Renderer {
             &device,
             wgpu::ShaderModuleDescriptor {
                 label: Some("JKA wireframe overlay shader"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("../wireframe.wgsl").into()),
+                source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/wireframe.wgsl")).into()),
             },
         );
         let wireframe_pipeline_layout =
@@ -1216,7 +1230,7 @@ impl Renderer {
             &device,
             wgpu::ShaderModuleDescriptor {
                 label: Some("JKA surface inspector shader"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("../surface_inspector.wgsl").into()),
+                source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/surface_inspector.wgsl")).into()),
             },
         );
         // Diagnostic-only: compiled by ensure_lazy_scene_pipelines on first use.
@@ -1226,7 +1240,7 @@ impl Renderer {
             &device,
             wgpu::ShaderModuleDescriptor {
                 label: Some("JKA UI shader"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("../ui.wgsl").into()),
+                source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ui.wgsl")).into()),
             },
         );
         let ui_texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1261,7 +1275,7 @@ impl Renderer {
             &device,
             wgpu::ShaderModuleDescriptor {
                 label: Some("JKA CGame screen FX shader"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("../screen_fx.wgsl").into()),
+                source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/screen_fx.wgsl")).into()),
             },
         );
         let screen_fx_texture_layout =
@@ -1314,8 +1328,7 @@ impl Renderer {
             .unwrap_or_else(|| StartupUiAssets::load(base, game, wide_ui));
         let ui_font_data = ui_assets.font;
         let ui_font = upload_cached_texture(&device, &queue, &ui_font_data);
-        let (ui_small_font_data, ui_small_font_metrics, ui_enemy_info_font_metrics) =
-            ui_assets.hud;
+        let (ui_small_font_data, ui_small_font_metrics) = ui_assets.hud;
         let ui_small_font = upload_cached_texture(&device, &queue, &ui_small_font_data);
         let (ui_clean_font_data, ui_clean_font_metrics) = ui_assets.clean;
         let ui_clean_font = upload_cached_texture(&device, &queue, &ui_clean_font_data);
@@ -1560,7 +1573,7 @@ impl Renderer {
             &device,
             wgpu::ShaderModuleDescriptor {
                 label: Some("JKA temporal SSAO shader"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("../ssao_temporal.wgsl").into()),
+                source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ssao_temporal.wgsl")).into()),
             },
         );
         let ssao_temporal_pipeline_layout =
@@ -1601,7 +1614,7 @@ impl Renderer {
             wgpu::ShaderModuleDescriptor {
                 label: Some("JKA half-resolution temporal SSR shader"),
                 source: wgpu::ShaderSource::Wgsl(
-                    weather::with_bound_weather_surface(include_str!("../ssr_temporal.wgsl"))
+                    weather::with_bound_weather_surface(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ssr_temporal.wgsl")))
                         .into(),
                 ),
             },
@@ -1632,7 +1645,7 @@ impl Renderer {
             &device,
             wgpu::ShaderModuleDescriptor {
                 label: Some("JKA gamma-only post shader"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("../post_gamma.wgsl").into()),
+                source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/post_gamma.wgsl")).into()),
             },
         );
         let gamma_post_pipeline_layout =
@@ -1800,7 +1813,7 @@ impl Renderer {
             &device,
             wgpu::ShaderModuleDescriptor {
                 label: Some("JKA Gaussian DOF shader"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("../dof.wgsl").into()),
+                source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/dof.wgsl")).into()),
             },
         );
         let dof_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2627,6 +2640,7 @@ impl Renderer {
             enemy_icon_resolver: None,
             enemy_icon_key: None,
             enemy_icon_materials: Vec::new(),
+            enemy_icon_edges: None,
             ui_icon_shader_resolver: None,
             ui_icon_shader_materials: HashMap::new(),
             ui_icon_shader_buffer,
@@ -2677,7 +2691,6 @@ impl Renderer {
             ui_loading_image_key: None,
             ui_pending_levelshot: None,
             ui_small_font_metrics,
-            ui_enemy_info_font_metrics: ui_enemy_info_font_metrics.map(Arc::new),
             _ui_font_sampler: ui_font_sampler,
             frame_time_graph: FrameTimeGraph::default(),
             tile_cost_overlay: None,
@@ -2923,6 +2936,7 @@ impl Renderer {
             face_plane_cull_scratch: Vec::new(),
             cpu_compact_indirect_scratch: Vec::new(),
             shitter_gray_draw_scratch: Vec::new(),
+            shitter_inline_draw_scratch: Default::default(),
             cpu_compact_count_scratch: Vec::new(),
             cpu_compact_uploaded: None,
             reflection_compact_scratch: Vec::new(),
@@ -2951,10 +2965,11 @@ impl Renderer {
             dynamic_lights_mode: DynamicLightsMode::Off,
             dynamic_light_debug: false,
             fragment_shader_mode: 5,
-            shader_input_mode: 3,
+            shader_input_mode: 5,
             world_sort_mode: 0,
             ui_transient_tail_uploaded: None,
             sky_box_pipelines: None,
+            sky_box_prewarm: None,
             planar_sky_box_pipelines: None,
             sky_cloud_pipelines: HashMap::new(),
             sky_cloud_world: None,

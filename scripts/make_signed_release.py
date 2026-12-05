@@ -34,8 +34,23 @@ DEPENDENCY_FILES = (
     # Vercidium 3D. Clients before the allowlist change reject manifests that
     # list it, so only include it once that client release is out.
     "vaudionative.dll",
+    # In-process Slang 2026.8 (native BSP fragment shaders).
+    "slang-compiler.dll",
+    "slang-glslang.dll",
 )
 DEPENDENCY_PREFIX = "DinurdoJK/dependencies/"
+# Clients released before release-manifest-win.json accept only these dependency
+# names and reject a whole manifest that lists anything else. Keep signing a
+# legacy release-manifest.json restricted to them so those clients can still
+# update to a build that reads release-manifest-win.json (which accepts any
+# safe .dll/.exe basename). Never add to this tuple.
+LEGACY_DEPENDENCY_FILES = (
+    "phonon.dll", "OpenALSoft.x86_64.dll", "nvngx_dlss.dll",
+    "dxcompiler.dll", "dxil.dll", "ffmpeg.exe",
+    "msvcp140.dll", "msvcp140_atomic_wait.dll",
+    "vcruntime140.dll", "vcruntime140_1.dll",
+    "vaudionative.dll",
+)
 CLIENT_ASSET = "DinurdoJK/shared/dinurdo-assets.pk4"
 
 # Only runtime/installable files are signed for the auto-updater. Notices are
@@ -60,6 +75,7 @@ NOTICE_FILES = (
     "DXC-ThirdPartyNotices.txt",
     "FFmpeg-GPL-3.0.txt",
     "FFmpeg-SOURCE-NOTICE.txt",
+    "Slang-LICENSE.txt",
     "PresentMon-MIT.txt",  # PresentData is statically linked into DinurdoJK.exe
 )
 REQUIRED_NOTICES = (
@@ -74,6 +90,7 @@ REQUIRED_NOTICES = (
     "DXC-ThirdPartyNotices.txt",
     "FFmpeg-GPL-3.0.txt",
     "FFmpeg-SOURCE-NOTICE.txt",
+    "Slang-LICENSE.txt",
     "PresentMon-MIT.txt",
 )
 MAX_BYTES = 1024 * 1024 * 1024
@@ -153,7 +170,7 @@ def create(runtime, output, tag):
             payload[name] = read_file(source)
     for required in ("DinurdoJK.exe", *(DEPENDENCY_PREFIX + dll for dll in
                      ("phonon.dll", "OpenALSoft.x86_64.dll", "nvngx_dlss.dll", "dxcompiler.dll", "dxil.dll",
-                      "vaudionative.dll")),
+                      "vaudionative.dll", "slang-compiler.dll", "slang-glslang.dll")),
                      CLIENT_ASSET):
         if required not in payload:
             raise ValueError(f"mandatory update file is missing: {required}")
@@ -193,19 +210,27 @@ def create(runtime, output, tag):
             item.external_attr = 0o100644 << 16
             z.writestr(item, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
 
-    manifest = {
-        "format": 2,
-        "tag": tag,
-        "files": {name: {"size": len(data), "sha256": sha256(data)}
-                  for name, data in sorted(payload.items())},
-    }
-    raw = json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
-    if len(raw) > MAX_MANIFEST:
-        raise ValueError("signed manifest exceeds 16KiB verifier limit")
-    signature = private.sign(raw)  # Exactly 64 raw bytes (not Base64/hex).
-    public.verify(signature, raw)
-    if len(signature) != 64:
-        raise AssertionError("incorrect Ed25519 signature length")
+    def sign_manifest(files):
+        manifest = {
+            "format": 2,
+            "tag": tag,
+            "files": {name: {"size": len(data), "sha256": sha256(data)}
+                      for name, data in sorted(files.items())},
+        }
+        raw = json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+        if len(raw) > MAX_MANIFEST:
+            raise ValueError("signed manifest exceeds 16KiB verifier limit")
+        signature = private.sign(raw)  # Exactly 64 raw bytes (not Base64/hex).
+        public.verify(signature, raw)
+        if len(signature) != 64:
+            raise AssertionError("incorrect Ed25519 signature length")
+        return raw, signature
+
+    raw, signature = sign_manifest(payload)
+    legacy = {name: data for name, data in payload.items()
+              if not name.startswith(DEPENDENCY_PREFIX)
+              or name[len(DEPENDENCY_PREFIX):] in LEGACY_DEPENDENCY_FILES}
+    legacy_raw, legacy_signature = sign_manifest(legacy)
     with zipfile.ZipFile(full_path, "r") as z:
         if set(z.namelist()) != set(payload) | set(notices):
             raise AssertionError("full ZIP layout does not match runtime files and notices")
@@ -215,8 +240,12 @@ def create(runtime, output, tag):
         for name, data in notices.items():
             if z.read(name) != data:
                 raise AssertionError(f"ZIP notice mismatch: {name}")
-    (output / "release-manifest.json").write_bytes(raw)
-    (output / "release-manifest.sig").write_bytes(signature)
+    # Current clients read the full "-win" manifest; older clients read the
+    # legacy one and pick up newer-only dependencies on the following update.
+    (output / "release-manifest-win.json").write_bytes(raw)
+    (output / "release-manifest-win.sig").write_bytes(signature)
+    (output / "release-manifest.json").write_bytes(legacy_raw)
+    (output / "release-manifest.sig").write_bytes(legacy_signature)
     print(f"Signed {tag}: {len(payload)} runtime update files, {len(notices)} ZIP-only notices, and {full_name}")
     print("These release assets will be published:")
     for path in sorted(output.iterdir()):

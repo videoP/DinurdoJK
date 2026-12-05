@@ -88,7 +88,8 @@ int jka_contract(int index) {
         FP_SPEED, FP_RAGE, sizeof(jka_entity_view), sizeof(jka_player_angle_entity),
         sizeof(jka_player_angle_state), sizeof(jka_bone_angle_command), sizeof(jka_player_angle_result),
         sizeof(jka_saber_movement_info), sizeof(jka_predict_settings), sizeof(jka_prediction_entity), sizeof(jka_roll_debug),
-        sizeof(jka_vehicle_setup), JKA_PS_VEHICLE_FIELD_COUNT, sizeof(jka_vehicle_event) };
+        sizeof(jka_vehicle_setup), JKA_PS_VEHICLE_FIELD_COUNT, sizeof(jka_vehicle_event),
+        sizeof(jka_vehicle_hud_info) };
     return index >= 0 && index < sizeof(values)/sizeof(values[0]) ? values[index] : -1;
 }
 
@@ -196,7 +197,16 @@ static int host_named_handle(char (*names)[MAX_QPATH], int *count, const char *n
     Q_strncpyz(names[*count], name, MAX_QPATH);
     return ++*count;
 }
+static char host_shader_names[HOST_NAMED_HANDLES][MAX_QPATH];
+static int host_shader_count;
 static qhandle_t host_register_handle(const char *name) { (void)name; return 0; }
+/* R_RegisterShader(NoMip): the vehicle HUD's radar/damage-indicator art. */
+static qhandle_t host_register_shader(const char *name) {
+    return host_named_handle(host_shader_names, &host_shader_count, name);
+}
+const char *jka_host_shader_name(int handle) {
+    return handle > 0 && handle <= host_shader_count ? host_shader_names[handle - 1] : "";
+}
 static sfxHandle_t host_register_sound(const char *name) {
     return host_named_handle(host_sound_names, &host_sound_count, name);
 }
@@ -259,8 +269,8 @@ static void install_host_imports(void) {
     imports.TrueFree = host_free;
     imports.SnapVector = host_snap_vector;
     imports.R_RegisterModel = host_register_handle;
-    imports.R_RegisterShader = host_register_handle;
-    imports.R_RegisterShaderNoMip = host_register_handle;
+    imports.R_RegisterShader = host_register_shader;
+    imports.R_RegisterShaderNoMip = host_register_shader;
     imports.R_RegisterSkin = host_register_handle;
     imports.S_RegisterSound = host_register_sound;
     imports.FX_RegisterEffect = host_register_effect;
@@ -1607,6 +1617,7 @@ int jka_vehicle_load_parms(jka_file_fn read, jka_list_fn list, void *context) {
     numVehicleWeapons = 1;
     host_effect_count = 0;
     host_sound_count = 0;
+    host_shader_count = 0;
     BG_ClearVehicleParseParms();
     vehicle_animset_count = 0;
     restore_vehicle_animsets();
@@ -1734,6 +1745,47 @@ int jka_player_set_vehicle(void *player, const jka_vehicle_setup *setup, int num
     p->veh.cg_time = setup->cg_time;
     p->veh.orientation_bound = qfalse;
     p->veh.raw_command_time = 0;
+    return 1;
+}
+
+/* CG_DrawVehicleHud's m_pVehicleInfo, resolved like CG_G2AnimEntModelLoad. */
+int jka_vehicle_hud_query(const char *name, jka_vehicle_hud_info *out) {
+    const vehicleInfo_t *info;
+    int index, i;
+    if (setjmp(error_target)) return 0;
+    install_host_imports();
+    index = BG_VehicleGetIndex(name);
+    if (index == VEHICLE_NONE) index = BG_VehicleGetIndex("swoop_mp");
+    if (index == VEHICLE_NONE) return 0;
+    info = &g_vehicleInfo[index];
+    memset(out, 0, sizeof(*out));
+    out->type = info->type;
+    out->hide_rider = info->hideRider ? 1 : 0;
+    out->shields = info->shields;
+    out->armor = info->armor;
+    out->turbo_recharge = info->turboRecharge;
+    out->speed_max = info->speedMax;
+    for (i = 0; i < 2; ++i) {
+        out->weapon_id[i] = info->weapon[i].ID;
+        out->weapon_ammo_max[i] = info->weapon[i].ammoMax;
+        out->weapon_linkable[i] = info->weapon[i].linkable;
+    }
+    out->dmg_frame = info->dmgIndicFrameHandle;
+    out->dmg_shield = info->dmgIndicShieldHandle;
+    out->dmg_background = info->dmgIndicBackgroundHandle;
+    out->icon_front = info->iconFrontHandle;
+    out->icon_back = info->iconBackHandle;
+    out->icon_left = info->iconLeftHandle;
+    out->icon_right = info->iconRightHandle;
+    return 1;
+}
+
+/* The predicted vehicle_t's m_iTurboTime / m_iGravTime (HUD recharge bars). */
+int jka_player_vehicle_timers(const void *player, int32_t *turbo, int32_t *grav) {
+    const jka_player *p = player;
+    if (!p->veh.created) return 0;
+    *turbo = p->veh.vehicle.m_iTurboTime;
+    *grav = p->veh.vehicle.m_iGravTime;
     return 1;
 }
 

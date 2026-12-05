@@ -574,13 +574,13 @@ impl GameSession {
                 .sound_presenter
                 .as_ref()
                 .map(crate::cgame::sound_presenter::SoundPresenter::prep_data);
-            let fx_saber_definitions = self.weapon_fx.saber_definitions();
+            let fx_assets = self.weapon_fx.event_assets();
             let prepared_batch = event_workers::prepare_batch(
                 queued_events,
                 &self.client_game,
                 &self.siege_classes,
                 sound_prep,
-                fx_saber_definitions,
+                fx_assets,
                 true,
             );
             self.client_perf.event_prepare_ms = prepared_batch.stats.wall_ms;
@@ -631,14 +631,14 @@ impl GameSession {
                     .sound_presenter
                     .as_ref()
                     .map(crate::cgame::sound_presenter::SoundPresenter::prep_data);
-                let fx_saber_definitions = self.weapon_fx.saber_definitions();
+                let fx_assets = self.weapon_fx.event_assets();
                 let prep_started = Instant::now();
                 let prepared = event_workers::prepare_inline(
                     event,
                     &self.client_game,
                     &self.siege_classes,
                     sound_prep,
-                    fx_saber_definitions,
+                    fx_assets,
                 );
                 prep_ms += prep_started.elapsed().as_secs_f64() * 1000.0;
                 jobs = jobs.saturating_add(1);
@@ -1510,6 +1510,7 @@ impl GameSession {
 
         let (emote_draws, emote_lights) = self.player_presenter.drain_emote_fx();
         fx_frame.draws.extend(emote_draws);
+        fx_frame.draws.extend(self.player_presenter.pod_binder_draws(target_server_time));
         fx_frame.lights.extend(emote_lights);
         // CG_EntityEffects runs once per presented entity on every cgame frame,
         // irrespective of the optional EFX promotion setting.

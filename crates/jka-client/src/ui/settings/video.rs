@@ -131,8 +131,8 @@ pub struct VideoSettings {
     /// r_fragmentShaderMode: 0 general, 1 material-specialized, 2 compact entries,
     /// 3 shared families, 4 generated recipes, 5 hybrid (default).
     pub fragment_shader_mode: u8,
-    /// Session-only shader input. Mode 3 defaults to optimized native Vulkan with WGSL fallback.
-    pub shader_input_mode: u8,
+    /// Archived, device-creation-latched Vulkan binary experiment.
+    pub encoded_world_specialization: bool,
     /// Session-only world submission ordering: 0 authored-sort baseline, 1 safe pipeline-first.
     pub world_sort_mode: u8,
     /// r_postSpecialize: full post runs a pipeline built for the enabled effects.
@@ -150,7 +150,7 @@ pub struct VideoSettings {
     pub igpu_memory_ab: u8,
     pub rgb565: u8,
     pub collision_world: bool,
-    pub shitter_texture: bool,
+    pub shitter_precompute: bool,
     /// `r_fastsky`: 0 normal textured sky, 1 pale sky blue, 2..9 TaystJK palette, 10 red.
     pub fast_sky: u8,
     /// Debug overlays for trigger volumes and clip/collision-only brushes.
@@ -894,7 +894,7 @@ impl Default for VideoSettings {
             draw_inline_models: true,
             inline_transform_mode: crate::ui::InlineTransformMode::Gpu,
             fragment_shader_mode: 5,
-            shader_input_mode: 3,
+            encoded_world_specialization: false,
             world_sort_mode: 0,
             post_specialize: true,
             color_clear_mode: 1,
@@ -905,7 +905,7 @@ impl Default for VideoSettings {
             igpu_memory_ab: 0,
             rgb565: 0,
             collision_world: false,
-            shitter_texture: false,
+            shitter_precompute: false,
             fast_sky: 0,
             draw_triggers: false,
             draw_clip_brushes: false,

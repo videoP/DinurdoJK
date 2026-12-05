@@ -2707,7 +2707,13 @@ impl OceanGpu {
 
     pub fn create_render_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label:Some("Ocean render layout"), entries:&[
+            label: Some("Ocean render layout"),
+            entries: &Self::render_layout_entries(),
+        })
+    }
+
+    pub(crate) fn render_layout_entries() -> [wgpu::BindGroupLayoutEntry; 16] {
+        [
                 wgpu::BindGroupLayoutEntry{binding:0,visibility:wgpu::ShaderStages::VERTEX|wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2Array,multisampled:false},count:None},
                 wgpu::BindGroupLayoutEntry{binding:1,visibility:wgpu::ShaderStages::VERTEX|wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2Array,multisampled:false},count:None},
                 wgpu::BindGroupLayoutEntry{binding:2,visibility:wgpu::ShaderStages::VERTEX|wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),count:None},
@@ -2725,8 +2731,7 @@ impl OceanGpu {
                 wgpu::BindGroupLayoutEntry{binding:13,visibility:wgpu::ShaderStages::VERTEX,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2Array,multisampled:false},count:None},
                 wgpu::BindGroupLayoutEntry{binding:14,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Buffer{ty:wgpu::BufferBindingType::Storage{read_only:true},has_dynamic_offset:false,min_binding_size:None},count:None},
                 wgpu::BindGroupLayoutEntry{binding:15,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Buffer{ty:wgpu::BufferBindingType::Storage{read_only:true},has_dynamic_offset:false,min_binding_size:None},count:None},
-            ]
-        })
+        ]
     }
 
     #[cfg(test)]

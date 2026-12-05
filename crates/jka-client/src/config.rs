@@ -542,6 +542,7 @@ pub fn load_client_presentation_settings(
         // Ignore removed selectors so old assignments do not become user cvars.
         if assignment.name.eq_ignore_ascii_case("cg_ghoul2MarkMode")
             || assignment.name.eq_ignore_ascii_case("r_detailtexture")
+            || assignment.name.eq_ignore_ascii_case("r_shitterTexture")
         {
             continue;
         }
@@ -663,7 +664,7 @@ fn config_section(name: &str) -> usize {
     let matches = |needles: &[&str]| needles.iter().any(|needle| n.contains(*needle));
     if matches(&["sensitivity", "m_yaw", "m_pitch", "mouseaccel", "m_filter", "cl_input", "cl_timerresolution", "in_mouse", "in_confinecursor"]) {
         1
-    } else if matches(&["r_rgb565", "r_igpumemoryab", "r_igpuab", "r_collisionworld", "r_shittertexture", "r_competitiveab", "r_legacyblendtransfer", "r_mode", "r_custom", "r_window", "r_fullscreen", "r_backend", "r_swapinterval", "r_maxframelatency", "r_earlysubmit", "r_presentcopy", "r_ext_multisample", "com_maxfps", "r_hdrpaperwhite", "r_hdrpeak", "r_hdrstyle"]) {
+    } else if matches(&["r_rgb565", "r_igpumemoryab", "r_igpuab", "r_collisionworld", "r_shitterprecompute", "r_competitiveab", "r_legacyblendtransfer", "r_mode", "r_custom", "r_window", "r_fullscreen", "r_backend", "r_swapinterval", "r_maxframelatency", "r_earlysubmit", "r_presentcopy", "r_ext_multisample", "com_maxfps", "r_hdrpaperwhite", "r_hdrpeak", "r_hdrstyle"]) {
         2
     } else if matches(&["texture", "material", "anisotrop", "r_picmip", "r_pom", "r_parallax", "r_glass", "r_detail", "r_bump", "r_normalmap"]) {
         3
@@ -1077,14 +1078,14 @@ mod tests {
         video.igpu_memory_ab = 1;
         video.rgb565 = 1;
         video.collision_world = true;
-        video.shitter_texture = true;
+        video.shitter_precompute = true;
         video.competitive_ab = 5;
         save_video_settings(&path, video, &crate::keybinds::Bindings::default(),
             &ClientPresentationSettings::default(), &AudioSettings::default()).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         for (name, value) in [
             ("r_igpuAB", "19"), ("r_igpuMemoryAB", "1"), ("r_rgb565", "1"),
-            ("r_collisionWorld", "1"), ("r_shitterTexture", "1"),
+            ("r_collisionWorld", "1"), ("r_shitterPrecompute", "1"),
             ("r_competitiveAB", "5"),
         ] {
             assert!(text.contains(&format!("seta {name} \"{value}\"")), "{name}");
@@ -1095,13 +1096,14 @@ mod tests {
         assert_eq!(loaded.igpu_memory_ab, 1);
         assert_eq!(loaded.rgb565, 1);
         assert!(loaded.collision_world);
-        assert!(loaded.shitter_texture);
+        assert!(loaded.shitter_precompute);
         assert_eq!(loaded.competitive_ab, 5);
         // Each value is an ordinary independent preference. No preset replay
         // should undo a manual choice, and older configs retain safe defaults.
         fs::write(&path, "seta r_collisionWorld \"0\"\nseta r_rgb565 \"1\"\n").unwrap();
         let custom = load_video_settings(&path);
         assert!(!custom.collision_world);
+        assert!(!custom.shitter_precompute);
         assert_eq!(custom.rgb565, 1);
         assert_eq!(custom.igpu_ab, 0);
         assert_eq!(custom.igpu_memory_ab, 0);

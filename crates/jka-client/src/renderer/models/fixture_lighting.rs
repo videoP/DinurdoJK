@@ -343,9 +343,9 @@ impl FixtureLighting {
 
 fn shader_source(skin: bool) -> Result<String, String> {
     let base = if skin {
-        include_str!("../../ghoul2_skin.wgsl")
+        include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ghoul2_skin.wgsl"))
     } else {
-        include_str!("../../md3.wgsl")
+        include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/md3.wgsl"))
     };
     let mut source = crate::weather::with_model_weather(&base.replace("\r\n", "\n"));
     source.push_str(include_str!("../../studio_lighting.wgsl"));
@@ -419,8 +419,8 @@ mod tests {
             .validate(&module)
             .unwrap_or_else(|e| panic!("skin={skin}: {e:?}"));
         }
-        assert!(!include_str!("../../md3.wgsl").contains("fixture_lights"));
-        assert!(!include_str!("../../ghoul2_skin.wgsl").contains("fixture_lights"));
+        assert!(!include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/md3.wgsl")).contains("fixture_lights"));
+        assert!(!include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ghoul2_skin.wgsl")).contains("fixture_lights"));
     }
 
     #[test]

@@ -692,7 +692,7 @@ fn capture(source: &mut Renderer, request: &mut PhotoCaptureRequest, plan: Optio
         // face's water or its refraction capture.
         source.ocean_visibility.primed = false;
         source.ocean_hidden_time = 0.0;
-        source.render(camera, snap.player_position, snap.area_mask.as_ref(), &models, &[], snap.transient_lights.as_slice(), snap.studio_environment, None, snap.dof_focus_target, None, camera, 0.0, 0.0, ViewLatchMode::Disabled, None)
+        source.render(camera, snap.player_position, snap.area_mask.as_ref(), &models, &[], snap.transient_lights.as_slice(), snap.studio_environment, None, snap.dof_focus_target, None, camera, 0.0, 0.0, ViewLatchMode::Disabled, None, false)
             .map(|_| ()).map_err(|error| format!("Screenshot scene render failed: {error:?}"))
     };
     let format = source.offscreen_output.as_ref().ok_or("Missing offscreen output")?.format();

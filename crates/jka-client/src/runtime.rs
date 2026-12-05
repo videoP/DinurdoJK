@@ -393,7 +393,9 @@ pub enum UserEvent {
         name: String,
         error: String,
     },
+    WorldFirstPresentedAfterBackground { request_id: u64, name: String },
     WorldUploaded {
+        presented: bool,
         request_id: u64,
         name: String,
         triangles: usize,

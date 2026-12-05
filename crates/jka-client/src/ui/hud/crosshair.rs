@@ -1,7 +1,6 @@
 //! Hud crosshair.
 use crate::ui::{
-    disc, fixed_charset_text, gameplay_hud_visible, icon_cell_uv, proportional_text_uniform,
-    proportional_text_width, rect, rect_outline, textured_rect_with_source, visible_jka_chars,
+    disc, gameplay_hud_visible, icon_cell_uv, rect, rect_outline, textured_rect_with_source,
     CrosshairSettings, ProportionalFont, UiSnapshot, UiVertex, CROSSHAIR_IMAGE_COUNT,
     CROSSHAIR_STRENGTH_MAX, CROSSHAIR_STYLE_LINE, ICON_CROSSHAIR_BASE, ICON_FORCE_BASE,
     ICON_TEXTURE_SOURCE, SHELPER_CROSSHAIR,
@@ -68,21 +67,10 @@ pub(in crate::ui) fn build_crosshair_name(
         name.color[2],
         name.alpha.clamp(0.0, 1.0),
     ];
-    let y = 170.0 * h as f32 / 480.0;
-    if let Some(font) = small_font {
-        // The medium-font role on the shared OCR font, as for the centre print.
-        let scale = 0.78;
-        let text_width = proportional_text_width(&name.text, font, scale) * h as f32 / 480.0;
-        let x = (w as f32 - text_width) * 0.5;
-        proportional_text_uniform(out, &name.text, font, x, y, scale, color, true, w, h);
-        return;
-    }
-    let glyph_w = h as f32 * (10.0 / 480.0);
-    let glyph_h = h as f32 * (16.0 / 480.0);
-    let x = (w as f32 - visible_jka_chars(&name.text) as f32 * glyph_w) * 0.5;
-    fixed_charset_text(
-        out, &name.text, x, y, glyph_w, glyph_h, glyph_w, color, true, w, h,
-    );
+    // The medium-font role (scale 0.78 of the small font), as for the centre print.
+    let sy = h as f32 / 480.0;
+    super::font::HudFont::new(ui, w, h).draw_centered(out, &name.text, w as f32 * 0.5, 170.0 * sy,
+        super::font::HudFont::legacy_line(small_font, 0.78, sy), color);
 }
 
 pub(in crate::ui) fn build_force_select(
@@ -216,19 +204,8 @@ pub(in crate::ui) fn build_force_select(
     let name = if is_jk2_native { JK2_NAMES[usize::from(selector.selected)] }
         else { FORCE_POWER_NAMES[usize::from(selector.selected)] };
     let tint = if is_jk2_native { [0.567, 0.685, 1.0, 0.75] } else { [1.0; 4] };
-    let text_y = 455.0 * sy;
-    if let Some(font) = small_font {
-        let scale = 0.55;
-        let x = (w as f32 - proportional_text_width(name, font, scale) * sy) * 0.5;
-        proportional_text_uniform(out, name, font, x, text_y, scale, tint, true, w, h);
-    } else {
-        let glyph_w = 8.0 * sy;
-        let glyph_h = 12.0 * sy;
-        let x = (w as f32 - name.len() as f32 * glyph_w) * 0.5;
-        fixed_charset_text(
-            out, name, x, text_y, glyph_w, glyph_h, glyph_w, tint, true, w, h,
-        );
-    }
+    super::font::HudFont::new(ui, w, h).draw_centered(out, name, w as f32 * 0.5, 455.0 * sy,
+        super::font::HudFont::legacy_line(small_font, 0.55, sy), tint);
 }
 
 /// Build the ordinary JKA crosshair at an optional framebuffer coordinate.

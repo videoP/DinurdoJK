@@ -60,14 +60,12 @@ fn ninja_lava_steam_cut(b: NinjaLavaSteamBox, world: vec3<f32>) -> f32 {
 }
 
 fn hv_box_centre() -> vec3<f32> { return ninja_lava_steam_params.centre_time.xyz; }
-fn hv_box_axes() -> mat3x3<f32> {
-    return mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
-}
+// @djk-include effects/volume.wgsl#hv_box_axes
 fn hv_box_half_extent() -> vec3<f32> { return ninja_lava_steam_params.half_count.xyz; }
 fn hv_box_resolution() -> vec3<f32> { return ninja_lava_steam_params.resolution.xyz; }
 // Same march budget and trace distance as the other HVOL instances.
-fn hv_max_steps() -> f32 { return 196.0; }
-fn hv_max_distance() -> f32 { return 30000.0 / HV_CM_PER_MAP_UNIT; }
+// @djk-include effects/volume.wgsl#hv_max_steps
+// @djk-include effects/volume.wgsl#hv_max_distance
 
 fn ninja_lava_steam_ue_cm(render: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(render.x, -render.z, render.y) * HV_CM_PER_MAP_UNIT;

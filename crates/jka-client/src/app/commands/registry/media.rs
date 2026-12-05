@@ -203,7 +203,31 @@ commands! {
         }
     }
 
-    cmd_demo_speed ["demo_speed", ] ("demo_speed <0..100>", "Set demo playback speed.", CommandScope::Always) |self, command| {
+    cmd_demo_export ["demo_export", ] ("demo_export <in seconds> <out seconds|end> [quit] [output file]", "Export that range of the playing demo to video with the current export preset and FPS. Can be given before the demo loads (e.g. on the command line): it starts once the demo, map and Steam Audio scene are ready. quit exits afterwards. The output file's extension follows the preset; default is videos/<demo>_<time>.", CommandScope::Always) |self, command| {
+        let words: Vec<_> = command.split_whitespace().collect();
+        let seconds = |word: &str| word.parse::<f64>().ok().filter(|s| s.is_finite() && *s >= 0.0).map(|s| (s * 1000.0).round() as i32);
+        let (Some(in_ms), Some(out)) = (words.get(1).and_then(|w| seconds(w)), words.get(2)) else {
+            self.console_status = "USAGE: demo_export <in seconds> <out seconds|end> [quit] [output file]".into();
+            return CommandResult::Status;
+        };
+        let out_ms = if out.eq_ignore_ascii_case("end") { None } else {
+            match seconds(out) {
+                Some(out_ms) if out_ms > in_ms => Some(out_ms),
+                _ => {
+                    self.console_status = "demo_export: out must be a time after in, or end".into();
+                    return CommandResult::Status;
+                }
+            }
+        };
+        let quit = words.get(3).is_some_and(|w| w.eq_ignore_ascii_case("quit"));
+        let rest = words.iter().skip(if quit { 4 } else { 3 }).copied().collect::<Vec<_>>().join(" ");
+        let output = Some(rest.trim().trim_matches('"')).filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
+        self.arm_demo_auto_export(in_ms, out_ms, output, quit);
+        self.push_console_line(format!("DEMO EXPORT ARMED: {:.3}s to {}", f64::from(in_ms) / 1000.0, out));
+        CommandResult::Handled
+    }
+
+    cmd_demo_speed ["demo_speed", ]("demo_speed <0..100>", "Set demo playback speed.", CommandScope::Always) |self, command| {
         let words: Vec<_> = command.split_whitespace().collect();
         match words.as_slice() {
             [_verb, rate] => {

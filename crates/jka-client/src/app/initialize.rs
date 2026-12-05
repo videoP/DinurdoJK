@@ -76,7 +76,7 @@ impl App {
         crate::renderer::set_igpu_depth_requested(video.igpu_memory_ab);
         crate::renderer::set_igpu_ab_mode(video.igpu_ab);
         crate::renderer::set_collision_world_only(video.collision_world);
-        crate::renderer::set_shitter_texture_enabled(video.shitter_texture);
+        crate::renderer::set_shitter_precompute_enabled(video.shitter_precompute);
         crate::renderer::set_competitive_ab_mode(video.competitive_ab);
         crate::logging::set_developer_level(video.developer_level);
         crate::logging::set_renderer_verbose_level(video.renderer_verbose);
@@ -274,6 +274,7 @@ impl App {
             pk3_manager_entries_search: String::new(),
             pk3_manager_entries_error: None,
             pk3_manager_status: None,
+            downloads_page: Default::default(),
             asset_viewer_folder: String::new(),
             asset_viewer_folder_suggestion: 0,
             asset_viewer_shader_file: String::new(),
@@ -380,6 +381,7 @@ impl App {
             demo_inspector_tab: DemoInspectorTab::default(),
             demo_assets_missing_only: false,
             demo_native_list_scroll: 0,
+            demo_scroll_drag: None,
             demo_native_detail_scroll: 0,
             demo_native_folder_open: false,
             demo_native_folder_scroll: 0,
@@ -439,7 +441,6 @@ impl App {
             server_browser,
             other_server_browsers,
             game_session: None,
-            water_wetness: crate::water_wetness::WetnessTracker::default(),
             siege_dialog: None,
             siege_round_message: None,
             siege_dialog_return_overlay: OverlayMode::None,
@@ -498,6 +499,7 @@ impl App {
             fighter_pitch_controls: false,
             stringed: None,
             startup_commands: Vec::new(),
+            startup_frontend_deferred: false,
             audio,
             menu_emote_sound: None,
             menu_ambience: Default::default(),
@@ -507,6 +509,7 @@ impl App {
             emote_gallery_scene: Arc::new(Vec::new()),
             emote_gallery_menu_seen: None,
             window_focused: true,
+            window_occluded: false,
             pending_frontend_map_launch: false,
             frontend_background_request_id: None,
             frontend_cinematic: None,
@@ -579,6 +582,12 @@ impl App {
             crosshair_target: ui::UiCrosshairTarget::default(),
             crosshair_hit_world: None,
             crosshair_seen: None,
+            crosshair_vehicle: None,
+            vehicle_hud: None,
+            vehicle_hud_images: Vec::new(),
+            vehicle_hud_linked: false,
+            vhud_flash_time: 0,
+            vhud_turbo_flag: false,
             crosshair_scan_at: Instant::now(),
             force_select_until: None,
             weapon_select_until: None,
@@ -650,6 +659,7 @@ impl App {
             demo_export_preset: DemoVideoPreset::DEFAULT,
             demo_export_fps: DEMO_EXPORT_DEFAULT_FPS,
             demo_export_depth: false,
+            demo_auto_export: None,
             demo_video_export: None,
             previous_tick: Instant::now(),
             overlay: OverlayMode::Game,
@@ -747,6 +757,7 @@ impl App {
             latched_console_cvars: BTreeMap::new(),
             console_reflow: std::cell::RefCell::new(Default::default()),
             console_scroll: 0,
+            console_scroll_drag: None,
             console_size: ConsoleSize::Normal,
             console_scale: presentation.console_scale,
             console_hl2: presentation.console_hl2,

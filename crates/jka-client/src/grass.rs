@@ -437,7 +437,7 @@ impl GrassRenderer {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("GodotGrass faithful fallback WGSL"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("grass.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/grass.wgsl")).into()),
         });
 
         let prepared_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -466,7 +466,7 @@ impl GrassRenderer {
             });
         let prepared_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("GodotGrass prepared WGSL"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("grass_prepared.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/grass_prepared.wgsl")).into()),
         });
 
         let prepare_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -526,7 +526,7 @@ impl GrassRenderer {
             });
         let prepare_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("GodotGrass compute preparation WGSL"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("grass_prepare.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/grass_prepare.wgsl")).into()),
         });
         let prepare_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("GodotGrass per-visible-blade preparation"),
@@ -661,7 +661,7 @@ impl GrassRenderer {
         });
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("GodotGrass near shadow WGSL"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("grass_shadow.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/grass_shadow.wgsl")).into()),
         });
         let shadow_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

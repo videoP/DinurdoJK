@@ -1,31 +1,8 @@
 // TaystJK RB_CalcStretchTexCoords: reciprocal waveform scaled about (0.5, 0.5).
 // Only evaluated for kind 6 (tcMod stretch).
-fn tc_stretch_wave(kind: u32, phase: f32) -> f32 {
-    let x = fract(phase);
-    if (kind == 0u) { return sin(x * 6.28318530718); }
-    if (kind == 1u) { return select(select(2.0 - 4.0*x, 4.0*x - 4.0, x >= 0.75), 4.0*x, x < 0.25); }
-    if (kind == 2u) { return select(-1.0, 1.0, x < 0.5); }
-    if (kind == 3u) { return x; }
-    if (kind == 4u) { return 1.0 - x; }
-    // Stable noise approximation for GF_NOISE, where the reference uses a LUT.
-    let n0 = floor(phase);
-    let t = fract(phase);
-    let a = fract(sin(n0 * 127.1) * 43758.5453) * 2.0 - 1.0;
-    let b = fract(sin((n0 + 1.0) * 127.1) * 43758.5453) * 2.0 - 1.0;
-    return mix(a, b, t*t*(3.0 - 2.0*t));
-}
+// @djk-include materials/stage_animation.wgsl#tc_stretch_wave
 
-struct Camera {
-    view_proj: mat4x4<f32>,
-    camera_pos_time: vec4<f32>,
-    clip_plane: vec4<f32>,
-    render_flags: vec4<u32>,
-    camera_forward: vec4<f32>,
-    unjittered_view_proj: mat4x4<f32>,
-    previous_unjittered_view_proj: mat4x4<f32>,
-    jump_shade: vec4<f32>,
-    foliage_wind: vec4<f32>,
-};
+// @djk-include geometry/world_model_camera.wgsl#Camera
 struct Material {
     header: vec4<u32>,
     vector_s: vec4<f32>,
@@ -47,24 +24,9 @@ struct Material {
     deform_move_vector: vec4<f32>,
     deform_move_wave: vec4<f32>,
 };
-struct PlanarReflectionSettings {
-    planes: array<vec4<f32>, 4>,
-    // xy: main viewport, z: active planar slot count, w: tcGen environment promotion enabled.
-    viewport: vec4<f32>,
-    // x: 0 normal, 1 candidates, 2 selected plane, 3 texture preview, 4 raw applied sample, 5 binding test.
-    debug: vec4<f32>,
-};
-struct PointLight {
-    position_radius: vec4<f32>,
-    color_intensity: vec4<f32>,
-    emitter: vec4<f32>, // xyz normal/direction; w: -1 segment, 0 point, 1/2 area, 3 spot
-    shape: vec4<f32>,   // spot: x inner cone cos, y outer cone cos
-    shadow: vec4<f32>,
-};
-struct ClusterRecord {
-    count: u32,
-    indices: array<u32, 32>,
-};
+// @djk-include lighting/reflections.wgsl#PlanarReflectionSettings
+// @djk-include lighting/light_interface.wgsl#PointLight
+// @djk-include lighting/light_interface.wgsl#ClusterRecord
 struct LightingSettings {
     values: vec4<u32>, // enabled, light count, viewport width, viewport height
     local_shadows: vec4<u32>, // enabled, shadowed count, cubemap size, reserved
@@ -81,24 +43,9 @@ struct LightingSettings {
     runtime_sun_direction: vec4<f32>, // xyz toward sun; w 0..1 vanilla sky night blend
     runtime_sun_radiance: vec4<f32>, // xyz radiance, w live BSP sunlight enabled
 };
-struct PbrSettings {
-    // x: PBR companions, y: parallax, z: height scale * 1000,
-    // w: bit 0 LDR baked BRDF, bit 1 promoted lightmaps retain UNORM intensity.
-    values: vec4<u32>,
-    // x: directional baked lighting enabled, y: deluxe specular scale,
-    // z: detail distance fade enabled, w: detail fade distance in JKA units.
-    deluxe: vec4<f32>,
-};
-struct StaticLightGridSettings {
-    origin_enabled: vec4<f32>,
-    inv_size: vec4<f32>,
-    bounds: vec4<f32>,
-};
-struct StaticPbrLighting {
-    diffuse_factor: vec3<f32>,
-    specular: vec3<f32>,
-    ibl_radiance: vec3<f32>,
-};
+// @djk-include materials/pbr_surface.wgsl#PbrSettings
+// @djk-include lighting/baked.wgsl#StaticLightGridSettings
+// @djk-include lighting/baked.wgsl#StaticPbrLighting
 struct ShadowSettings {
     view_proj: array<mat4x4<f32>, 4>,
     split_depths: vec4<f32>,
@@ -109,20 +56,7 @@ struct ShadowSettings {
     bevy_params: vec4<f32>, // depth bias, normal bias, overlap, cascade count
     dynamic_coverage: array<vec4<u32>, 4>,
 };
-struct SurfaceFogSettings {
-    color_depth: vec4<f32>,
-    flags: vec4<f32>, // global, color override, Legacy2 in-stage safe, Legacy1 post eligible
-};
-struct LocalFogVolume {
-    mins: vec4<f32>,
-    maxs: vec4<f32>,
-    color_depth: vec4<f32>,
-};
-struct LegacyFogControl {
-    values: vec4<f32>, // enabled, strength/scale, map has authored fog, r_drawfog mode
-    local_fog_count: vec4<u32>,
-    local_fogs: array<LocalFogVolume, 16>,
-};
+// @djk-include lighting/world_fog.wgsl#SurfaceFogSettings
 const CLUSTER_X: u32 = 16u;
 const CLUSTER_Y: u32 = 9u;
 const CLUSTER_Z: u32 = 24u;
@@ -199,31 +133,9 @@ override MATERIAL_KEY_FLAGS_W_MASK: u32 = 0u;
 override MATERIAL_KEY_TC_GEN: u32 = 4294967295u;
 // 0: runtime alpha function, 1: none, 2: discard below params.x, 3: discard at/above -params.x.
 override MATERIAL_KEY_ALPHA_FUNC: u32 = 0u;
-fn material_flags() -> u32 {
-    return (material.header.z & ~MATERIAL_KEY_FLAGS_MASK) | (MATERIAL_KEY_FLAGS & MATERIAL_KEY_FLAGS_MASK);
-}
-fn material_flags_w() -> u32 {
-    return (material.header.w & ~MATERIAL_KEY_FLAGS_W_MASK) | (MATERIAL_KEY_FLAGS_W & MATERIAL_KEY_FLAGS_W_MASK);
-}
-fn material_tc_gen() -> u32 {
-    if (MATERIAL_KEY_TC_GEN != 4294967295u) {
-        return MATERIAL_KEY_TC_GEN;
-    }
-    return material.header.x;
-}
-fn material_alpha_rejects(alpha: f32) -> bool {
-    let cutoff = material.params.x;
-    if (MATERIAL_KEY_ALPHA_FUNC == 1u) {
-        return false;
-    }
-    if (MATERIAL_KEY_ALPHA_FUNC == 2u) {
-        return alpha < cutoff;
-    }
-    if (MATERIAL_KEY_ALPHA_FUNC == 3u) {
-        return alpha >= -cutoff;
-    }
-    return (cutoff > 0.0 && alpha < cutoff) || (cutoff < 0.0 && alpha >= -cutoff);
-}
+// @djk-include materials/world_interface.wgsl#material_flags
+// @djk-include materials/stage_animation.wgsl#material_tc_gen
+// @djk-include materials/world_interface.wgsl#material_alpha_rejects
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(1) @binding(0) var base_texture: texture_2d<f32>;
 @group(1) @binding(1) var base_sampler: sampler;
@@ -284,14 +196,7 @@ fn material_alpha_rejects(alpha: f32) -> bool {
 @group(4) @binding(1) var planar_reflection_sampler: sampler;
 @group(4) @binding(2) var<uniform> planar_reflection: PlanarReflectionSettings;
 
-struct VertexIn {
-    @location(0) position: vec3<f32>,
-    @location(1) uv: vec2<f32>,
-    @location(2) lightmap_uv: vec2<f32>,
-    @location(5) normal: vec3<f32>,
-    @location(3) color: vec4<f32>,
-    @location(4) static_ao: f32,
-};
+// @djk-include geometry/world_vertex.wgsl#VertexIn
 struct VertexOut {
     @builtin(position) @invariant clip_position: vec4<f32>,
     @location(0) @interpolate(perspective, centroid) uv: vec2<f32>,
@@ -331,75 +236,14 @@ struct AdditiveVertexOut {
 
 // Waveform generators (rgbGen wave / alphaGen wave). Same functions as id Tech 3's
 // tables: value = base + func(phase + time * frequency) * amplitude.
-fn wave_noise(t: f32) -> f32 {
-    let i = floor(t);
-    let u = fract(t);
-    let s = u * u * (3.0 - 2.0 * u);
-    let a = fract(sin(i * 127.1) * 43758.5453) * 2.0 - 1.0;
-    let b = fract(sin((i + 1.0) * 127.1) * 43758.5453) * 2.0 - 1.0;
-    return mix(a, b, s);
-}
-
-fn wave_value(func: u32, p: vec4<f32>, time: f32) -> f32 {
-    let x = fract(p.z + time * p.w);
-    var v = 0.0;
-    if (func == 0u) {
-        v = sin(x * 6.28318530718);
-    } else if (func == 1u) {
-        v = select(select(2.0 - 4.0 * x, 4.0 * x - 4.0, x >= 0.75), 4.0 * x, x < 0.25);
-    } else if (func == 2u) {
-        v = select(-1.0, 1.0, x < 0.5);
-    } else if (func == 3u) {
-        v = x;
-    } else if (func == 4u) {
-        v = 1.0 - x;
-    } else {
-        v = wave_noise((time + p.z) * p.w);
-    }
-    return p.x + v * p.y;
-}
-// jk2mv/OpenJK RB_CalcWaveColor: non-noise waves are scaled by tr.identityLight
-// before the 0..1 clamp (render_flags.y bits 17/18 = overbright output on).
-fn rgb_wave_glow(func: u32, p: vec4<f32>, time: f32) -> f32 {
-    var v = wave_value(func, p, time);
-    if (func < 5u && (camera.render_flags.y & (131072u | 262144u)) != 0u) {
-        v = v * 0.5;
-    }
-    return clamp(v, 0.0, 1.0);
-}
-// Bit 19: JK2 encoded color. The glow byte multiplies the encoded texel, so
-// with sRGB-decoded textures the equivalent linear multiplier is decode(glow).
-fn jk2_encoded_wave() -> bool {
-    return (camera.render_flags.y & 524288u) != 0u;
-}
-fn rgb_wave_color(func: u32, p: vec4<f32>, time: f32) -> f32 {
-    let g = rgb_wave_glow(func, p, time);
-    if (jk2_encoded_wave()) {
-        return select(pow((g + 0.055) / 1.055, 2.4), g / 12.92, g <= 0.04045);
-    }
-    return g;
-}
+// @djk-include materials/stage_animation.wgsl#wave_noise
 
 
 // JaPro: subtract the remap offset, then apply a positive clampTime.
 // vector_t.w is reserved for the limit; zero leaves the clock unbounded.
-fn shader_stage_time() -> f32 {
-    let elapsed = camera.camera_pos_time.w - material.params.w;
-    return select(elapsed, min(elapsed, material.vector_t.w), material.vector_t.w > 0.0);
-}
+// @djk-include materials/stage_animation.wgsl#shader_stage_time
 
-fn apply_wave_gens(color: vec4<f32>) -> vec4<f32> {
-    var out = color;
-    let time = shader_stage_time();
-    if ((material_flags() & MATERIAL_FLAG_RGB_WAVE) != 0u) {
-        let g = rgb_wave_color(material.wave_funcs.x, material.wave_rgb, time);
-        out = vec4<f32>(vec3<f32>(g), out.a);
-    }
-    if ((material_flags() & MATERIAL_FLAG_ALPHA_WAVE) != 0u) {
-        out.a = clamp(wave_value(material.wave_funcs.y, material.wave_alpha, time), 0.0, 1.0);
-    }
-    return out;
-}
+// @djk-include materials/stage_animation.wgsl#apply_wave_gens
 
 // Stage tcMods (scroll/scale/rotate/transform/turb) applied to base coordinates.
 // Shared by the per-vertex generated_uv and the per-pixel sky cloud layer.
@@ -408,156 +252,11 @@ fn apply_wave_gens(color: vec4<f32>) -> vec4<f32> {
 // OpenJK's RB_CalcTurbulentTexCoords drives from (JKA x + JKA z) for S and
 // JKA y for T, scaled by 1/128 * 0.125, NOT from the surface's own UV -
 // using UV there aliases badly on any surface that tiles many times.
-fn apply_tc_mods(base_uv: vec2<f32>, world_pos: vec3<f32>) -> vec2<f32> {
-    var uv = base_uv;
-    let time = shader_stage_time();
-    for (var i = 0u; i < 4u; i = i + 1u) {
-        if (i >= material.header.y) {
-            break;
-        }
-        let a = material.mods[i * 2u];
-        let b = material.mods[i * 2u + 1u];
-        let kind = u32(a.x + 0.5);
-        if (kind == 1u) {
-            // TaystJK RB_CalcScrollTexCoords wraps the offset before later tcMods.
-            // This matters when rotate follows scroll: a whole-texture offset
-            // cannot be discarded after the rotation.
-            let scroll = a.yz * time;
-            uv = uv + scroll - floor(scroll);
-        }
-        if (kind == 2u) {
-            uv = uv * a.yz;
-        }
-        if (kind == 3u) {
-            // TaystJK RB_CalcRotateTexCoords negates degrees-per-second.
-            let radians = -a.y * time * 0.017453292519943295;
-            let c = cos(radians);
-            let sn = sin(radians);
-            let p = uv - vec2<f32>(0.5);
-            uv = vec2<f32>(p.x * c - p.y * sn, p.x * sn + p.y * c) + vec2<f32>(0.5);
-        }
-        if (kind == 4u) {
-            uv = vec2<f32>(
-                uv.x * a.y + uv.y * a.z + a.w,
-                uv.x * b.x + uv.y * b.y + b.z
-            );
-        }
-        if (kind == 6u) {
-            let value = a.y + a.z * tc_stretch_wave(u32(b.y + 0.5), select(a.w + time*b.x, (time+a.w)*b.x, u32(b.y + 0.5) == 5u));
-            if (abs(value) > 1.0e-6) {
-                uv = (uv - vec2<f32>(0.5)) / value + vec2<f32>(0.5);
-            }
-        }
-        if (kind == 5u) {
-            let now = a.w + time * b.x;
-            let wave = vec2<f32>(
-                sin((now + (world_pos.x + world_pos.y) * 0.0009765625) * 6.28318530718) * a.z,
-                sin((now - world_pos.z * 0.0009765625) * 6.28318530718) * a.z
-            );
-            uv = uv + wave;
-        }
-    }
-    return uv;
-}
+// @djk-include materials/stage_animation.wgsl#apply_tc_mods
 
-fn generated_uv(input: VertexIn) -> vec2<f32> {
-    var uv = input.uv;
-    if (material_tc_gen() == 1u) {
-        uv = input.lightmap_uv;
-    }
-    if (material_tc_gen() == 2u) {
-        uv = vec2<f32>(
-            dot(input.position, material.vector_s.xyz),
-            dot(input.position, material.vector_t.xyz)
-        );
-    }
-    if (material_tc_gen() == 3u) {
-        // Q3/JKA sphere-style environment mapping: view direction reflected by
-        // the surface normal. Coordinates are in this renderer's transformed
-        // [x,z,-y] space, so use render-space Y/Z for the two lookup axes.
-        let n = normalize(input.normal);
-        let view = normalize(camera.camera_pos_time.xyz - input.position);
-        let reflected = reflect(-view, n);
-        // OpenJK computes s from JKA Y and t from JKA Z. The renderer uses
-        // [x,z,-y], therefore JKA Y = -render Z and JKA Z = render Y.
-        uv = vec2<f32>(0.5 - reflected.z * 0.5, 0.5 - reflected.y * 0.5);
-    }
+// @djk-include materials/stage_animation.wgsl#generated_uv
 
-    return apply_tc_mods(uv, input.position);
-}
-
-struct VertexLightgridSample {
-    direction: vec4<f32>,
-    lighting: vec4<f32>,
-};
-
-// Match JKSunny's R_SetupEntityLightingGrid: lightmapped surfaces outside
-// the grid still use its boundary samples instead of losing all PBR response.
-fn pbr_lightgrid_uvw(position: vec3<f32>, origin: vec3<f32>, inverse_size: vec3<f32>, bounds: vec3<f32>) -> vec3<f32> {
-    let grid = clamp((position - origin) * inverse_size, vec3<f32>(0.0), max(bounds - vec3<f32>(1.0), vec3<f32>(0.0)));
-    return (grid + vec3<f32>(0.5)) / max(bounds, vec3<f32>(1.0));
-}
-
-// R_LightDirForPoint falls back to the surface normal for a lightgrid
-// direction behind the face. This is the baked-light approximation, not
-// an extra light or a change to authored deluxemaps.
-fn pbr_lightgrid_direction(encoded: vec3<f32>, geometric_normal: vec3<f32>) -> vec3<f32> {
-    let direction = encoded * 2.0 - vec3<f32>(1.0);
-    if (dot(direction, direction) > 1e-5) {
-        let normalized = normalize(direction);
-        if (dot(normalized, geometric_normal) > 0.2) { return normalized; }
-    }
-    return geometric_normal;
-}
-
-fn sample_vertex_static_lightgrid(world_position: vec3<f32>, geometric_normal: vec3<f32>) -> VertexLightgridSample {
-    var result: VertexLightgridSample;
-    result.direction = vec4<f32>(0.0);
-    result.lighting = vec4<f32>(0.0);
-    let has_pbr_brdf_map = (material_flags() & (MATERIAL_FLAG_NORMAL_MAP | MATERIAL_FLAG_ROUGHNESS_MAP | MATERIAL_FLAG_METALLIC_MAP | MATERIAL_FLAG_SPECULAR_MAP)) != 0u;
-    if (!PBR_VERTEX_LIGHTGRID
-        || !ENABLE_PBR
-        || !ENABLE_DELUXE
-        || static_lightgrid.origin_enabled.w < 0.5
-        || (material_flags() & (MATERIAL_FLAG_IMPLICIT_LIGHTMAP | MATERIAL_FLAG_VERTEX_LIT)) == 0u
-        || !has_pbr_brdf_map) {
-        return result;
-    }
-    let jka_position = vec3<f32>(world_position.x, -world_position.z, world_position.y);
-    let uvw = pbr_lightgrid_uvw(jka_position, static_lightgrid.origin_enabled.xyz,
-        static_lightgrid.inv_size.xyz, static_lightgrid.bounds.xyz);
-    let sampled = textureSampleLevel(static_lightgrid_direction, static_lightgrid_sampler, uvw, 0.0);
-    if (sampled.a > 0.0) {
-        // Rend2 R_LightDirForPoint uses the geometric-normal fallback at each
-        // BSP vertex, NOT independently for every fragment. Interpolate those
-        // resolved vectors across the surface before the normal-map BRDF.
-        let direction = pbr_lightgrid_direction(sampled.rgb, geometric_normal);
-        result.direction = vec4<f32>(direction, 1.0);
-    }
-    return result;
-}
-
-fn q3map_effective_distance(light: PointLight, distance_to_light: f32) -> f32 {
-    let extra_distance = max(light.shadow.z, 0.0);
-    return max(16.0, sqrt(distance_to_light * distance_to_light + extra_distance * extra_distance));
-}
-
-fn q3map_surface_angle(light: PointLight, ndotl: f32) -> f32 {
-    if (light.shadow.y <= 0.5) {
-        return ndotl;
-    }
-    // Source-map q3map point metadata is packed into negative emitter.w:
-    // -1 = no angle attenuation, -2 = ordinary Lambert, <-2 = _anglescale.
-    if (light.emitter.w > -1.5) {
-        return 1.0;
-    }
-    var angle = ndotl;
-    if (light.emitter.w < -2.0001) {
-        let angle_scale = max(-light.emitter.w - 2.0, 1.0e-5);
-        angle = min(angle / angle_scale, 1.0);
-    }
-    return max(angle, 0.0);
-}
+// @djk-include lighting/baked.wgsl#VertexLightgridSample
 
 fn local_light_attenuation(light: PointLight, distance_to_light: f32) -> f32 {
     // Runtime/FX lights keep the engine's existing smooth finite-radius response.
@@ -572,78 +271,9 @@ fn local_light_attenuation(light: PointLight, distance_to_light: f32) -> f32 {
     return edge * edge;
 }
 
-fn q3map_light_scalar(light: PointLight, distance_to_light: f32, surface_angle: f32) -> f32 {
-    // color_intensity.a stores q3map photons / 255, so this returns exactly the
-    // normalized lightmap-space scalar before authored light color is applied.
-    let intensity = light.color_intensity.a;
-    let distance = q3map_effective_distance(light, distance_to_light);
-    if (light.shadow.y > 1.5) {
-        // Quake3/JKA default: photons / distance^2 * angle. The radius is only
-        // the q3map envelope used by clustering/culling and never softens falloff.
-        return max(intensity * surface_angle / (distance * distance), 0.0);
-    }
-    if (light.shadow.y > 0.5) {
-        // q3map2 linear: max(0, angle*photons*linearScale - distance*fade).
-        // scene.rs stores radius = photons*linearScale/fade, so fade can be
-        // eliminated algebraically. Unlike a normal edge fade, the distance term
-        // is NOT multiplied by angle; this also keeps _anglescale behavior exact.
-        let radius = max(light.position_radius.w, 1.0);
-        return intensity * (1.0 / 8000.0) * max(surface_angle - distance / radius, 0.0);
-    }
-    return 0.0;
-}
+// @djk-include lighting/baked.wgsl#q3map_light_scalar
 
-fn q3map_fast_contribution_visible(light_scalar: f32) -> bool {
-    // The reference compile uses -fast. q3map2 rejects scalar contributions <=
-    // falloffTolerance (default 1) before light color is applied. The scalar here
-    // is normalized from q3map's 0..255 lightmap accumulation domain.
-    return light_scalar > (1.0 / 255.0);
-}
-
-fn local_light_surface_scale(light: PointLight) -> f32 {
-    if (light.shadow.y < 0.0) {
-        return 0.318309886; // Unreal's Diffuse_Lambert, 1 / PI.
-    }
-    if (ENABLE_MAP_LIGHT_SIMULATION && light.shadow.y > 0.5) {
-        return 1.0;
-    }
-    if (ENABLE_CLUSTERED_LITE_DLIGHTS && light.shadow.w >= 0.5) {
-        return 2.20;
-    }
-    return 0.35;
-}
-
-fn transient_vertex_dlight(world_position: vec3<f32>, world_normal: vec3<f32>) -> vec3<f32> {
-    if (!ENABLE_VERTEX_DLIGHTS || camera.render_flags.x != 0u || lighting_settings.values.y == 0u) {
-        return vec3<f32>(0.0);
-    }
-    let start = min(lighting_settings.local_shadows.w, lighting_settings.values.y);
-    let end = min(lighting_settings.values.y, start + 32u);
-    let normal = normalize(world_normal);
-    var result = vec3<f32>(0.0);
-    for (var i = start; i < end; i += 1u) {
-        let light = dynamic_lights[i];
-        if (light.shadow.w < 0.5) { continue; }
-        let delta = light.position_radius.xyz - world_position;
-        let distance_to_light = length(delta);
-        let radius = max(light.position_radius.w, 1.0);
-        if (distance_to_light <= 0.0001 || distance_to_light >= radius) { continue; }
-        let light_direction = delta / distance_to_light;
-        let ndotl = max(dot(normal, light_direction), 0.0);
-        if (ndotl <= 0.0) { continue; }
-        let emission_visibility = emitter_visibility(light, light_direction);
-        if (emission_visibility <= 0.0) { continue; }
-        if (light.shadow.y < 0.0) {
-            result += light.color_intensity.rgb * light.color_intensity.a
-                * local_light_attenuation(light, distance_to_light) * ndotl * local_light_surface_scale(light);
-            continue;
-        }
-        let falloff = max(1.0 - distance_to_light / radius, 0.0);
-        result += light.color_intensity.rgb * light.color_intensity.a
-            * (falloff * falloff) * ndotl * emission_visibility * 2.20;
-    }
-    return result;
-}
+// @djk-include lighting/dynamic.wgsl#local_light_surface_scale
 
 // header.w bit 19: static world additive stages with no lightmap receiver.
 // The map uploader stores authored BSP vertex RGB as one exact 24-bit integer
@@ -651,17 +281,7 @@ fn transient_vertex_dlight(world_position: vec3<f32>, world_normal: vec3<f32>) -
 // in the fragment shader would interpolate the packed integer incorrectly.
 // The sky compute updates vertex RGB only on bake changes. At fullbright/off,
 // updated RGB == authored RGB and the recovered gain is exactly neutral.
-fn baked_additive_vertex_gain(color: vec4<f32>, packed_rgb: f32) -> vec4<f32> {
-    let packed = u32(round(packed_rgb));
-    let authored = vec3<f32>(f32((packed >> 16u) & 255u),
-        f32((packed >> 8u) & 255u), f32(packed & 255u)) / 255.0;
-    // Baked sky gain can exceed 1.0 (up to 4x). Amplifying each additive
-    // layer overexposes multi-stage effects such as this waterfall to white.
-    // Additive overlays may lose sky light, but must never become brighter
-    // than their original authored stage color. Preserve authored RGB/alpha.
-    let gain = color.rgb / max(authored, vec3<f32>(1.0 / 255.0));
-    return vec4<f32>(clamp(gain, vec3<f32>(0.0), vec3<f32>(1.0)), color.a);
-}
+// @djk-include lighting/baked.wgsl#baked_additive_vertex_gain
 
 fn world_vertex(input: VertexIn, instance_index: u32, legacy_dlight_surface_id: u32) -> VertexOut {
     var output: VertexOut;
@@ -736,56 +356,7 @@ fn world_vertex(input: VertexIn, instance_index: u32, legacy_dlight_surface_id: 
 // Recover the current camera's right/up from the UNJITTERED world-view matrix.
 // This keeps full autosprites correctly oriented with camera pitch, roll and
 // reflection views, without a new camera uniform field.
-fn autosprite_input(original: VertexIn) -> VertexIn {
-    var input = original;
-    if (original.normal.z == -1337.0) {
-        let right = normalize(vec3<f32>(
-            camera.unjittered_view_proj[0].x,
-            camera.unjittered_view_proj[1].x,
-            camera.unjittered_view_proj[2].x));
-        let up = normalize(vec3<f32>(
-            camera.unjittered_view_proj[0].y,
-            camera.unjittered_view_proj[1].y,
-            camera.unjittered_view_proj[2].y));
-        input.position = original.position + right * original.normal.x + up * original.normal.y;
-        input.normal = -normalize(camera.camera_forward.xyz);
-    }
-    return input;
-}
-
-fn billboard_oct_decode(e: vec2<f32>) -> vec3<f32> {
-    var n = vec3<f32>(e, 1.0 - abs(e.x) - abs(e.y));
-    if (n.z < 0.0) {
-        n.x = (1.0 - abs(e.y)) * select(-1.0, 1.0, e.x >= 0.0);
-        n.y = (1.0 - abs(e.x)) * select(-1.0, 1.0, e.y >= 0.0);
-    }
-    return normalize(n);
-}
-
-fn autosprite2_input(original: VertexIn) -> VertexIn {
-    var input = original;
-    var major = original.normal;
-    var half_width = original.lightmap_uv.x;
-    var prepared = original.lightmap_uv.y == -1337.0;
-    // Lightmapped quads preserve their actual UVs: the long axis is oct-packed
-    // into normal.xy and signed half-width into normal.z + 8192.
-    if (!prepared && original.normal.z > 2048.0) {
-        major = billboard_oct_decode(original.normal.xy);
-        half_width = original.normal.z - 8192.0;
-        prepared = true;
-    }
-    if (prepared) {
-        let minor = cross(major, camera.camera_forward.xyz);
-        let length_sq = dot(minor, minor);
-        if (length_sq > 0.000001) {
-            input.position = original.position + minor * (half_width * inverseSqrt(length_sq));
-            input.normal = normalize(cross(major, minor));
-        } else {
-            input.normal = normalize(major);
-        }
-    }
-    return input;
-}
+// @djk-include geometry/world_vertex.wgsl#autosprite_input
 
 @vertex fn vs_autosprite(input: VertexIn, @builtin(instance_index) instance_index: u32) -> VertexOut {
     return world_vertex(autosprite_input(input), instance_index, 0xffffffffu);
@@ -813,12 +384,7 @@ fn autosprite2_input(original: VertexIn) -> VertexIn {
 
 // TaystJK RB_CalcMoveVertexes. This entry is selected only for authored
 // deformVertexes move stages; ordinary BSP vertex shaders do no extra math.
-fn moved_shader_input(original: VertexIn) -> VertexIn {
-    var input = original;
-    let scale = wave_value(material.wave_funcs.z, material.deform_move_wave, shader_stage_time());
-    input.position += material.deform_move_vector.xyz * scale;
-    return input;
-}
+// @djk-include geometry/world_vertex.wgsl#moved_shader_input
 @vertex fn vs_move(input: VertexIn, @builtin(instance_index) instance_index: u32) -> VertexOut {
     return world_vertex(moved_shader_input(input), instance_index, 0xffffffffu);
 }
@@ -848,11 +414,7 @@ fn moved_shader_input(original: VertexIn) -> VertexIn {
 // projection here so the BSP polygon remains the visibility mask, but force the
 // reversed-Z depth to 0 (the camera far plane). This prevents distanceCull from
 // clipping distant sky brushes while leaving ordinary world geometry unchanged.
-fn sky_vertex(input: VertexIn, instance_index: u32, legacy_dlight_surface_id: u32) -> VertexOut {
-    var output = world_vertex(input, instance_index, legacy_dlight_surface_id);
-    output.clip_position.z = 0.0;
-    return output;
-}
+// @djk-include geometry/sky.wgsl#sky_vertex
 
 @vertex fn vs_sky(input: VertexIn, @builtin(instance_index) instance_index: u32) -> VertexOut {
     return sky_vertex(input, instance_index, 0xffffffffu);
@@ -866,213 +428,11 @@ fn sky_vertex(input: VertexIn, instance_index: u32, legacy_dlight_surface_id: u3
     return sky_vertex(input, instance_index, legacy_dlight_surface_id);
 }
 
-fn geometric_frame(input: VertexOut) -> mat3x3<f32> {
-    let geometric = normalize(input.world_normal);
-    var helper = vec3<f32>(0.0, 0.0, 1.0);
-    if (abs(geometric.z) > 0.9) {
-        helper = vec3<f32>(0.0, 1.0, 0.0);
-    }
-    let tangent = normalize(cross(helper, geometric));
-    let bitangent = normalize(cross(geometric, tangent));
-    return mat3x3<f32>(tangent, bitangent, geometric);
-}
+// @djk-include materials/pbr_surface.wgsl#geometric_frame
 
-fn cotangent_frame(input: VertexOut) -> mat3x3<f32> {
-    let geometric = normalize(input.world_normal);
-    let dp1 = dpdx(input.world_position);
-    let dp2 = dpdy(input.world_position);
-    let duv1 = dpdx(input.uv);
-    let duv2 = dpdy(input.uv);
-    let determinant = duv1.x * duv2.y - duv1.y * duv2.x;
-    if (abs(determinant) < 1e-8) {
-        return geometric_frame(input);
-    }
-    let tangent = normalize((dp1 * duv2.y - dp2 * duv1.y) / determinant);
-    let bitangent = normalize((-dp1 * duv2.x + dp2 * duv1.x) / determinant);
-    return mat3x3<f32>(tangent, bitangent, geometric);
-}
+// @djk-include lighting/shadow_sampling.wgsl#sample_shadow_map_bevy_hardware
 
-fn companion_sample_height(uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>) -> vec4<f32> {
-    if (PBR_COMPANION_SAMPLER) {
-        if (POM_MIP_AWARE) {
-            return textureSampleGrad(height_texture, pbr_sampler, uv, uv_dx, uv_dy);
-        }
-        return textureSampleLevel(height_texture, pbr_sampler, uv, 0.0);
-    }
-    if (POM_MIP_AWARE) {
-        return textureSampleGrad(height_texture, base_sampler, uv, uv_dx, uv_dy);
-    }
-    return textureSampleLevel(height_texture, base_sampler, uv, 0.0);
-}
-
-fn companion_sample_normal(uv: vec2<f32>) -> vec4<f32> {
-    if (PBR_COMPANION_SAMPLER) {
-        return textureSample(normal_texture, pbr_sampler, uv);
-    }
-    return textureSample(normal_texture, base_sampler, uv);
-}
-
-fn parallax_uv(input: VertexOut, shared_frame: mat3x3<f32>) -> vec2<f32> {
-    if (!ENABLE_POM || (material_flags() & MATERIAL_FLAG_HEIGHT_MAP) == 0u) {
-        return input.uv;
-    }
-    var frame = shared_frame;
-    if (!PBR_SHARED_TANGENT_FRAME) {
-        frame = cotangent_frame(input);
-    }
-    let view_world = normalize(camera.camera_pos_time.xyz - input.world_position);
-    let view_ts = vec3<f32>(
-        dot(view_world, frame[0]),
-        dot(view_world, frame[1]),
-        dot(view_world, frame[2])
-    );
-    if (view_ts.z <= 0.05) {
-        return input.uv;
-    }
-
-    let renderer_height_scale = max(f32(pbr_settings.values.z) * 0.001, 0.001);
-    let height_scale = select(renderer_height_scale, material.params.y, material.params.y > 0.0);
-    let grazing = 1.0 - clamp(view_ts.z, 0.0, 1.0);
-    var layer_count = u32(round(mix(8.0, 24.0, grazing)));
-    let uv_dx = dpdx(input.uv);
-    let uv_dy = dpdy(input.uv);
-    if (POM_ADAPTIVE_STEPS) {
-        // Estimate how much the full parallax ray can move in screen pixels.
-        // Sub-pixel displacement is invisible, while larger displacement earns
-        // progressively more layers up to the original angle-driven budget.
-        let uv_per_pixel = max(max(length(uv_dx), length(uv_dy)), 1e-6);
-        let max_uv_shift = length((view_ts.xy / max(view_ts.z, 0.1)) * height_scale);
-        let displacement_pixels = max_uv_shift / uv_per_pixel;
-        if (displacement_pixels < 0.35) {
-            return input.uv;
-        }
-        let screen_layers = clamp(ceil(displacement_pixels * 2.0), 4.0, 24.0);
-        layer_count = max(4u, min(layer_count, u32(screen_layers)));
-    }
-    let safe_layer_count = max(layer_count, 1u);
-    let layer_depth = 1.0 / f32(safe_layer_count);
-    let uv_step = (view_ts.xy / max(view_ts.z, 0.1)) * height_scale / f32(safe_layer_count);
-
-    var uv = input.uv;
-    var previous_uv = uv;
-    var current_layer_depth = 0.0;
-    let first_height_sample = companion_sample_height(uv, uv_dx, uv_dy);
-    var sampled_depth = 1.0 - select(first_height_sample.r, first_height_sample.a, (material_flags() & MATERIAL_FLAG_HEIGHT_FROM_ALPHA) != 0u);
-    var previous_sampled_depth = sampled_depth;
-    var i = 0u;
-    loop {
-        if (i >= layer_count || current_layer_depth >= sampled_depth) {
-            break;
-        }
-        previous_uv = uv;
-        previous_sampled_depth = sampled_depth;
-        uv -= uv_step;
-        current_layer_depth += layer_depth;
-        let height_sample = companion_sample_height(uv, uv_dx, uv_dy);
-        sampled_depth = 1.0 - select(height_sample.r, height_sample.a, (material_flags() & MATERIAL_FLAG_HEIGHT_FROM_ALPHA) != 0u);
-        i += 1u;
-    }
-
-    // Linear refinement between the last two layer intersections removes most
-    // of the visible stepping without a second expensive search loop.
-    let after = sampled_depth - current_layer_depth;
-    let before = previous_sampled_depth - (current_layer_depth - layer_depth);
-    let denominator = after - before;
-    var weight = 0.5;
-    if (abs(denominator) >= 1e-5) {
-        weight = clamp(after / denominator, 0.0, 1.0);
-    }
-    return mix(uv, previous_uv, weight);
-}
-
-fn cotangent_normal(input: VertexOut, uv: vec2<f32>, shared_frame: mat3x3<f32>) -> vec3<f32> {
-    let geometric = normalize(input.world_normal);
-    if (!ENABLE_PBR || (material_flags() & MATERIAL_FLAG_NORMAL_MAP) == 0u) {
-        return geometric;
-    }
-    var map_normal = companion_sample_normal(uv).xyz * 2.0 - vec3<f32>(1.0);
-    map_normal = normalize(vec3<f32>(
-        map_normal.x * material.pbr_params0.x,
-        map_normal.y * material.pbr_params0.y,
-        map_normal.z
-    ));
-    var frame = shared_frame;
-    if (!PBR_SHARED_TANGENT_FRAME) {
-        frame = cotangent_frame(input);
-    }
-    return normalize(frame[0] * map_normal.x + frame[1] * map_normal.y + frame[2] * map_normal.z);
-}
-
-fn sample_shadow_map_bevy_hardware(light_local: vec2<f32>, depth: f32, cascade: i32) -> f32 {
-    return textureSampleCompareLevel(
-        shadow_texture,
-        shadow_sampler,
-        light_local,
-        cascade,
-        depth
-    );
-}
-
-// Faithful Bevy 0.19.1 Castano '13 directional-shadow filter from
-// bevy_pbr/src/render/shadow_sampling.wgsl.
-fn sample_shadow_map_bevy_castano(light_local: vec2<f32>, depth: f32, cascade: i32) -> f32 {
-    let shadow_map_size = vec2<f32>(textureDimensions(shadow_texture));
-    let inv_shadow_map_size = 1.0 / shadow_map_size;
-    let uv = light_local * shadow_map_size;
-    var base_uv = floor(uv + 0.5);
-    let ss = uv.x + 0.5 - base_uv.x;
-    let tt = uv.y + 0.5 - base_uv.y;
-    base_uv = (base_uv - 0.5) * inv_shadow_map_size;
-
-    let uw0 = 4.0 - 3.0 * ss;
-    let uw1 = 7.0;
-    let uw2 = 1.0 + 3.0 * ss;
-    let u0 = (3.0 - 2.0 * ss) / uw0 - 2.0;
-    let u1 = (3.0 + ss) / uw1;
-    let u2 = ss / uw2 + 2.0;
-
-    let vw0 = 4.0 - 3.0 * tt;
-    let vw1 = 7.0;
-    let vw2 = 1.0 + 3.0 * tt;
-    let v0 = (3.0 - 2.0 * tt) / vw0 - 2.0;
-    let v1 = (3.0 + tt) / vw1;
-    let v2 = tt / vw2 + 2.0;
-
-    var sum = 0.0;
-    sum += uw0 * vw0 * sample_shadow_map_bevy_hardware(base_uv + vec2<f32>(u0, v0) * inv_shadow_map_size, depth, cascade);
-    sum += uw1 * vw0 * sample_shadow_map_bevy_hardware(base_uv + vec2<f32>(u1, v0) * inv_shadow_map_size, depth, cascade);
-    sum += uw2 * vw0 * sample_shadow_map_bevy_hardware(base_uv + vec2<f32>(u2, v0) * inv_shadow_map_size, depth, cascade);
-    sum += uw0 * vw1 * sample_shadow_map_bevy_hardware(base_uv + vec2<f32>(u0, v1) * inv_shadow_map_size, depth, cascade);
-    sum += uw1 * vw1 * sample_shadow_map_bevy_hardware(base_uv + vec2<f32>(u1, v1) * inv_shadow_map_size, depth, cascade);
-    sum += uw2 * vw1 * sample_shadow_map_bevy_hardware(base_uv + vec2<f32>(u2, v1) * inv_shadow_map_size, depth, cascade);
-    sum += uw0 * vw2 * sample_shadow_map_bevy_hardware(base_uv + vec2<f32>(u0, v2) * inv_shadow_map_size, depth, cascade);
-    sum += uw1 * vw2 * sample_shadow_map_bevy_hardware(base_uv + vec2<f32>(u1, v2) * inv_shadow_map_size, depth, cascade);
-    sum += uw2 * vw2 * sample_shadow_map_bevy_hardware(base_uv + vec2<f32>(u2, v2) * inv_shadow_map_size, depth, cascade);
-    return sum * (1.0 / 144.0);
-}
-
-fn sample_cascade_shadow_legacy(world_position: vec3<f32>, normal: vec3<f32>, cascade: i32) -> f32 {
-    let clip = shadow_settings.view_proj[u32(cascade)] * vec4<f32>(world_position, 1.0);
-    if (clip.w <= 0.0) { return 1.0; }
-    let ndc = clip.xyz / clip.w;
-    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5);
-    if (uv.x <= 0.0 || uv.x >= 1.0 || uv.y <= 0.0 || uv.y >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
-        return 1.0;
-    }
-    let light_direction = normalize(shadow_settings.light_direction_enabled.xyz);
-    let receiver_normal = normalize(normal);
-    let slope = 1.0 - max(dot(receiver_normal, -light_direction), 0.0);
-    let bias = shadow_settings.params.y * (1.0 + slope * 4.0);
-    let texel = 1.0 / max(shadow_settings.params.x, 1.0);
-    var visibility = 0.0;
-    for (var y: i32 = -1; y <= 1; y += 1) {
-        for (var x: i32 = -1; x <= 1; x += 1) {
-            let offset = vec2<f32>(f32(x), f32(y)) * texel;
-            visibility += textureSampleCompare(shadow_texture, shadow_sampler, uv + offset, cascade, ndc.z - bias);
-        }
-    }
-    return visibility / 9.0;
-}
+// @djk-include lighting/shadow_sampling.wgsl#sample_cascade_shadow_legacy
 
 fn sample_cascade_shadow_bevy(world_position: vec3<f32>, normal: vec3<f32>, cascade: i32) -> f32 {
     if shadow_settings.params.w > 1.5 {
@@ -1164,21 +524,7 @@ fn cascaded_shadow_visibility(input: VertexOut, normal: vec3<f32>) -> f32 {
     return visibility * shader_sun_sky_admission(input, cascade);
 }
 
-fn cluster_for_fragment(input: VertexOut) -> ClusterRecord {
-    let width = max(lighting_settings.values.z, 1u);
-    let height = max(lighting_settings.values.w, 1u);
-    let tile_x = min(u32(input.clip_position.x / f32(width) * f32(CLUSTER_X)), CLUSTER_X - 1u);
-    let tile_y = min(u32(input.clip_position.y / f32(height) * f32(CLUSTER_Y)), CLUSTER_Y - 1u);
-    let depth = max(distance(camera.camera_pos_time.xyz, input.world_position), CLUSTER_NEAR);
-    let z_fraction = clamp(
-        log(depth / CLUSTER_NEAR) / log(CLUSTER_FAR / CLUSTER_NEAR),
-        0.0,
-        0.999999
-    );
-    let slice = min(u32(z_fraction * f32(CLUSTER_Z)), CLUSTER_Z - 1u);
-    let cluster_index = slice * CLUSTER_X * CLUSTER_Y + tile_y * CLUSTER_X + tile_x;
-    return light_clusters[cluster_index];
-}
+// @djk-include lighting/dynamic.wgsl#cluster_for_fragment
 
 fn sample_local_shadow_visibility(light: PointLight, world_position: vec3<f32>, receiver_normal: vec3<f32>) -> f32 {
     if (!ENABLE_LOCAL_SHADOWS || lighting_settings.local_shadows.x == 0u || light.shadow.x < 0.5) {
@@ -1213,152 +559,17 @@ fn sample_local_shadow_visibility(light: PointLight, world_position: vec3<f32>, 
     visibility += textureSampleCompareLevel(local_shadow_texture, local_shadow_sampler, direction - tangent * spread - bitangent * spread, shadow_index, depth_ref);
     return visibility * 0.25;
 }
-fn local_light_shadow_visibility(light: PointLight, world_position: vec3<f32>, receiver_normal: vec3<f32>) -> f32 {
-    let stationary=sample_local_shadow_visibility(light,world_position,receiver_normal);
-    if (lighting_settings.baked_sun_debug_mode.w & 1u) == 0u { return stationary; }
-    return min(stationary,baked_local_moving_visibility(light,world_position,receiver_normal));
-}
+// @djk-include lighting/shadow_receivers.wgsl#local_light_shadow_visibility
 // Cheap conservative test reused by the receiver early-out. It cannot
 // reject a sample unless the existing face/octant metadata already says
 // that no moving caster can affect that lamp-to-receiver direction.
-fn baked_local_moving_maybe(light: PointLight, position: vec3<f32>) -> bool {
-    if !ENABLE_LOCAL_SHADOWS || (lighting_settings.baked_sun_debug_mode.w & 1u) == 0u || light.shadow.x < 0.5 { return false; }
-    if light.shape.x < 0.0 {
-        let d=position-light.position_radius.xyz; let a=abs(d);
-        var face=select(1u,0u,d.x>=0.0);
-        if a.y>a.x && a.y>=a.z { face=select(3u,2u,d.y>=0.0); }
-        if a.z>a.x && a.z>a.y { face=select(5u,4u,d.z>=0.0); }
-        let packed = u32(-light.shape.x - 1.0);
-        if (packed & (1u << face)) == 0u { return false; }
-        // AABB-conservative moving-caster octants, generated only by A/B
-        // variant B. A ray cannot be occluded by geometry in another octant.
-        // Mask zero is the legacy unfiltered path, so old saves/variants match.
-        let octants = (packed >> 6u) & 255u;
-        if octants != 0u {
-            let octant = select(0u, 1u, d.x >= 0.0)
-                | select(0u, 2u, d.y >= 0.0)
-                | select(0u, 4u, d.z >= 0.0);
-            if (octants & (1u << octant)) == 0u { return false; }
-        }
-    }
-    return true;
-}
-fn baked_local_moving_visibility(light: PointLight, position: vec3<f32>, normal: vec3<f32>) -> f32 {
-    if !baked_local_moving_maybe(light,position) { return 1.0; }
-    var moving=light;
-    let cubes=textureNumLayers(local_shadow_texture);
-    if cubes < 16u { return 1.0; }
-    moving.shadow.x += 8.0;
-    return sample_local_shadow_visibility(moving,position,normal);
-}
+// @djk-include lighting/baked.wgsl#baked_local_moving_maybe
 
 
-struct RasterGlassTriangle {
-    a: vec4<f32>, b: vec4<f32>, c: vec4<f32>,
-    color_a: vec4<f32>, color_b: vec4<f32>, color_c: vec4<f32>,
-};
-struct RasterGlassSlot {
-    header: vec4<u32>,
-    triangles: array<RasterGlassTriangle, 64>,
-};
+// @djk-include lighting/shadow_receivers.wgsl#RasterGlassTriangle
 @group(2) @binding(17) var<storage, read> raster_glass_slots: array<RasterGlassSlot>;
 
-fn raster_glass_throughput(light: PointLight, receiver: vec3<f32>) -> vec3<f32> {
-    if ((lighting_settings.feature_flags.z & 0x200u) == 0u
-        || lighting_settings.local_shadows.x == 0u || light.shadow.x < 0.5) {
-        return vec3<f32>(1.0);
-    }
-    let slot_index = u32(light.shadow.x - 1.0);
-    if (slot_index >= arrayLength(&raster_glass_slots)) { return vec3<f32>(1.0); }
-    let count = min(raster_glass_slots[slot_index].header.x, 64u);
-    if (count == 0u) { return vec3<f32>(1.0); }
-    let ray = receiver - light.position_radius.xyz;
-    let distance = length(ray);
-    if (distance < 0.5 || distance > light.position_radius.w) { return vec3<f32>(1.0); }
-    let direction = ray / distance;
-    var throughput = vec3<f32>(1.0);
-    for (var i = 0u; i < count; i += 1u) {
-        let triangle = raster_glass_slots[slot_index].triangles[i];
-        let e1 = triangle.b.xyz - triangle.a.xyz;
-        let e2 = triangle.c.xyz - triangle.a.xyz;
-        let p = cross(direction, e2);
-        let determinant = dot(e1, p);
-        if (abs(determinant) <= 0.0000001) { continue; }
-        let inv = 1.0 / determinant;
-        let t = light.position_radius.xyz - triangle.a.xyz;
-        let u = dot(t, p) * inv;
-        if (u < 0.00001 || u > 0.99999) { continue; }
-        let q = cross(t, e1);
-        let v = dot(direction, q) * inv;
-        if (v < 0.00001 || u + v > 0.99999) { continue; }
-        let hit = dot(e2, q) * inv;
-        // This is the essential depth test: a pane behind the receiver
-        // never casts colored light onto a surface in front of it.
-        if (hit < 0.25 || hit > distance - 0.25) { continue; }
-        let color = triangle.color_a.rgb * (1.0 - u - v)
-                  + triangle.color_b.rgb * u + triangle.color_c.rgb * v;
-        throughput *= clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
-        if (all(throughput < vec3<f32>(0.001))) { return vec3<f32>(0.0); }
-    }
-    return throughput;
-}
-
-// Directional thin-glass transmission. Uses the same per-triangle linear RGB
-// throughput as local lights, but the segment extends toward shaderSun rather
-// than a finite point emitter. Opaque cascade visibility is always applied first.
-fn raster_sun_glass_throughput(receiver: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
-    if ((lighting_settings.feature_flags.z & 0x200u) == 0u) { return vec3<f32>(1.0); }
-    // Empty and overflow-disabled tables take one read instead of probing eight slots.
-    if (arrayLength(&raster_glass_slots) <= 8u || raster_glass_slots[8u].header.x == 0u) {
-        return vec3<f32>(1.0);
-    }
-    let toward_sun = -shadow_settings.light_direction_enabled.xyz;
-    let len_sq = dot(toward_sun, toward_sun);
-    if (len_sq < 1.0e-8) { return vec3<f32>(1.0); }
-    let direction = toward_sun * inverseSqrt(len_sq);
-    let safe_normal = normal * inverseSqrt(max(dot(normal, normal), 1.0e-12));
-    let oriented = select(-safe_normal, safe_normal, dot(safe_normal, direction) >= 0.0);
-    let origin = receiver + oriented * 0.5;
-    var transmission = vec3<f32>(1.0);
-    // Sun casters live in reserved slots after the local-light cubemaps.
-    for (var slot = 8u; slot < 16u; slot += 1u) {
-        if (slot >= arrayLength(&raster_glass_slots)) { break; }
-        let count = min(raster_glass_slots[slot].header.x, 64u);
-        if (count == 0u) { continue; }
-        // Conservative ray-vs-slot sphere check, avoiding up to 64 triangle
-        // tests for almost every sunlit fragment outside this glass patch.
-        let bounds = raster_glass_slots[slot].triangles[0];
-        let center = vec3<f32>(bounds.a.w, bounds.b.w, bounds.c.w);
-        let offset = center - origin;
-        let projected = dot(offset, direction);
-        let radius = bounds.color_a.w;
-        if (projected < -radius || dot(offset, offset) - projected * projected > radius * radius) { continue; }
-        for (var i = 0u; i < count; i += 1u) {
-            let tri = raster_glass_slots[slot].triangles[i];
-            let e1 = tri.b.xyz - tri.a.xyz;
-            let e2 = tri.c.xyz - tri.a.xyz;
-            let p = cross(direction, e2);
-            let determinant = dot(e1, p);
-            if (abs(determinant) < 1e-7) { continue; }
-            let inv = 1.0 / determinant;
-            let t = origin - tri.a.xyz;
-            let u = dot(t, p) * inv;
-            if (u < -1e-5 || u > 1.00001) { continue; }
-            let q = cross(t, e1);
-            let v = dot(direction, q) * inv;
-            if (v < -1e-5 || u + v > 1.00001) { continue; }
-            // Only panes sunward of this receiver filter it. A pane behind the
-            // receiving surface must not stain the ground in front of it.
-            let hit = dot(e2, q) * inv;
-            if (hit < 0.25) { continue; }
-            let rgb = tri.color_a.rgb * (1.0 - u - v)
-                    + tri.color_b.rgb * u + tri.color_c.rgb * v;
-            transmission *= clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
-            if (all(transmission < vec3<f32>(0.001))) { return vec3<f32>(0.0); }
-        }
-    }
-    return transmission;
-}
+// @djk-include lighting/shadow_receivers.wgsl#raster_glass_throughput
 
 fn sun_shadow_transmission(input: VertexOut, normal: vec3<f32>) -> vec3<f32> {
     if (!ENABLE_CASCADED_SHADOWS) { return vec3<f32>(1.0); }
@@ -1376,473 +587,20 @@ fn sun_shadow_transmission(input: VertexOut, normal: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(opaque_visibility) * transmission;
 }
 
-fn local_light_shadow_rgb(light: PointLight, world_position: vec3<f32>, receiver_normal: vec3<f32>) -> vec3<f32> {
-    let opaque_visibility = local_light_shadow_visibility(light, world_position, receiver_normal);
-    if (opaque_visibility <= 0.0) { return vec3<f32>(0.0); }
-    let transmission = raster_glass_throughput(light, world_position);
-    if ((lighting_settings.feature_flags.z & 0x400u) != 0u) {
-        return select(vec3<f32>(1.0), vec3<f32>(1.0, 0.05, 0.8),
-            any(transmission < vec3<f32>(0.995))) * opaque_visibility;
-    }
-    if ((lighting_settings.feature_flags.z & 0x800u) != 0u) {
-        return (vec3<f32>(1.0) - transmission) * opaque_visibility;
-    }
-    return vec3<f32>(opaque_visibility) * transmission;
-}
+// @djk-include lighting/shadow_receivers.wgsl#local_light_shadow_rgb
 
-fn emitter_visibility(light: PointLight, direction_to_light: vec3<f32>) -> f32 {
-    // Runtime spot/projected light. direction_to_light points receiver->source,
-    // so -direction_to_light is the emitted ray direction source->receiver.
-    if (light.shadow.w >= 0.5 && light.emitter.w > 2.5) {
-        let cone_cos = dot(normalize(light.emitter.xyz), -direction_to_light);
-        let inner = clamp(light.shape.x, -1.0, 1.0);
-        let outer = clamp(light.shape.y, -1.0, inner);
-        if (inner - outer <= 1.0e-5) {
-            return select(0.0, 1.0, cone_cos >= inner);
-        }
-        return smoothstep(outer, inner, cone_cos);
-    }
-    if (light.emitter.w < 0.5) {
-        return 1.0;
-    }
-    let facing = dot(normalize(light.emitter.xyz), -direction_to_light);
-    if (light.emitter.w > 1.5) {
-        return abs(facing);
-    }
-    return max(facing, 0.0);
-}
+// @djk-include lighting/light_interface.wgsl#emitter_visibility
 
-fn direct_light_source_enabled(light: PointLight) -> bool {
-    if light.shape.w < -0.5 {return false;}
-    if light.shape.w > 0.5 { return true; }
-    let is_area_light = light.emitter.w >= 0.5 && light.emitter.w < 2.5;
-    if (is_area_light) {
-        return ENABLE_AREA_LIGHTS;
-    }
-    if (ENABLE_POINT_LIGHTS) {
-        // Source-map lights use Forward+ even when runtime dlights use Legacy/Vertex.
-        // Keep transient lights exclusively on those cheaper paths to avoid doubling.
-        if (ENABLE_MAP_LIGHT_SIMULATION
-            && (ENABLE_LEGACY_DLIGHTS || ENABLE_VERTEX_DLIGHTS)
-            && light.shadow.w >= 0.5) {
-            return false;
-        }
-        return true;
-    }
-    if (ENABLE_CLUSTERED_LITE_DLIGHTS) {
-        return light.shadow.w >= 0.5;
-    }
-    return false;
-}
+// @djk-include lighting/dynamic.wgsl#direct_light_source_enabled
 
 struct LegacyDynamicLighting { diffuse_factor: vec3<f32>, wet_specular: vec3<f32>, };
 
 
-fn dynamic_light_debug_enabled() -> bool {
-    // feature_flags.z low byte is the normal point-light/cluster mode. Bit 8 is
-    // a session-only receiver diagnostic flag so the uniform ABI stays stable.
-    // Callers test ENABLE_DYNAMIC_LIGHT_DEBUG first so the branch folds away.
-    return (lighting_settings.feature_flags.z & 0x100u) != 0u;
-}
+// @djk-include lighting/dynamic.wgsl#dynamic_light_debug_enabled
 
-fn runtime_dynamic_light_debug(input: VertexOut) -> vec3<f32> {
-    if (camera.render_flags.x != 0u || lighting_settings.values.y == 0u) {
-        return vec3<f32>(0.0);
-    }
+// @djk-include lighting/brdf.wgsl#distribution_ggx
 
-    // Runtime/transient Vertex lighting is already accumulated in the vertex
-    // output. Legacy runtime lights are drawn by their late additive pass. In
-    // both modes we can still inspect shader-promoted area emitters through the
-    // clustered list, because those are static geometry sources rather than
-    // RE_AddLightToScene-style transient lights.
-    var result = vec3<f32>(0.0);
-    if (ENABLE_VERTEX_DLIGHTS) {
-        result += input.vertex_dlight;
-    }
-
-    let cluster_sources = ENABLE_AREA_LIGHTS
-        || (!ENABLE_VERTEX_DLIGHTS && !ENABLE_LEGACY_DLIGHTS
-            && (ENABLE_POINT_LIGHTS || ENABLE_CLUSTERED_LITE_DLIGHTS));
-    if (!cluster_sources) {
-        return result;
-    }
-
-    let cluster = cluster_for_fragment(input);
-    let normal = normalize(input.world_normal);
-    for (var i = 0u; i < min(cluster.count, 32u); i += 1u) {
-        let light = dynamic_lights[cluster.indices[i]];
-        let is_area = light.emitter.w >= 0.5 && light.emitter.w < 2.5;
-        // Debug means "show the active direct-local light result", not only
-        // transient FX. In Vertex/Legacy modes runtime dlights are already
-        // supplied by their mode-specific path, so the clustered side contributes
-        // only active area emitters (authored q3map or shader-promoted). In
-        // Clustered/Forward+/RT the GPU list already contains exactly the source
-        // classes enabled by the current settings.
-        let debug_source = select(true, is_area, ENABLE_VERTEX_DLIGHTS || ENABLE_LEGACY_DLIGHTS);
-        if (!debug_source || !direct_light_source_enabled(light)) {
-            continue;
-        }
-        let delta = light.position_radius.xyz - input.world_position;
-        let distance_to_light = length(delta);
-        let radius = max(light.position_radius.w, 1.0);
-        if (distance_to_light <= 0.0001 || distance_to_light >= radius) {
-            continue;
-        }
-        let light_direction = delta / distance_to_light;
-        let ndotl = max(dot(normal, light_direction), 0.0);
-        if (ndotl <= 0.0) {
-            continue;
-        }
-        let emission = emitter_visibility(light, light_direction);
-        if (emission <= 0.0) {
-            continue;
-        }
-        let shadow = local_light_shadow_rgb(light, input.world_position, normal);
-        let attenuation = local_light_attenuation(light, distance_to_light);
-        result += light.color_intensity.rgb
-            * light.color_intensity.a
-            * attenuation
-            * emission
-            * shadow
-            * ndotl
-            * local_light_surface_scale(light);
-    }
-    return result;
-}
-fn legacy_dynamic_light(input: VertexOut) -> LegacyDynamicLighting {
-    var result: LegacyDynamicLighting;
-    result.diffuse_factor = vec3<f32>(0.0);
-    result.wet_specular = vec3<f32>(0.0);
-    if (!ENABLE_LEGACY_DLIGHTS || camera.render_flags.x != 0u || lighting_settings.values.y == 0u) {
-        return result;
-    }
-
-    let transient_start = min(lighting_settings.local_shadows.w, lighting_settings.values.y);
-    let transient_count = min(lighting_settings.values.y - transient_start, 32u);
-    if (transient_count == 0u) { return result; }
-
-    // OpenJK prunes runtime dlights at BSP-surface granularity before the
-    // expensive projected-light work. Surface identity arrives as a normal flat
-    // vertex attribute so this remains portable on backends without WGSL
-    // primitive_index support. Unknown/procedural geometry keeps the conservative
-    // all-lights fallback.
-    // The authored-surface mask was fetched in the vertex stage and arrives
-    // flat, so unlit surfaces avoid a storage-buffer read in every fragment.
-    let dlight_bits = input.legacy_dlight_bits;
-    if (dlight_bits == 0u) { return result; }
-
-    // Preserve the existing Legacy/JKA projected-light response exactly. The
-    // surface mask only removes lights that OpenJK-style coarse culling proved
-    // cannot touch this surface; it does not change the per-triangle light math.
-    let dp_x = dpdx(input.world_position);
-    let dp_y = dpdy(input.world_position);
-    let plane_cross = cross(dp_x, dp_y);
-    let plane_len_sq = dot(plane_cross, plane_cross);
-    if (plane_len_sq < 1.0e-10) { return result; }
-    var plane_normal = plane_cross * inverseSqrt(plane_len_sq);
-    if (dot(plane_normal, input.world_normal) < 0.0) {
-        plane_normal = -plane_normal;
-    }
-
-    for (var bit = 0u; bit < transient_count; bit += 1u) {
-        if ((dlight_bits & (1u << bit)) == 0u) { continue; }
-        let light = dynamic_lights[transient_start + bit];
-        if (light.shadow.w < 0.5) { continue; }
-
-        let radius = max(light.position_radius.w, 1.0);
-        let radius_sq = radius * radius;
-        let delta = light.position_radius.xyz - input.world_position;
-        if (light.shadow.y < 0.0) {
-            let distance = length(delta);
-            if (distance > 1.0e-5) {
-                let ndotl = max(dot(normalize(input.world_normal), delta / distance), 0.0);
-                result.diffuse_factor += light.color_intensity.rgb * light.color_intensity.a
-                    * local_light_attenuation(light, distance) * ndotl * local_light_surface_scale(light);
-            }
-            continue;
-        }
-        let plane_distance = dot(plane_normal, delta);
-        if (plane_distance <= 0.0 || plane_distance >= radius) { continue; }
-
-        let projected_radius_sq = max(radius_sq - plane_distance * plane_distance, 1.0e-4);
-        let planar_distance_sq = max(dot(delta, delta) - plane_distance * plane_distance, 0.0);
-        let radial_sq = planar_distance_sq / projected_radius_sq;
-        if (radial_sq >= 1.0) { continue; }
-        let x = 1.0 - radial_sq;
-        let blob = x * x * (3.0 - 2.0 * x);
-        let plane_modulate = max(1.0 - (plane_distance * plane_distance) / radius_sq, 0.0);
-        let distance_to_light = length(delta);
-        if (distance_to_light <= 1.0e-5) { continue; }
-        let emission_visibility = emitter_visibility(light, delta / distance_to_light);
-        if (emission_visibility <= 0.0) { continue; }
-        result.diffuse_factor += light.color_intensity.rgb
-            * light.color_intensity.a
-            * plane_modulate
-            * blob
-            * emission_visibility
-            * 0.225;
-    }
-    return result;
-}
-
-// OpenJK ProjectDlightTexture2 projects a small radial dlight image onto the
-// receiving triangle after the normal material stages. DinurdoJK keeps the
-// same operation in a dedicated depth-equal pass, but evaluates the projection
-// directly instead of re-running the entire material shader twice.
-//
-// This is the exact procedural fallback generated by OpenJK's
-// R_CreateDlightImage when gfx/2d/dlight is unavailable: a 16x16 centered
-// inverse-square blob, sampled with the same clamp + linear-filter semantics.
-fn openjk_dlight_fallback_texel(coord: vec2<i32>) -> f32 {
-    let x = f32(clamp(coord.x, 0, 15));
-    let y = f32(clamp(coord.y, 0, 15));
-    let dx = 7.5 - x;
-    let dy = 7.5 - y;
-    let distance_sq = max(dx * dx + dy * dy, 1.0e-6);
-    var value = 4000.0 / distance_sq;
-    if (value > 255.0) {
-        value = 255.0;
-    } else if (value < 75.0) {
-        value = 0.0;
-    }
-    return value * (1.0 / 255.0);
-}
-
-fn sample_openjk_dlight_fallback(uv: vec2<f32>) -> f32 {
-    let clamped_uv = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
-    // OpenGL/WebGPU normalized linear sampling addresses texel centers at
-    // (n + 0.5) / size. Reconstruct that filtering explicitly so this helper
-    // does not require another sampled-texture binding in the hot world layout.
-    let texel = clamped_uv * 16.0 - vec2<f32>(0.5);
-    let base = vec2<i32>(i32(floor(texel.x)), i32(floor(texel.y)));
-    let frac_part = fract(texel);
-    let a = openjk_dlight_fallback_texel(base);
-    let b = openjk_dlight_fallback_texel(base + vec2<i32>(1, 0));
-    let c = openjk_dlight_fallback_texel(base + vec2<i32>(0, 1));
-    let d = openjk_dlight_fallback_texel(base + vec2<i32>(1, 1));
-    return mix(mix(a, b, frac_part.x), mix(c, d, frac_part.x), frac_part.y);
-}
-
-fn openjk_projected_dlight_contribution(input: VertexOut) -> vec3<f32> {
-    if (!ENABLE_LEGACY_DLIGHTS || camera.render_flags.x != 0u || lighting_settings.values.y == 0u) {
-        return vec3<f32>(0.0);
-    }
-
-    let transient_start = min(lighting_settings.local_shadows.w, lighting_settings.values.y);
-    let transient_count = min(lighting_settings.values.y - transient_start, 32u);
-    let dlight_bits = input.legacy_dlight_bits;
-    if (transient_count == 0u || dlight_bits == 0u) {
-        return vec3<f32>(0.0);
-    }
-
-    // ProjectDlightTexture2 derives a plane per triangle, rejects back-facing
-    // triangles, and projects the radial dlight image into that plane. Fragment
-    // derivatives recover the same constant triangle plane without rebuilding
-    // the authored material shader.
-    let dp_x = dpdx(input.world_position);
-    let dp_y = dpdy(input.world_position);
-    let plane_cross = cross(dp_x, dp_y);
-    let plane_len_sq = dot(plane_cross, plane_cross);
-    if (plane_len_sq < 1.0e-10) {
-        return vec3<f32>(0.0);
-    }
-    var plane_normal = plane_cross * inverseSqrt(plane_len_sq);
-    if (dot(plane_normal, input.world_normal) < 0.0) {
-        plane_normal = -plane_normal;
-    }
-
-    // ProjectDlightTexture2 modulates its projected blob by the usable diffuse
-    // stage when one is present. DinurdoJK's isolated pass is already issued
-    // from the opaque receiver batch, so binding 0 is that stage's image and
-    // input.uv carries the stage's generated/authored coordinates.
-    let diffuse = base_texel_linear(textureSample(base_texture, base_sampler, input.uv)).rgb;
-    var contribution = vec3<f32>(0.0);
-
-    for (var bit = 0u; bit < transient_count; bit += 1u) {
-        if ((dlight_bits & (1u << bit)) == 0u) {
-            continue;
-        }
-        let light = dynamic_lights[transient_start + bit];
-        if (light.shadow.w < 0.5) {
-            continue;
-        }
-
-        let radius = max(light.position_radius.w, 1.0);
-        let radius_sq = radius * radius;
-        let to_light = light.position_radius.xyz - input.world_position;
-        if (light.shadow.y < 0.0) {
-            let distance = length(to_light);
-            if (distance > 1.0e-5) {
-                let ndotl = max(dot(normalize(input.world_normal), to_light / distance), 0.0);
-                contribution += diffuse * light.color_intensity.rgb * light.color_intensity.a
-                    * local_light_attenuation(light, distance) * ndotl * local_light_surface_scale(light);
-            }
-            continue;
-        }
-        let plane_distance = dot(plane_normal, to_light);
-        // OpenJK rejects backfaces and triangles whose plane is outside radius.
-        if (plane_distance <= 0.0 || plane_distance >= radius) {
-            continue;
-        }
-
-        let projected_radius_sq = radius_sq - plane_distance * plane_distance;
-        if (projected_radius_sq <= 1.0e-6) {
-            continue;
-        }
-        let planar = to_light - plane_normal * plane_distance;
-        let planar_distance = length(planar);
-        let projected_radius = sqrt(projected_radius_sq);
-        if (planar_distance >= projected_radius) {
-            continue;
-        }
-
-        // ProjectDlightTexture2 uses fac = 0.5 / projected_radius and centers
-        // the dlight texture at (0.5, 0.5). The fallback image is radial, so its
-        // orientation in the triangle plane is immaterial; only radius matters.
-        let projected_texel_radius = 0.5 * planar_distance / projected_radius;
-        let dlight_image = sample_openjk_dlight_fallback(
-            vec2<f32>(0.5 + projected_texel_radius, 0.5)
-        );
-        if (dlight_image <= 0.0) {
-            continue;
-        }
-
-        let plane_modulate = 1.0 - (plane_distance * plane_distance) / radius_sq;
-        let distance_to_light = length(to_light);
-        if (distance_to_light <= 1.0e-5) { continue; }
-        let emission_visibility = emitter_visibility(light, to_light / distance_to_light);
-        if (emission_visibility <= 0.0) { continue; }
-        // Preserve DinurdoJK's existing Legacy source-strength calibration while
-        // replacing only the expensive full-material subtraction. The spatial
-        // projection and triangle-plane attenuation above are OpenJK's.
-        contribution += diffuse
-            * light.color_intensity.rgb
-            * light.color_intensity.a
-            * plane_modulate
-            * dlight_image
-            * emission_visibility
-            * 0.225;
-    }
-    return contribution;
-}
-
-fn clustered_dynamic_light_legacy(input: VertexOut, weather: WeatherSurfaceResponse) -> LegacyDynamicLighting {
-    var result: LegacyDynamicLighting;
-    result.diffuse_factor = vec3<f32>(0.0);
-    result.wet_specular = vec3<f32>(0.0);
-    if (!(ENABLE_POINT_LIGHTS || ENABLE_CLUSTERED_LITE_DLIGHTS || ENABLE_AREA_LIGHTS) || camera.render_flags.x != 0u || lighting_settings.values.y == 0u) {
-        return result;
-    }
-    if baked_local_receiver(input) && (lighting_settings.baked_sun_debug_mode.w & 2u) != 0u && !(ENABLE_WEATHER_SURFACE && (weather.wetness > 0.001 || weather.puddle > 0.001)) { return result; }
-    let cluster = cluster_for_fragment(input);
-    let normal = normalize(input.world_normal);
-    let specular_normal = weather_reflection_normal(normal, weather);
-    let view_direction = normalize(camera.camera_pos_time.xyz - input.world_position);
-    for (var i = 0u; i < min(cluster.count, 32u); i += 1u) {
-        let light = dynamic_lights[cluster.indices[i]];
-        let already_baked=local_light_already_baked(light,input);
-        if already_baked && !(ENABLE_WEATHER_SURFACE && (weather.wetness > 0.001 || weather.puddle > 0.001)) { continue; }
-        if (!direct_light_source_enabled(light)) {
-            continue;
-        }
-        let delta = light.position_radius.xyz - input.world_position;
-        let distance_to_light = length(delta);
-        let radius = max(light.position_radius.w, 1.0);
-        if (distance_to_light >= radius || distance_to_light <= 0.0001) {
-            continue;
-        }
-        let light_direction = delta / distance_to_light;
-        let ndotl = max(dot(normal, light_direction), 0.0);
-        let emission_visibility = emitter_visibility(light, light_direction);
-        let shadow_visibility = local_light_shadow_rgb(light, input.world_position, normal);
-        var energy = vec3<f32>(0.0);
-        if (ENABLE_MAP_LIGHT_SIMULATION && light.shadow.y > 0.5) {
-            let surface_angle = q3map_surface_angle(light, ndotl);
-            let light_scalar = q3map_light_scalar(light, distance_to_light, surface_angle);
-            if (!q3map_fast_contribution_visible(light_scalar)) {
-                continue;
-            }
-            energy = light.color_intensity.rgb
-                * light_scalar
-                * emission_visibility
-                * shadow_visibility;
-            result.diffuse_factor += energy;
-        } else {
-            let attenuation = local_light_attenuation(light, distance_to_light);
-            energy = light.color_intensity.rgb
-                * light.color_intensity.a
-                * attenuation
-                * emission_visibility
-                * shadow_visibility;
-            result.diffuse_factor += select(energy * ndotl * local_light_surface_scale(light),vec3(0.0),already_baked);
-        }
-        if (ENABLE_WEATHER_SURFACE && (weather.wetness > 0.001 || weather.puddle > 0.001) && ndotl > 0.0) {
-            result.wet_specular += energy
-                * weather_light_specular(specular_normal, view_direction, light_direction, weather);
-        }
-    }
-    return result;
-}
-
-fn distribution_ggx(n: vec3<f32>, h: vec3<f32>, roughness: f32) -> f32 {
-    let a = roughness * roughness;
-    let a2 = a * a;
-    let ndoth = max(dot(n, h), 0.0);
-    let ndoth2 = ndoth * ndoth;
-    let denominator = ndoth2 * (a2 - 1.0) + 1.0;
-    return a2 / max(3.14159265359 * denominator * denominator, 1e-5);
-}
-
-fn geometry_schlick_ggx(ndotv: f32, roughness: f32) -> f32 {
-    let r = roughness + 1.0;
-    let k = (r * r) / 8.0;
-    return ndotv / max(ndotv * (1.0 - k) + k, 1e-5);
-}
-
-fn geometry_smith(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, roughness: f32) -> f32 {
-    return geometry_schlick_ggx(max(dot(n, v), 0.0), roughness)
-        * geometry_schlick_ggx(max(dot(n, l), 0.0), roughness);
-}
-
-fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
-    // x^5 as a multiply chain: x is clamped to [0, 1], so this is exact and
-    // avoids the log2/exp2 pair a general pow() lowers to.
-    let x = clamp(1.0 - cos_theta, 0.0, 1.0);
-    let x2 = x * x;
-    return f0 + (vec3<f32>(1.0) - f0) * (x2 * x2 * x);
-}
-
-// Smith-GGX visibility term, G / (4 N.L N.V). The N.L and N.V numerators of the
-// two Schlick-GGX factors cancel against the denominator, leaving no divide by
-// N.L * N.V and no grazing-angle blow-up to clamp.
-fn smith_ggx_visibility(ndotv: f32, ndotl: f32, roughness: f32) -> f32 {
-    let r = roughness + 1.0;
-    let k = (r * r) / 8.0;
-    return 0.25 / ((ndotv * (1.0 - k) + k) * (ndotl * (1.0 - k) + k));
-}
-
-fn companion_sample_roughness(uv: vec2<f32>) -> vec4<f32> {
-    if (PBR_COMPANION_SAMPLER) { return textureSample(roughness_texture, pbr_sampler, uv); }
-    return textureSample(roughness_texture, base_sampler, uv);
-}
-
-fn companion_sample_metallic(uv: vec2<f32>) -> vec4<f32> {
-    if (PBR_COMPANION_SAMPLER) { return textureSample(metallic_texture, pbr_sampler, uv); }
-    return textureSample(metallic_texture, base_sampler, uv);
-}
-
-fn companion_sample_specular(uv: vec2<f32>) -> vec4<f32> {
-    if (PBR_COMPANION_SAMPLER) { return textureSample(specular_texture, pbr_sampler, uv); }
-    return textureSample(specular_texture, base_sampler, uv);
-}
-
-struct PbrMaterialSample {
-    roughness: f32,
-    metallic: f32,
-    ao: f32,
-    dielectric_f0: vec3<f32>,
-    specular_scale: f32,
-};
+// @djk-include materials/pbr_surface.wgsl#companion_sample_roughness
 
 fn sample_pbr_material(uv: vec2<f32>) -> PbrMaterialSample {
     var result: PbrMaterialSample;
@@ -1891,91 +649,9 @@ fn sample_pbr_material(uv: vec2<f32>) -> PbrMaterialSample {
     return result;
 }
 
-struct PbrSurface {
-    geometric_n: vec3<f32>,
-    n: vec3<f32>,
-    specular_n: vec3<f32>,
-    v: vec3<f32>,
-    roughness: f32,
-    metallic: f32,
-    ao: f32,
-    f0: vec3<f32>,
-    baked_f0: vec3<f32>,
-};
+// @djk-include materials/pbr_surface.wgsl#PbrSurface
 
-fn default_pbr_surface(input: VertexOut, albedo: vec3<f32>, weather: WeatherSurfaceResponse) -> PbrSurface {
-    var result: PbrSurface;
-    let geometric = normalize(input.world_normal);
-    result.geometric_n = geometric;
-    result.n = geometric;
-    result.specular_n = weather_reflection_normal(geometric, weather);
-    result.v = normalize(camera.camera_pos_time.xyz - input.world_position);
-    result.roughness = weather_wet_roughness(0.65, weather);
-    result.metallic = 0.0;
-    result.ao = 1.0;
-    result.f0 = vec3<f32>(0.04);
-    result.baked_f0 = result.f0;
-    return result;
-}
-
-fn evaluate_pbr_surface(
-    input: VertexOut,
-    albedo: vec3<f32>,
-    uv: vec2<f32>,
-    weather: WeatherSurfaceResponse,
-    shared_frame: mat3x3<f32>,
-) -> PbrSurface {
-    var result = default_pbr_surface(input, albedo, weather);
-    result.n = cotangent_normal(input, uv, shared_frame);
-    result.specular_n = weather_reflection_normal(result.n, weather);
-    let pbr = sample_pbr_material(uv);
-    result.roughness = weather_wet_roughness(pbr.roughness, weather);
-    result.metallic = pbr.metallic;
-    result.ao = pbr.ao;
-    result.f0 = mix(pbr.dielectric_f0, albedo, pbr.metallic) * pbr.specular_scale;
-    result.baked_f0 = result.f0;
-    if (pbr_settings.values.w != 0u) {
-        result.baked_f0 = mix(pbr.dielectric_f0, legacy_rgb_encode(albedo), pbr.metallic) * pbr.specular_scale;
-    }
-    return result;
-}
-
-fn pbr_surface_for_path(
-    input: VertexOut,
-    albedo: vec3<f32>,
-    uv: vec2<f32>,
-    weather: WeatherSurfaceResponse,
-    shared_frame: mat3x3<f32>,
-    shared_surface: PbrSurface,
-) -> PbrSurface {
-    if (PBR_SHARED_MATERIAL_EVAL ||
-        (ENABLE_SURFACE_DEFORMATION && ninja_snow_receiver_active(input.shell_kind, material_flags_w(), material_tc_gen(), material_flags()))) {
-        return shared_surface;
-    }
-    return evaluate_pbr_surface(input, albedo, uv, weather, shared_frame);
-}
-
-fn reflection_probe_specular(
-    input: VertexOut, albedo: vec3<f32>, uv: vec2<f32>, weather: WeatherSurfaceResponse,
-    shared_frame: mat3x3<f32>, shared_surface: PbrSurface, lighting: vec3<f32>,
-) -> vec3<f32> {
-    if (!ENABLE_PBR || (lighting_settings.feature_flags.w & 256u) == 0u || (material_flags() & MATERIAL_FLAG_REFLECTION_PROBE) == 0u) {
-        return vec3<f32>(0.0);
-    }
-    let surface = pbr_surface_for_path(input, albedo, uv, weather, shared_frame, shared_surface);
-    // Rend2 lightall CalcIBLContribution's cheap parallax correction:
-    // cubeMapInfo=(probe-camera)/radius, viewDir=camera-fragment.
-    let offset = (input.world_position - material.reflection_probe.xyz) / max(material.reflection_probe.w, 1.0);
-    let reflection = reflect(-surface.v, surface.specular_n) + offset;
-    let jka_reflection = vec3<f32>(reflection.x, -reflection.z, reflection.y);
-    let lod = surface.roughness * f32(min(max(textureNumLevels(reflection_probe_texture), 1u) - 1u, 6u));
-    let environment = textureSampleLevel(reflection_probe_texture, reflection_probe_sampler, jka_reflection, lod);
-    let light_luma = dot(lighting, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let light_scale = clamp(light_luma / max(environment.a, 0.0001), 0.0, 1.0);
-    let nv = clamp(abs(dot(surface.specular_n, surface.v)) + 1e-5, 0.0, 1.0);
-    let dfg = textureSampleLevel(environment_brdf, reflection_probe_sampler, vec2(surface.roughness, nv), 0.0).rg;
-    return environment.rgb * light_scale * (surface.f0 * surface.ao * dfg.x + vec3<f32>(dfg.y));
-}
+// @djk-include lighting/reflections.wgsl#reflection_probe_specular
 
 // Rend2 lightall reconstructs directed light from the baked lightmap.
 // Lightgrid RGB describes entity lighting; it must not attenuate the already
@@ -1984,310 +660,13 @@ fn reflection_probe_specular(
 // Rend2's ordinary BSP lightmaps and diffuse images are UNORM. Only authored
 // HDR lightmaps select IMGFLAG_SRGB and a linear-light BRDF. Reproduce the LDR
 // material operation in that domain, then decode once for our linear scene.
-fn rend2_baked_color(albedo: vec3<f32>, illumination: vec3<f32>, diffuse_factor: vec3<f32>, specular: vec3<f32>, legacy: bool) -> vec3<f32> {
-    if (legacy) {
-        return legacy_rgb_decode(legacy_rgb_encode(albedo) * legacy_rgb_encode(illumination) * diffuse_factor + specular);
-    }
-    return albedo * illumination * diffuse_factor + specular;
-}
-
-fn rend2_baked_light_factors(geometric_ndotl: f32, mapped_ndotl: f32) -> vec3<f32> {
-    let direct_scale = 1.0 / max(geometric_ndotl, 0.25);
-    let ambient_share = max(1.0 - geometric_ndotl * direct_scale, 0.0);
-    return vec3<f32>(direct_scale, ambient_share, mapped_ndotl * direct_scale + ambient_share);
-}
-
-// Match Rend2 D_GGX + V_SmithJointApprox for authored RMO roughness. Its
-// roughness is alpha, not the perceptual roughness used by our runtime lights.
-// Include the PI radiance conversion and N.L from lightall here.
-fn rend2_baked_specular_lobe(roughness: f32, nh: f32, nv: f32, nl: f32) -> f32 {
-    let a2 = roughness * roughness;
-    let d = (nh * a2 - nh) * nh + 1.0;
-    let visibility = 0.5 / max(
-        nl * (nv * (1.0 - roughness) + roughness)
-        + nv * (nl * (1.0 - roughness) + roughness), 1e-6);
-    return a2 * visibility * nl / max(d * d, 1e-8);
-}
-
-fn static_baked_pbr(
-    input: VertexOut,
-    albedo: vec3<f32>,
-    uv: vec2<f32>,
-    lightmap_color: vec3<f32>,
-    weather: WeatherSurfaceResponse,
-    shared_frame: mat3x3<f32>,
-    shared_surface: PbrSurface,
-) -> StaticPbrLighting {
-    var result: StaticPbrLighting;
-    result.diffuse_factor = vec3<f32>(1.0);
-    result.specular = vec3<f32>(0.0);
-    result.ibl_radiance = lightmap_color;
-    if (!ENABLE_PBR || !ENABLE_DELUXE) {
-        return result;
-    }
-
-    // Prefer a compiled deluxemap. Otherwise use the lightgrid direction,
-    // with Rend2 R_LightDirForPoint's normal fallback for missing/invalid cells.
-    let geometric_n = normalize(input.world_normal);
-    var l = geometric_n;
-    let deluxe_sample = textureSample(deluxemap_texture, lightmap_sampler, input.lightmap_uv);
-    let jka_direction = deluxe_sample.rgb * 2.0 - vec3<f32>(1.0);
-    let renderer_direction = vec3<f32>(jka_direction.x, jka_direction.z, -jka_direction.y);
-    let compiled_deluxe = deluxe_sample.a > 0.5 && dot(renderer_direction, renderer_direction) >= 1e-5;
-    if (compiled_deluxe) {
-        l = normalize(renderer_direction);
-    } else if (static_lightgrid.origin_enabled.w > 0.5) {
-        if (PBR_VERTEX_LIGHTGRID) {
-            // The vertex shader already resolved Rend2's normal fallback.
-            // Interpolating the direction avoids a hard per-pixel 0.2 cutoff.
-            let interpolated_direction = input.pbr_lightgrid_direction.rgb;
-            if (input.pbr_lightgrid_direction.a > 0.0
-                && dot(interpolated_direction, interpolated_direction) > 1e-5) {
-                l = normalize(interpolated_direction);
-            }
-        } else {
-            // Kept for A/B builds with PBR_PROFILE_VERTEX_LIGHTGRID=false.
-            let jka_position = vec3<f32>(input.world_position.x, -input.world_position.z, input.world_position.y);
-            let uvw = pbr_lightgrid_uvw(jka_position, static_lightgrid.origin_enabled.xyz,
-                static_lightgrid.inv_size.xyz, static_lightgrid.bounds.xyz);
-            let encoded_direction = textureSample(static_lightgrid_direction, static_lightgrid_sampler, uvw);
-            if (encoded_direction.a > 0.0) {
-                l = pbr_lightgrid_direction(encoded_direction.rgb, geometric_n);
-            }
-        }
-    }
-
-    let surface = pbr_surface_for_path(input, albedo, uv, weather, shared_frame, shared_surface);
-    let factors = rend2_baked_light_factors(max(dot(surface.geometric_n, l), 0.0), max(dot(surface.n, l), 0.0));
-    result.diffuse_factor = vec3<f32>(factors.z * (1.0 - surface.metallic) * mix(1.0, surface.ao, factors.y));
-    result.ibl_radiance = lightmap_color * (factors.x * 3.14159265359 + factors.y * surface.ao);
-
-    let deluxe_specular_scale = clamp(pbr_settings.deluxe.y, 0.0, 1.0);
-    if (ENABLE_DELUXE_SPECULAR && deluxe_specular_scale > 0.0) {
-        let n = surface.specular_n;
-        let v = surface.v;
-        let ndotl = max(dot(n, l), 0.0);
-        let ndotv = abs(dot(n, v)) + 1e-5;
-        let half_vector = v + l;
-        if (ndotl > 0.0 && dot(half_vector, half_vector) > 1e-8) {
-            let h = normalize(half_vector);
-            let lobe = rend2_baked_specular_lobe(surface.roughness, max(dot(n, h), 0.0), ndotv, ndotl);
-            let legacy = pbr_settings.values.w != 0u;
-            let f = fresnel_schlick(max(dot(h, v), 0.0), select(surface.f0, surface.baked_f0, legacy));
-            let radiance = select(lightmap_color, legacy_rgb_encode(lightmap_color), legacy);
-            result.specular = f * radiance * factors.x * lobe * deluxe_specular_scale;
-        }
-    }
-    return result;
-}
+// @djk-include lighting/baked.wgsl#rend2_baked_color
 
 
 
-fn clustered_dynamic_light_pbr(
-    input: VertexOut,
-    albedo: vec3<f32>,
-    uv: vec2<f32>,
-    weather: WeatherSurfaceResponse,
-    shared_frame: mat3x3<f32>,
-    shared_surface: PbrSurface,
-) -> vec3<f32> {
-    if (!(ENABLE_POINT_LIGHTS || ENABLE_CLUSTERED_LITE_DLIGHTS || ENABLE_AREA_LIGHTS) || camera.render_flags.x != 0u || lighting_settings.values.y == 0u) {
-        return vec3<f32>(0.0);
-    }
-    if baked_local_receiver(input) && (lighting_settings.baked_sun_debug_mode.w & 2u) != 0u && !dynamic_light_debug_enabled() {
-        return vec3<f32>(0.0);
-    }
-    let cluster = cluster_for_fragment(input);
-    let surface = pbr_surface_for_path(input, albedo, uv, weather, shared_frame, shared_surface);
-    let n = surface.n;
-    let specular_n = surface.specular_n;
-    let v = surface.v;
-    var illumination = vec3<f32>(0.0);
-    for (var i = 0u; i < min(cluster.count, 32u); i += 1u) {
-        let light = dynamic_lights[cluster.indices[i]];
-        if local_light_already_baked(light,input) { continue; }
-        if (!direct_light_source_enabled(light)) {
-            continue;
-        }
-        let delta = light.position_radius.xyz - input.world_position;
-        let distance_to_light = length(delta);
-        let radius = max(light.position_radius.w, 1.0);
-        if (distance_to_light >= radius || distance_to_light <= 0.0001) {
-            continue;
-        }
-        let l = delta / distance_to_light;
-        let h = normalize(v + l);
-        let ndotl = max(dot(n, l), 0.0);
-        let emission_visibility = emitter_visibility(light, l);
-        let shadow_visibility = local_light_shadow_rgb(light, input.world_position, n);
-        if (ENABLE_MAP_LIGHT_SIMULATION && light.shadow.y > 0.5) {
-            let surface_angle = q3map_surface_angle(light, ndotl);
-            let light_scalar = q3map_light_scalar(light, distance_to_light, surface_angle);
-            if (!q3map_fast_contribution_visible(light_scalar)) {
-                continue;
-            }
-            // A compiled lightmap is diffuse irradiance modulation, not a runtime
-            // microfacet light. Keep source-map q3map lights out of the PBR BRDF.
-            let radiance = light.color_intensity.rgb
-                * light_scalar
-                * emission_visibility
-                * shadow_visibility;
-            illumination += albedo * radiance;
-            continue;
-        }
-        if (ndotl <= 0.0) {
-            continue;
-        }
-        let attenuation = local_light_attenuation(light, distance_to_light);
-        let radiance = light.color_intensity.rgb
-            * light.color_intensity.a
-            * attenuation
-            * emission_visibility
-            * shadow_visibility
-            * local_light_surface_scale(light);
-        let ndf = distribution_ggx(specular_n, h, surface.roughness);
-        let g = geometry_smith(specular_n, v, l, surface.roughness);
-        let f = fresnel_schlick(max(dot(h, v), 0.0), surface.f0);
-        let spec_ndotl = max(dot(specular_n, l), 0.0);
-        let denominator = max(4.0 * max(dot(specular_n, v), 0.0) * max(spec_ndotl, 1e-4), 1e-4);
-        let specular = (ndf * g / denominator) * f;
-        let kd = (vec3<f32>(1.0) - f) * (1.0 - surface.metallic);
-        let diffuse = kd * albedo / 3.14159265359;
-        illumination += select(diffuse * radiance * ndotl,vec3(0.0),local_light_already_baked(light,input)) + specular * radiance * spec_ndotl;
-    }
-    return illumination;
-}
+// @djk-include lighting/dynamic.wgsl#clustered_dynamic_light_pbr
 
-fn legacy_srgb_channel_to_linear(value: f32) -> f32 {
-    let c = clamp(value, 0.0, 1.0);
-    return select(c / 12.92, pow((c + 0.055) / 1.055, 2.4), c > 0.04045);
-}
-
-fn legacy_authored_fog_color(color: vec3<f32>) -> vec3<f32> {
-    // BSP fog parms are authored as the same display-space RGB values OpenJK
-    // sent to its legacy framebuffer. DinurdoJK shades in linear space, so
-    // convert the authored tint before blending; using it as linear makes the
-    // fog visibly brighter/stronger than the original renderer.
-    return vec3<f32>(
-        legacy_srgb_channel_to_linear(color.r),
-        legacy_srgb_channel_to_linear(color.g),
-        legacy_srgb_channel_to_linear(color.b)
-    );
-}
-
-fn openjk_fog_texel_alpha(texel_x: f32) -> f32 {
-    // Exact global-row contents of OpenJK's 256x32 *fog texture:
-    // R_FogFactor((x + 0.5)/256, 31.5/32) subtracts 1/512, multiplies S by
-    // 8, indexes the 256-entry sqrt fog table, then stores 255*d in an 8-bit
-    // alpha channel (C byte conversion truncates).
-    let x = clamp(texel_x, 0.0, 255.0);
-    let table_index = floor(clamp(x / 32.0, 0.0, 1.0) * 255.0);
-    let table_value = sqrt(table_index / 255.0);
-    return floor(table_value * 255.0) / 255.0;
-}
-
-fn openjk_global_fog_alpha(forward_normalized: f32) -> f32 {
-    // OpenJK generates S = forward/(depth*8) + 1/512 and linearly samples a
-    // 256-wide fog texture. Mapping normalized UV to texel space subtracts
-    // 0.5, exactly cancelling that +1/512 half-texel bias.
-    let texel = max(forward_normalized, 0.0) * 32.0;
-    let x0 = floor(texel);
-    let frac_x = fract(texel);
-    let a0 = openjk_fog_texel_alpha(x0);
-    let a1 = openjk_fog_texel_alpha(x0 + 1.0);
-    return mix(a0, a1, frac_x);
-}
-
-// jaPRO SP-physics jump-height helper (jump_shade.rs). World Y is JKA Z, so heights
-// compare directly. camera.jump_shade: x jump-line floor height, y highest reachable
-// floor height, z gradient range below the line, w strength (0 while grounded).
-// Compiled out unless the pipeline variant carries ENABLE_JUMP_SHADE.
-fn apply_jump_shade(color: vec4<f32>, world_position: vec3<f32>) -> vec4<f32> {
-    if (!ENABLE_JUMP_SHADE || camera.jump_shade.w <= 0.0
-        || (material_flags() & MATERIAL_FLAG_OPAQUE_STAGE) == 0u) {
-        return color;
-    }
-    // Only tint surfaces flat enough to land on. The facet slope comes from
-    // world-position derivatives so bad smoothed vertex normals cannot mislabel
-    // walls as floors; 0.71 is JKA's minimum walkable normal Z.
-    let facet = cross(dpdx(world_position), dpdy(world_position));
-    if (abs(facet.y) <= 0.71 * length(facet)) {
-        return color;
-    }
-    let line = camera.jump_shade.x;
-    var tint: vec3<f32>;
-    var strength = camera.jump_shade.w;
-    if (world_position.y < line) {
-        // Landing below the jump line keeps speed: green at the line (ideal),
-        // through yellow to red over the gradient range, then alternating
-        // red/pink 16-unit bands so deeper drops still read.
-        let depth = line - world_position.y;
-        let range = camera.jump_shade.z;
-        if (depth <= range) {
-            let t = depth / range;
-            tint = vec3<f32>(min(t * 2.0, 1.0), min((1.0 - t) * 2.0, 1.0), 0.0);
-        } else if ((i32(floor((depth - range) / 16.0)) & 1) == 0) {
-            tint = vec3<f32>(1.0, 0.0, 0.0);
-        } else {
-            tint = vec3<f32>(1.0, 0.45, 0.75);
-        }
-    } else {
-        // At or above the line but still reachable: the speed-penalty zone. Dim
-        // blue brightening to cyan at the apex, the highest floor you can reach.
-        let above_start = line + 1.0;
-        let apex = camera.jump_shade.y;
-        if (world_position.y <= above_start || world_position.y > apex) {
-            return color;
-        }
-        let u = clamp((world_position.y - above_start) / max(apex - above_start, 1.0), 0.0, 1.0);
-        tint = mix(vec3<f32>(0.0, 0.0, 0.35), vec3<f32>(0.0, 0.7, 0.9), u);
-        strength = strength * 0.85;
-    }
-    return vec4<f32>(mix(color.rgb, tint, strength), color.a);
-}
-
-fn local_fog_ray_box(origin: vec3<f32>, direction: vec3<f32>, mins: vec3<f32>, maxs: vec3<f32>) -> vec2<f32> {
-    var entry = 0.0;
-    var exit = 1.0e30;
-    for (var axis = 0u; axis < 3u; axis = axis + 1u) {
-        let d = direction[axis];
-        if (abs(d) < 1.0e-6) {
-            if (origin[axis] < mins[axis] || origin[axis] > maxs[axis]) {
-                return vec2<f32>(1.0, 0.0);
-            }
-        } else {
-            let t0 = (mins[axis] - origin[axis]) / d;
-            let t1 = (maxs[axis] - origin[axis]) / d;
-            entry = max(entry, min(t0, t1));
-            exit = min(exit, max(t0, t1));
-        }
-    }
-    return vec2<f32>(entry, exit);
-}
-
-fn local_brush_fog_distance(world_position: vec3<f32>) -> f32 {
-    let delta = world_position - camera.camera_pos_time.xyz;
-    let distance_to_surface = length(delta);
-    if (legacy_fog.local_fog_count.x == 0u || distance_to_surface < 0.00001) {
-        return distance_to_surface;
-    }
-    let dir = delta / distance_to_surface;
-    let requested_color = legacy_authored_fog_color(surface_fog.color_depth.rgb);
-    var matched = false;
-    var fogged_length = 0.0;
-    for (var index = 0u; index < min(legacy_fog.local_fog_count.x, 16u); index = index + 1u) {
-        let fog = legacy_fog.local_fogs[index];
-        if (abs(fog.color_depth.w - surface_fog.color_depth.w) > 0.01
-            || any(abs(fog.color_depth.rgb - requested_color) > vec3<f32>(0.001))) {
-            continue;
-        }
-        matched = true;
-        let interval = local_fog_ray_box(camera.camera_pos_time.xyz, dir, fog.mins.xyz, fog.maxs.xyz);
-        fogged_length = max(fogged_length,
-            max(min(interval.y, distance_to_surface) - max(interval.x, 0.0), 0.0));
-    }
-    return select(distance_to_surface, fogged_length, matched);
-}
+// @djk-include lighting/world_fog.wgsl#legacy_srgb_channel_to_linear
 
 fn apply_legacy_fog(color: vec4<f32>, world_position: vec3<f32>) -> vec4<f32> {
     let has_map_fog = surface_fog.color_depth.a > 0.0;
@@ -2378,29 +757,7 @@ fn apply_legacy_fog(color: vec4<f32>, world_position: vec3<f32>) -> vec4<f32> {
 // is unknown here, so assume a typical dark-ish scene luminance and size d so
 // the result moves by about one 8-bit sRGB code step (the same linear LSB
 // model presentation shader uses). One scalar offset keeps neutral fog hues.
-fn legacy_fog_dither_alpha(fog: vec4<f32>, pixel_position: vec2<f32>) -> vec4<f32> {
-    if (fog.a <= 0.0 || fog.a >= 1.0) {
-        return fog;
-    }
-    let bayer4 = array<f32, 16>(
-         0.0,  8.0,  2.0, 10.0,
-        12.0,  4.0, 14.0,  6.0,
-         3.0, 11.0,  1.0,  9.0,
-        15.0,  7.0, 13.0,  5.0
-    );
-    let x = u32(pixel_position.x) & 3u;
-    let y = u32(pixel_position.y) & 3u;
-    let ordered = (bayer4[y * 4u + x] + 0.5) / 16.0 - 0.5;
-    let fog_luma = clamp(dot(fog.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-    let assumed_scene_luma = 0.15;
-    let result_luma = mix(assumed_scene_luma, fog_luma, fog.a);
-    let dark_lsb = 1.0 / (255.0 * 12.92);
-    let bright_lsb = 2.275 / 255.0;
-    let linear_lsb = mix(dark_lsb, bright_lsb, sqrt(result_luma));
-    let color_span = max(abs(fog_luma - assumed_scene_luma), 0.12);
-    let alpha_jitter = ordered * linear_lsb / color_span;
-    return vec4<f32>(fog.rgb, clamp(fog.a + alpha_jitter, 0.0, 1.0));
-}
+// @djk-include lighting/world_fog.wgsl#legacy_fog_dither_alpha
 
 fn legacy_separate_fog(world_position: vec3<f32>) -> vec4<f32> {
     let has_map_fog = surface_fog.color_depth.a > 0.0;
@@ -2479,259 +836,20 @@ fn legacy_separate_fog(world_position: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(fog_color, amount);
 }
 
-fn material_matches_planar_plane(selected_plane: vec4<f32>) -> bool {
-    let material_len2 = dot(material.planar_plane.xyz, material.planar_plane.xyz);
-    if (material_len2 <= 0.5) {
-        return false;
-    }
-    let material_n = normalize(material.planar_plane.xyz);
-    let selected_n = normalize(selected_plane.xyz);
-    let alignment = dot(material_n, selected_n);
-    let plane_delta = select(
-        abs(material.planar_plane.w + selected_plane.w),
-        abs(material.planar_plane.w - selected_plane.w),
-        alignment >= 0.0
-    );
-    return abs(alignment) > 0.999 && plane_delta < 2.0;
-}
+// @djk-include lighting/reflections.wgsl#material_matches_planar_plane
 
-fn planar_slot_for_surface(input: VertexOut, promoted_environment: bool) -> i32 {
-    if (!ENABLE_PLANAR_REFLECTIONS || planar_reflection.viewport.z <= 0.5) {
-        return -1;
-    }
-    let active_count = min(u32(planar_reflection.viewport.z + 0.5), 4u);
-    for (var slot = 0u; slot < 4u; slot = slot + 1u) {
-        if (slot >= active_count) {
-            break;
-        }
-        let selected_plane = planar_reflection.planes[slot];
-        let selected_n_len2 = dot(selected_plane.xyz, selected_plane.xyz);
-        if (selected_n_len2 <= 0.5) {
-            continue;
-        }
-        if (promoted_environment) {
-            // The CPU selected strictly planar tcGen environment faces. Match
-            // the actual fragment plane so coarse/FULL PVS sub-batches can use
-            // the same slot without depending on batch identity.
-            let selected_n = normalize(selected_plane.xyz);
-            let distance_to_plane = abs(dot(selected_n, input.world_position) + selected_plane.w);
-            if (distance_to_plane < 0.5) {
-                return i32(slot);
-            }
-        } else if (material_matches_planar_plane(selected_plane)) {
-            return i32(slot);
-        }
-    }
-    return -1;
-}
-
-fn load_planar_texel(pixel: vec2<i32>, maximum: vec2<i32>, slot: i32) -> vec4<f32> {
-    return textureLoad(
-        planar_reflection_texture,
-        clamp(pixel, vec2<i32>(0), maximum),
-        slot,
-        0
-    );
-}
-
-fn sample_planar_reflection(
-    fragment_position: vec2<f32>,
-    slot: i32,
-    soften_environment: bool
-) -> vec4<f32> {
-    let dimensions_u = textureDimensions(planar_reflection_texture);
-    let dimensions = vec2<f32>(f32(dimensions_u.x), f32(dimensions_u.y));
-    let main_viewport = max(planar_reflection.viewport.xy, vec2<f32>(1.0));
-    let pixel = vec2<i32>(floor(fragment_position * dimensions / main_viewport));
-    let maximum = vec2<i32>(
-        max(i32(dimensions_u.x) - 1, 0),
-        max(i32(dimensions_u.y) - 1, 0)
-    );
-    let center = load_planar_texel(pixel, maximum, slot);
-    if (!soften_environment) {
-        return center;
-    }
-
-    // Promoted environment stages should read as rough polished material, not
-    // a literal mirror. Use the existing linear sampler as a wide five-tap
-    // filter. At the quarter-resolution environment target a 3-texel radius is
-    // roughly a 12-pixel full-resolution footprint, while retaining only five
-    // reflection samples per fragment. Authored mirrors keep the exact texel
-    // path above.
-    let uv = clamp(
-        fragment_position / main_viewport,
-        vec2<f32>(0.0),
-        vec2<f32>(1.0)
-    );
-    let texel = 1.0 / max(dimensions, vec2<f32>(1.0));
-    let radius = texel * 3.0;
-    let softened =
-        textureSampleLevel(planar_reflection_texture, planar_reflection_sampler, uv, slot, 0.0) * 0.36
-        + textureSampleLevel(planar_reflection_texture, planar_reflection_sampler, uv + vec2<f32>(radius.x, 0.0), slot, 0.0) * 0.16
-        + textureSampleLevel(planar_reflection_texture, planar_reflection_sampler, uv - vec2<f32>(radius.x, 0.0), slot, 0.0) * 0.16
-        + textureSampleLevel(planar_reflection_texture, planar_reflection_sampler, uv + vec2<f32>(0.0, radius.y), slot, 0.0) * 0.16
-        + textureSampleLevel(planar_reflection_texture, planar_reflection_sampler, uv - vec2<f32>(0.0, radius.y), slot, 0.0) * 0.16;
-    return vec4<f32>(softened.rgb * 0.90, softened.a);
-}
+// @djk-include lighting/reflections.wgsl#planar_slot_for_surface
 
 // Original sun is a known RGB *direction* from q3map_sun/q3map_sunExt.
 // The sun's authored intensity is not a calibrated linear-lightmap energy value.
 // The decomposition is constrained by local baked-shadow samples rather than
 // independent RGB clamps against an arbitrary (0.10,0.10,0.10) black floor.
-fn baked_luminance(rgb: vec3<f32>) -> f32 {
-    return dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-}
-
-fn old_sun_texel_visible(pixel: vec2<i32>, receiver_depth: f32, sky_receiver_depth: f32, depth_bias: f32) -> f32 {
-    let sky = textureLoad(sky_admission_texture, pixel, 4i, 0);
-    let caster = textureLoad(shadow_texture, pixel, 4i, 0);
-    let sky_ok = sky > 0.000001 && sky >= sky_receiver_depth - 0.0005;
-    let caster_ok = receiver_depth + depth_bias >= caster;
-    return select(0.0, 1.0, sky_ok && caster_ok);
-}
-
-fn original_sun_visibility(input: VertexOut, normal: vec3<f32>) -> f32 {
-    let toward_old = normalize(lighting_settings.baked_sun_direction_strength.xyz);
-    // Offset receiver *toward* the light in WORLD units to prevent large-map
-    // reverse-Z precision and parallel-floor self-shadow stippling.
-    let receiver = input.world_position + toward_old * 1.5;
-    let clip = lighting_settings.original_sun_shadow_view_proj * vec4<f32>(receiver, 1.0);
-    if (clip.w <= 0.0) { return 0.0; }
-    let ndc = clip.xyz / clip.w;
-    if (any(abs(ndc.xy) >= vec2<f32>(0.995)) || ndc.z <= 0.0 || ndc.z >= 1.0) { return 0.0; }
-    let dims = vec2<i32>(textureDimensions(shadow_texture));
-    let uv = ndc.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
-    let texel_center = uv * vec2<f32>(dims);
-    let old_layer = 4i;
-    let encoded_receiver_depth = 0.5 + atan(ndc.z) / 3.14159265358979323846;
-    let slope = 1.0 - max(dot(normalize(normal), toward_old), 0.0);
-    let depth_bias = 0.00035 + 0.001 * slope;
-    // Fast path: five visibility taps detect uniform sun/shadow regions.
-    // The 4x4 filter runs only in the penumbra, not over whole floors.
-    let radius = lighting_settings.baked_indirect_adjust.z;
-    let center_pixel = clamp(vec2<i32>(floor(texel_center)), vec2<i32>(0), dims - vec2<i32>(1));
-    var sum = old_sun_texel_visible(center_pixel, ndc.z, encoded_receiver_depth, depth_bias);
-    for (var k = 0i; k < 4i; k += 1i) {
-        let corner = vec2<f32>(select(-1.0, 1.0, (k & 1) != 0),
-            select(-1.0, 1.0, (k & 2) != 0));
-        let loc = clamp(vec2<i32>(floor(texel_center + corner * radius)),
-            vec2<i32>(0), dims - vec2<i32>(1));
-        sum += old_sun_texel_visible(loc, ndc.z, encoded_receiver_depth, depth_bias);
-    }
-    if (sum <= 0.0 || sum >= 5.0 || radius <= 0.001) {
-        return sum * 0.2;
-    }
-    // Deterministic screen-resolution-independent 4x4 PCF, including SKY.
-    var visible = 0.0;
-    for (var y = 0i; y < 4i; y += 1i) {
-        for (var x = 0i; x < 4i; x += 1i) {
-            let step_xy = (vec2<f32>(f32(x), f32(y)) - vec2<f32>(1.5)) / 1.5;
-            let loc = clamp(vec2<i32>(floor(texel_center + step_xy * radius)),
-                vec2<i32>(0), dims - vec2<i32>(1));
-            visible += old_sun_texel_visible(loc, ndc.z, encoded_receiver_depth, depth_bias);
-        }
-    }
-    return visible * 0.0625;
-}
+// @djk-include lighting/baked.wgsl#baked_luminance
 
 // Each composed lightmap stores the sky gain at the same UV in the existing
 // static-sun aux G/B/A channels. R continues to serve static-world CSM.
 // Read this only for prepared overlay stages while the sky bake is enabled.
-fn baked_sky_overlay_gain(uv: vec2<f32>) -> vec3<f32> {
-    let packed = textureSampleLevel(static_sun_aux, lightmap_sampler, uv, 0.0).gba;
-    return packed / max(vec3<f32>(1.0) - packed, vec3<f32>(0.001));
-}
-
-fn baked_indirect_tone(rgb: vec3<f32>) -> vec3<f32> {
-    let intensity = lighting_settings.baked_indirect_adjust.x;
-    let saturation = lighting_settings.baked_indirect_adjust.y;
-    let luminance = max(baked_luminance(rgb), 0.0);
-    var curve_gain = 1.0;
-    let power = lighting_settings.baked_indirect_curve.x;
-    if (power > 1.0001) {
-        // Lightmap textures are sampled in linear light. Power curves must be
-        // applied to luminance as a common RGB gain, not to channels separately.
-        // This is highlight-preserving tone shaping, not true light separation.
-        let low_light_gain = pow(clamp(luminance, 0.0, 1.0), power - 1.0);
-        let highlight_weight = smoothstep(0.35, 0.85, luminance) *
-            lighting_settings.baked_indirect_curve.y;
-        curve_gain = mix(low_light_gain, 1.0, highlight_weight);
-    }
-    let gray = vec3<f32>(luminance);
-    return max(mix(gray, rgb, saturation) * (intensity * curve_gain), vec3<f32>(0.0));
-}
-
-// Q3Map2 applies gamma, then a hue-preserving exponential exposure, then
-// overbright compensation. Undo that transform BEFORE subtracting photon units.
-fn baked_file_to_linear(rgb: vec3<f32>) -> vec3<f32> {
-    return select(rgb / 12.92, pow((rgb + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), rgb > vec3<f32>(0.04045));
-}
-fn baked_linear_to_file(rgb: vec3<f32>) -> vec3<f32> {
-    return select(rgb * 12.92, 1.055 * pow(max(rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055, rgb > vec3<f32>(0.0031308));
-}
-fn subtract_authored_baked_sun(lightmap: vec3<f32>, flux: f32, input: VertexOut) -> vec3<f32> {
-    let fit = input.baked_sun_fit;
-    let strength = lighting_settings.baked_sun_direction_strength.w;
-    var remaining = lightmap;
-    if (strength > 0.0 && flux > 0.0) {
-        var encoded = lightmap;
-        if (fit.w > 0.0) { encoded = baked_linear_to_file(encoded); }
-        let compensated = encoded * abs(fit.w);
-        let maximum = max(max(compensated.r, compensated.g), compensated.b);
-        // Default compiler output has zero exposure and stores photon values
-        // directly until saturation. Positive exposure uses the exponential curve.
-        var raw_gamma = compensated * 255.0;
-        if (fit.x > 0.0) {
-            let raw_maximum = -fit.x * log(max(1.0 - min(maximum, 254.5 / 255.0), 0.5 / 255.0));
-            raw_gamma = compensated / max(maximum, 0.00001) * raw_maximum;
-        }
-        let raw = pow(max(raw_gamma / 255.0, vec3<f32>(0.0)), vec3<f32>(fit.y)) * 255.0;
-        let direct = lighting_settings.baked_sun_radiance.rgb * (255.0 * flux * strength);
-        let residual = max(raw - direct, vec3<f32>(0.0));
-        let gamma_residual = pow(residual / 255.0, vec3<f32>(1.0 / fit.y)) * 255.0;
-        let peak = max(max(gamma_residual.r, gamma_residual.g), gamma_residual.b);
-        encoded = gamma_residual / max(peak, 255.0) / abs(fit.w);
-        if (fit.x > 0.0) {
-            encoded = gamma_residual / max(peak, 0.00001) * (1.0 - exp(-peak / fit.x)) / abs(fit.w);
-        }
-        if (fit.w > 0.0) { encoded = baked_file_to_linear(encoded); }
-        remaining = min(lightmap, max(encoded, vec3<f32>(0.0)));
-    }
-    let debug_mode = lighting_settings.baked_sun_debug_mode.x;
-    if (debug_mode == 1u) {
-        let fraction = clamp((baked_luminance(lightmap) - baked_luminance(remaining)) / max(baked_luminance(lightmap), 0.001), 0.0, 1.0);
-        return vec3<f32>(fraction, fraction * 0.16, 0.0);
-    }
-    if (debug_mode == 2u) {
-        let facing = max(dot(normalize(input.world_normal), normalize(lighting_settings.baked_sun_direction_strength.xyz)), 0.001);
-        let visibility = clamp(flux / facing, 0.0, 1.0);
-        return mix(vec3<f32>(1.0, 0.03, 0.02), vec3<f32>(0.02, 1.0, 0.03), visibility);
-    }
-    return remaining;
-}
-
-// Filtering exposed samples before inverse lighting loses energy at edges:
-// inverse(mean(exposure(L))) != mean(L). Subtract at each original luxel first.
-fn sample_authored_baked_sun(lightmap: vec3<f32>, input: VertexOut) -> vec3<f32> {
-    if (lighting_settings.baked_sun_direction_strength.w <= 0.0 && lighting_settings.baked_sun_debug_mode.x == 0u) {
-        return baked_indirect_tone(lightmap);
-    }
-    let dimensions = vec2<i32>(textureDimensions(lightmap_texture));
-    let position = input.lightmap_uv * vec2<f32>(dimensions) - vec2<f32>(0.5);
-    let origin = vec2<i32>(floor(position));
-    let fraction = fract(position);
-    let offsets = array<vec2<i32>, 4>(vec2<i32>(0, 0), vec2<i32>(1, 0), vec2<i32>(0, 1), vec2<i32>(1, 1));
-    let weights = vec4<f32>((1.0 - fraction.x) * (1.0 - fraction.y), fraction.x * (1.0 - fraction.y),
-        (1.0 - fraction.x) * fraction.y, fraction.x * fraction.y);
-    var result = vec3<f32>(0.0);
-    for (var i = 0u; i < 4u; i += 1u) {
-        let coordinate = clamp(origin + offsets[i], vec2<i32>(0), dimensions - vec2<i32>(1));
-        let texel = textureLoad(lightmap_texture, coordinate, 0);
-        result += subtract_authored_baked_sun(texel.rgb, texel.a, input) * weights[i];
-    }
-    if (lighting_settings.baked_sun_debug_mode.x == 0u) { return baked_indirect_tone(result); }
-    return result;
-}
+// @djk-include lighting/baked.wgsl#baked_sky_overlay_gain
 
 fn remove_baked_sun(lightmap: vec3<f32>, flux: f32, input: VertexOut) -> vec3<f32> {
     if (!ENABLE_BAKED_SUN_RELIGHT) { return lightmap; }
@@ -2810,33 +928,7 @@ fn remove_baked_sun(lightmap: vec3<f32>, flux: f32, input: VertexOut) -> vec3<f3
 
 // Runtime sunlight is evaluated AFTER cached subtraction/filtering and indirect
 // tone controls. Its direction/intensity never modify the original-sun cache.
-fn light_bsp_surface(lightmap: vec3<f32>, flux: f32, input: VertexOut) -> vec3<f32> {
-    // ONE shade_baked_local call site: under hardware RT its lamp loop inlines
-    // ray queries, and the driver compiles every call site into each world PSO.
-    // Fully Realtime: the authored lightmap/vertex light is discarded. A flat
-    // ambient (Baked indirect brightness slider) stands in for indirect light;
-    // the live sun/moon below supplies direct light with CSM shadows.
-    let fully_realtime = (lighting_settings.baked_sun_debug_mode.w & (1u << 9u)) != 0u;
-    let static_receiver = !fully_realtime && static_sun_lightmap_receiver(input);
-    var unshadowed: vec3<f32>;
-    if fully_realtime {
-        unshadowed = vec3<f32>(0.25 * lighting_settings.baked_indirect_adjust.x);
-    } else if static_receiver {
-        unshadowed = shade_composed_sun(lightmap, flux, input);
-    } else {
-        unshadowed = select(remove_baked_sun(lightmap, flux, input), lightmap, composed_lightmap_receiver(input));
-    }
-    var remaining = unshadowed;
-    if !fully_realtime { remaining = shade_baked_local(unshadowed, input); }
-    if (static_receiver || lighting_settings.baked_sun_debug_mode.x != 0u
-        || lighting_settings.runtime_sun_radiance.w < 0.5) {
-        return remaining;
-    }
-    let facing = max(dot(normalize(input.world_normal), normalize(lighting_settings.runtime_sun_direction.xyz)), 0.0);
-    if (facing <= 0.0 || all(lighting_settings.runtime_sun_radiance.rgb <= vec3<f32>(0.0))) { return remaining; }
-    let visibility = sun_shadow_transmission(input, input.world_normal);
-    return remaining + lighting_settings.runtime_sun_radiance.rgb * facing * visibility;
-}
+// @djk-include lighting/baked.wgsl#light_bsp_surface
 
 fn shade_surface(vertex: VertexOut) -> vec4<f32> {
     var input = vertex;
@@ -3377,136 +1469,24 @@ override JK2_LEGACY_COLOR: bool = false;
 // multiplies the encoded texture sample before the blend. The scene target
 // remains linear, so this does not emulate encoded-framebuffer destination
 // blending (which would require access to the destination color).
-fn legacy_additive_source(source: vec4<f32>, waveform: f32, has_wave: bool) -> vec4<f32> {
-    if (!has_wave) {
-        return source;
-    }
-    if (waveform <= 0.0) {
-        return vec4<f32>(vec3<f32>(0.0), source.a);
-    }
-    // Textures were sRGB-decoded by sampling and modulated by rgbGen wave.
-    // Recover their linear sample, perform the legacy modulation in encoded
-    // space with the reference 8-bit wave, then decode for WGPU blending.
-    let texel_linear = max(source.rgb / waveform, vec3<f32>(0.0));
-    let vertex_wave_byte = round(clamp(waveform, 0.0, 1.0) * 255.0) / 255.0;
-    return vec4<f32>(legacy_rgb_decode(legacy_rgb_encode(texel_linear) * vertex_wave_byte), source.a);
-}
-fn encoded_world_output(color: vec4<f32>) -> vec4<f32> {
-    if (LEGACY_WORLD_ENCODED_BLEND) {
-        return vec4<f32>(legacy_rgb_encode(color.rgb), color.a);
-    }
-    return color;
-}
-fn legacy_rgb_output(color: vec4<f32>) -> vec4<f32> {
-    // An encoded-modulation stage already applied its wave in encoded space.
-    if ((material_flags() & MATERIAL_FLAG_LEGACY_SRGB) != 0u && !encoded_modulation_stage()) {
-        let has_wave = (material_flags() & MATERIAL_FLAG_RGB_WAVE) != 0u && !jk2_encoded_wave();
-        var wave = 1.0;
-        if (has_wave) {
-            wave = rgb_wave_glow(material.wave_funcs.x, material.wave_rgb, shader_stage_time());
-        }
-        let source = legacy_additive_source(color, wave, has_wave);
-        if (LEGACY_WORLD_ENCODED_BLEND) {
-            return vec4<f32>(legacy_rgb_encode(source.rgb), source.a);
-        }
-        return source;
-    }
-    return encoded_world_output(color);
-}
+// @djk-include materials/additive.wgsl#legacy_additive_source
+// @djk-include materials/legacy_color.wgsl#encoded_world_output
+// @djk-include materials/legacy_color.wgsl#legacy_rgb_output
 
-fn uses_legacy_constant_tint(flags_w: u32) -> bool {
-    return LEGACY_WORLD_ENCODED_BLEND && !JK2_LEGACY_COLOR
-        && (flags_w & MATERIAL_FLAG_LEGACY_CONSTANT_TINT) != 0u;
-}
+// @djk-include materials/legacy_color.wgsl#uses_legacy_constant_tint
 
-fn legacy_constant_sample(texel: vec4<f32>, rgb: vec3<f32>, encoded_tint: bool) -> vec4<f32> {
-    if (encoded_tint) {
-        let tint = floor(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0) / 255.0;
-        return vec4<f32>(legacy_rgb_decode(legacy_rgb_encode(texel.rgb) * tint), texel.a);
-    }
-    return texel;
-}
+// @djk-include materials/legacy_color.wgsl#legacy_constant_sample
 
 // header.w ENCODED_MODULATION: a non-identity rgbGen stage whose bind group
 // holds the raw-byte (non-sRGB) view of its image, so base_texture samples the
 // stored encoded texel. TaystJK ComputeColors + GL_MODULATE multiply those
 // bytes by the rgbGen bytes; decode that product once for the linear scene.
-fn encoded_modulation_stage() -> bool {
-    return (material_flags_w() & MATERIAL_FLAG_ENCODED_MODULATION) != 0u;
-}
-fn legacy_encoded_modulate(encoded_texel: vec4<f32>, stage: vec4<f32>) -> vec4<f32> {
-    let rgb = encoded_texel.rgb * clamp(stage.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(legacy_rgb_decode(rgb), encoded_texel.a * stage.a);
-}
+// @djk-include materials/legacy_color.wgsl#encoded_modulation_stage
+// @djk-include materials/legacy_color.wgsl#legacy_encoded_modulate
 // Linear readers of base_texture (modern lighting, debug paths) on such a stage.
-fn base_texel_linear(texel: vec4<f32>) -> vec4<f32> {
-    if (encoded_modulation_stage()) {
-        return vec4<f32>(legacy_rgb_decode(texel.rgb), texel.a);
-    }
-    return texel;
-}
+// @djk-include materials/legacy_color.wgsl#base_texel_linear
 
-fn legacy_rgb_encode(value: vec3<f32>) -> vec3<f32> {
-    let v = max(value, vec3<f32>(0.0));
-    return select(1.055 * pow(v, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055),
-                  12.92 * v, v <= vec3<f32>(0.0031308));
-}
-fn legacy_rgb_decode(value: vec3<f32>) -> vec3<f32> {
-    let v = max(value, vec3<f32>(0.0));
-    return select(pow((v + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)),
-                  v / 12.92, v <= vec3<f32>(0.04045));
-}
-// JK2MV's fixed-function GL_DST_COLOR/GL_ZERO lightmap modulation works
-// on encoded 8-bit color. WGPU's sRGB samplers return linear values, so only
-// the JK2 variant re-encodes for this legacy multiply, then decodes once.
-// In JKA this function specializes to the original single multiplication.
-// JK2-only fast approximation of sRGB's transfer curve. The reference GL
-// multiplication happened on encoded bytes; avoid six per-fragment pow()s.
-// Max error (isolated curves) is below one encoded 8-bit step. JKA's shader
-// specialization never enters this branch.
-fn jk2_fast_encode(linear: vec3<f32>) -> vec3<f32> {
-    let x = clamp(linear, vec3<f32>(0.0), vec3<f32>(1.0));
-    let root = sqrt(x);
-    let fourth = sqrt(root);
-    let eighth = sqrt(fourth);
-    let high = 0.662002687 * root + 0.684122060 * fourth
-        - 0.323583601 * eighth - 0.022541147 * x;
-    return select(high, 12.92 * x, x <= vec3<f32>(0.0031308));
-}
-fn jk2_fast_decode(encoded: vec3<f32>) -> vec3<f32> {
-    let x = clamp(encoded, vec3<f32>(0.0), vec3<f32>(1.0));
-    let high = 0.000945259493 + x * (0.032443209706 + x * (
-        0.516486173775 + x * (0.700847650651 + x * (
-        -0.409055501740 + x * (0.207285015737 - x * 0.048960661348)))));
-    return select(high, x / 12.92, x <= vec3<f32>(0.04045));
-}
-fn implicit_lightmap_rgb(diffuse: vec3<f32>, lightmap: vec3<f32>) -> vec3<f32> {
-    if (JK2_LEGACY_COLOR) {
-        return jk2_fast_decode(jk2_fast_encode(diffuse) * jk2_fast_encode(lightmap));
-    }
-    return diffuse * lightmap;
-}
-
-fn classic_three_stage_rgb(input: VertexOut, shaded_base: vec4<f32>) -> vec4<f32> {
-    let wake_uv = vanilla_wake_uv(input.uv, vanilla_wake_slope(input.world_position, material.header.w, material.header.z, material.header.x));
-    // 0: base diffuse; 2: baked lightmap; 5: stage-three overlay (non-sky).
-    let diffuse = textureSample(base_texture, base_sampler, wake_uv).rgb;
-    let lightmap = textureSample(lightmap_texture, lightmap_sampler, input.lightmap_uv).rgb;
-    let overlay_sample = textureSample(sky_rt, sky_sampler, wake_uv);
-    // alphaGen vertex multiplies the authored image alpha, not replaces it.
-    let vertex_alpha = clamp(input.color.a * overlay_sample.a, 0.0, 1.0);
-    let encoded = mix(
-        legacy_rgb_encode(diffuse) * legacy_rgb_encode(lightmap),
-        legacy_rgb_encode(overlay_sample.rgb), vertex_alpha);
-    // Runtime sun/cloud shadow, static AO and dynamic-light adjustments from
-    // the normal world pipeline should not disappear when stages are fused.
-    // Apply their delta to the legacy-composited result, attenuated by the
-    // authored overlay coverage. With no extra lights, this is exactly mode 12.
-    let original_base = diffuse * lightmap;
-    let extra_lighting = (shaded_base.rgb - original_base) * (1.0 - vertex_alpha);
-    return vec4<f32>(max(legacy_rgb_decode(encoded) + extra_lighting,
-        vec3<f32>(0.0)), 1.0);
-}
+// @djk-include materials/legacy_color.wgsl#classic_three_stage_rgb
 
 @fragment fn fs_legacy_srgb_three_stage(input: VertexOut) -> @location(0) vec4<f32> {
     if ((camera.render_flags.y & (3u << 24u)) != 0u) {
@@ -3532,86 +1512,11 @@ fn classic_three_stage_rgb(input: VertexOut, shaded_base: vec4<f32>) -> vec4<f32
 // its own vertex shader. Reversing the primary affine tcMods gives the exact
 // common pre-modified coordinates; applying each sibling's own tcMods then
 // evaluates the same independent animated UV in one fragment shader.
-fn additive_time(m: Material) -> f32 {
-    let elapsed = camera.camera_pos_time.w - m.params.w;
-    return select(elapsed, min(elapsed, m.vector_t.w), m.vector_t.w > 0.0);
-}
-fn additive_transform_uv(raw: vec2<f32>, m: Material) -> vec2<f32> {
-    var uv = raw;
-    let time = additive_time(m);
-    for (var i = 0u; i < 4u; i = i + 1u) {
-        if (i >= m.header.y) { break; }
-        let a = m.mods[i * 2u];
-        let b = m.mods[i * 2u + 1u];
-        let kind = u32(a.x + 0.5);
-        if (kind == 1u) {
-            let scroll = a.yz * time;
-            uv += scroll - floor(scroll);
-        } else if (kind == 2u) {
-            uv *= a.yz;
-        } else if (kind == 3u) {
-            let radians = -a.y * time * 0.017453292519943295;
-            let c = cos(radians);
-            let sn = sin(radians);
-            let p = uv - vec2<f32>(0.5);
-            uv = vec2<f32>(p.x * c - p.y * sn, p.x * sn + p.y * c) + vec2<f32>(0.5);
-        } else if (kind == 4u) {
-            uv = vec2<f32>(uv.x * a.y + uv.y * a.z + a.w,
-                           uv.x * b.x + uv.y * b.y + b.z);
-        }
-    }
-    return uv;
-}
-fn additive_untransform_uv(modified: vec2<f32>, m: Material) -> vec2<f32> {
-    var uv = modified;
-    let time = additive_time(m);
-    for (var j = 0u; j < 4u; j = j + 1u) {
-        if (j >= m.header.y) { break; }
-        let i = m.header.y - 1u - j;
-        let a = m.mods[i * 2u];
-        let b = m.mods[i * 2u + 1u];
-        let kind = u32(a.x + 0.5);
-        if (kind == 1u) {
-            let scroll = a.yz * time;
-            uv -= scroll - floor(scroll);
-        } else if (kind == 2u) {
-            uv /= a.yz;
-        } else if (kind == 3u) {
-            let radians = a.y * time * 0.017453292519943295;
-            let c = cos(radians);
-            let sn = sin(radians);
-            let p = uv - vec2<f32>(0.5);
-            uv = vec2<f32>(p.x * c - p.y * sn, p.x * sn + p.y * c) + vec2<f32>(0.5);
-        } else if (kind == 4u) {
-            let determinant = a.y * b.y - a.z * b.x;
-            let p = uv - vec2<f32>(a.w, b.z);
-            uv = vec2<f32>((p.x * b.y - p.y * a.z) / determinant,
-                           (p.y * a.y - p.x * b.x) / determinant);
-        }
-    }
-    return uv;
-}
+// @djk-include materials/additive.wgsl#additive_time
 // The source stage tcMods run on vertices in JKA. A fused fragment can use
 // interpolated UVs for its companions instead of rebuilding/inverting tcMods
 // for each covered pixel (especially expensive on screen-filling water).
-fn additive_vertex_output(base: VertexOut, count: u32) -> AdditiveVertexOut {
-    var out: AdditiveVertexOut;
-    out.clip_position = base.clip_position;
-    out.uv = base.uv;
-    out.color = base.color;
-    out.world_position = base.world_position;
-    out.world_normal = base.world_normal;
-    out.lightmap_uv = base.lightmap_uv;
-    out.shell_kind = base.shell_kind;
-    out.shell_coverage = base.shell_coverage;
-    let raw_uv = additive_untransform_uv(base.uv, material);
-    out.additive_uv1 = additive_transform_uv(raw_uv, additive_stage1);
-    out.additive_uv2 = vec2<f32>(0.0);
-    if (count == 3u) {
-        out.additive_uv2 = additive_transform_uv(raw_uv, additive_stage2);
-    }
-    return out;
-}
+// @djk-include materials/additive.wgsl#additive_vertex_output
 
 @vertex fn vs_additive_fused2(input: VertexIn, @builtin(instance_index) instance_index: u32) -> AdditiveVertexOut {
     return additive_vertex_output(world_vertex(input, instance_index, 0xffffffffu), 2u);
@@ -3629,101 +1534,10 @@ fn additive_vertex_output(base: VertexOut, count: u32) -> AdditiveVertexOut {
     return additive_vertex_output(world_vertex(input, instance_index, legacy_dlight_surface_id), 3u);
 }
 
-fn additive_stage_tint(m: Material, vertex_color: vec4<f32>, encoded_tint: bool) -> vec4<f32> {
-    var color = vec4<f32>(select(m.color.rgb, vec3<f32>(1.0), encoded_tint), m.color.a);
-    if ((m.header.z & MATERIAL_FLAG_RGB_VERTEX) != 0u) {
-        color = vec4<f32>(color.rgb * vertex_color.rgb, color.a);
-    } else if ((m.header.z & MATERIAL_FLAG_RGB_ONE_MINUS_VERTEX) != 0u) {
-        color = vec4<f32>(color.rgb * (vec3<f32>(1.0) - vertex_color.rgb), color.a);
-    }
-    if ((m.header.z & MATERIAL_FLAG_ALPHA_VERTEX) != 0u) {
-        color.a *= vertex_color.a;
-    } else if ((m.header.z & MATERIAL_FLAG_ALPHA_ONE_MINUS_VERTEX) != 0u) {
-        color.a *= (1.0 - vertex_color.a);
-    }
-    if ((m.header.z & MATERIAL_FLAG_RGB_WAVE) != 0u) {
-        let wave = rgb_wave_color(m.wave_funcs.x, m.wave_rgb, additive_time(m));
-        color = vec4<f32>(vec3<f32>(wave), color.a);
-    }
-    if ((m.header.z & MATERIAL_FLAG_ALPHA_WAVE) != 0u) {
-        color.a = clamp(wave_value(m.wave_funcs.y, m.wave_alpha, additive_time(m)), 0.0, 1.0);
-    }
-    if ((m.header.w & MATERIAL_FLAG_BAKED_ADDITIVE) != 0u) { color = vec4<f32>(color.rgb * vertex_color.rgb, color.a); }
-    return color;
-}
+// @djk-include materials/additive.wgsl#additive_stage_tint
 // `texel_encoded`: sampled through the raw-byte view (the flagged primary
 // stage); companion slots always sample the decoded view.
-fn additive_weighted_sample(texel: vec4<f32>, m: Material, vertex_color: vec4<f32>, sky_gain: vec3<f32>, texel_encoded: bool) -> vec4<f32> {
-    var sample: vec4<f32>;
-    if ((m.header.w & MATERIAL_FLAG_ENCODED_MODULATION) != 0u) {
-        // Vanilla source: stored texel bytes x rgbGen bytes (see legacy_encoded_modulate).
-        var encoded = texel.rgb;
-        if (!texel_encoded) { encoded = legacy_rgb_encode(texel.rgb); }
-        let tint = additive_stage_tint(m, vertex_color, false);
-        sample = vec4<f32>(encoded * clamp(tint.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), texel.a * tint.a);
-        let sky = (m.header.w & MATERIAL_FLAG_SKY_OVERLAY) != 0u;
-        // The baked sky gain is modern linear light; apply it after decoding.
-        if (sky || !LEGACY_WORLD_ENCODED_BLEND) {
-            sample = vec4<f32>(legacy_rgb_decode(sample.rgb), sample.a);
-            if (sky) { sample = vec4<f32>(sample.rgb * sky_gain, sample.a); }
-            if (LEGACY_WORLD_ENCODED_BLEND) { sample = vec4<f32>(legacy_rgb_encode(sample.rgb), sample.a); }
-        }
-    } else {
-    var linear_texel = texel;
-    if (texel_encoded) { linear_texel = vec4<f32>(legacy_rgb_decode(texel.rgb), texel.a); }
-    let encoded_tint = uses_legacy_constant_tint(m.header.w);
-    sample = legacy_constant_sample(linear_texel, m.color.rgb, encoded_tint) * additive_stage_tint(m, vertex_color, encoded_tint);
-    if ((m.header.w & MATERIAL_FLAG_SKY_OVERLAY) != 0u) {
-        sample = vec4<f32>(sample.rgb * sky_gain, sample.a);
-    }
-    if ((m.header.z & MATERIAL_FLAG_LEGACY_SRGB) != 0u) {
-        let has_wave = (m.header.z & MATERIAL_FLAG_RGB_WAVE) != 0u && !jk2_encoded_wave();
-        var wave = 1.0;
-        if (has_wave) {
-            wave = rgb_wave_glow(m.wave_funcs.x, m.wave_rgb, additive_time(m));
-        }
-        sample = legacy_additive_source(sample, wave, has_wave);
-    }
-    // Encode EACH source before weighting/summing: E(a + b) differs from E(a) + E(b).
-    if (LEGACY_WORLD_ENCODED_BLEND) {
-        sample = vec4<f32>(legacy_rgb_encode(sample.rgb), sample.a);
-    }
-    }
-    // Fixed hardware blend is ONE/ONE for every fused chain. Each authored
-    // source blend retains its original factor: GL_ONE contributes raw color
-    // and alpha; GL_SRC_ALPHA weights both by source alpha. The per-stage
-    // uniform bit works for mixed chains without an additional PSO variant.
-    let weight = select(sample.a, 1.0, (m.header.w & MATERIAL_FLAG_ADDITIVE_ONE) != 0u);
-    return vec4<f32>(sample.rgb * weight, sample.a * weight);
-}
-fn additive_fused_contributions(input: AdditiveVertexOut, count: u32) -> vec4<f32> {
-    var overlay_sky_gain = vec3<f32>(1.0);
-    if (ENABLE_BAKED_SUN_RELIGHT && (lighting_settings.baked_sun_debug_mode.w & (1u << 8u)) != 0u
-        && ((material.header.w | additive_stage1.header.w | additive_stage2.header.w) & MATERIAL_FLAG_SKY_OVERLAY) != 0u) {
-        overlay_sky_gain = baked_sky_overlay_gain(input.lightmap_uv);
-    }
-    let base = textureSample(base_texture, base_sampler, vanilla_wake_uv(input.uv, vanilla_wake_slope(input.world_position, material.header.w, material.header.z, material.header.x)));
-    var total = additive_weighted_sample(base, material, input.color, overlay_sky_gain, encoded_modulation_stage());
-    // Every companion shares the same primary inverse tcMods. Evaluate that
-    // inverse once per fragment, then apply independent authored sibling tcMods.
-    // Three-stage fusion previously recomputed the inverse twice; no sampling,
-    // stage ordering, blending or shader permutation changes.
-    let uv1 = vanilla_wake_uv(input.additive_uv1, vanilla_wake_slope(input.world_position, additive_stage1.header.w, additive_stage1.header.z, additive_stage1.header.x));
-    if ((additive_stage1.header.w & MATERIAL_FLAG_ADDITIVE_CLAMP) != 0u) {
-        total += additive_weighted_sample(textureSample(sky_rt, additive_clamp_sampler, uv1), additive_stage1, input.color, overlay_sky_gain, false);
-    } else {
-        total += additive_weighted_sample(textureSample(sky_rt, detail_sampler, uv1), additive_stage1, input.color, overlay_sky_gain, false);
-    }
-    if (count >= 3u) {
-        let uv2 = vanilla_wake_uv(input.additive_uv2, vanilla_wake_slope(input.world_position, additive_stage2.header.w, additive_stage2.header.z, additive_stage2.header.x));
-        if ((additive_stage2.header.w & MATERIAL_FLAG_ADDITIVE_CLAMP) != 0u) {
-            total += additive_weighted_sample(textureSample(sky_bk, additive_clamp_sampler, uv2), additive_stage2, input.color, overlay_sky_gain, false);
-        } else {
-            total += additive_weighted_sample(textureSample(sky_bk, detail_sampler, uv2), additive_stage2, input.color, overlay_sky_gain, false);
-        }
-    }
-    return total;
-}
+// @djk-include materials/additive.wgsl#additive_weighted_sample
 
 
 @fragment fn fs_additive_fused2(input: AdditiveVertexOut) -> @location(0) vec4<f32> {
@@ -3745,57 +1559,7 @@ fn additive_fused_contributions(input: AdditiveVertexOut, count: u32) -> vec4<f3
 // Competitive A/B: a deliberate short-circuit before authored material
 // shading. Modes 11/12 use the prepared first BSP stage, retaining textured
 // alpha-test silhouettes where required. No lightmap, PBR, fog or stage fusion.
-fn competitive_one_stage(uv: vec2<f32>) -> vec4<f32> {
-    let flat = (camera.render_flags.y & (1u << 25u)) != 0u;
-    var sample_color = vec4<f32>(1.0);
-    if (!flat || ENABLE_ALPHA_TEST) {
-        sample_color = base_texel_linear(textureSample(base_texture, base_sampler, uv));
-    }
-    if (ENABLE_ALPHA_TEST && material_alpha_rejects(sample_color.a * material.color.a)) {
-        discard;
-    }
-    if (flat) {
-        return vec4<f32>(0.72, 0.78, 0.81, 1.0);
-    }
-    return vec4<f32>(sample_color.rgb, sample_color.a * material.color.a);
-}
-
-// Experimental cheap world path: strip secondary material stages while still
-// sampling the BSP baked lightmap. This is distinct from the existing unlit
-// `competitive_one_stage` path. The normal classic lighting controls remain
-// authoritative: r_fullbright, r_vertexLight and r_lightmap.
-fn competitive_one_stage_lit(uv: vec2<f32>, lm_uv: vec2<f32>, vertex_color: vec4<f32>) -> vec4<f32> {
-    let texel = base_texel_linear(textureSample(base_texture, base_sampler, uv));
-    let alpha = texel.a * material.color.a;
-    if (ENABLE_ALPHA_TEST && material_alpha_rejects(alpha)) {
-        discard;
-    }
-    let classic = select(0u, camera.render_flags.z, ENABLE_CLASSIC_RENDER_FLAGS);
-    let fullbright = (classic & CLASSIC_FULLBRIGHT) != 0u;
-    let vertex_lit = (classic & CLASSIC_VERTEX_LIGHT) != 0u;
-    let debug_lightmap = (classic & CLASSIC_LIGHTMAP_ONLY) != 0u;
-    let flags = material_flags();
-    let has_lightmap = (flags & (MATERIAL_FLAG_IMPLICIT_LIGHTMAP | MATERIAL_FLAG_HAS_LIGHTMAP)) != 0u;
-    var light = vec3<f32>(1.0);
-    if (!fullbright) {
-        if (vertex_lit) {
-            light = select(vertex_color.rgb, vec3<f32>(1.0), debug_lightmap);
-        } else if (has_lightmap && lm_uv.x >= 0.0) {
-            light = textureSample(lightmap_texture, lightmap_sampler, lm_uv).rgb;
-        } else if ((flags & MATERIAL_FLAG_VERTEX_LIT) != 0u) {
-            // Maps with LIGHTMAP_BY_VERTEX have no lightmap texture.
-            light = vertex_color.rgb;
-        }
-    }
-    // An authored first stage can itself be $lightmap; avoid multiplying its
-    // lightmap texel twice. The stripped shader intentionally omits later
-    // special-material stages, but must not fabricate a double-darkened face.
-    let source_is_lightmap = (flags & MATERIAL_FLAG_EXPLICIT_LIGHTMAP) != 0u;
-    if (debug_lightmap) {
-        return vec4<f32>(light, alpha);
-    }
-    return vec4<f32>(texel.rgb * select(light, vec3<f32>(1.0), source_is_lightmap), alpha);
-}
+// @djk-include materials/legacy_color.wgsl#competitive_one_stage
 
 @fragment fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
     if ((camera.render_flags.y & (3u << 24u)) != 0u) {
@@ -3869,68 +1633,9 @@ fn competitive_one_stage_lit(uv: vec2<f32>, lm_uv: vec2<f32>, vertex_color: vec4
     return encoded_world_output(fog);
 }
 
-fn sky_uv(s: f32, t: f32) -> vec2<f32> {
-    // Quake 3 MakeSkyVec maps [-1,1] to [0,1] and flips T. Keep a tiny
-    // inset to avoid bilinear/trilinear sampling across a face edge.
-    return clamp(vec2<f32>((s + 1.0) * 0.5, (1.0 - t) * 0.5), vec2<f32>(0.001), vec2<f32>(0.999));
-}
+// @djk-include geometry/sky.wgsl#sky_uv
 
-// Cloud layer of a sky shader (R_InitSkyTexCoords). The view direction `d`
-// (JKA axes, z up) is projected onto a spherical shell `height` above a
-// 4096-unit-radius ground sphere, and the direction from the sphere's centre to
-// that point gives the base coordinates as two angles in radians. The stage's
-// tcMods are then applied on top, exactly like any other stage.
-fn sky_cloud_uv(d: vec3<f32>, height: f32) -> vec2<f32> {
-    let radius = 4096.0;
-    let dd = dot(d, d);
-    let discriminant = d.z * d.z * radius * radius + dd * (2.0 * radius * height + height * height);
-    let p = (-2.0 * d.z * radius + 2.0 * sqrt(discriminant)) / (2.0 * dd);
-    var v = d * p;
-    v.z = v.z + radius;
-    v = normalize(v);
-    return vec2<f32>(acos(clamp(v.x, -1.0, 1.0)), acos(clamp(v.y, -1.0, 1.0)));
-}
-
-fn sky_cloud_stage_color(vertex_color: vec4<f32>) -> vec4<f32> {
-    var stage_color = material.color;
-    if ((material_flags() & MATERIAL_FLAG_RGB_VERTEX) != 0u) {
-        stage_color = vec4<f32>(stage_color.rgb * vertex_color.rgb, stage_color.a);
-    } else if ((material_flags() & MATERIAL_FLAG_RGB_ONE_MINUS_VERTEX) != 0u) {
-        stage_color = vec4<f32>(stage_color.rgb * (vec3<f32>(1.0) - vertex_color.rgb), stage_color.a);
-    }
-    if ((material_flags() & MATERIAL_FLAG_ALPHA_VERTEX) != 0u) {
-        stage_color.a = stage_color.a * vertex_color.a;
-    } else if ((material_flags() & MATERIAL_FLAG_ALPHA_ONE_MINUS_VERTEX) != 0u) {
-        stage_color.a = stage_color.a * (1.0 - vertex_color.a);
-    }
-    return apply_wave_gens(stage_color);
-}
-
-// Preserve the map's original art in daylight. At night, gently suppress
-// chroma (rod-dominated viewing) and diminish red > green > blue in linear RGB.
-// Preserve alpha: authored sky cloud blends/alpha-tests must remain unchanged.
-fn vanilla_sky_night_tone(color: vec4<f32>) -> vec4<f32> {
-    let night = clamp(lighting_settings.runtime_sun_direction.w, 0.0, 1.0);
-    if (night <= 0.0) { return color; }
-    let luminance = dot(color.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let muted = mix(color.rgb, vec3<f32>(luminance), night * 0.35);
-    let night_gain = mix(vec3<f32>(1.0), vec3<f32>(0.0125, 0.01875, 0.03), vec3<f32>(night));
-    return vec4<f32>(muted * night_gain, color.a);
-}
-
-fn sky_cloud_color(input: VertexOut, d: vec3<f32>) -> vec4<f32> {
-    // The engine never draws clouds on the bottom face of the sky box.
-    let a = abs(d);
-    if (d.z < 0.0 && a.z >= a.x && a.z >= a.y) {
-        discard;
-    }
-    let uv = apply_tc_mods(sky_cloud_uv(d, material.params.z), vec3<f32>(0.0));
-    let base = textureSample(base_texture, base_sampler, uv) * sky_cloud_stage_color(input.color);
-    if ((material.params.x > 0.0 && base.a < material.params.x || material.params.x < 0.0 && base.a >= -material.params.x)) {
-        discard;
-    }
-    return vanilla_sky_night_tone(base);
-}
+// @djk-include geometry/sky.wgsl#sky_cloud_stage_color
 
 // The six Quake/JKA sky faces are projective: scaling the direction does
 // not change S/T. The old shader normalized d on every pixel BEFORE dividing
@@ -3939,53 +1644,7 @@ fn sky_cloud_color(input: VertexOut, d: vec3<f32>) -> vec4<f32> {
 // This retains the BSP sky brush as the visibility mask; unlike moving UVs to
 // the raw BSP vertices it cannot introduce cube-face seams when the camera
 // moves across a large sky polygon.
-fn sample_outer_sky(d: vec3<f32>) -> vec4<f32> {
-    return outer_sky_identity_light(sample_outer_sky_raw(d));
-}
-fn sample_outer_sky_raw(d: vec3<f32>) -> vec4<f32> {
-    let a = abs(d);
-    if (a.x >= a.y && a.x >= a.z) {
-        let inv = 1.0 / max(a.x, 0.0000001);
-        if (d.x >= 0.0) {
-            return textureSample(sky_rt, sky_sampler, sky_uv(-d.y * inv, d.z * inv));
-        }
-        return textureSample(sky_lf, sky_sampler, sky_uv(d.y * inv, d.z * inv));
-    }
-    if (a.y >= a.x && a.y >= a.z) {
-        let inv = 1.0 / max(a.y, 0.0000001);
-        if (d.y >= 0.0) {
-            return textureSample(sky_bk, sky_sampler, sky_uv(d.x * inv, d.z * inv));
-        }
-        return textureSample(sky_ft, sky_sampler, sky_uv(-d.x * inv, d.z * inv));
-    }
-    let inv = 1.0 / max(a.z, 0.0000001);
-    if (d.z >= 0.0) {
-        return textureSample(sky_up, sky_sampler, sky_uv(-d.y * inv, -d.x * inv));
-    }
-    return textureSample(sky_dn, sky_sampler, sky_uv(-d.y * inv, d.x * inv));
-}
-
-// Fast native PSO for the normal TaystJK outerbox stage only. Its material
-// identity guarantees six sky faces, so it never tests cloud/no-outerbox modes
-// and never uses discard; this permits early depth rejection of covered sky.
-// The optional fractal override still behaves exactly as before.
-// Sky cost sweep. Diagnostic modes affect only outer skybox texture shading.
-// They deliberately retain sky BSP geometry, its pipeline, and framebuffer writes.
-// Mode 1: raster/fill/color write, no texture. Mode 2: one texel repeatedly.
-// Mode 3: one face with varying projective UV. Mode 0: original six-face selection.
-fn sample_sky_cost_probe(d: vec3<f32>, probe: u32) -> vec4<f32> {
-    if (probe == 1u) {
-        return vec4<f32>(0.2, 0.4, 0.6, 1.0);
-    }
-    if (probe == 2u) {
-        return textureSample(sky_rt, sky_sampler, vec2<f32>(0.5, 0.5));
-    }
-    if (probe == 3u) {
-        let inv = 1.0 / max(abs(d.z), 0.0000001);
-        return textureSample(sky_up, sky_sampler, sky_uv(-d.y * inv, -d.x * inv));
-    }
-    return sample_outer_sky(d);
-}
+// @djk-include geometry/sky.wgsl#sample_outer_sky
 
 @fragment fn fs_sky_outer(input: VertexOut) -> @location(0) vec4<f32> {
     if ((ENABLE_DYNAMIC_LIGHT_DEBUG && dynamic_light_debug_enabled())) {
@@ -4039,9 +1698,7 @@ fn sample_sky_cost_probe(d: vec3<f32>, probe: u32) -> vec4<f32> {
 // Diagnostic-only line overlay. The pipeline reuses vs_main so procedural
 // vertex motion (Snowflow/ocean) stays identical to the filled geometry.
 @fragment
-fn fs_wireframe() -> @location(0) vec4<f32> {
-    return vec4<f32>(0.0, 1.0, 0.0, 1.0);
-}
+// @djk-include diagnostics/wireframe.wgsl#fs_wireframe
 
 // TaystJK DrawSkyBox: the outer box is drawn as six face quads with a one-texture
 // program (vk.std_pipeline.skybox_pipeline, TYPE_SINGLE_TEXTURE_FIXED_COLOR)
@@ -4058,25 +1715,7 @@ struct SkyBoxOut {
 
 // JKA-space view direction of face point (p, q) in [-1, 1]^2: the inverse of
 // sample_outer_sky, so (p, q) are that face's sky_uv inputs.
-fn sky_box_direction(face: u32, p: f32, q: f32) -> vec3<f32> {
-    switch face {
-        case 0u: { return vec3<f32>(1.0, -p, q); }   // rt: +X, sky_uv(-d.y, d.z)
-        case 1u: { return vec3<f32>(p, 1.0, q); }    // bk: +Y, sky_uv(d.x, d.z)
-        case 2u: { return vec3<f32>(-1.0, p, q); }   // lf: -X, sky_uv(d.y, d.z)
-        case 3u: { return vec3<f32>(-p, -1.0, q); }  // ft: -Y, sky_uv(-d.x, d.z)
-        case 4u: { return vec3<f32>(-q, -p, 1.0); }  // up: +Z, sky_uv(-d.y, -d.x)
-        default: { return vec3<f32>(q, -p, -1.0); }  // dn: -Z, sky_uv(-d.y, d.x)
-    }
-}
-
-// Renderer space is JKA [x, z, -y]. Any box size works: depth is forced to the
-// far value exactly as sky_vertex does for the BSP sky polygons.
-fn sky_box_clip(d: vec3<f32>) -> vec4<f32> {
-    let position = camera.camera_pos_time.xyz + vec3<f32>(d.x, d.z, -d.y) * 1024.0;
-    var clip = camera.view_proj * vec4<f32>(position, 1.0);
-    clip.z = 0.0;
-    return clip;
-}
+// @djk-include geometry/sky.wgsl#sky_box_direction
 
 fn sky_box_vertex(face: u32, vertex_index: u32) -> SkyBoxOut {
     // Two triangles over the face, corners in (p, q) = [-1, 1]^2.
@@ -4139,19 +1778,8 @@ struct SkyCloudOut {
 // sky_uv's edge inset, kept per pixel so the result matches sample_outer_sky.
 // tr_sky.cpp draws the outer box with glColor3f(identityLight); pre-compensate the output
 // overbright gain. Bit 17: JK2 SDR (encoded-space halve), bit 18: linear halve.
-fn outer_sky_identity_light(color: vec4<f32>) -> vec4<f32> {
-    let sky_flags = camera.render_flags.y;
-    var compensated = color;
-    if ((sky_flags & 131072u) != 0u) {
-        compensated = vec4<f32>(jk2_fast_decode(jk2_fast_encode(color.rgb) * 0.5), color.a);
-    } else if ((sky_flags & 262144u) != 0u) {
-        compensated = vec4<f32>(color.rgb * 0.5, color.a);
-    }
-    return vanilla_sky_night_tone(compensated);
-}
-fn sky_box_uv(uv: vec2<f32>) -> vec2<f32> {
-    return clamp(uv, vec2<f32>(0.001), vec2<f32>(0.999));
-}
+// @djk-include geometry/sky.wgsl#outer_sky_identity_light
+// @djk-include geometry/sky.wgsl#sky_box_uv
 @fragment fn fs_sky_box_rt(input: SkyBoxOut) -> @location(0) vec4<f32> { return outer_sky_identity_light(textureSample(sky_rt, sky_sampler, sky_box_uv(input.uv))); }
 @fragment fn fs_sky_box_bk(input: SkyBoxOut) -> @location(0) vec4<f32> { return outer_sky_identity_light(textureSample(sky_bk, sky_sampler, sky_box_uv(input.uv))); }
 @fragment fn fs_sky_box_lf(input: SkyBoxOut) -> @location(0) vec4<f32> { return outer_sky_identity_light(textureSample(sky_lf, sky_sampler, sky_box_uv(input.uv))); }

@@ -195,6 +195,7 @@ impl Renderer {
         // A mod switch must never retain the previous mod's icon shaders.
         self.enemy_icon_key = None;
         self.enemy_icon_materials.clear();
+        self.enemy_icon_edges = None;
         self.enemy_icon_resolver = None;
         self.detail_auto_textures.clear();
 
@@ -766,11 +767,29 @@ impl Renderer {
     /// A/B shader *input* independent of the fragment program modes.
     /// Retains the old pipelines until the new variant has compiled in the worker.
     pub(in crate::renderer) fn set_shader_input_mode(&mut self, mode: u8) {
-        let mode = if mode > 4 { 0 } else { mode };
+        let mode = if mode > 5 { 0 } else { mode };
+        self.pipeline_jobs.set_shader_input_mode(mode);
         if self.shader_input_mode == mode { return; }
         self.shader_input_mode = mode;
-        eprintln!("[SHADER INPUT] requested mode {mode} (BSP pipeline rebuild queued)");
+        eprintln!("[SHADER INPUT] requested mode {mode}, backend={:?}", self.device.adapter_info().backend);
         if self.world.is_some() { self.activate_world_pipeline_variant(); }
+    }
+
+    fn log_active_shader_input(previous: WorldShaderVariantKey, active: WorldShaderVariantKey, reuse: &str) {
+        if previous.shader_input_mode == active.shader_input_mode
+            && (active.shader_input_mode != 5 || previous.minimal_entries == active.minimal_entries)
+        {
+            return;
+        }
+        let mode = active.shader_input_mode;
+        match mode {
+            3 => eprintln!("[SHADER INPUT] mode 3 active ({reuse}). Naga."),
+            5 => {
+                let (slang, naga) = super::shader_input::compiler_counts();
+                eprintln!("[SHADER INPUT] mode 5 request installed ({reuse}); successful Slang fragment pipeline requests={slang}, Naga fragment requests={naga} [session totals].");
+            },
+            _ => eprintln!("[SHADER INPUT] mode {mode} active ({reuse})."),
+        }
     }
 
     pub(in crate::renderer) fn enhanced_world_shader_needed(&self) -> bool {
@@ -815,6 +834,9 @@ impl Renderer {
             if self.world_variant_pending.is_some() {
                 self.pipeline_jobs.cancel_slot("world-variant", 0);
             }
+            if self.world_variant_pending.is_some_and(|pending| pending.shader_input_mode != key.shader_input_mode) {
+                eprintln!("[SHADER INPUT] mode {} already active.", key.shader_input_mode);
+            }
             self.world_variant_pending = None;
             return;
         }
@@ -828,6 +850,7 @@ impl Renderer {
             if let Some(world) = &mut self.world {
                 world.active_pipeline_variant = key;
                 self.world_variant_pending = None;
+                Self::log_active_shader_input(current_key, key, "cached");
                 rverbose!(1, "World lighting shaders active (cached): {}", key.short_label());
                 rverbose!(
                     3,
@@ -870,7 +893,7 @@ impl Renderer {
         let Some(plan) = self
             .world
             .as_ref()
-            .map(WorldPipelineCompilePlan::from_world)
+            .map(|world| WorldPipelineCompilePlan::from_world(world, self.world_pipeline_catalog.encoded_specialization))
         else {
             return;
         };
@@ -883,6 +906,7 @@ impl Renderer {
             .pipeline_jobs
             .take_ready::<Option<WorldPipelineVariant>>(job_key)
         {
+            let install_started = std::time::Instant::now();
             if let Some(world) = &mut self.world {
                 world.pipeline_variants.insert(key, variant);
                 world.active_pipeline_variant = key;
@@ -891,6 +915,11 @@ impl Renderer {
                     &world.pipeline_variants, scene_format, samples,
                 );
                 self.world_variant_pending = None;
+                Self::log_active_shader_input(current_key, key, "compiled");
+                crate::pipeline_jobs::trace_readiness(format_args!(
+                    "phase=variant-installed job={:016x} input={} install_ms={:.3}",
+                    job_key.config, key.shader_input_mode, install_started.elapsed().as_secs_f64() * 1000.0,
+                ));
                 rverbose!(1, "World lighting shaders active (compiled): {}", key.short_label());
                 rverbose!(
                     3,
@@ -927,10 +956,17 @@ impl Renderer {
         }
         let device = self.device.clone();
         let lean_shader = self.world_shader_lean.clone();
+        let request_started = std::time::Instant::now();
         let queued =
             self.pipeline_jobs
                 .request_with_cancel(job_key, "specialized BSP world variant", move |cancel| {
-                    create_world_pipeline_variant_from_plan(
+                    let worker_started = std::time::Instant::now();
+                    crate::pipeline_jobs::trace_readiness(format_args!(
+                        "phase=variant-worker-start job={:016x} input={} queue_ms={:.3}",
+                        job_key.config, key.shader_input_mode,
+                        worker_started.duration_since(request_started).as_secs_f64() * 1000.0,
+                    ));
+                    let variant = create_world_pipeline_variant_from_plan(
                         &device,
                         &layout,
                         &shader,
@@ -941,7 +977,12 @@ impl Renderer {
                         &plan,
                         &reusable_pipelines,
                         cancel, false,
-                    )
+                    );
+                    crate::pipeline_jobs::trace_readiness(format_args!(
+                        "phase=variant-worker-end job={:016x} complete={} worker_ms={:.3}",
+                        job_key.config, variant.is_some(), worker_started.elapsed().as_secs_f64() * 1000.0,
+                    ));
+                    variant
                 });
         if queued {
             rverbose!(

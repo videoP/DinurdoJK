@@ -12,9 +12,10 @@ const LATEST: &str = "https://api.github.com/repos/videop/DinurdoJK/releases/lat
 const MAX_DOWNLOAD: u64 = 1024 * 1024 * 1024;
 const MAX_UNPACKED: u64 = 1024 * 1024 * 1024;
 const MAX_MANIFEST: u64 = 16 * 1024;
-// Release assets are published with plain basenames but installed under
-// DinurdoJK/dependencies/. Keep this explicit list: never accept arbitrary
-// signed subpaths or filesystem traversal.
+// Windows dependencies currently published by scripts/make_signed_release.py.
+// Test fixture only: the updater accepts any safe basename (see below), so a
+// new dependency ships in one release without a client allowlist change.
+#[cfg(test)]
 const DEPENDENCY_RELEASE_FILES: &[&str] = &[
     "phonon.dll", "OpenALSoft.x86_64.dll", "nvngx_dlss.dll",
     "dxcompiler.dll", "dxil.dll", "ffmpeg.exe",
@@ -23,15 +24,36 @@ const DEPENDENCY_RELEASE_FILES: &[&str] = &[
     // Vercidium 3D runtime. Accepted now so a later release can sign it
     // without older clients rejecting that manifest as an unexpected file.
     "vaudionative.dll",
+    // In-process Slang 2026.8 runtime for native BSP fragment shaders.
+    "slang-compiler.dll", "slang-glslang.dll",
 ];
 const LINUX_DEPENDENCY_FILES: &[&str] = &["libphonon.so"];
 const MACOS_DEPENDENCY_FILES: &[&str] = &["libphonon.dylib"];
 
-// Windows' signed dependency names are unchanged. Linux and macOS each grant
-// precisely one different path; no platform accepts another's native runtime.
+// Upper bound on signed Windows files (game binary + PK4 + dependencies).
+const MAX_WINDOWS_FILES: usize = 64;
+
+// Windows accepts any plain .dll/.exe basename directly inside
+// DinurdoJK/dependencies/: no subdirectories, traversal, device names, or
+// basenames that collide with the game binary's flat release asset. The
+// Ed25519 signature decides *which* files ship; this rule only fixes *where*.
+fn windows_dependency_name(file: &str) -> bool {
+    let lower = file.to_ascii_lowercase();
+    let stem = lower.split('.').next().unwrap_or("");
+    let reserved = matches!(stem, "con" | "prn" | "aux" | "nul")
+        || ((stem.starts_with("com") || stem.starts_with("lpt"))
+            && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit());
+    !file.is_empty() && file.len() <= 64 && !file.starts_with('.')
+        && file.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && (lower.ends_with(".dll") || lower.ends_with(".exe"))
+        && !reserved && lower != GAME_BINARY.to_ascii_lowercase()
+}
+
+// Linux and macOS each grant precisely one path; no platform accepts
+// another's native runtime.
 fn allowed_dependency(name: &str) -> bool {
     let Some(file) = name.strip_prefix("DinurdoJK/dependencies/") else { return false; };
-    (cfg!(windows) && DEPENDENCY_RELEASE_FILES.contains(&file))
+    (cfg!(windows) && windows_dependency_name(file))
         || (cfg!(target_os = "linux") && LINUX_DEPENDENCY_FILES.contains(&file))
         || (cfg!(target_os = "macos") && MACOS_DEPENDENCY_FILES.contains(&file))
 }
@@ -40,6 +62,17 @@ fn allowed_dependency(name: &str) -> bool {
 const MANIFEST_NAME: &str = "release-manifest.json";
 #[cfg(windows)]
 const SIGNATURE_NAME: &str = "release-manifest.sig";
+// GitHub asset names this client reads. Windows moved to "-win" when the
+// dependency allowlist became a path rule: release-manifest.json stays
+// published with only the legacy file set so older clients can still update.
+#[cfg(windows)]
+const RELEASE_MANIFEST_ASSET: &str = "release-manifest-win.json";
+#[cfg(windows)]
+const RELEASE_SIGNATURE_ASSET: &str = "release-manifest-win.sig";
+#[cfg(not(windows))]
+const RELEASE_MANIFEST_ASSET: &str = MANIFEST_NAME;
+#[cfg(not(windows))]
+const RELEASE_SIGNATURE_ASSET: &str = SIGNATURE_NAME;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const MANIFEST_NAME: &str = "release-manifest-macos-arm64.json";
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -221,7 +254,7 @@ fn parse_signed_manifest_with_key(raw: &[u8], signature: &[u8], key: &VerifyingK
     if manifest.format != 2 || stable_version(&manifest.tag).is_none() {
         return Err("unsupported signed per-file release manifest format or tag".into());
     }
-    let max_files = if cfg!(windows) { DEPENDENCY_RELEASE_FILES.len() + 2 }
+    let max_files = if cfg!(windows) { MAX_WINDOWS_FILES }
         else if cfg!(any(target_os = "linux", target_os = "macos")) { 3 } else { 2 };
     if !manifest.files.contains_key(GAME_BINARY) || manifest.files.len() > max_files {
         return Err(format!("signed file allowlist must contain {GAME_BINARY}"));
@@ -318,13 +351,13 @@ fn parse_release_json(bytes: &[u8], installed: &str) -> Result<Option<Release>, 
     // signature/manifest pair is still an error, never a fallback.
     {
         let assets = value["assets"].as_array().ok_or("GitHub release has no assets")?;
-        let has_manifest = assets.iter().any(|a| a["name"].as_str() == Some(MANIFEST_NAME));
-        let has_signature = assets.iter().any(|a| a["name"].as_str() == Some(SIGNATURE_NAME));
+        let has_manifest = assets.iter().any(|a| a["name"].as_str() == Some(RELEASE_MANIFEST_ASSET));
+        let has_signature = assets.iter().any(|a| a["name"].as_str() == Some(RELEASE_SIGNATURE_ASSET));
         if !has_manifest && !has_signature { return Ok(None); }
         if has_manifest != has_signature { return Err("platform release signature or manifest missing".into()); }
     }
-    let manifest_url = exact_asset_url(&value, tag, MANIFEST_NAME)?;
-    let signature_url = exact_asset_url(&value, tag, SIGNATURE_NAME)?;
+    let manifest_url = exact_asset_url(&value, tag, RELEASE_MANIFEST_ASSET)?;
+    let signature_url = exact_asset_url(&value, tag, RELEASE_SIGNATURE_ASSET)?;
     // Verify the publisher signature before trusting any file, SHA-256 or
     // destination path, and bind every asset to this exact GitHub release.
     let manifest_bytes = fetch_small(&manifest_url, MAX_MANIFEST)?;
@@ -1450,6 +1483,17 @@ mod security_tests {
         }
     }
     #[test]
+    fn windows_dependency_names_are_a_path_rule_not_a_list() {
+        for ok in ["slang-compiler.dll", "slang-glslang.dll", "some_future-lib.2.dll", "tool.EXE"] {
+            assert!(windows_dependency_name(ok), "{ok}");
+        }
+        for bad in ["", ".hidden.dll", "con.dll", "COM1.dll", "lpt9.exe", "DinurdoJK.exe",
+                    "a/b.dll", "a\\b.dll", "..dll", "x.txt", "x.pk3", "x.dll:ads", "space name.dll"] {
+            assert!(!windows_dependency_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
     fn dependencies_require_new_install_directory() {
         let signing = SigningKey::from_bytes(&[41; 32]);
         let (raw, _, key) = signed_fixture();
@@ -1516,7 +1560,7 @@ mod security_tests {
         let release = br#"{"tag_name":"v0.2.0","assets":[]}"#;
         assert!(parse_release_json(release, "0.1.0").unwrap().is_none());
         // A manifest without its signature is never accepted.
-        let unsigned = format!(r#"{{"tag_name":"v0.2.0","assets":[{{"name":"{MANIFEST_NAME}"}}]}}"#);
+        let unsigned = format!(r#"{{"tag_name":"v0.2.0","assets":[{{"name":"{RELEASE_MANIFEST_ASSET}"}}]}}"#);
         assert!(parse_release_json(unsigned.as_bytes(), "0.1.0").is_err());
     }
 }

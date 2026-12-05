@@ -443,7 +443,7 @@ fn create_snow_gpu_resources(
     );
     let sim_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("JKA GPU snow compute shader"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("../snow_sim.wgsl").into()),
+        source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/snow_sim.wgsl")).into()),
     });
     let sim_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("JKA GPU snow simulation pipeline layout"),

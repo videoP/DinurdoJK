@@ -1151,7 +1151,7 @@ fn create_rain_haze_resources(device: &wgpu::Device) -> RainHazeResources {
     });
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("JKA rain haze exposure shader"),
-        source: wgpu::ShaderSource::Wgsl(super::with_post_settings(include_str!("../rain_haze_mask.wgsl")).into()),
+        source: wgpu::ShaderSource::Wgsl(super::with_post_settings(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/rain_haze_mask.wgsl"))).into()),
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("JKA rain haze exposure pipeline layout"),
@@ -1565,7 +1565,7 @@ fn create_rain_gpu_resources(
     );
     let sim_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("JKA GPU rain compute shader"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("../rain_sim.wgsl").into()),
+        source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/rain_sim.wgsl")).into()),
     });
     let sim_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("JKA GPU rain simulation pipeline layout"),
@@ -1814,7 +1814,7 @@ pub(crate) mod layout_tests {
 
     #[test]
     fn rain_sim_uniform_matches_its_wgsl_struct() {
-        let source = include_str!("../rain_sim.wgsl");
+        let source = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/rain_sim.wgsl"));
         let (size, _) = wgsl_struct_layout(source, "RainSimUniform");
         assert_eq!(size as usize, size_of::<RainSimUniform>());
         let (particle, _) = wgsl_struct_layout(source, "RainParticle");

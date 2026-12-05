@@ -89,6 +89,7 @@ impl Renderer {
             0.0,
             ViewLatchMode::Disabled,
             None,
+            false,
         )?;
         if sample.lens.aperture.is_some() {
             let format=self.offscreen_output.as_ref().unwrap().format();

@@ -68,7 +68,15 @@ pub struct MarkSurfaces {
 }
 
 /// CONTENTS_LAVA | CONTENTS_WATER | CONTENTS_SLIME.
-const LIQUID_CONTENTS: u32 = 0x2 | 0x4 | 0x0002_0000;
+pub const LIQUID_CONTENTS: u32 = 0x2 | 0x4 | 0x0002_0000;
+
+#[derive(Debug, Clone, Copy)]
+pub struct LiquidSheetHit {
+    pub fraction: f32,
+    pub point: [f32; 3],
+    pub normal: [f32; 3],
+    pub contents: u32,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct LiquidSheet {
@@ -77,16 +85,17 @@ struct LiquidSheet {
     maxs: [f32; 2],
     normal: [f32; 3],
     distance: f32,
+    contents: u32,
 }
 
 impl LiquidSheet {
-    fn new(points: [[f32; 3]; 3]) -> Option<Self> {
+    fn new(points: [[f32; 3]; 3], contents: u32) -> Option<Self> {
         let mut normal = normalize(cross(sub(points[1], points[0]), sub(points[2], points[0])));
         if normal[2] < 0.0 { normal = normal.map(|v| -v); }
         if !(normal[2] > 0.7) { return None; }
         let mins = [0, 1].map(|a| points.iter().map(|p| p[a]).fold(f32::INFINITY, f32::min));
         let maxs = [0, 1].map(|a| points.iter().map(|p| p[a]).fold(f32::NEG_INFINITY, f32::max));
-        Some(Self { points, mins, maxs, normal, distance: dot(normal, points[0]) })
+        Some(Self { points, mins, maxs, normal, distance: dot(normal, points[0]), contents })
     }
     fn height(&self, x: f32, y: f32) -> f32 {
         (self.distance - self.normal[0] * x - self.normal[1] * y) / self.normal[2]
@@ -297,7 +306,7 @@ impl MarkSurfaces {
                     for tri in indices.chunks_exact(3) {
                         let points = [0, 1, 2].map(|i| mesh.vertices.get(tri[i] as usize).map(|v| v.position));
                         if let [Some(a), Some(b), Some(c)] = points {
-                            liquid.extend(LiquidSheet::new([a, b, c]));
+                            liquid.extend(LiquidSheet::new([a, b, c], contents & LIQUID_CONTENTS));
                         }
                     }
                 }
@@ -361,19 +370,51 @@ impl MarkSurfaces {
     /// First downward crossing of a liquid sheet by the segment `from -> to`:
     /// (fraction along the segment, crossing point on the sheet).
     pub fn liquid_crossing(&self, from: [f32; 3], to: [f32; 3]) -> Option<(f32, [f32; 3])> {
+        self.liquid_sheet_hit(from, to).map(|hit| (hit.fraction, hit.point))
+    }
+
+    pub fn liquid_sheet_hit(&self, from: [f32; 3], to: [f32; 3]) -> Option<LiquidSheetHit> {
         let lo = [from[0].min(to[0]), from[1].min(to[1])];
         let hi = [from[0].max(to[0]), from[1].max(to[1])];
-        let mut best: Option<(f32, [f32; 3])> = None;
+        let mut best: Option<LiquidSheetHit> = None;
         for sheet in &self.liquid {
             if hi[0] < sheet.mins[0] || lo[0] > sheet.maxs[0] || hi[1] < sheet.mins[1] || lo[1] > sheet.maxs[1] { continue; }
             let (a, b) = (dot(sheet.normal, from) - sheet.distance, dot(sheet.normal, to) - sheet.distance);
             if !(a >= 0.0 && b < 0.0) { continue; }
             let t = a / (a - b);
-            if best.is_some_and(|(f, _)| f <= t) { continue; }
+            if best.is_some_and(|hit| hit.fraction <= t) { continue; }
             let p = std::array::from_fn(|i| from[i] + (to[i] - from[i]) * t);
-            if sheet.covers(p[0], p[1]) { best = Some((t, p)); }
+            if sheet.covers(p[0], p[1]) {
+                best = Some(LiquidSheetHit { fraction: t, point: p, normal: sheet.normal, contents: sheet.contents });
+            }
         }
         best
+    }
+
+    /// Clip a pigment patch to the visible sheets at its contact plane.
+    pub fn project_liquid_blood(&self, points: &[[f32; 3]; 4], normal: [f32; 3], contents: u32, out: &mut MarkBuffer) {
+        out.clear();
+        let (mins, maxs) = bounds_of(points);
+        let normals = std::array::from_fn::<_, 4, _>(|i| normalize(cross(sub(points[(i + 1) % 4], points[i]), normal)));
+        let dists = std::array::from_fn::<_, 4, _>(|i| dot(normals[i], points[i]));
+        for sheet in &self.liquid {
+            if sheet.contents & contents == 0 || dot(sheet.normal, normal) < 0.97
+                || (dot(sheet.normal, points[0]) - sheet.distance).abs() > 1.0
+                || (0..2).any(|a| sheet.maxs[a] < mins[a] || sheet.mins[a] > maxs[a])
+            { continue; }
+            out.ping.clear();
+            out.ping.extend_from_slice(&sheet.points);
+            for i in 0..4 {
+                chop_poly_behind_plane(&out.ping, &mut out.pong, normals[i], dists[i], 0.0);
+                std::mem::swap(&mut out.ping, &mut out.pong);
+                if out.ping.is_empty() { break; }
+            }
+            if out.ping.len() < 3 || out.points.len() + out.ping.len() > MAX_MARK_POINTS { continue; }
+            let start = out.points.len();
+            out.points.extend_from_slice(&out.ping);
+            out.fragments.push(MarkFragment { points: start..out.points.len(), normal: sheet.normal });
+            if out.fragments.len() >= MAX_MARK_FRAGMENTS { break; }
+        }
     }
 
     /// Height of the liquid sheet nearest `z` in the column (x, y), within `reach`.

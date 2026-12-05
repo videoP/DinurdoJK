@@ -1,6 +1,7 @@
 //! Siege-specific HUD overlays ported from TaystJK/OpenJK semantics.
 
-use crate::ui::{fixed_charset_text, proportional_text, rect, rect_outline, textured_rect_with_source, ProportionalFont, UiSiegeTimerMenu, UiSnapshot, UiVertex};
+use super::font::HudFont;
+use crate::ui::{rect, rect_outline, textured_rect_with_source, ProportionalFont, UiSiegeTimerMenu, UiSnapshot, UiVertex};
 use super::extensions::EXT_IMAGE_TEXTURE_SOURCE;
 
 
@@ -145,7 +146,9 @@ pub(crate) fn append_mp_timer_image(images: &mut Vec<String>, menu: Option<&UiSi
     }
 }
 
-fn draw_mp_timer(out: &mut Vec<UiVertex>, text: &str, menu: &UiSiegeTimerMenu, images: &[String], uvs: &[([f32; 2], [f32; 2])], font: Option<&ProportionalFont>, w: u32, h: u32) {
+#[allow(clippy::too_many_arguments)]
+fn draw_mp_timer(out: &mut Vec<UiVertex>, text: &str, menu: &UiSiegeTimerMenu, images: &[String], uvs: &[([f32; 2], [f32; 2])],
+    hud_font: &HudFont, font: Option<&ProportionalFont>, w: u32, h: u32) {
     // CG_DrawSiegeDeathTimer anchors to the right using cgs.widthRatioCoef.
     // The framebuffer's Y scale gives the 4:3 virtual coordinate unit.
     let unit = h as f32 / 480.0;
@@ -156,68 +159,36 @@ fn draw_mp_timer(out: &mut Vec<UiVertex>, text: &str, menu: &UiSiegeTimerMenu, i
             .unwrap_or(([0.0, 0.0], [0.0, 0.0]));
         textured_rect_with_source(out, x(fx), fy * unit, fw * unit, fh * unit, uv0, uv1, menu.frame_color, EXT_IMAGE_TEXTURE_SOURCE, w, h);
     }
-    if let Some(font) = font {
-        // TaystJK cg_drawtools.c CG_DrawProportionalString selects FONT_SMALL
-        // and calls CG_Text_Paint with scale 1.0 (NOT 0.75). Preserve the
-        // authored item coordinates and use a 2-virtual-unit drop shadow.
-        // Compose in 640x480 virtual coordinates, then apply the exact same
-        // right-edge scale as CG_DrawSiegeDeathTimer's widthRatioCoef path.
-        let virtual_x = menu.text_rect[0];
-        // CG_DrawProportionalString accepts a top-left Y. DinurdoJK's
-        // proportional_text accepts a baseline and subtracts the glyph's
-        // baseline internally. Convert once using the actual font metrics,
-        // rather than arbitrarily shifting the authored mp_timer item.
-        let virtual_y = menu.text_rect[1]
-            + font.glyphs[b'0' as usize].baseline as f32;
-        let start = out.len();
-        proportional_text(out, text, font, virtual_x + 2.0, virtual_y + 2.0,
-            1.0, [0.0, 0.0, 0.0, menu.text_color[3]], false, 640, 480);
-        proportional_text(out, text, font, virtual_x, virtual_y,
-            1.0, menu.text_color, false, 640, 480);
-        for vertex in &mut out[start..] {
-            let virtual_x = (vertex.position[0] + 1.0) * 320.0;
-            let virtual_y = (1.0 - vertex.position[1]) * 240.0;
-            let screen_x = x(virtual_x);
-            let screen_y = virtual_y * unit;
-            vertex.position = [screen_x / w as f32 * 2.0 - 1.0, 1.0 - screen_y / h as f32 * 2.0];
-        }
-    }
+    // TaystJK CG_DrawProportionalString: FONT_SMALL at scale 1.0 from the
+    // authored item's top-left, on the same right-anchored 4:3 unit as the
+    // frame. Drawn in the UI font, which supplies its own drop shadow.
+    let [tx, ty, _, _] = menu.text_rect;
+    hud_font.draw(out, text, x(tx), ty * unit, HudFont::legacy_line(font, 1.0, unit), menu.text_color);
 }
 
-fn centered_text(
-    out: &mut Vec<UiVertex>,
-    value: &str,
-    y: f32,
-    scale: f32,
-    color: [f32; 4],
-    w: u32,
-    h: u32,
-) {
-    let glyph_w = 8.0 * scale;
-    let glyph_h = 12.0 * scale;
-    let advance = 8.0 * scale;
-    let x = ((w as f32 - value.chars().count() as f32 * advance) * 0.5).max(4.0);
-    fixed_charset_text(out, value, x + 1.0, y + 1.0, glyph_w, glyph_h, advance, [0.0, 0.0, 0.0, 0.75], true, w, h);
-    fixed_charset_text(out, value, x, y, glyph_w, glyph_h, advance, color, true, w, h);
+/// A centred status line on TaystJK's 8x12 cell metrics, in the UI font.
+fn centered_text(out: &mut Vec<UiVertex>, font: &HudFont, value: &str, y: f32, scale: f32, color: [f32; 4], w: u32) {
+    font.draw_centered(out, value, w as f32 * 0.5, y, 12.0 * scale, color);
 }
 
 pub(in crate::ui) fn build_siege_hud(out: &mut Vec<UiVertex>, ui: &UiSnapshot, font: Option<&ProportionalFont>, w: u32, h: u32) {
     let Some(siege) = ui.siege_hud.as_ref() else { return; };
+    let hud_font = HudFont::new(ui, w, h);
 
     if let Some(banner) = siege.banner.as_deref() {
-        centered_text(out, banner, h as f32 * 0.19, 1.55, [1.0, 1.0, 1.0, 1.0], w, h);
+        centered_text(out, &hud_font, banner, h as f32 * 0.19, 1.55, [1.0, 1.0, 1.0, 1.0], w);
     }
 
     if let Some(timer) = siege.timer.as_deref() {
-        centered_text(out, timer, h as f32 * 0.075, 1.75, siege.timer_color, w, h);
+        centered_text(out, &hud_font, timer, h as f32 * 0.075, 1.75, siege.timer_color, w);
     }
 
     if let Some(respawn) = siege.respawn.as_deref() {
         if let Some(menu) = siege.mp_timer.as_ref() {
-            draw_mp_timer(out, respawn, menu, &ui.extension_images, &ui.extension_image_uvs, font, w, h);
+            draw_mp_timer(out, respawn, menu, &ui.extension_images, &ui.extension_image_uvs, &hud_font, font, w, h);
         } else if !siege.vote_delay {
             // Other Siege status still has its own separate text presentation.
-            centered_text(out, respawn, h as f32 * 0.66, 1.35, [1.0, 0.78, 0.28, 1.0], w, h);
+            centered_text(out, &hud_font, respawn, h as f32 * 0.66, 1.35, [1.0, 0.78, 0.28, 1.0], w);
         }
     }
 
@@ -231,7 +202,7 @@ pub(in crate::ui) fn build_siege_hud(out: &mut Vec<UiVertex>, ui: &UiSnapshot, f
     rect_outline(out, x, y, panel_w, panel_h, (1.0 * scale).max(1.0), [0.45, 0.65, 0.82, 0.70], w, h);
 
     let name = stat.name.chars().take(24).collect::<String>();
-    fixed_charset_text(out, &name, x + 10.0 * scale, y + 8.0 * scale, 7.0 * scale, 10.0 * scale, 7.0 * scale, [1.0; 4], true, w, h);
+    hud_font.draw(out, &name, x + 10.0 * scale, y + 8.0 * scale, 10.0 * scale, [1.0; 4]);
 
     let health_max = stat.max_health.max(1);
     let health_frac = (stat.health.max(0) as f32 / health_max as f32).clamp(0.0, 1.0);
@@ -242,7 +213,7 @@ pub(in crate::ui) fn build_siege_hud(out: &mut Vec<UiVertex>, ui: &UiSnapshot, f
     rect(out, bar_x, health_y, bar_w, bar_h, [0.18, 0.18, 0.18, 0.90], w, h);
     rect(out, bar_x, health_y, bar_w * health_frac, bar_h, [0.28, 0.88, 0.36, 0.95], w, h);
     let health = format!("HP {}/{}", stat.health.max(0), health_max);
-    fixed_charset_text(out, &health, bar_x, health_y + 12.0 * scale, 5.5 * scale, 8.0 * scale, 5.5 * scale, [0.90, 0.94, 0.98, 1.0], true, w, h);
+    hud_font.draw(out, &health, bar_x, health_y + 12.0 * scale, 8.0 * scale, [0.90, 0.94, 0.98, 1.0]);
 
     if stat.ammo >= 0 && stat.ammo_max > 0 {
         let ammo_frac = (stat.ammo as f32 / stat.ammo_max as f32).clamp(0.0, 1.0);

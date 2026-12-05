@@ -9,7 +9,7 @@ mod marks;
 mod visibility;
 pub mod patch;
 pub use collision::{CollisionLeaf, CollisionNode, CollisionTree};
-pub use marks::{MarkBuffer, MarkColorTexture, MarkFragment, MarkSurfaces, CONTENTS_FOG, SURF_NOIMPACT, SURF_NOMARKS};
+pub use marks::{LiquidSheetHit, MarkBuffer, MarkColorTexture, MarkFragment, MarkSurfaces, CONTENTS_FOG, LIQUID_CONTENTS, SURF_NOIMPACT, SURF_NOMARKS};
 pub use visibility::{AreaLocator, Visibility};
 
 /// Maximum accepted RBSP size. Large community maps can legitimately exceed 128 MiB

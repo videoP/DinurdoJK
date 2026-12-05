@@ -441,7 +441,7 @@ impl EchoRuntime {
                 let mut had_guide_targets = false;
                 let mut had_complete_probe_cycle = false;
                 let mut had_eal_profile = false;
-                let mut movers = Vec::new();
+                let mut movers: Arc<[crate::EchoMover]> = Arc::default();
                 let mut previous_submerged = false;
                 let mut previous_software_underwater = false;
                 let mut path_listener = None;
@@ -498,12 +498,8 @@ impl EchoRuntime {
                         }
                         geometry_revision = geometry_revision.wrapping_add(1);
                     }
-                    let pending = status
-                        .movers
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take();
-                    if let Some(pending) = pending.filter(|pending| *pending != movers) {
+                    let pending = Arc::clone(&status.movers.lock().unwrap_or_else(|e| e.into_inner()));
+                    if !Arc::ptr_eq(&pending, &movers) {
                         world.set_movers(&pending);
                         for routes in &mut route_cache {
                             routes.clear();

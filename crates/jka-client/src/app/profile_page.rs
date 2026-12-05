@@ -17,7 +17,7 @@ use super::{ui_catalog, App, FrontendPage, OverlayMode};
 use crate::renderer::RenderCommand;
 use crate::ui::color_picker::{self, Part};
 use crate::ui::flex::{contains, Bounds};
-use crate::ui::kit::{EditResult, FieldEdit, FieldView, Tone};
+use crate::ui::kit::{EditResult, FieldEdit, FieldView, ScrollDrag, Scrollbar, Tone};
 use crate::ui::profile_page::{Align, HitId, ProfileView, Widget};
 use std::time::Instant;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -197,6 +197,8 @@ pub(in crate::app) struct ProfilePageUi {
     category_text: String,
     popup: Option<(PopupKind, Bounds)>,
     drag: Option<SliderDrag>,
+    scroll_drag: Option<(ListId, ScrollDrag)>,
+    scrollbars: Vec<(ListId, Scrollbar)>,
     picker: Option<PickerDrag>,
     stage_drag: Option<StageDrag>,
     /// Last slider-label click, for double-click reset.
@@ -216,6 +218,8 @@ pub(in crate::app) struct ProfilePageUi {
     look_others: bool,
     body_group: String,
     body_search: String,
+    /// Stop the preview clock while inspecting a body shape selection.
+    pub(in crate::app) preview_paused_at: Option<Instant>,
     // Force
     preset_name: String,
     presets: Option<(u8, Vec<super::profile_force::ForcePreset>)>,
@@ -267,6 +271,7 @@ pub(super) struct Build {
     pub actions: Vec<Action>,
     pub tips: Vec<(Bounds, Vec<(String, Tone)>)>,
     pub lists: Vec<(Bounds, ListId)>,
+    scrollbars: Vec<(ListId, Scrollbar)>,
     pub s: f32,
     pub popup: Option<usize>,
     /// Portrait keys to request from the catalog worker: (key, model, skin).
@@ -341,6 +346,13 @@ impl Build {
         let hit = self.act(Action::Slider(id));
         let editing = self.number.as_ref().filter(|(at, _)| *at == id).map(|(_, field)| field.clone());
         self.add(Widget::Slider { b, track, label: label.to_owned(), fraction, value: text, modified, hit, editing });
+    }
+
+    pub fn scrollbar(&mut self, list: ListId, b: Bounds, first: usize, total: usize, visible: usize) {
+        if let Some(bar) = Scrollbar::list(b, self.s, first, total, visible) {
+            self.scrollbars.push((list, bar));
+            self.add(Widget::Scroll { b, first, total, visible });
+        }
     }
 
     /// Wheel target for a scrolling list.
@@ -448,6 +460,7 @@ impl App {
             actions: Vec::with_capacity(512),
             tips: Vec::new(),
             lists: Vec::new(),
+            scrollbars: Vec::new(),
             s: frame.s,
             popup: None,
             requests: Vec::new(),
@@ -487,7 +500,7 @@ impl App {
         self.profile_popup(&mut b, &frame);
 
         let ui = &mut self.profile_page;
-        let tooltip_ok = ui.drag.is_none();
+        let tooltip_ok = ui.drag.is_none() && ui.scroll_drag.is_none();
         let view = ProfileView {
             widgets: std::mem::take(&mut b.w),
             scale: s,
@@ -498,6 +511,7 @@ impl App {
         };
         ui.actions = std::mem::take(&mut b.actions);
         ui.lists = std::mem::take(&mut b.lists);
+        ui.scrollbars = b.scrollbars;
         ui.stage = frame.stage;
         ui.region = frame.region;
         let changed = ui.view.as_ref() != Some(&view);
@@ -577,7 +591,7 @@ impl App {
             let r = (k - first) as f32;
             b.add(Widget::Item { b: [list[0], list[1] + r * row, list[2] - 6.0 * s, row], label, detail, selected, hit });
         }
-        b.add(Widget::Scroll { b: list, first, total: max_first + visible, visible });
+        b.scrollbar(ListId::Popup, list, first, max_first + visible, visible);
         b.list(pb, ListId::Popup);
     }
 
@@ -608,7 +622,23 @@ impl App {
 
     pub(in crate::app) fn tick_profile_page(&mut self) {
         let now = Instant::now();
-        if !self.profile_page_visible() {
+        let visible = self.profile_page_visible();
+        let inspecting_body = visible && self.profile_selected_section == SECTION_LOOK
+            && !self.profile_page.body_group.is_empty();
+        match (inspecting_body, self.profile_page.preview_paused_at) {
+            (true, None) => {
+                self.profile_page.preview_paused_at = Some(now);
+                self.profile_preview_key = None;
+            }
+            (false, Some(paused_at)) => {
+                let paused_since = paused_at.max(self.profile_preview_started);
+                self.profile_preview_started += now.saturating_duration_since(paused_since);
+                self.profile_page.preview_paused_at = None;
+                self.profile_preview_key = None;
+            }
+            _ => {}
+        }
+        if !visible {
             let ui = &mut self.profile_page;
             if ui.active {
                 ui.active = false;
@@ -616,6 +646,7 @@ impl App {
                 ui.popup = None;
                 ui.focus = None;
                 ui.drag = None;
+                ui.scroll_drag = None;
                 ui.number = None;
                 ui.stage_drag = None;
                 ui.hover = None;
@@ -725,6 +756,18 @@ impl App {
             self.profile_preview_key = None;
         }
         self.tick_profile_studio_camera(dt);
+        // Body-part highlight follows the Look tab's selected region.
+        let highlight = (self.profile_selected_section == SECTION_LOOK && !self.profile_page.look_others
+            && !self.profile_page.body_group.is_empty()
+            && self.profile_page.body_group != "all" && self.profile_page.body_group != "facial actions")
+            .then(|| self.profile_page.body_group.clone());
+        if self.profile_body_highlight != highlight {
+            self.profile_body_highlight = highlight;
+            self.profile_preview_key = None;
+        }
+        if self.profile_page.preview_paused_at.is_some() {
+            return;
+        }
         let stage = self.profile_page.stage;
         let p = self.profile_page.pointer;
         let over_stage = self.profile_page.stage_drag.is_none()
@@ -742,15 +785,6 @@ impl App {
                 self.profile_studio_head_look[i] = next;
                 self.profile_preview_key = None;
             }
-        }
-        // Body-part highlight follows the Look tab's selected region.
-        let highlight = (self.profile_selected_section == SECTION_LOOK && !self.profile_page.look_others
-            && !self.profile_page.body_group.is_empty()
-            && self.profile_page.body_group != "all" && self.profile_page.body_group != "facial actions")
-            .then(|| self.profile_page.body_group.clone());
-        if self.profile_body_highlight != highlight {
-            self.profile_body_highlight = highlight;
-            self.profile_preview_key = None;
         }
     }
 
@@ -787,6 +821,12 @@ impl App {
         match event {
             WindowEvent::CursorMoved { position, .. } => {
                 let p = [position.x as f32, position.y as f32];
+                if let Some((list, drag)) = self.profile_page.scroll_drag {
+                    self.cursor_position = (position.x, position.y);
+                    self.profile_page.pointer = p;
+                    self.profile_scroll_to(list, drag, p[1]);
+                    return true;
+                }
                 if let Some(drag) = self.profile_page.drag {
                     self.profile_slider_drag(drag, p[0]);
                 }
@@ -812,6 +852,10 @@ impl App {
                 self.profile_set_pointer(p);
                 false
             }
+            WindowEvent::Focused(false) | WindowEvent::Resized(_) => {
+                self.profile_page.scroll_drag = None;
+                false
+            }
             WindowEvent::CursorLeft { .. } => {
                 self.profile_page.hover = None;
                 false
@@ -825,7 +869,7 @@ impl App {
                 }
             }
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
-                let mut used = false;
+                let mut used = self.profile_page.scroll_drag.take().is_some();
                 if let Some(pick) = self.profile_page.picker.as_mut().filter(|pick| pick.part.is_some()) {
                     pick.part = None;
                     used = true;
@@ -876,6 +920,16 @@ impl App {
         let typing = self.profile_page.number.as_ref().map(|(id, ..)| *id);
         if typing.is_some() && !matches!(focus_action, Some(Action::Slider(id)) if Some(id) == typing) {
             self.profile_commit_number();
+        }
+        let popup = self.profile_page.popup.is_some();
+        let scale = self.profile_frame_scale();
+        if let Some((list, drag)) = self.profile_page.scrollbars.iter().rev()
+            .filter(|(list, _)| (*list == ListId::Popup) == popup)
+            .find_map(|(list, bar)| bar.grab(p, 4.0 * scale).map(|drag| (*list, drag)))
+        {
+            self.profile_page.scroll_drag = Some((list, drag));
+            self.profile_scroll_to(list, drag, p[1]);
+            return true;
         }
         let Some((hit, bounds)) = hit else { return inside };
         let Some(action) = self.profile_page.actions.get(hit as usize).cloned() else { return inside };
@@ -969,6 +1023,14 @@ impl App {
         self.refresh_profile_view();
         self.publish_ui();
         true
+    }
+
+    fn profile_scroll_to(&mut self, list: ListId, drag: ScrollDrag, y: f32) {
+        *self.profile_page.scroll_mut(list) = drag.first(y);
+        self.refresh_profile_view();
+        let pointer = self.profile_page.pointer;
+        self.profile_page.hover = self.profile_hit(pointer).map(|(hit, _)| hit);
+        self.publish_ui();
     }
 
     fn profile_wheel(&mut self, delta: &MouseScrollDelta) -> bool {

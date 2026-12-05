@@ -256,6 +256,7 @@ impl Renderer {
         motion_camera_sample_age: f32,
         view_latch: ViewLatchMode,
         latest_view: Option<&LatestViewState>,
+        preparation_only: bool,
     ) -> Result<FrameInfo, RenderError> {
         let frame_started = Instant::now();
         // Gap-free laps for the first frame of a new map only (see render_thread).
@@ -307,11 +308,11 @@ impl Renderer {
         // Real no-render ceiling: bypass all world/model/UI preparation and
         // composition, but return through normal swapchain acquire/submit/present.
         // The calling game thread still performs its regular network/input work.
-        if frame_probe.acquire_only
+        if !preparation_only && frame_probe.acquire_only
             && !self.egui_active && !self.asset_preview_mode {
             return self.render_acquire_probe(frame_started);
         }
-        if let Some(started) = self.acquire_probe_started {
+        if let Some(started) = self.acquire_probe_started.filter(|_| !preparation_only) {
             let elapsed = started.elapsed();
             if elapsed.as_secs_f64() < f64::from(self.acquire_probe_seconds) {
                 return self.render_acquire_probe(frame_started);
@@ -341,6 +342,12 @@ impl Renderer {
         prepare_laps.lap("frame entry + early state");
         self.sync_frame_baked_lighting(competitive_mask & probe::SUN_BAKE_SYNC == 0, &mut prepare_laps);
         if self.asset_preview_mode {
+            if preparation_only {
+                self.sync_runtime_variant_flags();
+                self.ensure_lazy_scene_pipelines();
+                self.flush_staged_queue_writes();
+                return Err(RenderError::Timeout);
+            }
             self.dynamic_model_renderer.set_studio_environment(studio_environment,&self.queue);
             self.dynamic_model_renderer.set_studio_lights(transient_lights,&self.queue);
             return self.render_asset_preview(camera, dynamic_models);
@@ -600,6 +607,23 @@ impl Renderer {
         if collision_world_only {
             self.ensure_collision_world_pipeline();
         }
+        if let Some(world) = self.world.as_mut() {
+            world.shitter_precomputed_active = false;
+            if collision_world_only && world.shitter_prepared && crate::renderer::shitter_precompute_enabled() {
+                if !world.shitter_precomputed_attempted {
+                    world.shitter_precomputed_attempted = true;
+                    world.shitter_precomputed_vertices = crate::renderer::collision_world::upload_shitter_precomputed(
+                        &self.device, &world.static_ao_gpu_vertices);
+                }
+                world.shitter_precomputed_active = !competitive_no_world && world.shitter_precomputed_vertices.is_some()
+                    && self.collision_world_pipeline.as_ref().and_then(|p| p.textured.as_ref())
+                        .is_some_and(|p| p.precomputed.is_some());
+            } else {
+                world.shitter_precomputed_vertices = None;
+                world.shitter_precomputed_attempted = false;
+                world.shitter_inline_draw = Default::default();
+            }
+        }
 
         // The main view always uses Unified. The lightweight separate-camera
         // shader remains for the optional companion spectator POV only.
@@ -658,17 +682,19 @@ impl Renderer {
             );
         }
         prepare_laps.lap("DoF setup");
-        self.gpu_profiler.begin_frame(&self.device);
-        self.frame_time_graph.begin_stats_frame(&self.device);
-        if self.cull_debug_mode != CullDebugMode::Off {
-            self.cull_diagnostics_readback.begin_frame(&self.device);
-        }
-        if render_ocean {
-            self.ocean_visibility.begin_frame(&self.device);
-            if self.photo_capture_active {
-                // The previous query describes a different capture view.
-                self.ocean_visibility.primed = false;
-                self.ocean_hidden_time = 0.0;
+        if !preparation_only {
+            self.gpu_profiler.begin_frame(&self.device);
+            self.frame_time_graph.begin_stats_frame(&self.device);
+            if self.cull_debug_mode != CullDebugMode::Off {
+                self.cull_diagnostics_readback.begin_frame(&self.device);
+            }
+            if render_ocean {
+                self.ocean_visibility.begin_frame(&self.device);
+                if self.photo_capture_active {
+                    // The previous query describes a different capture view.
+                    self.ocean_visibility.primed = false;
+                    self.ocean_hidden_time = 0.0;
+                }
             }
         }
         prepare_laps.lap("GPU profiler begin + ocean");
@@ -1442,7 +1468,7 @@ impl Renderer {
             // Map-local slope classification is built only for textured ShitteR.
             // Do this before patch and AUTO4 cache updates so any newly written
             // mutable index ranges are classified when installed, not per frame.
-            if collision_world_only && crate::renderer::shitter_texture_enabled()
+            if collision_world_only
                 && !world.shitter_prepared && world.shitter_slope_cache.is_none()
             {
                 world.shitter_slope_cache = Some(
@@ -1512,8 +1538,6 @@ impl Renderer {
             if collision_world_only && !competitive_no_world {
                 // Lazy and strictly ShitteR-only. Switching back to ordinary
                 // rendering never computes another triangle classification.
-                let textured_ready = crate::renderer::shitter_texture_enabled()
-                    && self.collision_world_pipeline.as_ref().is_some_and(|p| p.textured.is_some());
                 // This list is drawn as ONE native indexed multi-draw. Its
                 // ranges are the original world.index_buffer offsets, and it
                 // inherits exactly the normal cluster/AUTO PVS and areaportals.
@@ -1525,6 +1549,9 @@ impl Renderer {
                 draws.clear();
                 let mut gray_draws = std::mem::take(&mut self.shitter_gray_draw_scratch);
                 gray_draws.clear();
+                let precomputed = world.shitter_precomputed_active;
+                let mut inline_draws = std::mem::take(&mut self.shitter_inline_draw_scratch);
+                inline_draws.iter_mut().for_each(Vec::clear);
                 {
                     let active = active_batch_selection(world, self.pvs_mode);
                     let mask = effective_area_mask;
@@ -1549,36 +1576,34 @@ impl Renderer {
                             // or orange stand-in: one range per AUTO recipe.
                             let first = batch.indexed_range.start;
                             let count = batch.indexed_range.end - first;
-                            let gray = textured_ready && batch.source.shitter_grid == 2;
-                            crate::renderer::collision_world::push_shitter_draw(
-                                if gray { &mut gray_draws } else { &mut draws }, first, count,
-                            );
-                        } else if textured_ready {
+                            let gray = batch.source.shitter_grid == 2;
+                            let target = if precomputed && batch.is_inline_entity {
+                                &mut inline_draws[gray as usize]
+                            } else if gray { &mut gray_draws } else { &mut draws };
+                            crate::renderer::collision_world::push_shitter_draw(target, first, count);
+                        } else {
                             world.shitter_slope_cache.as_ref().expect("ShitteR classification built")
                                 .append_draws(batch.indexed_range.start,
                                     batch.indexed_range.end - batch.indexed_range.start,
                                     &mut draws, &mut gray_draws);
-                        } else {
-                            draws.push(DrawIndexedIndirectArgs {
-                                index_count: batch.indexed_range.end - batch.indexed_range.start,
-                                instance_count: 1,
-                                first_index: batch.indexed_range.start,
-                                base_vertex: 0,
-                                first_instance: 0,
-                            });
                         }
                     }
                 }
-                crate::renderer::collision_world::update_native_flat_draw(
-                    &self.device, &self.queue, &mut world.native_flat_draw, &draws,
+                crate::renderer::collision_world::update_native_grid_draw(
+                    &self.device, &self.queue, &mut world.native_grid_draw, &draws,
                 );
-                if textured_ready {
-                    crate::renderer::collision_world::update_native_flat_draw(
-                        &self.device, &self.queue, &mut world.native_flat_draw_gray, &gray_draws,
-                    );
-                }
+                crate::renderer::collision_world::update_native_grid_draw(
+                    &self.device, &self.queue, &mut world.native_grid_draw_gray, &gray_draws,
+                );
                 self.cpu_compact_indirect_scratch = draws;
                 self.shitter_gray_draw_scratch = gray_draws;
+                if precomputed {
+                    for (cached, draws) in world.shitter_inline_draw.iter_mut().zip(&inline_draws) {
+                        crate::renderer::collision_world::update_native_grid_draw(
+                            &self.device, &self.queue, cached, draws);
+                    }
+                }
+                self.shitter_inline_draw_scratch = inline_draws;
             }
             if self.grass_enabled && !frame_probe.skip_legacy_world_effects
                 && competitive_mask & probe::GRASS == 0 {
@@ -1989,7 +2014,7 @@ impl Renderer {
         // the main submit (SMAA, CRT, menu backdrop) and for the HDR/Studio
         // pause paths; those frames draw the local HUD late, as before.
         let stream_now = Instant::now();
-        let stream_due = self.stream_output.capture_due(stream_now);
+        let stream_due = !preparation_only && self.stream_output.capture_due(stream_now);
         let stream_inline = stream_due && self.hdr_output.is_none() && !self.smaa_enabled
             && !crt_active && !menu_backdrop_active
             && self.studio_world_viewport.is_none() && self.studio_export_size.is_none();
@@ -2003,6 +2028,16 @@ impl Renderer {
         let present_copy = studio_composite.is_none() && !early_submit
             && !stream_deferred && self.present_copy_frame(menu_backdrop_active);
         info.present_copy = present_copy;
+        // Reuse the actual visible-frame admission/selection logic above. No
+        // swapchain acquisition, scene encoder or presentation while hidden.
+        if preparation_only {
+            if studio_composite.is_none() && (self.hdr_output.is_none() || !crt_active)
+                && self.native_2d_encoded_surface_eligible() {
+                let _ = self.ensure_encoded_2d_pipelines();
+            }
+            self.flush_staged_queue_writes();
+            return Err(RenderError::PreparationOnly);
+        }
         let (frame, surface_view) = if studio_composite.is_some() {
             let frame = self.acquire_render_frame(&mut info)?;
             (Some(frame), self.early_present_view())
@@ -4886,9 +4921,8 @@ impl Renderer {
             pass.set_index_buffer(world.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             if collision_world_only && !competitive_no_world {
                 if let Some(pipeline) = self.collision_world_pipeline.as_ref() {
-                    let orange = world.native_flat_draw.as_ref().filter(|d| d.count != 0);
-                    let textured = crate::renderer::shitter_texture_enabled()
-                        .then_some(pipeline.textured.as_ref()).flatten();
+                    let orange = world.native_grid_draw.as_ref().filter(|d| d.count != 0);
+                    let textured = pipeline.textured.as_ref();
                     if let Some(textured) = textured {
                         pass.set_bind_group(1, &textured.bind_group, &[]);
                         if capture_api_calls {
@@ -4897,30 +4931,40 @@ impl Renderer {
                         // Draw gray walkable surfaces first. Strict depth test
                         // makes any exact coplanar decorative duplicates unable
                         // to overwrite the walkable face with orange.
-                        for (draw, shader) in [
-                            (world.native_flat_draw_gray.as_ref(), &textured.gray_pipeline),
-                            (orange, &textured.pipeline),
+                        let packed = if world.shitter_precomputed_active {
+                            world.shitter_precomputed_vertices.as_ref().zip(textured.precomputed.as_ref())
+                        } else { None };
+                        let mut packed_bound = false;
+                        for (grid, draw, original_shader) in [
+                            (1, world.native_grid_draw_gray.as_ref(), &textured.gray_pipeline),
+                            (0, orange, &textured.pipeline),
                         ] {
-                            let Some(draw) = draw.filter(|draw| draw.count != 0) else { continue; };
-                            pass.set_pipeline(shader);
-                            pass.multi_draw_indexed_indirect(&draw.buffer, 0, draw.count);
-                            info.world_encoded_batches += draw.count;
-                            info.world_multidraw_groups += 1;
-                            info.world_multidraw_batches += draw.count;
-                            if capture_api_calls {
-                                info.perf_encode_calls.set_pipeline += 1;
-                                info.perf_encode_calls.multi_draw_indexed_indirect_count += 1;
+                            let static_draw = draw.filter(|d| d.count != 0);
+                            let inline_draw = packed.and_then(|_| world.shitter_inline_draw[grid].as_ref())
+                                .filter(|d| d.count != 0);
+                            for (draw, use_packed) in [(static_draw, packed.is_some()), (inline_draw, false)] {
+                                let Some(draw) = draw else { continue; };
+                                let shader = if use_packed { &packed.expect("packed pipeline").1[grid] } else { original_shader };
+                                if packed_bound != use_packed {
+                                    let buffer = if use_packed { packed.expect("packed vertices").0 } else { &world.vertex_buffer };
+                                    pass.set_vertex_buffer(0, buffer.slice(..));
+                                    packed_bound = use_packed;
+                                    if capture_api_calls { info.perf_encode_calls.set_vertex_buffer += 1; }
+                                }
+                                pass.set_pipeline(shader);
+                                pass.multi_draw_indexed_indirect(&draw.buffer, 0, draw.count);
+                                info.world_encoded_batches += draw.count;
+                                info.world_multidraw_groups += 1;
+                                info.world_multidraw_batches += draw.count;
+                                if capture_api_calls {
+                                    info.perf_encode_calls.set_pipeline += 1;
+                                    info.perf_encode_calls.multi_draw_indexed_indirect_count += 1;
+                                }
                             }
                         }
-                    } else if let Some(draw) = orange {
-                        pass.set_pipeline(&pipeline.pipeline);
-                        pass.multi_draw_indexed_indirect(&draw.buffer, 0, draw.count);
-                        info.world_encoded_batches = draw.count;
-                        info.world_multidraw_groups += 1;
-                        info.world_multidraw_batches += draw.count;
-                        if capture_api_calls {
-                            info.perf_encode_calls.set_pipeline += 1;
-                            info.perf_encode_calls.multi_draw_indexed_indirect_count += 1;
+                        if packed_bound {
+                            pass.set_vertex_buffer(0, world.vertex_buffer.slice(..));
+                            if capture_api_calls { info.perf_encode_calls.set_vertex_buffer += 1; }
                         }
                     }
                 }
@@ -4964,6 +5008,23 @@ impl Renderer {
                         }
                     }
                 }};
+            }
+            let mut blood_clouds_pending = ninja_blood_active && self.ninja_blood.has_clouds();
+            macro_rules! draw_blood_clouds {
+                () => {
+                    world_encoding!(false);
+                    if self.ninja_blood.draw(&mut pass, true) {
+                        current_pipeline = None;
+                        pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                        pass.set_bind_group(2, if enhanced_world_shader { &world.lighting_bind_group } else { &world.lighting_bind_group_lean }, &[]);
+                        pass.set_bind_group(3, world_shadow_receiver_bind_group, &[]);
+                        pass.set_bind_group(4, &self.planar_reflection.bind_group, &[]);
+                        if enhanced_world_shader { pass.set_bind_group(5, &self.ocean_optics.bind_group, &[]); }
+                        pass.set_vertex_buffer(0, world.vertex_buffer.slice(..));
+                        pass.set_vertex_buffer(1, world.legacy_dlight_surface_id_buffer.slice(..));
+                        pass.set_index_buffer(world.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    }
+                };
             }
             // Grass no longer interleaves mid-loop (see the comment at its one
             // remaining call site below), so this never flips true inside the
@@ -5177,6 +5238,12 @@ impl Renderer {
                     batch.source.late_sorted_material,
                     batch.source.authored_sort_priority < crate::scene::SS_OPAQUE_SORT_PRIORITY,
                 ));
+                // Unpromoted water blends over the cloud. Promoted water
+                // receives it in the pre-optics scene capture below.
+                if blood_clouds_pending && !defer_batch && (batch.source.water || batch.source.acid_slime) {
+                    draw_blood_clouds!();
+                    blood_clouds_pending = false;
+                }
                 if inline_grouping
                     && batch.is_inline_entity
                     && batch.inline_group != u32::MAX
@@ -6296,6 +6363,7 @@ impl Renderer {
             }
 
             world_encoding!(false);
+            if blood_clouds_pending { draw_blood_clouds!(); }
             // Translucent FX lying under the water (a submerged saber blade and
             // glow): drawn here, before the water captures the scene, so it
             // refracts and fogs them; the water's depth would hide them after.
@@ -7512,7 +7580,7 @@ impl Renderer {
             }
 
             let ninja_fire_drawn = ninja_fire_active && self.ninja_fire.draw(&mut pass);
-            let ninja_blood_drawn = ninja_blood_active && self.ninja_blood.draw(&mut pass);
+            let ninja_blood_drawn = ninja_blood_active && self.ninja_blood.draw(&mut pass, false);
             let lava_embers_drawn = ninja_lava_active && self.ninja_lava_embers.draw(&mut pass);
             if ninja_fire_drawn || ninja_blood_drawn || lava_embers_drawn {
                 pass.set_bind_group(0,&self.camera_bind_group,&[]);
@@ -9520,7 +9588,8 @@ impl Renderer {
                 ui::CrtScope::Everything => !self.egui_active,
             };
         if let Some(overlay) = self.tile_cost_overlay.as_mut() {
-            overlay.prepare(&self.device, &self.queue, self.config.width, self.config.height);
+            overlay.prepare(&self.device, &self.queue, self.config.width, self.config.height,
+                self.ui_clean_font_metrics.as_deref());
         }
         let tile_cost_overlay_ready = !self.egui_active
             && self.tile_cost_overlay.as_ref().is_some_and(|overlay| overlay.draw_ready());

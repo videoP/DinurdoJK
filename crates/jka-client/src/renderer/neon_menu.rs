@@ -1099,10 +1099,10 @@ mod tests {
     #[test]
     fn neon_menu_shaders_validate() {
         validate(include_str!("../neon_menu/neon_signs.wgsl"), "neon_signs");
-        validate(include_str!("../neon_menu/neon_text.wgsl"), "neon_text");
-        validate(include_str!("../neon_menu/neon_blur.wgsl"), "neon_blur");
-        validate(include_str!("../neon_menu/neon_outside.wgsl"), "neon_outside");
-        validate(include_str!("../neon_menu/neon_window.wgsl"), "neon_window");
+        validate(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/neon_menu/neon_text.wgsl")), "neon_text");
+        validate(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/neon_menu/neon_blur.wgsl")), "neon_blur");
+        validate(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/neon_menu/neon_outside.wgsl")), "neon_outside");
+        validate(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/neon_menu/neon_window.wgsl")), "neon_window");
     }
 
     #[test]

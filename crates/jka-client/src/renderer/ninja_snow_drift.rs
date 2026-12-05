@@ -252,7 +252,7 @@ fn pipeline(device: &wgpu::Device, weather: &wgpu::BindGroupLayout,
 }
 
 fn shader_source(fog: bool) -> String {
-    let mut base = include_str!("../froxel_fog.wgsl").to_string();
+    let mut base = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/froxel_fog.wgsl")).to_string();
     let mut sources = String::new();
     if fog {
         base = base.replace("// NINJA_FOG_RAY", "let ninja_ray = ninja_fog_ray_bounds(settings.camera_pos_time.xyz, ray);")

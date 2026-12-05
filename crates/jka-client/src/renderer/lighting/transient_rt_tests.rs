@@ -5,7 +5,7 @@ use super::*;
 // or losing their raster shadow when transient lighting enables hardware RT.
 fn routing_source(glass: bool) -> String {
     let donor = ray_traced_world_shader_source_with_features(
-        include_str!("../../bsp.wgsl"), ReceiverFeatures { glass },
+        include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl")), ReceiverFeatures { glass },
     ).unwrap();
     let mut source = String::new();
     source.push_str(rt_models::declaration(&donor, "struct PointLight ").unwrap());
@@ -150,7 +150,7 @@ fn transient_rt_gpu_routes_static_lights_to_raster() {
 
 #[test]
 fn rt_dynamic_lights_preserve_raster_sun_receivers() {
-    for base in [include_str!("../../bsp.wgsl"), include_str!("../../bsp_lean.wgsl")] {
+    for base in [include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl")), include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl"))] {
         let base = base.replace("\r\n", "\n");
         let source = ray_traced_world_shader_source_with_features(&base, ReceiverFeatures { glass: true }).unwrap();
         for name in ["cascaded_shadow_visibility", "sun_shadow_transmission"] {

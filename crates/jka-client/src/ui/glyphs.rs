@@ -125,49 +125,6 @@ pub(in crate::ui) fn muted(out: &mut Vec<UiVertex>, bounds: [f32; 4], alpha: f32
     segment(out, [x + w * 0.02, y + h * 0.95], [x + w * 0.98, y + h * 0.05], stroke, ink, width, height);
 }
 
-/// A lightsaber from `hilt` (pommel end) to `tip`: a dark ribbed hilt over the
-/// first fifth, then a glowing blade in `blade` with a white-hot core.
-pub(in crate::ui) fn lightsaber(
-    out: &mut Vec<UiVertex>,
-    hilt: [f32; 2],
-    tip: [f32; 2],
-    thickness: f32,
-    blade: [f32; 4],
-    width: u32,
-    height: u32,
-) {
-    let along = |t: f32| [hilt[0] + (tip[0] - hilt[0]) * t, hilt[1] + (tip[1] - hilt[1]) * t];
-    let emitter = along(0.22);
-    // Glow, then core: two widths of the same segment read as light, not paint.
-    // The core is only tinted toward white, so the blade keeps its colour.
-    let core = [0.5 + blade[0] * 0.5, 0.5 + blade[1] * 0.5, 0.5 + blade[2] * 0.5, 0.95 * blade[3]];
-    segment(out, emitter, tip, thickness * 3.4, [blade[0], blade[1], blade[2], 0.28 * blade[3]], width, height);
-    segment(out, emitter, tip, thickness * 2.0, [blade[0], blade[1], blade[2], 0.80 * blade[3]], width, height);
-    segment(out, emitter, along(0.985), thickness * 0.6, core, width, height);
-    // Hilt: steel body, darker grip bands, a bright emitter ring.
-    segment(out, hilt, emitter, thickness * 1.25, [0.62, 0.62, 0.64, blade[3]], width, height);
-    for band in [0.05, 0.10, 0.15] {
-        segment(out, along(band), along(band + 0.025), thickness * 1.35, [0.12, 0.11, 0.10, blade[3]], width, height);
-    }
-    segment(out, along(0.205), emitter, thickness * 1.55, [0.85, 0.85, 0.86, blade[3]], width, height);
-}
-
-/// Two crossed sabers filling `bounds`: red rising left to right, blue the
-/// other way. Stands between the two team scores.
-pub(in crate::ui) fn crossed_sabers(
-    out: &mut Vec<UiVertex>,
-    bounds: [f32; 4],
-    red: [f32; 4],
-    blue: [f32; 4],
-    width: u32,
-    height: u32,
-) {
-    let [x, y, w, h] = bounds;
-    let thickness = (h * 0.06).max(1.5);
-    lightsaber(out, [x + w * 0.08, y + h * 0.92], [x + w * 0.92, y + h * 0.08], thickness, red, width, height);
-    lightsaber(out, [x + w * 0.92, y + h * 0.92], [x + w * 0.08, y + h * 0.08], thickness, blue, width, height);
-}
-
 /// Texture source of the avatar atlas (`ui.wgsl` binding 9).
 pub(in crate::ui) const AVATAR_SOURCE: f32 = 9.0;
 

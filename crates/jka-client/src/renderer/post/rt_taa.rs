@@ -151,9 +151,7 @@ pub(super) fn input_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
 }
 
 pub(super) fn source() -> Result<String, String> {
-    let post = weather::with_weather_surface(&weather::with_post_settings(include_str!(
-        "../../post.wgsl"
-    )));
+    let post = weather::with_weather_surface(&weather::with_post_settings(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/post.wgsl"))));
     let old = declaration(&post, "fn taa_resolve_bevy(")?;
     let mut source = post.replacen(
         old,
@@ -173,7 +171,7 @@ pub(super) fn source() -> Result<String, String> {
     source = source.replacen(anchor, "    if (settings.aa.w > 2.5) {\n        let affected = rt_taa_mask(input.uv, centre_depth);\n        let debug = select(vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), affected);\n        return TaaFragmentOut(vec4<f32>(debug, 1.0), vec4<f32>(0.0));\n    }\n    let taa = taa_resolve_bevy(input.uv);", 1);
     for name in ["PointLight", "ClusterRecord", "LightingSettings"] {
         source.push_str(declaration(
-            include_str!("../../bsp.wgsl"),
+            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl")),
             &format!("struct {name} "),
         )?);
         source.push_str(";\n");

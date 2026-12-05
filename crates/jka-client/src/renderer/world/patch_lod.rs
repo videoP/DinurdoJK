@@ -977,7 +977,7 @@ pub(in crate::renderer) fn update(
             };
             stats.index_upload_bytes += bytes;
             stats.index_writes += writes;
-            if crate::renderer::collision_world_only() && crate::renderer::shitter_texture_enabled()
+            if crate::renderer::collision_world_only()
                 && range.start == lod.geometries[geometry].reserved.start
             {
                 let mut indices = Vec::new();
@@ -1059,7 +1059,7 @@ pub(in crate::renderer) fn update(
             stats.index_upload_bytes += bytes;
             stats.index_writes += writes;
             stats.recipe_rewrites += 1;
-            if crate::renderer::collision_world_only() && crate::renderer::shitter_texture_enabled() {
+            if crate::renderer::collision_world_only() {
                 let mut indexes = Vec::new();
                 lod.recipe_indices(&world.auto4_geometry_members[recipe], &world.full_batches,
                     &world.bsp_model_lod, &mut indexes);
@@ -1097,7 +1097,7 @@ pub(in crate::renderer) fn update(
             stats.index_writes += 1;
         }
         stats.recipe_rewrites += 1;
-        if crate::renderer::collision_world_only() && crate::renderer::shitter_texture_enabled() {
+        if crate::renderer::collision_world_only() {
             let (cache, vertices, models) = (&mut world.shitter_slope_cache,
                 &world.static_ao_gpu_vertices, &world.inline_models);
             if let Some(cache) = cache.as_mut() {

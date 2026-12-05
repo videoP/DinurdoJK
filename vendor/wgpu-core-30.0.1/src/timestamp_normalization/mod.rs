@@ -137,6 +137,8 @@ impl TimestampNormalizer {
 
             let preprocessed_src = alloc::format!("{common_src}\n{src}");
 
+            hal::djk_slang_capture::naga_use("WGSL parse", "WGPU internal timestamp normalization",
+                format_args!("shader=timestamp_normalization"));
             #[cfg(feature = "wgsl")]
             let module = naga::front::wgsl::parse_str(&preprocessed_src).map_err(|inner| {
                 TimestampNormalizerInitError::ParseWgsl(naga::error::ShaderError {
@@ -150,6 +152,8 @@ impl TimestampNormalizer {
             let module =
                 panic!("Timestamp normalization requires the wgsl feature flag to be enabled!");
 
+            hal::djk_slang_capture::naga_use("validation", "WGPU internal timestamp normalization",
+                format_args!("shader=timestamp_normalization"));
             let info = crate::device::create_validator(
                 wgt::Features::IMMEDIATES,
                 wgt::DownlevelFlags::empty(),
@@ -167,6 +171,8 @@ impl TimestampNormalizer {
                 module: alloc::borrow::Cow::Owned(module),
                 info,
                 debug_source: None,
+                djk_cache_identity: None,
+                djk_slang_capture_id: None,
             });
             let hal_desc = hal::ShaderModuleDescriptor {
                 label: hal_label(

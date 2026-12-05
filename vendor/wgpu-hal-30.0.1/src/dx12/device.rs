@@ -367,6 +367,8 @@ impl super::Device {
                         hlsl::Writer::new(&mut source, naga_options, &pipeline_options);
 
                     profiling::scope!("naga::back::hlsl::write");
+                    crate::djk_slang_capture::naga_use("HLSL generation", "DX12 stage uses a Naga shader module",
+                        format_args!("entry={}, stage={naga_stage:?}", stage.entry_point));
                     let mut reflection_info = writer
                         .write(&module, &info, frag_ep.as_ref())
                         .map_err(|e| {
@@ -387,6 +389,13 @@ impl super::Device {
                     "Naga generated shader for {entry_point:?} at {naga_stage:?}:\n{source}"
                 );
 
+                if crate::djk_slang_capture::enabled() {
+                    let _ = crate::djk_slang_capture::save("dx12-source", "slang", source.as_bytes(), &format!(
+                        "kind=generated-hlsl-source-candidate\nsource_id={:?}\noriginal_entry={}\nemitted_entry={}\nstage={:?}\nshader_model={:?}\nconstants_bits={}\nzero_initialize_workgroup_memory={}\noptions={:?}",
+                        naga_shader.djk_slang_capture_id, stage.entry_point, entry_point, naga_stage,
+                        naga_options.shader_model, crate::djk_slang_capture::constants(stage.constants),
+                        stage.zero_initialize_workgroup_memory, naga_options));
+                }
                 ShaderCacheKey {
                     source,
                     entry_point,
@@ -401,6 +410,31 @@ impl super::Device {
                 shader_model: naga_options.shader_model,
             },
             super::ShaderModuleSource::DxilPassthrough(passthrough) => {
+                // First-party DinurdoJK minimal BSP DXIL ABI. Do not rely on
+                // the shader label (wgpu can strip labels in release builds).
+                // Check the actual layout used to construct this root signature.
+                if stage.entry_point == "fs_world_minimal" {
+                    let binding = |group, binding, space, register| {
+                        naga_options.binding_map.get(&naga::ResourceBinding { group, binding })
+                            .is_some_and(|target| target.space == space && target.register == register
+                                && target.binding_array_size.is_none()
+                                && target.dynamic_storage_buffer_offsets_index.is_none())
+                    };
+                    let sampler_indices = naga_options.sampler_buffer_binding_map
+                        .get(&naga::back::hlsl::SamplerIndexBufferKey { group: 1 });
+                    let heap = &naga_options.sampler_heap_target.standard_samplers;
+                    if naga_stage != naga::ShaderStage::Fragment
+                        || naga_options.shader_model < naga::back::hlsl::ShaderModel::V6_0
+                        || !binding(0, 0, 0, 0) || !binding(1, 4, 0, 2)
+                        || !binding(1, 0, 0, 3) || !binding(1, 2, 0, 4)
+                        || !binding(1, 1, 255, 0) || !binding(1, 3, 255, 1)
+                        || !sampler_indices.is_some_and(|target| target.space == 0 && target.register == 27)
+                        || heap.space != 0 || heap.register != 0
+                    {
+                        return Err(crate::PipelineError::Linkage(stage_bit,
+                            "DinurdoJK minimal BSP DXIL root-signature/SM6 ABI mismatch".into()));
+                    }
+                }
                 return Ok(super::CompiledShader::Precompiled(
                     passthrough.shader.clone(),
                 ))
@@ -466,6 +500,12 @@ impl super::Device {
         }
 
         Ok(compiled_shader)
+    }
+
+    /// DinurdoJK's trusted DXIL experiment must not submit SM6 bytecode to
+    /// an adapter configured for the legacy FXC/SM5.1 route.
+    pub fn djk_supports_dxil_sm60(&self) -> bool {
+        self.shared.private_caps.shader_model >= naga::back::hlsl::ShaderModel::V6_0
     }
 
     pub fn raw_device(&self) -> &Direct3D12::ID3D12Device {

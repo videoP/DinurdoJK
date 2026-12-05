@@ -376,7 +376,7 @@ impl Compute {
 }
 
 fn shader_source() -> Result<String, String> {
-    let donor = ray_traced_world_shader_source(include_str!("../../bsp.wgsl"))?;
+    let donor = ray_traced_world_shader_source(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl")))?;
     let declaration = rt_models::declaration;
     let mut source = String::from("enable wgpu_ray_query;\n");
     source.push_str(crate::material_flags::shader_constants());

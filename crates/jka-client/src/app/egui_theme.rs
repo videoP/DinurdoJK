@@ -54,9 +54,27 @@ tokens! {
 }
 
 /// `classic` under the Classic scheme and `other` under any other: for the few
-/// colours that are literals at their call site rather than tokens.
+/// colours that are literals at their call site rather than tokens. Under a
+/// light theme the Classic literal is used with its lightness mirrored.
 pub(super) fn pick(classic: egui::Color32, other: egui::Color32) -> egui::Color32 {
+    if !crate::palette::is_light() {
+        return pick_dark(classic, other);
+    }
+    let [r, g, b, a] = classic.to_srgba_unmultiplied();
+    let shift = 255 - i16::from(r.max(g).max(b)) - i16::from(r.min(g).min(b));
+    let mirror = |v: u8| (i16::from(v) + shift).clamp(0, 255) as u8;
+    egui::Color32::from_rgba_unmultiplied(mirror(r), mirror(g), mirror(b), a)
+}
+
+/// [`pick`] for surfaces that stay dark under a light theme (Render Studio).
+pub(super) fn pick_dark(classic: egui::Color32, other: egui::Color32) -> egui::Color32 {
     if crate::palette::active() == Scheme::Classic { classic } else { other }
+}
+
+/// The strongest foreground on a menu surface: white, or the text colour on a
+/// light theme.
+pub(super) fn bright() -> egui::Color32 {
+    if crate::palette::is_light() { TEXT() } else { egui::Color32::WHITE }
 }
 
 // ---------------------------------------------------------------- metrics --
@@ -91,11 +109,10 @@ fn widget(
 }
 
 pub(super) fn apply(ctx: &egui::Context) {
-    // The palette is dark-only. Without this egui follows the OS theme, and a
-    // light-mode Windows swaps every native widget (text fields, drag values,
-    // combo boxes) to white light-theme visuals that these styles never touch.
+    // One egui theme slot whatever the OS prefers, so Windows never swaps the
+    // visuals behind these styles. Its defaults follow our palette's lightness.
     ctx.options_mut(|options| options.theme_preference = egui::ThemePreference::Dark);
-    let mut visuals = egui::Visuals::dark();
+    let mut visuals = if crate::palette::is_light() { egui::Visuals::light() } else { egui::Visuals::dark() };
     visuals.panel_fill = SURFACE();
     visuals.window_fill = SURFACE();
     visuals.window_stroke = egui::Stroke::new(1.0_f32, LINE_STRONG());

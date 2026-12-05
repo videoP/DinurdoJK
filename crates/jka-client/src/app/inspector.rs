@@ -750,6 +750,11 @@ impl App {
             }
         } else if let Some(entity) = hit_entity {
             let identified = crosshair::identify_client(entity);
+            // CG_ScanForCrosshairEntity: a piloted vehicle also records
+            // cg.crosshairVehNum / cg.crosshairVehTime.
+            if viewer.team != TEAM_SPECTATOR && identified.is_some_and(|(_, is_pilot)| is_pilot) {
+                self.crosshair_vehicle = Some((i32::from(entity.number), now));
+            }
             if viewer.team != TEAM_SPECTATOR {
                 let (target, is_pilot) = identified.unwrap_or((i32::from(entity.number), false));
                 seen = Some(CrosshairSeen {

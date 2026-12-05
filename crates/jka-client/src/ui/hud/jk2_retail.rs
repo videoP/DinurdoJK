@@ -462,13 +462,8 @@ pub(in crate::ui) fn build_enhanced_flag_status(
         }
         let x = 39.0 * scale;
         let y = (y + 10.0) * scale;
-        if let Some(font) = font {
-            crate::ui::proportional_text_uniform(out, &line, font, x, y, 0.65,
-                color, true, w, h);
-        } else {
-            crate::ui::fixed_charset_text(out, &line, x, y,
-                7.0 * scale, 12.0 * scale, 7.0 * scale, color, true, w, h);
-        }
+        super::font::HudFont::new(ui, w, h).draw(out, &line, x, y,
+            super::font::HudFont::legacy_line(font, 0.65, scale), color);
     }
 }
 
@@ -605,21 +600,12 @@ pub(in crate::ui) fn build_select_chrome(
 }
 
 fn select_label(
-    out: &mut Vec<UiVertex>, label: &str,
+    out: &mut Vec<UiVertex>, ui: &UiSnapshot, label: &str,
     color: [f32; 4], font: Option<&crate::ui::ProportionalFont>, w: u32, h: u32,
 ) {
     let scale = h as f32 / 480.0;
-    let x = w as f32 * 0.5;
-    if let Some(font) = font {
-        let size = 0.55;
-        let width = crate::ui::proportional_text_width(label, font, size) * scale;
-        crate::ui::proportional_text_uniform(out, label, font, x - width * 0.5,
-            455.0 * scale, size, color, true, w, h);
-    } else {
-        let width = 8.0 * scale;
-        crate::ui::fixed_charset_text(out, label, x - label.len() as f32 * width * 0.5,
-            455.0 * scale, width, 12.0 * scale, width, color, true, w, h);
-    }
+    super::font::HudFont::new(ui, w, h).draw_centered(out, label, w as f32 * 0.5, 455.0 * scale,
+        super::font::HudFont::legacy_line(font, 0.55, scale), color);
 }
 
 /// Dedicated JK2 weapon carousel. JKA IDs (saber=3, concussion=15) and
@@ -660,7 +646,7 @@ pub(in crate::ui) fn build_weapon_select(
         draw(visible[(center + i) % visible.len()],
             372.0 + (i as f32 - 1.0) * 52.0, 420.0, 40.0);
     }
-    select_label(out, JK2_WEAPON_NAMES[selection.selected as usize],
+    select_label(out, ui, JK2_WEAPON_NAMES[selection.selected as usize],
         [0.875, 0.718, 0.121, 1.0], font, w, h);
 }
 
@@ -693,7 +679,7 @@ pub(in crate::ui) fn build_inventory_select(
         painter.image(JK2_ITEM_ICONS[visible[(center+i) % visible.len()]],
             376.0 + (i as f32 - 1.0)*56.0, 420.0, 40.0, 40.0, WHITE);
     }
-    select_label(out, JK2_ITEM_NAMES[selection.selected as usize],
+    select_label(out, ui, JK2_ITEM_NAMES[selection.selected as usize],
         [0.312, 0.75, 0.621, 1.0], font, w, h);
 }
 

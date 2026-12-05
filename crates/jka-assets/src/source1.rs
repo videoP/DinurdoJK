@@ -92,6 +92,9 @@ pub struct SourceBone {
     pub name: String,
     pub parent: Option<usize>,
     pub jiggle: Option<SourceJiggleParams>,
+    /// Optional spring direction in the original bone-local frame. StudioMDL
+    /// uses local +Z; imported rigs can supply their own joint-to-tip axis.
+    pub jiggle_axis: Option<[f32; 3]>,
     pub bind_position: [f32; 3],
     pub bind_quaternion: [f32; 4],
     /// StudioMDL's authored inverse bind matrix (`mstudiobone_t::poseToBone`).
@@ -272,6 +275,7 @@ pub fn parse_source1_skeleton(bytes: &[u8]) -> Result<SourceSkeleton, String> {
         bones.push(SourceBone {
             name,
             jiggle,
+            jiggle_axis: None,
             parent: (parent >= 0).then_some(parent as usize),
             bind_position,
             bind_quaternion,

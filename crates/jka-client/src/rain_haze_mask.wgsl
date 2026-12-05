@@ -11,21 +11,11 @@ const JKA_TO_GODOT_METERS: f32 = 1.0 / 64.0;
 // haze mask: one source-wind lookup feeds a whole 8x8 compute tile.
 var<workgroup> shared_gust: f32;
 
-fn valid_depth(depth: f32) -> bool {
-    return depth > 0.0 && depth < 999999.0;
-}
+// @djk-include post/depth_reconstruction.wgsl#valid_depth
 
-fn world_ray(uv: vec2<f32>) -> vec3<f32> {
-    // Reversed-Z: unproject on the far plane (see post.wgsl world_ray).
-    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
-    var world_far = settings.inv_view_proj * ndc;
-    world_far = world_far / max(abs(world_far.w), 1e-6);
-    return normalize(world_far.xyz - settings.camera_pos_time.xyz);
-}
+// @djk-include post/depth_reconstruction.wgsl#world_ray
 
-fn world_position(uv: vec2<f32>, depth: f32) -> vec3<f32> {
-    return settings.camera_pos_time.xyz + world_ray(uv) * depth;
-}
+// @djk-include post/depth_reconstruction.wgsl#world_position
 
 fn godot_grass_wind_strength(world: vec3<f32>) -> f32 {
     // Same gust-strength field used by grass/rain. The field itself travels at

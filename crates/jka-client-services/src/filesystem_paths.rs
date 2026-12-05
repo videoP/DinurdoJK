@@ -190,8 +190,22 @@ pub fn save(_base: &Path, roots: &FilesystemRoots) -> Result<(), String> {
     std::fs::write(&file, contents).map_err(|error| format!("{}: {error}", file.display()))
 }
 
-/// Recognize startup +set overrides before the first asset-index prewarm. The
-/// normal console processing still sees the commands later, for cvar display.
+/// Root cvars a startup `+set` may override for this launch only.
+const ROOT_CVARS: [&str; 8] = [
+    "fs_basepath", "fs_homepath", "fs_cdpath", "fs_jk2basepath",
+    "fs_jk2homepath", "fs_jk2cdpath", "fs_forcegame", "fs_jk2forcegame",
+];
+
+/// Whether `command` is a `+set`/`+seta` of a root cvar. Such startup
+/// overrides are launch-only (OpenJK's fs_* are INIT cvars): the caller drops
+/// them from the console queue, since the console setter saves the paths INI.
+pub fn is_root_override(command: &str) -> bool {
+    let mut words = command.split_whitespace();
+    words.next().is_some_and(|word| word.eq_ignore_ascii_case("set") || word.eq_ignore_ascii_case("seta"))
+        && words.next().is_some_and(|name| ROOT_CVARS.iter().any(|cvar| name.eq_ignore_ascii_case(cvar)))
+}
+
+/// Recognize startup +set overrides before the first asset-index prewarm.
 pub fn apply_startup_commands(
     base: &Path, roots: &mut FilesystemRoots, commands: &[String],
 ) -> Result<(), String> {

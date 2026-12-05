@@ -1070,6 +1070,7 @@ struct PendingExternalPlayerEvent {
 }
 
 pub struct ClientGameState {
+    pub(crate) water_wetness: crate::water_wetness::WetnessTracker,
     private_duel: PrivateDuelState,
     entities: Vec<CEntity>,
     /// jaPRO `cg_entities[client].vChatTime`: until when a client's voice-chat
@@ -1149,6 +1150,7 @@ fn breath_weather_command_enables_cold(command: &str) -> bool {
 impl Default for ClientGameState {
     fn default() -> Self {
         Self {
+            water_wetness: Default::default(),
             private_duel: PrivateDuelState::default(),
             entities: vec![CEntity::default(); MAX_GENTITIES],
             vchat_until: [0; MAX_CLIENTS],
@@ -1235,6 +1237,7 @@ impl ClientGameState {
         configstrings: &BTreeMap<u16, Vec<u8>>,
         server_command_sequence: i32,
     ) {
+        self.water_wetness.clear();
         self.private_duel = PrivateDuelState::default();
         self.entities.fill(CEntity::default());
         self.vchat_until = [0; MAX_CLIENTS];
@@ -1429,6 +1432,10 @@ impl ClientGameState {
     fn configstring_modified(&mut self, index: u16) {
         self.apply_configstring_state(index, true);
         if let Some(client) = index.checked_sub(CS_PLAYERS).filter(|&slot| usize::from(slot) < MAX_CLIENTS) {
+            // An empty CS_PLAYERS slot is a disconnect, not a PVS exit.
+            if self.configstring(index).is_none_or(|info| info.is_empty()) {
+                self.water_wetness.reset_entity(client);
+            }
             let info = self.configstring(index).filter(|info| !info.is_empty());
             let name = info.and_then(|info| info_value(info, b"n")).map(bytes_to_lossless_ascii);
             let team = info.map(|info| {
@@ -2535,7 +2542,36 @@ impl ClientGameState {
             return Err("CG_ProcessSnapshots: server time went backwards".to_owned());
         }
 
+        // Reliable body-copy commands must transfer the old history before
+        // snapshot-based fallback respawn detection clears the source slot.
         self.execute_server_commands(next.server_command_num)?;
+        if (current.snap_flags ^ next.snap_flags) & SNAPFLAG_SERVERCOUNT != 0 {
+            self.water_wetness.clear();
+        }
+        let previous_ps = &current.player_state;
+        let next_ps = &next.player_state;
+        // A spectator target change is not a respawn. Compare the same
+        // authoritative playerState owner and never the interpolated camera.
+        if previous_ps.field_i32("clientNum") == next_ps.field_i32("clientNum")
+            && previous_ps.persistant[4] != next_ps.persistant[4] // PERS_SPAWN_COUNT
+        {
+            if let Some(client) = next_ps.field_i32("clientNum").and_then(|id| u16::try_from(id).ok()) {
+                self.water_wetness.reset_entity(client);
+            }
+        }
+        // Fallback for servers without the reliable restore command. The old
+        // centity state survives PVS exits; an ordinary teleport is not death.
+        for state in &next.entities {
+            if state.field_i32("eType") == Some(ET_PLAYER)
+                && state.field_i32("eFlags").is_some_and(|flags| flags & EF_DEAD == 0)
+                && self.entities.get(usize::from(state.number))
+                    .and_then(|cent| cent.current_state.as_ref())
+                    .is_some_and(|old| old.field_i32("eType") == Some(ET_PLAYER)
+                        && old.field_i32("eFlags").is_some_and(|flags| flags & EF_DEAD != 0))
+            {
+                self.water_wetness.reset_entity(state.number);
+            }
+        }
         self.check_reward_notices(&next.player_state);
         self.private_duel.observe_snapshot(&next, Some(&current));
 
@@ -3000,6 +3036,7 @@ impl ClientGameState {
                     return Ok(());
                 }
                 if (0..MAX_GENTITIES as i32).contains(&entity) {
+                    self.water_wetness.reset_entity(entity as u16);
                     self.pending_ghoul2_commands.push_back(Ghoul2ServerCommand::KillEntity { entity: entity as u16 });
                 }
             }
@@ -3054,6 +3091,7 @@ impl ClientGameState {
             return Ok(());
         }
         if name.eq_ignore_ascii_case(b"map_restart") {
+            self.water_wetness.clear();
             self.notices.push_back(CgameNotice::MapRestart);
             return Ok(());
         }
@@ -3075,6 +3113,7 @@ impl ClientGameState {
             {
                 return Ok(());
             }
+            self.water_wetness.body_queue_copy(source_client as u16, body_entity as u16);
             self.pending_ghoul2_commands.push_back(Ghoul2ServerCommand::BodyQueueCopy {
                 source_client: source_client as u16,
                 body_entity: body_entity as u16,
@@ -3092,6 +3131,7 @@ impl ClientGameState {
             if !(0..MAX_CLIENTS as i32).contains(&source_client) {
                 return Ok(());
             }
+            self.water_wetness.reset_entity(source_client as u16);
             self.pending_ghoul2_commands.push_back(Ghoul2ServerCommand::RestoreClient {
                 source_client: source_client as u16,
             });

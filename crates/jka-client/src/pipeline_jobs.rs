@@ -12,7 +12,7 @@ use std::{
     panic::{self, AssertUnwindSafe},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc, Arc, Mutex, OnceLock,
+        mpsc, Arc, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -64,6 +64,65 @@ impl Drop for ActiveCompileGuard {
     }
 }
 
+/// Runtime (gameplay-lazy) compile concurrency: 16 while loading (same as the
+/// load-time compiler), 8 in menus, 4 in game, never more than logical cores - 1.
+/// Shared by the general workers (one permit per job) and the world worker's
+/// inner PSO fan-out (one permit per PSO).
+const RUNTIME_COMPILE_LOADING: usize = 16;
+const RUNTIME_COMPILE_MENU: usize = 8;
+const RUNTIME_COMPILE_GAME: usize = 4;
+static RUNTIME_COMPILE_LIMIT: AtomicUsize = AtomicUsize::new(RUNTIME_COMPILE_GAME);
+static RUNTIME_COMPILE_IN_USE: Mutex<usize> = Mutex::new(0);
+static RUNTIME_COMPILE_FREED: std::sync::Condvar = std::sync::Condvar::new();
+
+fn runtime_compile_core_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| thread::available_parallelism()
+        .map_or(2, |count| count.get()).saturating_sub(1).max(1))
+}
+
+pub(crate) fn set_runtime_compile_mode(loading: bool, in_menu: bool) {
+    let want = if loading {
+        RUNTIME_COMPILE_LOADING
+    } else if in_menu {
+        RUNTIME_COMPILE_MENU
+    } else {
+        RUNTIME_COMPILE_GAME
+    };
+    let limit = want.min(runtime_compile_core_cap());
+    if RUNTIME_COMPILE_LIMIT.swap(limit, Ordering::Relaxed) != limit {
+        RUNTIME_COMPILE_FREED.notify_all();
+    }
+}
+
+pub(crate) fn runtime_compile_limit() -> usize {
+    RUNTIME_COMPILE_LIMIT.load(Ordering::Relaxed).max(1)
+}
+
+/// Blocks until a runtime compile slot is free. Lowering the limit never
+/// interrupts a running compile; it only delays the next one.
+pub(crate) struct RuntimeCompilePermit;
+
+impl RuntimeCompilePermit {
+    pub(crate) fn acquire() -> Self {
+        let mut in_use = RUNTIME_COMPILE_IN_USE.lock().unwrap_or_else(|e| e.into_inner());
+        while *in_use >= runtime_compile_limit() {
+            in_use = RUNTIME_COMPILE_FREED.wait(in_use).unwrap_or_else(|e| e.into_inner());
+        }
+        *in_use += 1;
+        Self
+    }
+}
+
+impl Drop for RuntimeCompilePermit {
+    fn drop(&mut self) {
+        let mut in_use = RUNTIME_COMPILE_IN_USE.lock().unwrap_or_else(|e| e.into_inner());
+        *in_use = in_use.saturating_sub(1);
+        drop(in_use);
+        RUNTIME_COMPILE_FREED.notify_all();
+    }
+}
+
 pub(crate) fn active_compiles() -> usize {
     ACTIVE_COMPILES.load(Ordering::Relaxed)
 }
@@ -72,69 +131,26 @@ pub(crate) fn pipeline_trace_enabled() -> bool {
     PIPELINE_TRACE.load(Ordering::Relaxed)
 }
 
+pub(crate) fn trace_readiness(message: std::fmt::Arguments<'_>) {
+    if pipeline_trace_enabled() {
+        static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let ms = ORIGIN.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0;
+        let line = format!("[WORLD READINESS] t_ms={ms:.3} {message}");
+        eprintln!("{line}");
+    }
+}
+
 pub(crate) fn set_pipeline_trace(enabled: bool) {
     PIPELINE_TRACE.store(enabled, Ordering::Relaxed);
     println!("Renderer pipeline trace: {} (new compilations only)", if enabled { "ON" } else { "OFF" });
 }
 
-/// The BSP variant is one outer job containing up to dozens of native PSOs.
-/// Expose its current inner pipeline so a 10-second driver compile doesn't
-/// look like a frozen 2/8 outer-job progress bar.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct WorldPipelineStageSnapshot {
-    pub pipeline: u32,
-    pub total: u32,
-    pub description: String,
-    pub elapsed_seconds: u64,
-}
-
-struct WorldPipelineStage {
-    pipeline: u32,
-    total: u32,
-    description: String,
-    started: Instant,
-}
-
-static WORLD_PIPELINE_STAGE: OnceLock<Mutex<Option<WorldPipelineStage>>> = OnceLock::new();
-
-fn world_pipeline_stage_slot() -> &'static Mutex<Option<WorldPipelineStage>> {
-    WORLD_PIPELINE_STAGE.get_or_init(|| Mutex::new(None))
-}
-
-/// Begin an inner world PSO compilation. Only the dedicated world worker uses
-/// this slot; regular model/FX workers never interfere with its readout.
-pub(crate) struct WorldPipelineStageGuard;
-
-impl WorldPipelineStageGuard {
-    pub fn begin(pipeline: u32, total: u32, description: String) -> Self {
-        if let Ok(mut stage) = world_pipeline_stage_slot().lock() {
-            *stage = Some(WorldPipelineStage {
-                pipeline, total, description, started: Instant::now(),
-            });
-        }
-        Self
-    }
-}
-
-impl Drop for WorldPipelineStageGuard {
-    fn drop(&mut self) {
-        if let Ok(mut stage) = world_pipeline_stage_slot().lock() {
-            *stage = None;
-        }
-    }
-}
-
-pub(crate) fn world_pipeline_stage() -> Option<WorldPipelineStageSnapshot> {
-    // Never make the render/UI thread wait for a diagnostic mutex.
-    let stage = world_pipeline_stage_slot().try_lock().ok()?;
-    let active = stage.as_ref()?;
-    Some(WorldPipelineStageSnapshot {
-        pipeline: active.pipeline,
-        total: active.total,
-        description: active.description.clone(),
-        elapsed_seconds: active.started.elapsed().as_secs(),
-    })
-}
+mod world_progress;
+pub(crate) use world_progress::{
+    WorldPipelineStageGuard, HudSegment, HudSegmentState, record_naga_input, record_spirv_build,
+    record_spirv_lookup, record_spirv_save,
+};
+use world_progress::{BurstWorldProgress, WorldJobProgressGuard, record_shader_inputs};
 
 type PipelineJobValue = Box<dyn std::any::Any + Send>;
 type BuildPipeline = Box<dyn FnOnce() -> PipelineJobValue + Send + 'static>;
@@ -147,6 +163,7 @@ enum WorkMessage {
         build: BuildPipeline,
         /// Set when a newer key supersedes this logical pipeline slot.
         cancelled: Arc<AtomicBool>,
+        world_progress: BurstWorldProgress,
     },
     Shutdown,
 }
@@ -172,6 +189,15 @@ enum JobState {
 pub(crate) struct PipelineCompileProgress {
     pub finished: u32,
     pub total: u32,
+}
+
+/// One HUD snapshot for the entire runtime compile burst. Work items are
+/// nested logical PSOs plus outer queue jobs (setup/finalization included).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PipelineHudProgress {
+    pub finished: u32,
+    pub total: u32,
+    pub segments: Vec<HudSegment>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -206,6 +232,10 @@ pub(crate) struct PipelineJobManager {
     burst_finished: u32,
     burst_pending: u32,
     burst_finished_at: Option<Instant>,
+    burst_started_at: Option<Instant>,
+    burst_needs_save: bool,
+    burst_world: BurstWorldProgress,
+    slang_requested: bool,
     stopping: Arc<AtomicBool>,
 }
 
@@ -217,8 +247,8 @@ impl PipelineJobManager {
         let (done_tx, done_rx) = mpsc::channel::<CompletedJob>();
         let work_rx = Arc::new(Mutex::new(work_rx));
         let stopping = Arc::new(AtomicBool::new(false));
-        let available = thread::available_parallelism().map_or(2, |count| count.get());
-        let worker_count = available.saturating_sub(1).clamp(1, 2);
+        // Spawn the loading maximum; RuntimeCompilePermit caps how many run at once.
+        let worker_count = RUNTIME_COMPILE_LOADING.min(runtime_compile_core_cap());
         let mut workers = Vec::with_capacity(worker_count);
         // A long BSP lighting variant must not consume the workers that make
         // newly visible sabers, models and FX renderable.
@@ -253,12 +283,17 @@ impl PipelineJobManager {
                         label,
                         build,
                         cancelled,
+                        world_progress,
                     } => {
                         // Check before invoking the native compiler: changing settings
                         // supersedes old logical slots but previously those queued jobs
                         // still compiled every expensive PSO before being discarded.
                         // Do NOT attempt to cancel a native create_render_pipeline call
                         // already executing on this worker.
+                        // The permit wait comes first so a job superseded while
+                        // waiting is still skipped. The world worker's outer job only
+                        // coordinates; its inner PSO fan-out takes one permit per PSO.
+                        let _permit = (!world_worker).then(RuntimeCompilePermit::acquire);
                         if cancelled.load(Ordering::Acquire) {
                             if pipeline_trace_enabled() {
                                 println!("[pipeline job SKIPPED] id={id} family={} slot={} superseded before start",
@@ -280,8 +315,11 @@ impl PipelineJobManager {
                         }
                         let started = Instant::now();
                         let active = ActiveCompileGuard::begin();
-                        let result =
-                            panic::catch_unwind(AssertUnwindSafe(build)).map_err(panic_message);
+                        let world_job = WorldJobProgressGuard::begin(world_progress, id);
+                        let result = wgpu::hal::djk_shader_progress::observe(record_shader_inputs, || {
+                            panic::catch_unwind(AssertUnwindSafe(build)).map_err(panic_message)
+                        });
+                        drop(world_job);
                         drop(active);
                         if traced || pipeline_trace_enabled() {
                             println!("[pipeline job END] id={id} family={} slot={} hash={:016x} label={label} elapsed={:.1}ms result={}",
@@ -317,6 +355,10 @@ impl PipelineJobManager {
             burst_finished: 0,
             burst_pending: 0,
             burst_finished_at: None,
+            burst_started_at: None,
+            burst_needs_save: false,
+            burst_world: BurstWorldProgress::default(),
+            slang_requested: false,
             stopping,
         }
     }
@@ -369,6 +411,13 @@ impl PipelineJobManager {
             println!("[pipeline job QUEUED] id={id} family={} slot={} hash={:016x} label={label}",
                 key.family, key.slot, key.config);
         }
+        let new_burst = self.burst_pending == 0;
+        let world_progress = if new_burst {
+            BurstWorldProgress::default()
+        } else {
+            Arc::clone(&self.burst_world)
+        };
+        world_progress.lock().unwrap_or_else(|e| e.into_inner()).queue_job(id, self.slang_requested);
         if work_tx
             .send(WorkMessage::Compile {
                 id,
@@ -376,19 +425,24 @@ impl PipelineJobManager {
                 label,
                 build: Box::new(move || Box::new(build(build_cancelled.as_ref())) as PipelineJobValue),
                 cancelled,
+                world_progress: Arc::clone(&world_progress),
             })
             .is_ok()
         {
             self.queued = self.queued.saturating_add(1);
-            if self.burst_pending == 0 {
+            if new_burst {
+                self.burst_world = world_progress;
                 self.burst_total = 0;
                 self.burst_finished = 0;
                 self.burst_finished_at = None;
+                self.burst_started_at = Some(Instant::now());
             }
             self.burst_total = self.burst_total.saturating_add(1);
             self.burst_pending = self.burst_pending.saturating_add(1);
+            self.burst_needs_save = true;
             true
         } else {
+            world_progress.lock().unwrap_or_else(|e| e.into_inner()).remove_job(id);
             self.states.insert(key, JobState::Failed);
             self.failed = self.failed.saturating_add(1);
             false
@@ -480,11 +534,45 @@ impl PipelineJobManager {
         })
     }
 
+    /// Capture the preference when each job is queued, not when it finishes.
+    pub(crate) fn set_shader_input_mode(&mut self, mode: u8) {
+        self.slang_requested = mode == 5;
+    }
+
+    /// Poll the outer queue and its nested work as one HUD snapshot. The
+    /// lock is held only for counter updates, never during a driver compile.
+    pub(crate) fn hud_snapshot(&mut self) -> Option<PipelineHudProgress> {
+        let raw = self.progress();
+        let jobs = self.hud_progress(raw)?;
+        let world = self.burst_world.lock().unwrap_or_else(|e| e.into_inner());
+        Some(PipelineHudProgress {
+            finished: jobs.finished + world.finished(),
+            total: jobs.total + world.total,
+            segments: world.segments(),
+        })
+    }
+
+    /// The HUD is not a job notification: only show sustained, unfinished work.
+    /// Call after progress(), which drains completed worker messages first.
+    pub(crate) fn hud_progress(&self, raw: Option<PipelineCompileProgress>) -> Option<PipelineCompileProgress> {
+        raw.filter(|progress| progress.finished < progress.total
+            && self.burst_started_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(300)))
+    }
+
+    /// Keep disk persistence independent of whether a compile ever showed a HUD.
+    /// Call after polling completions on the render thread.
+    pub(crate) fn take_cache_save_request(&mut self) -> bool {
+        self.burst_pending == 0
+            && self.burst_finished_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(450))
+            && std::mem::take(&mut self.burst_needs_save)
+    }
+
     fn poll(&mut self) {
         while let Ok(done) = self.done_rx.try_recv() {
             // Count even superseded jobs: they still consumed real compiler work.
             self.burst_pending = self.burst_pending.saturating_sub(1);
             self.burst_finished = self.burst_finished.saturating_add(1);
+            self.burst_world.lock().unwrap_or_else(|e| e.into_inner()).finish_job(done.id);
             if self.burst_pending == 0 {
                 self.burst_finished_at = Some(Instant::now());
             }
@@ -592,6 +680,31 @@ mod tests {
             Some(42),
             "visible FX must compile while world variants are blocked"
         );
+    }
+
+    #[test]
+    fn hud_only_shows_sustained_unfinished_bursts() {
+        let mut jobs = PipelineJobManager::new();
+        let unfinished = Some(PipelineCompileProgress { finished: 0, total: 1 });
+        let finished = Some(PipelineCompileProgress { finished: 1, total: 1 });
+        jobs.burst_started_at = Some(Instant::now());
+        assert_eq!(jobs.hud_progress(unfinished), None);
+        jobs.burst_started_at = Some(Instant::now() - Duration::from_secs(1));
+        assert_eq!(jobs.hud_progress(unfinished), unfinished);
+        assert_eq!(jobs.hud_progress(finished), None);
+        assert_eq!(jobs.hud_progress(None), None);
+    }
+
+    #[test]
+    fn hidden_bursts_still_request_a_cache_save_once() {
+        let mut jobs = PipelineJobManager::new();
+        jobs.burst_needs_save = true;
+        jobs.burst_finished_at = Some(Instant::now() - Duration::from_secs(1));
+        jobs.burst_pending = 1;
+        assert!(!jobs.take_cache_save_request());
+        jobs.burst_pending = 0;
+        assert!(jobs.take_cache_save_request());
+        assert!(!jobs.take_cache_save_request());
     }
 
     #[test]

@@ -2325,6 +2325,9 @@ pub(in crate::renderer) fn build_world(
     // Pointer-style PSO reuse on the remap mutation path: material stage
     // descriptors still change, but a compatible compiled PSO never recompiles.
     let reusable_pipeline = reusable_world
+        // A remap can give an existing draw key a height map. The catalog
+        // reuses only the encoded PSOs whose effective variants still match.
+        .filter(|_| !pipeline_catalog.encoded_specialization)
         .filter(|old| old.remap_scene_format == surface_format
             && old.remap_msaa_samples == msaa_samples)
         .and_then(|old| old.pipeline_variants.get(&shader_variant).map(|psos| (old, psos)))
@@ -2375,6 +2378,10 @@ pub(in crate::renderer) fn build_world(
                 .into_iter().collect(),
             fog_jobs: crate::renderer::legacy_fog_pass_jobs(&coarse_batches),
             material_jobs: material_specialization_jobs(coarse_batches.iter().chain(&full_batches)),
+            encoded_no_height_keys: pipeline_catalog.encoded_specialization.then(|| {
+                super::legacy_blend::no_height_keys(coarse_batches.iter().chain(&full_batches)
+                    .chain(auto4.as_ref().into_iter().flat_map(|instance| instance.batches.iter())))
+            }),
             has_planar_reflectors: !planar_reflectors.is_empty(),
             has_camera_portals: planar_reflectors.iter().any(|r| r.portal_camera.is_some()),
         };
@@ -2868,14 +2875,22 @@ pub(in crate::renderer) fn build_world(
     segments.lap("ocean sky + PSO join");
     upload_timings.segments = segments;
     let shitter_prepared = coarse_batches.iter().any(|batch| batch.source.shitter_grid != 0);
+    let shitter_precomputed_attempted = shitter_prepared && crate::renderer::shitter_precompute_enabled();
+    let shitter_precomputed_vertices = if shitter_precomputed_attempted {
+        crate::renderer::collision_world::upload_shitter_precomputed(device, &static_ao_gpu_vertices)
+    } else { None };
 
     (
         WorldGpu {
             pbr_baked_color_flags,
             weather_anchor,
             collision_mesh: None,
-            native_flat_draw: None,
-            native_flat_draw_gray: None,
+            native_grid_draw: None,
+            native_grid_draw_gray: None,
+            shitter_inline_draw: Default::default(),
+            shitter_precomputed_vertices,
+            shitter_precomputed_attempted,
+            shitter_precomputed_active: false,
             shitter_slope_cache: None,
             shitter_prepared,
             remap_index_source: Arc::clone(&auto4_source_indices),

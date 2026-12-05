@@ -47,6 +47,9 @@ class Platform:
     # install path in the signed manifest -> GitHub release asset name
     mapping: dict[str, str]
     extra: list[str] = field(default_factory=list)  # unsigned assets (full ZIP/tarball)
+    # Windows also signs release-manifest.json for clients that predate the
+    # "-win" manifest; it must list a subset of the main manifest's files.
+    legacy_stem: str | None = None
 
     @property
     def manifest(self) -> str:
@@ -60,8 +63,11 @@ class Platform:
         # The shared PK4 is uploaded once for every platform, not per platform.
         return sorted({a for a in self.mapping.values() if a != SHARED_ASSET} | set(self.extra))
 
+    def legacy_assets(self) -> list[str]:
+        return [self.legacy_stem + '.json', self.legacy_stem + '.sig'] if self.legacy_stem else []
+
     def all_assets(self) -> list[str]:
-        return self.payload_assets() + [self.manifest, self.signature]
+        return self.payload_assets() + self.legacy_assets() + [self.manifest, self.signature]
 
 
 def verify_platform(src: Path, platform: Platform, tag: str, shared: Path, key) -> str | None:
@@ -100,11 +106,25 @@ def verify_platform(src: Path, platform: Platform, tag: str, shared: Path, key) 
         with path.open('rb') as stream:
             if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
                 return f'SHA-256 mismatch for {install_name}'
+    if platform.legacy_stem:
+        legacy_raw = (src / f'{platform.legacy_stem}.json').read_bytes()
+        legacy_sig = (src / f'{platform.legacy_stem}.sig').read_bytes()
+        if len(legacy_raw) > MAX_MANIFEST or len(legacy_sig) != 64:
+            return 'legacy manifest/signature size'
+        try:
+            key.verify(legacy_sig, legacy_raw)
+            legacy = json.loads(legacy_raw)
+        except Exception:
+            return 'legacy manifest signature or JSON invalid'
+        legacy_files = legacy.get('files')
+        if (legacy.get('format') != 2 or legacy.get('tag') != tag or not isinstance(legacy_files, dict)
+                or any(files.get(name) != info for name, info in legacy_files.items())):
+            return 'legacy manifest is not a matching subset of the main manifest'
     return None
 
 
 def windows_platform(src: Path, tag: str) -> Platform | None:
-    manifest = src / 'release-manifest.json'
+    manifest = src / 'release-manifest-win.json'
     if not manifest.is_file():
         return None
     try:
@@ -124,7 +144,8 @@ def windows_platform(src: Path, tag: str) -> Platform | None:
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as err:
         print(f'::warning::windows: manifest unreadable: {err}', flush=True)
         return None
-    return Platform('windows', 'release-manifest', mapping, [f'DinurdoJK-{tag}-full.zip'])
+    return Platform('windows', 'release-manifest-win', mapping, [f'DinurdoJK-{tag}-full.zip'],
+                    legacy_stem='release-manifest')
 
 
 def platforms_for(src: Path, tag: str) -> list[Platform]:
@@ -217,6 +238,7 @@ def publish(tag: str, sha: str, src: Path, shared: Path, platforms: list[Platfor
         # Payload first, then manifest, then signature last: a platform is only
         # discoverable by clients once its signature exists.
         upload(tag, [src / n for n in platform.payload_assets()], clobber=True)
+        upload(tag, [src / n for n in platform.legacy_assets()], clobber=True)
         upload(tag, [src / platform.manifest], clobber=True)
         upload(tag, [src / platform.signature], clobber=True)
         added.append(platform.name)

@@ -1,0 +1,4197 @@
+{
+  "family": "lighting",
+  "baseline": "54bc1c5 + December 4 snapshot supplied in AGENTS(5).zip",
+  "compiler": "Slang 2026.8",
+  "state": "WP03 source candidates for all six previously outstanding families and composed lightmap receivers; no backend ready; full linked consumer compilation pending",
+  "entries": [
+    {
+      "id": "lighting.shadow.vs_main",
+      "status": "ported",
+      "source": "shadow.wgsl",
+      "call_sites": [
+        "renderer/initialize.rs:880",
+        "renderer/lighting/shadow_resources.rs:223"
+      ],
+      "slang_source": "shadow.slang",
+      "entry": "vs_main",
+      "stage": "vertex",
+      "conditions": "normal/reverse CSM depth compare; sky admission; authored masked and Bayer translucency; no color outputs",
+      "workgroup_size": null,
+      "expected_abi": "ShadowCaster 80 bytes: view_proj 0, camera_pos_time 64; Material prefix 208 bytes: header 0, vector_s 16, vector_t 32, mods 48 stride 16, color 176, params 192. Vertex locations 0 position,1 UV,2 lightmap UV,3 color,5 normal; mask interpolants 0 UV,1 alpha. No shader compare sampling (receiver belongs to consumer).",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "shadow",
+          "proposed_dxil_register": "b0",
+          "space": 0,
+          "declaration": "[[vk::binding(0, 0)]] ConstantBuffer<ShadowCaster> shadow : register(b0, space0);"
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "name": "base_texture",
+          "proposed_dxil_register": "t0",
+          "space": 1,
+          "declaration": "[[vk::binding(0, 1)]] Texture2D<float4> base_texture : register(t0, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 1,
+          "name": "base_sampler",
+          "proposed_dxil_register": "s1",
+          "space": 1,
+          "declaration": "[[vk::binding(1, 1)]] SamplerState base_sampler : register(s1, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 4,
+          "name": "material",
+          "proposed_dxil_register": "b4",
+          "space": 1,
+          "declaration": "[[vk::binding(4, 1)]] ConstantBuffer<Material> material : register(b4, space1);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "shadow.slang",
+            "-entry",
+            "vs_main",
+            "-stage",
+            "vertex",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.shadow.vs_main.spirv.json",
+            "-o",
+            "lighting.shadow.vs_main.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.shadow.vs_main.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "shadow.slang",
+            "-entry",
+            "vs_main",
+            "-stage",
+            "vertex",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.shadow.vs_main.dxil.json",
+            "-o",
+            "lighting.shadow.vs_main.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.shadow.vs_main.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.shadow.vs_sky",
+      "status": "ported",
+      "source": "shadow.wgsl",
+      "call_sites": [
+        "renderer/initialize.rs:880",
+        "renderer/lighting/shadow_resources.rs:223"
+      ],
+      "slang_source": "shadow.slang",
+      "entry": "vs_sky",
+      "stage": "vertex",
+      "conditions": "normal/reverse CSM depth compare; sky admission; authored masked and Bayer translucency; no color outputs",
+      "workgroup_size": null,
+      "expected_abi": "ShadowCaster 80 bytes: view_proj 0, camera_pos_time 64; Material prefix 208 bytes: header 0, vector_s 16, vector_t 32, mods 48 stride 16, color 176, params 192. Vertex locations 0 position,1 UV,2 lightmap UV,3 color,5 normal; mask interpolants 0 UV,1 alpha. No shader compare sampling (receiver belongs to consumer).",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "shadow",
+          "proposed_dxil_register": "b0",
+          "space": 0,
+          "declaration": "[[vk::binding(0, 0)]] ConstantBuffer<ShadowCaster> shadow : register(b0, space0);"
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "name": "base_texture",
+          "proposed_dxil_register": "t0",
+          "space": 1,
+          "declaration": "[[vk::binding(0, 1)]] Texture2D<float4> base_texture : register(t0, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 1,
+          "name": "base_sampler",
+          "proposed_dxil_register": "s1",
+          "space": 1,
+          "declaration": "[[vk::binding(1, 1)]] SamplerState base_sampler : register(s1, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 4,
+          "name": "material",
+          "proposed_dxil_register": "b4",
+          "space": 1,
+          "declaration": "[[vk::binding(4, 1)]] ConstantBuffer<Material> material : register(b4, space1);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "shadow.slang",
+            "-entry",
+            "vs_sky",
+            "-stage",
+            "vertex",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.shadow.vs_sky.spirv.json",
+            "-o",
+            "lighting.shadow.vs_sky.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.shadow.vs_sky.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "shadow.slang",
+            "-entry",
+            "vs_sky",
+            "-stage",
+            "vertex",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.shadow.vs_sky.dxil.json",
+            "-o",
+            "lighting.shadow.vs_sky.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.shadow.vs_sky.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.shadow.vs_mask",
+      "status": "ported",
+      "source": "shadow.wgsl",
+      "call_sites": [
+        "renderer/initialize.rs:880",
+        "renderer/lighting/shadow_resources.rs:223"
+      ],
+      "slang_source": "shadow.slang",
+      "entry": "vs_mask",
+      "stage": "vertex",
+      "conditions": "normal/reverse CSM depth compare; sky admission; authored masked and Bayer translucency; no color outputs",
+      "workgroup_size": null,
+      "expected_abi": "ShadowCaster 80 bytes: view_proj 0, camera_pos_time 64; Material prefix 208 bytes: header 0, vector_s 16, vector_t 32, mods 48 stride 16, color 176, params 192. Vertex locations 0 position,1 UV,2 lightmap UV,3 color,5 normal; mask interpolants 0 UV,1 alpha. No shader compare sampling (receiver belongs to consumer).",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "shadow",
+          "proposed_dxil_register": "b0",
+          "space": 0,
+          "declaration": "[[vk::binding(0, 0)]] ConstantBuffer<ShadowCaster> shadow : register(b0, space0);"
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "name": "base_texture",
+          "proposed_dxil_register": "t0",
+          "space": 1,
+          "declaration": "[[vk::binding(0, 1)]] Texture2D<float4> base_texture : register(t0, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 1,
+          "name": "base_sampler",
+          "proposed_dxil_register": "s1",
+          "space": 1,
+          "declaration": "[[vk::binding(1, 1)]] SamplerState base_sampler : register(s1, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 4,
+          "name": "material",
+          "proposed_dxil_register": "b4",
+          "space": 1,
+          "declaration": "[[vk::binding(4, 1)]] ConstantBuffer<Material> material : register(b4, space1);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "shadow.slang",
+            "-entry",
+            "vs_mask",
+            "-stage",
+            "vertex",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.shadow.vs_mask.spirv.json",
+            "-o",
+            "lighting.shadow.vs_mask.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.shadow.vs_mask.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "shadow.slang",
+            "-entry",
+            "vs_mask",
+            "-stage",
+            "vertex",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.shadow.vs_mask.dxil.json",
+            "-o",
+            "lighting.shadow.vs_mask.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.shadow.vs_mask.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.shadow.fs_mask",
+      "status": "ported",
+      "source": "shadow.wgsl",
+      "call_sites": [
+        "renderer/initialize.rs:880",
+        "renderer/lighting/shadow_resources.rs:223"
+      ],
+      "slang_source": "shadow.slang",
+      "entry": "fs_mask",
+      "stage": "fragment",
+      "conditions": "normal/reverse CSM depth compare; sky admission; authored masked and Bayer translucency; no color outputs",
+      "workgroup_size": null,
+      "expected_abi": "ShadowCaster 80 bytes: view_proj 0, camera_pos_time 64; Material prefix 208 bytes: header 0, vector_s 16, vector_t 32, mods 48 stride 16, color 176, params 192. Vertex locations 0 position,1 UV,2 lightmap UV,3 color,5 normal; mask interpolants 0 UV,1 alpha. No shader compare sampling (receiver belongs to consumer).",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "shadow",
+          "proposed_dxil_register": "b0",
+          "space": 0,
+          "declaration": "[[vk::binding(0, 0)]] ConstantBuffer<ShadowCaster> shadow : register(b0, space0);"
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "name": "base_texture",
+          "proposed_dxil_register": "t0",
+          "space": 1,
+          "declaration": "[[vk::binding(0, 1)]] Texture2D<float4> base_texture : register(t0, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 1,
+          "name": "base_sampler",
+          "proposed_dxil_register": "s1",
+          "space": 1,
+          "declaration": "[[vk::binding(1, 1)]] SamplerState base_sampler : register(s1, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 4,
+          "name": "material",
+          "proposed_dxil_register": "b4",
+          "space": 1,
+          "declaration": "[[vk::binding(4, 1)]] ConstantBuffer<Material> material : register(b4, space1);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "shadow.slang",
+            "-entry",
+            "fs_mask",
+            "-stage",
+            "fragment",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.shadow.fs_mask.spirv.json",
+            "-o",
+            "lighting.shadow.fs_mask.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.shadow.fs_mask.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "shadow.slang",
+            "-entry",
+            "fs_mask",
+            "-stage",
+            "fragment",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.shadow.fs_mask.dxil.json",
+            "-o",
+            "lighting.shadow.fs_mask.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.shadow.fs_mask.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.shadow.fs_translucent_shadow",
+      "status": "ported",
+      "source": "shadow.wgsl",
+      "call_sites": [
+        "renderer/initialize.rs:880",
+        "renderer/lighting/shadow_resources.rs:223"
+      ],
+      "slang_source": "shadow.slang",
+      "entry": "fs_translucent_shadow",
+      "stage": "fragment",
+      "conditions": "normal/reverse CSM depth compare; sky admission; authored masked and Bayer translucency; no color outputs",
+      "workgroup_size": null,
+      "expected_abi": "ShadowCaster 80 bytes: view_proj 0, camera_pos_time 64; Material prefix 208 bytes: header 0, vector_s 16, vector_t 32, mods 48 stride 16, color 176, params 192. Vertex locations 0 position,1 UV,2 lightmap UV,3 color,5 normal; mask interpolants 0 UV,1 alpha. No shader compare sampling (receiver belongs to consumer).",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "shadow",
+          "proposed_dxil_register": "b0",
+          "space": 0,
+          "declaration": "[[vk::binding(0, 0)]] ConstantBuffer<ShadowCaster> shadow : register(b0, space0);"
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "name": "base_texture",
+          "proposed_dxil_register": "t0",
+          "space": 1,
+          "declaration": "[[vk::binding(0, 1)]] Texture2D<float4> base_texture : register(t0, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 1,
+          "name": "base_sampler",
+          "proposed_dxil_register": "s1",
+          "space": 1,
+          "declaration": "[[vk::binding(1, 1)]] SamplerState base_sampler : register(s1, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 4,
+          "name": "material",
+          "proposed_dxil_register": "b4",
+          "space": 1,
+          "declaration": "[[vk::binding(4, 1)]] ConstantBuffer<Material> material : register(b4, space1);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "shadow.slang",
+            "-entry",
+            "fs_translucent_shadow",
+            "-stage",
+            "fragment",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.shadow.fs_translucent_shadow.spirv.json",
+            "-o",
+            "lighting.shadow.fs_translucent_shadow.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.shadow.fs_translucent_shadow.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "shadow.slang",
+            "-entry",
+            "fs_translucent_shadow",
+            "-stage",
+            "fragment",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.shadow.fs_translucent_shadow.dxil.json",
+            "-o",
+            "lighting.shadow.fs_translucent_shadow.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.shadow.fs_translucent_shadow.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.cluster_lights.cs_main",
+      "status": "ported",
+      "source": "cluster_lights.wgsl",
+      "call_sites": [
+        "renderer/initialize.rs:1005",
+        "renderer/lighting/upload.rs"
+      ],
+      "slang_source": "cluster_lights.slang",
+      "entry": "cs_main",
+      "stage": "compute",
+      "conditions": "disabled, area, full/lite/HVOL-only, segment and promoted light ordering",
+      "workgroup_size": [
+        64,
+        1,
+        1
+      ],
+      "expected_abi": "Camera prefix 80; PointLight stride 80 (five float4); ClusterRecord stride 132 count at 0 indices at 4 stride 4; LightingSettings 80: values 0 local_shadows 16 feature_flags 32 map_ambient 48 map_minlight 64. 3456 clusters, 32 indices.",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "camera",
+          "proposed_dxil_register": "b0",
+          "space": 0,
+          "declaration": "[[vk::binding(0, 0)]] ConstantBuffer<Camera> camera : register(b0, space0);"
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "name": "lights",
+          "proposed_dxil_register": "t0",
+          "space": 1,
+          "declaration": "[[vk::binding(0, 1)]] StructuredBuffer<PointLight> lights : register(t0, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 1,
+          "name": "clusters",
+          "proposed_dxil_register": "u1",
+          "space": 1,
+          "declaration": "[[vk::binding(1, 1)]] RWStructuredBuffer<ClusterRecord> clusters : register(u1, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 2,
+          "name": "settings",
+          "proposed_dxil_register": "b2",
+          "space": 1,
+          "declaration": "[[vk::binding(2, 1)]] ConstantBuffer<LightingSettings> settings : register(b2, space1);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "cluster_lights.slang",
+            "-entry",
+            "cs_main",
+            "-stage",
+            "compute",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.cluster_lights.cs_main.spirv.json",
+            "-o",
+            "lighting.cluster_lights.cs_main.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.cluster_lights.cs_main.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "cluster_lights.slang",
+            "-entry",
+            "cs_main",
+            "-stage",
+            "compute",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.cluster_lights.cs_main.dxil.json",
+            "-o",
+            "lighting.cluster_lights.cs_main.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.cluster_lights.cs_main.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.hiz_build.cs_main",
+      "status": "ported",
+      "source": "hiz_build.wgsl",
+      "call_sites": [
+        "renderer/initialize.rs:2248",
+        "renderer/visibility/bindings.rs:4",
+        "renderer/frame/draw.rs:3221"
+      ],
+      "slang_source": "hiz_build.slang",
+      "entry": "cs_main",
+      "stage": "compute",
+      "conditions": "single-sample AO depth view even when scene MSAA is enabled",
+      "workgroup_size": [
+        8,
+        8,
+        1
+      ],
+      "expected_abi": "Depth input 2D, output R32Float storage; 8x8; SPIR-V depth image compatibility must be checked.",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "source_depth",
+          "proposed_dxil_register": "t0",
+          "space": 0,
+          "declaration": "[[vk::binding(0, 0)]] Texture2D<float> source_depth : register(t0, space0);"
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "name": "target_depth",
+          "proposed_dxil_register": "u1",
+          "space": 0,
+          "declaration": "[[vk::binding(1, 0)]] [[vk::image_format(\"r32f\")]] RWTexture2D<float> target_depth : register(u1, space0);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "hiz_build.slang",
+            "-entry",
+            "cs_main",
+            "-stage",
+            "compute",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.hiz_build.cs_main.spirv.json",
+            "-o",
+            "lighting.hiz_build.cs_main.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.hiz_build.cs_main.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "hiz_build.slang",
+            "-entry",
+            "cs_main",
+            "-stage",
+            "compute",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.hiz_build.cs_main.dxil.json",
+            "-o",
+            "lighting.hiz_build.cs_main.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.hiz_build.cs_main.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.hiz_reduce.cs_main",
+      "status": "ported",
+      "source": "hiz_reduce.wgsl",
+      "call_sites": [
+        "renderer/initialize.rs:2297",
+        "renderer/visibility/bindings.rs",
+        "renderer/frame/draw.rs:3240"
+      ],
+      "slang_source": "hiz_reduce.slang",
+      "entry": "cs_main",
+      "stage": "compute",
+      "conditions": "one mip per dispatch",
+      "workgroup_size": [
+        8,
+        8,
+        1
+      ],
+      "expected_abi": "R32Float sampled source and R32Float storage output; 8x8.",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "source_depth",
+          "proposed_dxil_register": "t0",
+          "space": 0,
+          "declaration": "[[vk::binding(0, 0)]] Texture2D<float> source_depth : register(t0, space0);"
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "name": "target_depth",
+          "proposed_dxil_register": "u1",
+          "space": 0,
+          "declaration": "[[vk::binding(1, 0)]] [[vk::image_format(\"r32f\")]] RWTexture2D<float> target_depth : register(u1, space0);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "hiz_reduce.slang",
+            "-entry",
+            "cs_main",
+            "-stage",
+            "compute",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.hiz_reduce.cs_main.spirv.json",
+            "-o",
+            "lighting.hiz_reduce.cs_main.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.hiz_reduce.cs_main.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "hiz_reduce.slang",
+            "-entry",
+            "cs_main",
+            "-stage",
+            "compute",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.hiz_reduce.cs_main.dxil.json",
+            "-o",
+            "lighting.hiz_reduce.cs_main.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.hiz_reduce.cs_main.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.gpu_cull.cs_main",
+      "status": "ported",
+      "source": "gpu_cull.wgsl",
+      "call_sites": [
+        "renderer/initialize.rs:2347",
+        "renderer/visibility/bindings.rs",
+        "renderer/frame/draw.rs"
+      ],
+      "slang_source": "gpu_cull.slang",
+      "entry": "cs_main",
+      "stage": "compute",
+      "conditions": "early and late; PVS active indices, face-plane, frustum, Hi-Z, exclusions, sky, compaction and debug flags",
+      "workgroup_size": [
+        64,
+        1,
+        1
+      ],
+      "expected_abi": "Camera 80; CullRecord stride 80 (minimum 0 maximum 16 draw 32 compact 48 face_plane 64); CullSettings 32; DrawIndexedIndirectArgs stride 20 (u32,u32,u32,i32,u32 offsets 0,4,8,12,16); atomics u32 stride 4. Compact ordering nondeterministic.",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "camera",
+          "proposed_dxil_register": "b0",
+          "space": 0,
+          "declaration": "[[vk::binding(0, 0)]] ConstantBuffer<Camera> camera : register(b0, space0);"
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "name": "records",
+          "proposed_dxil_register": "t0",
+          "space": 1,
+          "declaration": "[[vk::binding(0, 1)]] StructuredBuffer<CullRecord> records : register(t0, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 1,
+          "name": "draws",
+          "proposed_dxil_register": "u1",
+          "space": 1,
+          "declaration": "[[vk::binding(1, 1)]] RWStructuredBuffer<DrawIndexedIndirectArgs> draws : register(u1, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 2,
+          "name": "hi_z",
+          "proposed_dxil_register": "t2",
+          "space": 1,
+          "declaration": "[[vk::binding(2, 1)]] Texture2D<float> hi_z : register(t2, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 3,
+          "name": "settings",
+          "proposed_dxil_register": "b3",
+          "space": 1,
+          "declaration": "[[vk::binding(3, 1)]] ConstantBuffer<CullSettings> settings : register(b3, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 4,
+          "name": "active_indices",
+          "proposed_dxil_register": "t4",
+          "space": 1,
+          "declaration": "[[vk::binding(4, 1)]] StructuredBuffer<uint> active_indices : register(t4, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 5,
+          "name": "compact_draws",
+          "proposed_dxil_register": "u5",
+          "space": 1,
+          "declaration": "[[vk::binding(5, 1)]] RWStructuredBuffer<DrawIndexedIndirectArgs> compact_draws : register(u5, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 6,
+          "name": "compact_counts",
+          "proposed_dxil_register": "u6",
+          "space": 1,
+          "declaration": "[[vk::binding(6, 1)]] RWStructuredBuffer<uint> compact_counts : register(u6, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 7,
+          "name": "debug_reasons",
+          "proposed_dxil_register": "u7",
+          "space": 1,
+          "declaration": "[[vk::binding(7, 1)]] RWStructuredBuffer<uint> debug_reasons : register(u7, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 8,
+          "name": "debug_counts",
+          "proposed_dxil_register": "u8",
+          "space": 1,
+          "declaration": "[[vk::binding(8, 1)]] RWStructuredBuffer<uint> debug_counts : register(u8, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 9,
+          "name": "early_draws",
+          "proposed_dxil_register": "u9",
+          "space": 1,
+          "declaration": "[[vk::binding(9, 1)]] RWStructuredBuffer<DrawIndexedIndirectArgs> early_draws : register(u9, space1);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "gpu_cull.slang",
+            "-entry",
+            "cs_main",
+            "-stage",
+            "compute",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.gpu_cull.cs_main.spirv.json",
+            "-o",
+            "lighting.gpu_cull.cs_main.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.gpu_cull.cs_main.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "gpu_cull.slang",
+            "-entry",
+            "cs_main",
+            "-stage",
+            "compute",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.gpu_cull.cs_main.dxil.json",
+            "-o",
+            "lighting.gpu_cull.cs_main.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.gpu_cull.cs_main.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.gpu_cull.cs_early",
+      "status": "ported",
+      "source": "gpu_cull.wgsl",
+      "call_sites": [
+        "renderer/initialize.rs:2347",
+        "renderer/visibility/bindings.rs",
+        "renderer/frame/draw.rs"
+      ],
+      "slang_source": "gpu_cull.slang",
+      "entry": "cs_early",
+      "stage": "compute",
+      "conditions": "early and late; PVS active indices, face-plane, frustum, Hi-Z, exclusions, sky, compaction and debug flags",
+      "workgroup_size": [
+        64,
+        1,
+        1
+      ],
+      "expected_abi": "Camera 80; CullRecord stride 80 (minimum 0 maximum 16 draw 32 compact 48 face_plane 64); CullSettings 32; DrawIndexedIndirectArgs stride 20 (u32,u32,u32,i32,u32 offsets 0,4,8,12,16); atomics u32 stride 4. Compact ordering nondeterministic.",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "camera",
+          "proposed_dxil_register": "b0",
+          "space": 0,
+          "declaration": "[[vk::binding(0, 0)]] ConstantBuffer<Camera> camera : register(b0, space0);"
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "name": "records",
+          "proposed_dxil_register": "t0",
+          "space": 1,
+          "declaration": "[[vk::binding(0, 1)]] StructuredBuffer<CullRecord> records : register(t0, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 1,
+          "name": "draws",
+          "proposed_dxil_register": "u1",
+          "space": 1,
+          "declaration": "[[vk::binding(1, 1)]] RWStructuredBuffer<DrawIndexedIndirectArgs> draws : register(u1, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 2,
+          "name": "hi_z",
+          "proposed_dxil_register": "t2",
+          "space": 1,
+          "declaration": "[[vk::binding(2, 1)]] Texture2D<float> hi_z : register(t2, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 3,
+          "name": "settings",
+          "proposed_dxil_register": "b3",
+          "space": 1,
+          "declaration": "[[vk::binding(3, 1)]] ConstantBuffer<CullSettings> settings : register(b3, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 4,
+          "name": "active_indices",
+          "proposed_dxil_register": "t4",
+          "space": 1,
+          "declaration": "[[vk::binding(4, 1)]] StructuredBuffer<uint> active_indices : register(t4, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 5,
+          "name": "compact_draws",
+          "proposed_dxil_register": "u5",
+          "space": 1,
+          "declaration": "[[vk::binding(5, 1)]] RWStructuredBuffer<DrawIndexedIndirectArgs> compact_draws : register(u5, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 6,
+          "name": "compact_counts",
+          "proposed_dxil_register": "u6",
+          "space": 1,
+          "declaration": "[[vk::binding(6, 1)]] RWStructuredBuffer<uint> compact_counts : register(u6, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 7,
+          "name": "debug_reasons",
+          "proposed_dxil_register": "u7",
+          "space": 1,
+          "declaration": "[[vk::binding(7, 1)]] RWStructuredBuffer<uint> debug_reasons : register(u7, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 8,
+          "name": "debug_counts",
+          "proposed_dxil_register": "u8",
+          "space": 1,
+          "declaration": "[[vk::binding(8, 1)]] RWStructuredBuffer<uint> debug_counts : register(u8, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 9,
+          "name": "early_draws",
+          "proposed_dxil_register": "u9",
+          "space": 1,
+          "declaration": "[[vk::binding(9, 1)]] RWStructuredBuffer<DrawIndexedIndirectArgs> early_draws : register(u9, space1);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "gpu_cull.slang",
+            "-entry",
+            "cs_early",
+            "-stage",
+            "compute",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.gpu_cull.cs_early.spirv.json",
+            "-o",
+            "lighting.gpu_cull.cs_early.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.gpu_cull.cs_early.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "gpu_cull.slang",
+            "-entry",
+            "cs_early",
+            "-stage",
+            "compute",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.gpu_cull.cs_early.dxil.json",
+            "-o",
+            "lighting.gpu_cull.cs_early.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.gpu_cull.cs_early.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.entity_hiz_probe.cs_main",
+      "status": "ported",
+      "source": "entity_hiz_probe.wgsl",
+      "call_sites": [],
+      "slang_source": "entity_hiz_probe.slang",
+      "entry": "cs_main",
+      "stage": "compute",
+      "conditions": "not dispatched in baseline",
+      "workgroup_size": [
+        64,
+        1,
+        1
+      ],
+      "expected_abi": "Camera 80; ProbeBox stride 32; Settings 16; output u32 stride 4; 64x1.",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "camera",
+          "proposed_dxil_register": "b0",
+          "space": 0,
+          "declaration": "[[vk::binding(0, 0)]] ConstantBuffer<Camera> camera : register(b0, space0);"
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "name": "boxes",
+          "proposed_dxil_register": "t0",
+          "space": 1,
+          "declaration": "[[vk::binding(0, 1)]] StructuredBuffer<ProbeBox> boxes : register(t0, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 1,
+          "name": "is_occluded",
+          "proposed_dxil_register": "u1",
+          "space": 1,
+          "declaration": "[[vk::binding(1, 1)]] RWStructuredBuffer<uint> is_occluded : register(u1, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 2,
+          "name": "pyramid",
+          "proposed_dxil_register": "t2",
+          "space": 1,
+          "declaration": "[[vk::binding(2, 1)]] Texture2D<float> pyramid : register(t2, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 3,
+          "name": "settings",
+          "proposed_dxil_register": "b3",
+          "space": 1,
+          "declaration": "[[vk::binding(3, 1)]] ConstantBuffer<Settings> settings : register(b3, space1);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "entity_hiz_probe.slang",
+            "-entry",
+            "cs_main",
+            "-stage",
+            "compute",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.entity_hiz_probe.cs_main.spirv.json",
+            "-o",
+            "lighting.entity_hiz_probe.cs_main.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.entity_hiz_probe.cs_main.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "entity_hiz_probe.slang",
+            "-entry",
+            "cs_main",
+            "-stage",
+            "compute",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.entity_hiz_probe.cs_main.dxil.json",
+            "-o",
+            "lighting.entity_hiz_probe.cs_main.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.entity_hiz_probe.cs_main.dxil.json",
+          "ready": false
+        }
+      },
+      "live": false
+    },
+    {
+      "id": "lighting.depth_prepass.vs_main",
+      "status": "ported",
+      "source": "depth_prepass.wgsl",
+      "call_sites": [
+        "renderer/initialize.rs:2162",
+        "renderer/world/pipelines.rs:2308",
+        "renderer/world/sky_normals.rs:146",
+        "renderer/post/state.rs:154,228"
+      ],
+      "slang_source": "depth_prepass.slang",
+      "entry": "vs_main",
+      "stage": "vertex",
+      "conditions": "opaque/masked, Hi-Z depth-only, rain-only, NIR, thermal, live sky normals; TAA gated",
+      "workgroup_size": null,
+      "expected_abi": "Camera 256 bytes: view_proj 0, pos/time 64, clip 80, flags 96, forward 112, unjittered 128, previous 192. Material 272 bytes (shadow prefix 208 + pbr0 208,pbr1 224,probe 240,plane 256). Planar 96 (planes 0,viewport 64,debug 80). MRT locations 0 radial depth,1 motion,2 policy,3 sky normal only sky. Vertex locations as shadow, +6 sky normal.",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "camera",
+          "proposed_dxil_register": "b0",
+          "space": 0,
+          "declaration": "[[vk::binding(0, 0)]] ConstantBuffer<Camera> camera : register(b0, space0);"
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "name": "base_texture",
+          "proposed_dxil_register": "t0",
+          "space": 1,
+          "declaration": "[[vk::binding(0, 1)]] Texture2D<float4> base_texture : register(t0, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 1,
+          "name": "base_sampler",
+          "proposed_dxil_register": "s1",
+          "space": 1,
+          "declaration": "[[vk::binding(1, 1)]] SamplerState base_sampler : register(s1, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 4,
+          "name": "material",
+          "proposed_dxil_register": "b4",
+          "space": 1,
+          "declaration": "[[vk::binding(4, 1)]] ConstantBuffer<Material> material : register(b4, space1);"
+        },
+        {
+          "group": 2,
+          "binding": 2,
+          "name": "planar_reflection",
+          "proposed_dxil_register": "b2",
+          "space": 2,
+          "declaration": "[[vk::binding(2, 2)]] ConstantBuffer<PlanarReflectionSettings> planar_reflection : register(b2, space2);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "vs_main",
+            "-stage",
+            "vertex",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.depth_prepass.vs_main.spirv.json",
+            "-o",
+            "lighting.depth_prepass.vs_main.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.vs_main.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "vs_main",
+            "-stage",
+            "vertex",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.depth_prepass.vs_main.dxil.json",
+            "-o",
+            "lighting.depth_prepass.vs_main.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.vs_main.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.depth_prepass.vs_mask",
+      "status": "ported",
+      "source": "depth_prepass.wgsl",
+      "call_sites": [
+        "renderer/initialize.rs:2162",
+        "renderer/world/pipelines.rs:2308",
+        "renderer/world/sky_normals.rs:146",
+        "renderer/post/state.rs:154,228"
+      ],
+      "slang_source": "depth_prepass.slang",
+      "entry": "vs_mask",
+      "stage": "vertex",
+      "conditions": "opaque/masked, Hi-Z depth-only, rain-only, NIR, thermal, live sky normals; TAA gated",
+      "workgroup_size": null,
+      "expected_abi": "Camera 256 bytes: view_proj 0, pos/time 64, clip 80, flags 96, forward 112, unjittered 128, previous 192. Material 272 bytes (shadow prefix 208 + pbr0 208,pbr1 224,probe 240,plane 256). Planar 96 (planes 0,viewport 64,debug 80). MRT locations 0 radial depth,1 motion,2 policy,3 sky normal only sky. Vertex locations as shadow, +6 sky normal.",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "camera",
+          "proposed_dxil_register": "b0",
+          "space": 0,
+          "declaration": "[[vk::binding(0, 0)]] ConstantBuffer<Camera> camera : register(b0, space0);"
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "name": "base_texture",
+          "proposed_dxil_register": "t0",
+          "space": 1,
+          "declaration": "[[vk::binding(0, 1)]] Texture2D<float4> base_texture : register(t0, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 1,
+          "name": "base_sampler",
+          "proposed_dxil_register": "s1",
+          "space": 1,
+          "declaration": "[[vk::binding(1, 1)]] SamplerState base_sampler : register(s1, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 4,
+          "name": "material",
+          "proposed_dxil_register": "b4",
+          "space": 1,
+          "declaration": "[[vk::binding(4, 1)]] ConstantBuffer<Material> material : register(b4, space1);"
+        },
+        {
+          "group": 2,
+          "binding": 2,
+          "name": "planar_reflection",
+          "proposed_dxil_register": "b2",
+          "space": 2,
+          "declaration": "[[vk::binding(2, 2)]] ConstantBuffer<PlanarReflectionSettings> planar_reflection : register(b2, space2);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "vs_mask",
+            "-stage",
+            "vertex",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.depth_prepass.vs_mask.spirv.json",
+            "-o",
+            "lighting.depth_prepass.vs_mask.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.vs_mask.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "vs_mask",
+            "-stage",
+            "vertex",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.depth_prepass.vs_mask.dxil.json",
+            "-o",
+            "lighting.depth_prepass.vs_mask.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.vs_mask.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.depth_prepass.vs_sky",
+      "status": "ported",
+      "source": "depth_prepass.wgsl",
+      "call_sites": [
+        "renderer/initialize.rs:2162",
+        "renderer/world/pipelines.rs:2308",
+        "renderer/world/sky_normals.rs:146",
+        "renderer/post/state.rs:154,228"
+      ],
+      "slang_source": "depth_prepass.slang",
+      "entry": "vs_sky",
+      "stage": "vertex",
+      "conditions": "opaque/masked, Hi-Z depth-only, rain-only, NIR, thermal, live sky normals; TAA gated",
+      "workgroup_size": null,
+      "expected_abi": "Camera 256 bytes: view_proj 0, pos/time 64, clip 80, flags 96, forward 112, unjittered 128, previous 192. Material 272 bytes (shadow prefix 208 + pbr0 208,pbr1 224,probe 240,plane 256). Planar 96 (planes 0,viewport 64,debug 80). MRT locations 0 radial depth,1 motion,2 policy,3 sky normal only sky. Vertex locations as shadow, +6 sky normal.",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "camera",
+          "proposed_dxil_register": "b0",
+          "space": 0,
+          "declaration": "[[vk::binding(0, 0)]] ConstantBuffer<Camera> camera : register(b0, space0);"
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "name": "base_texture",
+          "proposed_dxil_register": "t0",
+          "space": 1,
+          "declaration": "[[vk::binding(0, 1)]] Texture2D<float4> base_texture : register(t0, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 1,
+          "name": "base_sampler",
+          "proposed_dxil_register": "s1",
+          "space": 1,
+          "declaration": "[[vk::binding(1, 1)]] SamplerState base_sampler : register(s1, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 4,
+          "name": "material",
+          "proposed_dxil_register": "b4",
+          "space": 1,
+          "declaration": "[[vk::binding(4, 1)]] ConstantBuffer<Material> material : register(b4, space1);"
+        },
+        {
+          "group": 2,
+          "binding": 2,
+          "name": "planar_reflection",
+          "proposed_dxil_register": "b2",
+          "space": 2,
+          "declaration": "[[vk::binding(2, 2)]] ConstantBuffer<PlanarReflectionSettings> planar_reflection : register(b2, space2);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "vs_sky",
+            "-stage",
+            "vertex",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.depth_prepass.vs_sky.spirv.json",
+            "-o",
+            "lighting.depth_prepass.vs_sky.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.vs_sky.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "vs_sky",
+            "-stage",
+            "vertex",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.depth_prepass.vs_sky.dxil.json",
+            "-o",
+            "lighting.depth_prepass.vs_sky.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.vs_sky.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.depth_prepass.vs_sky_mask",
+      "status": "ported",
+      "source": "depth_prepass.wgsl",
+      "call_sites": [
+        "renderer/initialize.rs:2162",
+        "renderer/world/pipelines.rs:2308",
+        "renderer/world/sky_normals.rs:146",
+        "renderer/post/state.rs:154,228"
+      ],
+      "slang_source": "depth_prepass.slang",
+      "entry": "vs_sky_mask",
+      "stage": "vertex",
+      "conditions": "opaque/masked, Hi-Z depth-only, rain-only, NIR, thermal, live sky normals; TAA gated",
+      "workgroup_size": null,
+      "expected_abi": "Camera 256 bytes: view_proj 0, pos/time 64, clip 80, flags 96, forward 112, unjittered 128, previous 192. Material 272 bytes (shadow prefix 208 + pbr0 208,pbr1 224,probe 240,plane 256). Planar 96 (planes 0,viewport 64,debug 80). MRT locations 0 radial depth,1 motion,2 policy,3 sky normal only sky. Vertex locations as shadow, +6 sky normal.",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "camera",
+          "proposed_dxil_register": "b0",
+          "space": 0,
+          "declaration": "[[vk::binding(0, 0)]] ConstantBuffer<Camera> camera : register(b0, space0);"
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "name": "base_texture",
+          "proposed_dxil_register": "t0",
+          "space": 1,
+          "declaration": "[[vk::binding(0, 1)]] Texture2D<float4> base_texture : register(t0, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 1,
+          "name": "base_sampler",
+          "proposed_dxil_register": "s1",
+          "space": 1,
+          "declaration": "[[vk::binding(1, 1)]] SamplerState base_sampler : register(s1, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 4,
+          "name": "material",
+          "proposed_dxil_register": "b4",
+          "space": 1,
+          "declaration": "[[vk::binding(4, 1)]] ConstantBuffer<Material> material : register(b4, space1);"
+        },
+        {
+          "group": 2,
+          "binding": 2,
+          "name": "planar_reflection",
+          "proposed_dxil_register": "b2",
+          "space": 2,
+          "declaration": "[[vk::binding(2, 2)]] ConstantBuffer<PlanarReflectionSettings> planar_reflection : register(b2, space2);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "vs_sky_mask",
+            "-stage",
+            "vertex",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.depth_prepass.vs_sky_mask.spirv.json",
+            "-o",
+            "lighting.depth_prepass.vs_sky_mask.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.vs_sky_mask.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "vs_sky_mask",
+            "-stage",
+            "vertex",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.depth_prepass.vs_sky_mask.dxil.json",
+            "-o",
+            "lighting.depth_prepass.vs_sky_mask.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.vs_sky_mask.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.depth_prepass.fs_sky",
+      "status": "ported",
+      "source": "depth_prepass.wgsl",
+      "call_sites": [
+        "renderer/initialize.rs:2162",
+        "renderer/world/pipelines.rs:2308",
+        "renderer/world/sky_normals.rs:146",
+        "renderer/post/state.rs:154,228"
+      ],
+      "slang_source": "depth_prepass.slang",
+      "entry": "fs_sky",
+      "stage": "fragment",
+      "conditions": "opaque/masked, Hi-Z depth-only, rain-only, NIR, thermal, live sky normals; TAA gated",
+      "workgroup_size": null,
+      "expected_abi": "Camera 256 bytes: view_proj 0, pos/time 64, clip 80, flags 96, forward 112, unjittered 128, previous 192. Material 272 bytes (shadow prefix 208 + pbr0 208,pbr1 224,probe 240,plane 256). Planar 96 (planes 0,viewport 64,debug 80). MRT locations 0 radial depth,1 motion,2 policy,3 sky normal only sky. Vertex locations as shadow, +6 sky normal.",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "camera",
+          "proposed_dxil_register": "b0",
+          "space": 0,
+          "declaration": "[[vk::binding(0, 0)]] ConstantBuffer<Camera> camera : register(b0, space0);"
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "name": "base_texture",
+          "proposed_dxil_register": "t0",
+          "space": 1,
+          "declaration": "[[vk::binding(0, 1)]] Texture2D<float4> base_texture : register(t0, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 1,
+          "name": "base_sampler",
+          "proposed_dxil_register": "s1",
+          "space": 1,
+          "declaration": "[[vk::binding(1, 1)]] SamplerState base_sampler : register(s1, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 4,
+          "name": "material",
+          "proposed_dxil_register": "b4",
+          "space": 1,
+          "declaration": "[[vk::binding(4, 1)]] ConstantBuffer<Material> material : register(b4, space1);"
+        },
+        {
+          "group": 2,
+          "binding": 2,
+          "name": "planar_reflection",
+          "proposed_dxil_register": "b2",
+          "space": 2,
+          "declaration": "[[vk::binding(2, 2)]] ConstantBuffer<PlanarReflectionSettings> planar_reflection : register(b2, space2);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "fs_sky",
+            "-stage",
+            "fragment",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.depth_prepass.fs_sky.spirv.json",
+            "-o",
+            "lighting.depth_prepass.fs_sky.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.fs_sky.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "fs_sky",
+            "-stage",
+            "fragment",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.depth_prepass.fs_sky.dxil.json",
+            "-o",
+            "lighting.depth_prepass.fs_sky.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.fs_sky.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.depth_prepass.fs_sky_mask",
+      "status": "ported",
+      "source": "depth_prepass.wgsl",
+      "call_sites": [
+        "renderer/initialize.rs:2162",
+        "renderer/world/pipelines.rs:2308",
+        "renderer/world/sky_normals.rs:146",
+        "renderer/post/state.rs:154,228"
+      ],
+      "slang_source": "depth_prepass.slang",
+      "entry": "fs_sky_mask",
+      "stage": "fragment",
+      "conditions": "opaque/masked, Hi-Z depth-only, rain-only, NIR, thermal, live sky normals; TAA gated",
+      "workgroup_size": null,
+      "expected_abi": "Camera 256 bytes: view_proj 0, pos/time 64, clip 80, flags 96, forward 112, unjittered 128, previous 192. Material 272 bytes (shadow prefix 208 + pbr0 208,pbr1 224,probe 240,plane 256). Planar 96 (planes 0,viewport 64,debug 80). MRT locations 0 radial depth,1 motion,2 policy,3 sky normal only sky. Vertex locations as shadow, +6 sky normal.",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "camera",
+          "proposed_dxil_register": "b0",
+          "space": 0,
+          "declaration": "[[vk::binding(0, 0)]] ConstantBuffer<Camera> camera : register(b0, space0);"
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "name": "base_texture",
+          "proposed_dxil_register": "t0",
+          "space": 1,
+          "declaration": "[[vk::binding(0, 1)]] Texture2D<float4> base_texture : register(t0, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 1,
+          "name": "base_sampler",
+          "proposed_dxil_register": "s1",
+          "space": 1,
+          "declaration": "[[vk::binding(1, 1)]] SamplerState base_sampler : register(s1, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 4,
+          "name": "material",
+          "proposed_dxil_register": "b4",
+          "space": 1,
+          "declaration": "[[vk::binding(4, 1)]] ConstantBuffer<Material> material : register(b4, space1);"
+        },
+        {
+          "group": 2,
+          "binding": 2,
+          "name": "planar_reflection",
+          "proposed_dxil_register": "b2",
+          "space": 2,
+          "declaration": "[[vk::binding(2, 2)]] ConstantBuffer<PlanarReflectionSettings> planar_reflection : register(b2, space2);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "fs_sky_mask",
+            "-stage",
+            "fragment",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.depth_prepass.fs_sky_mask.spirv.json",
+            "-o",
+            "lighting.depth_prepass.fs_sky_mask.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.fs_sky_mask.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "fs_sky_mask",
+            "-stage",
+            "fragment",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.depth_prepass.fs_sky_mask.dxil.json",
+            "-o",
+            "lighting.depth_prepass.fs_sky_mask.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.fs_sky_mask.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.depth_prepass.fs_main",
+      "status": "ported",
+      "source": "depth_prepass.wgsl",
+      "call_sites": [
+        "renderer/initialize.rs:2162",
+        "renderer/world/pipelines.rs:2308",
+        "renderer/world/sky_normals.rs:146",
+        "renderer/post/state.rs:154,228"
+      ],
+      "slang_source": "depth_prepass.slang",
+      "entry": "fs_main",
+      "stage": "fragment",
+      "conditions": "opaque/masked, Hi-Z depth-only, rain-only, NIR, thermal, live sky normals; TAA gated",
+      "workgroup_size": null,
+      "expected_abi": "Camera 256 bytes: view_proj 0, pos/time 64, clip 80, flags 96, forward 112, unjittered 128, previous 192. Material 272 bytes (shadow prefix 208 + pbr0 208,pbr1 224,probe 240,plane 256). Planar 96 (planes 0,viewport 64,debug 80). MRT locations 0 radial depth,1 motion,2 policy,3 sky normal only sky. Vertex locations as shadow, +6 sky normal.",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "camera",
+          "proposed_dxil_register": "b0",
+          "space": 0,
+          "declaration": "[[vk::binding(0, 0)]] ConstantBuffer<Camera> camera : register(b0, space0);"
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "name": "base_texture",
+          "proposed_dxil_register": "t0",
+          "space": 1,
+          "declaration": "[[vk::binding(0, 1)]] Texture2D<float4> base_texture : register(t0, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 1,
+          "name": "base_sampler",
+          "proposed_dxil_register": "s1",
+          "space": 1,
+          "declaration": "[[vk::binding(1, 1)]] SamplerState base_sampler : register(s1, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 4,
+          "name": "material",
+          "proposed_dxil_register": "b4",
+          "space": 1,
+          "declaration": "[[vk::binding(4, 1)]] ConstantBuffer<Material> material : register(b4, space1);"
+        },
+        {
+          "group": 2,
+          "binding": 2,
+          "name": "planar_reflection",
+          "proposed_dxil_register": "b2",
+          "space": 2,
+          "declaration": "[[vk::binding(2, 2)]] ConstantBuffer<PlanarReflectionSettings> planar_reflection : register(b2, space2);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "fs_main",
+            "-stage",
+            "fragment",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.depth_prepass.fs_main.spirv.json",
+            "-o",
+            "lighting.depth_prepass.fs_main.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.fs_main.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "fs_main",
+            "-stage",
+            "fragment",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.depth_prepass.fs_main.dxil.json",
+            "-o",
+            "lighting.depth_prepass.fs_main.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.fs_main.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.depth_prepass.fs_thermal",
+      "status": "ported",
+      "source": "depth_prepass.wgsl",
+      "call_sites": [
+        "renderer/initialize.rs:2162",
+        "renderer/world/pipelines.rs:2308",
+        "renderer/world/sky_normals.rs:146",
+        "renderer/post/state.rs:154,228"
+      ],
+      "slang_source": "depth_prepass.slang",
+      "entry": "fs_thermal",
+      "stage": "fragment",
+      "conditions": "opaque/masked, Hi-Z depth-only, rain-only, NIR, thermal, live sky normals; TAA gated",
+      "workgroup_size": null,
+      "expected_abi": "Camera 256 bytes: view_proj 0, pos/time 64, clip 80, flags 96, forward 112, unjittered 128, previous 192. Material 272 bytes (shadow prefix 208 + pbr0 208,pbr1 224,probe 240,plane 256). Planar 96 (planes 0,viewport 64,debug 80). MRT locations 0 radial depth,1 motion,2 policy,3 sky normal only sky. Vertex locations as shadow, +6 sky normal.",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "camera",
+          "proposed_dxil_register": "b0",
+          "space": 0,
+          "declaration": "[[vk::binding(0, 0)]] ConstantBuffer<Camera> camera : register(b0, space0);"
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "name": "base_texture",
+          "proposed_dxil_register": "t0",
+          "space": 1,
+          "declaration": "[[vk::binding(0, 1)]] Texture2D<float4> base_texture : register(t0, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 1,
+          "name": "base_sampler",
+          "proposed_dxil_register": "s1",
+          "space": 1,
+          "declaration": "[[vk::binding(1, 1)]] SamplerState base_sampler : register(s1, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 4,
+          "name": "material",
+          "proposed_dxil_register": "b4",
+          "space": 1,
+          "declaration": "[[vk::binding(4, 1)]] ConstantBuffer<Material> material : register(b4, space1);"
+        },
+        {
+          "group": 2,
+          "binding": 2,
+          "name": "planar_reflection",
+          "proposed_dxil_register": "b2",
+          "space": 2,
+          "declaration": "[[vk::binding(2, 2)]] ConstantBuffer<PlanarReflectionSettings> planar_reflection : register(b2, space2);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "fs_thermal",
+            "-stage",
+            "fragment",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.depth_prepass.fs_thermal.spirv.json",
+            "-o",
+            "lighting.depth_prepass.fs_thermal.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.fs_thermal.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "fs_thermal",
+            "-stage",
+            "fragment",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.depth_prepass.fs_thermal.dxil.json",
+            "-o",
+            "lighting.depth_prepass.fs_thermal.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.fs_thermal.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.depth_prepass.fs_mask",
+      "status": "ported",
+      "source": "depth_prepass.wgsl",
+      "call_sites": [
+        "renderer/initialize.rs:2162",
+        "renderer/world/pipelines.rs:2308",
+        "renderer/world/sky_normals.rs:146",
+        "renderer/post/state.rs:154,228"
+      ],
+      "slang_source": "depth_prepass.slang",
+      "entry": "fs_mask",
+      "stage": "fragment",
+      "conditions": "opaque/masked, Hi-Z depth-only, rain-only, NIR, thermal, live sky normals; TAA gated",
+      "workgroup_size": null,
+      "expected_abi": "Camera 256 bytes: view_proj 0, pos/time 64, clip 80, flags 96, forward 112, unjittered 128, previous 192. Material 272 bytes (shadow prefix 208 + pbr0 208,pbr1 224,probe 240,plane 256). Planar 96 (planes 0,viewport 64,debug 80). MRT locations 0 radial depth,1 motion,2 policy,3 sky normal only sky. Vertex locations as shadow, +6 sky normal.",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "camera",
+          "proposed_dxil_register": "b0",
+          "space": 0,
+          "declaration": "[[vk::binding(0, 0)]] ConstantBuffer<Camera> camera : register(b0, space0);"
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "name": "base_texture",
+          "proposed_dxil_register": "t0",
+          "space": 1,
+          "declaration": "[[vk::binding(0, 1)]] Texture2D<float4> base_texture : register(t0, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 1,
+          "name": "base_sampler",
+          "proposed_dxil_register": "s1",
+          "space": 1,
+          "declaration": "[[vk::binding(1, 1)]] SamplerState base_sampler : register(s1, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 4,
+          "name": "material",
+          "proposed_dxil_register": "b4",
+          "space": 1,
+          "declaration": "[[vk::binding(4, 1)]] ConstantBuffer<Material> material : register(b4, space1);"
+        },
+        {
+          "group": 2,
+          "binding": 2,
+          "name": "planar_reflection",
+          "proposed_dxil_register": "b2",
+          "space": 2,
+          "declaration": "[[vk::binding(2, 2)]] ConstantBuffer<PlanarReflectionSettings> planar_reflection : register(b2, space2);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "fs_mask",
+            "-stage",
+            "fragment",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.depth_prepass.fs_mask.spirv.json",
+            "-o",
+            "lighting.depth_prepass.fs_mask.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.fs_mask.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "fs_mask",
+            "-stage",
+            "fragment",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.depth_prepass.fs_mask.dxil.json",
+            "-o",
+            "lighting.depth_prepass.fs_mask.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.fs_mask.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.depth_prepass.fs_thermal_mask",
+      "status": "ported",
+      "source": "depth_prepass.wgsl",
+      "call_sites": [
+        "renderer/initialize.rs:2162",
+        "renderer/world/pipelines.rs:2308",
+        "renderer/world/sky_normals.rs:146",
+        "renderer/post/state.rs:154,228"
+      ],
+      "slang_source": "depth_prepass.slang",
+      "entry": "fs_thermal_mask",
+      "stage": "fragment",
+      "conditions": "opaque/masked, Hi-Z depth-only, rain-only, NIR, thermal, live sky normals; TAA gated",
+      "workgroup_size": null,
+      "expected_abi": "Camera 256 bytes: view_proj 0, pos/time 64, clip 80, flags 96, forward 112, unjittered 128, previous 192. Material 272 bytes (shadow prefix 208 + pbr0 208,pbr1 224,probe 240,plane 256). Planar 96 (planes 0,viewport 64,debug 80). MRT locations 0 radial depth,1 motion,2 policy,3 sky normal only sky. Vertex locations as shadow, +6 sky normal.",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "camera",
+          "proposed_dxil_register": "b0",
+          "space": 0,
+          "declaration": "[[vk::binding(0, 0)]] ConstantBuffer<Camera> camera : register(b0, space0);"
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "name": "base_texture",
+          "proposed_dxil_register": "t0",
+          "space": 1,
+          "declaration": "[[vk::binding(0, 1)]] Texture2D<float4> base_texture : register(t0, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 1,
+          "name": "base_sampler",
+          "proposed_dxil_register": "s1",
+          "space": 1,
+          "declaration": "[[vk::binding(1, 1)]] SamplerState base_sampler : register(s1, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 4,
+          "name": "material",
+          "proposed_dxil_register": "b4",
+          "space": 1,
+          "declaration": "[[vk::binding(4, 1)]] ConstantBuffer<Material> material : register(b4, space1);"
+        },
+        {
+          "group": 2,
+          "binding": 2,
+          "name": "planar_reflection",
+          "proposed_dxil_register": "b2",
+          "space": 2,
+          "declaration": "[[vk::binding(2, 2)]] ConstantBuffer<PlanarReflectionSettings> planar_reflection : register(b2, space2);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "fs_thermal_mask",
+            "-stage",
+            "fragment",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.depth_prepass.fs_thermal_mask.spirv.json",
+            "-o",
+            "lighting.depth_prepass.fs_thermal_mask.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.fs_thermal_mask.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "fs_thermal_mask",
+            "-stage",
+            "fragment",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.depth_prepass.fs_thermal_mask.dxil.json",
+            "-o",
+            "lighting.depth_prepass.fs_thermal_mask.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.fs_thermal_mask.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.depth_prepass.fs_nir",
+      "status": "ported",
+      "source": "depth_prepass.wgsl",
+      "call_sites": [
+        "renderer/initialize.rs:2162",
+        "renderer/world/pipelines.rs:2308",
+        "renderer/world/sky_normals.rs:146",
+        "renderer/post/state.rs:154,228"
+      ],
+      "slang_source": "depth_prepass.slang",
+      "entry": "fs_nir",
+      "stage": "fragment",
+      "conditions": "opaque/masked, Hi-Z depth-only, rain-only, NIR, thermal, live sky normals; TAA gated",
+      "workgroup_size": null,
+      "expected_abi": "Camera 256 bytes: view_proj 0, pos/time 64, clip 80, flags 96, forward 112, unjittered 128, previous 192. Material 272 bytes (shadow prefix 208 + pbr0 208,pbr1 224,probe 240,plane 256). Planar 96 (planes 0,viewport 64,debug 80). MRT locations 0 radial depth,1 motion,2 policy,3 sky normal only sky. Vertex locations as shadow, +6 sky normal.",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "camera",
+          "proposed_dxil_register": "b0",
+          "space": 0,
+          "declaration": "[[vk::binding(0, 0)]] ConstantBuffer<Camera> camera : register(b0, space0);"
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "name": "base_texture",
+          "proposed_dxil_register": "t0",
+          "space": 1,
+          "declaration": "[[vk::binding(0, 1)]] Texture2D<float4> base_texture : register(t0, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 1,
+          "name": "base_sampler",
+          "proposed_dxil_register": "s1",
+          "space": 1,
+          "declaration": "[[vk::binding(1, 1)]] SamplerState base_sampler : register(s1, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 4,
+          "name": "material",
+          "proposed_dxil_register": "b4",
+          "space": 1,
+          "declaration": "[[vk::binding(4, 1)]] ConstantBuffer<Material> material : register(b4, space1);"
+        },
+        {
+          "group": 2,
+          "binding": 2,
+          "name": "planar_reflection",
+          "proposed_dxil_register": "b2",
+          "space": 2,
+          "declaration": "[[vk::binding(2, 2)]] ConstantBuffer<PlanarReflectionSettings> planar_reflection : register(b2, space2);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "fs_nir",
+            "-stage",
+            "fragment",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.depth_prepass.fs_nir.spirv.json",
+            "-o",
+            "lighting.depth_prepass.fs_nir.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.fs_nir.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "fs_nir",
+            "-stage",
+            "fragment",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.depth_prepass.fs_nir.dxil.json",
+            "-o",
+            "lighting.depth_prepass.fs_nir.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.fs_nir.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.depth_prepass.fs_nir_mask",
+      "status": "ported",
+      "source": "depth_prepass.wgsl",
+      "call_sites": [
+        "renderer/initialize.rs:2162",
+        "renderer/world/pipelines.rs:2308",
+        "renderer/world/sky_normals.rs:146",
+        "renderer/post/state.rs:154,228"
+      ],
+      "slang_source": "depth_prepass.slang",
+      "entry": "fs_nir_mask",
+      "stage": "fragment",
+      "conditions": "opaque/masked, Hi-Z depth-only, rain-only, NIR, thermal, live sky normals; TAA gated",
+      "workgroup_size": null,
+      "expected_abi": "Camera 256 bytes: view_proj 0, pos/time 64, clip 80, flags 96, forward 112, unjittered 128, previous 192. Material 272 bytes (shadow prefix 208 + pbr0 208,pbr1 224,probe 240,plane 256). Planar 96 (planes 0,viewport 64,debug 80). MRT locations 0 radial depth,1 motion,2 policy,3 sky normal only sky. Vertex locations as shadow, +6 sky normal.",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "camera",
+          "proposed_dxil_register": "b0",
+          "space": 0,
+          "declaration": "[[vk::binding(0, 0)]] ConstantBuffer<Camera> camera : register(b0, space0);"
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "name": "base_texture",
+          "proposed_dxil_register": "t0",
+          "space": 1,
+          "declaration": "[[vk::binding(0, 1)]] Texture2D<float4> base_texture : register(t0, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 1,
+          "name": "base_sampler",
+          "proposed_dxil_register": "s1",
+          "space": 1,
+          "declaration": "[[vk::binding(1, 1)]] SamplerState base_sampler : register(s1, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 4,
+          "name": "material",
+          "proposed_dxil_register": "b4",
+          "space": 1,
+          "declaration": "[[vk::binding(4, 1)]] ConstantBuffer<Material> material : register(b4, space1);"
+        },
+        {
+          "group": 2,
+          "binding": 2,
+          "name": "planar_reflection",
+          "proposed_dxil_register": "b2",
+          "space": 2,
+          "declaration": "[[vk::binding(2, 2)]] ConstantBuffer<PlanarReflectionSettings> planar_reflection : register(b2, space2);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "fs_nir_mask",
+            "-stage",
+            "fragment",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.depth_prepass.fs_nir_mask.spirv.json",
+            "-o",
+            "lighting.depth_prepass.fs_nir_mask.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.fs_nir_mask.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "fs_nir_mask",
+            "-stage",
+            "fragment",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.depth_prepass.fs_nir_mask.dxil.json",
+            "-o",
+            "lighting.depth_prepass.fs_nir_mask.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.fs_nir_mask.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.depth_prepass.fs_rain",
+      "status": "ported",
+      "source": "depth_prepass.wgsl",
+      "call_sites": [
+        "renderer/initialize.rs:2162",
+        "renderer/world/pipelines.rs:2308",
+        "renderer/world/sky_normals.rs:146",
+        "renderer/post/state.rs:154,228"
+      ],
+      "slang_source": "depth_prepass.slang",
+      "entry": "fs_rain",
+      "stage": "fragment",
+      "conditions": "opaque/masked, Hi-Z depth-only, rain-only, NIR, thermal, live sky normals; TAA gated",
+      "workgroup_size": null,
+      "expected_abi": "Camera 256 bytes: view_proj 0, pos/time 64, clip 80, flags 96, forward 112, unjittered 128, previous 192. Material 272 bytes (shadow prefix 208 + pbr0 208,pbr1 224,probe 240,plane 256). Planar 96 (planes 0,viewport 64,debug 80). MRT locations 0 radial depth,1 motion,2 policy,3 sky normal only sky. Vertex locations as shadow, +6 sky normal.",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "camera",
+          "proposed_dxil_register": "b0",
+          "space": 0,
+          "declaration": "[[vk::binding(0, 0)]] ConstantBuffer<Camera> camera : register(b0, space0);"
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "name": "base_texture",
+          "proposed_dxil_register": "t0",
+          "space": 1,
+          "declaration": "[[vk::binding(0, 1)]] Texture2D<float4> base_texture : register(t0, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 1,
+          "name": "base_sampler",
+          "proposed_dxil_register": "s1",
+          "space": 1,
+          "declaration": "[[vk::binding(1, 1)]] SamplerState base_sampler : register(s1, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 4,
+          "name": "material",
+          "proposed_dxil_register": "b4",
+          "space": 1,
+          "declaration": "[[vk::binding(4, 1)]] ConstantBuffer<Material> material : register(b4, space1);"
+        },
+        {
+          "group": 2,
+          "binding": 2,
+          "name": "planar_reflection",
+          "proposed_dxil_register": "b2",
+          "space": 2,
+          "declaration": "[[vk::binding(2, 2)]] ConstantBuffer<PlanarReflectionSettings> planar_reflection : register(b2, space2);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "fs_rain",
+            "-stage",
+            "fragment",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.depth_prepass.fs_rain.spirv.json",
+            "-o",
+            "lighting.depth_prepass.fs_rain.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.fs_rain.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "fs_rain",
+            "-stage",
+            "fragment",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.depth_prepass.fs_rain.dxil.json",
+            "-o",
+            "lighting.depth_prepass.fs_rain.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.fs_rain.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.depth_prepass.fs_rain_mask",
+      "status": "ported",
+      "source": "depth_prepass.wgsl",
+      "call_sites": [
+        "renderer/initialize.rs:2162",
+        "renderer/world/pipelines.rs:2308",
+        "renderer/world/sky_normals.rs:146",
+        "renderer/post/state.rs:154,228"
+      ],
+      "slang_source": "depth_prepass.slang",
+      "entry": "fs_rain_mask",
+      "stage": "fragment",
+      "conditions": "opaque/masked, Hi-Z depth-only, rain-only, NIR, thermal, live sky normals; TAA gated",
+      "workgroup_size": null,
+      "expected_abi": "Camera 256 bytes: view_proj 0, pos/time 64, clip 80, flags 96, forward 112, unjittered 128, previous 192. Material 272 bytes (shadow prefix 208 + pbr0 208,pbr1 224,probe 240,plane 256). Planar 96 (planes 0,viewport 64,debug 80). MRT locations 0 radial depth,1 motion,2 policy,3 sky normal only sky. Vertex locations as shadow, +6 sky normal.",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "camera",
+          "proposed_dxil_register": "b0",
+          "space": 0,
+          "declaration": "[[vk::binding(0, 0)]] ConstantBuffer<Camera> camera : register(b0, space0);"
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "name": "base_texture",
+          "proposed_dxil_register": "t0",
+          "space": 1,
+          "declaration": "[[vk::binding(0, 1)]] Texture2D<float4> base_texture : register(t0, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 1,
+          "name": "base_sampler",
+          "proposed_dxil_register": "s1",
+          "space": 1,
+          "declaration": "[[vk::binding(1, 1)]] SamplerState base_sampler : register(s1, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 4,
+          "name": "material",
+          "proposed_dxil_register": "b4",
+          "space": 1,
+          "declaration": "[[vk::binding(4, 1)]] ConstantBuffer<Material> material : register(b4, space1);"
+        },
+        {
+          "group": 2,
+          "binding": 2,
+          "name": "planar_reflection",
+          "proposed_dxil_register": "b2",
+          "space": 2,
+          "declaration": "[[vk::binding(2, 2)]] ConstantBuffer<PlanarReflectionSettings> planar_reflection : register(b2, space2);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "fs_rain_mask",
+            "-stage",
+            "fragment",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.depth_prepass.fs_rain_mask.spirv.json",
+            "-o",
+            "lighting.depth_prepass.fs_rain_mask.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.fs_rain_mask.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "fs_rain_mask",
+            "-stage",
+            "fragment",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.depth_prepass.fs_rain_mask.dxil.json",
+            "-o",
+            "lighting.depth_prepass.fs_rain_mask.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.fs_rain_mask.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.depth_prepass.fs_depth_mask",
+      "status": "ported",
+      "source": "depth_prepass.wgsl",
+      "call_sites": [
+        "renderer/initialize.rs:2162",
+        "renderer/world/pipelines.rs:2308",
+        "renderer/world/sky_normals.rs:146",
+        "renderer/post/state.rs:154,228"
+      ],
+      "slang_source": "depth_prepass.slang",
+      "entry": "fs_depth_mask",
+      "stage": "fragment",
+      "conditions": "opaque/masked, Hi-Z depth-only, rain-only, NIR, thermal, live sky normals; TAA gated",
+      "workgroup_size": null,
+      "expected_abi": "Camera 256 bytes: view_proj 0, pos/time 64, clip 80, flags 96, forward 112, unjittered 128, previous 192. Material 272 bytes (shadow prefix 208 + pbr0 208,pbr1 224,probe 240,plane 256). Planar 96 (planes 0,viewport 64,debug 80). MRT locations 0 radial depth,1 motion,2 policy,3 sky normal only sky. Vertex locations as shadow, +6 sky normal.",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "camera",
+          "proposed_dxil_register": "b0",
+          "space": 0,
+          "declaration": "[[vk::binding(0, 0)]] ConstantBuffer<Camera> camera : register(b0, space0);"
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "name": "base_texture",
+          "proposed_dxil_register": "t0",
+          "space": 1,
+          "declaration": "[[vk::binding(0, 1)]] Texture2D<float4> base_texture : register(t0, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 1,
+          "name": "base_sampler",
+          "proposed_dxil_register": "s1",
+          "space": 1,
+          "declaration": "[[vk::binding(1, 1)]] SamplerState base_sampler : register(s1, space1);"
+        },
+        {
+          "group": 1,
+          "binding": 4,
+          "name": "material",
+          "proposed_dxil_register": "b4",
+          "space": 1,
+          "declaration": "[[vk::binding(4, 1)]] ConstantBuffer<Material> material : register(b4, space1);"
+        },
+        {
+          "group": 2,
+          "binding": 2,
+          "name": "planar_reflection",
+          "proposed_dxil_register": "b2",
+          "space": 2,
+          "declaration": "[[vk::binding(2, 2)]] ConstantBuffer<PlanarReflectionSettings> planar_reflection : register(b2, space2);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "fs_depth_mask",
+            "-stage",
+            "fragment",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.depth_prepass.fs_depth_mask.spirv.json",
+            "-o",
+            "lighting.depth_prepass.fs_depth_mask.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.fs_depth_mask.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "depth_prepass.slang",
+            "-entry",
+            "fs_depth_mask",
+            "-stage",
+            "fragment",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.depth_prepass.fs_depth_mask.dxil.json",
+            "-o",
+            "lighting.depth_prepass.fs_depth_mask.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.depth_prepass.fs_depth_mask.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.cull_debug.vs_main",
+      "status": "ported",
+      "source": "cull_debug.wgsl",
+      "call_sites": [
+        "renderer/initialize.rs:2397"
+      ],
+      "slang_source": "cull_debug.slang",
+      "entry": "vs_main",
+      "stage": "vertex",
+      "conditions": "all reasons or Hi-Z only",
+      "workgroup_size": null,
+      "expected_abi": "Camera prefix 80, reason buffer u32 stride 4, instance index, flat integer location 0; output target0.",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "camera",
+          "proposed_dxil_register": "b0",
+          "space": 0,
+          "declaration": "[[vk::binding(0,0)]] ConstantBuffer<Camera> camera : register(b0,space0);"
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "name": "rejection_reason",
+          "proposed_dxil_register": "t0",
+          "space": 1,
+          "declaration": "[[vk::binding(0,1)]] StructuredBuffer<uint> rejection_reason : register(t0,space1);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "cull_debug.slang",
+            "-entry",
+            "vs_main",
+            "-stage",
+            "vertex",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.cull_debug.vs_main.spirv.json",
+            "-o",
+            "lighting.cull_debug.vs_main.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.cull_debug.vs_main.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "cull_debug.slang",
+            "-entry",
+            "vs_main",
+            "-stage",
+            "vertex",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.cull_debug.vs_main.dxil.json",
+            "-o",
+            "lighting.cull_debug.vs_main.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.cull_debug.vs_main.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.cull_debug.fs_main",
+      "status": "ported",
+      "source": "cull_debug.wgsl",
+      "call_sites": [
+        "renderer/initialize.rs:2397"
+      ],
+      "slang_source": "cull_debug.slang",
+      "entry": "fs_main",
+      "stage": "fragment",
+      "conditions": "all reasons or Hi-Z only",
+      "workgroup_size": null,
+      "expected_abi": "Camera prefix 80, reason buffer u32 stride 4, instance index, flat integer location 0; output target0.",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "camera",
+          "proposed_dxil_register": "b0",
+          "space": 0,
+          "declaration": "[[vk::binding(0,0)]] ConstantBuffer<Camera> camera : register(b0,space0);"
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "name": "rejection_reason",
+          "proposed_dxil_register": "t0",
+          "space": 1,
+          "declaration": "[[vk::binding(0,1)]] StructuredBuffer<uint> rejection_reason : register(t0,space1);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "cull_debug.slang",
+            "-entry",
+            "fs_main",
+            "-stage",
+            "fragment",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.cull_debug.fs_main.spirv.json",
+            "-o",
+            "lighting.cull_debug.fs_main.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.cull_debug.fs_main.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "cull_debug.slang",
+            "-entry",
+            "fs_main",
+            "-stage",
+            "fragment",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.cull_debug.fs_main.dxil.json",
+            "-o",
+            "lighting.cull_debug.fs_main.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.cull_debug.fs_main.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.cull_debug.fs_hiz_main",
+      "status": "ported",
+      "source": "cull_debug.wgsl",
+      "call_sites": [
+        "renderer/initialize.rs:2397"
+      ],
+      "slang_source": "cull_debug.slang",
+      "entry": "fs_hiz_main",
+      "stage": "fragment",
+      "conditions": "all reasons or Hi-Z only",
+      "workgroup_size": null,
+      "expected_abi": "Camera prefix 80, reason buffer u32 stride 4, instance index, flat integer location 0; output target0.",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "camera",
+          "proposed_dxil_register": "b0",
+          "space": 0,
+          "declaration": "[[vk::binding(0,0)]] ConstantBuffer<Camera> camera : register(b0,space0);"
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "name": "rejection_reason",
+          "proposed_dxil_register": "t0",
+          "space": 1,
+          "declaration": "[[vk::binding(0,1)]] StructuredBuffer<uint> rejection_reason : register(t0,space1);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "cull_debug.slang",
+            "-entry",
+            "fs_hiz_main",
+            "-stage",
+            "fragment",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.cull_debug.fs_hiz_main.spirv.json",
+            "-o",
+            "lighting.cull_debug.fs_hiz_main.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.cull_debug.fs_hiz_main.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "cull_debug.slang",
+            "-entry",
+            "fs_hiz_main",
+            "-stage",
+            "fragment",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.cull_debug.fs_hiz_main.dxil.json",
+            "-o",
+            "lighting.cull_debug.fs_hiz_main.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.cull_debug.fs_hiz_main.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.sun_mask.vs_main",
+      "status": "ported",
+      "source": "renderer/lighting/sun_mask.wgsl",
+      "call_sites": [
+        "renderer/lighting/sun_bake_upload.rs:43"
+      ],
+      "slang_source": "sun_mask.slang",
+      "entry": "vs_main",
+      "stage": "vertex",
+      "conditions": "sun flux update preserving RGB",
+      "workgroup_size": null,
+      "expected_abi": "Fullscreen vertex ID; source RGBA load and mask sample level 0; color target0.",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "source",
+          "proposed_dxil_register": "t0",
+          "space": 0,
+          "declaration": "[[vk::binding(0,0)]] Texture2D<float4> source : register(t0, space0);"
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "name": "mask",
+          "proposed_dxil_register": "t1",
+          "space": 0,
+          "declaration": "[[vk::binding(1,0)]] Texture2D<float4> mask : register(t1, space0);"
+        },
+        {
+          "group": 0,
+          "binding": 2,
+          "name": "mask_sampler",
+          "proposed_dxil_register": "s2",
+          "space": 0,
+          "declaration": "[[vk::binding(2,0)]] SamplerState mask_sampler : register(s2, space0);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "sun_mask.slang",
+            "-entry",
+            "vs_main",
+            "-stage",
+            "vertex",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.sun_mask.vs_main.spirv.json",
+            "-o",
+            "lighting.sun_mask.vs_main.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.sun_mask.vs_main.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "sun_mask.slang",
+            "-entry",
+            "vs_main",
+            "-stage",
+            "vertex",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.sun_mask.vs_main.dxil.json",
+            "-o",
+            "lighting.sun_mask.vs_main.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.sun_mask.vs_main.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.sun_mask.fs_main",
+      "status": "ported",
+      "source": "renderer/lighting/sun_mask.wgsl",
+      "call_sites": [
+        "renderer/lighting/sun_bake_upload.rs:43"
+      ],
+      "slang_source": "sun_mask.slang",
+      "entry": "fs_main",
+      "stage": "fragment",
+      "conditions": "sun flux update preserving RGB",
+      "workgroup_size": null,
+      "expected_abi": "Fullscreen vertex ID; source RGBA load and mask sample level 0; color target0.",
+      "declared_resources_module_union": [
+        {
+          "group": 0,
+          "binding": 0,
+          "name": "source",
+          "proposed_dxil_register": "t0",
+          "space": 0,
+          "declaration": "[[vk::binding(0,0)]] Texture2D<float4> source : register(t0, space0);"
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "name": "mask",
+          "proposed_dxil_register": "t1",
+          "space": 0,
+          "declaration": "[[vk::binding(1,0)]] Texture2D<float4> mask : register(t1, space0);"
+        },
+        {
+          "group": 0,
+          "binding": 2,
+          "name": "mask_sampler",
+          "proposed_dxil_register": "s2",
+          "space": 0,
+          "declaration": "[[vk::binding(2,0)]] SamplerState mask_sampler : register(s2, space0);"
+        }
+      ],
+      "binding_map": "Vulkan physical binding annotations; DXIL register mapping provisional; verify actual active bindings and IO per entry against wgpu HAL mapping.",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "sun_mask.slang",
+            "-entry",
+            "fs_main",
+            "-stage",
+            "fragment",
+            "-target",
+            "spirv",
+            "-O2",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.sun_mask.fs_main.spirv.json",
+            "-o",
+            "lighting.sun_mask.fs_main.spv"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.sun_mask.fs_main.spirv.json",
+          "ready": false
+        },
+        "dxil": {
+          "compiler_version": "2026.8 (required, not installed)",
+          "arguments": [
+            "sun_mask.slang",
+            "-entry",
+            "fs_main",
+            "-stage",
+            "fragment",
+            "-target",
+            "dxil",
+            "-O2",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.sun_mask.fs_main.dxil.json",
+            "-o",
+            "lighting.sun_mask.fs_main.dxil"
+          ],
+          "validation": "not run",
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.sun_mask.fs_main.dxil.json",
+          "ready": false
+        }
+      },
+      "live": true
+    },
+    {
+      "id": "lighting.baked_atlas",
+      "status": "ported",
+      "source": "renderer/lighting/baked_sun_shader.rs::cache_shader",
+      "call_sites": [
+        "renderer/lighting/baked_sun_cache.rs:445"
+      ],
+      "slang_source": "generated/baked_atlas.slang",
+      "entry": "main",
+      "stage": "compute",
+      "conditions": "8x8; all cache_shader format substitutions, local charts, sky, transport, authored sun and output auxiliary",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 required",
+          "arguments": [
+            "generated/baked_atlas.slang",
+            "-entry",
+            "main",
+            "-stage",
+            "compute",
+            "-target",
+            "spirv",
+            "-O2",
+            "-matrix-layout-column-major",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.baked_atlas.spirv.json",
+            "-o",
+            "lighting.baked_atlas.spv"
+          ],
+          "validation": "not run",
+          "ready": false,
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.baked_atlas.spirv.json",
+          "validator_env": "vulkan1.1"
+        },
+        "dxil": {
+          "compiler_version": "2026.8 required",
+          "arguments": [
+            "generated/baked_atlas.slang",
+            "-entry",
+            "main",
+            "-stage",
+            "compute",
+            "-target",
+            "dxil",
+            "-O2",
+            "-matrix-layout-column-major",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.baked_atlas.dxil.json",
+            "-o",
+            "lighting.baked_atlas.dxil"
+          ],
+          "validation": "not run",
+          "ready": false,
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.baked_atlas.dxil.json"
+        }
+      },
+      "live": true,
+      "expected_abi": "Parameters 160 bytes; group 0 bindings 0\u201312; RGBA16F corrected and RGBA8 aux, R32Uint chart/normal reads; exact descriptor formats from cache Rust, reflect before enable",
+      "workgroup_size": [
+        8,
+        8,
+        1
+      ],
+      "source_scope": "standalone compute source"
+    },
+    {
+      "id": "lighting.vertex_sky",
+      "status": "ported",
+      "source": "renderer/lighting/vertex_sky.wgsl + vanilla_sky_lighting.wgsl",
+      "call_sites": [
+        "renderer/lighting/baked_sun_cache.rs:114"
+      ],
+      "slang_source": "generated/vertex_sky.slang",
+      "entry": "main",
+      "stage": "compute",
+      "conditions": "64x1; sky environment and vanilla gain, packed vertex source",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 required",
+          "arguments": [
+            "generated/vertex_sky.slang",
+            "-entry",
+            "main",
+            "-stage",
+            "compute",
+            "-target",
+            "spirv",
+            "-O2",
+            "-matrix-layout-column-major",
+            "-profile",
+            "spirv_1_3",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.vertex_sky.spirv.json",
+            "-o",
+            "lighting.vertex_sky.spv"
+          ],
+          "validation": "not run",
+          "ready": false,
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.vertex_sky.spirv.json",
+          "validator_env": "vulkan1.1"
+        },
+        "dxil": {
+          "compiler_version": "2026.8 required",
+          "arguments": [
+            "generated/vertex_sky.slang",
+            "-entry",
+            "main",
+            "-stage",
+            "compute",
+            "-target",
+            "dxil",
+            "-O2",
+            "-matrix-layout-column-major",
+            "-profile",
+            "sm_6_0",
+            "-reflection-json",
+            "lighting.vertex_sky.dxil.json",
+            "-o",
+            "lighting.vertex_sky.dxil"
+          ],
+          "validation": "not run",
+          "ready": false,
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.vertex_sky.dxil.json"
+        }
+      },
+      "live": true,
+      "expected_abi": "SkyVertex 32-byte stride; settings 48 bytes; GpuVertex 60-byte stride, RGB words 10\u201312; group 0 bindings 0\u20135",
+      "workgroup_size": [
+        64,
+        1,
+        1
+      ],
+      "source_scope": "standalone compute source"
+    },
+    {
+      "id": "lighting.rt_local_rate",
+      "status": "ported",
+      "source": "rt_local_rate_trace.wgsl + rt_local_rate_common.wgsl + rt_local_rate_surface.wgsl",
+      "call_sites": [
+        "renderer/lighting/rt_local_rate.rs:366,378"
+      ],
+      "slang_source": "generated/rt_local_rate_glass.slang",
+      "entry": "main",
+      "stage": "compute",
+      "conditions": "8x8; full glass donor, single/multisample history; scalar visibility trace for cache",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 required",
+          "arguments": [
+            "generated/rt_local_rate_glass.slang",
+            "-entry",
+            "main",
+            "-stage",
+            "compute",
+            "-target",
+            "spirv",
+            "-O2",
+            "-matrix-layout-column-major",
+            "-profile",
+            "spirv_1_4",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.rt_local_rate.spirv.json",
+            "-o",
+            "lighting.rt_local_rate.spv"
+          ],
+          "validation": "not run",
+          "ready": false,
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.rt_local_rate.spirv.json",
+          "validator_env": "vulkan1.2"
+        },
+        "dxil": {
+          "compiler_version": "2026.8 required",
+          "arguments": [
+            "generated/rt_local_rate_glass.slang",
+            "-entry",
+            "main",
+            "-stage",
+            "compute",
+            "-target",
+            "dxil",
+            "-O2",
+            "-matrix-layout-column-major",
+            "-profile",
+            "sm_6_5",
+            "-reflection-json",
+            "lighting.rt_local_rate.dxil.json",
+            "-o",
+            "lighting.rt_local_rate.dxil"
+          ],
+          "validation": "not run",
+          "ready": false,
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.rt_local_rate.dxil.json"
+        }
+      },
+      "live": true,
+      "expected_abi": "group 0 camera; group 1 bindings 0\u20138; group 2 bindings 8\u201314; RGBA32Uint previous/out/published; RtLocalRateSettings 112 bytes, PointLight 80, cluster stride 132",
+      "workgroup_size": [
+        8,
+        8,
+        1
+      ],
+      "source_scope": "standalone compute source"
+    },
+    {
+      "id": "lighting.rt_local_rate.scalar",
+      "status": "ported",
+      "source": "rt_local_rate_trace.wgsl + rt_local_rate_common.wgsl + rt_local_rate_surface.wgsl",
+      "call_sites": [
+        "renderer/lighting/rt_local_rate.rs:366,378"
+      ],
+      "slang_source": "generated/rt_local_rate_scalar.slang",
+      "entry": "main",
+      "stage": "compute",
+      "conditions": "8x8; scalar-only traversal donor, same cache and history contract",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 required",
+          "arguments": [
+            "generated/rt_local_rate_scalar.slang",
+            "-entry",
+            "main",
+            "-stage",
+            "compute",
+            "-target",
+            "spirv",
+            "-O2",
+            "-matrix-layout-column-major",
+            "-profile",
+            "spirv_1_4",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-reflection-json",
+            "lighting.rt_local_rate.scalar.spirv.json",
+            "-o",
+            "lighting.rt_local_rate.scalar.spv"
+          ],
+          "validation": "not run",
+          "ready": false,
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.rt_local_rate.scalar.spirv.json",
+          "validator_env": "vulkan1.2"
+        },
+        "dxil": {
+          "compiler_version": "2026.8 required",
+          "arguments": [
+            "generated/rt_local_rate_scalar.slang",
+            "-entry",
+            "main",
+            "-stage",
+            "compute",
+            "-target",
+            "dxil",
+            "-O2",
+            "-matrix-layout-column-major",
+            "-profile",
+            "sm_6_5",
+            "-reflection-json",
+            "lighting.rt_local_rate.scalar.dxil.json",
+            "-o",
+            "lighting.rt_local_rate.scalar.dxil"
+          ],
+          "validation": "not run",
+          "ready": false,
+          "reflected_interface": null,
+          "expected_reflection_file": "lighting.rt_local_rate.scalar.dxil.json"
+        }
+      },
+      "live": true,
+      "expected_abi": "group 0 camera; group 1 bindings 0\u20138; group 2 bindings 8\u201314; RGBA32Uint previous/out/published; RtLocalRateSettings 112 bytes, PointLight 80, cluster stride 132",
+      "workgroup_size": [
+        8,
+        8,
+        1
+      ],
+      "source_scope": "standalone compute source"
+    },
+    {
+      "id": "lighting.rt_world_full",
+      "status": "ported",
+      "source": "bsp.wgsl + rt_core.wgsl + rt_receiver_flags.wgsl + rt_local_rate_read.wgsl + rt_solari_ris.wgsl",
+      "call_sites": [
+        "renderer/lighting/ray_tracing.rs:1137,2008"
+      ],
+      "slang_source": "generated/rt_world_full_glass_receivers.slang",
+      "entry": "consumer-selected world entry points",
+      "stage": "fragment",
+      "conditions": "full, glass, map_lights=None; original independent pipeline constants and entry selection; no mega shader",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 required",
+          "arguments": null,
+          "validation": "not run; compose consumer first",
+          "ready": false,
+          "reflected_interface": null,
+          "profile": "spirv_1_4"
+        },
+        "dxil": {
+          "compiler_version": "2026.8 required",
+          "arguments": null,
+          "validation": "not run; compose consumer first",
+          "ready": false,
+          "reflected_interface": null,
+          "profile": "sm_6_5"
+        }
+      },
+      "live": true,
+      "source_scope": "WP03 generated delta; requires flattened consumer source from WP01 and its feature modules",
+      "requires_consumer_assembly": true,
+      "assembly": {
+        "script": "compose_receivers.py",
+        "family": "full",
+        "glass": 1,
+        "rt": 1,
+        "map_lights": null,
+        "csm_coverage": "separate compile-time 0/1 world specialization"
+      },
+      "expected_abi": "set 3 RT alpha descriptors 8\u201314; flags 15, cache 17; set 2 glass binding 17 only in glass-enabled source; original consumer vertex and material layout"
+    },
+    {
+      "id": "lighting.rt_world_full.scalar",
+      "status": "ported",
+      "source": "bsp.wgsl + rt_core.wgsl + rt_receiver_flags.wgsl + rt_local_rate_read.wgsl + rt_solari_ris.wgsl",
+      "call_sites": [
+        "renderer/lighting/ray_tracing.rs:1137,2008"
+      ],
+      "slang_source": "generated/rt_world_full_scalar_receivers.slang",
+      "entry": "consumer-selected world entry points",
+      "stage": "fragment",
+      "conditions": "full, scalar, map_lights=None; original independent pipeline constants and entry selection; no mega shader",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 required",
+          "arguments": null,
+          "validation": "not run; compose consumer first",
+          "ready": false,
+          "reflected_interface": null,
+          "profile": "spirv_1_4"
+        },
+        "dxil": {
+          "compiler_version": "2026.8 required",
+          "arguments": null,
+          "validation": "not run; compose consumer first",
+          "ready": false,
+          "reflected_interface": null,
+          "profile": "sm_6_5"
+        }
+      },
+      "live": true,
+      "source_scope": "WP03 generated delta; requires flattened consumer source from WP01 and its feature modules",
+      "requires_consumer_assembly": true,
+      "assembly": {
+        "script": "compose_receivers.py",
+        "family": "full",
+        "glass": 0,
+        "rt": 1,
+        "map_lights": null,
+        "csm_coverage": "separate compile-time 0/1 world specialization"
+      },
+      "expected_abi": "set 3 RT alpha descriptors 8\u201314; flags 15, cache 17; set 2 glass binding 17 only in glass-enabled source; original consumer vertex and material layout"
+    },
+    {
+      "id": "lighting.rt_world_lean",
+      "status": "ported",
+      "source": "bsp_lean.wgsl + rt_core.wgsl + rt_receiver_flags.wgsl + rt_local_rate_read.wgsl + rt_solari_ris.wgsl",
+      "call_sites": [
+        "renderer/lighting/ray_tracing.rs:1140,2008"
+      ],
+      "slang_source": "generated/rt_world_lean_glass_receivers.slang",
+      "entry": "consumer-selected world entry points",
+      "stage": "fragment",
+      "conditions": "lean, glass, map_lights=None; original independent pipeline constants and entry selection; no mega shader",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 required",
+          "arguments": null,
+          "validation": "not run; compose consumer first",
+          "ready": false,
+          "reflected_interface": null,
+          "profile": "spirv_1_4"
+        },
+        "dxil": {
+          "compiler_version": "2026.8 required",
+          "arguments": null,
+          "validation": "not run; compose consumer first",
+          "ready": false,
+          "reflected_interface": null,
+          "profile": "sm_6_5"
+        }
+      },
+      "live": true,
+      "source_scope": "WP03 generated delta; requires flattened consumer source from WP01 and its feature modules",
+      "requires_consumer_assembly": true,
+      "assembly": {
+        "script": "compose_receivers.py",
+        "family": "lean",
+        "glass": 1,
+        "rt": 1,
+        "map_lights": null,
+        "csm_coverage": "separate compile-time 0/1 world specialization"
+      },
+      "expected_abi": "set 3 RT alpha descriptors 8\u201314; flags 15, cache 17; set 2 glass binding 17 only in glass-enabled source; original consumer vertex and material layout"
+    },
+    {
+      "id": "lighting.rt_world_lean.scalar",
+      "status": "ported",
+      "source": "bsp_lean.wgsl + rt_core.wgsl + rt_receiver_flags.wgsl + rt_local_rate_read.wgsl + rt_solari_ris.wgsl",
+      "call_sites": [
+        "renderer/lighting/ray_tracing.rs:1140,2008"
+      ],
+      "slang_source": "generated/rt_world_lean_scalar_receivers.slang",
+      "entry": "consumer-selected world entry points",
+      "stage": "fragment",
+      "conditions": "lean, scalar, map_lights=None; original independent pipeline constants and entry selection; no mega shader",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 required",
+          "arguments": null,
+          "validation": "not run; compose consumer first",
+          "ready": false,
+          "reflected_interface": null,
+          "profile": "spirv_1_4"
+        },
+        "dxil": {
+          "compiler_version": "2026.8 required",
+          "arguments": null,
+          "validation": "not run; compose consumer first",
+          "ready": false,
+          "reflected_interface": null,
+          "profile": "sm_6_5"
+        }
+      },
+      "live": true,
+      "source_scope": "WP03 generated delta; requires flattened consumer source from WP01 and its feature modules",
+      "requires_consumer_assembly": true,
+      "assembly": {
+        "script": "compose_receivers.py",
+        "family": "lean",
+        "glass": 0,
+        "rt": 1,
+        "map_lights": null,
+        "csm_coverage": "separate compile-time 0/1 world specialization"
+      },
+      "expected_abi": "set 3 RT alpha descriptors 8\u201314; flags 15, cache 17; set 2 glass binding 17 only in glass-enabled source; original consumer vertex and material layout"
+    },
+    {
+      "id": "lighting.rt_model.glass.map_lights_0",
+      "status": "ported",
+      "source": "md3.wgsl + rt_model_lighting.wgsl + rt_local_rate_read.wgsl",
+      "call_sites": [
+        "renderer/lighting/rt_models.rs:247"
+      ],
+      "slang_source": "generated/rt_model_glass.slang",
+      "entry": [
+        "vs_main",
+        "fs_main",
+        "fs_mask"
+      ],
+      "stage": "vertex/fragment",
+      "conditions": "model, glass, map_lights=False; original independent pipeline constants and entry selection; no mega shader",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 required",
+          "arguments": null,
+          "validation": "not run; compose consumer first",
+          "ready": false,
+          "reflected_interface": null,
+          "profile": "spirv_1_4"
+        },
+        "dxil": {
+          "compiler_version": "2026.8 required",
+          "arguments": null,
+          "validation": "not run; compose consumer first",
+          "ready": false,
+          "reflected_interface": null,
+          "profile": "sm_6_5"
+        }
+      },
+      "live": true,
+      "source_scope": "WP03 generated delta; requires flattened consumer source from WP02",
+      "requires_consumer_assembly": true,
+      "assembly": {
+        "script": "compose_receivers.py",
+        "family": "model",
+        "glass": 1,
+        "rt": 1,
+        "map_lights": false,
+        "csm_coverage": null
+      },
+      "expected_abi": "RT alpha descriptors set 3 bindings 8\u201314; receiver flags 15, cache 17; model set 2 local cluster/cube and optional glass 17; raw color input 7/output 8"
+    },
+    {
+      "id": "lighting.rt_model.glass.map_lights_1",
+      "status": "ported",
+      "source": "md3.wgsl + rt_model_lighting.wgsl + rt_local_rate_read.wgsl",
+      "call_sites": [
+        "renderer/lighting/rt_models.rs:247"
+      ],
+      "slang_source": "generated/rt_model_glass.slang",
+      "entry": [
+        "vs_main",
+        "fs_main",
+        "fs_mask"
+      ],
+      "stage": "vertex/fragment",
+      "conditions": "model, glass, map_lights=True; original independent pipeline constants and entry selection; no mega shader",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 required",
+          "arguments": null,
+          "validation": "not run; compose consumer first",
+          "ready": false,
+          "reflected_interface": null,
+          "profile": "spirv_1_4"
+        },
+        "dxil": {
+          "compiler_version": "2026.8 required",
+          "arguments": null,
+          "validation": "not run; compose consumer first",
+          "ready": false,
+          "reflected_interface": null,
+          "profile": "sm_6_5"
+        }
+      },
+      "live": true,
+      "source_scope": "WP03 generated delta; requires flattened consumer source from WP02",
+      "requires_consumer_assembly": true,
+      "assembly": {
+        "script": "compose_receivers.py",
+        "family": "model",
+        "glass": 1,
+        "rt": 1,
+        "map_lights": true,
+        "csm_coverage": null
+      },
+      "expected_abi": "RT alpha descriptors set 3 bindings 8\u201314; receiver flags 15, cache 17; model set 2 local cluster/cube and optional glass 17; raw color input 7/output 8"
+    },
+    {
+      "id": "lighting.rt_model.scalar.map_lights_0",
+      "status": "ported",
+      "source": "md3.wgsl + rt_model_lighting.wgsl + rt_local_rate_read.wgsl",
+      "call_sites": [
+        "renderer/lighting/rt_models.rs:247"
+      ],
+      "slang_source": "generated/rt_model_scalar.slang",
+      "entry": [
+        "vs_main",
+        "fs_main",
+        "fs_mask"
+      ],
+      "stage": "vertex/fragment",
+      "conditions": "model, scalar, map_lights=False; original independent pipeline constants and entry selection; no mega shader",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 required",
+          "arguments": null,
+          "validation": "not run; compose consumer first",
+          "ready": false,
+          "reflected_interface": null,
+          "profile": "spirv_1_4"
+        },
+        "dxil": {
+          "compiler_version": "2026.8 required",
+          "arguments": null,
+          "validation": "not run; compose consumer first",
+          "ready": false,
+          "reflected_interface": null,
+          "profile": "sm_6_5"
+        }
+      },
+      "live": true,
+      "source_scope": "WP03 generated delta; requires flattened consumer source from WP02",
+      "requires_consumer_assembly": true,
+      "assembly": {
+        "script": "compose_receivers.py",
+        "family": "model",
+        "glass": 0,
+        "rt": 1,
+        "map_lights": false,
+        "csm_coverage": null
+      },
+      "expected_abi": "RT alpha descriptors set 3 bindings 8\u201314; receiver flags 15, cache 17; model set 2 local cluster/cube and optional glass 17; raw color input 7/output 8"
+    },
+    {
+      "id": "lighting.rt_model.scalar.map_lights_1",
+      "status": "ported",
+      "source": "md3.wgsl + rt_model_lighting.wgsl + rt_local_rate_read.wgsl",
+      "call_sites": [
+        "renderer/lighting/rt_models.rs:247"
+      ],
+      "slang_source": "generated/rt_model_scalar.slang",
+      "entry": [
+        "vs_main",
+        "fs_main",
+        "fs_mask"
+      ],
+      "stage": "vertex/fragment",
+      "conditions": "model, scalar, map_lights=True; original independent pipeline constants and entry selection; no mega shader",
+      "targets": {
+        "spirv": {
+          "compiler_version": "2026.8 required",
+          "arguments": null,
+          "validation": "not run; compose consumer first",
+          "ready": false,
+          "reflected_interface": null,
+          "profile": "spirv_1_4"
+        },
+        "dxil": {
+          "compiler_version": "2026.8 required",
+          "arguments": null,
+          "validation": "not run; compose consumer first",
+          "ready": false,
+          "reflected_interface": null,
+          "profile": "sm_6_5"
+        }
+      },
+      "live": true,
+      "source_scope": "WP03 generated delta; requires flattened consumer source from WP02",
+      "requires_consumer_assembly": true,
+      "assembly": {
+        "script": "compose_receivers.py",
+        "family": "model",
+        "glass": 0,
+        "rt": 1,
+        "map_lights": true,
+        "csm_coverage": null
+      },
+      "expected_abi": "RT alpha descriptors set 3 bindings 8\u201314; receiver flags 15, cache 17; model set 2 local cluster/cube and optional glass 17; raw color input 7/output 8"
+    },
+    {
+      "id": "lighting.composed_lightmap.full",
+      "status": "ported",
+      "source": "ray_tracing.rs::compose_world_shader + lightmap_sun.wgsl + lightmap_local.wgsl + shadow_coverage.wgsl",
+      "source_scope": "WP03 shared receiver delta, WP01 consumer",
+      "slang_source": "generated/lightmap_sun.slang",
+      "entry": "consumer-selected world entry points",
+      "stage": "fragment",
+      "requires_consumer_assembly": true,
+      "conditions": "raster or RT; CSM coverage specialized 0/1; inferred lamp shadows remain raster",
+      "assembly": {
+        "script": "compose_receivers.py",
+        "family": "full",
+        "rt": 0,
+        "csm_coverage": "0/1"
+      },
+      "live": true,
+      "targets": {
+        "spirv": {
+          "arguments": null,
+          "ready": false,
+          "validation": "not run; compose consumer first",
+          "reflected_interface": null
+        },
+        "dxil": {
+          "arguments": null,
+          "ready": false,
+          "validation": "not run; compose consumer first",
+          "reflected_interface": null
+        }
+      }
+    },
+    {
+      "id": "lighting.composed_lightmap.lean",
+      "status": "ported",
+      "source": "ray_tracing.rs::compose_world_shader + lightmap_sun.wgsl + lightmap_local.wgsl + shadow_coverage.wgsl",
+      "source_scope": "WP03 shared receiver delta, WP01 consumer",
+      "slang_source": "generated/lightmap_sun.slang",
+      "entry": "consumer-selected world entry points",
+      "stage": "fragment",
+      "requires_consumer_assembly": true,
+      "conditions": "raster or RT; CSM coverage specialized 0/1; inferred lamp shadows remain raster",
+      "assembly": {
+        "script": "compose_receivers.py",
+        "family": "lean",
+        "rt": 0,
+        "csm_coverage": "0/1"
+      },
+      "live": true,
+      "targets": {
+        "spirv": {
+          "arguments": null,
+          "ready": false,
+          "validation": "not run; compose consumer first",
+          "reflected_interface": null
+        },
+        "dxil": {
+          "arguments": null,
+          "ready": false,
+          "validation": "not run; compose consumer first",
+          "reflected_interface": null
+        }
+      }
+    }
+  ],
+  "source_hashes": {
+    "abi.slang": "c832fc1588b1e0869ebed85ceffdbee2c24bf62efe4ede516aa93d7c42393875",
+    "cluster_lights.slang": "ab0c30b73da5c5b2e4b7c99baac594e73fa80a0f75be5ec178cf3c931d946969",
+    "cull_debug.slang": "152d06d50778a28c19790597441eba6839671243ec1ff521456a89687d4a0a38",
+    "depth_prepass.slang": "11fbdd5d43bf1955155943a1f1908bcd5bf6afd92ff58aff14aef7ce1ed81870",
+    "entity_hiz_probe.slang": "9610100f55c46be086be1f3650bf6448eccdf88687871c576c1b33563e2e47bf",
+    "generated/baked_atlas.slang": "102c818fce6a8fe1a0b88d14cb3adf94f048bc826f66a3eb716fdc0df3d9d329",
+    "generated/generated_abi.slang": "6c0ff7de32325725a8895896699e1376592200aa331a33dac26baa571e658d72",
+    "generated/lightmap_local.slang": "ec1f3c01fc1ff7314863a364df8a4f67a2390c739390f8e7e8b617b8946553b8",
+    "generated/lightmap_sun.slang": "4f29db48cc0e167b2a3308d2d2c988c80346072c3990c0585e0f677844ba56e7",
+    "generated/rt_bindings_g2.slang": "c25f4e9014afac5eb78afdec2e083519773c2871c2222a27f8ba0516afc4e6f5",
+    "generated/rt_bindings_g3.slang": "e3a4eabad1c03452be3a9fc3949a16b33169addfa7a04d7dada4ec674bfb0920",
+    "generated/rt_core_glass.slang": "b400f8534432dc43f10d54975f16aed5c0f38f5f954ee169bdcbaf37ab58f35a",
+    "generated/rt_core_scalar.slang": "7469da94a126e2272e213a1b0e414e978d2c933d7232b29091eeff69d8475ed1",
+    "generated/rt_local_rate_base.slang": "95c622f0e3a379aa812447d5ef5e9a2ce3bf59dfd4734c90625a664c244d9d4e",
+    "generated/rt_local_rate_glass.slang": "d7b458b1c5a343d98f579ea6b507b5714dccba6fc8112d2d7fdf96737917cd6d",
+    "generated/rt_local_rate_scalar.slang": "44f4f3fac350e3412bc732177e68739753e37e8205b1b25d2ed397bd06ae8163",
+    "generated/rt_model_color.slang": "aa2fd8222dd144d9c3561707e2ae233a505c084491421437cffbfc12fedaf3fa",
+    "generated/rt_model_entries.slang": "f14c94e3890c66ae0253501ed3ce408106efa038be50f659f13aec69fd57aa65",
+    "generated/rt_model_glass.slang": "e33b329af96778efaeacac77fc8af0ae817df6c842b3617f7675deb536b9f4ff",
+    "generated/rt_model_scalar.slang": "d1a7aa6bdadb8245ee640e5eae4577a21ae78eb267339dd204335310551f0c90",
+    "generated/rt_receiver_shared.slang": "d1cfee53d69787a180791f7688caff57e9814475e3b52286fc8d3eef99feff6d",
+    "generated/rt_world_full_glass_receivers.slang": "5673496d99673649638ab5d24287d773f2298d0809f9b235911176a1a04573a0",
+    "generated/rt_world_full_loops.slang": "d4aae7d1eda26e216f5ef07003b01b9a70cd2f787312f49663552b1e2d95a042",
+    "generated/rt_world_full_scalar_receivers.slang": "3ccd00bdc248e1a5a4bf40b8e6502586c3e13c4b5c55bdfb329e973cbfa12670",
+    "generated/rt_world_lean_glass_receivers.slang": "92b252084e0bf11fc4dbd22d2e8d1ec595b096f9bb4bbf9eac4df4024080348d",
+    "generated/rt_world_lean_loops.slang": "d522b14265fff934bf06d7bdd4bb263ea7f55001db06c6356b89378c63776c53",
+    "generated/rt_world_lean_scalar_receivers.slang": "3ccd00bdc248e1a5a4bf40b8e6502586c3e13c4b5c55bdfb329e973cbfa12670",
+    "generated/shadow_coverage.slang": "aa5aac4848c0fe8300fc4654c2ef01738db2190b7f9a4fdb87dc2e4ca2292365",
+    "generated/sky_environment.slang": "0bad9167a6a024febe03e64c8c1fa2991d4e6e548123ea4781c3b2d5cf10b785",
+    "generated/sky_gain.slang": "56ba84a3e23e7af045126e056192a4374fcb70b9e15e8dda09b147cdff0bd66b",
+    "generated/vertex_sky.slang": "0bff8e4f5527b55da36c8aa610ecafae852030d54c3d7d5a4767bf60a7827d0c",
+    "gpu_cull.slang": "67c3dd93a24a54686574533b8634121787e805c594b0192a4ddb868d55a52171",
+    "hiz_build.slang": "763cc62aa0f2f91cafa0d8b38ab601c384cdc3c57cf2377f1b9b594f2b07dbc0",
+    "hiz_reduce.slang": "1a7a3283399ddef24460eccbbd2718a4dcde872d05ada537459656773ec75dd0",
+    "shadow.slang": "4712048c267dd94feda29b408c0622e6438cdba02be74674ebfe40fa3284ac30",
+    "sun_mask.slang": "2b7664669ea36dfa58f8d3cddaba94f2001f1420e4d0b2eaa05563a1e983c1df"
+  },
+  "ownership_notes": [
+    "WP03 generated receiver deltas translated; WP01/WP02 own complete ordinary BSP/model base modules, including their non-RT lighting helpers. WP04 owns ordinary ocean material; its RT clustered loop delta is included here. Consumer source contract requires preserved names/layouts or adaptation by WP08.",
+    "AO SSR temporal, scene MSAA resolves WP07; grass/effect shadow caster WP06; ocean and atmosphere consumer-owned passes WP04/05.",
+    "Entity probe is inactive in this baseline."
+  ],
+  "generated_source_paths": [
+    {
+      "file": "generated/baked_atlas.slang",
+      "sha256": "102c818fce6a8fe1a0b88d14cb3adf94f048bc826f66a3eb716fdc0df3d9d329"
+    },
+    {
+      "file": "generated/generated_abi.slang",
+      "sha256": "6c0ff7de32325725a8895896699e1376592200aa331a33dac26baa571e658d72"
+    },
+    {
+      "file": "generated/lightmap_local.slang",
+      "sha256": "ec1f3c01fc1ff7314863a364df8a4f67a2390c739390f8e7e8b617b8946553b8"
+    },
+    {
+      "file": "generated/lightmap_sun.slang",
+      "sha256": "4f29db48cc0e167b2a3308d2d2c988c80346072c3990c0585e0f677844ba56e7"
+    },
+    {
+      "file": "generated/rt_bindings_g2.slang",
+      "sha256": "c25f4e9014afac5eb78afdec2e083519773c2871c2222a27f8ba0516afc4e6f5"
+    },
+    {
+      "file": "generated/rt_bindings_g3.slang",
+      "sha256": "e3a4eabad1c03452be3a9fc3949a16b33169addfa7a04d7dada4ec674bfb0920"
+    },
+    {
+      "file": "generated/rt_core_glass.slang",
+      "sha256": "b400f8534432dc43f10d54975f16aed5c0f38f5f954ee169bdcbaf37ab58f35a"
+    },
+    {
+      "file": "generated/rt_core_scalar.slang",
+      "sha256": "7469da94a126e2272e213a1b0e414e978d2c933d7232b29091eeff69d8475ed1"
+    },
+    {
+      "file": "generated/rt_local_rate_base.slang",
+      "sha256": "95c622f0e3a379aa812447d5ef5e9a2ce3bf59dfd4734c90625a664c244d9d4e"
+    },
+    {
+      "file": "generated/rt_local_rate_glass.slang",
+      "sha256": "d7b458b1c5a343d98f579ea6b507b5714dccba6fc8112d2d7fdf96737917cd6d"
+    },
+    {
+      "file": "generated/rt_local_rate_scalar.slang",
+      "sha256": "44f4f3fac350e3412bc732177e68739753e37e8205b1b25d2ed397bd06ae8163"
+    },
+    {
+      "file": "generated/rt_model_color.slang",
+      "sha256": "aa2fd8222dd144d9c3561707e2ae233a505c084491421437cffbfc12fedaf3fa"
+    },
+    {
+      "file": "generated/rt_model_entries.slang",
+      "sha256": "f14c94e3890c66ae0253501ed3ce408106efa038be50f659f13aec69fd57aa65"
+    },
+    {
+      "file": "generated/rt_model_glass.slang",
+      "sha256": "e33b329af96778efaeacac77fc8af0ae817df6c842b3617f7675deb536b9f4ff"
+    },
+    {
+      "file": "generated/rt_model_scalar.slang",
+      "sha256": "d1a7aa6bdadb8245ee640e5eae4577a21ae78eb267339dd204335310551f0c90"
+    },
+    {
+      "file": "generated/rt_receiver_shared.slang",
+      "sha256": "d1cfee53d69787a180791f7688caff57e9814475e3b52286fc8d3eef99feff6d"
+    },
+    {
+      "file": "generated/rt_world_full_glass_receivers.slang",
+      "sha256": "5673496d99673649638ab5d24287d773f2298d0809f9b235911176a1a04573a0"
+    },
+    {
+      "file": "generated/rt_world_full_loops.slang",
+      "sha256": "d4aae7d1eda26e216f5ef07003b01b9a70cd2f787312f49663552b1e2d95a042"
+    },
+    {
+      "file": "generated/rt_world_full_scalar_receivers.slang",
+      "sha256": "3ccd00bdc248e1a5a4bf40b8e6502586c3e13c4b5c55bdfb329e973cbfa12670"
+    },
+    {
+      "file": "generated/rt_world_lean_glass_receivers.slang",
+      "sha256": "92b252084e0bf11fc4dbd22d2e8d1ec595b096f9bb4bbf9eac4df4024080348d"
+    },
+    {
+      "file": "generated/rt_world_lean_loops.slang",
+      "sha256": "d522b14265fff934bf06d7bdd4bb263ea7f55001db06c6356b89378c63776c53"
+    },
+    {
+      "file": "generated/rt_world_lean_scalar_receivers.slang",
+      "sha256": "3ccd00bdc248e1a5a4bf40b8e6502586c3e13c4b5c55bdfb329e973cbfa12670"
+    },
+    {
+      "file": "generated/shadow_coverage.slang",
+      "sha256": "aa5aac4848c0fe8300fc4654c2ef01738db2190b7f9a4fdb87dc2e4ca2292365"
+    },
+    {
+      "file": "generated/sky_environment.slang",
+      "sha256": "0bad9167a6a024febe03e64c8c1fa2991d4e6e548123ea4781c3b2d5cf10b785"
+    },
+    {
+      "file": "generated/sky_gain.slang",
+      "sha256": "56ba84a3e23e7af045126e056192a4374fcb70b9e15e8dda09b147cdff0bd66b"
+    },
+    {
+      "file": "generated/vertex_sky.slang",
+      "sha256": "0bff8e4f5527b55da36c8aa610ecafae852030d54c3d7d5a4767bf60a7827d0c"
+    }
+  ],
+  "validation_status": {
+    "compiler": "not installed",
+    "compiled_entries": 0,
+    "gpu_parity": "not run",
+    "backend_ready": 0,
+    "source_checks": "structural composition fixtures and patch application only"
+  }
+}

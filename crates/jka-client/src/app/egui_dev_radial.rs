@@ -151,7 +151,7 @@ impl App {
 
             let anchor = center + egui::vec2(angle.cos(), angle.sin()) * label_radius;
             let foreground = if highlighted {
-                egui::Color32::WHITE
+                crate::app::egui_theme::bright()
             } else if planned {
                 theme::TEXT_DISABLED()
             } else {

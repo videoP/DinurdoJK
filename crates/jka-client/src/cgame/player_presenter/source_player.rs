@@ -616,6 +616,7 @@ fn finish_source_player_model(
             };
             surfaces.push(PlayerSurfaceAsset {
                 surface_index,
+                scalp_hair: false,
                 default_visible: true,
                 surface_name: surface.name.clone(),
                 texture: material.texture,
@@ -637,6 +638,7 @@ fn finish_source_player_model(
                     jiggle.as_deref(),
                     jiggle_remesh,
                     &joined_breast_bakes,
+                    false,
                 )?,
             });
             continue;
@@ -644,6 +646,7 @@ fn finish_source_player_model(
         let material = resolve_source_material(source, &surface.vmt_candidates)?;
         surfaces.push(PlayerSurfaceAsset {
             surface_index,
+            scalp_hair: false,
             default_visible: true,
             surface_name: surface.name.clone(),
             texture: material.texture,
@@ -665,6 +668,7 @@ fn finish_source_player_model(
                 jiggle.as_deref(),
                 jiggle_remesh,
                 &joined_breast_bakes,
+                false,
             )?,
         });
     }

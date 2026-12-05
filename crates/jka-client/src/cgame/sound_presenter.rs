@@ -12,6 +12,7 @@ use jka_assets::{
     pk3::AssetSearchPath,
     saber::{load_saber_definitions, SaberDefinitions},
     siege::SiegeClassVisual,
+    vehicle::{load_vehicle_definitions, VehicleDefinitions},
 };
 use std::{collections::{HashMap, HashSet, VecDeque}, sync::Arc};
 use super::impact_saber_definition;
@@ -165,6 +166,7 @@ fn player_custom_sound_candidates(
 pub(crate) struct SoundPrepData {
     pub saber_definitions: SaberDefinitions,
     pub ambient_sets: AmbientSets,
+    pub vehicle_definitions: VehicleDefinitions,
     pub game_sounds: crate::config::GameOptions,
     /// The actual network-owned client slot for a live remote session. This is
     /// deliberately separate from `presentation_client_num()`: while following
@@ -424,6 +426,7 @@ impl SoundPresenter {
             eprintln!("AUDIO SABER DEFINITIONS UNAVAILABLE (default hum only): {error}");
             SaberDefinitions::default()
         });
+        let vehicle_definitions = load_vehicle_definitions(&mut assets).unwrap_or_default();
         let jk2 = jka_assets::pk3::active_jk2().is_some();
         let mix_rate = jka_audio::audio::mix_rate_for_khz(mix_khz, jk2);
         let backend = match AudioBackend::open_at_rate(mix_rate, steam_audio_enabled, steam_audio_binaural_enabled, steam_audio_environmental_enabled) {
@@ -472,6 +475,7 @@ impl SoundPresenter {
             prep: SoundPrepData {
                 saber_definitions,
                 ambient_sets,
+                vehicle_definitions,
                 game_sounds: Default::default(),
                 connection_client_num: None,
             },
@@ -704,7 +708,7 @@ impl SoundPresenter {
         self.update_local_saber_weapon_sound(local_ps, followed_entity, game, siege_classes, reset_local_weapon);
         let mut requests = Vec::new();
         let ambient = self.update_ambient(game, entities, followed_entity, listener_origin, server_time);
-        requests.extend(ambient.loops.into_iter().map(|looped| LoopRequest { emitter: looped.emitter,
+        requests.extend(ambient.loops.into_iter().map(|looped| LoopRequest { pitch: None, emitter: looped.emitter,
             qpath: looped.qpath,
             // TaystJK cg_view.c:3100-3104 passes cg.refdef.vieworg to both
             // S_UpdateAmbientSet and S_Respatialize, whose S_AddLoopSounds
@@ -741,7 +745,8 @@ impl SoundPresenter {
         for entity in audio_entities(entities, followed_entity) {
             let killed = self.killed_loop_entities.contains(&entity.number);
             if !killed {
-                if let Some(request) = entity_loop(entity, game, &self.prep.ambient_sets, &self.inline_model_midpoints) {
+                if let Some(mut request) = entity_loop(entity, game, &self.prep.ambient_sets, &self.inline_model_midpoints) {
+                    request.pitch = pod_engine_pitch(entity, game, &self.prep.vehicle_definitions);
                     requests.push(request);
                 }
                 if entity.entity_type == ET_MISSILE {
@@ -751,7 +756,7 @@ impl SoundPresenter {
                 }
                 if let Some(loops) = self.event_loops.get(&entity.number) {
                     let origin = SoundOrigin::Fixed(loop_origin(entity, &self.inline_model_midpoints));
-                    requests.extend(loops.iter().map(|qpath| LoopRequest { emitter: (u64::from(entity.number) << 8) | 1, qpath: qpath.clone(), origin, volume: 1.0 }));
+                    requests.extend(loops.iter().map(|qpath| LoopRequest { pitch: None, emitter: (u64::from(entity.number) << 8) | 1, qpath: qpath.clone(), origin, volume: 1.0 }));
                 }
             }
             if entity.entity_type == ET_PLAYER {
@@ -3169,6 +3174,22 @@ fn loop_origin(entity: &PresentedEntity, midpoints: &[[f32; 3]]) -> [f32; 3] {
     }
 }
 
+/// Direct RPM pitch sweep. Use the vehicle entity's presented speed, which is
+/// predicted for the local vehicle and networked for remote vehicles. Unlike
+/// jaPRO's loop velocity trick, this works with spatial Doppler disabled too.
+fn pod_engine_pitch(entity: &PresentedEntity, game: &ClientGameState, definitions: &VehicleDefinitions) -> Option<f32> {
+    if entity.entity_type != ET_NPC || entity.state.field_i32("NPC_class") != Some(CLASS_VEHICLE)
+        || entity.state.field_i32("eFlags").unwrap_or(0) & EF_DEAD != 0
+        || entity.state.field_i32("loopIsSoundset").unwrap_or(0) != 0 { return None; }
+    let request = game.model_qpath(entity.state.field_i32("modelindex")?)?;
+    let name = request.split('*').next()?.strip_prefix('$')?;
+    let pod = definitions.get(name)?.podracer()?;
+    let speed = entity.state.field_f32("speed").unwrap_or(0.0);
+    if !speed.is_finite() { return Some(1.0); }
+    let top = pod.top_speed(entity.state.field_i32("iModelScale").unwrap_or(0));
+    Some(1.0 + 0.6 * (speed.abs() / top).clamp(0.0, 1.25))
+}
+
 fn entity_loop(
     entity: &PresentedEntity,
     game: &ClientGameState,
@@ -3190,7 +3211,7 @@ fn entity_loop(
         if qpath.starts_with('*') { return None; } // custom player sounds never loop
         qpath
     };
-    Some(LoopRequest { emitter: (u64::from(entity.number) << 8) | 2, qpath, origin: SoundOrigin::Fixed(loop_origin(entity, midpoints)), volume: 1.0 })
+    Some(LoopRequest { pitch: None, emitter: (u64::from(entity.number) << 8) | 2, qpath, origin: SoundOrigin::Fixed(loop_origin(entity, midpoints)), volume: 1.0 })
 }
 
 /// CG_Missile "add missile sound": the weapon's (alt) missile hum follows the missile.
@@ -3200,7 +3221,7 @@ fn missile_loop(entity: &PresentedEntity) -> Option<LoopRequest> {
     let sounds = tables::active_weapon_sounds(weapon);
     let alt = state.field_i32("eFlags").unwrap_or(0) & EF_ALT_FIRING != 0;
     let qpath = if alt { sounds.alt_missile } else { sounds.missile }?;
-    Some(LoopRequest { emitter: (u64::from(entity.number) << 8) | 3, qpath: qpath.to_owned(), origin: SoundOrigin::Fixed(entity.origin), volume: 1.0 })
+    Some(LoopRequest { pitch: None, emitter: (u64::from(entity.number) << 8) | 3, qpath: qpath.to_owned(), origin: SoundOrigin::Fixed(entity.origin), volume: 1.0 })
 }
 
 /// TaystJK CG_Player jetpack loop sounds. The visual presenter owns the
@@ -3225,13 +3246,13 @@ fn jetpack_loops(
         SoundOrigin::Fixed(entity.origin)
     };
     if game.japro_weapon_features().tribes_weapons {
-        out.push(LoopRequest { emitter: (u64::from(entity.number) << 8) | 4,
+        out.push(LoopRequest { pitch: None, emitter: (u64::from(entity.number) << 8) | 4,
             qpath: "sound/effects/thrust.wav".to_owned(),
             origin,
             volume: 1.0,
         });
     } else if e_flags & EF_JETPACK_FLAMING != 0 {
-        out.push(LoopRequest { emitter: (u64::from(entity.number) << 8) | 5,
+        out.push(LoopRequest { pitch: None, emitter: (u64::from(entity.number) << 8) | 5,
             qpath: "sound/effects/fire_lp".to_owned(),
             origin,
             volume: 1.0,
@@ -3239,7 +3260,7 @@ fn jetpack_loops(
     }
     // TaystJK adds JETHOVER for both the Boba and WTTRIBES branches while the
     // pack is active.
-    out.push(LoopRequest { emitter: (u64::from(entity.number) << 8) | 6,
+    out.push(LoopRequest { pitch: None, emitter: (u64::from(entity.number) << 8) | 6,
         qpath: "sound/boba/JETHOVER".to_owned(),
         origin,
         volume: 1.0,
@@ -3278,14 +3299,14 @@ fn saber_hum_loops(
     let mut first = None;
     if state.field_i32("saberInFlight").unwrap_or(0) == 0 {
         let qpath = base_hilt_hum(sound_loop(&info.saber_name), &info.saber_name);
-        out.push(LoopRequest { emitter: (u64::from(entity.number) << 8) | 7, qpath: qpath.clone(), origin, volume: 1.0 });
+        out.push(LoopRequest { pitch: None, emitter: (u64::from(entity.number) << 8) | 7, qpath: qpath.clone(), origin, volume: 1.0 });
         first = Some(qpath);
     }
     // A dual saber's second blade is off at saberHolstered 1.
     if !info.saber2_name.is_empty() && !saber_name_is_removed(&info.saber2_name) && holstered == 0 {
         let qpath = sound_loop(&info.saber2_name);
         if first.as_deref() != Some(qpath.as_str()) {
-            out.push(LoopRequest { emitter: (u64::from(entity.number) << 8) | 8, qpath, origin, volume: 1.0 });
+            out.push(LoopRequest { pitch: None, emitter: (u64::from(entity.number) << 8) | 8, qpath, origin, volume: 1.0 });
         }
     }
 }

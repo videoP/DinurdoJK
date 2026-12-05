@@ -1,26 +1,6 @@
 // Diagnostic shader, never concatenated into ordinary BSP shader modules.
 // Its VS comes from the existing BSP shader; only this FS is diagnostic.
-struct Material {
-    header: vec4<u32>,
-    vector_s: vec4<f32>,
-    vector_t: vec4<f32>,
-    mods: array<vec4<f32>, 8>,
-    color: vec4<f32>,
-    params: vec4<f32>,
-    pbr_params0: vec4<f32>,
-    pbr_params1: vec4<f32>,
-    reflection_probe: vec4<f32>,
-    planar_plane: vec4<f32>,
-    wave_rgb: vec4<f32>,
-    wave_alpha: vec4<f32>,
-    wave_funcs: vec4<u32>,
-    ocean_color: vec4<f32>, // linear authored texture tint, opacity; negative alpha = default
-    ocean_material: vec4<f32>, // xyz reflectance, w roughness; negative = default
-    ocean_waves: vec4<f32>, // xy reserved/amplitude hint, z/w authored blend factors
-    ocean_blend_color: vec4<f32>, // analyzed mean color/brightness; never a texture lookup
-    deform_move_vector: vec4<f32>,
-    deform_move_wave: vec4<f32>,
-};
+// @djk-include materials/world_interface.wgsl#Material
 
 @group(1) @binding(0) var base_texture: texture_2d<f32>;
 @group(1) @binding(1) var base_sampler: sampler;

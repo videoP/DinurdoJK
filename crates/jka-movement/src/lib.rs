@@ -966,6 +966,45 @@ pub fn vehicle_effect_name(handle: i32) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+/// vehicleInfo_t fields CG_DrawVehicleHud reads. Image handles name
+/// registered shaders ([`vehicle_shader_name`]); 0 means none.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct VehicleHudInfo {
+    /// vehicleType_t: VH_WALKER 1, VH_FIGHTER 2, VH_SPEEDER 3, VH_ANIMAL 4.
+    pub kind: i32,
+    pub hide_rider: i32,
+    pub shields: i32,
+    pub armor: i32,
+    pub turbo_recharge: i32,
+    pub speed_max: f32,
+    pub weapon_id: [i32; 2],
+    pub weapon_ammo_max: [i32; 2],
+    pub weapon_linkable: [i32; 2],
+    pub dmg_frame: i32,
+    pub dmg_shield: i32,
+    pub dmg_background: i32,
+    pub icon_front: i32,
+    pub icon_back: i32,
+    pub icon_left: i32,
+    pub icon_right: i32,
+}
+
+/// The loaded vehicle type `name` (CS_MODELS without `$`; swoop_mp fallback).
+pub fn vehicle_hud_info(name: &str) -> Option<VehicleHudInfo> {
+    let name = std::ffi::CString::new(name).ok()?;
+    let _guard = ffi::NativeGuard::new();
+    let mut info = VehicleHudInfo::default();
+    (unsafe { ffi::jka_vehicle_hud_query(name.as_ptr(), &mut info) } != 0).then_some(info)
+}
+
+/// A shader a vehicle extension registered (`R_RegisterShader(NoMip)`).
+pub fn vehicle_shader_name(handle: i32) -> Option<String> {
+    let _guard = ffi::NativeGuard::new();
+    let name = unsafe { CStr::from_ptr(ffi::jka_host_shader_name(handle)) }.to_string_lossy().into_owned();
+    (!name.is_empty()).then_some(name)
+}
+
 /// The sound a vehicle extension registered (`S_RegisterSound`).
 pub fn vehicle_sound_name(handle: i32) -> Option<String> {
     let _guard = ffi::NativeGuard::new();
@@ -1160,6 +1199,13 @@ impl PlayerState {
             )
         };
         (ok, state)
+    }
+    /// The predicted vehicle_t's (m_iTurboTime, m_iGravTime).
+    pub fn vehicle_timers(&self) -> Option<(i32, i32)> {
+        let _guard = ffi::NativeGuard::new();
+        let (mut turbo, mut grav) = (0, 0);
+        (unsafe { ffi::jka_player_vehicle_timers(self.raw.as_ptr(), &mut turbo, &mut grav) } != 0)
+            .then_some((turbo, grav))
     }
     /// Effect and sound requests from the Pmove calls since the last take.
     pub fn take_vehicle_events(&mut self) -> Vec<VehicleEvent> {

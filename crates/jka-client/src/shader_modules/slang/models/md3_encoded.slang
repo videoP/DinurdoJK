@@ -1,0 +1,540 @@
+// WP02 encoded model source variant: exact legacy_blend.rs source replacement.
+// Fragment-only; pair with the ordinary vs_main recipe (source_material=false).
+// See RESULTS.md for origin, ABI and unverified backend status.
+struct Camera {
+    float4x4 view_proj;
+    float4 camera_pos_time;
+    float4 clip_plane;
+    uint4 render_flags;
+    float4 camera_forward;
+    float4x4 unjittered_view_proj;
+    float4x4 previous_unjittered_view_proj;
+    float4 jump_shade;
+    float4 foliage_wind;
+};
+
+#ifndef DJK_ENABLE_LEGACY_FOG
+#define DJK_ENABLE_LEGACY_FOG false
+#endif
+static const bool ENABLE_LEGACY_FOG = DJK_ENABLE_LEGACY_FOG;
+
+#ifndef DJK_FORCE_FOG_BLACK
+#define DJK_FORCE_FOG_BLACK false
+#endif
+static const bool FORCE_FOG_BLACK = DJK_FORCE_FOG_BLACK;
+
+#ifndef DJK_CAPTURE_OPAQUE_ALPHA
+#define DJK_CAPTURE_OPAQUE_ALPHA false
+#endif
+static const bool CAPTURE_OPAQUE_ALPHA = DJK_CAPTURE_OPAQUE_ALPHA;
+
+#ifndef DJK_SPEC_ERASE_DEPTH_TOLERANCE
+#define DJK_SPEC_ERASE_DEPTH_TOLERANCE 0.0
+#endif
+static const float SPEC_ERASE_DEPTH_TOLERANCE = DJK_SPEC_ERASE_DEPTH_TOLERANCE;
+
+[[vk::binding(0, 0)]] ConstantBuffer<Camera> camera : register(b0, space0);
+[[vk::binding(0, 1)]] Texture2D<float4> base_texture : register(t0, space1);
+[[vk::binding(1, 1)]] SamplerState base_sampler : register(s1, space1);
+
+struct EntityLightingSettings {
+    uint4 values;
+    float4 legacy_fog_color_depth;
+    float4 legacy_fog_params;
+    float4 cloud_shadow_sun;
+    float4 weather_sun_direction;
+    float4 weather_sun_radiance;
+    float4 studio_lights[128];
+    float4 studio_ambient;
+    float4 studio_sun;
+    float4 studio_sun_direction;
+    float4 sky_world[8];
+};
+
+[[vk::binding(2, 1)]] ConstantBuffer<EntityLightingSettings> entity_lighting : register(b2, space1);
+
+struct VertexIn {
+    [[vk::location(0)]] float3 position : TEXCOORD0;
+    [[vk::location(1)]] float3 normal : TEXCOORD1;
+    [[vk::location(2)]] float2 uv : TEXCOORD2;
+    [[vk::location(3)]] float4 color : TEXCOORD3;
+    [[vk::location(4)]] float depth_hack : TEXCOORD4;
+    [[vk::location(5)]] float water_wetness : TEXCOORD5;
+    [[vk::location(6)]] float foliage_wind : TEXCOORD6;
+};
+
+struct VertexOut {
+    float4 clip_position : SV_Position;
+    [[vk::location(0)]] float2 uv : TEXCOORD0;
+    [[vk::location(1)]] float3 normal : TEXCOORD1;
+    [[vk::location(2)]] float4 color : TEXCOORD2;
+    [[vk::location(3)]] float3 world_position : TEXCOORD3;
+    [[vk::location(4)]] float water_wetness : TEXCOORD4;
+    [[vk::location(5)]] nointerpolation float legacy_blob : TEXCOORD5;
+    [[vk::location(6)]] float3 predator_local : TEXCOORD6;
+    [[vk::location(7)]] nointerpolation float2 predator_grid : TEXCOORD7;
+};
+
+struct PrepassVertexOut {
+    float4 clip_position : SV_Position;
+    [[vk::location(0)]] float2 uv : TEXCOORD0;
+    [[vk::location(1)]] float3 world_position : TEXCOORD1;
+    [[vk::location(2)]] float3 normal : TEXCOORD2;
+    [[vk::location(3)]] float heat_alpha : TEXCOORD3;
+    [[vk::location(4)]] nointerpolation float disintegration_tag : TEXCOORD4;
+    [[vk::location(5)]] float3 disintegration_hit : TEXCOORD5;
+};
+
+struct PrepassOut {
+    [[vk::location(0)]] float linear_depth : SV_Target0;
+    [[vk::location(1)]] float2 motion_vector : SV_Target1;
+    [[vk::location(2)]] float4 reflection_policy : SV_Target2;
+};
+
+struct WeatherSurfaceSettings {
+    float4 amount_distance;
+    float4 puddle;
+    float4 occlusion_uv;
+    uint4 occlusion_size;
+    float4 look;
+    float4 film_fade;
+    float4 sun_direction;
+    float4 sun_radiance;
+    float4 wind;
+    float4 wake_info;
+    float4 wake_a[24];
+    float4 wake_b[24];
+};
+
+static const float WEATHER_NO_COVER = -1.0e19;
+static const float WEATHER_PI = 3.14159265359;
+
+struct WeatherField {
+    float exposure;
+    float flat_area;
+    float basin;
+};
+
+static const float WEATHER_SHELTER_GAIN = 2.0;
+
+struct WeatherPuddle {
+    float coverage;
+    float depth;
+    float damp;
+};
+
+#ifndef DJK_ENABLE_MODEL_WET
+#define DJK_ENABLE_MODEL_WET true
+#endif
+static const bool ENABLE_MODEL_WET = DJK_ENABLE_MODEL_WET;
+
+static const float3 MODEL_WET_LUMA = float3(0.2126, 0.7152, 0.0722);
+
+static const bool LEGACY_ENCODED_BLEND = true;
+
+struct ModelCelestialShadows {
+    float4x4 view_proj[4];
+    float4 split_depths;
+    float4 light_direction_enabled;
+    float4 params;
+    float4 camera_forward;
+    float4 cascade_texel_sizes;
+    float4 bevy_params;
+    uint4 dynamic_coverage[4];
+};
+[[vk::binding(7, 1)]] Texture2DArray<float> model_celestial_depth : register(t7, space1);
+[[vk::binding(8, 1)]] SamplerComparisonState model_celestial_sampler : register(s8, space1);
+[[vk::binding(9, 1)]] ConstantBuffer<ModelCelestialShadows> model_celestial : register(b9, space1);
+
+struct ModelIrradianceVolumeSettings {
+    float4x4 light_from_world;
+    float4 falloff_intensity;
+    float4 volume_enabled_pad;
+};
+[[vk::binding(4, 1)]] Texture3D<float4> entity_irradiance_volume : register(t4, space1);
+[[vk::binding(5, 1)]] ConstantBuffer<ModelIrradianceVolumeSettings> entity_irradiance_info : register(b5, space1);
+[[vk::binding(6, 1)]] SamplerState entity_irradiance_sampler : register(s6, space1);
+
+uint3 djk_dims_entity_irradiance_volume() { uint w, h, depth; entity_irradiance_volume.GetDimensions(w, h, depth); return uint3(w, h, depth); }
+uint djk_layers_model_celestial_depth() { uint w, h, depth, mipCount; model_celestial_depth.GetDimensions(0, w, h, depth, mipCount); return depth; }
+
+float4 lit_color(float3 normal, float3 world_position, float4 tex_in) {
+
+    let sky_gain = sky_world_model_gain(normal, world_position);
+    let brightness = asfloat(entity_lighting.values.y);
+    if (entity_lighting.values.x == 2u) {
+        return float4(tex_in.rgb * brightness * sky_gain
+            * model_irradiance_volume_light(world_position, normal), tex_in.a);
+    }
+    return float4(tex_in.rgb * brightness * sky_gain, tex_in.a);
+}
+
+float3 apply_self_legacy_fog(float3 rgb, float3 world_position, bool fog_to_black) {
+    if (!ENABLE_LEGACY_FOG) {
+        return rgb;
+    }
+    let mode = entity_lighting.legacy_fog_params.x;
+    if (mode < 0.5) {
+        return rgb;
+    }
+    let authored_depth = max(entity_lighting.legacy_fog_color_depth.a, 0.001);
+    let scale = entity_lighting.legacy_fog_params.y;
+    var amount = 0.0;
+    if (mode < 1.5) {
+        
+        let forward_distance = max(
+            dot(world_position - camera.camera_pos_time.xyz, normalize(camera.camera_forward.xyz)),
+            0.0
+        );
+        let scaled = forward_distance / authored_depth * scale;
+        amount = 1.0 - exp(-5.5412635 * scaled * scaled);
+    } else {
+        let radial = distance(world_position, camera.camera_pos_time.xyz) / authored_depth;
+        amount = 1.0 - exp(-radial * scale * 0.26);
+    }
+
+    let fog_color = select(bool3(fog_to_black), float3(0.0), entity_lighting.legacy_fog_color_depth.rgb);
+    return lerp(rgb, fog_color, clamp(amount, 0.0, 1.0));
+}
+
+float4 fogged(float4 color, float3 world_position, bool fog_to_black) {
+    return float4(apply_self_legacy_fog(color.rgb, world_position, fog_to_black || FORCE_FOG_BLACK), color.a);
+}
+
+bool is_disintegration(float tag) {
+    return (tag >= -22.01 && tag <= -20.99)
+        || (tag >= -20.01 && tag <= -18.99);
+}
+
+float disintegration_threshold2(float tag) {
+    let progress = select(tag > -20.5, tag + 20.0, tag + 22.0);
+    let radius = clamp(progress, 0.0, 1.0) * 1500.0 * 0.045;
+    return radius * radius;
+}
+
+bool disintegration_keep(float tag, float3 world, float3 hit) {
+    let diff = hit - world;
+    return dot(diff, diff) >= disintegration_threshold2(tag);
+}
+
+float4 disintegration_body_color(float4 color, float tag, float3 world, float3 hit) {
+    let diff = hit - world;
+    let d2 = dot(diff, diff);
+    let threshold2 = disintegration_threshold2(tag);
+    if (d2 < threshold2) { discard; }
+    var shade = 1.0;
+    if (d2 < threshold2 + 60.0) {
+        shade = 0.0;
+    } else if (d2 < threshold2 + 150.0) {
+        shade = 111.0 / 255.0;
+    } else if (d2 < threshold2 + 180.0) {
+        shade = 175.0 / 255.0;
+    }
+    return float4(color.rgb * shade, 1.0);
+}
+
+float4 disintegration_burn_color(float4 color, float tag, float3 world, float3 hit) {
+    if (!disintegration_keep(tag, world, hit)) { discard; }
+    return float4(color.rgb, clamp(color.a, 0.0, 1.0));
+}
+
+float4 masked_color(VertexOut input, bool authored_stage) {
+    let tex = base_texture.Sample(base_sampler, input.uv);
+    if (is_disintegration(input.color.a)) {
+        if (tex.a < 0.5) { discard; }
+        let lit = fogged(
+            model_wet_color_with_water(studio_light_color(lit_color(input.normal, input.world_position, tex) * float4(input.color.rgb, 1.0), tex * float4(input.color.rgb, 1.0), input.normal, input.world_position), input.normal, input.world_position, 0.0),
+            input.world_position, false);
+        return disintegration_body_color(lit, input.color.a,
+            input.world_position, input.predator_local);
+    }
+    let coverage = select(authored_stage, tex.a * input.color.a, tex.a);
+    if (coverage < 0.5) {
+        discard;
+    }
+    let color = fogged(
+        model_wet_color_with_water(studio_light_color(lit_color(input.normal, input.world_position, tex) * input.color, tex * input.color, input.normal, input.world_position), input.normal, input.world_position, input.water_wetness),
+        input.world_position,
+        false
+    );
+    return float4(color.rgb,select(CAPTURE_OPAQUE_ALPHA, 1.0, color.a));
+}
+
+[shader("fragment")]
+float4 fs_stage_mask_blend(VertexOut input) : SV_Target0 {
+    return legacy_effect_output(masked_color(input, true));
+}
+
+[shader("fragment")]
+float4 fs_unlit(VertexOut input) : SV_Target0 {
+    let tex = base_texture.Sample(base_sampler, input.uv);
+    if (is_disintegration(input.color.a)) {
+        return disintegration_burn_color(
+            fogged(float4(tex.rgb * input.color.rgb, tex.a),
+                input.world_position, false),
+            input.color.a, input.world_position, input.predator_local);
+    }
+    if (input.legacy_blob > 0.5) {
+
+        let alpha = legacy_blob_alpha(tex.a * input.color.a);
+        return fogged(float4(tex.rgb * input.color.rgb, alpha), input.world_position, false);
+    }
+    return legacy_effect_output(fogged(legacy_effect_source(tex, input.color), input.world_position, false));
+}
+
+float legacy_blob_alpha(float alpha) {
+    return 1.0 - pow(1.0 - clamp(alpha, 0.0, 1.0), 2.2);
+}
+
+[shader("fragment")]
+float4 fs_unlit_fog_black(VertexOut input) : SV_Target0 {
+    let tex = base_texture.Sample(base_sampler, input.uv);
+    return legacy_effect_output(fogged(legacy_effect_source(tex, input.color), input.world_position, true));
+}
+
+float water_ggx_distribution(float n_dot_h, float alpha) {
+    let a2 = alpha * alpha;
+    let d = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    return a2 / max(WEATHER_PI * d * d, 1.0e-6);
+}
+
+float water_smith_visibility(float n_dot_l, float n_dot_v, float alpha) {
+    let a2 = alpha * alpha;
+    let gv = n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2);
+    let gl = n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2);
+    return 0.5 / max(gv + gl, 1.0e-5);
+}
+
+float water_specular(float3 normal, float3 view_direction, float3 light_direction, float roughness) {
+    let n_dot_l = max(dot(normal, light_direction), 0.0);
+    if (n_dot_l <= 0.0) {
+        return 0.0;
+    }
+    let n_dot_v = max(dot(normal, view_direction), 1.0e-3);
+    let half_vector = normalize(light_direction + view_direction);
+    let alpha = max(roughness * roughness, 0.002);
+
+    let grazing = 1.0 - max(dot(half_vector, view_direction), 0.0);
+    let grazing2 = grazing * grazing;
+    let fresnel = 0.02 + 0.98 * grazing2 * grazing2 * grazing;
+    return water_ggx_distribution(max(dot(normal, half_vector), 0.0), alpha)
+        * water_smith_visibility(n_dot_l, n_dot_v, alpha)
+        * fresnel * n_dot_l;
+}
+
+float model_wetness(float3 world_normal) {
+    let wet = entity_lighting.weather_sun_radiance.w;
+    if (wet <= 0.001) {
+        return 0.0;
+    }
+    return wet * lerp(0.22, 1.0, smoothstep(-0.55, 0.65, normalize(world_normal).y));
+}
+
+float3 model_wet_albedo(float3 dry, float wet) {
+    return dry * max(1.0 - 0.38 * wet, 0.08);
+}
+
+float4 model_wet_color_with_water(float4 dry, float3 world_normal, float3 world_position, float water_wet) {
+    if (!ENABLE_MODEL_WET) {
+        return dry;
+    }
+
+    let wet = max(model_wetness(world_normal), clamp(water_wet, 0.0, 1.0));
+    if (wet <= 0.001) {
+        return dry;
+    }
+    let lit = model_wet_albedo(dry.rgb, wet);
+    let n = normalize(world_normal);
+    let v = normalize(camera.camera_pos_time.xyz - world_position);
+    let n_dot_v = max(dot(n, v), 0.0);
+
+    let fresnel = 0.02 + 0.98 * pow(1.0 - n_dot_v, 5.0);
+    var sheen = float3(dot(lit, MODEL_WET_LUMA) * fresnel * wet * 0.55);
+
+    let sun = entity_lighting.weather_sun_radiance.rgb * entity_lighting.weather_sun_direction.w;
+    if (max(sun.r, max(sun.g, sun.b)) > 0.001) {
+        let l = normalize(-entity_lighting.weather_sun_direction.xyz);
+        sheen += sun * (water_specular(n, v, l, 0.22) * wet * 0.6);
+    }
+
+    return float4(lit + sheen, dry.a);
+}
+
+float3 legacy_effect_encode(float3 color) {
+    let c = max(color, float3(0.0));
+    return select(c <= float3(0.0031308), c * 12.92, 1.055 * pow(c, float3(1.0/2.4)) - 0.055);
+}
+
+float3 legacy_effect_decode(float3 color) {
+    let c = max(color, float3(0.0));
+    return select(c <= float3(0.04045), c/12.92, pow((c + 0.055)/1.055, float3(2.4)));
+}
+
+float4 legacy_effect_source(float4 tex, float4 tint) {
+    if (LEGACY_ENCODED_BLEND) {
+        
+        return float4(legacy_effect_decode(legacy_effect_encode(tex.rgb) * tint.rgb), tex.a*tint.a);
+    }
+    return tex * tint;
+}
+
+float4 legacy_effect_output(float4 color) {
+    if (LEGACY_ENCODED_BLEND) { return float4(legacy_effect_encode(color.rgb), color.a); }
+    return color;
+}
+
+float4 studio_light_sample(uint index, float3 position) {
+    let pr = entity_lighting.studio_lights[index * 4u];
+    let di = entity_lighting.studio_lights[index * 4u + 2u];
+    let shape = entity_lighting.studio_lights[index * 4u + 3u];
+    let delta = pr.xyz - position;
+    let distance = max(length(delta), 0.0001);
+    let direction = delta / distance;
+    let attenuation = pow(max(1.0 - distance / max(pr.w, 1.0), 0.0), 2.0);
+    var cone = 1.0;
+    if (shape.y > 0.5) {
+        let cosine = dot(-direction, di.xyz);
+        let t = clamp((cosine - shape.x) / max(di.w - shape.x, 0.00001), 0.0, 1.0);
+        cone = t * t * (3.0 - 2.0 * t);
+    }
+    return float4(direction, attenuation * cone);
+}
+
+float4 studio_light_color(float4 base, float4 albedo, float3 normal, float3 position) {
+    let count = min(entity_lighting.values.z, 32u);
+
+    if (entity_lighting.values.w == 0u && count == 0u) { return base; }
+    let n = normalize(normal);
+    var radiance = float3(0.0);
+    if (entity_lighting.values.w != 0u) {
+        let sunlight = max(dot(n, normalize(entity_lighting.studio_sun_direction.xyz)), 0.0);
+        radiance += entity_lighting.studio_ambient.rgb * entity_lighting.studio_ambient.a;
+        radiance += entity_lighting.studio_sun.rgb * entity_lighting.studio_sun.a * sunlight;
+    }
+    for (var i = 0u; i < count; i += 1u) {
+        let ci = entity_lighting.studio_lights[i * 4u + 1u];
+        let light = studio_light_sample(i, position);
+        radiance += ci.rgb * ci.a * light.w * max(dot(n, light.xyz), 0.0);
+    }
+    if (entity_lighting.values.w != 0u) {
+
+        return float4(albedo.rgb * radiance, base.a);
+    }
+    return float4(base.rgb + albedo.rgb * radiance, base.a);
+}
+
+float model_sky_authored_sun_share(float3 world_position, float3 n) {
+    if (entity_lighting.values.x != 2u || entity_irradiance_info.volume_enabled_pad.x < 0.5) {
+        return 0.0;
+    }
+    let probe = (mul(entity_irradiance_info.light_from_world, float4(world_position, 1.0))).xyz;
+    let falloff = max(entity_irradiance_info.falloff_intensity.xyz, float3(0.0001));
+    let weights = clamp((float3(1.0) - 2.0 * abs(probe)) / (2.0 * falloff),
+        float3(0.0), float3(1.0));
+    if (min(min(weights.x, weights.y), weights.z) <= 0.0) { return 0.0; }
+    let resolution = float3(djk_dims_entity_irradiance_volume());
+    let cells = resolution / float3(1.0, 2.0, 3.0);
+    let stp = clamp((probe + float3(0.5)) * cells, float3(0.5), cells - float3(0.5));
+    let uvw = stp / resolution;
+    let neg = select(n < float3(0.0), float3(0.5), float3(0.0));
+    let x = entity_irradiance_volume.SampleLevel(entity_irradiance_sampler, uvw + float3(0.0, neg.x, 0.0), 0.0).a;
+    let y = entity_irradiance_volume.SampleLevel(entity_irradiance_sampler, uvw + float3(0.0, neg.y, 1.0 / 3.0), 0.0).a;
+    let z = entity_irradiance_volume.SampleLevel(entity_irradiance_sampler, uvw + float3(0.0, neg.z, 2.0 / 3.0), 0.0).a;
+    let w = n*n;
+    return clamp((x*w.x+y*w.y+z*w.z)*2.0,0.0,1.0);
+}
+
+float3 sky_world_model_gain(float3 normal, float3 world_position) {
+    let direct = entity_lighting.sky_world[6];
+    if (direct.w <= 0.0) { return float3(1.0); }
+    let n = normal * rsqrt(max(dot(normal, normal), 1e-12));
+    let w = n * n;
+    let ambient = select(bool3(n.x >= 0.0), entity_lighting.sky_world[0].rgb, entity_lighting.sky_world[1].rgb) * w.x
+        + select(bool3(n.y >= 0.0), entity_lighting.sky_world[2].rgb, entity_lighting.sky_world[3].rgb) * w.y
+        + select(bool3(n.z >= 0.0), entity_lighting.sky_world[4].rgb, entity_lighting.sky_world[5].rgb) * w.z;
+    let incidence = max(dot(n, entity_lighting.sky_world[7].xyz), 0.0);
+    var visibility = 1.0;
+    if (incidence > 0.0 && any(direct.rgb > float3(0.0))) {
+        visibility = model_celestial_visibility(world_position, n);
+    }
+    let full_gain = clamp(ambient + direct.rgb * incidence * visibility, float3(0.03), float3(4.0));
+    var share = 1.0;
+    if (entity_lighting.sky_world[7].w > 0.5) {
+        share = model_sky_authored_sun_share(world_position, n);
+    }
+    return lerp(float3(1.0), full_gain, direct.w * share);
+}
+
+float model_celestial_cascade(float3 world, float3 normal, int index) {
+    
+    let offset = normal * (model_celestial.bevy_params.y * model_celestial.cascade_texel_sizes[uint(index)])
+        - normalize(model_celestial.light_direction_enabled.xyz) * model_celestial.bevy_params.x;
+    let clip = mul(model_celestial.view_proj[uint(index)], float4(world + offset, 1.0));
+    if (clip.w <= 0.0) { return 1.0; }
+    let ndc = clip.xyz / clip.w;
+    if (any(abs(ndc.xy) > float2(1.0)) || ndc.z <= 0.0 || ndc.z >= 1.0) { return 1.0; }
+    let uv = ndc.xy * float2(0.5, -0.5) + float2(0.5);
+    var visibility = model_celestial_depth.SampleCmpLevelZero(model_celestial_sampler, float3(uv, index), ndc.z);
+    if (model_celestial.params.w > 1.5 && djk_layers_model_celestial_depth() >= 9u) {
+        visibility = min(visibility, model_celestial_depth.SampleCmpLevelZero(model_celestial_sampler, float3(uv, index + 5), ndc.z));
+    }
+    return visibility;
+}
+
+float model_celestial_visibility(float3 world, float3 normal) {
+    
+    if (model_celestial.light_direction_enabled.w < 0.5 || djk_layers_model_celestial_depth() < 4u) { return 1.0; }
+    let depth = max(dot(world - camera.camera_pos_time.xyz, normalize(model_celestial.camera_forward.xyz)), 0.0);
+    var index = 0;
+    if (depth > model_celestial.split_depths.x) { index = 1; }
+    if (depth > model_celestial.split_depths.y) { index = 2; }
+    if (depth > model_celestial.split_depths.z) { index = 3; }
+    if (depth > model_celestial.split_depths[uint(index)]) { return 1.0; }
+    var visibility = model_celestial_cascade(world, normal, index);
+    if (index < 3) {
+        let far = model_celestial.split_depths[uint(index)];
+        let start = (1.0 - model_celestial.bevy_params.z) * far;
+        if (depth >= start) {
+            visibility = lerp(visibility, model_celestial_cascade(world, normal, index + 1),
+                clamp((depth - start) / max(far - start, 1e-5), 0.0, 1.0));
+        }
+    }
+    return lerp(1.0, visibility, clamp(model_celestial.params.z, 0.0, 1.0));
+}
+
+float3 model_irradiance_volume_light(float3 world_position, float3 normal_in) {
+
+    if (entity_irradiance_info.volume_enabled_pad.x < 0.5) {
+        return float3(1.0);
+    }
+    let probe_space_pos =
+        (mul(entity_irradiance_info.light_from_world, float4(world_position, 1.0))).xyz;
+    let falloff = max(entity_irradiance_info.falloff_intensity.xyz, float3(0.0001));
+    let axis_weights = clamp(
+        (float3(1.0) - 2.0 * abs(probe_space_pos)) / (2.0 * falloff),
+        float3(0.0), float3(1.0));
+    let weight = min(min(axis_weights.x, axis_weights.y), axis_weights.z);
+    if (weight == 0.0) { return float3(1.0); }
+
+    let atlas_resolution = float3(djk_dims_entity_irradiance_volume());
+    let resolution = atlas_resolution / float3(1.0, 2.0, 3.0);
+
+    let stp = clamp((probe_space_pos + float3(0.5)) * resolution,
+                    float3(0.5), resolution - float3(0.5));
+    let uvw = stp / atlas_resolution;
+    let n = normalize(normal_in);
+    let neg_offset = select(n < float3(0.0), float3(0.5), float3(0.0));
+    let face_x = entity_irradiance_volume.SampleLevel(entity_irradiance_sampler, uvw + float3(0.0, neg_offset.x, 0.0), 0.0);
+    let face_y = entity_irradiance_volume.SampleLevel(entity_irradiance_sampler, uvw + float3(0.0, neg_offset.y, 1.0 / 3.0), 0.0);
+    let face_z = entity_irradiance_volume.SampleLevel(entity_irradiance_sampler, uvw + float3(0.0, neg_offset.z, 2.0 / 3.0), 0.0);
+
+    let remove = clamp(entity_lighting.sky_world[6].w, 0.0, 1.0);
+    let rgb_x = face_x.rgb * (1.0 - face_x.a * remove);
+    let rgb_y = face_y.rgb * (1.0 - face_y.a * remove);
+    let rgb_z = face_z.rgb * (1.0 - face_z.a * remove);
+    let nn = n * n;
+
+    return max((rgb_x * nn.x + rgb_y * nn.y + rgb_z * nn.z)
+               * entity_irradiance_info.falloff_intensity.w, float3(0.0));
+}
+

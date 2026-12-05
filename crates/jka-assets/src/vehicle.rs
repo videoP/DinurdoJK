@@ -51,11 +51,54 @@ pub struct VehicleDefinition {
     pub skin: Option<String>,
     pub vehicle_type: Option<String>,
     pub camera: VehicleCameraDefinition,
+    pub pod: PodracerDefinition,
     /// `weapMuzzle1..12`: the vehicle weapon (a `.vwp` name) fired from each
     /// `*muzzleN` bolt. Turret-owned muzzles are not resolved.
     pub weap_muzzles: [Option<String>; MAX_VEHICLE_MUZZLES],
     /// TaystJK VEH_LoadVehicle resolves these before any weapMuzzleN entries.
     pub weapons: [Option<String>; 2],
+}
+
+/// Presentation-only view of the jaPRO .veh fields. The vendored C loader
+/// remains responsible for prediction parameters.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PodracerDefinition {
+    pub enabled: bool,
+    pub scale: f32,
+    pub speed_max: f32,
+    pub turning_speed: f32,
+    pub fin_count: i32,
+    pub fin_count_left: i32,
+    pub fin_count_right: i32,
+    pub fin_bloom_deg: f32,
+    pub binder_shader: Option<String>,
+}
+impl Default for PodracerDefinition {
+    fn default() -> Self {
+        Self { enabled: false, scale: 1.0, speed_max: 800.0, turning_speed: 0.0,
+            fin_count: 3, fin_count_left: -1, fin_count_right: -1,
+            fin_bloom_deg: 18.0, binder_shader: None }
+    }
+}
+impl PodracerDefinition {
+    // jaPRO uses the network model scale in preference to the authored scale.
+    pub fn top_speed(&self, model_scale: i32) -> f32 {
+        let scale = if (1..=1023).contains(&model_scale) { model_scale as f32 / 100.0 }
+            else if self.scale > 0.0 { self.scale } else { 1.0 };
+        (self.speed_max * 4.0 * scale).max(1.0)
+    }
+    pub fn max_turn_rate(&self) -> f32 {
+        if self.turning_speed > 0.0 { self.turning_speed * 20.0 } else { 120.0 }
+    }
+    pub fn fins(&self, left: bool) -> usize {
+        let count = if left { self.fin_count_left } else { self.fin_count_right };
+        (if count < 0 { self.fin_count } else { count }).clamp(0, 12) as usize
+    }
+}
+impl VehicleDefinition {
+    pub fn podracer(&self) -> Option<&PodracerDefinition> {
+        (self.pod.enabled && self.vehicle_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("VH_SPEEDER"))).then_some(&self.pod)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -198,6 +241,7 @@ fn parse_vehicle_file(
         let mut skin = None;
         let mut vehicle_type = None;
         let mut camera = VehicleCameraDefinition::default();
+        let mut pod = PodracerDefinition::default();
         let mut weap_muzzles: [Option<String>; MAX_VEHICLE_MUZZLES] = Default::default();
         let mut weapons: [Option<String>; 2] = Default::default();
         loop {
@@ -254,6 +298,23 @@ fn parse_vehicle_file(
                 "type" => {
                     vehicle_type = parser.token(false)?;
                 }
+                "podracerphysics" => {
+                    if let Some(value) = parser.token(false)? { pod.enabled = parse_vehicle_bool(&value); }
+                }
+                "scale" => parse_camera_float(&mut parser, &mut pod.scale)?,
+                "speedmax" => parse_camera_float(&mut parser, &mut pod.speed_max)?,
+                "turningspeed" => parse_camera_float(&mut parser, &mut pod.turning_speed)?,
+                "podfinbloomdeg" => parse_camera_float(&mut parser, &mut pod.fin_bloom_deg)?,
+                "podfincount" | "podfincountleft" | "podfincountright" => {
+                    if let Some(n) = parser.token(false)?.and_then(|v| v.parse::<i32>().ok()) {
+                        match lower.as_str() {
+                            "podfincount" => pod.fin_count = n,
+                            "podfincountleft" => pod.fin_count_left = n,
+                            _ => pod.fin_count_right = n,
+                        }
+                    }
+                }
+                "bindershader" => pod.binder_shader = parser.token(false)?.filter(|s| !s.is_empty() && s != "0"),
                 "cameraoverride" => {
                     if let Some(value) = parser.token(false)? {
                         camera.override_enabled = parse_vehicle_bool(&value);
@@ -285,6 +346,7 @@ fn parse_vehicle_file(
                     skin,
                     vehicle_type,
                     camera,
+                    pod,
                     weap_muzzles,
                     weapons,
                 });

@@ -41,6 +41,7 @@ impl App {
             self.push_console_line("usage: waitshadermode <0-5> [timeout_seconds]".to_owned());
             return;
         };
+        crate::pipeline_jobs::trace_readiness(format_args!("phase=wait-start mode={mode}"));
         self.perf_sample = Some(PerfSample {
             label: format!("mode{mode}"),
             started: Instant::now(),
@@ -69,6 +70,7 @@ impl App {
         if !ready && elapsed < sample.duration {
             return;
         }
+        crate::pipeline_jobs::trace_readiness(format_args!("phase=wait-finish mode={mode} ready={ready}"));
         self.perf_sample = None;
         self.push_console_line(format!(
             "[JKA SHADER MODE {}] mode={mode} requested={} active={} pending={} waited_ms={:.0} binds[general={} specialized={} minimal={} shared={} generated={}]",

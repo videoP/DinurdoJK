@@ -62,7 +62,7 @@ impl DynamicModelRenderer {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("JKA dynamic model shader"),
             source: wgpu::ShaderSource::Wgsl(
-                crate::glass::model_shader(include_str!("../../md3.wgsl"), 2).into(),
+                crate::glass::model_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/md3.wgsl")), 2).into(),
             ),
         });
         let skin_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -124,7 +124,7 @@ impl DynamicModelRenderer {
         let skin_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("JKA Ghoul2 GPU skinning shader"),
             source: wgpu::ShaderSource::Wgsl(
-                crate::glass::model_shader(include_str!("../../ghoul2_skin.wgsl"), 3)
+                crate::glass::model_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ghoul2_skin.wgsl")), 3)
                     .into(),
             ),
         });

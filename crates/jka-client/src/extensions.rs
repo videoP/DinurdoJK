@@ -1648,8 +1648,12 @@ impl Worker {
                 }
                 let combined = format!("{}\n{}\n{}", include_str!("hud_extension_shader_header.wgsl"),
                     source, include_str!("hud_extension_shader_footer.wgsl"));
+                wgpu::hal::djk_slang_capture::naga_use("WGSL parse", "HUD extension supplied authored WGSL",
+                    format_args!("asset={full}"));
                 let module = naga::front::wgsl::parse_str(&combined)
                     .map_err(|e| format!("{full}: WGSL: {}", e.emit_to_string(&combined)))?;
+                wgpu::hal::djk_slang_capture::naga_use("validation", "HUD extension supplied authored WGSL",
+                    format_args!("asset={full}"));
                 naga::valid::Validator::new(naga::valid::ValidationFlags::all(),
                     naga::valid::Capabilities::all()).validate(&module)
                     .map_err(|e| format!("{full}: shader validation: {e}"))?;

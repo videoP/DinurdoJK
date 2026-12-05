@@ -1726,7 +1726,9 @@ impl App {
         // slider (preview only) and, for exports, the clip's own settings.
         // Only stereo separation (a spatial preference) follows the game.
         let (_, _, separation) = self.effective_audio_mix();
-        let unfocused_mute = self.audio.mute_when_unfocused && !self.window_focused;
+        // Exports capture offline; only live preview follows window focus.
+        let unfocused_mute = self.audio.mute_when_unfocused && !self.window_focused
+            && self.render_studio.export.is_none() && self.render_studio.still.is_none();
         let (effects, voice, music, emote) = if unfocused_mute { (0.0, 0.0, 0.0, 0.0) } else { (1.0, 1.0, 1.0, 1.0) };
         // Preview monitor level is separate from the authored clip envelopes
         // and must never enter the detached offline export capture.

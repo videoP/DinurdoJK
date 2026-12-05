@@ -249,6 +249,8 @@ pub struct SoundRequest {
 pub struct LoopRequest {
     /// Stable identity of the world emitter; EAL must not merge different rooms.
     pub emitter: u64,
+    /// Authored engine playback multiplier. Some(1.0) still owns an independent emitter.
+    pub pitch: Option<f32>,
     pub qpath: String,
     pub origin: SoundOrigin,
     /// 0..=1 level of this emitter (an ambient set's `masterVolume / 255`).
@@ -2067,7 +2069,7 @@ impl SteamAudioSource {
         self.output.fill(0.0);
         // The doppler is read with the sound, before every effect, so what
         // the voice sends to the room stays on the mixer's time.
-        self.doppler = f64::from(f32::from_bits(self.gains.doppler.load(Ordering::Relaxed))).clamp(0.5, 2.0);
+        self.doppler = f64::from(f32::from_bits(self.gains.doppler.load(Ordering::Relaxed))).clamp(0.25, 4.0);
         let (target_mono, direction, spatializable) = self.gains.hrtf();
         let direction_length = direction.iter().map(|value| value * value).sum::<f32>().sqrt();
         let direction = if direction_length > 0.0001 {
@@ -2476,7 +2478,21 @@ struct MusicVoice {
 }
 
 struct Voice { loop_start: Option<usize>, player: Player, wet_player: Option<EalVoiceHandle>, sound: Arc<RegisteredSound>, gains: Arc<Gains>, request: SoundRequest, steam_audio_capable: bool, volume: f32, doppler: f32 }
-struct LoopVoice { qpath: String, player: Player, wet_player: Option<EalVoiceHandle>, sound: Arc<RegisteredSound>, gains: Arc<Gains>, steam_audio_capable: bool, doppler: f32 }
+struct LoopVoice { pitch: f32, qpath: String, player: Player, wet_player: Option<EalVoiceHandle>, sound: Arc<RegisteredSound>, gains: Arc<Gains>, steam_audio_capable: bool, doppler: f32 }
+impl LoopVoice {
+    fn playback_ratio(&self) -> f32 { (self.pitch * self.doppler).clamp(0.25, 4.0) }
+    fn apply_pitch(&self) {
+        let ratio = self.playback_ratio();
+        if self.steam_audio_capable {
+            // SteamAudioSource resamples its source before applying binaural/room DSP.
+            self.gains.doppler.store(ratio.to_bits(), Ordering::Relaxed);
+        } else {
+            self.player.set_speed(ratio);
+        }
+        if let Some(wet) = &self.wet_player { wet.set_speed(ratio); }
+    }
+}
+
 
 /// Attach an already-constructed PCM/DSP source to the native transport.
 fn connect_player<S: Source + Send + 'static>(mixer: &Mixer, source: S) -> Player {
@@ -3361,14 +3377,9 @@ impl AudioBackend {
         }
         for voice in self.loop_voices.values_mut() {
             let ratio = measure(&voice.gains, false);
-            if voice.steam_audio_capable {
-                voice.gains.doppler.store(ratio.to_bits(), Ordering::Relaxed);
-            } else if (voice.doppler - ratio).abs() > 1e-4 {
+            if (voice.doppler - ratio).abs() > 1e-4 {
                 voice.doppler = ratio;
-                if game_rate > 0.0 {
-                    voice.player.set_speed(ratio);
-                    if let Some(wet) = &voice.wet_player { wet.set_speed(ratio); }
-                }
+                voice.apply_pitch();
             }
         }
         states.retain(|id, _| seen.contains(id));
@@ -3769,6 +3780,7 @@ impl AudioBackend {
             if name.starts_with(RIVER_LOOP_PREFIX) && wet_count >= crate::eal_native::MAX_SOURCES - EAL_ONESHOT_SOURCES { continue; }
             let send = self.eal_send(&voice.qpath, Arc::clone(&voice.sound), Arc::clone(&voice.gains), true, 0, None);
             wet_count += send.is_some() as usize;
+            if let Some(send) = &send { send.set_speed(voice.playback_ratio()); }
             self.loop_voices.get_mut(&name).unwrap().wet_player = send;
         }
     }
@@ -3980,7 +3992,6 @@ impl AudioBackend {
             }).collect();
             if steam[..] != self.steam_movers[..] { self.steam_movers = steam.into(); }
         }
-        let movers = movers.into_iter();
         if !self.eal_enabled.load(Ordering::Relaxed) || self.echo_bsp.is_none() {
             return;
         }
@@ -3992,7 +4003,7 @@ impl AudioBackend {
             return;
         }
         if let Ok(mut pending) = status.movers.try_lock() {
-            *pending = Some(movers.collect());
+            if pending.as_ref() != movers.as_slice() { *pending = movers.into(); }
             self.last_echo_movers = Some(now);
         }
     }
@@ -4098,6 +4109,7 @@ impl AudioBackend {
             spatial_count: usize,
             environment_origin: Option<[f32; 3]>,
             source_origin: Option<[f32; 3]>,
+            pitch: Option<f32>,
         }
 
         // Per-emitter loop voices (EAL routes or Steam Audio) keep OpenJK's
@@ -4125,9 +4137,10 @@ impl AudioBackend {
                 for i in 0..2 { asset[i] += spatial.stereo[i]*request.volume; }
             }
             let key = self.loop_key(request);
-            if request.is_river() && !self.loop_voices.contains_key(&key) { continue; }
+            if (request.is_river() || request.pitch.is_some()) && !self.loop_voices.contains_key(&key) { continue; }
             let key = if self.loop_voices.contains_key(&key) { key } else { request.qpath.clone() };
             let total = totals.entry(key).or_default();
+            total.pitch = request.pitch;
             total.source_origin = Some(match request.origin { SoundOrigin::Local => self.listener.origin, SoundOrigin::Entity(p) | SoundOrigin::Fixed(p) => p });
             total.stereo[0] += spatial.stereo[0] * request.volume;
             total.stereo[1] += spatial.stereo[1] * request.volume;
@@ -4159,8 +4172,13 @@ impl AudioBackend {
                 total.has_nonspatial = true;
             }
         }
-        for (qpath, voice) in &self.loop_voices {
+        for (qpath, voice) in &mut self.loop_voices {
             let total = totals.get(qpath);
+            let pitch = total.and_then(|t| t.pitch).filter(|v| v.is_finite()).unwrap_or(1.0).clamp(0.5, 2.0);
+            if (voice.pitch - pitch).abs() > 1e-4 {
+                voice.pitch = pitch;
+                voice.apply_pitch();
+            }
             let stereo = total.map_or([0.0; 2], |total| total.stereo);
             // Retain the legacy per-asset cap even when its emitters have
             // independent EAL routes. Splitting 100 identical torches must
@@ -4222,7 +4240,7 @@ impl AudioBackend {
     /// its S_AddLoopingSound calls). Each request carries its registered sfx.
     fn loop_key(&self, request: &LoopRequest) -> String {
         if request.is_river() { format!("{RIVER_LOOP_PREFIX}{}\u{1f}{:016x}",request.qpath,request.emitter) }
-        else if self.per_emitter_loops() { format!("{}\u{1f}{:016x}",request.qpath,request.emitter) }
+        else if request.pitch.is_some() || self.per_emitter_loops() { format!("{}\u{1f}{:016x}",request.qpath,request.emitter) }
         else { request.qpath.clone() }
     }
 
@@ -4294,16 +4312,16 @@ impl AudioBackend {
             requests.sort_by(|(a,_),(b,_)|a.is_river().cmp(&b.is_river()).then(distance(a).total_cmp(&distance(b))).then(a.emitter.cmp(&b.emitter)).then(a.qpath.cmp(&b.qpath)));
         }
         let mut selected = std::collections::HashSet::new();
-        let mut wanted: HashMap<String, (String, Arc<RegisteredSound>, u64)> = HashMap::new();
+        let mut wanted: HashMap<String, (String, Arc<RegisteredSound>, u64, bool)> = HashMap::new();
         for (request, sound) in requests {
             let mut key = self.loop_key(&request);
             if per_emitter && !selected.contains(&key) {
                 if selected.len() < emitter_limit { selected.insert(key.clone()); }
-                else if !request.is_river() { key=request.qpath.clone(); }
+                else if !request.is_river() && request.pitch.is_none() { key=request.qpath.clone(); }
             }
             // Legacy overflow merges by asset; river overflow stays spatial
             // and dry instead of collapsing different river regions.
-            wanted.entry(key).or_insert((request.qpath.clone(),sound,request.emitter));
+            wanted.entry(key).or_insert((request.qpath.clone(),sound,request.emitter,request.pitch.is_some()));
             self.loops.push(request);
         }
         let stale: Vec<String> = self
@@ -4334,7 +4352,7 @@ impl AudioBackend {
             a.starts_with(RIVER_LOOP_PREFIX).cmp(&b.starts_with(RIVER_LOOP_PREFIX)).then(a.cmp(b))
         });
         let mixed_frames = self.mixer.frames();
-        for (key, (qpath, sound, emitter)) in wanted {
+        for (key, (qpath, sound, emitter, variable_pitch)) in wanted {
             let river = key.starts_with(RIVER_LOOP_PREFIX);
             let native = split && selected.contains(&key);
             if self.loop_voices.get(&key).is_some_and(|v| !v.player.empty()) { continue; }
@@ -4361,7 +4379,7 @@ impl AudioBackend {
                 self.eal_send(&qpath, Arc::clone(&sound), Arc::clone(&gains), true, 0, Some(phase))
             };
             let retained_sound = Arc::clone(&sound);
-            let legacy = sound.legacy_asset && !river;
+            let legacy = sound.legacy_asset && !river && !variable_pitch;
             let fallback = || if legacy {
                 self.mixer.connect(LegacySource::new(Arc::clone(&sound), Arc::clone(&gains), &self.mixer, self.output_sample_rate, true), true)
             } else { connect_player(&self.mixer, StereoSource::looping(Arc::clone(&sound), Arc::clone(&gains), phase)) };
@@ -4394,7 +4412,7 @@ impl AudioBackend {
                 (fallback(), false)
             };
             if self.rate == 0.0 { player.pause(); }
-            self.loop_voices.insert(key, LoopVoice { qpath: qpath.clone(), player, wet_player, sound: retained_sound, gains, steam_audio_capable, doppler: 1.0 });
+            self.loop_voices.insert(key, LoopVoice { pitch: 1.0, qpath: qpath.clone(), player, wet_player, sound: retained_sound, gains, steam_audio_capable, doppler: 1.0 });
         }
         if split && !self.river_loops.is_empty() {
             for key in selected.iter().filter(|key| key.starts_with(RIVER_LOOP_PREFIX)) {
@@ -4445,9 +4463,9 @@ impl AudioBackend {
         // OpenJK loops follow the shared paint clock. Their pitch depends on
         // physical motion when Echofield is active, independent of demo rate.
         for voice in self.loop_voices.values() {
-            if rate == 0.0 { voice.player.pause(); } else { voice.player.set_speed(voice.doppler); voice.player.play(); }
+            if rate == 0.0 { voice.player.pause(); } else { voice.apply_pitch(); voice.player.play(); }
             if let Some(wet) = &voice.wet_player {
-                if rate == 0.0 { wet.pause(); } else { wet.set_speed(voice.doppler); wet.play(); }
+                if rate == 0.0 { wet.pause(); } else { wet.set_speed(voice.playback_ratio()); wet.play(); }
             }
         }
         if let Some(music) = &self.music {
@@ -5163,7 +5181,7 @@ mod tests {
         assert!(!is_river_loop_qpath("sound/japro/still.wav"));
         assert!(!is_river_loop_qpath("sound/japro/rain/rain_03.ogg"));
         let (backend, _output) = AudioBackend::offline_at_rate(48_000);
-        let request = |emitter| LoopRequest {
+        let request = |emitter| LoopRequest { pitch: None,
             emitter, qpath: RIVER_LOOP_BANKS[1][0].into(),
             origin: SoundOrigin::Fixed([0.0; 3]), volume: 0.2,
         };
@@ -5329,8 +5347,8 @@ mod tests {
         backend.eal_map=Some(Arc::new(crate::eal_native::tests::fixture(false,0,0.,false,false,true)));
         let pcm=Arc::new(RegisteredSound {legacy_asset: false, legacy_pcm: Default::default(), samples:vec![0.2;1000].into(),sample_rate:std::num::NonZero::new(48000).unwrap()});
         backend.set_loops(vec![
-            (LoopRequest{emitter:1,qpath:"loop.wav".into(),origin:SoundOrigin::Fixed([10.,0.,0.]),volume:1.},pcm.clone()),
-            (LoopRequest{emitter:2,qpath:"loop.wav".into(),origin:SoundOrigin::Fixed([-10.,0.,0.]),volume:1.},pcm)]);
+            (LoopRequest{ pitch: None,emitter:1,qpath:"loop.wav".into(),origin:SoundOrigin::Fixed([10.,0.,0.]),volume:1.},pcm.clone()),
+            (LoopRequest{ pitch: None,emitter:2,qpath:"loop.wav".into(),origin:SoundOrigin::Fixed([-10.,0.,0.]),volume:1.},pcm)]);
         assert_eq!(backend.loop_voices.len(),2);
         let mut positions=backend.loop_voices.values().map(|v|f32::from_bits(v.gains.environment_source[0].load(Ordering::Relaxed))).collect::<Vec<_>>();
         positions.sort_by(f32::total_cmp);assert_eq!(positions,[-10.,10.]);
@@ -5343,7 +5361,7 @@ mod tests {
         let (bus,_scene)=EalBus::mock(backend.listener,Arc::clone(&backend.eal_enabled));backend.eal_bus=Some(bus);
         backend.eal_map=Some(Arc::new(crate::eal_native::tests::fixture(false,0,0.,false,false,true)));
         let pcm=Arc::new(RegisteredSound {legacy_asset: false, legacy_pcm: Default::default(), samples:vec![0.2;1000].into(),sample_rate:std::num::NonZero::new(48000).unwrap()});
-        backend.set_loops((0..66).map(|i|(LoopRequest{emitter:i,qpath:"loop.wav".into(),origin:SoundOrigin::Fixed([10.+i as f32,0.,0.]),volume:1.},pcm.clone())).collect());
+        backend.set_loops((0..66).map(|i|(LoopRequest{ pitch: None,emitter:i,qpath:"loop.wav".into(),origin:SoundOrigin::Fixed([10.+i as f32,0.,0.]),volume:1.},pcm.clone())).collect());
         assert_eq!(backend.loop_voices.len(),65);
         assert_eq!(backend.loop_voices.values().filter(|v|v.wet_player.is_some()).count(),64);
         let fallback=&backend.loop_voices["loop.wav"];
@@ -5361,7 +5379,7 @@ mod tests {
         backend.set_rate(0.25);
         backend.set_eal_enabled(true);
         let sound = Arc::new(RegisteredSound { legacy_asset: false, legacy_pcm: Default::default(), samples: vec![0.2; 1000].into(), sample_rate: std::num::NonZero::new(48000).unwrap() });
-        backend.set_loops(vec![(LoopRequest { emitter: 0, qpath: "loop.wav".into(),
+        backend.set_loops(vec![(LoopRequest { pitch: None, emitter: 0, qpath: "loop.wav".into(),
             origin: SoundOrigin::Fixed([100.0, 0.0, 0.0]), volume: 1.0 }, sound)]);
         let voice = &backend.loop_voices["loop.wav"];
         assert_eq!(voice.player.speed(), 1.0);
@@ -5379,7 +5397,7 @@ mod tests {
     fn eal_first_activation_reconnects_loop_and_toggle_preserves_its_clock() {
         let (mut backend, mut output) = AudioBackend::offline_at_rate(48_000);
         let sound = Arc::new(RegisteredSound { legacy_asset: false, legacy_pcm: Default::default(), samples: vec![0.2; 1000].into(), sample_rate: std::num::NonZero::new(48000).unwrap() });
-        backend.set_loops(vec![(LoopRequest { emitter: 0, qpath: "loop.wav".into(),
+        backend.set_loops(vec![(LoopRequest { pitch: None, emitter: 0, qpath: "loop.wav".into(),
             origin: SoundOrigin::Fixed([100.0, 0.0, 0.0]), volume: 1.0 }, sound)]);
         assert!(backend.loop_voices["loop.wav"].wet_player.is_none());
         let (bus, mut wet_output) = EalBus::mock(backend.listener, Arc::clone(&backend.eal_enabled));
@@ -5830,7 +5848,7 @@ mod tests {
         let (mut backend, _output) = AudioBackend::offline_at_rate(48_000);
         backend.set_mix(0.5, 1.0, 0.5);
         let hum = Arc::new(RegisteredSound { legacy_asset: false, legacy_pcm: Default::default(), samples: vec![0.1; 4410].into(), sample_rate: std::num::NonZero::new(44100).unwrap() });
-        let at = |qpath: &str, origin| (LoopRequest { emitter: 0, qpath: qpath.into(), origin, volume: 1.0 }, Arc::clone(&hum));
+        let at = |qpath: &str, origin| (LoopRequest { pitch: None, emitter: 0, qpath: qpath.into(), origin, volume: 1.0 }, Arc::clone(&hum));
         // Two sabers humming at the listener plus one hard right: one channel.
         backend.set_loops(vec![
             at("hum.wav", SoundOrigin::Local),

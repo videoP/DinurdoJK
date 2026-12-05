@@ -17,23 +17,20 @@ struct Case {
     early: Option<bool>,
     copy: Option<bool>,
     native: Option<bool>,
-    texture: Option<bool>,
 }
 
 // Baseline repeats bracket potential drift. Copy and early-submit experiments
 // intentionally use the same camera/world settings as the current preset.
-const CASES: [Case; 9] = [
-    Case { name: "baseline", description: "Exact original settings", mode: None, early: None, copy: None, native: None, texture: None },
-    Case { name: "direct", description: "Original world, acquire-first; copy/early OFF", mode: None, early: Some(false), copy: Some(false), native: None, texture: None },
-    Case { name: "copy", description: "Original world, offscreen render + swapchain copy request", mode: None, early: Some(false), copy: Some(true), native: None, texture: None },
-    Case { name: "early", description: "Original world, submit BEFORE acquiring + late copy request", mode: None, early: Some(true), copy: Some(false), native: None, texture: None },
-    // Real one-variable world shader A/B: both use identical renderer feature
-    // flags and PVS, unlike the old `competitiveAB 5 vs 12` comparison.
-    Case { name: "native_texture", description: "Original BSP geometry/PVS/MDI + one texture sample", mode: None, early: Some(false), copy: Some(false), native: Some(true), texture: Some(true) },
-    Case { name: "native_flat", description: "SAME original BSP geometry/PVS/MDI with NO texture sample", mode: None, early: Some(false), copy: Some(false), native: Some(true), texture: Some(false) },
-    Case { name: "no_world10", description: "No world preparation/draw, other scene/present work remains", mode: Some(10), early: Some(false), copy: Some(false), native: None, texture: None },
-    Case { name: "clear15", description: "One swapchain color clear + submit + present", mode: Some(15), early: Some(false), copy: Some(false), native: None, texture: None },
-    Case { name: "baseline_repeat", description: "Restore original settings and measure drift", mode: None, early: None, copy: None, native: None, texture: None },
+const CASES: [Case; 8] = [
+    Case { name: "baseline", description: "Exact original settings", mode: None, early: None, copy: None, native: None },
+    Case { name: "direct", description: "Original world, acquire-first; copy/early OFF", mode: None, early: Some(false), copy: Some(false), native: None },
+    Case { name: "copy", description: "Original world, offscreen render + swapchain copy request", mode: None, early: Some(false), copy: Some(true), native: None },
+    Case { name: "early", description: "Original world, submit BEFORE acquiring + late copy request", mode: None, early: Some(true), copy: Some(false), native: None },
+    // Native grid path; no untextured shader remains.
+    Case { name: "native_texture", description: "Original BSP geometry/PVS/MDI + one texture sample", mode: None, early: Some(false), copy: Some(false), native: Some(true) },
+    Case { name: "no_world10", description: "No world preparation/draw, other scene/present work remains", mode: Some(10), early: Some(false), copy: Some(false), native: None },
+    Case { name: "clear15", description: "One swapchain color clear + submit + present", mode: Some(15), early: Some(false), copy: Some(false), native: None },
+    Case { name: "baseline_repeat", description: "Restore original settings and measure drift", mode: None, early: None, copy: None, native: None },
 ];
 
 #[derive(Default)]
@@ -102,7 +99,6 @@ pub(in crate::renderer) struct ShitterSweep {
     original_early: bool,
     original_copy: bool,
     original_native: bool,
-    original_texture: bool,
     original_fps_cap: u32,
     surface_format: String,
     resolution: (u32, u32),
@@ -127,7 +123,6 @@ impl ShitterSweep {
             original_early: renderer.early_submit_enabled,
             original_copy: renderer.present_copy_enabled,
             original_native: crate::renderer::collision_world_only(),
-            original_texture: crate::renderer::shitter_texture_enabled(),
             original_fps_cap: fps_cap,
             surface_format: format!("{:?}", renderer.config.format),
             resolution: (renderer.config.width, renderer.config.height),
@@ -143,7 +138,7 @@ impl ShitterSweep {
             samples: std::array::from_fn(|_| Sample::default()),
         };
         sweep.configure(renderer);
-        eprintln!("[SHITTER SWEEP] armed 9 cases (2s close-console grace; 0.6s warmup + 1.6s measurement each). Output: {}", sweep.path.display());
+        eprintln!("[SHITTER SWEEP] armed 8 cases (2s close-console grace; 0.6s warmup + 1.6s measurement each). Output: {}", sweep.path.display());
         sweep
     }
 
@@ -153,13 +148,12 @@ impl ShitterSweep {
         renderer.early_submit_enabled = case.early.unwrap_or(self.original_early);
         renderer.present_copy_enabled = case.copy.unwrap_or(self.original_copy);
         crate::renderer::set_collision_world_only(case.native.unwrap_or(self.original_native));
-        crate::renderer::set_shitter_texture_enabled(case.texture.unwrap_or(self.original_texture));
         self.configured_at = Instant::now();
         self.sampled_at = None;
-        eprintln!("[SHITTER SWEEP] case {}/{} {} mode={} early={} copy={} native={} texture={} (warmup)",
+        eprintln!("[SHITTER SWEEP] case {}/{} {} mode={} early={} copy={} native={} (warmup)",
             self.case + 1, CASES.len(), case.name, renderer.competitive_ab,
             renderer.early_submit_enabled, renderer.present_copy_enabled,
-            crate::renderer::collision_world_only(), crate::renderer::shitter_texture_enabled());
+            crate::renderer::collision_world_only());
     }
 
     pub(in crate::renderer) fn fps_cap(&self) -> u32 { self.original_fps_cap }
@@ -169,10 +163,8 @@ impl ShitterSweep {
         renderer.early_submit_enabled = self.original_early;
         renderer.present_copy_enabled = self.original_copy;
         crate::renderer::set_collision_world_only(self.original_native);
-        crate::renderer::set_shitter_texture_enabled(self.original_texture);
-        eprintln!("[SHITTER SWEEP] restored competitiveAB={}, earlySubmit={}, presentCopy={}, native={}, texture={}",
-            self.original_mode, self.original_early, self.original_copy, self.original_native,
-            self.original_texture);
+        eprintln!("[SHITTER SWEEP] restored competitiveAB={}, earlySubmit={}, presentCopy={}, native={}",
+            self.original_mode, self.original_early, self.original_copy, self.original_native);
         self.original_fps_cap
     }
 
@@ -221,13 +213,13 @@ impl ShitterSweep {
 
     fn report(&self) -> String {
         let mut s = String::with_capacity(6000);
-        let _ = writeln!(s, "DINURDOJK SHITTER FULL-FRAME / PRESENTATION SWEEP v1\n");
+        let _ = writeln!(s, "DINURDOJK SHITTER FULL-FRAME / PRESENTATION SWEEP v2\n");
         let _ = writeln!(s, "adapter: {}  backend: {}  driver: {}", self.adapter, self.backend, self.driver);
         let _ = writeln!(s, "surface: {}x{} {} present={}; max_frame_latency={}", self.resolution.0, self.resolution.1,
             self.surface_format, self.present_mode, self.max_frame_latency);
-        let _ = writeln!(s, "original settings: r_competitiveAB={} r_earlySubmit={} r_presentCopy={} r_collisionWorld={} r_shitterTexture={} com_maxfps={}",
+        let _ = writeln!(s, "original settings: r_competitiveAB={} r_earlySubmit={} r_presentCopy={} r_collisionWorld={} com_maxfps={}",
             self.original_mode, self.original_early as u8, self.original_copy as u8,
-            self.original_native as u8, self.original_texture as u8, self.original_fps_cap);
+            self.original_native as u8, self.original_fps_cap);
         let _ = writeln!(s, "warmup per phase: {:.2}s, measurement per phase: ~{:.2}s, initial grace: {:.1}s",
             WARMUP.as_secs_f64(), SAMPLE.as_secs_f64(), INITIAL_GRACE.as_secs_f64());
         let _ = writeln!(s, "All modes use the same resolution, surface format, adapter, present mode and world. Renderer-only FPS cap forced to 0 (uncapped), then restored.");
@@ -239,9 +231,8 @@ impl ShitterSweep {
             let copy = case.copy.unwrap_or(self.original_copy);
             let _ = writeln!(s, "[{}] {} | {}", index+1, case.name, case.description);
             let native = case.native.unwrap_or(self.original_native);
-            let texture = case.texture.unwrap_or(self.original_texture);
-            let _ = writeln!(s, "  request: mode={} earlySubmit={} presentCopy={} native={} texture={}; frames={} wall={:.4}s fps={:.1} errors={}",
-                mode, early as u8, copy as u8, native as u8, texture as u8,
+            let _ = writeln!(s, "  request: mode={} earlySubmit={} presentCopy={} native={}; frames={} wall={:.4}s fps={:.1} errors={}",
+                mode, early as u8, copy as u8, native as u8,
                 row.frames, row.wall_seconds, row.fps(), row.errors);
             let _ = writeln!(s, "  native-active frames={}/{}; textured pipeline ready={}/{} (shader comparison is invalid unless ready in native_texture case)",
                 row.native_active_frames, row.frames, row.textured_pipeline_ready_frames, row.frames);
@@ -270,7 +261,7 @@ impl ShitterSweep {
         let _ = writeln!(s, "\nINTERPRETATION NOTES:");
         let _ = writeln!(s, "- Copy and early-submit cases are requests. Actual early/copy frame counts reveal whether surface/CRT/UI eligibility allowed them.");
         let _ = writeln!(s, "- r_competitiveAB 15 bypasses rendering; clear/present has no depth attachment. It is not a full-game performance prediction.");
-        let _ = writeln!(s, "- Native texture vs native flat use IDENTICAL competitiveAB and original BSP/PVS; compare only after the sampled pipeline is ready, using the ready-frame counter.");
+        let _ = writeln!(s, "- Native grid measurements require the textured pipeline ready in all sampled frames.");
         let _ = writeln!(s, "- r_competitiveAB 10 omits world prep/draw but retains other eligible rendering work.");
         let _ = writeln!(s, "- A full-screen transfer occurs only when the respective path is active, not merely because two render passes exist.");
         let _ = writeln!(s, "- CPU wall-time FPS includes renderer loop, app activity and scheduling; CPU stage timings do not include all frame scheduling.");

@@ -8,11 +8,7 @@ struct Camera {
     render_flags: vec4<u32>,
     camera_forward: vec4<f32>,
 };
-struct EntityLightingSettings {
-    values: vec4<u32>,
-    legacy_fog_color_depth: vec4<f32>,
-    legacy_fog_params: vec4<f32>,
-};
+// @djk-include effects/sprites.wgsl#EntityLightingSettings
 override ENABLE_LEGACY_FOG: bool = false;
 override FORCE_FOG_BLACK: bool = false;
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -151,6 +147,4 @@ fn fs_unlit_fog_black(input: VertexOut) -> @location(0) vec4<f32> {
 }
 
 @fragment
-fn fs_wireframe() -> @location(0) vec4<f32> {
-    return vec4<f32>(0.0, 1.0, 0.0, 1.0);
-}
+// @djk-include diagnostics/wireframe.wgsl#fs_wireframe

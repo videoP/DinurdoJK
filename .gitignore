@@ -30,6 +30,13 @@
 
 # Keep the Anny v1 authoring tool reproducible; generated data stays local.
 /tools/*
+!/tools/
+!/tools/spirv-link-lab/
+/tools/spirv-link-lab/__pycache__/
+/tools/spirv-link-lab/native/build/
+!/tools/slang-fragment-probe/
+/tools/slang-fragment-probe/*
+!/tools/slang-fragment-probe/port_fragment.py
 # Emote bundles and libraries are build artefacts (large); they are produced
 # with djk-fnemote and installed into a game `base`, never committed.
 /base/emotes/*.djk_fnemote

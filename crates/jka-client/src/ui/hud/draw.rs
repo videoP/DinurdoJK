@@ -55,6 +55,10 @@ pub(in crate::ui) fn build_hud(out: &mut Vec<UiVertex>, ui: &UiSnapshot, w: u32,
     if hud.spectating && ui.mode != crate::ui::OverlayMode::HudEdit {
         return;
     }
+    // CG_DrawStats: CG_DrawVehicleHud first; hideRider vehicles replace the HUD.
+    if !super::vehicle::build(out, ui, w, h) {
+        return;
+    }
 
     if ui.video.hud_style == 1 {
         if ui.jk2_mode {

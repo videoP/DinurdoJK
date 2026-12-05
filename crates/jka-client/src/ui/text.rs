@@ -236,6 +236,57 @@ pub(in crate::ui) fn color_escape(bytes: &[u8], index: usize, alpha: f32) -> Opt
     color_code(*bytes.get(index + 1)? as char, alpha).map(|code| (2, code))
 }
 
+/// [`color_escape`] for text drawn in `base`.
+#[inline]
+fn color_escape_on(bytes: &[u8], index: usize, base: [f32; 4]) -> Option<(usize, [f32; 4])> {
+    color_escape(bytes, index, base[3]).map(|(length, code)| (length, on_page(code, base)))
+}
+
+/// On a light page (light theme, dark neutral text) escape colours are darkened
+/// so they stay readable, and ^7 is the page's own text colour. Dark themes and
+/// light-on-dark text keep the authored colours.
+fn on_page(code: [f32; 4], base: [f32; 4]) -> [f32; 4] {
+    let luma = |c: [f32; 4]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    let spread = base[0].max(base[1]).max(base[2]) - base[0].min(base[1]).min(base[2]);
+    if !crate::palette::is_light() || luma(base) > 0.5 || spread > 0.35 {
+        return code;
+    }
+    if code[..3] == [1.0; 3] {
+        return [base[0], base[1], base[2], code[3]];
+    }
+    let scale = (0.35 / luma(code).max(f32::EPSILON)).min(1.0);
+    [code[0] * scale, code[1] * scale, code[2] * scale, code[3]]
+}
+
+/// Where a glyph's backing copies go, in units of the caller's shadow distance.
+const DROP_TAPS: [[f32; 2]; 1] = [[1.0, 1.0]];
+const D: f32 = std::f32::consts::FRAC_1_SQRT_2;
+const HALO_TAPS: [[f32; 2]; 8] = [[-1.0, 0.0], [1.0, 0.0], [0.0, -1.0], [0.0, 1.0], [-D, -D], [D, -D], [-D, D], [D, D]];
+/// Glyph luminance below which a black drop shadow stops separating the glyph
+/// from a dark page, and the halo starts fading in.
+const HALO_LUMA: f32 = 0.20;
+
+/// How a glyph is separated from whatever is drawn behind it, chosen from the
+/// glyph's own colour so every `^` code, theme token and server colour gets
+/// the same treatment. Light and mid tones keep the drop shadow. Dark tones
+/// (`^0`, deep blue, near-black RGB names) cannot be lifted by black on the
+/// dark UI, so they get a soft halo: the glyph's own hue lifted towards
+/// white, fading in as the glyph darkens. Light themes keep the shadow
+/// because their dark text already contrasts with the page.
+///
+/// Returns tap offsets (multiplied by the caller's shadow distance) and the
+/// tint. `shadow_alpha` is the caller's existing drop-shadow strength.
+pub(in crate::ui) fn glyph_backing(glyph: [f32; 4], alpha: f32, shadow_alpha: f32) -> (&'static [[f32; 2]], [f32; 4]) {
+    let luma = 0.2126 * glyph[0] + 0.7152 * glyph[1] + 0.0722 * glyph[2];
+    if luma >= HALO_LUMA || crate::palette::is_light() {
+        return (&DROP_TAPS, [0.0, 0.0, 0.0, alpha * shadow_alpha]);
+    }
+    let strength = ((HALO_LUMA - luma) / (HALO_LUMA * 0.6)).clamp(0.0, 1.0);
+    let lift = |c: f32| c + (1.0 - c) * 0.72;
+    // Eight overlapping taps: ~0.2 each builds a soft ring, not a hard stroke.
+    (&HALO_TAPS, [lift(glyph[0]), lift(glyph[1]), lift(glyph[2]), alpha * 0.20 * strength.max(0.35)])
+}
+
 /// Same parser over a `char` array (the legacy centerprint word-wrapper).
 pub(in crate::ui) fn color_escape_chars(chars: &[char], index: usize, alpha: f32) -> Option<(usize, [f32; 4])> {
     if chars.get(index) != Some(&'^') { return None; }
@@ -443,7 +494,7 @@ pub(in crate::ui) fn text(
             cursor_x = x; cursor_y += 9.0 * scale;
             continue;
         }
-        if let Some((skip, code)) = color_escape(value.as_bytes(), index, color[3]) {
+        if let Some((skip, code)) = color_escape_on(value.as_bytes(), index, color) {
             active_color = code;
             while chars.peek().is_some_and(|(at, _)| *at < index + skip) { chars.next(); }
             continue;
@@ -512,25 +563,6 @@ pub(in crate::ui) fn wrap_proportional_text(
     out
 }
 
-/// Legacy 640x480 anisotropic text. Keep this entry point for call sites which
-/// still explicitly expect that projection (e.g. an offscreen virtual canvas).
-#[allow(clippy::too_many_arguments)]
-pub(in crate::ui) fn proportional_text(
-    out: &mut Vec<UiVertex>,
-    value: &str,
-    font: &ProportionalFont,
-    x: f32,
-    baseline_y: f32,
-    scale: f32,
-    color: [f32; 4],
-    shadow: bool,
-    width: u32,
-    height: u32,
-) {
-    proportional_text_with_x_scale(out, value, font, x, baseline_y, scale, color, shadow, width, height,
-        width.max(1) as f32 / 640.0, false);
-}
-
 /// HUD text: pixels per virtual unit are the SAME on X and Y. Positions remain
 /// physical screen pixels, so projected labels and right-edge anchors do not move.
 #[allow(clippy::too_many_arguments)]
@@ -540,40 +572,18 @@ pub(in crate::ui) fn proportional_text_uniform(
     width: u32, height: u32,
 ) {
     proportional_text_with_x_scale(out, value, font, x, baseline_y, scale, color, shadow, width, height,
-        height.max(1) as f32 / 480.0, false);
-}
-
-/// CENTERPRINT is drawn with TaystJK's `ITEM_TEXTSTYLE_SHADOWEDMORE`, which
-/// becomes `STYLE_DROPSHADOW` in `CG_Text_Paint` / `RE_Font_DrawString`.
-/// Keep this separate from the regular HUD/chat font shadow.
-#[allow(clippy::too_many_arguments)]
-pub(in crate::ui) fn proportional_centerprint_text(
-    out: &mut Vec<UiVertex>,
-    value: &str,
-    font: &ProportionalFont,
-    x: f32,
-    baseline_y: f32,
-    scale: f32,
-    color: [f32; 4],
-    width: u32,
-    height: u32,
-) {
-    proportional_text_with_x_scale(
-        out, value, font, x, baseline_y, scale, color, true, width, height,
-        height.max(1) as f32 / 480.0, true,
-    );
+        height.max(1) as f32 / 480.0);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn proportional_text_with_x_scale(
     out: &mut Vec<UiVertex>, value: &str, font: &ProportionalFont,
     x: f32, baseline_y: f32, scale: f32, color: [f32; 4], shadow: bool,
-    width: u32, height: u32, glyph_x_scale: f32, tayst_centerprint_shadow: bool,
+    width: u32, height: u32, glyph_x_scale: f32,
 ) {
     let x_scale = glyph_x_scale;
     let y_scale = height.max(1) as f32 / 480.0;
     let line_step = 20.0 * scale * y_scale;
-    let centerprint_shadow_offset = (f32::from(font.point_size) * scale * 0.075).round();
 
     let draw_pass = |out: &mut Vec<UiVertex>, shadow_pass: bool| {
         let mut cursor_x = x;
@@ -582,30 +592,30 @@ fn proportional_text_with_x_scale(
         let mut chars = value.char_indices().peekable();
         while let Some((index, ch)) = chars.next() {
             if ch == '\n' { cursor_x = x; cursor_y += line_step; continue; }
-            if let Some((skip, code)) = color_escape(value.as_bytes(), index, color[3]) {
+            if let Some((skip, code)) = color_escape_on(value.as_bytes(), index, color) {
                 active_color = code;
                 while chars.peek().is_some_and(|(at, _)| *at < index + skip) { chars.next(); }
                 continue;
             }
             let (glyph, factor, texture_source) = proportional_glyph(font, ch);
             if glyph.width > 0 && glyph.height > 0 && ch != ' ' {
-                let (shadow_offset_x, shadow_offset_y) = if !shadow_pass {
-                    (0.0, 0.0)
-                } else if tayst_centerprint_shadow {
-                    (centerprint_shadow_offset * x_scale, centerprint_shadow_offset * y_scale)
-                } else { (1.0, 1.0) };
-                let draw_color = if !shadow_pass { active_color }
-                    else if tayst_centerprint_shadow { [0.15, 0.15, 0.15, color[3]] }
-                    else { [0.0, 0.0, 0.0, color[3] * 0.72] };
-                textured_rect_with_source(
-                    out,
-                    cursor_x + f32::from(glyph.horiz_offset) * scale * factor * x_scale + shadow_offset_x,
-                    cursor_y - glyph.baseline as f32 * scale * factor * y_scale + shadow_offset_y,
-                    f32::from(glyph.width) * scale * factor * x_scale,
-                    f32::from(glyph.height) * scale * factor * y_scale,
-                    [glyph.s, glyph.t], [glyph.s2, glyph.t2], draw_color,
-                    texture_source, width, height,
-                );
+                let (taps, distance, draw_color): (&[[f32; 2]], [f32; 2], [f32; 4]) = if !shadow_pass {
+                    (&[[0.0, 0.0]], [0.0, 0.0], active_color)
+                } else {
+                    let (taps, tint) = glyph_backing(active_color, color[3], 0.72);
+                    (taps, [1.0, 1.0], tint)
+                };
+                for tap in taps {
+                    textured_rect_with_source(
+                        out,
+                        cursor_x + f32::from(glyph.horiz_offset) * scale * factor * x_scale + tap[0] * distance[0],
+                        cursor_y - glyph.baseline as f32 * scale * factor * y_scale + tap[1] * distance[1],
+                        f32::from(glyph.width) * scale * factor * x_scale,
+                        f32::from(glyph.height) * scale * factor * y_scale,
+                        [glyph.s, glyph.t], [glyph.s2, glyph.t2], draw_color,
+                        texture_source, width, height,
+                    );
+                }
             }
             cursor_x += f32::from(glyph.horiz_advance.max(0)) * scale * factor * x_scale;
         }
@@ -733,25 +743,29 @@ pub(in crate::ui) fn fixed_charset_text(
 ) {
     for shadow_pass in [true, false] {
         if shadow_pass && !shadow { continue; }
-        let mut cursor_x = x + if shadow_pass { 2.0 } else { 0.0 };
-        let mut cursor_y = y + if shadow_pass { 2.0 } else { 0.0 };
+        let mut cursor_x = x;
+        let mut cursor_y = y;
         let mut active_color = color;
         let mut chars = value.char_indices().peekable();
         while let Some((index, ch)) = chars.next() {
             if ch == '\n' {
-                cursor_x = x + if shadow_pass { 2.0 } else { 0.0 };
+                cursor_x = x;
                 cursor_y += glyph_h;
                 continue;
             }
-            if let Some((skip, code)) = color_escape(value.as_bytes(), index, color[3]) {
-                if !shadow_pass { active_color = code; }
+            if let Some((skip, code)) = color_escape_on(value.as_bytes(), index, color) {
+                active_color = code;
                 while chars.peek().is_some_and(|(at, _)| *at < index + skip) { chars.next(); }
                 continue;
             }
             if ch != ' ' {
-                charset_glyph(out, ch, cursor_x, cursor_y, glyph_w, glyph_h,
-                    if shadow_pass { [0.0, 0.0, 0.0, color[3]] } else { active_color },
-                    width, height);
+                // The stock 2-pixel full-strength shadow, or a halo for dark glyphs.
+                let (taps, tint) = if shadow_pass { glyph_backing(active_color, color[3], 1.0) } else { (&[[0.0f32, 0.0]][..], active_color) };
+                let distance = if taps.len() > 1 { 1.5 } else { 2.0 };
+                for tap in taps {
+                    charset_glyph(out, ch, cursor_x + tap[0] * distance, cursor_y + tap[1] * distance,
+                        glyph_w, glyph_h, tint, width, height);
+                }
             }
             cursor_x += advance;
         }
@@ -783,7 +797,7 @@ pub(in crate::ui) fn console_text_sized(
     let mut chars = value.char_indices().peekable();
     while let Some((index, ch)) = chars.next() {
         if ch == '\n' { cursor_x = x; cursor_y += char_height; continue; }
-        if let Some((skip, code)) = color_escape(value.as_bytes(), index, color[3]) {
+        if let Some((skip, code)) = color_escape_on(value.as_bytes(), index, color) {
             active_color = code;
             while chars.peek().is_some_and(|(at, _)| *at < index + skip) { chars.next(); }
             continue;
@@ -1076,6 +1090,14 @@ impl<'a> UiText<'a> {
     }
 
     /// Render redesigned UI geometry with the original JKA small font.
+    /// The UI font without a snapshot, for overlays the renderer builds
+    /// itself (it binds the same UI atlas). `None` falls back to the charset.
+    pub(in crate::ui) fn from_clean(clean: Option<&'a ProportionalFont>, w: u32, h: u32) -> Self {
+        Self { jura: false, clean, legacy: None, wide: None, named_emojis: None, w, h }
+    }
+
+    /// Font-file-free metrics for tests; menus use [`UiText::new`].
+    #[cfg(test)]
     pub(in crate::ui) fn legacy_only(legacy: Option<&'a ProportionalFont>, w: u32, h: u32) -> Self {
         Self { jura: false, clean: None, legacy, wide: None, named_emojis: None, w, h }
     }
@@ -1145,22 +1167,23 @@ impl<'a> UiText<'a> {
             let mut active = color;
             let mut chars = value.char_indices().peekable();
             while let Some((index, ch)) = chars.next() {
-                if let Some((skip, code)) = color_escape(value.as_bytes(), index, color[3]) {
+                if let Some((skip, code)) = color_escape_on(value.as_bytes(), index, color) {
                     active = code;
                     while chars.peek().is_some_and(|(at, _)| *at < index + skip) { chars.next(); }
                     continue;
                 }
                 let Some((glyph, height, _)) = jura_glyph(ch).or_else(|| jura_glyph('?')) else { continue };
                 let scale = px / f32::from(height.max(1));
-                let offset = if shadow { 1.0 } else { 0.0 };
                 if glyph.width > 0 && glyph.height > 0 && ch != ' ' {
-                    textured_rect_with_source(out,
-                        cursor + f32::from(glyph.horiz_offset) * scale + offset,
-                        baseline - glyph.baseline as f32 * scale + offset,
-                        f32::from(glyph.width) * scale, f32::from(glyph.height) * scale,
-                        [glyph.s, glyph.t], [glyph.s2, glyph.t2],
-                        if shadow { [0.0, 0.0, 0.0, color[3] * 0.55] } else { active },
-                        if shadow { JURA_GLYPH_SOURCE } else { unicode_glyph_source(ch, false) }, self.w, self.h);
+                    let (taps, tint) = if shadow { glyph_backing(active, color[3], 0.55) } else { (&[[0.0f32, 0.0]][..], active) };
+                    for tap in taps {
+                        textured_rect_with_source(out,
+                            cursor + f32::from(glyph.horiz_offset) * scale + tap[0],
+                            baseline - glyph.baseline as f32 * scale + tap[1],
+                            f32::from(glyph.width) * scale, f32::from(glyph.height) * scale,
+                            [glyph.s, glyph.t], [glyph.s2, glyph.t2], tint,
+                            if shadow { JURA_GLYPH_SOURCE } else { unicode_glyph_source(ch, false) }, self.w, self.h);
+                    }
                 }
                 cursor += f32::from(glyph.horiz_advance.max(0)) * scale;
             }
@@ -1202,7 +1225,7 @@ impl<'a> UiText<'a> {
             let mut active = start;
             let mut chars = value.char_indices().peekable();
             while let Some((index, ch)) = chars.next() {
-                if let Some((skip, code)) = color_escape(value.as_bytes(), index, color[3]) {
+                if let Some((skip, code)) = color_escape_on(value.as_bytes(), index, color) {
                     active = code;
                     while chars.peek().is_some_and(|(at, _)| *at < index + skip) {
                         chars.next();
@@ -1217,21 +1240,22 @@ impl<'a> UiText<'a> {
                     (font.glyph_for(ch), scale, CLEAN_FONT_SOURCE)
                 };
                 if glyph.width > 0 && glyph.height > 0 && ch != ' ' {
-                    let offset = if pass { shadow } else { 0.0 };
-                    let tint = if pass { [0.0, 0.0, 0.0, color[3] * 0.55] } else { active };
-                    textured_rect_with_source(
-                        out,
-                        cursor + f32::from(glyph.horiz_offset) * glyph_scale + offset,
-                        baseline - glyph.baseline as f32 * glyph_scale + offset,
-                        f32::from(glyph.width) * glyph_scale,
-                        f32::from(glyph.height) * glyph_scale,
-                        [glyph.s, glyph.t],
-                        [glyph.s2, glyph.t2],
-                        tint,
-                        if pass && source == 13.0 { JURA_GLYPH_SOURCE } else { source },
-                        w,
-                        h,
-                    );
+                    let (taps, tint) = if pass { glyph_backing(active, color[3], 0.55) } else { (&[[0.0f32, 0.0]][..], active) };
+                    for tap in taps {
+                        textured_rect_with_source(
+                            out,
+                            cursor + f32::from(glyph.horiz_offset) * glyph_scale + tap[0] * shadow,
+                            baseline - glyph.baseline as f32 * glyph_scale + tap[1] * shadow,
+                            f32::from(glyph.width) * glyph_scale,
+                            f32::from(glyph.height) * glyph_scale,
+                            [glyph.s, glyph.t],
+                            [glyph.s2, glyph.t2],
+                            tint,
+                            if pass && source == 13.0 { JURA_GLYPH_SOURCE } else { source },
+                            w,
+                            h,
+                        );
+                    }
                 }
                 cursor += f32::from(glyph.horiz_advance.max(0)) * glyph_scale;
             }
@@ -1320,7 +1344,8 @@ impl<'a> UiText<'a> {
                     super::chat_emoji::ChatPart::Text(text) => {
                         self.draw_plain(out, text, cursor, baseline, px, active);
                         cursor += self.width_plain(text, px);
-                        active = colour_after(text, active, color[3]);
+                        let after = colour_after(text, active, color[3]);
+                        if after != active { active = on_page(after, color); }
                     }
                     super::chat_emoji::ChatPart::Image(cell) => {
                         // Authored RGB never inherits JKA ^color codes; fading
@@ -1355,7 +1380,8 @@ impl<'a> UiText<'a> {
                 } else {
                     proportional_text_uniform(out, run, font, cursor, baseline, scale, active, true, w, h);
                     cursor += proportional_text_width(run, font, scale) * h.max(1) as f32 / 480.0;
-                    active = colour_after(run, active, color[3]);
+                    let after = colour_after(run, active, color[3]);
+                    if after != active { active = on_page(after, color); }
                 }
             }
         } else if let Some(font) = self.legacy {
@@ -1630,32 +1656,4 @@ mod centerprint_parity_tests {
         assert_eq!(color_code('7', 0.4), Some([1.0, 1.0, 1.0, 0.4]));
     }
 
-    #[test]
-    fn centerprint_shadow_uses_font_point_size_and_fade_alpha() {
-        let mut font = ProportionalFont {
-            glyphs: [ProportionalGlyph::default(); 256],
-            point_size: 24,
-            height: 24,
-            cyrillic: Vec::new(),
-        };
-        font.glyphs[b'A' as usize] = ProportionalGlyph {
-            width: 8,
-            height: 12,
-            horiz_advance: 9,
-            baseline: 12,
-            ..Default::default()
-        };
-        let mut out = Vec::new();
-        proportional_centerprint_text(
-            &mut out, "^8A^9A", &font, 100.0, 150.0, 1.0,
-            [1.0, 1.0, 1.0, 0.4], 640, 480,
-        );
-        assert_eq!(out.len(), 24); // two glyphs, two passes, six vertices each
-        assert_eq!(out[0].color, UiVertex::pack_color([0.15, 0.15, 0.15, 0.4]));
-        assert_eq!(out[12].color, UiVertex::pack_color([1.0, 0.5, 0.0, 0.4]));
-        assert_eq!(out[18].color, UiVertex::pack_color([0.5, 0.5, 0.5, 0.4]));
-        // Round(24 * 1.0 * .075) = 2 virtual pixels.
-        assert!((out[0].position[0] - out[12].position[0] - (2.0 / 640.0 * 2.0)).abs() < 0.0001);
-        assert!((out[12].position[1] - out[0].position[1] - (2.0 / 480.0 * 2.0)).abs() < 0.0001);
-    }
 }

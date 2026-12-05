@@ -131,6 +131,22 @@ impl Drop for DemoVideoExport {
     }
 }
 
+/// `demo_export`: a range export armed before the demo is ready (for example
+/// from the command line), started once the demo, its map and any Steam Audio
+/// scene are loaded, optionally quitting when the file is written.
+pub(in crate::app) struct DemoAutoExport {
+    in_ms: i32,
+    out_ms: Option<i32>,
+    output: Option<PathBuf>,
+    quit: bool,
+    ready_since: Option<Instant>,
+    started: bool,
+}
+
+/// Wall time between readiness and the export start, so asynchronous
+/// pipelines and acoustic workers have caught up with the loaded map.
+const AUTO_EXPORT_SETTLE: Duration = Duration::from_secs(3);
+
 pub(in crate::app) fn dependency_ffmpeg_path() -> Option<PathBuf> {
     #[cfg(test)]
     if let Some(path) = std::env::var_os("DJK_STUDIO_TEST_FFMPEG").map(PathBuf::from) {
@@ -221,6 +237,60 @@ impl App {
     }
 
     pub(in crate::app) fn start_demo_video_export(&mut self) {
+        self.start_demo_video_export_to(None);
+    }
+
+    pub(in crate::app) fn arm_demo_auto_export(&mut self, in_ms: i32, out_ms: Option<i32>, output: Option<PathBuf>, quit: bool) {
+        self.demo_auto_export = Some(DemoAutoExport { in_ms, out_ms, output, quit, ready_since: None, started: false });
+    }
+
+    pub(in crate::app) fn poll_demo_auto_export(&mut self, now: Instant) {
+        let Some(auto) = self.demo_auto_export.as_mut() else { return };
+        if auto.started {
+            if self.demo_video_export.is_some() {
+                return;
+            }
+            let quit = auto.quit;
+            self.demo_auto_export = None;
+            println!("DEMO AUTO EXPORT: {}", self.console_status);
+            if quit {
+                self.request_quit();
+            }
+            return;
+        }
+        let ready = self.steam_audio_bake_progress.is_none()
+            && self.game_session.as_ref().is_some_and(|s| {
+                !s.live && s.phase == SessionPhase::Playing
+                    && s.demo_index.as_ref().is_some_and(|i| i.first_active_server_time.is_some())
+            });
+        let Some(auto) = self.demo_auto_export.as_mut() else { return };
+        if !ready {
+            auto.ready_since = None;
+            return;
+        }
+        let Some(since) = auto.ready_since else {
+            auto.ready_since = Some(now);
+            if let Some(session) = self.game_session.as_mut() {
+                let _ = session.set_playback_rate(now, 0.0);
+            }
+            return;
+        };
+        if now.duration_since(since) < AUTO_EXPORT_SETTLE {
+            return;
+        }
+        auto.started = true;
+        let (in_ms, out_ms, output) = (auto.in_ms, auto.out_ms, auto.output.clone());
+        let duration = self.game_session.as_ref().and_then(|s| s.demo_duration_ms()).unwrap_or(0);
+        self.demo_export_in_ms = Some(in_ms);
+        self.demo_export_out_ms = Some(out_ms.map_or(duration, |out| out.min(duration)));
+        // A refused start leaves demo_video_export empty; the next poll
+        // reports the status it left and quits if asked.
+        self.start_demo_video_export_to(output);
+    }
+
+    /// `output` replaces the default `videos/<demo>_<stamp>` name; the preset
+    /// still chooses the extension. Temp files are written next to it.
+    fn start_demo_video_export_to(&mut self, output: Option<PathBuf>) {
         if self.demo_video_export.is_some() {
             return;
         }
@@ -255,14 +325,23 @@ impl App {
             return;
         }
 
-        let dir = self.game_write_path("videos");
+        let stamp = crate::screenshot::unix_time_ms();
+        let extension = preset.extension();
+        let (dir, source) = match output.as_deref() {
+            Some(path) => (
+                path.parent().filter(|p| !p.as_os_str().is_empty()).map_or_else(|| PathBuf::from("."), Path::to_path_buf),
+                path.file_stem().map(|s| safe_stem(&s.to_string_lossy())).unwrap_or(source),
+            ),
+            None => (self.game_write_path("videos"), source),
+        };
         if let Err(error) = std::fs::create_dir_all(&dir) {
             self.console_status = format!("DEMO EXPORT: could not create {}: {error}", dir.display());
             return;
         }
-        let stamp = crate::screenshot::unix_time_ms();
-        let extension = preset.extension();
-        let output = dir.join(format!("{source}_{stamp}.{extension}"));
+        let output = match output {
+            Some(_) => dir.join(format!("{source}.{extension}")),
+            None => dir.join(format!("{source}_{stamp}.{extension}")),
+        };
         let temp_video = dir.join(format!(".{source}_{stamp}.video.{extension}"));
         let temp_audio = dir.join(format!(".{source}_{stamp}.audio.f32le"));
         let depth_dir = self
@@ -350,6 +429,8 @@ impl App {
             awaiting_frame: false,
             capture_queued: false,
         });
+        // The offline mixer copied the live mix, which focus may have muted.
+        self.apply_audio_mix();
         self.demo_scrub_fraction = None;
         self.demo_scrub_dragging = false;
         self.demo_speed_dragging = false;
@@ -391,6 +472,7 @@ impl App {
         if let Some(depth_dir) = depth_dir {
             let _ = std::fs::remove_dir_all(depth_dir);
         }
+        self.apply_audio_mix(); // back to the live mix, muted again if unfocused
         true
     }
 
@@ -705,6 +787,7 @@ impl App {
                 sound.end_offline_capture(client_game);
             }
         }
+        self.apply_audio_mix(); // back to the live mix, muted again if unfocused
         let had_audio = export.audio.is_some();
         let mut mux_error = None;
         let mux_ok = if video_ok && had_audio {

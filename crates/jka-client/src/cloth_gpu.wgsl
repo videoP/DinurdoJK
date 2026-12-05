@@ -84,11 +84,7 @@ struct RenderVertex {
     params: vec4<u32>,
 };
 
-struct BoneMatrix {
-    row0: vec4<f32>,
-    row1: vec4<f32>,
-    row2: vec4<f32>,
-};
+// @djk-include geometry/skinning.wgsl#BoneMatrix
 
 const METRES_PER_JKA_UNIT: f32 = 0.0254;
 const NO_PARTICLE: u32 = 0xffffffffu;
@@ -135,15 +131,7 @@ const TICK_THREADS: u32 = 256u;
 // cloth_skin.glsl
 // ---------------------------------------------------------------------------
 
-fn transform_point(bone: BoneMatrix, point: vec3<f32>) -> vec3<f32> {
-    let p = vec4<f32>(point, 1.0);
-    return vec3<f32>(dot(bone.row0, p), dot(bone.row1, p), dot(bone.row2, p));
-}
-
-fn transform_vector(bone: BoneMatrix, vector: vec3<f32>) -> vec3<f32> {
-    let v = vec4<f32>(vector, 0.0);
-    return vec3<f32>(dot(bone.row0, v), dot(bone.row1, v), dot(bone.row2, v));
-}
+// @djk-include geometry/skinning.wgsl#transform_point
 
 fn fetch_bone(index: u32) -> BoneMatrix {
     // Reference guard: out-of-range bone = no contribution. Ghoul2 always
@@ -579,9 +567,7 @@ fn model_vector_to_world(v: vec3<f32>) -> vec3<f32> {
     return draw.axis0.xyz * v.x + draw.axis1.xyz * v.y + draw.axis2.xyz * v.z;
 }
 
-fn jka_to_render(world: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(world.x, world.z, -world.y);
-}
+// @djk-include geometry/skinning.wgsl#jka_to_render
 
 fn srgb_decode(v: f32) -> f32 {
     if (v <= 0.04045) {
@@ -607,9 +593,7 @@ fn specular_alpha(world: vec3<f32>, world_normal: vec3<f32>) -> f32 {
     return min(l2 * l2, 1.0);
 }
 
-fn write_f32(word: u32, value: f32) {
-    output_words[word] = bitcast<u32>(value);
-}
+// @djk-include geometry/skinning.wgsl#write_f32
 
 @compute @workgroup_size(64, 1, 1)
 fn cs_output(@builtin(global_invocation_id) gid: vec3<u32>) {

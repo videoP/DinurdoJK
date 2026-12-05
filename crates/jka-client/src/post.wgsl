@@ -46,47 +46,17 @@ const FROXEL_Z: u32 = 48u;
 const FROXEL_NEAR: f32 = 4.0;
 const FROXEL_FAR: f32 = 16384.0;
 
-struct VertexOut {
-    @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-};
+// @djk-include post/fullscreen.wgsl#VertexOut
 
 @vertex
-fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
-    var positions = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -3.0),
-        vec2<f32>(-1.0, 1.0),
-        vec2<f32>(3.0, 1.0)
-    );
-    let p = positions[vertex_index];
-    var out: VertexOut;
-    out.position = vec4<f32>(p, 0.0, 1.0);
-    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
-    return out;
-}
+// @djk-include post/fullscreen.wgsl#vs_main
 
 // Legacy OpenGL enables GL_DITHER by default before converting fragment colors
 // to a fixed-point framebuffer. WGPU exposes no equivalent raster state, so do
 // a tiny deterministic ordered dither immediately before the 8-bit sRGB
 // presentation target. The amplitude approximates one sRGB code step in linear
 // space from scene luminance; using one scalar offset preserves neutral fog hues.
-fn output_dither_srgb8(color: vec3<f32>, pixel_position: vec2<f32>) -> vec3<f32> {
-    let bayer4 = array<f32, 16>(
-         0.0,  8.0,  2.0, 10.0,
-        12.0,  4.0, 14.0,  6.0,
-         3.0, 11.0,  1.0,  9.0,
-        15.0,  7.0, 13.0,  5.0
-    );
-    let x = u32(pixel_position.x) & 3u;
-    let y = u32(pixel_position.y) & 3u;
-    let ordered = (bayer4[y * 4u + x] + 0.5) / 16.0 - 0.5;
-    let clamped = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
-    let luma = clamp(dot(clamped, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-    let dark_lsb = 1.0 / (255.0 * 12.92);
-    let bright_lsb = 2.275 / 255.0;
-    let linear_lsb = mix(dark_lsb, bright_lsb, sqrt(luma));
-    return clamp(color + vec3<f32>(ordered * linear_lsb), vec3<f32>(0.0), vec3<f32>(1.0));
-}
+// @djk-include post/color.wgsl#output_dither_srgb8
 
 // Both post paths consume the same JK2MV-style encoded gamma/overbright LUT.
 // JK2 HDR Math Only also uses this transfer; JKA/native HDR remain linear.
@@ -111,9 +81,7 @@ fn post_overbright_gain(color: vec3<f32>) -> vec3<f32> {
                   settings.snow_haze.w > 0.5 && settings.snow_haze.z < 0.5);
 }
 
-fn luminance(c: vec3<f32>) -> f32 {
-    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
-}
+// @djk-include post/color.wgsl#luminance
 
 fn aces_fitted(x: vec3<f32>) -> vec3<f32> {
     let a = 2.51;
@@ -128,13 +96,7 @@ fn aces_fitted(x: vec3<f32>) -> vec3<f32> {
     );
 }
 
-fn scene(uv: vec2<f32>) -> vec3<f32> {
-    return textureSample(
-        scene_texture,
-        scene_sampler,
-        clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0))
-    ).rgb;
-}
+// @djk-include post/depth_reconstruction.wgsl#scene
 // BLUE_WATER_DISPLAY_LIBRARY
 
 fn display_mapping(color: vec3<f32>) -> vec3<f32> {
@@ -328,25 +290,9 @@ fn film_grain(color: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
     return max(color + grain_rgb * amount, vec3<f32>(0.0));
 }
 
-fn depth_at_pixel(pixel: vec2<i32>) -> f32 {
-    let dims = textureDimensions(linear_depth_texture);
-    let max_pixel = vec2<i32>(i32(dims.x) - 1, i32(dims.y) - 1);
-    return textureLoad(linear_depth_texture, clamp(pixel, vec2<i32>(0), max_pixel), 0).x;
-}
+// @djk-include post/depth_reconstruction.wgsl#depth_at_pixel
 
-fn depth_at_uv(uv: vec2<f32>) -> f32 {
-    let dims = textureDimensions(linear_depth_texture);
-    let dims_f = vec2<f32>(f32(dims.x), f32(dims.y));
-    let pixel = vec2<i32>(
-        i32(clamp(uv.x, 0.0, 0.999999) * dims_f.x),
-        i32(clamp(uv.y, 0.0, 0.999999) * dims_f.y)
-    );
-    return depth_at_pixel(pixel);
-}
-
-fn valid_depth(depth: f32) -> bool {
-    return depth > 0.0 && depth < 999999.0;
-}
+// @djk-include post/depth_reconstruction.wgsl#valid_depth
 
 fn world_ray(uv: vec2<f32>) -> vec3<f32> {
     // Camera depth is reversed-Z (near -> 1, far -> 0). Unproject on the FAR
@@ -368,9 +314,7 @@ fn cloud_world_ray(uv: vec2<f32>) -> vec3<f32> {
     return normalize(world_far.xyz - settings.camera_pos_time.xyz);
 }
 
-fn world_position(uv: vec2<f32>, depth: f32) -> vec3<f32> {
-    return settings.camera_pos_time.xyz + world_ray(uv) * depth;
-}
+// @djk-include post/depth_reconstruction.wgsl#world_position
 
 fn srgb_to_linear_channel(c: f32) -> f32 {
     let value = select(clamp(c, 0.0, 1.0), max(c, 0.0), settings.color.y > 2.0);
@@ -594,14 +538,7 @@ fn depth_of_field(uv: vec2<f32>, color: vec3<f32>, depth: f32) -> vec3<f32> {
     return mix(color, blurred, smoothstep(0.20, 1.25, radius));
 }
 
-fn project_uv(world: vec3<f32>) -> vec3<f32> {
-    let clip = settings.view_proj * vec4<f32>(world, 1.0);
-    if (clip.w <= 1e-5) {
-        return vec3<f32>(-10.0, -10.0, -1.0);
-    }
-    let ndc = clip.xyz / clip.w;
-    return vec3<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5, ndc.z);
-}
+// @djk-include post/depth_reconstruction.wgsl#project_uv
 
 fn surface_normal(pixel: vec2<i32>) -> vec3<f32> {
     let dims = textureDimensions(linear_depth_texture);

@@ -1,52 +1,9 @@
 // TaystJK RB_CalcStretchTexCoords: reciprocal waveform scaled about (0.5, 0.5).
 // Only evaluated for kind 6 (tcMod stretch).
-fn tc_stretch_wave(kind: u32, phase: f32) -> f32 {
-    let x = fract(phase);
-    if (kind == 0u) { return sin(x * 6.28318530718); }
-    if (kind == 1u) { return select(select(2.0 - 4.0*x, 4.0*x - 4.0, x >= 0.75), 4.0*x, x < 0.25); }
-    if (kind == 2u) { return select(-1.0, 1.0, x < 0.5); }
-    if (kind == 3u) { return x; }
-    if (kind == 4u) { return 1.0 - x; }
-    // Stable noise approximation for GF_NOISE, where the reference uses a LUT.
-    let n0 = floor(phase);
-    let t = fract(phase);
-    let a = fract(sin(n0 * 127.1) * 43758.5453) * 2.0 - 1.0;
-    let b = fract(sin((n0 + 1.0) * 127.1) * 43758.5453) * 2.0 - 1.0;
-    return mix(a, b, t*t*(3.0 - 2.0*t));
-}
+// @djk-include materials/stage_animation.wgsl#tc_stretch_wave
 
-struct Camera {
-    view_proj: mat4x4<f32>,
-    camera_pos_time: vec4<f32>,
-    clip_plane: vec4<f32>,
-    render_flags: vec4<u32>,
-    camera_forward: vec4<f32>,
-    unjittered_view_proj: mat4x4<f32>,
-    previous_unjittered_view_proj: mat4x4<f32>,
-    jump_shade: vec4<f32>,
-    foliage_wind: vec4<f32>,
-};
-struct Material {
-    header: vec4<u32>,
-    vector_s: vec4<f32>,
-    vector_t: vec4<f32>,
-    mods: array<vec4<f32>, 8>,
-    color: vec4<f32>,
-    params: vec4<f32>,
-    pbr_params0: vec4<f32>,
-    pbr_params1: vec4<f32>,
-    reflection_probe: vec4<f32>,
-    planar_plane: vec4<f32>,
-    wave_rgb: vec4<f32>,
-    wave_alpha: vec4<f32>,
-    wave_funcs: vec4<u32>,
-    ocean_color: vec4<f32>, // linear authored texture tint, opacity; negative alpha = default
-    ocean_material: vec4<f32>, // xyz reflectance, w roughness; negative = default
-    ocean_waves: vec4<f32>, // xy reserved/amplitude hint, z/w authored blend factors
-    ocean_blend_color: vec4<f32>, // analyzed mean color/brightness; never a texture lookup
-    deform_move_vector: vec4<f32>,
-    deform_move_wave: vec4<f32>,
-};
+// @djk-include geometry/world_model_camera.wgsl#Camera
+// @djk-include materials/world_interface.wgsl#Material
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(1) @binding(0) var base_texture: texture_2d<f32>;
 @group(1) @binding(1) var base_sampler: sampler;
@@ -73,14 +30,7 @@ const CLASSIC_FULLBRIGHT: u32 = 1u;
 const CLASSIC_VERTEX_LIGHT: u32 = 2u;
 const CLASSIC_LIGHTMAP_ONLY: u32 = 4u;
 
-struct VertexIn {
-    @location(0) position: vec3<f32>,
-    @location(1) uv: vec2<f32>,
-    @location(2) lightmap_uv: vec2<f32>,
-    @location(5) normal: vec3<f32>,
-    @location(3) color: vec4<f32>,
-    @location(4) static_ao: f32,
-};
+// @djk-include geometry/world_vertex.wgsl#VertexIn
 struct VertexOut {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) @interpolate(perspective, centroid) uv: vec2<f32>,
@@ -114,62 +64,12 @@ struct AdditiveVertexOut {
 
 // Waveform generators (rgbGen wave / alphaGen wave). Same functions as id Tech 3's
 // tables: value = base + func(phase + time * frequency) * amplitude.
-fn wave_noise(t: f32) -> f32 {
-    let i = floor(t);
-    let u = fract(t);
-    let s = u * u * (3.0 - 2.0 * u);
-    let a = fract(sin(i * 127.1) * 43758.5453) * 2.0 - 1.0;
-    let b = fract(sin((i + 1.0) * 127.1) * 43758.5453) * 2.0 - 1.0;
-    return mix(a, b, s);
-}
-
-fn wave_value(func: u32, p: vec4<f32>, time: f32) -> f32 {
-    let x = fract(p.z + time * p.w);
-    var v = 0.0;
-    if (func == 0u) {
-        v = sin(x * 6.28318530718);
-    } else if (func == 1u) {
-        v = select(select(2.0 - 4.0 * x, 4.0 * x - 4.0, x >= 0.75), 4.0 * x, x < 0.25);
-    } else if (func == 2u) {
-        v = select(-1.0, 1.0, x < 0.5);
-    } else if (func == 3u) {
-        v = x;
-    } else if (func == 4u) {
-        v = 1.0 - x;
-    } else {
-        v = wave_noise((time + p.z) * p.w);
-    }
-    return p.x + v * p.y;
-}
-// jk2mv/OpenJK RB_CalcWaveColor: non-noise waves are scaled by tr.identityLight
-// before the 0..1 clamp (render_flags.y bits 17/18 = overbright output on).
-fn rgb_wave_glow(func: u32, p: vec4<f32>, time: f32) -> f32 {
-    var v = wave_value(func, p, time);
-    if (func < 5u && (camera.render_flags.y & (131072u | 262144u)) != 0u) {
-        v = v * 0.5;
-    }
-    return clamp(v, 0.0, 1.0);
-}
-// Bit 19: JK2 encoded color. The glow byte multiplies the encoded texel, so
-// with sRGB-decoded textures the equivalent linear multiplier is decode(glow).
-fn jk2_encoded_wave() -> bool {
-    return (camera.render_flags.y & 524288u) != 0u;
-}
-fn rgb_wave_color(func: u32, p: vec4<f32>, time: f32) -> f32 {
-    let g = rgb_wave_glow(func, p, time);
-    if (jk2_encoded_wave()) {
-        return select(pow((g + 0.055) / 1.055, 2.4), g / 12.92, g <= 0.04045);
-    }
-    return g;
-}
+// @djk-include materials/stage_animation.wgsl#wave_noise
 
 
 // JaPro: subtract the remap offset, then apply a positive clampTime.
 // vector_t.w is reserved for the limit; zero leaves the clock unbounded.
-fn shader_stage_time() -> f32 {
-    let elapsed = camera.camera_pos_time.w - material.params.w;
-    return select(elapsed, min(elapsed, material.vector_t.w), material.vector_t.w > 0.0);
-}
+// @djk-include materials/stage_animation.wgsl#shader_stage_time
 
 fn apply_wave_gens(color: vec4<f32>) -> vec4<f32> {
     var out = color;
@@ -191,57 +91,7 @@ fn apply_wave_gens(color: vec4<f32>) -> vec4<f32> {
 // OpenJK's RB_CalcTurbulentTexCoords drives from (JKA x + JKA z) for S and
 // JKA y for T, scaled by 1/128 * 0.125, NOT from the surface's own UV -
 // using UV there aliases badly on any surface that tiles many times.
-fn apply_tc_mods(base_uv: vec2<f32>, world_pos: vec3<f32>) -> vec2<f32> {
-    var uv = base_uv;
-    let time = shader_stage_time();
-    for (var i = 0u; i < 4u; i = i + 1u) {
-        if (i >= material.header.y) {
-            break;
-        }
-        let a = material.mods[i * 2u];
-        let b = material.mods[i * 2u + 1u];
-        let kind = u32(a.x + 0.5);
-        if (kind == 1u) {
-            // TaystJK RB_CalcScrollTexCoords wraps the offset before later tcMods.
-            // This matters when rotate follows scroll: a whole-texture offset
-            // cannot be discarded after the rotation.
-            let scroll = a.yz * time;
-            uv = uv + scroll - floor(scroll);
-        }
-        if (kind == 2u) {
-            uv = uv * a.yz;
-        }
-        if (kind == 3u) {
-            // TaystJK RB_CalcRotateTexCoords negates degrees-per-second.
-            let radians = -a.y * time * 0.017453292519943295;
-            let c = cos(radians);
-            let sn = sin(radians);
-            let p = uv - vec2<f32>(0.5);
-            uv = vec2<f32>(p.x * c - p.y * sn, p.x * sn + p.y * c) + vec2<f32>(0.5);
-        }
-        if (kind == 4u) {
-            uv = vec2<f32>(
-                uv.x * a.y + uv.y * a.z + a.w,
-                uv.x * b.x + uv.y * b.y + b.z
-            );
-        }
-        if (kind == 6u) {
-            let value = a.y + a.z * tc_stretch_wave(u32(b.y + 0.5), select(a.w + time*b.x, (time+a.w)*b.x, u32(b.y + 0.5) == 5u));
-            if (abs(value) > 1.0e-6) {
-                uv = (uv - vec2<f32>(0.5)) / value + vec2<f32>(0.5);
-            }
-        }
-        if (kind == 5u) {
-            let now = a.w + time * b.x;
-            let wave = vec2<f32>(
-                sin((now + (world_pos.x + world_pos.y) * 0.0009765625) * 6.28318530718) * a.z,
-                sin((now - world_pos.z * 0.0009765625) * 6.28318530718) * a.z
-            );
-            uv = uv + wave;
-        }
-    }
-    return uv;
-}
+// @djk-include materials/stage_animation.wgsl#apply_tc_mods
 
 fn generated_uv(input: VertexIn) -> vec2<f32> {
     var uv = input.uv;
@@ -275,17 +125,7 @@ fn generated_uv(input: VertexIn) -> vec2<f32> {
 // in the fragment shader would interpolate the packed integer incorrectly.
 // The sky compute updates vertex RGB only on bake changes. At fullbright/off,
 // updated RGB == authored RGB and the recovered gain is exactly neutral.
-fn baked_additive_vertex_gain(color: vec4<f32>, packed_rgb: f32) -> vec4<f32> {
-    let packed = u32(round(packed_rgb));
-    let authored = vec3<f32>(f32((packed >> 16u) & 255u),
-        f32((packed >> 8u) & 255u), f32(packed & 255u)) / 255.0;
-    // Baked sky gain can exceed 1.0 (up to 4x). Amplifying each additive
-    // layer overexposes multi-stage effects such as this waterfall to white.
-    // Additive overlays may lose sky light, but must never become brighter
-    // than their original authored stage color. Preserve authored RGB/alpha.
-    let gain = color.rgb / max(authored, vec3<f32>(1.0 / 255.0));
-    return vec4<f32>(clamp(gain, vec3<f32>(0.0), vec3<f32>(1.0)), color.a);
-}
+// @djk-include lighting/baked.wgsl#baked_additive_vertex_gain
 
 fn fast_world_vertex(input: VertexIn, instance_index: u32) -> VertexOut {
     var output: VertexOut;
@@ -329,56 +169,7 @@ fn fast_world_vertex(input: VertexIn, instance_index: u32) -> VertexOut {
 // Recover the current camera's right/up from the UNJITTERED world-view matrix.
 // This keeps full autosprites correctly oriented with camera pitch, roll and
 // reflection views, without a new camera uniform field.
-fn autosprite_input(original: VertexIn) -> VertexIn {
-    var input = original;
-    if (original.normal.z == -1337.0) {
-        let right = normalize(vec3<f32>(
-            camera.unjittered_view_proj[0].x,
-            camera.unjittered_view_proj[1].x,
-            camera.unjittered_view_proj[2].x));
-        let up = normalize(vec3<f32>(
-            camera.unjittered_view_proj[0].y,
-            camera.unjittered_view_proj[1].y,
-            camera.unjittered_view_proj[2].y));
-        input.position = original.position + right * original.normal.x + up * original.normal.y;
-        input.normal = -normalize(camera.camera_forward.xyz);
-    }
-    return input;
-}
-
-fn billboard_oct_decode(e: vec2<f32>) -> vec3<f32> {
-    var n = vec3<f32>(e, 1.0 - abs(e.x) - abs(e.y));
-    if (n.z < 0.0) {
-        n.x = (1.0 - abs(e.y)) * select(-1.0, 1.0, e.x >= 0.0);
-        n.y = (1.0 - abs(e.x)) * select(-1.0, 1.0, e.y >= 0.0);
-    }
-    return normalize(n);
-}
-
-fn autosprite2_input(original: VertexIn) -> VertexIn {
-    var input = original;
-    var major = original.normal;
-    var half_width = original.lightmap_uv.x;
-    var prepared = original.lightmap_uv.y == -1337.0;
-    // Lightmapped quads preserve their actual UVs: the long axis is oct-packed
-    // into normal.xy and signed half-width into normal.z + 8192.
-    if (!prepared && original.normal.z > 2048.0) {
-        major = billboard_oct_decode(original.normal.xy);
-        half_width = original.normal.z - 8192.0;
-        prepared = true;
-    }
-    if (prepared) {
-        let minor = cross(major, camera.camera_forward.xyz);
-        let length_sq = dot(minor, minor);
-        if (length_sq > 0.000001) {
-            input.position = original.position + minor * (half_width * inverseSqrt(length_sq));
-            input.normal = normalize(cross(major, minor));
-        } else {
-            input.normal = normalize(major);
-        }
-    }
-    return input;
-}
+// @djk-include geometry/world_vertex.wgsl#autosprite_input
 
 @vertex fn vs_autosprite(input: VertexIn, @builtin(instance_index) instance_index: u32) -> VertexOut {
     return fast_world_vertex(autosprite_input(input), instance_index);
@@ -390,12 +181,7 @@ fn autosprite2_input(original: VertexIn) -> VertexIn {
 
 // TaystJK RB_CalcMoveVertexes. This entry is selected only for authored
 // deformVertexes move stages; ordinary BSP vertex shaders do no extra math.
-fn moved_shader_input(original: VertexIn) -> VertexIn {
-    var input = original;
-    let scale = wave_value(material.wave_funcs.z, material.deform_move_wave, shader_stage_time());
-    input.position += material.deform_move_vector.xyz * scale;
-    return input;
-}
+// @djk-include geometry/world_vertex.wgsl#moved_shader_input
 @vertex fn vs_move(input: VertexIn, @builtin(instance_index) instance_index: u32) -> VertexOut {
     return fast_world_vertex(moved_shader_input(input), instance_index);
 }
@@ -432,26 +218,8 @@ override JK2_LEGACY_COLOR: bool = false;
 // multiplies the encoded texture sample before the blend. The scene target
 // remains linear, so this does not emulate encoded-framebuffer destination
 // blending (which would require access to the destination color).
-fn legacy_additive_source(source: vec4<f32>, waveform: f32, has_wave: bool) -> vec4<f32> {
-    if (!has_wave) {
-        return source;
-    }
-    if (waveform <= 0.0) {
-        return vec4<f32>(vec3<f32>(0.0), source.a);
-    }
-    // Textures were sRGB-decoded by sampling and modulated by rgbGen wave.
-    // Recover their linear sample, perform the legacy modulation in encoded
-    // space with the reference 8-bit wave, then decode for WGPU blending.
-    let texel_linear = max(source.rgb / waveform, vec3<f32>(0.0));
-    let vertex_wave_byte = round(clamp(waveform, 0.0, 1.0) * 255.0) / 255.0;
-    return vec4<f32>(legacy_rgb_decode(legacy_rgb_encode(texel_linear) * vertex_wave_byte), source.a);
-}
-fn encoded_world_output(color: vec4<f32>) -> vec4<f32> {
-    if (LEGACY_WORLD_ENCODED_BLEND) {
-        return vec4<f32>(legacy_rgb_encode(color.rgb), color.a);
-    }
-    return color;
-}
+// @djk-include materials/additive.wgsl#legacy_additive_source
+// @djk-include materials/legacy_color.wgsl#encoded_world_output
 fn legacy_rgb_output(color: vec4<f32>) -> vec4<f32> {
     // An encoded-modulation stage already applied its wave in encoded space.
     if ((material.header.z & MATERIAL_FLAG_LEGACY_SRGB) != 0u && !encoded_modulation_stage()) {
@@ -469,75 +237,17 @@ fn legacy_rgb_output(color: vec4<f32>) -> vec4<f32> {
     return encoded_world_output(color);
 }
 
-fn uses_legacy_constant_tint(flags_w: u32) -> bool {
-    return LEGACY_WORLD_ENCODED_BLEND && !JK2_LEGACY_COLOR
-        && (flags_w & MATERIAL_FLAG_LEGACY_CONSTANT_TINT) != 0u;
-}
+// @djk-include materials/legacy_color.wgsl#uses_legacy_constant_tint
 
-fn legacy_constant_sample(texel: vec4<f32>, rgb: vec3<f32>, encoded_tint: bool) -> vec4<f32> {
-    if (encoded_tint) {
-        let tint = floor(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0) / 255.0;
-        return vec4<f32>(legacy_rgb_decode(legacy_rgb_encode(texel.rgb) * tint), texel.a);
-    }
-    return texel;
-}
+// @djk-include materials/legacy_color.wgsl#legacy_constant_sample
 
 // header.w ENCODED_MODULATION: the stage binds the raw-byte view of its image;
 // TaystJK GL_MODULATE multiplies those bytes by the rgbGen bytes. Decode once.
 fn encoded_modulation_stage() -> bool {
     return (material.header.w & MATERIAL_FLAG_ENCODED_MODULATION) != 0u;
 }
-fn legacy_encoded_modulate(encoded_texel: vec4<f32>, stage: vec4<f32>) -> vec4<f32> {
-    let rgb = encoded_texel.rgb * clamp(stage.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(legacy_rgb_decode(rgb), encoded_texel.a * stage.a);
-}
-fn base_texel_linear(texel: vec4<f32>) -> vec4<f32> {
-    if (encoded_modulation_stage()) {
-        return vec4<f32>(legacy_rgb_decode(texel.rgb), texel.a);
-    }
-    return texel;
-}
-
-fn legacy_rgb_encode(value: vec3<f32>) -> vec3<f32> {
-    let v = max(value, vec3<f32>(0.0));
-    return select(1.055 * pow(v, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055),
-                  12.92 * v, v <= vec3<f32>(0.0031308));
-}
-fn legacy_rgb_decode(value: vec3<f32>) -> vec3<f32> {
-    let v = max(value, vec3<f32>(0.0));
-    return select(pow((v + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)),
-                  v / 12.92, v <= vec3<f32>(0.04045));
-}
-// JK2MV's fixed-function GL_DST_COLOR/GL_ZERO lightmap modulation works
-// on encoded 8-bit color. WGPU's sRGB samplers return linear values, so only
-// the JK2 variant re-encodes for this legacy multiply, then decodes once.
-// In JKA this function specializes to the original single multiplication.
-// JK2-only fast approximation of sRGB's transfer curve. The reference GL
-// multiplication happened on encoded bytes; avoid six per-fragment pow()s.
-// Max error (isolated curves) is below one encoded 8-bit step. JKA's shader
-// specialization never enters this branch.
-fn jk2_fast_encode(linear: vec3<f32>) -> vec3<f32> {
-    let x = clamp(linear, vec3<f32>(0.0), vec3<f32>(1.0));
-    let root = sqrt(x);
-    let fourth = sqrt(root);
-    let eighth = sqrt(fourth);
-    let high = 0.662002687 * root + 0.684122060 * fourth
-        - 0.323583601 * eighth - 0.022541147 * x;
-    return select(high, 12.92 * x, x <= vec3<f32>(0.0031308));
-}
-fn jk2_fast_decode(encoded: vec3<f32>) -> vec3<f32> {
-    let x = clamp(encoded, vec3<f32>(0.0), vec3<f32>(1.0));
-    let high = 0.000945259493 + x * (0.032443209706 + x * (
-        0.516486173775 + x * (0.700847650651 + x * (
-        -0.409055501740 + x * (0.207285015737 - x * 0.048960661348)))));
-    return select(high, x / 12.92, x <= vec3<f32>(0.04045));
-}
-fn implicit_lightmap_rgb(diffuse: vec3<f32>, lightmap: vec3<f32>) -> vec3<f32> {
-    if (JK2_LEGACY_COLOR) {
-        return jk2_fast_decode(jk2_fast_encode(diffuse) * jk2_fast_encode(lightmap));
-    }
-    return diffuse * lightmap;
-}
+// @djk-include materials/legacy_color.wgsl#legacy_encoded_modulate
+// @djk-include materials/legacy_color.wgsl#base_texel_linear
 
 fn classic_three_stage_rgb(input: VertexOut) -> vec4<f32> {
     let wake_uv = vanilla_wake_uv(input.uv, vanilla_wake_slope(input.world_position, material.header.w, material.header.z, material.header.x));
@@ -575,65 +285,7 @@ fn classic_three_stage_rgb(input: VertexOut) -> vec4<f32> {
 // its own vertex shader. Reversing the primary affine tcMods gives the exact
 // common pre-modified coordinates; applying each sibling's own tcMods then
 // evaluates the same independent animated UV in one fragment shader.
-fn additive_time(m: Material) -> f32 {
-    let elapsed = camera.camera_pos_time.w - m.params.w;
-    return select(elapsed, min(elapsed, m.vector_t.w), m.vector_t.w > 0.0);
-}
-fn additive_transform_uv(raw: vec2<f32>, m: Material) -> vec2<f32> {
-    var uv = raw;
-    let time = additive_time(m);
-    for (var i = 0u; i < 4u; i = i + 1u) {
-        if (i >= m.header.y) { break; }
-        let a = m.mods[i * 2u];
-        let b = m.mods[i * 2u + 1u];
-        let kind = u32(a.x + 0.5);
-        if (kind == 1u) {
-            let scroll = a.yz * time;
-            uv += scroll - floor(scroll);
-        } else if (kind == 2u) {
-            uv *= a.yz;
-        } else if (kind == 3u) {
-            let radians = -a.y * time * 0.017453292519943295;
-            let c = cos(radians);
-            let sn = sin(radians);
-            let p = uv - vec2<f32>(0.5);
-            uv = vec2<f32>(p.x * c - p.y * sn, p.x * sn + p.y * c) + vec2<f32>(0.5);
-        } else if (kind == 4u) {
-            uv = vec2<f32>(uv.x * a.y + uv.y * a.z + a.w,
-                           uv.x * b.x + uv.y * b.y + b.z);
-        }
-    }
-    return uv;
-}
-fn additive_untransform_uv(modified: vec2<f32>, m: Material) -> vec2<f32> {
-    var uv = modified;
-    let time = additive_time(m);
-    for (var j = 0u; j < 4u; j = j + 1u) {
-        if (j >= m.header.y) { break; }
-        let i = m.header.y - 1u - j;
-        let a = m.mods[i * 2u];
-        let b = m.mods[i * 2u + 1u];
-        let kind = u32(a.x + 0.5);
-        if (kind == 1u) {
-            let scroll = a.yz * time;
-            uv -= scroll - floor(scroll);
-        } else if (kind == 2u) {
-            uv /= a.yz;
-        } else if (kind == 3u) {
-            let radians = a.y * time * 0.017453292519943295;
-            let c = cos(radians);
-            let sn = sin(radians);
-            let p = uv - vec2<f32>(0.5);
-            uv = vec2<f32>(p.x * c - p.y * sn, p.x * sn + p.y * c) + vec2<f32>(0.5);
-        } else if (kind == 4u) {
-            let determinant = a.y * b.y - a.z * b.x;
-            let p = uv - vec2<f32>(a.w, b.z);
-            uv = vec2<f32>((p.x * b.y - p.y * a.z) / determinant,
-                           (p.y * a.y - p.x * b.x) / determinant);
-        }
-    }
-    return uv;
-}
+// @djk-include materials/additive.wgsl#additive_time
 // The source stage tcMods run on vertices in JKA. A fused fragment can use
 // interpolated UVs for its companions instead of rebuilding/inverting tcMods
 // for each covered pixel (especially expensive on screen-filling water).
@@ -662,28 +314,7 @@ fn additive_vertex_output(base: VertexOut, count: u32) -> AdditiveVertexOut {
     return additive_vertex_output(fast_world_vertex(input, instance_index), 3u);
 }
 
-fn additive_stage_tint(m: Material, vertex_color: vec4<f32>, encoded_tint: bool) -> vec4<f32> {
-    var color = vec4<f32>(select(m.color.rgb, vec3<f32>(1.0), encoded_tint), m.color.a);
-    if ((m.header.z & MATERIAL_FLAG_RGB_VERTEX) != 0u) {
-        color = vec4<f32>(color.rgb * vertex_color.rgb, color.a);
-    } else if ((m.header.z & MATERIAL_FLAG_RGB_ONE_MINUS_VERTEX) != 0u) {
-        color = vec4<f32>(color.rgb * (vec3<f32>(1.0) - vertex_color.rgb), color.a);
-    }
-    if ((m.header.z & MATERIAL_FLAG_ALPHA_VERTEX) != 0u) {
-        color.a *= vertex_color.a;
-    } else if ((m.header.z & MATERIAL_FLAG_ALPHA_ONE_MINUS_VERTEX) != 0u) {
-        color.a *= (1.0 - vertex_color.a);
-    }
-    if ((m.header.z & MATERIAL_FLAG_RGB_WAVE) != 0u) {
-        let wave = rgb_wave_color(m.wave_funcs.x, m.wave_rgb, additive_time(m));
-        color = vec4<f32>(vec3<f32>(wave), color.a);
-    }
-    if ((m.header.z & MATERIAL_FLAG_ALPHA_WAVE) != 0u) {
-        color.a = clamp(wave_value(m.wave_funcs.y, m.wave_alpha, additive_time(m)), 0.0, 1.0);
-    }
-    if ((m.header.w & MATERIAL_FLAG_BAKED_ADDITIVE) != 0u) { color = vec4<f32>(color.rgb * vertex_color.rgb, color.a); }
-    return color;
-}
+// @djk-include materials/additive.wgsl#additive_stage_tint
 // `texel_encoded`: sampled through the raw-byte view (the flagged primary
 // stage); companion slots always sample the decoded view.
 fn additive_weighted_sample(texel: vec4<f32>, m: Material, vertex_color: vec4<f32>, texel_encoded: bool) -> vec4<f32> {
@@ -904,27 +535,7 @@ fn competitive_one_stage_lit(input: VertexOut, classic: u32) -> vec4<f32> {
     return legacy_rgb_output(result);
 }
 
-fn sky_uv(s: f32, t: f32) -> vec2<f32> {
-    // Quake 3 MakeSkyVec maps [-1,1] to [0,1] and flips T. Keep a tiny
-    // inset to avoid bilinear/trilinear sampling across a face edge.
-    return clamp(vec2<f32>((s + 1.0) * 0.5, (1.0 - t) * 0.5), vec2<f32>(0.001), vec2<f32>(0.999));
-}
-
-// Cloud layer of a sky shader (R_InitSkyTexCoords). The view direction `d`
-// (JKA axes, z up) is projected onto a spherical shell `height` above a
-// 4096-unit-radius ground sphere, and the direction from the sphere's centre to
-// that point gives the base coordinates as two angles in radians. The stage's
-// tcMods are then applied on top, exactly like any other stage.
-fn sky_cloud_uv(d: vec3<f32>, height: f32) -> vec2<f32> {
-    let radius = 4096.0;
-    let dd = dot(d, d);
-    let discriminant = d.z * d.z * radius * radius + dd * (2.0 * radius * height + height * height);
-    let p = (-2.0 * d.z * radius + 2.0 * sqrt(discriminant)) / (2.0 * dd);
-    var v = d * p;
-    v.z = v.z + radius;
-    v = normalize(v);
-    return vec2<f32>(acos(clamp(v.x, -1.0, 1.0)), acos(clamp(v.y, -1.0, 1.0)));
-}
+// @djk-include geometry/sky.wgsl#sky_uv
 
 fn sky_cloud_color(input: VertexOut, d: vec3<f32>) -> vec4<f32> {
     // The engine never draws clouds on the bottom face of the sky box.
@@ -1018,6 +629,4 @@ fn fast_sky_box_raw(d: vec3<f32>) -> vec4<f32> {
 // Diagnostic-only line overlay. The pipeline reuses vs_main so procedural
 // vertex motion (Snowflow/ocean) stays identical to the filled geometry.
 @fragment
-fn fs_wireframe() -> @location(0) vec4<f32> {
-    return vec4<f32>(0.0, 1.0, 0.0, 1.0);
-}
+// @djk-include diagnostics/wireframe.wgsl#fs_wireframe

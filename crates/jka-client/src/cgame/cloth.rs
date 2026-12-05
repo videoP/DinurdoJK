@@ -327,6 +327,8 @@ pub(crate) struct ClothOutput {
 /// scatters solved positions back into these original surfaces so shaders/UVs
 /// and draw calls remain unchanged.
 pub(crate) struct ClothSurfaceFrame {
+    /// Native scalp-root plan, carried through the remeshed spring weights.
+    pub hair_root_mask: Option<Vec<bool>>,
     pub surface_index: usize,
     pub surface_name: String,
     pub bind_positions: Vec<[f32; 3]>,
@@ -347,6 +349,7 @@ struct SurfaceSignature {
     surface_name: String,
     vertex_count: usize,
     triangle_count: usize,
+    scalp_hair: bool,
 }
 
 struct ClothSurfaceLayout {
@@ -387,6 +390,7 @@ impl ClothRenderTopology {
                     && signature.surface_name == surface.surface_name
                     && signature.vertex_count == surface.posed_positions.len()
                     && signature.triangle_count == surface.triangles.len()
+                    && signature.scalp_hair == surface.hair_root_mask.is_some()
                     && surface.posed_normals.len() == surface.posed_positions.len()
             })
     }
@@ -1303,6 +1307,7 @@ fn garment_signature(surfaces: &[ClothSurfaceFrame]) -> Vec<SurfaceSignature> {
             surface_name: surface.surface_name.clone(),
             vertex_count: surface.bind_positions.len(),
             triangle_count: surface.triangles.len(),
+            scalp_hair: surface.hair_root_mask.is_some(),
         })
         .collect()
 }
@@ -2297,6 +2302,12 @@ fn hair_root_anchors(
                 .copied()
                 .filter(|&particle| particle != u32::MAX)
         };
+        if let Some(mask) = &surface.hair_root_mask {
+            let before = pinned.len();
+            pinned.extend(mask.iter().enumerate().filter(|(_, root)| **root)
+                .filter_map(|(local, _)| particle_of(local)));
+            if pinned.len() > before { continue; }
+        }
         let min_z = points.iter().map(|p| p.z).fold(f32::INFINITY, f32::min);
         let max_z = points.iter().map(|p| p.z).fold(f32::NEG_INFINITY, f32::max);
         let height = (max_z - min_z).max(0.0);
@@ -3826,6 +3837,7 @@ mod tests {
             }
         }
         ClothSurfaceFrame {
+            hair_root_mask: None,
             surface_index: 0,
             surface_name: "hips_robe".to_owned(),
             bind_positions: positions.clone(),
@@ -4200,6 +4212,7 @@ mod tests {
             [0.0, 0.0, 1.0, 0.0],
         ];
         let make = |index, name: &str, bind: Vec<[f32; 3]>| ClothSurfaceFrame {
+            hair_root_mask: None,
             surface_index: index,
             surface_name: name.to_owned(),
             bind_positions: bind.clone(),

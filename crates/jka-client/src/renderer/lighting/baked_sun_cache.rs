@@ -1212,11 +1212,11 @@ mod tests {
         for (name, source) in [
             (
                 "full world",
-                crate::renderer::compose_world_shader(include_str!("../../bsp.wgsl")),
+                crate::renderer::compose_world_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl"))),
             ),
             (
                 "lean world",
-                crate::renderer::compose_world_shader(include_str!("../../bsp_lean.wgsl")),
+                crate::renderer::compose_world_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl"))),
             ),
         ] {
             let module = wgpu::naga::front::wgsl::parse_str(&source)

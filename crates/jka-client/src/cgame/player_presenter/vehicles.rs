@@ -24,6 +24,84 @@ pub(in crate::cgame::player_presenter) struct VehicleAnimationRuntime {
     animation: PlayerAnimationState,
     // Print an incompatible animation once per state change, not every frame.
     last_rejected_animation: Option<String>,
+    pod: PodVisualState,
+}
+
+/// Presentation-only state: never read by Pmove or written to playerState.
+#[derive(Default)]
+struct PodVisualState {
+    sample: Option<(i32, f32, f32)>,
+    turn: f32,
+    accel: f32,
+    brake: f32,
+    springs: [[f32; 2]; 4],
+}
+fn pod_spring(state: &mut [f32; 2], target: f32, omega: f32, damping: f32, dt: f32) {
+    let steps = (dt * 120.0).ceil().max(1.0) as usize;
+    let h = dt / steps as f32;
+    for _ in 0..steps {
+        state[1] += ((target - state[0]) * omega * omega - 2.0 * damping * omega * state[1]) * h;
+        state[0] += state[1] * h;
+    }
+}
+impl PodVisualState {
+    fn pose(&mut self, animator: &mut Ghoul2Animator, gla: &GlaAnimation,
+        pod: &jka_assets::vehicle::PodracerDefinition, entity: &PresentedEntity, now: i32,
+    ) -> Result<(), String> {
+        let speed = entity.state.field_f32("speed").unwrap_or(0.0);
+        let yaw = entity.angles[1];
+        let top = pod.top_speed(entity.state.field_i32("iModelScale").unwrap_or(0));
+        if let Some((time, old_yaw, old_speed)) = self.sample {
+            let ms = now.saturating_sub(time);
+            if ms > 0 && ms <= 500 {
+                let dt = ms as f32 * 0.001;
+                let delta = (yaw - old_yaw + 180.0).rem_euclid(360.0) - 180.0;
+                let turn = (delta / dt / pod.max_turn_rate()).clamp(-1.0, 1.0);
+                let accel = ((speed - old_speed) / dt / (top * 0.25)).clamp(-1.0, 1.0);
+                let blend = 1.0 - (-dt * 10.0).exp();
+                self.turn += (turn - self.turn) * blend;
+                self.accel += (accel - self.accel) * blend;
+                self.brake += ((-accel).clamp(0.0, 1.0) - self.brake) * (1.0 - (-dt / 0.2).exp());
+                let bank = entity.angles[2].to_radians().cos().max(0.0);
+                let nose = self.accel.clamp(-0.4, 1.0) * 7.0 + self.turn.abs() * 1.5;
+                for (spring, (target, omega, damping)) in self.springs.iter_mut().zip([
+                    (self.turn * 2.0, 13.0, 0.35), (-nose * 0.18, 17.0, 0.45),
+                    (self.turn * 3.5 * bank, 10.0, 0.75), (self.accel * 6.0, 11.0, 0.4),
+                ]) { pod_spring(spring, target, omega, damping, dt.min(0.05)); }
+            } else if ms < 0 || ms > 500 {
+                *self = Self::default();
+            }
+        }
+        self.sample = Some((now, yaw, speed));
+        let frac = (speed.abs() / top).clamp(0.0, 1.0);
+        let turn = self.turn;
+        let nose = self.accel.clamp(-0.4, 1.0) * 7.0 + turn.abs() * 1.5;
+        let phase = now as f32 * 0.004;
+        let shudder = now as f32 * 0.043;
+        let orbit = -48.0 * entity.angles[2].to_radians().sin();
+        let mut bone = |name: &str, angles| {
+            if Ghoul2Animator::bone_index(gla, name).is_some() {
+                animator.set_bone_angles_postmult(gla, name, angles,
+                    jka_movement::G2_POSITIVE_X, jka_movement::G2_NEGATIVE_Y,
+                    jka_movement::G2_NEGATIVE_Z)?;
+            }
+            Ok::<(), String>(())
+        };
+        for (side, sign, offset) in [("l", -1.0f32, 0.0f32), ("r", 1.0, 1.7)] {
+            let wobble = frac * (1.2 * (phase + offset).sin() + 0.6 * (shudder + offset).sin());
+            bone(&format!("engine_{side}"), [-turn * 20.0, turn * 3.0 + wobble, -nose])?;
+            bone(&format!("engine_arm_{side}"), [self.springs[0][0], 0.0, self.springs[1][0] - sign * orbit])?;
+            bone(&format!("engine_surge_{side}"), [0.0, 0.0, self.springs[3][0] * 0.5])?;
+            let fins = pod.fins(side == "l");
+            for fin in 0..fins {
+                let angle = pod.fin_bloom_deg * (sign * turn).max(0.0);
+                bone(&format!("fin_{side}{fin}"), [angle, 0.0, 0.0])?;
+            }
+            bone(&format!("airbrake_{side}"), [sign * 40.0 * self.brake, 0.0, 0.0])?;
+        }
+        bone("cockpit", [self.springs[2][0], 0.0, 0.0])?;
+        Ok(())
+    }
 }
 
 /// Ghoul2's valid frame indices come from the actual referenced GLA, not from
@@ -62,6 +140,68 @@ fn incompatible_vehicle_animation(
         return Some(format!("legsAnim={legs_anim}: model_root bone missing"));
     }
     None
+}
+
+/// q_math.c vectoangles.
+fn vectoangles(value: [f32; 3]) -> [f32; 3] {
+    let (yaw, pitch);
+    if value[1] == 0.0 && value[0] == 0.0 {
+        yaw = 0.0;
+        pitch = if value[2] > 0.0 { 90.0 } else { 270.0 };
+    } else {
+        let mut y = if value[0] != 0.0 {
+            value[1].atan2(value[0]).to_degrees()
+        } else if value[1] > 0.0 {
+            90.0
+        } else {
+            270.0
+        };
+        if y < 0.0 {
+            y += 360.0;
+        }
+        yaw = y;
+        let forward = (value[0] * value[0] + value[1] * value[1]).sqrt();
+        let mut p = value[2].atan2(forward).to_degrees();
+        if p < 0.0 {
+            p += 360.0;
+        }
+        pitch = p;
+    }
+    [-pitch, yaw, 0.0]
+}
+
+/// G2API_GetBoltMatrix's world bolt for a model-space bolt `bolt`
+/// (G2_GetBoltMatrixLow): translation scaled, rows normalized,
+/// `worldMatrix(angles, origin) * bolt * Create_Matrix({0, 270, 0})`.
+/// Returns CG_VehicleAttachDroidUnit's origin and angles.
+fn g2_world_bolt_transform(
+    bolt: &[[f32; 4]; 3],
+    angles: [f32; 3],
+    origin: [f32; 3],
+    scale: f32,
+) -> ([f32; 3], [f32; 3]) {
+    let axis = angles_to_axis(angles); // forward, left, up: Create_Matrix columns
+    let mut rows = [[0.0f32; 3]; 3];
+    for (row, source) in rows.iter_mut().zip(bolt) {
+        let length = (source[0] * source[0] + source[1] * source[1] + source[2] * source[2]).sqrt();
+        if length > 0.0 {
+            *row = [source[0] / length, source[1] / length, source[2] / length];
+        }
+    }
+    // Column j of worldMatrix * bolt.
+    let world_column = |j: usize| -> [f32; 3] {
+        std::array::from_fn(|i| (0..3).map(|k| axis[k][i] * rows[k][j]).sum())
+    };
+    let world_origin: [f32; 3] = std::array::from_fn(|i| {
+        origin[i] + (0..3).map(|k| axis[k][i] * bolt[k][3] * scale).sum::<f32>()
+    });
+    // The 270 degree post-rotation maps POSITIVE_X to -column1 and
+    // NEGATIVE_Y to -column0 of worldMatrix * bolt.
+    let positive_x = world_column(1).map(|v| -v);
+    let negative_y = world_column(0).map(|v| -v);
+    let mut droid_angles = vectoangles(positive_x);
+    droid_angles[2] = vectoangles(negative_y)[0];
+    (world_origin, droid_angles)
 }
 
 /// TaystJK `CG_G2PlayerAngles` (cg_players.c) for non-humanoid Ghoul2.
@@ -191,6 +331,8 @@ impl PlayerPresenter {
         // Look this up once before mutably borrowing the animation runtime.
         let vehicle_type = self.vehicle_definition_for_model_request(&requested)
             .and_then(|definition| definition.vehicle_type.as_deref());
+        let pod = self.vehicle_definition_for_model_request(&requested)
+            .and_then(|definition| definition.podracer()).cloned();
         let is_walker = vehicle_type.is_some_and(|kind| kind.eq_ignore_ascii_case("VH_WALKER"));
         let render_angles = vehicle_render_angles(entity.angles, vehicle_type);
 
@@ -199,17 +341,19 @@ impl PlayerPresenter {
         // our existing direct port of that state machine, not a guessed
         // stand/walk/run animation selected from client-side velocity.
         let pose_started = Instant::now();
+        let mut prediction_driver = None;
+        let needs_new = self.vehicle_animations.get(&entity.number)
+            .is_none_or(|runtime| runtime.model_request != requested);
+        if needs_new {
+            self.vehicle_animations.insert(entity.number, VehicleAnimationRuntime {
+                model_request: requested.clone(),
+                animation: PlayerAnimationState::new_vehicle(&model.animation_gla),
+                last_rejected_animation: None,
+                pod: PodVisualState::default(),
+            });
+        }
+        let runtime = self.vehicle_animations.get_mut(&entity.number).unwrap();
         let pose = if let Some(animations) = model.animations.as_deref() {
-            let needs_new = self.vehicle_animations.get(&entity.number)
-                .is_none_or(|runtime| runtime.model_request != requested);
-            if needs_new {
-                self.vehicle_animations.insert(entity.number, VehicleAnimationRuntime {
-                    model_request: requested.clone(),
-                    animation: PlayerAnimationState::new_vehicle(&model.animation_gla),
-                    last_rejected_animation: None,
-                });
-            }
-            let runtime = self.vehicle_animations.get_mut(&entity.number).unwrap();
             let anim_issue = incompatible_vehicle_animation(
                 animations,
                 &model.animation_gla,
@@ -247,9 +391,16 @@ impl PlayerPresenter {
                     entity.angles,
                 )?;
             }
-            model.bind_animation_pose(
+            let base = model.bind_animation_pose(
                 runtime.animation.evaluate_pose_openjk_root(&model.animation_gla, current_time)?,
-            )?
+            )?;
+            if let Some(pod) = pod.as_ref() {
+                prediction_driver = model_bolt_matrix_timed(&mut self.perf, &model.glm, &model.gla, &base, "*driver")?
+                    .map(|b| [b[0][3], b[1][3], b[2][3]]);
+                let mut animator = runtime.animation.animator.clone();
+                runtime.pod.pose(&mut animator, &model.animation_gla, pod, entity, current_time)?;
+                model.bind_animation_pose(animator.evaluate_pose_openjk_root(&model.animation_gla, current_time)?)?
+            } else { base }
         } else {
             // A non-vehicle fallback/static GLM has no local animation table.
             // The walker pitch override is still applied if its GLA has the bone.
@@ -257,9 +408,15 @@ impl PlayerPresenter {
             if is_walker {
                 apply_walker_thoracic_pitch(&mut animator, &model.animation_gla, entity.angles)?;
             }
-            model.bind_animation_pose(
+            let base = model.bind_animation_pose(
                 animator.evaluate_pose_openjk_root(&model.animation_gla, current_time)?,
-            )?
+            )?;
+            if let Some(pod) = pod.as_ref() {
+                prediction_driver = model_bolt_matrix_timed(&mut self.perf, &model.glm, &model.gla, &base, "*driver")?
+                    .map(|b| [b[0][3], b[1][3], b[2][3]]);
+                runtime.pod.pose(&mut animator, &model.animation_gla, pod, entity, current_time)?;
+                model.bind_animation_pose(animator.evaluate_pose_openjk_root(&model.animation_gla, current_time)?)?
+            } else { base }
         };
         record_pose_eval(&mut self.perf, pose_started);
         // CG_G2PlayerAngles does not put the Tauntaun's interpolated pitch
@@ -274,6 +431,10 @@ impl PlayerPresenter {
                 entity.number,
                 VehicleSnap {
                     vehicle,
+                    podracer: pod.is_some(),
+                    prediction_driver,
+                    binder_shader: pod.as_ref().and_then(|p| p.binder_shader.as_deref()).map(Arc::from)
+                        .filter(|_| entity.state.field_i32("eFlags").unwrap_or(0) & super::EF_DEAD == 0),
                     frame_time: current_time,
                     owner: entity.state.field_i32("owner").unwrap_or(-1),
                     yaw: entity.angles[1],
@@ -281,6 +442,9 @@ impl PlayerPresenter {
                     pose: pose.clone(),
                     axis,
                     origin,
+                    lerp_angles: entity.angles,
+                    lerp_origin: entity.origin,
+                    scale: ghoul2_model_scale(entity),
                 },
             );
         }
@@ -337,7 +501,20 @@ impl PlayerPresenter {
         // TaystJK intentionally does not re-bolt the locally predicted player;
         // BG prediction supplies that position. Non-pilots take the droid/
         // passenger path, which cannot safely use the pilot's *driver bolt.
-        if vehicle.owner != client_num || client_num == self.viewer_client {
+        if vehicle.owner != client_num {
+            // CG_VehicleAttachDroidUnit: an NPC (clientNum >= MAX_CLIENTS)
+            // owned by the vehicle sits on its "*droidunit" bolt, oriented by
+            // the bolt axes. The vehicle is cg_entities[droid owner].
+            let droid_owner = rider.state.field_i32("owner").unwrap_or(0);
+            if client_num >= 32 && droid_owner != 0 {
+                if let Some(attached) = self.droid_unit_transform(droid_owner, current_time)? {
+                    result.origin = attached.0;
+                    result.angles = attached.1;
+                }
+            }
+            return Ok(Some(result));
+        }
+        if client_num == self.viewer_client && !vehicle.podracer {
             return Ok(Some(result));
         }
         if let Some(bolt) = model_bolt_matrix_timed(
@@ -350,6 +527,28 @@ impl PlayerPresenter {
             );
         }
         Ok(Some(result))
+    }
+
+    /// The "*droidunit" world transform of vehicle `vehicle_num` this frame:
+    /// G2API_GetBoltMatrix(lerpAngles, lerpOrigin, modelScale), then
+    /// origin, vectoangles(POSITIVE_X) and ROLL = vectoangles(NEGATIVE_Y)[PITCH].
+    fn droid_unit_transform(
+        &mut self,
+        vehicle_num: i32,
+        current_time: i32,
+    ) -> Result<Option<([f32; 3], [f32; 3])>, String> {
+        let Ok(vehicle_num) = u16::try_from(vehicle_num) else { return Ok(None) };
+        let Some(vehicle) = self.vehicle_snaps.get(&vehicle_num) else { return Ok(None) };
+        if vehicle.frame_time != current_time {
+            return Ok(None);
+        }
+        // m_iDroidUnitTag == -1: no attachment.
+        let Some(bolt) = model_bolt_matrix_timed(
+            &mut self.perf, &vehicle.model.glm, &vehicle.model.gla, &vehicle.pose, "*droidunit",
+        )? else {
+            return Ok(None);
+        };
+        Ok(Some(g2_world_bolt_transform(&bolt, vehicle.lerp_angles, vehicle.lerp_origin, vehicle.scale)))
     }
 
     /// See `viewer_foot_bolts`; `None` until the viewer's model has been posed.
@@ -369,10 +568,36 @@ impl PlayerPresenter {
             .max_by_key(|(number, vehicle)| (vehicle.frame_time, std::cmp::Reverse(**number)))?;
         let number = i32::from(*number);
         let scale = vehicle.axis[0].iter().map(|v| v * v).sum::<f32>().sqrt();
+        if vehicle.podracer {
+            return Some((number, vehicle.prediction_driver.unwrap_or([0.0; 3]).map(|v| v * scale)));
+        }
+        // G2API_AddBolt("*driver") is -1 on models without the tag (the
+        // X-wing): G2API_GetBoltMatrix then returns worldMatrix * identity,
+        // i.e. the vehicle origin, and AttachRidersGeneric still runs.
         let bolt = model_bolt_matrix_timed(
             &mut self.perf, &vehicle.model.glm, &vehicle.model.gla, &vehicle.pose, "*driver",
-        ).ok().flatten()?;
-        Some((number, [bolt[0][3] * scale, bolt[1][3] * scale, bolt[2][3] * scale]))
+        ).ok()?;
+        Some((number, bolt.map_or([0.0; 3], |bolt| [bolt[0][3] * scale, bolt[1][3] * scale, bolt[2][3] * scale])))
+    }
+
+    /// Binder endpoints use the final posed engine bolts, not the base pose.
+    pub(crate) fn pod_binder_draws(&mut self, now: i32) -> Vec<crate::fx::system::FxDraw> {
+        let mut draws = Vec::new();
+        for (&number, vehicle) in &self.vehicle_snaps {
+            if vehicle.frame_time != now { continue; }
+            let Some(shader) = vehicle.binder_shader.as_ref() else { continue; };
+            let mut endpoint = |tag| model_bolt_matrix_timed(&mut self.perf, &vehicle.model.glm,
+                &vehicle.model.gla, &vehicle.pose, tag).ok().flatten().map(|bolt|
+                    transform_jka_model_point([bolt[0][3], bolt[1][3], bolt[2][3]], vehicle.axis, vehicle.origin));
+            let (Some(start), Some(end)) = (endpoint("*binder_l"), endpoint("*binder_r")) else { continue; };
+            if (0..3).map(|i| (start[i] - end[i]).powi(2)).sum::<f32>() < 1.0 { continue; }
+            draws.push(crate::fx::system::FxDraw::Lightning {
+                start, end, width: 2.25, chaos: 0.75,
+                seed: f32::from(number) * 17.0 + now as f32 * 0.001,
+                rgba: [74, 120, 255, 255], shader: Arc::clone(shader),
+            });
+        }
+        draws
     }
 
     /// The viewer's animation input and lerp frames from its last posed frame.

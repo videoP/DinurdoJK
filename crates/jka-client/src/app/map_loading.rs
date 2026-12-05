@@ -930,8 +930,6 @@ impl App {
     }
 
     pub(in crate::app) fn request_frontend_background(&mut self) {
-        // Back at the menu: a following gameplay load is stock again.
-        self.menu_look_play = false;
         self.request_frontend_background_scene(
             super::constants::FRONTEND_BACKGROUND_SCENE_ID, FRONTEND_BACKGROUND_MAP,
         );
@@ -941,6 +939,13 @@ impl App {
     /// give differently staged camera/lighting treatments distinct cache ids.
     /// The snapshot belongs to the authored scene, not specifically duel3.
     pub(in crate::app) fn request_frontend_background_scene(&mut self, scene_id: &str, map: &str) {
+        // A speculative menu scene must never supersede an explicit world load.
+        // front_end stays true until a gameplay MapPrepared event is accepted.
+        if !self.front_end || self.pending_frontend_map_launch || self.loading.is_some() {
+            return;
+        }
+        // Only an actual return to the menu resets the gameplay menu-look flag.
+        self.menu_look_play = false;
         crate::startup_timeline::mark(crate::startup_timeline::Milestone::MapRequested);
         // Mirror the actual scene preparation dependency, including alternate
         // scene selection. CTF4 never consumes duel9's exported layout.

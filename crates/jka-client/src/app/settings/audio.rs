@@ -87,8 +87,14 @@ impl App {
         }
     }
 
+    /// `s_muteWhenUnfocused` while the window is in the background. A demo
+    /// video export captures its own offline mix, so focus never mutes it.
+    pub(in crate::app) fn unfocused_muted(&self) -> bool {
+        self.audio.mute_when_unfocused && !self.window_focused && self.demo_video_export.is_none()
+    }
+
     pub(in crate::app) fn effective_audio_mix(&self) -> (f32, f32, f32) {
-        let muted = self.audio.mute_when_unfocused && !self.window_focused;
+        let muted = self.unfocused_muted();
         (
             if muted {
                 0.0
@@ -129,7 +135,7 @@ impl App {
     }
 
     pub(in crate::app) fn effective_music_volume(&self) -> f32 {
-        if self.audio.mute_when_unfocused && !self.window_focused {
+        if self.unfocused_muted() {
             0.0
         } else {
             self.audio.music_volume
@@ -158,7 +164,7 @@ impl App {
     }
 
     pub(in crate::app) fn effective_emote_music_volume(&self) -> f32 {
-        if self.audio.mute_when_unfocused && !self.window_focused { 0. } else { self.audio.emote_music_volume }
+        if self.unfocused_muted() { 0. } else { self.audio.emote_music_volume }
     }
 
     /// TaystJK/OpenJK `snd_restart`: reopen the physical audio subsystem and

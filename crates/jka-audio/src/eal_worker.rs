@@ -190,7 +190,7 @@ pub struct VercidiumDebug {
     pub reverb: (i32, i32),
     pub authored_reverb: Option<i32>,
     pub listener_reverb: (i32, i32),
-    /// (effect gain, slot gain, decay seconds, reflections gain, late gain).
+    /// (effect gain, relative send gain, decay seconds, reflections gain, late gain).
     pub reverb_slots: [Option<[f32; 5]>; 4],
     pub pending_tails: usize,
     pub listener: VercidiumDebugEmitter,
@@ -308,7 +308,7 @@ pub struct WorkerStatus {
     pub(crate) ambience: Mutex<crate::echo_runtime::AmbienceScene>,
     pub(crate) weather: Mutex<jka_echofield::soundscape::Weather>,
     pub(crate) ambience_paused: AtomicBool,
-    pub(crate) movers: Mutex<Option<Vec<crate::EchoMover>>>,
+    pub(crate) movers: Mutex<Arc<[crate::EchoMover]>>,
     pub(crate) river_contacts: Mutex<Option<(Instant, Vec<jka_echofield::world::Contact>)>>,
     /// VFS reader for Echofield recordings; the geometry worker takes it once.
     pub(crate) ambience_assets: Mutex<Option<jka_assets::pk3::AssetSearchPath>>,
@@ -534,7 +534,7 @@ impl EalWorker {
                         #[cfg(all(windows, target_arch = "x86_64"))]
                         if vercidium_mode {
                             if let Some(runtime) = vercidium.as_mut().filter(|_| !status.ambience_paused.load(Ordering::Relaxed)) {
-                                match runtime.update(job.sequence, &frame, status.vercidium_eal.load(Ordering::Relaxed)) {
+                                match runtime.update(job.sequence, &frame, status.vercidium_eal.load(Ordering::Relaxed), &status.movers) {
                                     Ok(ready) => status.vercidium_ready.store(ready, Ordering::Release),
                                     Err(error) if strict => return Err(error),
                                     Err(error) => {

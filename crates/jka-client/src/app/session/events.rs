@@ -67,6 +67,33 @@ impl GameSession {
         if number == local && self.pending_raw_out_of_ammo.len() < 8 {
             self.pending_raw_out_of_ammo.push(event.parm);
         }
+        // TaystJK EV_NOAMMO: in a fighter, an AT-ST or with WP_NONE, the
+        // vehicle is out of ammo. localCent is the player, who has no
+        // m_pVehicle, so the default noammo sound plays; the HUD flashes.
+        if number == local && !(duel && local != number && duel_index != number)
+        {
+            let weapon = ps.field_i32("weapon").unwrap_or(0);
+            let vehicle_num = ps.field_i32("m_iVehicleNum").unwrap_or(0);
+            let position = ps.field_vec3("origin").unwrap_or([0.0; 3]);
+            let kind = (vehicle_num != 0).then(|| {
+                let state = self.presented_entities.iter()
+                    .find(|entity| i32::from(entity.number) == vehicle_num)
+                    .map(|entity| &entity.state)?;
+                let name = crate::net::vehicle_type_name(self.client_game.configstrings(), state)?;
+                jka_movement::vehicle_hud_info(&name).map(|info| info.kind)
+            }).flatten();
+            // VH_WALKER 1 (CG_InATST), VH_FIGHTER 2 (CG_InFighter).
+            if matches!(kind, Some(1 | 2)) || weapon == 0 {
+                const CHAN_AUTO: i32 = 0;
+                if let (Some(sound), Ok(entity)) = (self.sound_presenter.as_mut(), u16::try_from(local)) {
+                    sound.play_entity_sound("sound/weapons/noammo.wav", entity, CHAN_AUTO, position, false);
+                }
+                let time = event.server_time;
+                if self.vehicle_ammo_warning.is_none_or(|(warning, until)| until < time || warning != event.parm) {
+                    self.vehicle_ammo_warning = Some((event.parm, time + 500));
+                }
+            }
+        }
         if number != local
             || (duel && local != number && duel_index != number)
             || ps.field_i32("m_iVehicleNum").unwrap_or(0) != 0
@@ -657,7 +684,11 @@ impl GameSession {
         // OpenJK EV_DESTROY_WEAPON_MODEL mutates the target Ghoul2 model before
         // this frame's player/body rendering. Event-worker preparation never
         // owns or mutates presenter state; ordered application stays here.
-        self.player_presenter.apply_entity_event(&event, target_server_time);
+        self.player_presenter.apply_entity_event(
+            &event,
+            target_server_time,
+            fx.is_mechanical_saber_hit(),
+        );
         self.entity_presenter.note_shield_hit(&event);
         self.note_out_of_ammo(&event);
         self.note_view_kick(&event);

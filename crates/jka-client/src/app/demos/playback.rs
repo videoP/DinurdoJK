@@ -1165,6 +1165,8 @@ impl App {
                 sample.policy,
             ),
         };
+        // CG_DrawStats -> CG_DrawVehicleHud inputs for this frame (cg.time).
+        self.update_vehicle_hud(sample.server_time);
         // CG_DrawActiveFrame: trap->SetUserCmdValue(..., bUseFighterPitch)
         // selects m_pitchVeh for a fighter under bg_fighterAltControl.
         self.fighter_pitch_controls = sample.policy.vehicle_num != 0
@@ -1617,6 +1619,11 @@ impl App {
     /// snapshot/PVS restriction as [ / ] follow applies: arbitrary connected
     /// clients are not necessarily reconstructable from a recorded demo.
     pub(in crate::app) fn follow_demo_client(&mut self, client: i32) {
+        // A video export keeps the recorded view; a click to focus the
+        // window (attack = next player) must not switch it.
+        if self.demo_video_export.is_some() || self.demo_auto_export.is_some() {
+            return;
+        }
         let Some(session) = self.game_session.as_ref().filter(|session| !session.live) else {
             return;
         };
@@ -1656,6 +1663,11 @@ impl App {
     }
 
     pub(in crate::app) fn cycle_demo_follow(&mut self, direction: i32) {
+        // A video export keeps the recorded view; a click to focus the
+        // window (attack = next player) must not switch it.
+        if self.demo_video_export.is_some() || self.demo_auto_export.is_some() {
+            return;
+        }
         let Some(session) = self.game_session.as_ref().filter(|session| !session.live) else {
             return;
         };

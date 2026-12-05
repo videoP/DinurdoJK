@@ -1,0 +1,394 @@
+// WP05 composed source translation; no native compiler/reflection results yet.
+// Origin: sky_weather.bsp_fast.wgsl.fs_sky
+// Original upstream licenses apply (vendor/blue-water-sea-and-sky/LICENSE and shader notices).
+// Matrices: transposed Slang representation, row_major ABI; WGSL M*v = mul(v,M).
+typedef float4 DjkArray_float4_8[8];
+
+struct VertexOut {
+    float4 clip_position : SV_Position;
+    [[vk::location(0)]] centroid float2 uv : TEXCOORD0;
+    [[vk::location(1)]] centroid float2 lightmap_uv : TEXCOORD1;
+    [[vk::location(2)]] float4 color : TEXCOORD2;
+    [[vk::location(3)]] float4 sky_dir_ao : TEXCOORD3;
+    [[vk::location(4)]] float3 world_position : TEXCOORD4;
+    [[vk::location(5)]] float3 world_normal : TEXCOORD5;
+    [[vk::location(6)]] nointerpolation uint shell_kind : TEXCOORD6;
+    [[vk::location(7)]] float shell_coverage : TEXCOORD7;
+};
+
+struct Camera {
+    row_major float4x4 view_proj;
+    float4 camera_pos_time;
+    float4 clip_plane;
+    uint4 render_flags;
+    float4 camera_forward;
+    row_major float4x4 unjittered_view_proj;
+    row_major float4x4 previous_unjittered_view_proj;
+    float4 jump_shade;
+    float4 foliage_wind;
+};
+
+[[vk::binding(0, 0)]] ConstantBuffer<Camera> camera;
+
+struct Material {
+    uint4 header;
+    float4 vector_s;
+    float4 vector_t;
+    float4 mods[8];
+    float4 color;
+    float4 params;
+    float4 pbr_params0;
+    float4 pbr_params1;
+    float4 reflection_probe;
+    float4 planar_plane;
+    float4 wave_rgb;
+    float4 wave_alpha;
+    uint4 wave_funcs;
+    float4 ocean_color;
+    float4 ocean_material;
+    float4 ocean_waves;
+    float4 ocean_blend_color;
+    float4 deform_move_vector;
+    float4 deform_move_wave;
+};
+
+[[vk::binding(4, 1)]] ConstantBuffer<Material> material;
+
+float star_nest_display_to_linear(float channel) {
+    if (channel <= 0.04045) {
+        return channel / 12.92;
+    }
+    return pow((channel + 0.055) / 1.055, 2.4);
+}
+
+float4 experimental_star_nest_sky(float3 jka_direction) {
+
+    let eye = float3(
+        camera.camera_pos_time.x,
+        -camera.camera_pos_time.z,
+        camera.camera_pos_time.y
+    ) * 0.00012;
+    let t = camera.camera_pos_time.w * 0.003;
+    let origin = float3(1.0, 0.5, 0.5) + eye + float3(t * 2.0, t, -0.5);
+    let direction = normalize(jka_direction);
+    let tile = 0.85;
+    let period = tile * 2.0;
+    var distance = 0.1;
+    var fade = 1.0;
+    var radiance = float3(0.0);
+    for (var step = 0u; step < 12u; step = step + 1u) {
+        var djk_point = origin + distance * direction * 0.5;
+        djk_point = abs(float3(tile) - (djk_point - floor(djk_point / period) * period));
+        var previous_length = 0.0;
+        var accumulated = 0.0;
+        for (var i = 0u; i < 10u; i = i + 1u) {
+            djk_point = abs(djk_point) / max(dot(djk_point, djk_point), 0.0001) - float3(0.53);
+            let current_length = length(djk_point);
+            accumulated += abs(current_length - previous_length);
+            previous_length = current_length;
+        }
+        let dark = max(0.0, 0.3 - accumulated * accumulated * 0.001);
+        if (step > 6u) {
+            fade *= 1.0 - dark;
+        }
+        let contrast = accumulated * accumulated * accumulated;
+        radiance += float3(fade);
+        radiance += float3(distance, distance * distance,
+            distance * distance * distance * distance) * contrast * 0.0015 * fade;
+        fade *= 0.73;
+        distance += 0.1;
+    }
+    radiance = lerp(float3(length(radiance)), radiance, 0.85);
+
+    let display_rgb = clamp(radiance * 0.01, float3(0.0), float3(1.0));
+    return float4(
+        star_nest_display_to_linear(display_rgb.r),
+        star_nest_display_to_linear(display_rgb.g),
+        star_nest_display_to_linear(display_rgb.b),
+        1.0
+    );
+}
+
+float shader_stage_time() {
+    let elapsed = camera.camera_pos_time.w - material.params.w;
+    return select(material.vector_t.w > 0.0, min(elapsed, material.vector_t.w), elapsed);
+}
+
+float tc_stretch_wave(uint kind, float phase) {
+    let x = frac(phase);
+    if (kind == 0u) { return sin(x * 6.28318530718); }
+    if (kind == 1u) { return select(x < 0.25, 4.0*x, select(x >= 0.75, 4.0*x - 4.0, 2.0 - 4.0*x)); }
+    if (kind == 2u) { return select(x < 0.5, 1.0, -1.0); }
+    if (kind == 3u) { return x; }
+    if (kind == 4u) { return 1.0 - x; }
+
+    let n0 = floor(phase);
+    let t = frac(phase);
+    let a = frac(sin(n0 * 127.1) * 43758.5453) * 2.0 - 1.0;
+    let b = frac(sin((n0 + 1.0) * 127.1) * 43758.5453) * 2.0 - 1.0;
+    return lerp(a, b, t*t*(3.0 - 2.0*t));
+}
+
+float2 apply_tc_mods(float2 base_uv, float3 world_pos) {
+    var uv = base_uv;
+    let time = shader_stage_time();
+    for (var i = 0u; i < 4u; i = i + 1u) {
+        if (i >= material.header.y) {
+            break;
+        }
+        let a = material.mods[i * 2u];
+        let b = material.mods[i * 2u + 1u];
+        let kind = uint(a.x + 0.5);
+        if (kind == 1u) {
+
+            let scroll = a.yz * time;
+            uv = uv + scroll - floor(scroll);
+        }
+        if (kind == 2u) {
+            uv = uv * a.yz;
+        }
+        if (kind == 3u) {
+
+            let radians = -a.y * time * 0.017453292519943295;
+            let c = cos(radians);
+            let sn = sin(radians);
+            let p = uv - float2(0.5);
+            uv = float2(p.x * c - p.y * sn, p.x * sn + p.y * c) + float2(0.5);
+        }
+        if (kind == 4u) {
+            uv = float2(
+                uv.x * a.y + uv.y * a.z + a.w,
+                uv.x * b.x + uv.y * b.y + b.z
+            );
+        }
+        if (kind == 6u) {
+            let value = a.y + a.z * tc_stretch_wave(uint(b.y + 0.5), select(uint(b.y + 0.5) == 5u, (time+a.w)*b.x, a.w + time*b.x));
+            if (abs(value) > 1.0e-6) {
+                uv = (uv - float2(0.5)) / value + float2(0.5);
+            }
+        }
+        if (kind == 5u) {
+            let now = a.w + time * b.x;
+            let wave = float2(
+                sin((now + (world_pos.x + world_pos.y) * 0.0009765625) * 6.28318530718) * a.z,
+                sin((now - world_pos.z * 0.0009765625) * 6.28318530718) * a.z
+            );
+            uv = uv + wave;
+        }
+    }
+    return uv;
+}
+
+float2 sky_cloud_uv(float3 d, float height) {
+    let radius = 4096.0;
+    let dd = dot(d, d);
+    let discriminant = d.z * d.z * radius * radius + dd * (2.0 * radius * height + height * height);
+    let p = (-2.0 * d.z * radius + 2.0 * sqrt(discriminant)) / (2.0 * dd);
+    var v = d * p;
+    v.z = v.z + radius;
+    v = normalize(v);
+    return float2(acos(clamp(v.x, -1.0, 1.0)), acos(clamp(v.y, -1.0, 1.0)));
+}
+
+static const uint MATERIAL_FLAG_RGB_VERTEX = 0x00000001u;
+
+static const uint MATERIAL_FLAG_RGB_ONE_MINUS_VERTEX = 0x00080000u;
+
+static const uint MATERIAL_FLAG_ALPHA_VERTEX = 0x00100000u;
+
+static const uint MATERIAL_FLAG_ALPHA_ONE_MINUS_VERTEX = 0x00200000u;
+
+static const uint MATERIAL_FLAG_RGB_WAVE = 0x08000000u;
+
+float wave_noise(float t) {
+    let i = floor(t);
+    let u = frac(t);
+    let s = u * u * (3.0 - 2.0 * u);
+    let a = frac(sin(i * 127.1) * 43758.5453) * 2.0 - 1.0;
+    let b = frac(sin((i + 1.0) * 127.1) * 43758.5453) * 2.0 - 1.0;
+    return lerp(a, b, s);
+}
+
+float wave_value(uint func, float4 p, float time) {
+    let x = frac(p.z + time * p.w);
+    var v = 0.0;
+    if (func == 0u) {
+        v = sin(x * 6.28318530718);
+    } else if (func == 1u) {
+        v = select(x < 0.25, 4.0 * x, select(x >= 0.75, 4.0 * x - 4.0, 2.0 - 4.0 * x));
+    } else if (func == 2u) {
+        v = select(x < 0.5, 1.0, -1.0);
+    } else if (func == 3u) {
+        v = x;
+    } else if (func == 4u) {
+        v = 1.0 - x;
+    } else {
+        v = wave_noise((time + p.z) * p.w);
+    }
+    return p.x + v * p.y;
+}
+
+float rgb_wave_glow(uint func, float4 p, float time) {
+    var v = wave_value(func, p, time);
+    if (func < 5u && (camera.render_flags.y & (131072u | 262144u)) != 0u) {
+        v = v * 0.5;
+    }
+    return clamp(v, 0.0, 1.0);
+}
+
+bool jk2_encoded_wave() {
+    return (camera.render_flags.y & 524288u) != 0u;
+}
+
+float rgb_wave_color(uint func, float4 p, float time) {
+    let g = rgb_wave_glow(func, p, time);
+    if (jk2_encoded_wave()) {
+        return select(g <= 0.04045, g / 12.92, pow((g + 0.055) / 1.055, 2.4));
+    }
+    return g;
+}
+
+static const uint MATERIAL_FLAG_ALPHA_WAVE = 0x10000000u;
+
+float4 apply_wave_gens(float4 color) {
+    var djk_out = color;
+    let time = shader_stage_time();
+    if ((material.header.z & MATERIAL_FLAG_RGB_WAVE) != 0u) {
+        let g = rgb_wave_color(material.wave_funcs.x, material.wave_rgb, time);
+        djk_out = float4(float3(g), djk_out.a);
+    }
+    if ((material.header.z & MATERIAL_FLAG_ALPHA_WAVE) != 0u) {
+        djk_out.a = clamp(wave_value(material.wave_funcs.y, material.wave_alpha, time), 0.0, 1.0);
+    }
+    return djk_out;
+}
+
+static const uint MATERIAL_FLAG_BAKED_ADDITIVE = 0x00080000u;
+
+[[vk::binding(0, 1)]] Texture2D<float4> base_texture;
+
+[[vk::binding(1, 1)]] SamplerState base_sampler;
+
+float4 sky_cloud_color(VertexOut input, float3 d) {
+
+    let a = abs(d);
+    if (d.z < 0.0 && a.z >= a.x && a.z >= a.y) {
+        discard;
+    }
+    let uv = apply_tc_mods(sky_cloud_uv(d, material.params.z), float3(0.0));
+    var stage_color = material.color;
+    if ((material.header.z & MATERIAL_FLAG_RGB_VERTEX) != 0u) {
+        stage_color = float4(stage_color.rgb * input.color.rgb, stage_color.a);
+    } else if ((material.header.z & MATERIAL_FLAG_RGB_ONE_MINUS_VERTEX) != 0u) {
+        stage_color = float4(stage_color.rgb * (float3(1.0) - input.color.rgb), stage_color.a);
+    }
+    if ((material.header.z & MATERIAL_FLAG_ALPHA_VERTEX) != 0u) {
+        stage_color.a = stage_color.a * input.color.a;
+    } else if ((material.header.z & MATERIAL_FLAG_ALPHA_ONE_MINUS_VERTEX) != 0u) {
+        stage_color.a = stage_color.a * (1.0 - input.color.a);
+    }
+    stage_color = apply_wave_gens(stage_color);
+    if ((material.header.w & MATERIAL_FLAG_BAKED_ADDITIVE) != 0u) { stage_color = float4(stage_color.rgb * input.color.rgb, stage_color.a); }
+    let base = base_texture.Sample(base_sampler, uv) * stage_color;
+    if ((material.params.x > 0.0 && base.a < material.params.x || material.params.x < 0.0 && base.a >= -material.params.x)) {
+        discard;
+    }
+    return base;
+}
+
+static const uint MATERIAL_FLAG_SKYBOX = 0x00000001u;
+
+float3 jk2_fast_decode(float3 encoded) {
+    let x = clamp(encoded, float3(0.0), float3(1.0));
+    let high = 0.000945259493 + x * (0.032443209706 + x * (
+        0.516486173775 + x * (0.700847650651 + x * (
+        -0.409055501740 + x * (0.207285015737 - x * 0.048960661348)))));
+    return select(x <= float3(0.04045), x / 12.92, high);
+}
+
+float3 jk2_fast_encode(float3 djk_linear) {
+    let x = clamp(djk_linear, float3(0.0), float3(1.0));
+    let root = sqrt(x);
+    let fourth = sqrt(root);
+    let eighth = sqrt(fourth);
+    let high = 0.662002687 * root + 0.684122060 * fourth
+        - 0.323583601 * eighth - 0.022541147 * x;
+    return select(x <= float3(0.0031308), 12.92 * x, high);
+}
+
+float4 outer_sky_identity_light(float4 color) {
+    let sky_flags = camera.render_flags.y;
+    if ((sky_flags & 131072u) != 0u) {
+        return float4(jk2_fast_decode(jk2_fast_encode(color.rgb) * 0.5), color.a);
+    }
+    if ((sky_flags & 262144u) != 0u) {
+        return float4(color.rgb * 0.5, color.a);
+    }
+    return color;
+}
+
+[[vk::binding(5, 1)]] Texture2D<float4> sky_rt;
+
+[[vk::binding(11, 1)]] SamplerState sky_sampler;
+
+float2 sky_uv(float s, float t) {
+
+    return clamp(float2((s + 1.0) * 0.5, (1.0 - t) * 0.5), float2(0.001), float2(0.999));
+}
+
+[[vk::binding(7, 1)]] Texture2D<float4> sky_lf;
+
+[[vk::binding(6, 1)]] Texture2D<float4> sky_bk;
+
+[[vk::binding(8, 1)]] Texture2D<float4> sky_ft;
+
+[[vk::binding(9, 1)]] Texture2D<float4> sky_up;
+
+[[vk::binding(10, 1)]] Texture2D<float4> sky_dn;
+
+float4 fast_sky_box_raw(float3 d) {
+    let a = abs(d);
+    if (a.x >= a.y && a.x >= a.z) {
+        if (d.x >= 0.0) {
+            let m = a.x;
+            return sky_rt.Sample(sky_sampler, sky_uv(-d.y / m, d.z / m));
+        }
+        let m = a.x;
+        return sky_lf.Sample(sky_sampler, sky_uv(d.y / m, d.z / m));
+    }
+    if (a.y >= a.x && a.y >= a.z) {
+        if (d.y >= 0.0) {
+            let m = a.y;
+            return sky_bk.Sample(sky_sampler, sky_uv(d.x / m, d.z / m));
+        }
+        let m = a.y;
+        return sky_ft.Sample(sky_sampler, sky_uv(-d.x / m, d.z / m));
+    }
+    if (d.z >= 0.0) {
+        let m = a.z;
+        return sky_up.Sample(sky_sampler, sky_uv(-d.y / m, -d.x / m));
+    }
+    let m = a.z;
+    return sky_dn.Sample(sky_sampler, sky_uv(-d.y / m, d.x / m));
+}
+
+[shader("fragment")]
+float4 fs_sky(VertexOut input) : SV_Target0 {
+
+    let d = normalize(float3(input.sky_dir_ao.x, -input.sky_dir_ao.z, input.sky_dir_ao.y));
+
+    if ((camera.render_flags.y & 2u) != 0u) {
+        if (material.header.x == 4u) { discard; }
+        return experimental_star_nest_sky(d);
+    }
+    if (material.header.x == 4u) {
+
+        return sky_cloud_color(input, d);
+    }
+    if ((material.header.w & MATERIAL_FLAG_SKYBOX) == 0u) {
+
+        discard;
+    }
+
+    return outer_sky_identity_light(fast_sky_box_raw(d));
+}
