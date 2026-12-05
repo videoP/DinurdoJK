@@ -14,7 +14,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc, Mutex,
     },
-    thread::{self, JoinHandle},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -147,7 +147,7 @@ pub(crate) fn set_pipeline_trace(enabled: bool) {
 
 mod world_progress;
 pub(crate) use world_progress::{
-    WorldPipelineStageGuard, HudSegment, HudSegmentState, record_naga_input, record_spirv_build,
+    ParallelWorldPipelinePass, WorldPipelineStageGuard, HudSegment, HudSegmentState, record_naga_input, record_spirv_build,
     record_spirv_lookup, record_spirv_save,
 };
 use world_progress::{BurstWorldProgress, WorldJobProgressGuard, record_shader_inputs};
@@ -211,16 +211,177 @@ pub(crate) struct PipelineJobStats {
     pub slowest_ms: f64,
 }
 
-/// Bounded persistent worker pool for gameplay-lazy render pipelines.
+/// Driver compilers keep per-thread state: the NVIDIA Vulkan compiler holds
+/// a 25-45 MB workspace for every thread that has created a pipeline and
+/// frees it only when that thread exits (measured: one block per live
+/// compile worker, none left by exited load-time threads). Workers therefore
+/// start on demand and exit after this quiet period, so an idle game holds no
+/// compiler workspaces instead of one per pool thread.
+const IDLE_WORKER_EXIT: Duration = Duration::from_secs(20);
+
+/// One queue of the elastic pool: the shared receiver, the live worker count
+/// and the most recent activity, which idle workers compare against.
+struct WorkerPool {
+    rx: Arc<Mutex<mpsc::Receiver<WorkMessage>>>,
+    live: Arc<AtomicUsize>,
+    last_work: Arc<Mutex<Instant>>,
+    target: usize,
+    world: bool,
+    spawned: usize,
+}
+
+impl WorkerPool {
+    fn new(rx: mpsc::Receiver<WorkMessage>, target: usize, world: bool) -> Self {
+        Self {
+            rx: Arc::new(Mutex::new(rx)),
+            live: Arc::new(AtomicUsize::new(0)),
+            last_work: Arc::new(Mutex::new(Instant::now())),
+            target: target.max(1),
+            world,
+            spawned: 0,
+        }
+    }
+
+    /// Called after each send. A worker that decided to exit re-checks the
+    /// queue after lowering `live`, so with this order no job is stranded.
+    fn ensure_worker(&mut self, done_tx: &mpsc::Sender<CompletedJob>, stopping: &Arc<AtomicBool>) {
+        if self.live.load(Ordering::SeqCst) >= self.target {
+            return;
+        }
+        self.live.fetch_add(1, Ordering::SeqCst);
+        self.spawned += 1;
+        let name = if self.world {
+            "pipeline-compile-world".to_owned()
+        } else {
+            format!("pipeline-compile-{}", self.spawned)
+        };
+        let (rx, live, last_work) = (Arc::clone(&self.rx), Arc::clone(&self.live), Arc::clone(&self.last_work));
+        let (done_tx, stopping, world_worker) = (done_tx.clone(), Arc::clone(stopping), self.world);
+        let spawned = thread::Builder::new().name(name).spawn(move || {
+            compile_worker(rx, live, last_work, done_tx, stopping, world_worker);
+        });
+        if spawned.is_err() {
+            self.live.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+fn compile_worker(
+    rx: Arc<Mutex<mpsc::Receiver<WorkMessage>>>,
+    live: Arc<AtomicUsize>,
+    last_work: Arc<Mutex<Instant>>,
+    done_tx: mpsc::Sender<CompletedJob>,
+    stopping: Arc<AtomicBool>,
+    world_worker: bool,
+) {
+    let idle_for = || last_work.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
+    loop {
+        let message = {
+            let Ok(receiver) = rx.lock() else { break };
+            // Once the pool is idle, remaining workers leave in quick turns.
+            let wait = if idle_for() >= IDLE_WORKER_EXIT {
+                Duration::from_millis(10)
+            } else {
+                Duration::from_secs(5)
+            };
+            match receiver.recv_timeout(wait) {
+                Ok(message) => message,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if !stopping.load(Ordering::Acquire) && idle_for() < IDLE_WORKER_EXIT {
+                        continue;
+                    }
+                    live.fetch_sub(1, Ordering::SeqCst);
+                    match receiver.try_recv() {
+                        Ok(message) => {
+                            live.fetch_add(1, Ordering::SeqCst);
+                            message
+                        }
+                        Err(_) => return,
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        };
+        *last_work.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        match message {
+            WorkMessage::Shutdown => break,
+            WorkMessage::Compile {
+                id,
+                key,
+                label,
+                build,
+                cancelled,
+                world_progress,
+            } => {
+                // Check before invoking the native compiler: changing settings
+                // supersedes old logical slots but previously those queued jobs
+                // still compiled every expensive PSO before being discarded.
+                // Do NOT attempt to cancel a native create_render_pipeline call
+                // already executing on this worker.
+                // The permit wait comes first so a job superseded while
+                // waiting is still skipped. The world worker's outer job only
+                // coordinates; its inner PSO fan-out takes one permit per PSO.
+                let _permit = (!world_worker).then(RuntimeCompilePermit::acquire);
+                if cancelled.load(Ordering::Acquire) {
+                    if pipeline_trace_enabled() {
+                        println!("[pipeline job SKIPPED] id={id} family={} slot={} superseded before start",
+                            key.family, key.slot);
+                    }
+                    let _ = done_tx.send(CompletedJob {
+                        id, key, label, elapsed: Duration::ZERO,
+                        result: Err("superseded before compile".into()),
+                    });
+                    continue;
+                }
+                if stopping.load(Ordering::Acquire) {
+                    continue;
+                }
+                let traced = pipeline_trace_enabled();
+                if traced {
+                    println!("[pipeline job BEGIN] id={id} family={} slot={} hash={:016x} label={label} thread={:?}",
+                        key.family, key.slot, key.config, thread::current().name());
+                }
+                let started = Instant::now();
+                let active = ActiveCompileGuard::begin();
+                let world_job = WorldJobProgressGuard::begin(world_progress, id);
+                let result = wgpu::hal::djk_shader_progress::observe(record_shader_inputs, || {
+                    panic::catch_unwind(AssertUnwindSafe(build)).map_err(panic_message)
+                });
+                drop(world_job);
+                drop(active);
+                if traced || pipeline_trace_enabled() {
+                    println!("[pipeline job END] id={id} family={} slot={} hash={:016x} label={label} elapsed={:.1}ms result={}",
+                        key.family, key.slot, key.config, started.elapsed().as_secs_f64() * 1000.0,
+                        if result.is_ok() { "ok" } else { "PANIC" });
+                }
+                let _ = done_tx.send(CompletedJob {
+                    id,
+                    key,
+                    label,
+                    elapsed: started.elapsed(),
+                    result,
+                });
+            }
+        }
+        *last_work.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+    live.fetch_sub(1, Ordering::SeqCst);
+}
+
+/// Bounded elastic worker pool for gameplay-lazy render pipelines.
 ///
-/// The queue is intentionally non-blocking from the render thread.  Worker count
-/// defaults to two: enough to overlap independent driver compiles without turning
-/// a first-sighting event into a whole-machine CPU spike at very high frame rates.
+/// The queue is intentionally non-blocking from the render thread. Workers
+/// start as jobs arrive, up to the loading maximum (RuntimeCompilePermit caps
+/// how many compile at once), and exit after `IDLE_WORKER_EXIT` of quiet.
 pub(crate) struct PipelineJobManager {
     work_tx: mpsc::Sender<WorkMessage>,
     world_work_tx: mpsc::Sender<WorkMessage>,
+    done_tx: mpsc::Sender<CompletedJob>,
     done_rx: mpsc::Receiver<CompletedJob>,
-    workers: Vec<JoinHandle<()>>,
+    general_pool: WorkerPool,
+    // A long BSP lighting variant must not consume the workers that make
+    // newly visible sabers, models and FX renderable.
+    world_pool: WorkerPool,
     states: HashMap<PipelineJobKey, JobState>,
     next_id: u64,
     queued: u64,
@@ -243,107 +404,15 @@ impl PipelineJobManager {
     pub fn new() -> Self {
         let (work_tx, work_rx) = mpsc::channel::<WorkMessage>();
         let (world_work_tx, world_work_rx) = mpsc::channel::<WorkMessage>();
-        let world_work_rx = Arc::new(Mutex::new(world_work_rx));
         let (done_tx, done_rx) = mpsc::channel::<CompletedJob>();
-        let work_rx = Arc::new(Mutex::new(work_rx));
-        let stopping = Arc::new(AtomicBool::new(false));
-        // Spawn the loading maximum; RuntimeCompilePermit caps how many run at once.
         let worker_count = RUNTIME_COMPILE_LOADING.min(runtime_compile_core_cap());
-        let mut workers = Vec::with_capacity(worker_count);
-        // A long BSP lighting variant must not consume the workers that make
-        // newly visible sabers, models and FX renderable.
-        for index in 0..=worker_count {
-            let world_worker = index == worker_count;
-            let work_rx = Arc::clone(if world_worker {
-                &world_work_rx
-            } else {
-                &work_rx
-            });
-            let done_tx = done_tx.clone();
-            let stopping_worker = Arc::clone(&stopping);
-            let name = if world_worker {
-                "pipeline-compile-world".into()
-            } else {
-                format!("pipeline-compile-{}", index + 1)
-            };
-            if let Ok(handle) = thread::Builder::new().name(name).spawn(move || loop {
-                let message = {
-                    let receiver = match work_rx.lock() {
-                        Ok(receiver) => receiver,
-                        Err(_) => break,
-                    };
-                    receiver.recv()
-                };
-                let Ok(message) = message else { break };
-                match message {
-                    WorkMessage::Shutdown => break,
-                    WorkMessage::Compile {
-                        id,
-                        key,
-                        label,
-                        build,
-                        cancelled,
-                        world_progress,
-                    } => {
-                        // Check before invoking the native compiler: changing settings
-                        // supersedes old logical slots but previously those queued jobs
-                        // still compiled every expensive PSO before being discarded.
-                        // Do NOT attempt to cancel a native create_render_pipeline call
-                        // already executing on this worker.
-                        // The permit wait comes first so a job superseded while
-                        // waiting is still skipped. The world worker's outer job only
-                        // coordinates; its inner PSO fan-out takes one permit per PSO.
-                        let _permit = (!world_worker).then(RuntimeCompilePermit::acquire);
-                        if cancelled.load(Ordering::Acquire) {
-                            if pipeline_trace_enabled() {
-                                println!("[pipeline job SKIPPED] id={id} family={} slot={} superseded before start",
-                                    key.family, key.slot);
-                            }
-                            let _ = done_tx.send(CompletedJob {
-                                id, key, label, elapsed: Duration::ZERO,
-                                result: Err("superseded before compile".into()),
-                            });
-                            continue;
-                        }
-                        if stopping_worker.load(Ordering::Acquire) {
-                            continue;
-                        }
-                        let traced = pipeline_trace_enabled();
-                        if traced {
-                            println!("[pipeline job BEGIN] id={id} family={} slot={} hash={:016x} label={label} thread={:?}",
-                                key.family, key.slot, key.config, thread::current().name());
-                        }
-                        let started = Instant::now();
-                        let active = ActiveCompileGuard::begin();
-                        let world_job = WorldJobProgressGuard::begin(world_progress, id);
-                        let result = wgpu::hal::djk_shader_progress::observe(record_shader_inputs, || {
-                            panic::catch_unwind(AssertUnwindSafe(build)).map_err(panic_message)
-                        });
-                        drop(world_job);
-                        drop(active);
-                        if traced || pipeline_trace_enabled() {
-                            println!("[pipeline job END] id={id} family={} slot={} hash={:016x} label={label} elapsed={:.1}ms result={}",
-                                key.family, key.slot, key.config, started.elapsed().as_secs_f64() * 1000.0,
-                                if result.is_ok() { "ok" } else { "PANIC" });
-                        }
-                        let _ = done_tx.send(CompletedJob {
-                            id,
-                            key,
-                            label,
-                            elapsed: started.elapsed(),
-                            result,
-                        });
-                    }
-                }
-            }) {
-                workers.push(handle);
-            }
-        }
         Self {
             work_tx,
             world_work_tx,
+            done_tx,
             done_rx,
-            workers,
+            general_pool: WorkerPool::new(work_rx, worker_count, false),
+            world_pool: WorkerPool::new(world_work_rx, 1, true),
             states: HashMap::new(),
             next_id: 1,
             queued: 0,
@@ -359,7 +428,7 @@ impl PipelineJobManager {
             burst_needs_save: false,
             burst_world: BurstWorldProgress::default(),
             slang_requested: false,
-            stopping,
+            stopping: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -429,6 +498,12 @@ impl PipelineJobManager {
             })
             .is_ok()
         {
+            // After the send: see WorkerPool::ensure_worker.
+            if key.family == "world-variant" {
+                self.world_pool.ensure_worker(&self.done_tx, &self.stopping);
+            } else {
+                self.general_pool.ensure_worker(&self.done_tx, &self.stopping);
+            }
             self.queued = self.queued.saturating_add(1);
             if new_burst {
                 self.burst_world = world_progress;
@@ -617,15 +692,16 @@ impl Drop for PipelineJobManager {
                 cancelled.store(true, Ordering::Release);
             }
         }
-        for _ in 0..self.workers.len() {
+        for _ in 0..self.general_pool.live.load(Ordering::SeqCst) {
             let _ = self.work_tx.send(WorkMessage::Shutdown);
         }
-        let _ = self.world_work_tx.send(WorkMessage::Shutdown);
+        for _ in 0..self.world_pool.live.load(Ordering::SeqCst) {
+            let _ = self.world_work_tx.send(WorkMessage::Shutdown);
+        }
         // Detach rather than join: a worker inside a native compile cannot be
         // interrupted, and waiting for it made renderer teardown exceed the
         // vid_restart abandon timeout. Each worker owns its device handles and
-        // exits after its current pipeline.
-        self.workers.clear();
+        // exits after its current pipeline; idle ones also leave on `stopping`.
     }
 }
 

@@ -421,6 +421,8 @@ fn thunder_sample_index(value: u64) -> usize {
 }
 
 impl SoundPresenter {
+    /// `(sounds, bytes)` held by this presenter's SFX cache.
+    pub fn sound_cache_memory(&self) -> (usize, usize) { self.assets.cache_memory() }
     pub fn new(mut assets: AssetSearchPath, mix_khz: u8, steam_audio_enabled: bool, steam_audio_binaural_enabled: bool, steam_audio_environmental_enabled: bool) -> Self {
         let saber_definitions = load_saber_definitions(&mut assets).unwrap_or_else(|error| {
             eprintln!("AUDIO SABER DEFINITIONS UNAVAILABLE (default hum only): {error}");

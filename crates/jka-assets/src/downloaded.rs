@@ -238,6 +238,45 @@ pub fn merge_shaders(
     library: &Arc<BTreeMap<String, Shader>>,
 ) -> Arc<BTreeMap<String, Shader>> {
     let Some(layer) = current() else { return Arc::clone(library) };
+    // The player and entity presenters merge the same library against the
+    // same layer; share one merged copy (about 17 MiB) instead of one each.
+    // Weak references: the memo never keeps a library, layer or index alive.
+    struct Memo {
+        library: std::sync::Weak<BTreeMap<String, Shader>>,
+        layer: std::sync::Weak<Layer>,
+        index: crate::pk3::VfsIndexToken,
+        overrides: bool,
+        merged: std::sync::Weak<BTreeMap<String, Shader>>,
+    }
+    static MEMO: std::sync::Mutex<Option<Memo>> = std::sync::Mutex::new(None);
+    let index = assets.index_token();
+    let overrides = assets.asset_overrides_allowed();
+    let mut memo = MEMO.lock().unwrap_or_else(PoisonError::into_inner);
+    let hit = memo.as_ref().filter(|entry| {
+        entry.library.as_ptr() == Arc::as_ptr(library)
+            && entry.layer.as_ptr() == Arc::as_ptr(&layer)
+            && entry.index == index
+            && entry.overrides == overrides
+    });
+    if let Some(merged) = hit.and_then(|entry| entry.merged.upgrade()) {
+        return merged;
+    }
+    let merged = merge_into(assets, library, &layer);
+    *memo = Some(Memo {
+        library: Arc::downgrade(library),
+        layer: Arc::downgrade(&layer),
+        index,
+        overrides,
+        merged: Arc::downgrade(&merged),
+    });
+    merged
+}
+
+fn merge_into(
+    assets: &crate::pk3::AssetSearchPath,
+    library: &Arc<BTreeMap<String, Shader>>,
+    layer: &Layer,
+) -> Arc<BTreeMap<String, Shader>> {
     let additions: Vec<(&String, &Shader)> = layer.packs.iter()
         .flat_map(|pack| pack.shaders.iter())
         .filter(|(name, _)| {

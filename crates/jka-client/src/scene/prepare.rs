@@ -590,6 +590,7 @@ pub(in crate::scene) fn prepare_internal(
         .map(|shader| String::from_utf8_lossy(&shader.name).to_ascii_lowercase())
         .collect();
     let mut textures = Textures::new();
+    textures.set_pbr_companions(options.pbr_materials);
     if let Some(seed) = seed {
         textures.set_seed(materials::TextureSeed::new(seed));
     }

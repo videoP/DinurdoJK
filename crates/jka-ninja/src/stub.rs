@@ -74,9 +74,16 @@ pub fn flame_material_wgsl(_preset: FlamePreset) -> String {
 
 pub struct FlameField(std::convert::Infallible);
 
+pub struct FlameKernels(std::convert::Infallible);
+
+impl FlameKernels {
+    pub fn new(_device: &wgpu::Device) -> Result<Self, String> { Err(NOT_INCLUDED.into()) }
+}
+
 impl FlameField {
     pub fn new(
         _device: &wgpu::Device, _preset: FlamePreset, _images: [Option<&wgpu::TextureView>; FLAME_SIM_IMAGES],
+        _kernels: &FlameKernels,
     ) -> Result<Self, String> { Err(NOT_INCLUDED.into()) }
 
     pub fn encode(

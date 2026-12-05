@@ -79,6 +79,41 @@ commands! {
         } else {
             self.push_console_line("MEMORY CPU: no prepared map cache".to_owned());
         }
+        // Every app-side PreparedMap holder, each map counted once. Pixels
+        // shared between holders count only under the first.
+        let mib = |bytes: usize| bytes as f64 / (1024.0 * 1024.0);
+        let mut seen_maps = std::collections::HashSet::new();
+        let mut seen_pixels = std::collections::HashSet::new();
+        let holders = [
+            ("restart cache", self.prepared_map_cache.as_ref().map(|cache| &cache.map)),
+            ("cross-game seed", self.cross_game_map_seed.as_ref().map(|cache| &cache.map)),
+            ("vote prewarm", self.vote_map_prewarm.as_ref().and_then(|vote| vote.prepared.as_ref())),
+        ];
+        let mut lines = Vec::new();
+        for (holder, map) in holders {
+            let Some(map) = map else { continue };
+            if !seen_maps.insert(std::sync::Arc::as_ptr(map) as usize) {
+                lines.push(format!("MEMORY CPU {holder}: same PreparedMap as listed above"));
+                continue;
+            }
+            let parts = map.heap_estimate(&mut seen_pixels);
+            let total: usize = parts.iter().map(|(_, bytes)| bytes).sum();
+            let detail: Vec<_> = parts.iter().map(|(name, bytes)| format!("{name} {:.1}", mib(*bytes))).collect();
+            lines.push(format!("MEMORY CPU {holder} map: {:.1} MiB in listed buffers ({}); {} Arc owners",
+                mib(total), detail.join(", "), std::sync::Arc::strong_count(map)));
+        }
+        let sounds = [
+            ("game", self.game_session.as_ref().and_then(|session| session.sound_presenter.as_ref())),
+            ("menu emote", self.menu_emote_sound.as_ref()),
+        ];
+        for (owner, presenter) in sounds {
+            let Some((count, bytes)) = presenter.map(|presenter| presenter.sound_cache_memory()) else { continue };
+            lines.push(format!("MEMORY CPU {owner} sound cache: {:.1} MiB in {count} sounds (f32 + legacy i16)", mib(bytes)));
+        }
+        for line in lines { self.push_console_line(line); }
+        if let Some(line) = crate::heap_profile::write_report(self.prepared_map_cache.as_ref().map_or("no map", |cache| cache.label.as_str())) {
+            self.push_console_line(line);
+        }
         for line in self.studio_memory_report_lines() { self.push_console_line(line); }
         if self.render.is_some() {
             self.render_command(RenderCommand::MemoryInfo);

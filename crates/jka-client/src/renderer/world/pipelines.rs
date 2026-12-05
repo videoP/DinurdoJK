@@ -1617,10 +1617,8 @@ fn reflected_pipeline_key(mut original: PipelineKey) -> PipelineKey {
     original
 }
 
-/// Runtime compilations always execute on the one dedicated world worker.
-/// Checking cancellation between actual native PSOs avoids spending another
-/// minute finishing an obsolete settings permutation. Native driver calls
-/// cannot be interrupted, and a cancelled partial variant is never activated.
+/// The runtime world worker can build independent misses under the shared
+/// compile limit. Synchronous rebuild callers keep the serial path.
 fn compile_cached_world_pass<K: Sync + std::fmt::Debug>(
     label: &str,
     jobs: &[K],
@@ -1631,43 +1629,61 @@ fn compile_cached_world_pass<K: Sync + std::fmt::Debug>(
     parallel_load: bool,
 ) -> Option<Vec<wgpu::RenderPipeline>> {
     let start = Instant::now();
-    if parallel_load {
+    let on_world_worker = thread::current().name() == Some("pipeline-compile-world");
+    if parallel_load || on_world_worker {
+        let progress = on_world_worker
+            .then(|| crate::pipeline_jobs::ParallelWorldPipelinePass::begin(jobs.len()))
+            .flatten();
         // Resolve hits and coalesce identical misses before any native calls.
         // Preserve input order, including multiple logical jobs sharing a PSO.
         let mut outputs = Vec::with_capacity(jobs.len());
         let mut missing = Vec::new();
         let mut missing_slots = std::collections::HashMap::new();
         let mut slots = Vec::with_capacity(jobs.len());
-        for job in jobs {
+        for (index, job) in jobs.iter().enumerate() {
             if cancelled.load(Ordering::Acquire) { return None; }
             let key = identity(job);
             if let Some(existing) = catalog.pipelines.get(&key) {
+                if let Some(progress) = &progress {
+                    progress.observe(index, label, job, true, || ());
+                }
                 outputs.push(Some(existing.clone()));
                 slots.push(None);
             } else {
                 let slot = *missing_slots.entry(key).or_insert_with(|| {
                     let slot = missing.len();
-                    missing.push(job);
+                    missing.push((index, job));
                     slot
                 });
                 outputs.push(None);
-                slots.push(Some(slot));
+                slots.push(Some((slot, missing[slot].0 != index)));
             }
         }
         let new_count = missing.len();
-        let compiled = compile_pipeline_jobs(label, missing, |job| {
-            if cancelled.load(Ordering::Acquire) { None } else { Some(create(*job)) }
-        });
+        let compiled = compile_pipeline_jobs_until(label, missing, Some(cancelled), |&(index, job)| {
+            if let Some(progress) = &progress {
+                progress.observe(index, label, job, false, || create(job))
+            } else {
+                create(job)
+            }
+        })?;
         if cancelled.load(Ordering::Acquire) { return None; }
         let mut result = Vec::with_capacity(jobs.len());
-        for (output, slot) in outputs.into_iter().zip(slots) {
+        for (index, (output, slot)) in outputs.into_iter().zip(slots).enumerate() {
             result.push(match (output, slot) {
                 (Some(pipeline), _) => pipeline,
-                (None, Some(i)) => compiled.get(i)?.as_ref()?.clone(),
+                (None, Some((i, duplicate))) => {
+                    if duplicate {
+                        if let Some(progress) = &progress {
+                            progress.observe(index, label, &jobs[index], true, || ());
+                        }
+                    }
+                    compiled.get(i)?.clone()
+                }
                 _ => return None,
             });
         }
-        rverbose!(1, "[WORLD PSO LOAD] {label}: {new_count} new / {} reused (resident or deduplicated) in {:.1} ms wall",
+        rverbose!(1, "[WORLD PSO] {label}: {new_count} new / {} reused (resident or deduplicated) in {:.1} ms wall",
             jobs.len().saturating_sub(new_count), start.elapsed().as_secs_f64() * 1000.0);
         return Some(result);
     }
@@ -1733,6 +1749,7 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
     cancelled: &std::sync::atomic::AtomicBool,
     parallel_load: bool,
 ) -> Option<WorldPipelineVariant> {
+    let parallel_passes = parallel_load || thread::current().name() == Some("pipeline-compile-world");
     // Every eligible material has a specialized PSO in this complete variant.
     // The general base PSO is never selected for such a key; retain general
     // pipelines for sky, fused stages and the authored ocean path only.
@@ -1875,7 +1892,7 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
         let encoded_fog_start = Instant::now();
         let encoded_fog_pipelines = super::legacy_blend::fog_pipelines(
             device, layout, shader, surface_format, msaa_samples,
-            plan.base_keys.iter().copied(), shader_variant, parallel_load);
+            plan.base_keys.iter().copied(), shader_variant, parallel_passes, cancelled)?;
         if !parallel_load {
             crate::pipeline_jobs::trace_readiness(format_args!(
                 "phase=encoded-fog count={} wall_ms={:.3}",
@@ -1914,7 +1931,7 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
     } else {
         super::legacy_blend::pipelines(
             device, layout, shader, surface_format, msaa_samples,
-            plan.base_keys.iter().copied(), shader_variant, parallel_load)
+            plan.base_keys.iter().copied(), shader_variant, parallel_passes, cancelled)?
     }) };
 
     let (pipelines, legacy_dlight_pipelines, fog_pass_pipelines, reflection_pipelines,
@@ -1940,10 +1957,11 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
                 encoded_world.join().expect(PANIC))
         })
     } else {
-        (base_group(), legacy_dlight_group(), fog_pass_group(), reflection_group(),
-            reflection_fog_group(), camera_portal_group(), camera_portal_fog_group(),
-            specialized_group(), encoded_fog_group(), encoded_world_group())
+        (Some(base_group()?), Some(legacy_dlight_group()?), Some(fog_pass_group()?), Some(reflection_group()?),
+            Some(reflection_fog_group()?), Some(camera_portal_group()?), Some(camera_portal_fog_group()?),
+            Some(specialized_group()?), Some(encoded_fog_group()?), Some(encoded_world_group()?))
     };
+    if cancelled.load(Ordering::Acquire) { return None; }
     let (pipelines, legacy_dlight_pipelines, fog_pass_pipelines, reflection_pipelines,
         reflection_fog_pass_pipelines, camera_portal_pipelines, camera_portal_fog_pass_pipelines,
         specialized_pipelines, encoded_fog_pipelines, encoded_world_pipelines) = (
@@ -2074,8 +2092,21 @@ where
     K: Sync + std::fmt::Debug,
     T: Send,
 {
+    compile_pipeline_jobs_until(label, jobs, None, create).expect("uncancellable pipeline batch")
+}
+
+fn compile_pipeline_jobs_until<K, T>(
+    label: &str,
+    jobs: Vec<K>,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+    create: impl Fn(&K) -> T + Sync,
+) -> Option<Vec<T>>
+where
+    K: Sync + std::fmt::Debug,
+    T: Send,
+{
     if jobs.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let started = Instant::now();
     // Runtime-lazy jobs already execute inside the bounded persistent pipeline
@@ -2096,15 +2127,19 @@ where
         pipeline_compile_workers(jobs.len())
     };
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let is_cancelled = || cancelled.is_some_and(|flag| flag.load(Ordering::Acquire));
     let run_worker = || {
         let mut done = Vec::new();
-        loop {
+        while !is_cancelled() {
             let index = next.fetch_add(1, Ordering::Relaxed);
             let Some(job) = jobs.get(index) else {
                 break;
             };
             let _permit = on_world_worker
                 .then(crate::pipeline_jobs::RuntimeCompilePermit::acquire);
+            if is_cancelled() {
+                break;
+            }
             let _active = (!on_runtime_pipeline_worker)
                 .then(crate::pipeline_jobs::ActiveCompileGuard::begin);
             let job_started = Instant::now();
@@ -2116,9 +2151,14 @@ where
             let concise = detail.split("class: ").nth(1)
                 .and_then(|rest| rest.split(", cull:").next())
                 .unwrap_or("world pipeline");
-            let stage = crate::pipeline_jobs::WorldPipelineStageGuard::begin_if_tracked(
-                (index + 1) as u32, jobs.len() as u32,
-            );
+            // The cancellable world pass owns progress for its original indices.
+            let stage = if cancelled.is_none() {
+                crate::pipeline_jobs::WorldPipelineStageGuard::begin_if_tracked(
+                    (index + 1) as u32, jobs.len() as u32,
+                )
+            } else {
+                None
+            };
             let value = if let Some(stage) = &stage {
                 stage.build(|| create(job))
             } else {
@@ -2149,6 +2189,9 @@ where
                 .collect::<Vec<_>>()
         })
     };
+    if is_cancelled() {
+        return None;
+    }
     finished.sort_unstable_by_key(|&(index, ..)| index);
     let summed = finished
         .iter()
@@ -2169,7 +2212,27 @@ where
         slowest,
         summed / finished.len() as f64,
     );
-    finished.into_iter().map(|(_, value, _)| value).collect()
+    Some(finished.into_iter().map(|(_, value, _)| value).collect())
+}
+
+pub(super) fn compile_world_pipeline_jobs<K, T>(
+    label: &str,
+    jobs: &[K],
+    cancelled: &std::sync::atomic::AtomicBool,
+    create: impl Fn(&K) -> T + Sync,
+) -> Option<Vec<T>>
+where
+    K: Sync + std::fmt::Debug,
+    T: Send,
+{
+    let progress = crate::pipeline_jobs::ParallelWorldPipelinePass::begin(jobs.len());
+    compile_pipeline_jobs_until(label, jobs.iter().enumerate().collect(), Some(cancelled), |&(i, job)| {
+        if let Some(progress) = &progress {
+            progress.observe(i, label, job, false, || create(job))
+        } else {
+            create(job)
+        }
+    })
 }
 
 pub(in crate::renderer) fn legacy_dlight_receives(source: &DrawBatch) -> bool {

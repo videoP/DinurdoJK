@@ -1905,8 +1905,8 @@ impl PlayerPresenter {
         // table while preserving already-decoded model/texture caches.
         let mut shader_warnings = Vec::new();
         let (shaders, diagnostics) =
-            materials::shader_library(&mut self.assets, &mut shader_warnings, self.pbr)?;
-        self.shaders = jka_assets::downloaded::merge_shaders(&self.assets, &Arc::new(shaders));
+            materials::shared_shader_library(&mut self.assets, &mut shader_warnings, None, self.pbr)?;
+        self.shaders = jka_assets::downloaded::merge_shaders(&self.assets, &shaders);
         for warning in shader_warnings {
             rverbose!(1, "PLAYER MATERIAL REFRESH WARNING: {warning}");
         }

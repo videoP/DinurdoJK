@@ -102,23 +102,22 @@ pub(in crate::renderer) fn pipelines(
     keys: impl Iterator<Item = PipelineKey>,
     variant: crate::renderer::WorldShaderVariantKey,
     parallel: bool,
-) -> BTreeMap<PipelineKey, wgpu::RenderPipeline> {
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Option<BTreeMap<PipelineKey, wgpu::RenderPipeline>> {
     let encoded_format = encoded_format(format);
     let keys = keys.collect::<std::collections::BTreeSet<_>>();
     if !keys.iter().any(|key| additive_pipeline(*key)) {
-        return BTreeMap::new();
+        return Some(BTreeMap::new());
     }
     if parallel {
-        // Map load: no per-stage HUD tracking, so fan out like the other
-        // world passes instead of compiling one PSO at a time (~300 ms on ctf4).
         let jobs = keys.into_iter().filter(|key| key.class != crate::renderer::DrawClass::Sky)
             .collect::<Vec<_>>();
-        let compiled = super::pipelines::compile_pipeline_jobs("encoded-world", jobs.clone(), |&key|
-            create_pipeline(device, layout, shader, encoded_format, samples, key, variant, None));
-        return jobs.into_iter().zip(compiled).collect();
+        let compiled = super::pipelines::compile_world_pipeline_jobs("encoded-world", &jobs, cancelled, |&key|
+            create_pipeline(device, layout, shader, encoded_format, samples, key, variant, None))?;
+        return Some(jobs.into_iter().zip(compiled).collect());
     }
     let total = keys.iter().filter(|key| key.class != crate::renderer::DrawClass::Sky).count() as u32;
-    keys.into_iter().filter(|key| key.class != crate::renderer::DrawClass::Sky)
+    Some(keys.into_iter().filter(|key| key.class != crate::renderer::DrawClass::Sky)
         .enumerate()
         .map(|(index, key)| {
             let stage = crate::pipeline_jobs::WorldPipelineStageGuard::begin_if_tracked(index as u32 + 1, total);
@@ -132,7 +131,7 @@ pub(in crate::renderer) fn pipelines(
             };
             (key, pipeline)
         })
-        .collect()
+        .collect())
 }
 
 pub(in crate::renderer) fn fog_pipelines(
@@ -144,10 +143,11 @@ pub(in crate::renderer) fn fog_pipelines(
     keys: impl Iterator<Item = PipelineKey>,
     variant: crate::renderer::WorldShaderVariantKey,
     parallel: bool,
-) -> BTreeMap<(PipelineKey, bool), wgpu::RenderPipeline> {
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Option<BTreeMap<(PipelineKey, bool), wgpu::RenderPipeline>> {
     let keys = keys.collect::<std::collections::BTreeSet<_>>();
     if !variant.legacy_fog || !keys.iter().any(|key| additive_pipeline(*key)) {
-        return BTreeMap::new();
+        return Some(BTreeMap::new());
     }
     let encoded_format = encoded_format(format);
     if parallel {
@@ -158,20 +158,20 @@ pub(in crate::renderer) fn fog_pipelines(
         let unique = jobs.iter()
             .map(|&(original, depth)| super::pipelines::legacy_fog_pass_pipeline_key(original, depth))
             .collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>();
-        let compiled = super::pipelines::compile_pipeline_jobs("encoded-fog", unique.clone(), |&key|
+        let compiled = super::pipelines::compile_world_pipeline_jobs("encoded-fog", &unique, cancelled, |&key|
             crate::renderer::create_world_pipeline_specialized(
                 device, layout, shader, encoded_format, key, samples,
                 true, true, Some(variant), false, None, None, false, false, true, None, None,
-            ));
+            ))?;
         let by_key = unique.into_iter().zip(compiled).collect::<BTreeMap<_, _>>();
-        return jobs.into_iter().map(|(original, depth)| {
+        return Some(jobs.into_iter().map(|(original, depth)| {
             let key = super::pipelines::legacy_fog_pass_pipeline_key(original, depth);
             ((original, depth), by_key[&key].clone())
-        }).collect();
+        }).collect());
     }
     let mut compiled = BTreeMap::new();
     let total = 2 * keys.iter().filter(|key| key.class != crate::renderer::DrawClass::Sky).count() as u32;
-    keys.into_iter().filter(|key| key.class != crate::renderer::DrawClass::Sky)
+    Some(keys.into_iter().filter(|key| key.class != crate::renderer::DrawClass::Sky)
         .flat_map(|key| [false, true].map(move |depth| (key, depth)))
         .enumerate()
         .map(|(index, (original, depth))| {
@@ -191,7 +191,7 @@ pub(in crate::renderer) fn fog_pipelines(
                 create()
             };
             ((original, depth), pipeline)
-        }).collect()
+        }).collect())
 }
 
 /// Resume the existing ordered command stream after changing attachment views.

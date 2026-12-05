@@ -4,7 +4,110 @@ use crate::scene::{
 };
 use jka_assets::pk3::dinurdojk_cache_directory;
 
+/// Images whose texels CPU sun work reads after upload: lightmap_sun traces
+/// and original_sun masks sample alpha-tested and translucent casters plus
+/// alphaShadow/lightFilter shadow images (also hashed by sun_bake). Remap
+/// installs rebuild sun geometry from the restart cache's original table.
+pub(crate) fn sun_caster_texture_mask<'a>(
+    texture_count: usize,
+    batches: impl IntoIterator<Item = &'a DrawBatch>,
+) -> Vec<bool> {
+    let mut needed = vec![false; texture_count];
+    let mut mark = |index: Option<usize>| {
+        if let Some(slot) = index.and_then(|index| needed.get_mut(index)) { *slot = true; }
+    };
+    for batch in batches {
+        if batch.alpha_cutoff != 0.0 || batch.pipeline.class == super::DrawClass::Transparent {
+            mark(batch.texture);
+        }
+        if batch.alpha_shadow || batch.light_filter {
+            mark(batch.baked_shadow_texture);
+        }
+    }
+    needed
+}
+
 impl super::PreparedMap {
+    /// Restart-cache only: drop CPU pixels of plain decoded material images,
+    /// which after upload live on the GPU and are reproducible from their
+    /// provider (`restore_released_pixels`). Kept: images without a content
+    /// hash (generated, shader-policy variants, sub-BSP/remap suffixes),
+    /// videos, FP16 images and sun casters. Returns the bytes released.
+    pub(crate) fn release_reloadable_pixels(&mut self) -> usize {
+        let mut keep = sun_caster_texture_mask(self.textures.len(),
+            self.batches.iter().chain(&self.pvs_batches).chain(&self.inline_batches));
+        for video in &self.videos {
+            if let Some(slot) = keep.get_mut(video.texture) { *slot = true; }
+        }
+        let releasable: Vec<usize> = self.textures.iter().enumerate()
+            .filter(|&(index, image)| !keep[index]
+                && self.texture_hashes.get(index).is_some_and(|&hash| hash != 0)
+                && image.source.is_some() && image.rgba16f.is_none() && !image.rgba.is_empty())
+            .map(|(index, _)| index)
+            .collect();
+        if releasable.is_empty() { return 0; }
+        let empty = crate::materials::SharedPixels::<u8>::default();
+        let textures = Arc::make_mut(&mut self.textures);
+        releasable.into_iter().map(|index| {
+            let image = &mut textures[index];
+            let bytes = image.rgba.capacity();
+            image.rgba = empty.clone();
+            bytes
+        }).sum()
+    }
+
+    fn released_pixel_indices(&self) -> Vec<usize> {
+        self.textures.iter().enumerate()
+            .filter(|&(index, image)| image.rgba.is_empty() && image.rgba16f.is_none()
+                && image.width > 0 && image.height > 0 && image.source.is_some()
+                && self.texture_hashes.get(index).is_some_and(|&hash| hash != 0))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    pub(crate) fn has_released_pixels(&self) -> bool {
+        !self.released_pixel_indices().is_empty()
+    }
+
+    /// Re-decode every image `release_reloadable_pixels` emptied, in parallel,
+    /// before this map is uploaded again. Fails if any provider changed.
+    pub(crate) fn restore_released_pixels(&mut self, root: &Path, game: Option<&Path>) -> Result<usize, String> {
+        use rayon::prelude::*;
+        let missing = self.released_pixel_indices();
+        if missing.is_empty() { return Ok(0); }
+        let assets = jka_assets::pk3::AssetSearchPath::open_game(root, game)
+            .map_err(|error| error.to_string())?;
+        let restored = missing.par_iter()
+            .map_init(|| assets.fork(), |assets, &index| {
+                let hash = self.texture_hashes.get(index).copied().unwrap_or(0);
+                crate::materials::reload_released_texture(assets, &self.textures[index], hash)
+                    .map(|image| (index, image))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let count = restored.len();
+        let textures = Arc::make_mut(&mut self.textures);
+        for (index, image) in restored { textures[index] = image; }
+        Ok(count)
+    }
+
+    /// Last resort when a provider changed under a released image: show the
+    /// visible missing-texture checker rather than upload an empty buffer.
+    pub(crate) fn placeholder_released_pixels(&mut self) {
+        let missing = self.released_pixel_indices();
+        if missing.is_empty() { return; }
+        let textures = Arc::make_mut(&mut self.textures);
+        for index in missing {
+            let image = &mut textures[index];
+            *image = crate::materials::TextureData {
+                label: std::mem::take(&mut image.label),
+                source: image.source.take(),
+                clamp: image.clamp,
+                srgb: image.srgb,
+                ..crate::materials::missing_texture_data()
+            };
+        }
+    }
+
     pub(crate) fn intern_images(&mut self) {
         for images in [&mut self.textures, &mut self.lightmaps, &mut self.deluxemaps] {
             for image in Arc::make_mut(images) { image.intern_pixels(); }

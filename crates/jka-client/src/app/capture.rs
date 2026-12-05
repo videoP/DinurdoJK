@@ -168,6 +168,18 @@ impl App {
             self.console_status = "SCREENSHOT: map data is not ready".into();
             return;
         };
+        // The capture renderer uploads this map itself; give it the material
+        // pixels the restart cache released, read with this session's VFS.
+        let map = if cache.map.has_released_pixels() {
+            let mut map = cache.map.as_ref().clone();
+            if let Err(error) = map.restore_released_pixels(&self.base, self.game.as_deref()) {
+                self.console_status = format!("SCREENSHOT: could not reload map textures ({error})");
+                return;
+            }
+            Arc::new(map)
+        } else {
+            Arc::clone(&cache.map)
+        };
         let Some(window) = self.window.as_ref() else { return; };
         let size = window.inner_size();
         let snapshot = self.render_snapshot();
@@ -199,7 +211,7 @@ impl App {
         self.photo_progress = None;
         let request = crate::renderer::PhotoCaptureRequest {
             cancel,
-            options, snapshot, hud, map: Arc::clone(&cache.map), game: self.game.clone(),
+            options, snapshot, hud, map, game: self.game.clone(),
             directory: self.game_write_path("screenshots"), metadata: crate::screenshot::ScreenshotMetadata {
                 capture: Some(crate::screenshot::ScreenshotCapture {
                     panorama: options.panorama,

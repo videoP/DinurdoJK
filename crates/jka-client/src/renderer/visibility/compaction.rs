@@ -438,6 +438,17 @@ pub(in crate::renderer) fn instantiate_portal_draw_plans(
         .iter()
         .map(|geometry| {
             if geometry.members.iter().all(|&member| world_piece(member) && member < full_batches.len()) {
+                // One non-empty member with its own runs: merging would only
+                // copy them (offsets start at 0), so share that allocation.
+                if let [member] = geometry.members[..] {
+                    let piece = &full_batches[member];
+                    if !piece.face_cull_runs.is_empty() && piece.indexed_range.end > piece.indexed_range.start {
+                        return (
+                            merged_face_plane(std::iter::once(&piece.face_cull_plane)),
+                            Arc::clone(&piece.face_cull_runs),
+                        );
+                    }
+                }
                 (
                     merged_face_plane(geometry.members.iter().map(|&member| &full_batches[member].face_cull_plane)),
                     Arc::from(merged_face_runs(geometry.members.iter().map(|&member| &full_batches[member]))),
@@ -448,7 +459,12 @@ pub(in crate::renderer) fn instantiate_portal_draw_plans(
         })
         .collect::<Vec<_>>();
 
-    let mut batches = full_batches.to_vec();
+    // Exact capacity: WorldBatch is large, and growing by doubling left up to
+    // half of a ~33 MB allocation unused for the whole map (ctf4).
+    let mut batches = Vec::with_capacity(full_batches.len() + plan.variants.len());
+    batches.extend_from_slice(full_batches);
+    cull_records.reserve(plan.variants.len());
+    initial_indirect.reserve(plan.variants.len());
     let variant_base = batches.len();
     let mut geometry_variants = vec![Vec::new(); plan.geometries.len()];
     for (index, variant) in plan.variants.iter().enumerate() {

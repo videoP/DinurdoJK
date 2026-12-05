@@ -720,6 +720,9 @@ impl Renderer {
             camera.view_projection(render_width, render_height), area_mask);
         let ninja_fire_active = self.ninja_fire.wants_frame() && self.world.is_some()
             && !collision_world_only && !competitive_no_world;
+        if !ninja_fire_active {
+            self.ninja_fire.track_idle_clock();
+        }
         let ninja_fire_volume_active = ninja_fire_active && self.ninja_fire.volume_wanted();
         // Transient-only HVOL cluster lists exist only while a smoke volume is
         // live, so Legacy/Vertex area-light clusters are otherwise unchanged.

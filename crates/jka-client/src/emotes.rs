@@ -765,8 +765,11 @@ type BundleMounts = std::collections::HashMap<String, jka_emotes::Bundle>;
 /// under, and the opened bundle. Any problem is local to this bundle.
 fn read_bundle(assets: &mut jka_assets::pk3::AssetSearchPath, name: &str, links: &Value) -> Result<(Vec<Emote>, String, jka_emotes::Bundle), String> {
     let (file,range)=assets.stored_location(name).map_err(|e|e.to_string())?.ok_or("emote provider disappeared")?;
-    let bundle = jka_emotes::Bundle::open_located_index(&file,name,range)?;
-    let mut root = bundle.manifest.clone();
+    let mut bundle = jka_emotes::Bundle::open_located_index(&file,name,range)?;
+    // The mount only needs the bundle's source and identity: playback
+    // re-reads the manifest (`validate_for_playback`). Keeping every parsed
+    // manifest in the mounts cost about 60 MiB with the shipped catalogue.
+    let mut root = std::mem::take(&mut bundle.manifest);
     let source_clips = root["source_audio"].as_object().map_or(0, |a| a.len());
     annotate_audio(&mut root["emotes"][0], source_clips);
     let prefix = bundle.runtime_prefix();

@@ -1239,6 +1239,12 @@ impl App {
         }) else {
             return false;
         };
+        // The cache released reloadable material pixels; restore them with
+        // this session's VFS. Any failure takes the full-rebuild path.
+        if let Err(error) = map.restore_released_pixels(&self.base, self.game.as_deref()) {
+            rverbose!(1, "[VID_RESTART] restart cache pixels unavailable ({error})");
+            return false;
+        }
         let clone_ms = clone_started.elapsed().as_secs_f64() * 1000.0;
 
         // These timings describe CPU preparation from the original load. A cached

@@ -36,6 +36,34 @@ mod ffi {
         pub fn VirtualQuery(address: *const core::ffi::c_void, buffer: *mut MemoryBasicInformation, length: usize) -> usize;
         pub fn GetCurrentProcess() -> *mut core::ffi::c_void;
         pub fn K32QueryWorkingSetEx(process: *mut core::ffi::c_void, buffer: *mut WorkingSetExInformation, size: u32) -> i32;
+        pub fn GetProcessHeaps(count: u32, heaps: *mut *mut core::ffi::c_void) -> u32;
+        pub fn ReadProcessMemory(process: *mut core::ffi::c_void, base: *const core::ffi::c_void,
+            buffer: *mut core::ffi::c_void, size: usize, read: *mut usize) -> i32;
+    }
+
+    /// Copy own-process memory without faulting on a page another thread just
+    /// decommitted: the call fails instead of raising an access violation.
+    pub fn read_own(address: usize, buffer: &mut [u8]) -> bool {
+        let mut read = 0usize;
+        // SAFETY: writes at most `buffer.len()` bytes into `buffer`.
+        let ok = unsafe {
+            ReadProcessMemory(GetCurrentProcess(), address as *const _, buffer.as_mut_ptr().cast(), buffer.len(), &mut read) != 0
+        };
+        ok && read == buffer.len()
+    }
+
+    /// Base addresses of the process heaps; index 0 is the default heap.
+    pub fn process_heaps() -> Vec<usize> {
+        let mut heaps = vec![std::ptr::null_mut(); 64];
+        loop {
+            // SAFETY: the buffer holds `heaps.len()` slots.
+            let count = unsafe { GetProcessHeaps(heaps.len() as u32, heaps.as_mut_ptr()) } as usize;
+            if count <= heaps.len() {
+                heaps.truncate(count);
+                return heaps.into_iter().map(|heap| heap as usize).collect();
+            }
+            heaps.resize(count, std::ptr::null_mut());
+        }
     }
 }
 
@@ -99,12 +127,34 @@ pub(super) fn report_lines() -> Vec<String> {
         buckets[2].0, mib(buckets[2].1), buckets[3].0, mib(buckets[3].1),
     ));
 
-    // Largest allocations with a sampled resident share (QueryWorkingSetEx).
+    // Largest allocations with a sampled resident share (QueryWorkingSetEx),
+    // their owner kind, and the zero-byte share of sampled resident pages.
+    let heaps = process_heaps();
     let mut largest: Vec<_> = allocations.into_iter().collect();
     largest.sort_unstable_by_key(|(_, (committed, _, _))| std::cmp::Reverse(*committed));
     const PAGE: usize = 4096;
     const SAMPLES: usize = 512;
-    for (base, (committed, protect, ranges)) in largest.into_iter().take(12) {
+    const ZERO_SAMPLES: usize = 64;
+    let mut page = vec![0u8; PAGE];
+    for (base, (committed, protect, ranges)) in largest.into_iter().take(16) {
+        // An NT heap or one of its extra segments starts with a segment
+        // header whose signature sits at +0x10 (0xFFEEFFEE); the segment heap
+        // uses 0xDDEEDDEE. Anything else is a direct VirtualAlloc, which
+        // includes Rust/CRT blocks above the heap's ~1 MiB direct threshold.
+        let owner = if let Some(index) = heaps.iter().position(|&heap| heap == base) {
+            format!("process heap #{index}{}", if index == 0 { " (default)" } else { "" })
+        } else {
+            let mut header = [0u8; 0x14];
+            let header_committed = ranges.iter().any(|&(start, _)| start == base);
+            match (header_committed && read_own(base, &mut header))
+                .then(|| u32::from_le_bytes([header[0x10], header[0x11], header[0x12], header[0x13]]))
+            {
+                Some(0xFFEE_FFEE) => "NT heap segment".to_owned(),
+                Some(0xDDEE_DDEE) => "segment heap".to_owned(),
+                Some(_) => "direct VirtualAlloc".to_owned(),
+                None => "direct VirtualAlloc (header not committed)".to_owned(),
+            }
+        };
         let pages = committed / PAGE;
         let stride = (pages / SAMPLES).max(1);
         let mut samples = Vec::with_capacity(SAMPLES);
@@ -131,8 +181,23 @@ pub(super) fn report_lines() -> Vec<String> {
         } else {
             "residency unknown".to_owned()
         };
+        // Read only pages already in the working set, so this report does not
+        // inflate the figure it measures.
+        let resident_pages: Vec<usize> = if ok {
+            samples.iter().filter(|s| s.VirtualAttributes & 1 != 0).map(|s| s.VirtualAddress).collect()
+        } else {
+            Vec::new()
+        };
+        let (mut zero, mut read) = (0usize, 0usize);
+        for &address in resident_pages.iter().step_by((resident_pages.len() / ZERO_SAMPLES).max(1)) {
+            if read_own(address, &mut page) {
+                zero += page.iter().filter(|&&byte| byte == 0).count();
+                read += PAGE;
+            }
+        }
+        let zeros = if read > 0 { format!(", {:.0}% zero bytes", zero as f64 * 100.0 / read as f64) } else { String::new() };
         lines.push(format!(
-            "MEMORY process allocation: {:.2} MiB at {base:#x}, protect {protect:#x}, {} region(s), {resident}",
+            "MEMORY process allocation: {:.2} MiB at {base:#x}, {owner}, protect {protect:#x}, {} region(s), {resident}{zeros}",
             mib(committed), ranges.len(),
         ));
     }

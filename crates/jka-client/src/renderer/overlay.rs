@@ -186,8 +186,11 @@ pub(in crate::renderer) struct UiExtImageLoader {
 
 #[derive(Default)]
 struct UiExtImageCache {
-    parsed: bool,
-    shaders: Option<std::collections::BTreeMap<String, jka_assets::shader::Shader>>,
+    /// The shader library failed to load once; do not retry per image set.
+    /// The library itself is not kept here: each image-set change borrows the
+    /// process-wide shared one (`materials::shared_shader_library`), so a
+    /// ~30 MiB menu library is not kept alive in game.
+    shader_library_failed: bool,
     /// Previously decoded authored stages: do not reparse/redecode an icon.
     stages: HashMap<String, Vec<crate::fx::draw::FxMaterial>>,
 }
@@ -245,24 +248,28 @@ impl UiExtImageLoader {
                 }
             };
             let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !cache.parsed {
+            let shaders = if cache.shader_library_failed { None } else {
                 let started = Instant::now();
                 let mut warnings = Vec::new();
-                cache.shaders = match crate::materials::shader_library(
-                    &mut assets, &mut warnings, false,
+                let shaders = match crate::materials::shared_shader_library(
+                    &mut assets, &mut warnings, None, false,
                 ) {
                     Ok((library, _)) => Some(library),
-                    Err(err) => { eprintln!("Extension HUD shader library: {err}"); None }
+                    Err(err) => {
+                        eprintln!("Extension HUD shader library: {err}");
+                        cache.shader_library_failed = true;
+                        None
+                    }
                 };
-                cache.parsed = true;
-                rverbose!(1, "UI extension shader library parsed on asset worker in {:.1} ms",
+                rverbose!(1, "UI extension shader library ready on asset worker in {:.1} ms",
                     started.elapsed().as_secs_f64() * 1000.0);
                 for warning in warnings {
                     rverbose!(3, "Extension HUD shader library: {warning}");
                 }
-            }
+                shaders
+            };
             let (images, shader_flags, source_dimensions) = decode_ui_extension_images(
-                &mut assets, cache.shaders.as_ref(), &wanted,
+                &mut assets, shaders.as_deref(), &wanted,
             );
             // Reuse the *same* native-res shelf packer/gutters/size budget as
             // ordinary JKA HUD icons. Nothing gets resampled to 256x256.
@@ -2778,8 +2785,8 @@ pub(in crate::renderer) fn load_ui_icon_atlas(
             // world and model loader (including .oshader), not a filename-only
             // atlas lookup. Resolve once per atlas creation, never per frame.
             let mut shader_warnings = Vec::new();
-            let shader_library = match crate::materials::shader_library(
-                &mut assets, &mut shader_warnings, false,
+            let shader_library = match crate::materials::shared_shader_library(
+                &mut assets, &mut shader_warnings, None, false,
             ) {
                 Ok((library, _diagnostics)) => library,
                 Err(error) => {

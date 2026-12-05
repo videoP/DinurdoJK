@@ -668,8 +668,11 @@ pub fn shader_library_with_jobs(
 
 /// Immutable definitions shared by the world and CGame on an identical VFS
 /// snapshot. Loose shader files remain live-editable and bypass this cache.
-/// Package replacement/refresh creates a new VFS index token. Retain at most
+/// Package replacement/refresh creates a new VFS index token. Remember at most
 /// three library snapshots, not archive handles or per-map GPU resources.
+/// Only the most recently used one is kept alive by this cache (a library is
+/// about 30 MiB; the menu and a pure server use different indexes); the others
+/// are found again only while a scene or presenter still holds them.
 #[derive(Clone, PartialEq, Eq)]
 struct SharedShaderKey {
     index: jka_assets::pk3::VfsIndexToken,
@@ -678,9 +681,19 @@ struct SharedShaderKey {
 }
 struct SharedShaderEntry {
     key: SharedShaderKey,
-    library: Arc<BTreeMap<String, Shader>>,
+    library: std::sync::Weak<BTreeMap<String, Shader>>,
+    /// Set on the newest entry only.
+    pinned: Option<Arc<BTreeMap<String, Shader>>>,
     diagnostics: ShaderLibraryDiagnostics,
     warnings: Vec<String>,
+}
+
+/// Make the last entry the only pinned one.
+fn pin_newest_shader_library(entries: &mut [SharedShaderEntry], newest: &Arc<BTreeMap<String, Shader>>) {
+    let last = entries.len().saturating_sub(1);
+    for (index, entry) in entries.iter_mut().enumerate() {
+        entry.pinned = (index == last).then(|| Arc::clone(newest));
+    }
 }
 static SHARED_SHADER_LIBRARIES: std::sync::OnceLock<std::sync::Mutex<Vec<SharedShaderEntry>>> = std::sync::OnceLock::new();
 
@@ -696,17 +709,20 @@ pub(crate) fn shared_shader_library(
         let mut entries = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(pos) = entries.iter().position(|entry| entry.key == key) {
             let entry = entries.remove(pos);
-            let library = Arc::clone(&entry.library);
-            let mut diagnostics = entry.diagnostics.clone();
-            diagnostics.read_ms = 0.0;
-            diagnostics.parse_cpu_ms = 0.0;
-            diagnostics.parse_wall_ms = 0.0;
-            warnings.extend(entry.warnings.iter().cloned());
-            entries.push(entry);
-            drop(entries);
-            if let Some(jobs) = jobs { jobs.mark_reused(Task::MapShaderParse); }
-            rverbose!(1, "[SHADER LIBRARY] reused {} parsed definitions", library.len());
-            return Ok((library, diagnostics));
+            // Nothing holds an unpinned library any more: parse it again.
+            if let Some(library) = entry.library.upgrade() {
+                let mut diagnostics = entry.diagnostics.clone();
+                diagnostics.read_ms = 0.0;
+                diagnostics.parse_cpu_ms = 0.0;
+                diagnostics.parse_wall_ms = 0.0;
+                warnings.extend(entry.warnings.iter().cloned());
+                entries.push(entry);
+                pin_newest_shader_library(&mut entries, &library);
+                drop(entries);
+                if let Some(jobs) = jobs { jobs.mark_reused(Task::MapShaderParse); }
+                rverbose!(1, "[SHADER LIBRARY] reused {} parsed definitions", library.len());
+                return Ok((library, diagnostics));
+            }
         }
     }
     // The index token intentionally does not change when the contents of an
@@ -725,10 +741,18 @@ pub(crate) fn shared_shader_library(
         // Concurrent cold misses may parse independently; never block a map
         // worker waiting for another loader whose jobs need that worker pool.
         // Publish only complete immutable results.
-        if !entries.iter().any(|entry| entry.key == key) {
-            if entries.len() >= 3 { entries.remove(0); }
-            entries.push(SharedShaderEntry { key, library: Arc::clone(&library), diagnostics: diagnostics.clone(), warnings: parse_warnings });
+        // A concurrent miss that published first wins, so both callers share
+        // one copy.
+        if let Some(published) = entries.iter().find(|entry| entry.key == key).and_then(|entry| entry.library.upgrade()) {
+            return Ok((published, diagnostics));
         }
+        entries.retain(|entry| entry.key != key);
+        if entries.len() >= 3 { entries.remove(0); }
+        entries.push(SharedShaderEntry {
+            key, library: Arc::downgrade(&library), pinned: None,
+            diagnostics: diagnostics.clone(), warnings: parse_warnings,
+        });
+        pin_newest_shader_library(&mut entries, &library);
     }
     Ok((library, diagnostics))
 }
@@ -929,6 +953,9 @@ pub struct Textures {
     /// renderer overwrites with decoded frames.
     pub videos: Vec<VideoSource>,
     video_cache: BTreeMap<String, Option<usize>>,
+    /// Resolve normal/RMO/roughness/metallic/height/specular companions.
+    /// Map preparation clears it when r_pbr is off; emissive stays.
+    pbr_companions: bool,
 }
 
 /// A `videoMap` texture. MP4 sources keep the original RoQ as a fallback
@@ -984,7 +1011,12 @@ impl Textures {
             generated_normal_cache: BTreeMap::new(),
             warnings: Vec::new(),
             load_stats: TextureLoadStats::default(),
+            pbr_companions: true,
         }
+    }
+
+    pub fn set_pbr_companions(&mut self, enabled: bool) {
+        self.pbr_companions = enabled;
     }
 
     /// Keep authored loading policies separate when shaders share an image qpath.
@@ -1752,11 +1784,42 @@ impl TextureSeed {
             .texture_hashes
             .iter()
             .enumerate()
-            .filter(|&(index, &hash)| hash != 0 && index < map.textures.len())
+            // The restart cache may have released an entry's CPU pixels.
+            .filter(|&(index, &hash)| hash != 0
+                && map.textures.get(index).is_some_and(|image| !image.rgba.is_empty()))
             .map(|(index, &hash)| (hash, index))
             .collect();
         Self { map: std::sync::Arc::clone(map), by_hash: std::sync::Arc::new(by_hash) }
     }
+}
+
+/// Re-decode a plain material image whose CPU pixels the restart cache
+/// released, from the provider recorded at load. The read bytes must
+/// reproduce `expected_hash`, the same identity `TextureSeed` copies by,
+/// so a pk3 changed on disk never substitutes a different image.
+pub(crate) fn reload_released_texture(
+    assets: &mut AssetSearchPath,
+    stub: &TextureData,
+    expected_hash: u64,
+) -> Result<TextureData, String> {
+    let source = stub.source.as_deref()
+        .ok_or_else(|| format!("{}: no recorded provider", stub.label))?;
+    let asset = assets.read_from_source(&stub.label, MAX_TEXTURE_FILE_BYTES, source)
+        .map_err(|error| format!("{}: {error}", stub.label))?
+        .ok_or_else(|| format!("{}: no longer in {}", stub.label, source.display()))?;
+    if texture_content_hash(&stub.label, &asset.bytes, stub.clamp, stub.srgb) != expected_hash {
+        return Err(format!("{}: changed on disk since the map was prepared", stub.label));
+    }
+    let (mut image, _, _) =
+        decode_texture_data_profiled(&stub.label, &asset.bytes, stub.clamp, true, stub.srgb)?;
+    if (image.width, image.height, image.mip_level_count)
+        != (stub.width, stub.height, stub.mip_level_count)
+    {
+        return Err(format!("{}: decoded layout differs from the prepared image", stub.label));
+    }
+    image.source = Some(asset.source);
+    image.intern_pixels();
+    Ok(image)
 }
 
 fn texture_content_hash(name: &str, bytes: &[u8], clamp: bool, srgb: bool) -> u64 {
@@ -2143,6 +2206,7 @@ impl Textures {
     ) -> Result<(), String> {
         let mut requests = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
+        let pbr_companions = self.pbr_companions;
         let cached = |path: &str, clamp, srgb| {
             self.cache.get(&(path.replace('\\', "/").to_ascii_lowercase(), clamp, srgb))
                 .copied().flatten()
@@ -2165,18 +2229,21 @@ impl Textures {
                 if seen.insert(key.clone()) { requests.push(key); }
                 true
             };
-            let normal_height = explicit(source.and_then(|s| s.normal_height_map.as_ref()))
-                || plan(NORMAL_HEIGHT_SUFFIXES, false);
-            if !normal_height && !explicit(source.and_then(|s| s.normal_map.as_ref())) {
-                plan(NORMAL_SUFFIXES, false);
+            // Same r_pbr gate as stage_enhancements: never decode unread maps.
+            if pbr_companions {
+                let normal_height = explicit(source.and_then(|s| s.normal_height_map.as_ref()))
+                    || plan(NORMAL_HEIGHT_SUFFIXES, false);
+                if !normal_height && !explicit(source.and_then(|s| s.normal_map.as_ref())) {
+                    plan(NORMAL_SUFFIXES, false);
+                }
+                let rmo = explicit(source.and_then(|s| s.rmo_map.as_ref())) || plan(RMO_SUFFIXES, false);
+                if !rmo {
+                    plan(ROUGHNESS_SUFFIXES, false);
+                    plan(METALLIC_SUFFIXES, false);
+                }
+                if !normal_height { plan(HEIGHT_SUFFIXES, false); }
+                if !explicit(source.and_then(|s| s.specular_map.as_ref())) { plan(SPECULAR_SUFFIXES, false); }
             }
-            let rmo = explicit(source.and_then(|s| s.rmo_map.as_ref())) || plan(RMO_SUFFIXES, false);
-            if !rmo {
-                plan(ROUGHNESS_SUFFIXES, false);
-                plan(METALLIC_SUFFIXES, false);
-            }
-            if !normal_height { plan(HEIGHT_SUFFIXES, false); }
-            if !explicit(source.and_then(|s| s.specular_map.as_ref())) { plan(SPECULAR_SUFFIXES, false); }
             plan(EMISSIVE_SUFFIXES, true);
         };
         for (name, flags) in materials {
@@ -2526,10 +2593,18 @@ fn stage_enhancements(
             })
         };
 
-    let explicit_normal_height = source
+    // PBR companions are sampled only by PBR/POM world variants, and both
+    // require r_pbr. Without it they are never read, so do not decode,
+    // upload or retain them: 2048^2 companion packs cost over 1 GB of RAM.
+    // Changing r_pbr re-prepares the map (App::map_prepare_restart_required).
+    let pbr = textures.pbr_companions;
+    let pbr_source = source.filter(|_| pbr);
+    let pbr_base = base_index.filter(|_| pbr);
+
+    let explicit_normal_height = pbr_source
         .and_then(|stage| explicit_linear(stage.normal_height_map.as_ref(), assets, textures));
     let autoload_normal_height = if explicit_normal_height.is_none() {
-        base_index.and_then(|index| optional_companion(assets, textures, index, NORMAL_HEIGHT_SUFFIXES, preferred_source))
+        pbr_base.and_then(|index| optional_companion(assets, textures, index, NORMAL_HEIGHT_SUFFIXES, preferred_source))
     } else {
         None
     };
@@ -2537,34 +2612,34 @@ fn stage_enhancements(
 
     let normal_texture = normal_height
         .or_else(|| {
-            source
+            pbr_source
                 .and_then(|stage| explicit_linear(stage.normal_map.as_ref(), assets, textures))
                 .or_else(|| {
-                    base_index.and_then(|index| {
+                    pbr_base.and_then(|index| {
                         optional_companion(assets, textures, index, NORMAL_SUFFIXES, preferred_source)
                     })
                 })
         })
         .or_else(|| {
-            (gen_normal_maps).then(|| base_index.and_then(|index| textures.generated_normal(index))).flatten()
+            (gen_normal_maps).then(|| pbr_base.and_then(|index| textures.generated_normal(index))).flatten()
         });
 
     let explicit_rmo =
-        source.and_then(|stage| explicit_linear(stage.rmo_map.as_ref(), assets, textures));
+        pbr_source.and_then(|stage| explicit_linear(stage.rmo_map.as_ref(), assets, textures));
     let autoload_rmo = if explicit_rmo.is_none() {
-        base_index.and_then(|index| optional_companion(assets, textures, index, RMO_SUFFIXES, preferred_source))
+        pbr_base.and_then(|index| optional_companion(assets, textures, index, RMO_SUFFIXES, preferred_source))
     } else {
         None
     };
     let rmo = explicit_rmo.or(autoload_rmo);
 
     let roughness_texture = rmo.or_else(|| {
-        base_index.and_then(|index| {
+        pbr_base.and_then(|index| {
             optional_companion(assets, textures, index, ROUGHNESS_SUFFIXES, preferred_source)
         })
     });
     let metallic_texture = rmo.or_else(|| {
-        base_index.and_then(|index| {
+        pbr_base.and_then(|index| {
             optional_companion(
                 assets,
                 textures,
@@ -2575,7 +2650,7 @@ fn stage_enhancements(
         })
     });
     let height_texture = normal_height.or_else(|| {
-        base_index.and_then(|index| {
+        pbr_base.and_then(|index| {
             optional_companion(
                 assets,
                 textures,
@@ -2585,10 +2660,10 @@ fn stage_enhancements(
             )
         })
     });
-    let specular_texture = source
+    let specular_texture = pbr_source
         .and_then(|stage| explicit_linear(stage.specular_map.as_ref(), assets, textures))
         .or_else(|| {
-            base_index.and_then(|index| {
+            pbr_base.and_then(|index| {
                 optional_companion(assets, textures, index, SPECULAR_SUFFIXES, preferred_source)
             })
         });

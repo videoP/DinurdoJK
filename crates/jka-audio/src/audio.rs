@@ -390,6 +390,16 @@ impl SoundDecodeResult {
     pub fn memory_bytes(&self) -> usize { self.decoded.as_ref().map_or(0, |s| s.samples.len() * 4) }
 }
 impl SoundAssets {
+    /// `(sounds, bytes)` retained by the SFX cache: f32 source samples plus
+    /// any resampled legacy i16 PCM, for `memory_info`.
+    pub fn cache_memory(&self) -> (usize, usize) {
+        let bytes = self.cache.values().map(|sound| {
+            let legacy = sound.legacy_pcm.lock().unwrap_or_else(|e| e.into_inner())
+                .as_ref().map_or(0, |pcm| pcm.samples.len() * 2);
+            sound.samples.len() * 4 + legacy
+        }).sum();
+        (self.cache.len(), bytes)
+    }
     pub fn emote_cached(&self, path: &str) -> bool { self.cache.contains_key(&path.to_ascii_lowercase()) }
     pub fn prepared_emote(&mut self, path: &str) -> Result<Arc<RegisteredSound>, String> {
         let key = path.to_ascii_lowercase();
