@@ -180,12 +180,23 @@ enum CjkFont {
     Done,
 }
 
+struct OutgoingDraft {
+    id: u64,
+    original: String,
+    target: &'static str,
+}
+
 #[derive(Default)]
 pub(in crate::app) struct ChatTranslation {
     pub(in crate::app) settings: ct::Settings,
     translator: ct::Translator,
     messages: VecDeque<ChatMessage>,
     next_id: u64,
+    // Composer jobs share the provider queue and ID space, but are never
+    // inserted into the incoming chat history or sent through its censor.
+    outgoing: Option<OutgoingDraft>,
+    pub(in crate::app) outgoing_menu: bool,
+    pub(in crate::app) outgoing_error: Option<String>,
     config: Option<Arc<ProviderConfig>>,
     in_session: bool,
     cjk_font: CjkFont,
@@ -266,6 +277,10 @@ impl ChatTranslation {
             .get(&slot)
             .filter(|rule| rule.name == name)
             .map_or((RuleMode::Default, None), |rule| (rule.mode, rule.source))
+    }
+
+    pub(in crate::app) fn outgoing_target(&self) -> Option<&'static str> {
+        self.outgoing.as_ref().map(|draft| draft.target)
     }
 
     /// Provider settings plus its key from Windows Credential Manager, read
@@ -433,16 +448,23 @@ fn plan(settings: &ct::Settings, message: &ChatMessage, ask: Ask, hint: Option<&
             return Err(reason.to_owned());
         }
     }
+    let target = lang::resolve_target(&settings.target);
+    let source = plan_source(settings.provider, &text, target, ask, hint)?;
+    Ok(Request { source, target, text })
+}
+
+fn plan_source(provider: ct::ProviderKind, text: &str, target: &'static str,
+    ask: Ask, hint: Option<&'static str>) -> Result<Option<&'static str>, String> {
+    let hint_script = hint.and_then(lang::find).map(|language| language.script);
     // A web service is only asked when the detector is confident, to spare
     // its quota and keep chat off the network. The local model costs neither:
     // it gets every line that is not clearly the target language already, and
     // a translation that comes back unchanged is dropped (see
     // `finish_chat_translation`).
-    let local = settings.provider == ct::ProviderKind::Local;
-    let target = lang::resolve_target(&settings.target);
+    let local = provider == ct::ProviderKind::Local;
     let target_script = lang::find(target).map_or(lang::Script::Latin, |language| language.script);
     let already = || Err(format!("already {}", lang::name(target)));
-    let source = match lang::detect(&text) {
+    let source = match lang::detect(text) {
         None => match hint {
             Some(hint) if hint == target && ask != Ask::Manual => return already(),
             Some(hint) if hint != target => Some(hint),
@@ -481,7 +503,7 @@ fn plan(settings: &ct::Settings, message: &ChatMessage, ask: Ask, hint: Option<&
             }
         }
     };
-    Ok(Request { source, target, text })
+    Ok(source)
 }
 
 /// A chat-box record as drawn: the line itself, the filter's version of it,
@@ -607,7 +629,15 @@ impl App {
         }
         state.next_id += 1;
         if state.messages.len() >= KEEP_MESSAGES {
-            state.messages.pop_front();
+            if let Some(evicted) = state.messages.pop_front() {
+                // The HL2 display can lose its live Unicode translation when
+                // the bounded chat history evicts the message.
+                for (index, id) in self.console_chat_ids.iter().enumerate() {
+                    if *id == Some(evicted.id) {
+                        self.console_hl2_layout.invalidate_row(index);
+                    }
+                }
+            }
         }
         state.messages.push_back(ChatMessage {
             id: state.next_id,
@@ -746,6 +776,87 @@ impl App {
         self.sync_console_chat_rows(Some(id));
     }
 
+    /// Explicit outgoing translation. Use the same provider, credentials,
+    /// queue, cache and manual detection policy as received chat. The editor
+    /// already holds Unicode, not the incoming wire's legacy byte container.
+    pub(in crate::app) fn request_outgoing_chat_translation(&mut self, target: &'static str) {
+        if self.overlay != OverlayMode::Chat || self.chat_unavailable()
+            || self.chat_translation.settings.mode == Mode::Off { return; }
+        self.cancel_outgoing_chat_translation();
+        let state = &mut self.chat_translation;
+        state.outgoing_menu = false;
+        let text = text::provider_text(self.chat_input.as_bytes(), ct::Codepage::Utf8, usize::MAX);
+        if text.is_empty() || text.chars().count() > usize::from(state.settings.max_chars) {
+            state.outgoing_error = Some(if text.is_empty() { "Nothing to translate".into() }
+                else { "Draft exceeds the configured translation length limit".into() });
+            state.outgoing_menu = true;
+            self.egui_repaint_requested = true;
+            return;
+        }
+        // For short, ambiguous drafts, the user's incoming target is a useful
+        // source hint. Confident detection still wins, as with player rules.
+        let hint = Some(lang::resolve_target(&state.settings.target));
+        let source = plan_source(state.settings.provider, &text, target, Ask::Manual, hint)
+            .unwrap_or(None);
+        let request = Request { source, target, text };
+        let config = state.config();
+        state.next_id += 1;
+        let id = state.next_id;
+        state.outgoing = Some(OutgoingDraft { id, original: self.chat_input.clone(), target });
+        let key = ct::Key { provider: config.kind, request };
+        match state.translator.submit(key, id, &config) {
+            Submit::Cached(translated) => self.finish_outgoing_chat_translation(id, Ok(translated)),
+            Submit::Pending => {}
+            Submit::Busy => self.finish_outgoing_chat_translation(id, Err("Too many translations waiting".into())),
+        }
+        self.egui_repaint_requested = true;
+    }
+
+    /// Forget only the composer waiter; never cancel incoming translations.
+    /// A provider call already in progress may still complete and be cached.
+    pub(in crate::app) fn cancel_outgoing_chat_translation(&mut self) {
+        let state = &mut self.chat_translation;
+        if let Some(draft) = state.outgoing.take() {
+            state.translator.forget_waiter(draft.id);
+            self.egui_repaint_requested = true;
+        }
+        if state.outgoing_error.take().is_some() {
+            self.egui_repaint_requested = true;
+        }
+    }
+
+    fn finish_outgoing_chat_translation(&mut self, id: u64, result: Result<Translated, String>) {
+        let state = &mut self.chat_translation;
+        if state.outgoing.as_ref().is_none_or(|draft| draft.id != id) { return; }
+        let Some(draft) = state.outgoing.take() else { return; };
+        self.egui_repaint_requested = true;
+        if self.overlay != OverlayMode::Chat || self.chat_unavailable()
+            || self.chat_input != draft.original { return; }
+        let result = result.and_then(|translated| {
+            if !super::chat::chat_draft_fits_wire(&translated.text) {
+                Err("Translation exceeds the server's chat length limit; original kept".into())
+            } else {
+                Ok(translated.text)
+            }
+        });
+        match result {
+            Ok(translated) => {
+                self.chat_translation.outgoing_menu = false;
+                self.chat_input = translated;
+                self.chat_cursor = self.chat_input.len();
+                self.chat_input_selected = false;
+                self.chat_player_completion = None;
+                self.note_chat_cursor_move();
+                self.publish_ui();
+            }
+            Err(error) => {
+                self.chat_translation.outgoing_error = Some(error);
+                self.chat_translation.outgoing_menu = true;
+                self.chat_emoji_picker.open = false;
+            }
+        }
+    }
+
     /// Once per frame. Free when translation has never been used.
     pub(in crate::app) fn poll_chat_translations(&mut self) {
         let in_session = self.game_session.is_some();
@@ -759,6 +870,10 @@ impl App {
                 self.cancel_quick_rundown();
             }
         }
+        if self.chat_translation.outgoing.as_ref().is_some_and(|draft|
+            self.overlay != OverlayMode::Chat || self.chat_unavailable() || self.chat_input != draft.original) {
+            self.cancel_outgoing_chat_translation();
+        }
         if !self.chat_translation.translator.active() {
             return;
         }
@@ -768,7 +883,11 @@ impl App {
         }
         for (ids, result) in finished {
             for id in ids {
-                self.filter_then_finish_chat_translation(id, result.clone());
+                if self.chat_translation.outgoing.as_ref().is_some_and(|draft| draft.id == id) {
+                    self.finish_outgoing_chat_translation(id, result.clone());
+                } else if self.chat_translation.has_message(id) {
+                    self.filter_then_finish_chat_translation(id, result.clone());
+                }
             }
         }
         self.publish_transient_ui();
@@ -784,6 +903,8 @@ impl App {
     }
 
     pub(in crate::app) fn cancel_chat_translations(&mut self) {
+        self.cancel_outgoing_chat_translation();
+        self.chat_translation.outgoing_menu = false;
         for id in self.chat_translation.translator.cancel_all() {
             if let Some(message) = self.chat_translation.message_mut(id) {
                 message.state = TranslationState::None;
@@ -812,6 +933,13 @@ impl App {
     /// classic console, its selection and copy all see the shown text. The
     /// chat log on disk keeps the original. `only` limits it to one message.
     pub(in crate::app) fn sync_console_chat_rows(&mut self, only: Option<u64>) {
+        // Unicode-only changes may leave the classic stored string identical.
+        // Invalidate the floating console metrics even in that case.
+        for (index, id) in self.console_chat_ids.iter().enumerate() {
+            if id.is_some() && (only.is_none() || *id == only) {
+                self.console_hl2_layout.invalidate_row(index);
+            }
+        }
         let display = self.chat_translation.settings.display;
         let mut changes = HashMap::new();
         for message in self.chat_translation.messages.iter_mut().filter(|message| only.is_none_or(|id| message.id == id)) {
@@ -1216,6 +1344,9 @@ impl App {
             .map(|family| InsertFontFamily { family, priority: FontPriority::Lowest })
             .collect();
         ctx.add_font(FontInsert::new(&name, egui::FontData::from_owned(bytes), families));
+        // Egui applies font insertions at a pass boundary. Reflow the current
+        // and next HL2 draw so cached heights never use the old fallback.
+        self.console_hl2_layout.font_refresh_frames = 2;
     }
 
     pub(in crate::app) fn save_chat_translation_key(&mut self) {
@@ -1301,6 +1432,14 @@ mod tests {
             censor: Censor::None,
             translation_censored: false,
         }
+    }
+
+    #[test]
+    fn outgoing_manual_source_uses_incoming_target_as_hint() {
+        assert_eq!(plan_source(ct::ProviderKind::MyMemory, "123", "es", Ask::Manual, Some("en")), Ok(Some("en")));
+        assert_eq!(plan_source(ct::ProviderKind::Local, "こんにちは", "en", Ask::Manual, Some("en")), Ok(Some("ja")));
+        let text = text::provider_text("^2¡Hola! Привет 你好".as_bytes(), ct::Codepage::Utf8, 300);
+        assert_eq!(text, "¡Hola! Привет 你好");
     }
 
     fn english() -> ct::Settings {

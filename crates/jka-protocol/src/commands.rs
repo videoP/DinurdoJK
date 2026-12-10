@@ -66,6 +66,9 @@ pub enum BigConfigOutcome {
 }
 
 impl BigConfigString {
+    /// A recording cannot begin after bcs0 but before its terminating bcs2.
+    pub fn pending(&self) -> bool { !self.buffer.is_empty() }
+
     pub fn feed(&mut self, command: &[u8]) -> BigConfigOutcome {
         let args = tokenize(command);
         let name = args.first().map(Vec::as_slice).unwrap_or_default();

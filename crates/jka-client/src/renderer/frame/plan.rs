@@ -152,7 +152,7 @@ impl Renderer {
         // full-post bucket so forced Unified/Advanced + r_hdr 1 pays only the
         // unavoidable 16F bandwidth and one tiny fullscreen resolve.
         let hdr_resolve = self.hdr_enabled
-            || (self.cloud_backend == 1 && self.clouds_enabled)
+            || (self.clouds_enabled)
             || self.blue_water_environment.weather_backend == 1;
         let rain_spatial_post = self.weather.rain.enabled && !self.weather.rain.fast_post;
         let rain_lens_copy = self.weather.rain.enabled
@@ -190,7 +190,8 @@ impl Renderer {
         // chosen output path. It does not by itself require our post-process
         // intermediate: with gamma/effects off the world can render directly
         // into the SMAA color target before SMAA resolves to the surface.
-        let compact_post_reason = hdr_resolve
+        let compact_post_reason = (self.ao_fields_enabled && self.world.is_some() && !self.asset_preview_mode)
+            || hdr_resolve
             || self.dlss_active()
             || gamma_enabled
             || lut_enabled
@@ -279,7 +280,6 @@ impl Renderer {
         );
         self.ensure_rain_post_pipeline(plan.rain_only_post);
         if self.thermal_vision != 0 { self.ensure_thermal_post_pipeline(); }
-        self.ensure_cloud_shadow_opaque_pipeline();
     }
 }
 

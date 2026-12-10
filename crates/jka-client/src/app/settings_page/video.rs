@@ -15,8 +15,8 @@ use crate::ui::settings_page::{ButtonView, Control, DialogView, Hit, ItemKind, P
 const NATIVE_SECTIONS: &[VideoSection] = &[
     VideoSection::Display, VideoSection::Geometry, VideoSection::Lighting, VideoSection::Materials,
     VideoSection::Effects, VideoSection::PostProcessing, VideoSection::Color, VideoSection::DebugTools,
-    VideoSection::Physics, VideoSection::Sun, VideoSection::Relighting, VideoSection::EnvironmentLooks,
-    VideoSection::AdvancedEnvironment, VideoSection::Clouds, VideoSection::Weather, VideoSection::Surface,
+    VideoSection::Physics, VideoSection::Sun, VideoSection::EnvironmentLooks,
+    VideoSection::Clouds, VideoSection::Weather, VideoSection::Surface,
     VideoSection::Water, VideoSection::BlueWater, VideoSection::River, VideoSection::Lava, VideoSection::Slime,
     VideoSection::Glass, VideoSection::Optimizations,
 ];
@@ -144,8 +144,8 @@ fn preset_has_page_settings(preset: QualityPreset, section: VideoSection) -> boo
 /// Sky, relighting and cloud sliders re-run static ray tracing per step;
 /// the bake waits while one is held (the egui page does the same).
 fn defers_relight_bake(section: VideoSection) -> bool {
-    matches!(section, VideoSection::Sun | VideoSection::Relighting
-        | VideoSection::AdvancedEnvironment | VideoSection::Clouds)
+    matches!(section, VideoSection::Sun | VideoSection::Lighting
+        | VideoSection::Clouds)
 }
 
 impl App {
@@ -166,9 +166,7 @@ impl App {
             VideoSection::DebugTools => self.debug_rows(rows),
             VideoSection::Physics => self.physics_rows(rows),
             VideoSection::Sun => self.sky_rows(rows),
-            VideoSection::Relighting => self.relighting_rows(rows),
             VideoSection::EnvironmentLooks => self.looks_rows(rows),
-            VideoSection::AdvancedEnvironment => self.advanced_environment_rows(rows),
             VideoSection::Clouds => self.clouds_rows(rows),
             VideoSection::Weather => self.weather_rows(rows),
             VideoSection::Surface => self.surface_rows(rows),

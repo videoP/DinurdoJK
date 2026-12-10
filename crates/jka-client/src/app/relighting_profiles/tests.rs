@@ -24,7 +24,7 @@ fn lighting_snapshot_covers_saved_controls_and_excludes_unrelated_settings() {
         "r_blueSkyMoonIntensity",
         "r_blueSkyRayleigh",
         "r_cloudCoverage",
-        "r_cloudBackend",
+        "r_blueCloudImpostors",
         "r_blueSkyWorldLighting",
     ] {
         assert!(values.contains_key(name), "missing sky control {name}");
@@ -37,7 +37,6 @@ fn lighting_snapshot_covers_saved_controls_and_excludes_unrelated_settings() {
         "r_bakeThreads",
         "r_blueSkyDiag",
         "r_blueSkyStrikePreview",
-        "r_blueSkyCubeAB",
         "r_blueCloudFreeze",
         "r_sunOverride",
         "r_cascadedShadows",

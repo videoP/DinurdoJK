@@ -29,6 +29,7 @@ mod command;
 pub mod conv;
 mod descriptor;
 mod device;
+pub mod sparse_r8;
 mod graphics_libraries;
 mod pipeline_binaries;
 mod ordinary_pipeline_identity;
@@ -36,6 +37,13 @@ pub mod pipeline_cache_progress;
 mod drm;
 mod instance;
 mod pipeline_disk_cache;
+
+/// DinurdoJK patch: drop the on-disk pipelines built from a fragment shader that
+/// its source no longer compiles to. `words` are the SPIR-V the module was
+/// created with.
+pub fn djk_retire_fragment_spirv(words: &[u32]) {
+    pipeline_disk_cache::retire_fragment(words);
+}
 mod spirv_link_lab;
 mod spirv_link_native;
 mod spirv_link_cache;
@@ -528,6 +536,7 @@ struct DeviceShared {
     private_caps: PrivateCapabilities,
     workarounds: Workarounds,
     features: wgt::Features,
+    sparse_r8_enabled: std::sync::OnceLock<bool>,
     render_passes: Mutex<FastHashMap<RenderPassKey, vk::RenderPass>>,
     graphics_libraries: std::sync::OnceLock<graphics_libraries::LibraryCache>,
     pipeline_binaries: std::sync::OnceLock<pipeline_binaries::BinaryCache>,
@@ -671,6 +680,10 @@ pub struct Queue {
     relay_semaphores: Mutex<RelaySemaphores>,
     signal_semaphores: Mutex<SemaphoreList>,
     wait_semaphores: Mutex<SemaphoreList>,
+    /// DinurdoJK: Vulkan requires external synchronization of the VkQueue.
+    /// Held around every raw queue operation (submit, present, wait idle and
+    /// sparse binds), so a native sparse bind can never race a wgpu submit.
+    raw_lock: Mutex<()>,
 }
 
 impl fmt::Debug for Queue {
@@ -682,6 +695,7 @@ impl fmt::Debug for Queue {
             relay_semaphores: _,
             signal_semaphores: _,
             wait_semaphores: _,
+            raw_lock: _,
         } = self;
         f.debug_struct("Queue")
             .field("family_index", family_index)
@@ -1524,6 +1538,7 @@ impl crate::Queue for Queue {
         );
 
         profiling::scope!("vkQueueSubmit");
+        let _raw = self.raw_lock.lock();
         unsafe {
             self.device
                 .raw
@@ -1548,6 +1563,7 @@ impl crate::Queue for Queue {
     }
 
     unsafe fn wait_for_idle(&self) -> Result<(), crate::DeviceError> {
+        let _raw = self.raw_lock.lock();
         unsafe { self.device.raw.queue_wait_idle(self.raw) }
             .map_err(map_host_device_oom_and_lost_err)
     }

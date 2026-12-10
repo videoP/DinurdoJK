@@ -232,6 +232,7 @@ impl App {
     /// Rebuild only when the map or the positions of live brush movers change.
     /// Static point entities require exactly one upload per map/toggle.
     pub(in crate::app) fn rebuild_entity_markers(&mut self) {
+        if !self.world_visibility_debug_allowed() { return; }
         let Some(graph) = self.entity_graph.as_deref() else {
             if self.entity_marker_cache.as_ref().is_none_or(|(id, _)| *id != 0) {
                 self.render_command(RenderCommand::SetEntityMarkers(None));
@@ -285,7 +286,7 @@ impl App {
         // cover any map, not so unbounded that "looking roughly that way"
         // from across the level counts as aiming at it.
         const MAX_DISTANCE: f32 = 131_072.0;
-        if !self.video.draw_entities {
+        if !self.video.draw_entities || !self.world_visibility_debug_allowed() {
             return None;
         }
         let graph = self.entity_graph.as_deref()?;
@@ -570,10 +571,52 @@ impl App {
         };
 
         viewer.style_player = session.japro_cg.style_player;
+        // CG_Player and the combat presentation gate use the recorded snapshot's
+        // dimension, not a synthetic demo camera playerState. Use that exact
+        // context for the HUD ray too, including a known opponent's POV.
+        let style = crate::japro_cg::viewer_style_from(
+            &snapshot.player_state,
+            session.client_game.is_japro(),
+            session.client_game.is_japlus(),
+            session.client_game.japlus_duel_alpha().unwrap_or(0),
+            session.client_game.plugin_disable(),
+            viewer.style_player,
+        );
+        if let Some(opponent) = crosshair::duel_opponent_for(&style, viewer.client) {
+            viewer.duel_in_progress = true;
+            viewer.duel_index = opponent;
+        }
+        // Reuse the trace's dimension predicate for cached identities and
+        // vehicle-pilot names. Even an out-of-PVS client can be a known outsider.
+        let target_hidden = |number: i32| {
+            let entity = find(number);
+            let kind = entity.map_or(
+                if (0..MAX_CLIENTS).contains(&number) { jka_protocol::entity_type::ET_PLAYER } else { -1 },
+                |entity| entity.entity_type,
+            );
+            crosshair::trace_skips(&style, viewer.client, number, kind, entity.map(|e| &e.state))
+        };
 
         // TaystJK staticCrosshairOverride: Smart-only restrictions. JK2 uses
         // different weapon ids; the race stat is meaningful only on jaPRO.
         let is_jk2 = self.fs_roots.active_jk2.is_some() || self.live_input.is_jk2();
+        // Use the viewed player, not the demo recorder's ps when following
+        // another entity. Freecam owns no vehicle.
+        let (ridden_vehicle, rider_flags) = if is_jk2 || viewer.client < 0 {
+            (0, 0)
+        } else if viewer.client == snapshot_client {
+            (ps.field_i32("m_iVehicleNum").unwrap_or(0), ps.field_i32("eFlags").unwrap_or(0))
+        } else {
+            find(viewer.client).map_or((0, 0), |entity| (
+                entity.state.field_i32("m_iVehicleNum").unwrap_or(0),
+                entity.state.field_i32("eFlags").unwrap_or(0),
+            ))
+        };
+        let ridden_vehicle = if (MAX_CLIENTS..ENTITYNUM_WORLD).contains(&ridden_vehicle) {
+            ridden_vehicle
+        } else { 0 };
+        let enclosed_vehicle = (ridden_vehicle != 0 && rider_flags & (1 << 8) != 0)
+            .then(|| find(ridden_vehicle)).flatten();
         let static_override = dynamic_mode == 2 && smart_crosshair_static_override(
             is_jk2,
             viewer.weapon,
@@ -644,7 +687,37 @@ impl App {
             // centre ray. Under subframe input that means the newest input angles,
             // not the previous App-camera orientation.
             let (refdef_forward, _, _) = crate::camera::angle_vectors(refdef_angles);
-            let (start, dir, distance) = if dynamic {
+            let (start, dir, distance) = if let Some(vehicle) = enclosed_vehicle.filter(|_| dynamic) {
+                // TaystJK CG_CalcVehicleMuzzlePoint: use the presented vehicle
+                // transform, not player viewangles/weapon offsets. Walkers aim
+                // from height - DEFAULT_MINS_2 - 48 above the vehicle origin.
+                let mut start = vehicle.origin;
+                let mut vehicle_muzzle_direction = None;
+                if let Some(info) = crate::net::vehicle_type_name(
+                    session.client_game.configstrings(), &vehicle.state,
+                ).and_then(|name| jka_movement::vehicle_hud_info(&name)) {
+                    if info.kind == 1 { start[2] += info.height + 24.0 - 48.0; }
+                    // CG_CalcVehicleMuzzlePoint returns on the first configured
+                    // turret muzzle, despite the upstream averaging comment.
+                    let passenger = if viewer.client == snapshot_client {
+                        ps.field_i32("generic1").unwrap_or(0)
+                    } else { find(viewer.client).and_then(|e| e.state.field_i32("generic1")).unwrap_or(0) };
+                    if info.kind != 1 && passenger != 0 && info.max_passengers > 0 {
+                        let muzzle = (0..2).filter(|&i| info.turret_ammo_max[i] != 0
+                            && info.turret_passenger[i] == passenger)
+                            .flat_map(|i| info.turret_muzzles[i]).find(|&m| m != 0);
+                        if let Some((muzzle_start, muzzle_dir)) = muzzle.and_then(|m|
+                            session.player_presenter.vehicle_crosshair_muzzle(ridden_vehicle, m, info.kind, session.cgame_time))
+                        {
+                            start = muzzle_start;
+                            // Store the direction separately from the hull angles.
+                            vehicle_muzzle_direction = Some(muzzle_dir);
+                        }
+                    }
+                }
+                let (forward, _, _) = crate::camera::angle_vectors(vehicle.angles);
+                (start, vehicle_muzzle_direction.unwrap_or(forward), self.map_distance_cull.max(1.0))
+            } else if dynamic {
                 // CG_ScanForCrosshairEntity traces from CG_CalcMuzzlePoint along
                 // predicted/refdef viewangles. CG_CalcMuzzlePoint itself uses the
                 // player's lerpAngles for the third-person weapon-offset basis.
@@ -706,7 +779,22 @@ impl App {
                 (camera_start, refdef_forward, 131_072.0)
             };
             let end = std::array::from_fn(|axis| start[axis] + dir[axis] * distance);
-            let solids = crate::net::solid_entities(entities, snapshot.server_time);
+            let mut solids = crate::net::solid_entities(entities, snapshot.server_time);
+            // Port CG_ClipMoveToEntities' crosshairTrace=true duel passthrough
+            // BEFORE tracing; suppressing the label afterwards leaves invisible
+            // bodies blocking both the real target and dynamic aim placement.
+            solids.retain(|solid| {
+                let state = if solid.identity.entity_type == jka_protocol::entity_type::ET_PLAYER {
+                    find(solid.number).map(|entity| &entity.state)
+                } else { None };
+                !crosshair::trace_skips(&style, viewer.client, solid.number, solid.identity.entity_type, state)
+            });
+            // CG_ScanForCrosshairEntity skips the enclosed vehicle. Explicitly
+            // remove the ridden hull and the viewer here as well: the static
+            // path and incomplete snapshot clip identities must not self-hit.
+            if ridden_vehicle != 0 {
+                solids.retain(|solid| solid.number != ridden_vehicle && solid.number != viewer.client);
+            }
             let result = crate::net::PredictionWorld {
                 world,
                 solids: &solids,
@@ -717,7 +805,7 @@ impl App {
                 mins: [0.0; 3],
                 maxs: [0.0; 3],
                 end,
-                pass_entity: viewer.client,
+                pass_entity: if enclosed_vehicle.is_some() && dynamic { ridden_vehicle } else { viewer.client },
                 mask: 0x1 | 0x100,
             });
             let render_end = scene::render_position(result.end);
@@ -731,15 +819,24 @@ impl App {
         // it only after the final camera latch.
 
         let viewer_state = find(viewer.client).map(|entity| &entity.state);
+        if self.crosshair_vehicle.is_some_and(|(number, _)| {
+            number == ridden_vehicle || target_hidden(number)
+                || find(number).and_then(crosshair::identify_client)
+                    .is_some_and(|(client, _)| target_hidden(client))
+        }) {
+            self.crosshair_vehicle = None;
+        }
         let hit_entity = hit
-            .filter(|&number| number < ENTITYNUM_WORLD)
+            .filter(|&number| number < ENTITYNUM_WORLD && number != viewer.client
+                && (ridden_vehicle == 0 || number != ridden_vehicle))
             .and_then(find);
         let tricked = hit_entity.is_some_and(|entity| {
             i32::from(entity.number) < MAX_CLIENTS
                 && crosshair::is_mind_tricked(&entity.state, viewer.client, viewer_state)
         });
 
-        let mut seen = self.crosshair_seen.map(|seen| CrosshairSeen {
+        let mut seen = self.crosshair_seen.filter(|seen| !target_hidden(seen.entity)
+            && (ridden_vehicle == 0 || seen.entity != ridden_vehicle)).map(|seen| CrosshairSeen {
             on_target: false,
             ..seen
         });
@@ -748,7 +845,10 @@ impl App {
             if seen.is_some_and(|seen| seen.entity == hit.unwrap_or(-1)) {
                 seen = None;
             }
-        } else if let Some(entity) = hit_entity {
+        } else if let Some(entity) = hit_entity.filter(|entity| {
+            !target_hidden(i32::from(entity.number))
+                && !crosshair::identify_client(entity).is_some_and(|(client, _)| target_hidden(client))
+        }) {
             let identified = crosshair::identify_client(entity);
             // CG_ScanForCrosshairEntity: a piloted vehicle also records
             // cg.crosshairVehNum / cg.crosshairVehTime.

@@ -232,7 +232,7 @@ fn create_shadow_caster_pipeline(
     unclipped_depth: bool,
     bias: wgpu::DepthBiasState,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    crate::renderer::screen_slang::render(device, crate::renderer::screen_slang::ScreenShader::ShadowCaster, &wgpu::RenderPipelineDescriptor {
         label: Some(label),
         layout: Some(layout),
         vertex: wgpu::VertexState {

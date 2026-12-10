@@ -362,6 +362,7 @@ pub(in crate::renderer) struct RayTracedShadowResources {
     pub(in crate::renderer) inline_slot_count: usize,
     pub(in crate::renderer) dynamic_instance_capacity: usize,
     pub(in crate::renderer) last_scene_signature: u64,
+    pub(in crate::renderer) rc_rigid_tagged: bool,
     pub(in crate::renderer) last_dynamic_instance_count: usize,
     pub(in crate::renderer) rigid_cache_limit_warned: bool,
     pub(in crate::renderer) skinned_cache_limit_warned: bool,
@@ -1016,7 +1017,8 @@ impl Renderer {
             update_mode: wgpu::AccelerationStructureUpdateMode::Build,
         });
         let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
-        tlas[0] = Some(wgpu::TlasInstance::new(&blas, identity, 0, 0x01));
+        tlas[0] = Some(wgpu::TlasInstance::new(&blas, identity,
+            super::radiance_cascades::static_scene::STATIC_OPAQUE_ID, 0x01));
         let mut inline_base = 1usize;
         if let Some(mask) = static_mask_blas.as_ref() {
             tlas[1] = Some(wgpu::TlasInstance::new(
@@ -1231,6 +1233,7 @@ impl Renderer {
             inline_slot_count,
             dynamic_instance_capacity,
             last_scene_signature: u64::MAX,
+            rc_rigid_tagged: false,
             last_dynamic_instance_count: 0,
             rigid_cache_limit_warned: false,
             skinned_cache_limit_warned: false,
@@ -1328,9 +1331,21 @@ impl Renderer {
         dynamic_models: &[DynamicModelSurface],
         encoder: &mut wgpu::CommandEncoder,
     ) {
-        if !self.hardware_rt_requested() {
-            return;
-        }
+        self.encode_ray_traced_dynamic_casters_with_rc(dynamic_models, encoder, None);
+    }
+
+    /// RC caller supplies a fresh capture for this frame, then finishes and
+    /// passes it to the interval tracer on the same encoder. Ordinary shadows
+    /// take the wrapper above and do not collect any radiance materials.
+    pub(in crate::renderer) fn encode_ray_traced_dynamic_casters_with_rc(
+        &mut self,
+        dynamic_models: &[DynamicModelSurface],
+        encoder: &mut wgpu::CommandEncoder,
+        mut rc: Option<&mut super::radiance_cascades::rigid_scene::RigidCapture>,
+    ) {
+        // The frame owner admits this call only when an installed direct-RT
+        // receiver or an accepted GI pass needs the acceleration scene. Do not
+        // recheck the direct-lighting cvar: GI also consumes the same TLAS.
         if self.ray_traced_shadows.is_none() && !self.ensure_ray_traced_shadow_resources() {
             return;
         }
@@ -1371,7 +1386,8 @@ impl Renderer {
             .collect::<Vec<_>>();
         // A deforming BLAS must be rebuilt even when entity transforms did not
         // change, because the current animation pose may have changed.
-        if skinned_requested == 0 && signature == rt_read.last_scene_signature {
+        if rc.is_none() && !rt_read.rc_rigid_tagged && skinned_requested == 0
+            && signature == rt_read.last_scene_signature {
             return;
         }
 
@@ -1756,6 +1772,8 @@ impl Renderer {
                 }
                 active_masked_rigid += 1;
                 geometry_index
+            } else if rt.alpha_geometries.len() < super::radiance_cascades::rigid_scene::RIGID_ID_BASE as usize {
+                rc.as_deref_mut().and_then(|capture| capture.capture(source, surface)).unwrap_or(0)
             } else {
                 0
             };
@@ -1842,6 +1860,7 @@ impl Renderer {
 
         let previous_dynamic_count = rt.last_dynamic_instance_count;
         rt.last_scene_signature = signature;
+        rt.rc_rigid_tagged = rc.is_some();
         rt.last_dynamic_instance_count = populated_dynamic_slots;
         rt.active_masked_rigid = active_masked_rigid;
         rt.active_masked_skinned = active_masked_skinned;
@@ -1884,7 +1903,7 @@ impl Renderer {
 /// light evaluations. Full traces each candidate. Reduced budgets evaluate
 /// material contributions before selecting one shadow ray per 2/4 candidates.
 pub(in crate::renderer) fn rt_sampled_light_loops(source: &str) -> Result<String, String> {
-    const LOOP: &str = "for (var i = 0u; i < min(cluster.count, 32u); i += 1u) {";
+    const LOOP: &str = "for (var i = 0u; i < min(cluster.count, 64u); i += 1u) {";
     const LIGHT: &str = "let light = dynamic_lights[cluster.indices[i]];";
     let mut result = source.to_owned();
     let starts = source
@@ -1972,7 +1991,7 @@ pub(in crate::renderer) fn rt_sampled_light_loops(source: &str) -> Result<String
             if (!ENABLE_RAY_TRACED_SHADOWS || rt_source.shadow.w < 0.5) {{ {static_add} }} else {{
                 rt_ris_update(&rt_reservoir, rt_light, {c0}, {c1}, &rt_rng);
             }}
-            let rt_last = i + 1u == min(cluster.count, 32u) && rt_sample_index + 1u == rt_count;
+            let rt_last = i + 1u == min(cluster.count, 64u) && rt_sample_index + 1u == rt_count;
             if (rt_reservoir.count >= rt_ray_rate() || rt_last) {{
                 if (rt_reservoir.selected_target_function > 0.0) {{
                     let rt_visibility = rt_local_shadow_rgb(rt_reservoir.light, input.world_position, {normal})

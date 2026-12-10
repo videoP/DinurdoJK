@@ -204,6 +204,50 @@ pub(in crate::renderer) fn upload_voxel_probe_gi(
     }
 }
 
+/// Bevy LightProbe transform and metadata for an ambient-cube atlas laid out
+/// on a JKA lightgrid (origin, cell size, cell counts in JKA space).
+pub(in crate::renderer) fn irradiance_volume_uniform(origin: [f32; 3], size: [f32; 3], bounds: [u32; 3], intensity: f32)
+    -> IrradianceVolumeUniform {
+    // Bevy light probes are unit cubes centered on the origin. Expand the
+    // JKA lightgrid by half a cell around its first/last probes so every BSP
+    // sample lands at the same texel center after Bevy's clamp-to-center
+    // sampling. Renderer coordinates are [JKA X, JKA Z, -JKA Y].
+    let resolution = [bounds[0] as f32, bounds[1] as f32, bounds[2] as f32];
+    let full_extent = [
+        size[0].max(1e-6) * resolution[0].max(1.0),
+        size[1].max(1e-6) * resolution[1].max(1.0),
+        size[2].max(1e-6) * resolution[2].max(1.0),
+    ];
+    let center_jka = [
+        origin[0] + size[0] * (resolution[0] - 1.0) * 0.5,
+        origin[1] + size[1] * (resolution[1] - 1.0) * 0.5,
+        origin[2] + size[2] * (resolution[2] - 1.0) * 0.5,
+    ];
+    let inv_extent = [1.0 / full_extent[0], 1.0 / full_extent[1], 1.0 / full_extent[2]];
+    IrradianceVolumeUniform {
+        // Column-major affine matrix, matching WGSL mat4x4 layout.
+        // probe.x = (renderer.x  - JKA_center.x) / JKA_extent.x
+        // probe.y = (-renderer.z - JKA_center.y) / JKA_extent.y
+        // probe.z = (renderer.y  - JKA_center.z) / JKA_extent.z
+        light_from_world: [
+            [inv_extent[0], 0.0, 0.0, 0.0],
+            [0.0, 0.0, inv_extent[2], 0.0],
+            [0.0, -inv_extent[1], 0.0, 0.0],
+            [
+                -center_jka[0] * inv_extent[0],
+                -center_jka[1] * inv_extent[1],
+                -center_jka[2] * inv_extent[2],
+                1.0,
+            ],
+        ],
+        // Bevy's LightProbe default falloff is zero (sharp probe boundary).
+        // Keeping this as explicit probe metadata makes the runtime path use
+        // the same bounded-volume query/weight machinery as Bevy.
+        falloff_intensity: [0.0, 0.0, 0.0, intensity],
+        volume_enabled_pad: [1.0, 0.0, 0.0, 0.0],
+    }
+}
+
 pub(in crate::renderer) fn upload_static_light_grid(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -245,52 +289,7 @@ pub(in crate::renderer) fn upload_static_light_grid(
             height: grid.bounds[1].max(1).saturating_mul(2),
             depth_or_array_layers: grid.bounds[2].max(1).saturating_mul(3),
         };
-        // Bevy light probes are unit cubes centered on the origin. Expand the
-        // JKA lightgrid by half a cell around its first/last probes so every BSP
-        // sample lands at the same texel center after Bevy's clamp-to-center
-        // sampling. Renderer coordinates are [JKA X, JKA Z, -JKA Y].
-        let resolution = [
-            grid.bounds[0] as f32,
-            grid.bounds[1] as f32,
-            grid.bounds[2] as f32,
-        ];
-        let full_extent = [
-            grid.size[0].max(1e-6) * resolution[0].max(1.0),
-            grid.size[1].max(1e-6) * resolution[1].max(1.0),
-            grid.size[2].max(1e-6) * resolution[2].max(1.0),
-        ];
-        let center_jka = [
-            grid.origin[0] + grid.size[0] * (resolution[0] - 1.0) * 0.5,
-            grid.origin[1] + grid.size[1] * (resolution[1] - 1.0) * 0.5,
-            grid.origin[2] + grid.size[2] * (resolution[2] - 1.0) * 0.5,
-        ];
-        let inv_extent = [
-            1.0 / full_extent[0],
-            1.0 / full_extent[1],
-            1.0 / full_extent[2],
-        ];
-        let irradiance_uniform = IrradianceVolumeUniform {
-            // Column-major affine matrix, matching WGSL mat4x4 layout.
-            // probe.x = (renderer.x  - JKA_center.x) / JKA_extent.x
-            // probe.y = (-renderer.z - JKA_center.y) / JKA_extent.y
-            // probe.z = (renderer.y  - JKA_center.z) / JKA_extent.z
-            light_from_world: [
-                [inv_extent[0], 0.0, 0.0, 0.0],
-                [0.0, 0.0, inv_extent[2], 0.0],
-                [0.0, -inv_extent[1], 0.0, 0.0],
-                [
-                    -center_jka[0] * inv_extent[0],
-                    -center_jka[1] * inv_extent[1],
-                    -center_jka[2] * inv_extent[2],
-                    1.0,
-                ],
-            ],
-            // Bevy's LightProbe default falloff is zero (sharp probe boundary).
-            // Keeping this as explicit probe metadata makes the runtime path use
-            // the same bounded-volume query/weight machinery as Bevy.
-            falloff_intensity: [0.0, 0.0, 0.0, grid.irradiance_intensity],
-            volume_enabled_pad: [1.0, 0.0, 0.0, 0.0],
-        };
+        let irradiance_uniform = irradiance_volume_uniform(grid.origin, grid.size, grid.bounds, grid.irradiance_intensity);
         (
             size,
             grid.direction_rgba.as_slice(),

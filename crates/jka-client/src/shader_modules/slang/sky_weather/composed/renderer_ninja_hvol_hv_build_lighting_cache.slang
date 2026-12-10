@@ -186,7 +186,7 @@ struct LightingSettings {
 
 struct ClusterRecord {
     uint count;
-    uint indices[32];
+    uint indices[64];
 };
 
 static const uint CLUSTER_X = 16u;
@@ -311,7 +311,7 @@ float3 hv_local_light_scattering(uint3 froxel, float3 world, float depth, float3
     }
     let cluster = cluster_for_froxel(froxel, depth);
     var result = float3(0.0);
-    for (var i = 0u; i < min(cluster.count, 32u); i++) {
+    for (var i = 0u; i < min(cluster.count, 64u); i++) {
         let index = cluster.indices[i];
         if (index >= lighting_settings.values.y || index >= djk_count_dynamic_lights()) {
             continue;

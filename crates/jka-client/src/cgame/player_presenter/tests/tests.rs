@@ -360,6 +360,7 @@ fn skeletal_binding_keeps_stock_pose_exact_and_native_models_use_72_gpu_matrices
         source_native_pivots: None, source_imported: false, source_jiggles: None,
         source_jiggles_enabled: false, humanoid: true, animations: None,
         emote_contacts: Default::default(),
+        blob_bind_radius: Default::default(),
         anim_events: None, surfaces: Vec::new(), jiggle: None, female: false,
         idle_effects: Vec::new(),
     };

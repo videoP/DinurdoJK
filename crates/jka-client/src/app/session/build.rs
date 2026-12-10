@@ -183,8 +183,10 @@ impl App {
             .set_collision_world(self.map_collision.clone()); }
         self.apply_session_motion_fx_settings(session);
         self.apply_session_fx_lod_and_client_options(session);
-        if let Err(error) = session.weapon_fx.reload_blood_assets(&self.base, game) {
-            log::warn!("[BLOOD] {error}");
+        if self.audio.game.blood != 0 && (!inherit_map || session.phase != crate::app::SessionPhase::WaitingForMap) {
+            if let Err(error) = session.weapon_fx.reload_blood_assets(&self.base, game) {
+                log::warn!("[BLOOD] {error}");
+            }
         }
         session
             .client_game

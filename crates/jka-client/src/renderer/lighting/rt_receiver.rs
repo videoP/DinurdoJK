@@ -38,6 +38,8 @@ pub(super) fn receiver_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
 
 impl Renderer {
     pub(super) fn prepare_rt_receiver_flags(&self) {
+        // GI-only scene ownership does not imply a direct RT receiver.
+        if !self.hardware_rt_active() { return; }
         let Some(rt) = self.ray_traced_shadows.as_ref() else {
             return;
         };

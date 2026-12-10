@@ -282,11 +282,14 @@ fn model_brightness() -> f32 {
 fn lit_color(normal: vec3<f32>, world_position: vec3<f32>, tex_in: vec4<f32>) -> vec4<f32> {
     // Ghoul2 GPU skinning produces a render-space world position and normal.
     // Sample the same map irradiance volume as BSP, instead of a fake sun.
-    let sky_gain = sky_world_model_gain(normal, world_position);
     if (entity_lighting.values.x == 2u) {
-        return vec4<f32>(tex_in.rgb * model_brightness() * sky_gain
-            * model_irradiance_volume_light(world_position, normal), tex_in.a);
+        let probe = model_irradiance_sample(world_position, normal);
+        let sky_gain = sky_world_model_gain_with_share(normal, world_position, probe.a);
+        return vec4<f32>(tex_in.rgb * model_brightness() * (sky_gain
+            * probe.rgb
+            + model_indirect_probe_light(world_position, normal)), tex_in.a);
     }
+    let sky_gain = sky_world_model_gain(normal, world_position);
     return vec4<f32>(tex_in.rgb * model_brightness() * sky_gain, tex_in.a);
 }
 
@@ -472,7 +475,7 @@ fn source_material_color(input: VertexOut, tex: vec4<f32>) -> vec4<f32> {
     // the grid routinely saturates, so the diffuse half keeps that range.
     let lighting = clamp(sum.diffuse, vec3<f32>(0.0), vec3<f32>(1.0));
     let albedo = tex.rgb * model_brightness() * input.color.rgb;
-    return vec4<f32>((albedo * lighting + specular) * sky_world_model_gain(n, input.world_position), tex.a * input.color.a);
+    return vec4<f32>((albedo * lighting + specular) * sky_world_model_gain(n, input.world_position) + albedo * model_indirect_probe_light(input.world_position, n), tex.a * input.color.a);
 }
 
 /// The lit colour for one fragment. `ENABLE_SOURCE_MATERIAL` is a pipeline
@@ -664,7 +667,7 @@ fn gore_lighting(
     let env_fresnel = mix(material.reflectance, vec3<f32>(material.grazing), grazing_sq * grazing_sq);
     let env_specular = environment * env_fresnel / (1.0 + material.roughness * material.roughness);
     let sky_gain = select(sky_world_model_gain(n, p), vec3<f32>(1.0), studio);
-    return (ambient * material.diffuse + direct) * sky_gain + env_specular;
+    return (ambient * material.diffuse + direct) * sky_gain + env_specular + material.diffuse * model_indirect_probe_light(p, n);
 }
 
 @fragment
@@ -943,5 +946,12 @@ fn fs_prepass_mask_motion(input: PrepassMotionVertexOut) -> PrepassOut {
 // @djk-include geometry/model_passes.wgsl#fs_studio_identity
 @fragment
 // @djk-include geometry/model_passes.wgsl#fs_studio_identity_alpha
+
+// Reuse the existing depth-tested capsule receiver draw with interpolated
+// model normals instead of trying to reconstruct them from triangle depth.
+@fragment
+// @djk-include geometry/model_passes.wgsl#fs_capsule_receiver
+@fragment
+// @djk-include geometry/model_passes.wgsl#fs_capsule_receiver_alpha
 
 @fragment fn fs_glass_mask(input: VertexOut) -> @location(0) vec4<f32> { return glass_mask_value(input.world_position,input.normal,camera.camera_pos_time.xyz,camera.camera_forward.xyz); }

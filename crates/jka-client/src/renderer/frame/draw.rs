@@ -15,7 +15,7 @@ use crate::renderer::{
     dlss_jitter, temporal_jitter, ui, update_active_cull_indices, update_visibility, weather,
     AutoExposureUniform, BlendMode, Camera, CameraUniform, CompanionSceneView, CullDebugMode,
     DeferredCommand, DeferredResources, DofMode, DofUniform, DrawClass, DrawIndexedIndirectArgs, DynamicLightsMode, DynamicModelSurface,
-    DynamicShadowsMode, FrameInfo, GlowMode, GpuPass, Instant, LatestViewState, Mat4,
+    DynamicShadowsMode, FrameInfo, GpuPass, Instant, LatestViewState, Mat4,
     WorldPipelineBinding, is_sky_cloud_stage,
     PlanarReflectionDebugMode, PlanarReflectionMode, PlanarReflectionUniform, PlanarReflectorKind, PvsMode, RenderError,
     Renderer, SpectatorHighlight, SunVisibilityMode, TcGen, TransientLight, Vec3, ViewLatchMode, WorldBatch,
@@ -66,6 +66,39 @@ mod world_color_clear_tests {
         assert!(!skip_world_color_clear(1, 1, false, true));
         assert!(!skip_world_color_clear(1, 0, false, false));
     }
+}
+
+/// Screen bounds shared by all encoded BSP runs in one selected draw queue.
+/// A conservative union keeps the encode/decode rectangle identical across
+/// transitions and does not change draw order or blend equations. Unknown or
+/// deformed geometry, near-plane crossings and large unions use the reference
+/// full-frame transfers. Do not add a per-vertex scan to the frame hot path.
+fn bounded_world_transfer_rect<'a>(
+    batches: impl Iterator<Item = &'a WorldBatch>,
+    pipelines: &crate::renderer::world::types::WorldPipelineVariant,
+    view_proj: Mat4,
+    width: u32,
+    height: u32,
+) -> Option<crate::renderer::models::legacy_blend::LegacyTransferRect> {
+    let mut rect = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let mut count = 0;
+    for batch in batches {
+        let source = &batch.source;
+        let key = source.pipeline;
+        if source.glass_primary || !pipelines.encoded_world_pipelines.contains_key(&key) { continue; }
+        count += 1;
+        // Bound only ordinary, nonmoving geometry. Unknown cases fail open.
+        if count > 256 || batch.is_inline_entity || batch.hmm_redirected
+            || batch.ocean_clipmap.is_some() || source.water || source.water_deformed
+            || source.foliage_wind || source.move_deform.is_some() || key.deform_move
+            || key.auto_sprite || key.auto_sprite2 || key.class == DrawClass::Sky
+            || batch.bounds_min.iter().chain(batch.bounds_max.iter()).any(|v| !v.is_finite())
+        { return None; }
+        let (x0, y0, x1, y1) = aabb_screen_rect(
+            batch.bounds_min, batch.bounds_max, view_proj, width, height)?;
+        rect = (rect.0.min(x0), rect.1.min(y0), rect.2.max(x1), rect.3.max(y1));
+    }
+    crate::renderer::models::legacy_blend::padded_transfer_rect(rect, width, height)
 }
 
 /// `JKA_FIXED_SHADER_TIME=<seconds>` freezes the renderer clock so captures from
@@ -239,6 +272,83 @@ impl Renderer {
         prepare_laps.lap("baked brightness tick");
     }
 
+    /// Cached GI is static-scene compute, not a camera/swapchain pass. Keep
+    /// one encoder implementation for visible and background baking, including
+    /// cache key changes, readback, saving and sparse uploads.
+    fn record_cached_world_gi(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        // Keep the resident indirect preview while a time-of-day slider is
+        // held. Do not restart the static GI solve for every intermediate sun.
+        if self.sun_bake_deferred { return; }
+        let environment_key = self.cached_relight_environment_key();
+        let environment = match environment_key {
+            Some(key) => {
+                let Some(atmosphere) = self.blue_water_sky.as_ref().filter(|a|
+                    a.cached_relight_environment_key == Some(key) && a.sky.environment().generation != 0) else { return; };
+                Some((key, atmosphere.sky.environment()))
+            }
+            None => None,
+        };
+        let lamps = self.rc_lamps(None);
+        let night = self.sun_override && self.blue_water_night();
+        let celestial = (self.sun_lighting || night).then(|| self.relit_celestial());
+        if let (Some(preview), Some(world), Some(rt)) = (
+            self.rc_cached_preview.as_mut().and_then(|c| c.preview.as_mut()),
+            self.world.as_ref(), self.ray_traced_shadows.as_ref(),
+        ) {
+            if let Some(scene) = world.rc_static_scene.as_ref() {
+                use crate::renderer::lighting::radiance_cascades::sky_bake::SkySource;
+                let authored = world.authored_sky_light.filter(|_| crate::renderer::rc_sky_source() == 0)
+                    .map(|rgb| SkySource::Uniform(world.remap_asset_hash, rgb));
+                let sky = if let Some((key, atmosphere)) = environment {
+                    Some(SkySource::Atmosphere(key, atmosphere))
+                } else { authored.or_else(|| world.primary_skybox.and_then(|indices| {
+                    let [Some(rt), Some(bk), Some(lf), Some(ft), Some(up), Some(dn)] =
+                        indices.map(|i| world.textures.get(i).map(|im| &im.view)) else { return None };
+                    let id = indices.iter().fold(world.remap_asset_hash, |h, &i| h.rotate_left(7) ^ i as u64);
+                    Some(SkySource::Faces(id, [rt, bk, lf, ft, up, dn]))
+                })) };
+                let mut no_timer = |_: &mut wgpu::CommandEncoder, _: u8, _: bool| {};
+                // The bake uses world-space receivers and a static-only ray mask;
+                // neither a screen attachment nor a camera matrix is needed.
+                let _ = preview.record(&self.device, &self.queue, encoder, None,
+                    Mat4::IDENTITY.to_cols_array_2d(), scene, rt, None, 32 | 4 | 16,
+                    [0.0; 4], celestial, night, &[], &lamps, self.dynamic_light_brightness,
+                    sky.filter(|_| self.sky_world_lighting_strength > 0.0),
+                    // Match the existing native sky ambient conversion used in the direct compositor.
+                    self.sky_world_lighting_strength * if environment.is_some() { 0.5 } else { 1.0 },
+                    false, Some(self.world_gi_bake_budget), &mut no_timer);
+            }
+        }
+    }
+
+    /// Keep background submissions bounded without waiting for the GPU on the
+    /// render thread. The hidden loop polls the device before calling render().
+    /// Queue order also makes a subsequent visible frame safe after Alt+Tab.
+    fn tick_background_cached_world_gi(&mut self) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        if self.world_gi_background_in_flight.as_ref()
+            .is_some_and(|done| !done.load(Ordering::Acquire)) {
+            return;
+        }
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("World GI background bake"),
+        });
+        self.flush_staged_queue_writes();
+        self.record_cached_world_gi(&mut encoder);
+        self.queue.submit(std::iter::once(encoder.finish()));
+        let done = Arc::new(AtomicBool::new(false));
+        self.world_gi_background_in_flight = Some(done.clone());
+        self.queue.on_submitted_work_done(move || done.store(true, Ordering::Release));
+    }
+
+    /// Only raise the hidden-loop cadence while there is a real bake/cache job.
+    pub(in crate::renderer) fn background_world_gi_pending(&self) -> bool {
+        crate::renderer::cached_world_gi_requested(self.sun_override, self.relighting_mode)
+            && self.rc_cached_preview.as_ref().and_then(|c| c.preview.as_ref())
+                .and_then(|p| p.cached_progress()).is_some()
+    }
+
     pub(in crate::renderer) fn render(
         &mut self,
         camera: &Camera,
@@ -360,7 +470,6 @@ impl Renderer {
             // Secondary companion camera uses its own low-cost pipelines.
             let _ = self.ensure_fast_world_pipelines();
         }
-        self.build_blob_shadow_marks(dynamic_models);
         self.ensure_native_atmosphere(camera);
         // The worker may install or retire an atmosphere above. Decide sky
         // ownership only AFTER that transition, consistently for this frame.
@@ -405,7 +514,7 @@ impl Renderer {
         let sky_box_env = *SKY_BOX_ENV
             .get_or_init(|| std::env::var_os("JKA_SKY_BOX").is_none_or(|value| value != "0"));
         let sky_box_allowed = sky_box_env
-            && self.sky_backend == 0 && self.cloud_backend == 0
+            && self.sky_backend == 0 && !self.clouds_enabled
             && active_world_variant.is_some_and(|key| !key.ray_traced_shadows)
             && self.fast_sky == 0
             && !self.sky_debug_shader_needed()
@@ -642,6 +751,7 @@ impl Renderer {
                 DofMode::On => true,
                 DofMode::UnderwaterOnly => self.dof_plan_underwater,
             };
+        let dof_frame_active = dof_frame_active && self.ensure_dof_pipeline();
         let frame_time = fixed_shader_time().unwrap_or_else(|| self.scene_time.unwrap_or_else(||self.started.elapsed().as_secs_f32()));
         let frame_delta = if self.previous_frame_time > 0.0 {
             (frame_time - self.previous_frame_time).clamp(0.0, 0.25)
@@ -698,8 +808,219 @@ impl Renderer {
             }
         }
         prepare_laps.lap("GPU profiler begin + ocean");
-        self.ensure_realtime_sky_normals();
-        let sky_normals_active = self.realtime_sky_normals_active();
+        // RC's first live consumer is an explicitly raw, world-only irradiance
+        // diagnostic. Keep it separate from ordinary direct lighting and BRDFs.
+        let rc_debug = crate::renderer::rc_debug_mode();
+        let gi_sources = crate::renderer::gi_sources();
+        let world_gi = gi_sources & crate::renderer::GI_WORLD != 0;
+        let dynamic_gi = gi_sources & crate::renderer::GI_DYNAMIC != 0;
+        let rc_shaded = rc_debug == 0 && gi_sources != 0;
+        // Cached world transport and live transient transport have independent
+        // lifetimes. Use the source-separated surfel method for the live lane
+        // in Cached mode, regardless of the developer's experimental RC method.
+        let cached_world_gi = crate::renderer::cached_world_gi_requested(self.sun_override,self.relighting_mode);
+        let live_world_gi = world_gi && !cached_world_gi;
+        let requested_rc_method = if cached_world_gi { 4 } else { crate::renderer::rc_method() };
+        // Source bits: 1 local direct, 2 transient bounce, 4 sun/moon bounce,
+        // 8 BSP emission, 16 skybox, 32 previous-frame multi-bounce.
+        // Environmental map lamps are passed separately (surfel methods).
+        // Keep raw diagnostic masks unchanged.
+        let rc_mode = if rc_shaded {
+            32 | (if live_world_gi { 4 | 16 } else { 0 }) | (if dynamic_gi { 2 } else { 0 })
+        } else { rc_debug };
+        let rc_lamps = if rc_shaded && live_world_gi {
+            self.rc_lamps(Some(camera.position.to_array()))
+        } else {
+            Vec::new()
+        };
+        // First blocking condition. Empty reasons are transient frame kinds
+        // (loading, captures) and are not reported. The in-game menu backdrop
+        // is the live world behind the menu: it keeps its GI, otherwise the
+        // backdrop loses all RC light and the cache restarts on close.
+        let mut rc_block: Option<&'static str> = if rc_mode == 0 {
+            Some("")
+        } else if (preparation_only && !cached_world_gi) || collision_world_only || self.photo_capture_active
+            || self.studio_world_viewport.is_some() {
+            Some("")
+        } else if !self.ray_tracing_supported {
+            Some("GI requires hardware ray queries on this GPU/backend")
+        } else if self.hardware_rt_requested() != self.hardware_rt_active() {
+            Some("waiting for the requested direct-lighting shader variant")
+        } else if self.world.as_ref().is_none_or(|world| world.rc_static_scene.is_none()) {
+            Some("no RC hit table for this map: reload the map now that r_rcDebug/r_rcWorldBounce is set (see the [RC] map hit table line)")
+        // Only the raw fullscreen diagnostic writes directly to the final output.
+        // Shaded GI supplies scene-linear irradiance before AA and presentation.
+        } else if !rc_shaded && self.smaa_enabled {
+            Some("raw GI preview needs SMAA off")
+        } else if !rc_shaded && crt_active {
+            Some("raw GI preview needs the CRT filter off")
+        } else if !rc_shaded && self.hdr_output.is_some() {
+            Some("raw GI preview needs SDR output")
+        } else if competitive_no_world {
+            Some("competitive no-world mode is on")
+        } else if self.thermal_vision != 0 {
+            Some("thermal vision is on")
+        } else if requested_rc_method >= 4 && !rc_shaded {
+            Some("surfel atlas needs r_rcDebug 0 and r_rcWorldBounce nonzero")
+        } else if rc_shaded && self.voxel_probe_gi_enabled {
+            Some("shaded mode needs r_voxelProbeGI 0")
+        // GI depth/normals are single-sample attachments independent of scene MSAA.
+        // Keep the fragment-mode gate until the generated/hybrid recipes implement
+        // GI themselves. Do not silently substitute mode-1 programs for mode 5.
+        } else if rc_shaded && !active_world_variant.is_some_and(|key| key.voxel_gi
+            && key.program_mode == crate::renderer::world::programs::WorldProgramMode::Specialized && !key.minimal_entries) {
+            Some("shaded GI needs r_fragmentShaderMode 1 pending native hybrid recipe support")
+        } else {
+            None
+        };
+        if rc_block.is_none() && !self.ensure_ray_traced_shadow_resources() {
+            rc_block = Some("could not create the shared GI ray-query scene");
+        }
+        {
+            // Report each change of RC state once; turning RC off resets it.
+            static LAST: std::sync::Mutex<(&'static str, bool, bool)> = std::sync::Mutex::new(("",false,false));
+            let state = (rc_block.unwrap_or("active"), self.hardware_rt_active(),
+                active_world_variant.is_some_and(|key| key.cascaded_shadows));
+            if let Ok(mut last) = LAST.lock() {
+                if rc_mode == 0 {
+                    *last = ("",false,false);
+                } else if !state.0.is_empty() && *last != state {
+                    *last = state;
+                    match rc_block {
+                        None => eprintln!("[RC] active ({} mode {rc_mode}); direct RT={} CSM={} (GI uses shared ray-query scene)",
+                            if rc_shaded { "shaded" } else { "raw preview" }, state.1, state.2),
+                        Some(reason) => eprintln!("[RC] inactive: {reason}"),
+                    }
+                }
+            }
+        }
+        let cached_active = if cached_world_gi && rc_block.is_none() {
+            use crate::renderer::lighting::radiance_cascades::{preview::PreviewCache, rnm_bake::BakeSource};
+            // The cached key intentionally excludes screen size, live quality,
+            // transient source selection and r_rcMethod. Only bake scale and
+            // actual map identity affect this allocation.
+            let mut quality=[0u32;10]; quality[6]=2; quality[9]=crate::renderer::cached_world_texel(); quality[0]=crate::renderer::world_gi_samples(); quality[1]=crate::renderer::world_gi_bounces();
+            let key=([1,1],wgpu::TextureFormat::Rgba8Unorm,true,quality,1,crate::renderer::GI_WORLD);
+            let atlas_map=self.world.as_ref().and_then(|w|w.rc_static_scene.as_ref()).map(|s|&s.words);
+            let bake=self.world.as_ref().and_then(|w|w.static_ao_source.as_ref()).map(|s|BakeSource {
+                triangles:&s.lightmap_triangles,sizes:&s.lightmap_sizes,
+                visibility:self.world.as_ref().and_then(|w|w.visibility.as_ref()),
+                grid:self.world.as_ref().and_then(|w|w.entity_light_grid.as_ref()).map(|g|g.layout()),
+            });
+            if self.rc_cached_preview.as_ref().is_none_or(|c|c.key!=key || c.atlas_map.as_ref()!=atlas_map) {
+                let mut cache=PreviewCache::new(&self.device,&self.queue,&self.adapter,key,bake,self.world.as_ref());
+                cache.atlas_map=atlas_map.cloned(); self.rc_cached_preview=Some(cache);
+            }
+            self.rc_cached_preview.as_mut().and_then(|c|c.preview.as_mut()).is_some_and(|p|
+                p.prepare_sources(&self.device,&self.queue,&self.adapter,key,bake,self.world.as_ref(),crate::renderer::GI_WORLD,camera.position.to_array()))
+        } else {
+            if !cached_world_gi || rc_block != Some("") {self.rc_cached_preview=None;}
+            false
+        };
+        let cached_receiver=self.rc_cached_preview.as_ref().and_then(|c|c.preview.as_ref())
+            .filter(|_|cached_active).and_then(|p|p.cached_receiver());
+        let cached_id=cached_receiver.map_or(0,|(id,_,_)|id);
+        if let Some(world)=self.world.as_mut().filter(|w|w.cached_gi.id!=cached_id) {
+            world.cached_gi=crate::renderer::world::types::CachedGiReceiver::new(&self.device,&world.cached_gi_neutral,cached_receiver);
+            self.rebuild_world_lighting_bind_groups();
+        }
+        let cached_ready=cached_active && self.rc_cached_preview.as_ref().and_then(|c|c.preview.as_ref()).is_some_and(|p|p.cached_resident());
+        // Hidden preparation still admits the cached static solver. Live GI
+        // must remain paused: its screen receivers require a real render.
+        if preparation_only {
+            if cached_active {
+                self.tick_background_cached_world_gi();
+            }
+            rc_block = Some("");
+        }
+        let rc_quality = (rc_block.is_none() && (!cached_world_gi || dynamic_gi)).then(|| {
+            let mut q=crate::renderer::rc_quality(); q[6]=requested_rc_method; q
+        });
+        let rc_method = requested_rc_method;
+        let rc_active = if let Some(rc_quality) = rc_quality {
+            let size = [render_width, render_height];
+            let atlas_setting = match rc_method {
+                4 => crate::renderer::surfel_atlas_size(),
+                5 => crate::renderer::surfel_material_density(),
+                _ => 0,
+            };
+            // Experimental screen/material receivers share a cache keyed by source mask. Method 4
+            // owns independent lanes and must not reset the other on a toggle.
+            let preview_format = if rc_shaded { wgpu::TextureFormat::Rgba8Unorm } else { self.config.format };
+            let key = (size, preview_format, rc_shaded, rc_quality, atlas_setting,
+                if rc_shaded && rc_method != 4 { gi_sources } else { 0 });
+            let atlas_map = self.world.as_ref().and_then(|world| world.rc_static_scene.as_ref())
+                .map(|scene| &scene.words);
+            let needs_setup = self.rc_preview.as_ref().is_none_or(|cache|
+                cache.key != key || cache.atlas_map.as_ref() != atlas_map);
+            use crate::renderer::lighting::radiance_cascades::rnm_bake::BakeSource;
+            let bake = self.world.as_ref().and_then(|world| world.static_ao_source.as_ref())
+                .map(|source| BakeSource { triangles: &source.lightmap_triangles, sizes: &source.lightmap_sizes,
+                    visibility: self.world.as_ref().and_then(|world| world.visibility.as_ref()),
+                    grid: self.world.as_ref().and_then(|world| world.entity_light_grid.as_ref()).map(|grid| grid.layout()) });
+            if needs_setup {
+                let mut cache = crate::renderer::lighting::radiance_cascades::preview::PreviewCache::new(
+                    &self.device, &self.queue, &self.adapter, key, bake, self.world.as_ref());
+                cache.atlas_map = atlas_map.cloned();
+                self.rc_preview = Some(cache);
+            }
+            let wanted = if rc_method == 4 && rc_shaded {
+                let dynamic_active = dynamic_gi && self.runtime_transient_lights_enabled()
+                    && crate::renderer::lighting::surfel_gi::live::has_dynamic_sources(&self.transient_lights,self.dynamic_light_brightness);
+                (if live_world_gi {crate::renderer::GI_WORLD} else {0}) | (if dynamic_active {crate::renderer::GI_DYNAMIC} else {0})
+            } else {gi_sources};
+            self.rc_preview.as_mut().and_then(|cache| cache.preview.as_mut()).is_some_and(|preview|
+                preview.prepare_sources(&self.device,&self.queue,&self.adapter,key,bake,self.world.as_ref(),wanted,camera.position.to_array()))
+        } else {
+            // Transient frame kinds skip RC for that frame only; dropping the
+            // cache there would restart surfels/atlas on the next normal frame.
+            if rc_mode == 0 || rc_block != Some("") || (cached_world_gi && !dynamic_gi) {
+                self.rc_preview = None;
+            }
+            false
+        };
+        // Bind (or release) the RC lightmap bake's per-page layers in the
+        // world material groups; a rebuild only happens when the bake changes.
+        {
+            let bake = self.rc_preview.as_ref().and_then(|cache| cache.preview.as_ref())
+                .filter(|_| rc_active && rc_shaded).and_then(|preview| preview.bake_pages());
+            let id = bake.map_or(0, |(id, _)| id);
+            if self.world.as_ref().is_some_and(|world| world.rnm_lightmaps_id != id) {
+                let pages = bake.map_or_else(Vec::new, |(_, pages)| pages.to_vec());
+                let mut world = self.world.take().expect("checked above");
+                world.rnm_lightmaps = pages;
+                world.rnm_lightmaps_id = id;
+                self.rebuild_world_surface_bind_groups(&mut world);
+                self.world = Some(world);
+            }
+            // Models: the bake's probe volume replaces the lightgrid volume
+            // while it is bound; the lightgrid volume returns with it.
+            let volume = self.rc_cached_preview.as_ref().and_then(|cache|cache.preview.as_ref())
+                .filter(|_|cached_active).and_then(|p|p.bake_probe_volume()).or_else(||
+                    self.rc_preview.as_ref().and_then(|cache| cache.preview.as_ref())
+                    .filter(|_| rc_active && rc_shaded).and_then(|preview| preview.bake_probe_volume()))
+                .map(|(id, view, info)| (id, view.clone(), info.clone()));
+            let id = volume.as_ref().map_or(0, |(id, _, _)| *id);
+            if self.world.as_ref().is_some_and(|world| world.rnm_probe_volume_id != id) {
+                let grid = self.world.as_ref().map(|world| &world._static_light_grid);
+                self.dynamic_model_renderer.install_baked_irradiance_volume(&self.device, &self.queue,
+                    volume.map(|(_, view, info)| (view, info)), grid);
+                if let Some(world) = self.world.as_mut() { world.rnm_probe_volume_id = id; }
+            }
+        }
+        let entity_probes_enabled = rc_active && rc_shaded
+            && (cached_ready || self.dynamic_model_renderer.entity_ambient_lighting == crate::renderer::EntityAmbientLightingMode::BevyIrradianceVolume);
+        let entity_probes = self.rc_preview.as_ref().and_then(|cache| cache.preview.as_ref())
+            .filter(|_| entity_probes_enabled).and_then(|preview| preview.entity_probe_volume());
+        self.dynamic_model_renderer.install_indirect_probe_volume(&self.device, entity_probes);
+        let rc_scene_active = rc_active && self.ray_traced_shadows.is_some();
+        // A resident cached bake does not need per-frame dynamic caster updates.
+        // A changed key starts loading/baking on a subsequent frame.
+        let rt_scene_active = self.hardware_rt_active() || rc_scene_active || (cached_active && !cached_ready);
+        let rc_screen = rc_active;
+        if rc_screen { self.ensure_realtime_sky_normals_for(true); }
+        else { self.ensure_realtime_sky_normals(); }
+        let sky_normals_active = rc_screen || self.realtime_sky_normals_active();
         let mut plan = self.frame_plan;
         let ninja_fog_active = self.prepare_ninja_fog(!collision_world_only && !competitive_no_world);
         // Ninja fog renders its own UE-style volume, so snow dust keeps its
@@ -754,6 +1075,9 @@ impl Renderer {
         if !ninja_fire_volume_active {
             crate::ninja_fire_debug::publish_ready_smoke(std::iter::empty());
         }
+        // Poll even with no pools. First enabling blood in-game starts media
+        // preparation immediately, not on the first collision.
+        if self.world.is_some() { let _ = self.poll_ninja_blood_media(); }
         let ninja_blood_active = self.ninja_blood.wants_frame() && self.world.is_some()
             && !collision_world_only && !competitive_no_world;
         if ninja_fire_active {
@@ -897,7 +1221,7 @@ impl Renderer {
         // Pure native clouds without world lighting use depth-only capture.
         let blue_water_color_reader = self.blue_water_sky.as_ref().is_some_and(|_| {
             self.blue_water_environment.world_lighting > 0.0
-                || (self.cloud_backend == 1 && self.clouds_enabled && self.cloud_shadows_enabled)
+                || (self.clouds_enabled && self.cloud_shadows_enabled)
                 || (native_sky_visible
                     && self.blue_water_environment.aerial_perspective)
                 || self.blue_water_environment.weather_backend == 1
@@ -1222,7 +1546,6 @@ impl Renderer {
             .map_or(0.0, |portal| portal.scale);
         let portal_depth_mode = if self.clouds_enabled
             && sky_portal_view.is_some()
-            && (self.cloud_backend == 1 || plan.use_post)
         {
             match self.cloud_portal_depth {
                 0 => 0,
@@ -1504,6 +1827,9 @@ impl Renderer {
                 self.bsp_model_lod_scale, self.bsp_model_lod_bias, self.bsp_model_lod_debug,
                 self.bsp_model_lod_enabled,
             ); }
+            // Streamed HMM relief (r_hmm != 0): after AUTO 4 picked its plan,
+            // before dlight lists and culling read the draw ranges.
+            crate::renderer::world::hmm::update(&self.queue, world, camera.position, self.hmm_fade);
             if world.active_pipeline_variant.legacy_dlights
                 && competitive_mask & probe::LEGACY_DLIGHT_LISTS == 0 {
                 crate::renderer::lighting::legacy_dlight_lists::prepare_legacy_dlight_draws(
@@ -1626,6 +1952,7 @@ impl Renderer {
                         &self.device,
                         &self.queue,
                         grass,
+                        self.weather_server_time_ms,
                         camera.position,
                         player_position,
                         view_proj,
@@ -1861,6 +2188,10 @@ impl Renderer {
             self.update_local_shadow_selection(camera, player_position);
             self.ensure_local_shadow_cache();
         }
+        // Static lights are PVS-culled against the camera cluster.
+        if self.world.as_ref().is_some_and(|world| world.light_pvs_cluster.get() != world.last_cluster) {
+            self.upload_light_buffer();
+        }
         self.sync_entity_fixture_lighting();
         prep_shadow_ms += prep_local_shadow_started.elapsed().as_secs_f64() * 1000.0;
         info.prep_shadow_ms = prep_shadow_ms;
@@ -1891,6 +2222,40 @@ impl Renderer {
                 .as_ref()
                 .is_some_and(|rt| rt.model_receivers.is_some());
         self.sync_entity_dlights(rt_model_receivers);
+        let local_occlusion_visible = self.world.is_some()
+            && !self.asset_preview_mode
+            && !collision_world_only
+            && !competitive_no_world
+            && !frame_probe.skip_dynamic_models;
+        // Prepare skeletal light lists before model uploads so the existing
+        // contact-mark projector can use the same choices. The actual GPU
+        // authored-sun map is bound after its normal cached encode below.
+        let capsule_mapped_sun = self.world.as_ref()
+            .filter(|w| self.baked_sun_shadow_map && !w.source_map)
+            .and_then(|w| w.sun_bake.baked_direction())
+            .map(|sun| -Vec3::from_array(sun.direction).normalize_or_zero());
+        let capsule_frame = if local_occlusion_visible && (self.capsule_shadow_mode != 0 || self.capsule_shadow_debug)
+            && competitive_mask & probe::SHADOW_PASSES == 0
+        {
+            let relight = self.entity_sun_relight();
+            let sun = (self.sun_override || self.world.as_ref().is_some_and(|world| world.sun.is_some()))
+                .then(|| -Vec3::from_array(self.active_sun().direction));
+            let transient_count = if self.runtime_transient_lights_enabled() {
+                self.transient_lights.len().min(self.dynamic_model_renderer.entity_dlights.len()).min(crate::renderer::MAX_ENTITY_DLIGHTS)
+            } else { 0 };
+            let lamp_sources = if self.cascaded_shadow_mode == DynamicShadowsMode::Realistic { self.baked_local_sources } else { 0 };
+            self.capsule_shadows.prepare(
+                dynamic_models, self.world.as_ref(), relight, sun,
+                &self.dynamic_model_renderer.entity_dlights, transient_count, lamp_sources,
+                capsule_mapped_sun, self.capsule_shadow_max_lights,
+                self.capsule_shadow_mode, self.capsule_shadow_geometry, self.capsule_shadow_inflate, self.capsule_shadow_extend,
+                self.capsule_shadow_min_softness, self.capsule_shadow_direct_strength,
+                self.capsule_shadow_debug, view_proj, render_width, render_height,
+            )
+        } else {
+            None
+        };
+        self.build_blob_shadow_marks(dynamic_models, capsule_frame.as_ref());
         let entity_light_grid = self
             .world
             .as_ref()
@@ -1906,7 +2271,7 @@ impl Renderer {
             entity_light_grid,
             self.world.as_ref().map(|world| &world.reflection_probes),
             split_dynamic_wireframe,
-            ray_traced_shadows,
+            rt_scene_active,
             ray_traced_shadows && self.dynamic_lights_mode == DynamicLightsMode::RayTracedHardware,
             self.glow_mode.authored(),
         );
@@ -2171,6 +2536,11 @@ impl Renderer {
         self.gpu_profiler
             .write_encoder_timestamp(&mut encoder, GpuPass::Frame, false);
         self.encode_inline_transforms(&mut encoder);
+        // HMM distance fade of the streamed relief vertices, before any pass
+        // reads them. The static RT BLAS keeps the authored (flat) surfaces.
+        if let Some(hmm) = self.world.as_ref().and_then(|world| world.hmm.as_ref()) {
+            hmm.encode(&mut encoder);
+        }
         // Outputs cosmetic ribbons and surface contacts into the existing
         // FX instance buffer. Must precede every main/companion render pass.
         self.dynamic_model_renderer.encode_lightning(&mut encoder, &self.camera_bind_group);
@@ -2181,7 +2551,11 @@ impl Renderer {
         // structures consume the shared skinned vertex buffer. The following
         // dynamic-caster build then reconstructs deforming BLASes/TLAS before
         // the first ray-querying world pass.
-        if self.hardware_rt_active() {
+        let rc_celestial = (rc_active || cached_active).then(|| self.relit_celestial());
+        let rc_night = (rc_active || cached_active) && self.sun_override && self.blue_water_night();
+        let mut rc_output = None;
+        let mut rc_forward_group = None;
+        if rt_scene_active {
             self.gpu_profiler
                 .write_encoder_timestamp(&mut encoder, GpuPass::RtBuild, false);
             self.gpu_profiler
@@ -2197,7 +2571,16 @@ impl Renderer {
             self.gpu_profiler
                 .write_encoder_timestamp(&mut encoder, GpuPass::RtBuild, true);
         }
-
+        // The visible path uses the same static bake state machine as hidden
+        // compute, but keeps its work in the existing frame submission.
+        let cached_gi_recorded = cached_active && !self.world_gi_background_in_flight.as_ref()
+            .is_some_and(|done| !done.load(std::sync::atomic::Ordering::Acquire));
+        if cached_gi_recorded {
+            self.record_cached_world_gi(&mut encoder);
+        }
+        // Also bound visible bake submissions. A queued bake from a previous
+        // frame or a minimize/restore transition must finish before another.
+        let cached_gi_in_flight = cached_gi_recorded && self.background_world_gi_pending();
         // Encode the companion POV before any long-lived post-process borrows
         // (notably SMAA) are established. It shares the prepared world/model
         // resources but has its own color/depth target and camera bind groups.
@@ -2208,6 +2591,7 @@ impl Renderer {
         // query, so the resolve after the last render pass knows to run.
         let mut ocean_query_encoded = false;
         let ocean_sun = self.active_sun();
+        let cached_relight_environment_key = self.cached_relight_environment_key();
         // Only these small values must survive the mutable live-river call.
         // Borrow geometry and masks in each consumer's scope instead.
         let ocean_environment = self.world.as_ref()
@@ -2444,11 +2828,23 @@ impl Renderer {
         // of the user's current sun angle and of the four runtime cascades.
         if competitive_mask & probe::SHADOW_PASSES == 0 {
             self.encode_original_sun_shadow(&mut encoder, camera_pos_time);
-            self.encode_baked_local_moving_shadows(&mut encoder, dynamic_models);
+        }
+        let capsule_sun_map = if local_occlusion_visible && self.capsule_shadow_mode & 1 != 0 { self.original_sun_map() } else { None };
+        // Valid direct capsule proxies own their entity shadows, even if unlit.
+        // Unsupported CPU skinning, absent proxies, and rigid models keep
+        // the existing map path. Do not double-shadow capsule casters.
+        let map_entities: std::collections::HashSet<u16> = if self.cascaded_shadow_mode == DynamicShadowsMode::Realistic {
+            dynamic_models.iter().filter(|m| m.raster_visible && !m.portal_only
+                && matches!(m.alpha_mode, crate::renderer::DynamicModelAlphaMode::Opaque | crate::renderer::DynamicModelAlphaMode::Mask)
+                && !capsule_frame.as_ref().is_some_and(|f| f.direct_caster_entities.contains(&m.entity_num)))
+                .map(|m| m.entity_num).collect()
+        } else { std::collections::HashSet::new() };
+        if competitive_mask & probe::SHADOW_PASSES == 0 {
+            self.encode_baked_local_moving_shadows(&mut encoder, dynamic_models, Some(&map_entities));
         }
         let csm_entity_casters = match shadow_matrices.as_ref() {
-            Some(matrices) => self.prepare_entity_cascade_casters(matrices),
-            None => false,
+            Some(matrices) if !map_entities.is_empty() => self.prepare_entity_cascade_casters(matrices),
+            _ => false,
         };
 
         let mut live_csm_coverage = [[0;4]; SHADOW_CASCADES];
@@ -2480,11 +2876,11 @@ impl Renderer {
                     live_csm_coverage[cascade] = if coverage_enabled {
                         crate::renderer::lighting::entity_shadows::live_csm_coverage(
                             world, &self.dynamic_model_renderer, shadow_matrices[cascade], dynamic_models,
-                            models_in_cascade, inline_casters, grass_in_cascade, !moving_csm)
+                            models_in_cascade, Some(&map_entities), inline_casters, grass_in_cascade, !moving_csm)
                     } else {
                         crate::renderer::lighting::entity_shadows::live_csm_region(
                             world, &self.dynamic_model_renderer, shadow_matrices[cascade], dynamic_models,
-                            models_in_cascade, inline_casters, grass_in_cascade, !moving_csm).map(f32::to_bits)
+                            models_in_cascade, Some(&map_entities), inline_casters, grass_in_cascade, !moving_csm).map(f32::to_bits)
                     };
                     // Static world depth and live caster depth have separate layers.
 
@@ -2773,7 +3169,7 @@ impl Renderer {
                         }
                         if models_in_cascade {
                             self.dynamic_model_renderer.draw_entity_shadow(&mut pass,
-                                &self.entity_shadow.cameras[cascade].1, true);
+                                &self.entity_shadow.cameras[cascade].1, true, Some(&map_entities));
                         }
                     }
                 }
@@ -2817,10 +3213,29 @@ impl Renderer {
         }
         self.weather.snow.dispatch_simulation(&mut encoder);
 
+        // Only these late consumers can use the one-target radial-depth
+        // pipelines. Keep the full MRT contract for native sky, thermal,
+        // reflection/temporal consumers, RC, and frame-specific effects.
+        const RADIAL_ONLY_REASONS: u32 = (1 << 0) | (1 << 3) | (1 << 12);
+        let radial_only_depth = plan.needs_linear_depth
+            && plan.linear_depth_reasons != 0
+            && plan.linear_depth_reasons & !RADIAL_ONLY_REASONS == 0
+            && self.thermal_vision == 0 && !sky_normals_active
+            && !self.video_depth_capture_requested()
+            && !ninja_fire_active && !ninja_snow_dust_active && !ninja_fog_active
+            && !ninja_lava_steam_active && !ninja_lava_haze_active
+            && !self.motion_vectors_wanted()
+            && self.planar_reflection_debug_mode == PlanarReflectionDebugMode::Off
+            && !(self.clouds_enabled && self.cloud_shadows_enabled)
+            && self.sky_backend != 1 && !self.sun_override
+            && self.blue_water_environment.world_lighting <= 0.0
+            && self.blue_water_sky.as_ref().is_none_or(|sky| sky.flash() <= 0.0)
+            && !self.native_display_mapping_active();
         if plan.needs_linear_depth {
             self.gpu_profiler
                 .write_encoder_timestamp(&mut encoder, GpuPass::Depth, false);
             let lean_rain_depth = plan.rain_only_linear_depth && self.weather.rain.lean_depth;
+            let lean_radial_depth = lean_rain_depth || radial_only_depth;
             let lean_attachments = [Some(wgpu::RenderPassColorAttachment {
                 view: &self.targets.linear_depth_render_view,
                 depth_slice: None,
@@ -2877,15 +3292,15 @@ impl Renderer {
                         },
                     }),
             ];
-            let color_attachments = if lean_rain_depth {
+            let color_attachments = if lean_radial_depth {
                 &lean_attachments[..]
             } else {
                 &full_attachments[..if sky_normals_active { 4 } else { 3 }]
             };
             if capture_api_calls { info.perf_encode_calls.render_passes = info.perf_encode_calls.render_passes.saturating_add(1); }
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some(if lean_rain_depth {
-                    "JKA rain lean depth prepass"
+                label: Some(if lean_radial_depth {
+                    "JKA radial-only depth prepass"
                 } else {
                     "JKA AO depth prepass"
                 }),
@@ -2903,7 +3318,7 @@ impl Renderer {
                 multiview_mask: None,
             });
             if capture_api_calls { info.perf_encode_calls.set_pipeline = info.perf_encode_calls.set_pipeline.saturating_add(1); }
-            pass.set_pipeline(if lean_rain_depth {
+            pass.set_pipeline(if lean_radial_depth {
                 &self.rain_depth_prepass_pipeline
             } else if sky_normals_active {
                 &self.realtime_sky_normals.as_ref().unwrap().opaque
@@ -2976,7 +3391,7 @@ impl Renderer {
                         DrawClass::Opaque | DrawClass::Transparent if batch.source.pipeline.class == DrawClass::Opaque || thermal_lava_sheet => {
                             if mask_pipeline_active {
                                 if capture_api_calls { info.perf_encode_calls.set_pipeline = info.perf_encode_calls.set_pipeline.saturating_add(1); }
-                                pass.set_pipeline(if lean_rain_depth {
+                                pass.set_pipeline(if lean_radial_depth {
                                     &self.rain_depth_prepass_pipeline
                                 } else if sky_normals_active {
                                     &self.realtime_sky_normals.as_ref().unwrap().opaque
@@ -3000,7 +3415,7 @@ impl Renderer {
                             }
                             if !mask_pipeline_active {
                                 if capture_api_calls { info.perf_encode_calls.set_pipeline = info.perf_encode_calls.set_pipeline.saturating_add(1); }
-                                pass.set_pipeline(if lean_rain_depth {
+                                pass.set_pipeline(if lean_radial_depth {
                                     &self.rain_depth_prepass_mask_pipeline
                                 } else if sky_normals_active {
                                     &self.realtime_sky_normals.as_ref().unwrap().masked
@@ -3031,6 +3446,54 @@ impl Renderer {
                 // phase with three loaded targets instead of four. Model policy
                 // and a depth match keep the underlying world normals hidden.
                 drop(pass);
+                // At this exact boundary hardware depth and the world-only
+                // octahedral normal attachment describe the same receivers.
+                // Never reconstruct after model depth overwrites this target.
+                if rc_screen && rc_scene_active {
+                    if let (Some(preview), Some(world), Some(rt), Some(normals)) = (
+                        self.rc_preview.as_mut().and_then(|cache| cache.preview.as_mut()),
+                        self.world.as_ref().filter(|world| world.rc_static_scene.is_some()),
+                        self.ray_traced_shadows.as_ref(), self.realtime_sky_normals.as_ref(),
+                    ) {
+                        let scene = world.rc_static_scene.as_ref().expect("filtered above");
+                        // r_rcSkySource 0: the map's compiled sky light (what its
+                        // baked lightmaps used), else its primary skybox faces.
+                        use crate::renderer::lighting::radiance_cascades::sky_bake::SkySource;
+                        let authored = world.authored_sky_light.filter(|_| crate::renderer::rc_sky_source() == 0)
+                            .map(|rgb| SkySource::Uniform(world.remap_asset_hash, rgb));
+                        let rc_sky = authored.or_else(|| world.primary_skybox.and_then(|indices| {
+                            let [Some(rt), Some(bk), Some(lf), Some(ft), Some(up), Some(dn)] =
+                                indices.map(|index| world.textures.get(index).map(|image| &image.view)) else { return None };
+                            let identity = indices.iter().fold(world.remap_asset_hash, |hash, &index|
+                                hash.rotate_left(7) ^ index as u64);
+                            Some(SkySource::Faces(identity, [rt, bk, lf, ft, up, dn]))
+                        }));
+                        // Relit celestial key has the exact day/night and cloud
+                        // attenuation conventions used by ordinary live lighting.
+                        self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::RcTrace, false);
+                        let profiler = &mut self.gpu_profiler;
+                        let mut rc_timer = |encoder: &mut wgpu::CommandEncoder, stage: u8, end: bool| {
+                            let pass = [
+                                GpuPass::RcSplitCache, GpuPass::RcSplitRays, GpuPass::RcSplitResolve,
+                                GpuPass::RcSplitSecondary, GpuPass::SurfelGather, GpuPass::SurfelDenoise,
+                                GpuPass::SurfelResolve, GpuPass::SurfelPlacement,
+                            ][usize::from(stage)];
+                            profiler.write_encoder_timestamp(encoder, pass, end);
+                        };
+                        let rc_sky_scale = if self.sun_override { self.sky_world_lighting_strength } else { 1.0 };
+                        rc_output = preview.record(&self.device, &self.queue, &mut encoder,
+                            Some((&self.targets.ao_depth_view, &normals.view)), view_proj.inverse().to_cols_array_2d(),
+                            scene, rt, None, rc_mode, camera_pos_time,
+                            rc_celestial, rc_night, &self.transient_lights, &rc_lamps, self.dynamic_light_brightness, rc_sky, rc_sky_scale, entity_probes_enabled, None, &mut rc_timer);
+                        if rc_shaded && rc_output.is_some() {
+                            if let Some(world) = self.world.as_ref() {
+                                rc_forward_group = preview.forward_group(&self.device, &self.lighting_layout,
+                                    &self.lighting_layout_lean, world, &self.lighting_settings_buffer, &self.pbr_settings_buffer);
+                            }
+                        }
+                        self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::RcTrace, true);
+                    }
+                }
                 let model_attachments = [
                     &self.targets.linear_depth_render_view,
                     &self.targets.motion_vector_view,
@@ -3052,8 +3515,8 @@ impl Renderer {
                 });
                 self.dynamic_model_renderer.draw_prepass(&mut models, &self.camera_bind_group);
             } else {
-                if lean_rain_depth {
-                    if self.weather.rain.lean_models && !self.weather.rain.static_depth {
+                if lean_radial_depth {
+                    if !lean_rain_depth || (self.weather.rain.lean_models && !self.weather.rain.static_depth) {
                         self.dynamic_model_renderer
                             .draw_rain_prepass(&mut pass, &self.camera_bind_group);
                     }
@@ -4156,6 +4619,9 @@ impl Renderer {
         let mut menu_scene_checkpoint = menu_scene_trace.then(Instant::now);
         self.gpu_profiler
             .write_encoder_timestamp(&mut encoder, GpuPass::World, false);
+        // Enhanced paths with scene continuations can postpone the resolve until
+        // the final MSAA writer. Keep the simple one-pass path fused as before.
+        let mut defer_scene_resolve = false;
         if let Some(world) = &self.world {
             let active_pipeline_variant = &world.pipeline_variants[&world.active_pipeline_variant];
             // SMAA keeps self.smaa_target mutably borrowed until the frame resolves.
@@ -4272,7 +4738,7 @@ impl Renderer {
                 && sky_portal_view.is_none()
                 && !render_ocean && optical_volumes.is_none()
                 && !planar_views.iter().any(Option::is_some)
-                && !(self.cloud_backend == 1 && self.clouds_enabled)
+                && !(self.clouds_enabled)
                 && self.blue_water_environment.weather_backend != 1;
             // A water reflection or aerial receiver can remain visible when this PVS has no sky polygons.
             // Keep the physical sky's camera/time current; the draw below still uses exact BSP sky admission.
@@ -4287,14 +4753,25 @@ impl Renderer {
                 atmosphere.set_server_time_ms(
                     self.weather_server_time_ms.map(i64::from), world.weather_anchor,
                 );
+                // r_cloudShadows 0: no ground-map march at all, and no receiver reads the stale map.
+                atmosphere.clouds.set_ground_shadows(self.cloud_shadows_enabled);
+                // Authored JKA sky polygons also receive the cached cloud panorama (clouds only).
+                atmosphere.set_vanilla_sky_surfaces(self.sky_backend == 0 && self.fast_sky == 0
+                    && !(crate::renderer::collision_world_only() && self.world.is_some()));
+                if atmosphere.cached_relight_environment_key != cached_relight_environment_key
+                    && cached_relight_environment_key.is_some() {
+                    atmosphere.sky.refresh_environment();
+                    atmosphere.force_relight_environment_update();
+                }
                 atmosphere.prepare(&self.device, &self.queue, &mut encoder,
                     Some(&mut self.gpu_profiler), self.blue_sky_diag & 2 != 0
                         || !self.blue_water_environment.aerial_perspective,
                     key, camera, jitter,
                     camera_pos_time[3], ocean_sun.direction.map(|value| -value), sea_plane,
                     native_sky_visible && !blue_water_indoor_skip,
-                    self.cloud_backend == 1 && self.clouds_enabled, self.cloud_coverage,
+                    self.clouds_enabled, self.cloud_coverage,
                     [self.weather_wind.speed, self.weather_wind.direction], self.blue_water_environment, self.cloud_render_resolution.scale(), ocean_sun.intensity, frame_delta, self.weather.rain.native_sheltered(camera.position.to_array()));
+                atmosphere.cached_relight_environment_key = cached_relight_environment_key;
                 info.native_thunder.extend(atmosphere.take_thunder());
                 if let Some((_, matrix)) = sky_portal_view { atmosphere.write_portal_camera(&self.queue, matrix); }
                 self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::BlueWaterSkyPrepare, true);
@@ -4352,7 +4829,7 @@ impl Renderer {
                         self.blue_water_sky.as_ref().filter(|_| self.sun_override || self.sky_backend == 1).map(|sky| sky.sky.light()),
                         ocean_sky_gains,
                         self.blue_water_sky.as_ref().filter(|_| self.sky_backend == 1).map(|sky| &sky.aerial),
-                        self.blue_water_sky.as_ref().filter(|_| self.cloud_backend == 1 && self.clouds_enabled && self.cloud_shadows_enabled).map(|sky| sky.clouds.shadow()), optical_volumes.as_ref().expect("active water volumes"),
+                        self.blue_water_sky.as_ref().filter(|_| self.clouds_enabled && self.cloud_shadows_enabled).map(|sky| sky.clouds.shadow()), optical_volumes.as_ref().expect("active water volumes"),
                         godot_receiver_live.then_some(&self.ocean_optics.receiver_color), self.weather.fog.legacy_self_fog(),
                         if self.blue_water_environment.weather_backend == 1 { self.blue_water_environment.rain } else { 0.0 },
                         &mut info.ocean.native_cpu, perf_timing, frame_time,
@@ -4385,11 +4862,10 @@ impl Renderer {
                 ocean_owners = self.ocean.as_ref()
                     .map_or(0, crate::ocean::OceanGpu::ninja_surface_owners);
             }
-            if let Some(atmosphere) = self.blue_water_sky.as_mut().filter(|_| self.sky_backend == 1 || self.blue_water_environment.world_lighting > 0.0 || self.blue_water_environment.weather_backend==1 || (self.cloud_backend == 1 && self.clouds_enabled)) {
+            if let Some(atmosphere) = self.blue_water_sky.as_mut().filter(|_| self.sky_backend == 1 || self.blue_water_environment.world_lighting > 0.0 || self.blue_water_environment.weather_backend==1 || (self.clouds_enabled)) {
                 let probe = self.ocean.as_ref().filter(|ocean|ocean.backend()!=0).and_then(|ocean| ocean.original_underwater_probe());
                 let first_atmosphere_render_started = menu_scene_trace.then(Instant::now);
-                atmosphere.render_image(&self.device, &self.queue, &mut encoder, probe,
-                    native_sky_visible && self.blue_sky_cube_ab == 1);
+                atmosphere.render_image(&self.device, &self.queue, &mut encoder, probe);
                 if let Some(started) = first_atmosphere_render_started {
                     rverbose!(2, "[MAP FIRST SCENE SKY] atmosphere render_image {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
                 }
@@ -4725,14 +5201,15 @@ impl Renderer {
                     if capture_api_calls { info.perf_encode_calls.world_helper_draw_indexed = info.perf_encode_calls.world_helper_draw_indexed.saturating_add(1); }
                     draw_world_batch_secondary(&mut sky_pass, batch, 0..1, None);
                 }
-                if let Some(atmosphere) = self.blue_water_sky.as_ref().filter(|_| self.sky_backend == 1 || (self.cloud_backend == 1 && self.clouds_enabled)) {
-                    atmosphere.bind_portal(&mut sky_pass);
+                if let Some(atmosphere) = self.blue_water_sky.as_ref().filter(|_| self.sky_backend == 1 || (self.clouds_enabled)) {
+                    if atmosphere.bind_portal(&mut sky_pass) {
                     for &index in indices {
                         let batch = &portal_batches[index];
                         if !batch.is_inline_entity && batch.source.pipeline.class == DrawClass::Sky
                             && !(batch.source.force_sight_only && !force_sight_on || hidden_bsp_model_surface(self.draw_bsp_model_surfaces, batch, &world.material_debug)) {
                             draw_world_batch_secondary(&mut sky_pass, batch, 0..1, None);
                         }
+                    }
                     }
                 }
                 drop(sky_pass);
@@ -4826,6 +5303,30 @@ impl Renderer {
             let encoded_world = !collision_world_only && !competitive_no_world
                 && (flare_scene_format.is_srgb() || self.world_encoded_blend.is_some())
                 && !active_pipeline_variant.encoded_world_pipelines.is_empty();
+            // All these continuations operate on the original MSAA color/depth,
+            // not scene_output. Shader-complexity retains its old debug path.
+            defer_scene_resolve = resolve_target.is_some() && !self.shader_complexity_enabled
+                && (optical_volumes.is_some() || glass_capture_needed || force_shockwave_present
+                    || (encoded_world && active.indices.iter().any(|&index| {
+                        let batch = &active.batches[index];
+                        (batch.source.pipeline.class == DrawClass::Transparent || batch.is_inline_entity)
+                            && active_pipeline_variant.encoded_world_pipelines.contains_key(&batch.source.pipeline)
+                    }))
+                    || blue_water_color_reader || (self.clouds_enabled)
+                    || self.blue_water_environment.weather_backend == 1
+                    || self.weather.fog.legacy_global_fog_active()
+                    || (self.river_surface.is_some() && !self.live_rivers.is_empty())
+                    || (self.ocean_enabled && self.ocean.as_ref().is_some_and(|gpu| gpu.original_spindrift_active())));
+            let resolve_target = if defer_scene_resolve { None } else { resolve_target };
+            // Bounds are only used on the floating-point transfer path. Avoid
+            // uncertain projection/geometry paths (including developer probes).
+            let can_bound_world_transfers = encoded_world && self.world_encoded_blend.is_some()
+                && self.msaa_samples > 1 && !world.active_pipeline_variant.surface_deformation
+                && !self.gpu_driven_enabled && self.studio_world_viewport.is_none()
+                && tile_cost::probe_rect(render_width, render_height).is_none();
+            // Inline movers keep full-frame transfers. Once the exact static
+            // transparency queues are selected, bound each queue separately.
+            let mut world_transfer_rect = None;
             // A hardware query cannot span attachment/pass transitions. Avoid
             // reporting a partial world sample or changing the image to profile it.
             let stats_query = if encoded_world { None } else { self.frame_time_graph.stats_query_set() };
@@ -4894,7 +5395,7 @@ impl Renderer {
             pass.set_bind_group(
                 2,
                 if enhanced_world_shader {
-                    &world.lighting_bind_group
+                    rc_forward_group.as_ref().unwrap_or(&world.lighting_bind_group)
                 } else {
                     &world.lighting_bind_group_lean
                 },
@@ -4983,16 +5484,16 @@ impl Renderer {
                         }
                         if let Some(blend) = &self.world_encoded_blend {
                             if requested { blend.encode_world(&self.device, &mut encoder,
-                                if self.msaa_samples > 1 { color_view } else { scene_output }, &self.targets.depth_view); }
-                            else { blend.decode_world(&self.device, &mut encoder, color_view); }
+                                if self.msaa_samples > 1 { color_view } else { scene_output }, &self.targets.depth_view, world_transfer_rect); }
+                            else { blend.decode_world(&self.device, &mut encoder, color_view, world_transfer_rect); }
                         }
                         pass = crate::renderer::world::legacy_blend::resume(
                             &mut encoder,
                             if requested { encoded_color_view.as_ref().unwrap_or_else(|| self.world_encoded_blend.as_ref().unwrap().color_view()) } else { color_view },
-                            // Encoded passes never resolve: the normal pass that always follows does.
+                            // Encoded passes never resolve; normal passes follow the scene schedule.
                             if requested { None } else { resolve_target },
                             &self.targets.depth_view, world, &self.camera_bind_group,
-                            if enhanced_world_shader { &world.lighting_bind_group } else { &world.lighting_bind_group_lean },
+                            if enhanced_world_shader { rc_forward_group.as_ref().unwrap_or(&world.lighting_bind_group) } else { &world.lighting_bind_group_lean },
                             world_shadow_receiver_bind_group, &self.planar_reflection.bind_group,
                             enhanced_world_shader.then_some(&self.ocean_optics.bind_group),
                             enhanced_world_shader.then_some(&self.ocean_inert_bind_group));
@@ -5019,7 +5520,7 @@ impl Renderer {
                     if self.ninja_blood.draw(&mut pass, true) {
                         current_pipeline = None;
                         pass.set_bind_group(0, &self.camera_bind_group, &[]);
-                        pass.set_bind_group(2, if enhanced_world_shader { &world.lighting_bind_group } else { &world.lighting_bind_group_lean }, &[]);
+                        pass.set_bind_group(2, if enhanced_world_shader { rc_forward_group.as_ref().unwrap_or(&world.lighting_bind_group) } else { &world.lighting_bind_group_lean }, &[]);
                         pass.set_bind_group(3, world_shadow_receiver_bind_group, &[]);
                         pass.set_bind_group(4, &self.planar_reflection.bind_group, &[]);
                         if enhanced_world_shader { pass.set_bind_group(5, &self.ocean_optics.bind_group, &[]); }
@@ -5091,7 +5592,7 @@ impl Renderer {
             // cloud multiplier when it is drawn. Otherwise keep them deferred
             // together: drawn inline they interleave opaque and blend pipelines
             // (about 8 extra set_pipeline per frame on mp/ffa3).
-            let cloud_multiplier_active = self.clouds_enabled && self.cloud_shadows_enabled && self.cloud_backend == 0;
+            let cloud_multiplier_active = false;
             // The ocean optics capture absorbs everything drawn before it, so
             // an opaque surface's blended stages must finish before it too, or
             // they show unabsorbed over a darkened base.
@@ -5313,7 +5814,7 @@ impl Renderer {
                         let lava = draw_fluid_patches(&mut pass, &self.ninja_lava, &self.live_rivers, water, &self.camera_bind_group, world, false);
                         let slime = draw_fluid_patches(&mut pass, &self.ninja_slime, &self.live_rivers, water, &self.camera_bind_group, world, false);
                         if lava || slime {
-                            pass.set_bind_group(2, if enhanced_world_shader { &world.lighting_bind_group } else { &world.lighting_bind_group_lean }, &[]);
+                            pass.set_bind_group(2, if enhanced_world_shader { rc_forward_group.as_ref().unwrap_or(&world.lighting_bind_group) } else { &world.lighting_bind_group_lean }, &[]);
                             pass.set_bind_group(3, world_shadow_receiver_bind_group, &[]);
                         }
                     }
@@ -5690,7 +6191,7 @@ impl Renderer {
                     let lava = draw_fluid_patches(&mut pass, &self.ninja_lava, &self.live_rivers, water, &self.camera_bind_group, world, false);
                     let slime = draw_fluid_patches(&mut pass, &self.ninja_slime, &self.live_rivers, water, &self.camera_bind_group, world, false);
                     if lava || slime {
-                        pass.set_bind_group(2, if enhanced_world_shader { &world.lighting_bind_group } else { &world.lighting_bind_group_lean }, &[]);
+                        pass.set_bind_group(2, if enhanced_world_shader { rc_forward_group.as_ref().unwrap_or(&world.lighting_bind_group) } else { &world.lighting_bind_group_lean }, &[]);
                         pass.set_bind_group(3, world_shadow_receiver_bind_group, &[]);
                     }
                 }
@@ -5731,7 +6232,7 @@ impl Renderer {
                     pass.set_bind_group(
                         2,
                         if enhanced_world_shader {
-                            &world.lighting_bind_group
+                            rc_forward_group.as_ref().unwrap_or(&world.lighting_bind_group)
                         } else {
                             &world.lighting_bind_group_lean
                         },
@@ -5937,11 +6438,11 @@ impl Renderer {
                 }
             }
             world_encoding!(false);
-            if (blue_sky_path || (self.cloud_backend == 1 && self.clouds_enabled && !sky_portal_drawn))
+            if (blue_sky_path || (self.clouds_enabled && !sky_portal_drawn))
                 && self.blue_sky_diag & 1 == 0 {
                 if let Some(atmosphere) = self.blue_water_sky.as_ref() {
                     self.gpu_profiler.write_render_pass_timestamp(&mut pass, GpuPass::BlueWaterSkyDraw, false);
-                    atmosphere.bind(&mut pass);
+                    if atmosphere.bind(&mut pass) {
                     for &index in active.indices {
                         let batch = &active.batches[index];
                         if batch.source.pipeline.class != DrawClass::Sky || batch.is_inline_entity
@@ -5951,6 +6452,7 @@ impl Renderer {
                         if capture_api_calls {
                             info.perf_encode_calls.world_helper_draw_indexed = info.perf_encode_calls.world_helper_draw_indexed.saturating_add(1);
                         }
+                    }
                     }
                     self.gpu_profiler.write_render_pass_timestamp(&mut pass, GpuPass::BlueWaterSkyDraw, true);
                     pass.set_bind_group(0, &self.camera_bind_group, &[]);
@@ -6034,7 +6536,7 @@ impl Renderer {
                         pass.set_bind_group(
                             2,
                             if enhanced_world_shader {
-                                &world.lighting_bind_group
+                                rc_forward_group.as_ref().unwrap_or(&world.lighting_bind_group)
                             } else {
                                 &world.lighting_bind_group_lean
                             },
@@ -6253,36 +6755,23 @@ impl Renderer {
             self.gpu_profiler
                 .write_render_pass_timestamp(&mut pass, GpuPass::DynamicModels, true);
 
-            // Apply cloud visibility to the already drawn opaque receiver BEFORE
-            // transparent JKA shader stages, spray, fog and ocean optics composite.
-            // Fixed-function multiplicative blending keeps the scene attachment
-            // write-only to the fragment shader; the cloud calculation samples
-            // only the independently rendered prepass depth/normal/policy.
-            // Transparent water is drawn afterwards and retains exact OpenJK
-            // multi-stage additive/alpha semantics without a water veto mask.
-            if self.clouds_enabled && self.cloud_shadows_enabled && self.cloud_backend == 0 {
-                if let Some(pipeline) = self.cloud_shadow_opaque_pipeline.as_ref() {
-                    if capture_api_calls { info.perf_encode_calls.set_pipeline = info.perf_encode_calls.set_pipeline.saturating_add(1); }
-                    pass.set_pipeline(pipeline);
-                    if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
-                    pass.set_bind_group(0, &self.cloud_shadow_opaque_bind_group, &[]);
-                    if capture_api_calls { info.perf_encode_calls.draw = info.perf_encode_calls.draw.saturating_add(1); }
-                    pass.draw(0..3, 0..1);
-                }
-            }
-
             // Blended stages of opaque terrain (splats, caustics, height haze)
             // follow the cloud multiplier when it ran (it must not darken the
             // haze) but precede the optics capture, so the water absorbs them
             // with the surface beneath. Same ordered stream, state and fog
             // replay as the deferred queue.
             if !pre_optics_overlay.is_empty() {
+                world_transfer_rect = if can_bound_world_transfers {
+                    bounded_world_transfer_rect(pre_optics_overlay.iter().map(|&position|
+                        &active.batches[active.indices[position]]), active_pipeline_variant,
+                        view_proj, render_width, render_height)
+                } else { None };
                 current_pipeline = None;
                 if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(5); }
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
                 pass.set_bind_group(
                     2,
-                    if enhanced_world_shader { &world.lighting_bind_group } else { &world.lighting_bind_group_lean },
+                    if enhanced_world_shader { rc_forward_group.as_ref().unwrap_or(&world.lighting_bind_group) } else { &world.lighting_bind_group_lean },
                     &[],
                 );
                 pass.set_bind_group(3, world_shadow_receiver_bind_group, &[]);
@@ -6380,7 +6869,7 @@ impl Renderer {
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
                 pass.set_bind_group(
                     2,
-                    if enhanced_world_shader { &world.lighting_bind_group } else { &world.lighting_bind_group_lean },
+                    if enhanced_world_shader { rc_forward_group.as_ref().unwrap_or(&world.lighting_bind_group) } else { &world.lighting_bind_group_lean },
                     &[],
                 );
                 pass.set_bind_group(3, world_shadow_receiver_bind_group, &[]);
@@ -6402,7 +6891,7 @@ impl Renderer {
             // lighting, entity sky lighting, or live native lightning flashes.
             // Weather splashes are applied later, independently of this pass.
             let blue_sky_scene_active = self.blue_sky_diag & 8 == 0 && (
-                (self.cloud_backend == 1 && self.clouds_enabled)
+                (self.clouds_enabled)
                 || self.blue_water_environment.world_lighting > 0.0
                 || model_sky_world
                 || self.blue_water_sky.as_ref().is_some_and(|sky| sky.flash() > 0.0)
@@ -6426,7 +6915,7 @@ impl Renderer {
                 if blue_sky_scene_active {
                     if let Some(atmosphere) = self.blue_water_sky.as_mut().filter(|_| self.sky_backend == 1 || model_sky_world
                         || self.blue_water_environment.world_lighting > 0.0
-                        || (self.cloud_backend == 1 && self.clouds_enabled)
+                        || (self.clouds_enabled)
                         || self.blue_water_environment.weather_backend == 1) {
                         self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::BlueWaterClouds, false);
                         let model_sky_lit = atmosphere.apply_scene(&self.device, &self.queue, &mut encoder,
@@ -6437,7 +6926,7 @@ impl Renderer {
                             model_sky_world.then_some((&self.dynamic_model_renderer.entity_lighting_buffer,
                                 crate::renderer::models::types::ENTITY_SKY_WORLD_OFFSET,
                                 self.sky_world_lighting_strength, self.sky_world_light_isolation)),
-                            sky_gain);
+                            sky_gain, Some(&mut self.gpu_profiler));
                         self.dynamic_model_renderer.sky_world_refreshed = model_sky_lit;
                         self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::BlueWaterClouds, true);
                     }
@@ -6837,7 +7326,7 @@ impl Renderer {
                 if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
                 if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
-                pass.set_bind_group(2, &world.lighting_bind_group, &[]);
+                pass.set_bind_group(2, rc_forward_group.as_ref().unwrap_or(&world.lighting_bind_group), &[]);
                 if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
                 pass.set_bind_group(3, world_shadow_receiver_bind_group, &[]);
                 if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
@@ -7081,7 +7570,7 @@ impl Renderer {
                     // Restore the host pipeline's camera/resource contracts.
                     pass.set_pipeline(&active_pipeline_variant.pipelines[&ocean_pipeline_key()]);
                     pass.set_bind_group(0, &self.camera_bind_group, &[]);
-                    pass.set_bind_group(2, &world.lighting_bind_group, &[]);
+                    pass.set_bind_group(2, rc_forward_group.as_ref().unwrap_or(&world.lighting_bind_group), &[]);
                     pass.set_bind_group(3, world_shadow_receiver_bind_group, &[]);
                     pass.set_bind_group(4, &self.planar_reflection.bind_group, &[]);
                     pass.set_bind_group(5, &self.ocean_optics.bind_group, &[]);
@@ -7133,7 +7622,7 @@ impl Renderer {
                             model_sky_world.then_some((&self.dynamic_model_renderer.entity_lighting_buffer,
                                 crate::renderer::models::types::ENTITY_SKY_WORLD_OFFSET,
                                 self.sky_world_lighting_strength, self.sky_world_light_isolation)),
-                            sky_gain);
+                            sky_gain, Some(&mut self.gpu_profiler));
                         self.dynamic_model_renderer.sky_world_refreshed = model_sky_lit;
                         self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::BlueWaterClouds, true);
                     }
@@ -7153,7 +7642,7 @@ impl Renderer {
                 pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor {label:Some("scene after native clouds"),color_attachments:&[Some(wgpu::RenderPassColorAttachment {view:color_view,depth_slice:None,resolve_target,ops:wgpu::Operations {load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store}})],depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment {view:&self.targets.depth_view,depth_ops:Some(wgpu::Operations {load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store}),stencil_ops:None}),..Default::default()});
                 tile_cost::scissor(&mut pass, self.targets._scene_texture.width(), self.targets._scene_texture.height());
                 pass.set_bind_group(0,&self.camera_bind_group,&[]);
-                pass.set_bind_group(2,if enhanced_world_shader {&world.lighting_bind_group}else{&world.lighting_bind_group_lean},&[]);
+                pass.set_bind_group(2,if enhanced_world_shader {rc_forward_group.as_ref().unwrap_or(&world.lighting_bind_group)}else{&world.lighting_bind_group_lean},&[]);
                 pass.set_bind_group(3,world_shadow_receiver_bind_group,&[]);
                 pass.set_bind_group(4,&self.planar_reflection.bind_group,&[]);
                 if enhanced_world_shader {pass.set_bind_group(5,&self.ocean_optics.bind_group,&[]);}
@@ -7200,6 +7689,11 @@ impl Renderer {
             }
 
             if !deferred_transparent.is_empty() {
+                world_transfer_rect = if can_bound_world_transfers {
+                    bounded_world_transfer_rect(deferred_transparent.iter().map(|&position|
+                        &active.batches[active.indices[position]]), active_pipeline_variant,
+                        view_proj, render_width, render_height)
+                } else { None };
                 // Opaque dynamic models have populated depth (and, when enabled,
                 // the ocean has already rendered). Restore BSP state and draw the
                 // transparency queue with its authored stage / fog ordering.
@@ -7211,7 +7705,7 @@ impl Renderer {
                 pass.set_bind_group(
                     2,
                     if enhanced_world_shader {
-                        &world.lighting_bind_group
+                        rc_forward_group.as_ref().unwrap_or(&world.lighting_bind_group)
                     } else {
                         &world.lighting_bind_group_lean
                     },
@@ -7287,7 +7781,7 @@ impl Renderer {
                     let resources = DeferredResources {
                         camera: self.camera_bind_group.clone(),
                         lighting: if enhanced_world_shader {
-                            world.lighting_bind_group.clone()
+                            rc_forward_group.as_ref().unwrap_or(&world.lighting_bind_group).clone()
                         } else {
                             world.lighting_bind_group_lean.clone()
                         },
@@ -7329,7 +7823,7 @@ impl Renderer {
                         pass.set_index_buffer(world.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                         pass.set_bind_group(0, &self.camera_bind_group, &[]);
                         pass.set_bind_group(2, if enhanced_world_shader {
-                            &world.lighting_bind_group
+                            rc_forward_group.as_ref().unwrap_or(&world.lighting_bind_group)
                         } else {
                             &world.lighting_bind_group_lean
                         }, &[]);
@@ -7362,7 +7856,7 @@ impl Renderer {
                             draw_world_batch(&mut pass, batch, 0..1, None);
                         }
                         pass.set_bind_group(2, if enhanced_world_shader {
-                            &world.lighting_bind_group
+                            rc_forward_group.as_ref().unwrap_or(&world.lighting_bind_group)
                         } else { &world.lighting_bind_group_lean }, &[]);
                         current_pipeline = None;
                         // The captured opaque scene already contains its fog.
@@ -7573,7 +8067,7 @@ impl Renderer {
                 self.gpu_profiler.write_render_pass_timestamp(&mut pass, GpuPass::RiverDraw, true);
                 // Restore the world pass's shared bindings for what follows.
                 pass.set_bind_group(0,&self.camera_bind_group,&[]);
-                pass.set_bind_group(2,if enhanced_world_shader {&world.lighting_bind_group}else{&world.lighting_bind_group_lean},&[]);
+                pass.set_bind_group(2,if enhanced_world_shader {rc_forward_group.as_ref().unwrap_or(&world.lighting_bind_group)}else{&world.lighting_bind_group_lean},&[]);
                 pass.set_bind_group(3,world_shadow_receiver_bind_group,&[]);
                 pass.set_bind_group(4,&self.planar_reflection.bind_group,&[]);
                 if enhanced_world_shader {pass.set_bind_group(5,&self.ocean_optics.bind_group,&[]);}
@@ -7587,7 +8081,7 @@ impl Renderer {
             let lava_embers_drawn = ninja_lava_active && self.ninja_lava_embers.draw(&mut pass);
             if ninja_fire_drawn || ninja_blood_drawn || lava_embers_drawn {
                 pass.set_bind_group(0,&self.camera_bind_group,&[]);
-                pass.set_bind_group(2,if enhanced_world_shader {&world.lighting_bind_group}else{&world.lighting_bind_group_lean},&[]);
+                pass.set_bind_group(2,if enhanced_world_shader {rc_forward_group.as_ref().unwrap_or(&world.lighting_bind_group)}else{&world.lighting_bind_group_lean},&[]);
                 pass.set_bind_group(3,world_shadow_receiver_bind_group,&[]);
                 pass.set_bind_group(4,&self.planar_reflection.bind_group,&[]);
                 if enhanced_world_shader {pass.set_bind_group(5,&self.ocean_optics.bind_group,&[]);}
@@ -7626,7 +8120,9 @@ impl Renderer {
             // OpenJK BSP global fog for Legacy 1/2: every world stage and
             // depth-writing entity is complete, while saber blades and other
             // blended entity FX (no fog pass in OpenJK) are drawn after it.
-            if self.weather.fog.legacy_global_fog_active() {
+            if active_world_variant.is_none_or(|key| key.material_map_debug == 0)
+                && self.weather.fog.legacy_global_fog_active()
+            {
                 let target = color_view.texture();
                 if let Some(((format, _), pipeline)) = self.legacy_global_fog_pipeline.as_ref()
                     .filter(|((_, samples), _)| *samples == target.sample_count())
@@ -7660,7 +8156,7 @@ impl Renderer {
                             });
                             tile_cost::scissor(&mut fog_pass, self.targets._scene_texture.width(), self.targets._scene_texture.height());
                             fog_pass.set_pipeline(pipeline);
-                            fog_pass.set_bind_group(0, &self.cloud_shadow_opaque_bind_group, &[]);
+                            fog_pass.set_bind_group(0, &self.legacy_fog_bind_group, &[]);
                             fog_pass.draw(0..3, 0..1);
                         }
                         if capture_api_calls { info.perf_encode_calls.render_passes += 2; }
@@ -7680,7 +8176,7 @@ impl Renderer {
                         tile_cost::scissor(&mut pass, self.targets._scene_texture.width(), self.targets._scene_texture.height());
                     } else if target.format() == *format {
                         pass.set_pipeline(pipeline);
-                        pass.set_bind_group(0, &self.cloud_shadow_opaque_bind_group, &[]);
+                        pass.set_bind_group(0, &self.legacy_fog_bind_group, &[]);
                         pass.draw(0..3, 0..1);
                     }
                     if capture_api_calls {
@@ -7748,147 +8244,100 @@ impl Renderer {
                 .wind_visuals
                 .render(&mut pass, &self.camera_bind_group);
 
-            // Native Blue Water spindrift: its own pass over the finished scene, then back to the shared pass.
-            if self.ocean_enabled && self.ocean.as_ref().is_some_and(|gpu| gpu.original_spindrift_active()) {
-                drop(pass);
-                let flash = self.blue_water_sky.as_ref().map_or(0.0, |sky| sky.flash());
-                if let Some(ocean) = self.ocean.as_mut() {
-                    ocean.draw_original_spindrift(&self.device, &self.queue, &mut encoder, color_view, resolve_target, &self.targets.depth_view, flash);
-                }
-                pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("scene after native spindrift"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {view:color_view,depth_slice:None,resolve_target,ops:wgpu::Operations {load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store}})],
-                    depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment {view:&self.targets.depth_view,depth_ops:Some(wgpu::Operations {load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store}),stencil_ops:None}),..Default::default()
-                });
-                tile_cost::scissor(&mut pass, self.targets._scene_texture.width(), self.targets._scene_texture.height());
-            }
-            if self.blue_water_environment.weather_backend==1 {
-                drop(pass);
-                let rain_eye = self.blue_water_sky.as_ref().and_then(|sky| sky.weather_eye());
-                let heights = if self.blue_water_environment.rain > 0.0 && self.ocean_enabled {
-                    rain_eye.and_then(|eye| self.ocean.as_mut().filter(|ocean| ocean.backend() != 0)
-                        .and_then(|ocean| ocean.prepare_original_rain_heights(&self.device, &self.queue, &mut encoder, eye)))
-                } else { None };
-                if let Some(atmosphere)=self.blue_water_sky.as_mut() {
-                    atmosphere.set_sea_heights(&self.device, &self.queue, heights);
-                    self.gpu_profiler.write_encoder_timestamp(&mut encoder,GpuPass::RainDraw,false);
-                    atmosphere.draw_weather(&self.device,&self.queue,&mut encoder,color_view,resolve_target,&self.targets.depth_view,
-                        (self.taa_enabled || rt_taa_active || dlss_active).then_some(&self.targets.motion_vector_view));
-                    self.gpu_profiler.write_encoder_timestamp(&mut encoder,GpuPass::RainDraw,true);
-                }
-                pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("scene after native weather"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {view:color_view,depth_slice:None,resolve_target,ops:wgpu::Operations {load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store}})],
-                    depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment {view:&self.targets.depth_view,depth_ops:Some(wgpu::Operations {load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store}),stencil_ops:None}),..Default::default()
-                });
-                tile_cost::scissor(&mut pass, self.targets._scene_texture.width(), self.targets._scene_texture.height());
-            }
-
-            // Lake underwater mode 5: the Ninja post material over the finished
-            // scene, masked by the flat-volume water path.
-            if let (Some(textures), true) = (self.ocean_ninja_underwater.as_ref().and_then(Option::as_ref),
-                ninja_underwater && optical_volumes.is_some() && self.ocean_settings.backend == 3
-                    && self.camera_water_surface > crate::renderer::NO_WATER_SURFACE) {
-                drop(pass);
-                let size = [self.targets._scene_texture.width(), self.targets._scene_texture.height()];
-                let view = crate::river_surface::ViewUniform::new(camera, size, ninja_underwater_sun, false, 0.0, 0.0);
-                let time = self.scene_time.or_else(|| self.weather_server_time_ms.map(|t| t as f32 / 1000.0)).unwrap_or(0.0);
-                if let Some(ocean) = self.ocean.as_mut() {
-                    self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::BlueWaterUnderwater, false);
-                    self.ocean_optics.capture_water_distance(&self.device, &self.queue, &mut encoder,
-                        color_view, &self.targets.depth_view, &ocean.render_bind_group, [0.0; 4]);
-                    ocean.draw_lake_ninja_underwater(&self.device, &self.queue, &mut encoder, color_view, resolve_target,
-                        &self.targets.depth_view, &self.ocean_optics.water_distance,
-                        (crate::ocean::NinjaUnderwaterView::from_river(&view, time, self.ocean_settings.ninja_underwater_distance_mult()), textures));
-                    self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::BlueWaterUnderwater, true);
-                }
-                pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("JKA diagnostics after lake Ninja underwater"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: color_view, depth_slice: None, resolve_target,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-                    })],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &self.targets.depth_view,
-                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
-                        stencil_ops: None,
-                    }),
-                    ..Default::default()
-                });
-                tile_cost::scissor(&mut pass, self.targets._scene_texture.width(), self.targets._scene_texture.height());
-            }
-
-            // Lake underwater mode 6: HL2's water fog and underwater overlay
-            // over the finished scene, at the same point as the Ninja pass.
-            if source_underwater && optical_volumes.is_some()
+            // Native weather and underwater optics need their own captures,
+            // but no scene draws occur between them. Close the shared pass
+            // once, execute the active captures in their original order, and
+            // reopen only for the actual diagnostics that follow.
+            let native_spindrift = self.ocean_enabled && self.ocean.as_ref().is_some_and(|gpu| gpu.original_spindrift_active());
+            let native_weather = self.blue_water_environment.weather_backend == 1 && self.blue_water_sky.is_some();
+            let lake_ninja_active = ninja_underwater && optical_volumes.is_some() && self.ocean_settings.backend == 3
                 && self.camera_water_surface > crate::renderer::NO_WATER_SURFACE
-            {
-                drop(pass);
-                let seconds = self.scene_time.or_else(|| self.weather_server_time_ms.map(|t| t as f32 / 1000.0)).unwrap_or(0.0);
-                let fog = crate::ocean::source_underwater::Fog::of(&self.ocean_settings.lake);
-                if let Some(ocean) = self.ocean.as_mut() {
-                    self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::BlueWaterUnderwater, false);
-                    ocean.draw_lake_source_underwater(&self.device, &self.queue, &mut encoder, color_view, resolve_target,
-                        &self.targets.depth_view, crate::ocean::source_underwater::View {
-                            view_projection: view_proj, eye: camera.position, forward: camera.forward(), seconds, fog,
-                            plane: self.camera_water_surface,
-                        });
-                    self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::BlueWaterUnderwater, true);
-                }
-                pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("JKA diagnostics after lake Source underwater"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: color_view, depth_slice: None, resolve_target,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-                    })],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &self.targets.depth_view,
-                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
-                        stencil_ops: None,
-                    }),
-                    ..Default::default()
-                });
-                tile_cost::scissor(&mut pass, self.targets._scene_texture.width(), self.targets._scene_texture.height());
-            }
-
-            // Blue Water's full-screen attenuation belongs to the scene, before
-            // wireframes and other diagnostics. Keep weather in the scene copy.
-            if optical_volumes.is_some()
+                && self.ocean_ninja_underwater.as_ref().and_then(Option::as_ref).is_some();
+            let lake_source_active = source_underwater && optical_volumes.is_some()
+                && self.camera_water_surface > crate::renderer::NO_WATER_SURFACE;
+            let blue_underwater_active = optical_volumes.is_some()
                 && self.ocean.as_ref().is_some_and(|gpu| gpu.original_underwater_active())
                 && self.ocean_settings.blue_water_underwater_mode != 2
                 && self.ocean_settings.blue_water_underwater_mode != 4
                 && (self.ocean_settings.blue_water_underwater_mode != 3
-                    || self.camera_water_surface > crate::renderer::NO_WATER_SURFACE)
-            {
+                    || self.camera_water_surface > crate::renderer::NO_WATER_SURFACE);
+            if native_spindrift || native_weather || lake_ninja_active || lake_source_active || blue_underwater_active {
                 drop(pass);
-                // Underwater mode 5: the river host's view (JKA cm axes, Ninja time).
-                let ninja_textures = self.ocean_ninja_underwater.as_ref().and_then(Option::as_ref).filter(|_| ninja_underwater);
-                let ninja_view = ninja_textures.map(|textures| {
+                if native_spindrift {
+                    let flash = self.blue_water_sky.as_ref().map_or(0.0, |sky| sky.flash());
+                    if let Some(ocean) = self.ocean.as_mut() {
+                        ocean.draw_original_spindrift(&self.device, &self.queue, &mut encoder, color_view, resolve_target, &self.targets.depth_view, flash);
+                    }
+                }
+                if native_weather {
+                    let rain_eye = self.blue_water_sky.as_ref().and_then(|sky| sky.weather_eye());
+                    let heights = if self.blue_water_environment.rain > 0.0 && self.ocean_enabled {
+                        rain_eye.and_then(|eye| self.ocean.as_mut().filter(|ocean| ocean.backend() != 0)
+                            .and_then(|ocean| ocean.prepare_original_rain_heights(&self.device, &self.queue, &mut encoder, eye)))
+                    } else { None };
+                    if let Some(atmosphere)=self.blue_water_sky.as_mut() {
+                        atmosphere.set_sea_heights(&self.device, &self.queue, heights);
+                        self.gpu_profiler.write_encoder_timestamp(&mut encoder,GpuPass::RainDraw,false);
+                        atmosphere.draw_weather(&self.device,&self.queue,&mut encoder,color_view,resolve_target,&self.targets.depth_view,
+                            (self.taa_enabled || rt_taa_active || dlss_active).then_some(&self.targets.motion_vector_view));
+                        self.gpu_profiler.write_encoder_timestamp(&mut encoder,GpuPass::RainDraw,true);
+                    }
+                }
+                if let Some(textures) = self.ocean_ninja_underwater.as_ref().and_then(Option::as_ref).filter(|_| lake_ninja_active) {
                     let size = [self.targets._scene_texture.width(), self.targets._scene_texture.height()];
                     let view = crate::river_surface::ViewUniform::new(camera, size, ninja_underwater_sun, false, 0.0, 0.0);
                     let time = self.scene_time.or_else(|| self.weather_server_time_ms.map(|t| t as f32 / 1000.0)).unwrap_or(0.0);
-                    (crate::ocean::NinjaUnderwaterView::from_river(&view, time, self.ocean_settings.ninja_underwater_distance_mult()), textures)
-                });
-                if let Some(ocean) = self.ocean.as_mut() {
-                    self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::BlueWaterUnderwater, false);
-                    // Only Blue Water's own composite reads the water path; the
-                    // Ninja post masks wet pixels with the underwater probe.
-                    if ninja_view.is_none() {
+                    if let Some(ocean) = self.ocean.as_mut() {
+                        self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::BlueWaterUnderwater, false);
                         self.ocean_optics.capture_water_distance(&self.device, &self.queue, &mut encoder,
-                            color_view, &self.targets.depth_view, &ocean.render_bind_group, ocean.original_underwater_envelope());
-                    }
-                    ocean.draw_original_underwater(&self.device, &self.queue, &mut encoder,
-                        color_view, resolve_target, &self.targets.depth_view, ninja_view);
-                    self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::BlueWaterUnderwater, true);
-                    if capture_api_calls {
-                        info.perf_encode_calls.render_passes = info.perf_encode_calls.render_passes.saturating_add(3);
+                            color_view, &self.targets.depth_view, &ocean.render_bind_group, [0.0; 4]);
+                        ocean.draw_lake_ninja_underwater(&self.device, &self.queue, &mut encoder, color_view, resolve_target,
+                            &self.targets.depth_view, &self.ocean_optics.water_distance,
+                            (crate::ocean::NinjaUnderwaterView::from_river(&view, time, self.ocean_settings.ninja_underwater_distance_mult()), textures));
+                        self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::BlueWaterUnderwater, true);
                     }
                 }
-                if capture_api_calls {
-                    info.perf_encode_calls.render_passes = info.perf_encode_calls.render_passes.saturating_add(1);
+                if lake_source_active {
+                    let seconds = self.scene_time.or_else(|| self.weather_server_time_ms.map(|t| t as f32 / 1000.0)).unwrap_or(0.0);
+                    let fog = crate::ocean::source_underwater::Fog::of(&self.ocean_settings.lake);
+                    if let Some(ocean) = self.ocean.as_mut() {
+                        self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::BlueWaterUnderwater, false);
+                        ocean.draw_lake_source_underwater(&self.device, &self.queue, &mut encoder, color_view, resolve_target,
+                            &self.targets.depth_view, crate::ocean::source_underwater::View {
+                                view_projection: view_proj, eye: camera.position, forward: camera.forward(), seconds, fog,
+                                plane: self.camera_water_surface,
+                            });
+                        self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::BlueWaterUnderwater, true);
+                    }
                 }
+                if blue_underwater_active {
+                    // Underwater mode 5: the river host's view (JKA cm axes, Ninja time).
+                    let ninja_textures = self.ocean_ninja_underwater.as_ref().and_then(Option::as_ref).filter(|_| ninja_underwater);
+                    let ninja_view = ninja_textures.map(|textures| {
+                        let size = [self.targets._scene_texture.width(), self.targets._scene_texture.height()];
+                        let view = crate::river_surface::ViewUniform::new(camera, size, ninja_underwater_sun, false, 0.0, 0.0);
+                        let time = self.scene_time.or_else(|| self.weather_server_time_ms.map(|t| t as f32 / 1000.0)).unwrap_or(0.0);
+                        (crate::ocean::NinjaUnderwaterView::from_river(&view, time, self.ocean_settings.ninja_underwater_distance_mult()), textures)
+                    });
+                    if let Some(ocean) = self.ocean.as_mut() {
+                        self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::BlueWaterUnderwater, false);
+                        // Only Blue Water's own composite reads the water path; the
+                        // Ninja post masks wet pixels with the underwater probe.
+                        if ninja_view.is_none() {
+                            self.ocean_optics.capture_water_distance(&self.device, &self.queue, &mut encoder,
+                                color_view, &self.targets.depth_view, &ocean.render_bind_group, ocean.original_underwater_envelope());
+                        }
+                        ocean.draw_original_underwater(&self.device, &self.queue, &mut encoder,
+                            color_view, resolve_target, &self.targets.depth_view, ninja_view);
+                        self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::BlueWaterUnderwater, true);
+                        if capture_api_calls {
+                            info.perf_encode_calls.render_passes = info.perf_encode_calls.render_passes.saturating_add(3);
+                        }
+                    }
+                }
+                if capture_api_calls { info.perf_encode_calls.render_passes = info.perf_encode_calls.render_passes.saturating_add(1); }
                 pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("JKA diagnostics after Blue Water optics"),
+                    label: Some("JKA diagnostics after native weather / underwater optics"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: color_view,
                         depth_slice: None,
@@ -7996,7 +8445,7 @@ impl Renderer {
                         if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
                         pass.set_bind_group(0, &self.camera_bind_group, &[]);
                         if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
-                        pass.set_bind_group(2, &world.lighting_bind_group, &[]);
+                        pass.set_bind_group(2, rc_forward_group.as_ref().unwrap_or(&world.lighting_bind_group), &[]);
                         if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
                         pass.set_bind_group(3, world_shadow_receiver_bind_group, &[]);
                         if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
@@ -8091,7 +8540,7 @@ impl Renderer {
                             }
                             WorldShaderFamily::Enhanced => {
                                 if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
-                                pass.set_bind_group(2, &world.lighting_bind_group, &[]);
+                                pass.set_bind_group(2, rc_forward_group.as_ref().unwrap_or(&world.lighting_bind_group), &[]);
                                 if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
                                 pass.set_bind_group(5, &self.ocean_optics.bind_group, &[]);
                             }
@@ -8188,7 +8637,7 @@ impl Renderer {
                     ) {
                         pass.set_pipeline(pipeline);
                         pass.set_bind_group(0, &self.camera_bind_group, &[]);
-                        pass.set_bind_group(2, &world.lighting_bind_group, &[]);
+                        pass.set_bind_group(2, rc_forward_group.as_ref().unwrap_or(&world.lighting_bind_group), &[]);
                         pass.set_bind_group(3, world_shadow_receiver_bind_group, &[]);
                         pass.set_bind_group(4, &self.planar_reflection.bind_group, &[]);
                         pass.set_bind_group(5, &self.ocean_optics.bind_group, &[]);
@@ -8362,7 +8811,10 @@ impl Renderer {
                             resolve_target: glow_resolve_target,
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                store: wgpu::StoreOp::Store,
+                                // Thermal flares may still load the MSAA glow source.
+                                store: if glow_resolve_target.is_some() && !(1..=5).contains(&self.thermal_vision) {
+                                    wgpu::StoreOp::Discard
+                                } else { wgpu::StoreOp::Store },
                             },
                         })],
                         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -8384,7 +8836,7 @@ impl Renderer {
                     glow_pass.set_bind_group(
                         2,
                         if enhanced_world_shader {
-                            &world.lighting_bind_group
+                            rc_forward_group.as_ref().unwrap_or(&world.lighting_bind_group)
                         } else {
                             &world.lighting_bind_group_lean
                         },
@@ -8574,7 +9026,7 @@ impl Renderer {
                             timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
                         });
                         cost_pass.set_bind_group(0, &self.camera_bind_group, &[]);
-                        cost_pass.set_bind_group(2, if enhanced_world_shader { &world.lighting_bind_group } else { &world.lighting_bind_group_lean }, &[]);
+                        cost_pass.set_bind_group(2, if enhanced_world_shader { rc_forward_group.as_ref().unwrap_or(&world.lighting_bind_group) } else { &world.lighting_bind_group_lean }, &[]);
                         cost_pass.set_bind_group(3, world_shadow_receiver_bind_group, &[]);
                         cost_pass.set_bind_group(4, &self.planar_reflection.bind_group, &[]);
                         if enhanced_world_shader {
@@ -8701,7 +9153,10 @@ impl Renderer {
                             resolve_target: glow_resolve_target,
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                store: wgpu::StoreOp::Store,
+                                // Thermal flares may still load the MSAA glow source.
+                                store: if glow_resolve_target.is_some() && !(1..=5).contains(&self.thermal_vision) {
+                                    wgpu::StoreOp::Discard
+                                } else { wgpu::StoreOp::Store },
                             },
                         })],
                         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -8731,7 +9186,9 @@ impl Renderer {
         // legacy surfaces when their screen bounds can be determined safely.
         let scene_alias_msaa = self.dynamic_model_renderer.legacy_scene_alias
             && self.dynamic_model_renderer.legacy_blend_mode == 4 && self.msaa_samples > 1;
-        let legacy_transfer_bound = if scene_alias_msaa {
+        let legacy_transfer_bound = if scene_alias_msaa && defer_scene_resolve {
+            Err("deferred_scene_resolve")
+        } else if scene_alias_msaa {
             // Scene alias: the rect only scissors its MSAA resolve.
             crate::renderer::models::legacy_blend::bounded_legacy_transfer_rect(
                 dynamic_models, view_proj, render_width, render_height)
@@ -8752,7 +9209,7 @@ impl Renderer {
                     crate::renderer::models::legacy_blend::describe_eligible_surfaces(dynamic_models);
             }
         }
-        if self.msaa_samples > 1 && legacy_transfer_rect.is_some()
+        if !defer_scene_resolve && self.msaa_samples > 1 && legacy_transfer_rect.is_some()
             && self.dynamic_model_renderer.legacy_blend_active()
         {
             self.dynamic_model_renderer.ensure_legacy_scene_resolve(
@@ -8761,7 +9218,7 @@ impl Renderer {
         }
         self.dynamic_model_renderer.composite_legacy_blend(&self.device,&mut encoder,
             scene_output,self.targets.msaa_view.as_ref(),&self.targets.depth_view,&self.camera_bind_group,
-            legacy_unorm_view.as_ref(),legacy_transfer_rect);
+            legacy_unorm_view.as_ref(),legacy_transfer_rect,!defer_scene_resolve);
         // In non-threaded mode, resolve after the last main scene pass closes.
         // Threaded mode already resolved in the prefix before handing it off.
         self.frame_time_graph.resolve_stats(&mut encoder);
@@ -8774,7 +9231,7 @@ impl Renderer {
             && competitive_mask & probe::WORLD_FLARES == 0
             && self.world_flares_mode != 0 && self.world.is_some() {
             let (flare_color_view, flare_resolve) = if let Some(view) = &self.targets.msaa_view {
-                (view, Some(scene_output))
+                (view, (!defer_scene_resolve).then_some(scene_output))
             } else {
                 (scene_output, None)
             };
@@ -8802,6 +9259,30 @@ impl Renderer {
                 } else { None },
             );
         }
+        // Resolve after every possible MSAA scene writer, including legacy
+        // model blending and flares, before AO/DLSS/post consume scene_output.
+        // The legacy compositor must not perform a bounded resolve against a
+        // stale single-sample scene when this scheduling path is active.
+        if defer_scene_resolve {
+            if let Some(msaa) = self.targets.msaa_view.as_ref() {
+                if capture_api_calls { info.perf_encode_calls.render_passes += 1; }
+                let _resolve = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("JKA final deferred scene MSAA resolve"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: msaa, depth_slice: None, resolve_target: Some(scene_output),
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            // Preserve intentional no-clear/HOM behavior and
+                            // conservative sky-clear optimizations across frames.
+                            store: if self.color_clear_mode == 0 {
+                                wgpu::StoreOp::Discard
+                            } else { wgpu::StoreOp::Store },
+                        },
+                    })],
+                    ..Default::default()
+                });
+            }
+        }
         self.compact_group_scratch = compact_group_drawn;
         self.face_plane_cull_scratch = face_plane_cull_scratch;
         if let Some(started) = menu_scene_checkpoint {
@@ -8817,6 +9298,48 @@ impl Renderer {
             info.perf_encode_scene_ms = (started.elapsed().as_secs_f64() * 1000.0 - prefix_block).max(0.0);
         }
         let perf_post_ui_started = perf_timing.then(Instant::now);
+
+        // Apply localized occlusion to the resolved scene color before upscaling.
+        if self.ao_fields_enabled && local_occlusion_visible {
+            // Posed *N movers cast through their own cached field; the baked
+            // world AO never contains them.
+            let inline_casters = self.world.as_ref().map_or_else(Vec::new, |world| {
+                world.inline_models.iter().filter_map(|model| {
+                    let triangles = model.ao_field_triangles.as_ref()?;
+                    if model.pvs_visible == Some(false) {
+                        return None;
+                    }
+                    let pose = match model.uploaded {
+                        None => crate::renderer::InlineModelInstance::compiled(model.model),
+                        Some(None) => return None,
+                        Some(Some(pose)) => pose,
+                    };
+                    (!pose.is_portal_entity).then(|| crate::renderer::ao_fields::InlineAoCaster {
+                        triangles: std::sync::Arc::clone(triangles),
+                        transform: pose.rt_transform(),
+                    })
+                }).collect()
+            });
+            self.ao_fields.draw(
+                &self.device, &self.queue, &mut encoder, dynamic_models, &inline_casters,
+                &self.targets.depth_view, scene_output, view_proj,
+                (render_width, render_height), flare_scene_format, self.msaa_samples,
+            );
+        }
+        if let Some(frame) = capsule_frame.as_ref().filter(|frame| frame.has_draws()) {
+            self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::CapsuleShadows, false);
+            self.capsule_shadows.draw(
+                &self.device, &self.queue, &mut encoder, scene_output,
+                &self.targets.depth_view, flare_scene_format, self.msaa_samples,
+                render_width, render_height, view_proj, camera.position, frame,
+                &self.dynamic_model_renderer, &self.camera_bind_group, self.shader_input_mode,
+                self.ray_traced_shadows.as_ref().and_then(|rt| rt.model_receivers.as_ref())
+                    .filter(|_| rt_model_receivers),
+                capsule_sun_map, &self.shadow_resources._array_view,
+                &self.shadow_resources.sky_array_view,
+            );
+            self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::CapsuleShadows, true);
+        }
 
         // NVIDIA DLSS runs once the world color is final and before every
         // screen-space effect (SSAO, SSR, DOF, bloom, clouds, fog, tone
@@ -9079,7 +9602,7 @@ impl Renderer {
 
         if dof_frame_active {
             self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::PostDof, false);
-            if let (Some(target), Some(bind_group)) = (&self.targets.dof, &self.dof_bind_group) {
+            if let (Some(target), Some(bind_group), Some(pipeline)) = (&self.targets.dof, &self.dof_bind_group, &self.dof_pipeline) {
                 if capture_api_calls { info.perf_encode_calls.render_passes = info.perf_encode_calls.render_passes.saturating_add(1); }
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("JKA Gaussian DOF horizontal"),
@@ -9099,7 +9622,7 @@ impl Renderer {
                 });
                 tile_cost::scissor(&mut pass, target._texture.width(), target._texture.height());
                 if capture_api_calls { info.perf_encode_calls.set_pipeline = info.perf_encode_calls.set_pipeline.saturating_add(1); }
-                pass.set_pipeline(&self.dof_pipeline);
+                pass.set_pipeline(pipeline);
                 if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
                 pass.set_bind_group(0, bind_group, &[]);
                 if capture_api_calls { info.perf_encode_calls.draw = info.perf_encode_calls.draw.saturating_add(1); }
@@ -9121,19 +9644,9 @@ impl Renderer {
                     "JKA bloom quarter-resolution downsample",
                     "JKA bloom eighth-resolution downsample",
                 ];
-                let extraction = match self.glow_mode {
-                    GlowMode::JkaAuthored if self.halation_enabled => {
-                        self.bloom_extract_authored_halation_pipeline.as_ref()
-                    }
-                    GlowMode::JkaAuthored => self.bloom_extract_authored_pipeline.as_ref(),
-                    GlowMode::JkaAndBloom => self.bloom_extract_combined_pipeline.as_ref(),
-                    // Off still needs modern highlights when halation is enabled.
-                    GlowMode::ModernBloom | GlowMode::Off => {
-                        self.bloom_extract_modern_pipeline.as_ref()
-                    }
-                };
-                let pipelines = extraction.zip(self.bloom_downsample_pipeline.as_ref());
-                for level in 0..3 {
+                let pipelines = self.bloom_extract_pipeline.as_ref()
+                    .zip(self.bloom_downsample_pipeline.as_ref());
+                for level in 0..bloom.views.len() {
                     if capture_api_calls { info.perf_encode_calls.render_passes = info.perf_encode_calls.render_passes.saturating_add(1); }
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some(labels[level]),
@@ -9152,7 +9665,7 @@ impl Renderer {
                         multiview_mask: None,
                     });
                     tile_cost::scissor(&mut pass, bloom._textures[level].width(), bloom._textures[level].height());
-                    // Clear every level until both worker results are installed;
+                    // Clear every level until all required worker results are installed;
                     // a mode change must not display stale or partial glow.
                     let Some((extraction, downsample)) = pipelines else {
                         continue;
@@ -9181,114 +9694,6 @@ impl Renderer {
             );
             self.gpu_profiler
                 .write_encoder_timestamp(&mut encoder, GpuPass::RainHaze, true);
-        }
-
-        if plan.use_post && self.clouds_enabled && self.cloud_backend == 0 {
-            // Raymarch visible clouds into an independent transfer buffer. RGB
-            // carries in-scattered cloud light and A carries sky transmittance.
-            // The pass can therefore run below display resolution and be
-            // bilinearly composited over the full-resolution sky later.
-            //
-            // Temporal mode uses a 2x2 interleave: after the first complete
-            // history frame, only one quarter of the cloud-target pixels execute
-            // the expensive raymarch each frame. The other three quarters are
-            // reconstructed by reprojection from the previous ping-pong target.
-            // Always ping-pong because sampling and writing one texture in the
-            // same render pass is invalid in wgpu regardless of shader control
-            // flow.
-            self.gpu_profiler
-                .write_encoder_timestamp(&mut encoder, GpuPass::Clouds, false);
-            let cloud_write_index = 1 - self.cloud_history_read_index;
-            let post_bind_group = &self.post_bind_groups[self.history_read_index]
-                [self.ssao_history_read_index][self.ssr_history_read_index]
-                [self.cloud_history_read_index];
-            let cloud_clear = wgpu::Operations {
-                load: wgpu::LoadOp::Clear(wgpu::Color {
-                    r: 0.0,
-                    g: 0.0,
-                    b: 0.0,
-                    a: 1.0,
-                }),
-                store: wgpu::StoreOp::Store,
-            };
-
-            // Pass one: march. With the interleave on, only one pixel per block
-            // writes a real sample here.
-            let march_attachments = [Some(wgpu::RenderPassColorAttachment {
-                view: &self.targets.cloud_march_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: cloud_clear,
-            })];
-            if capture_api_calls { info.perf_encode_calls.render_passes = info.perf_encode_calls.render_passes.saturating_add(1); }
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("JKA volumetric cloud march"),
-                color_attachments: &march_attachments,
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            if capture_api_calls { info.perf_encode_calls.set_pipeline = info.perf_encode_calls.set_pipeline.saturating_add(1); }
-            pass.set_pipeline(&self.cloud_march_pipeline);
-            if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
-            pass.set_bind_group(0, post_bind_group, &[]);
-            if self.cloud_temporal_enabled && self.cloud_history_valid {
-                // Interleaved: draw only the compact block grid so every lane
-                // in every wave does a real march (see fs_cloud_march). The
-                // grid size is the same constant the post uniform carries.
-                let grid = CLOUD_INTERLEAVE_GRID;
-                let blocks_x = self.targets.cloud_width().div_ceil(grid).max(1);
-                let blocks_y = self.targets.cloud_height().div_ceil(grid).max(1);
-                pass.set_viewport(0.0, 0.0, blocks_x as f32, blocks_y as f32, 0.0, 1.0);
-                // The block grid covers the whole screen, so the probe tile maps onto it.
-                let [x, y, w, h] = tile_cost::constrain([0, 0, blocks_x, blocks_y], blocks_x, blocks_y);
-                pass.set_scissor_rect(x, y, w, h);
-            } else {
-                tile_cost::scissor(&mut pass, self.targets.cloud_width(), self.targets.cloud_height());
-            }
-            if capture_api_calls { info.perf_encode_calls.draw = info.perf_encode_calls.draw.saturating_add(1); }
-            pass.draw(0..3, 0..1);
-            drop(pass);
-
-            // Pass two: resolve. Reconstructs every pixel from the sparse
-            // lattice, then blends reprojected history clamped into that
-            // lattice's range.
-            let resolve_attachments = [Some(wgpu::RenderPassColorAttachment {
-                view: &self.targets.cloud_transfer_views[cloud_write_index],
-                depth_slice: None,
-                resolve_target: None,
-                ops: cloud_clear,
-            })];
-            if capture_api_calls { info.perf_encode_calls.render_passes = info.perf_encode_calls.render_passes.saturating_add(1); }
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("JKA volumetric cloud resolve"),
-                color_attachments: &resolve_attachments,
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            tile_cost::scissor(&mut pass, self.targets._cloud_transfer_textures[cloud_write_index].width(), self.targets._cloud_transfer_textures[cloud_write_index].height());
-            if capture_api_calls { info.perf_encode_calls.set_pipeline = info.perf_encode_calls.set_pipeline.saturating_add(1); }
-            pass.set_pipeline(&self.cloud_resolve_pipeline);
-            if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
-            pass.set_bind_group(0, post_bind_group, &[]);
-            if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
-            pass.set_bind_group(1, &self.cloud_resolve_bind_group, &[]);
-            if capture_api_calls { info.perf_encode_calls.draw = info.perf_encode_calls.draw.saturating_add(1); }
-            pass.draw(0..3, 0..1);
-            drop(pass);
-            self.gpu_profiler
-                .write_encoder_timestamp(&mut encoder, GpuPass::Clouds, true);
-
-            self.cloud_history_read_index = cloud_write_index;
-            self.cloud_history_valid = true;
-            if self.cloud_temporal_enabled {
-                self.cloud_temporal_frame_index = (self.cloud_temporal_frame_index + 1) & 3;
-            } else {
-                self.cloud_temporal_frame_index = 0;
-            }
         }
 
         let post_output = if rain_glass_active {
@@ -9560,6 +9965,14 @@ impl Renderer {
             render_height,
             self.msaa_samples,
         );
+        // Raw RC irradiance replaces the displayed scene only in the explicit
+        // diagnostic. It has no BRDF, material tint, authored lightmap or fog.
+        if let (Some(output), Some(preview)) = (rc_output.as_ref().filter(|_| !rc_shaded),
+            self.rc_preview.as_ref().and_then(|cache| cache.preview.as_ref())) {
+            self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::RcDisplay, false);
+            preview.display(&self.device, &mut encoder, final_output, output);
+            self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::RcDisplay, true);
+        }
         // Inline Spout capture point: the scene is final and no local HUD,
         // console or egui has been drawn into it yet.
         if let Some(capture) = stream_capture.as_ref() {
@@ -9826,6 +10239,11 @@ impl Renderer {
             // Inline stream HUD/transport after the buffer holding its copy.
             .chain(stream_capture.as_mut().map(|capture| capture.take_command_buffers()).unwrap_or_default())
             .chain(stats_readback_copy));
+        if cached_gi_in_flight {
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            self.world_gi_background_in_flight = Some(done.clone());
+            self.queue.on_submitted_work_done(move || done.store(true, std::sync::atomic::Ordering::Release));
+        }
         if let Some(capture) = stream_capture.take() {
             self.stream_output.finish(&self.queue, capture);
         }

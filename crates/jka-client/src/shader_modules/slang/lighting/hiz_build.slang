@@ -1,3 +1,4 @@
+// DJK_NATIVE_DXIL_RECIPE hiz_build
 // WP03 source port; original WGSL remains authoritative until validation.
 #include "abi.slang"
 // Hi-Z pyramid, mip 0: reduces the camera depth buffer into a texture whose
@@ -11,8 +12,13 @@
 // overlaps (1..3 pixels per axis, because the ratio is in [1, 2)). Together
 // with exact 2x2 reductions above this mip, texel i of every level covers
 // exactly UV [i/n, (i+1)/n), which is what the culling shader indexes with.
+#ifdef DJK_NATIVE_DXIL
+Texture2D<float> source_depth : DJK_REG_0_0;
+RWTexture2D<float> target_depth : DJK_REG_0_1;
+#else
 [[vk::binding(0, 0)]] Texture2D<float> source_depth : register(t0, space0);
 [[vk::binding(1, 0)]] [[vk::image_format("r32f")]] RWTexture2D<float> target_depth : register(u1, space0);
+#endif
 
 [shader("compute")] [numthreads(8, 8, 1)]
 void cs_main(uint3 gid : SV_DispatchThreadID) {

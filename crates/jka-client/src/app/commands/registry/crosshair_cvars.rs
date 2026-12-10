@@ -234,6 +234,48 @@ app_cvars! {
         ]
     }
 
+    APP_CG_CROSSHAIRSIZESCALE {
+        runtime: CvarDef::new("cg_crosshairSizeScale", "", "0..1", "TaystJK crosshair sizing: 0 physical pixels, 1 virtual HUD units (vehicle reticles double).", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app: &App| CvarValue::String(bool_value(app.crosshair.size_scale)), |app, value| App::cvar_set_cg_crosshairsizescale(app, "cg_crosshairSizeScale", &value.to_string())).with_text_setter(App::cvar_set_cg_crosshairsizescale, None),
+        config: CvarBinding {
+            load_presentation: Some(|settings, _name, value| {
+                settings.crosshair.size_scale = parse_bool(value).unwrap_or(settings.crosshair.size_scale);
+            }),
+            archive: Some((23401, |state| format!("{}", u8::from(state.presentation.crosshair.size_scale)))),
+            ..CvarBinding::NONE
+        },
+        implementations: [
+            impl App {
+                fn cvar_set_cg_crosshairsizescale(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    self.crosshair.size_scale = Self::parse_cvar_bool(name, value)?;
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                    Ok(())
+                }
+            }
+        ]
+    }
+
+    APP_CG_DRAWVEHLEADINDICATOR {
+        runtime: CvarDef::new("cg_drawVehLeadIndicator", "", "0..1", "Draw TaystJK vehicle projectile lead indicator.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app: &App| CvarValue::String(bool_value(app.crosshair.vehicle_lead_indicator)), |app, value| App::cvar_set_cg_drawvehleadindicator(app, "cg_drawVehLeadIndicator", &value.to_string())).with_text_setter(App::cvar_set_cg_drawvehleadindicator, None),
+        config: CvarBinding {
+            load_presentation: Some(|settings, _name, value| {
+                settings.crosshair.vehicle_lead_indicator = parse_bool(value).unwrap_or(settings.crosshair.vehicle_lead_indicator);
+            }),
+            archive: Some((23402, |state| format!("{}", u8::from(state.presentation.crosshair.vehicle_lead_indicator)))),
+            ..CvarBinding::NONE
+        },
+        implementations: [
+            impl App {
+                fn cvar_set_cg_drawvehleadindicator(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    self.crosshair.vehicle_lead_indicator = Self::parse_cvar_bool(name, value)?;
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                    Ok(())
+                }
+            }
+        ]
+    }
+
     APP_CG_CROSSHAIRSTRENGTH {
         runtime: CvarDef::new("cg_crosshairStrength", "", "0..2", "Crosshair visibility. 1 is as authored; below fades it, above strengthens the faint stock image crosshairs.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_cg_crosshairstrength(app)), |app, value| App::cvar_set_cg_crosshairstrength(app, APP_CG_CROSSHAIRSTRENGTH.entry.name, &value.to_string())).with_text_setter(App::cvar_set_cg_crosshairstrength, None),
         config: CvarBinding {

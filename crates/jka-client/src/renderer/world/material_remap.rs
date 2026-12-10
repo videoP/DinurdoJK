@@ -227,6 +227,11 @@ impl Renderer {
     ) -> Result<WorldUploadTimings, String> {
         let started = std::time::Instant::now();
         let Some(world) = self.world.as_ref() else { return Err("no resident world".into()) };
+        // The packed RC atlas is tied to this exact material/index table.
+        // Use the existing full reconstruction fallback for RC-loaded maps.
+        if world.rc_static_scene.is_some() || crate::renderer::rc_material_capture_requested() {
+            return Err("RC hit table requires full material reconstruction".into());
+        }
         if world.remap_asset_source != map.base.source || world.remap_asset_hash != map.base.map_hash
             || base_texture_count != world.remap_base_texture_count
             || map.base.textures.len() != base_texture_count
@@ -438,7 +443,7 @@ impl Renderer {
                         &self.device, &self.surface_layout, &self.white, &self.missing,
                         &self.flat_normal, &self.repeat_sampler, &self.clamp_sampler,
                         &self.pbr_repeat_sampler, &self.pbr_clamp_sampler, &self.lightmap_sampler,
-                        &self.sky_sampler, detail_texture, &textures, stage_lightmaps, &[], &[],
+                        &self.sky_sampler, detail_texture, &textures, stage_lightmaps, &[], &[], &[], &[],
                         &world.deluxemaps, &texture_clamp, primary_skybox, &marks,
                         &world.reflection_probes, stage, &material_buffer, &additive_uniforms,
                         fog_buffer, self.surface_deformation.buffer(),
@@ -449,7 +454,7 @@ impl Renderer {
                     create_fast_world_bind_group(
                         &self.device, &self.fast_surface_layout, &self.white, &self.missing,
                         &self.repeat_sampler, &self.clamp_sampler, &self.lightmap_sampler,
-                        &self.sky_sampler, &textures, stage_lightmaps, &[], &[], &texture_clamp,
+                        &self.sky_sampler, &textures, stage_lightmaps, &[], &[], &[], &texture_clamp,
                         primary_skybox, &marks, stage, &material_buffer, &additive_uniforms,
                         self.surface_deformation.buffer(), self.surface_deformation.field_views(),
                         self.surface_deformation.field_sampler(),
@@ -615,7 +620,8 @@ impl Renderer {
         }
         let compact_groups = build_draw_compaction_groups(&mut records, &mut coarse, &mut full);
         let mut auto4 = if map.base.visibility.is_some() {
-            instantiate_portal_draw_plans(&map.portal_draw_plan, &full, inline_full_start, &mut records, &mut indirect)
+            instantiate_portal_draw_plans(&map.portal_draw_plan, &full, inline_full_start, &mut records, &mut indirect,
+                world.hmm.as_ref().map_or(0.0, |hmm| hmm.margin))
         } else { None };
         let mut auto4_states = Vec::new();
         if let Some(instance) = &auto4 {
@@ -857,6 +863,9 @@ impl Renderer {
                 Err(e) => rverbose!(1, "[SHADER REMAP] AUTO4 cold collapse unavailable: {e}"),
             }
         }
+        // The rebuilt tables point at authored ranges; streamed HMM surfaces
+        // are redirected again (their projected vertices stay resident).
+        crate::renderer::world::hmm::rebind(&self.queue, world);
         world.has_force_sight_surfaces = world.coarse_batches.iter()
             .chain(&world.full_batches)
             .any(|batch| batch.source.force_sight_only);

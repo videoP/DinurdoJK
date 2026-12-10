@@ -50,6 +50,10 @@ fn main() {
         let app_manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("DinurdoJK.manifest");
         println!("cargo:rerun-if-changed={}", app_manifest.display());
+        // The winit thread runs every synchronous event handler (map-prepared,
+        // session build, VFS fingerprint). The 1 MiB default overflowed twice
+        // (2026-11-02, 2026-12-09); reserve 16 MiB. Pages commit on demand.
+        println!("cargo:rustc-link-arg-bin=DinurdoJK=/STACK:16777216");
         println!("cargo:rustc-link-arg-bin=DinurdoJK=/MANIFEST:EMBED");
         println!(
             "cargo:rustc-link-arg-bin=DinurdoJK=/MANIFESTINPUT:{}",

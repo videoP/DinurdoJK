@@ -1,7 +1,7 @@
 //! Diagnostics profiling.
 use crate::renderer::{mpsc, Receiver, TryRecvError};
 
-pub(in crate::renderer) const GPU_PASS_COUNT: usize = 54;
+pub(in crate::renderer) const GPU_PASS_COUNT: usize = 68;
 
 pub(in crate::renderer) const GPU_QUERY_COUNT: u32 = (GPU_PASS_COUNT * 2) as u32;
 
@@ -116,6 +116,25 @@ pub(in crate::renderer) enum GpuPass {
     // Native ocean prepare compute (Coast fluid sim tick, whitewater particles,
     // eye/probe solves) encoded before the world. Diagnostic only.
     OceanPrepare = 53,
+    // RC trace is nested inside the depth interval; display is after Post.
+    RcTrace = 54,
+    RcDisplay = 55,
+    // Split RC sub-steps, nested inside RcTrace: cache upkeep (probe
+    // allocation, lifetimes, freelists, ray counts/offsets), ray tracing with
+    // deposits, and merge + irradiance atlas + per-pixel shade.
+    RcSplitCache = 56,
+    RcSplitRays = 57,
+    RcSplitResolve = 58,
+    RcSplitSecondary = 59,
+    SurfelGather = 60,
+    SurfelDenoise = 61,
+    SurfelResolve = 62,
+    CapsuleShadows = 63,
+    SurfelPlacement = 64,
+    // Nested Blue Water diagnostics; do not add these to parent pass totals.
+    BlueWaterCloudCapture = 65,
+    BlueWaterCloudBillboards = 66,
+    BlueWaterCloudShadows = 67,
 }
 
 impl GpuPass {
@@ -180,6 +199,20 @@ impl GpuPass {
         Self::RiverSolve,
         Self::RiverDraw,
         Self::OceanPrepare,
+        Self::RcTrace,
+        Self::RcDisplay,
+        Self::RcSplitCache,
+        Self::RcSplitRays,
+        Self::RcSplitResolve,
+        Self::RcSplitSecondary,
+        Self::SurfelGather,
+        Self::SurfelDenoise,
+        Self::SurfelResolve,
+        Self::CapsuleShadows,
+        Self::SurfelPlacement,
+        Self::BlueWaterCloudCapture,
+        Self::BlueWaterCloudBillboards,
+        Self::BlueWaterCloudShadows,
     ];
 
     pub(in crate::renderer) fn label(self) -> &'static str {
@@ -238,6 +271,20 @@ impl GpuPass {
             Self::RiverSolve => "river_solve",
             Self::RiverDraw => "river_draw",
             Self::OceanPrepare => "ocean_prepare",
+            Self::RcTrace => "rc_trace",
+            Self::RcDisplay => "rc_display",
+            Self::RcSplitCache => "rc_split_cache",
+            Self::RcSplitRays => "rc_split_rays",
+            Self::RcSplitResolve => "rc_split_resolve",
+            Self::SurfelGather => "surfel_gather",
+            Self::SurfelDenoise => "surfel_denoise",
+            Self::SurfelResolve => "surfel_resolve",
+            Self::CapsuleShadows => "capsule_shadows",
+            Self::SurfelPlacement => "surfel_placement",
+            Self::BlueWaterCloudCapture => "blue_water_cloud_capture",
+            Self::BlueWaterCloudBillboards => "blue_water_cloud_billboards",
+            Self::BlueWaterCloudShadows => "blue_water_cloud_shadows",
+            Self::RcSplitSecondary => "rc_split_secondary",
         }
     }
 }
@@ -297,8 +344,10 @@ impl GpuTiming {
             GpuPass::LocalShadowMoving,
             GpuPass::LocalShadowStatic,
             GpuPass::World,
+            GpuPass::CapsuleShadows,
             GpuPass::Clouds,
             GpuPass::Post,
+            GpuPass::RcDisplay,
             GpuPass::Ui,
         ] {
             if let Some(milliseconds) = self.milliseconds[pass.index()] {

@@ -311,8 +311,12 @@ impl PlayerPresenter {
         self.ragdolls.gib_smear_samples(time)
     }
 
-    pub(crate) fn physics_corpse_smear_samples(&mut self, time: i32) -> Vec<crate::ninja_blood::BloodDragSample> {
-        self.ragdolls.corpse_smear_samples(time)
+    pub(crate) fn clear_physics_gibs(&mut self) {
+        self.ragdolls.clear_gibs();
+    }
+
+    pub(crate) fn physics_corpse_smear_samples(&mut self, time: i32, duel: Option<(i32, i32)>) -> Vec<crate::ninja_blood::BloodDragSample> {
+        self.ragdolls.corpse_smear_samples(time, duel)
     }
 
     pub(crate) fn physics_debris_models(&self, time: i32) -> Vec<crate::cgame::weapon_fx::ChunkModel> {
@@ -750,6 +754,11 @@ impl PlayerPresenter {
         self.perf
     }
 
+    pub fn set_capsule_proxy_enabled(&mut self, enabled: bool, geometry: u8) {
+        self.capsule_proxy_enabled = enabled && geometry != 2;
+        self.capsule_proxy_lowest = geometry == 1;
+    }
+
     pub fn set_skinning_mode(&mut self, mode: Ghoul2SkinningMode) {
         self.skinning_mode = mode;
     }
@@ -769,6 +778,10 @@ impl PlayerPresenter {
         self.external_live_entities.extend(entities);
     }
 
+    pub fn set_ao_fields_enabled(&mut self, enabled: bool) {
+        self.ao_fields_enabled = enabled;
+    }
+
     pub fn set_rt_shadow_casters_enabled(&mut self, enabled: bool) {
         self.rt_shadow_casters_enabled = enabled;
     }
@@ -786,6 +799,7 @@ impl PlayerPresenter {
     pub fn set_collision_world(&mut self, world: Option<CollisionWorld>) {
         self.collision_world = world;
         self.blob_shadow_instances.clear();
+        self.enemy_ground_marker_instances.clear();
     }
 
     /// Begin one CG_AddEntities blob-shadow collection pass. All eligible
@@ -794,7 +808,10 @@ impl PlayerPresenter {
     pub fn begin_blob_shadow_frame(&mut self, settings: crate::ui::PlayerBlobShadowSettings) {
         self.blob_shadow_opacity = settings.opacity.clamp(0.0, 4.0);
         self.blob_shadow_contact = settings.contact;
+        self.blob_shadow_npc_mode = settings.npc_mode.min(2);
+        self.enemy_ground_markers = settings.enemy_ground_markers;
         self.blob_shadow_instances.clear();
+        self.enemy_ground_marker_instances.clear();
     }
 
     /// Finish cg_shadows 1. Keep the stock `markShadow` image *and its authored
@@ -817,7 +834,57 @@ impl PlayerPresenter {
             self.blob_shadow_instances.clear();
             return None;
         };
-        Some(DynamicModelSurface {
+        Some(Self::ground_mark_surface(
+            texture, self.blob_shadow_alpha_mode,
+            std::mem::take(&mut self.blob_shadow_instances), false,
+        ))
+    }
+
+    /// A generated straight-alpha white ring needs no loose file or PK3.
+    /// Color comes from each projected marker instance.
+    /// Cache the texture for the process; the existing material cache uploads it lazily.
+    pub fn finish_enemy_ground_marker_frame(&mut self) -> Option<DynamicModelSurface> {
+        if !self.enemy_ground_markers || self.enemy_ground_marker_instances.is_empty() {
+            return None;
+        }
+        use std::sync::OnceLock;
+        static RING: OnceLock<Arc<crate::materials::TextureData>> = OnceLock::new();
+        let texture = Arc::clone(RING.get_or_init(|| {
+            const SIZE: u32 = 128;
+            let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+            for y in 0..SIZE {
+                for x in 0..SIZE {
+                    let dx = (x as f32 + 0.5) / SIZE as f32 * 2.0 - 1.0;
+                    let dy = (y as f32 + 0.5) / SIZE as f32 * 2.0 - 1.0;
+                    let r = (dx * dx + dy * dy).sqrt();
+                    // Softer band than the original hard-edged outline.
+                    let ring_center = 0.84;
+                    let half_width = 0.085;
+                    let distance = ((r - ring_center).abs() / half_width).clamp(0.0, 1.0);
+                    let smooth = distance * distance * (3.0 - 2.0 * distance);
+                    let alpha = (1.0 - smooth).clamp(0.0, 1.0);
+                    rgba.extend_from_slice(&[255, 255, 255, (alpha * 255.0).round() as u8]);
+                }
+            }
+            Arc::new(crate::materials::TextureData {
+                label: "dinurdojk/generated/enemy-ground-ring-v3".to_owned(),
+                source: None, width: SIZE, height: SIZE, rgba: rgba.into(),
+                rgba16f: None, mip_level_count: 1, clamp: true, srgb: true,
+            })
+        }));
+        Some(Self::ground_mark_surface(
+            texture, crate::renderer::DynamicModelAlphaMode::BlendUnlit,
+            std::mem::take(&mut self.enemy_ground_marker_instances), true,
+        ))
+    }
+
+    fn ground_mark_surface(
+        texture: Arc<crate::materials::TextureData>,
+        alpha_mode: crate::renderer::DynamicModelAlphaMode,
+        instances: Vec<crate::renderer::FxGpuSpriteInstance>,
+        ground_marker: bool,
+    ) -> DynamicModelSurface {
+        DynamicModelSurface {
             geometry_source: crate::renderer::ModelGeometrySource::BlobShadow,
             authored_lighting: false,
             material_trace: None,
@@ -828,20 +895,21 @@ impl PlayerPresenter {
             indices: Arc::new(Vec::new()),
             lighting_origin: None,
             rt_rigid: None,
+            ao_glm: None,
             rt_skinned_key: None,
             ghoul2_gpu: None,
             cloth_gpu: None, fx_gpu_sprites: Some(FxGpuSprites {
                 resident: None,
-                instances: Arc::new(std::mem::take(&mut self.blob_shadow_instances)),
-                blob_shadow: true, lightning: false, rope: false,
+                instances: Arc::new(instances),
+                blob_shadow: true, ground_marker, lightning: false, rope: false,
             }),
             texture: Some(texture),
             // OpenJK registers `markShadow` as a shader and lets the renderer
             // honor the shader's authored blendFunc; preserve that here.
-            alpha_mode: self.blob_shadow_alpha_mode,
+            alpha_mode,
 
             authored_glow: false,
-        })
+        }
     }
 
     pub fn set_lod_scale(&mut self, lod_scale: f32) {

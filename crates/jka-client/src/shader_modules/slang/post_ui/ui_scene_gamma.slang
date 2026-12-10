@@ -1,3 +1,4 @@
+// Live on Vulkan (renderer/ui_slang.rs). Keep in step with ui_scene_gamma.wgsl, the other-backend path.
 #include "fullscreen.slang"
 struct VertexIn {
     [[vk::location(0)]] float2 position : POSITION;
@@ -26,6 +27,7 @@ struct VertexOut {
 [[vk::binding(9, 0)]] Texture2D<float4> ui_avatars : register(t9, space0);
 [[vk::binding(10, 0)]] Texture2D<float4> ui_remap_thumbs : register(t10, space0);
 [[vk::binding(11, 0)]] Texture2D<float4> ui_jura_fallback : register(t11, space0);
+[[vk::binding(12, 0)]] Texture2D<float4> ui_chat_emojis : register(t12, space0);
 #include "color.slang"
 struct UiGamma {float4 values;};
 [[vk::binding(0, 1)]] ConstantBuffer<UiGamma> gamma_control : register(b0, space1);
@@ -57,6 +59,13 @@ float4 compensate_ui(float4 v) {float3 encoded=gamma_control.values.y>0.5?encode
         // Dynamic CG_DrawTeamOverlay model/weapon/powerup atlas.
         return compensate_ui(ui_team_icons.SampleLevel(ui_font_sampler, input.uv, 0.0) * input.color);
     } else if (input.textured < 7.5) {
+        // Pixel-exact sprite crops: point read of the same atlas, as in ui.slang.
+        if (input.textured > 7.125) {
+            uint2 dim = dimensions(ui_ext_images);
+            int2 texel = clamp(int2(floor(input.uv * float2(dim))),
+                              int2(0), int2(dim) - int2(1));
+            return compensate_ui(ui_ext_images.Load(int3(texel,0)) * input.color);
+        }
         // Game images requested by extension hud_image() calls.
         return compensate_ui(ui_ext_images.SampleLevel(ui_font_sampler, input.uv, 0.0) * input.color);
     } else if (input.textured < 8.5) {
@@ -66,8 +75,14 @@ float4 compensate_ui(float4 v) {float3 encoded=gamma_control.values.y>0.5?encode
     } else if (input.textured < 10.5) {
         // Shader Remaps thumbnail slot atlas; see ui::shader_remap.
         return compensate_ui(ui_remap_thumbs.SampleLevel(ui_font_sampler, input.uv, 0.0) * input.color);
+    } else if (input.textured > 13.5) {
+        return compensate_ui(ui_chat_emojis.SampleLevel(ui_font_sampler, input.uv, 0.0) * input.color);
     } else {
         glyph = ui_jura_fallback.SampleGrad(ui_font_sampler, input.uv, uv_dx, uv_dy);
+        if (input.textured > 12.5) {
+            // Embedded color emoji keep their authored RGB and caller opacity.
+            return compensate_ui(float4(glyph.rgb, input.color.a * glyph.a));
+        }
         if (input.textured > 11.5) {
             glyph.a = min(glyph.a * 2.0, 1.0);
         }

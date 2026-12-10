@@ -21,6 +21,7 @@ use crate::{
     pipeline_jobs::{hash_config as pipeline_hash, PipelineJobKey, PipelineJobManager},
     scene::{DirectionalSun, GrassInstance, GrassPatch},
 };
+use crate::renderer::screen_slang::{self, ComputeShader, ScreenShader};
 use bytemuck::{Pod, Zeroable};
 use fastnoise_lite::{
     CellularDistanceFunction, CellularReturnType, DomainWarpType, FastNoiseLite, FractalType,
@@ -36,11 +37,16 @@ use std::{
 use wgpu::util::DeviceExt;
 
 mod material;
+pub(crate) mod interaction;
+mod burn;
+use interaction::{GrassInteractionGpu, InteractionState};
 use material::NinjaGrass;
 
 /// The GodotGrass demo is authored in meters. Treat 64 JKA units as one Godot meter.
 const GODOT_WORLD_SCALE: f32 = 1.0 / 64.0;
 const SOURCE_REFERENCE_SPRITE_HEIGHT: f32 = 36.0;
+/// Upstream defaults: 7 Cube units of grass height, scaled to our JKA reference.
+pub(crate) const TESSERACT_UNIT: f32 = SOURCE_REFERENCE_SPRITE_HEIGHT / 7.0;
 const SOURCE_CLUMPING_FACTOR: f32 = 0.5;
 const GRASS_WEATHER_WIND_INHERITANCE: f32 = 0.20;
 const DEFAULT_WEATHER_WIND_SPEED: f32 = 120.0;
@@ -131,12 +137,15 @@ struct GrassGlobals {
     legacy_fog_params: [f32; 4],
     /// Slot 0 is none. Local BSP fog slots are uploaded once with the map.
     local_fog_color_depth: [[f32; 4]; GRASS_LOCAL_FOG_SLOTS],
+    interaction: GrassInteractionGpu,
 }
 
 const GRASS_LEGACY_FOG_OFFSET: usize = std::mem::offset_of!(GrassGlobals, legacy_fog_color_depth);
+const GRASS_INTERACTION_OFFSET: usize = std::mem::offset_of!(GrassGlobals, interaction);
 const GRASS_LOCAL_FOG_OFFSET: usize = std::mem::offset_of!(GrassGlobals, local_fog_color_depth);
 
 struct GrassPatchGpu {
+    effect_roots: Vec<Vec3>,
     chunk: u32,
     instances: Range<u32>,
     pvs_signature: Vec<u64>,
@@ -162,6 +171,7 @@ struct GrassPrepareJobGpu {
 }
 
 struct GrassInstanceChunkGpu {
+    tuft: crate::materials::GrassTuftMaterial,
     // Keep the source blade buffer alive for both the fallback vertex path and
     // the optimized compute-prepared path.
     buffer: wgpu::Buffer,
@@ -183,6 +193,7 @@ pub struct GrassMapGpu {
     patches: Vec<GrassPatchGpu>,
     blade_count: u32,
     has_local_fog: bool,
+    tuft_materials: BTreeMap<crate::materials::GrassTuftMaterial, wgpu::BindGroup>,
     relight_revision: Option<u64>,
     relight_pipeline: Option<wgpu::ComputePipeline>,
 }
@@ -209,9 +220,38 @@ impl GrassMapGpu {
                 label: Some("grass root lightmap refresh"),
                 source: wgpu::ShaderSource::Wgsl(include_str!("grass_relight.wgsl").into()),
             });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            let buffer = |binding, ty| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            };
+            let entries = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("grass root lightmap refresh layout"),
+                entries: &[
+                    buffer(0, wgpu::BufferBindingType::Storage { read_only: false }),
+                    buffer(1, wgpu::BufferBindingType::Storage { read_only: true }),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    buffer(3, wgpu::BufferBindingType::Uniform),
+                ],
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("grass root lightmap refresh pipeline layout"),
+                bind_group_layouts: &[Some(&entries)],
+                immediate_size: 0,
+            });
+            screen_slang::compute(device, ComputeShader::GrassRelight, &wgpu::ComputePipelineDescriptor {
                 label: Some("grass root lightmap refresh"),
-                layout: None,
+                layout: Some(&layout),
                 module: &module,
                 entry_point: Some("main"),
                 compilation_options: Default::default(),
@@ -319,6 +359,7 @@ pub struct GrassPreparedDraw {
     high_total: u32,
     gpu_precompute: bool,
     ninja_style: bool,
+    tuft_style: bool,
     front_to_back: bool,
     // Normally None: a 1M-index persistent buffer covers ordinary scenes. If a
     // pathological view exceeds that, allocate one exact temporary buffer and use
@@ -329,22 +370,37 @@ pub struct GrassPreparedDraw {
 struct GrassDrawPath {
     layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
+    /// The Slang port of `shader`.
+    slang: ScreenShader,
     color: Option<wgpu::RenderPipeline>,
     wireframe: Option<wgpu::RenderPipeline>,
 }
 
 impl GrassDrawPath {
-    fn new(layout: wgpu::PipelineLayout, shader: wgpu::ShaderModule) -> Self {
+    fn new(layout: wgpu::PipelineLayout, shader: wgpu::ShaderModule, slang: ScreenShader) -> Self {
         Self {
             layout,
             shader,
+            slang,
             color: None,
             wireframe: None,
         }
     }
 }
 
+struct TuftMesh {
+    vertex: wgpu::Buffer,
+    index: wgpu::Buffer,
+    count: u32,
+}
+
 pub struct GrassRenderer {
+    base_layout: wgpu::BindGroupLayout,
+    tuft_defaults: wgpu::Buffer,
+    tuft_requested: bool,
+    tuft_meshes: [TuftMesh; 2],
+    interactions: InteractionState,
+    burn: burn::BurnField,
     // Indexed by GPU precompute off/on.
     draw_paths: [GrassDrawPath; 2],
     ninja: Option<Box<NinjaGrass>>,
@@ -356,6 +412,9 @@ pub struct GrassRenderer {
     pipeline_samples: u32,
     shadow_pipeline: wgpu::RenderPipeline,
     bevy_shadow_pipeline: wgpu::RenderPipeline,
+    tuft_shadow_layout: wgpu::PipelineLayout,
+    tuft_shadow_shader: Option<wgpu::ShaderModule>,
+    tuft_shadows: [Option<wgpu::RenderPipeline>; 2],
     prepare_layout: wgpu::BindGroupLayout,
     prepare_pipeline: wgpu::ComputePipeline,
     high_vertex_buffer: wgpu::Buffer,
@@ -410,6 +469,8 @@ impl GrassRenderer {
                     count: None,
                 },
                 texture_entry(4),
+                tuft_params_layout_entry(),
+                burn::layout_entry(),
             ],
         });
         let map_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -528,7 +589,7 @@ impl GrassRenderer {
             label: Some("GodotGrass compute preparation WGSL"),
             source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/grass_prepare.wgsl")).into()),
         });
-        let prepare_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let prepare_pipeline = screen_slang::compute(device, ComputeShader::GrassPrepare, &wgpu::ComputePipelineDescriptor {
             label: Some("GodotGrass per-visible-blade preparation"),
             layout: Some(&prepare_pipeline_layout),
             module: &prepare_shader,
@@ -633,6 +694,8 @@ impl GrassRenderer {
             contents: bytemuck::bytes_of(&globals),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let tuft_defaults = tuft_params_buffer(device, 0.5, 1.0);
+        let burn = burn::BurnField::new(device);
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("GodotGrass bind group"),
             layout: &layout,
@@ -657,6 +720,8 @@ impl GrassRenderer {
                     binding: 4,
                     resource: wgpu::BindingResource::TextureView(&blade_detail_view),
                 },
+                wgpu::BindGroupEntry { binding: 11, resource: tuft_defaults.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&burn.view) },
             ],
         });
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -669,16 +734,23 @@ impl GrassRenderer {
                 bind_group_layouts: &[Some(shadow_caster_layout), Some(&prepared_layout)],
                 immediate_size: 0,
             });
+        let tuft_shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Tesseract tuft shadow layout"),
+            bind_group_layouts: &[Some(shadow_caster_layout), Some(&prepared_layout), Some(&layout)],
+            immediate_size: 0,
+        });
         let shadow_pipeline = create_grass_shadow_pipeline(
             device,
             &shadow_pipeline_layout,
             &shadow_shader,
+            ScreenShader::GrassShadow,
             false,
         );
         let bevy_shadow_pipeline = create_grass_shadow_pipeline(
             device,
             &shadow_pipeline_layout,
             &shadow_shader,
+            ScreenShader::GrassShadow,
             true,
         );
         rverbose!(
@@ -687,9 +759,15 @@ impl GrassRenderer {
         );
 
         Self {
+            base_layout: layout,
+            tuft_defaults,
+            tuft_requested: false,
+            tuft_meshes: [upload_tuft_mesh(device, 3, 2), upload_tuft_mesh(device, 2, 1)],
+            interactions: InteractionState::default(),
+            burn,
             draw_paths: [
-                GrassDrawPath::new(pipeline_layout, shader),
-                GrassDrawPath::new(prepared_pipeline_layout, prepared_shader),
+                GrassDrawPath::new(pipeline_layout, shader, ScreenShader::Grass),
+                GrassDrawPath::new(prepared_pipeline_layout, prepared_shader, ScreenShader::GrassPrepared),
             ],
             ninja: None,
             ninja_requested: false,
@@ -700,6 +778,9 @@ impl GrassRenderer {
             pipeline_samples: msaa_samples,
             shadow_pipeline,
             bevy_shadow_pipeline,
+            tuft_shadow_layout,
+            tuft_shadow_shader: None,
+            tuft_shadows: [None, None],
             prepare_layout,
             prepare_pipeline,
             high_vertex_buffer,
@@ -719,6 +800,25 @@ impl GrassRenderer {
             legacy_fog_compiled: false,
             bind_group,
         }
+    }
+
+    pub(crate) fn set_style(&mut self, style: u8) {
+        self.tuft_requested = style == 2;
+        self.set_ninja_style(style == 1);
+    }
+
+    pub(crate) fn set_interaction_sources(&mut self, actors: Arc<Vec<crate::ocean::interaction::ActorSample>>, impacts: Arc<Vec<interaction::GrassImpact>>) {
+        self.interactions.set_sources(actors, impacts);
+    }
+
+    pub(crate) fn clear_interactions(&mut self) { self.interactions.clear(); self.burn.clear(); }
+
+    pub(crate) fn set_burning(&mut self, enabled: bool) {
+        if self.burn.enabled() == enabled { return; }
+        self.burn.set_enabled(enabled);
+        // Only the standard color shaders consume the burn field; wireframe and
+        // shadows are unaffected. The existing job manager compiles lazily.
+        for path in &mut self.draw_paths { path.color = None; }
     }
 
     /// Canonical GodotGrass wind-noise texture. Weather effects reuse this exact
@@ -753,11 +853,12 @@ impl GrassRenderer {
         gpu_precompute: bool,
         ninja_style: bool,
     ) -> bool {
+        let burning = self.burn.enabled() && !ninja_style;
         let slot = u32::from(gpu_precompute) + 2 * u32::from(ninja_style);
         let key = PipelineJobKey::new(
             "grass-color",
             slot,
-            pipeline_hash(&(self.pipeline_format, self.pipeline_samples, self.legacy_fog_compiled)),
+            pipeline_hash(&(self.pipeline_format, self.pipeline_samples, self.legacy_fog_compiled, burning)),
         );
         let format = self.pipeline_format;
         let samples = self.pipeline_samples;
@@ -773,14 +874,15 @@ impl GrassRenderer {
         let device = device.clone();
         let layout = path.layout.clone();
         let shader = path.shader.clone();
+        let slang = path.slang;
         let fragment_entry = if ninja_style { "fs_ninja" } else { "fs_main" };
         if gpu_precompute {
             jobs.request(key, "grass prepared color", move || {
-                create_prepared_pipeline(&device, &layout, &shader, format, samples, legacy_fog, fragment_entry)
+                create_prepared_pipeline(&device, &layout, &shader, slang, format, samples, legacy_fog, burning, fragment_entry)
             });
         } else {
             jobs.request(key, "grass color", move || {
-                create_pipeline(&device, &layout, &shader, format, samples, legacy_fog, fragment_entry)
+                create_pipeline(&device, &layout, &shader, slang, format, samples, legacy_fog, burning, fragment_entry)
             });
         }
         false
@@ -811,13 +913,14 @@ impl GrassRenderer {
         let device = device.clone();
         let layout = path.layout.clone();
         let shader = path.shader.clone();
+        let slang = path.slang;
         if prepared.gpu_precompute {
             jobs.request(key, "grass prepared wireframe", move || {
-                create_prepared_grass_wireframe_pipeline(&device, &layout, &shader, surface_format, msaa_samples)
+                create_prepared_grass_wireframe_pipeline(&device, &layout, &shader, slang, surface_format, msaa_samples)
             });
         } else {
             jobs.request(key, "grass wireframe", move || {
-                create_grass_wireframe_pipeline(&device, &layout, &shader, surface_format, msaa_samples)
+                create_grass_wireframe_pipeline(&device, &layout, &shader, slang, surface_format, msaa_samples)
             });
         }
     }
@@ -869,12 +972,13 @@ impl GrassRenderer {
         }
     }
 
-    pub fn upload_map(
+    pub fn upload_map<'a>(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         patches: &[GrassPatch],
         local_fogs: &[[f32; 4]],
+        tuft_texture: impl Fn(usize) -> Option<&'a wgpu::TextureView>,
     ) -> Option<GrassMapGpu> {
         let blade_count: usize = patches.iter().map(|patch| patch.instances.len()).sum();
         if blade_count == 0 {
@@ -895,12 +999,14 @@ impl GrassRenderer {
         let instance_stride = std::mem::size_of::<GrassInstanceGpu>();
         let max_binding_bytes = device.limits().max_storage_buffer_binding_size as usize;
         let max_instances_per_chunk = (max_binding_bytes / instance_stride).max(1);
-        let chunk_capacity = max_instances_per_chunk.min(blade_count);
-        let mut cpu_chunks = vec![(
-            Vec::<GrassInstanceGpu>::with_capacity(chunk_capacity),
-            BTreeMap::<u32, Vec<[u32; 4]>>::new(),
-        )];
+        // Material-major patch keys are produced by map preparation. Keep each
+        // storage chunk homogeneous; Godot still draws the global prepared LOD ranges.
+        let mut cpu_chunks = Vec::<(Vec<GrassInstanceGpu>, BTreeMap<u32, Vec<[u32; 4]>>, crate::materials::GrassTuftMaterial)>::new();
         let mut gpu_patches = Vec::with_capacity(patches.len());
+        let mut remaining_by_material = BTreeMap::new();
+        for patch in patches {
+            *remaining_by_material.entry(patch.tuft).or_insert(0usize) += patch.instances.len();
+        }
 
         for patch in patches {
             // Map preparation already seed-sorts each patch and pre-packs the static
@@ -913,11 +1019,12 @@ impl GrassRenderer {
             // it, split that patch into several identical visibility records.
             let mut cursor = 0usize;
             while cursor < ordered.len() {
-                let (current, references) = cpu_chunks.last_mut().expect("grass chunk exists");
-                if current.len() >= max_instances_per_chunk {
-                    cpu_chunks.push((Vec::with_capacity(chunk_capacity), BTreeMap::new()));
-                    continue;
+                if cpu_chunks.last().is_none_or(|(instances, _, material)|
+                    *material != patch.tuft || instances.len() >= max_instances_per_chunk) {
+                    let capacity = remaining_by_material[&patch.tuft].min(max_instances_per_chunk);
+                    cpu_chunks.push((Vec::with_capacity(capacity), BTreeMap::new(), patch.tuft));
                 }
+                let (current, references, _) = cpu_chunks.last_mut().expect("grass chunk exists");
                 let room = max_instances_per_chunk - current.len();
                 let take = room.min(ordered.len() - cursor);
                 let start = current.len() as u32;
@@ -933,7 +1040,10 @@ impl GrassRenderer {
                     current.push(GrassInstanceGpu::from(instance));
                 }
                 let end = current.len() as u32;
+                let sample_count = take.min(64);
+                let effect_roots = (0..sample_count).map(|i| Vec3::from_array(ordered[cursor+i*take/sample_count].position)).collect();
                 gpu_patches.push(GrassPatchGpu {
+                    effect_roots,
                     chunk: (cpu_chunks.len() - 1) as u32,
                     instances: start..end,
                     pvs_signature: patch.pvs_signature.clone(),
@@ -941,6 +1051,7 @@ impl GrassRenderer {
                     radius: patch.radius,
                 });
                 cursor += take;
+                *remaining_by_material.get_mut(&patch.tuft).expect("grass material count") -= take;
             }
         }
 
@@ -987,7 +1098,7 @@ impl GrassRenderer {
         });
 
         let mut instance_chunks = Vec::with_capacity(cpu_chunks.len());
-        for (instances, references) in cpu_chunks {
+        for (instances, references, tuft) in cpu_chunks {
             let relight_pages = references
                 .into_iter()
                 .map(|(page, references)| GrassRelightPage {
@@ -1042,6 +1153,7 @@ impl GrassRenderer {
                 ],
             });
             instance_chunks.push(GrassInstanceChunkGpu {
+                tuft,
                 buffer,
                 relight_pages,
                 bind_group,
@@ -1060,7 +1172,33 @@ impl GrassRenderer {
             prepared_capacity,
         );
 
+        let mut tuft_materials = BTreeMap::new();
+        for chunk in &instance_chunks {
+            let material = chunk.tuft;
+            if tuft_materials.contains_key(&material) { continue; }
+            let Some(texture) = material.texture.and_then(&tuft_texture) else { continue; };
+            let cutoff = f32::from_bits(material.cutoff_bits);
+            let cutoff = if cutoff == 0.0 { 0.5 } else { cutoff };
+            let params = tuft_params_buffer(device, cutoff, f32::from_bits(material.width_ratio_bits));
+            let clump = self._clump_noise.create_view(&Default::default());
+            let wind = self._wind_noise.create_view(&Default::default());
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Tesseract grass authored sprite material"),
+                layout: &self.base_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&clump) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&wind) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self._noise_sampler) },
+                    wgpu::BindGroupEntry { binding: 3, resource: self.globals_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(texture) },
+                    wgpu::BindGroupEntry { binding: 11, resource: params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&self.burn.view) },
+                ],
+            });
+            tuft_materials.insert(material, group);
+        }
         Some(GrassMapGpu {
+            tuft_materials,
             instance_chunks,
             visible_index_buffer,
             visible_index_capacity,
@@ -1085,6 +1223,7 @@ impl GrassRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         map: &GrassMapGpu,
+        server_time: Option<i32>,
         camera_position: Vec3,
         player_position: Option<Vec3>,
         view_proj: Mat4,
@@ -1096,6 +1235,18 @@ impl GrassRenderer {
         bevy_reverse_z: bool,
     ) -> GrassPreparedDraw {
         let started = Instant::now();
+        let tuft_style = self.tuft_requested && !map.tuft_materials.is_empty();
+        let mut interaction = self.interactions.frame(server_time, camera_position, player_position, tuft_style, 0.5);
+        let (burn_params, burning) = self.burn.frame(queue, &map.patches, self.interactions.impacts(), server_time);
+        interaction.burn_params = burn_params;
+        interaction.info[3] = if burning { 1.0 } else { 0.0 };
+        queue.write_buffer(&self.globals_buffer, GRASS_INTERACTION_OFFSET as u64, bytemuck::bytes_of(&interaction));
+        let (low_indices, high_indices) = if tuft_style {
+            (self.tuft_meshes[1].count, self.tuft_meshes[0].count)
+        } else { (self.low_index_count, self.high_index_count) };
+        // Tesseract uses 7-unit grass at 192/768 units LOD/range. Scale those
+        // distances by the JKA reference sprite height rather than equating engine units.
+        let tuft_unit_m = TESSERACT_UNIT * GODOT_WORLD_SCALE;
         let mut stats = GrassDrawStats {
             patches_total: u32::try_from(map.patches.len()).unwrap_or(u32::MAX),
             ..Default::default()
@@ -1120,6 +1271,12 @@ impl GrassRenderer {
         let mut visible_patches = Vec::<(usize, f32, u32)>::with_capacity(2_048);
         if map.blade_count != 0 {
             for (patch_index, patch) in map.patches.iter().enumerate() {
+                let material = map.instance_chunks[patch.chunk as usize].tuft;
+                if tuft_style {
+                    if !map.tuft_materials.contains_key(&material) { continue; }
+                } else if material.texture.is_some() {
+                    continue; // independently generated tuft population
+                }
                 if let Some(cluster) = pvs_cluster {
                     let word = cluster / 64;
                     let bit = cluster % 64;
@@ -1139,14 +1296,18 @@ impl GrassRenderer {
                 let center_distance_world = camera_position.distance(patch.center);
                 let nearest_distance_m =
                     ((center_distance_world - patch.radius).max(0.0)) * GODOT_WORLD_SCALE;
-                if nearest_distance_m > SOURCE_MAP_RADIUS_METERS {
+                if nearest_distance_m > if tuft_style { 768.0 * tuft_unit_m } else { SOURCE_MAP_RADIUS_METERS } {
                     stats.distance_rejected = stats.distance_rejected.saturating_add(1);
                     continue;
                 }
 
                 let center_distance_m = center_distance_world * GODOT_WORLD_SCALE;
                 let total = patch.instances.end - patch.instances.start;
-                let count_fraction = source_lod_count_fraction(center_distance_m);
+                let count_fraction = if tuft_style {
+                    // Separate upstream-spaced grid roots; no arbitrary 1/6 subset.
+                    // Use a compact count taper rather than submitting dead instances.
+                    1.0 - smoothstep(768.0 * 0.3 * tuft_unit_m, 768.0 * tuft_unit_m, center_distance_m)
+                } else { source_lod_count_fraction(center_distance_m) };
                 let visible_count = ((total as f32) * count_fraction).round() as u32;
                 let visible_count = visible_count.min(total);
                 if visible_count == 0 {
@@ -1192,7 +1353,10 @@ impl GrassRenderer {
         for (patch_index, center_distance_m, visible_count) in visible_patches {
             let patch = &map.patches[patch_index];
             let (_high_weight, mid_weight, low_weight) =
-                source_mesh_weights(center_distance_m, enable_mid_lod);
+                if tuft_style {
+                    let low = smoothstep(128.0 * tuft_unit_m, 256.0 * tuft_unit_m, center_distance_m);
+                    (1.0 - low, 0.0, low)
+                } else { source_mesh_weights(center_distance_m, enable_mid_lod) };
             let low_count = ((visible_count as f32) * low_weight).round() as u32;
             let low_count = low_count.min(visible_count);
             let remaining_after_low = visible_count - low_count;
@@ -1206,7 +1370,7 @@ impl GrassRenderer {
                 low_by_chunk[chunk]
                     .extend(patch.instances.start..patch.instances.start + low_count);
                 stats.low_blades += u64::from(low_count);
-                stats.triangles += u64::from(low_count) * u64::from(self.low_index_count / 3);
+                stats.triangles += u64::from(low_count) * u64::from(low_indices / 3);
                 stats.draw_calls = stats.draw_calls.saturating_add(1);
             }
 
@@ -1223,7 +1387,7 @@ impl GrassRenderer {
                 high_by_chunk[chunk].extend(high_start..high_start + high_count);
                 stats.high_blades += u64::from(high_count);
                 stats.triangles +=
-                    u64::from(high_count) * u64::from(self.high_index_count / 3);
+                    u64::from(high_count) * u64::from(high_indices / 3);
                 stats.draw_calls = stats.draw_calls.saturating_add(1);
             }
         }
@@ -1324,9 +1488,11 @@ impl GrassRenderer {
             }
             // Prepared blades are globally compacted as LOW, MID, HIGH so the
             // render pass consumes at most three true instanced draws.
-            stats.submit_calls = (low_total != 0) as u32
-                + (mid_total != 0) as u32
-                + (high_total != 0) as u32;
+            stats.submit_calls = if tuft_style {
+                prepared_chunks.iter().map(|chunk| u32::from(chunk.low_count != 0) + u32::from(chunk.high_count != 0)).sum()
+            } else {
+                (low_total != 0) as u32 + (mid_total != 0) as u32 + (high_total != 0) as u32
+            };
         } else {
             // Precompute A/B-off (or pathological visibility) path: retain the
             // faithful per-vertex shader with up to three draws per storage chunk.
@@ -1339,7 +1505,7 @@ impl GrassRenderer {
         }
 
         stats.cpu_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let mut ninja_style = total_visible != 0 && self.ninja_requested && self.ninja.is_some()
+        let mut ninja_style = total_visible != 0 && !tuft_style && self.ninja_requested && self.ninja.is_some()
             && self.ensure_render_pipeline(jobs, device, gpu_precompute, true);
         if ninja_style && gpu_precompute && high_total != 0 {
             ninja_style = self.ninja.as_mut().unwrap()
@@ -1347,6 +1513,9 @@ impl GrassRenderer {
         }
         if total_visible != 0 && !ninja_style {
             self.ensure_render_pipeline(jobs, device, gpu_precompute, false);
+        }
+        if tuft_style && gpu_precompute && high_total != 0 {
+            self.ensure_tuft_shadow(jobs, device, bevy_reverse_z);
         }
         GrassPreparedDraw {
             stats,
@@ -1357,6 +1526,7 @@ impl GrassRenderer {
             high_total,
             gpu_precompute,
             ninja_style,
+            tuft_style,
             front_to_back: enable_front_to_back,
             overflow_index_buffer,
         }
@@ -1396,6 +1566,23 @@ impl GrassRenderer {
         }
     }
 
+    fn ensure_tuft_shadow(&mut self, jobs: &mut PipelineJobManager, device: &wgpu::Device, reverse_z: bool) {
+        let slot = usize::from(reverse_z);
+        if self.tuft_shadows[slot].is_some() { return; }
+        let key = PipelineJobKey::new("grass-tuft-shadow", slot as u32, 0);
+        if let Some(pipeline) = jobs.take_ready(key) {
+            self.tuft_shadows[slot] = Some(pipeline);
+            return;
+        }
+        let shader = self.tuft_shadow_shader.get_or_insert_with(|| device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Tesseract tuft alpha shadow WGSL"),
+            source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/grass_tuft_shadow.wgsl")).into()),
+        })).clone();
+        let layout = self.tuft_shadow_layout.clone();
+        let device = device.clone();
+        jobs.request(key, "grass tuft alpha shadow", move || create_grass_shadow_pipeline_impl(&device, &layout, &shader, ScreenShader::GrassTuftShadow, reverse_z, true));
+    }
+
     pub fn draw_shadow<'pass>(
         &'pass self,
         pass: &mut wgpu::RenderPass<'pass>,
@@ -1407,7 +1594,23 @@ impl GrassRenderer {
         // The shadow path deliberately depends on the optimized prepared buffer.
         // If precompute is disabled for A/B diagnostics, skip the extra caster
         // rather than re-running source wind/noise math in a second vertex pass.
-        if !prepared.gpu_precompute || prepared.high_total == 0 {
+        if !prepared.gpu_precompute || prepared.high_total == 0 { return; }
+        if prepared.tuft_style {
+            let Some(pipeline) = &self.tuft_shadows[usize::from(bevy_reverse_z)] else { return; };
+            // Match the existing contact shadow budget, use the upstream low
+            // mesh for shadow LOD, and alpha-test the authored material.
+            let mesh = &self.tuft_meshes[1];
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, shadow_caster_bind_group, &[]);
+            pass.set_bind_group(1, &map.prepared_bind_group, &[]);
+            pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+            pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint16);
+            for (i, draw) in prepared.chunks.iter().enumerate() {
+                if draw.high_count == 0 { continue; }
+                let Some(material) = map.tuft_materials.get(&map.instance_chunks[i].tuft) else { continue; };
+                pass.set_bind_group(2, material, &[]);
+                pass.draw_indexed(0..mesh.count, 0, draw.high_output_offset..draw.high_output_offset+draw.high_count);
+            }
             return;
         }
         if prepared.ninja_style {
@@ -1446,10 +1649,21 @@ impl GrassRenderer {
             return stats;
         };
 
+        let (low_vertex_buffer, low_index_buffer, low_index_count, high_vertex_buffer, high_index_buffer, high_index_count) = if prepared.tuft_style {
+            let [high, low] = &self.tuft_meshes;
+            (&low.vertex, &low.index, low.count, &high.vertex, &high.index, high.count)
+        } else {
+            (&self.low_vertex_buffer, &self.low_index_buffer, self.low_index_count, &self.high_vertex_buffer, &self.high_index_buffer, self.high_index_count)
+        };
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, camera_bind_group, &[]);
-        pass.set_bind_group(1, self.draw_bind_group(prepared), &[]);
         pass.set_bind_group(2, shadow_bind_group, &[]);
+        if prepared.tuft_style {
+            self.draw_tufts(pass, map, prepared);
+            return stats;
+        } else {
+            pass.set_bind_group(1, self.draw_bind_group(prepared), &[]);
+        }
 
         if prepared.gpu_precompute {
             pass.set_bind_group(3, &map.prepared_bind_group, &[]);
@@ -1460,13 +1674,13 @@ impl GrassRenderer {
             // available for same-camera A/B measurement.
             if prepared.front_to_back {
                 if prepared.high_total != 0 {
-                    pass.set_vertex_buffer(0, self.high_vertex_buffer.slice(..));
+                    pass.set_vertex_buffer(0, high_vertex_buffer.slice(..));
                     pass.set_index_buffer(
-                        self.high_index_buffer.slice(..),
+                        high_index_buffer.slice(..),
                         wgpu::IndexFormat::Uint16,
                     );
                     pass.draw_indexed(
-                        0..self.high_index_count,
+                        0..high_index_count,
                         0,
                         prepared.low_total + prepared.mid_total
                             ..prepared.low_total + prepared.mid_total + prepared.high_total,
@@ -1485,21 +1699,21 @@ impl GrassRenderer {
                     );
                 }
                 if prepared.low_total != 0 {
-                    pass.set_vertex_buffer(0, self.low_vertex_buffer.slice(..));
+                    pass.set_vertex_buffer(0, low_vertex_buffer.slice(..));
                     pass.set_index_buffer(
-                        self.low_index_buffer.slice(..),
+                        low_index_buffer.slice(..),
                         wgpu::IndexFormat::Uint16,
                     );
-                    pass.draw_indexed(0..self.low_index_count, 0, 0..prepared.low_total);
+                    pass.draw_indexed(0..low_index_count, 0, 0..prepared.low_total);
                 }
             } else {
                 if prepared.low_total != 0 {
-                    pass.set_vertex_buffer(0, self.low_vertex_buffer.slice(..));
+                    pass.set_vertex_buffer(0, low_vertex_buffer.slice(..));
                     pass.set_index_buffer(
-                        self.low_index_buffer.slice(..),
+                        low_index_buffer.slice(..),
                         wgpu::IndexFormat::Uint16,
                     );
-                    pass.draw_indexed(0..self.low_index_count, 0, 0..prepared.low_total);
+                    pass.draw_indexed(0..low_index_count, 0, 0..prepared.low_total);
                 }
                 if prepared.mid_total != 0 {
                     pass.set_vertex_buffer(0, self.mid_vertex_buffer.slice(..));
@@ -1514,13 +1728,13 @@ impl GrassRenderer {
                     );
                 }
                 if prepared.high_total != 0 {
-                    pass.set_vertex_buffer(0, self.high_vertex_buffer.slice(..));
+                    pass.set_vertex_buffer(0, high_vertex_buffer.slice(..));
                     pass.set_index_buffer(
-                        self.high_index_buffer.slice(..),
+                        high_index_buffer.slice(..),
                         wgpu::IndexFormat::Uint16,
                     );
                     pass.draw_indexed(
-                        0..self.high_index_count,
+                        0..high_index_count,
                         0,
                         prepared.low_total + prepared.mid_total
                             ..prepared.low_total + prepared.mid_total + prepared.high_total,
@@ -1546,13 +1760,13 @@ impl GrassRenderer {
                 if chunk_draw.high_count != 0 {
                     let begin = u64::from(chunk_draw.high_offset) * stride;
                     let end = begin + u64::from(chunk_draw.high_count) * stride;
-                    pass.set_vertex_buffer(0, self.high_vertex_buffer.slice(..));
+                    pass.set_vertex_buffer(0, high_vertex_buffer.slice(..));
                     pass.set_vertex_buffer(1, visible_buffer.slice(begin..end));
                     pass.set_index_buffer(
-                        self.high_index_buffer.slice(..),
+                        high_index_buffer.slice(..),
                         wgpu::IndexFormat::Uint16,
                     );
-                    pass.draw_indexed(0..self.high_index_count, 0, 0..chunk_draw.high_count);
+                    pass.draw_indexed(0..high_index_count, 0, 0..chunk_draw.high_count);
                 }
                 if chunk_draw.mid_count != 0 {
                     let begin = u64::from(chunk_draw.mid_offset) * stride;
@@ -1568,25 +1782,25 @@ impl GrassRenderer {
                 if chunk_draw.low_count != 0 {
                     let begin = u64::from(chunk_draw.low_offset) * stride;
                     let end = begin + u64::from(chunk_draw.low_count) * stride;
-                    pass.set_vertex_buffer(0, self.low_vertex_buffer.slice(..));
+                    pass.set_vertex_buffer(0, low_vertex_buffer.slice(..));
                     pass.set_vertex_buffer(1, visible_buffer.slice(begin..end));
                     pass.set_index_buffer(
-                        self.low_index_buffer.slice(..),
+                        low_index_buffer.slice(..),
                         wgpu::IndexFormat::Uint16,
                     );
-                    pass.draw_indexed(0..self.low_index_count, 0, 0..chunk_draw.low_count);
+                    pass.draw_indexed(0..low_index_count, 0, 0..chunk_draw.low_count);
                 }
             } else {
                 if chunk_draw.low_count != 0 {
                     let begin = u64::from(chunk_draw.low_offset) * stride;
                     let end = begin + u64::from(chunk_draw.low_count) * stride;
-                    pass.set_vertex_buffer(0, self.low_vertex_buffer.slice(..));
+                    pass.set_vertex_buffer(0, low_vertex_buffer.slice(..));
                     pass.set_vertex_buffer(1, visible_buffer.slice(begin..end));
                     pass.set_index_buffer(
-                        self.low_index_buffer.slice(..),
+                        low_index_buffer.slice(..),
                         wgpu::IndexFormat::Uint16,
                     );
-                    pass.draw_indexed(0..self.low_index_count, 0, 0..chunk_draw.low_count);
+                    pass.draw_indexed(0..low_index_count, 0, 0..chunk_draw.low_count);
                 }
                 if chunk_draw.mid_count != 0 {
                     let begin = u64::from(chunk_draw.mid_offset) * stride;
@@ -1602,17 +1816,45 @@ impl GrassRenderer {
                 if chunk_draw.high_count != 0 {
                     let begin = u64::from(chunk_draw.high_offset) * stride;
                     let end = begin + u64::from(chunk_draw.high_count) * stride;
-                    pass.set_vertex_buffer(0, self.high_vertex_buffer.slice(..));
+                    pass.set_vertex_buffer(0, high_vertex_buffer.slice(..));
                     pass.set_vertex_buffer(1, visible_buffer.slice(begin..end));
                     pass.set_index_buffer(
-                        self.high_index_buffer.slice(..),
+                        high_index_buffer.slice(..),
                         wgpu::IndexFormat::Uint16,
                     );
-                    pass.draw_indexed(0..self.high_index_count, 0, 0..chunk_draw.high_count);
+                    pass.draw_indexed(0..high_index_count, 0, 0..chunk_draw.high_count);
                 }
             }
         }
         stats
+    }
+
+    /// One material bind per nonempty storage chunk/LOD, including fallback.
+    fn draw_tufts<'pass>(&'pass self, pass: &mut wgpu::RenderPass<'pass>, map: &'pass GrassMapGpu, prepared: &'pass GrassPreparedDraw) {
+        let visible = prepared.overflow_index_buffer.as_ref().unwrap_or(&map.visible_index_buffer);
+        let lods = if prepared.front_to_back { [0, 1] } else { [1, 0] };
+        for lod in lods {
+            let mesh = &self.tuft_meshes[lod];
+            pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+            pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint16);
+            for (index, draw) in prepared.chunks.iter().enumerate() {
+                let (offset, output, count) = if lod == 0 {
+                    (draw.high_offset, draw.high_output_offset, draw.high_count)
+                } else { (draw.low_offset, draw.low_output_offset, draw.low_count) };
+                if count == 0 { continue; }
+                let chunk = &map.instance_chunks[index];
+                let Some(material) = map.tuft_materials.get(&chunk.tuft) else { continue; };
+                pass.set_bind_group(1, material, &[]);
+                if prepared.gpu_precompute {
+                    pass.set_bind_group(3, &map.prepared_bind_group, &[]);
+                    pass.draw_indexed(0..mesh.count, 0, output..output + count);
+                } else {
+                    pass.set_bind_group(3, &chunk.bind_group, &[]);
+                    pass.set_vertex_buffer(1, visible.slice(u64::from(offset)*4..u64::from(offset+count)*4));
+                    pass.draw_indexed(0..mesh.count, 0, 0..count);
+                }
+            }
+        }
     }
 
     pub fn draw_wireframe<'pass>(
@@ -1630,18 +1872,29 @@ impl GrassRenderer {
             return;
         };
 
+        let (low_vertex_buffer, low_index_buffer, low_index_count, high_vertex_buffer, high_index_buffer, high_index_count) = if prepared.tuft_style {
+            let [high, low] = &self.tuft_meshes;
+            (&low.vertex, &low.index, low.count, &high.vertex, &high.index, high.count)
+        } else {
+            (&self.low_vertex_buffer, &self.low_index_buffer, self.low_index_count, &self.high_vertex_buffer, &self.high_index_buffer, self.high_index_count)
+        };
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, camera_bind_group, &[]);
-        pass.set_bind_group(1, self.draw_bind_group(prepared), &[]);
         pass.set_bind_group(2, shadow_bind_group, &[]);
+        if prepared.tuft_style {
+            self.draw_tufts(pass, map, prepared);
+            return;
+        } else {
+            pass.set_bind_group(1, self.draw_bind_group(prepared), &[]);
+        }
 
         if prepared.gpu_precompute {
             pass.set_bind_group(3, &map.prepared_bind_group, &[]);
 
             if prepared.low_total != 0 {
-                pass.set_vertex_buffer(0, self.low_vertex_buffer.slice(..));
-                pass.set_index_buffer(self.low_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-                pass.draw_indexed(0..self.low_index_count, 0, 0..prepared.low_total);
+                pass.set_vertex_buffer(0, low_vertex_buffer.slice(..));
+                pass.set_index_buffer(low_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+                pass.draw_indexed(0..low_index_count, 0, 0..prepared.low_total);
             }
             if prepared.mid_total != 0 {
                 pass.set_vertex_buffer(0, self.mid_vertex_buffer.slice(..));
@@ -1653,10 +1906,10 @@ impl GrassRenderer {
                 );
             }
             if prepared.high_total != 0 {
-                pass.set_vertex_buffer(0, self.high_vertex_buffer.slice(..));
-                pass.set_index_buffer(self.high_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+                pass.set_vertex_buffer(0, high_vertex_buffer.slice(..));
+                pass.set_index_buffer(high_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
                 pass.draw_indexed(
-                    0..self.high_index_count,
+                    0..high_index_count,
                     0,
                     prepared.low_total + prepared.mid_total
                         ..prepared.low_total + prepared.mid_total + prepared.high_total,
@@ -1679,9 +1932,9 @@ impl GrassRenderer {
                 (
                     chunk_draw.low_offset,
                     chunk_draw.low_count,
-                    &self.low_vertex_buffer,
-                    &self.low_index_buffer,
-                    self.low_index_count,
+                    low_vertex_buffer,
+                    low_index_buffer,
+                    low_index_count,
                 ),
                 (
                     chunk_draw.mid_offset,
@@ -1693,9 +1946,9 @@ impl GrassRenderer {
                 (
                     chunk_draw.high_offset,
                     chunk_draw.high_count,
-                    &self.high_vertex_buffer,
-                    &self.high_index_buffer,
-                    self.high_index_count,
+                    high_vertex_buffer,
+                    high_index_buffer,
+                    high_index_count,
                 ),
             ] {
                 if count == 0 {
@@ -1711,6 +1964,21 @@ impl GrassRenderer {
         }
     }
 
+}
+
+fn tuft_params_layout_entry() -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding: 11, visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+        count: None,
+    }
+}
+fn tuft_params_buffer(device: &wgpu::Device, cutoff: f32, width_ratio: f32) -> wgpu::Buffer {
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("Grass tuft material parameters"),
+        contents: bytemuck::cast_slice(&[cutoff, width_ratio.clamp(0.01, 64.0), 0.0, 0.0]),
+        usage: wgpu::BufferUsages::UNIFORM,
+    })
 }
 
 fn source_lod_count_fraction(distance_m: f32) -> f32 {
@@ -2271,6 +2539,34 @@ fn globals_for_environment(
         legacy_fog_color_depth: [0.0; 4],
         legacy_fog_params: [0.0; 4],
         local_fog_color_depth: [[0.0; 4]; GRASS_LOCAL_FOG_SLOTS],
+        interaction: GrassInteractionGpu::zeroed(),
+    }
+}
+
+// Tesseract grass.cpp addPlane/addMesh: near three planes with two
+// vertical segments, far two planes with one segment. Z-up -> Y-up.
+fn upload_tuft_mesh(device: &wgpu::Device, planes: u16, segments: u16) -> TuftMesh {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::<u16>::new();
+    for plane in 0..planes {
+        let angle = std::f32::consts::PI * f32::from(plane) / f32::from(planes);
+        let (s, c) = angle.sin_cos();
+        let base = vertices.len() as u16;
+        for row in 0..=segments {
+            let height = f32::from(row) / f32::from(segments);
+            for (side, u) in [(-0.5, 0.0), (0.5, 1.0)] {
+                vertices.push(BladeVertex { position: [side * c, height, side * s], uv: [u, 1.0-height] });
+            }
+        }
+        for row in 0..segments {
+            let r = base + row * 2;
+            indices.extend_from_slice(&[r, r+1, r+3, r, r+3, r+2]);
+        }
+    }
+    TuftMesh {
+        vertex: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("Tesseract tuft vertices"), contents: bytemuck::cast_slice(&vertices), usage: wgpu::BufferUsages::VERTEX }),
+        index: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("Tesseract tuft indices"), contents: bytemuck::cast_slice(&indices), usage: wgpu::BufferUsages::INDEX }),
+        count: indices.len() as u32,
     }
 }
 
@@ -2372,10 +2668,14 @@ fn create_grass_shadow_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
+    slang: ScreenShader,
     bevy_reverse_z: bool,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("GodotGrass near-only shadow caster"),
+    create_grass_shadow_pipeline_impl(device, layout, shader, slang, bevy_reverse_z, false)
+}
+fn create_grass_shadow_pipeline_impl(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &wgpu::ShaderModule, slang: ScreenShader, bevy_reverse_z: bool, alpha_test: bool) -> wgpu::RenderPipeline {
+    screen_slang::render(device, slang, &wgpu::RenderPipelineDescriptor {
+        label: Some(if alpha_test { "Tesseract tuft alpha shadow caster" } else { "GodotGrass near-only shadow caster" }),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
@@ -2413,7 +2713,9 @@ fn create_grass_shadow_pipeline(
             },
         }),
         multisample: wgpu::MultisampleState::default(),
-        fragment: None,
+        fragment: alpha_test.then_some(wgpu::FragmentState {
+            module: shader, entry_point: Some("fs_main"), compilation_options: Default::default(), targets: &[],
+        }),
         multiview_mask: None,
         cache: crate::pipeline_cache::get().as_ref(),
     })
@@ -2423,10 +2725,11 @@ fn create_prepared_grass_wireframe_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
+    slang: ScreenShader,
     surface_format: wgpu::TextureFormat,
     msaa_samples: u32,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    screen_slang::render(device, slang, &wgpu::RenderPipelineDescriptor {
         label: Some("GodotGrass prepared wireframe pipeline"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -2451,7 +2754,7 @@ fn create_prepared_grass_wireframe_pipeline(
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
             depth_write_enabled: Some(false),
-            depth_compare: Some(wgpu::CompareFunction::Always),
+            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
             stencil: Default::default(),
             bias: Default::default(),
         }),
@@ -2468,10 +2771,11 @@ fn create_grass_wireframe_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
+    slang: ScreenShader,
     surface_format: wgpu::TextureFormat,
     msaa_samples: u32,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    screen_slang::render(device, slang, &wgpu::RenderPipelineDescriptor {
         label: Some("GodotGrass wireframe pipeline"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -2488,7 +2792,7 @@ fn create_grass_wireframe_pipeline(
             cull_mode: None, polygon_mode: wgpu::PolygonMode::Line, unclipped_depth: false, conservative: false,
         },
         depth_stencil: Some(wgpu::DepthStencilState {
-            format: wgpu::TextureFormat::Depth32Float, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Always),
+            format: wgpu::TextureFormat::Depth32Float, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
             stencil: Default::default(), bias: Default::default(),
         }),
         multisample: wgpu::MultisampleState { count: msaa_samples, ..Default::default() },
@@ -2504,18 +2808,24 @@ fn create_prepared_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
+    slang: ScreenShader,
     surface_format: wgpu::TextureFormat,
     msaa_samples: u32,
     legacy_fog: bool,
+    burning: bool,
     fragment_entry: &'static str,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let fragment_constants = [("ENABLE_LEGACY_FOG", f64::from(u8::from(legacy_fog))), ("ENABLE_GRASS_BURN", 1.0)];
+    screen_slang::render(device, slang, &wgpu::RenderPipelineDescriptor {
         label: Some("GodotGrass GPU-prepared per-blade pipeline"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
             entry_point: Some("vs_main"),
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: if burning { &[("ENABLE_GRASS_BURN", 1.0)] } else { &[] },
+                ..Default::default()
+            },
             buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<BladeVertex>() as wgpu::BufferAddress,
                 step_mode: wgpu::VertexStepMode::Vertex,
@@ -2546,7 +2856,7 @@ fn create_prepared_pipeline(
             module: shader,
             entry_point: Some(fragment_entry),
             compilation_options: wgpu::PipelineCompilationOptions {
-                constants: &[("ENABLE_LEGACY_FOG", f64::from(u8::from(legacy_fog)))],
+                constants: &fragment_constants[..if burning { 2 } else { 1 }],
                 ..Default::default()
             },
             targets: &[Some(wgpu::ColorTargetState {
@@ -2564,18 +2874,24 @@ fn create_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
+    slang: ScreenShader,
     surface_format: wgpu::TextureFormat,
     msaa_samples: u32,
     legacy_fog: bool,
+    burning: bool,
     fragment_entry: &'static str,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let fragment_constants = [("ENABLE_LEGACY_FOG", f64::from(u8::from(legacy_fog))), ("ENABLE_GRASS_BURN", 1.0)];
+    screen_slang::render(device, slang, &wgpu::RenderPipelineDescriptor {
         label: Some("GodotGrass per-blade pipeline"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
             entry_point: Some("vs_main"),
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: if burning { &[("ENABLE_GRASS_BURN", 1.0)] } else { &[] },
+                ..Default::default()
+            },
             buffers: &[
                 Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<BladeVertex>() as wgpu::BufferAddress,
@@ -2613,7 +2929,7 @@ fn create_pipeline(
             module: shader,
             entry_point: Some(fragment_entry),
             compilation_options: wgpu::PipelineCompilationOptions {
-                constants: &[("ENABLE_LEGACY_FOG", f64::from(u8::from(legacy_fog)))],
+                constants: &fragment_constants[..if burning { 2 } else { 1 }],
                 ..Default::default()
             },
             targets: &[Some(wgpu::ColorTargetState {

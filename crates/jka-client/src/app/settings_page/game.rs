@@ -38,6 +38,7 @@ pub(in crate::app) enum GameId {
     MoveLean,
     ScorePlums,
     ScreenShake,
+    EnemyGroundMarkers,
     Style(u32),
     SpecHud,
     SpecHudMap,
@@ -257,6 +258,11 @@ impl App {
             "cg_stylePlayer", bit(style::HIDE_NONDUELERS));
         rows.set_default(default(style::HIDE_NONDUELERS));
 
+        rows.section("Ground indicators");
+        rows.switch(GameId::EnemyGroundMarkers, "Enemy ground markers",
+            "Thin yellow ground rings under eligible opponents; in team games they switch to the enemy team color (red/blue). Independent of shadows. Uses the classic blob projection range; check competitive server rules before enabling.",
+            "cg_enemyGroundMarkers", self.video.enemy_ground_markers);
+
         rows.section("Player effects");
         rows.switch(GameId::Style(style::DISABLE_BREATHING), "Disable breathing effects",
             "Hide cold breath and underwater bubbles. Applies to every player model.",
@@ -334,6 +340,7 @@ impl App {
             }
             (ScorePlums, Value::Bool(on)) => self.set_console_cvar("cg_scorePlums", flag(on)),
             (ScreenShake, Value::Index(k)) => self.set_console_cvar("cg_screenShake", &k.to_string()),
+            (EnemyGroundMarkers, Value::Bool(on)) => self.set_console_cvar("cg_enemyGroundMarkers", flag(on)),
             (Style(bit), Value::Bool(on)) => {
                 self.set_style_bit(bit, on);
                 Ok(())

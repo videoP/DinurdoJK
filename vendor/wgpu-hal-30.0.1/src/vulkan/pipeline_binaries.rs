@@ -565,12 +565,12 @@ impl BinaryCache {
         Some(api)
     }
 
-    fn part_name(&self, key: &Key) -> Option<String> {
-        Some(format!(
+    fn part_name(&self, owner: Option<u64>, key: &Key) -> Option<String> {
+        Some(pipeline_disk_cache::owned_name(owner, &format!(
             "native-part-v1-{}-{}.bin",
             self.file_scope,
             hex(key.data()?)
-        ))
+        )))
     }
 
     fn handles<'a>(
@@ -617,7 +617,7 @@ impl BinaryCache {
         Some(owned)
     }
 
-    fn read_parts(&self, manifest: &[u8]) -> Option<(Vec<Key>, Vec<Vec<u8>>)> {
+    fn read_parts(&self, owner: Option<u64>, manifest: &[u8]) -> Option<(Vec<Key>, Vec<Vec<u8>>)> {
         // Ordered list of length-prefixed driver binary keys. The complete
         // pipeline key selects the manifest; the global key namespaces every part.
         let mut rest = manifest;
@@ -634,7 +634,7 @@ impl BinaryCache {
             rest = &rest[1..];
             let key = Key::from_bytes(rest.get(..len)?)?;
             rest = rest.get(len..)?;
-            let data = pipeline_disk_cache::read_binary_bounded(&self.part_name(&key)?, MAX_BYTES - total)?;
+            let data = pipeline_disk_cache::read_binary_bounded(&self.part_name(owner, &key)?, MAX_BYTES - total)?;
             total = total.checked_add(data.len())?;
             if data.is_empty() || total > MAX_BYTES {
                 return None;
@@ -694,6 +694,7 @@ impl BinaryCache {
         &self,
         raw: &ash::Device,
         pipeline: vk::Pipeline,
+        owner: Option<u64>,
         manifest_name: &str,
     ) -> Option<(usize, usize)> {
         let info = CreateInfo {
@@ -757,7 +758,7 @@ impl BinaryCache {
             let key_bytes = key.data()?;
             manifest.push(key_bytes.len() as u8);
             manifest.extend_from_slice(key_bytes);
-            pipeline_disk_cache::write_binary(&self.part_name(key)?, data).ok()?;
+            pipeline_disk_cache::write_binary(&self.part_name(owner, key)?, data).ok()?;
         }
         pipeline_disk_cache::write_binary(manifest_name, &manifest).ok()?;
         Some((parts.len(), total))
@@ -840,7 +841,10 @@ impl BinaryCache {
             return ineligible("invalid-driver-key");
         };
         let key_hex = hex(key_bytes);
-        let name = format!("{namespace}-{}-{key_hex}.bin", self.file_scope);
+        let file = format!("{namespace}-{}-{key_hex}.bin", self.file_scope);
+        // `spv` is the fragment shader only for the scopes that contain one.
+        let owner = spv.filter(|_| matches!(scope, Scope::Fragment | Scope::Monolithic | Scope::Graphics));
+        let name = pipeline_disk_cache::owned_name(owner, &file);
         // Per logical device and complete manifest identity, never a raw pipeline handle.
         let slot = self.flights.as_ref().map(|flights| flights.slot(&name));
         let _guard = slot.as_ref().map(|slot| {
@@ -862,14 +866,15 @@ impl BinaryCache {
         }
         let stored = pipeline_disk_cache::read_binary_bounded(&name, MAX_MANIFEST_BYTES)
             .and_then(|manifest| {
-                let (keys, payloads) = self.read_parts(&manifest)?;
+                let (keys, payloads) = self.read_parts(owner, &manifest)?;
                 Some((manifest, keys, payloads))
             });
         // Markers are ordinary bounded, checksummed, evictable cache entries.
         // Do not quarantine a missing/corrupt part, a fault injection, or a
         // transient error. Key the record by representation + driver keys;
         // verify the original ordered manifest and the data fingerprints.
-        let marker = self.probe_fault.is_none().then(|| format!("rejected-v1-{name}"));
+        let marker = self.probe_fault.is_none()
+            .then(|| pipeline_disk_cache::owned_name(owner, &format!("rejected-v1-{file}")));
         if let (Some(marker), Some((manifest, _, payloads))) = (&marker, &stored) {
             let max = MAX_MANIFEST_BYTES + MAX_PARTS * 8;
             // Avoid an extra full binary hash on ordinary warm restores.
@@ -945,7 +950,7 @@ impl BinaryCache {
         };
         let saving = progress.begin("Saving native Vulkan pipeline binary");
         let start = Instant::now();
-        let saved = self.save(raw, pipeline, &name);
+        let saved = self.save(raw, pipeline, owner, &name);
         let release = ReleaseInfo {
             s_type: vk::StructureType::from_raw(BASE + 5),
             p_next: ptr::null_mut(),

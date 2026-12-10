@@ -1,5 +1,6 @@
+// Live on Vulkan (renderer/ui_slang.rs). Keep in step with crt_lottes_fast.wgsl.
 #include "fullscreen.slang"
-[shader("vertex")] FullscreenOut vs_main(uint index:SV_VertexID) {
+[shader("vertex")] FullscreenOut vs_main(uint index:SV_VulkanVertexID) {
     const float2 p[3]={float2(-1,-3),float2(3,1),float2(-1,1)};
     FullscreenOut o;o.position=float4(p[index],0,1);o.uv=p[index]*float2(0.5,-0.5)+0.5;return o;
 }

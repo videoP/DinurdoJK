@@ -578,7 +578,7 @@ impl SurfaceDeformationGpu {
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Snowflow simulation pipeline layout"), bind_group_layouts: &[Some(&sim_layout)], immediate_size: 0,
         });
-        let sim_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let sim_pipeline = crate::renderer::screen_slang::render(device, crate::renderer::screen_slang::ScreenShader::SnowflowSim, &wgpu::RenderPipelineDescriptor {
             label: Some("Snowflow deformation simulation pipeline"), layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
             primitive: wgpu::PrimitiveState::default(), depth_stencil: None,

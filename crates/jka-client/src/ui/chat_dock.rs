@@ -16,30 +16,42 @@ use taffy::prelude::AlignItems;
 /// Greedy word wrap measured with the text it will be drawn in. Colour codes
 /// carry over to the next line so a wrapped message keeps its colour.
 pub(super) fn wrap(txt: &UiText, value: &str, px: f32, max_width: f32) -> Vec<String> {
+    wrap_rows(value, max_width, |line| txt.width(line, px))
+}
+
+fn wrap_rows(value: &str, max_width: f32, measure: impl Fn(&str) -> f32) -> Vec<String> {
     let mut lines = Vec::new();
-    let mut line = String::new();
     let mut colour = String::new();
-    for word in value.split(' ') {
-        let candidate = if line.is_empty() { word.to_owned() } else { format!("{line} {word}") };
-        if !line.is_empty() && txt.width(&candidate, px) > max_width {
-            lines.push(std::mem::take(&mut line));
-            line = format!("{colour}{word}");
-        } else {
-            line = candidate;
+    // Each row is drawn separately by UiText. Never feed an embedded LF
+    // to that single-line renderer. Hard breaks are independent of width.
+    for source in value.lines() {
+        if source.is_empty() {
+            lines.push(String::new());
+            continue;
         }
-        // Remember the last colour code seen, for the continuation line.
-        let bytes = word.as_bytes();
-        let mut at = 0;
-        while at < bytes.len() {
-            if let Some((skip, _)) = color_escape(bytes, at, 1.0) {
-                colour = word[at..at + skip].to_owned();
-                at += skip;
+        let mut line = colour.clone();
+        let mut has_word = false;
+        for word in source.split(' ') {
+            let candidate = if has_word { format!("{line} {word}") } else { format!("{line}{word}") };
+            if has_word && measure(&candidate) > max_width {
+                lines.push(std::mem::take(&mut line));
+                line = format!("{colour}{word}");
             } else {
-                at += 1;
+                line = candidate;
+            }
+            has_word = true;
+            // Keep the active colour across both hard breaks and soft wraps.
+            let bytes = word.as_bytes();
+            let mut at = 0;
+            while at < bytes.len() {
+                if let Some((skip, _)) = color_escape(bytes, at, 1.0) {
+                    colour = word[at..at + skip].to_owned();
+                    at += skip;
+                } else {
+                    at += 1;
+                }
             }
         }
-    }
-    if !line.is_empty() {
         lines.push(line);
     }
     lines
@@ -233,7 +245,8 @@ pub(in crate::ui) fn build(out: &mut Vec<UiVertex>, ui: &UiSnapshot, small_font:
     txt.draw_centered(out, &tag, tag_b, tag_px, pal::fade(tone, open));
     let text_b = at(flex.bounds(text_node));
     let baseline = text_b[1] + (text_b[3] + txt.cap(px)) * 0.5;
-    let reserve = 40.0 * s;
+    let reserve = 40.0 * s * (usize::from(ui.chat_emoji_picker_available)
+        + usize::from(ui.chat_translate_outgoing_available)).max(1) as f32;
     let input_txt = txt.without_chat_emojis();
     let caret = chat_display_cursor(&ui.chat_input, ui.chat_cursor);
     let (visible, color) = visible_input(
@@ -270,7 +283,19 @@ pub(in crate::ui) fn build(out: &mut Vec<UiVertex>, ui: &UiSnapshot, small_font:
 
 #[cfg(test)]
 mod tests {
-    use super::{build, dock_width, typing_dots};
+    use super::{build, dock_width, typing_dots, wrap_rows};
+
+    #[test]
+    fn authored_chat_rows_do_not_merge_even_at_large_width() {
+        let rows = wrap_rows("^2Duel time: 01:32\r\nWinner: Kyle\n\n^7Next duel", 1000.0, |_| 1.0);
+        assert_eq!(rows, ["^2Duel time: 01:32", "^2Winner: Kyle", "", "^2^7Next duel"]);
+    }
+
+    #[test]
+    fn hard_breaks_and_width_wraps_are_independent() {
+        let rows = wrap_rows("one two\nthree four", 6.0, |line| line.len() as f32);
+        assert_eq!(rows, ["one", "two", "three", "four"]);
+    }
     use crate::ui::UiSnapshot;
 
     #[test]

@@ -607,7 +607,7 @@ fn create_shitter_world_pipeline(
     } else {
         (std::mem::size_of::<scene::GpuVertex>(), &normal_attributes)
     };
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    crate::renderer::screen_slang::render(device, crate::renderer::screen_slang::ScreenShader::CollisionWorld, &wgpu::RenderPipelineDescriptor {
         label: Some(label),
         layout: Some(&layout),
         vertex: wgpu::VertexState {

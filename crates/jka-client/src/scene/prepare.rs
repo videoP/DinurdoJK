@@ -2,7 +2,7 @@
 use crate::scene::{
     append_authored_ocean_planes, append_material_batches, append_static_lightstyle_batch,
     static_extra_lightstyle_eligible, assign_planar_reflection_planes,
-    assign_reflection_probes, authored_sun, bsp_brush_entities, bsp_dynamic_lights, bsp_fx_runners,
+    assign_reflection_probes, authored_sky_light, authored_surface_emission, authored_sun, bsp_brush_entities, bsp_dynamic_lights, bsp_fx_runners,
     bsp_global_fog_num, bsp_global_fog_params, bsp_physics_collision_mesh,
     bsp_portal_surface_anchors, bsp_sky_portal, bsp_surface_lights, bsp_weather_occlusion_source,
     append_world_flare_shadow_sources,
@@ -354,6 +354,7 @@ pub(in crate::scene) fn prepare_internal(
     let stage = Instant::now();
     let mut assets = AssetSearchPath::open_game(root, game).map_err(|error| error.to_string())?;
     assets.set_allow_asset_overrides(options.allow_asset_overrides);
+    assets.set_pbr_asset_overrides(options.asset_overrides_pbr_only && options.pbr_materials);
     load_timings.asset_index_ms = stage.elapsed().as_secs_f64() * 1000.0;
     // EAL with the Steam fallback: a level with its own `.eal` needs no Steam scene.
     let mut options = options;
@@ -719,6 +720,20 @@ pub(in crate::scene) fn prepare_internal(
         entity.properties.iter().rev().find(|(key, _)| key.eq_ignore_ascii_case(b"music"))
             .map(|(_, value)| String::from_utf8_lossy(value).into_owned())
     });
+    let source_map_lighting = bsp.entities.iter().find(|entity| {
+        entity.properties.iter().rev().any(|(key, value)| {
+            key.eq_ignore_ascii_case(b"classname") && value.eq_ignore_ascii_case(b"worldspawn")
+        })
+    }).map_or_else(SourceMapLighting::default, |entity| {
+        let mut world = jka_assets::map::MapEntity::default();
+        for (key, value) in &entity.properties {
+            let key = String::from_utf8_lossy(key).to_ascii_lowercase();
+            if matches!(key.as_str(), "ambient" | "_ambient" | "_minlight" | "_color") {
+                world.properties.insert(key, String::from_utf8_lossy(value).into_owned());
+            }
+        }
+        crate::scene::lighting::map_world_lighting(&world)
+    });
     let sky_portal = bsp_sky_portal(&bsp);
     let global_fog_num = bsp_global_fog_num(&bsp);
     let global_fog = bsp_global_fog_params(&bsp, &library);
@@ -941,6 +956,16 @@ pub(in crate::scene) fn prepare_internal(
         &library,
         &mut warnings,
     );
+    let authored_sky_light = authored_sky_light(
+        used_shader_names.iter().map(String::as_str),
+        &library,
+        &mut assets,
+        &mut warnings,
+    );
+    let bsp_shader_names: Vec<String> = bsp.shaders.iter()
+        .map(|shader| String::from_utf8_lossy(&shader.name).to_ascii_lowercase())
+        .collect();
+    let authored_surface_emission = authored_surface_emission(&bsp_shader_names, &library, &mut assets, &mut warnings);
     let describe_started = Instant::now();
     let stats_before = (
         textures.load_stats.read_ms,
@@ -1045,7 +1070,7 @@ pub(in crate::scene) fn prepare_internal(
     let tints_ms = tints_started.elapsed().as_secs_f64() * 1000.0;
 
     let lights_started = Instant::now();
-    let (surface_lights, gi_surface_lights, surface_light_stats, mut static_bake_lights) =
+    let (surface_lights, gi_surface_lights, surface_light_stats, mut static_bake_lights, static_lamp_pieces) =
         bsp_surface_lights(&mesh, &surface_materials);
     let surface_lights_ms = lights_started.elapsed().as_secs_f64() * 1000.0;
 
@@ -1244,6 +1269,73 @@ pub(in crate::scene) fn prepare_internal(
     if let Some(jobs) = jobs {
         jobs.mark_started(Task::MapGeometry);
     }
+    // Tesseract HMM: classify the streamable surfaces before the geometry
+    // walk; the renderer projects them on demand near the camera. r_hmm 0 does
+    // no HMM work at all. Inline models (movers) never use it.
+    let hmm_prepared = if options.hmm.mode != 0 && !options.shitter_world && !options.menu_look {
+        let settings = options.hmm;
+        println!(
+            "[HMM] prepare {name}: r_hmm {} algorithm {:?} quality {} maxtris {} maxtexsize {} threshold {} globalscale {} seamfade {}",
+            settings.mode, settings.algorithm, settings.quality, settings.max_tris, settings.max_tex_size,
+            settings.threshold(), settings.global_scale(), settings.seam_fade(),
+        );
+        let sources = super::hmm::material_sources(root, &surface_materials, &textures, &mut assets, settings);
+        let mut candidates = Vec::new();
+        let mut others = Vec::new();
+        let mut skipped = BTreeMap::<&'static str, usize>::new();
+        for (index, batch) in mesh.batches.iter().enumerate() {
+            let material = &surface_materials[batch.shader];
+            if material.hidden {
+                continue;
+            }
+            let source = sources.get(batch.shader).cloned().flatten();
+            let surface = &bsp.surfaces[batch.surface];
+            let reason = if source.is_none() {
+                None
+            } else if surface.kind == SurfaceKind::Patch {
+                // Patch LOD rewrites the patch index ranges at runtime.
+                Some("patch")
+            } else if surface.kind == SurfaceKind::Flare {
+                Some("flare")
+            } else if surface.kind == SurfaceKind::Triangles
+                && bsp.shaders.get(surface.shader).is_some_and(|shader| {
+                    String::from_utf8_lossy(&shader.name).to_ascii_lowercase().starts_with("models/")
+                })
+            {
+                // A compiled misc_model: upstream meshes world geometry, not
+                // map models, and BSP model LOD owns these index ranges.
+                Some("map model")
+            } else if class_for(material) != DrawClass::Opaque {
+                Some("not opaque")
+            } else {
+                None
+            };
+            match (source, reason) {
+                (Some(source), None) => candidates.push(super::hmm::Candidate {
+                    batch: index,
+                    surface: batch.surface,
+                    source,
+                    relief: super::hmm::relief_weight(material.surface_material, settings.material_scale()),
+                }),
+                (_, reason) => {
+                    if let Some(reason) = reason {
+                        *skipped.entry(reason).or_default() += 1;
+                    }
+                    others.push(index);
+                }
+            }
+        }
+        let prepared = if candidates.is_empty() {
+            println!("[HMM] no BSP batch uses a material with a height source");
+            None
+        } else {
+            super::hmm::prepare(&mesh, candidates, &others, settings, &skipped, bsp.surfaces.len())
+        };
+        super::hmm::prune_cache();
+        prepared.map(Arc::new)
+    } else {
+        None
+    };
     // Atomic so `batch_geometry` is `Fn` and the world walk can run it on rayon.
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     let invisible_render_culled_batches = AtomicUsize::new(0);
@@ -1255,7 +1347,8 @@ pub(in crate::scene) fn prepare_internal(
     let batch_geometry = |mesh: &jka_assets::bsp::Mesh,
                           batch_index: usize,
                           batch: &jka_assets::bsp::DrawBatch,
-                          style_slot: usize|
+                          style_slot: usize,
+                          allow_hmm: bool|
      -> Option<(GroupKey, WorldGeometryChunk)> {
         let material = &surface_materials[batch.shader];
         if material.hidden {
@@ -1361,6 +1454,12 @@ pub(in crate::scene) fn prepare_internal(
             }
         }
 
+        // A streamed HMM surface keeps its authored geometry here; the flag
+        // only gives it draws of its own (see GroupKey::hmm).
+        let hmm_unit = allow_hmm
+            && hmm_prepared.as_ref().is_some_and(|hmm| {
+                hmm.surface_units.get(batch.surface).is_some_and(|&unit| unit != u32::MAX)
+            });
         // Shitter world: the whole face is gray when any of its triangles is
         // walkable (OpenJK MIN_WALK_NORMAL 0.7, renderer Y-up), else orange.
         // Sky and Force Sight-only faces keep their authored material.
@@ -1433,6 +1532,7 @@ pub(in crate::scene) fn prepare_internal(
                 0
             },
             planar_group,
+            hmm: hmm_unit,
         };
         if let Some(stand_in) = shitter_stand_in {
             // One group per stand-in: no lightmap, fog, light style, plane or
@@ -1449,6 +1549,7 @@ pub(in crate::scene) fn prepare_internal(
                 fog_num: -1,
                 transparent_order: 0,
                 planar_group: None,
+                hmm: false,
             };
         }
         let surface_ids =
@@ -1470,7 +1571,7 @@ pub(in crate::scene) fn prepare_internal(
     // build a small per-surface bitmask each frame instead of testing every
     // runtime light in every fragment.
     let dlight_stage = Instant::now();
-    let legacy_dlight_surfaces = bsp
+    let mut legacy_dlight_surfaces = bsp
         .surfaces
         .iter()
         .map(|surface| {
@@ -1537,37 +1638,56 @@ pub(in crate::scene) fn prepare_internal(
     // and are merged sequentially, which keeps every group's contents identical.
     let walked = {
         use rayon::prelude::*;
-        mesh.batches
-            .par_iter()
-            .enumerate()
-            .map(|(batch_index, batch)| {
-                crate::thread_activity::label_rayon_worker();
-                let primary = batch_geometry(&mesh, batch_index, batch, 0)?;
-                // Extra geometry only for static LS_NORMAL styles. Dynamic
-                // styles require server-driven style color, handled separately.
-                let material = &surface_materials[batch.shader];
-                // Nearly all BSPs use a single lightmap. Gate expensive quad
-                // expansion before entering batch_geometry for extra slots.
-                let additional = (1..4)
-                    .filter(|&slot| static_extra_lightstyle_eligible(material, batch, slot, false))
-                    .filter_map(|style| batch_geometry(&mesh, batch_index, batch, style))
-                    .collect::<Vec<_>>();
-                let signature_started = Instant::now();
-                let signature = bsp
-                    .visibility
-                    .as_ref()
-                    .map(|vis| pvs_signature(vis, &vis.surface_clusters[batch.surface]))
-                    .unwrap_or_default();
-                let signature_elapsed = signature_started.elapsed();
-                let area_signature = bsp
-                    .visibility
-                    .as_ref()
-                    .and_then(|vis| vis.surface_area_masks.get(batch.surface).copied())
-                    .unwrap_or([0_u64; 4]);
-                Some((primary, additional, signature, area_signature, signature_elapsed))
-            })
-            .collect::<Vec<_>>()
+        let walk = |(batch_index, batch): (usize, &jka_assets::bsp::DrawBatch)| {
+            let primary = batch_geometry(&mesh, batch_index, batch, 0, true)?;
+            // Extra geometry only for static LS_NORMAL styles. Dynamic
+            // styles require server-driven style color, handled separately.
+            let material = &surface_materials[batch.shader];
+            // Nearly all BSPs use a single lightmap. Gate expensive quad
+            // expansion before entering batch_geometry for extra slots.
+            let additional = (1..4)
+                .filter(|&slot| static_extra_lightstyle_eligible(material, batch, slot, false))
+                .filter_map(|style| batch_geometry(&mesh, batch_index, batch, style, true))
+                .collect::<Vec<_>>();
+            let signature_started = Instant::now();
+            let signature = bsp
+                .visibility
+                .as_ref()
+                .map(|vis| pvs_signature(vis, &vis.surface_clusters[batch.surface]))
+                .unwrap_or_default();
+            let signature_elapsed = signature_started.elapsed();
+            let area_signature = bsp
+                .visibility
+                .as_ref()
+                .and_then(|vis| vis.surface_area_masks.get(batch.surface).copied())
+                .unwrap_or([0_u64; 4]);
+            Some((primary, additional, signature, area_signature, signature_elapsed))
+        };
+        mesh.batches.par_iter().enumerate().map(|item| {
+            crate::thread_activity::label_rayon_worker();
+            walk(item)
+        }).collect::<Vec<_>>()
     };
+    if let Some(hmm) = hmm_prepared.as_ref() {
+        // Any unit can become displaced while streaming. Relief invalidates the
+        // flat plane rejection: preserve NODLIGHT (0), otherwise widen the
+        // authored bounds by the displacement margin.
+        for unit in &hmm.units {
+            let Some(surface) = legacy_dlight_surfaces.get_mut(unit.surface as usize) else {
+                continue;
+            };
+            if surface.cull_kind != 0 {
+                surface.cull_kind = 2;
+            }
+            // Relief rises above the authored plane, so its steep sides stay
+            // visible from slightly behind it: no face-plane culling here.
+            surface.plane = [0.0; 4];
+            for axis in 0..3 {
+                surface.bounds_min[axis] -= hmm.margin;
+                surface.bounds_max[axis] += hmm.margin;
+            }
+        }
+    }
     for (primary, additional, signature, area_signature, signature_elapsed) in
         walked.into_iter().flatten()
     {
@@ -1762,7 +1882,7 @@ pub(in crate::scene) fn prepare_internal(
                         continue;
                     }
                     if let Some((key, batch_geometry)) =
-                        batch_geometry(&inline_mesh, batch_index, batch, slot)
+                        batch_geometry(&inline_mesh, batch_index, batch, slot, false)
                     {
                         let group = model_groups.entry(key).or_default();
                         let offset = group.vertices.len() as u32;
@@ -2025,6 +2145,16 @@ pub(in crate::scene) fn prepare_internal(
     // joined after the unrelated stages below. It owns the vectors in the
     // meantime and returns them unchanged alongside the immutable draw plan.
     let visibility = bsp.visibility.clone();
+    if hmm_prepared.is_some() {
+        // HMM surfaces draw in groups of their own, which reorders the prepared
+        // vertices; keep baked AO apart, keyed by that exact layout.
+        if let Some(cache) = static_bsp_ao_cache.as_mut() {
+            cache.directory = cache.directory.join("hmm");
+            // Keep HMM relighting variants separate without deriving paths from AO.
+            cache.relighting_directory = cache.relighting_directory.join("hmm");
+            cache.map_hash ^= super::cache::map_content_hash(bytemuck::cast_slice(&vertices));
+        }
+    }
     let plan_wanted = visibility.is_some() && !pvs_batches.is_empty();
     // The plan reads the draw-state of both batch lists and the vertex positions
     // (for bounds); visibility is fixed by the BSP bytes the memo is keyed on.
@@ -2145,6 +2275,7 @@ pub(in crate::scene) fn prepare_internal(
         grass_blades += blades;
         for (worker_key, mut instances) in groups {
             let key = GrassPatchKey {
+                tuft: worker_key.tuft,
                 cell_x: worker_key.cell_x,
                 cell_z: worker_key.cell_z,
                 pvs_signature: grass_signatures
@@ -2525,6 +2656,7 @@ pub(in crate::scene) fn prepare_internal(
                 })
         }).collect(),
         legacy_dlight_surfaces,
+        hmm: hmm_prepared,
         batches,
         pvs_batches,
         portal_draw_plan,
@@ -2545,9 +2677,12 @@ pub(in crate::scene) fn prepare_internal(
         visibility,
         lights,
         static_bake_lights,
-        source_map_lighting: SourceMapLighting::default(),
+        static_lamp_pieces,
+        source_map_lighting,
         baked_sun_encoding,
         sun,
+        authored_sky_light,
+        authored_surface_emission,
         static_light_grid,
         voxel_probe_gi,
         reflection_probes,

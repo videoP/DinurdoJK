@@ -450,7 +450,7 @@ fn create_snow_gpu_resources(
         bind_group_layouts: &[Some(&sim_layout)],
         immediate_size: 0,
     });
-    let sim_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+    let sim_pipeline = crate::renderer::screen_slang::compute(device, crate::renderer::screen_slang::ComputeShader::SnowSim, &wgpu::ComputePipelineDescriptor {
         label: Some("JKA GPU snow simulation pipeline"),
         layout: Some(&sim_pipeline_layout),
         module: &sim_shader,
@@ -534,7 +534,7 @@ fn create_snow_render_pipeline(
             operation: wgpu::BlendOperation::Add,
         },
     };
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    crate::renderer::screen_slang::render(device, crate::renderer::screen_slang::ScreenShader::Snow, &wgpu::RenderPipelineDescriptor {
         label: Some("JKA GPU snow flake pipeline"),
         layout: Some(layout),
         vertex: wgpu::VertexState {

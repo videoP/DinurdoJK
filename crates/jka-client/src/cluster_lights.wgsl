@@ -2,7 +2,7 @@ const CLUSTER_X: u32 = 16u;
 const CLUSTER_Y: u32 = 9u;
 const CLUSTER_Z: u32 = 24u;
 const CLUSTER_COUNT: u32 = CLUSTER_X * CLUSTER_Y * CLUSTER_Z;
-const MAX_CLUSTER_LIGHTS: u32 = 32u;
+const MAX_CLUSTER_LIGHTS: u32 = 64u;
 const CLUSTER_NEAR: f32 = 1.0;
 const CLUSTER_FAR: f32 = 65536.0;
 
@@ -42,6 +42,10 @@ fn projected_uv(world: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5, ndc.z);
 }
 
+fn tile_plane_distance(plane: vec4<f32>, pos: vec3<f32>) -> f32 {
+    return (dot(plane.xyz, pos) + plane.w) / max(length(plane.xyz), 1.0e-12);
+}
+
 fn light_overlaps_tile(light: PointLight, tile_x: u32, tile_y: u32) -> bool {
     let center = light.position_radius.xyz;
     var radius = light.position_radius.w;
@@ -53,41 +57,22 @@ fn light_overlaps_tile(light: PointLight, tile_x: u32, tile_y: u32) -> bool {
         return true;
     }
 
-    var uv_min = vec2<f32>(1.0, 1.0);
-    var uv_max = vec2<f32>(0.0, 0.0);
-    var any_front = false;
-    let offsets = array<vec3<f32>, 6>(
-        vec3<f32>(radius, 0.0, 0.0), vec3<f32>(-radius, 0.0, 0.0),
-        vec3<f32>(0.0, radius, 0.0), vec3<f32>(0.0, -radius, 0.0),
-        vec3<f32>(0.0, 0.0, radius), vec3<f32>(0.0, 0.0, -radius)
-    );
-    for (var i = 0u; i < 6u; i += 1u) {
-        let projected = projected_uv(center + offsets[i]);
-        if (projected.z >= 0.0) {
-            any_front = true;
-            uv_min = min(uv_min, projected.xy);
-            uv_max = max(uv_max, projected.xy);
-        }
-    }
-    let projected_center = projected_uv(center);
-    if (projected_center.z >= 0.0) {
-        any_front = true;
-        uv_min = min(uv_min, projected_center.xy);
-        uv_max = max(uv_max, projected_center.xy);
-    }
-    if (!any_front) {
-        return false;
-    }
-
-    // Slightly inflate the projected bounds to keep the approximation
-    // conservative near tile boundaries.
-    let margin = vec2<f32>(1.0 / f32(CLUSTER_X), 1.0 / f32(CLUSTER_Y));
-    uv_min = clamp(uv_min - margin, vec2<f32>(0.0), vec2<f32>(1.0));
-    uv_max = clamp(uv_max + margin, vec2<f32>(0.0), vec2<f32>(1.0));
-    let tile_min = vec2<f32>(f32(tile_x) / f32(CLUSTER_X), f32(tile_y) / f32(CLUSTER_Y));
-    let tile_max = vec2<f32>(f32(tile_x + 1u) / f32(CLUSTER_X), f32(tile_y + 1u) / f32(CLUSTER_Y));
-    return uv_max.x >= tile_min.x && uv_min.x <= tile_max.x
-        && uv_max.y >= tile_min.y && uv_min.y <= tile_max.y;
+    // Exact sphere test against the tile's four side planes, taken from
+    // view_proj rows (Gribb-Hartmann). Projecting six points on the sphere
+    // underestimated the screen footprint of large lights near or beside the
+    // camera and dropped points behind it, so tiles just outside that box
+    // lost the light: hard screen-tile blocks that moved with the view.
+    let r0 = vec4<f32>(camera.view_proj[0].x, camera.view_proj[1].x, camera.view_proj[2].x, camera.view_proj[3].x);
+    let r1 = vec4<f32>(camera.view_proj[0].y, camera.view_proj[1].y, camera.view_proj[2].y, camera.view_proj[3].y);
+    let r3 = vec4<f32>(camera.view_proj[0].w, camera.view_proj[1].w, camera.view_proj[2].w, camera.view_proj[3].w);
+    let x0 = f32(tile_x) / f32(CLUSTER_X) * 2.0 - 1.0;
+    let x1 = f32(tile_x + 1u) / f32(CLUSTER_X) * 2.0 - 1.0;
+    let y1 = 1.0 - f32(tile_y) / f32(CLUSTER_Y) * 2.0;
+    let y0 = 1.0 - f32(tile_y + 1u) / f32(CLUSTER_Y) * 2.0;
+    return tile_plane_distance(r0 - x0 * r3, center) >= -radius
+        && tile_plane_distance(x1 * r3 - r0, center) >= -radius
+        && tile_plane_distance(r1 - y0 * r3, center) >= -radius
+        && tile_plane_distance(y1 * r3 - r1, center) >= -radius;
 }
 
 @compute @workgroup_size(64, 1, 1)
@@ -117,6 +102,18 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let transient_start = min(settings.local_shadows.w, light_count);
     let promoted_start = clamp(settings.feature_flags.z >> 16u, transient_start, light_count);
     let priority_count = promoted_start - transient_start;
+    // A full cluster keeps the strongest lights near this cluster instead of
+    // the first 32 in index order. First-come truncation dropped a different
+    // subset in each screen tile, which showed up as camera-locked tint
+    // blocks once dense area emitters filled the list.
+    let z_mid = 0.5 * (z_min + z_max);
+    let tile_uv = vec2<f32>((f32(tile_x) + 0.5) / f32(CLUSTER_X), (f32(tile_y) + 0.5) / f32(CLUSTER_Y));
+    // |row 0| and |row 1| of view_proj are the projection's x/y focal scales.
+    let focal = vec2<f32>(
+        length(vec3<f32>(camera.view_proj[0].x, camera.view_proj[1].x, camera.view_proj[2].x)),
+        length(vec3<f32>(camera.view_proj[0].y, camera.view_proj[1].y, camera.view_proj[2].y))
+    );
+    var weights: array<f32, 64>;
     var count = 0u;
     for (var iteration = 0u; iteration < light_count; iteration += 1u) {
         var light_index: u32;
@@ -160,9 +157,34 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (!light_overlaps_tile(light, tile_x, tile_y)) {
             continue;
         }
+        var weight = 3.0e38;
+        if (iteration >= priority_count) {
+            // Approximate distance from the light to this cluster's centre:
+            // screen offset at the slice depth plus the depth mismatch.
+            let projected = projected_uv(light.position_radius.xyz);
+            var lateral = 1.0e6;
+            if (projected.z >= 0.0) {
+                lateral = length((projected.xy - tile_uv) * 2.0 * z_mid / max(focal, vec2<f32>(1.0e-4)));
+            }
+            let depth_gap = distance_to_light - z_mid;
+            let gap = max(sqrt(lateral * lateral + depth_gap * depth_gap) - radius * 0.25, 1.0);
+            let luminance = dot(abs(light.color_intensity.rgb), vec3<f32>(0.2126, 0.7152, 0.0722));
+            let fade = clamp(1.0 - gap / max(radius, 1.0), 0.0, 1.0);
+            weight = luminance * max(abs(light.color_intensity.a), 1.0e-3) * fade * fade * radius / gap;
+        }
         if (count < MAX_CLUSTER_LIGHTS) {
             clusters[cluster_index].indices[count] = light_index;
+            weights[count] = weight;
             count += 1u;
+        } else {
+            var weakest = 0u;
+            for (var slot = 1u; slot < MAX_CLUSTER_LIGHTS; slot += 1u) {
+                if (weights[slot] < weights[weakest]) { weakest = slot; }
+            }
+            if (weight > weights[weakest]) {
+                clusters[cluster_index].indices[weakest] = light_index;
+                weights[weakest] = weight;
+            }
         }
     }
     clusters[cluster_index].count = count;

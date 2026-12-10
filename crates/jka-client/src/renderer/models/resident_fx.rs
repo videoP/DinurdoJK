@@ -7,7 +7,7 @@ use crate::renderer::{
     DynamicModelAlphaMode, PipelineJobKey, PipelineJobManager,
 };
 use crate::renderer::FxGpuResidentFrame;
-use super::pipelines::create_fx_sprite_pipeline;
+use super::pipelines::{create_fx_sprite_pipeline, FxShader};
 use crate::fx::gpu_sparks::{GpuSparkClock, GpuSparkGpuState};
 use std::sync::Arc;
 
@@ -227,7 +227,7 @@ impl ResidentFxBackend {
         jobs.request(key, "GPU resident FX colour variant", move || {
             create_fx_sprite_pipeline(
                 &device, &layout, &shader, surface_format, samples,
-                mode, legacy_fog, zero_alpha_discard, false, true,
+                mode, legacy_fog, zero_alpha_discard, false, FxShader::Resident,
             )
         });
     }

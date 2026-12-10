@@ -2,6 +2,8 @@
 //! Neither source leaves VRAM. Only the two world scene passes do real 3D work;
 //! the final transition is a single fullscreen triangle within the preview rect.
 
+use crate::renderer::ui_slang::UiShader;
+
 pub(in crate::renderer) struct StudioTransitionGpu {
     pub size: wgpu::Extent3d,
     pub format: wgpu::TextureFormat,
@@ -106,7 +108,7 @@ impl StudioTransitionGpu {
             bind_group_layouts: &[Some(&bindings)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = UiShader::StudioTransition.render(device, &wgpu::RenderPipelineDescriptor {
             label: Some("Studio transition compositor"),
             layout: Some(&layout),
             vertex: wgpu::VertexState {

@@ -1,9 +1,25 @@
+// DJK_NATIVE_DXIL_RECIPE bloom
 #include "fullscreen.slang"
-[shader("vertex")] FullscreenOut vs_main(uint index : SV_VertexID) {return fullscreen(index);}
+#ifdef DJK_NATIVE_DXIL
+cbuffer DjkDrawConstants : DJK_SPECIAL_REGISTER { uint3 djk_draw_constants; };
+[shader("vertex")] FullscreenOut vs_main(uint index : SV_VertexID) {return fullscreen(index + djk_draw_constants.x);}
+#else
+[shader("vertex")] FullscreenOut vs_main(uint index : SV_VulkanVertexID) {return fullscreen(index);}
+#endif
 #include "color.slang"
+#ifdef DJK_NATIVE_DXIL
+Texture2D<float4> source_texture : DJK_REG_0_0;
+Texture2D<float4> authored_texture : DJK_REG_0_1;
+// HAL's sampler index table is a real structured uint buffer, unlike ordinary
+// wgpu storage buffers. Use the existing uniform descriptor heap index.
+StructuredBuffer<uint> djk_sampler_indices : DJK_SAMPLER_INDICES_0;
+SamplerState djk_sampler_heap[2048] : DJK_SAMPLER_HEAP;
+#define source_sampler djk_sampler_heap[djk_sampler_indices[DJK_SAMPLER_SLOT_0_2]]
+#else
 [[vk::binding(0, 0)]] Texture2D<float4> source_texture : register(t0, space0);
 [[vk::binding(1, 0)]] Texture2D<float4> authored_texture : register(t1, space0);
 [[vk::binding(2, 0)]] SamplerState source_sampler : register(s2, space0);
+#endif
 float4 source(float2 uv) {
     return source_texture.Sample(source_sampler,
         clamp(uv, float2(0.0), float2(1.0))
@@ -48,33 +64,28 @@ float3 authored_downsample(float2 uv) {
     return color;
 }
 
-[shader("fragment")] float4 fs_extract_modern(FullscreenOut input) : SV_Target0 {
-    float3 modern = modern_extract(input.uv);
-    // Alpha carries the modern red-highlight signal independently through the
-    // shared pyramid so film halation remains luminance-driven in every Glow mode.
-    return float4(modern, modern.r);
-}
+struct BloomSettings { uint4 values; };
+#ifdef DJK_NATIVE_DXIL
+ConstantBuffer<BloomSettings> bloom_settings : DJK_REG_0_3;
+#else
+[[vk::binding(3, 0)]] ConstantBuffer<BloomSettings> bloom_settings : register(b3, space0);
+#endif
 
-[shader("fragment")] float4 fs_extract_authored(FullscreenOut input) : SV_Target0 {
-    // Halation disabled: avoid paying for modern scene extraction in authored-only mode.
-    return float4(authored_downsample(input.uv), 0.0);
-}
+[shader("fragment")] float4 fs_extract(FullscreenOut input) : SV_Target0 {
+    uint mode = bloom_settings.values.x;
+    // Authored-only draws can skip modern scene sampling altogether.
+    if (mode == 1u) return float4(authored_downsample(input.uv), 0.0);
 
-[shader("fragment")] float4 fs_extract_authored_halation(FullscreenOut input) : SV_Target0 {
     float3 modern = modern_extract(input.uv);
-    return float4(authored_downsample(input.uv), modern.r);
-}
+    if (mode == 0u) return float4(modern, modern.r);
 
-[shader("fragment")] float4 fs_extract_combined(FullscreenOut input) : SV_Target0 {
-    // Avoid a 2x hotspot when the same bright authored stage also crosses the
-    // modern luminance threshold. Preserve the stronger RGB contribution.
-    float3 modern = modern_extract(input.uv);
     float3 jka = authored_downsample(input.uv);
+    // Alpha remains the independent modern highlight used for halation.
+    if (mode == 2u) return float4(jka, modern.r);
+    // Combined mode keeps the stronger contribution at each hotspot.
     return float4(max(modern, jka), modern.r);
 }
 
 [shader("fragment")] float4 fs_downsample(FullscreenOut input) : SV_Target0 {
-    // Downsample all four channels: RGB is the selected Glow source, while A
-    // remains the independent modern-highlight channel used only by halation.
     return tent_downsample(input.uv);
 }

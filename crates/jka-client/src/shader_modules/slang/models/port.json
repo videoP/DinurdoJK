@@ -2,7 +2,7 @@
   "schema_version": 2,
   "family": "models",
   "baseline": "AGENTS(5).zip; README identifies 54bc1c5 plus Dec 4 live changes",
-  "status": "All discovered in-scope live entry families source-translated; compile/reflection/runtime unverified",
+  "status": "Existing WP02 sources routed to native Vulkan at runtime; shadow alpha-test added; local compile/reflection/runtime unverified. Historical reference hashes remain as recorded.",
   "compiler_pin": "2026.8",
   "abi_reference": {
     "Camera": {
@@ -328,20 +328,20 @@
     {
       "source": "cloth_gpu.slang",
       "entry_count": 8,
-      "sha256": "728e430fc122234a57bcb4592347f29ea57876d96f1f7583027e840f7927973e",
-      "source_bytes": 19885
+      "sha256": "f2f9bb6433c21163f11ba21a0cee30c8518c31d0126e0a5231882342f3aee218",
+      "source_bytes": 19892
     },
     {
       "source": "cloth_unified.slang",
       "entry_count": 16,
-      "sha256": "3b168ac6b98040cd6a523b5e147944a6848694f00fe271e6ea1cc2dbc171e042",
-      "source_bytes": 19307
+      "sha256": "95bf4ee855e9a57a66b17c3596fd6ef1a37f692b9f16528ea573f6010ac6a5a3",
+      "source_bytes": 19725
     },
     {
       "source": "ghoul2_skin.slang",
-      "entry_count": 23,
-      "sha256": "87dcba8b29c7a14eccbe08b2bf03e0510dabfa5be5a46d822d7ae636720d3e5f",
-      "source_bytes": 53850
+      "entry_count": 24,
+      "sha256": "b56bf6d34140122a3e39ca882b133a5a8d9970aeed811e666611dd60e1614fad",
+      "source_bytes": 54310
     },
     {
       "source": "ghoul2_skin_compute.slang",
@@ -358,20 +358,20 @@
     {
       "source": "ghoul2_skin_fixture.slang",
       "entry_count": 6,
-      "sha256": "c041709436c90318dcd30d47607a6a07883d85b42c8ac253b6be64ccfdac7a00",
-      "source_bytes": 40764
+      "sha256": "de624aa4da9aca3c92abfdcd132fa8f1eb73eaae72ff22e6340a00f1aa0e68a0",
+      "source_bytes": 40819
     },
     {
       "source": "ghoul2_skin_glass.slang",
       "entry_count": 1,
-      "sha256": "2c0a9c817549ef69843e55d6a3542a3c20d722dcfc3e51497edeb4941e648f28",
-      "source_bytes": 31483
+      "sha256": "dfc813e42f88c9074a193788b249184492e3b84915b6661601cd8d1a7a18fccc",
+      "source_bytes": 31497
     },
     {
       "source": "md3.slang",
-      "entry_count": 21,
-      "sha256": "5265ec479794da17a2ddeef60828952520be3d0bb0b55617b0f872222bc77afb",
-      "source_bytes": 30431
+      "entry_count": 22,
+      "sha256": "2de927e91c75229991bedc9ad3a6f4c3ed97fa7e2541a038024870489db704aa",
+      "source_bytes": 30880
     },
     {
       "source": "md3_encoded.slang",
@@ -382,32 +382,32 @@
     {
       "source": "md3_fixture.slang",
       "entry_count": 6,
-      "sha256": "16ce9919de8ab9179516d4af533755c9e44f2a6c61c9a6fc40470242a64cb92b",
-      "source_bytes": 28877
+      "sha256": "5ff484bc30d5829ab53bbe65a5b66c89a6d36b694c45e05288ad006d187afd4c",
+      "source_bytes": 28933
     },
     {
       "source": "md3_glass.slang",
       "entry_count": 1,
-      "sha256": "748055fc20ad69ddbb93336be92eaac5e04c07942dc92f877b5c2529042dbdbf",
-      "source_bytes": 29856
+      "sha256": "8a6d21855c0aedc1718ec21c651f5fade3e73b28faa786be33adf2714bd947a8",
+      "source_bytes": 29870
     },
     {
       "source": "scene_resolve.slang",
       "entry_count": 2,
-      "sha256": "e29adbc124966bb916559ce89282e8299f8ece299f50a7307e426eb04b361fb4",
-      "source_bytes": 793
+      "sha256": "01a5b28fa7fb0955c9eec62145c4e1b8ae202df49cc89ed7f0b55bda485929fb",
+      "source_bytes": 799
     },
     {
       "source": "transfer.slang",
       "entry_count": 3,
-      "sha256": "83214fef2c825c662b8e8eea9434d1d48689dbdd44289bfe39bd21e70540167e",
-      "source_bytes": 1244
+      "sha256": "b8eb5c36da93aef59478892219998e143d32b5783e97185d295a9b8197a8bdbe",
+      "source_bytes": 1250
     },
     {
       "source": "transfer_msaa.slang",
       "entry_count": 3,
-      "sha256": "fac4684072747af494ed401a159a73d1084426f769c4ad0c53cd94843511039e",
-      "source_bytes": 1318
+      "sha256": "7aa8e57c2f5dbbbfccd690ffe62683f00bc3edd6df097c714c9df58f57f2e9a6",
+      "source_bytes": 1324
     }
   ],
   "entries": [
@@ -10736,40 +10736,170 @@
     {
       "id": "models.md3.fs_shadow_mask",
       "original_source": "src/md3.wgsl (geometry/model_passes.wgsl#fs_shadow_mask)",
-      "rust_call_site": "src/renderer/lighting/* (dedicated entity shadow caster)",
+      "rust_call_site": "renderer/world/pipelines.rs::create_entity_shadow_pipeline",
+      "slang_source": "md3.slang",
       "entry": "fs_shadow_mask",
       "stage": "fragment",
-      "status": "pending",
-      "reason": "WP03 owns dedicated shadow and RT passes; reuse model vertex source only after parity",
-      "owner": "03",
+      "status": "ported",
+      "live": true,
+      "conditions": "source candidate; compile-time macro recipe must match host flags; original draw state unchanged",
+      "specialization_defaults": {},
+      "specialization_values": {},
+      "workgroup_size": null,
+      "expected_bindings": [
+        {
+          "name": "base_texture",
+          "group": 1,
+          "binding": 0,
+          "type": "Texture2D<float4>",
+          "proposed_dx_register": "t0, space1",
+          "abi": null
+        },
+        {
+          "name": "base_sampler",
+          "group": 1,
+          "binding": 1,
+          "type": "SamplerState",
+          "proposed_dx_register": "s1, space1",
+          "abi": null
+        }
+      ],
+      "wgsl_signature": {
+        "parameters": "input: PrepassVertexOut",
+        "return": ""
+      },
       "targets": {
         "spirv": {
-          "validation_status": "not run; delegated"
+          "compiler_required": "Slang 2026.8",
+          "compiler_actual": null,
+          "arguments": [
+            "md3.slang",
+            "-target",
+            "spirv",
+            "-profile",
+            "spirv_1_3",
+            "-emit-spirv-directly",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-matrix-layout-column-major",
+            "-O2",
+            "-entry",
+            "fs_shadow_mask",
+            "-stage",
+            "fragment"
+          ],
+          "validation_status": "blocked: compiler/validator unavailable; native interface not reflected",
+          "reflection_expected": "validation/models.md3.fs_shadow_mask.spirv.<recipe-hash>.reflection.json",
+          "binding_map_status": "unverified; Vulkan group/binding explicit, confirm active descriptor set subset"
         },
         "dxil": {
-          "validation_status": "not run; delegated"
+          "compiler_required": "Slang 2026.8",
+          "compiler_actual": null,
+          "arguments": [
+            "md3.slang",
+            "-target",
+            "dxil",
+            "-profile",
+            "sm_6_0",
+            "-matrix-layout-column-major",
+            "-O2",
+            "-entry",
+            "fs_shadow_mask",
+            "-stage",
+            "fragment"
+          ],
+          "validation_status": "blocked: compiler/validator unavailable; native interface not reflected",
+          "reflection_expected": "validation/models.md3.fs_shadow_mask.dxil.<recipe-hash>.reflection.json",
+          "binding_map_status": "unverified; proposed register/space must be reconciled with actual WGPU DX12 root signature and first-instance semantics"
         }
       },
-      "scope": "delegated; not WP02 source translation backlog"
+      "recipe_ids": [
+        "models.md3.fs_shadow_mask.44136fa355b3"
+      ]
     },
     {
       "id": "models.ghoul2_skin.fs_shadow_mask",
       "original_source": "src/ghoul2_skin.wgsl (geometry/model_passes.wgsl#fs_shadow_mask)",
-      "rust_call_site": "src/renderer/lighting/* (dedicated entity shadow caster)",
+      "rust_call_site": "renderer/world/pipelines.rs::create_entity_shadow_pipeline",
+      "slang_source": "ghoul2_skin.slang",
       "entry": "fs_shadow_mask",
       "stage": "fragment",
-      "status": "pending",
-      "reason": "WP03 owns dedicated shadow and RT passes; reuse model vertex source only after parity",
-      "owner": "03",
+      "status": "ported",
+      "live": true,
+      "conditions": "source candidate; compile-time macro recipe must match host flags; original draw state unchanged",
+      "specialization_defaults": {},
+      "specialization_values": {},
+      "workgroup_size": null,
+      "expected_bindings": [
+        {
+          "name": "base_texture",
+          "group": 1,
+          "binding": 0,
+          "type": "Texture2D<float4>",
+          "proposed_dx_register": "t0, space1",
+          "abi": null
+        },
+        {
+          "name": "base_sampler",
+          "group": 1,
+          "binding": 1,
+          "type": "SamplerState",
+          "proposed_dx_register": "s1, space1",
+          "abi": null
+        }
+      ],
+      "wgsl_signature": {
+        "parameters": "input: PrepassVertexOut",
+        "return": ""
+      },
       "targets": {
         "spirv": {
-          "validation_status": "not run; delegated"
+          "compiler_required": "Slang 2026.8",
+          "compiler_actual": null,
+          "arguments": [
+            "ghoul2_skin.slang",
+            "-target",
+            "spirv",
+            "-profile",
+            "spirv_1_3",
+            "-emit-spirv-directly",
+            "-fvk-use-entrypoint-name",
+            "-fvk-use-gl-layout",
+            "-matrix-layout-column-major",
+            "-O2",
+            "-entry",
+            "fs_shadow_mask",
+            "-stage",
+            "fragment"
+          ],
+          "validation_status": "blocked: compiler/validator unavailable; native interface not reflected",
+          "reflection_expected": "validation/models.ghoul2_skin.fs_shadow_mask.spirv.<recipe-hash>.reflection.json",
+          "binding_map_status": "unverified; Vulkan group/binding explicit, confirm active descriptor set subset"
         },
         "dxil": {
-          "validation_status": "not run; delegated"
+          "compiler_required": "Slang 2026.8",
+          "compiler_actual": null,
+          "arguments": [
+            "ghoul2_skin.slang",
+            "-target",
+            "dxil",
+            "-profile",
+            "sm_6_0",
+            "-matrix-layout-column-major",
+            "-O2",
+            "-entry",
+            "fs_shadow_mask",
+            "-stage",
+            "fragment"
+          ],
+          "validation_status": "blocked: compiler/validator unavailable; native interface not reflected",
+          "reflection_expected": "validation/models.ghoul2_skin.fs_shadow_mask.dxil.<recipe-hash>.reflection.json",
+          "binding_map_status": "unverified; proposed register/space must be reconciled with actual WGPU DX12 root signature and first-instance semantics"
         }
       },
-      "scope": "delegated; not WP02 source translation backlog"
+      "recipe_ids": [
+        "models.ghoul2_skin.fs_shadow_mask.44136fa355b3"
+      ]
     },
     {
       "id": "models.md3.rt_receiver_generated",
@@ -28374,6 +28504,50 @@
           ]
         }
       ]
+    },
+    {
+      "id": "models.route.md3.shadow_mask",
+      "host_call_site": "renderer/world/pipelines.rs::create_entity_shadow_pipeline",
+      "stages": {
+        "vertex": "models.md3.vs_prepass",
+        "fragment": "models.md3.fs_shadow_mask"
+      },
+      "alpha_modes": null,
+      "layout": "pipeline_layout",
+      "render_state": "depth-only alpha-tested caster",
+      "variants": [
+        {
+          "stage_recipes": {
+            "vertex": "models.md3.vs_prepass.44136fa355b3",
+            "fragment": "models.md3.fs_shadow_mask.44136fa355b3"
+          },
+          "host_defines": [
+            {}
+          ]
+        }
+      ]
+    },
+    {
+      "id": "models.route.ghoul2_skin.shadow_mask",
+      "host_call_site": "renderer/world/pipelines.rs::create_entity_shadow_pipeline",
+      "stages": {
+        "vertex": "models.ghoul2_skin.vs_prepass",
+        "fragment": "models.ghoul2_skin.fs_shadow_mask"
+      },
+      "alpha_modes": null,
+      "layout": "skin_pipeline_layout",
+      "render_state": "depth-only alpha-tested caster",
+      "variants": [
+        {
+          "stage_recipes": {
+            "vertex": "models.ghoul2_skin.vs_prepass.44136fa355b3",
+            "fragment": "models.ghoul2_skin.fs_shadow_mask.44136fa355b3"
+          },
+          "host_defines": [
+            {}
+          ]
+        }
+      ]
     }
   ],
   "stage_recipes": [
@@ -29362,7 +29536,8 @@
         "models.route.md3.motion",
         "models.route.md3.motion_mask",
         "models.route.md3.rain",
-        "models.route.md3.rain_mask"
+        "models.route.md3.rain_mask",
+        "models.route.md3.shadow_mask"
       ]
     },
     {
@@ -30792,7 +30967,8 @@
         "models.route.ghoul2_skin.prepass",
         "models.route.ghoul2_skin.prepass_mask",
         "models.route.ghoul2_skin.rain",
-        "models.route.ghoul2_skin.rain_mask"
+        "models.route.ghoul2_skin.rain_mask",
+        "models.route.ghoul2_skin.shadow_mask"
       ]
     },
     {
@@ -31198,6 +31374,22 @@
       "route_ids": [
         "models.route.cloth_unified.scatter"
       ]
+    },
+    {
+      "id": "models.md3.fs_shadow_mask.44136fa355b3",
+      "entry_id": "models.md3.fs_shadow_mask",
+      "defines": {},
+      "route_ids": [
+        "models.route.md3.shadow_mask"
+      ]
+    },
+    {
+      "id": "models.ghoul2_skin.fs_shadow_mask.44136fa355b3",
+      "entry_id": "models.ghoul2_skin.fs_shadow_mask",
+      "defines": {},
+      "route_ids": [
+        "models.route.ghoul2_skin.shadow_mask"
+      ]
     }
   ],
   "model_import_routes": [
@@ -31220,9 +31412,9 @@
   "boundary_consumers": [
     {
       "owner": "03",
-      "pass": "Dedicated shadow casters fs_shadow_mask and RT receiver generation",
+      "pass": "RT receiver generation (dedicated shadow caster is now routed)",
       "host": "renderer/models/pipelines.rs::ensure_entity_shadow_pipelines; renderer/lighting/rt_models.rs::model_shader_source",
-      "handoff": "Shared model geometry inputs available; dedicated producer/receiver shader not claimed here."
+      "handoff": "RT receiver remains on live WGSL generator until rate-cache/Solari RIS parity. Never select older scalar translation."
     },
     {
       "owner": "07",

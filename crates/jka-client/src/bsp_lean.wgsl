@@ -106,6 +106,9 @@ override ENABLE_JUMP_SHADE: bool = false;
 override ENABLE_CLASSIC_RENDER_FLAGS: bool = true; // r_fullbright / r_vertexLight / r_lightmap
 override ENABLE_BAKED_SUN_RELIGHT: bool = false;
 override ENABLE_STATIC_BSP_AO: bool = true; // cached BSP ambient occlusion
+// r_staticBspAoMode atlas: AO from the world-density R8 atlas (bindings 18/19)
+// instead of the lightmap composite. Off = no atlas fetch or sample.
+override ENABLE_STATIC_BSP_AO_ATLAS: bool = false;
 override ENABLE_DELUXE: bool = true; // directional baked lighting (deluxemap / lightgrid) on PBR surfaces
 override ENABLE_DELUXE_SPECULAR: bool = true; // GGX lobe from the baked light direction
 override ENABLE_PLANAR_DEBUG: bool = true; // r_planarDebug views
@@ -142,6 +145,7 @@ override MATERIAL_KEY_ALPHA_FUNC: u32 = 0u;
 @group(1) @binding(34) var baked_local_texture: texture_2d_array<f32>;
 // Composed static-sun shadow amount for r_staticWorldCsm (lightmap_sun.wgsl).
 @group(1) @binding(35) var static_sun_aux: texture_2d<f32>;
+@group(1) @binding(38) var static_sun_detail: texture_2d<f32>;
 @group(1) @binding(2) var lightmap_texture: texture_2d<f32>;
 @group(1) @binding(3) var lightmap_sampler: sampler;
 @group(1) @binding(4) var<uniform> material: Material;
@@ -184,6 +188,26 @@ override MATERIAL_KEY_ALPHA_FUNC: u32 = 0u;
 @group(2) @binding(8) var static_lightgrid_sampler: sampler;
 @group(2) @binding(9) var<uniform> static_lightgrid: StaticLightGridSettings;
 @group(2) @binding(16) var<storage, read> legacy_dlight_surface_masks: array<u32>;
+@group(2) @binding(18) var<storage, read> static_ao_atlas_uv: array<vec2<f32>>;
+@group(2) @binding(19) var static_ao_atlas: texture_2d<f32>;
+// Atlas coordinate of a static world vertex; negative when it has none (vertex
+// lit, moved, instanced shells, or vertices appended after the BSP set).
+fn static_ao_vertex_uv(vertex_index: u32, instance_index: u32) -> vec2<f32> {
+    if (!ENABLE_STATIC_BSP_AO_ATLAS || instance_index != 0u
+        || vertex_index >= arrayLength(&static_ao_atlas_uv)) {
+        return vec2<f32>(-1.0);
+    }
+    return static_ao_atlas_uv[vertex_index];
+}
+// AO visibility from the packed varying: w <= 1 is vertex AO; the vertex stage
+// writes 3 when the surface has atlas texels at `uv` (R8 occlusion, strength
+// already applied by the baker).
+fn static_ao_visibility(ao: f32, uv: vec2<f32>) -> f32 {
+    if (ENABLE_STATIC_BSP_AO_ATLAS && ao > 2.0) {
+        return 1.0 - textureSampleLevel(static_ao_atlas, static_lightgrid_sampler, uv, 0.0).r;
+    }
+    return clamp(ao, 0.0, 1.0);
+}
 @group(3) @binding(0) var shadow_texture: texture_depth_2d_array;
 @group(3) @binding(1) var shadow_sampler: sampler_comparison;
 @group(3) @binding(2) var<uniform> shadow_settings: ShadowSettings;
@@ -214,6 +238,8 @@ struct VertexOut {
     @location(9) pbr_lightgrid_lighting: vec4<f32>,
     @location(10) vertex_dlight: vec3<f32>,
     @location(11) @interpolate(flat) legacy_dlight_bits: u32,
+    // Static BSP AO atlas coordinate (valid when sky_dir_ao.w > 2).
+    @location(12) static_ao_uv: vec2<f32>,
     @location(15) @interpolate(flat) baked_sun_fit: vec4<f32>,
 };
 
@@ -400,16 +426,33 @@ fn world_vertex(input: VertexIn, instance_index: u32, legacy_dlight_surface_id: 
     return world_vertex(moved_shader_input(input), instance_index, legacy_dlight_surface_id);
 }
 
-@vertex fn vs_main(input: VertexIn, @builtin(instance_index) instance_index: u32) -> VertexOut {
-    return world_vertex(input, instance_index, 0xffffffffu);
+@vertex fn vs_main(
+    input: VertexIn,
+    @builtin(instance_index) instance_index: u32,
+    @builtin(vertex_index) vertex_index: u32,
+) -> VertexOut {
+    var output = world_vertex(input, instance_index, 0xffffffffu);
+    let ao_uv = static_ao_vertex_uv(vertex_index, instance_index);
+    if (ao_uv.x >= 0.0) {
+        output.static_ao_uv = ao_uv;
+        output.sky_dir_ao.w = 3.0;
+    }
+    return output;
 }
 
 @vertex fn vs_main_legacy(
     input: VertexIn,
     @location(6) legacy_dlight_surface_id: u32,
     @builtin(instance_index) instance_index: u32,
+    @builtin(vertex_index) vertex_index: u32,
 ) -> VertexOut {
-    return world_vertex(input, instance_index, legacy_dlight_surface_id);
+    var output = world_vertex(input, instance_index, legacy_dlight_surface_id);
+    let ao_uv = static_ao_vertex_uv(vertex_index, instance_index);
+    if (ao_uv.x >= 0.0) {
+        output.static_ao_uv = ao_uv;
+        output.sky_dir_ao.w = 3.0;
+    }
+    return output;
 }
 
 // OpenJK does not rasterize the authored sky brush at its literal world-space
@@ -932,6 +975,8 @@ fn remove_baked_sun(lightmap: vec3<f32>, flux: f32, input: VertexOut) -> vec3<f3
 
 // Runtime sunlight is evaluated AFTER cached subtraction/filtering and indirect
 // tone controls. Its direction/intensity never modify the original-sun cache.
+// Lean world programs carry no RC receiver (bsp.wgsl rc_receiver_covered).
+fn rc_receiver_covered(input: VertexOut) -> bool { return false; }
 // @djk-include lighting/baked.wgsl#light_bsp_surface
 
 fn shade_surface(vertex: VertexOut) -> vec4<f32> {
@@ -1348,7 +1393,7 @@ fn shade_surface(vertex: VertexOut) -> vec4<f32> {
     // than a second modern AO modulation.
     if (ENABLE_STATIC_BSP_AO && (camera.render_flags.y & 1u) != 0u && classic_flags == 0u
         && (material_tc_gen() == 1u || (material_flags() & MATERIAL_FLAG_IMPLICIT_LIGHTMAP) != 0u || (material_flags() & MATERIAL_FLAG_VERTEX_LIT) != 0u)) {
-        let static_ao = clamp(input.sky_dir_ao.w, 0.0, 1.0);
+        let static_ao = static_ao_visibility(input.sky_dir_ao.w, input.static_ao_uv);
         base = vec4<f32>(base.rgb * static_ao, base.a);
     }
     if (ENABLE_PBR && (lighting_settings.feature_flags.w & 256u) != 0u && (material_flags() & MATERIAL_FLAG_REFLECTION_PROBE) != 0u) {
@@ -1564,6 +1609,7 @@ override JK2_LEGACY_COLOR: bool = false;
 // shading. Modes 11/12 use the prepared first BSP stage, retaining textured
 // alpha-test silhouettes where required. No lightmap, PBR, fog or stage fusion.
 // @djk-include materials/legacy_color.wgsl#competitive_one_stage
+// @djk-include materials/pbr_surface.wgsl#material_map_debug
 
 @fragment fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
     if ((camera.render_flags.y & (3u << 24u)) != 0u) {
@@ -1807,9 +1853,15 @@ struct MinimalVertexOut {
     @location(2) color: vec4<f32>,
     // xyz: world position (legacy fog, jump shade); w: cached static BSP AO.
     @location(3) world_ao: vec4<f32>,
+    // Static BSP AO atlas coordinate (valid when world_ao.w > 2).
+    @location(4) static_ao_uv: vec2<f32>,
 };
 
-@vertex fn vs_world_minimal(input: VertexIn) -> MinimalVertexOut {
+@vertex fn vs_world_minimal(
+    input: VertexIn,
+    @builtin(instance_index) instance_index: u32,
+    @builtin(vertex_index) vertex_index: u32,
+) -> MinimalVertexOut {
     var output: MinimalVertexOut;
     let world_position = foliage_wind_position(input.position, material_flags_w(), camera.foliage_wind);
     output.clip_position = camera.view_proj * vec4<f32>(world_position, 1.0);
@@ -1821,6 +1873,11 @@ struct MinimalVertexOut {
         output.color.a = world_specular_alpha(world_position, input.normal, camera.camera_pos_time.xyz);
     }
     output.world_ao = vec4<f32>(world_position, input.static_ao);
+    let ao_uv = static_ao_vertex_uv(vertex_index, instance_index);
+    if (ao_uv.x >= 0.0) {
+        output.static_ao_uv = ao_uv;
+        output.world_ao.w = 3.0;
+    }
     return output;
 }
 
@@ -1869,7 +1926,7 @@ struct MinimalVertexOut {
     }
     if (ENABLE_STATIC_BSP_AO && (camera.render_flags.y & 1u) != 0u
         && (material_tc_gen() == 1u || (material_flags() & MATERIAL_FLAG_IMPLICIT_LIGHTMAP) != 0u || (material_flags() & MATERIAL_FLAG_VERTEX_LIT) != 0u)) {
-        base = vec4<f32>(base.rgb * clamp(input.world_ao.w, 0.0, 1.0), base.a);
+        base = vec4<f32>(base.rgb * static_ao_visibility(input.world_ao.w, input.static_ao_uv), base.a);
     }
     var result = apply_jump_shade(base, input.world_ao.xyz);
     if (ENABLE_LEGACY_FOG) {

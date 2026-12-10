@@ -1159,6 +1159,7 @@ fn build_cut_model(
         source_jiggles: base.source_jiggles.clone(),
         source_jiggles_enabled: false,
         emote_contacts: std::sync::OnceLock::new(),
+        blob_bind_radius: Default::default(),
         humanoid: base.humanoid,
         animations: base.animations.clone(),
         anim_events: base.anim_events.clone(),

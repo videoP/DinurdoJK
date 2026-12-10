@@ -133,7 +133,10 @@ impl super::PreparedMap {
 
 #[derive(Debug, Clone)]
 pub struct StaticBspAoCacheInfo {
+    /// BSP AO output directory (may be further partitioned by geometry variant).
     pub directory: PathBuf,
+    /// Independent relighting directory; never infer it from the AO path.
+    pub relighting_directory: PathBuf,
     pub map_name: String,
     pub map_hash: u64,
     pub version: u32,
@@ -283,8 +286,10 @@ pub(in crate::scene) fn static_bsp_ao_cache_info(
     name: &str,
     map_hash: u64,
 ) -> StaticBspAoCacheInfo {
+    let cache_root = dinurdojk_cache_directory(root);
     StaticBspAoCacheInfo {
-        directory: dinurdojk_cache_directory(root).join("static-bsp-ao"),
+        directory: cache_root.join("ao").join("bsp"),
+        relighting_directory: cache_root.join("relighting"),
         map_name: name.to_string(),
         map_hash,
         version: STATIC_BSP_AO_CACHE_VERSION,

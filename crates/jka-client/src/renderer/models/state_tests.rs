@@ -300,12 +300,13 @@ fn fx_survives_raster_rt_and_back_preparation() {
             indices: Arc::new(Vec::new()),
             lighting_origin: None,
             rt_rigid: None,
+            ao_glm: None,
             rt_skinned_key: None,
             ghoul2_gpu: None,
             cloth_gpu: None, fx_gpu_sprites: Some(FxGpuSprites {
                 resident: None,
                 instances: Arc::new(vec![FxGpuSpriteInstance::zeroed(); 2]),
-                blob_shadow: false, lightning: false, rope: false,
+                blob_shadow: false, ground_marker: false, lightning: false, rope: false,
             }),
             texture: None,
             alpha_mode: DynamicModelAlphaMode::AdditiveOne,
@@ -588,6 +589,7 @@ fn rt_surface_ranges_keep_raster_and_caster_visibility_independent() {
         indices: Arc::new(Vec::new()),
         lighting_origin: None,
         rt_rigid: None,
+        ao_glm: None,
         rt_skinned_key: Some(Arc::from("mesh")),
         ghoul2_gpu: None,
         cloth_gpu: None,
@@ -621,6 +623,7 @@ fn rt_surface_ranges_keep_raster_and_caster_visibility_independent() {
     assert_eq!((draws.len(), casters.len()), (2, 2));
     assert!(!casters[1].key.non_opaque);
 
+    surface.ao_glm = None;
     surface.rt_skinned_key = None;
     record_rt_surface_ranges(&mut draws, &mut casters, &surface, None, 60, 70, 4, 6);
     assert_eq!((draws.len(), casters.len()), (3, 2));

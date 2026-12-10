@@ -993,16 +993,6 @@ mod calibration_tests {
     }
 
     #[test]
-    fn baked_sun_alpha_survives_old_opaque_ao_cache() {
-        let base = crate::renderer::StaticAoBaseLightmap { label: "sun mask".into(), width: 2, height: 1,
-            rgba: vec![10,20,30,0, 40,50,60,255].into(), clamp: true, srgb: true };
-        let mut cached = [1,2,3,255].repeat(4);
-        crate::renderer::static_ao::bake::restore_baked_sun_alpha(&base, &mut cached, 4, 1);
-        assert_eq!(cached.chunks_exact(4).map(|p| p[3]).collect::<Vec<_>>(), [0,64,191,255]);
-        assert!(cached.chunks_exact(4).all(|p| p[..3] == [1,2,3]), "AO RGB must remain unchanged");
-    }
-
-    #[test]
     fn robust_fit_rejects_a_bright_local_light_outlier() {
         let mut samples = [(0.4, 10.0), (0.42, 10.0), (0.41, 10.0), (3.0, 5.0)];
         assert_eq!(fitted_direct_energy(&mut samples), Some(0.41));
@@ -1074,14 +1064,32 @@ fn map_sun_projection(world: &super::super::world::types::WorldGpu, sun_travel: 
 }
 
 impl Renderer {
+    /// Whether the world shader's baked-sun subtraction wants the cached map.
+    pub(in crate::renderer) fn original_sun_map_for_world(&self) -> bool {
+        self.effective_baked_sun_removal() > 0.0 || self.baked_sun_debug_mode == 2
+    }
+
+    /// The cached authored-sun map (view-projection, unit direction toward
+    /// that sun) when it is current for the loaded BSP.
+    pub(in crate::renderer) fn original_sun_map(&self) -> Option<(Mat4, Vec3)> {
+        let cache = self.shadow_resources.original_sun_cache?;
+        let world = self.world.as_ref()?;
+        (self.baked_sun_shadow_map && !self.shadow_resources.parked() && !world.source_map
+            && world.remap_asset_hash == cache.map_identity
+            && world.sun_bake.baked_direction().is_some_and(|sun| sun.direction == cache.direction))
+            .then(|| (cache.view_proj, -Vec3::from_array(cache.direction).normalize_or_zero()))
+    }
+
     /// Draws only on first enable / BSP change / authored sun change.
     /// Uses existing depth-only caster pipelines and a reserved 5th array slice;
     /// no extra draw or texture allocation on frames with a warm cache.
     pub(in crate::renderer) fn encode_original_sun_shadow(
         &mut self, encoder: &mut wgpu::CommandEncoder, camera_pos_time: [f32; 4],
     ) {
+        // Direct capsule shadows also read this map, to cast the sun shadow
+        // only where the sun reaches the receiver.
         if !self.baked_sun_shadow_map
-            || (self.effective_baked_sun_removal() <= 0.0 && self.baked_sun_debug_mode != 2)
+            || (!self.original_sun_map_for_world() && self.capsule_shadow_mode & 1 == 0)
         {
             return;
         }

@@ -217,7 +217,9 @@ pub(in crate::renderer) fn selection_stats(batch: &WorldBatch, cull: &RunCull) -
     {
         return (FacePlaneSelection::Reject, count);
     }
-    if batch.is_inline_entity {
+    // A draw redirected to streamed HMM relief no longer matches its authored
+    // runs, and relief leaves the authored plane by up to the margin.
+    if batch.is_inline_entity || batch.hmm_redirected {
         return (FacePlaneSelection::Keep, 0);
     }
     if batch.patch_geometry.is_some() || batch.ocean_clipmap.is_some() || batch.face_cull_runs.is_empty() {

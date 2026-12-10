@@ -20,7 +20,7 @@ use crate::{
 };
 use jka_assets::{
     pk3::AssetSearchPath,
-    vehicle::{load_vehicle_definitions, VehicleDefinitions},
+    vehicle::{load_vehicle_definitions, VehicleDefinitions, VehicleWeaponTable},
     saber::{load_saber_definitions, SaberDefinitions},
     siege::SiegeClassVisual,
 };
@@ -366,6 +366,7 @@ enum FxWorkerCommand {
     SetPhysics(u32),
     SetGpuStaging(bool),
     SetGpuOwned(std::collections::HashSet<u64>),
+    SetHiddenCombatOwners(u32),
     /// `fx_lod` mode and `fx_countScale` (see `crate::fx::FX_LOD_*`).
     SetLod { mode: u32, count_scale: f32, lod_scale: f32 },
     /// Render view for LOD: origin and projected pixels per unit at depth 1.
@@ -374,12 +375,21 @@ enum FxWorkerCommand {
     SetCollision(Option<CollisionWorld>),
     /// Immutable promotion metadata prepared by the map worker.
     SetLightPromotionCatalog(std::sync::Arc<crate::fx::light_promotion::FxLightPromotionCatalog>),
-    PlayDir { name: String, origin: [f32; 3], dir: [f32; 3] },
-    PlayDirClass { name: String, origin: [f32; 3], dir: [f32; 3], class: FxClass },
-    PlayAxis { name: String, origin: [f32; 3], axis: [[f32; 3]; 3] },
+    PlayDir { name: String, origin: [f32; 3], dir: [f32; 3], owners: u32 },
+    PlayDirClass { name: String, origin: [f32; 3], dir: [f32; 3], class: FxClass, owners: u32 },
+    PlayAxis { name: String, origin: [f32; 3], axis: [[f32; 3]; 3], owners: u32 },
     Frame { saber_impact_fx: bool, runner_culling: bool, rate_limited: bool, reply: mpsc::SyncSender<(FxFrame, FxStats, f64)> },
+    Preload { effects: Vec<String>, effect_prefixes: Vec<String>, sound_prefixes: Vec<String>, cancel: std::sync::Arc<std::sync::atomic::AtomicBool>, reply: mpsc::SyncSender<CombatMedia> },
     RefreshAssets { reply: mpsc::SyncSender<Result<usize, String>> },
     Shutdown,
+}
+
+#[derive(Default)]
+pub(crate) struct CombatMedia {
+    pub shaders: std::collections::BTreeSet<String>,
+    pub models: std::collections::BTreeSet<String>,
+    pub sounds: std::collections::BTreeSet<String>,
+    pub effects_registered: usize,
 }
 
 struct FxWorker {
@@ -507,6 +517,7 @@ fn fx_worker_loop(rx: mpsc::Receiver<FxWorkerCommand>, assets: AssetSearchPath) 
             FxWorkerCommand::SetPhysics(mode) => worker.fx.set_physics_mode(mode),
             FxWorkerCommand::SetGpuStaging(enabled) => worker.fx.set_gpu_staging(enabled),
             FxWorkerCommand::SetGpuOwned(ids) => worker.fx.set_gpu_owned(ids),
+            FxWorkerCommand::SetHiddenCombatOwners(hidden) => worker.fx.set_hidden_combat_owners(hidden),
             FxWorkerCommand::SetLod { mode, count_scale, lod_scale } => worker.fx.set_lod(mode, count_scale, lod_scale),
             FxWorkerCommand::SetLodView { origin, px_per_unit } => worker.fx.set_lod_view(origin, px_per_unit),
             FxWorkerCommand::SetCollision(world) => {
@@ -515,7 +526,8 @@ fn fx_worker_loop(rx: mpsc::Receiver<FxWorkerCommand>, assets: AssetSearchPath) 
             FxWorkerCommand::SetLightPromotionCatalog(catalog) => {
                 worker.fx.set_light_promotion_catalog(catalog);
             }
-            FxWorkerCommand::PlayDir { name, origin, dir } => {
+            FxWorkerCommand::PlayDir { name, origin, dir, owners } => {
+                worker.fx.set_combat_scope(owners);
                 if !crate::fx::simulation_enabled() { continue; }
                 // Async FX frames are sampled at cg_fxFPS, but AdjustTime is
                 // still sent at render FPS. A repeated integer-millisecond
@@ -535,7 +547,8 @@ fn fx_worker_loop(rx: mpsc::Receiver<FxWorkerCommand>, assets: AssetSearchPath) 
                     diag::add(diag::FX_PLAY_CALLS, 1);
                 }
             }
-            FxWorkerCommand::PlayDirClass { name, origin, dir, class } => {
+            FxWorkerCommand::PlayDirClass { name, origin, dir, class, owners } => {
+                worker.fx.set_combat_scope(owners);
                 if !crate::fx::simulation_enabled() { continue; }
                 if let Some(previous_tick) = worker.last_sample_time {
                     worker.fx.set_tick_span(Some(previous_tick));
@@ -543,7 +556,8 @@ fn fx_worker_loop(rx: mpsc::Receiver<FxWorkerCommand>, assets: AssetSearchPath) 
                 let id = worker.effect(&name);
                 if id != 0 { worker.fx.play_effect_dir_class(id, origin, dir, class); }
             }
-            FxWorkerCommand::PlayAxis { name, origin, axis } => {
+            FxWorkerCommand::PlayAxis { name, origin, axis, owners } => {
+                worker.fx.set_combat_scope(owners);
                 if !crate::fx::simulation_enabled() { continue; }
                 if let Some(previous_tick) = worker.last_sample_time {
                     worker.fx.set_tick_span(Some(previous_tick));
@@ -574,6 +588,50 @@ fn fx_worker_loop(rx: mpsc::Receiver<FxWorkerCommand>, assets: AssetSearchPath) 
                 }
                 let worker_ms = elapsed.as_secs_f64() * 1000.0;
                 let _ = reply.send((frame, worker.fx.stats(), worker_ms));
+            }
+            FxWorkerCommand::Preload { mut effects, effect_prefixes, sound_prefixes, cancel, reply } => {
+                let mut media = CombatMedia::default();
+                // Use the active VFS, including mod overrides. Prefixes are
+                // selected by weapon/power, never the entire effects tree.
+                let mut optional = Vec::new();
+                for path in worker.assets.names() {
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
+                    if let Some(effect) = path.strip_prefix("effects/").and_then(|p| p.strip_suffix(".efx")) {
+                        if effect_prefixes.iter().any(|prefix| effect.starts_with(prefix)) {
+                            optional.push(effect.to_owned());
+                        }
+                    }
+                    if (path.ends_with(".wav") || path.ends_with(".mp3") || path.ends_with(".ogg"))
+                        && sound_prefixes.iter().any(|prefix| path.starts_with(prefix)) {
+                        media.sounds.insert(path.to_owned());
+                    }
+                }
+                optional.sort_unstable();
+                effects.extend(optional);
+                let mut seen = HashSet::new();
+                let mut roots = Vec::new();
+                for name in effects {
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
+                    let name = name.replace('\\', "/");
+                    let name = name.strip_prefix("effects/").unwrap_or(&name);
+                    let name = name.strip_suffix(".efx").unwrap_or(name);
+                    if !seen.insert(name.to_ascii_lowercase()) { continue; }
+                    if !worker.fx.can_preload_more() { break; }
+                    let id = worker.effect(name);
+                    if id != 0 { roots.push(id); }
+                }
+                media.effects_registered = roots.iter().copied().collect::<HashSet<_>>().len();
+                for (kind, name) in worker.fx.preload_media(&roots) {
+                    if name.is_empty() { continue; }
+                    if kind == PrimType::Sound {
+                        media.sounds.insert(name);
+                    } else if name.to_ascii_lowercase().ends_with(".md3") || name.to_ascii_lowercase().ends_with(".glm") {
+                        media.models.insert(name);
+                    } else if !matches!(kind, PrimType::Light | PrimType::CameraShake | PrimType::FxRunner) {
+                        media.shaders.insert(name);
+                    }
+                }
+                let _ = reply.send(media);
             }
             FxWorkerCommand::RefreshAssets { reply } => {
                 let retried = worker.missing.len();
@@ -919,6 +977,12 @@ fn missile_axis(state: &jka_protocol::gamestate::EntityState, time: i32, forward
         } else {
             state.field_i32("time").unwrap_or(0) as f32
         };
+        // BG_EvaluateTrajectoryDelta for JKA TR_GRAVITY (6).
+        let forward = if !jka_assets::pk3::active_jk2().is_some() && state.field_i32("pos.trType") == Some(6) {
+            let mut velocity = super::entity_vec3(state, "pos.trDelta").unwrap_or(forward);
+            velocity[2] -= 800.0 * (time - state.field_i32("pos.trTime").unwrap_or(time)) as f32 * 0.001;
+            normalize_or_up(velocity)
+        } else { forward };
         jka_movement::rotate_around_direction(forward, yaw)
     } else {
         angles_to_axis(super::entity_vec3(state, "angles").unwrap_or([0.0; 3]))
@@ -1450,12 +1514,15 @@ pub struct WeaponFx {
     /// player is; that player's sabers (blade, trail, light) are not drawn.
     hidden_saber_entity: Option<u16>,
     ninja_blood: crate::ninja_blood::BloodEvents,
+    duel_scope: Option<(i32, i32)>,
+    hidden_combat_owners: u32,
+    combat_scope: u32,
     ninja_blood_velocities: HashMap<u16, [f32; 3]>,
     saber_definitions: SaberDefinitions,
     vehicle_definitions: VehicleDefinitions,
     /// Lazily populated `g_vehWeaponInfo` indices, 1-based; tied to the map's
     /// CS_MODELS vehicle registrations (not indexes in CS_EFFECTS).
-    vehicle_weapon_names: Vec<String>,
+    vehicle_weapon_table: VehicleWeaponTable,
     reported_vehicle_weapon_missing: HashSet<i32>,
     worker_tx: mpsc::Sender<FxWorkerCommand>,
     worker: Option<JoinHandle<()>>,
@@ -1604,11 +1671,14 @@ impl WeaponFx {
         let worker = thread::Builder::new().name("jka-fx".to_owned()).spawn(move || fx_worker_loop(rx, assets)).expect("failed to start JKA FX worker");
         Self {
             ninja_blood: Default::default(),
+            duel_scope: None,
+            hidden_combat_owners: 0,
+            combat_scope: 0,
             ninja_blood_velocities: HashMap::new(),
             hidden_saber_entity: None,
             saber_definitions,
             vehicle_definitions,
-            vehicle_weapon_names: Vec::new(),
+            vehicle_weapon_table: VehicleWeaponTable::default(),
             reported_vehicle_weapon_missing: HashSet::new(),
             worker_tx,
             worker: Some(worker),
@@ -1697,6 +1767,127 @@ impl WeaponFx {
             view_origin: [0.0; 3],
             view_left: [0.0, 1.0, 0.0],
         }
+    }
+
+    /// Register into the same worker/cache that plays effects during combat.
+    /// Server rules only choose preload roots; runtime lookups are unchanged.
+    pub(crate) fn preload_combat(&mut self, game: &ClientGameState, weapons: &[i32], force_mask: u32,
+        flipkick: bool, flesh_marks: bool, drain_style: i32, sabers: &[jka_assets::saber::SaberDefinition],
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> (CombatMedia, mpsc::Receiver<CombatMedia>) {
+        let mut effects = Vec::<String>::new();
+        let mut effect_prefixes = Vec::<String>::new();
+        let mut sound_prefixes = Vec::<String>::new();
+        let mut media = CombatMedia::default();
+        for &weapon in weapons {
+            let (fx, sound) = match weapon {
+                1 => ("stunbaton", "baton"), 2 => ("melee", "melee"),
+                WP_BRYAR_PISTOL | WP_BRYAR_OLD => ("bryar", "bryar"),
+                WP_BLASTER => ("blaster", "blaster"), WP_DISRUPTOR => ("disruptor", "disruptor"),
+                WP_BOWCASTER => ("bowcaster", "bowcaster"), WP_REPEATER => ("repeater", "repeater"),
+                WP_DEMP2 => ("demp2", "demp2"), WP_FLECHETTE => ("flechette", "flechette"),
+                WP_ROCKET_LAUNCHER => ("rocket", "rocket"), WP_THERMAL => ("thermal", "thermal"),
+                WP_TRIP_MINE => ("tripmine", "laser_trap"), WP_DET_PACK => ("detpack", "detpack"),
+                WP_CONCUSSION => ("concussion", "concussion"), WP_EMPLACED_GUN => ("emplaced", "emplaced"),
+                WP_TURRET => ("turret", "turret"), _ => ("", ""),
+            };
+            if !fx.is_empty() { effect_prefixes.push(format!("{fx}/")); }
+            // Effects played outside the missile/impact tables.
+            effects.extend(match weapon {
+                1 => &["stunBaton/flesh_impact"][..],
+                WP_BRYAR_PISTOL | WP_BRYAR_OLD => &["bryar/crackleShot"],
+                WP_TRIP_MINE => &["tripMine/glowbit", "tripMine/laserMP", "tripMine/explosion"],
+                WP_DET_PACK => &["detpack/explosion"],
+                WP_FLECHETTE => &["flechette/alt_blow"],
+                WP_EMPLACED_GUN => &["emplaced/dead_smoke", "emplaced/explode"],
+                WP_TURRET => &["turret/muzzle_flash", "turret/explode"],
+                _ => &[],
+            }.iter().map(|name| (*name).to_owned()));
+            if !sound.is_empty() { sound_prefixes.push(format!("sound/weapons/{sound}/")); }
+            for alt in [false, true] {
+                effects.extend(trail_effect(weapon, alt).map(str::to_owned));
+                media.models.extend(missile_model(weapon, alt).map(str::to_owned));
+                for charge in [0, 2, 4] {
+                    effects.extend(wall_impacts(weapon, alt, charge).iter().map(|(name, _)| (*name).to_owned()));
+                }
+                effects.extend(player_impacts(weapon, alt).iter().map(|(name, _)| (*name).to_owned()));
+            }
+            for state in [WEAPON_CHARGING, WEAPON_CHARGING_ALT] {
+                media.shaders.extend(weapon_charge(weapon, state, 0, 0).map(|charge| charge.shader.to_owned()));
+            }
+            let sounds = if self.jk2_assets { super::sound_tables::jk2_weapon_sounds(weapon) } else { super::sound_tables::weapon_sounds(weapon) };
+            media.sounds.extend([sounds.select, sounds.flash, sounds.alt_flash, sounds.charge, sounds.alt_charge, sounds.missile, sounds.alt_missile].into_iter().flatten().map(str::to_owned));
+            if weapon == WP_DISRUPTOR || weapon == WP_CONCUSSION {
+                media.shaders.extend(["gfx/effects/redLine", "gfx/effects/blueLine", "gfx/misc/whiteline2"].map(str::to_owned));
+            }
+        }
+        if weapons.contains(&WP_SABER) {
+            // Stock blood_sparks is the normal saber-hit effect even with cg_blood off.
+            if self.saber_impact_fx {
+                effects.extend(["saber/blood_sparks_mp", "saber/blood_sparks_25_mp", "saber/blood_sparks_50_mp", "saber/saber_cut", "saber/saber_block"].map(str::to_owned));
+            }
+            sound_prefixes.push("sound/weapons/saber/".into());
+            for color in (0..=5).chain([SABER_BLACK]) {
+                let (glow, core) = saber_shaders(color);
+                media.shaders.extend([glow, core].map(str::to_owned));
+            }
+            media.shaders.extend(["gfx/effects/sabers/RGBglow1", "gfx/effects/sabers/RGBcore1", "gfx/effects/sabers/yellow_glow2", "gfx/effects/sabers/saberBlur", "gfx/effects/sabers/swordTrail", "gfx/effects/sabers/blacktrail", "gfx/effects/saberFlare"].map(str::to_owned));
+            if !matches!(self.saber_marks, SaberMarkMode::Off) {
+                effects.push("sparks/spark_nosnd".into());
+                media.shaders.extend(["gfx/damage/rivetmark", "gfx/effects/saberDamageGlow"].map(str::to_owned));
+            }
+            if flesh_marks { media.shaders.insert("gfx/damage/saberglowmark".into()); }
+            for saber in sabers {
+                media.sounds.extend([&saber.sound_on, &saber.sound_off, &saber.sound_loop].into_iter().filter(|name| !name.is_empty()).cloned());
+                for group in [&saber.swing_sounds, &saber.hit_sounds, &saber.hit2_sounds, &saber.block_sounds, &saber.block2_sounds] {
+                    media.sounds.extend(group.iter().flatten().cloned());
+                }
+                effects.extend([&saber.blade_effect, &saber.blade_effect2].into_iter().filter_map(|name| name.clone()));
+                if self.saber_impact_fx {
+                    effects.extend([&saber.block_effect, &saber.block_effect2, &saber.hit_person_effect, &saber.hit_person_effect2, &saber.hit_other_effect, &saber.hit_other_effect2].into_iter().filter_map(|name| name.clone()));
+                }
+                if flesh_marks { media.shaders.extend([&saber.g2_marks_shader, &saber.g2_marks_shader2].into_iter().filter_map(|name| name.clone())); }
+            }
+        }
+        if flipkick || weapons.contains(&2) {
+            effect_prefixes.push("melee/".into());
+            sound_prefixes.extend(["sound/weapons/melee/", "sound/player/punch", "sound/player/kick"].map(str::to_owned));
+        }
+        // JKA forcePowers_t order; individual bits select authored families.
+        let powers: &[(u32, &[&str], &[&str], &[&str])] = &[
+            (0, &["force/heal"], &["heal"], &["powerups/ysalimarishell"]),
+            (1, &[], &["jump"], &[]), (2, &["force/speed"], &["speed"], &[]),
+            (3, &["force/push"], &["push"], &["gfx/effects/forcePush"]),
+            (4, &["force/pull"], &["pull"], &["gfx/effects/forcePush"]),
+            (5, &["force/mindtrick"], &["mindtrick", "distract"], &[]),
+            (6, &["force/grip"], &["grip"], &["gfx/effects/forcePush", "gfx/effects/sabers/red_glow"]),
+            (7, &["force/lightning"], &["lightning"], &["gfx/misc/fullbodyelectric", "gfx/misc/fullbodyelectric2"]),
+            (8, &["force/rage"], &["rage"], &[]),
+            (9, &["force/protect"], &["protect"], &["gfx/misc/forceprotect"]),
+            (10, &["force/absorb"], &["absorb"], &["gfx/misc/personalshield"]),
+            (11, &[], &["teamheal"], &["powerups/ysalimarishell"]),
+            (12, &[], &["teamforce"], &["powerups/ysalimarishell"]),
+            (13, &["force/drain"], &["drain"], &["powerups/ysalimarishell"]),
+            (14, &["force/see"], &["see", "sight"], &["powerups/sightshell", "gfx/misc/sightbubble"]),
+        ];
+        for &(power, fx, sounds, shaders) in powers {
+            if force_mask & (1 << power) != 0 { continue; }
+            effect_prefixes.extend(fx.iter().map(|name| (*name).to_owned()));
+            sound_prefixes.extend(sounds.iter().map(|name| format!("sound/weapons/force/{name}")));
+            media.shaders.extend(shaders.iter().map(|name| (*name).to_owned()));
+        }
+        if force_mask & (1 << 7) == 0 { effects.extend(["force/lightning", "force/lightningwide"].map(str::to_owned)); }
+        if force_mask & (1 << 13) == 0 && drain_style != 0 {
+            effects.extend(if drain_style == 1 { ["mp/drain", "mp/drainwide"] } else { ["mp/drain_japro", "mp/drainwide_japro"] }.map(str::to_owned));
+        }
+        // Registered server effects may be map-specific or mod-granted weapons.
+        for index in 1..64 {
+            if let Some(name) = game.effect_qpath(index) {
+                if !name.starts_with('*') && !name.is_empty() { effects.push(name); }
+            }
+        }
+        let (reply, rx) = mpsc::sync_channel(1);
+        let _ = self.worker_tx.send(FxWorkerCommand::Preload { effects, effect_prefixes, sound_prefixes, cancel, reply });
+        (media, rx)
     }
 
     pub fn retry_failed_assets(&mut self) -> Result<usize, String> {
@@ -1952,6 +2143,12 @@ impl WeaponFx {
         self.ninja_blood.scene()
     }
 
+    pub(crate) fn install_spurt_clip(&mut self, clip: crate::ninja_blood_air::spurt::Clip) {
+        if !self.jk2_assets && self.blood_mode_enabled() && crate::ninja_blood::enabled() {
+            self.ninja_blood.install_spurt_clip(clip);
+        }
+    }
+
     pub(crate) fn reload_blood_assets(&mut self, base: &std::path::Path, game: Option<&std::path::Path>) -> Result<(), String> {
         if self.jk2_assets || !crate::ninja_blood::enabled() {
             self.ninja_blood.disable();
@@ -2042,6 +2239,45 @@ impl WeaponFx {
         }
     }
 
+    pub(crate) fn set_combat_scope(&mut self, owners: u32) {
+        self.combat_scope = owners;
+    }
+
+    pub(crate) fn set_hidden_combat_owners(&mut self, hidden: u32) -> bool {
+        if hidden == self.hidden_combat_owners { return false; }
+        let newly_hidden = hidden & !self.hidden_combat_owners != 0;
+        self.hidden_combat_owners = hidden;
+        let _ = self.worker_tx.send(FxWorkerCommand::SetHiddenCombatOwners(hidden));
+        // Old async snapshots may contain effects retired by this command.
+        // Discard them and request a fresh tick, not a full scheduler reset.
+        self.pending_fx_tick = None;
+        self.cached_fx_tick = FxFrame::default();
+        self.cached_fx_draws = std::sync::Arc::new(Vec::new());
+        self.previous_fx_particles.clear();
+        self.next_fx_tick_time = None;
+        if newly_hidden { self.clear_mixed_combat_blood(); }
+        newly_hidden
+    }
+
+    /// Mixed blood pools cannot retain their individual actor ownership.
+    /// Discard them at a duel boundary, preserving registered meshes and world FX.
+    pub(crate) fn sync_duel_scope(&mut self, duel: Option<(i32, i32)>) -> bool {
+        let scope = duel.map(|(a, b)| (a.min(b), a.max(b)));
+        if self.duel_scope == scope { return false; }
+        self.duel_scope = scope;
+        self.clear_mixed_combat_blood();
+        true
+    }
+
+    fn clear_mixed_combat_blood(&mut self) {
+        self.ninja_blood.clear();
+        self.ninja_blood_velocities.clear();
+        self.foot_marks.retain(|mark| mark.blood_strength.is_none());
+        self.chunks.retain(|chunk| !chunk.is_gib);
+        self.pending_gibs.clear();
+        self.dynamic_gib_requests.clear();
+    }
+
     /// Clear time-dependent presentation while retaining registered effect assets.
     /// Used by demo seeking so replayed events do not leak across the seek boundary.
     pub fn reset_for_seek(&mut self, time: i32) {
@@ -2064,7 +2300,7 @@ impl WeaponFx {
         self.grapple_ropes.clear();
         self.tripmine_fx.clear();
         self.force_fx_cadence.clear();
-        self.vehicle_weapon_names.clear();
+        self.vehicle_weapon_table = VehicleWeaponTable::default();
         self.reported_vehicle_weapon_missing.clear();
         self.puffs.clear();
         self.beams.clear();
@@ -3186,7 +3422,7 @@ impl WeaponFx {
         let Some(name) = game.effect_qpath(effect_index) else { return; };
         if state.field_i32("pos.trType").unwrap_or(TR_STATIONARY) == TR_STATIONARY {
             let _ = self.worker_tx.send(FxWorkerCommand::PlayDirClass {
-                name, origin: entity.origin, dir, class: FxClass::MapRunner(entity.number),
+                name, origin: entity.origin, dir, class: FxClass::MapRunner(entity.number), owners: 0,
             });
         } else {
             let _ = self.play(&name, entity.origin, dir);
@@ -3383,22 +3619,23 @@ impl WeaponFx {
                 });
             }
             PlayerFxRequest::Effect { name, origin, axis } => {
-                let _ = self.worker_tx.send(FxWorkerCommand::PlayAxis { name: (*name).to_owned(), origin: *origin, axis: *axis });
+                let _ = self.worker_tx.send(FxWorkerCommand::PlayAxis { name: (*name).to_owned(), origin: *origin, axis: *axis, owners: self.combat_scope });
             }
             PlayerFxRequest::ForceEffect { entity_num, name, origin, axis } => {
                 if force_fx_sample_due(&mut self.force_fx_cadence, *entity_num,
                     name, self.time, self.continuous_fx_fps) {
                     let _ = self.worker_tx.send(FxWorkerCommand::PlayAxis {
                         name: (*name).to_owned(), origin: *origin, axis: *axis,
+                        owners: if usize::from(*entity_num) < 32 { 1u32 << *entity_num } else { 0 },
                     });
                 }
             }
             PlayerFxRequest::EffectDir { name, origin, dir } => {
-                let _ = self.worker_tx.send(FxWorkerCommand::PlayDir { name: name.clone(), origin: *origin, dir: *dir });
+                let _ = self.worker_tx.send(FxWorkerCommand::PlayDir { name: name.clone(), origin: *origin, dir: *dir, owners: self.combat_scope });
             }
             PlayerFxRequest::AuthoredBladeEffect { name, origin, axis } => {
                 let _ = self.worker_tx.send(FxWorkerCommand::PlayAxis {
-                    name: name.clone(), origin: *origin, axis: *axis,
+                    name: name.clone(), origin: *origin, axis: *axis, owners: self.combat_scope,
                 });
             }
             PlayerFxRequest::SaberBlade {
@@ -4153,7 +4390,7 @@ impl WeaponFx {
 
     fn play(&mut self, name: &str, origin: [f32; 3], dir: [f32; 3]) -> bool {
         self.worker_tx
-            .send(FxWorkerCommand::PlayDir { name: name.to_owned(), origin, dir })
+            .send(FxWorkerCommand::PlayDir { name: name.to_owned(), origin, dir, owners: self.combat_scope })
             .is_ok()
     }
 
@@ -4211,7 +4448,7 @@ impl WeaponFx {
                 name: name.to_owned(),
                 origin,
                 dir,
-                class: FxClass::SaberImpact,
+                class: FxClass::SaberImpact, owners: self.combat_scope,
             })
             .is_ok()
     }
@@ -4313,22 +4550,11 @@ impl WeaponFx {
     /// CS_MODELS sequence. Its `VEH_LoadVehicle` registers weapon names in
     /// weap1/weap2/muzzle order. The game sends these 1-based integer IDs in
     /// projectile `otherEntityNum2` (with EF_JETPACK_ACTIVE), not CS_EFFECTS.
-    /// Rebuild only on an unrecognized index; never scan 512 configstrings
-    /// in the per-frame hot path after the first vehicle shot.
-    fn vehicle_weapon_slot(&mut self, game: &ClientGameState, index: i32) -> Option<usize> {
-        if index <= 0 || index >= 16 { return None; }
-        let slot = usize::try_from(index - 1).ok()?;
-        if self.vehicle_weapon_names.len() <= slot {
-            let mut names = Vec::new();
-            for model_index in 1..=512 {
-                let Some(path) = game.model_qpath(model_index) else { continue };
-                let Some(vehicle) = path.split('*').next().and_then(|v| v.strip_prefix('$')) else { continue };
-                self.vehicle_definitions.register_weapons_for_vehicle(vehicle, &mut names);
-            }
-            self.vehicle_weapon_names = names;
-        }
-        (slot < self.vehicle_weapon_names.len()).then_some(slot)
+    pub(crate) fn sync_vehicle_weapons(&mut self, game: &ClientGameState) {
+        self.vehicle_weapon_table.sync(&self.vehicle_definitions, game.vehicle_registration_order());
     }
+
+    pub(crate) fn vehicle_definitions(&self) -> &VehicleDefinitions { &self.vehicle_definitions }
 
     /// Live toggle, with no prediction work or allocations when disabled.
     pub fn set_simulated_projectiles(&mut self, enabled: bool) {
@@ -4562,6 +4788,7 @@ impl WeaponFx {
             return;
         }
         for hook in entities.iter().filter(|ent| ent.entity_type == super::ET_MISSILE) {
+            if game.duel_hides_missile(hook) { continue; }
             let Some(owner) = super::grapple::grapple_owner(hook, game) else { continue };
             let start = owner_hand(owner).or_else(|| {
                 entities.iter().find(|ent| ent.number == owner && ent.entity_type == super::ET_PLAYER)
@@ -4586,6 +4813,18 @@ impl WeaponFx {
     /// CG_Missile: play the weapon's trail effect for this frame and return
     /// the missile model refEntity, if the weapon has one.
     pub fn missile(&mut self, entity: &PresentedEntity, game: &ClientGameState, time: i32) -> Option<MissileModel> {
+        if game.duel_hides_missile(entity) {
+            self.missile_fx.remove(&entity.number);
+            return None;
+        }
+        let owners = game.missile_combat_owner(&entity.state).map_or(0, |owner| 1u32 << owner);
+        if owners != 0 { self.set_combat_scope(owners); }
+        let model = self.missile_visible(entity, game, time);
+        if owners != 0 { self.set_combat_scope(0); }
+        model
+    }
+
+    fn missile_visible(&mut self, entity: &PresentedEntity, game: &ClientGameState, time: i32) -> Option<MissileModel> {
         let state = &entity.state;
         // TaystJK CG_GrappleTrail/CG_GrappleEndpoint: grapple missiles
         // display their dedicated MD3 head, not ordinary weapon shot FX.
@@ -4614,9 +4853,8 @@ impl WeaponFx {
                 // TaystJK CG_Missile: g_vehWeaponInfo[otherEntityNum2].
                 // iShotFX/iModel are authored in ext_data/vehicles/weapons/*.vwp.
                 // These are not entries in CS_EFFECTS.
-                let vehicle_weapon = self.vehicle_weapon_slot(game, other2)
-                    .and_then(|slot| self.vehicle_weapon_names.get(slot))
-                    .and_then(|name| self.vehicle_definitions.weapon_definition(name))
+                self.sync_vehicle_weapons(game);
+                let vehicle_weapon = self.vehicle_weapon_table.get(&self.vehicle_definitions, other2)
                     .map(|definition| (definition.shot_fx.clone(), definition.model.clone()));
                 if let Some((shot_fx, model)) = vehicle_weapon {
                     if shot_fx.is_some() || model.is_some() {
@@ -4643,7 +4881,7 @@ impl WeaponFx {
                 if self.reported_vehicle_weapon_missing.insert(other2) {
                     eprintln!(
                         "VEHICLE SHOT FX MISSING: weapon index={other2} registered={:?}; check installed .veh/.vwp assets",
-                        self.vehicle_weapon_names
+                        self.vehicle_weapon_table.names
                     );
                 }
                 if let Some(name) = game.effect_qpath(other2) {
@@ -4709,6 +4947,9 @@ impl WeaponFx {
         game: &ClientGameState,
         siege_classes: &[SiegeClassVisual],
     ) -> Option<EventDispatchResult> {
+        if game.duel_hides_combat_event(event) {
+            return Some(EventDispatchResult::Handled("DUEL_HIDDEN"));
+        }
         let prepared = prepare_entity_event(
             event,
             game,
@@ -4727,12 +4968,18 @@ impl WeaponFx {
             return;
         }
         match event.event {
-            EntityEvent::EV_MISSILE_HIT if !event.event_only_entity => {
+            // Only confirmed projectile flesh impacts. WP_MELEE (2),
+            // WP_STUN_BATON (1), and unknown/overloaded temp-event flags are
+            // not evidence of a bleeding wound.
+            EntityEvent::EV_MISSILE_HIT if !event.event_only_entity
+                && (4..=WP_TURRET).contains(&event.state.field_i32("weapon").unwrap_or(0)) =>
+            {
                 self.ninja_blood.note_hit(victim(), time, event.position, jka_movement::byte_to_dir(event.parm), 1);
             }
-            // Direct hitscan events use weapon as a flesh flag and may omit the victim.
-            EntityEvent::EV_MISSILE_HIT | EntityEvent::EV_DISRUPTOR_HIT
-                if event.state.field_i32("weapon").unwrap_or(0) != 0 =>
+            // Unlike missile events, EV_DISRUPTOR_HIT uses weapon=1 as the
+            // actual flesh flag, not the stun-baton weapon number.
+            EntityEvent::EV_DISRUPTOR_HIT
+                if event.state.field_i32("weapon") == Some(1) =>
             {
                 self.ninja_blood.note_hit(None, time, event.position, jka_movement::byte_to_dir(event.parm), 1);
             }
@@ -4808,9 +5055,7 @@ impl WeaponFx {
                 if *vehicle_pending {
                     // CG_VehicleWeaponImpact takes the authored iImpactFX from
                     // the same 1-based vehicle-weapon registration table.
-                    let effect = usize::try_from(*vehicle_weapon_index - 1).ok()
-                        .and_then(|index| self.vehicle_weapon_names.get(index))
-                        .and_then(|name| self.vehicle_definitions.weapon_definition(name))
+                    let effect = self.vehicle_weapon_table.get(&self.vehicle_definitions, *vehicle_weapon_index)
                         .and_then(|weapon| weapon.impact_fx.clone());
                     let played = effect.as_deref()
                         .is_some_and(|name| self.play(name, event.position, *dir));
@@ -5203,9 +5448,6 @@ pub(crate) fn prepare_entity_event(
             }
         }
         EntityEvent::EV_PLAYER_TELEPORT_IN | EntityEvent::EV_PLAYER_TELEPORT_OUT => {
-            if super::sound_presenter::duel_hides(game, state.field_i32("clientNum").unwrap_or(-1)) {
-                return PreparedFxEvent::None;
-            }
             PreparedFxEvent::GroundEffect {
                 name: "mp/spawn.efx",
                 entity: i32::from(event.entity_num),
@@ -7125,7 +7367,7 @@ mod tripmine_laser_tests {
             fx.begin_frame(time);
             fx.tripmine_laser(&entity, &game);
             let plays: Vec<_> = rx.try_iter().filter_map(|command| match command {
-                FxWorkerCommand::PlayDir { name, origin, dir } => Some((name, origin, dir)),
+                FxWorkerCommand::PlayDir { name, origin, dir, .. } => Some((name, origin, dir)),
                 _ => None,
             }).collect();
             assert_eq!(plays.len(), count);

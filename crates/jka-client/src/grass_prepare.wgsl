@@ -2,16 +2,7 @@
 // Hoists root-level noise/hash/wind work out of the per-vertex shader so each
 // visible blade evaluates those inputs once instead of once per mesh vertex.
 
-struct GrassGlobals {
-    sun_direction_strength: vec4<f32>,
-    sun_color: vec4<f32>,
-    base_color: vec4<f32>,
-    tip_color: vec4<f32>,
-    sss_color: vec4<f32>,
-    params: vec4<f32>,
-    weather_wind: vec4<f32>,
-    relight: vec4<f32>,
-};
+// @djk-include geometry/grass.wgsl#GrassGlobals
 
 @group(0) @binding(0) var clump_noise: texture_2d<f32>;
 @group(0) @binding(1) var wind_noise: texture_2d<f32>;
@@ -65,6 +56,7 @@ const PREPARED_WORDS: u32 = 11u;
 // @djk-include common/hash.wgsl#hash12
 
 // @djk-include geometry/grass.wgsl#ease_in_quartic
+// @djk-include geometry/grass.wgsl#grass_contact
 
 struct LoadedGrassInstance {
     position: vec3<f32>,
@@ -239,16 +231,22 @@ fn cs_main(
     let clump2 = instance.clump_values.z;
 
     let camera_distance_m = length(root_m3 - camera_m);
-    var crushed_factor = 1.0;
-    if (job.player_position_enabled.w > 0.5) {
-        let player_m = job.player_position_enabled.xyz * world_scale;
-        let player_distance = length(player_m - root_m3);
-        // Preserve the source's quadratic proximity falloff, but extend the
-        // fully-recovered radius by 20%. Because the falloff is d^2*k, k must
-        // scale by 1/(1.2^2): 1.2 / 1.44 = 0.833333.
-        crushed_factor = min(player_distance * player_distance * 0.8333333, 1.0);
-    }
+    let contact = grass_contact(root_world, hash1);
+    let crushed_factor = contact.z;
     let wetness = blade_root_wetness(root_world, camera_distance_m, world_scale);
+    if (grass.interaction_info.x > 0.5) {
+        // Same 44-byte ABI; tuft mode stores angular impulse XY, wind XY,
+        // and independent yaw in the existing turn/bend/tip fields.
+        let wind = tuft_wind(root_world, hash1, time, prevailing_world_angle, wind_speed);
+        store_prepared(output_index, root_world,
+            // grass.cpp grassheight is global: unit scale of the JKA reference height.
+            1.0, instance.fog_slot,
+            camera_distance_m, crushed_factor, 1.0, 1.0,
+            contact.x, contact.y, wind.x, wind.y, hash0, hash1,
+            (instance.baked_light & 0x00ffffffu) | (u32(clamp(wetness, 0.0, 1.0) * 255.0 + 0.5) << 24u),
+            (instance.ground_tint & 0x00ffffffu) | select(0u, 0xff000000u, ((instance.ground_tint >> 31u) & 1u) != 0u));
+        return;
+    }
     let height_offset = mix(0.4, 2.0, mix(hash0, clump0, 0.8));
     let authored_height_scale = max(instance.height / reference_sprite_height, 0.05);
     let width_scale = 0.80
@@ -277,7 +275,10 @@ fn cs_main(
     ) * crushed_factor;
     wind_strength *= wind_strength;
     wind_strength = min(wind_strength * mix(0.6, 0.7, hash1) * wind_speed, 1.0);
-    let turn_angle = mix(turn_angle_base, wind_direction, wind_strength);
+    var turn_angle = mix(turn_angle_base, wind_direction, wind_strength);
+    if (crushed_factor < 0.999 && dot(contact.xy, contact.xy) > 0.0001) {
+        turn_angle = atan2(contact.x, contact.y);
+    }
 
     let bend_base_coeff = mix(0.12, 0.25, hash1 + height_offset * 0.1) * PI;
     let turbulence_scale = mix(0.16, 0.25 * hash0, clump1) * PI * min(wind_speed, 1.0);

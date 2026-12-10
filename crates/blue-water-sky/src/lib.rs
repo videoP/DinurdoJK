@@ -86,28 +86,6 @@ mod host_shader_tests {
     }
 
     #[test]
-    fn direct_sky_validates_and_maps_only_sdr() {
-        let mut divisions = Vec::new();
-        for format in [wgpu::TextureFormat::Bgra8UnormSrgb, wgpu::TextureFormat::Rgba16Float] {
-            let module = crate::shaders::compose_with(
-                include_str!("../../jka-client/src/renderer/environment/blue_water_sky_direct.wgsl"),
-                "jka/blue_water_sky_direct.wgsl",
-                &[],
-                &[("SKY_SDR", crate::host_shader_defs::sdr_scene(format))],
-            ).expect("compose direct BSP sky");
-            wgpu::naga::valid::Validator::new(
-                wgpu::naga::valid::ValidationFlags::all(),
-                wgpu::naga::valid::Capabilities::default(),
-            ).validate(&module).expect("validate direct BSP sky");
-            let fragment = module.entry_points.iter().find(|entry| entry.name == "sky_color").unwrap();
-            divisions.push(fragment.function.expressions.iter().filter(|(_, expr)| matches!(expr,
-                wgpu::naga::Expression::Binary { op: wgpu::naga::BinaryOperator::Divide, .. }
-            )).count());
-        }
-        assert_eq!(divisions[0], divisions[1] + 1, "only SDR divides radiance by 1 + radiance");
-    }
-
-    #[test]
     fn isolated_vertex_sky_shader_validates() {
         let source = include_str!("../../jka-client/src/renderer/lighting/vertex_sky.wgsl");
         let module = crate::shaders::compose(source, "jka/vertex_sky.wgsl").expect("compose isolated vertex sky");

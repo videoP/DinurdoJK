@@ -1,8 +1,9 @@
-// Port of renderer/lighting/sun_mask.wgsl.
+// Baked sun flux installation. Loaded by renderer/screen_slang.rs; sun_mask.wgsl
+// is the fallback and must match.
 [[vk::binding(0,0)]] Texture2D<float4> source : register(t0, space0);
 [[vk::binding(1,0)]] Texture2D<float4> mask : register(t1, space0);
 [[vk::binding(2,0)]] SamplerState mask_sampler : register(s2, space0);
-[shader("vertex")] float4 vs_main(uint index : SV_VertexID) : SV_Position {
+[shader("vertex")] float4 vs_main(uint index : SV_VulkanVertexID) : SV_Position {
     const float2 positions[3] = {float2(-1,-1),float2(3,-1),float2(-1,3)};
     return float4(positions[index],0,1);
 }

@@ -1,4 +1,5 @@
 //! Overlay.
+use super::ui_slang::UiShader;
 use std::collections::BTreeSet;
 use crate::renderer::{
     append_vignette_vertices, create_menu_backdrop_resources, create_screen_fx_pipeline,
@@ -306,6 +307,14 @@ impl UiExtImageLoader {
     }
 }
 
+type NativeIconAtlas = (TextureData, Vec<([f32; 2], [f32; 2])>, Vec<bool>);
+
+pub(in crate::renderer) struct NativeIconJob {
+    scope: (Option<PathBuf>, Option<u8>),
+    receiver: std::sync::mpsc::Receiver<NativeIconAtlas>,
+    started: Instant,
+}
+
 impl Renderer {
     pub(in crate::renderer) fn set_ui(&mut self, mut ui_state: UiSnapshot) {
         let needs_key_atlas = !self.ui_keys_loaded && ui_state.movement_keys.mode != 0;
@@ -452,7 +461,7 @@ impl Renderer {
                 label: Some("Rhai extension HUD WGSL"),
                 source: wgpu::ShaderSource::Wgsl(combined.into()),
             });
-            crate::renderer::create_ui_pipeline(&device, &layout, &shader, format)
+            crate::renderer::create_ui_pipeline(&device, &layout, &shader, format, None)
         }) {
             if let Some(gpu) = self.hud_shader_gpu.as_mut() {
                 gpu.requested.entry(name.to_string()).or_default().insert(format, id);
@@ -504,6 +513,11 @@ impl Renderer {
     /// own frame / phone jack, the old speed graph's frame, an image crosshair,
     /// or a weapon / Force selection strip.
     pub(in crate::renderer) fn load_ui_icons_if_needed(&mut self) {
+        if let Err(error) = self.load_ui_icons(false) { log::warn!("UI icon atlas: {error}"); }
+    }
+
+    /// True only after the native atlas is installed for the current scope.
+    pub(in crate::renderer) fn load_ui_icons(&mut self, force: bool) -> Result<bool, String> {
         // The native icon atlas used to live for the whole renderer lifetime.
         // JK2 and JKA share weapon-icon qpaths, but they resolve to different
         // source bytes. An extension-atlas reload alone cannot replace the
@@ -525,8 +539,33 @@ impl Renderer {
             self.rebuild_ui_bind_group();
             rverbose!(1, "UI native icons: reset on game/JK2 asset namespace switch");
         }
-        if self.ui_icons_loaded {
-            return;
+        if self.ui_icon_job.as_ref().is_some_and(|job| job.scope != scope) {
+            self.ui_icon_job = None;
+        }
+        if self.ui_icons_loaded { return Ok(true); }
+        if let Some(job) = self.ui_icon_job.as_ref() {
+            match job.receiver.try_recv() {
+                Ok((data, uvs, flags)) => {
+                    let started = job.started;
+                    self.ui_icon_job = None;
+                    self._ui_icons = upload_texture(&self.device, &self.queue, &data);
+                    self.ui_state.icon_atlas_uvs = uvs;
+                    self.ui_state.icon_shader_flags = flags;
+                    self.ui_icon_shader_resolver = None;
+                    self.ui_icon_shader_materials.retain(|&index, _| index >= ui::ICON_NAMES.len());
+                    self.ui_icons_loaded = true;
+                    self.ui_icon_scope = Some(scope);
+                    self.rebuild_ui_bind_group();
+                    self.rebuild_ui();
+                    rverbose!(1, "UI icon atlas: prepared in {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
+                    return Ok(true);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(false),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.ui_icon_job = None;
+                    return Err("native icon worker exited".into());
+                }
+            }
         }
         let wanted = self
             .ui_state
@@ -554,30 +593,21 @@ impl Renderer {
             || self.ui_state.hud.is_some_and(|hud| {
                 hud.force_powers_active != 0 || hud.rage_recovery_until_ms > hud.time_ms
             });
-        if !wanted {
-            return;
-        }
+        if !force && !wanted { return Ok(false); }
         let started = Instant::now();
-        let (data, uvs, flags) = load_ui_icon_atlas(
-            &self.base,
-            self.detail_texture_game.as_deref(),
-            self.device.limits().max_texture_dimension_2d,
-        );
-        self._ui_icons = upload_texture(&self.device, &self.queue, &data);
-        // Keep UV metadata and the uploaded pixels in sync. Incoming app
-        // snapshots preserve this render-thread-owned lookup in set_ui().
-        self.ui_state.icon_atlas_uvs = uvs;
-        self.ui_state.icon_shader_flags = flags;
-        self.ui_icon_shader_resolver = None;
-        self.ui_icon_shader_materials.retain(|&index, _| index >= ui::ICON_NAMES.len());
-        self.ui_icons_loaded = true;
-        self.ui_icon_scope = Some(scope);
-        self.rebuild_ui_bind_group();
-        rverbose!(
-            1,
-            "UI icon atlas: loaded on first use in {:.1} ms",
-            started.elapsed().as_secs_f64() * 1000.0
-        );
+        // Capture icon names and game identity before crossing threads (JK2
+        // item IDs differ). Open the independent VFS and decode on the worker.
+        let names: Vec<String> = (0..ui::ICON_NAMES.len()).map(|index| ui::icon_name(index).into_owned()).collect();
+        let base = self.base.clone();
+        let game = scope.0.clone();
+        let jk2 = scope.1;
+        let max_size = self.device.limits().max_texture_dimension_2d;
+        let (reply, receiver) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new().name("native-icon-atlas".into()).spawn(move || {
+            let _ = reply.send(load_ui_icon_atlas(&base, game.as_deref(), jk2, &names, max_size));
+        }).map_err(|error| error.to_string())?;
+        self.ui_icon_job = Some(NativeIconJob { scope, receiver, started });
+        Ok(false)
     }
 
     /// Repack only when the tinfo/model/item icon set changes. The UI snapshot
@@ -1080,7 +1110,8 @@ impl Renderer {
                     let layout = gamma.pipeline_layout.clone();
                     let shader = gamma.shader.clone();
                     self.pipeline_jobs.request(key, "native encoded UI + hardware gamma", move || {
-                        crate::renderer::create_ui_pipeline(&device, &layout, &shader, format)
+                        crate::renderer::create_ui_pipeline(&device, &layout, &shader, format,
+                            Some(UiShader::UiSceneGamma))
                     });
                 }
             }
@@ -1103,7 +1134,8 @@ impl Renderer {
                     let layout = gamma.fx_pipeline_layout.clone();
                     let shader = gamma.fx_shader.clone();
                     self.pipeline_jobs.request(key, "authored 2D stages + hardware gamma", move || {
-                        create_screen_fx_pipeline(&device, &layout, &shader, format, blend)
+                        create_screen_fx_pipeline(&device, &layout, &shader, format, blend,
+                            UiShader::ScreenFxSceneGamma)
                     });
                     all_ready = false;
                 }
@@ -1119,7 +1151,8 @@ impl Renderer {
                 let layout = self.ui_pipeline_layout.clone();
                 let shader = self.ui_shader.clone();
                 self.pipeline_jobs.request(key, "native UI legacy 2D blend", move || {
-                    crate::renderer::create_ui_pipeline(&device, &layout, &shader, format)
+                    crate::renderer::create_ui_pipeline(&device, &layout, &shader, format,
+                        Some(UiShader::Ui))
                 });
             }
         }
@@ -1145,7 +1178,8 @@ impl Renderer {
                 let layout = self.screen_fx_pipeline_layout.clone();
                 let shader = self.screen_fx_shader.clone();
                 self.pipeline_jobs.request(key, "authored HUD legacy 2D blend", move || {
-                    create_screen_fx_pipeline(&device, &layout, &shader, format, blend)
+                    create_screen_fx_pipeline(&device, &layout, &shader, format, blend,
+                        UiShader::ScreenFx)
                 });
                 all_ready = false;
             }
@@ -1172,7 +1206,8 @@ impl Renderer {
         let format = self.config.format;
         self.pipeline_jobs
             .request(key, "screen FX blend variant", move || {
-                create_screen_fx_pipeline(&device, &layout, &shader, format, blend)
+                create_screen_fx_pipeline(&device, &layout, &shader, format, blend,
+                    UiShader::ScreenFx)
             });
     }
 
@@ -2561,6 +2596,25 @@ impl Renderer {
                 }
             }
 
+            if ui::gameplay_hud_visible(&self.ui_state, self.config.width, self.config.height) {
+                if let Some(hud) = self.ui_state.vehicle_hud.as_ref() {
+                    let project = |position: [f32; 3]| {
+                        let clip = view_proj * Vec3::from_array(position).extend(1.0);
+                        if clip.w <= 0.001 { return None; }
+                        let ndc = clip.truncate() / clip.w;
+                        if !ndc.is_finite() { return None; }
+                        Some([(ndc.x * 0.5 + 0.5) * self.config.width.max(1) as f32,
+                              (0.5 - ndc.y * 0.5) * self.config.height.max(1) as f32])
+                    };
+                    for bracket in &hud.brackets {
+                        let Some(current) = project(bracket.origin) else { continue; };
+                        let lead = bracket.lead.and_then(project);
+                        ui::build_bracket(&mut self.ui_transient_vertices, &self.ui_state, bracket,
+                            current, lead, self.config.width, self.config.height);
+                    }
+                }
+            }
+
             if let Some(player_names) = self.player_names.as_ref() {
                 // Unlike the legacy 640x480 projection, these markers follow
                 // the same late-latched, aspect-correct view used by the models.
@@ -2778,11 +2832,13 @@ fn ui_icon_has_authored_shader(
 pub(in crate::renderer) fn load_ui_icon_atlas(
     base: &Path,
     game: Option<&Path>,
+    jk2: Option<u8>,
+    names: &[String],
     max_texture_size: u32,
-) -> (TextureData, Vec<([f32; 2], [f32; 2])>, Vec<bool>) {
+) -> NativeIconAtlas {
     let mut images = vec![None; ui::ICON_NAMES.len()];
     let mut shaders = vec![false; ui::ICON_NAMES.len()];
-    match AssetSearchPath::open_game(base, game) {
+    match AssetSearchPath::open_game_as(base, game, jk2) {
         Ok(mut assets) => {
             // Use the same shader-library parsing/override precedence as the
             // world and model loader (including .oshader), not a filename-only
@@ -2802,8 +2858,7 @@ pub(in crate::renderer) fn load_ui_icon_atlas(
                 rverbose!(2, "UI icon shader library: {warning}");
             }
             for index in 0..ui::ICON_NAMES.len() {
-                let name = ui::icon_name(index);
-                let name = name.as_ref();
+                let name = names[index].as_str();
                 if name.is_empty() { continue; }
                 let requested = if (ui::ICON_WEAPON_NO_AMMO_BASE..ui::ICON_WEAPON_STAFF).contains(&index) {
                     format!("{name}_na")

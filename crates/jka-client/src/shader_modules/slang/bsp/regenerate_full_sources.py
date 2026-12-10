@@ -61,7 +61,10 @@ def regenerate(R,N,out,port,compositions):
         if family=='encoded':entries=[e for e in entries if e.startswith('fs_')]
         for composition in compositions:
             src=compose(R,N,family,composition);s,meta=translate(src,entries,f'{family}_{composition}.wgsl')
-            name=f'full_{family}_{composition}.slang';(out/name).write_text(s)
+            name=f'full_{family}_{composition}.slang'
+            # Private compositions are written back into the private checkout.
+            target=N/'slang'/'bsp' if composition=='private' else out
+            target.mkdir(exist_ok=True,parents=True);(target/name).write_text(s)
             items=parse(src);by={x['name']:x for x in items};meta['uniform_and_storage_layouts']=layout_inventory(items,meta['bindings']);meta['composed_source_sha256']=hashlib.sha256(src.encode()).hexdigest();meta['slang_sha256']=hashlib.sha256(s.encode()).hexdigest();meta['all_original_overrides']={x['name']:x['head'] for x in items if x['kind']=='override'}
             # Conservative transitive source reachability before specialization; not reflected active bindings.
             meta['per_entry']={}

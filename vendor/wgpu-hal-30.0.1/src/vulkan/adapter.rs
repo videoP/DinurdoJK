@@ -2927,6 +2927,7 @@ impl super::Adapter {
             timestamp_period: self.phd_capabilities.properties.limits.timestamp_period,
             private_caps: self.private_caps.clone(),
             features,
+            sparse_r8_enabled: Default::default(),
             workarounds: self.workarounds,
             render_passes: Mutex::new(Default::default()),
             graphics_libraries: Default::default(),
@@ -2951,6 +2952,7 @@ impl super::Adapter {
             device: Arc::clone(&shared),
             family_index,
             relay_semaphores: Mutex::new(relay_semaphores),
+            raw_lock: Mutex::new(()),
             signal_semaphores: Mutex::new(SemaphoreList::new(SemaphoreListMode::Signal)),
             wait_semaphores: Mutex::new(SemaphoreList::new(SemaphoreListMode::Wait)),
         };
@@ -3010,6 +3012,19 @@ impl super::Adapter {
         let mut enabled_phd_features = self.physical_device_features(&enabled_extensions, features);
 
         let family_index = 0; //TODO
+        // Sparse AO is optional. Do not enable unless the existing graphics queue
+        // can bind sparse memory and missing R8 pages are guaranteed to read zero.
+        let queue_families = unsafe { self.instance.raw.get_physical_device_queue_family_properties(self.raw) };
+        let sparse_properties = unsafe { self.instance.raw.get_physical_device_properties(self.raw) }.sparse_properties;
+        let core = self.get_physical_device_features().get_core();
+        let sparse_r8_enabled = !std::env::var_os("DINURDO_VK_SPARSE_AO").is_some_and(|v| v == "0")
+            && core.sparse_binding != 0 && core.sparse_residency_image2_d != 0
+            && sparse_properties.residency_non_resident_strict != 0
+            && queue_families.get(family_index as usize).is_some_and(|q| q.queue_flags.contains(vk::QueueFlags::SPARSE_BINDING));
+        if sparse_r8_enabled {
+            enabled_phd_features.core.sparse_binding = vk::TRUE;
+            enabled_phd_features.core.sparse_residency_image2_d = vk::TRUE;
+        }
         let family_info = vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family_index)
             .queue_priorities(&[1.0]);
@@ -3155,6 +3170,7 @@ impl super::Adapter {
                 0,
             )
         }?;
+        let _ = opened.device.shared.sparse_r8_enabled.set(sparse_r8_enabled);
         // log::warn so the game's latest.log captures it (raw stderr is not).
         log::warn!(
             "[VK DEVICE] ext callback (NGX queries) {callback_ms:.1} ms | vkCreateDevice {create_ms:.1} ms ({} extensions) | hal device_from_raw {:.1} ms",

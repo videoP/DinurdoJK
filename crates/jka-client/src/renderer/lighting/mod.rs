@@ -1,5 +1,6 @@
 //! lighting implementation modules.
 pub(in crate::renderer) mod cascades;
+pub(in crate::renderer) mod capsule_shadows;
 pub(in crate::renderer) mod entity_shadows;
 pub(in crate::renderer) mod glass_transmission;
 pub(in crate::renderer) mod legacy_dlight_lists;
@@ -13,6 +14,7 @@ mod sky_openness_cache;
 mod sun_bake_upload;
 pub(in crate::renderer) mod baked_sun_cache;
 pub(in crate::renderer) mod lightmap_sun;
+pub(in crate::renderer) mod cached_world_layout;
 pub(crate) mod lightmap_local;
 pub(in crate::renderer) mod ray_tracing;
 pub(in crate::renderer) mod rt_diagnostics;
@@ -22,3 +24,11 @@ pub(in crate::renderer) mod shadow_coverage;
 pub(in crate::renderer) mod state;
 pub(in crate::renderer) mod sun;
 pub(in crate::renderer) mod upload;
+
+// Staged RC compute core; renderer integration follows separately.
+#[allow(dead_code)]
+pub(in crate::renderer) mod radiance_cascades;
+
+// Wicked surfel GI; static-world experimental frame-loop integration.
+#[allow(dead_code)]
+pub(in crate::renderer) mod surfel_gi;

@@ -429,7 +429,7 @@ fn local_light_scattering(
     }
     let cluster = cluster_for_froxel(gid, camera_depth);
     var result = vec3<f32>(0.0);
-    let count = min(cluster.count, 32u);
+    let count = min(cluster.count, 64u);
     for (var i = 0u; i < count; i = i + 1u) {
         let light_index = cluster.indices[i];
         if (light_index >= lighting_settings.values.y || light_index >= arrayLength(&dynamic_lights)) {

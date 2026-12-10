@@ -116,7 +116,9 @@ impl SpectatorHighlightResources {
                     include_str!("../spectator_highlight.wgsl").into(),
                 ),
             });
-            self.composite_pipeline = Some(device.create_render_pipeline(
+            self.composite_pipeline = Some(crate::renderer::screen_slang::render(
+                device,
+                crate::renderer::screen_slang::ScreenShader::SpectatorOutline,
                 &wgpu::RenderPipelineDescriptor {
                     label: Some("JKA spectator outline composite pipeline"),
                     layout: Some(&composite_layout),
@@ -537,7 +539,7 @@ fn create_mask_pipeline(
             attributes: &DYNAMIC_MODEL_VERTEX_ATTRIBUTES,
         }
     };
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    crate::renderer::models::native::render(device,crate::renderer::models::native::model(skin,crate::renderer::models::native::Variant::Ordinary),&wgpu::RenderPipelineDescriptor {
         label: Some(if skin {
             "JKA spectator outline Ghoul2 mask pipeline"
         } else {

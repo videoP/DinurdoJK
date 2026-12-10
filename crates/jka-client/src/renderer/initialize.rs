@@ -2,10 +2,10 @@
 use crate::renderer::{
     comparison_sampler_entry, compose_world_shader, create_auto_exposure_bind_group,
     create_bloom_bind_groups, create_cloud_fallback_resources,
-    create_cloud_pass_pipeline, create_cloud_resolve_bind_group, create_color_lut_texture,
+    create_color_lut_texture,
     create_depth_prepass_mask_pipeline, create_depth_prepass_pipeline, create_dof_bind_group,
     create_rain_depth_prepass_pipeline,
-    create_dof_pipeline, create_gamma_post_bind_group,
+    create_gamma_post_bind_group,
     create_gamma_post_pipeline, create_hiz_build_bind_group, create_hiz_prepass_pipeline,
     create_hiz_reduce_bind_groups, create_planar_debug_pipeline,
     create_planar_reflection_resources, create_post_bind_group,
@@ -46,6 +46,7 @@ use crate::ui::GlowMode;
 use bytemuck::Zeroable;
 use wgpu::util::DeviceExt;
 use super::textures::upload_cached_texture;
+use super::screen_slang::{self, ComputeShader};
 
 /// CPU-only assets for the first UI. Decode while the same renderer requests
 /// its adapter/device; GPU ownership and upload stay on the render thread.
@@ -252,6 +253,10 @@ impl Renderer {
         }
         if ray_tracing_supported {
             required_features |= ray_query_feature;
+            // Split radiance cascades (Chandra hash cache): 64-bit probe keys
+            // with CAS insertion and float atomic deposits. Adapter-reported only.
+            required_features |= adapter_features & (wgpu::Features::SHADER_INT64
+                | wgpu::Features::SHADER_INT64_ATOMIC_ALL_OPS | wgpu::Features::SHADER_FLOAT32_ATOMIC);
         }
         // Vulkan only (DX12/GL adapters never report it): persisted pipeline cache.
         required_features |= adapter_features & wgpu::Features::PIPELINE_CACHE;
@@ -558,6 +563,7 @@ impl Renderer {
                 unfilterable_texture_entry(25),
                 depth_texture_entry(26),
                 texture_entry(27), // JK2MV gamma/overbright LUT (same pass)
+                texture_entry(28), // Tesseract 1x1 in-cloud fog probe, dummy otherwise
             ],
         });
         let post_shader = create_shader_module_timed(
@@ -590,7 +596,6 @@ impl Renderer {
             false,
             false,
             false,
-            0, // SSAO resolution (half by default)
             false,
             false,
             false,
@@ -671,6 +676,9 @@ impl Renderer {
                 wgpu::BindGroupLayoutEntry { binding: 34, visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }, count: None },
                 texture_entry(35),
+                texture_entry(38), // Independent adaptive celestial detail atlas.
+                wgpu::BindGroupLayoutEntry { binding: 37, visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }, count: None },
             ];
         let surface_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("BSP surface layout"),
@@ -705,6 +713,7 @@ impl Renderer {
                 wgpu::BindGroupLayoutEntry { binding: 34, visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }, count: None },
                 texture_entry(35),
+                texture_entry(38), // Independent adaptive celestial detail atlas.
                             uniform_entry(
                         21,
                         wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
@@ -810,6 +819,9 @@ impl Renderer {
                         wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                     ),
                     storage_buffer_entry(17, true, wgpu::ShaderStages::FRAGMENT),
+                    // Static BSP AO atlas: per-vertex coordinates, R8 occlusion.
+                    storage_buffer_entry(18, true, wgpu::ShaderStages::VERTEX),
+                    texture_entry(19),
                 ];
         let lighting_layout_lean = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("JKA clustered-light render layout (lean baseline)"),
@@ -837,8 +849,8 @@ impl Renderer {
                 sampler_entry_stages(8, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT),
                 uniform_entry(9, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT),
                 texture_3d_entry(10),
-                texture_3d_entry(11),
-                uniform_entry(12, wgpu::ShaderStages::FRAGMENT),
+                texture_3d_entry_stages(11, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                uniform_entry(12, wgpu::ShaderStages::VERTEX_FRAGMENT),
                 texture_3d_entry(13),
                 uniform_entry(14, wgpu::ShaderStages::FRAGMENT),
                 storage_buffer_entry(
@@ -847,6 +859,12 @@ impl Renderer {
                     wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                 ),
                 storage_buffer_entry(17, true, wgpu::ShaderStages::FRAGMENT),
+                storage_buffer_entry(18, true, wgpu::ShaderStages::VERTEX),
+                texture_entry(19),
+                // Independent packed RNM world atlas; never aliases the realtime receiver.
+                wgpu::BindGroupLayoutEntry { binding: 20, visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }, count: None },
+                storage_buffer_entry(21, true, wgpu::ShaderStages::FRAGMENT),
         ];
         let lighting_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("JKA clustered-light render layout"),
@@ -1014,7 +1032,7 @@ impl Renderer {
                 immediate_size: 0,
             });
         let cluster_compute_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            screen_slang::compute(&device, ComputeShader::ClusterLights, &wgpu::ComputePipelineDescriptor {
                 label: Some("JKA clustered-light compute pipeline"),
                 layout: Some(&cluster_pipeline_layout),
                 module: &cluster_shader,
@@ -1267,7 +1285,8 @@ impl Renderer {
             immediate_size: 0,
         });
         let ui_pipeline =
-            create_ui_pipeline(&device, &ui_pipeline_layout, &ui_shader, config.format);
+            create_ui_pipeline(&device, &ui_pipeline_layout, &ui_shader, config.format,
+                Some(super::ui_slang::UiShader::Ui));
         // CGame screen-space effects (for example CG_SaberClashFlare) must use
         // their authored JKA shader stage/blend, not the normal alpha-only HUD
         // pipeline. Pipelines are compiled lazily on the first requested blend.
@@ -1536,29 +1555,7 @@ impl Renderer {
         init_mark!("cluster+lighting buffers (pre-post)");
         // Only used while TAA is enabled; compiled by ensure_lazy_scene_pipelines.
         let taa_post_pipeline = None;
-        // The resolve pass reads the march output. It gets its own bind group
-        // so the march pipeline layout never mentions the texture it renders
-        // into, which wgpu rejects outright.
-        let cloud_resolve_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("JKA cloud resolve layout"),
-                entries: &[texture_entry(0)],
-            });
-        let cloud_resolve_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("JKA cloud resolve pipeline layout"),
-                bind_group_layouts: &[Some(&post_layout), Some(&cloud_resolve_layout)],
-                immediate_size: 0,
-            });
-        let cloud_resolve_bind_group = create_cloud_resolve_bind_group(
-            &device,
-            &cloud_resolve_layout,
-            &targets.cloud_march_view,
-        );
-
-        // Port the structure Bevy tracks for its SSAO follow-up work: evaluate AO
-        // at half resolution, temporally accumulate it, then bilateral-upsample
-        // against full-resolution linear depth in the main post pass.
+        // Full-resolution temporal SSAO; no bilateral spatial upsample.
         let ssao_temporal_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("JKA temporal SSAO layout"),
@@ -1660,35 +1657,11 @@ impl Renderer {
         // (wgpu pipeline creation is thread-safe; see compile_pipeline_jobs).
         let post_compile_started = Instant::now();
         let (
-            cloud_march_pipeline,
-            cloud_resolve_pipeline,
             ssao_temporal_pipeline,
             ssr_temporal_pipeline,
             ssr_visibility_resources,
             gamma_post_pipeline,
         ) = thread::scope(|scope| {
-            let cloud_march = std::thread::Builder::new().name("pipeline-init-cloud-march".into()).spawn_scoped(scope, || {
-                timed_init_step("cloud march pipeline", || {
-                    create_cloud_pass_pipeline(
-                        &device,
-                        &post_pipeline_layout,
-                        &post_shader,
-                        "fs_cloud_march",
-                        "JKA volumetric cloud march pipeline",
-                    )
-                })
-            }).expect("spawn named worker");
-            let cloud_resolve = std::thread::Builder::new().name("pipeline-init-cloud-resolve".into()).spawn_scoped(scope, || {
-                timed_init_step("cloud resolve pipeline", || {
-                    create_cloud_pass_pipeline(
-                        &device,
-                        &cloud_resolve_pipeline_layout,
-                        &post_shader,
-                        "fs_cloud_resolve",
-                        "JKA volumetric cloud resolve pipeline",
-                    )
-                })
-            }).expect("spawn named worker");
             let ssao_temporal = std::thread::Builder::new().name("pipeline-init-ssao-temporal".into()).spawn_scoped(scope, || {
                 timed_init_step("SSAO temporal pipeline", || {
                     create_ssao_temporal_pipeline(
@@ -1724,8 +1697,6 @@ impl Renderer {
             }).expect("spawn named worker");
             let joined = |name: &str| format!("{name} pipeline compile thread panicked");
             (
-                cloud_march.join().expect(&joined("cloud march")),
-                cloud_resolve.join().expect(&joined("cloud resolve")),
                 ssao_temporal.join().expect(&joined("SSAO")),
                 ssr_temporal.join().expect(&joined("SSR")),
                 ssr_visibility.join().expect(&joined("SSR visibility")),
@@ -1734,7 +1705,7 @@ impl Renderer {
         });
         rverbose!(
             1,
-            "[RENDER INIT] post/screen-space pipelines (6) compiled in parallel: {:.1} ms wall",
+            "[RENDER INIT] post/screen-space pipelines (4) compiled in parallel: {:.1} ms wall",
             post_compile_started.elapsed().as_secs_f64() * 1000.0
         );
         let (ssr_visibility_layout, ssr_visibility_pipeline, ssr_visibility_bind_group) =
@@ -1778,14 +1749,13 @@ impl Renderer {
         // Finalized cloud path is lazy: the shared post pipeline is compiled once,
         // while the heavy 96^3 noise/cached-FBM texture is only generated and
         // uploaded if volumetric clouds are actually enabled.
-        let cloud_noise_resources = None;
         let cloud_noise_fallback = create_cloud_fallback_resources(&device, &queue);
         // Bloom/halation share a low-resolution highlight pyramid. The pyramid is
         // generated only while either effect is enabled; the maximum-FPS path
         // does not allocate the targets and records no bloom passes.
         let bloom_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("JKA bloom downsample layout"),
-            entries: &[texture_entry(0), texture_entry(1), sampler_entry(2)],
+            entries: &[texture_entry(0), texture_entry(1), sampler_entry(2), uniform_entry(3, wgpu::ShaderStages::FRAGMENT)],
         });
         init_mark!("post shaders/pipelines");
         let bloom_pipeline_layout =
@@ -1794,8 +1764,12 @@ impl Renderer {
                 bind_group_layouts: &[Some(&bloom_layout)],
                 immediate_size: 0,
             });
-        // Glow/bloom shaders and PSOs compile on the shared workers only
-        // when an enabled effect requests its extraction variant.
+        // The two bloom pipelines compile on first use.
+        let bloom_mode_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("JKA bloom extraction mode"),
+            contents: bytemuck::cast_slice(&[0u32; 4]),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
 
         // Fast DOF follows Bevy's Gaussian mode structurally: one horizontal
         // separable pass here, with the vertical pass fused into post.wgsl.
@@ -1809,19 +1783,11 @@ impl Renderer {
                 uniform_entry(3, wgpu::ShaderStages::FRAGMENT),
             ],
         });
-        let dof_shader = create_shader_module_timed(
-            &device,
-            wgpu::ShaderModuleDescriptor {
-                label: Some("JKA Gaussian DOF shader"),
-                source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/dof.wgsl")).into()),
-            },
-        );
         let dof_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("JKA Gaussian DOF pipeline layout"),
             bind_group_layouts: &[Some(&dof_layout)],
             immediate_size: 0,
         });
-        let dof_pipeline = create_dof_pipeline(&device, &dof_pipeline_layout, &dof_shader);
         let dof_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("JKA Gaussian DOF uniform"),
             contents: bytemuck::bytes_of(&DofUniform {
@@ -1960,7 +1926,7 @@ impl Renderer {
                 immediate_size: 0,
             });
         let auto_exposure_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            screen_slang::compute(&device, ComputeShader::AutoExposure, &wgpu::ComputePipelineDescriptor {
                 label: Some("JKA auto-exposure compute pipeline"),
                 layout: Some(&auto_exposure_pipeline_layout),
                 module: &auto_exposure_shader,
@@ -2082,6 +2048,7 @@ impl Renderer {
                             &cloud_noise_fallback.detail_view,
                             &cloud_noise_fallback.sampler,
                             &targets.cloud_transfer_views[cloud_index],
+                            &white.view,
                             &targets.scene_view,
                             &targets.rain_haze_mask_view,
                             &cloud_noise_fallback.weather_view,
@@ -2111,6 +2078,7 @@ impl Renderer {
             &targets.scene_view,
             targets.authored_glow.as_ref().map(|target| &target.view),
             targets.bloom.as_ref(),
+            &bloom_mode_buffer,
         );
         let dof_bind_group = create_dof_bind_group(
             &device,
@@ -2125,7 +2093,7 @@ impl Renderer {
         // The in-scene cloud multiplier cannot sample the active scene attachment.
         // Bind unrelated, already-allocated history as the unused post scene input.
         // Use the same cloud noise, depth, policy and uniform resources as post.
-        let cloud_shadow_opaque_bind_group = create_post_bind_group(
+        let legacy_fog_bind_group = create_post_bind_group(
             &device,
             &post_layout,
             &targets.history_views[0],
@@ -2145,6 +2113,7 @@ impl Renderer {
             &cloud_noise_fallback.detail_view,
             &cloud_noise_fallback.sampler,
             &targets.cloud_transfer_views[0],
+            &white.view,
             &shadow_resources.weather_height_view,
             &targets.rain_haze_mask_view,
             &cloud_noise_fallback.weather_view,
@@ -2269,7 +2238,7 @@ impl Renderer {
                 bind_group_layouts: &[Some(&hiz_build_layout)],
                 immediate_size: 0,
             });
-        let hiz_build_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let hiz_build_pipeline = screen_slang::compute(&device, ComputeShader::HizBuild, &wgpu::ComputePipelineDescriptor {
             label: Some("JKA Hi-Z build pipeline"),
             layout: Some(&hiz_build_pipeline_layout),
             module: &hiz_build_shader,
@@ -2319,7 +2288,7 @@ impl Renderer {
                 immediate_size: 0,
             });
         let hiz_reduce_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            screen_slang::compute(&device, ComputeShader::HizReduce, &wgpu::ComputePipelineDescriptor {
                 label: Some("JKA Hi-Z reduce pipeline"),
                 layout: Some(&hiz_reduce_pipeline_layout),
                 module: &hiz_reduce_shader,
@@ -2368,7 +2337,7 @@ impl Renderer {
                 bind_group_layouts: &[Some(&camera_layout), Some(&gpu_cull_layout)],
                 immediate_size: 0,
             });
-        let gpu_cull_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let gpu_cull_pipeline = screen_slang::compute(&device, ComputeShader::GpuCull, &wgpu::ComputePipelineDescriptor {
             label: Some("JKA GPU cull pipeline"),
             layout: Some(&gpu_cull_pipeline_layout),
             module: &gpu_cull_shader,
@@ -2377,7 +2346,7 @@ impl Renderer {
             cache: crate::pipeline_cache::get().as_ref(),
         });
         let gpu_cull_early_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            screen_slang::compute(&device, ComputeShader::GpuCull, &wgpu::ComputePipelineDescriptor {
                 label: Some("JKA Hi-Z early draw-list pipeline"),
                 layout: Some(&gpu_cull_pipeline_layout),
                 module: &gpu_cull_shader,
@@ -2451,15 +2420,17 @@ impl Renderer {
             "remaining pipelines/targets",
             init_phase.elapsed().as_secs_f64() * 1000.0,
         ));
-        rverbose!(
-            1,
-            "[RENDER INIT] phases: {}",
-            init_marks
-                .iter()
-                .map(|(name, ms)| format!("{name} {ms:.1}"))
-                .collect::<Vec<_>>()
-                .join(" | ")
-        );
+        let phases = || init_marks
+            .iter()
+            .map(|(name, ms)| format!("{name} {ms:.1}"))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        // A slow start explains itself in latest.log without r_verbose.
+        if init_marks.iter().map(|(_, ms)| ms).sum::<f64>() > 3000.0 {
+            eprintln!("[RENDER INIT SLOW] phases (ms): {}", phases());
+        } else {
+            rverbose!(1, "[RENDER INIT] phases: {}", phases());
+        }
         let mut renderer = Self {
             model_frame_log: crate::model_frame_log::ModelFrameLog::new(
                 jka_assets::pk3::game_write_directory(base, game).join("hitch"),
@@ -2677,6 +2648,7 @@ impl Renderer {
             _ui_icons: ui_icons,
             ui_icons_loaded: false,
             ui_icon_scope: None,
+            ui_icon_job: None,
             _ui_team_icons: ui_team_icons,
             ui_team_icon_key: Vec::new(),
             _ui_ext_images: ui_ext_images,
@@ -2783,16 +2755,26 @@ impl Renderer {
             glow_mode: GlowMode::Off,
             halation_enabled: false,
             ssao_enabled: false,
-            ssao_resolution: 0,
+            ao_fields_enabled: false,
+            ao_fields: super::ao_fields::AoFields::new(base),
+            capsule_shadow_mode: 0,
+            capsule_shadow_geometry: 0,
+            capsule_shadow_max_lights: 2,
+            capsule_shadow_inflate: 1.15,
+            capsule_shadow_extend: 0.2,
+            capsule_shadow_min_softness: 0.75,
+            capsule_shadow_direct_strength: 1.25,
+            capsule_shadow_debug: false,
+            capsule_shadows: super::lighting::capsule_shadows::CapsuleShadows::new(base),
             static_bsp_ao_enabled: false,
-            static_bsp_ao_lightmap: true,
+            static_bsp_ao_texel: 4,
             static_bsp_ao_samples: 32,
-            static_bsp_ao_resolution: 3,
-            static_bsp_ao_strength: 75,
+            static_bsp_ao_strength: 100,
             static_bsp_ao_range: 100,
             static_bsp_ao_current_cell: false,
             static_ao_pending: None,
             static_ao_deferred_force_rebuild: false,
+            static_ao_restart: false,
             fxaa_enabled: false,
             smaa_enabled: false,
             taa_enabled: false,
@@ -2820,7 +2802,8 @@ impl Renderer {
             baked_sun_removal_contour: false,
             baked_sun_cache: true,
             lightmap_smoothing: 0,
-            baked_sun_aa: 1,
+            baked_sun_angular_diameter: 0.53,
+            baked_sun_aa: 3,
             lightmap_signal: 0,
             sun_receiver_normals: 1,
             sun_terminator: false,
@@ -2840,10 +2823,8 @@ impl Renderer {
             baked_indirect_highlight_preserve: 1.0,
             sky_fractal_override: false,
             sky_backend: 0,
-            blue_sky_cube_ab: 1,
             blue_sky_diag: 0,
         blue_water_environment: crate::blue_water_environment::Settings::default(),
-            cloud_backend: 0,
             cloud_portal_depth: 0,
             portal_depth,
             blue_water_sky: None,
@@ -2925,7 +2906,6 @@ impl Renderer {
             jk2_gamma_lut_view,
             jk2_gamma_lut_key: (gamma.to_bits(), 0),
             jk2_gamma_baked: false,
-            cloud_noise_resources,
             cloud_noise_fallback,
             frame_plan: FramePlan::default(),
             foliage_wind_enabled: true,
@@ -3014,8 +2994,10 @@ impl Renderer {
             variant_activation_pending: false,
             world_variant_pending: None,
             pbr_enabled: true,
+            material_map_debug: 0,
             pbr_cubemaps: true,
             pom_enabled: true,
+            hmm_fade: [256.0, 192.0],
             deluxe_mapping_enabled: true,
             deluxe_specular: 1.0,
             bc_compression_supported,
@@ -3044,6 +3026,10 @@ impl Renderer {
             depth_prepass_pipeline,
             depth_prepass_mask_pipeline,
             realtime_sky_normals: None,
+            rc_preview: None,
+            rc_cached_preview: None,
+            world_gi_background_in_flight: None,
+            world_gi_bake_budget: 131_072,
             rain_depth_prepass_pipeline,
             rain_depth_prepass_mask_pipeline,
             hiz_prepass_pipeline,
@@ -3090,17 +3076,12 @@ impl Renderer {
             thermal_taa_pipeline: None,
             post_specialize: true,
             post_specialized: HashMap::new(),
-            cloud_shadow_opaque_pipeline: None,
             legacy_global_fog_pipeline: None,
-            cloud_shadow_opaque_bind_group,
+            legacy_fog_bind_group,
             rain_post_pipeline: None,
             taa_post_pipeline,
             thermal_vision: 0,
             rt_taa_resources: None,
-            cloud_march_pipeline,
-            cloud_resolve_pipeline,
-            cloud_resolve_layout,
-            cloud_resolve_bind_group,
             post_sampler,
             post_buffer,
             post_bind_groups,
@@ -3118,14 +3099,13 @@ impl Renderer {
             ssr_visibility_bind_group,
             bloom_layout,
             bloom_pipeline_layout,
-            bloom_extract_modern_pipeline: None,
-            bloom_extract_authored_pipeline: None,
-            bloom_extract_authored_halation_pipeline: None,
-            bloom_extract_combined_pipeline: None,
+            bloom_extract_pipeline: None,
             bloom_downsample_pipeline: None,
+            bloom_mode_buffer,
             bloom_bind_groups,
             dof_layout,
-            dof_pipeline,
+            dof_pipeline_layout,
+            dof_pipeline: None,
             dof_buffer,
             dof_bind_group,
             gamma_post_layout,

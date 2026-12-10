@@ -1634,6 +1634,7 @@ impl Renderer {
             self.shadow_resources.last_csm_mode = None;
         }
         self.cascaded_shadow_mode = mode;
+        self.capsule_shadow_mode = u8::from(mode == DynamicShadowsMode::Realistic && self.thermal_vision == 0);
         // Clear immediately: switching CSM off can enter the fast frame path,
         // which intentionally bypasses full-frame fixture synchronization.
         if !mode.is_csm() {
@@ -1649,10 +1650,7 @@ impl Renderer {
         self.update_lighting_settings();
         // The Entity map is receiver-compatible with the cascade path (same
         // shader variant, one cascade), so it shares the enabled flag.
-        self.cascaded_shadows_enabled = matches!(
-            mode,
-            DynamicShadowsMode::CascadedShadowMaps | DynamicShadowsMode::CascadedShadowMapsEntities | DynamicShadowsMode::EntityMap
-        );
+        self.cascaded_shadows_enabled = mode.is_csm() || mode == DynamicShadowsMode::EntityMap;
         // Re-aim on entry instead of easing from a stale light.
         self.entity_shadow.initialized = false;
         self.rebuild_weather_surface_receiver_bind_group();

@@ -69,7 +69,7 @@
       ],
       "ClusterRecord": [
         "count: u32",
-        "indices: array<u32, 32>"
+        "indices: array<u32, 64>"
       ],
       "LightingSettings": [
         "values: vec4<u32>",
@@ -1281,10 +1281,10 @@
         "source_layout": {
           "alignment": 4,
           "size": null,
-          "stride": 132,
+          "stride": 260,
           "element": {
             "alignment": 4,
-            "size": 132,
+            "size": 260,
             "fields": {
               "count": {
                 "offset": 0,
@@ -1294,9 +1294,9 @@
               },
               "indices": {
                 "offset": 4,
-                "type": "array<u32, 32>",
+                "type": "array<u32, 64>",
                 "alignment": 4,
-                "size": 128,
+                "size": 256,
                 "stride": 4,
                 "element": {
                   "alignment": 4,
@@ -1588,6 +1588,29 @@
             "size": 4
           }
         }
+      },
+      "static_ao_atlas_uv": {
+        "group": 2,
+        "binding": 18,
+        "wgsl_type": "array<vec2<f32>>",
+        "slang_type": "StructuredBuffer<float2>",
+        "alias_of": null,
+        "source_layout": {
+          "alignment": 8,
+          "size": null,
+          "stride": 8,
+          "element": {
+            "alignment": 8,
+            "size": 8
+          }
+        }
+      },
+      "static_ao_atlas": {
+        "group": 2,
+        "binding": 19,
+        "wgsl_type": "texture_2d<f32>",
+        "slang_type": "Texture2D<float4>",
+        "alias_of": null
       },
       "shadow_texture": {
         "group": 3,
@@ -2662,6 +2685,7 @@
       "ENABLE_CLASSIC_RENDER_FLAGS": "true",
       "ENABLE_BAKED_SUN_RELIGHT": "false",
       "ENABLE_STATIC_BSP_AO": "true",
+      "ENABLE_STATIC_BSP_AO_ATLAS": "false",
       "ENABLE_DELUXE": "true",
       "ENABLE_DELUXE_SPECULAR": "true",
       "ENABLE_PLANAR_DEBUG": "true",
@@ -2692,6 +2716,8 @@
       "material_flags_w",
       "material_tc_gen",
       "material_alpha_rejects",
+      "static_ao_vertex_uv",
+      "static_ao_visibility",
       "coastal_hash",
       "coastal_cell",
       "coastal_open_at",
@@ -2699,6 +2725,7 @@
       "ocean_sky_exterior",
       "sample_coastal",
       "sample_ocean_interaction",
+      "world_specular_alpha",
       "wave_noise",
       "wave_value",
       "rgb_wave_glow",
@@ -2736,6 +2763,7 @@
       "moved_shader_input",
       "vs_move",
       "vs_move_legacy",
+      "material_gi_vertex_coord",
       "vs_main",
       "vs_main_legacy",
       "geometric_frame",
@@ -2760,6 +2788,14 @@
       "sun_shadow_transmission",
       "local_light_shadow_rgb",
       "emitter_visibility",
+      "quad_light",
+      "quad_light_basis_x",
+      "quad_light_basis_y",
+      "quad_light_edge",
+      "quad_light_horizon",
+      "quad_light_clipped_edge",
+      "quad_light_form_factor",
+      "quad_light_radiance",
       "direct_light_source_enabled",
       "dynamic_light_debug_enabled",
       "runtime_dynamic_light_debug",
@@ -2787,6 +2823,12 @@
       "evaluate_baked_pbr_value",
       "bevy_irradiance_volume_light",
       "sample_voxel_gi_volume",
+      "rnm_frame",
+      "rnm_layer",
+      "surfel_atlas_layer",
+      "rc_probe_irradiance",
+      "rc_probe_covers",
+      "rc_receiver_covered",
       "voxel_probe_indirect",
       "clustered_dynamic_light_pbr",
       "evaluate_clustered_pbr_value",
@@ -3348,7 +3390,7 @@
       },
       "ClusterRecord": {
         "alignment": 4,
-        "size": 132,
+        "size": 260,
         "fields": {
           "count": {
             "offset": 0,
@@ -3358,9 +3400,9 @@
           },
           "indices": {
             "offset": 4,
-            "type": "array<u32, 32>",
+            "type": "array<u32, 64>",
             "alignment": 4,
-            "size": 128,
+            "size": 256,
             "stride": 4,
             "element": {
               "alignment": 4,
@@ -4467,8 +4509,8 @@
         }
       }
     },
-    "composed_source_sha256": "3eecb6b9ffa2084f985ae343768b51034093e323348945ad9d7339f4e5289b1d",
-    "slang_sha256": "e9b61d65311e2ba56a68bee69ecf5823bf8bfd63b1a89580fcaa89866e74bbbd",
+    "composed_source_sha256": "08c875d9d9bf7117c37061661b0c413cfa195f32aa297d79ee411ddb8199ed77",
+    "slang_sha256": "0b0a1a5789242104a870b6a8949dfdf15e5fee975b887cc22b9543923c65bc7b",
     "all_original_overrides": {
       "ENABLE_PBR": ": bool = false",
       "ENABLE_POM": ": bool = false",
@@ -4490,6 +4532,7 @@
       "ENABLE_CLASSIC_RENDER_FLAGS": ": bool = true",
       "ENABLE_BAKED_SUN_RELIGHT": ": bool = false",
       "ENABLE_STATIC_BSP_AO": ": bool = true",
+      "ENABLE_STATIC_BSP_AO_ATLAS": ": bool = false",
       "ENABLE_DELUXE": ": bool = true",
       "ENABLE_DELUXE_SPECULAR": ": bool = true",
       "ENABLE_PLANAR_DEBUG": ": bool = true",
@@ -4512,6 +4555,7 @@
       "PBR_VERTEX_LIGHTGRID": ": bool = false",
       "LEGACY_WORLD_ENCODED_BLEND": ": bool = false",
       "JK2_LEGACY_COLOR": ": bool = false",
+      "MATERIAL_MAP_DEBUG": ": u32 = 1u",
       "ENABLE_WEATHER_SURFACE": ": bool = true",
       "ENABLE_CSM_COVERAGE": ": bool = false"
     },
@@ -4541,7 +4585,8 @@
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
-          "surface_deformation"
+          "surface_deformation",
+          "voxel_gi"
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
@@ -4553,6 +4598,7 @@
           "ENABLE_PLANAR_REFLECTIONS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
+          "ENABLE_VOXEL_GI",
           "MATERIAL_KEY_FLAGS",
           "MATERIAL_KEY_FLAGS_MASK",
           "MATERIAL_KEY_FLAGS_W",
@@ -4612,6 +4658,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_autosprite",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -4640,7 +4687,8 @@
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
-          "surface_deformation"
+          "surface_deformation",
+          "voxel_gi"
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
@@ -4652,6 +4700,7 @@
           "ENABLE_PLANAR_REFLECTIONS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
+          "ENABLE_VOXEL_GI",
           "MATERIAL_KEY_FLAGS",
           "MATERIAL_KEY_FLAGS_MASK",
           "MATERIAL_KEY_FLAGS_W",
@@ -4711,6 +4760,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_autosprite_legacy",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -4739,7 +4789,8 @@
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
-          "surface_deformation"
+          "surface_deformation",
+          "voxel_gi"
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
@@ -4751,6 +4802,7 @@
           "ENABLE_PLANAR_REFLECTIONS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
+          "ENABLE_VOXEL_GI",
           "MATERIAL_KEY_FLAGS",
           "MATERIAL_KEY_FLAGS_MASK",
           "MATERIAL_KEY_FLAGS_W",
@@ -4811,6 +4863,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_autosprite2",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -4839,7 +4892,8 @@
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
-          "surface_deformation"
+          "surface_deformation",
+          "voxel_gi"
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
@@ -4851,6 +4905,7 @@
           "ENABLE_PLANAR_REFLECTIONS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
+          "ENABLE_VOXEL_GI",
           "MATERIAL_KEY_FLAGS",
           "MATERIAL_KEY_FLAGS_MASK",
           "MATERIAL_KEY_FLAGS_W",
@@ -4911,6 +4966,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_autosprite2_legacy",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -4939,7 +4995,8 @@
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
-          "surface_deformation"
+          "surface_deformation",
+          "voxel_gi"
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
@@ -4951,6 +5008,7 @@
           "ENABLE_PLANAR_REFLECTIONS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
+          "ENABLE_VOXEL_GI",
           "MATERIAL_KEY_FLAGS",
           "MATERIAL_KEY_FLAGS_MASK",
           "MATERIAL_KEY_FLAGS_W",
@@ -5012,6 +5070,7 @@
           "vs_move",
           "wave_noise",
           "wave_value",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -5040,7 +5099,8 @@
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
-          "surface_deformation"
+          "surface_deformation",
+          "voxel_gi"
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
@@ -5052,6 +5112,7 @@
           "ENABLE_PLANAR_REFLECTIONS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
+          "ENABLE_VOXEL_GI",
           "MATERIAL_KEY_FLAGS",
           "MATERIAL_KEY_FLAGS_MASK",
           "MATERIAL_KEY_FLAGS_W",
@@ -5113,6 +5174,7 @@
           "vs_move_legacy",
           "wave_noise",
           "wave_value",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -5138,10 +5200,13 @@
           "snowflow_field_0",
           "snowflow_field_1",
           "snowflow_field_sampler",
+          "static_ao_atlas_uv",
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
-          "surface_deformation"
+          "surface_deformation",
+          "voxel_gi",
+          "voxel_gi_area"
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
@@ -5151,8 +5216,10 @@
           "ENABLE_MAP_LIGHT_SIMULATION",
           "ENABLE_PBR",
           "ENABLE_PLANAR_REFLECTIONS",
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
+          "ENABLE_VOXEL_GI",
           "MATERIAL_KEY_FLAGS",
           "MATERIAL_KEY_FLAGS_MASK",
           "MATERIAL_KEY_FLAGS_W",
@@ -5178,6 +5245,7 @@
           "local_light_surface_scale",
           "material_flags",
           "material_flags_w",
+          "material_gi_vertex_coord",
           "material_tc_gen",
           "ninja_snow_composite_mode",
           "ninja_snow_composite_snow_weight",
@@ -5206,11 +5274,13 @@
           "snowflow_sample",
           "snowflow_sample_uv",
           "snowflow_uv",
+          "static_ao_vertex_uv",
           "surface_deformation_vertex_normal",
           "surface_material_id",
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_main",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -5236,10 +5306,13 @@
           "snowflow_field_0",
           "snowflow_field_1",
           "snowflow_field_sampler",
+          "static_ao_atlas_uv",
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
-          "surface_deformation"
+          "surface_deformation",
+          "voxel_gi",
+          "voxel_gi_area"
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
@@ -5249,8 +5322,10 @@
           "ENABLE_MAP_LIGHT_SIMULATION",
           "ENABLE_PBR",
           "ENABLE_PLANAR_REFLECTIONS",
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
+          "ENABLE_VOXEL_GI",
           "MATERIAL_KEY_FLAGS",
           "MATERIAL_KEY_FLAGS_MASK",
           "MATERIAL_KEY_FLAGS_W",
@@ -5276,6 +5351,7 @@
           "local_light_surface_scale",
           "material_flags",
           "material_flags_w",
+          "material_gi_vertex_coord",
           "material_tc_gen",
           "ninja_snow_composite_mode",
           "ninja_snow_composite_snow_weight",
@@ -5304,11 +5380,13 @@
           "snowflow_sample",
           "snowflow_sample_uv",
           "snowflow_uv",
+          "static_ao_vertex_uv",
           "surface_deformation_vertex_normal",
           "surface_material_id",
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_main_legacy",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -5423,6 +5501,7 @@
           "snowflow_field_1",
           "snowflow_field_sampler",
           "specular_texture",
+          "static_ao_atlas",
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
@@ -5465,6 +5544,7 @@
           "ENABLE_POM",
           "ENABLE_SOURCE_MAP_WORLD",
           "ENABLE_STATIC_BSP_AO",
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
           "ENABLE_VOXEL_GI",
@@ -5611,8 +5691,19 @@
           "q3map_fast_contribution_visible",
           "q3map_light_scalar",
           "q3map_surface_angle",
+          "quad_light",
+          "quad_light_basis_x",
+          "quad_light_basis_y",
+          "quad_light_clipped_edge",
+          "quad_light_edge",
+          "quad_light_form_factor",
+          "quad_light_horizon",
+          "quad_light_radiance",
           "raster_glass_throughput",
           "raster_sun_glass_throughput",
+          "rc_probe_covers",
+          "rc_probe_irradiance",
+          "rc_receiver_covered",
           "reflection_probe_specular",
           "remove_baked_sun",
           "remove_inferred_blocked",
@@ -5621,6 +5712,8 @@
           "rend2_baked_specular_lobe",
           "rgb_wave_color",
           "rgb_wave_glow",
+          "rnm_frame",
+          "rnm_layer",
           "runtime_dynamic_light_debug",
           "sample_authored_baked_sun",
           "sample_baked_local",
@@ -5653,6 +5746,7 @@
           "snowflow_noise2",
           "snowflow_sample_uv",
           "snowflow_uv",
+          "static_ao_visibility",
           "static_baked_pbr",
           "static_csm_composed_sun",
           "static_sun_lightmap_receiver",
@@ -5660,6 +5754,7 @@
           "sun_shadow_transmission",
           "surface_deformation_should_discard",
           "surface_material_id",
+          "surfel_atlas_layer",
           "uses_legacy_constant_tint",
           "vanilla_wake_normal",
           "vanilla_wake_slope",
@@ -5738,7 +5833,8 @@
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
-          "surface_deformation"
+          "surface_deformation",
+          "voxel_gi"
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
@@ -5750,6 +5846,7 @@
           "ENABLE_PLANAR_REFLECTIONS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
+          "ENABLE_VOXEL_GI",
           "MATERIAL_KEY_FLAGS",
           "MATERIAL_KEY_FLAGS_MASK",
           "MATERIAL_KEY_FLAGS_W",
@@ -5812,6 +5909,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_additive_fused2",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -5842,7 +5940,8 @@
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
-          "surface_deformation"
+          "surface_deformation",
+          "voxel_gi"
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
@@ -5854,6 +5953,7 @@
           "ENABLE_PLANAR_REFLECTIONS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
+          "ENABLE_VOXEL_GI",
           "MATERIAL_KEY_FLAGS",
           "MATERIAL_KEY_FLAGS_MASK",
           "MATERIAL_KEY_FLAGS_W",
@@ -5916,6 +6016,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_additive_fused3",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -5946,7 +6047,8 @@
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
-          "surface_deformation"
+          "surface_deformation",
+          "voxel_gi"
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
@@ -5958,6 +6060,7 @@
           "ENABLE_PLANAR_REFLECTIONS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
+          "ENABLE_VOXEL_GI",
           "MATERIAL_KEY_FLAGS",
           "MATERIAL_KEY_FLAGS_MASK",
           "MATERIAL_KEY_FLAGS_W",
@@ -6020,6 +6123,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_additive_fused2_legacy",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -6050,7 +6154,8 @@
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
-          "surface_deformation"
+          "surface_deformation",
+          "voxel_gi"
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
@@ -6062,6 +6167,7 @@
           "ENABLE_PLANAR_REFLECTIONS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
+          "ENABLE_VOXEL_GI",
           "MATERIAL_KEY_FLAGS",
           "MATERIAL_KEY_FLAGS_MASK",
           "MATERIAL_KEY_FLAGS_W",
@@ -6124,6 +6230,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_additive_fused3_legacy",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -6315,6 +6422,7 @@
           "snowflow_field_1",
           "snowflow_field_sampler",
           "specular_texture",
+          "static_ao_atlas",
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
@@ -6357,6 +6465,7 @@
           "ENABLE_POM",
           "ENABLE_SOURCE_MAP_WORLD",
           "ENABLE_STATIC_BSP_AO",
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
           "ENABLE_VOXEL_GI",
@@ -6505,8 +6614,19 @@
           "q3map_fast_contribution_visible",
           "q3map_light_scalar",
           "q3map_surface_angle",
+          "quad_light",
+          "quad_light_basis_x",
+          "quad_light_basis_y",
+          "quad_light_clipped_edge",
+          "quad_light_edge",
+          "quad_light_form_factor",
+          "quad_light_horizon",
+          "quad_light_radiance",
           "raster_glass_throughput",
           "raster_sun_glass_throughput",
+          "rc_probe_covers",
+          "rc_probe_irradiance",
+          "rc_receiver_covered",
           "reflection_probe_specular",
           "remove_baked_sun",
           "remove_inferred_blocked",
@@ -6515,6 +6635,8 @@
           "rend2_baked_specular_lobe",
           "rgb_wave_color",
           "rgb_wave_glow",
+          "rnm_frame",
+          "rnm_layer",
           "runtime_dynamic_light_debug",
           "sample_authored_baked_sun",
           "sample_baked_local",
@@ -6547,6 +6669,7 @@
           "snowflow_noise2",
           "snowflow_sample_uv",
           "snowflow_uv",
+          "static_ao_visibility",
           "static_baked_pbr",
           "static_csm_composed_sun",
           "static_sun_lightmap_receiver",
@@ -6554,6 +6677,7 @@
           "sun_shadow_transmission",
           "surface_deformation_should_discard",
           "surface_material_id",
+          "surfel_atlas_layer",
           "uses_legacy_constant_tint",
           "vanilla_wake_normal",
           "vanilla_wake_slope",
@@ -6669,6 +6793,7 @@
           "snowflow_field_1",
           "snowflow_field_sampler",
           "specular_texture",
+          "static_ao_atlas",
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
@@ -6711,6 +6836,7 @@
           "ENABLE_POM",
           "ENABLE_SOURCE_MAP_WORLD",
           "ENABLE_STATIC_BSP_AO",
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
           "ENABLE_VOXEL_GI",
@@ -6860,8 +6986,19 @@
           "q3map_fast_contribution_visible",
           "q3map_light_scalar",
           "q3map_surface_angle",
+          "quad_light",
+          "quad_light_basis_x",
+          "quad_light_basis_y",
+          "quad_light_clipped_edge",
+          "quad_light_edge",
+          "quad_light_form_factor",
+          "quad_light_horizon",
+          "quad_light_radiance",
           "raster_glass_throughput",
           "raster_sun_glass_throughput",
+          "rc_probe_covers",
+          "rc_probe_irradiance",
+          "rc_receiver_covered",
           "reflection_probe_specular",
           "remove_baked_sun",
           "remove_inferred_blocked",
@@ -6870,6 +7007,8 @@
           "rend2_baked_specular_lobe",
           "rgb_wave_color",
           "rgb_wave_glow",
+          "rnm_frame",
+          "rnm_layer",
           "runtime_dynamic_light_debug",
           "sample_authored_baked_sun",
           "sample_baked_local",
@@ -6902,6 +7041,7 @@
           "snowflow_noise2",
           "snowflow_sample_uv",
           "snowflow_uv",
+          "static_ao_visibility",
           "static_baked_pbr",
           "static_csm_composed_sun",
           "static_sun_lightmap_receiver",
@@ -6909,6 +7049,7 @@
           "sun_shadow_transmission",
           "surface_deformation_should_discard",
           "surface_material_id",
+          "surfel_atlas_layer",
           "uses_legacy_constant_tint",
           "vanilla_wake_normal",
           "vanilla_wake_slope",
@@ -7010,6 +7151,8 @@
       }
     },
     "delegated_stage_entries": [
+      "fs_material_map_debug",
+      "fs_material_map_skip",
       "fs_ocean_far",
       "fs_sky",
       "fs_sky_box_bk",
@@ -7103,7 +7246,7 @@
       ],
       "ClusterRecord": [
         "count: u32",
-        "indices: array<u32, 32>"
+        "indices: array<u32, 64>"
       ],
       "LightingSettings": [
         "values: vec4<u32>",
@@ -8252,10 +8395,10 @@
         "source_layout": {
           "alignment": 4,
           "size": null,
-          "stride": 132,
+          "stride": 260,
           "element": {
             "alignment": 4,
-            "size": 132,
+            "size": 260,
             "fields": {
               "count": {
                 "offset": 0,
@@ -8265,9 +8408,9 @@
               },
               "indices": {
                 "offset": 4,
-                "type": "array<u32, 32>",
+                "type": "array<u32, 64>",
                 "alignment": 4,
-                "size": 128,
+                "size": 256,
                 "stride": 4,
                 "element": {
                   "alignment": 4,
@@ -8559,6 +8702,29 @@
             "size": 4
           }
         }
+      },
+      "static_ao_atlas_uv": {
+        "group": 2,
+        "binding": 18,
+        "wgsl_type": "array<vec2<f32>>",
+        "slang_type": "StructuredBuffer<float2>",
+        "alias_of": null,
+        "source_layout": {
+          "alignment": 8,
+          "size": null,
+          "stride": 8,
+          "element": {
+            "alignment": 8,
+            "size": 8
+          }
+        }
+      },
+      "static_ao_atlas": {
+        "group": 2,
+        "binding": 19,
+        "wgsl_type": "texture_2d<f32>",
+        "slang_type": "Texture2D<float4>",
+        "alias_of": null
       },
       "shadow_texture": {
         "group": 3,
@@ -9633,6 +9799,7 @@
       "ENABLE_CLASSIC_RENDER_FLAGS": "true",
       "ENABLE_BAKED_SUN_RELIGHT": "false",
       "ENABLE_STATIC_BSP_AO": "true",
+      "ENABLE_STATIC_BSP_AO_ATLAS": "false",
       "ENABLE_DELUXE": "true",
       "ENABLE_DELUXE_SPECULAR": "true",
       "ENABLE_PLANAR_DEBUG": "true",
@@ -9663,6 +9830,8 @@
       "material_flags_w",
       "material_tc_gen",
       "material_alpha_rejects",
+      "static_ao_vertex_uv",
+      "static_ao_visibility",
       "coastal_hash",
       "coastal_cell",
       "coastal_open_at",
@@ -9670,6 +9839,7 @@
       "ocean_sky_exterior",
       "sample_coastal",
       "sample_ocean_interaction",
+      "world_specular_alpha",
       "wave_noise",
       "wave_value",
       "rgb_wave_glow",
@@ -9707,6 +9877,7 @@
       "moved_shader_input",
       "vs_move",
       "vs_move_legacy",
+      "material_gi_vertex_coord",
       "vs_main",
       "vs_main_legacy",
       "geometric_frame",
@@ -9731,6 +9902,14 @@
       "sun_shadow_transmission",
       "local_light_shadow_rgb",
       "emitter_visibility",
+      "quad_light",
+      "quad_light_basis_x",
+      "quad_light_basis_y",
+      "quad_light_edge",
+      "quad_light_horizon",
+      "quad_light_clipped_edge",
+      "quad_light_form_factor",
+      "quad_light_radiance",
       "direct_light_source_enabled",
       "dynamic_light_debug_enabled",
       "runtime_dynamic_light_debug",
@@ -9758,6 +9937,12 @@
       "evaluate_baked_pbr_value",
       "bevy_irradiance_volume_light",
       "sample_voxel_gi_volume",
+      "rnm_frame",
+      "rnm_layer",
+      "surfel_atlas_layer",
+      "rc_probe_irradiance",
+      "rc_probe_covers",
+      "rc_receiver_covered",
       "voxel_probe_indirect",
       "clustered_dynamic_light_pbr",
       "evaluate_clustered_pbr_value",
@@ -10306,7 +10491,7 @@
       },
       "ClusterRecord": {
         "alignment": 4,
-        "size": 132,
+        "size": 260,
         "fields": {
           "count": {
             "offset": 0,
@@ -10316,9 +10501,9 @@
           },
           "indices": {
             "offset": 4,
-            "type": "array<u32, 32>",
+            "type": "array<u32, 64>",
             "alignment": 4,
-            "size": 128,
+            "size": 256,
             "stride": 4,
             "element": {
               "alignment": 4,
@@ -11425,8 +11610,8 @@
         }
       }
     },
-    "composed_source_sha256": "413138be280d074c718c7780e5ae2a8b1175b76e9be4adbef5771aad234a8d6b",
-    "slang_sha256": "ebdd660d40f85f563ba840676e22286f0f747ebc95d274213c4ff5ff2fa09ac6",
+    "composed_source_sha256": "d4462e7ead9c1ceba125f2f4e93f80018222d7735320f974c5571ce45262dde2",
+    "slang_sha256": "af83b68fc41d986e1ce76aac0d691e98b80eefb1597145964ec2b349ca37a62b",
     "all_original_overrides": {
       "ENABLE_PBR": ": bool = false",
       "ENABLE_POM": ": bool = false",
@@ -11448,6 +11633,7 @@
       "ENABLE_CLASSIC_RENDER_FLAGS": ": bool = true",
       "ENABLE_BAKED_SUN_RELIGHT": ": bool = false",
       "ENABLE_STATIC_BSP_AO": ": bool = true",
+      "ENABLE_STATIC_BSP_AO_ATLAS": ": bool = false",
       "ENABLE_DELUXE": ": bool = true",
       "ENABLE_DELUXE_SPECULAR": ": bool = true",
       "ENABLE_PLANAR_DEBUG": ": bool = true",
@@ -11470,6 +11656,7 @@
       "PBR_VERTEX_LIGHTGRID": ": bool = false",
       "LEGACY_WORLD_ENCODED_BLEND": ": bool = false",
       "JK2_LEGACY_COLOR": ": bool = false",
+      "MATERIAL_MAP_DEBUG": ": u32 = 1u",
       "ENABLE_WEATHER_SURFACE": ": bool = true",
       "ENABLE_CSM_COVERAGE": ": bool = false"
     },
@@ -11499,7 +11686,8 @@
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
-          "surface_deformation"
+          "surface_deformation",
+          "voxel_gi"
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
@@ -11511,6 +11699,7 @@
           "ENABLE_PLANAR_REFLECTIONS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
+          "ENABLE_VOXEL_GI",
           "MATERIAL_KEY_FLAGS",
           "MATERIAL_KEY_FLAGS_MASK",
           "MATERIAL_KEY_FLAGS_W",
@@ -11563,6 +11752,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_autosprite",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -11591,7 +11781,8 @@
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
-          "surface_deformation"
+          "surface_deformation",
+          "voxel_gi"
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
@@ -11603,6 +11794,7 @@
           "ENABLE_PLANAR_REFLECTIONS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
+          "ENABLE_VOXEL_GI",
           "MATERIAL_KEY_FLAGS",
           "MATERIAL_KEY_FLAGS_MASK",
           "MATERIAL_KEY_FLAGS_W",
@@ -11655,6 +11847,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_autosprite_legacy",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -11683,7 +11876,8 @@
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
-          "surface_deformation"
+          "surface_deformation",
+          "voxel_gi"
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
@@ -11695,6 +11889,7 @@
           "ENABLE_PLANAR_REFLECTIONS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
+          "ENABLE_VOXEL_GI",
           "MATERIAL_KEY_FLAGS",
           "MATERIAL_KEY_FLAGS_MASK",
           "MATERIAL_KEY_FLAGS_W",
@@ -11748,6 +11943,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_autosprite2",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -11776,7 +11972,8 @@
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
-          "surface_deformation"
+          "surface_deformation",
+          "voxel_gi"
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
@@ -11788,6 +11985,7 @@
           "ENABLE_PLANAR_REFLECTIONS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
+          "ENABLE_VOXEL_GI",
           "MATERIAL_KEY_FLAGS",
           "MATERIAL_KEY_FLAGS_MASK",
           "MATERIAL_KEY_FLAGS_W",
@@ -11841,6 +12039,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_autosprite2_legacy",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -11869,7 +12068,8 @@
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
-          "surface_deformation"
+          "surface_deformation",
+          "voxel_gi"
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
@@ -11881,6 +12081,7 @@
           "ENABLE_PLANAR_REFLECTIONS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
+          "ENABLE_VOXEL_GI",
           "MATERIAL_KEY_FLAGS",
           "MATERIAL_KEY_FLAGS_MASK",
           "MATERIAL_KEY_FLAGS_W",
@@ -11935,6 +12136,7 @@
           "vs_move",
           "wave_noise",
           "wave_value",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -11963,7 +12165,8 @@
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
-          "surface_deformation"
+          "surface_deformation",
+          "voxel_gi"
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
@@ -11975,6 +12178,7 @@
           "ENABLE_PLANAR_REFLECTIONS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
+          "ENABLE_VOXEL_GI",
           "MATERIAL_KEY_FLAGS",
           "MATERIAL_KEY_FLAGS_MASK",
           "MATERIAL_KEY_FLAGS_W",
@@ -12029,6 +12233,7 @@
           "vs_move_legacy",
           "wave_noise",
           "wave_value",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -12054,10 +12259,13 @@
           "snowflow_field_0",
           "snowflow_field_1",
           "snowflow_field_sampler",
+          "static_ao_atlas_uv",
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
-          "surface_deformation"
+          "surface_deformation",
+          "voxel_gi",
+          "voxel_gi_area"
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
@@ -12067,8 +12275,10 @@
           "ENABLE_MAP_LIGHT_SIMULATION",
           "ENABLE_PBR",
           "ENABLE_PLANAR_REFLECTIONS",
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
+          "ENABLE_VOXEL_GI",
           "MATERIAL_KEY_FLAGS",
           "MATERIAL_KEY_FLAGS_MASK",
           "MATERIAL_KEY_FLAGS_W",
@@ -12094,6 +12304,7 @@
           "local_light_surface_scale",
           "material_flags",
           "material_flags_w",
+          "material_gi_vertex_coord",
           "material_tc_gen",
           "ninja_snow_composite_mode",
           "ninja_snow_vertex_offset",
@@ -12115,11 +12326,13 @@
           "snowflow_sample",
           "snowflow_sample_uv",
           "snowflow_uv",
+          "static_ao_vertex_uv",
           "surface_deformation_vertex_normal",
           "surface_material_id",
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_main",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -12145,10 +12358,13 @@
           "snowflow_field_0",
           "snowflow_field_1",
           "snowflow_field_sampler",
+          "static_ao_atlas_uv",
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
-          "surface_deformation"
+          "surface_deformation",
+          "voxel_gi",
+          "voxel_gi_area"
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
@@ -12158,8 +12374,10 @@
           "ENABLE_MAP_LIGHT_SIMULATION",
           "ENABLE_PBR",
           "ENABLE_PLANAR_REFLECTIONS",
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
+          "ENABLE_VOXEL_GI",
           "MATERIAL_KEY_FLAGS",
           "MATERIAL_KEY_FLAGS_MASK",
           "MATERIAL_KEY_FLAGS_W",
@@ -12185,6 +12403,7 @@
           "local_light_surface_scale",
           "material_flags",
           "material_flags_w",
+          "material_gi_vertex_coord",
           "material_tc_gen",
           "ninja_snow_composite_mode",
           "ninja_snow_vertex_offset",
@@ -12206,11 +12425,13 @@
           "snowflow_sample",
           "snowflow_sample_uv",
           "snowflow_uv",
+          "static_ao_vertex_uv",
           "surface_deformation_vertex_normal",
           "surface_material_id",
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_main_legacy",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -12325,6 +12546,7 @@
           "snowflow_field_1",
           "snowflow_field_sampler",
           "specular_texture",
+          "static_ao_atlas",
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
@@ -12367,6 +12589,7 @@
           "ENABLE_POM",
           "ENABLE_SOURCE_MAP_WORLD",
           "ENABLE_STATIC_BSP_AO",
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
           "ENABLE_VOXEL_GI",
@@ -12502,8 +12725,19 @@
           "q3map_fast_contribution_visible",
           "q3map_light_scalar",
           "q3map_surface_angle",
+          "quad_light",
+          "quad_light_basis_x",
+          "quad_light_basis_y",
+          "quad_light_clipped_edge",
+          "quad_light_edge",
+          "quad_light_form_factor",
+          "quad_light_horizon",
+          "quad_light_radiance",
           "raster_glass_throughput",
           "raster_sun_glass_throughput",
+          "rc_probe_covers",
+          "rc_probe_irradiance",
+          "rc_receiver_covered",
           "reflection_probe_specular",
           "remove_baked_sun",
           "remove_inferred_blocked",
@@ -12512,6 +12746,8 @@
           "rend2_baked_specular_lobe",
           "rgb_wave_color",
           "rgb_wave_glow",
+          "rnm_frame",
+          "rnm_layer",
           "runtime_dynamic_light_debug",
           "sample_authored_baked_sun",
           "sample_baked_local",
@@ -12544,6 +12780,7 @@
           "snowflow_noise2",
           "snowflow_sample_uv",
           "snowflow_uv",
+          "static_ao_visibility",
           "static_baked_pbr",
           "static_csm_composed_sun",
           "static_sun_lightmap_receiver",
@@ -12551,6 +12788,7 @@
           "sun_shadow_transmission",
           "surface_deformation_should_discard",
           "surface_material_id",
+          "surfel_atlas_layer",
           "uses_legacy_constant_tint",
           "vanilla_wake_normal",
           "vanilla_wake_slope",
@@ -12629,7 +12867,8 @@
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
-          "surface_deformation"
+          "surface_deformation",
+          "voxel_gi"
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
@@ -12641,6 +12880,7 @@
           "ENABLE_PLANAR_REFLECTIONS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
+          "ENABLE_VOXEL_GI",
           "MATERIAL_KEY_FLAGS",
           "MATERIAL_KEY_FLAGS_MASK",
           "MATERIAL_KEY_FLAGS_W",
@@ -12696,6 +12936,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_additive_fused2",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -12726,7 +12967,8 @@
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
-          "surface_deformation"
+          "surface_deformation",
+          "voxel_gi"
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
@@ -12738,6 +12980,7 @@
           "ENABLE_PLANAR_REFLECTIONS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
+          "ENABLE_VOXEL_GI",
           "MATERIAL_KEY_FLAGS",
           "MATERIAL_KEY_FLAGS_MASK",
           "MATERIAL_KEY_FLAGS_W",
@@ -12793,6 +13036,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_additive_fused3",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -12823,7 +13067,8 @@
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
-          "surface_deformation"
+          "surface_deformation",
+          "voxel_gi"
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
@@ -12835,6 +13080,7 @@
           "ENABLE_PLANAR_REFLECTIONS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
+          "ENABLE_VOXEL_GI",
           "MATERIAL_KEY_FLAGS",
           "MATERIAL_KEY_FLAGS_MASK",
           "MATERIAL_KEY_FLAGS_W",
@@ -12890,6 +13136,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_additive_fused2_legacy",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -12920,7 +13167,8 @@
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
-          "surface_deformation"
+          "surface_deformation",
+          "voxel_gi"
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
@@ -12932,6 +13180,7 @@
           "ENABLE_PLANAR_REFLECTIONS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
+          "ENABLE_VOXEL_GI",
           "MATERIAL_KEY_FLAGS",
           "MATERIAL_KEY_FLAGS_MASK",
           "MATERIAL_KEY_FLAGS_W",
@@ -12987,6 +13236,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_additive_fused3_legacy",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -13178,6 +13428,7 @@
           "snowflow_field_1",
           "snowflow_field_sampler",
           "specular_texture",
+          "static_ao_atlas",
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
@@ -13220,6 +13471,7 @@
           "ENABLE_POM",
           "ENABLE_SOURCE_MAP_WORLD",
           "ENABLE_STATIC_BSP_AO",
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
           "ENABLE_VOXEL_GI",
@@ -13357,8 +13609,19 @@
           "q3map_fast_contribution_visible",
           "q3map_light_scalar",
           "q3map_surface_angle",
+          "quad_light",
+          "quad_light_basis_x",
+          "quad_light_basis_y",
+          "quad_light_clipped_edge",
+          "quad_light_edge",
+          "quad_light_form_factor",
+          "quad_light_horizon",
+          "quad_light_radiance",
           "raster_glass_throughput",
           "raster_sun_glass_throughput",
+          "rc_probe_covers",
+          "rc_probe_irradiance",
+          "rc_receiver_covered",
           "reflection_probe_specular",
           "remove_baked_sun",
           "remove_inferred_blocked",
@@ -13367,6 +13630,8 @@
           "rend2_baked_specular_lobe",
           "rgb_wave_color",
           "rgb_wave_glow",
+          "rnm_frame",
+          "rnm_layer",
           "runtime_dynamic_light_debug",
           "sample_authored_baked_sun",
           "sample_baked_local",
@@ -13399,6 +13664,7 @@
           "snowflow_noise2",
           "snowflow_sample_uv",
           "snowflow_uv",
+          "static_ao_visibility",
           "static_baked_pbr",
           "static_csm_composed_sun",
           "static_sun_lightmap_receiver",
@@ -13406,6 +13672,7 @@
           "sun_shadow_transmission",
           "surface_deformation_should_discard",
           "surface_material_id",
+          "surfel_atlas_layer",
           "uses_legacy_constant_tint",
           "vanilla_wake_normal",
           "vanilla_wake_slope",
@@ -13521,6 +13788,7 @@
           "snowflow_field_1",
           "snowflow_field_sampler",
           "specular_texture",
+          "static_ao_atlas",
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
@@ -13563,6 +13831,7 @@
           "ENABLE_POM",
           "ENABLE_SOURCE_MAP_WORLD",
           "ENABLE_STATIC_BSP_AO",
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
           "ENABLE_VOXEL_GI",
@@ -13701,8 +13970,19 @@
           "q3map_fast_contribution_visible",
           "q3map_light_scalar",
           "q3map_surface_angle",
+          "quad_light",
+          "quad_light_basis_x",
+          "quad_light_basis_y",
+          "quad_light_clipped_edge",
+          "quad_light_edge",
+          "quad_light_form_factor",
+          "quad_light_horizon",
+          "quad_light_radiance",
           "raster_glass_throughput",
           "raster_sun_glass_throughput",
+          "rc_probe_covers",
+          "rc_probe_irradiance",
+          "rc_receiver_covered",
           "reflection_probe_specular",
           "remove_baked_sun",
           "remove_inferred_blocked",
@@ -13711,6 +13991,8 @@
           "rend2_baked_specular_lobe",
           "rgb_wave_color",
           "rgb_wave_glow",
+          "rnm_frame",
+          "rnm_layer",
           "runtime_dynamic_light_debug",
           "sample_authored_baked_sun",
           "sample_baked_local",
@@ -13743,6 +14025,7 @@
           "snowflow_noise2",
           "snowflow_sample_uv",
           "snowflow_uv",
+          "static_ao_visibility",
           "static_baked_pbr",
           "static_csm_composed_sun",
           "static_sun_lightmap_receiver",
@@ -13750,6 +14033,7 @@
           "sun_shadow_transmission",
           "surface_deformation_should_discard",
           "surface_material_id",
+          "surfel_atlas_layer",
           "uses_legacy_constant_tint",
           "vanilla_wake_normal",
           "vanilla_wake_slope",
@@ -13851,6 +14135,8 @@
       }
     },
     "delegated_stage_entries": [
+      "fs_material_map_debug",
+      "fs_material_map_skip",
       "fs_ocean_far",
       "fs_sky",
       "fs_sky_box_bk",
@@ -13946,7 +14232,7 @@
       ],
       "ClusterRecord": [
         "count: u32",
-        "indices: array<u32, 32>"
+        "indices: array<u32, 64>"
       ],
       "LightingSettings": [
         "values: vec4<u32>",
@@ -14024,6 +14310,7 @@
         "@location(9) pbr_lightgrid_lighting: vec4<f32>",
         "@location(10) vertex_dlight: vec3<f32>",
         "@location(11) @interpolate(flat) legacy_dlight_bits: u32",
+        "@location(12) static_ao_uv: vec2<f32>",
         "@location(15) @interpolate(flat) baked_sun_fit: vec4<f32>"
       ],
       "AdditiveVertexOut": [
@@ -14081,7 +14368,8 @@
         "@location(0) @interpolate(perspective, centroid) uv: vec2<f32>",
         "@location(1) @interpolate(perspective, centroid) lightmap_uv: vec2<f32>",
         "@location(2) color: vec4<f32>",
-        "@location(3) world_ao: vec4<f32>"
+        "@location(3) world_ao: vec4<f32>",
+        "@location(4) static_ao_uv: vec2<f32>"
       ],
       "WeatherSurfaceSettings": [
         "amount_distance: vec4<f32>",
@@ -14947,10 +15235,10 @@
         "source_layout": {
           "alignment": 4,
           "size": null,
-          "stride": 132,
+          "stride": 260,
           "element": {
             "alignment": 4,
-            "size": 132,
+            "size": 260,
             "fields": {
               "count": {
                 "offset": 0,
@@ -14960,9 +15248,9 @@
               },
               "indices": {
                 "offset": 4,
-                "type": "array<u32, 32>",
+                "type": "array<u32, 64>",
                 "alignment": 4,
-                "size": 128,
+                "size": 256,
                 "stride": 4,
                 "element": {
                   "alignment": 4,
@@ -15170,6 +15458,29 @@
             "size": 4
           }
         }
+      },
+      "static_ao_atlas_uv": {
+        "group": 2,
+        "binding": 18,
+        "wgsl_type": "array<vec2<f32>>",
+        "slang_type": "StructuredBuffer<float2>",
+        "alias_of": null,
+        "source_layout": {
+          "alignment": 8,
+          "size": null,
+          "stride": 8,
+          "element": {
+            "alignment": 8,
+            "size": 8
+          }
+        }
+      },
+      "static_ao_atlas": {
+        "group": 2,
+        "binding": 19,
+        "wgsl_type": "texture_2d<f32>",
+        "slang_type": "Texture2D<float4>",
+        "alias_of": null
       },
       "shadow_texture": {
         "group": 3,
@@ -15744,6 +16055,7 @@
       "ENABLE_CLASSIC_RENDER_FLAGS": "true",
       "ENABLE_BAKED_SUN_RELIGHT": "false",
       "ENABLE_STATIC_BSP_AO": "true",
+      "ENABLE_STATIC_BSP_AO_ATLAS": "false",
       "ENABLE_DELUXE": "true",
       "ENABLE_DELUXE_SPECULAR": "true",
       "ENABLE_PLANAR_DEBUG": "true",
@@ -15768,6 +16080,9 @@
       "material_flags_w",
       "material_tc_gen",
       "material_alpha_rejects",
+      "static_ao_vertex_uv",
+      "static_ao_visibility",
+      "world_specular_alpha",
       "wave_noise",
       "wave_value",
       "rgb_wave_glow",
@@ -15823,6 +16138,14 @@
       "sun_shadow_transmission",
       "local_light_shadow_rgb",
       "emitter_visibility",
+      "quad_light",
+      "quad_light_basis_x",
+      "quad_light_basis_y",
+      "quad_light_edge",
+      "quad_light_horizon",
+      "quad_light_clipped_edge",
+      "quad_light_form_factor",
+      "quad_light_radiance",
       "direct_light_source_enabled",
       "dynamic_light_debug_enabled",
       "runtime_dynamic_light_debug",
@@ -15874,6 +16197,7 @@
       "subtract_authored_baked_sun",
       "sample_authored_baked_sun",
       "remove_baked_sun",
+      "rc_receiver_covered",
       "light_bsp_surface",
       "shade_surface",
       "fs_legacy_dlight_pass",
@@ -16264,7 +16588,7 @@
       },
       "ClusterRecord": {
         "alignment": 4,
-        "size": 132,
+        "size": 260,
         "fields": {
           "count": {
             "offset": 0,
@@ -16274,9 +16598,9 @@
           },
           "indices": {
             "offset": 4,
-            "type": "array<u32, 32>",
+            "type": "array<u32, 64>",
             "alignment": 4,
-            "size": 128,
+            "size": 256,
             "stride": 4,
             "element": {
               "alignment": 4,
@@ -16903,8 +17227,8 @@
         }
       }
     },
-    "composed_source_sha256": "61f3e4364dc7ac5ac8e6d78f08a7438cd5afe894d684aed001dcc31048c14413",
-    "slang_sha256": "21408b38165358b59b8dd5f1b270c1a0e332cd319d174aa2f7e1d0aeea222d1c",
+    "composed_source_sha256": "37be82cef9a1481839a3a6c91d06e48fcab1708f2ec09c94161bad955c1c3f92",
+    "slang_sha256": "e28f77ba2064d5cf202fef13ea63810f23c42e97b03fbceda44d873835d191e0",
     "all_original_overrides": {
       "ENABLE_PBR": ": bool = false",
       "ENABLE_POM": ": bool = false",
@@ -16933,6 +17257,7 @@
       "ENABLE_CLASSIC_RENDER_FLAGS": ": bool = true",
       "ENABLE_BAKED_SUN_RELIGHT": ": bool = false",
       "ENABLE_STATIC_BSP_AO": ": bool = true",
+      "ENABLE_STATIC_BSP_AO_ATLAS": ": bool = false",
       "ENABLE_DELUXE": ": bool = true",
       "ENABLE_DELUXE_SPECULAR": ": bool = true",
       "ENABLE_PLANAR_DEBUG": ": bool = true",
@@ -16949,6 +17274,7 @@
       "MATERIAL_KEY_ALPHA_FUNC": ": u32 = 0u",
       "LEGACY_WORLD_ENCODED_BLEND": ": bool = false",
       "JK2_LEGACY_COLOR": ": bool = false",
+      "MATERIAL_MAP_DEBUG": ": u32 = 1u",
       "ENABLE_WEATHER_SURFACE": ": bool = true",
       "ENABLE_CSM_COVERAGE": ": bool = false"
     },
@@ -17027,6 +17353,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_autosprite",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -17104,6 +17431,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_autosprite_legacy",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -17182,6 +17510,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_autosprite2",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -17260,6 +17589,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_autosprite2_legacy",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -17339,6 +17669,7 @@
           "vs_move",
           "wave_noise",
           "wave_value",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -17418,6 +17749,7 @@
           "vs_move_legacy",
           "wave_noise",
           "wave_value",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -17433,6 +17765,7 @@
           "snowflow_field_0",
           "snowflow_field_1",
           "snowflow_field_sampler",
+          "static_ao_atlas_uv",
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
@@ -17446,6 +17779,7 @@
           "ENABLE_MAP_LIGHT_SIMULATION",
           "ENABLE_PBR",
           "ENABLE_PLANAR_REFLECTIONS",
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
           "MATERIAL_KEY_FLAGS",
@@ -17489,11 +17823,13 @@
           "snowflow_sample",
           "snowflow_sample_uv",
           "snowflow_uv",
+          "static_ao_vertex_uv",
           "surface_deformation_vertex_normal",
           "surface_material_id",
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_main",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -17509,6 +17845,7 @@
           "snowflow_field_0",
           "snowflow_field_1",
           "snowflow_field_sampler",
+          "static_ao_atlas_uv",
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
@@ -17522,6 +17859,7 @@
           "ENABLE_MAP_LIGHT_SIMULATION",
           "ENABLE_PBR",
           "ENABLE_PLANAR_REFLECTIONS",
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
           "MATERIAL_KEY_FLAGS",
@@ -17565,11 +17903,13 @@
           "snowflow_sample",
           "snowflow_sample_uv",
           "snowflow_uv",
+          "static_ao_vertex_uv",
           "surface_deformation_vertex_normal",
           "surface_material_id",
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_main_legacy",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -17666,6 +18006,7 @@
           "snowflow_field_1",
           "snowflow_field_sampler",
           "specular_texture",
+          "static_ao_atlas",
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
@@ -17704,6 +18045,7 @@
           "ENABLE_POM",
           "ENABLE_SOURCE_MAP_WORLD",
           "ENABLE_STATIC_BSP_AO",
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
           "ENABLE_VOXEL_GI",
@@ -17827,8 +18169,17 @@
           "q3map_fast_contribution_visible",
           "q3map_light_scalar",
           "q3map_surface_angle",
+          "quad_light",
+          "quad_light_basis_x",
+          "quad_light_basis_y",
+          "quad_light_clipped_edge",
+          "quad_light_edge",
+          "quad_light_form_factor",
+          "quad_light_horizon",
+          "quad_light_radiance",
           "raster_glass_throughput",
           "raster_sun_glass_throughput",
+          "rc_receiver_covered",
           "reflection_probe_specular",
           "remove_baked_sun",
           "remove_inferred_blocked",
@@ -17866,6 +18217,7 @@
           "snowflow_noise2",
           "snowflow_sample_uv",
           "snowflow_uv",
+          "static_ao_visibility",
           "static_baked_pbr",
           "static_csm_composed_sun",
           "static_sun_lightmap_receiver",
@@ -18002,6 +18354,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_additive_fused2",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -18084,6 +18437,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_additive_fused3",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -18166,6 +18520,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_additive_fused2_legacy",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -18248,6 +18603,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_additive_fused3_legacy",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -18421,6 +18777,7 @@
           "snowflow_field_1",
           "snowflow_field_sampler",
           "specular_texture",
+          "static_ao_atlas",
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
@@ -18457,6 +18814,7 @@
           "ENABLE_POM",
           "ENABLE_SOURCE_MAP_WORLD",
           "ENABLE_STATIC_BSP_AO",
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
           "ENABLE_VOXEL_GI",
@@ -18576,8 +18934,17 @@
           "q3map_fast_contribution_visible",
           "q3map_light_scalar",
           "q3map_surface_angle",
+          "quad_light",
+          "quad_light_basis_x",
+          "quad_light_basis_y",
+          "quad_light_clipped_edge",
+          "quad_light_edge",
+          "quad_light_form_factor",
+          "quad_light_horizon",
+          "quad_light_radiance",
           "raster_glass_throughput",
           "raster_sun_glass_throughput",
+          "rc_receiver_covered",
           "reflection_probe_specular",
           "remove_baked_sun",
           "remove_inferred_blocked",
@@ -18615,6 +18982,7 @@
           "snowflow_noise2",
           "snowflow_sample_uv",
           "snowflow_uv",
+          "static_ao_visibility",
           "static_baked_pbr",
           "static_csm_composed_sun",
           "static_sun_lightmap_receiver",
@@ -18719,6 +19087,7 @@
           "snowflow_field_1",
           "snowflow_field_sampler",
           "specular_texture",
+          "static_ao_atlas",
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
@@ -18756,6 +19125,7 @@
           "ENABLE_POM",
           "ENABLE_SOURCE_MAP_WORLD",
           "ENABLE_STATIC_BSP_AO",
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
           "ENABLE_VOXEL_GI",
@@ -18880,8 +19250,17 @@
           "q3map_fast_contribution_visible",
           "q3map_light_scalar",
           "q3map_surface_angle",
+          "quad_light",
+          "quad_light_basis_x",
+          "quad_light_basis_y",
+          "quad_light_clipped_edge",
+          "quad_light_edge",
+          "quad_light_form_factor",
+          "quad_light_horizon",
+          "quad_light_radiance",
           "raster_glass_throughput",
           "raster_sun_glass_throughput",
+          "rc_receiver_covered",
           "reflection_probe_specular",
           "remove_baked_sun",
           "remove_inferred_blocked",
@@ -18919,6 +19298,7 @@
           "snowflow_noise2",
           "snowflow_sample_uv",
           "snowflow_uv",
+          "static_ao_visibility",
           "static_baked_pbr",
           "static_csm_composed_sun",
           "static_sun_lightmap_receiver",
@@ -19021,9 +19401,11 @@
           "camera",
           "foliage_wind_noise",
           "foliage_wind_sampler",
-          "material"
+          "material",
+          "static_ao_atlas_uv"
         ],
         "possible_overrides": [
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "MATERIAL_KEY_FLAGS_W",
           "MATERIAL_KEY_FLAGS_W_MASK",
           "MATERIAL_KEY_TC_GEN"
@@ -19037,8 +19419,10 @@
           "material_flags_w",
           "material_tc_gen",
           "shader_stage_time",
+          "static_ao_vertex_uv",
           "tc_stretch_wave",
-          "vs_world_minimal"
+          "vs_world_minimal",
+          "world_specular_alpha"
         ]
       },
       "fs_world_minimal": {
@@ -19050,6 +19434,8 @@
           "lightmap_sampler",
           "lightmap_texture",
           "material",
+          "static_ao_atlas",
+          "static_lightgrid_sampler",
           "surface_fog",
           "vanilla_wake_atlas",
           "vanilla_wake_planes"
@@ -19060,6 +19446,7 @@
           "ENABLE_JUMP_SHADE",
           "ENABLE_LEGACY_FOG",
           "ENABLE_STATIC_BSP_AO",
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "JK2_LEGACY_COLOR",
           "LEGACY_WORLD_ENCODED_BLEND",
           "MATERIAL_KEY_ALPHA_FUNC",
@@ -19100,6 +19487,7 @@
           "rgb_wave_color",
           "rgb_wave_glow",
           "shader_stage_time",
+          "static_ao_visibility",
           "uses_legacy_constant_tint",
           "vanilla_wake_slope",
           "vanilla_wake_uv",
@@ -19116,6 +19504,8 @@
       }
     },
     "delegated_stage_entries": [
+      "fs_material_map_debug",
+      "fs_material_map_skip",
       "fs_sky",
       "fs_sky_box_bk",
       "fs_sky_box_dn",
@@ -19208,7 +19598,7 @@
       ],
       "ClusterRecord": [
         "count: u32",
-        "indices: array<u32, 32>"
+        "indices: array<u32, 64>"
       ],
       "LightingSettings": [
         "values: vec4<u32>",
@@ -19286,6 +19676,7 @@
         "@location(9) pbr_lightgrid_lighting: vec4<f32>",
         "@location(10) vertex_dlight: vec3<f32>",
         "@location(11) @interpolate(flat) legacy_dlight_bits: u32",
+        "@location(12) static_ao_uv: vec2<f32>",
         "@location(15) @interpolate(flat) baked_sun_fit: vec4<f32>"
       ],
       "AdditiveVertexOut": [
@@ -19343,7 +19734,8 @@
         "@location(0) @interpolate(perspective, centroid) uv: vec2<f32>",
         "@location(1) @interpolate(perspective, centroid) lightmap_uv: vec2<f32>",
         "@location(2) color: vec4<f32>",
-        "@location(3) world_ao: vec4<f32>"
+        "@location(3) world_ao: vec4<f32>",
+        "@location(4) static_ao_uv: vec2<f32>"
       ],
       "WeatherSurfaceSettings": [
         "amount_distance: vec4<f32>",
@@ -20146,10 +20538,10 @@
         "source_layout": {
           "alignment": 4,
           "size": null,
-          "stride": 132,
+          "stride": 260,
           "element": {
             "alignment": 4,
-            "size": 132,
+            "size": 260,
             "fields": {
               "count": {
                 "offset": 0,
@@ -20159,9 +20551,9 @@
               },
               "indices": {
                 "offset": 4,
-                "type": "array<u32, 32>",
+                "type": "array<u32, 64>",
                 "alignment": 4,
-                "size": 128,
+                "size": 256,
                 "stride": 4,
                 "element": {
                   "alignment": 4,
@@ -20369,6 +20761,29 @@
             "size": 4
           }
         }
+      },
+      "static_ao_atlas_uv": {
+        "group": 2,
+        "binding": 18,
+        "wgsl_type": "array<vec2<f32>>",
+        "slang_type": "StructuredBuffer<float2>",
+        "alias_of": null,
+        "source_layout": {
+          "alignment": 8,
+          "size": null,
+          "stride": 8,
+          "element": {
+            "alignment": 8,
+            "size": 8
+          }
+        }
+      },
+      "static_ao_atlas": {
+        "group": 2,
+        "binding": 19,
+        "wgsl_type": "texture_2d<f32>",
+        "slang_type": "Texture2D<float4>",
+        "alias_of": null
       },
       "shadow_texture": {
         "group": 3,
@@ -20943,6 +21358,7 @@
       "ENABLE_CLASSIC_RENDER_FLAGS": "true",
       "ENABLE_BAKED_SUN_RELIGHT": "false",
       "ENABLE_STATIC_BSP_AO": "true",
+      "ENABLE_STATIC_BSP_AO_ATLAS": "false",
       "ENABLE_DELUXE": "true",
       "ENABLE_DELUXE_SPECULAR": "true",
       "ENABLE_PLANAR_DEBUG": "true",
@@ -20967,6 +21383,9 @@
       "material_flags_w",
       "material_tc_gen",
       "material_alpha_rejects",
+      "static_ao_vertex_uv",
+      "static_ao_visibility",
+      "world_specular_alpha",
       "wave_noise",
       "wave_value",
       "rgb_wave_glow",
@@ -21022,6 +21441,14 @@
       "sun_shadow_transmission",
       "local_light_shadow_rgb",
       "emitter_visibility",
+      "quad_light",
+      "quad_light_basis_x",
+      "quad_light_basis_y",
+      "quad_light_edge",
+      "quad_light_horizon",
+      "quad_light_clipped_edge",
+      "quad_light_form_factor",
+      "quad_light_radiance",
       "direct_light_source_enabled",
       "dynamic_light_debug_enabled",
       "runtime_dynamic_light_debug",
@@ -21073,6 +21500,7 @@
       "subtract_authored_baked_sun",
       "sample_authored_baked_sun",
       "remove_baked_sun",
+      "rc_receiver_covered",
       "light_bsp_surface",
       "shade_surface",
       "fs_legacy_dlight_pass",
@@ -21450,7 +21878,7 @@
       },
       "ClusterRecord": {
         "alignment": 4,
-        "size": 132,
+        "size": 260,
         "fields": {
           "count": {
             "offset": 0,
@@ -21460,9 +21888,9 @@
           },
           "indices": {
             "offset": 4,
-            "type": "array<u32, 32>",
+            "type": "array<u32, 64>",
             "alignment": 4,
-            "size": 128,
+            "size": 256,
             "stride": 4,
             "element": {
               "alignment": 4,
@@ -22089,8 +22517,8 @@
         }
       }
     },
-    "composed_source_sha256": "f9309f1c2ed20ba16827f0d1704f1dee2da7c8f9b87ebbc1eab5dd57942f8b9d",
-    "slang_sha256": "6c1d187c90261c8d1c7f546e5b69ede644a4aaf84b5fe8b6d80ffc31a998d007",
+    "composed_source_sha256": "dd1c7a31c7a7d52314c2a733fc6adfa7b00ee5aab78a99df7c46fe87f55eb967",
+    "slang_sha256": "8101f6b6a2624914637c0122e319738b5d2145d38292b36bbdacfe38367d001b",
     "all_original_overrides": {
       "ENABLE_PBR": ": bool = false",
       "ENABLE_POM": ": bool = false",
@@ -22119,6 +22547,7 @@
       "ENABLE_CLASSIC_RENDER_FLAGS": ": bool = true",
       "ENABLE_BAKED_SUN_RELIGHT": ": bool = false",
       "ENABLE_STATIC_BSP_AO": ": bool = true",
+      "ENABLE_STATIC_BSP_AO_ATLAS": ": bool = false",
       "ENABLE_DELUXE": ": bool = true",
       "ENABLE_DELUXE_SPECULAR": ": bool = true",
       "ENABLE_PLANAR_DEBUG": ": bool = true",
@@ -22135,6 +22564,7 @@
       "MATERIAL_KEY_ALPHA_FUNC": ": u32 = 0u",
       "LEGACY_WORLD_ENCODED_BLEND": ": bool = false",
       "JK2_LEGACY_COLOR": ": bool = false",
+      "MATERIAL_MAP_DEBUG": ": u32 = 1u",
       "ENABLE_WEATHER_SURFACE": ": bool = true",
       "ENABLE_CSM_COVERAGE": ": bool = false"
     },
@@ -22206,6 +22636,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_autosprite",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -22276,6 +22707,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_autosprite_legacy",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -22347,6 +22779,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_autosprite2",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -22418,6 +22851,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_autosprite2_legacy",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -22490,6 +22924,7 @@
           "vs_move",
           "wave_noise",
           "wave_value",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -22562,6 +22997,7 @@
           "vs_move_legacy",
           "wave_noise",
           "wave_value",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -22577,6 +23013,7 @@
           "snowflow_field_0",
           "snowflow_field_1",
           "snowflow_field_sampler",
+          "static_ao_atlas_uv",
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
@@ -22590,6 +23027,7 @@
           "ENABLE_MAP_LIGHT_SIMULATION",
           "ENABLE_PBR",
           "ENABLE_PLANAR_REFLECTIONS",
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
           "MATERIAL_KEY_FLAGS",
@@ -22626,11 +23064,13 @@
           "snowflow_sample",
           "snowflow_sample_uv",
           "snowflow_uv",
+          "static_ao_vertex_uv",
           "surface_deformation_vertex_normal",
           "surface_material_id",
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_main",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -22646,6 +23086,7 @@
           "snowflow_field_0",
           "snowflow_field_1",
           "snowflow_field_sampler",
+          "static_ao_atlas_uv",
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
@@ -22659,6 +23100,7 @@
           "ENABLE_MAP_LIGHT_SIMULATION",
           "ENABLE_PBR",
           "ENABLE_PLANAR_REFLECTIONS",
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
           "MATERIAL_KEY_FLAGS",
@@ -22695,11 +23137,13 @@
           "snowflow_sample",
           "snowflow_sample_uv",
           "snowflow_uv",
+          "static_ao_vertex_uv",
           "surface_deformation_vertex_normal",
           "surface_material_id",
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_main_legacy",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -22796,6 +23240,7 @@
           "snowflow_field_1",
           "snowflow_field_sampler",
           "specular_texture",
+          "static_ao_atlas",
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
@@ -22834,6 +23279,7 @@
           "ENABLE_POM",
           "ENABLE_SOURCE_MAP_WORLD",
           "ENABLE_STATIC_BSP_AO",
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
           "ENABLE_VOXEL_GI",
@@ -22946,8 +23392,17 @@
           "q3map_fast_contribution_visible",
           "q3map_light_scalar",
           "q3map_surface_angle",
+          "quad_light",
+          "quad_light_basis_x",
+          "quad_light_basis_y",
+          "quad_light_clipped_edge",
+          "quad_light_edge",
+          "quad_light_form_factor",
+          "quad_light_horizon",
+          "quad_light_radiance",
           "raster_glass_throughput",
           "raster_sun_glass_throughput",
+          "rc_receiver_covered",
           "reflection_probe_specular",
           "remove_baked_sun",
           "remove_inferred_blocked",
@@ -22985,6 +23440,7 @@
           "snowflow_noise2",
           "snowflow_sample_uv",
           "snowflow_uv",
+          "static_ao_visibility",
           "static_baked_pbr",
           "static_csm_composed_sun",
           "static_sun_lightmap_receiver",
@@ -23114,6 +23570,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_additive_fused2",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -23189,6 +23646,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_additive_fused3",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -23264,6 +23722,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_additive_fused2_legacy",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -23339,6 +23798,7 @@
           "tc_stretch_wave",
           "transient_vertex_dlight",
           "vs_additive_fused3_legacy",
+          "world_specular_alpha",
           "world_vertex"
         ]
       },
@@ -23512,6 +23972,7 @@
           "snowflow_field_1",
           "snowflow_field_sampler",
           "specular_texture",
+          "static_ao_atlas",
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
@@ -23548,6 +24009,7 @@
           "ENABLE_POM",
           "ENABLE_SOURCE_MAP_WORLD",
           "ENABLE_STATIC_BSP_AO",
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
           "ENABLE_VOXEL_GI",
@@ -23656,8 +24118,17 @@
           "q3map_fast_contribution_visible",
           "q3map_light_scalar",
           "q3map_surface_angle",
+          "quad_light",
+          "quad_light_basis_x",
+          "quad_light_basis_y",
+          "quad_light_clipped_edge",
+          "quad_light_edge",
+          "quad_light_form_factor",
+          "quad_light_horizon",
+          "quad_light_radiance",
           "raster_glass_throughput",
           "raster_sun_glass_throughput",
+          "rc_receiver_covered",
           "reflection_probe_specular",
           "remove_baked_sun",
           "remove_inferred_blocked",
@@ -23695,6 +24166,7 @@
           "snowflow_noise2",
           "snowflow_sample_uv",
           "snowflow_uv",
+          "static_ao_visibility",
           "static_baked_pbr",
           "static_csm_composed_sun",
           "static_sun_lightmap_receiver",
@@ -23799,6 +24271,7 @@
           "snowflow_field_1",
           "snowflow_field_sampler",
           "specular_texture",
+          "static_ao_atlas",
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
@@ -23836,6 +24309,7 @@
           "ENABLE_POM",
           "ENABLE_SOURCE_MAP_WORLD",
           "ENABLE_STATIC_BSP_AO",
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
           "ENABLE_VOXEL_GI",
@@ -23949,8 +24423,17 @@
           "q3map_fast_contribution_visible",
           "q3map_light_scalar",
           "q3map_surface_angle",
+          "quad_light",
+          "quad_light_basis_x",
+          "quad_light_basis_y",
+          "quad_light_clipped_edge",
+          "quad_light_edge",
+          "quad_light_form_factor",
+          "quad_light_horizon",
+          "quad_light_radiance",
           "raster_glass_throughput",
           "raster_sun_glass_throughput",
+          "rc_receiver_covered",
           "reflection_probe_specular",
           "remove_baked_sun",
           "remove_inferred_blocked",
@@ -23988,6 +24471,7 @@
           "snowflow_noise2",
           "snowflow_sample_uv",
           "snowflow_uv",
+          "static_ao_visibility",
           "static_baked_pbr",
           "static_csm_composed_sun",
           "static_sun_lightmap_receiver",
@@ -24090,9 +24574,11 @@
           "camera",
           "foliage_wind_noise",
           "foliage_wind_sampler",
-          "material"
+          "material",
+          "static_ao_atlas_uv"
         ],
         "possible_overrides": [
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "MATERIAL_KEY_FLAGS_W",
           "MATERIAL_KEY_FLAGS_W_MASK",
           "MATERIAL_KEY_TC_GEN"
@@ -24106,8 +24592,10 @@
           "material_flags_w",
           "material_tc_gen",
           "shader_stage_time",
+          "static_ao_vertex_uv",
           "tc_stretch_wave",
-          "vs_world_minimal"
+          "vs_world_minimal",
+          "world_specular_alpha"
         ]
       },
       "fs_world_minimal": {
@@ -24119,6 +24607,8 @@
           "lightmap_sampler",
           "lightmap_texture",
           "material",
+          "static_ao_atlas",
+          "static_lightgrid_sampler",
           "surface_fog",
           "vanilla_wake_atlas",
           "vanilla_wake_planes"
@@ -24129,6 +24619,7 @@
           "ENABLE_JUMP_SHADE",
           "ENABLE_LEGACY_FOG",
           "ENABLE_STATIC_BSP_AO",
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "JK2_LEGACY_COLOR",
           "LEGACY_WORLD_ENCODED_BLEND",
           "MATERIAL_KEY_ALPHA_FUNC",
@@ -24169,6 +24660,7 @@
           "rgb_wave_color",
           "rgb_wave_glow",
           "shader_stage_time",
+          "static_ao_visibility",
           "uses_legacy_constant_tint",
           "vanilla_wake_slope",
           "vanilla_wake_uv",
@@ -24185,6 +24677,8 @@
       }
     },
     "delegated_stage_entries": [
+      "fs_material_map_debug",
+      "fs_material_map_skip",
       "fs_sky",
       "fs_sky_box_bk",
       "fs_sky_box_dn",
@@ -25080,6 +25574,7 @@
     },
     "functions": [
       "tc_stretch_wave",
+      "world_specular_alpha",
       "wave_noise",
       "wave_value",
       "rgb_wave_glow",
@@ -25489,8 +25984,8 @@
         }
       }
     },
-    "composed_source_sha256": "3480199aa22212f45228a79e6d833c9235d41afd3b9567b6d506a582d98bfc67",
-    "slang_sha256": "1f727bd5944f5a95a3fc66daf9949b955cabe8ad6b2efade45e36fec0c46f1d8",
+    "composed_source_sha256": "8c76e36b91cae2f7bef09a47c3795ec07b511b9fcf21c1d0b59b1af1698a3eb2",
+    "slang_sha256": "385dbecc97de7f33dd65060df51a59f15ec572aa746efd5d52fb977a522d083e",
     "all_original_overrides": {
       "LEGACY_WORLD_ENCODED_BLEND": ": bool = false",
       "JK2_LEGACY_COLOR": ": bool = false"
@@ -25538,7 +26033,8 @@
           "surface_deformation_vertex_normal",
           "surface_material_id",
           "tc_stretch_wave",
-          "vs_autosprite"
+          "vs_autosprite",
+          "world_specular_alpha"
         ]
       },
       "vs_autosprite2": {
@@ -25584,7 +26080,8 @@
           "surface_deformation_vertex_normal",
           "surface_material_id",
           "tc_stretch_wave",
-          "vs_autosprite2"
+          "vs_autosprite2",
+          "world_specular_alpha"
         ]
       },
       "vs_move": {
@@ -25631,7 +26128,8 @@
           "tc_stretch_wave",
           "vs_move",
           "wave_noise",
-          "wave_value"
+          "wave_value",
+          "world_specular_alpha"
         ]
       },
       "vs_move_legacy": {
@@ -25678,7 +26176,8 @@
           "tc_stretch_wave",
           "vs_move_legacy",
           "wave_noise",
-          "wave_value"
+          "wave_value",
+          "world_specular_alpha"
         ]
       },
       "vs_main": {
@@ -25722,7 +26221,8 @@
           "surface_deformation_vertex_normal",
           "surface_material_id",
           "tc_stretch_wave",
-          "vs_main"
+          "vs_main",
+          "world_specular_alpha"
         ]
       },
       "fs_legacy_srgb_three_stage": {
@@ -25827,7 +26327,8 @@
           "surface_deformation_vertex_normal",
           "surface_material_id",
           "tc_stretch_wave",
-          "vs_additive_fused2"
+          "vs_additive_fused2",
+          "world_specular_alpha"
         ]
       },
       "vs_additive_fused3": {
@@ -25877,7 +26378,8 @@
           "surface_deformation_vertex_normal",
           "surface_material_id",
           "tc_stretch_wave",
-          "vs_additive_fused3"
+          "vs_additive_fused3",
+          "world_specular_alpha"
         ]
       },
       "fs_additive_fused2": {
@@ -26879,6 +27381,7 @@
     },
     "functions": [
       "tc_stretch_wave",
+      "world_specular_alpha",
       "wave_noise",
       "wave_value",
       "rgb_wave_glow",
@@ -27275,8 +27778,8 @@
         }
       }
     },
-    "composed_source_sha256": "5f301eff69e690d7df489caa90e21ce33991db73cb79afff3b2c1741d41693f0",
-    "slang_sha256": "cc66a64febdcc54579e0b41287b2428bd79cca10f329fa30f18c1b33637a95de",
+    "composed_source_sha256": "8c8b3a9a200537b32780220e4e734bbaee1cbcbcf8ae78320a10fbf330856153",
+    "slang_sha256": "3ca63ff454f6dbffb51c0668f619c02f7314ae2c2e928eb5ff8512739acbbef1",
     "all_original_overrides": {
       "LEGACY_WORLD_ENCODED_BLEND": ": bool = false",
       "JK2_LEGACY_COLOR": ": bool = false"
@@ -27317,7 +27820,8 @@
           "surface_deformation_vertex_normal",
           "surface_material_id",
           "tc_stretch_wave",
-          "vs_autosprite"
+          "vs_autosprite",
+          "world_specular_alpha"
         ]
       },
       "vs_autosprite2": {
@@ -27356,7 +27860,8 @@
           "surface_deformation_vertex_normal",
           "surface_material_id",
           "tc_stretch_wave",
-          "vs_autosprite2"
+          "vs_autosprite2",
+          "world_specular_alpha"
         ]
       },
       "vs_move": {
@@ -27396,7 +27901,8 @@
           "tc_stretch_wave",
           "vs_move",
           "wave_noise",
-          "wave_value"
+          "wave_value",
+          "world_specular_alpha"
         ]
       },
       "vs_move_legacy": {
@@ -27436,7 +27942,8 @@
           "tc_stretch_wave",
           "vs_move_legacy",
           "wave_noise",
-          "wave_value"
+          "wave_value",
+          "world_specular_alpha"
         ]
       },
       "vs_main": {
@@ -27473,7 +27980,8 @@
           "surface_deformation_vertex_normal",
           "surface_material_id",
           "tc_stretch_wave",
-          "vs_main"
+          "vs_main",
+          "world_specular_alpha"
         ]
       },
       "fs_legacy_srgb_three_stage": {
@@ -27554,7 +28062,8 @@
           "surface_deformation_vertex_normal",
           "surface_material_id",
           "tc_stretch_wave",
-          "vs_additive_fused2"
+          "vs_additive_fused2",
+          "world_specular_alpha"
         ]
       },
       "vs_additive_fused3": {
@@ -27597,7 +28106,8 @@
           "surface_deformation_vertex_normal",
           "surface_material_id",
           "tc_stretch_wave",
-          "vs_additive_fused3"
+          "vs_additive_fused3",
+          "world_specular_alpha"
         ]
       },
       "fs_additive_fused2": {
@@ -27834,7 +28344,7 @@
       ],
       "ClusterRecord": [
         "count: u32",
-        "indices: array<u32, 32>"
+        "indices: array<u32, 64>"
       ],
       "LightingSettings": [
         "values: vec4<u32>",
@@ -28833,10 +29343,10 @@
         "source_layout": {
           "alignment": 4,
           "size": null,
-          "stride": 132,
+          "stride": 260,
           "element": {
             "alignment": 4,
-            "size": 132,
+            "size": 260,
             "fields": {
               "count": {
                 "offset": 0,
@@ -28846,9 +29356,9 @@
               },
               "indices": {
                 "offset": 4,
-                "type": "array<u32, 32>",
+                "type": "array<u32, 64>",
                 "alignment": 4,
-                "size": 128,
+                "size": 256,
                 "stride": 4,
                 "element": {
                   "alignment": 4,
@@ -29124,6 +29634,13 @@
             }
           }
         }
+      },
+      "static_ao_atlas": {
+        "group": 2,
+        "binding": 19,
+        "wgsl_type": "texture_2d<f32>",
+        "slang_type": "Texture2D<float4>",
+        "alias_of": null
       },
       "shadow_texture": {
         "group": 3,
@@ -29679,6 +30196,7 @@
       "ENABLE_CLASSIC_RENDER_FLAGS": "true",
       "ENABLE_BAKED_SUN_RELIGHT": "false",
       "ENABLE_STATIC_BSP_AO": "true",
+      "ENABLE_STATIC_BSP_AO_ATLAS": "false",
       "ENABLE_DELUXE": "true",
       "ENABLE_DELUXE_SPECULAR": "true",
       "ENABLE_PLANAR_DEBUG": "true",
@@ -29708,6 +30226,7 @@
       "material_flags_w",
       "material_tc_gen",
       "material_alpha_rejects",
+      "static_ao_visibility",
       "wave_noise",
       "wave_value",
       "rgb_wave_glow",
@@ -29745,6 +30264,14 @@
       "sun_shadow_transmission",
       "local_light_shadow_rgb",
       "emitter_visibility",
+      "quad_light",
+      "quad_light_basis_x",
+      "quad_light_basis_y",
+      "quad_light_edge",
+      "quad_light_horizon",
+      "quad_light_clipped_edge",
+      "quad_light_form_factor",
+      "quad_light_radiance",
       "direct_light_source_enabled",
       "dynamic_light_debug_enabled",
       "runtime_dynamic_light_debug",
@@ -29772,6 +30299,12 @@
       "evaluate_baked_pbr_value",
       "bevy_irradiance_volume_light",
       "sample_voxel_gi_volume",
+      "rnm_frame",
+      "rnm_layer",
+      "surfel_atlas_layer",
+      "rc_probe_irradiance",
+      "rc_probe_covers",
+      "rc_receiver_covered",
       "voxel_probe_indirect",
       "clustered_dynamic_light_pbr",
       "evaluate_clustered_pbr_value",
@@ -30172,7 +30705,7 @@
       },
       "ClusterRecord": {
         "alignment": 4,
-        "size": 132,
+        "size": 260,
         "fields": {
           "count": {
             "offset": 0,
@@ -30182,9 +30715,9 @@
           },
           "indices": {
             "offset": 4,
-            "type": "array<u32, 32>",
+            "type": "array<u32, 64>",
             "alignment": 4,
-            "size": 128,
+            "size": 256,
             "stride": 4,
             "element": {
               "alignment": 4,
@@ -30860,8 +31393,8 @@
         }
       }
     },
-    "composed_source_sha256": "11668baf020f8d3698f74e41bc62968bbd1dd1b0110e5bdf533485f73fb65973",
-    "slang_sha256": "abf4447aa843b727478e92cc4d043903afd62fe6ec0605f34fb8cbbfddf396b3",
+    "composed_source_sha256": "a21fb04ea034c0d39753c6635189f225a7803c5bcc402047310cb629c453c373",
+    "slang_sha256": "1e6a186203ed832da4b1745f04a0cf7aac037b041fe271ede2229c9f9769fad6",
     "all_original_overrides": {
       "ENABLE_PBR": ": bool = false",
       "ENABLE_POM": ": bool = false",
@@ -30883,6 +31416,7 @@
       "ENABLE_CLASSIC_RENDER_FLAGS": ": bool = true",
       "ENABLE_BAKED_SUN_RELIGHT": ": bool = false",
       "ENABLE_STATIC_BSP_AO": ": bool = true",
+      "ENABLE_STATIC_BSP_AO_ATLAS": ": bool = false",
       "ENABLE_DELUXE": ": bool = true",
       "ENABLE_DELUXE_SPECULAR": ": bool = true",
       "ENABLE_PLANAR_DEBUG": ": bool = true",
@@ -30905,6 +31439,7 @@
       "PBR_VERTEX_LIGHTGRID": ": bool = false",
       "LEGACY_WORLD_ENCODED_BLEND": ": bool = false",
       "JK2_LEGACY_COLOR": ": bool = false",
+      "MATERIAL_MAP_DEBUG": ": u32 = 1u",
       "ENABLE_WEATHER_SURFACE": ": bool = true",
       "ENABLE_CSM_COVERAGE": ": bool = false"
     },
@@ -31005,6 +31540,7 @@
           "snowflow_field_1",
           "snowflow_field_sampler",
           "specular_texture",
+          "static_ao_atlas",
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
@@ -31047,6 +31583,7 @@
           "ENABLE_POM",
           "ENABLE_SOURCE_MAP_WORLD",
           "ENABLE_STATIC_BSP_AO",
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
           "ENABLE_VOXEL_GI",
@@ -31174,8 +31711,19 @@
           "q3map_fast_contribution_visible",
           "q3map_light_scalar",
           "q3map_surface_angle",
+          "quad_light",
+          "quad_light_basis_x",
+          "quad_light_basis_y",
+          "quad_light_clipped_edge",
+          "quad_light_edge",
+          "quad_light_form_factor",
+          "quad_light_horizon",
+          "quad_light_radiance",
           "raster_glass_throughput",
           "raster_sun_glass_throughput",
+          "rc_probe_covers",
+          "rc_probe_irradiance",
+          "rc_receiver_covered",
           "reflection_probe_specular",
           "remove_baked_sun",
           "remove_inferred_blocked",
@@ -31184,6 +31732,8 @@
           "rend2_baked_specular_lobe",
           "rgb_wave_color",
           "rgb_wave_glow",
+          "rnm_frame",
+          "rnm_layer",
           "runtime_dynamic_light_debug",
           "sample_authored_baked_sun",
           "sample_baked_local",
@@ -31214,6 +31764,7 @@
           "snowflow_noise2",
           "snowflow_sample_uv",
           "snowflow_uv",
+          "static_ao_visibility",
           "static_baked_pbr",
           "static_csm_composed_sun",
           "static_sun_lightmap_receiver",
@@ -31221,6 +31772,7 @@
           "sun_shadow_transmission",
           "surface_deformation_should_discard",
           "surface_material_id",
+          "surfel_atlas_layer",
           "uses_legacy_constant_tint",
           "vanilla_wake_normal",
           "vanilla_wake_slope",
@@ -31444,6 +31996,7 @@
           "snowflow_field_1",
           "snowflow_field_sampler",
           "specular_texture",
+          "static_ao_atlas",
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
@@ -31484,6 +32037,7 @@
           "ENABLE_POM",
           "ENABLE_SOURCE_MAP_WORLD",
           "ENABLE_STATIC_BSP_AO",
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
           "ENABLE_VOXEL_GI",
@@ -31605,8 +32159,19 @@
           "q3map_fast_contribution_visible",
           "q3map_light_scalar",
           "q3map_surface_angle",
+          "quad_light",
+          "quad_light_basis_x",
+          "quad_light_basis_y",
+          "quad_light_clipped_edge",
+          "quad_light_edge",
+          "quad_light_form_factor",
+          "quad_light_horizon",
+          "quad_light_radiance",
           "raster_glass_throughput",
           "raster_sun_glass_throughput",
+          "rc_probe_covers",
+          "rc_probe_irradiance",
+          "rc_receiver_covered",
           "reflection_probe_specular",
           "remove_baked_sun",
           "remove_inferred_blocked",
@@ -31615,6 +32180,8 @@
           "rend2_baked_specular_lobe",
           "rgb_wave_color",
           "rgb_wave_glow",
+          "rnm_frame",
+          "rnm_layer",
           "runtime_dynamic_light_debug",
           "sample_authored_baked_sun",
           "sample_baked_local",
@@ -31645,6 +32212,7 @@
           "snowflow_noise2",
           "snowflow_sample_uv",
           "snowflow_uv",
+          "static_ao_visibility",
           "static_baked_pbr",
           "static_csm_composed_sun",
           "static_sun_lightmap_receiver",
@@ -31652,6 +32220,7 @@
           "sun_shadow_transmission",
           "surface_deformation_should_discard",
           "surface_material_id",
+          "surfel_atlas_layer",
           "uses_legacy_constant_tint",
           "vanilla_wake_normal",
           "vanilla_wake_slope",
@@ -31752,6 +32321,7 @@
           "snowflow_field_1",
           "snowflow_field_sampler",
           "specular_texture",
+          "static_ao_atlas",
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
@@ -31793,6 +32363,7 @@
           "ENABLE_POM",
           "ENABLE_SOURCE_MAP_WORLD",
           "ENABLE_STATIC_BSP_AO",
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
           "ENABLE_VOXEL_GI",
@@ -31922,8 +32493,19 @@
           "q3map_fast_contribution_visible",
           "q3map_light_scalar",
           "q3map_surface_angle",
+          "quad_light",
+          "quad_light_basis_x",
+          "quad_light_basis_y",
+          "quad_light_clipped_edge",
+          "quad_light_edge",
+          "quad_light_form_factor",
+          "quad_light_horizon",
+          "quad_light_radiance",
           "raster_glass_throughput",
           "raster_sun_glass_throughput",
+          "rc_probe_covers",
+          "rc_probe_irradiance",
+          "rc_receiver_covered",
           "reflection_probe_specular",
           "remove_baked_sun",
           "remove_inferred_blocked",
@@ -31932,6 +32514,8 @@
           "rend2_baked_specular_lobe",
           "rgb_wave_color",
           "rgb_wave_glow",
+          "rnm_frame",
+          "rnm_layer",
           "runtime_dynamic_light_debug",
           "sample_authored_baked_sun",
           "sample_baked_local",
@@ -31962,6 +32546,7 @@
           "snowflow_noise2",
           "snowflow_sample_uv",
           "snowflow_uv",
+          "static_ao_visibility",
           "static_baked_pbr",
           "static_csm_composed_sun",
           "static_sun_lightmap_receiver",
@@ -31969,6 +32554,7 @@
           "sun_shadow_transmission",
           "surface_deformation_should_discard",
           "surface_material_id",
+          "surfel_atlas_layer",
           "uses_legacy_constant_tint",
           "vanilla_wake_normal",
           "vanilla_wake_slope",
@@ -32070,6 +32656,8 @@
       }
     },
     "delegated_stage_entries": [
+      "fs_material_map_debug",
+      "fs_material_map_skip",
       "fs_ocean_far",
       "fs_sky",
       "fs_sky_box_bk",
@@ -32163,7 +32751,7 @@
       ],
       "ClusterRecord": [
         "count: u32",
-        "indices: array<u32, 32>"
+        "indices: array<u32, 64>"
       ],
       "LightingSettings": [
         "values: vec4<u32>",
@@ -33099,10 +33687,10 @@
         "source_layout": {
           "alignment": 4,
           "size": null,
-          "stride": 132,
+          "stride": 260,
           "element": {
             "alignment": 4,
-            "size": 132,
+            "size": 260,
             "fields": {
               "count": {
                 "offset": 0,
@@ -33112,9 +33700,9 @@
               },
               "indices": {
                 "offset": 4,
-                "type": "array<u32, 32>",
+                "type": "array<u32, 64>",
                 "alignment": 4,
-                "size": 128,
+                "size": 256,
                 "stride": 4,
                 "element": {
                   "alignment": 4,
@@ -33390,6 +33978,13 @@
             }
           }
         }
+      },
+      "static_ao_atlas": {
+        "group": 2,
+        "binding": 19,
+        "wgsl_type": "texture_2d<f32>",
+        "slang_type": "Texture2D<float4>",
+        "alias_of": null
       },
       "shadow_texture": {
         "group": 3,
@@ -33945,6 +34540,7 @@
       "ENABLE_CLASSIC_RENDER_FLAGS": "true",
       "ENABLE_BAKED_SUN_RELIGHT": "false",
       "ENABLE_STATIC_BSP_AO": "true",
+      "ENABLE_STATIC_BSP_AO_ATLAS": "false",
       "ENABLE_DELUXE": "true",
       "ENABLE_DELUXE_SPECULAR": "true",
       "ENABLE_PLANAR_DEBUG": "true",
@@ -33974,6 +34570,7 @@
       "material_flags_w",
       "material_tc_gen",
       "material_alpha_rejects",
+      "static_ao_visibility",
       "wave_noise",
       "wave_value",
       "rgb_wave_glow",
@@ -34011,6 +34608,14 @@
       "sun_shadow_transmission",
       "local_light_shadow_rgb",
       "emitter_visibility",
+      "quad_light",
+      "quad_light_basis_x",
+      "quad_light_basis_y",
+      "quad_light_edge",
+      "quad_light_horizon",
+      "quad_light_clipped_edge",
+      "quad_light_form_factor",
+      "quad_light_radiance",
       "direct_light_source_enabled",
       "dynamic_light_debug_enabled",
       "runtime_dynamic_light_debug",
@@ -34038,6 +34643,12 @@
       "evaluate_baked_pbr_value",
       "bevy_irradiance_volume_light",
       "sample_voxel_gi_volume",
+      "rnm_frame",
+      "rnm_layer",
+      "surfel_atlas_layer",
+      "rc_probe_irradiance",
+      "rc_probe_covers",
+      "rc_receiver_covered",
       "voxel_probe_indirect",
       "clustered_dynamic_light_pbr",
       "evaluate_clustered_pbr_value",
@@ -34427,7 +35038,7 @@
       },
       "ClusterRecord": {
         "alignment": 4,
-        "size": 132,
+        "size": 260,
         "fields": {
           "count": {
             "offset": 0,
@@ -34437,9 +35048,9 @@
           },
           "indices": {
             "offset": 4,
-            "type": "array<u32, 32>",
+            "type": "array<u32, 64>",
             "alignment": 4,
-            "size": 128,
+            "size": 256,
             "stride": 4,
             "element": {
               "alignment": 4,
@@ -35115,8 +35726,8 @@
         }
       }
     },
-    "composed_source_sha256": "2c1b120c9bc3a3b2d6567b4d55de8246d1ceeb376a1149a9d4b4510e72b88ad9",
-    "slang_sha256": "55cc6aa42f0a1b4e12aa3aedb57d8001169e33355319619ba4ddb6db75822073",
+    "composed_source_sha256": "e153c59b0a0fbd77eadc5880dfb37a5de9122bdffa8c950ab73d5a1ee2b0ed73",
+    "slang_sha256": "6d3efbf9a8302bade9de4c23a94924a5b11043bda741a1d74ec12cf243386dbd",
     "all_original_overrides": {
       "ENABLE_PBR": ": bool = false",
       "ENABLE_POM": ": bool = false",
@@ -35138,6 +35749,7 @@
       "ENABLE_CLASSIC_RENDER_FLAGS": ": bool = true",
       "ENABLE_BAKED_SUN_RELIGHT": ": bool = false",
       "ENABLE_STATIC_BSP_AO": ": bool = true",
+      "ENABLE_STATIC_BSP_AO_ATLAS": ": bool = false",
       "ENABLE_DELUXE": ": bool = true",
       "ENABLE_DELUXE_SPECULAR": ": bool = true",
       "ENABLE_PLANAR_DEBUG": ": bool = true",
@@ -35160,6 +35772,7 @@
       "PBR_VERTEX_LIGHTGRID": ": bool = false",
       "LEGACY_WORLD_ENCODED_BLEND": ": bool = false",
       "JK2_LEGACY_COLOR": ": bool = false",
+      "MATERIAL_MAP_DEBUG": ": u32 = 1u",
       "ENABLE_WEATHER_SURFACE": ": bool = true",
       "ENABLE_CSM_COVERAGE": ": bool = false"
     },
@@ -35260,6 +35873,7 @@
           "snowflow_field_1",
           "snowflow_field_sampler",
           "specular_texture",
+          "static_ao_atlas",
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
@@ -35302,6 +35916,7 @@
           "ENABLE_POM",
           "ENABLE_SOURCE_MAP_WORLD",
           "ENABLE_STATIC_BSP_AO",
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
           "ENABLE_VOXEL_GI",
@@ -35418,8 +36033,19 @@
           "q3map_fast_contribution_visible",
           "q3map_light_scalar",
           "q3map_surface_angle",
+          "quad_light",
+          "quad_light_basis_x",
+          "quad_light_basis_y",
+          "quad_light_clipped_edge",
+          "quad_light_edge",
+          "quad_light_form_factor",
+          "quad_light_horizon",
+          "quad_light_radiance",
           "raster_glass_throughput",
           "raster_sun_glass_throughput",
+          "rc_probe_covers",
+          "rc_probe_irradiance",
+          "rc_receiver_covered",
           "reflection_probe_specular",
           "remove_baked_sun",
           "remove_inferred_blocked",
@@ -35428,6 +36054,8 @@
           "rend2_baked_specular_lobe",
           "rgb_wave_color",
           "rgb_wave_glow",
+          "rnm_frame",
+          "rnm_layer",
           "runtime_dynamic_light_debug",
           "sample_authored_baked_sun",
           "sample_baked_local",
@@ -35458,6 +36086,7 @@
           "snowflow_noise2",
           "snowflow_sample_uv",
           "snowflow_uv",
+          "static_ao_visibility",
           "static_baked_pbr",
           "static_csm_composed_sun",
           "static_sun_lightmap_receiver",
@@ -35465,6 +36094,7 @@
           "sun_shadow_transmission",
           "surface_deformation_should_discard",
           "surface_material_id",
+          "surfel_atlas_layer",
           "uses_legacy_constant_tint",
           "vanilla_wake_normal",
           "vanilla_wake_slope",
@@ -35688,6 +36318,7 @@
           "snowflow_field_1",
           "snowflow_field_sampler",
           "specular_texture",
+          "static_ao_atlas",
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
@@ -35728,6 +36359,7 @@
           "ENABLE_POM",
           "ENABLE_SOURCE_MAP_WORLD",
           "ENABLE_STATIC_BSP_AO",
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
           "ENABLE_VOXEL_GI",
@@ -35838,8 +36470,19 @@
           "q3map_fast_contribution_visible",
           "q3map_light_scalar",
           "q3map_surface_angle",
+          "quad_light",
+          "quad_light_basis_x",
+          "quad_light_basis_y",
+          "quad_light_clipped_edge",
+          "quad_light_edge",
+          "quad_light_form_factor",
+          "quad_light_horizon",
+          "quad_light_radiance",
           "raster_glass_throughput",
           "raster_sun_glass_throughput",
+          "rc_probe_covers",
+          "rc_probe_irradiance",
+          "rc_receiver_covered",
           "reflection_probe_specular",
           "remove_baked_sun",
           "remove_inferred_blocked",
@@ -35848,6 +36491,8 @@
           "rend2_baked_specular_lobe",
           "rgb_wave_color",
           "rgb_wave_glow",
+          "rnm_frame",
+          "rnm_layer",
           "runtime_dynamic_light_debug",
           "sample_authored_baked_sun",
           "sample_baked_local",
@@ -35878,6 +36523,7 @@
           "snowflow_noise2",
           "snowflow_sample_uv",
           "snowflow_uv",
+          "static_ao_visibility",
           "static_baked_pbr",
           "static_csm_composed_sun",
           "static_sun_lightmap_receiver",
@@ -35885,6 +36531,7 @@
           "sun_shadow_transmission",
           "surface_deformation_should_discard",
           "surface_material_id",
+          "surfel_atlas_layer",
           "uses_legacy_constant_tint",
           "vanilla_wake_normal",
           "vanilla_wake_slope",
@@ -35985,6 +36632,7 @@
           "snowflow_field_1",
           "snowflow_field_sampler",
           "specular_texture",
+          "static_ao_atlas",
           "static_lightgrid",
           "static_lightgrid_direction",
           "static_lightgrid_sampler",
@@ -36026,6 +36674,7 @@
           "ENABLE_POM",
           "ENABLE_SOURCE_MAP_WORLD",
           "ENABLE_STATIC_BSP_AO",
+          "ENABLE_STATIC_BSP_AO_ATLAS",
           "ENABLE_SURFACE_DEFORMATION",
           "ENABLE_VERTEX_DLIGHTS",
           "ENABLE_VOXEL_GI",
@@ -36144,8 +36793,19 @@
           "q3map_fast_contribution_visible",
           "q3map_light_scalar",
           "q3map_surface_angle",
+          "quad_light",
+          "quad_light_basis_x",
+          "quad_light_basis_y",
+          "quad_light_clipped_edge",
+          "quad_light_edge",
+          "quad_light_form_factor",
+          "quad_light_horizon",
+          "quad_light_radiance",
           "raster_glass_throughput",
           "raster_sun_glass_throughput",
+          "rc_probe_covers",
+          "rc_probe_irradiance",
+          "rc_receiver_covered",
           "reflection_probe_specular",
           "remove_baked_sun",
           "remove_inferred_blocked",
@@ -36154,6 +36814,8 @@
           "rend2_baked_specular_lobe",
           "rgb_wave_color",
           "rgb_wave_glow",
+          "rnm_frame",
+          "rnm_layer",
           "runtime_dynamic_light_debug",
           "sample_authored_baked_sun",
           "sample_baked_local",
@@ -36184,6 +36846,7 @@
           "snowflow_noise2",
           "snowflow_sample_uv",
           "snowflow_uv",
+          "static_ao_visibility",
           "static_baked_pbr",
           "static_csm_composed_sun",
           "static_sun_lightmap_receiver",
@@ -36191,6 +36854,7 @@
           "sun_shadow_transmission",
           "surface_deformation_should_discard",
           "surface_material_id",
+          "surfel_atlas_layer",
           "uses_legacy_constant_tint",
           "vanilla_wake_normal",
           "vanilla_wake_slope",
@@ -36292,6 +36956,8 @@
       }
     },
     "delegated_stage_entries": [
+      "fs_material_map_debug",
+      "fs_material_map_skip",
       "fs_ocean_far",
       "fs_sky",
       "fs_sky_box_bk",

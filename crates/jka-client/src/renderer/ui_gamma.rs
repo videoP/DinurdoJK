@@ -2,6 +2,7 @@
 //! No extra scene work: only menu frames receive the transparent egui pass.
 //! The native HUD uses its own fragment variant over existing geometry.
 use super::{create_ui_pipeline, FxBlend, Renderer};
+use super::ui_slang::UiShader;
 use std::collections::HashMap;
 
 pub(super) struct NativeUiGamma {
@@ -79,7 +80,8 @@ impl Renderer {
             label: Some("HW scene-only native UI shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ui_scene_gamma.wgsl")).into()),
         });
-        let pipeline = create_ui_pipeline(device, &layout, &shader, self.config.format);
+        let pipeline = create_ui_pipeline(device, &layout, &shader, self.config.format,
+            Some(UiShader::UiSceneGamma));
         let fx_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("HW scene-only encoded screen FX layout"),
             bind_group_layouts: &[Some(&self.screen_fx_texture_layout), Some(&gamma_layout)],
@@ -158,7 +160,7 @@ impl Renderer {
             label: Some("HW scene-only egui composite shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/renderer/ui_gamma_composite.wgsl")).into()),
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = UiShader::GammaComposite.render(device, &wgpu::RenderPipelineDescriptor {
             label: Some("HW scene-only egui composite"), layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
             primitive: wgpu::PrimitiveState::default(), depth_stencil: None,

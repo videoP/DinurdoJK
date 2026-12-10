@@ -159,6 +159,28 @@ struct ModelIrradianceVolumeSettings {
 [[vk::binding(5, 1)]] ConstantBuffer<ModelIrradianceVolumeSettings> entity_irradiance_info : register(b5, space1);
 [[vk::binding(6, 1)]] SamplerState entity_irradiance_sampler : register(s6, space1);
 
+[[vk::binding(10, 1)]] Texture3D<float4> entity_indirect_probes : register(t10, space1);
+[[vk::binding(11, 1)]] ConstantBuffer<ModelIrradianceVolumeSettings> entity_indirect_info : register(b11, space1);
+// Additive diffuse GI, E/pi, with per-face validity in alpha.
+float3 model_indirect_probe_light(float3 world_position, float3 normal_in) {
+    if (entity_indirect_info.volume_enabled_pad.x < 0.5 || entity_lighting.values.x != 2u || entity_lighting.values.w != 0u) return float3(0.0);
+    let probe = mul(entity_indirect_info.light_from_world,float4(world_position,1.0)).xyz;
+    if (any(abs(probe)>float3(0.5))) return float3(0.0);
+    uint width,height,depth;
+    entity_indirect_probes.GetDimensions(width,height,depth);
+    let atlas=float3(width,height,depth);
+    let cells=atlas/float3(1.0,2.0,3.0);
+    let uvw=clamp((probe+0.5)*cells,float3(0.5),cells-0.5)/atlas;
+    let n=normalize(normal_in);
+    let neg=select(n<float3(0.0),float3(0.5),float3(0.0));
+    let x=entity_indirect_probes.SampleLevel(entity_irradiance_sampler,uvw+float3(0.0,neg.x,0.0),0.0);
+    let y=entity_indirect_probes.SampleLevel(entity_irradiance_sampler,uvw+float3(0.0,neg.y,1.0/3.0),0.0);
+    let z=entity_indirect_probes.SampleLevel(entity_irradiance_sampler,uvw+float3(0.0,neg.z,2.0/3.0),0.0);
+    let w=n*n;
+    return max(x.rgb/max(x.a,0.05)*w.x+y.rgb/max(y.a,0.05)*w.y+z.rgb/max(z.a,0.05)*w.z,float3(0.0));
+}
+
+
 struct FixtureLight {
     float4 position_radius;
     float4 normal_power;
@@ -210,12 +232,15 @@ VertexOut vs_main(VertexIn input) {
 
 float4 lit_color(float3 normal, float3 world_position, float4 tex_in) {
 
-    let sky_gain = sky_world_model_gain(normal, world_position);
     let brightness = asfloat(entity_lighting.values.y);
     if (entity_lighting.values.x == 2u) {
-        return float4(tex_in.rgb * brightness * sky_gain
-            * model_irradiance_volume_light(world_position, normal), tex_in.a);
+        let probe = model_irradiance_sample(world_position, normal);
+        let sky_gain = sky_world_model_gain_with_share(normal, world_position, probe.a);
+        return float4(tex_in.rgb * brightness * (sky_gain
+            * probe.rgb
+            + model_indirect_probe_light(world_position, normal)), tex_in.a);
     }
+    let sky_gain = sky_world_model_gain(normal, world_position);
     return float4(tex_in.rgb * brightness * sky_gain, tex_in.a);
 }
 
@@ -535,7 +560,7 @@ float model_sky_authored_sun_share(float3 world_position, float3 n) {
     return clamp((x*w.x+y*w.y+z*w.z)*2.0,0.0,1.0);
 }
 
-float3 sky_world_model_gain(float3 normal, float3 world_position) {
+float3 sky_world_model_gain_with_share(float3 normal, float3 world_position, float authored_share) {
     let direct = entity_lighting.sky_world[6];
     if (direct.w <= 0.0) { return float3(1.0); }
     let n = normal * rsqrt(max(dot(normal, normal), 1e-12));
@@ -551,9 +576,14 @@ float3 sky_world_model_gain(float3 normal, float3 world_position) {
     let full_gain = clamp(ambient + direct.rgb * incidence * visibility, float3(0.03), float3(4.0));
     var share = 1.0;
     if (entity_lighting.sky_world[7].w > 0.5) {
-        share = model_sky_authored_sun_share(world_position, n);
+        share = authored_share;
+        if (authored_share < 0.0) { share = model_sky_authored_sun_share(world_position, n); }
     }
     return lerp(float3(1.0), full_gain, direct.w * share);
+}
+
+float3 sky_world_model_gain(float3 normal, float3 world_position) {
+    return sky_world_model_gain_with_share(normal, world_position, -1.0);
 }
 
 float model_celestial_cascade(float3 world, float3 normal, int index) {
@@ -593,10 +623,10 @@ float model_celestial_visibility(float3 world, float3 normal) {
     return lerp(1.0, visibility, clamp(model_celestial.params.z, 0.0, 1.0));
 }
 
-float3 model_irradiance_volume_light(float3 world_position, float3 normal_in) {
+float4 model_irradiance_sample(float3 world_position, float3 normal_in) {
 
     if (entity_irradiance_info.volume_enabled_pad.x < 0.5) {
-        return float3(1.0);
+        return float4(float3(1.0), 0.0);
     }
     let probe_space_pos =
         (mul(entity_irradiance_info.light_from_world, float4(world_position, 1.0))).xyz;
@@ -605,7 +635,7 @@ float3 model_irradiance_volume_light(float3 world_position, float3 normal_in) {
         (float3(1.0) - 2.0 * abs(probe_space_pos)) / (2.0 * falloff),
         float3(0.0), float3(1.0));
     let weight = min(min(axis_weights.x, axis_weights.y), axis_weights.z);
-    if (weight == 0.0) { return float3(1.0); }
+    if (weight == 0.0) { return float4(float3(1.0), 0.0); }
 
     let atlas_resolution = float3(djk_dims_entity_irradiance_volume());
     let resolution = atlas_resolution / float3(1.0, 2.0, 3.0);
@@ -625,8 +655,14 @@ float3 model_irradiance_volume_light(float3 world_position, float3 normal_in) {
     let rgb_z = face_z.rgb * (1.0 - face_z.a * remove);
     let nn = n * n;
 
-    return max((rgb_x * nn.x + rgb_y * nn.y + rgb_z * nn.z)
+    let rgb = max((rgb_x * nn.x + rgb_y * nn.y + rgb_z * nn.z)
                * entity_irradiance_info.falloff_intensity.w, float3(0.0));
+    let share = clamp((face_x.a*nn.x + face_y.a*nn.y + face_z.a*nn.z)*2.0, 0.0, 1.0);
+    return float4(rgb, share);
+}
+
+float3 model_irradiance_volume_light(float3 world_position, float3 normal_in) {
+    return model_irradiance_sample(world_position, normal_in).rgb;
 }
 
 float4 fixture_color(VertexOut input, float4 tex) { let base = lit_color(input.normal,input.world_position,tex)*input.color; return float4(base.rgb + tex.rgb*input.fixture_raw.rgb*asfloat(entity_lighting.values.y)*fixture_irradiance(input.world_position,input.normal),base.a); }
@@ -642,7 +678,7 @@ float fixture_visibility(FixtureLight light, float3 world, float3 normal, int sl
     let slope = 1.0 - max(dot(normal, -direction), 0.0);
     let biased = max(major - (0.5 + slope), near);
     let reference = far / (far-near) - far*near / ((far-near)*biased);
-    let helper = select(abs(direction.y)<0.9, float3(0.0,1.0,0.0), float3(1.0,0.0,0.0));
+    let helper = select(bool3(abs(direction.y)<0.9), float3(0.0,1.0,0.0), float3(1.0,0.0,0.0));
     let tangent = normalize(cross(direction,helper));
     let bitangent = cross(direction,tangent);
     let spread = 1.6 / float(djk_dims_fixture_depth().x);

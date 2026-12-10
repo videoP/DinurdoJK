@@ -99,9 +99,7 @@ pub(super) enum VideoSection {
     Display,
     Geometry,
     Lighting,
-    Relighting,
     EnvironmentLooks,
-    AdvancedEnvironment,
     Materials,
     Effects,
     PostProcessing,
@@ -132,11 +130,9 @@ impl VideoSection {
         (Self::PostProcessing, "Post processing"),
         (Self::Physics, "Physics"),
     ];
-    pub(in crate::app) const ENVIRONMENT: [(Self, &'static str); 12] = [
+    pub(in crate::app) const ENVIRONMENT: [(Self, &'static str); 10] = [
         (Self::Sun, "Sky"),
-        (Self::Relighting, "Relighting"),
         (Self::EnvironmentLooks, "Looks & profiles"),
-        (Self::AdvancedEnvironment, "Advanced environment"),
         (Self::Clouds, "Clouds"),
         (Self::Weather, "Weather"),
         (Self::Surface, "Surface"),

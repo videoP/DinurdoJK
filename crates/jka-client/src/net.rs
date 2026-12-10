@@ -2543,6 +2543,8 @@ fn ground_trace_text(label: &str, trace: Option<PredictionTraceDebug>) -> String
 
 pub struct PredictionInput<'a> {
     pub session: &'a ClientSession,
+    /// CG_ExecuteNewServerCommands has run through current snap's sequence.
+    pub configstrings: &'a std::collections::BTreeMap<u16, Vec<u8>>,
     pub snap: &'a Snapshot,
     pub next: Option<&'a Snapshot>,
     pub time: i32,
@@ -2814,7 +2816,7 @@ impl Predictor {
 
     /// CG_PredictPlayerState (TaystJK, including its vehicle path).
     pub fn predict(&mut self, input: PredictionInput<'_>) -> Result<(), String> {
-        let PredictionInput { session, snap, next, time, movement, world, entities, settings, simulated_projectiles, provisional, entity_graph, duel_states } = input;
+        let PredictionInput { session, configstrings, snap, next, time, movement, world, entities, settings, simulated_projectiles, provisional, entity_graph, duel_states } = input;
         let client_num = snap.player_state.field_i32("clientNum").unwrap_or(0);
         // cg.thisFrameTeleport is raised by CG_TransitionSnapshot when the
         // playerstate teleport bit or client number changes.
@@ -2863,7 +2865,7 @@ impl Predictor {
         let using_next = next.filter(|_| !next_frame_teleport && !self.this_frame_teleport);
         let base = using_next.unwrap_or(snap);
         // TaystJK CG_Piloting for the base playerState (which may be nextSnap's).
-        let vehicle = ridden_vehicle(&session.decoder().configstrings, snap, base)?;
+        let vehicle = ridden_vehicle(configstrings, snap, base)?;
         let piloting = vehicle.as_ref().filter(|vehicle| vehicle.piloting).map(|vehicle| vehicle.number);
         let old = self.predicted.clone().expect("seeded above");
 
@@ -2879,7 +2881,7 @@ impl Predictor {
         // native player. This separates bad input from a local replay failure.
         validate_prediction_snapshot(base)?;
         let base_ps = &base.player_state;
-        let mut prediction_settings = predict_settings(&session.decoder().configstrings, base_ps);
+        let mut prediction_settings = predict_settings(configstrings, base_ps);
         prediction_settings.plugin_disable = settings.plugin_disable;
         let duel = duel_states[usize::from(using_next.is_some())];
         prediction_settings.duel_client = base_ps.field_i32("clientNum").unwrap_or(-1);
@@ -2960,7 +2962,6 @@ impl Predictor {
         // CG_ClipMoveToEntities sizes vehicle NPCs from their vehicleInfo_t.
         // The cgame loads the vehicle extensions at CG_Init; here they load on
         // the first frame that has a vehicle at all.
-        let configstrings = &session.decoder().configstrings;
         let mut solids = prediction_solid_entities(base, entities, physics_time);
         let vehicle_solid = solids.iter().any(|solid| {
             solid.identity.entity_type == ET_NPC_TYPE && solid.identity.npc_class == CLASS_VEHICLE_NPC
@@ -4098,6 +4099,8 @@ mod tests {
                 predictor
                     .predict(PredictionInput {
                         session: net.session(),
+                        // Network-only probe has no CGame; it runs on latest received snapshot.
+                        configstrings: net.session().received_configstrings(),
                         snap: snapshot,
                         next: None,
                         time,

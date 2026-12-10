@@ -1,12 +1,12 @@
 //! Post state.
 use crate::renderer::{
     cloud_wind, create_auto_exposure_bind_group, create_bloom_bind_groups, create_bloom_pipeline,
-    create_cloud_resolve_bind_group, create_dof_bind_group,
+    create_dof_bind_group, create_dof_pipeline,
     create_gamma_post_bind_group, create_post_bind_group, create_post_pipeline, create_post_pipeline_for,
-    create_cloud_shadow_opaque_pipeline, create_legacy_global_fog_pipeline,
+    create_legacy_global_fog_pipeline,
     create_rain_post_pipeline,
     create_ssao_temporal_bind_groups, create_ssr_temporal_bind_groups, pipeline_hash,
-    CloudLayerSettings, CloudRenderSettings, CloudSunSettings, GlowMode, Mat4, PipelineJobKey,
+    CloudLayerSettings, CloudRenderSettings, CloudSunSettings, Mat4, PipelineJobKey,
     PostAaSettings, PostCameraFxSettings, PostCloudShadowSettings, PostCloudShapingSettings,
     PostCloudSkyAmbientSettings, PostCloudTemporalSettings, PostCloudTemporalTuningSettings,
     PostCloudVariationSettings, PostCloudWindSettings, PostColorSettings, PostFilmSettings,
@@ -42,36 +42,14 @@ impl Renderer {
         best
     }
 
-    /// Queue only the active extraction variant and the shared downsample PSO.
-    /// Off (without halation) does no polling or worker requests. Retain compiled
-    /// PSOs for later toggles; never wait for shader compilation on a frame.
+    /// Lazily compile one uniform-selected extraction and one downsample pipeline.
     pub(in crate::renderer) fn ensure_bloom_pipelines(&mut self) {
-        let (slot, entry, extraction) = match self.glow_mode {
-            GlowMode::Off if !self.halation_enabled => return,
-            GlowMode::Off | GlowMode::ModernBloom => (
-                0,
-                "fs_extract_modern",
-                &mut self.bloom_extract_modern_pipeline,
-            ),
-            GlowMode::JkaAuthored if self.halation_enabled => (
-                2,
-                "fs_extract_authored_halation",
-                &mut self.bloom_extract_authored_halation_pipeline,
-            ),
-            GlowMode::JkaAuthored => (
-                1,
-                "fs_extract_authored",
-                &mut self.bloom_extract_authored_pipeline,
-            ),
-            GlowMode::JkaAndBloom => (
-                3,
-                "fs_extract_combined",
-                &mut self.bloom_extract_combined_pipeline,
-            ),
-        };
+        if !self.glow_mode.enabled() && !self.halation_enabled {
+            return;
+        }
         for (slot, entry, pipeline) in [
-            (slot, entry, extraction),
-            (4, "fs_downsample", &mut self.bloom_downsample_pipeline),
+            (0, "fs_extract", &mut self.bloom_extract_pipeline),
+            (1, "fs_downsample", &mut self.bloom_downsample_pipeline),
         ] {
             if pipeline.is_some() {
                 continue;
@@ -86,13 +64,24 @@ impl Renderer {
             let device = self.device.clone();
             let layout = self.bloom_pipeline_layout.clone();
             self.pipeline_jobs.request(key, entry, move || {
-                let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("JKA lazy glow/bloom shader"),
-                    source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bloom.wgsl")).into()),
-                });
-                create_bloom_pipeline(&device, &layout, &shader, entry)
+                create_bloom_pipeline(&device, &layout, entry)
             });
         }
+    }
+
+    pub(in crate::renderer) fn ensure_dof_pipeline(&mut self) -> bool {
+        if self.dof_pipeline.is_some() { return true; }
+        let key = PipelineJobKey::new("dof", 0, 0);
+        if let Some(ready) = self.pipeline_jobs.take_ready(key) {
+            self.dof_pipeline = Some(ready);
+            return true;
+        }
+        let device = self.device.clone();
+        let layout = self.dof_pipeline_layout.clone();
+        self.pipeline_jobs.request(key, "gameplay DOF", move || {
+            create_dof_pipeline(&device, &layout)
+        });
+        false
     }
 
     /// Polls/queues the full post pipeline without ever waiting for compilation.
@@ -258,33 +247,6 @@ impl Renderer {
                 });
             }
         }
-    }
-
-    /// Specialized opaque-only cloud shadow pass, queued on the normal shader
-    /// worker. No compile, PSO, or draw overhead with cloud shadows disabled.
-    pub(in crate::renderer) fn ensure_cloud_shadow_opaque_pipeline(&mut self) {
-        if !self.clouds_enabled || !self.cloud_shadows_enabled
-            || self.cloud_shadow_opaque_pipeline.is_some()
-        {
-            return;
-        }
-        let format = self.scene_format();
-        let samples = self.msaa_samples;
-        let key = PipelineJobKey::new(
-            "cloud-shadow-opaque", 0, pipeline_hash(&(format, samples)),
-        );
-        if let Some(ready) = self.pipeline_jobs.take_ready(key) {
-            self.cloud_shadow_opaque_pipeline = Some(ready);
-            return;
-        }
-        let (device, layout, shader) = (
-            self.device.clone(),
-            self.post_pipeline_layout.clone(),
-            self.post_shader.clone(),
-        );
-        self.pipeline_jobs.request(key, "cloud shadow (before water)", move || {
-            create_cloud_shadow_opaque_pipeline(&device, &layout, &shader, format, samples)
-        });
     }
 
     /// In-scene legacy global fog pass, queued on the shader workers only while
@@ -524,115 +486,21 @@ impl Renderer {
                 dof_quality: self.dof_quality.shader_value(),
             },
             legacy_fog,
-            clouds: CloudRenderSettings {
-                values: [
-                    if self.clouds_enabled && self.cloud_backend == 0 { 1.0 } else { 0.0 },
-                    self.cloud_type.shader_value(),
-                    self.cloud_quality,
-                    self.cloud_coverage,
-                ],
-            },
-            cloud_layer: CloudLayerSettings {
-                values: [
-                    self.cloud_height,
-                    self.cloud_thickness,
-                    self.weather_wind.speed,
-                    self.weather_wind.direction.to_radians(),
-                ],
-            },
+            clouds: CloudRenderSettings { values: [0.0; 4] },
+            cloud_layer: CloudLayerSettings { values: [0.0; 4] },
             cloud_sun: {
                 let sun = self.active_sun();
                 CloudSunSettings {
-                    direction_intensity: [
-                        sun.direction[0],
-                        sun.direction[1],
-                        sun.direction[2],
-                        sun.intensity,
-                    ],
+                    direction_intensity: [sun.direction[0], sun.direction[1], sun.direction[2], sun.intensity],
                     color_density: [sun.color[0], sun.color[1], sun.color[2], 1.0],
                 }
             },
-            cloud_shadow: PostCloudShadowSettings {
-                values: [
-                    if self.clouds_enabled && self.cloud_shadows_enabled && self.cloud_backend == 0 {
-                        1.0
-                    } else {
-                        0.0
-                    },
-                    0.75,
-                    if self.cloud_temporal_depth_fix {
-                        1.0
-                    } else {
-                        0.0
-                    },
-                    if self.cloud_terrain_interaction {
-                        1.0
-                    } else {
-                        0.0
-                    },
-                ],
-            },
-            cloud_shaping: PostCloudShapingSettings {
-                values: [
-                    self.cloud_shear,
-                    self.cloud_base_variation,
-                    if self.cloud_empty_skip { 1.0 } else { 0.0 },
-                    self.cloud_aerial,
-                ],
-            },
-            cloud_sky_ambient: {
-                // Falls back to the stored default until a map with a skybox is
-                // loaded, so the menu backdrop and fog-only levels still light
-                // clouds sensibly.
-                let sky = self
-                    .world
-                    .as_ref()
-                    .map_or(self.cloud_sky_average, |world| world.sky_average);
-                PostCloudSkyAmbientSettings {
-                    values: [
-                        sky[0],
-                        sky[1],
-                        sky[2],
-                        if self.cloud_sky_ambient_enabled {
-                            1.0
-                        } else {
-                            0.0
-                        },
-                    ],
-                }
-            },
-            cloud_temporal_tuning: PostCloudTemporalTuningSettings {
-                values: [
-                    self.cloud_history_blend,
-                    self.cloud_motion_reject,
-                    if self.cloud_history_depth_reject {
-                        1.0
-                    } else {
-                        0.0
-                    },
-                    if self.cloud_shape_evolution { 1.0 } else { 0.0 },
-                ],
-            },
-            cloud_variation: PostCloudVariationSettings {
-                values: [
-                    self.cloud_thickness_variation,
-                    self.cloud_size,
-                    self.weather_wind.gust,
-                    self.weather_wind.shift.to_radians(),
-                ],
-            },
-            cloud_temporal: PostCloudTemporalSettings {
-                values: [
-                    if self.clouds_enabled && self.cloud_temporal_enabled {
-                        1.0
-                    } else {
-                        0.0
-                    },
-                    if self.cloud_history_valid { 1.0 } else { 0.0 },
-                    (self.cloud_temporal_frame_index & 3) as f32,
-                    CLOUD_INTERLEAVE_GRID as f32,
-                ],
-            },
+            cloud_shadow: PostCloudShadowSettings { values: [0.0; 4] },
+            cloud_shaping: PostCloudShapingSettings { values: [0.0; 4] },
+            cloud_sky_ambient: PostCloudSkyAmbientSettings { values: [0.0; 4] },
+            cloud_temporal_tuning: PostCloudTemporalTuningSettings { values: [0.0; 4] },
+            cloud_variation: PostCloudVariationSettings { values: [0.0; 4] },
+            cloud_temporal: PostCloudTemporalSettings { values: [0.0; 4] },
             cloud_wind: if self.clouds_enabled {
                 cloud_wind::terms(
                     cloud_wind::CloudWind {
@@ -747,7 +615,12 @@ impl Renderer {
         };
         self.queue
             .write_buffer(&self.post_buffer, 0, bytemuck::bytes_of(&uniform));
+        // Keep camera-motion and DOF specialization stable across transient
+        // movement/idle, underwater classification and first-use compilation.
+        // The shader's runtime shutter early-out still avoids the samples.
         post_feature_mask(&uniform)
+            | (if self.motion_blur_strength > 0.001 { 2 } else { 0 })
+            | (if self.depth_of_field_strength > 0.001 { 4 } else { 0 })
     }
 
     pub(in crate::renderer) fn write_ssao_temporal_uniform(
@@ -839,13 +712,6 @@ impl Renderer {
     }
 
     pub(in crate::renderer) fn rebuild_post_bind_group(&mut self) {
-        // The march target is recreated with the other cloud targets whenever
-        // render resolution changes, so its bind group has to follow.
-        self.cloud_resolve_bind_group = create_cloud_resolve_bind_group(
-            &self.device,
-            &self.cloud_resolve_layout,
-            &self.targets.cloud_march_view,
-        );
         self.auto_exposure_bind_group = create_auto_exposure_bind_group(
             &self.device,
             &self.auto_exposure_layout,
@@ -883,6 +749,7 @@ impl Renderer {
             &self.targets.scene_view,
             self.targets.authored_glow.as_ref().map(|target| &target.view),
             self.targets.bloom.as_ref(),
+            &self.bloom_mode_buffer,
         );
         self.dof_bind_group = create_dof_bind_group(
             &self.device,
@@ -919,10 +786,7 @@ impl Renderer {
                                     )
                                 },
                             );
-                        let cloud_noise = self
-                            .cloud_noise_resources
-                            .as_ref()
-                            .unwrap_or(&self.cloud_noise_fallback);
+                        let cloud_noise = self.active_host_cloud_noise();
                         create_post_bind_group(
                             &self.device,
                             &self.post_layout,
@@ -943,6 +807,7 @@ impl Renderer {
                             &cloud_noise.detail_view,
                             &cloud_noise.sampler,
                             &self.targets.cloud_transfer_views[cloud_index],
+                            &self.white.view,
                             self.weather.rain.collision_view(),
                             &self.targets.rain_haze_mask_view,
                             &cloud_noise.weather_view,
@@ -964,8 +829,8 @@ impl Renderer {
         // sampler. Binding self.targets.scene_view in a pass writing to that
         // texture would violate wgpu attachment usage even if code ignores it.
         let history = &self.targets.history_views[0];
-        let noise = self.cloud_noise_resources.as_ref().unwrap_or(&self.cloud_noise_fallback);
-        self.cloud_shadow_opaque_bind_group = create_post_bind_group(
+        let noise = self.active_host_cloud_noise();
+        self.legacy_fog_bind_group = create_post_bind_group(
             &self.device,
             &self.post_layout,
             history,
@@ -985,6 +850,7 @@ impl Renderer {
             &noise.detail_view,
             &noise.sampler,
             &self.targets.cloud_transfer_views[0],
+            &self.white.view,
             self.weather.rain.collision_view(),
             &self.targets.rain_haze_mask_view,
             &noise.weather_view,

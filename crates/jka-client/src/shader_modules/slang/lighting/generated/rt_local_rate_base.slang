@@ -35,7 +35,7 @@ struct PointLight {
 };
 struct ClusterRecord {
     uint count;
-    uint indices[32];
+    uint indices[64];
 };
 struct VertexOut {
     float4 clip_position;
@@ -150,7 +150,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     let cluster = cluster_for_fragment(input);
     if (cluster.count == 0u) { rt_local_store(pixel, uint4(0u), uint4(0u)); return; }
     var signature = uint(rt_sample_count()) + 8u * rt_shadow_settings.flags.z;
-    for (uint i = 0u; i < min(cluster.count, 32u); i += 1u) {
+    for (uint i = 0u; i < min(cluster.count, 64u); i += 1u) {
         signature = rt_light_hash(signature, dynamic_lights[cluster.indices[i]], cluster.indices[i]);
     }
     let rate = max(rt_shadow_settings.dimensions.w, 1u);
@@ -186,7 +186,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (trace) {
         seed = rt_emitter_seed(input);
         masks = uint4(0u);
-        for (uint i = 0u; i < min(cluster.count, 32u); i += 1u) {
+        for (uint i = 0u; i < min(cluster.count, 64u); i += 1u) {
             let light = dynamic_lights[cluster.indices[i]];
 
             if (light.shadow.w < 0.5) { continue; }

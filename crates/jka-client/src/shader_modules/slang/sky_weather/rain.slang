@@ -125,7 +125,7 @@ struct DropOut {
 };
 
 [shader("vertex")]
-DropOut vs_drop(uint vertex_index : SV_VertexID, uint instance_index : SV_InstanceID) {
+DropOut vs_drop(uint vertex_index : SV_VulkanVertexID, uint instance_index : SV_VulkanInstanceID) {
     DropOut result_out;
     let particle = particles[instance_index];
     // Under water every drop is above the surface; none of it is visible from below.
@@ -251,7 +251,7 @@ struct SplashOut {
 };
 
 [shader("vertex")]
-SplashOut vs_splash(uint vertex_index : SV_VertexID, uint instance_index : SV_InstanceID) {
+SplashOut vs_splash(uint vertex_index : SV_VulkanVertexID, uint instance_index : SV_VulkanInstanceID) {
     SplashOut result_out;
     let particle = particles[instance_index];
     if (rain.look.y > 0.5 || particle.position_state.w < 1.5) {

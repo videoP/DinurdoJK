@@ -22,6 +22,7 @@ mod environment;
 mod menu_look;
 pub(crate) use menu_look::{default_fx_placements, default_prop_placements, menu_stage, menu_props_dependency, MenuStage};
 mod geometry;
+mod hmm;
 mod lighting;
 mod memory;
 mod lightmaps;
@@ -111,7 +112,7 @@ use reflections::{
 };
 #[cfg(test)]
 use source::render_sun;
-use source::{authored_sun, map_asset_name, validate_map_name};
+use source::{authored_sky_light, authored_surface_emission, authored_sun, map_asset_name, validate_map_name};
 pub(crate) use source_map::brushes::reconstruct_brush;
 use source_map::brushes::{
     face_uv, is_utility_shader, map_chunk_key, map_vec, reconstruct_source_brushes,
@@ -1044,6 +1045,52 @@ fn phase_lap(timings: &mut MapLoadTimings, phase: usize, clock: &mut Instant) {
     *clock = Instant::now();
 }
 
+pub use hmm::algorithm::HmmAlgorithm;
+
+/// HMM settings applied when the map is prepared. The distance fade is live
+/// in the renderer. Float bits make map preparation cache equality exact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HmmSettings {
+    /// 0 off, 1 authored heightmaps, 2 authored or generated heightmaps.
+    pub mode: u8,
+    pub algorithm: HmmAlgorithm,
+    pub quality: u8,
+    pub max_tris: u32,
+    pub max_tex_size: u32,
+    pub threshold_bits: u32,
+    pub global_scale_bits: u32,
+    pub seam_fade_bits: u32,
+    /// Generation workers; 0 uses every CPU (upstream hmmthreads).
+    pub threads: u8,
+    /// Weight of the per-material relief table (0 = uniform upstream relief).
+    pub material_scale_bits: u32,
+}
+impl Default for HmmSettings {
+    fn default() -> Self {
+        Self {
+            mode: 0,
+            algorithm: HmmAlgorithm::Upstream,
+            quality: 2,
+            max_tris: 4096,
+            max_tex_size: 512,
+            threshold_bits: 1.0_f32.to_bits(),
+            global_scale_bits: 1.0_f32.to_bits(),
+            seam_fade_bits: 4.0_f32.to_bits(),
+            threads: 0,
+            material_scale_bits: 1.0_f32.to_bits(),
+        }
+    }
+}
+impl HmmSettings {
+    pub fn material_scale(self) -> f32 { f32::from_bits(self.material_scale_bits) }
+    pub fn threshold(self) -> f32 { f32::from_bits(self.threshold_bits) }
+    pub fn global_scale(self) -> f32 { f32::from_bits(self.global_scale_bits) }
+    pub fn seam_fade(self) -> f32 { f32::from_bits(self.seam_fade_bits) }
+}
+
+/// Streamed Tesseract HMM: map-load units and the worker-side builder.
+pub use hmm::{HmmBuilder, HmmFadeRecord, HmmMesh, PreparedHmm};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MapPrepareOptions {
     /// BSP scenery only: skip player collision, movement timings and mark indices.
@@ -1063,6 +1110,7 @@ pub struct MapPrepareOptions {
     /// Build Rapier's static visual-physics world on the map-prep worker.
     pub client_physics: bool,
     pub gen_normal_maps: bool,
+    pub hmm: HmmSettings,
     pub float_lightmap: bool,
     /// Resolved output/map overbright at map load (JK2 auto range tracks
     /// output bits so JK2MV preserves raw BSP lighting bytes at 0 and 1).
@@ -1099,6 +1147,10 @@ pub struct MapPrepareOptions {
     /// assets0.pk3 through assets3.pk3 cannot be globally shadowed by addon/loose
     /// providers. Explicit dependencies of an active .mtr remain source-affine.
     pub allow_asset_overrides: bool,
+    /// `fs_allowAssetOverrides 1`: with ordinary overrides off, addons that ship
+    /// PBR maps may still replace the retail texture. Applied only with
+    /// `pbr_materials`; see `AssetSearchPath::pbr_asset_overrides_allowed`.
+    pub asset_overrides_pbr_only: bool,
     /// Build the static acoustic triangle scene that feeds Steam Audio's
     /// offline probe/reflection/pathing bake. When false there is no acoustic
     /// geometry work during map preparation.
@@ -1140,6 +1192,7 @@ impl Default for MapPrepareOptions {
             river_promotion: 0,
             client_physics: false,
             gen_normal_maps: false,
+            hmm: HmmSettings::default(),
             float_lightmap: false,
             overbright_bits: 0,
             map_overbright_bits: 0,
@@ -1149,7 +1202,8 @@ impl Default for MapPrepareOptions {
             source_spatial_batches: false,
             pbr_materials: true,
             glass_promotion: false,
-            allow_asset_overrides: true,
+            allow_asset_overrides: false,
+            asset_overrides_pbr_only: true,
             steam_audio: false,
             steam_audio_unless_eal: false,
             steam_audio_eal_probes: false,
@@ -1356,6 +1410,13 @@ impl StaticLightGrid {
 
     pub fn into_classic_entity_grid(self) -> ClassicEntityLightGrid {
         self.classic_entity_grid
+    }
+}
+
+impl ClassicEntityLightGrid {
+    /// JKA-space lattice: first cell origin, cell size and cell counts.
+    pub fn layout(&self) -> ([f32; 3], [f32; 3], [u32; 3]) {
+        (self.origin, self.size, self.bounds)
     }
 }
 
@@ -1647,6 +1708,7 @@ pub struct GrassInstance {
 
 #[derive(Debug, Clone)]
 pub struct GrassPatch {
+    pub tuft: crate::materials::GrassTuftMaterial,
     pub instances: Vec<GrassInstance>,
     pub pvs_signature: Vec<u64>,
     pub center: [f32; 3],
@@ -1801,6 +1863,28 @@ mod thermal_liquid_tests {
     }
 }
 
+pub use lighting::quad_basis;
+
+/// Emitting surface of a q3map2 surfacelight fixture.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LampShape {
+    /// q3map2-style axial pieces, `[x, y, z, area fraction]` in render space
+    /// (nudged off the emitter like the fixture position). Empty for a
+    /// single-piece fixture. The RC lamp list samples these.
+    pub pieces: Vec<[f32; 4]>,
+    /// Minimum-area rectangle on the fixture plane: centre (on the surface,
+    /// render space), x axis scaled by its half width, and half height
+    /// along normal x axis. Direct light integrates this polygon.
+    pub quad: Option<LampQuad>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LampQuad {
+    pub center: [f32; 3],
+    pub axis_x: [f32; 3],
+    pub half_y: f32,
+}
+
 #[derive(Clone)]
 pub struct PreparedMap {
     pub river_plans: Arc<Vec<jka_river::river_promotion::Plan>>,
@@ -1853,6 +1937,8 @@ pub struct PreparedMap {
     pub bsp_compiled_model_surfaces: Vec<bool>,
     /// OpenJK-style coarse dlight rejection metadata, indexed by BSP surface.
     pub legacy_dlight_surfaces: Vec<LegacyDlightSurface>,
+    /// Baked HMM displacement: base vertices for the renderer's distance fade.
+    pub hmm: Option<Arc<PreparedHmm>>,
     /// Coarse material/lightmap batches used by OFF and MINIMAL PVS modes.
     pub batches: Vec<DrawBatch>,
     /// Exact PVS-signature sub-batches. They reference subranges of the same
@@ -1904,9 +1990,18 @@ pub struct PreparedMap {
     pub lights: Vec<DynamicLight>,
     /// Full emitter pool for the change-triggered lightmap bake; independent of runtime caps.
     pub static_bake_lights: Vec<DynamicLight>,
+    /// Emitter shapes of fixtures in `static_bake_lights`, keyed by the
+    /// fixture lamp's position bits.
+    pub static_lamp_pieces: Vec<([u32; 3], LampShape)>,
     /// Global q3map2 source-.map lighting controls. Compiled BSPs keep zeroes.
     pub source_map_lighting: SourceMapLighting,
     pub sun: Option<DirectionalSun>,
+    /// q3map2 sky `q3map_surfacelight` as uniform sky radiance (engine light
+    /// units); `None` without one or for uncompiled source maps.
+    pub authored_sky_light: Option<[f32; 3]>,
+    /// Non-sky q3map2 `q3map_surfacelight` radiance per BSP shader index
+    /// (engine light units); empty without emitters or for source maps.
+    pub authored_surface_emission: Vec<Option<[f32; 3]>>,
     pub baked_sun_encoding: Option<BakedSunEncoding>,
     /// Static directional lighting derived from the JKA RBSP lightgrid.
     pub static_light_grid: Option<StaticLightGrid>,

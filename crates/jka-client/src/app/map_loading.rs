@@ -87,6 +87,7 @@ pub(in crate::app) struct MapLoadingState {
     pub(in crate::app) sub_bsp_names: Vec<String>,
     pub(in crate::app) active_game_dir: Option<String>,
     pub(in crate::app) preparation_finished: bool,
+    pub(in crate::app) world_uploaded: bool,
     pub(in crate::app) bars: [MapLoadingBarState; 12],
 }
 
@@ -100,6 +101,7 @@ impl MapLoadingState {
             sub_bsp_names: Vec::new(),
             active_game_dir: active_game.map(|path| path.display().to_string()),
             preparation_finished: false,
+            world_uploaded: false,
             bars: [
                 MapLoadingBarState {
                     task: Task::MapBspParse,
@@ -362,8 +364,8 @@ impl MapLoadingState {
         bars.push(MapLoadingBar {
             phase: crate::ui::MapLoadingPhase::Gpu,
             label: "RENDERER SETUP",
-            completed: 0,
-            total: u32::from(self.preparation_finished),
+            completed: u32::from(self.world_uploaded),
+            total: u32::from(self.preparation_finished || self.world_uploaded),
             skipped: false,
             no_work: false,
         });
@@ -373,8 +375,8 @@ impl MapLoadingState {
         bars.push(MapLoadingBar {
             phase: crate::ui::MapLoadingPhase::Ready,
             label: "FIRST WORLD FRAME",
-            completed: 0,
-            total: u32::from(self.preparation_finished),
+            completed: u32::from(self.world_uploaded),
+            total: u32::from(self.preparation_finished || self.world_uploaded),
             skipped: false,
             no_work: false,
         });
@@ -459,6 +461,17 @@ fn with_join_rows(mut ui: MapLoadingUi, connection: MapLoadingBar,
 }
 
 impl App {
+    pub(in crate::app) fn add_gameplay_media_bar(&self, ui: &mut MapLoadingUi) {
+        let session = self.game_session.as_ref().filter(|session| session.map_name.as_deref().is_some_and(|name|
+            Self::normalized_bsp_name(name) == Self::normalized_bsp_name(&ui.map_name)));
+        let completed = if let Some(load) = session.and_then(|s| s.gameplay_media_load.as_ref()) {
+            let (completed, operation) = load.progress();
+            ui.status_line = Some(operation.into());
+            completed
+        } else if session.is_some_and(|s| s.gameplay_media_finished) { 700 } else { 0 };
+        ui.bars.push(join_bar(crate::ui::MapLoadingPhase::Assets, "GAMEPLAY MEDIA", completed, 700));
+    }
+
     /// One native loading screen, from connect through the first active
     /// snapshot. The SERVER CONTENT row becomes the current per-file download
     /// bar without introducing a new row partway through the join.
@@ -497,7 +510,13 @@ impl App {
                     })
             });
         if !joining {
-            return self.loading.as_ref().map(MapLoadingState::ui);
+            return self.loading.as_ref().map(|loading| {
+                let mut ui = loading.ui();
+                if self.game_session.as_ref().is_some_and(|session| {
+                    session.phase == crate::app::SessionPhase::WaitingForMap
+                }) { self.add_gameplay_media_bar(&mut ui); }
+                ui
+            });
         }
 
         let net = self.net.as_ref();
@@ -664,6 +683,7 @@ impl App {
         } else {
             "Waiting for map preparation to begin...".to_owned()
         });
+        self.add_gameplay_media_bar(&mut ui);
         // Native loading hover is evaluated against the same Taffy tree used
         // for painting. The pointer is a physical-pixel coordinate.
         ui.pointer = Some([self.cursor_position.0 as f32, self.cursor_position.1 as f32]);
@@ -682,6 +702,7 @@ impl App {
             river_promotion: scene::river_promotion::mode(),
             client_physics: self.video.client_physics || self.video.breakables_enhanced,
             gen_normal_maps: self.video.gen_normal_maps,
+            hmm: self.video.hmm,
             float_lightmap: self.video.float_lightmap && (self.video.hdr || self.video.hdr_output != 0),
             overbright_bits: self.video.effective_overbright_bits(self.live_input.is_jk2() || self.fs_roots.active_jk2.is_some()),
             map_overbright_bits: self.video.effective_map_overbright_bits(self.live_input.is_jk2() || self.fs_roots.active_jk2.is_some()),
@@ -692,6 +713,7 @@ impl App {
             pbr_materials: self.video.pbr,
             glass_promotion: crate::materials::glass_promotion_enabled(),
             allow_asset_overrides: self.video.allow_asset_overrides,
+            asset_overrides_pbr_only: self.video.asset_overrides_pbr_only,
             steam_audio: self.audio.may_use_steam(),
             // EAL with the Steam fallback: only levels without a `.eal`.
             steam_audio_unless_eal: self.audio.steam_audio_unless_eal(),
@@ -701,7 +723,7 @@ impl App {
             // `menudevmap`: the stage look (water, retextures, fx) without props.
             menu_look: self.menu_look_play,
             menu_props: false,
-            shitter_world: self.video.collision_world,
+            shitter_world: self.video.collision_world && self.world_visibility_debug_allowed(),
         }
     }
 
@@ -966,6 +988,9 @@ impl App {
     }
 
     pub(in crate::app) fn frontend_background_prepare_options(&self) -> scene::MapPrepareOptions {
+        if let Some(options) = self.shader_cache_prepare_options() {
+            return options;
+        }
         let mut options = self.current_map_prepare_options();
         // The menu scene is visual-only. Do not build gameplay-only collision or
         // kick an offline Steam Audio bake simply because duel3 is on screen.
@@ -1119,6 +1144,7 @@ impl App {
         }
         let label = source.label();
         self.static_ao_progress = None;
+        self.world_gi_progress = None;
         self.sun_bake_progress = None;
         self.baked_sun_auto_status = crate::renderer::BakedSunAutoStatus::Calibrating;
         self.baked_sun_direction_status = crate::renderer::BakedSunDirectionStatus::Idle;
@@ -1279,6 +1305,7 @@ impl App {
         let request_id = self.latest_request_id;
         let started = Instant::now();
         self.static_ao_progress = None;
+        self.world_gi_progress = None;
         self.sun_bake_progress = None;
         self.baked_sun_auto_status = crate::renderer::BakedSunAutoStatus::Calibrating;
         self.baked_sun_direction_status = crate::renderer::BakedSunDirectionStatus::Idle;

@@ -75,7 +75,7 @@ fn model_sky_authored_sun_share(world_position: vec3<f32>, n: vec3<f32>) -> f32 
     return clamp((x*w.x+y*w.y+z*w.z)*2.0,0.0,1.0);
 }
 
-fn sky_world_model_gain(normal: vec3<f32>, world_position: vec3<f32>) -> vec3<f32> {
+fn sky_world_model_gain_with_share(normal: vec3<f32>, world_position: vec3<f32>, authored_share: f32) -> vec3<f32> {
     let direct = entity_lighting.sky_world[6];
     if (direct.w <= 0.0) { return vec3<f32>(1.0); }
     let n = normal * inverseSqrt(max(dot(normal, normal), 1e-12));
@@ -91,9 +91,14 @@ fn sky_world_model_gain(normal: vec3<f32>, world_position: vec3<f32>) -> vec3<f3
     let full_gain = clamp(ambient + direct.rgb * incidence * visibility, vec3<f32>(0.03), vec3<f32>(4.0));
     var share = 1.0;
     if entity_lighting.sky_world[7].w > 0.5 {
-        share = model_sky_authored_sun_share(world_position, n);
+        share = authored_share;
+        if authored_share < 0.0 { share = model_sky_authored_sun_share(world_position, n); }
     }
     return mix(vec3<f32>(1.0), full_gain, direct.w * share);
+}
+
+fn sky_world_model_gain(normal: vec3<f32>, world_position: vec3<f32>) -> vec3<f32> {
+    return sky_world_model_gain_with_share(normal, world_position, -1.0);
 }
 
 // Existing JKA cascade ABI and textures, shared with the world receiver.
@@ -157,11 +162,11 @@ struct ModelIrradianceVolumeSettings {
 @group(1) @binding(5) var<uniform> entity_irradiance_info: ModelIrradianceVolumeSettings;
 @group(1) @binding(6) var entity_irradiance_sampler: sampler;
 
-fn model_irradiance_volume_light(world_position: vec3<f32>, normal_in: vec3<f32>) -> vec3<f32> {
+fn model_irradiance_sample(world_position: vec3<f32>, normal_in: vec3<f32>) -> vec4<f32> {
     // No map / missing lightgrid: preserve the previous unlit model baseline,
     // rather than darkening every model with an empty placeholder volume.
     if (entity_irradiance_info.volume_enabled_pad.x < 0.5) {
-        return vec3<f32>(1.0);
+        return vec4<f32>(vec3<f32>(1.0), 0.0);
     }
     let probe_space_pos =
         (entity_irradiance_info.light_from_world * vec4<f32>(world_position, 1.0)).xyz;
@@ -170,7 +175,7 @@ fn model_irradiance_volume_light(world_position: vec3<f32>, normal_in: vec3<f32>
         (vec3<f32>(1.0) - 2.0 * abs(probe_space_pos)) / (2.0 * falloff),
         vec3<f32>(0.0), vec3<f32>(1.0));
     let weight = min(min(axis_weights.x, axis_weights.y), axis_weights.z);
-    if (weight == 0.0) { return vec3<f32>(1.0); }
+    if (weight == 0.0) { return vec4<f32>(vec3<f32>(1.0), 0.0); }
 
     let atlas_resolution = vec3<f32>(textureDimensions(entity_irradiance_volume));
     let resolution = atlas_resolution / vec3<f32>(1.0, 2.0, 3.0);
@@ -197,6 +202,41 @@ fn model_irradiance_volume_light(world_position: vec3<f32>, normal_in: vec3<f32>
     // For one map volume the Bevy weight normalization cancels. Match BSP's
     // intensity without clipping bright probes: irradiance is lighting, not
     // a display color constrained to [0, 1].
-    return max((rgb_x * nn.x + rgb_y * nn.y + rgb_z * nn.z)
+    let rgb = max((rgb_x * nn.x + rgb_y * nn.y + rgb_z * nn.z)
                * entity_irradiance_info.falloff_intensity.w, vec3<f32>(0.0));
+    let share = clamp((face_x.a*nn.x + face_y.a*nn.y + face_z.a*nn.z)*2.0, 0.0, 1.0);
+    return vec4<f32>(rgb, share);
+}
+
+fn model_irradiance_volume_light(world_position: vec3<f32>, normal_in: vec3<f32>) -> vec3<f32> {
+    return model_irradiance_sample(world_position, normal_in).rgb;
+}
+
+// Additive diffuse indirect lighting from the live surfel transport. Same
+// Bevy/Source face layout as the baked volume, but alpha means coverage, not
+// authored sunlight. Never subtract sun or apply sky gain to this contribution.
+@group(1) @binding(10) var entity_indirect_probes: texture_3d<f32>;
+@group(1) @binding(11) var<uniform> entity_indirect_info: ModelIrradianceVolumeSettings;
+fn model_indirect_probe_light(world_position: vec3<f32>, normal_in: vec3<f32>) -> vec3<f32> {
+    if entity_indirect_info.volume_enabled_pad.x < 0.5 || entity_lighting.values.x != 2u || entity_lighting.values.w != 0u { return vec3<f32>(0.0); }
+    let probe = (entity_indirect_info.light_from_world * vec4<f32>(world_position,1.0)).xyz;
+    if any(abs(probe) > vec3<f32>(0.5)) { return vec3<f32>(0.0); }
+    let atlas = vec3<f32>(textureDimensions(entity_indirect_probes));
+    let lanes = select(1.0, 2.0, entity_indirect_info.volume_enabled_pad.y > 0.5);
+    let cells = atlas / vec3<f32>(lanes,2.0,3.0);
+    let uvw = clamp((probe+0.5)*cells,vec3<f32>(0.5),cells-0.5)/atlas;
+    let n = normalize(normal_in);
+    let neg = select(vec3<f32>(0.0),vec3<f32>(0.5),n<vec3<f32>(0.0));
+    let x = textureSampleLevel(entity_indirect_probes,entity_irradiance_sampler,uvw+vec3<f32>(0.0,neg.x,0.0),0.0);
+    let y = textureSampleLevel(entity_indirect_probes,entity_irradiance_sampler,uvw+vec3<f32>(0.0,neg.y,1.0/3.0),0.0);
+    let z = textureSampleLevel(entity_indirect_probes,entity_irradiance_sampler,uvw+vec3<f32>(0.0,neg.z,2.0/3.0),0.0);
+    // Renormalize the trilinear valid-probe coverage independently per face;
+    // the face's normal weight remains part of the ambient-cube integral.
+    let w=n*n;
+    let first=x.rgb/max(x.a,0.05)*w.x+y.rgb/max(y.a,0.05)*w.y+z.rgb/max(z.a,0.05)*w.z;
+    if lanes < 1.5 { return max(first,vec3<f32>(0.0)); }
+    let dx=textureSampleLevel(entity_indirect_probes,entity_irradiance_sampler,uvw+vec3<f32>(0.5,neg.x,0.0),0.0);
+    let dy=textureSampleLevel(entity_indirect_probes,entity_irradiance_sampler,uvw+vec3<f32>(0.5,neg.y,1.0/3.0),0.0);
+    let dz=textureSampleLevel(entity_indirect_probes,entity_irradiance_sampler,uvw+vec3<f32>(0.5,neg.z,2.0/3.0),0.0);
+    return max(first+dx.rgb/max(dx.a,0.05)*w.x+dy.rgb/max(dy.a,0.05)*w.y+dz.rgb/max(dz.a,0.05)*w.z,vec3<f32>(0.0));
 }

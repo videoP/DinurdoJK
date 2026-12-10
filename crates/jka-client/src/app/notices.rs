@@ -519,12 +519,16 @@ impl App {
                         let _ = self.fire_console_notification_alert();
                     }
                     let text = self.translate_server_text(&text);
-                    for line in text.lines().filter(|line| !line.is_empty()) {
-                        if chat_from_demo { continue; } // Indexed timeline owns demo prints.
-                        if line_kind == crate::logging::ConsoleLineKind::Normal {
-                            self.push_console_line(line.to_owned());
-                        } else {
-                            self.push_console_notification(line.to_owned(), line_kind);
+                    // Keep intentional empty rows in server-authored tables.
+                    // A terminal LF is already consumed by `lines()`, so this
+                    // does not add an extra blank row to ordinary prints.
+                    if !chat_from_demo { // Indexed timeline owns demo prints.
+                        for line in text.lines() {
+                            if line_kind == crate::logging::ConsoleLineKind::Normal {
+                                self.push_console_line(line.to_owned());
+                            } else {
+                                self.push_console_notification(line.to_owned(), line_kind);
+                            }
                         }
                     }
                 }

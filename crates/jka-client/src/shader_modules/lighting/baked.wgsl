@@ -219,7 +219,7 @@ fn static_baked_pbr(
     let deluxe_sample = textureSample(deluxemap_texture, lightmap_sampler, input.lightmap_uv);
     let jka_direction = deluxe_sample.rgb * 2.0 - vec3<f32>(1.0);
     let renderer_direction = vec3<f32>(jka_direction.x, jka_direction.z, -jka_direction.y);
-    let compiled_deluxe = deluxe_sample.a > 0.5 && dot(renderer_direction, renderer_direction) >= 1e-5;
+    let compiled_deluxe = pbr_settings.deluxe.x > 0.5 && deluxe_sample.a > 0.5 && dot(renderer_direction, renderer_direction) >= 1e-5;
     if (compiled_deluxe) {
         l = normalize(renderer_direction);
     } else if (static_lightgrid.origin_enabled.w > 0.5) {
@@ -449,12 +449,17 @@ fn light_bsp_surface(lightmap: vec3<f32>, flux: f32, input: VertexOut) -> vec3<f
     let static_receiver = !fully_realtime && static_sun_lightmap_receiver(input);
     var unshadowed: vec3<f32>;
     if fully_realtime {
-        unshadowed = vec3<f32>(0.25 * lighting_settings.baked_indirect_adjust.x);
+        // Shaded RC owns indirect light where it reaches the receiver, so the
+        // flat ambient shrinks to a tenth there, as an offset on the bounce.
+        // Where RC cannot reach (e.g. vertex-lit models under the
+        // lightmap-space atlas) it stays whole, so those do not go black.
+        unshadowed = vec3<f32>(select(0.25 * lighting_settings.baked_indirect_adjust.x, 0.025 * lighting_settings.baked_indirect_adjust.x, rc_receiver_covered(input)));
     } else if static_receiver {
         unshadowed = shade_composed_sun(lightmap, flux, input);
     } else {
         unshadowed = select(remove_baked_sun(lightmap, flux, input), lightmap, composed_lightmap_receiver(input));
     }
+    if static_receiver && (lighting_settings.baked_sun_debug_mode.w & (1u<<11u))!=0u {return unshadowed;}
     var remaining = unshadowed;
     if !fully_realtime { remaining = shade_baked_local(unshadowed, input); }
     if (static_receiver || lighting_settings.baked_sun_debug_mode.x != 0u

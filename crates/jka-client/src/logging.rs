@@ -406,6 +406,8 @@ pub enum ShaderEvent {
     /// A Slang SPIR-V cache miss: a real compile ran (expected once per
     /// genuinely new shader, not after every release).
     CacheMiss,
+    /// Successful DX12 PSO stage from Slang SPIR-V, lowered by Naga, not native DXIL.
+    Bridge,
 }
 
 static LOG_DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
@@ -422,11 +424,13 @@ pub fn set_shader_event_map(map: &str) {
 /// `<TAG> v<version> | <detail> | <first seen time> map=<map>`.
 pub fn shader_event(kind: ShaderEvent, detail: &str) {
     static RECORDED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    static BRIDGE_RECORDED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     static ALERTED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let tag = match kind {
         ShaderEvent::Failed => "FAILED",
         ShaderEvent::Unported => "UNPORTED",
         ShaderEvent::CacheMiss => "MISS",
+        ShaderEvent::Bridge => "BRIDGE",
     };
     if kind == ShaderEvent::Failed
         && ALERTED.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner()).insert(detail.to_owned())
@@ -437,9 +441,15 @@ pub fn shader_event(kind: ShaderEvent, detail: &str) {
         );
     }
     let Some(directory) = LOG_DIRECTORY.get() else { return };
-    let path = directory.join(SHADER_EVENT_LOG);
+    // Successes must never consume the fallback log's distinct-event budget.
+    let (log_name, old_name, recorded_set) = if kind == ShaderEvent::Bridge {
+        ("shader_bridge.log", "shader_bridge.old.log", &BRIDGE_RECORDED)
+    } else {
+        (SHADER_EVENT_LOG, "shader_fallbacks.old.log", &RECORDED)
+    };
+    let path = directory.join(log_name);
     let key = format!("{tag} v{} | {detail}", env!("CARGO_PKG_VERSION"));
-    let mut recorded = RECORDED
+    let mut recorded = recorded_set
         .get_or_init(|| {
             // Seed from earlier runs so a recurring issue is one line per version.
             let earlier = std::fs::read_to_string(&path).unwrap_or_default();
@@ -451,7 +461,7 @@ pub fn shader_event(kind: ShaderEvent, detail: &str) {
         return;
     }
     if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > SHADER_EVENT_LOG_MAX_BYTES) {
-        let _ = std::fs::rename(&path, directory.join("shader_fallbacks.old.log"));
+        let _ = std::fs::rename(&path, directory.join(old_name));
     }
     let map = SHADER_EVENT_MAP.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let line = format!(

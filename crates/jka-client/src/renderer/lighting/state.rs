@@ -68,9 +68,16 @@ impl Renderer {
                 .map(|light| if rt { light.blade_segments.as_ref().map_or(1, |v| v.len().max(1)) } else { 1 })
                 .sum::<usize>().min(MAX_DYNAMIC_LIGHTS)
         } else { 0 };
-        world.dynamic_lights.iter().enumerate()
+        // Each enabled source takes one slot in index order; the extra pieces
+        // of merged area fixtures follow every primary (upload_light_buffer),
+        // so primaries keep the GPU indices baked_local_shader_inputs packs.
+        let budget = MAX_DYNAMIC_LIGHTS - priority_transients;
+        let (primaries, extras) = world.dynamic_lights.iter().enumerate()
             .filter(|(index,light)| self.static_gpu_light_enabled(world,*index,light))
-            .take(MAX_DYNAMIC_LIGHTS - priority_transients).count()
+            .take(budget)
+            .fold((0, 0), |(primaries, extras), (index, light)| (primaries + 1,
+                extras + self.runtime_lamp_pieces(world, index, light).map_or(0, |p| p.len().saturating_sub(1))));
+        (primaries + extras).min(budget)
     }
 
     pub(in crate::renderer) fn active_transient_light_count(&self) -> usize {
@@ -289,6 +296,11 @@ impl Renderer {
     }
 
     pub(in crate::renderer) fn upload_light_buffer(&self) {
+        /// Runtime cutoff of a q3map area light: envelope sqrt(photons / 4)
+        /// instead of the bake's sqrt(photons / 1).
+        fn area_runtime_radius(envelope: f32) -> f32 {
+            (envelope * 0.5).max(32.0)
+        }
         let Some(world) = self.world.as_ref() else {
             return;
         };
@@ -314,31 +326,56 @@ impl Renderer {
         // Legacy/Vertex/Clustered Lite intentionally exclude map point lights; they are
         // for runtime-authored RE_AddLightToScene/FX sources. Area lights remain independently gated.
         let mut gpu_lights = Vec::with_capacity(MAX_DYNAMIC_LIGHTS);
+        let mut extra_pieces = Vec::new();
         let static_budget = self.active_static_light_count();
+        // PVS cull: keep every slot (shader indices and the transient range
+        // must not move) but flag lights whose influence box touches no
+        // cluster the camera can see, so the cluster builder skips them.
+        let view_cluster = world.last_cluster.flatten();
+        world.light_pvs_cluster.set(world.last_cluster);
+        let pvs_hidden = |index: usize| world.visibility.as_ref()
+            .zip(world.light_clusters.get(index).and_then(Option::as_ref))
+            .is_some_and(|(vis, clusters)| !clusters.is_empty() && !vis.visible(view_cluster, clusters));
         for (index, light) in world.dynamic_lights.iter().enumerate() {
             if gpu_lights.len() >= static_budget { break; }
             let baked_layer = if self.baked_local_lightmap_active() { world.static_sun.local_lights.iter().position(|(source,_)|*source==index) } else { None };
             if !self.static_gpu_light_enabled(world,index,light) {continue;}
             let shadow_only = baked_layer.is_none() && self.inferred_shadow_source_enabled(world,index)
                 && !self.static_runtime_light_enabled(world,index,light);
+            let shadow_only = shadow_only || (baked_layer.is_none() && pvs_hidden(index));
+            // Merged area fixtures are lit as their pieces: the first takes
+            // the fixture's slot, the rest follow all primaries.
+            let pieces = self.runtime_lamp_pieces(world, index, light).unwrap_or(&[]);
+            let piece_lights: Vec<_> = pieces.iter().map(|piece| super::lightmap_local::piece_light(light, piece)).collect();
+            let first_piece = piece_lights.first();
+            let light = first_piece.unwrap_or(light);
             // Baked q3map area lamps reach the GPU only as shadow/wet-specular
             // sources; their diffuse light is in the lamp lightmap. The smooth
             // runtime formula must not see photons/255, so upload an equivalent
             // smooth intensity matching inverse-square at a quarter radius.
             let q3map_area = light.falloff == crate::renderer::scene::DynamicLightFalloff::InverseSquare
                 && light.emitter_normal.iter().any(|v| v.abs() > 1e-6);
+            // q3map2's envelope (light.radius) is where the bake stops adding
+            // 1/255. Per pixel, that tail put dozens of fixtures in every
+            // cluster; the runtime radius stops at 4/255 (half the envelope),
+            // where the smooth falloff already reaches zero.
+            let quad = if q3map_area && baked_layer.is_none() { self.runtime_lamp_quad(world, index, light) } else { None };
+            // A rectangle reaches as far from its corners as a point does
+            // from its centre.
+            let quad_reach = quad.map_or(0.0, |q| glam::Vec3::from_array(q.axis_x).length().hypot(q.half_y));
+            let gpu_radius = if q3map_area && baked_layer.is_none() { area_runtime_radius(light.radius) + quad_reach } else { light.radius };
             let (gpu_intensity, gpu_falloff) = if q3map_area {
-                let quarter = (light.radius * 0.25).max(16.0);
+                let quarter = (gpu_radius * 0.25).max(16.0);
                 (light.intensity / (quarter * quarter) / (0.75 * 0.75 * 0.35), 0.0)
             } else {
                 (light.intensity, light.falloff.shader_value())
             };
-            gpu_lights.push(GpuPointLight {
+            let primary = GpuPointLight {
                 position_radius: [
                     light.position[0],
                     light.position[1],
                     light.position[2],
-                    light.radius,
+                    gpu_radius,
                 ],
                 color_intensity: [
                     light.color[0],
@@ -361,11 +398,39 @@ impl Renderer {
                     light.extra_distance,
                     0.0,
                 ],
-            });
+            };
+            let mut primary = primary;
+            if let Some(quad) = quad {
+                // light_interface.wgsl quad_light packing.
+                let n = glam::Vec3::from_array(light.emitter_normal).normalize_or_zero();
+                let axis = glam::Vec3::from_array(quad.axis_x);
+                let half_x = axis.length().max(1.0);
+                let (b1, b2) = crate::scene::quad_basis(n);
+                let t = axis / half_x;
+                let angle = t.dot(b2).atan2(t.dot(b1)).rem_euclid(std::f32::consts::TAU);
+                let centre = glam::Vec3::from_array(quad.center) + n * 8.0;
+                primary.position_radius = [centre.x, centre.y, centre.z, gpu_radius];
+                let kind = if primary.emitter[3] > 1.5 { 2.0 } else { 1.0 };
+                let e = n * quad.half_y.max(1.0);
+                primary.emitter = [e.x, e.y, e.z, kind + 0.25 + 0.2 * (angle / std::f32::consts::TAU).min(0.999_99)];
+                primary.shadow[3] = -half_x;
+            }
+            for piece in piece_lights.iter().skip(1) {
+                let radius = area_runtime_radius(piece.radius);
+                let quarter = (radius * 0.25).max(16.0);
+                let mut gpu = primary;
+                gpu.position_radius = [piece.position[0], piece.position[1], piece.position[2], radius];
+                gpu.color_intensity[3] = piece.intensity / (quarter * quarter) / (0.75 * 0.75 * 0.35);
+                gpu.shadow[2] = piece.extra_distance;
+                extra_pieces.push(gpu);
+            }
+            gpu_lights.push(primary);
             if gpu_lights.len() == static_budget {
                 break;
             }
         }
+        let piece_room = static_budget.saturating_sub(gpu_lights.len());
+        gpu_lights.extend(extra_pieces.into_iter().take(piece_room));
 
         let remaining = MAX_DYNAMIC_LIGHTS.saturating_sub(gpu_lights.len());
         if self.runtime_transient_lights_enabled() {
@@ -506,8 +571,10 @@ impl Renderer {
         // not legacy baked-sun darkening from the hidden solar shadow map.
         let runtime_celestial_enabled = self.sun_lighting
             || (self.sun_override && self.blue_water_night());
+        // A map built only for capsule shadows stays invisible to the world
+        // shader, which would otherwise sample it per pixel for no effect.
         let old_map = self.shadow_resources.original_sun_cache.filter(|cache| {
-            self.baked_sun_shadow_map && self.world.as_ref().is_some_and(|world| {
+            self.baked_sun_shadow_map && self.original_sun_map_for_world() && self.world.as_ref().is_some_and(|world| {
                 !world.source_map && world.remap_asset_hash == cache.map_identity
                     && world.sun_bake.baked_direction().is_some_and(|sun| sun.direction == cache.direction)
             })
@@ -584,6 +651,8 @@ impl Renderer {
                 0.0,
             ],
             baked_indirect_adjust: [
+                // Fully Realtime flat ambient; bsp.wgsl shrinks it to an offset
+                // where shaded RC covers the receiver (rc_receiver_covered).
                 self.baked_indirect_scale,
                 self.baked_indirect_saturation,
                 self.baked_sun_edge_softness,
@@ -594,11 +663,14 @@ impl Renderer {
                 self.baked_indirect_highlight_preserve,
                 baked_shadow_ids[0], baked_shadow_ids[1],
             ],
-            baked_sun_debug_mode: [if sun_bake_ready { self.baked_sun_debug_mode } else { 0 }, u32::from(self.baked_sun_cache_active()), u32::from(self.static_sun_lightmap_active()) | (u32::from(self.baked_local_lightmap_active()) << 1) | (u32::from(self.baked_local_shadows && !self.baked_local_lightmap_active()) << 2) | (u32::from(self.static_world_csm_composed()) << 3) | (u32::from(self.baked_sun_removal_contour && self.world.as_ref().is_some_and(|world| world.sun_bake.contour_masks.is_some())) << 4), u32::from(self.baked_local_moving_casters()) | (u32::from(all_local_baked)<<1) | (u32::from(self.lamp_shadow_ab == 4)<<2)
+            baked_sun_debug_mode: [if sun_bake_ready && self.lightmap_signal == 15 && self.sun_override && self.relighting_mode==1 { 3 } else if sun_bake_ready { self.baked_sun_debug_mode } else { 0 }, u32::from(self.baked_sun_cache_active()), u32::from(self.static_sun_lightmap_active()) | (u32::from(self.baked_local_lightmap_active()) << 1) | (u32::from(self.baked_local_shadows && !self.baked_local_lightmap_active()) << 2) | (u32::from(self.static_world_csm_composed()) << 3) | (u32::from(self.baked_sun_removal_contour && self.world.as_ref().is_some_and(|world| world.sun_bake.contour_masks.is_some())) << 4), u32::from(self.baked_local_moving_casters()) | (u32::from(all_local_baked)<<1) | (u32::from(self.lamp_shadow_ab == 4)<<2)
                 | (u32::from(self.world.as_ref().and_then(|w| w.baked_sun_cache.as_ref())
                     .is_some_and(|cache| cache.sky_overlay_active()))<<8)
                 // Bit 9: Fully Realtime. The shader never reads authored lightmaps.
-                | (u32::from(self.fully_realtime_world()) << 9)],
+                | (u32::from(self.fully_realtime_world()) << 9)
+                | (u32::from(self.world.as_ref().and_then(|w|w.baked_sun_cache.as_ref())
+                    .is_some_and(|c|c.adaptive_sun_active()))<<10)
+                | (u32::from(sun_bake_ready && self.lightmap_signal==15 && self.sun_override && self.relighting_mode==1)<<11)],
             runtime_sun_direction: {
                 let toward = -Vec3::from_array(runtime_light.direction);
                 // w is reserved for the authored vanilla-sky night blend.

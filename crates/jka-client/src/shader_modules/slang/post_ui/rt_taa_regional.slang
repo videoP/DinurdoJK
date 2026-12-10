@@ -9,7 +9,7 @@ struct PointLight {
 
 struct ClusterRecord {
     uint count;
-    uint indices[32];
+    uint indices[64];
 };
 
 struct LightingSettings {
@@ -39,7 +39,7 @@ bool rt_taa_mask(float2 uv, float depth) {
     let tile = min(uint2(uv * float2(16.0, 9.0)), uint2(15u, 8u));
     let slice = min(uint(clamp(log(max(depth, 1.0)) / log(65536.0), 0.0, 0.999999) * 24.0), 23u);
     let cluster_index = slice * 144u + tile.y * 16u + tile.x;
-    for (var i = 0u; i < min(rt_taa_clusters[cluster_index].count, 32u); i += 1u) {
+    for (var i = 0u; i < min(rt_taa_clusters[cluster_index].count, 64u); i += 1u) {
         let index = rt_taa_clusters[cluster_index].indices[i];
         if (index >= rt_taa_lighting.values.y) { continue; }
         let light = rt_taa_lights[index];

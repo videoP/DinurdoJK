@@ -213,7 +213,7 @@ StaticPbrLighting static_baked_pbr(VertexOut wp_input, float3 albedo, float2 uv,
     let deluxe_sample = wp_sample(deluxemap_texture, lightmap_sampler, wp_input.lightmap_uv);
     let jka_direction = deluxe_sample.rgb * 2.0 - float3(1.0);
     let renderer_direction = float3(jka_direction.x, jka_direction.z, -jka_direction.y);
-    let compiled_deluxe = deluxe_sample.a > 0.5 && dot(renderer_direction, renderer_direction) >= 1e-5;
+    let compiled_deluxe = pbr_settings.deluxe.x > 0.5 && deluxe_sample.a > 0.5 && dot(renderer_direction, renderer_direction) >= 1e-5;
     if (compiled_deluxe) {
         l = normalize(renderer_direction);
     } else if (static_lightgrid.origin_enabled.w > 0.5) {
@@ -441,6 +441,7 @@ float3 light_bsp_surface(float3 lightmap, float flux, VertexOut wp_input) {
     } else {
         unshadowed = select(composed_lightmap_receiver(wp_input), lightmap, remove_baked_sun(lightmap, flux, wp_input));
     }
+    if (static_receiver && (lighting_settings.baked_sun_debug_mode.w & (1u<<11u))!=0u) return unshadowed;
     var remaining = unshadowed;
     if (!fully_realtime) { remaining = shade_baked_local(unshadowed, wp_input); }
     if (static_receiver || lighting_settings.baked_sun_debug_mode.x != 0u

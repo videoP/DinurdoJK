@@ -14,6 +14,7 @@ struct CameraUniform {
 // Pipeline-specialized: false compiles self-applied Legacy fog out entirely.
 // Rebuilt only when global/manual or source-local Legacy fog activation changes.
 override ENABLE_LEGACY_FOG: bool = false;
+override ENABLE_GRASS_BURN: bool = false;
 
 // @djk-include geometry/grass.wgsl#GrassGlobals
 
@@ -25,6 +26,8 @@ override ENABLE_LEGACY_FOG: bool = false;
 @group(1) @binding(2) var noise_sampler: sampler;
 @group(1) @binding(3) var<uniform> grass: GrassGlobals;
 @group(1) @binding(4) var blade_detail: texture_2d<f32>;
+@group(1) @binding(11) var<uniform> tuft_params: vec4<f32>;
+@group(1) @binding(12) var grass_burn_field: texture_2d<u32>;
 @group(2) @binding(0) var shadow_texture: texture_depth_2d_array;
 @group(2) @binding(1) var shadow_sampler: sampler_comparison;
 @group(2) @binding(2) var<uniform> shadow_settings: ShadowSettings;
@@ -55,6 +58,7 @@ struct VertexOutput {
     @location(5) baked_light: vec3<f32>,
     @location(6) ground_tint: vec4<f32>,
     @location(7) @interpolate(flat) fog_slot: u32,
+    @location(10) @interpolate(flat) burn: vec2<f32>,
     // BLADE_MATERIAL_VARYINGS
 };
 
@@ -69,8 +73,11 @@ fn rotate_x(v: vec3<f32>, angle: f32) -> vec3<f32> {
 }
 
 // @djk-include geometry/grass.wgsl#rotate_y
+// @djk-include geometry/grass.wgsl#tuft_transform
+// @djk-include geometry/grass.wgsl#grass_burn
 
 // @djk-include geometry/grass.wgsl#ease_in_quartic
+// @djk-include geometry/grass.wgsl#grass_contact
 
 // @djk-include lighting/shadow_sampling.wgsl#sample_shadow_map_bevy_hardware
 
@@ -168,7 +175,30 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     // follows the continuously integrated shared wind so every weather effect sees
     // the same gust at the same world location/time. Grass responds to 20% of that
     // air speed (prepared on the CPU in grass.weather_wind.w).
-    let crushed_factor = 1.0;
+    let contact = grass_contact(root_world, hash1);
+    if (grass.interaction_info.x > 0.5) {
+        // grass.cpp grassheight is one global (7 Cube units = the JKA reference height).
+        let tuft_vertex = tuft_offset(input.position, grass.params.w * world_scale,
+            tuft_params.y, hash1, hash0, camera_distance_m, contact.xy,
+            tuft_wind(root_world, hash1, time, prevailing_world_angle, wind_speed));
+
+        let world_position = root_world + tuft_vertex / world_scale;
+        var out: VertexOutput;
+        out.position = camera.view_proj * vec4<f32>(world_position, 1.0);
+        out.uv = input.uv;
+        out.world_position = world_position;
+        out.normal = vec3<f32>(0.0, 1.0, 0.0);
+        // Root distance is already available and differs from per-vertex distance by at
+        // most the blade height; using it for fog/material LOD removes a second length().
+        out.camera_distance_m = camera_distance_m;
+        out.blade_random = hash1;
+        out.baked_light = instance.baked_light.rgb;
+        out.ground_tint = instance.ground_tint;
+        out.fog_slot = instance.fog_slot;
+        out.burn = grass_burn_state(root_world);
+        return out;
+    }
+    let crushed_factor = contact.z;
     let turn_angle_base = (mix(-0.15, 0.15, hash0) + clump2 * clumping_factor) * TAU;
     let advected_root = root_m3.xz - wind_advection_offset;
     let direction_noise = textureSampleLevel(
@@ -193,7 +223,10 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     ) * crushed_factor;
     wind_strength *= wind_strength;
     wind_strength = min(wind_strength * mix(0.6, 0.7, hash1) * wind_speed, 1.0);
-    let turn_angle = mix(turn_angle_base, wind_direction, wind_strength);
+    var turn_angle = mix(turn_angle_base, wind_direction, wind_strength);
+    if (crushed_factor < 0.999 && dot(contact.xy, contact.xy) > 0.0001) {
+        turn_angle = atan2(contact.x, contact.y);
+    }
 
     let bend_angle_base = mix(0.12, 0.25, hash1 + height_offset * 0.1) * PI * height_factor;
     let turbulence_time = time + height_factor * height_factor * 0.25;
@@ -211,7 +244,7 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     );
     wind_strength_turbulence *= wind_strength_turbulence;
     wind_strength_turbulence *= mix(0.16, 0.25 * hash0, clump1) * PI * min(wind_speed, 1.0);
-    let bend_angle = mix(0.45 * PI, bend_angle_base + wind_strength_turbulence, crushed_factor);
+    let bend_angle = mix(0.63 * PI, bend_angle_base + wind_strength_turbulence, crushed_factor);
 
     // These two angles are shared by every transform below. Spell out the sin/cos
     // once so the GPU does not have to rediscover them for the vertex, normal and
@@ -252,6 +285,7 @@ fn vs_main(input: VertexInput) -> VertexOutput {
         camera_right = normalize(camera_right);
     }
     vertex_m += camera_right * thicken_factor * thicken_direction;
+
     // BLADE_MATERIAL_OFFSET
 
     let world_position = root_world + vertex_m / world_scale;
@@ -267,6 +301,7 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     out.baked_light = instance.baked_light.rgb;
     out.ground_tint = instance.ground_tint;
     out.fog_slot = instance.fog_slot;
+    out.burn = grass_burn_state(root_world);
     // BLADE_MATERIAL_TANGENT
     return out;
 }
@@ -277,66 +312,76 @@ fn vs_main(input: VertexInput) -> VertexOutput {
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let fog_factor = exp(-input.camera_distance_m * 0.017);
 
-    // Horizontally rounded blade normal from the source fragment().
+    let tuft = grass.interaction_info.x > 0.5;
+    // Horizontally rounded blade normal from the source fragment(). Tesseract
+    // tufts write a fixed up normal (grass.cfg gnormpackdef vec3(0.5, 0.5, 1.0)).
     var normal = normalize(rotate_y(input.normal, mix(-0.12, 0.12, input.uv.x) * PI));
-    normal = mix(vec3<f32>(0.0, 1.0, 0.0), normal, fog_factor);
+    normal = select(mix(vec3<f32>(0.0, 1.0, 0.0), normal, fog_factor), vec3<f32>(0.0, 1.0, 0.0), tuft);
 
     let height_factor = 1.0 - input.uv.y;
-    var albedo = mix(grass.base_color.rgb, grass.tip_color.rgb, ease_in_quartic(height_factor));
-    albedo *= mix(0.1, 1.0, height_factor * height_factor);
-    albedo = mix(
-        mix(grass.base_color.rgb, grass.tip_color.rgb, 0.5) * 0.5,
-        albedo,
-        fog_factor,
-    );
+    var albedo: vec3<f32>;
+    if (tuft) {
+        let sprite = textureSample(blade_detail, noise_sampler, tuft_sprite_uv(input.uv, textureDimensions(blade_detail)));
+        if (select((sprite.a <= tuft_params.x), (sprite.a >= -tuft_params.x), (tuft_params.x < 0.0))) { discard; }
+        albedo = sprite.rgb * (1.0 - pow(input.uv.y, 5.0));
+    } else {
+        albedo = mix(grass.base_color.rgb, grass.tip_color.rgb, ease_in_quartic(height_factor));
+        albedo *= mix(0.1, 1.0, height_factor * height_factor);
+        albedo = mix(
+            mix(grass.base_color.rgb, grass.tip_color.rgb, 0.5) * 0.5,
+            albedo,
+            fog_factor,
+        );
 
-    // One 64x64 RGBA lookup now supplies deliberately visible blade material
-    // structure: coarse mottling, lengthwise fibres, chlorophyll variation and a
-    // faint dry component. It is tiny enough to remain cache-resident in practice.
-    let detail_x = select(input.uv.x, 1.0 - input.uv.x, input.blade_random > 0.5);
-    let detail = textureSampleLevel(
-        blade_detail,
-        noise_sampler,
-        vec2<f32>(detail_x, input.uv.y),
-        0.0,
-    ).rgb;
-    let blade_value = mix(0.78, 1.20, input.blade_random);
-    let detail_tint = vec3<f32>(
-        mix(0.52, 1.43, detail.r),
-        mix(0.58, 1.38, detail.g),
-        mix(0.48, 1.28, detail.b),
-    );
-    albedo *= detail_tint * blade_value;
+        // One 64x64 RGBA lookup now supplies deliberately visible blade material
+        // structure: coarse mottling, lengthwise fibres, chlorophyll variation and a
+        // faint dry component. It is tiny enough to remain cache-resident in practice.
+        let detail_x = select(input.uv.x, 1.0 - input.uv.x, input.blade_random > 0.5);
+        let detail = textureSampleLevel(
+            blade_detail,
+            noise_sampler,
+            vec2<f32>(detail_x, input.uv.y),
+            0.0,
+        ).rgb;
+        let blade_value = mix(0.78, 1.20, input.blade_random);
+        let detail_tint = vec3<f32>(
+            mix(0.52, 1.43, detail.r),
+            mix(0.58, 1.38, detail.g),
+            mix(0.48, 1.28, detail.b),
+        );
+        albedo *= detail_tint * blade_value;
 
-    // A small dry-tip contribution remains material texture, not the SSS effect;
-    // keep it weak so yellow only becomes pronounced where sunlight transmits.
-    let dry_tip = smoothstep(0.72, 1.0, height_factor)
-        * smoothstep(0.66, 0.91, input.blade_random * 0.55 + detail.b * 0.45);
-    albedo = mix(albedo, albedo * vec3<f32>(1.06, 1.01, 0.82), dry_tip * 0.07);
+        // A small dry-tip contribution remains material texture, not the SSS effect;
+        // keep it weak so yellow only becomes pronounced where sunlight transmits.
+        let dry_tip = smoothstep(0.72, 1.0, height_factor)
+            * smoothstep(0.66, 0.91, input.blade_random * 0.55 + detail.b * 0.45);
+        albedo = mix(albedo, albedo * vec3<f32>(1.06, 1.01, 0.82), dry_tip * 0.07);
 
-    // Rebase the complete blade material onto the ground's linear albedo.
-    // Multiplication keeps fibres, mottling, root/tip contrast and per-blade
-    // color/value variation; replacing albedo here would flatten that detail.
-    // Match the same ground target at every distance. Normalize against the
-    // material's average before detail, accounting for its existing distance
-    // flattening so that fading root/tip contrast does not shift average color.
-    if (input.ground_tint.a > 0.5) {
-        // Integral over blade height of mix(base, tip, h^4) * (0.1 + 0.9*h^2).
-        let near_reference = grass.base_color.rgb * 0.4
-            + (grass.tip_color.rgb - grass.base_color.rgb) * (0.1 / 5.0 + 0.9 / 7.0);
-        let far_reference = mix(grass.base_color.rgb, grass.tip_color.rgb, 0.5) * 0.5;
-        let reference_albedo = mix(far_reference, near_reference, fog_factor);
-        albedo *= input.ground_tint.rgb / max(reference_albedo, vec3<f32>(0.001));
+        // Rebase the complete blade material onto the ground's linear albedo.
+        // Multiplication keeps fibres, mottling, root/tip contrast and per-blade
+        // color/value variation; replacing albedo here would flatten that detail.
+        // Match the same ground target at every distance. Normalize against the
+        // material's average before detail, accounting for its existing distance
+        // flattening so that fading root/tip contrast does not shift average color.
+        if (input.ground_tint.a > 0.5) {
+            // Integral over blade height of mix(base, tip, h^4) * (0.1 + 0.9*h^2).
+            let near_reference = grass.base_color.rgb * 0.4
+                + (grass.tip_color.rgb - grass.base_color.rgb) * (0.1 / 5.0 + 0.9 / 7.0);
+            let far_reference = mix(grass.base_color.rgb, grass.tip_color.rgb, 0.5) * 0.5;
+            let reference_albedo = mix(far_reference, near_reference, fog_factor);
+            albedo *= input.ground_tint.rgb / max(reference_albedo, vec3<f32>(0.001));
+        }
     }
-
+    albedo = grass_char_albedo(albedo, input.burn);
     let edge_distance = min(input.uv.x, 1.0 - input.uv.x);
     let edge_mask = 1.0 - smoothstep(0.008, 0.085, edge_distance);
 
     // GodotGrass light(): custom diffuse that never reaches zero, plus back-light SSS.
     let toward_sun = normalize(grass.sun_direction_strength.xyz);
     let view = normalize(camera.camera_pos_time.xyz - input.world_position);
-    let diffuse_factor = pow(4.0, dot(normal, toward_sun)) / 4.0;
-    let sss_factor = max(-dot(view, toward_sun), 0.0) * 0.5;
+    // Tufts: plain deferred-style Lambert on the up normal, no back-light terms.
+    let diffuse_factor = select(pow(4.0, dot(normal, toward_sun)) / 4.0, max(dot(normal, toward_sun), 0.0), tuft);
+    let sss_factor = select(max(-dot(view, toward_sun), 0.0) * 0.5, 0.0, tuft);
 
     // Reuse the world's existing cascaded sun map. This only receives terrain/world
     // shadows; grass is intentionally not added as a shadow caster in this pass.
@@ -387,8 +432,8 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         ambient = vec3<f32>(grass.relight.y);
     }
 
-    let lit = albedo * (ambient + direct) + edge_transmission;
-    return vec4<f32>(apply_grass_legacy_fog(lit, input.world_position, input.fog_slot), 1.0);
+    let lit = albedo * (ambient + direct) + select(edge_transmission, vec3<f32>(0.0), tuft);
+    return vec4<f32>(apply_grass_legacy_fog(lit + grass_burn_emission(input.burn, height_factor, input.blade_random), input.world_position, input.fog_slot), 1.0);
 }
 
 @fragment

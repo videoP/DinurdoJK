@@ -1,5 +1,5 @@
 // WP06: port of world_flare_occlusion_msaa.wgsl, including referenced named WGSL sections.
-// Candidate only; consult port.json for ABI and compiler status.
+// Live on Vulkan. Keep in step with world_flare_occlusion.wgsl (MSAA), the other-backend path.
 struct FlareCamera {
     column_major float4x4 view_proj;
     float4 right;

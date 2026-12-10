@@ -200,7 +200,7 @@ impl App {
                 self.mark_config_dirty();
             }
             ui::VIDEO_ROW_ASSET_OVERRIDES => {
-                self.video.allow_asset_overrides = defaults.allow_asset_overrides;
+                self.video.set_asset_override_mode(defaults.asset_override_mode());
                 self.mark_config_dirty();
             }
             ui::VIDEO_ROW_GEN_NORMAL_MAPS => {
@@ -372,10 +372,7 @@ impl App {
                 self.mark_config_dirty();
             }
             ui::VIDEO_ROW_AMBIENT_OCCLUSION => {
-                self.video.ssao = defaults.ssao;
-                self.video.ssao_resolution = defaults.ssao_resolution;
-                self.video.static_bsp_ao = defaults.static_bsp_ao;
-                self.video.static_bsp_ao_lightmap = defaults.static_bsp_ao_lightmap;
+                self.video.set_ambient_occlusion_mode(defaults.ambient_occlusion_mode());
                 self.sync_post_effects();
                 self.mark_config_dirty();
             }
@@ -562,7 +559,7 @@ impl App {
                 self.mark_config_dirty();
             }
             ui::VIDEO_ROW_BAKED_AO_RESOLUTION => {
-                self.video.static_bsp_ao_resolution = defaults.static_bsp_ao_resolution;
+                self.video.static_bsp_ao_texel = defaults.static_bsp_ao_texel;
                 self.sync_post_effects();
                 self.mark_config_dirty();
             }
@@ -899,6 +896,9 @@ impl App {
                 self.video.surface_sprites = defaults.surface_sprites;
                 self.render_command(RenderCommand::SetSurfaceSprites(self.video.surface_sprites));
                 self.video.grass = defaults.grass;
+                self.video.grass_ninja_style = defaults.grass_ninja_style;
+                self.video.grass_tesseract_style = defaults.grass_tesseract_style;
+                self.render_command(RenderCommand::SetGrassStyle(0));
                 if !self.video.grass || self.applied_grass {
                     self.render_command(RenderCommand::SetGrassEnabled(self.video.grass));
                 }

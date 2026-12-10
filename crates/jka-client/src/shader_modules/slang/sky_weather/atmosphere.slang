@@ -63,7 +63,7 @@ struct VertexOut {
 };
 
 [shader("vertex")]
-VertexOut vs_main(uint vertex_index : SV_VertexID, uint instance_index : SV_InstanceID) {
+VertexOut vs_main(uint vertex_index : SV_VulkanVertexID, uint instance_index : SV_VulkanInstanceID) {
     VertexOut result_out;
     let sand = instance_index < atmosphere.counts.x;
     let local_index = instance_index - select(sand, 0u, atmosphere.counts.x);

@@ -21,6 +21,11 @@ use crate::layers::Layers;
 use crate::quality::{self, CloudTier};
 use crate::{shaders, smoothstep, textures};
 
+#[path = "ground_cache.rs"]
+mod ground_cache;
+#[path = "panorama.rs"]
+mod panorama;
+
 /// `CloudUniforms` in `shaders/common.wgsl`, field for field.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
@@ -95,6 +100,18 @@ pub struct CloudUniforms {
     pub flash: [f32; 4],
     /// Live experiments: debug view, bypass Beer attenuation, far-ray step multiplier, mean local sun depth.
     pub experiments: [f32; 4],
+}
+
+/// Cached-panorama display tuning (live; `height` applies to the next capture).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanoramaTune {
+    /// Multiplier on the wind advection applied to a cached capture (1 = true wind speed).
+    pub wind_scale: f32,
+    /// Parallax layer height as a fraction of the cloud deck, 0 base .. 1 top.
+    pub height: f32,
+}
+impl Default for PanoramaTune {
+    fn default() -> Self { Self { wind_scale: 1.0, height: 0.25 } }
 }
 
 /// Optional host experiments. Defaults retain the native tier's rendering and budgets.
@@ -311,6 +328,8 @@ struct Plan {
     full: bool,
     march_size: [u32; 2],
     screen_size: [u32; 2],
+    /// March and resolve the Beer cascades (the cached panorama skips most updates).
+    shadows: bool,
 }
 
 /// The layer's pipelines on the renderer core's registry (hot reload): made by [`CloudLayer::register_pipelines`],
@@ -465,6 +484,14 @@ pub struct CloudLayer {
     quality: SkyQuality,
     render_scale: f32,
     tuning: CloudTuning,
+    panorama_mode: bool,
+    panorama: Option<panorama::Panorama>,
+    panorama_shadow_tick: Option<std::time::Instant>,
+    /// Ground shadow receivers enabled (host `r_cloudShadows`); off, the ground map is not marched at all.
+    ground_enabled: bool,
+    /// Panorama mode's whole-map ground refresh (staging bake + crossfade) and its crossfade pipeline.
+    ground_cache: Option<ground_cache::GroundCache>,
+    ground_blend: Option<ground_cache::Blend>,
     tier: CloudTier,
     layers: Layers,
     coverage: f32,
@@ -986,6 +1013,12 @@ impl CloudLayer {
             quality,
             render_scale: 1.0,
             tuning: CloudTuning::default(),
+            panorama_mode: false,
+            panorama: None,
+            panorama_shadow_tick: None,
+            ground_enabled: true,
+            ground_cache: None,
+            ground_blend: None,
             tier,
             layers: Layers::takram(0.3),
             coverage: 0.3,
@@ -1315,6 +1348,8 @@ impl CloudLayer {
 
     /// Diagnostics: draw clouds at all (the bake, shafts and shadows follow).
     pub fn set_enabled(&mut self, enabled: bool) {
+        if !enabled { self.ground_cache = None; }
+        if !enabled { self.panorama = None; }
         self.active = enabled;
         self.has_history = false;
         self.shadow_has_history = false;
@@ -1415,6 +1450,8 @@ impl CloudLayer {
 
     /// Graphics → Clouds: takram's preset for the tier, its shadow maps' size and count, the ground map's size.
     pub fn set_quality(&mut self, device: &wgpu::Device, quality: SkyQuality) {
+        self.ground_cache = None;
+        self.panorama = None;
         use wgpu::BindingResource as R;
         self.quality = quality;
         let previous = self.tier;
@@ -1471,8 +1508,71 @@ impl CloudLayer {
 
     /// Scale the cloud history and reconstruction, independently of the quality tier.
     /// Targets and history are replaced only when prepare observes a new pixel size.
+    /// Ground shadow receivers (host `r_cloudShadows`). Off skips every ground-map march and tells the receivers
+    /// (world, water, aerial) to read no shade; on marches the map whole again. The Beer cascades are unaffected.
+    pub fn set_ground_shadows(&mut self, enabled: bool) {
+        if self.ground_enabled != enabled {
+            self.ground_enabled = enabled;
+            self.ground_cache = None;
+            self.ground_stale = true;
+            self.held_updates = 0;
+            self.still_updates = 0;
+        }
+    }
+
     pub fn set_render_scale(&mut self, scale: f32) {
         self.render_scale = if scale.is_finite() { scale.clamp(0.25, 1.0) } else { 1.0 };
+    }
+
+    /// JKA sky-only angular cache. Never warm up by running native screen marching as well.
+    pub fn set_panorama(&mut self, enabled: bool) {
+        if self.panorama_mode != enabled {
+            self.panorama_mode = enabled;
+            self.panorama = None;
+            self.panorama_shadow_tick = None;
+            self.drop_history();
+        }
+    }
+    pub fn panorama_enabled(&self) -> bool { self.panorama_mode }
+    /// True once a complete cached panorama exists and replaces the native march. While the cache is still
+    /// filling (first use, size change) the native volumetric march is the placeholder.
+    pub fn panorama_serving(&self) -> bool { self.panorama_mode && self.panorama.as_ref().is_some_and(|p| p.valid()) }
+    pub fn panorama_needs_start(&self, size: u32, max_rays: u32, tune: PanoramaTune) -> bool {
+        self.panorama_mode && self.panorama.as_ref().is_none_or(|p| p.size() != size || ((max_rays != 0 || !p.valid() || p.restart_pending()) && p.needs_start(std::time::Instant::now())))
+    }
+    pub fn panorama_display(&self) -> Option<(&wgpu::BindGroupLayout, &wgpu::BindGroup)> {
+        self.panorama.as_ref().map(|p| (&p.display_layout, p.display_group()))
+    }
+    /// The sky or sun the capture was frozen with changed: drop the in-flight capture and restart it.
+    pub fn panorama_cancel(&mut self) {
+        if let Some(p) = self.panorama.as_mut() { p.cancel(); }
+    }
+    pub fn encode_panorama(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder,
+        sky: &Sky, size: u32, max_rays: u32, sdr: bool, start_allowed: bool, tune: PanoramaTune) -> u32 {
+        if !self.panorama_mode || !self.active { return 0; }
+        if self.panorama.as_ref().is_none_or(|p| p.size() != size) {
+            self.panorama = Some(panorama::Panorama::new(device, sky.bind_group_layout(), &self.march_layout, size));
+        }
+        let now = std::time::Instant::now();
+        let p = self.panorama.as_mut().expect("allocated panorama");
+        if max_rays == 0 && p.valid() && !p.restart_pending() {
+            p.suspend();
+            p.update_display(queue, &self.uniforms, now, sdr, tune.wind_scale);
+            return 0;
+        }
+        let max_rays = if max_rays == 0 { 8192 } else { max_rays };
+        if start_allowed && p.needs_start(now) {
+            p.start(queue, self.uniforms, now, tune.height);
+            let mut entries = field_resources(&p.frozen, &self.weather, &self.shape, &self.detail,
+                &self.turbulence, &self.blue_noise, &self.samplers);
+            entries.push((6, wgpu::BindingResource::TextureView(&self.shadow_targets.history[self.shadow_latest].view)));
+            entries.push((11, wgpu::BindingResource::TextureView(&self.empty_depth.view)));
+            entries.push((12, wgpu::BindingResource::TextureView(&self.underwater_probe)));
+            p.field = Some(gpu::bind_group(device, "panorama frozen field", &self.march_layout, &entries));
+        }
+        let rays = p.encode(queue, encoder, sky.bind_group(), now, max_rays);
+        p.update_display(queue, &self.uniforms, now, sdr, tune.wind_scale);
+        rays
     }
 
     /// Live controls use the existing uniforms/targets. Switching drops contaminated histories once.
@@ -1653,6 +1753,7 @@ impl CloudLayer {
         sky: &Sky,
         cut: bool,
     ) {
+        if let Some(cache) = &mut self.ground_cache { cache.clear_step(); }
         let viewport = view.viewport.map(|size| size.max(1));
         let [width, height] = viewport.map(|size| (size as f32 * self.render_scale).ceil().max(1.0) as u32);
         if width.max(1) != self.width || height.max(1) != self.height {
@@ -1703,12 +1804,17 @@ impl CloudLayer {
 
         if cut {
             self.has_history = false;
-            self.shadow_has_history = false;
-            self.shadow_rounds = 0;
-            self.ground_stale = true;
+            // A camera turn invalidates screen history, not the cached world-space ground map.
+            // Cached Beer cascades are refitted on their normal cadence; a genuine long teleport still resets both.
+            let old_eye = Vec3::new(self.uniforms.camera[0], self.uniforms.camera[1], self.uniforms.camera[2]);
+            if !self.panorama_serving() || old_eye.distance(view.position) > 10_000.0 {
+                self.shadow_has_history = false;
+                self.shadow_rounds = 0;
+                self.ground_stale = true;
+            }
         }
         // Held, every new view starts afresh and marches the same sequence from its start, then stands still.
-        if self.held && (cut || !self.has_history || !same_view(&view_projection, &self.held_view))
+        if !self.panorama_serving() && self.held && (cut || !self.has_history || !same_view(&view_projection, &self.held_view))
         {
             self.held_view = view_projection;
             self.held_updates = 0;
@@ -1730,8 +1836,8 @@ impl CloudLayer {
             self.still_view = view_projection;
             self.still_updates = 0;
         }
-        let converged =
-            (self.held && self.held_updates >= HOLD_UPDATES) || self.still_updates >= HOLD_UPDATES;
+        let converged = !self.panorama_serving() &&
+            ((self.held && self.held_updates >= HOLD_UPDATES) || self.still_updates >= HOLD_UPDATES);
 
         let fit_view = self.tuning.shadow_view(view);
         let cascades = Cascades::fit(
@@ -1814,15 +1920,31 @@ impl CloudLayer {
             return;
         }
 
+        let mut march_shadows = true;
+        // The costly camera-fit Beer cascades need not run at thousands of frames per second under the panorama;
+        // its ground map is refreshed whole by the ground cache instead.
+        if self.panorama_serving() {
+            let now = std::time::Instant::now();
+            march_shadows = self.panorama_shadow_tick.is_none_or(|t| now.duration_since(t).as_millis() >= 250);
+            if march_shadows { self.panorama_shadow_tick = Some(now); }
+        }
         // This update's cell, the histories it reads and writes.
         let cell = bayer_cell(self.updates);
-        let shadow_from = self.shadow_latest;
+        // Unmarched, the shadow maps' latest history is the one the march (here the capture) reads.
+        let shadow_from = if march_shadows { self.shadow_latest } else { 1 - self.shadow_latest };
         let clouds_from = self.current;
         self.ground_direction = shadow_light;
-        let ground = if self.ground_stale {
+        let ground_now = std::time::Instant::now();
+        let ground = if !self.ground_enabled {
+            None
+        } else if self.ground_stale {
             self.ground_stale = false;
             self.ground_next = 0;
+            if let Some(cache) = &mut self.ground_cache { cache.reset(ground_now); }
             Some((0, self.tier.ground_size * self.tier.ground_size))
+        } else if self.panorama_serving() {
+            // Refreshed whole by the ground cache below, never swept slice by slice into the receivers' map.
+            None
         } else {
             let total = self.tier.ground_size * self.tier.ground_size;
             let first = self.ground_next % total;
@@ -1857,48 +1979,70 @@ impl CloudLayer {
             // One cascade an update, round robin; every cascade after a cut or a fresh start, whose history is gone.
             // The shadow maps' temporal pass blends a march in at 1% (takram's `temporalAlpha` 0.01), so a cascade
             // marched a third as often converges a third as fast but looks the same; the march costs a third.
-            let count = self.tier.shadow.cascade_count.max(1) as u32;
-            let all = (1u32 << count) - 1;
-            // A turn or a move under the cut's thresholds can carry the view out of a cascade marched for an earlier
-            // one (a cascade samples nothing outside its square); that cascade is marched again too.
-            let next = self.shadow_rounds % count;
-            let mask = if self.shadow_has_history {
-                (0..count as usize).fold(1u32 << next, |mask, index| {
-                    if cascades.cascades[index].escapes(&self.drawn_cascades[index]) {
-                        mask | 1 << index
-                    } else {
-                        mask
-                    }
-                })
-            } else {
-                all
-            };
-            self.shadow_rounds = self.shadow_rounds.wrapping_add(1);
-            for (index, cascade) in cascades.cascades.iter().enumerate() {
-                if mask >> index & 1 == 0 {
-                    continue;
-                }
-                // The march reprojects from where this cascade was last marched.
-                u.shadow_reprojection[index] = if self.shadow_has_history {
-                    self.drawn_shadow_matrices[index]
+            if march_shadows {
+                let count = self.tier.shadow.cascade_count.max(1) as u32;
+                let all = (1u32 << count) - 1;
+                // A turn or a move under the cut's thresholds can carry the view out of a cascade marched for an earlier
+                // one (a cascade samples nothing outside its square); that cascade is marched again too.
+                let next = self.shadow_rounds % count;
+                let mask = if self.shadow_has_history {
+                    (0..count as usize).fold(1u32 << next, |mask, index| {
+                        if cascades.cascades[index].escapes(&self.drawn_cascades[index]) {
+                            mask | 1 << index
+                        } else {
+                            mask
+                        }
+                    })
                 } else {
-                    cascade.matrix
+                    all
+                };
+                self.shadow_rounds = self.shadow_rounds.wrapping_add(1);
+                for (index, cascade) in cascades.cascades.iter().enumerate() {
+                    if mask >> index & 1 == 0 {
+                        continue;
+                    }
+                    // The march reprojects from where this cascade was last marched.
+                    u.shadow_reprojection[index] = if self.shadow_has_history {
+                        self.drawn_shadow_matrices[index]
+                    } else {
+                        cascade.matrix
+                    }
+                    .to_cols_array_2d();
+                    self.drawn_shadow_matrices[index] = cascade.matrix;
+                    self.drawn_inverse_shadow_matrices[index] = cascade.inverse_matrix;
+                    self.drawn_cascades[index] = *cascade;
+                    u.shadow_matrices[index] = cascade.matrix.to_cols_array_2d();
+                    u.inverse_shadow_matrices[index] = cascade.inverse_matrix.to_cols_array_2d();
                 }
-                .to_cols_array_2d();
-                self.drawn_shadow_matrices[index] = cascade.matrix;
-                self.drawn_inverse_shadow_matrices[index] = cascade.inverse_matrix;
-                self.drawn_cascades[index] = *cascade;
-                u.shadow_matrices[index] = cascade.matrix.to_cols_array_2d();
-                u.inverse_shadow_matrices[index] = cascade.inverse_matrix.to_cols_array_2d();
+                u.cascades = [mask as f32, mask.count_ones() as f32, 0.0, 0.0];
+                u.shadow_limits[3] = if self.shadow_has_history { 1.0 } else { 0.0 };
+            } else {
+                // Cached display: no cascade marched; the maps keep their last matrices and history.
+                u.cascades = [0.0; 4];
             }
-            u.cascades = [mask as f32, mask.count_ones() as f32, 0.0, 0.0];
-            u.shadow_limits[3] = if self.shadow_has_history { 1.0 } else { 0.0 };
             if let Some((first, count)) = ground {
                 u.ground[1] = first as f32;
                 u.ground[2] = count as f32;
             }
             // The reconstruction writes the other history, which the dome then reads for the shafts.
             u.state[3] = (1 - clouds_from) as f32;
+        }
+        if self.panorama_serving() && self.ground_enabled {
+            let size = self.tier.ground_size;
+            if self.ground_cache.as_ref().is_some_and(|cache| cache.size() != size) {
+                self.ground_cache = None;
+            }
+            let blend = self.ground_blend.get_or_insert_with(|| ground_cache::Blend::new(device));
+            let cache = self.ground_cache.get_or_insert_with(|| ground_cache::GroundCache::new(
+                device, size, &self.ground_map, &self.ground_out_layout, blend, ground_now));
+            // A seed frame marched the receivers' map whole and reset the cache.
+            if ground.is_none() {
+                cache.prepare(device, queue, &self.uniforms, &self.shadow_field_layout,
+                    [&self.weather, &self.shape, &self.detail, &self.turbulence, &self.blue_noise],
+                    &self.samplers, ground_now);
+            }
+        } else {
+            self.ground_cache = None;
         }
         self.plan = Plan {
             update: true,
@@ -1909,7 +2053,12 @@ impl CloudLayer {
             full: !self.has_history && self.time_stands,
             march_size: low,
             screen_size: [self.width, self.height],
+            shadows: march_shadows,
         };
+        if self.panorama_serving() {
+            // Screen-space shaft history is not updated while the panorama serves. Never expose stale shafts.
+            self.uniforms.shafts[3] = 0.0;
+        }
         queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&self.uniforms));
         self.write_shadow_interface(queue, sky, view);
 
@@ -1922,9 +2071,11 @@ impl CloudLayer {
             self.still_updates += 1;
         }
         self.current = 1 - clouds_from;
-        self.shadow_latest = 1 - shadow_from;
-        self.has_history = true;
-        self.shadow_has_history = true;
+        if march_shadows {
+            self.shadow_latest = 1 - shadow_from;
+            self.shadow_has_history = true;
+        }
+        self.has_history = !self.panorama_serving();
         self.previous_view_projection = view_projection;
     }
 
@@ -1944,7 +2095,7 @@ impl CloudLayer {
             wind_offset: [wind.x, wind.z],
             camera: [view.position.x, view.position.z],
             size: self.tier.ground_size as f32,
-            enabled: if self.active { 1.0 } else { 0.0 },
+            enabled: if self.active && self.ground_enabled { 1.0 } else { 0.0 },
             padding: [0.0; 2],
             clearing: self
                 .clearing
@@ -1997,7 +2148,7 @@ impl CloudLayer {
         let size = self.tier.shadow.map_size;
         let cascades = self.tier.shadow.cascade_count as u32;
         // Shadow mode 1 reads no cascade (`shadow_optical_depth` returns 0); a change of mode drops the history.
-        if self.tuning.shadow_mode == 0 {
+        if self.tuning.shadow_mode == 0 && plan.shadows {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("cloud shadow maps"),
                 timestamp_writes: self.timestamp_writes(timer, "cloud shadow maps", 0),
@@ -2012,7 +2163,7 @@ impl CloudLayer {
                 plan.shadow_count.clamp(1, cascades),
             );
         }
-        if self.tuning.shadow_mode == 0 {
+        if self.tuning.shadow_mode == 0 && plan.shadows {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("cloud shadow resolve"),
                 timestamp_writes: self.timestamp_writes(timer, "cloud shadow resolve", 2),
@@ -2032,6 +2183,9 @@ impl CloudLayer {
             pass.set_bind_group(3, &self.ground_out_group, &[]);
             // A whole 1024² map is 16,384 groups of 64, under the per-dimension limit.
             pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
+        }
+        if let (Some(cache), Some(blend)) = (&self.ground_cache, &self.ground_blend) {
+            cache.encode(encoder, &self.ground_map, &self.ground_pipeline, blend);
         }
     }
 
@@ -2056,6 +2210,7 @@ impl CloudLayer {
         depth: Option<(&wgpu::TextureView, u64)>,
         timer: Option<&naval_render::GpuTimer>,
     ) {
+        if self.panorama_serving() { return; }
         // Key 0 is the layer's own empty depth.
         let (depth_view, key) = match depth {
             Some((view, version)) => (view.clone(), version.wrapping_add(1)),
@@ -2197,7 +2352,8 @@ impl CloudLayer {
     /// draws nothing (`drawn` false: the sky switched off).
     pub fn publish_cover(&self, frame: u64, drawn: bool) {
         let made = self.screens_made;
-        let current = (drawn && self.drawn()).then_some(self.current);
+        // The native screen history is stale while the panorama serves.
+        let current = (drawn && self.drawn() && !self.panorama_serving()).then_some(self.current);
         let heights = self.uniforms.heights;
         let histories = &self.screen.history_color;
         self.cover.publish(|cover| {
@@ -2216,7 +2372,7 @@ impl CloudLayer {
     /// Draws the composite into the scene pass, after the dome (the `Sky` phase): the latest reconstruction over
     /// everything drawn, untested against depth.
     pub fn draw_composite(&self, pass: &mut wgpu::RenderPass<'_>) {
-        if !self.drawn() {
+        if !self.drawn() || self.panorama_serving() {
             return;
         }
         pass.set_pipeline(&self.composite_pipeline);

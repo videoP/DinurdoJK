@@ -14,6 +14,11 @@
 //! hint: the driver still validates every entry against the full create info,
 //! so a collision or a driver update costs a compile, never a wrong pipeline.
 //! A checksum trailer rejects torn files before the driver sees them.
+//!
+//! Entries built from a fragment shader live in `fs-<SPIR-V hash>/`, so the
+//! game can drop them all when that shader's source compiles to something new
+//! (`retire_fragment`). Nothing scans the cache at launch: collection runs on a
+//! background thread after enough writes, counted across sessions.
 use alloc::{format, string::String, vec::Vec};
 use ash::vk;
 use std::collections::{hash_map::DefaultHasher, HashMap};
@@ -21,6 +26,7 @@ use std::fs::{self, File, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use super::pipeline_cache_progress::{Operation, Progress};
@@ -84,10 +90,67 @@ fn chunks(data: &[u8]) -> impl Iterator<Item = &[u8]> {
 /// Hardware-RT settings make even model pipelines ~1.4-2 MB each, and one cold
 /// session of them wrote ~255 MiB; a smaller cap evicted entries still in use.
 const MAX_BYTES: u64 = 1 << 30;
-/// Re-run eviction after this much write/retirement activity in one process.
+/// Re-run eviction after this much write/retirement activity, across sessions.
 const EVICT_AFTER_WRITTEN: u64 = 32 << 20;
+/// Activity charged for dropping one shader's entries; their payloads stay on
+/// disk until a collection finds them unreferenced.
+const RETIRE_ACTIVITY: u64 = 1 << 20;
+const ACTIVITY_FILE: &str = "gc.activity";
+const OWNER_PREFIX: &str = "fs-";
 
-static EVICT_ACTIVITY: AtomicU64 = AtomicU64::new(0);
+fn owner_directory(spirv_hash: u64) -> String {
+    format!("{OWNER_PREFIX}{spirv_hash:016x}")
+}
+
+/// Cache name of `file`, grouped under its fragment shader when it has one.
+pub(super) fn owned_name(owner: Option<u64>, file: &str) -> String {
+    match owner {
+        Some(hash) => format!("{}/{file}", owner_directory(hash)),
+        None => file.into(),
+    }
+}
+
+/// The cache root holding the entry at `path`.
+fn root_of(path: &Path) -> &Path {
+    let parent = path.parent().unwrap();
+    let owned = parent.file_name().and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with(OWNER_PREFIX));
+    if owned { parent.parent().unwrap() } else { parent }
+}
+
+/// Count write activity and start a collection once enough has built up. The
+/// caller holds the payload lock.
+fn note_activity(dir: &Path, activity: u64) {
+    if activity == 0 {
+        return;
+    }
+    let path = dir.join(ACTIVITY_FILE);
+    let previous = fs::read(&path).ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .map_or(0, u64::from_le_bytes);
+    let mut total = previous.saturating_add(activity);
+    if total >= EVICT_AFTER_WRITTEN {
+        total = 0;
+        let dir = dir.to_path_buf();
+        let _ = std::thread::Builder::new().name("vk-cache-gc".into()).spawn(move || {
+            let payloads = dir.join(PAYLOADS);
+            if let Ok(_lock) = lock_payloads(&payloads) {
+                let _ = evict_oldest(&dir, &payloads);
+            }
+        });
+    }
+    let _ = fs::write(path, total.to_le_bytes());
+}
+
+/// Delete every entry built from the fragment shader `words`.
+pub(super) fn retire_fragment(words: &[u32]) {
+    let Some(dir) = directory() else { return; };
+    let owned = dir.join(owner_directory(spirv_hash(words)));
+    let Ok(_lock) = lock_payloads(&dir.join(PAYLOADS)) else { return; };
+    if fs::remove_dir_all(owned).is_ok() {
+        note_activity(dir, RETIRE_ACTIVITY);
+    }
+}
 
 pub(super) fn spirv_hash(words: &[u32]) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -263,30 +326,41 @@ fn evict_to_budget(dir: &Path, payloads: &Path, budget: u64) -> io::Result<()> {
     let mut files = Vec::new();
     let mut shared = HashMap::<_, (usize, u64)>::new();
     let mut total = 0;
+    let mut owned = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        let path = entry.path();
-        let meta = entry.metadata()?;
-        if !meta.is_file() {
-            continue;
+        if entry.file_type()?.is_dir()
+            && entry.file_name().to_str().is_some_and(|name| name.starts_with(OWNER_PREFIX))
+        {
+            owned.push(entry.path());
         }
-        let len = meta.len();
-        match path.extension().and_then(|ext| ext.to_str()) {
-            Some("tmp") => {
-                // All publishers hold this same lock, including inline writes.
-                if fs::remove_file(path).is_err() {
+    }
+    for folder in core::iter::once(dir).chain(owned.iter().map(PathBuf::as_path)) {
+        for entry in fs::read_dir(folder)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = entry.metadata()?;
+            if !meta.is_file() {
+                continue;
+            }
+            let len = meta.len();
+            match path.extension().and_then(|ext| ext.to_str()) {
+                Some("tmp") => {
+                    // All publishers hold this same lock, including inline writes.
+                    if fs::remove_file(path).is_err() {
+                        total += len;
+                    }
+                }
+                Some("bin") => {
+                    let blobs = referenced_payloads(&path, len)?;
+                    for name in &blobs {
+                        shared.entry(name.clone()).or_default().0 += 1;
+                    }
                     total += len;
+                    files.push((meta.modified().ok(), len, path, blobs));
                 }
+                _ => {}
             }
-            Some("bin") => {
-                let blobs = referenced_payloads(&path, len)?;
-                for name in &blobs {
-                    shared.entry(name.clone()).or_default().0 += 1;
-                }
-                total += len;
-                files.push((meta.modified().ok(), len, path, blobs));
-            }
-            _ => {}
         }
     }
     for entry in fs::read_dir(payloads)? {
@@ -315,6 +389,10 @@ fn evict_to_budget(dir: &Path, payloads: &Path, budget: u64) -> io::Result<()> {
         }
     }
     if total <= budget {
+        // Only succeeds for folders that are already empty.
+        for folder in &owned {
+            let _ = fs::remove_dir(folder);
+        }
         return Ok(());
     }
     files.sort_by_key(|f| f.0);
@@ -349,10 +427,6 @@ fn directory() -> Option<&'static PathBuf> {
     Some(DIR.get_or_init(|| {
         if std::env::var_os("DINURDOJK_VK_CACHE_TEST_ROOT").is_some() || super::graphics_libraries::trace() {
             eprintln!("[VK DISK CACHE] resolved directory={}", dir.display());
-        }
-        let payloads = dir.join(PAYLOADS);
-        if let Ok(_lock) = lock_payloads(&payloads) {
-            let _ = evict_oldest(&dir, &payloads);
         }
         dir
     }))
@@ -481,7 +555,8 @@ fn read_entry_bounded(path: &Path, payloads: &Path, max: usize) -> Option<(Vec<u
 
 /// `key` must hash everything that selects the pipeline: stage SPIR-V hashes,
 /// entry points and fixed-function state.
-pub(super) fn open(raw: &ash::Device, validation_key: [u8; 16], key: impl Hash) -> Option<Slot> {
+pub(super) fn open(raw: &ash::Device, validation_key: [u8; 16], owner: Option<u64>,
+                   key: impl Hash) -> Option<Slot> {
     let dir = directory()?;
     let mut lanes = [0u64; 2];
     for (lane, seed) in lanes.iter_mut().zip([0x3cu8, 0xd9]) {
@@ -490,7 +565,7 @@ pub(super) fn open(raw: &ash::Device, validation_key: [u8; 16], key: impl Hash) 
         key.hash(&mut hasher);
         *lane = hasher.finish();
     }
-    let path = dir.join(format!("{:016x}{:016x}.bin", lanes[0], lanes[1]));
+    let path = dir.join(owned_name(owner, &format!("{:016x}{:016x}.bin", lanes[0], lanes[1])));
     let loaded = read_entry(&path, &dir.join(PAYLOADS));
     let mut info = vk::PipelineCacheCreateInfo::default();
     if let Some((bytes, _, _)) = &loaded {
@@ -588,9 +663,10 @@ fn store_with_policy(path: &Path, bytes: &[u8], id: PayloadId, migrate: bool,
     if id.len == 0 || id.len > MAX_ENTRY_BYTES as u64 || bytes.len() != id.len as usize + 8 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid Vulkan cache payload size"));
     }
-    let dir = path.parent().unwrap();
+    let dir = root_of(path);
     let payloads = dir.join(PAYLOADS);
     let _lock = lock_payloads(&payloads)?;
+    fs::create_dir_all(path.parent().unwrap())?;
     let data = &bytes[..id.len as usize];
     let mut old_kind = None;
     if migrate {
@@ -650,11 +726,7 @@ fn store_with_policy(path: &Path, bytes: &[u8], id: PayloadId, migrate: bool,
     // manifest. Count that activity too so orphaned whole blobs are reclaimed
     // during a session instead of waiting indefinitely for 32 MiB of writes.
     let retired = if published && old_kind == Some(EntryKind::Whole) { id.len + 8 } else { 0 };
-    let activity = written + retired;
-    let previous = EVICT_ACTIVITY.fetch_add(activity, Ordering::Relaxed);
-    if (previous + activity) / EVICT_AFTER_WRITTEN != previous / EVICT_AFTER_WRITTEN {
-        let _ = evict_oldest(dir, &payloads);
-    }
+    note_activity(dir, written + retired);
     result
 }
 

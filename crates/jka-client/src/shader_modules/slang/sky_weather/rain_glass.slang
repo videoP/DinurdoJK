@@ -87,7 +87,7 @@ struct VertexOut {
 
 
 [shader("vertex")]
-VertexOut vs_main(uint vertex_index : SV_VertexID) {
+VertexOut vs_main(uint vertex_index : SV_VulkanVertexID) {
     float2 positions[3] = {
         float2(-1.0, -3.0),
         float2(-1.0, 1.0),
@@ -135,8 +135,8 @@ float rivulet_vertical_mask(float up_alignment) {
 
 float2 fast_normalize_or_zero(float2 v) {
     let len_sq = dot(v, v);
-    let inv_len = inverseSqrt(max(len_sq, 1.0e-8));
-    return select(len_sq > 1.0e-8, v * inv_len, float2(0.0));
+    let inv_len = rsqrt(max(len_sq, 1.0e-8));
+    return select(bool2(len_sq > 1.0e-8), v * inv_len, float2(0.0));
 }
 
 [shader("fragment")]

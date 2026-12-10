@@ -82,6 +82,12 @@ impl StudioEntityMask {
         camera:&'a wgpu::BindGroup,players_only:bool) {
         let model_psos=if players_only {&self.model_players}else{&self.model_all};
         let skin_psos=if players_only {&self.skin_players}else{&self.skin_all};
+        draw_identity_models(pass,models,camera,model_psos,skin_psos,players_only,false);
+    }
+}
+
+pub(in crate::renderer) fn draw_identity_models<'a>(pass:&mut wgpu::RenderPass<'a>,models:&'a DynamicModelRenderer,
+    camera:&'a wgpu::BindGroup,model_psos:&'a [wgpu::RenderPipeline;2],skin_psos:&'a [wgpu::RenderPipeline;2],players_only:bool,capsule_receivers:bool) {
         let modes=[crate::renderer::DynamicModelAlphaMode::Opaque,crate::renderer::DynamicModelAlphaMode::Mask];
         if !models.draws.is_empty() {
             let (vertices,indices)=models.prepared_dynamic_buffers();
@@ -92,7 +98,7 @@ impl StudioEntityMask {
                 pass.set_pipeline(&model_psos[index]);
                 pass.set_bind_group(1,&models.fallback_bind_group,&[]);
                 for draw in models.draws.iter().filter(|draw|
-                    draw.alpha_mode==mode && (!players_only||(draw.wireframe_class==DynamicWireframeClass::Player
+                    draw.alpha_mode==mode && (!capsule_receivers || !draw.portal_only) && (!players_only||(draw.wireframe_class==DynamicWireframeClass::Player
                         && draw.entity_num<MAX_CLIENTS))
                 ) {
                     if index==1 {
@@ -111,7 +117,7 @@ impl StudioEntityMask {
                 pass.set_pipeline(&skin_psos[index]);
                 pass.set_bind_group(1,&models.fallback_bind_group,&[]);
                 for draw in models.skin_draws.iter().filter(|draw|
-                    draw.alpha_mode==mode && (!players_only||draw.wireframe_class==DynamicWireframeClass::Player)
+                    draw.alpha_mode==mode && (!capsule_receivers || !draw.portal_only) && (!players_only||draw.wireframe_class==DynamicWireframeClass::Player)
                 ) {
                     let Some(mesh)=models.ghoul2_meshes.get(&draw.mesh_key) else {continue};
                     if index==1 {
@@ -140,11 +146,20 @@ impl StudioEntityMask {
                 }
             }
         }
-    }
 }
 
 fn pipeline(device:&wgpu::Device,layout:&wgpu::PipelineLayout,shader:&wgpu::ShaderModule,
     skin:bool,samples:u32,writes:wgpu::ColorWrites,masked:bool)->wgpu::RenderPipeline {
+    identity_pipeline(device,layout,shader,shader,skin,samples,writes,masked,false,None,false)
+}
+
+pub(in crate::renderer) fn capsule_pipeline(device:&wgpu::Device,layout:&wgpu::PipelineLayout,vertex_shader:&wgpu::ShaderModule,fragment_shader:&wgpu::ShaderModule,
+    skin:bool,samples:u32,writes:wgpu::ColorWrites,masked:bool,source_material:Option<bool>,raw_tint:bool)->wgpu::RenderPipeline {
+    identity_pipeline(device,layout,vertex_shader,fragment_shader,skin,samples,writes,masked,true,source_material,raw_tint)
+}
+
+fn identity_pipeline(device:&wgpu::Device,layout:&wgpu::PipelineLayout,vertex_shader:&wgpu::ShaderModule,fragment_shader:&wgpu::ShaderModule,
+    skin:bool,samples:u32,writes:wgpu::ColorWrites,masked:bool,capsule:bool,source_material:Option<bool>,raw_tint:bool)->wgpu::RenderPipeline {
     let vertex=if skin {wgpu::VertexBufferLayout {
         array_stride:std::mem::size_of::<Ghoul2GpuVertex>() as u64,
         step_mode:wgpu::VertexStepMode::Vertex,attributes:&GHOUL2_GPU_VERTEX_ATTRIBUTES,
@@ -152,11 +167,14 @@ fn pipeline(device:&wgpu::Device,layout:&wgpu::PipelineLayout,shader:&wgpu::Shad
         array_stride:std::mem::size_of::<DynamicModelVertex>() as u64,
         step_mode:wgpu::VertexStepMode::Vertex,attributes:&DYNAMIC_MODEL_VERTEX_ATTRIBUTES,
     }};
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label:Some("Render Studio actor/entity classification pipeline"),layout:Some(layout),
-        vertex:wgpu::VertexState {module:shader,entry_point:Some("vs_main"),
-            compilation_options:Default::default(),buffers:&[Some(vertex)]},
-        fragment:Some(wgpu::FragmentState {module:shader,entry_point:Some(if masked {"fs_studio_identity_alpha"} else {"fs_studio_identity"}),
+    let pipeline_cache = crate::pipeline_cache::get();
+    let layouts=[Some(vertex),Some(wgpu::VertexBufferLayout {array_stride:16,step_mode:wgpu::VertexStepMode::Vertex,attributes:&crate::renderer::RT_RECEIVER_RAW_COLOR_ATTRIBUTES})];
+    let constants=[("ENABLE_SOURCE_MATERIAL", if source_material.unwrap_or(false) {1.0} else {0.0})];
+    let desc = wgpu::RenderPipelineDescriptor {
+        label:Some(if capsule {"Capsule smooth-normal receiver pipeline"} else {"Render Studio actor/entity classification pipeline"}),layout:Some(layout),
+        vertex:wgpu::VertexState {module:vertex_shader,entry_point:Some("vs_main"),
+            compilation_options:wgpu::PipelineCompilationOptions {constants:if source_material.is_some(){&constants}else{&[]},..Default::default()},buffers:&layouts[..if raw_tint{2}else{1}]},
+        fragment:Some(wgpu::FragmentState {module:fragment_shader,entry_point:Some(if capsule {if masked {"fs_capsule_receiver_alpha"} else {"fs_capsule_receiver"}} else if masked {"fs_studio_identity_alpha"} else {"fs_studio_identity"}),
             compilation_options:Default::default(),targets:&[Some(wgpu::ColorTargetState {
                 format:FORMAT,blend:None,write_mask:writes
             })]}),
@@ -166,7 +184,11 @@ fn pipeline(device:&wgpu::Device,layout:&wgpu::PipelineLayout,shader:&wgpu::Shad
             stencil:Default::default(),bias:Default::default(),
         }),
         multisample:wgpu::MultisampleState {count:samples,..Default::default()},
-        primitive:wgpu::PrimitiveState {cull_mode:None,..Default::default()},
-        multiview_mask:None,cache:crate::pipeline_cache::get().as_ref(),
-    })
+        primitive:wgpu::PrimitiveState {cull_mode:if capsule {Some(wgpu::Face::Back)} else {None},..Default::default()},
+        multiview_mask:None,cache:pipeline_cache.as_ref(),
+    };
+    if capsule { device.create_render_pipeline(&desc) } else {
+        use crate::renderer::models::native::{self, Variant};
+        native::render(device,native::model(skin,Variant::Ordinary),&desc)
+    }
 }

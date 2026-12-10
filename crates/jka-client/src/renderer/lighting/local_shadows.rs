@@ -415,6 +415,7 @@ impl Renderer {
             &world.light_buffer, &world._cluster_buffer,
             &self.lighting_settings_buffer, &self.pbr_settings_buffer, &world.local_shadows,
             &world._static_light_grid, &world.voxel_probe_gi, &world.legacy_dlight_surface_mask_buffer,
+            &world.static_ao_atlas, &world.cached_gi,
         );
         world.lighting_bind_group = full;
         world.lighting_bind_group_lean = lean;
@@ -1244,7 +1245,7 @@ impl Renderer {
         self.baked_local_shadows &&
             (self.dynamic_model_renderer.has_depth_casters() || self.world.as_ref().is_some_and(|w|w.coarse_batches.iter().any(|b|((self.draw_inline_models && b.is_inline_entity) || super::lightmap_sun::moving_static_material(&b.source,crate::renderer::SunVisibilityMode::Filtered)) && !hidden_inline_batch(b,&w.inline_models))))
     }
-    pub(in crate::renderer) fn encode_baked_local_moving_shadows(&mut self, encoder: &mut wgpu::CommandEncoder, models: &[crate::renderer::DynamicModelSurface]) {
+    pub(in crate::renderer) fn encode_baked_local_moving_shadows(&mut self, encoder: &mut wgpu::CommandEncoder, models: &[crate::renderer::DynamicModelSurface], entities: Option<&std::collections::HashSet<u16>>) {
         let moving=self.baked_local_moving_casters();
         if self.baked_local_had_casters != moving { self.baked_local_had_casters=moving;self.update_lighting_settings(); }
         // Original-lighting correction uses the moving cube independently of
@@ -1264,7 +1265,7 @@ impl Renderer {
         let unclipped=self.entity_shadow_unclipped_depth();
         self.dynamic_model_renderer.ensure_entity_shadow_pipelines(&mut self.pipeline_jobs,&self.device,false,unclipped);
         let mut bounds = std::collections::HashMap::<u16,(Vec3,Vec3)>::new();
-        for model in models.iter().filter(|m| m.raster_visible && matches!(m.alpha_mode,
+        for model in models.iter().filter(|m| m.raster_visible && entities.is_none_or(|e| e.contains(&m.entity_num)) && matches!(m.alpha_mode,
             crate::renderer::DynamicModelAlphaMode::Opaque | crate::renderer::DynamicModelAlphaMode::Mask)) {
             let (min,max) = if let Some(skin) = model.ghoul2_gpu.as_ref() {
                 self.dynamic_model_renderer.shadow_skin_sphere(skin).map_or(

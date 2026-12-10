@@ -714,6 +714,7 @@ impl App {
             || requested.patch_stitching != prepared.patch_stitching
             || requested.picmip != prepared.picmip
             || requested.gen_normal_maps != prepared.gen_normal_maps
+            || requested.hmm != prepared.hmm
             || requested.float_lightmap != prepared.float_lightmap
             || !Self::reflection_prep_serves(
                 prepared,
@@ -728,6 +729,7 @@ impl App {
             || requested.overbright_bits != prepared.overbright_bits
             || requested.map_overbright_bits != prepared.map_overbright_bits
             || requested.allow_asset_overrides != prepared.allow_asset_overrides
+            || requested.asset_overrides_pbr_only != prepared.asset_overrides_pbr_only
             || requested.shitter_world != prepared.shitter_world
     }
 
@@ -871,6 +873,9 @@ impl App {
             if requested.voxel_probe_gi && !prepared.voxel_probe_gi {
                 add("voxel_probe_gi", "Voxel / probe GI", "Off -> On".to_owned());
             }
+            if requested.hmm != prepared.hmm {
+                add("hmm", "Heightmap meshing", "Rebuild world geometry".to_owned());
+            }
             if requested.gen_normal_maps != prepared.gen_normal_maps {
                 add(
                     "gen_normal_maps",
@@ -932,15 +937,18 @@ impl App {
                     ),
                 );
             }
-            if requested.allow_asset_overrides != prepared.allow_asset_overrides {
+            if requested.allow_asset_overrides != prepared.allow_asset_overrides
+                || requested.asset_overrides_pbr_only != prepared.asset_overrides_pbr_only
+            {
+                let label = |options: &scene::MapPrepareOptions| match (options.allow_asset_overrides, options.asset_overrides_pbr_only) {
+                    (true, _) => "On",
+                    (false, true) => "Only for PBR",
+                    (false, false) => "Off",
+                };
                 add(
                     "asset_overrides",
                     "Asset overrides",
-                    format!(
-                        "{} -> {}",
-                        on_off(prepared.allow_asset_overrides),
-                        on_off(requested.allow_asset_overrides)
-                    ),
+                    format!("{} -> {}", label(&prepared), label(&requested)),
                 );
             }
         }
@@ -1008,7 +1016,7 @@ impl App {
                         "Asset overrides",
                         format!(
                             "pending console value: {}",
-                            on_off(target.allow_asset_overrides)
+                            match target.asset_override_mode() { 2 => "On", 1 => "Only for PBR", _ => "Off" }
                         ),
                     ),
                     _ => {
@@ -1076,6 +1084,7 @@ impl App {
                 self.video.voxel_probe_gi = false;
                 self.sync_voxel_probe_gi();
             }
+            if requested.hmm != prepared.hmm { self.video.hmm = prepared.hmm; }
             if requested.gen_normal_maps != prepared.gen_normal_maps {
                 self.video.gen_normal_maps = prepared.gen_normal_maps;
             }
@@ -1089,8 +1098,11 @@ impl App {
             if requested.pbr_materials != prepared.pbr_materials {
                 self.video.pbr = prepared.pbr_materials;
             }
-            if requested.allow_asset_overrides != prepared.allow_asset_overrides {
+            if requested.allow_asset_overrides != prepared.allow_asset_overrides
+                || requested.asset_overrides_pbr_only != prepared.asset_overrides_pbr_only
+            {
                 self.video.allow_asset_overrides = prepared.allow_asset_overrides;
+                self.video.asset_overrides_pbr_only = prepared.asset_overrides_pbr_only;
             }
             if requested.shitter_world != prepared.shitter_world {
                 self.video.collision_world = prepared.shitter_world;

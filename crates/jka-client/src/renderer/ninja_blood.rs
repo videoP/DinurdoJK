@@ -8,7 +8,21 @@ use crate::ninja_blood::{
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use jka_ninja::{BLOOD_SIM_IMAGES, BloodDesc, BloodField};
-use wgpu::util::DeviceExt;
+use std::{path::Path, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, TryRecvError}}};
+
+// Two spare fields of each resolution cover the common first impacts without
+// allocating the entire (up to 40 simultaneous pools) gameplay budget.
+const WARM_FIELDS_PER_QUALITY: usize = 2;
+const WARM_MESH_BYTES: u64 = 64 * 1024;
+// Both destinations can be used without a settings change (post/direct).
+type Targets = (wgpu::TextureFormat, wgpu::TextureFormat, u32, wgpu::TextureFormat);
+struct BloodJob<T> {
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<Result<T, String>>,
+}
+impl<T> Drop for BloodJob<T> {
+    fn drop(&mut self) { self.cancel.store(true, Ordering::Relaxed); }
+}
 
 type Target = (wgpu::TextureFormat, u32, wgpu::TextureFormat);
 const SEED_TICKS: u16 = 7;
@@ -16,16 +30,16 @@ const SEED_TICKS: u16 = 7;
 pub(in crate::renderer) struct NinjaBloodState {
     scene: Option<BloodScene>,
     control: u64,
-    failed: bool,
+    failed: Option<String>,
+    requested: Option<Targets>,
+    warm: Option<BloodJob<BloodGpu>>,
+    jk2: bool,
     gpu: Option<BloodGpu>,
 }
 struct BloodGpu {
-    target: Target,
+    pipelines: Vec<(Target, wgpu::RenderPipeline, wgpu::RenderPipeline)>,
+    active_pipeline: Option<usize>,
     layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::RenderPipeline,
-    pipeline_layout: wgpu::PipelineLayout,
-    shader: wgpu::ShaderModule,
-    cloud_pipeline: Option<wgpu::RenderPipeline>,
     sampler: wgpu::Sampler,
     images: [GpuImage; BLOOD_SIM_IMAGES],
     atlas: Option<ink::InkMasks>,
@@ -35,6 +49,8 @@ struct BloodGpu {
     upload: Vec<u8>,
     desc: BloodDesc,
     slots: Vec<BloodDraw>,
+    grow: Option<BloodJob<Vec<BloodDraw>>>,
+    grow_failed: bool,
 }
 struct BloodDraw {
     id: Option<u64>,
@@ -43,6 +59,7 @@ struct BloodDraw {
     group: Option<wgpu::BindGroup>,
     /// Clouds generate their proxy box in the vertex shader.
     mesh: Option<(wgpu::Buffer, u32)>,
+    spare_mesh: Option<wgpu::Buffer>,
     last_ms: Option<i32>,
     motion_ms: Option<i32>,
     coast_ticks: u16,
@@ -73,25 +90,31 @@ struct BloodUniform {
 impl NinjaBloodState {
     fn set_scene(&mut self, scene: Option<BloodScene>) {
         let control = crate::ninja_blood::token();
-        if self.control != control || scene.is_none() {
-            self.gpu = None;
-            self.failed = false;
+        if self.control != control {
+            // Off/on retries a failed initialization, but retains valid media.
+            self.failed = None;
+            if let Some(gpu) = self.gpu.as_mut() { gpu.grow_failed = false; }
+        }
+        if self.control != control || (self.scene.is_some() && scene.is_none()) {
+            // Discard map/scene contents, not reusable GPU media. Restart
+            // clears the solver on the next assignment of a slot.
+            if let Some(gpu) = self.gpu.as_mut() {
+                for slot in &mut gpu.slots { slot.id = None; }
+            }
         }
         self.control = control;
         self.scene = scene.filter(|s| s.control == control && control & ENABLED_BIT != 0);
-        if self.scene.is_none() {
-            self.gpu = None;
-        }
     }
     pub(in crate::renderer) fn wants_frame(&self) -> bool {
-        !self.failed
+        self.failed.is_none()
+            && self.gpu.is_some() && self.warm.is_none()
             && self.control & ENABLED_BIT != 0
             && self.control == crate::ninja_blood::token()
             && self.scene.as_ref().is_some_and(|s| !s.pools.is_empty())
     }
     pub(in crate::renderer) fn has_clouds(&self) -> bool {
         self.wants_frame() && self.gpu.as_ref().is_some_and(|gpu| {
-            gpu.cloud_pipeline.is_some() && gpu.slots.iter().any(|slot| slot.id.is_some() && slot.mesh.is_none())
+            gpu.active_pipeline.is_some() && gpu.slots.iter().any(|slot| slot.id.is_some() && slot.mesh.is_none())
         })
     }
 
@@ -102,12 +125,8 @@ impl NinjaBloodState {
         let Some(gpu) = self.gpu.as_ref() else {
             return false;
         };
-        let pipeline = if clouds {
-            let Some(pipeline) = gpu.cloud_pipeline.as_ref() else { return false; };
-            pipeline
-        } else {
-            &gpu.pipeline
-        };
+        let Some((_, surface, cloud)) = gpu.active_pipeline.and_then(|i| gpu.pipelines.get(i)) else { return false; };
+        let pipeline = if clouds { cloud } else { surface };
         let mut drawn = false;
         for slot in gpu.slots.iter().filter(|s| s.id.is_some() && s.mesh.is_none() == clouds) {
             let Some(group) = slot.group.as_ref() else {
@@ -132,6 +151,93 @@ impl Renderer {
     pub(in crate::renderer) fn set_ninja_blood_scene(&mut self, scene: Option<BloodScene>) {
         self.ninja_blood.set_scene(scene);
     }
+    /// Map/mod boundaries release media and cancel any obsolete worker. Empty
+    /// scene snapshots alone must never evict compiled pipelines or fields.
+    pub(in crate::renderer) fn reset_ninja_blood_media(&mut self) {
+        self.ninja_blood = Default::default();
+    }
+
+    /// Same nonblocking path for the loading-screen barrier and first enable
+    /// in game. WGPU's owned Device/Queue handles allow the worker to prepare
+    /// pipelines, textures and private solver fields without borrowing Renderer.
+    pub(in crate::renderer) fn poll_ninja_blood_media(&mut self) -> Result<bool, String> {
+        if !crate::ninja_blood::enabled() || self.ninja_blood.jk2 { return Ok(true); }
+        let targets = (self.scene_format(), self.config.format, self.msaa_samples, super::depth_format());
+        let state = &mut self.ninja_blood;
+        if state.requested == Some(targets) && state.warm.is_none() && state.failed.is_none() && state.gpu.as_ref().is_some_and(|gpu| gpu.pipelines.iter().any(|(t, _, _)| *t == (targets.0, targets.2, targets.3)) && gpu.pipelines.iter().any(|(t, _, _)| *t == (targets.1, targets.2, targets.3))) {
+            return Ok(true);
+        }
+        if state.requested != Some(targets) {
+            state.requested = Some(targets);
+            state.warm = None;
+            state.failed = None;
+            // Retain the old fields until the replacement pipelines are ready.
+        }
+        if let Some(error) = &state.failed { return Err(error.clone()); }
+        if let Some(job) = state.warm.as_ref() {
+            match job.rx.try_recv() {
+                Ok(Ok(mut gpu)) => {
+                    state.warm = None;
+                    if let Some(previous) = state.gpu.take() {
+                        // Graphics target changes need new PSOs, not a new
+                        // simulation. Preserve existing active fields and their
+                        // matching idle slots instead of restarting blood pools.
+                        if previous.slots.iter().any(|slot| slot.id.is_some()) {
+                            gpu.slots = previous.slots;
+                            for slot in &mut gpu.slots { slot.group = None; }
+                        }
+                    }
+                    state.gpu = Some(gpu);
+                    log::info!("[NINJA BLOOD] gameplay media ready (surface/cloud pipelines, reusable fields)");
+                    return Ok(true);
+                }
+                Ok(Err(error)) => {
+                    state.warm = None;
+                    state.gpu = None;
+                    log::warn!("[NINJA BLOOD] preparation failed: {error}");
+                    state.failed = Some(error.clone());
+                    return Err(error);
+                }
+                Err(TryRecvError::Empty) => return Ok(false),
+                Err(TryRecvError::Disconnected) => {
+                    state.warm = None;
+                    state.gpu = None;
+                    let error = "blood preparation worker disconnected".to_string();
+                    log::warn!("[NINJA BLOOD] {error}");
+                    state.failed = Some(error.clone());
+                    return Err(error);
+                }
+            }
+        }
+        if state.gpu.as_ref().is_some_and(|gpu| gpu.pipelines.iter().any(|(t, _, _)| *t == (targets.0, targets.2, targets.3))
+            && gpu.pipelines.iter().any(|(t, _, _)| *t == (targets.1, targets.2, targets.3))) {
+            return Ok(true);
+        }
+        if jka_assets::pk3::active_jk2().is_some() {
+            state.jk2 = true;
+            return Ok(true);
+        }
+        let base = self.base.clone();
+        let game = self.detail_texture_game.clone();
+        let device = self.device.clone();
+        let queue = self.queue.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let spawned = std::thread::Builder::new().name("ninja-blood-media".into()).spawn(move || {
+            let result = BloodGpu::new(&device, &queue, &base, game.as_deref(), targets, &worker_cancel);
+            if !worker_cancel.load(Ordering::Relaxed) { let _ = tx.send(result); }
+        });
+        if let Err(error) = spawned {
+            let error = error.to_string();
+            log::warn!("[NINJA BLOOD] cannot start preparation: {error}");
+            state.failed = Some(error.clone());
+            return Err(error);
+        }
+        state.warm = Some(BloodJob { cancel, rx });
+        log::info!("[NINJA BLOOD] preparing gameplay media");
+        Ok(false)
+    }
     pub(in crate::renderer) fn encode_ninja_blood(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -147,33 +253,9 @@ impl Renderer {
         };
         let target = (format, self.msaa_samples, super::depth_format());
         let result = (|| -> Result<(), String> {
-            if self
-                .ninja_blood
-                .gpu
-                .as_ref()
-                .is_none_or(|gpu| gpu.target != target)
-            {
-                let mut gpu = BloodGpu::new(self, target)?;
-                if let Some(previous) = self.ninja_blood.gpu.take() {
-                    gpu.slots = previous.slots;
-                    for slot in &mut gpu.slots {
-                        slot.group = None;
-                    }
-                }
-                self.ninja_blood.gpu = Some(gpu);
-            }
-            let gpu = self
-                .ninja_blood
-                .gpu
-                .as_mut()
-                .expect("blood GPU initialized");
-            if gpu.cloud_pipeline.is_none() && scene.pools.iter().any(|pool| pool.vertices.is_empty()) {
-                let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-                let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-                let pipeline = blood_pipeline(&self.device, &gpu.pipeline_layout, &gpu.shader, target, true);
-                resolve_scopes(memory, validation)?;
-                gpu.cloud_pipeline = Some(pipeline);
-            }
+            let gpu = self.ninja_blood.gpu.as_mut().expect("blood GPU initialized");
+            gpu.active_pipeline = gpu.pipelines.iter().position(|(t, _, _)| *t == target);
+            if gpu.active_pipeline.is_none() { return Ok(()); }
             let light_grid = self
                 .world
                 .as_ref()
@@ -187,39 +269,23 @@ impl Renderer {
                     slot.id = None;
                 }
             }
+            gpu.poll_grow();
+            let mut missing = [0usize; 2];
             for pool in scene.pools.iter() {
                 let slot = if let Some(i) = gpu.slots.iter().position(|s| s.id == Some(pool.id)) {
                     &mut gpu.slots[i]
-                } else if let Some(i) = gpu.slots.iter().position(|s| s.id.is_none()) {
+                } else if let Some(i) = gpu.slots.iter().position(|s| s.id.is_none() && s.field.high_quality() == pool.seed.high_quality) {
                     let slot = &mut gpu.slots[i];
-                    if slot.field.high_quality() != pool.seed.high_quality {
-                        // A reused pool slot can switch between a floor and a
-                        // vertical receiver. Ninja's fixed-size grid cannot be
-                        // reset at a different resolution; recreate only then.
-                        slot.field = BloodField::new(&self.device,
-                            gpu.images.each_ref().map(|image| &image.view), pool.seed)?;
-                        slot.ink_rect = None;
-                    } else {
-                        slot.field.restart(&self.device, encoder, pool.seed)?;
-                    }
-                    slot.id = Some(pool.id);
-                    slot.mesh = BloodDraw::mesh(&self.device, pool);
-                    slot.last_ms = None;
-                    slot.motion_ms = None;
-                    slot.coast_ticks = SEED_TICKS;
-                    slot.seeded = false;
-                    slot.trail_count = 0;
-                    slot.stamp_count = 0;
-                    slot.smear_count = 0;
-                    slot.group = None;
+                    slot.field.restart(&self.device, encoder, pool.seed)?;
+                    slot.assign(&self.device, &self.queue, pool);
                     slot
                 } else {
-                    gpu.slots.push(BloodDraw::new(
-                        &self.device,
-                        &gpu.images,
-                        pool,
-                    )?);
-                    gpu.slots.last_mut().expect("blood slot added")
+                    // A burst larger than the warm reserve must not compile
+                    // another solver or allocate its textures on the render
+                    // thread. The immutable scene retains this pool until a
+                    // matching field arrives from the worker.
+                    missing[usize::from(pool.seed.high_quality)] += 1;
+                    continue;
                 };
                 let previous = slot.last_ms.replace(scene.time_ms);
                 let motion = pool.motion.as_ref()
@@ -343,6 +409,7 @@ impl Renderer {
                 self.queue
                     .write_buffer(&slot.uniform, 0, bytemuck::bytes_of(&u));
             }
+            gpu.request_grow(&self.device, missing);
             gpu.slots
                 .sort_unstable_by(|a, b| b.distance2.total_cmp(&a.distance2));
             Ok(())
@@ -350,7 +417,7 @@ impl Renderer {
         if let Err(error) = result {
             log::warn!("[NINJA BLOOD] disabled until reset ({error})");
             self.ninja_blood.gpu = None;
-            self.ninja_blood.failed = true;
+            self.ninja_blood.failed = Some(error);
         }
     }
 }
@@ -364,27 +431,31 @@ fn resolve_scopes(
     v.and(m)
 }
 impl BloodGpu {
-    fn new(renderer: &Renderer, target: Target) -> Result<Self, String> {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, base: &Path, game: Option<&Path>,
+        targets: Targets, cancel: &AtomicBool) -> Result<Self, String> {
+        let check_cancel = || if cancel.load(Ordering::Relaxed) { Err("blood preparation cancelled".to_string()) } else { Ok(()) };
+        check_cancel()?;
         let desc = jka_ninja::blood_desc().ok_or("private blood solver not included")?;
         // No material fallback. Check before loading textures/allocating.
         let material =
             jka_ninja::blood_material_wgsl().ok_or("UE blood material helpers are not included")?;
         let specs = jka_ninja::blood_input_images().ok_or("private blood images not included")?;
         let mut search = super::AssetSearchPath::open_game(
-            &renderer.base,
-            renderer.detail_texture_game.as_deref(),
+            base,
+            game,
         )
         .map_err(|e| e.to_string())?;
         let mut decoded = Vec::with_capacity(BLOOD_SIM_IMAGES);
         for spec in specs {
+            check_cancel()?;
             decoded.push(super::textures::decode_ninja_fluid_image(&mut search, spec)?);
         }
         let atlas = ink::InkMasks::load(&mut search);
-        let device = &renderer.device;
+        check_cancel()?;
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let images = std::array::from_fn(|i| {
-            super::textures::upload_texture(device, &renderer.queue, &decoded[i])
+            super::textures::upload_texture(device, queue, &decoded[i])
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Ninja blood render target clamp"),
@@ -436,24 +507,97 @@ impl BloodGpu {
                 format!("{}\n{material}", include_str!("ninja_blood.wgsl")).into(),
             ),
         });
-        let pipeline = blood_pipeline(device, &pipeline_layout, &shader, target, false);
+        let mut pipelines = Vec::with_capacity(2);
+        for format in [targets.0, targets.1] {
+            let target = (format, targets.2, targets.3);
+            if pipelines.iter().any(|(t, _, _)| *t == target) { continue; }
+            pipelines.push((target,
+                blood_pipeline(device, &pipeline_layout, &shader, target, false),
+                blood_pipeline(device, &pipeline_layout, &shader, target, true)));
+        }
         resolve_scopes(memory, validation)?;
+        let mut slots = Vec::with_capacity(crate::ninja_blood::MAX_GPU_POOLS);
+        for high_quality in [false, true] {
+            for i in 0..WARM_FIELDS_PER_QUALITY {
+                check_cancel()?;
+                let seed = jka_ninja::BloodSeed { point_size_cm: 48.0, variation: i as u64 + 1,
+                    direction_uv: [0.0; 2], high_quality };
+                slots.push(BloodDraw::idle(device, &images, seed)?);
+            }
+        }
+        let ink_bytes = (jka_ninja::BLOOD_INK_RES as usize).pow(2);
         Ok(Self {
-            target,
-            layout,
-            pipeline,
-            pipeline_layout,
-            shader,
-            cloud_pipeline: None,
-            sampler,
-            images,
-            atlas,
-            scratch: Vec::new(),
-            upload: Vec::new(),
-            desc,
-            slots: Vec::new(),
+            pipelines, active_pipeline: None, layout, sampler, images, atlas,
+            scratch: vec![0; ink_bytes], upload: Vec::with_capacity(ink_bytes), desc, slots,
+            grow: None, grow_failed: false,
         })
     }
+
+    fn poll_grow(&mut self) {
+        let Some(job) = self.grow.as_ref() else { return; };
+        match job.rx.try_recv() {
+            Ok(Ok(mut slots)) => {
+                self.grow = None;
+                self.slots.append(&mut slots);
+                debug_assert!(self.slots.len() <= crate::ninja_blood::MAX_GPU_POOLS);
+            }
+            Ok(Err(error)) => {
+                self.grow = None;
+                self.grow_failed = true;
+                log::warn!("[NINJA BLOOD] additional field preparation failed: {error}");
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.grow = None;
+                self.grow_failed = true;
+                log::warn!("[NINJA BLOOD] field preparation worker disconnected");
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+
+    fn request_grow(&mut self, device: &wgpu::Device, missing: [usize; 2]) {
+        let count = missing[0] + missing[1];
+        if count == 0 || self.grow.is_some() || self.grow_failed { return; }
+        // A missing pool has already consumed every idle matching slot.
+        // At the existing scene cap only idle fields of the other quality
+        // may be evicted; never retire an active pool to grow the reserve.
+        let cap = crate::ninja_blood::MAX_GPU_POOLS;
+        while self.slots.len() + count > cap {
+            let Some(i) = self.slots.iter().position(|s| s.id.is_none()) else { break; };
+            self.slots.swap_remove(i);
+        }
+        let available = cap.saturating_sub(self.slots.len());
+        let missing = [missing[0].min(available), missing[1].min(available.saturating_sub(missing[0]))];
+        if missing == [0, 0] { return; }
+        let images = self.images.clone();
+        let device = device.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let spawned = std::thread::Builder::new().name("ninja-blood-fields".into()).spawn(move || {
+            let result = (|| -> Result<Vec<BloodDraw>, String> {
+                let mut slots = Vec::with_capacity(missing[0] + missing[1]);
+                for (quality, count) in missing.into_iter().enumerate() {
+                    for i in 0..count {
+                        if worker_cancel.load(Ordering::Relaxed) { return Err("field preparation cancelled".into()); }
+                        let seed = jka_ninja::BloodSeed { point_size_cm: 48.0, variation: i as u64 + 1,
+                            direction_uv: [0.0; 2], high_quality: quality != 0 };
+                        slots.push(BloodDraw::idle(&device, &images, seed)?);
+                    }
+                }
+                Ok(slots)
+            })();
+            if !worker_cancel.load(Ordering::Relaxed) { let _ = tx.send(result); }
+        });
+        match spawned {
+            Ok(_) => self.grow = Some(BloodJob { cancel, rx }),
+            Err(error) => {
+                self.grow_failed = true;
+                log::warn!("[NINJA BLOOD] cannot start field preparation: {error}");
+            }
+        }
+    }
+
 }
 
 fn blood_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout,
@@ -502,16 +646,8 @@ fn blood_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout,
     })
 }
 impl BloodDraw {
-    fn new(
-        device: &wgpu::Device,
-        images: &[GpuImage; BLOOD_SIM_IMAGES],
-        pool: &BloodPool,
-    ) -> Result<Self, String> {
-        let field = BloodField::new(
-            device,
-            images.each_ref().map(|image| &image.view),
-            pool.seed,
-        )?;
+    fn idle(device: &wgpu::Device, images: &[GpuImage; BLOOD_SIM_IMAGES], seed: jka_ninja::BloodSeed) -> Result<Self, String> {
+        let field = BloodField::new(device, images.each_ref().map(|image| &image.view), seed)?;
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
@@ -520,32 +656,40 @@ impl BloodDraw {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let spare_mesh = Some(Self::mesh_buffer(device, WARM_MESH_BYTES));
         resolve_scopes(memory, validation)?;
-        Ok(Self {
-            id: Some(pool.id),
-            field,
-            uniform,
-            group: None,
-            mesh: Self::mesh(device, pool),
-            last_ms: None,
-            motion_ms: None,
-            coast_ticks: SEED_TICKS,
-            seeded: false,
-            trail_count: 0,
-            stamp_count: 0,
-            smear_count: 0,
-            ink_rect: None,
-            distance2: 0.0,
+        Ok(Self { id: None, field, uniform, group: None, mesh: None, spare_mesh,
+            last_ms: None, motion_ms: None, coast_ticks: SEED_TICKS, seeded: false,
+            trail_count: 0, stamp_count: 0, smear_count: 0, ink_rect: None, distance2: 0.0 })
+    }
+
+    fn mesh_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Reusable projected blood surface"), size,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         })
     }
 
-    fn mesh(device: &wgpu::Device, pool: &BloodPool) -> Option<(wgpu::Buffer, u32)> {
-        if pool.vertices.is_empty() { return None; }
-        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Projected blood surface"),
-            contents: bytemuck::cast_slice(&pool.vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        Some((buffer, pool.vertices.len() as u32))
+    fn assign(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pool: &BloodPool) {
+        if let Some((buffer, _)) = self.mesh.take() { self.spare_mesh = Some(buffer); }
+        if !pool.vertices.is_empty() {
+            let bytes: &[u8] = bytemuck::cast_slice(&pool.vertices);
+            let size = bytes.len() as u64;
+            let buffer = self.spare_mesh.take().filter(|b| b.size() >= size)
+                .unwrap_or_else(|| Self::mesh_buffer(device, size.next_power_of_two().max(WARM_MESH_BYTES)));
+            queue.write_buffer(&buffer, 0, bytes);
+            self.mesh = Some((buffer, pool.vertices.len() as u32));
+        }
+        self.id = Some(pool.id);
+        self.last_ms = None;
+        self.motion_ms = None;
+        self.coast_ticks = SEED_TICKS;
+        self.seeded = false;
+        self.trail_count = 0;
+        self.stamp_count = 0;
+        self.smear_count = 0;
+        // Keep ink_rect: the next ink upload zeros the previous rectangle.
+        self.group = None;
     }
 }

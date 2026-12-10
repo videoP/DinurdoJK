@@ -81,6 +81,7 @@ impl PlayerPresenter {
             shell.lighting_origin = None;
             shell.authored_glow = glow;
             shell.rt_rigid = None;
+            shell.ao_glm = None;
             shell.rt_skinned_key = None;
             shells.push(shell);
         }

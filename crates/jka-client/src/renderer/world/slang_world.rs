@@ -1,9 +1,10 @@
-//! Native Vulkan input for ordinary BSP fragments.
+//! Slang SPIR-V input for BSP world and sky stages (native Vulkan or validated DX12 bridge).
 use super::{
     CACHE_ROOT, cache_write_lock, hex_id, module, persist_cache, read_words,
-    validate_khronos,
+    validate_khronos, dx12_slang_bridge_enabled, dx12_bridge_module, logical_binding_map,
 };
 use super::super::programs::{GeneratedInterface, braced_body};
+use crate::slang_runtime::Stage;
 use crate::renderer::{MaterialFragmentKey, WorldShaderVariantKey};
 use naga::back::spv::BindingMap;
 use sha2::{Digest, Sha256};
@@ -27,6 +28,8 @@ pub(super) enum FragmentSource {
     Encoded,
     Enhanced,
     Lean,
+    /// `fs_sky` / `fs_sky_outer`; true selects the enhanced composition.
+    Sky(bool),
     RtEnhanced(bool),
     RtLean(bool),
     Generated(WorldShaderVariantKey, MaterialFragmentKey),
@@ -38,6 +41,8 @@ impl FragmentSource {
             Self::Encoded => "encoded",
             Self::Enhanced => "enhanced",
             Self::Lean => "lean",
+            Self::Sky(true) => "sky-enhanced",
+            Self::Sky(false) => "sky-lean",
             Self::RtEnhanced(false) => "rt-enhanced-scalar",
             Self::RtEnhanced(true) => "rt-enhanced-glass",
             Self::RtLean(false) => "rt-lean-scalar",
@@ -71,8 +76,10 @@ fn make_source(template: &'static str) -> Source {
     Source { digest: Sha256::digest(text.as_bytes()).into(), text, override_types }
 }
 
-fn private_snow() -> bool {
-    jka_ninja::snow_material_wgsl(jka_ninja::SnowProfile::Minimal).is_some()
+/// The Ninja snow compositions live in the private repository; builds without
+/// it use the checked-in public template.
+fn snow_template(private: jka_ninja::SnowWorldSlang, public: &'static str) -> &'static str {
+    jka_ninja::snow_world_slang(private).unwrap_or(public)
 }
 
 fn rt_source(route: FragmentSource, glass: bool) -> &'static Source {
@@ -87,16 +94,25 @@ fn rt_source(route: FragmentSource, glass: bool) -> &'static Source {
         (false, false) => &LEAN_SCALAR,
         (false, true) => &LEAN_GLASS,
     };
-    slot.get_or_init(|| make_source(match (enhanced, glass, private_snow()) {
-        (true, false, false) => include_str!("../../shader_modules/slang/bsp/rt_enhanced_scalar_public.slang"),
-        (true, false, true) => include_str!("../../shader_modules/slang/bsp/rt_enhanced_scalar_private.slang"),
-        (true, true, false) => include_str!("../../shader_modules/slang/bsp/rt_enhanced_glass_public.slang"),
-        (true, true, true) => include_str!("../../shader_modules/slang/bsp/rt_enhanced_glass_private.slang"),
-        (false, false, false) => include_str!("../../shader_modules/slang/bsp/rt_lean_scalar_public.slang"),
-        (false, false, true) => include_str!("../../shader_modules/slang/bsp/rt_lean_scalar_private.slang"),
-        (false, true, false) => include_str!("../../shader_modules/slang/bsp/rt_lean_glass_public.slang"),
-        (false, true, true) => include_str!("../../shader_modules/slang/bsp/rt_lean_glass_private.slang"),
+    use jka_ninja::SnowWorldSlang as Snow;
+    slot.get_or_init(|| make_source(match (enhanced, glass) {
+        (true, false) => snow_template(Snow::RtEnhancedScalar, include_str!("../../shader_modules/slang/bsp/rt_enhanced_scalar_public.slang")),
+        (true, true) => snow_template(Snow::RtEnhancedGlass, include_str!("../../shader_modules/slang/bsp/rt_enhanced_glass_public.slang")),
+        (false, false) => snow_template(Snow::RtLeanScalar, include_str!("../../shader_modules/slang/bsp/rt_lean_scalar_public.slang")),
+        (false, true) => snow_template(Snow::RtLeanGlass, include_str!("../../shader_modules/slang/bsp/rt_lean_glass_public.slang")),
     }))
+}
+
+/// Sky entries reach no Ninja code, so public and private builds share them.
+/// Regenerate with `shader_modules/slang/bsp/generate_sky.py`.
+fn sky_source(enhanced: bool) -> &'static Source {
+    static ENHANCED: OnceLock<Source> = OnceLock::new();
+    static LEAN: OnceLock<Source> = OnceLock::new();
+    if enhanced {
+        ENHANCED.get_or_init(|| make_source(include_str!("../../shader_modules/slang/bsp/sky_enhanced.slang")))
+    } else {
+        LEAN.get_or_init(|| make_source(include_str!("../../shader_modules/slang/bsp/sky_lean.slang")))
+    }
 }
 
 fn source(route: FragmentSource) -> &'static Source {
@@ -107,17 +123,16 @@ fn source(route: FragmentSource) -> &'static Source {
         FragmentSource::Encoded => &ENCODED,
         FragmentSource::Enhanced => &ENHANCED,
         FragmentSource::Lean | FragmentSource::Generated(..) => &LEAN,
+        FragmentSource::Sky(enhanced) => return sky_source(enhanced),
         FragmentSource::RtEnhanced(glass) | FragmentSource::RtLean(glass) => return rt_source(route, glass),
     };
+    use jka_ninja::SnowWorldSlang as Snow;
     slot.get_or_init(|| {
-        let template = match (route, private_snow()) {
-            (FragmentSource::Encoded, true) => include_str!("../../shader_modules/slang/bsp/full_encoded_private.slang"),
-            (FragmentSource::Encoded, false) => include_str!("../../shader_modules/slang/bsp/full_encoded_public.slang"),
-            (FragmentSource::Enhanced, true) => include_str!("../../shader_modules/slang/bsp/full_enhanced_private.slang"),
-            (FragmentSource::Enhanced, false) => include_str!("../../shader_modules/slang/bsp/full_enhanced_public.slang"),
-            (FragmentSource::Lean | FragmentSource::Generated(..), true) => include_str!("../../shader_modules/slang/bsp/full_lean_private.slang"),
-            (FragmentSource::Lean | FragmentSource::Generated(..), false) => include_str!("../../shader_modules/slang/bsp/full_lean_public.slang"),
-            _ => unreachable!("RT sources have a separate cache"),
+        let template = match route {
+            FragmentSource::Encoded => snow_template(Snow::Encoded, include_str!("../../shader_modules/slang/bsp/full_encoded_public.slang")),
+            FragmentSource::Enhanced => snow_template(Snow::Enhanced, include_str!("../../shader_modules/slang/bsp/full_enhanced_public.slang")),
+            FragmentSource::Lean | FragmentSource::Generated(..) => snow_template(Snow::Lean, include_str!("../../shader_modules/slang/bsp/full_lean_public.slang")),
+            _ => unreachable!("sky and RT sources have separate caches"),
         };
         make_source(template)
     })
@@ -189,6 +204,9 @@ float4 apply_wave_gens(float4 color) {
         let position = if interface.needs_position { "input.world_position" } else { "float3(0.0)" };
         let ao = if v.static_bsp_ao { "input.sky_dir_ao.w" } else { "1.0" };
         let mut body = body.replace("input.world_ao.xyz", position).replace("input.world_ao.w", ao);
+        if !interface.fields.iter().any(|&(name, _)| name == "static_ao_uv") {
+            body = body.replace("input.static_ao_uv", "float2(-1.0)");
+        }
         if !interface.needs_color {
             body = body.replace("input.color", "float4(1.0)");
         }
@@ -200,6 +218,84 @@ float4 apply_wave_gens(float4 color) {
     generated.push_str("\n}\n");
     source.push_str(&generated);
     Ok(source)
+}
+
+/// The vertex half of a generated material, appended to the same module text
+/// `fs_generated` is built from. Mirrors `programs::generated_source`.
+fn generated_vertex(
+    template: &str, v: WorldShaderVariantKey, material: MaterialFragmentKey,
+) -> Result<String, String> {
+    let interface = GeneratedInterface::new(v, material);
+    let mut source = generated_fragment(template, v, material)?;
+    let mut vertex = String::from("[shader(\"vertex\")]\nGeneratedVertexOut vs_generated(\n    VertexIn input,\n");
+    if interface.baked {
+        vertex.push_str("    [[vk::location(6)]] uint legacy_dlight_surface_id : TEXCOORD6,\n");
+    }
+    vertex.push_str("    uint instance_index : SV_VulkanInstanceID,\n    uint vertex_index : SV_VulkanVertexID) {\n    GeneratedVertexOut output = (GeneratedVertexOut)0;\n");
+    if interface.enhanced {
+        let surface_id = if interface.baked { "legacy_dlight_surface_id" } else { "0xffffffffu" };
+        let _ = writeln!(vertex, "    VertexOut surface = world_vertex(input, instance_index, {surface_id});\n    output.clip_position = surface.clip_position;");
+        for &(name, _) in &interface.fields {
+            if name != "wave_color" {
+                let _ = writeln!(vertex, "    output.{name} = surface.{name};");
+            }
+        }
+    } else {
+        vertex.push_str("    output.clip_position = mul(float4(input.position, 1.0), camera.view_proj);\n    output.uv = generated_uv(input);\n");
+        if interface.needs_lm {
+            vertex.push_str("    output.lightmap_uv = input.lightmap_uv;\n");
+        }
+        if interface.needs_color {
+            vertex.push_str("    output.color = input.color;\n    if ((material_flags_w() & MATERIAL_FLAG_WORLD_SPECULAR_ALPHA) != 0u)\n        output.color.a = world_specular_alpha(input.position, input.normal, camera.camera_pos_time.xyz);\n");
+        }
+        if interface.needs_position {
+            vertex.push_str("    output.world_position = input.position;\n");
+        }
+        if v.static_bsp_ao {
+            vertex.push_str("    output.sky_dir_ao = float4(float3(0.0), input.static_ao);\n");
+        }
+    }
+    if interface.fields.iter().any(|&(name, _)| name == "static_ao_uv") {
+        vertex.push_str("    float2 ao_uv = static_ao_vertex_uv(vertex_index, instance_index);\n    if (ao_uv.x >= 0.0) {\n        output.static_ao_uv = ao_uv;\n        output.sky_dir_ao.w = 3.0;\n    }\n");
+    }
+    if interface.has_wave {
+        vertex.push_str("    output.wave_color = vertex_wave_gens(float4(1.0));\n");
+    }
+    vertex.push_str("    return output;\n}\n");
+    source.push_str(&vertex);
+    Ok(source)
+}
+
+/// The templates number vertices with `SV_InstanceID` / `SV_VertexID`, which
+/// subtract the draw's base. WGSL's builtins include it.
+fn vulkan_indices(text: &str) -> String {
+    text.replace(": SV_InstanceID", ": SV_VulkanInstanceID")
+        .replace(": SV_VertexID", ": SV_VulkanVertexID")
+}
+
+/// Slang drops `[[vk::invariant]]`, so decorate the position output here:
+/// world passes with an Equal depth test must rasterize identical depths.
+fn decorate_invariant_position(words: &mut Vec<u32>) -> Result<(), String> {
+    const DECORATE: u32 = 71;
+    const INVARIANT: u32 = 18;
+    const BUILTIN: u32 = 11;
+    const POSITION: u32 = 0;
+    let mut offset = 5;
+    while offset < words.len() {
+        let count = (words[offset] >> 16) as usize;
+        if count == 0 || offset + count > words.len() {
+            return Err("malformed Slang SPIR-V instruction".into());
+        }
+        if words[offset] & 0xffff == DECORATE && count == 4
+            && words[offset + 2] == BUILTIN && words[offset + 3] == POSITION
+        {
+            let decoration = [(3 << 16) | DECORATE, words[offset + 1], INVARIANT];
+            words.splice(offset + count..offset + count, decoration);
+            return Ok(());
+        }
+        offset += count;
+    }
+    Err("Slang vertex SPIR-V has no position output".into())
 }
 
 fn definitions(source: &Source, constants: &[(&str, f64)]) -> Result<BTreeMap<String, String>, String> {
@@ -222,7 +318,7 @@ fn definitions(source: &Source, constants: &[(&str, f64)]) -> Result<BTreeMap<St
 
 // Remap the actual active descriptors in the emitted entry. The HAL packs
 // sparse logical bindings into consecutive physical Vulkan descriptor slots.
-fn remap_bindings(words: &mut [u32], map: &BindingMap) -> Result<(), String> {
+pub(super) fn remap_bindings(words: &mut [u32], map: &BindingMap) -> Result<(), String> {
     let mut descriptors = BTreeMap::<u32, (Option<usize>, Option<usize>)>::new();
     let mut offset = 5;
     while offset < words.len() {
@@ -266,15 +362,40 @@ pub(super) fn prepare(
     device: &wgpu::Device, route: FragmentSource, entry: &str,
     constants: &[(&str, f64)], map: &BindingMap,
 ) -> Result<wgpu::ShaderModule, String> {
+    prepare_stage(device, Stage::Fragment, route, entry, constants, map)
+}
+
+/// A vertex entry from the same templates as the fragment route.
+pub(super) fn prepare_vertex(
+    device: &wgpu::Device, route: FragmentSource, entry: &str,
+    constants: &[(&str, f64)], map: &BindingMap,
+) -> Result<wgpu::ShaderModule, String> {
+    prepare_stage(device, Stage::Vertex, route, entry, constants, map)
+}
+
+fn prepare_stage(
+    device: &wgpu::Device, stage: Stage, route: FragmentSource, entry: &str,
+    constants: &[(&str, f64)], map: &BindingMap,
+) -> Result<wgpu::ShaderModule, String> {
+    let bridge = dx12_slang_bridge_enabled(device);
+    let logical_map;
+    let map = if bridge { logical_map = logical_binding_map(map); &logical_map } else { map };
+    let vertex = matches!(stage, Stage::Vertex);
     let source = source(route);
     let defines = definitions(source, constants)?;
-    let (text, source_digest) = match route {
-        FragmentSource::Generated(variant, material) => {
-            let generated = generated_fragment(&source.text, variant, material)?;
-            let digest = Sha256::digest(generated.as_bytes()).into();
-            (Cow::Owned(generated), digest)
+    let text = match route {
+        FragmentSource::Generated(variant, material) if vertex => {
+            Cow::Owned(vulkan_indices(&generated_vertex(&source.text, variant, material)?))
         }
-        _ => (Cow::Borrowed(source.text.as_str()), source.digest),
+        FragmentSource::Generated(variant, material) => {
+            Cow::Owned(generated_fragment(&source.text, variant, material)?)
+        }
+        _ if vertex => Cow::Owned(vulkan_indices(&source.text)),
+        _ => Cow::Borrowed(source.text.as_str()),
+    };
+    let source_digest: [u8; 32] = match &text {
+        Cow::Owned(text) => Sha256::digest(text.as_bytes()).into(),
+        Cow::Borrowed(_) => source.digest,
     };
     // Key only the Slang compiler's own inputs. The descriptor remap below is
     // a cheap word patch applied per load, so a BSP layout change elsewhere in
@@ -282,6 +403,9 @@ pub(super) fn prepare(
     // unmapped Slang output (v3); v2 entries stored remapped words.
     let mut identity = Sha256::new();
     identity.update(b"dinurdojk/slang-encoded-vulkan-unmapped-v3\0");
+    if vertex {
+        identity.update(b"vertex-invariant-v1\0");
+    }
     identity.update(VERSION.as_bytes());
     identity.update(route.profile().as_bytes());
     if route.is_rt() {
@@ -302,11 +426,15 @@ pub(super) fn prepare(
         identity.update([0]);
     }
     let digest: [u8; 32] = identity.finalize().into();
-    let id = hex_id(&digest);
-    let root = CACHE_ROOT.get();
-    let path = root.map(|root| root.join(format!("{id}.spv")));
+    // One file per shader variant, whatever its source says today: `digest`
+    // (which covers the source) is checked inside the file, so a source change
+    // overwrites the entry instead of adding another one beside it.
+    let slot = slot_digest(route, entry, &defines);
+    let id = hex_id(&slot);
+    let root = CACHE_ROOT.get().map(|root| root.join("slang"));
+    let path = root.as_ref().map(|root| root.join(format!("{id}.spv")));
     let (words, hit) = {
-        let _lock = cache_write_lock(&digest);
+        let _lock = cache_write_lock(&slot);
         let existing = path.as_ref().and_then(|path| read_words(path, &digest))
             .and_then(|mut words| {
                 remap_bindings(&mut words, map).ok()?;
@@ -315,31 +443,79 @@ pub(super) fn prepare(
         if let Some(words) = existing {
             (words, true)
         } else {
-            let binary = crate::slang_runtime::compile_fragment(&text, entry, &defines, FLAGS, route.profile(), VERSION)?;
+            let binary = crate::slang_runtime::compile_stage(&text, entry, stage, &defines, FLAGS, route.profile(), VERSION)?;
             if binary.len() < 20 || binary.len() % 4 != 0 {
                 return Err("unaligned or truncated Slang SPIR-V".into());
             }
             let mut words: Vec<u32> = binary.chunks_exact(4)
                 .map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect();
+            if vertex {
+                decorate_invariant_position(&mut words)?;
+            }
             let unmapped: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
             remap_bindings(&mut words, map)?;
             validate_fragment(&words, route)?;
-            if let (Some(root), Some(path)) = (root, &path) {
+            if let (Some(root), Some(path)) = (&root, &path) {
+                if !vertex && !bridge {
+                    retire_replaced(path, &unmapped, map);
+                }
                 persist_cache(path, &digest, unmapped);
                 report_miss(root, &id, &miss_record(route, entry, &source_digest, &defines));
             }
             (words, false)
         }
     };
-    let module = module(device, words, entry, 3)?;
+    let module = if bridge { dx12_bridge_module(device, words, entry)? }
+        else { module(device, words, entry, 3)? };
     if crate::pipeline_jobs::pipeline_trace_enabled() {
-        eprintln!("[WORLD SLANG FRAGMENT] route={} entry={entry} shader_cache_hit={hit}", route.name());
+        eprintln!("[WORLD SLANG {}] route={} entry={entry} shader_cache_hit={hit}",
+            if vertex { "VERTEX" } else { "FRAGMENT" }, route.name());
     }
     Ok(module)
 }
 
-/// Readable cache-key inputs, written beside each new entry as `<id>.key`.
-/// The first two lines (route, entry) select comparable records.
+/// Everything that selects a shader variant, excluding anything an edit to the
+/// shader or compiler setup changes.
+fn slot_digest(route: FragmentSource, entry: &str, defines: &BTreeMap<String, String>) -> [u8; 32] {
+    let mut sha = Sha256::new();
+    sha.update(b"dinurdojk/slang-slot-v1\0");
+    for part in [route.name(), route.profile(), entry] {
+        sha.update(part.as_bytes());
+        sha.update([0]);
+    }
+    if let FragmentSource::Generated(variant, material) = route {
+        sha.update(format!("{variant:?}{material:?}").as_bytes());
+        sha.update([0]);
+    }
+    for (name, value) in defines {
+        sha.update(name.as_bytes());
+        sha.update([0]);
+        sha.update(value.as_bytes());
+        sha.update([0]);
+    }
+    sha.finalize().into()
+}
+
+/// A recompile is about to overwrite `path`. If the output changed, the driver
+/// pipelines built from the old output are dead, so drop them. An edit that
+/// compiles to the same words keeps them.
+fn retire_replaced(path: &std::path::Path, unmapped: &[u8], map: &BindingMap) {
+    // The trailing 32 bytes are the old identity's checksum.
+    let Ok(old) = std::fs::read(path) else { return };
+    let Some(old) = old.len().checked_sub(32).map(|len| &old[..len]) else { return };
+    if old == unmapped || old.len() < 20 || old.len() % 4 != 0 {
+        return;
+    }
+    let mut words: Vec<u32> = old.chunks_exact(4)
+        .map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect();
+    if remap_bindings(&mut words, map).is_err() {
+        return;
+    }
+    #[cfg(any(windows, target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    wgpu::hal::vulkan::djk_retire_fragment_spirv(&words);
+}
+
+/// Readable cache-key inputs, written beside each entry as `<id>.key`.
 fn miss_record(
     route: FragmentSource, entry: &str, source_digest: &[u8; 32], defines: &BTreeMap<String, String>,
 ) -> Vec<String> {
@@ -355,42 +531,33 @@ fn miss_record(
     lines
 }
 
-/// Log which key input differs from the nearest earlier entry for the same
-/// route and entry point, so a release that misses names its cause in
-/// latest.log. Runs only on a miss (a real Slang compile follows anyway).
+/// Log which key input differs from the entry this one replaces, so a release
+/// that misses names its cause in latest.log. Runs only on a miss (a real Slang
+/// compile follows anyway).
 fn report_miss(root: &std::path::Path, id: &str, record: &[String]) {
     fn fields<'a>(lines: impl Iterator<Item = &'a str>) -> BTreeMap<&'a str, &'a str> {
         lines.filter_map(|line| line.split_once('=')).collect()
     }
     let current = fields(record.iter().map(String::as_str));
-    let mut nearest: Option<Vec<String>> = None;
-    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if path.extension().is_none_or(|ext| ext != "key")
-            || path.file_stem().is_some_and(|stem| stem == id) {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
-        if !text.lines().take(2).eq(record.iter().take(2).map(String::as_str)) {
-            continue;
-        }
-        let other = fields(text.lines());
-        let mut changed = Vec::new();
-        for name in current.keys().chain(other.keys()).collect::<std::collections::BTreeSet<_>>() {
-            let (old, new) = (other.get(name), current.get(name));
-            if old != new {
-                changed.push(format!("{name} {}->{}", old.unwrap_or(&"-"), new.unwrap_or(&"-")));
+    let key = root.join(format!("{id}.key"));
+    let previous = std::fs::read_to_string(&key).ok();
+    let _ = std::fs::write(key, record.join("\n"));
+    let cause = match previous {
+        None => "new shader variant".to_owned(),
+        Some(text) => {
+            let other = fields(text.lines());
+            let changed: Vec<_> = current.keys().chain(other.keys())
+                .collect::<std::collections::BTreeSet<_>>().into_iter()
+                .filter(|name| other.get(*name) != current.get(*name))
+                .map(|name| format!("{name} {}->{}",
+                    other.get(name).unwrap_or(&"-"), current.get(name).unwrap_or(&"-")))
+                .collect();
+            if changed.is_empty() {
+                "same inputs as before (file missing or failed validation)".to_owned()
+            } else {
+                format!("changed: {}", changed.join("; "))
             }
         }
-        if nearest.as_ref().is_none_or(|best| changed.len() < best.len()) {
-            nearest = Some(changed);
-        }
-    }
-    let _ = std::fs::write(root.join(format!("{id}.key")), record.join("\n"));
-    let cause = match nearest {
-        None => "no earlier record for this route/entry".to_owned(),
-        Some(changed) if changed.is_empty() => "same inputs as an earlier entry (file missing or failed validation)".to_owned(),
-        Some(changed) => format!("changed vs nearest earlier entry: {}", changed.join("; ")),
     };
     eprintln!("[SLANG CACHE MISS] {} {}: {cause}", record[0], record[1]);
     crate::logging::shader_event(crate::logging::ShaderEvent::CacheMiss,

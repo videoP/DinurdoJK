@@ -74,7 +74,7 @@ impl Renderer {
                 } else {
                     0.0
                 },
-                if matches!(self.cascaded_shadow_mode, DynamicShadowsMode::CascadedShadowMaps) {
+                if self.cascaded_shadow_mode.has_static_cascades() {
                     1.0
                 } else {
                     0.0

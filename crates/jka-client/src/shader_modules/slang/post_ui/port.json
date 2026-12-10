@@ -2105,7 +2105,7 @@
     {
       "id": "post_ui.bloom.vs_main",
       "status": "ported",
-      "source_status": "source candidate; not compiled or runtime-ready",
+      "source_status": "embedded Slang SPIR-V; GPU parity pending",
       "original_source": "bloom.wgsl",
       "original_entry": "vs_main",
       "call_sites": [
@@ -2115,7 +2115,7 @@
       "slang_source": "bloom.slang",
       "entry": "vs_main",
       "stage": "vertex",
-      "conditions": "Distinct modern, authored, authored+halation, combined extraction, downsample; alpha carries red halation signal; selected at CPU entry level.",
+      "conditions": "One draw-uniform extraction mode selects modern, authored, authored with halation, or combined. The legacy downsample preserves halation in alpha.",
       "defines": {},
       "declared_module_resources": [
         {
@@ -2141,6 +2141,14 @@
           "type": "SamplerState",
           "dxil_logical_register": "s2",
           "dxil_logical_space": 0
+        },
+        {
+          "group": 0,
+          "binding": 3,
+          "name": "bloom_settings",
+          "type": "ConstantBuffer<BloomSettings>",
+          "dxil_logical_register": "b3",
+          "dxil_logical_space": 0
         }
       ],
       "interface_expected": {
@@ -2158,7 +2166,7 @@
       },
       "targets": {
         "spirv": {
-          "compiler_version": null,
+          "compiler_version": "2026.8",
           "arguments": [
             "bloom.slang",
             "-target",
@@ -2172,9 +2180,11 @@
             "-entry",
             "vs_main",
             "-stage",
-            "vertex"
+            "vertex",
+            "-D",
+            "DJK_BLUR_SPIRV=1"
           ],
-          "validation_status": "blocked: pinned compiler and target validators not available",
+          "validation_status": "embedded multi-entry module passed spirv-val and Naga import/validation",
           "reflected_interface": null,
           "runtime_ready": false,
           "binding_map": "WGSL logical slots, compare SPIR-V reflected resources with WGPU pipeline layout"
@@ -2199,17 +2209,17 @@
           "binding_map": "Logical HLSL registers ONLY; WGPU DX12 physical binding map and sampler heap remap required"
         }
       },
-      "source_sha256": "ab446ea187fc9c3284d06a8955adc2337cb2d3fbe8e3b9443058e8db457997b7",
+      "source_sha256": "6ac7bfabae361625a2b22744e9fb30947d4df4725be1462897d68f8e42ff7269",
       "source_files_sha256": {
-        "bloom.slang": "ab446ea187fc9c3284d06a8955adc2337cb2d3fbe8e3b9443058e8db457997b7",
+        "bloom.slang": "6ac7bfabae361625a2b22744e9fb30947d4df4725be1462897d68f8e42ff7269",
         "fullscreen.slang": "b56efbe475bb3d498cd536d1c535c99fa6e80aa468386542b7e265a58ac62a35",
         "color.slang": "b2b522016d58850a5c2e72c0666bf2982962e047b7b5f39f53800b683fdf7ad1"
       }
     },
     {
-      "id": "post_ui.bloom.fs_extract_modern",
+      "id": "post_ui.bloom.fs_extract",
       "status": "ported",
-      "source_status": "source candidate; not compiled or runtime-ready",
+      "source_status": "embedded Slang SPIR-V; GPU parity pending",
       "original_source": "bloom.wgsl",
       "original_entry": "fs_extract_modern",
       "call_sites": [
@@ -2217,9 +2227,9 @@
         "renderer/post/pipelines.rs"
       ],
       "slang_source": "bloom.slang",
-      "entry": "fs_extract_modern",
+      "entry": "fs_extract",
       "stage": "fragment",
-      "conditions": "Distinct modern, authored, authored+halation, combined extraction, downsample; alpha carries red halation signal; selected at CPU entry level.",
+      "conditions": "One draw-uniform extraction mode selects modern, authored, authored with halation, or combined. The legacy downsample preserves halation in alpha.",
       "defines": {},
       "declared_module_resources": [
         {
@@ -2245,109 +2255,13 @@
           "type": "SamplerState",
           "dxil_logical_register": "s2",
           "dxil_logical_space": 0
-        }
-      ],
-      "interface_expected": {
-        "vertex_attributes": [],
-        "builtins": [
-          "vertex_index",
-          "position"
-        ],
-        "varyings": [
-          "0 float2 uv"
-        ],
-        "fragment_outputs": [
-          "0 float4"
-        ]
-      },
-      "targets": {
-        "spirv": {
-          "compiler_version": null,
-          "arguments": [
-            "bloom.slang",
-            "-target",
-            "spirv",
-            "-profile",
-            "spirv_1_3",
-            "-emit-spirv-directly",
-            "-fvk-use-entrypoint-name",
-            "-fvk-use-gl-layout",
-            "-O2",
-            "-entry",
-            "fs_extract_modern",
-            "-stage",
-            "fragment"
-          ],
-          "validation_status": "blocked: pinned compiler and target validators not available",
-          "reflected_interface": null,
-          "runtime_ready": false,
-          "binding_map": "WGSL logical slots, compare SPIR-V reflected resources with WGPU pipeline layout"
-        },
-        "dxil": {
-          "compiler_version": null,
-          "arguments": [
-            "bloom.slang",
-            "-target",
-            "dxil",
-            "-profile",
-            "sm_6_0",
-            "-O2",
-            "-entry",
-            "fs_extract_modern",
-            "-stage",
-            "fragment"
-          ],
-          "validation_status": "blocked: pinned compiler and target validators not available",
-          "reflected_interface": null,
-          "runtime_ready": false,
-          "binding_map": "Logical HLSL registers ONLY; WGPU DX12 physical binding map and sampler heap remap required"
-        }
-      },
-      "source_sha256": "ab446ea187fc9c3284d06a8955adc2337cb2d3fbe8e3b9443058e8db457997b7",
-      "source_files_sha256": {
-        "bloom.slang": "ab446ea187fc9c3284d06a8955adc2337cb2d3fbe8e3b9443058e8db457997b7",
-        "fullscreen.slang": "b56efbe475bb3d498cd536d1c535c99fa6e80aa468386542b7e265a58ac62a35",
-        "color.slang": "b2b522016d58850a5c2e72c0666bf2982962e047b7b5f39f53800b683fdf7ad1"
-      }
-    },
-    {
-      "id": "post_ui.bloom.fs_extract_authored",
-      "status": "ported",
-      "source_status": "source candidate; not compiled or runtime-ready",
-      "original_source": "bloom.wgsl",
-      "original_entry": "fs_extract_authored",
-      "call_sites": [
-        "renderer/post/state.rs",
-        "renderer/post/pipelines.rs"
-      ],
-      "slang_source": "bloom.slang",
-      "entry": "fs_extract_authored",
-      "stage": "fragment",
-      "conditions": "Distinct modern, authored, authored+halation, combined extraction, downsample; alpha carries red halation signal; selected at CPU entry level.",
-      "defines": {},
-      "declared_module_resources": [
-        {
-          "group": 0,
-          "binding": 0,
-          "name": "source_texture",
-          "type": "Texture2D<float4>",
-          "dxil_logical_register": "t0",
-          "dxil_logical_space": 0
         },
         {
           "group": 0,
-          "binding": 1,
-          "name": "authored_texture",
-          "type": "Texture2D<float4>",
-          "dxil_logical_register": "t1",
-          "dxil_logical_space": 0
-        },
-        {
-          "group": 0,
-          "binding": 2,
-          "name": "source_sampler",
-          "type": "SamplerState",
-          "dxil_logical_register": "s2",
+          "binding": 3,
+          "name": "bloom_settings",
+          "type": "ConstantBuffer<BloomSettings>",
+          "dxil_logical_register": "b3",
           "dxil_logical_space": 0
         }
       ],
@@ -2366,7 +2280,7 @@
       },
       "targets": {
         "spirv": {
-          "compiler_version": null,
+          "compiler_version": "2026.8",
           "arguments": [
             "bloom.slang",
             "-target",
@@ -2378,11 +2292,13 @@
             "-fvk-use-gl-layout",
             "-O2",
             "-entry",
-            "fs_extract_authored",
+            "fs_extract",
             "-stage",
-            "fragment"
+            "fragment",
+            "-D",
+            "DJK_BLUR_SPIRV=1"
           ],
-          "validation_status": "blocked: pinned compiler and target validators not available",
+          "validation_status": "embedded multi-entry module passed spirv-val and Naga import/validation",
           "reflected_interface": null,
           "runtime_ready": false,
           "binding_map": "WGSL logical slots, compare SPIR-V reflected resources with WGPU pipeline layout"
@@ -2397,7 +2313,7 @@
             "sm_6_0",
             "-O2",
             "-entry",
-            "fs_extract_authored",
+            "fs_extract",
             "-stage",
             "fragment"
           ],
@@ -2407,217 +2323,9 @@
           "binding_map": "Logical HLSL registers ONLY; WGPU DX12 physical binding map and sampler heap remap required"
         }
       },
-      "source_sha256": "ab446ea187fc9c3284d06a8955adc2337cb2d3fbe8e3b9443058e8db457997b7",
+      "source_sha256": "6ac7bfabae361625a2b22744e9fb30947d4df4725be1462897d68f8e42ff7269",
       "source_files_sha256": {
-        "bloom.slang": "ab446ea187fc9c3284d06a8955adc2337cb2d3fbe8e3b9443058e8db457997b7",
-        "fullscreen.slang": "b56efbe475bb3d498cd536d1c535c99fa6e80aa468386542b7e265a58ac62a35",
-        "color.slang": "b2b522016d58850a5c2e72c0666bf2982962e047b7b5f39f53800b683fdf7ad1"
-      }
-    },
-    {
-      "id": "post_ui.bloom.fs_extract_authored_halation",
-      "status": "ported",
-      "source_status": "source candidate; not compiled or runtime-ready",
-      "original_source": "bloom.wgsl",
-      "original_entry": "fs_extract_authored_halation",
-      "call_sites": [
-        "renderer/post/state.rs",
-        "renderer/post/pipelines.rs"
-      ],
-      "slang_source": "bloom.slang",
-      "entry": "fs_extract_authored_halation",
-      "stage": "fragment",
-      "conditions": "Distinct modern, authored, authored+halation, combined extraction, downsample; alpha carries red halation signal; selected at CPU entry level.",
-      "defines": {},
-      "declared_module_resources": [
-        {
-          "group": 0,
-          "binding": 0,
-          "name": "source_texture",
-          "type": "Texture2D<float4>",
-          "dxil_logical_register": "t0",
-          "dxil_logical_space": 0
-        },
-        {
-          "group": 0,
-          "binding": 1,
-          "name": "authored_texture",
-          "type": "Texture2D<float4>",
-          "dxil_logical_register": "t1",
-          "dxil_logical_space": 0
-        },
-        {
-          "group": 0,
-          "binding": 2,
-          "name": "source_sampler",
-          "type": "SamplerState",
-          "dxil_logical_register": "s2",
-          "dxil_logical_space": 0
-        }
-      ],
-      "interface_expected": {
-        "vertex_attributes": [],
-        "builtins": [
-          "vertex_index",
-          "position"
-        ],
-        "varyings": [
-          "0 float2 uv"
-        ],
-        "fragment_outputs": [
-          "0 float4"
-        ]
-      },
-      "targets": {
-        "spirv": {
-          "compiler_version": null,
-          "arguments": [
-            "bloom.slang",
-            "-target",
-            "spirv",
-            "-profile",
-            "spirv_1_3",
-            "-emit-spirv-directly",
-            "-fvk-use-entrypoint-name",
-            "-fvk-use-gl-layout",
-            "-O2",
-            "-entry",
-            "fs_extract_authored_halation",
-            "-stage",
-            "fragment"
-          ],
-          "validation_status": "blocked: pinned compiler and target validators not available",
-          "reflected_interface": null,
-          "runtime_ready": false,
-          "binding_map": "WGSL logical slots, compare SPIR-V reflected resources with WGPU pipeline layout"
-        },
-        "dxil": {
-          "compiler_version": null,
-          "arguments": [
-            "bloom.slang",
-            "-target",
-            "dxil",
-            "-profile",
-            "sm_6_0",
-            "-O2",
-            "-entry",
-            "fs_extract_authored_halation",
-            "-stage",
-            "fragment"
-          ],
-          "validation_status": "blocked: pinned compiler and target validators not available",
-          "reflected_interface": null,
-          "runtime_ready": false,
-          "binding_map": "Logical HLSL registers ONLY; WGPU DX12 physical binding map and sampler heap remap required"
-        }
-      },
-      "source_sha256": "ab446ea187fc9c3284d06a8955adc2337cb2d3fbe8e3b9443058e8db457997b7",
-      "source_files_sha256": {
-        "bloom.slang": "ab446ea187fc9c3284d06a8955adc2337cb2d3fbe8e3b9443058e8db457997b7",
-        "fullscreen.slang": "b56efbe475bb3d498cd536d1c535c99fa6e80aa468386542b7e265a58ac62a35",
-        "color.slang": "b2b522016d58850a5c2e72c0666bf2982962e047b7b5f39f53800b683fdf7ad1"
-      }
-    },
-    {
-      "id": "post_ui.bloom.fs_extract_combined",
-      "status": "ported",
-      "source_status": "source candidate; not compiled or runtime-ready",
-      "original_source": "bloom.wgsl",
-      "original_entry": "fs_extract_combined",
-      "call_sites": [
-        "renderer/post/state.rs",
-        "renderer/post/pipelines.rs"
-      ],
-      "slang_source": "bloom.slang",
-      "entry": "fs_extract_combined",
-      "stage": "fragment",
-      "conditions": "Distinct modern, authored, authored+halation, combined extraction, downsample; alpha carries red halation signal; selected at CPU entry level.",
-      "defines": {},
-      "declared_module_resources": [
-        {
-          "group": 0,
-          "binding": 0,
-          "name": "source_texture",
-          "type": "Texture2D<float4>",
-          "dxil_logical_register": "t0",
-          "dxil_logical_space": 0
-        },
-        {
-          "group": 0,
-          "binding": 1,
-          "name": "authored_texture",
-          "type": "Texture2D<float4>",
-          "dxil_logical_register": "t1",
-          "dxil_logical_space": 0
-        },
-        {
-          "group": 0,
-          "binding": 2,
-          "name": "source_sampler",
-          "type": "SamplerState",
-          "dxil_logical_register": "s2",
-          "dxil_logical_space": 0
-        }
-      ],
-      "interface_expected": {
-        "vertex_attributes": [],
-        "builtins": [
-          "vertex_index",
-          "position"
-        ],
-        "varyings": [
-          "0 float2 uv"
-        ],
-        "fragment_outputs": [
-          "0 float4"
-        ]
-      },
-      "targets": {
-        "spirv": {
-          "compiler_version": null,
-          "arguments": [
-            "bloom.slang",
-            "-target",
-            "spirv",
-            "-profile",
-            "spirv_1_3",
-            "-emit-spirv-directly",
-            "-fvk-use-entrypoint-name",
-            "-fvk-use-gl-layout",
-            "-O2",
-            "-entry",
-            "fs_extract_combined",
-            "-stage",
-            "fragment"
-          ],
-          "validation_status": "blocked: pinned compiler and target validators not available",
-          "reflected_interface": null,
-          "runtime_ready": false,
-          "binding_map": "WGSL logical slots, compare SPIR-V reflected resources with WGPU pipeline layout"
-        },
-        "dxil": {
-          "compiler_version": null,
-          "arguments": [
-            "bloom.slang",
-            "-target",
-            "dxil",
-            "-profile",
-            "sm_6_0",
-            "-O2",
-            "-entry",
-            "fs_extract_combined",
-            "-stage",
-            "fragment"
-          ],
-          "validation_status": "blocked: pinned compiler and target validators not available",
-          "reflected_interface": null,
-          "runtime_ready": false,
-          "binding_map": "Logical HLSL registers ONLY; WGPU DX12 physical binding map and sampler heap remap required"
-        }
-      },
-      "source_sha256": "ab446ea187fc9c3284d06a8955adc2337cb2d3fbe8e3b9443058e8db457997b7",
-      "source_files_sha256": {
-        "bloom.slang": "ab446ea187fc9c3284d06a8955adc2337cb2d3fbe8e3b9443058e8db457997b7",
+        "bloom.slang": "6ac7bfabae361625a2b22744e9fb30947d4df4725be1462897d68f8e42ff7269",
         "fullscreen.slang": "b56efbe475bb3d498cd536d1c535c99fa6e80aa468386542b7e265a58ac62a35",
         "color.slang": "b2b522016d58850a5c2e72c0666bf2982962e047b7b5f39f53800b683fdf7ad1"
       }
@@ -2625,7 +2333,7 @@
     {
       "id": "post_ui.bloom.fs_downsample",
       "status": "ported",
-      "source_status": "source candidate; not compiled or runtime-ready",
+      "source_status": "embedded Slang SPIR-V; GPU parity pending",
       "original_source": "bloom.wgsl",
       "original_entry": "fs_downsample",
       "call_sites": [
@@ -2635,7 +2343,7 @@
       "slang_source": "bloom.slang",
       "entry": "fs_downsample",
       "stage": "fragment",
-      "conditions": "Distinct modern, authored, authored+halation, combined extraction, downsample; alpha carries red halation signal; selected at CPU entry level.",
+      "conditions": "One draw-uniform extraction mode selects modern, authored, authored with halation, or combined. The legacy downsample preserves halation in alpha.",
       "defines": {},
       "declared_module_resources": [
         {
@@ -2661,6 +2369,14 @@
           "type": "SamplerState",
           "dxil_logical_register": "s2",
           "dxil_logical_space": 0
+        },
+        {
+          "group": 0,
+          "binding": 3,
+          "name": "bloom_settings",
+          "type": "ConstantBuffer<BloomSettings>",
+          "dxil_logical_register": "b3",
+          "dxil_logical_space": 0
         }
       ],
       "interface_expected": {
@@ -2678,7 +2394,7 @@
       },
       "targets": {
         "spirv": {
-          "compiler_version": null,
+          "compiler_version": "2026.8",
           "arguments": [
             "bloom.slang",
             "-target",
@@ -2692,9 +2408,11 @@
             "-entry",
             "fs_downsample",
             "-stage",
-            "fragment"
+            "fragment",
+            "-D",
+            "DJK_BLUR_SPIRV=1"
           ],
-          "validation_status": "blocked: pinned compiler and target validators not available",
+          "validation_status": "embedded multi-entry module passed spirv-val and Naga import/validation",
           "reflected_interface": null,
           "runtime_ready": false,
           "binding_map": "WGSL logical slots, compare SPIR-V reflected resources with WGPU pipeline layout"
@@ -2719,9 +2437,9 @@
           "binding_map": "Logical HLSL registers ONLY; WGPU DX12 physical binding map and sampler heap remap required"
         }
       },
-      "source_sha256": "ab446ea187fc9c3284d06a8955adc2337cb2d3fbe8e3b9443058e8db457997b7",
+      "source_sha256": "6ac7bfabae361625a2b22744e9fb30947d4df4725be1462897d68f8e42ff7269",
       "source_files_sha256": {
-        "bloom.slang": "ab446ea187fc9c3284d06a8955adc2337cb2d3fbe8e3b9443058e8db457997b7",
+        "bloom.slang": "6ac7bfabae361625a2b22744e9fb30947d4df4725be1462897d68f8e42ff7269",
         "fullscreen.slang": "b56efbe475bb3d498cd536d1c535c99fa6e80aa468386542b7e265a58ac62a35",
         "color.slang": "b2b522016d58850a5c2e72c0666bf2982962e047b7b5f39f53800b683fdf7ad1"
       }
@@ -2729,7 +2447,7 @@
     {
       "id": "post_ui.dof.vs_main",
       "status": "ported",
-      "source_status": "source candidate; not compiled or runtime-ready",
+      "source_status": "embedded Slang SPIR-V; GPU parity pending",
       "original_source": "dof.wgsl",
       "original_entry": "vs_main",
       "call_sites": [
@@ -2798,7 +2516,7 @@
       },
       "targets": {
         "spirv": {
-          "compiler_version": null,
+          "compiler_version": "2026.8",
           "arguments": [
             "dof.slang",
             "-target",
@@ -2812,9 +2530,11 @@
             "-entry",
             "vs_main",
             "-stage",
-            "vertex"
+            "vertex",
+            "-D",
+            "DJK_BLUR_SPIRV=1"
           ],
-          "validation_status": "blocked: pinned compiler and target validators not available",
+          "validation_status": "embedded multi-entry module passed spirv-val and Naga import/validation",
           "reflected_interface": null,
           "runtime_ready": false,
           "binding_map": "WGSL logical slots, compare SPIR-V reflected resources with WGPU pipeline layout"
@@ -2839,16 +2559,16 @@
           "binding_map": "Logical HLSL registers ONLY; WGPU DX12 physical binding map and sampler heap remap required"
         }
       },
-      "source_sha256": "39a4a7f8ac85a9c0bb6a8171618e776f4c10a6d01621447c8b31e10cb6731319",
+      "source_sha256": "d3cced1c66ec1f0f999d3b96fcfccc89aa40961671b7f64b8b429a4eef390b3d",
       "source_files_sha256": {
-        "dof.slang": "39a4a7f8ac85a9c0bb6a8171618e776f4c10a6d01621447c8b31e10cb6731319",
+        "dof.slang": "d3cced1c66ec1f0f999d3b96fcfccc89aa40961671b7f64b8b429a4eef390b3d",
         "fullscreen.slang": "b56efbe475bb3d498cd536d1c535c99fa6e80aa468386542b7e265a58ac62a35"
       }
     },
     {
       "id": "post_ui.dof.fs_horizontal",
       "status": "ported",
-      "source_status": "source candidate; not compiled or runtime-ready",
+      "source_status": "embedded Slang SPIR-V; GPU parity pending",
       "original_source": "dof.wgsl",
       "original_entry": "fs_horizontal",
       "call_sites": [
@@ -2859,7 +2579,7 @@
       "slang_source": "dof.slang",
       "entry": "fs_horizontal",
       "stage": "fragment",
-      "conditions": "Horizontal 5/9-tap performance/adaptive/high quality; vertical portion belongs to post.wgsl.",
+      "conditions": "Full-resolution horizontal Gaussian. The quality uniform selects the existing five- or nine-sample filter.",
       "defines": {},
       "declared_module_resources": [
         {
@@ -2917,7 +2637,7 @@
       },
       "targets": {
         "spirv": {
-          "compiler_version": null,
+          "compiler_version": "2026.8",
           "arguments": [
             "dof.slang",
             "-target",
@@ -2931,9 +2651,11 @@
             "-entry",
             "fs_horizontal",
             "-stage",
-            "fragment"
+            "fragment",
+            "-D",
+            "DJK_BLUR_SPIRV=1"
           ],
-          "validation_status": "blocked: pinned compiler and target validators not available",
+          "validation_status": "embedded multi-entry module passed spirv-val and Naga import/validation",
           "reflected_interface": null,
           "runtime_ready": false,
           "binding_map": "WGSL logical slots, compare SPIR-V reflected resources with WGPU pipeline layout"
@@ -2958,9 +2680,9 @@
           "binding_map": "Logical HLSL registers ONLY; WGPU DX12 physical binding map and sampler heap remap required"
         }
       },
-      "source_sha256": "39a4a7f8ac85a9c0bb6a8171618e776f4c10a6d01621447c8b31e10cb6731319",
+      "source_sha256": "d3cced1c66ec1f0f999d3b96fcfccc89aa40961671b7f64b8b429a4eef390b3d",
       "source_files_sha256": {
-        "dof.slang": "39a4a7f8ac85a9c0bb6a8171618e776f4c10a6d01621447c8b31e10cb6731319",
+        "dof.slang": "d3cced1c66ec1f0f999d3b96fcfccc89aa40961671b7f64b8b429a4eef390b3d",
         "fullscreen.slang": "b56efbe475bb3d498cd536d1c535c99fa6e80aa468386542b7e265a58ac62a35"
       }
     },
@@ -9223,13 +8945,15 @@
       },
       "composition": "post",
       "source_files_sha256": {
-        "post.slang": "59acdd308eb69000dbcd140bd51c3d4fa87ab248da5692c6fa2aa943480f20b4",
+        "post.slang": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910",
         "post_translation_ops.slang": "3ad246c0a6d44c86356d1fd52333ae915cf821217705fec3954954ff25466f59",
         "post_display.slang": "513030737759f071b0a4f5fa3642415aa9ae38df13f291cbdb408e75ab7dc451",
         "post_film_private.slang": "f9ef497a663fc108f24c6e90e496c31d5e3f701a91da6938912042bd6438b377",
         "post_film_stub.slang": "7a871901d50e99f2b3c7cc03994c37acd47b262c67bc0c8aa26bbb470fa6a045",
-        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b"
-      }
+        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b",
+        "dof_resolve.slang": "c9a6487c9d1ed3ce79dffc6f939e8d58c7df159b031d4ee568752d64a9741fc3"
+      },
+      "source_sha256": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910"
     },
     {
       "id": "post_ui.weather_post_boundary.fs_legacy_global_fog_encoded",
@@ -9684,13 +9408,15 @@
       "composition": "post",
       "boundary": "WP05 owns consuming weather passes; these source translations provided because they live in the identical post composition. WP08 reconcile once by consumer, not duplicate activation.",
       "source_files_sha256": {
-        "post.slang": "59acdd308eb69000dbcd140bd51c3d4fa87ab248da5692c6fa2aa943480f20b4",
+        "post.slang": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910",
         "post_translation_ops.slang": "3ad246c0a6d44c86356d1fd52333ae915cf821217705fec3954954ff25466f59",
         "post_display.slang": "513030737759f071b0a4f5fa3642415aa9ae38df13f291cbdb408e75ab7dc451",
         "post_film_private.slang": "f9ef497a663fc108f24c6e90e496c31d5e3f701a91da6938912042bd6438b377",
         "post_film_stub.slang": "7a871901d50e99f2b3c7cc03994c37acd47b262c67bc0c8aa26bbb470fa6a045",
-        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b"
-      }
+        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b",
+        "dof_resolve.slang": "c9a6487c9d1ed3ce79dffc6f939e8d58c7df159b031d4ee568752d64a9741fc3"
+      },
+      "source_sha256": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910"
     },
     {
       "id": "post_ui.weather_post_boundary.fs_legacy_global_fog_linear",
@@ -10145,13 +9871,15 @@
       "composition": "post",
       "boundary": "WP05 owns consuming weather passes; these source translations provided because they live in the identical post composition. WP08 reconcile once by consumer, not duplicate activation.",
       "source_files_sha256": {
-        "post.slang": "59acdd308eb69000dbcd140bd51c3d4fa87ab248da5692c6fa2aa943480f20b4",
+        "post.slang": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910",
         "post_translation_ops.slang": "3ad246c0a6d44c86356d1fd52333ae915cf821217705fec3954954ff25466f59",
         "post_display.slang": "513030737759f071b0a4f5fa3642415aa9ae38df13f291cbdb408e75ab7dc451",
         "post_film_private.slang": "f9ef497a663fc108f24c6e90e496c31d5e3f701a91da6938912042bd6438b377",
         "post_film_stub.slang": "7a871901d50e99f2b3c7cc03994c37acd47b262c67bc0c8aa26bbb470fa6a045",
-        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b"
-      }
+        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b",
+        "dof_resolve.slang": "c9a6487c9d1ed3ce79dffc6f939e8d58c7df159b031d4ee568752d64a9741fc3"
+      },
+      "source_sha256": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910"
     },
     {
       "id": "post_ui.weather_post_boundary.fs_cloud_march",
@@ -10608,13 +10336,15 @@
       "composition": "post",
       "boundary": "WP05 owns consuming weather passes; these source translations provided because they live in the identical post composition. WP08 reconcile once by consumer, not duplicate activation.",
       "source_files_sha256": {
-        "post.slang": "59acdd308eb69000dbcd140bd51c3d4fa87ab248da5692c6fa2aa943480f20b4",
+        "post.slang": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910",
         "post_translation_ops.slang": "3ad246c0a6d44c86356d1fd52333ae915cf821217705fec3954954ff25466f59",
         "post_display.slang": "513030737759f071b0a4f5fa3642415aa9ae38df13f291cbdb408e75ab7dc451",
         "post_film_private.slang": "f9ef497a663fc108f24c6e90e496c31d5e3f701a91da6938912042bd6438b377",
         "post_film_stub.slang": "7a871901d50e99f2b3c7cc03994c37acd47b262c67bc0c8aa26bbb470fa6a045",
-        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b"
-      }
+        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b",
+        "dof_resolve.slang": "c9a6487c9d1ed3ce79dffc6f939e8d58c7df159b031d4ee568752d64a9741fc3"
+      },
+      "source_sha256": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910"
     },
     {
       "id": "post_ui.weather_post_boundary.fs_cloud_resolve",
@@ -11071,13 +10801,15 @@
       "composition": "post",
       "boundary": "WP05 owns consuming weather passes; these source translations provided because they live in the identical post composition. WP08 reconcile once by consumer, not duplicate activation.",
       "source_files_sha256": {
-        "post.slang": "59acdd308eb69000dbcd140bd51c3d4fa87ab248da5692c6fa2aa943480f20b4",
+        "post.slang": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910",
         "post_translation_ops.slang": "3ad246c0a6d44c86356d1fd52333ae915cf821217705fec3954954ff25466f59",
         "post_display.slang": "513030737759f071b0a4f5fa3642415aa9ae38df13f291cbdb408e75ab7dc451",
         "post_film_private.slang": "f9ef497a663fc108f24c6e90e496c31d5e3f701a91da6938912042bd6438b377",
         "post_film_stub.slang": "7a871901d50e99f2b3c7cc03994c37acd47b262c67bc0c8aa26bbb470fa6a045",
-        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b"
-      }
+        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b",
+        "dof_resolve.slang": "c9a6487c9d1ed3ce79dffc6f939e8d58c7df159b031d4ee568752d64a9741fc3"
+      },
+      "source_sha256": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910"
     },
     {
       "id": "post_ui.post.fs_main",
@@ -11562,13 +11294,15 @@
         "rule": "Preprocessor excludes disabled branches before Slang codegen. Preserve original native-film bloom and nested halation precedence; do not mask TAA, thermal/NIR or rain-only entries."
       },
       "source_files_sha256": {
-        "post.slang": "59acdd308eb69000dbcd140bd51c3d4fa87ab248da5692c6fa2aa943480f20b4",
+        "post.slang": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910",
         "post_translation_ops.slang": "3ad246c0a6d44c86356d1fd52333ae915cf821217705fec3954954ff25466f59",
         "post_display.slang": "513030737759f071b0a4f5fa3642415aa9ae38df13f291cbdb408e75ab7dc451",
         "post_film_private.slang": "f9ef497a663fc108f24c6e90e496c31d5e3f701a91da6938912042bd6438b377",
         "post_film_stub.slang": "7a871901d50e99f2b3c7cc03994c37acd47b262c67bc0c8aa26bbb470fa6a045",
-        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b"
-      }
+        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b",
+        "dof_resolve.slang": "c9a6487c9d1ed3ce79dffc6f939e8d58c7df159b031d4ee568752d64a9741fc3"
+      },
+      "source_sha256": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910"
     },
     {
       "id": "post_ui.post.fs_main.public_stub",
@@ -12053,13 +11787,15 @@
         "rule": "Preprocessor excludes disabled branches before Slang codegen. Preserve original native-film bloom and nested halation precedence; do not mask TAA, thermal/NIR or rain-only entries."
       },
       "source_files_sha256": {
-        "post.slang": "59acdd308eb69000dbcd140bd51c3d4fa87ab248da5692c6fa2aa943480f20b4",
+        "post.slang": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910",
         "post_translation_ops.slang": "3ad246c0a6d44c86356d1fd52333ae915cf821217705fec3954954ff25466f59",
         "post_display.slang": "513030737759f071b0a4f5fa3642415aa9ae38df13f291cbdb408e75ab7dc451",
         "post_film_private.slang": "f9ef497a663fc108f24c6e90e496c31d5e3f701a91da6938912042bd6438b377",
         "post_film_stub.slang": "7a871901d50e99f2b3c7cc03994c37acd47b262c67bc0c8aa26bbb470fa6a045",
-        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b"
-      }
+        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b",
+        "dof_resolve.slang": "c9a6487c9d1ed3ce79dffc6f939e8d58c7df159b031d4ee568752d64a9741fc3"
+      },
+      "source_sha256": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910"
     },
     {
       "id": "post_ui.post.fs_main_thermal",
@@ -12512,13 +12248,15 @@
       },
       "composition": "post",
       "source_files_sha256": {
-        "post.slang": "59acdd308eb69000dbcd140bd51c3d4fa87ab248da5692c6fa2aa943480f20b4",
+        "post.slang": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910",
         "post_translation_ops.slang": "3ad246c0a6d44c86356d1fd52333ae915cf821217705fec3954954ff25466f59",
         "post_display.slang": "513030737759f071b0a4f5fa3642415aa9ae38df13f291cbdb408e75ab7dc451",
         "post_film_private.slang": "f9ef497a663fc108f24c6e90e496c31d5e3f701a91da6938912042bd6438b377",
         "post_film_stub.slang": "7a871901d50e99f2b3c7cc03994c37acd47b262c67bc0c8aa26bbb470fa6a045",
-        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b"
-      }
+        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b",
+        "dof_resolve.slang": "c9a6487c9d1ed3ce79dffc6f939e8d58c7df159b031d4ee568752d64a9741fc3"
+      },
+      "source_sha256": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910"
     },
     {
       "id": "post_ui.post.fs_main_nir",
@@ -12971,13 +12709,15 @@
       },
       "composition": "post",
       "source_files_sha256": {
-        "post.slang": "59acdd308eb69000dbcd140bd51c3d4fa87ab248da5692c6fa2aa943480f20b4",
+        "post.slang": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910",
         "post_translation_ops.slang": "3ad246c0a6d44c86356d1fd52333ae915cf821217705fec3954954ff25466f59",
         "post_display.slang": "513030737759f071b0a4f5fa3642415aa9ae38df13f291cbdb408e75ab7dc451",
         "post_film_private.slang": "f9ef497a663fc108f24c6e90e496c31d5e3f701a91da6938912042bd6438b377",
         "post_film_stub.slang": "7a871901d50e99f2b3c7cc03994c37acd47b262c67bc0c8aa26bbb470fa6a045",
-        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b"
-      }
+        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b",
+        "dof_resolve.slang": "c9a6487c9d1ed3ce79dffc6f939e8d58c7df159b031d4ee568752d64a9741fc3"
+      },
+      "source_sha256": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910"
     },
     {
       "id": "post_ui.weather_post_boundary.fs_rain_only",
@@ -13437,13 +13177,15 @@
       "composition": "post",
       "boundary": "WP05 owns consuming weather passes; these source translations provided because they live in the identical post composition. WP08 reconcile once by consumer, not duplicate activation.",
       "source_files_sha256": {
-        "post.slang": "59acdd308eb69000dbcd140bd51c3d4fa87ab248da5692c6fa2aa943480f20b4",
+        "post.slang": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910",
         "post_translation_ops.slang": "3ad246c0a6d44c86356d1fd52333ae915cf821217705fec3954954ff25466f59",
         "post_display.slang": "513030737759f071b0a4f5fa3642415aa9ae38df13f291cbdb408e75ab7dc451",
         "post_film_private.slang": "f9ef497a663fc108f24c6e90e496c31d5e3f701a91da6938912042bd6438b377",
         "post_film_stub.slang": "7a871901d50e99f2b3c7cc03994c37acd47b262c67bc0c8aa26bbb470fa6a045",
-        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b"
-      }
+        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b",
+        "dof_resolve.slang": "c9a6487c9d1ed3ce79dffc6f939e8d58c7df159b031d4ee568752d64a9741fc3"
+      },
+      "source_sha256": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910"
     },
     {
       "id": "post_ui.weather_post_boundary.fs_rain_only.public_stub",
@@ -13903,13 +13645,15 @@
       "composition": "post",
       "boundary": "WP05 owns consuming weather passes; these source translations provided because they live in the identical post composition. WP08 reconcile once by consumer, not duplicate activation.",
       "source_files_sha256": {
-        "post.slang": "59acdd308eb69000dbcd140bd51c3d4fa87ab248da5692c6fa2aa943480f20b4",
+        "post.slang": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910",
         "post_translation_ops.slang": "3ad246c0a6d44c86356d1fd52333ae915cf821217705fec3954954ff25466f59",
         "post_display.slang": "513030737759f071b0a4f5fa3642415aa9ae38df13f291cbdb408e75ab7dc451",
         "post_film_private.slang": "f9ef497a663fc108f24c6e90e496c31d5e3f701a91da6938912042bd6438b377",
         "post_film_stub.slang": "7a871901d50e99f2b3c7cc03994c37acd47b262c67bc0c8aa26bbb470fa6a045",
-        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b"
-      }
+        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b",
+        "dof_resolve.slang": "c9a6487c9d1ed3ce79dffc6f939e8d58c7df159b031d4ee568752d64a9741fc3"
+      },
+      "source_sha256": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910"
     },
     {
       "id": "post_ui.post.fs_main_taa",
@@ -14370,13 +14114,15 @@
       },
       "composition": "post",
       "source_files_sha256": {
-        "post.slang": "59acdd308eb69000dbcd140bd51c3d4fa87ab248da5692c6fa2aa943480f20b4",
+        "post.slang": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910",
         "post_translation_ops.slang": "3ad246c0a6d44c86356d1fd52333ae915cf821217705fec3954954ff25466f59",
         "post_display.slang": "513030737759f071b0a4f5fa3642415aa9ae38df13f291cbdb408e75ab7dc451",
         "post_film_private.slang": "f9ef497a663fc108f24c6e90e496c31d5e3f701a91da6938912042bd6438b377",
         "post_film_stub.slang": "7a871901d50e99f2b3c7cc03994c37acd47b262c67bc0c8aa26bbb470fa6a045",
-        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b"
-      }
+        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b",
+        "dof_resolve.slang": "c9a6487c9d1ed3ce79dffc6f939e8d58c7df159b031d4ee568752d64a9741fc3"
+      },
+      "source_sha256": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910"
     },
     {
       "id": "post_ui.post.fs_main_taa.public_stub",
@@ -14837,13 +14583,15 @@
       },
       "composition": "post",
       "source_files_sha256": {
-        "post.slang": "59acdd308eb69000dbcd140bd51c3d4fa87ab248da5692c6fa2aa943480f20b4",
+        "post.slang": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910",
         "post_translation_ops.slang": "3ad246c0a6d44c86356d1fd52333ae915cf821217705fec3954954ff25466f59",
         "post_display.slang": "513030737759f071b0a4f5fa3642415aa9ae38df13f291cbdb408e75ab7dc451",
         "post_film_private.slang": "f9ef497a663fc108f24c6e90e496c31d5e3f701a91da6938912042bd6438b377",
         "post_film_stub.slang": "7a871901d50e99f2b3c7cc03994c37acd47b262c67bc0c8aa26bbb470fa6a045",
-        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b"
-      }
+        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b",
+        "dof_resolve.slang": "c9a6487c9d1ed3ce79dffc6f939e8d58c7df159b031d4ee568752d64a9741fc3"
+      },
+      "source_sha256": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910"
     },
     {
       "id": "post_ui.post.fs_main_taa_thermal",
@@ -15298,13 +15046,15 @@
       },
       "composition": "post",
       "source_files_sha256": {
-        "post.slang": "59acdd308eb69000dbcd140bd51c3d4fa87ab248da5692c6fa2aa943480f20b4",
+        "post.slang": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910",
         "post_translation_ops.slang": "3ad246c0a6d44c86356d1fd52333ae915cf821217705fec3954954ff25466f59",
         "post_display.slang": "513030737759f071b0a4f5fa3642415aa9ae38df13f291cbdb408e75ab7dc451",
         "post_film_private.slang": "f9ef497a663fc108f24c6e90e496c31d5e3f701a91da6938912042bd6438b377",
         "post_film_stub.slang": "7a871901d50e99f2b3c7cc03994c37acd47b262c67bc0c8aa26bbb470fa6a045",
-        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b"
-      }
+        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b",
+        "dof_resolve.slang": "c9a6487c9d1ed3ce79dffc6f939e8d58c7df159b031d4ee568752d64a9741fc3"
+      },
+      "source_sha256": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910"
     },
     {
       "id": "post_ui.post.fs_main_taa_nir",
@@ -15759,13 +15509,15 @@
       },
       "composition": "post",
       "source_files_sha256": {
-        "post.slang": "59acdd308eb69000dbcd140bd51c3d4fa87ab248da5692c6fa2aa943480f20b4",
+        "post.slang": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910",
         "post_translation_ops.slang": "3ad246c0a6d44c86356d1fd52333ae915cf821217705fec3954954ff25466f59",
         "post_display.slang": "513030737759f071b0a4f5fa3642415aa9ae38df13f291cbdb408e75ab7dc451",
         "post_film_private.slang": "f9ef497a663fc108f24c6e90e496c31d5e3f701a91da6938912042bd6438b377",
         "post_film_stub.slang": "7a871901d50e99f2b3c7cc03994c37acd47b262c67bc0c8aa26bbb470fa6a045",
-        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b"
-      }
+        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b",
+        "dof_resolve.slang": "c9a6487c9d1ed3ce79dffc6f939e8d58c7df159b031d4ee568752d64a9741fc3"
+      },
+      "source_sha256": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910"
     },
     {
       "id": "post_ui.weather_post_boundary.fs_cloud_shadow_opaque",
@@ -16222,13 +15974,15 @@
       "composition": "post",
       "boundary": "WP05 owns consuming weather passes; these source translations provided because they live in the identical post composition. WP08 reconcile once by consumer, not duplicate activation.",
       "source_files_sha256": {
-        "post.slang": "59acdd308eb69000dbcd140bd51c3d4fa87ab248da5692c6fa2aa943480f20b4",
+        "post.slang": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910",
         "post_translation_ops.slang": "3ad246c0a6d44c86356d1fd52333ae915cf821217705fec3954954ff25466f59",
         "post_display.slang": "513030737759f071b0a4f5fa3642415aa9ae38df13f291cbdb408e75ab7dc451",
         "post_film_private.slang": "f9ef497a663fc108f24c6e90e496c31d5e3f701a91da6938912042bd6438b377",
         "post_film_stub.slang": "7a871901d50e99f2b3c7cc03994c37acd47b262c67bc0c8aa26bbb470fa6a045",
-        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b"
-      }
+        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b",
+        "dof_resolve.slang": "c9a6487c9d1ed3ce79dffc6f939e8d58c7df159b031d4ee568752d64a9741fc3"
+      },
+      "source_sha256": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910"
     },
     {
       "id": "post_ui.rt_taa.vs_main",
@@ -16752,13 +16506,15 @@
       "composition": "rt_taa",
       "source_files_sha256": {
         "rt_taa.slang": "f57628a02f107af86a289497f486f30fc34d9eb24b4ca7db4ce1bdb748249f2c",
-        "post.slang": "59acdd308eb69000dbcd140bd51c3d4fa87ab248da5692c6fa2aa943480f20b4",
+        "post.slang": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910",
         "post_translation_ops.slang": "3ad246c0a6d44c86356d1fd52333ae915cf821217705fec3954954ff25466f59",
         "post_display.slang": "513030737759f071b0a4f5fa3642415aa9ae38df13f291cbdb408e75ab7dc451",
         "post_film_private.slang": "f9ef497a663fc108f24c6e90e496c31d5e3f701a91da6938912042bd6438b377",
         "post_film_stub.slang": "7a871901d50e99f2b3c7cc03994c37acd47b262c67bc0c8aa26bbb470fa6a045",
-        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b"
-      }
+        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b",
+        "dof_resolve.slang": "c9a6487c9d1ed3ce79dffc6f939e8d58c7df159b031d4ee568752d64a9741fc3"
+      },
+      "source_sha256": "f57628a02f107af86a289497f486f30fc34d9eb24b4ca7db4ce1bdb748249f2c"
     },
     {
       "id": "post_ui.rt_taa.fs_main_taa",
@@ -17290,13 +17046,15 @@
       "composition": "rt_taa",
       "source_files_sha256": {
         "rt_taa.slang": "f57628a02f107af86a289497f486f30fc34d9eb24b4ca7db4ce1bdb748249f2c",
-        "post.slang": "59acdd308eb69000dbcd140bd51c3d4fa87ab248da5692c6fa2aa943480f20b4",
+        "post.slang": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910",
         "post_translation_ops.slang": "3ad246c0a6d44c86356d1fd52333ae915cf821217705fec3954954ff25466f59",
         "post_display.slang": "513030737759f071b0a4f5fa3642415aa9ae38df13f291cbdb408e75ab7dc451",
         "post_film_private.slang": "f9ef497a663fc108f24c6e90e496c31d5e3f701a91da6938912042bd6438b377",
         "post_film_stub.slang": "7a871901d50e99f2b3c7cc03994c37acd47b262c67bc0c8aa26bbb470fa6a045",
-        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b"
-      }
+        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b",
+        "dof_resolve.slang": "c9a6487c9d1ed3ce79dffc6f939e8d58c7df159b031d4ee568752d64a9741fc3"
+      },
+      "source_sha256": "f57628a02f107af86a289497f486f30fc34d9eb24b4ca7db4ce1bdb748249f2c"
     },
     {
       "id": "post_ui.rt_taa.fs_main_taa.public_stub",
@@ -17828,13 +17586,15 @@
       "composition": "rt_taa",
       "source_files_sha256": {
         "rt_taa.slang": "f57628a02f107af86a289497f486f30fc34d9eb24b4ca7db4ce1bdb748249f2c",
-        "post.slang": "59acdd308eb69000dbcd140bd51c3d4fa87ab248da5692c6fa2aa943480f20b4",
+        "post.slang": "578fbe9aca22ac11a9db2e0fefb5431109e6682b0fe49536b26e3f939db3c910",
         "post_translation_ops.slang": "3ad246c0a6d44c86356d1fd52333ae915cf821217705fec3954954ff25466f59",
         "post_display.slang": "513030737759f071b0a4f5fa3642415aa9ae38df13f291cbdb408e75ab7dc451",
         "post_film_private.slang": "f9ef497a663fc108f24c6e90e496c31d5e3f701a91da6938912042bd6438b377",
         "post_film_stub.slang": "7a871901d50e99f2b3c7cc03994c37acd47b262c67bc0c8aa26bbb470fa6a045",
-        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b"
-      }
+        "rt_taa_regional.slang": "b695efd58f415ea7a19dea17ea2b8af9391bf74de95c77953da8336f430fe59b",
+        "dof_resolve.slang": "c9a6487c9d1ed3ce79dffc6f939e8d58c7df159b031d4ee568752d64a9741fc3"
+      },
+      "source_sha256": "f57628a02f107af86a289497f486f30fc34d9eb24b4ca7db4ce1bdb748249f2c"
     },
     {
       "id": "post_ui.ssao_temporal.vs_main",

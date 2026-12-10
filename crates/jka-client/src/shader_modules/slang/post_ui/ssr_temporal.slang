@@ -1,12 +1,12 @@
-// Source translation of fully composed ssr_temporal WGSL. WGSL column vectors are stored as Slang rows; use -matrix-layout-row-major.
+// Translation of the composed ssr_temporal WGSL. Matrices are WGSL column arrays.
 #include "post_translation_ops.slang"
 struct SsrTemporalSettings {
     float4 viewport_history;
     float4 camera_pos_time;
     float4 previous_camera_pos;
-    float4x4 view_proj;
-    float4x4 inv_view_proj;
-    float4x4 prev_view_proj;
+    float4 view_proj[4];
+    float4 inv_view_proj[4];
+    float4 prev_view_proj[4];
 };
 
 [[vk::binding(0, 0)]] Texture2D<float4> scene_texture : register(t0, space0);
@@ -21,6 +21,9 @@ struct SsrTemporalSettings {
 [[vk::binding(9, 0)]] Texture2D<float4> reflection_policy_texture : register(t9, space0);
 [[vk::binding(10, 0)]] Texture2D<float4> ssr_visibility_texture : register(t10, space0);
 
+float4 transform(float4 columns[4], float4 v) {
+    return columns[0] * v.x + columns[1] * v.y + columns[2] * v.z + columns[3] * v.w;
+}
 struct VertexOut {
     float4 position : SV_Position;
     [[vk::location(0)]] float2 uv : TEXCOORD0;
@@ -36,7 +39,7 @@ struct SsrFragmentOut {
 };
 
 [shader("vertex")]
-VertexOut vs_main(uint vertex_index : SV_VertexID) {
+VertexOut vs_main(uint vertex_index : SV_VulkanVertexID) {
     var positions : float2[3] = {float2(-1.0, -3.0),
         float2(-1.0, 1.0),
         float2(3.0, 1.0)};
@@ -107,7 +110,7 @@ bool ssr_frontmost_at_uv(float2 uv) {
         device_depth,
         1.0
     );
-    var world = mul(ndc, settings.inv_view_proj);
+    var world = transform(settings.inv_view_proj, ndc);
     if (abs(world.w) <= 1.0e-6) {
         return false;
     }
@@ -131,7 +134,7 @@ float history_depth_at_uv(float2 uv) {
 float3 world_ray(float2 uv) {
     
     let ndc = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
-    var world_far = mul(ndc, settings.inv_view_proj);
+    var world_far = transform(settings.inv_view_proj, ndc);
     world_far = world_far / max(abs(world_far.w), 1e-6);
     return normalize(world_far.xyz - settings.camera_pos_time.xyz);
 }
@@ -139,7 +142,7 @@ float3 world_position(float2 uv, float depth) {
     return settings.camera_pos_time.xyz + world_ray(uv) * depth;
 }
 float3 project_uv(float3 world) {
-    let clip = mul(float4(world, 1.0), settings.view_proj);
+    let clip = transform(settings.view_proj, float4(world, 1.0));
     if (clip.w <= 1e-5) {
         return float3(-10.0, -10.0, -1.0);
     }
@@ -147,7 +150,7 @@ float3 project_uv(float3 world) {
     return float3(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5, ndc.z);
 }
 float3 previous_uv(float3 world) {
-    let clip = mul(float4(world, 1.0), settings.prev_view_proj);
+    let clip = transform(settings.prev_view_proj, float4(world, 1.0));
     if (clip.w <= 1e-5) {
         return float3(-1.0, -1.0, -1.0);
     }
@@ -461,7 +464,7 @@ SsrSample current_ssr(float2 uv, float centre_depth, float2 frag_coord, float4 r
         return ssr_label(
             result,
             label_march,
-            select(result.weight > 0.0, float3(1.0, 0.55, 0.0), select(left_screen, float3(0.45, 0.20, 0.0), float3(1.0, 0.0, 0.0)))
+            select(bool3(result.weight > 0.0), float3(1.0, 0.55, 0.0), select(bool3(left_screen), float3(0.45, 0.20, 0.0), float3(1.0, 0.0, 0.0)))
         );
     }
 

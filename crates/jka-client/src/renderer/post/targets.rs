@@ -5,12 +5,9 @@ pub(in crate::renderer) fn create_temporal_ssao_history(
     device: &wgpu::Device,
     width: u32,
     height: u32,
-    full_resolution: bool,
 ) -> TemporalSsaoHistory {
-    // Half uses one-quarter the pixels; full offers finer contact shadows.
-    // Allocate only the selected resolution (not both).
-    let ao_width = if full_resolution { width.max(1) } else { width.div_ceil(2).max(1) };
-    let ao_height = if full_resolution { height.max(1) } else { height.div_ceil(2).max(1) };
+    let ao_width = width.max(1);
+    let ao_height = height.max(1);
     let textures: [wgpu::Texture; 2] = std::array::from_fn(|_| {
         device.create_texture(&wgpu::TextureDescriptor {
             label: Some("JKA temporal SSAO history"),
@@ -101,7 +98,7 @@ pub(in crate::renderer) fn create_bloom_pyramid(
         h = h.div_ceil(2).max(1);
         (w, h)
     });
-    let textures: [wgpu::Texture; 3] = std::array::from_fn(|level| {
+    let textures = std::array::from_fn(|level| {
         let (width, height) = sizes[level];
         device.create_texture(&wgpu::TextureDescriptor {
             label: Some(match level {
@@ -122,8 +119,7 @@ pub(in crate::renderer) fn create_bloom_pyramid(
             view_formats: &[],
         })
     });
-    let views: [wgpu::TextureView; 3] =
-        std::array::from_fn(|level| textures[level].create_view(&Default::default()));
+    let views = std::array::from_fn(|level| textures[level].create_view(&Default::default()));
     BloomPyramid {
         _textures: textures,
         views,

@@ -1777,6 +1777,15 @@ int jka_vehicle_hud_query(const char *name, jka_vehicle_hud_info *out) {
     out->icon_back = info->iconBackHandle;
     out->icon_left = info->iconLeftHandle;
     out->icon_right = info->iconRightHandle;
+    out->crosshair_shader = info->crosshairShaderHandle;
+    out->height = info->height;
+    out->max_passengers = info->maxPassengers;
+    for (int i = 0; i < MAX_VEHICLE_TURRETS; ++i) {
+        out->turret_ammo_max[i] = info->turret[i].iAmmoMax;
+        out->turret_passenger[i] = info->turret[i].passengerNum;
+        for (int j = 0; j < MAX_VEHICLE_TURRET_MUZZLES; ++j)
+            out->turret_muzzles[i][j] = info->turret[i].iMuzzle[j];
+    }
     return 1;
 }
 

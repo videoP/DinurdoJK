@@ -74,7 +74,7 @@ impl ShaderComplexityTarget {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let overlay_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let overlay_pipeline = crate::renderer::screen_slang::render(device, crate::renderer::screen_slang::ScreenShader::ComplexityComposite, &wgpu::RenderPipelineDescriptor {
             label: Some("BSP accumulated complexity compositor"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {

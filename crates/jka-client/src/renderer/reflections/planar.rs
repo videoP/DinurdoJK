@@ -620,7 +620,7 @@ fn create_planar_mask_pipeline(
         bind_group_layouts: &[],
         immediate_size: 0,
     });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    crate::renderer::screen_slang::render(device, crate::renderer::screen_slang::ScreenShader::PlanarMask, &wgpu::RenderPipelineDescriptor {
         label: Some("JKA planar reflection mask"),
         layout: Some(&layout),
         vertex: wgpu::VertexState {

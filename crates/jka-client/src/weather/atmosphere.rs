@@ -211,7 +211,7 @@ fn create_pipeline(
     surface_format: wgpu::TextureFormat,
     sample_count: u32,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    crate::renderer::screen_slang::render(device, crate::renderer::screen_slang::ScreenShader::Atmosphere, &wgpu::RenderPipelineDescriptor {
         label: Some("JKA sand/spacedust particle pipeline"),
         layout: Some(layout),
         vertex: wgpu::VertexState {

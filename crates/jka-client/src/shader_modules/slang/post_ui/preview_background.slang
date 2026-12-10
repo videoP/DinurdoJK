@@ -1,5 +1,6 @@
+// Live on Vulkan (renderer/ui_slang.rs). Keep in step with the WGSL in renderer/frame/preview_background.rs, the other-backend path.
 #include "fullscreen.slang"
-[shader("vertex")] FullscreenOut vs(uint index : SV_VertexID) {return fullscreenAlternate(index);}
+[shader("vertex")] FullscreenOut vs(uint index : SV_VulkanVertexID) {return fullscreenAlternate(index);}
 struct Crop {float4 values;};
 [[vk::binding(0, 0)]] Texture2D<float4> backdrop : register(t0, space0);
 [[vk::binding(1, 0)]] SamplerState linear_sampler : register(s1, space0);

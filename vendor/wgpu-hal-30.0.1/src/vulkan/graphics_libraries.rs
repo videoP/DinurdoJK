@@ -561,9 +561,11 @@ fn library(
                     )
                 });
             let lookup = progress.begin("Checking Vulkan disk cache");
+            let owner = spirv_hash.filter(|_| matches!(state, FixedState::Fragment { .. }));
             let disk = probe.is_none().then(|| pipeline_disk_cache::open(
                 raw,
                 device.shared.pipeline_cache_validation_key,
+                owner,
                 (
                     "graphics-library-v2",
                     device.shared.vendor_id,

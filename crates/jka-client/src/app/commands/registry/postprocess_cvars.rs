@@ -799,124 +799,35 @@ app_cvars! {
         ]
     }
 
-    APP_R_SSAO {
-        runtime: CvarDef::new(
-                "r_ssao",
-                "",
-                "0..1",
-                "Screen-space ambient occlusion.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_ssao(app)),
-                |app, value| App::cvar_set_r_ssao(app, APP_R_SSAO.entry.name, &value.to_string()),
-            )
-            .with_text_setter(App::cvar_set_r_ssao, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    settings.ssao = parse_bool(value).unwrap_or(settings.ssao)
-                }),
-                archive: Some((43, |state| {
-                    let settings = state.video;
-                    format!("{}", u8::from(settings.ssao))
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_ssao(&self) -> String {
-                    bool_value(self.video.ssao)
-                }
-                fn cvar_set_r_ssao(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let enabled = Self::parse_cvar_bool(name, value)?;
-                    self.video.ssao = enabled;
-                    if enabled {
-                        self.video.static_bsp_ao = false;
-                    }
-                    self.sync_post_effects();
-                    self.mark_config_dirty();
-                    self.publish_ui();
-                    Ok(())
-                }
-            }
-        ]
-    }
 
-    APP_R_SSAORESOLUTION {
+    // Legacy command/config adapter. No independently archived direct-shadow bit.
+    APP_R_CAPSULESHADOWS {
         runtime: CvarDef::new(
-                "r_ssaoResolution", "", "0..1",
-                "Realtime SSAO render resolution: 0 half width/height (default), 1 full resolution. Used only while r_ssao is enabled.",
-                CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_ssaoresolution(app)),
-                |app, value| App::cvar_set_r_ssaoresolution(app, APP_R_SSAORESOLUTION.entry.name, &value.to_string()),
-            ).with_text_setter(App::cvar_set_r_ssaoresolution, None),
+            "r_capsuleShadows", "0", "0..3",
+            "Legacy adapter: use r_dynamicShadows. 1/3 select Realistic; 0/2 do nothing.",
+            CvarType::String, CvarFlags::NONE, LatchScope::None,
+            |app: &App| CvarValue::String(u8::from(app.video.dynamic_shadows.menu_mode() == crate::ui::DynamicShadowsMode::Realistic).to_string()),
+            |app, value| App::cvar_set_capsuleshadows(app, APP_R_CAPSULESHADOWS.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_capsuleshadows, None),
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
-                if let Ok(resolution) = value.trim().parse::<u8>() {
-                    if resolution <= 1 { settings.ssao_resolution = resolution; }
+                // Old direct (1/3) values migrate once in config.rs.
+                if let Ok(mode @ 0..=3) = value.parse::<u8>() {
+                    settings.capsule_shadows = mode;
                 }
             }),
-            archive: Some((44, |state| state.video.ssao_resolution.to_string())),
             ..CvarBinding::NONE
         },
         implementations: [
             impl App {
-                fn cvar_get_r_ssaoresolution(&self) -> String {
-                    self.video.ssao_resolution.to_string()
-                }
-                fn cvar_set_r_ssaoresolution(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let resolution = value.trim().parse::<u8>()
-                        .map_err(|_| format!("{name}: expected 0 (half) or 1 (full)"))?;
-                    if resolution > 1 {
-                        return Err(format!("{name}: expected 0 (half) or 1 (full)"));
-                    }
-                    self.video.ssao_resolution = resolution;
-                    if self.video.ssao { self.sync_post_effects(); }
-                    self.mark_config_dirty();
-                    self.publish_ui();
-                    Ok(())
-                }
-            }
-        ]
-    }
-
-    APP_R_STATICBSPAO {
-        runtime: CvarDef::new(
-                "r_staticBspAo",
-                "",
-                "0..1",
-                "Cached static BSP ambient occlusion.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_staticbspao(app)),
-                |app, value| {
-                    App::cvar_set_r_staticbspao(app, APP_R_STATICBSPAO.entry.name, &value.to_string())
-                },
-            )
-            .with_text_setter(App::cvar_set_r_staticbspao, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.static_bsp_ao = parse_bool(value).unwrap_or(settings.static_bsp_ao)
-                    }
-                }),
-                archive: Some((44, |state| {
-                    let settings = state.video;
-                    format!("{}", u8::from(settings.static_bsp_ao))
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_staticbspao(&self) -> String {
-                    bool_value(self.video.static_bsp_ao)
-                }
-                fn cvar_set_r_staticbspao(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let enabled = Self::parse_cvar_bool(name, value)?;
-                    self.video.static_bsp_ao = enabled;
-                    if enabled {
-                        self.video.ssao = false;
+                fn cvar_set_capsuleshadows(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    let Ok(mode @ 0..=3) = value.parse::<u8>() else {
+                        return Err(format!("{name}: expected 0, 1, 2 or 3"));
+                    };
+                    if mode & 1 != 0 {
+                        self.video.dynamic_shadows = crate::ui::DynamicShadowsMode::Realistic;
+                        self.video.cascaded_shadows = true;
+                        self.sync_cascaded_shadows();
                     }
                     self.sync_post_effects();
                     self.mark_config_dirty();
@@ -925,6 +836,241 @@ app_cvars! {
                 }
             }
         ]
+    }
+
+    APP_R_CAPSULESHADOWGEOMETRY {
+        runtime: CvarDef::new(
+            "r_capsuleShadowGeometry", "0", "0..2",
+            "Skeletal shadow/AO geometry: 0 capsules, 1 lowest-detail authored mesh, 2 current raster LOD mesh.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.capsule_shadow_geometry.to_string()),
+            |app, value| App::cvar_set_capsuleshadowgeometry(app, APP_R_CAPSULESHADOWGEOMETRY.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_capsuleshadowgeometry, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Ok(mode @ 0..=2) = value.parse::<u8>() { settings.capsule_shadow_geometry = mode; }
+            }),
+            archive: Some((910, |state| state.video.capsule_shadow_geometry.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [
+            impl App {
+                fn cvar_set_capsuleshadowgeometry(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    let Ok(mode @ 0..=2) = value.parse::<u8>() else { return Err(format!("{name}: expected 0, 1 or 2")); };
+                    self.video.capsule_shadow_geometry = mode;
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                    Ok(())
+                }
+            }
+        ]
+    }
+
+    APP_R_CAPSULESHADOWMAXLIGHTS {
+        runtime: CvarDef::new(
+            "r_capsuleShadowMaxLights", "2", "1..4",
+            "Maximum independent direct lights per skeletal caster (capsules or mesh). 1 selects the strongest; 2-4 retain sunlight and additional local sources.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.capsule_shadow_max_lights.to_string()),
+            |app, value| App::cvar_set_capsuleshadowmaxlights(app, APP_R_CAPSULESHADOWMAXLIGHTS.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_capsuleshadowmaxlights, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Ok(mode @ 1..=4) = value.parse::<u8>() { settings.capsule_shadow_max_lights = mode; }
+            }),
+            archive: Some((916, |state| state.video.capsule_shadow_max_lights.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [
+            impl App {
+                fn cvar_set_capsuleshadowmaxlights(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    let Ok(mode @ 1..=4) = value.parse::<u8>() else { return Err(format!("{name}: expected 1, 2, 3 or 4")); };
+                    self.video.capsule_shadow_max_lights = mode;
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                    Ok(())
+                }
+            }
+        ]
+    }
+
+    APP_R_CAPSULESHADOWINFLATE {
+        runtime: CvarDef::new(
+            "r_capsuleShadowInflate", "1.15", "0.75..2.0",
+            "Radius multiplier on cached capsule fits. 1 restores original radii.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.capsule_shadow_inflate.to_string()),
+            |app, value| App::cvar_set_capsuleshadowinflate(app, APP_R_CAPSULESHADOWINFLATE.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_capsuleshadowinflate, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Ok(v) = value.parse::<f32>() {
+                    if v.is_finite() { settings.capsule_shadow_inflate = v.clamp(0.75, 2.0); }
+                }
+            }),
+            archive: Some((905, |state| state.video.capsule_shadow_inflate.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [
+            impl App {
+                fn cvar_set_capsuleshadowinflate(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    let v = value.parse::<f32>().ok().filter(|v| v.is_finite())
+                        .ok_or_else(|| format!("{name}: expected a finite number"))?;
+                    self.video.capsule_shadow_inflate = v.clamp(0.75, 2.0);
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                    Ok(())
+                }
+            }
+        ]
+    }
+
+    APP_R_CAPSULESHADOWEXTEND {
+        runtime: CvarDef::new(
+            "r_capsuleShadowExtend", "0.2", "0.0..1.0",
+            "Extend each capsule endpoint by this fraction of its original world-space radius. 0 restores original endpoints.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.capsule_shadow_extend.to_string()),
+            |app, value| App::cvar_set_capsuleshadowextend(app, APP_R_CAPSULESHADOWEXTEND.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_capsuleshadowextend, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Ok(v) = value.parse::<f32>() {
+                    if v.is_finite() { settings.capsule_shadow_extend = v.clamp(0.0, 1.0); }
+                }
+            }),
+            archive: Some((906, |state| state.video.capsule_shadow_extend.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [
+            impl App {
+                fn cvar_set_capsuleshadowextend(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    let v = value.parse::<f32>().ok().filter(|v| v.is_finite())
+                        .ok_or_else(|| format!("{name}: expected a finite number"))?;
+                    self.video.capsule_shadow_extend = v.clamp(0.0, 1.0);
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                    Ok(())
+                }
+            }
+        ]
+    }
+
+    APP_R_CAPSULESHADOWMINSOFTNESS {
+        runtime: CvarDef::new(
+            "r_capsuleShadowMinSoftness", "0.75", "0.75..12",
+            "Minimum sun and lamp capsule penumbra radius in world units. A nonzero floor hides hard proxy edges.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.capsule_shadow_min_softness.to_string()),
+            |app, value| App::cvar_set_capsuleshadowminsoftness(app, APP_R_CAPSULESHADOWMINSOFTNESS.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_capsuleshadowminsoftness, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Ok(v) = value.parse::<f32>() {
+                    if v.is_finite() { settings.capsule_shadow_min_softness = v.clamp(0.75, 12.0); }
+                }
+            }),
+            archive: Some((909, |state| state.video.capsule_shadow_min_softness.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [
+            impl App {
+                fn cvar_set_capsuleshadowminsoftness(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    let v = value.parse::<f32>().ok().filter(|v| v.is_finite())
+                        .ok_or_else(|| format!("{name}: expected a finite number"))?;
+                    self.video.capsule_shadow_min_softness = v.clamp(0.75, 12.0);
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                    Ok(())
+                }
+            }
+        ]
+    }
+
+    APP_R_CAPSULESHADOWDIRECTSTRENGTH {
+        runtime: CvarDef::new(
+            "r_capsuleShadowDirectStrength", "1.25", "0..3",
+            "Direct capsule shadow strength multiplier. 1 restores original strength; 0 disables direct contribution.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.capsule_shadow_direct_strength.to_string()),
+            |app, value| App::cvar_set_capsuleshadowdirectstrength(app, APP_R_CAPSULESHADOWDIRECTSTRENGTH.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_capsuleshadowdirectstrength, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Ok(v) = value.parse::<f32>() {
+                    if v.is_finite() { settings.capsule_shadow_direct_strength = v.clamp(0.0, 3.0); }
+                }
+            }),
+            archive: Some((907, |state| state.video.capsule_shadow_direct_strength.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [
+            impl App {
+                fn cvar_set_capsuleshadowdirectstrength(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    let v = value.parse::<f32>().ok().filter(|v| v.is_finite())
+                        .ok_or_else(|| format!("{name}: expected a finite number"))?;
+                    self.video.capsule_shadow_direct_strength = v.clamp(0.0, 3.0);
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                    Ok(())
+                }
+            }
+        ]
+    }
+
+    APP_R_CAPSULESHADOWDEBUG {
+        runtime: CvarDef::new(
+            "r_capsuleShadowDebug", "0", "0..1",
+            "Show the actual animated shadow capsules as x-ray wireframes. Works even with capsule shadows off. Session only.",
+            CvarType::String, CvarFlags::NONE, LatchScope::None,
+            |app: &App| CvarValue::String(bool_value(app.video.capsule_shadow_debug)),
+            |app, value| App::cvar_set_capsuleshadowdebug(app, APP_R_CAPSULESHADOWDEBUG.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_capsuleshadowdebug, None),
+        config: CvarBinding {
+            default: Some(|state| u8::from(state.video.capsule_shadow_debug).to_string()),
+            ..CvarBinding::NONE
+        },
+        implementations: [
+            impl App {
+                fn cvar_set_capsuleshadowdebug(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    self.video.capsule_shadow_debug = Self::parse_cvar_bool(name, value)?;
+                    self.sync_post_effects();
+                    self.publish_ui();
+                    Ok(())
+                }
+            }
+        ]
+    }
+
+
+
+
+    APP_R_AMBIENTOCCLUSION {
+        runtime: CvarDef::new("r_ambientOcclusion", "0", "0..3",
+            "0 off, 1 baked BSP only, 2 baked BSP and model AO fields, 3 full-resolution realtime SSAO.",
+            CvarType::Int { min: 0, max: 3 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Int(app.video.ambient_occlusion_mode() as i32),
+            |app, value| {
+                let CvarValue::Int(mode) = value else { unreachable!() };
+                app.video.set_ambient_occlusion_mode(mode as u8);
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Ok(mode) = value.trim().parse::<u8>() {
+                    if mode <= 3 { settings.set_ambient_occlusion_mode(mode); }
+                }
+            }),
+            archive: Some((43, |state| state.video.ambient_occlusion_mode().to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
     }
 
     APP_R_STATICBSPAOCURRENTCELL {
@@ -979,70 +1125,51 @@ app_cvars! {
         ]
     }
 
-    APP_R_STATICBSPAOMODE {
+    APP_R_STATICBSPAOTEXEL {
         runtime: CvarDef::new(
-                "r_staticbspaomode",
+                "r_staticBspAoTexel",
                 "",
                 "custom",
-                "Controls r_staticbspaomode.",
+                "World units per baked AO texel in r_staticBspAoMode atlas (1, 2, 4 or 8). Absolute density, independent of the map's lightmap scale; smaller is sharper and bakes longer.",
                 CvarType::String,
-                CvarFlags::NONE,
+                CvarFlags::ARCHIVE,
                 LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_staticbspaomode(app)),
+                |app| CvarValue::String(App::cvar_get_r_staticbspaotexel(app)),
                 |app, value| {
-                    App::cvar_set_r_staticbspaomode(
+                    App::cvar_set_r_staticbspaotexel(
                         app,
-                        APP_R_STATICBSPAOMODE.entry.name,
+                        APP_R_STATICBSPAOTEXEL.entry.name,
                         &value.to_string(),
                     )
                 },
             )
-            .with_text_setter(App::cvar_set_r_staticbspaomode, None),
+            .with_text_setter(App::cvar_set_r_staticbspaotexel, None),
         config: CvarBinding {
-                default: Some(|state| {
-                    {
-                        if state.video.static_bsp_ao_lightmap {
-                            "lightmap".into()
-                        } else {
-                            "vertex".into()
-                        }
-                    }
-                 }),
                 load_video: Some(|settings, _name, value, _context| {
-                    settings.static_bsp_ao_lightmap = match value.to_ascii_lowercase().as_str() {
-                        "lightmap" | "lightmap-space" | "1" => true,
-                        "vertex" | "per-vertex" | "0" => false,
-                        _ => settings.static_bsp_ao_lightmap,
-                    };
+                    if let Ok(value) = value.parse::<u32>() {
+                        settings.static_bsp_ao_texel = crate::ui::static_bsp_ao_texel_value(value);
+                    }
                 }),
+                archive: Some((915, |state| state.video.static_bsp_ao_texel.to_string())),
                 ..CvarBinding::NONE
             },
         implementations: [
             impl App {
-                fn cvar_get_r_staticbspaomode(&self) -> String {
-                    {
-                        if self.video.static_bsp_ao_lightmap {
-                            "lightmap".into()
-                        } else {
-                            "vertex".into()
-                        }
-                    }
+                fn cvar_get_r_staticbspaotexel(&self) -> String {
+                    self.video.static_bsp_ao_texel.to_string()
                 }
-                fn cvar_set_r_staticbspaomode(&mut self, _name: &str, value: &str) -> Result<(), String> {
-                    {
-                        self.video.static_bsp_ao_lightmap = match value.to_ascii_lowercase().as_str() {
-                            "lightmap" | "lightmap-space" | "1" => true,
-                            "vertex" | "per-vertex" | "0" => false,
-                            _ => return Err("usage: r_staticBspAoMode <vertex|lightmap>".into()),
-                        };
-                        if self.video.static_bsp_ao {
-                            self.video.ssao = false;
-                        }
-                        self.sync_post_effects();
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                        return Ok(());
+                fn cvar_set_r_staticbspaotexel(&mut self, _name: &str, value: &str) -> Result<(), String> {
+                    let requested = value
+                        .parse::<u32>()
+                        .map_err(|_| "usage: r_staticBspAoTexel <1|2|4|8>".to_string())?;
+                    if !crate::ui::STATIC_BSP_AO_TEXELS.contains(&requested) {
+                        return Err("usage: r_staticBspAoTexel <1|2|4|8>".into());
                     }
+                    self.video.static_bsp_ao_texel = requested;
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                    Ok(())
                 }
             }
         ]
@@ -1097,69 +1224,6 @@ app_cvars! {
                             return Err("usage: r_staticBspAoRange <50|100|150|200>".into());
                         };
                         self.video.static_bsp_ao_range = range;
-                        self.sync_post_effects();
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                        return Ok(());
-                    }
-                }
-            }
-        ]
-    }
-
-    APP_R_STATICBSPAORESOLUTION {
-        runtime: CvarDef::new(
-                "r_staticBspAoResolution",
-                "",
-                "custom",
-                "Controls r_staticBspAoResolution.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_staticbspaoresolution(app)),
-                |app, value| {
-                    App::cvar_set_r_staticbspaoresolution(
-                        app,
-                        APP_R_STATICBSPAORESOLUTION.entry.name,
-                        &value.to_string(),
-                    )
-                },
-            )
-            .with_text_setter(App::cvar_set_r_staticbspaoresolution, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    if let Ok(scale) = value.parse::<u32>() {
-                        const VALUES: [u32; 3] = [1, 3, 5];
-                        settings.static_bsp_ao_resolution = *VALUES
-                            .iter()
-                            .min_by_key(|&&candidate| candidate.abs_diff(scale))
-                            .unwrap_or(&3);
-                    }
-                }),
-                archive: Some((46, |state| {
-                    let settings = state.video;
-                    format!("{}", settings.static_bsp_ao_resolution)
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_staticbspaoresolution(&self) -> String {
-                    self.video.static_bsp_ao_resolution.to_string()
-                }
-                fn cvar_set_r_staticbspaoresolution(
-                    &mut self,
-                    _name: &str,
-                    value: &str,
-                ) -> Result<(), String> {
-                    {
-                        let requested = value
-                            .parse::<u32>()
-                            .map_err(|_| "usage: r_staticBspAoResolution <1|3|5>".to_string())?;
-                        let Some(&scale) = [1_u32, 3, 5].iter().find(|&&scale| scale == requested) else {
-                            return Err("usage: r_staticBspAoResolution <1|3|5>".into());
-                        };
-                        self.video.static_bsp_ao_resolution = scale;
                         self.sync_post_effects();
                         self.mark_config_dirty();
                         self.publish_ui();

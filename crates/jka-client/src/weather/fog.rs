@@ -800,7 +800,7 @@ fn create_froxel_resources(device: &wgpu::Device) -> FroxelResources {
         bind_group_layouts: &[Some(&layout)],
         immediate_size: 0,
     });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+    let pipeline = crate::renderer::screen_slang::compute(device, crate::renderer::screen_slang::ComputeShader::FroxelFog, &wgpu::ComputePipelineDescriptor {
         label: Some("JKA froxel volumetric fog pipeline"),
         layout: Some(&pipeline_layout),
         module: &shader,

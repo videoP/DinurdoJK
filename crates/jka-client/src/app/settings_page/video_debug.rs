@@ -3,7 +3,7 @@
 //! reflection debug views (egui `egui_debug_tools`).
 use super::video::{act, act_n, act_text, step};
 use super::video_lighting::{on_off, vreset};
-use super::{Rows, Value};
+use super::{Id, Rows, Value};
 use crate::app::egui_theme::Reset as R;
 use crate::app::App;
 use crate::performance::overlay;
@@ -59,6 +59,24 @@ impl App {
         rows.cvar_switch("BSP shader complexity heatmap",
             "Estimated per-stage material cost. Adds per-fragment estimated stage cost into a separate GPU buffer, including overlapping BSP stages. BSP-only; not hardware GPU time or instructions. Off adds no passes or diagnostic shaders.",
             "r_shaderComplexity", v.shader_complexity);
+
+        rows.section("Shader cache");
+        let cache = self.shader_cache_status();
+        rows.status(Id::None, "Shader cache",
+            "Precompile every installed map's shaders for the current video settings. Loads each map behind the menu in turn, with the map loader and pipeline compiler using all cores but one, so its world, Slang and driver pipelines land in the disk caches and later loads of that map start warm. Changing video settings (quality, RT, shader mode, MSAA) needs a new build. Main menu only; starting a game cancels it.",
+            &cache.text, cache.tone);
+        if let Some((fraction, text)) = &cache.progress {
+            rows.progress(*fraction, text);
+        }
+        if cache.running {
+            rows.action(act(|app, _| app.cancel_shader_cache_build()), "Cancel shader cache build",
+                "Stop now and return to the normal menu scene. Pipelines already compiled stay cached.",
+                "Cancel", false, true);
+        } else {
+            rows.action(act(|app, _| app.start_shader_cache_build()), "Build shader cache",
+                "Compile shaders for every installed map now. Takes several minutes for a large map library; the progress bar shows the current map and an estimate.",
+                "Build", true, cache.available);
+        }
 
         rows.section("Wireframe");
         let supported = self.wireframe_supported;

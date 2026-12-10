@@ -152,7 +152,7 @@ struct MoteOut {
 };
 
 [shader("vertex")]
-MoteOut vs_mote(uint vertex_index : SV_VertexID, uint instance_index : SV_InstanceID) {
+MoteOut vs_mote(uint vertex_index : SV_VulkanVertexID, uint instance_index : SV_VulkanInstanceID) {
     MoteOut result_out;
     let seed = hash_u32((instance_index + 1u) ^ 0x9e3779b9u);
     let bob_phase = hash01(seed ^ 0x7f4a7c15u) * TAU;
@@ -161,7 +161,7 @@ MoteOut vs_mote(uint vertex_index : SV_VertexID, uint instance_index : SV_Instan
     let world = wrapped_particle_position(instance_index, 0x68bc21ebu, bob);
     let local_wind_xz = local_atmospheric_wind(world.xz);
     let speed = length(local_wind_xz);
-    let dir_xz = select(speed > 0.001, local_wind_xz / max(speed, 0.001), float2(1.0, 0.0));
+    let dir_xz = select(bool2(speed > 0.001), local_wind_xz / max(speed, 0.001), float2(1.0, 0.0));
     let direction = normalize(float3(dir_xz.x, lerp(0.02, 0.12, hash01(seed ^ 0x27d4eb2du)), dir_xz.y));
     let distance = length(camera.camera_pos_time.xyz - world);
     let size = lerp(1.2, 3.2, hash01(seed ^ 0x165667b1u)) * wind_visuals.volume.z;
@@ -210,13 +210,13 @@ struct WispOut {
 };
 
 [shader("vertex")]
-WispOut vs_wisp(uint vertex_index : SV_VertexID, uint instance_index : SV_InstanceID) {
+WispOut vs_wisp(uint vertex_index : SV_VulkanVertexID, uint instance_index : SV_VulkanInstanceID) {
     WispOut result_out;
     let seed = hash_u32((instance_index + 1u) ^ 0x243f6a88u);
     let centre = wrapped_particle_position(instance_index, 0xb7e15162u, lerp(-80.0, 180.0, hash01(seed ^ 0x13198a2eu)));
     let local_wind_xz = local_atmospheric_wind(centre.xz);
     let speed = length(local_wind_xz);
-    let dir_xz = select(speed > 0.001, local_wind_xz / max(speed, 0.001), float2(1.0, 0.0));
+    let dir_xz = select(bool2(speed > 0.001), local_wind_xz / max(speed, 0.001), float2(1.0, 0.0));
     let direction = normalize(float3(dir_xz.x, lerp(-0.025, 0.05, hash01(seed ^ 0x03707344u)), dir_xz.y));
     let perpendicular = normalize(float3(-dir_xz.y, 0.0, dir_xz.x));
 

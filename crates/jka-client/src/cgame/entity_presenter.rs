@@ -14,6 +14,10 @@ use super::{
     md3_lod,
     item_presenter::{cg_item, item_cone_origin, ItemDraw, ItemInput, IT_WEAPON},
     weapon_fx::WeaponFx,
+    sound_tables::{
+        WP_CONCUSSION, WP_DISRUPTOR, WP_FLECHETTE, WP_REPEATER, WP_ROCKET_LAUNCHER,
+        WP_STUN_BATON,
+    },
     player_presenter::{blend_for_alpha, openjk_vectoangles, Ghoul2PresentationView, PlayerPresenter},
     suppressed_during_intermission, ClientGameState, EntityPresentationKind, PresentedEntity,
 };
@@ -244,6 +248,7 @@ fn force_shockwave_surface(
         indices: Arc::new(vec![0,1,2,0,2,3]),
         lighting_origin: None,
         rt_rigid: None,
+        ao_glm: None,
         rt_skinned_key: None,
         ghoul2_gpu: None,
         cloth_gpu: None, fx_gpu_sprites: None,
@@ -264,6 +269,61 @@ struct CachedPropIndices {
     // Retain the source so a cached pointer key cannot alias a later allocation.
     _mesh: Arc<jka_emotes::prop_mesh::Mesh>,
     indices: Arc<Vec<u32>>,
+}
+
+pub(crate) struct EntityMediaSource {
+    assets: AssetSearchPath,
+    shaders: Arc<BTreeMap<String, Shader>>,
+    remaps: scene::ShaderRemapState,
+    pbr: bool,
+    models: HashMap<String, Arc<Md3Asset>>,
+    materials: HashMap<String, Vec<crate::fx::draw::FxMaterial>>,
+}
+
+pub(crate) struct EntityMediaPrepared {
+    source: EntityMediaSource,
+    textures: Textures,
+    arcs: HashMap<usize, Arc<TextureData>>,
+    pub uploads: Vec<Arc<TextureData>>,
+    pub modes: Vec<crate::renderer::DynamicModelAlphaMode>,
+    pub screen: Vec<Arc<TextureData>>,
+}
+
+impl EntityMediaSource {
+    pub(crate) fn prepare(mut self, models: &std::collections::BTreeSet<String>, view_models: &[(i32, String)],
+        shaders: &std::collections::BTreeSet<String>, cancel: &std::sync::atomic::AtomicBool,
+        progress: impl Fn(usize, usize, usize)) -> Result<EntityMediaPrepared, String> {
+        let mut worker = EntityPresenter::new_with_shared_shaders(self.assets.fork(), self.pbr, Some(self.shaders.clone()))?;
+        worker.shaders = self.shaders.clone();
+        worker.shader_remaps = self.remaps.clone();
+        worker.md3_models = std::mem::take(&mut self.models);
+        worker.fx_materials = std::mem::take(&mut self.materials);
+        let mut uploads = Vec::new();
+        let mut modes = Vec::new();
+        let mut screen = Vec::new();
+        let model_total = models.len() + view_models.len();
+        for (i, path) in models.iter().enumerate() {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) { return Err("cancelled".into()); }
+            worker.preload_combat_model(path, &mut uploads);
+            progress(0, i + 1, model_total);
+        }
+        for (i, (weapon, path)) in view_models.iter().enumerate() {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) { return Err("cancelled".into()); }
+            worker.preload_combat_view_weapon(*weapon, path, &mut uploads);
+            progress(0, models.len() + i + 1, model_total);
+        }
+        progress(0, 1, 1);
+        for (i, shader) in shaders.iter().enumerate() {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) { return Err("cancelled".into()); }
+            worker.preload_combat_shader(shader, &mut uploads, &mut modes, &mut screen);
+            progress(1, i + 1, shaders.len());
+        }
+        progress(1, 1, 1);
+        self.models = std::mem::take(&mut worker.md3_models);
+        self.materials = std::mem::take(&mut worker.fx_materials);
+        Ok(EntityMediaPrepared { source: self, textures: std::mem::replace(&mut worker.textures, Textures::new()),
+            arcs: std::mem::take(&mut worker.texture_arcs), uploads, modes, screen })
+    }
 }
 
 pub struct EntityPresenter {
@@ -302,6 +362,7 @@ pub struct EntityPresenter {
     /// True only while the renderer is actually using hardware RT shadows.
     /// Keep RT source metadata completely off the ordinary raster presentation path.
     rt_rigid_casters_enabled: bool,
+    ao_fields_enabled: bool,
     /// r_drawMapModels: server-placed MD3 props (ET_GENERAL / non-inline
     /// ET_MOVER). Inline BSP brush movers are never affected.
     draw_map_models: bool,
@@ -633,6 +694,7 @@ impl EntityPresenter {
             logged_unsupported: HashSet::new(),
             fx_materials: HashMap::new(),
             rt_rigid_casters_enabled: false,
+            ao_fields_enabled: false,
             draw_map_models: true,
             static_model_source: Arc::default(),
             static_props: None,
@@ -851,6 +913,13 @@ impl EntityPresenter {
         self.static_props = None;
     }
 
+    pub fn set_ao_fields_enabled(&mut self, enabled: bool) {
+        if self.ao_fields_enabled != enabled {
+            self.ao_fields_enabled = enabled;
+            self.static_props = None;
+        }
+    }
+
     /// Installs the current map's `misc_model_static` placements.
     pub fn set_static_models(&mut self, models: Arc<StaticModels>) {
         if Arc::ptr_eq(&self.static_model_source, &models) {
@@ -952,22 +1021,32 @@ impl EntityPresenter {
                     .and_then(Option::as_ref)
             } else { None };
             let mut surface = gpu.unwrap_or(&surfaces[entry.surface as usize]).clone();
-            if self.rt_rigid_casters_enabled && entry.lod != 0 {
-                // Keep RT caster geometry at LOD0 so changing raster LOD
-                // does not rebuild raytracing acceleration structures.
+            if entry.lod != 0 {
+                // RT and AO use stable LOD0 caster geometry.
                 surface.rt_rigid = None;
             }
             draws.push(surface);
         }
-        if self.rt_rigid_casters_enabled {
-            // Offscreen and lower-LOD props keep their stable authored LOD0
-            // caster as shadow-only geometry.
+        if self.rt_rigid_casters_enabled || self.ao_fields_enabled {
+            // Keep LOD0 casters for lower raster LODs and nearby offscreen props.
             for (prop, &lod) in props.iter().zip(&chosen) {
                 if lod == 0 { continue; }
-                draws.extend(prop.surfaces.iter().cloned().map(|mut surface| {
-                    surface.raster_visible = false;
-                    surface
-                }));
+                if !self.rt_rigid_casters_enabled && lod == u8::MAX && view.is_some_and(|v| {
+                    let radius = prop.radius * 3.0;
+                    v.sphere_outside(prop.cull_origin, radius)
+                        || (v.distance_cull() > 0.0 && v.distance_to(prop.origin) - radius > v.distance_cull())
+                        || pvs.is_some_and(|vis| static_pvs_hidden(
+                            vis, view_cluster, &prop.pvs_clusters, use_pvs_fallback))
+                }) {
+                    continue;
+                }
+                draws.extend(prop.surfaces.iter()
+                    .filter(|surface| self.rt_rigid_casters_enabled || surface.rt_rigid.is_some())
+                    .cloned()
+                    .map(|mut surface| {
+                        surface.raster_visible = false;
+                        surface
+                    }));
             }
         }
         self.static_lod_scratch = chosen;
@@ -1011,7 +1090,7 @@ impl EntityPresenter {
                 rgba: [1.0; 4],
                 custom_shader: None,
             };
-            // rt_rigid is filled by present_md3_ref_entity while RT casters are on.
+            // The base draw carries the rigid source when RT or AO is enabled.
             let mut layers: [Vec<u8>; 3] = Default::default();
             let surfaces = match self.present_md3_ref_entity_layers(1023, &submission, None, Some(&mut layers[0])) {
                 Ok(surfaces) => surfaces,
@@ -1177,8 +1256,8 @@ impl EntityPresenter {
                     let mut gpu_draw = draw.clone();
                     gpu_draw.vertices = Arc::new(Vec::new());
                     gpu_draw.indices = Arc::new(Vec::new());
-                    gpu_draw.rt_rigid = None;
-                    gpu_draw.ghoul2_gpu = Some(Ghoul2GpuSkinning { skin_gore: None, foliage_wind: surface_asset.foliage_wind,
+                    if !self.ao_fields_enabled { gpu_draw.rt_rigid = None; }
+                    gpu_draw.ghoul2_gpu = Some(Ghoul2GpuSkinning { capsule_proxy: None, skin_gore: None, foliage_wind: surface_asset.foliage_wind,
                         mesh_key: Arc::from(key),
                         vertices: Arc::clone(vertices),
                         indices: Arc::clone(indices),
@@ -1596,6 +1675,7 @@ impl EntityPresenter {
                     // A translucent presentation shell must never become a
                     // physical RT shadow caster.
                     rt_rigid: None,
+                    ao_glm: None,
                     rt_skinned_key: None,
                     ghoul2_gpu: None,
                     cloth_gpu: None, fx_gpu_sprites: None,
@@ -1911,6 +1991,7 @@ impl EntityPresenter {
                             surface.authored_lighting = false;
                             surface.authored_glow = false;
                             surface.rt_rigid = None;
+                            surface.ao_glm = None;
                             surface.rt_skinned_key = None;
                         }
                     }
@@ -2059,10 +2140,10 @@ impl EntityPresenter {
             }
             let gpu=if stage==0&&material.tc_mods.is_empty()&&program.is_none(){normal.as_ref().map(|normal|{
                 let vertices=self.prop_gpu_vertices.entry(path.into()).or_insert_with(||Arc::new(mesh.vertices.iter().map(|v|crate::renderer::Ghoul2GpuVertex{position:v.position,normal:v.normal,uv:v.uv,bone_indices:v.bones.map(|n|n as u32),weights:v.weights,weight_count:4,jiggle_region:u32::MAX,jiggle_weight:0.,jiggle_coord:4.}).collect())).clone();
-                crate::renderer::Ghoul2GpuSkinning{ skin_gore: None, foliage_wind: false,mesh_key:Arc::from(format!("{path}#native{}",section.first)),vertices,indices:indices.clone(),bones:bones.clone(),heat_bone:0,axis,origin,color,uv_xform:[1.,1.,0.,0.],uv_cross:[0.;4],specular:None,bulge_height:0.,env_map:false,jiggle_offsets:Default::default(),source_material:Some(crate::renderer::SourceMaterialParams{normal_map:Some(normal.clone()),phong_boost:0.15,phong_exponent:32.,phong_fresnel:[0.,0.5,1.],rimlight_boost:0.,rimlight_exponent:1.,half_lambert:false})}
+                crate::renderer::Ghoul2GpuSkinning{ capsule_proxy: None, skin_gore: None, foliage_wind: false,mesh_key:Arc::from(format!("{path}#native{}",section.first)),vertices,indices:indices.clone(),bones:bones.clone(),heat_bone:0,axis,origin,color,uv_xform:[1.,1.,0.,0.],uv_cross:[0.;4],specular:None,bulge_height:0.,env_map:false,jiggle_offsets:Default::default(),source_material:Some(crate::renderer::SourceMaterialParams{normal_map:Some(normal.clone()),phong_boost:0.15,phong_exponent:32.,phong_fresnel:[0.,0.5,1.],rimlight_boost:0.,rimlight_exponent:1.,half_lambert:false})}
             })}else{None};
             let masked=definition.as_ref().and_then(|s|s.stages.get(stage)).is_some_and(|s|!s.alpha_test.is_empty());
-            draws.push(DynamicModelSurface{geometry_source:crate::renderer::ModelGeometrySource::Md3,authored_lighting:false,material_trace:None,entity_num,wireframe_class:DynamicWireframeClass::Entity,raster_visible:true, portal_only: false,vertices:Arc::new(tinted),indices:Arc::clone(&indices),lighting_origin:if program.as_ref().is_some_and(|p|p.unlit){None}else{Some(origin)},rt_rigid:None,rt_skinned_key:None,ghoul2_gpu:gpu,cloth_gpu: None, fx_gpu_sprites:None,texture:material.texture,alpha_mode:if masked{DynamicModelAlphaMode::Mask}else{material.blend.custom_shader_alpha_mode()},authored_glow:material.authored_glow||program.as_ref().is_some_and(|p|p.unlit)});
+            draws.push(DynamicModelSurface{geometry_source:crate::renderer::ModelGeometrySource::Md3,authored_lighting:false,material_trace:None,entity_num,wireframe_class:DynamicWireframeClass::Entity,raster_visible:true, portal_only: false,vertices:Arc::new(tinted),indices:Arc::clone(&indices),lighting_origin:if program.as_ref().is_some_and(|p|p.unlit){None}else{Some(origin)},rt_rigid:None,ao_glm: None, rt_skinned_key:None,ghoul2_gpu:gpu,cloth_gpu: None, fx_gpu_sprites:None,texture:material.texture,alpha_mode:if masked{DynamicModelAlphaMode::Mask}else{material.blend.custom_shader_alpha_mode()},authored_glow:material.authored_glow||program.as_ref().is_some_and(|p|p.unlit)});
         }}Ok(draws)
     }
 
@@ -2184,6 +2265,7 @@ impl EntityPresenter {
                 // Reflection, detail, translucency and other overlay stages do
                 // not create an additional rigid shadow caster.
                 rt_rigid: None,
+                ao_glm: None,
                 rt_skinned_key: None,
                 ghoul2_gpu: None,
                 cloth_gpu: None, fx_gpu_sprites: None,
@@ -2296,7 +2378,7 @@ impl EntityPresenter {
                 indices: surface_asset.two_sided_indices.as_ref()
                     .map(Arc::clone).unwrap_or(indices),
                 lighting_origin: Some(submission.origin),
-                rt_rigid: self.rt_rigid_casters_enabled.then(|| RayTracedRigidInstance::md3(
+                rt_rigid: (self.rt_rigid_casters_enabled || self.ao_fields_enabled).then(|| RayTracedRigidInstance::md3(
                     Arc::clone(&asset.key),
                     Arc::clone(&asset.model),
                     surface_asset.surface_index,
@@ -2305,6 +2387,7 @@ impl EntityPresenter {
                     submission.origin,
                     1.0,
                 )),
+                ao_glm: None,
                 rt_skinned_key: None,
                 ghoul2_gpu: None,
                 cloth_gpu: None, fx_gpu_sprites: None,
@@ -2396,7 +2479,7 @@ impl EntityPresenter {
                 indices: surface_asset.two_sided_indices.as_ref()
                     .map(Arc::clone).unwrap_or(indices),
                 lighting_origin: Some(entity.origin),
-                rt_rigid: self.rt_rigid_casters_enabled.then(|| RayTracedRigidInstance::md3(
+                rt_rigid: (self.rt_rigid_casters_enabled || self.ao_fields_enabled).then(|| RayTracedRigidInstance::md3(
                     Arc::clone(&asset.key),
                     Arc::clone(&asset.model),
                     surface_asset.surface_index,
@@ -2405,6 +2488,7 @@ impl EntityPresenter {
                     entity.origin,
                     scale,
                 )),
+                ao_glm: None,
                 rt_skinned_key: None,
                 ghoul2_gpu: None,
                 cloth_gpu: None, fx_gpu_sprites: None,
@@ -2454,13 +2538,6 @@ impl EntityPresenter {
         settings: crate::camera::ViewWeaponSettings,
         world_fov: f32,
     ) -> Result<(Vec<DynamicModelSurface>, Option<[f32; 3]>), String> {
-        const WP_STUN_BATON: i32 = 1;
-        const WP_DISRUPTOR: i32 = 6;
-        const WP_REPEATER: i32 = 8;
-        const WP_FLECHETTE: i32 = 10;
-        const WP_ROCKET_LAUNCHER: i32 = 11;
-        const WP_CONCUSSION: i32 = 15;
-
         // The stock bg_itemlist gives WP_MELEE the stun baton's view_model,
         // even though CG_CopyG2WeaponInstance explicitly removes its held
         // weapon model. Do not draw that borrowed baton MD3 when unarmed in
@@ -2648,6 +2725,7 @@ impl EntityPresenter {
                 // View weapons are camera-space presentation and must never be
                 // inserted into the world RT acceleration structure.
                 rt_rigid: None,
+                ao_glm: None,
                 rt_skinned_key: None,
                 ghoul2_gpu: None,
                 cloth_gpu: None, fx_gpu_sprites: None,
@@ -2726,7 +2804,7 @@ impl EntityPresenter {
                 indices: surface_asset.two_sided_indices.as_ref()
                     .map(Arc::clone).unwrap_or(indices),
                 lighting_origin: Some(origin),
-                rt_rigid: self.rt_rigid_casters_enabled.then(|| RayTracedRigidInstance::md3(
+                rt_rigid: (self.rt_rigid_casters_enabled || self.ao_fields_enabled).then(|| RayTracedRigidInstance::md3(
                     Arc::clone(&asset.key),
                     Arc::clone(&asset.model),
                     surface_asset.surface_index,
@@ -2735,6 +2813,7 @@ impl EntityPresenter {
                     origin,
                     1.0,
                 )),
+                ao_glm: None,
                 rt_skinned_key: None,
                 ghoul2_gpu: None,
                 cloth_gpu: None, fx_gpu_sprites: None,
@@ -2774,11 +2853,11 @@ impl EntityPresenter {
                 if !material.tc_mods.is_empty(){for vertex in Arc::make_mut(&mut vertices){for modifier in &material.tc_mods{vertex.uv=crate::fx::draw::modified_uv(vertex.uv,vertex.position,*modifier,seconds-material.shader_time_offset);}}}
                 if definition.as_ref().is_some_and(|s|s.cull.eq_ignore_ascii_case("none")||s.cull.eq_ignore_ascii_case("twosided")){let original=indices.clone();for tri in original.chunks_exact(3){Arc::make_mut(&mut indices).extend([tri[2],tri[1],tri[0]]);}}
                 let masked=definition.as_ref().and_then(|s|s.stages.get(stage)).is_some_and(|s|!s.alpha_test.is_empty());
-                let gpu=if stage==0&&frame==0&&material.tc_mods.is_empty(){surface.gpu_vertices.as_ref().map(|gpu|crate::renderer::Ghoul2GpuSkinning { skin_gore: None, foliage_wind: surface.foliage_wind,
+                let gpu=if stage==0&&frame==0&&material.tc_mods.is_empty(){surface.gpu_vertices.as_ref().map(|gpu|crate::renderer::Ghoul2GpuSkinning { capsule_proxy: None, skin_gore: None, foliage_wind: surface.foliage_wind,
                     mesh_key:Arc::from(format!("{}#surface{}",asset.key,surface.surface_index)),vertices:gpu.clone(),indices:indices.clone(),
                     bones:Arc::new(vec![crate::renderer::Ghoul2GpuBone{row0:[1.,0.,0.,0.],row1:[0.,1.,0.,0.],row2:[0.,0.,1.,0.]}]),heat_bone:0,axis,origin,color,uv_xform:[1.,1.,0.,0.],uv_cross:[0.;4],specular:None,bulge_height:0.,env_map:false,jiggle_offsets:Default::default(),source_material:surface.source_material.clone()
                 })}else{None};
-                draws.push(DynamicModelSurface {geometry_source:crate::renderer::ModelGeometrySource::Md3,authored_lighting:false,material_trace:None,entity_num,wireframe_class:DynamicWireframeClass::Entity,raster_visible:true, portal_only: false,vertices,indices,lighting_origin:Some(origin),rt_rigid:None,rt_skinned_key:None,ghoul2_gpu:gpu,cloth_gpu: None, fx_gpu_sprites:None,texture:material.texture.clone(),alpha_mode:if masked{DynamicModelAlphaMode::Mask}else{blend_for_alpha(material.blend.custom_shader_alpha_mode(),color[3])},authored_glow:material.authored_glow});
+                draws.push(DynamicModelSurface {geometry_source:crate::renderer::ModelGeometrySource::Md3,authored_lighting:false,material_trace:None,entity_num,wireframe_class:DynamicWireframeClass::Entity,raster_visible:true, portal_only: false,vertices,indices,lighting_origin:Some(origin),rt_rigid:None,ao_glm: None, rt_skinned_key:None,ghoul2_gpu:gpu,cloth_gpu: None, fx_gpu_sprites:None,texture:material.texture.clone(),alpha_mode:if masked{DynamicModelAlphaMode::Mask}else{blend_for_alpha(material.blend.custom_shader_alpha_mode(),color[3])},authored_glow:material.authored_glow});
             }
         }Ok(draws)
     }
@@ -3093,6 +3172,71 @@ impl EntityPresenter {
         }
     }
 
+    pub(crate) fn gameplay_media_source(&self) -> EntityMediaSource {
+        EntityMediaSource { assets: self.assets.fork(), shaders: self.shaders.clone(), remaps: self.shader_remaps.clone(),
+            pbr: self.pbr, models: self.md3_models.clone(), materials: self.fx_materials.clone() }
+    }
+
+    pub(crate) fn install_gameplay_media(&mut self, prepared: EntityMediaPrepared) -> bool {
+        let source = prepared.source;
+        if self.assets.index_token() != source.assets.index_token()
+            || self.assets.asset_overrides_allowed() != source.assets.asset_overrides_allowed()
+            || self.assets.pbr_asset_overrides_allowed() != source.assets.pbr_asset_overrides_allowed()
+            || self.pbr != source.pbr || !Arc::ptr_eq(&self.shaders, &source.shaders)
+            || self.shader_remaps != source.remaps { return false; }
+        let base = self.textures.merge_gameplay_media(prepared.textures);
+        self.texture_arcs.extend(prepared.arcs.into_iter().map(|(i, arc)| (base + i, arc)));
+        for (key, model) in source.models { self.md3_models.entry(key).or_insert(model); }
+        for (key, material) in source.materials { self.fx_materials.entry(key).or_insert(material); }
+        true
+    }
+
+    pub(crate) fn preload_combat_model(&mut self, qpath: &str, textures: &mut Vec<Arc<TextureData>>) {
+        if !qpath.to_ascii_lowercase().ends_with(".md3") { return; }
+        if let Ok(asset) = self.load_md3(qpath) {
+            for surface in &asset.surfaces {
+                textures.extend(surface.texture.iter().cloned());
+                for stage in &surface.extra_stages {
+                    textures.extend(stage.texture.iter().cloned());
+                    if let Some(animation) = &stage.animation { textures.extend(animation.frames.iter().cloned()); }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn preload_combat_view_weapon(&mut self, weapon: i32, path: &str, textures: &mut Vec<Arc<TextureData>>) {
+        if path.is_empty() || !path.to_ascii_lowercase().ends_with(".md3") { return; }
+        self.preload_combat_model(path, textures);
+        let hand = replace_md3_suffix(path, "_hand.md3");
+        if self.load_md3(&hand).is_err() {
+            self.preload_combat_model("models/weapons2/briar_pistol/briar_pistol_hand.md3", textures);
+        } else {
+            self.preload_combat_model(&hand, textures);
+        }
+        if weapon == WP_STUN_BATON {
+            for path in ["models/weapons2/stun_baton/baton_barrel.md3", "models/weapons2/stun_baton/baton_barrel2.md3", "models/weapons2/stun_baton/baton_barrel3.md3"] {
+                self.preload_combat_model(path, textures);
+            }
+        } else if matches!(weapon, WP_DISRUPTOR | WP_REPEATER | WP_FLECHETTE | WP_ROCKET_LAUNCHER | WP_CONCUSSION) {
+            self.preload_combat_model(&replace_md3_suffix(path, "_barrel.md3"), textures);
+        }
+    }
+
+    pub(crate) fn preload_combat_shader(&mut self, name: &str, textures: &mut Vec<Arc<TextureData>>,
+        modes: &mut Vec<crate::renderer::DynamicModelAlphaMode>, screen: &mut Vec<Arc<TextureData>>) {
+        // Same material resolver, including blend-specific image conversions.
+        for stage in self.fx_material_stages(name) {
+            let mode = stage.blend.custom_shader_alpha_mode();
+            if !modes.contains(&mode) { modes.push(mode); }
+            if name.eq_ignore_ascii_case("gfx/effects/saberFlare") {
+                screen.extend(stage.texture.iter().cloned());
+                if let Some(animation) = &stage.animation { screen.extend(animation.frames.iter().cloned()); }
+            }
+            textures.extend(stage.texture);
+            if let Some(animation) = stage.animation { textures.extend(animation.frames); }
+        }
+    }
+
     fn load_md3(&mut self, qpath: &str) -> Result<Arc<Md3Asset>, String> {
         let key = qpath.replace('\\', "/").to_ascii_lowercase();
         if let Some(model) = self.md3_models.get(&key) {
@@ -3257,6 +3401,7 @@ impl EntityPresenter {
                 indices: Arc::clone(&indices),
                 lighting_origin: None,
                 rt_rigid: None,
+                ao_glm: None,
                 rt_skinned_key: None,
                 ghoul2_gpu: None,
                 cloth_gpu: None, fx_gpu_sprites: None,

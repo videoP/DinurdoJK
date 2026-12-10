@@ -1449,6 +1449,8 @@ fn all_renderer_shaders_validate() {
         ),
         ("grass", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/grass.wgsl"))),
         ("grass_prepared", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/grass_prepared.wgsl"))),
+        ("grass_prepare", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/grass_prepare.wgsl"))),
+        ("grass_tuft_shadow", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/grass_tuft_shadow.wgsl"))),
         (
             "snowflow_deformation_sim",
             include_str!("../../snowflow_deformation_sim.wgsl"),
@@ -1578,6 +1580,7 @@ fn entity_shadow_pass_writes_caster_depth() {
             indices: Arc::new(vec![0, 1, 2]),
             lighting_origin: None,
             rt_rigid: None,
+            ao_glm: None,
             rt_skinned_key: None,
             ghoul2_gpu: None,
             cloth_gpu: None, fx_gpu_sprites: None,
@@ -1668,7 +1671,7 @@ fn entity_shadow_pass_writes_caster_depth() {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                models.draw_entity_shadow(&mut pass, &state.cameras[0].1, reverse_z);
+                models.draw_entity_shadow(&mut pass, &state.cameras[0].1, reverse_z, None);
             }
             encoder.copy_texture_to_buffer(
                 wgpu::TexelCopyTextureInfo {
@@ -1764,6 +1767,7 @@ fn blob_shadow_request_projects_onto_a_render_space_floor() {
         Vec3::ZERO,
         left,
         up,
+        [0.0, 0.0, 0.0, 1.0],
         0.5,
         false,
         &mut vertices,

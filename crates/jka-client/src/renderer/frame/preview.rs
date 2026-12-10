@@ -69,7 +69,7 @@ impl PreviewPresent {
             label: Some("Profile display conversion shader"),
             source: wgpu::ShaderSource::Wgsl(PREVIEW_PRESENT_WGSL.into()),
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = crate::renderer::ui_slang::UiShader::PreviewPresent.render(device, &wgpu::RenderPipelineDescriptor {
             label: Some("Profile display conversion"), layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_main"),
                 compilation_options: Default::default(), buffers: &[] },

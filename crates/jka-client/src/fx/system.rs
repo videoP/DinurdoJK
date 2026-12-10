@@ -79,6 +79,7 @@ struct Scheduled {
     origin: [f32; 3],
     axis: Axis,
     class: FxClass,
+    combat_owners: u32,
     auto_light_driver: bool,
 }
 
@@ -101,6 +102,7 @@ struct Primitive {
     gpu_spawn: Option<super::gpu_sparks::GpuSparkSpawn>,
     gpu_sleeping: bool,
     class: FxClass,
+    combat_owners: u32,
     kind: PrimType,
     auto_light: Option<AutoLightRuntime>,
     flags: u32,
@@ -157,6 +159,19 @@ pub struct FxDecalSpawn {
     pub class: FxClass,
     /// TaystJK FX_GHOUL2_DECALS: also project onto intersected skinned models.
     pub ghoul2: bool,
+}
+
+/// A registered, immutable rigid FX mesh. The existing GPU model path
+/// consumes its single identity bone just as it does for rigid MD3s.
+#[derive(Clone, Debug)]
+pub struct BakedFxMesh {
+    pub mesh_key: Arc<str>,
+    pub vertices: Arc<Vec<crate::renderer::Ghoul2GpuVertex>>,
+    pub indices: Arc<Vec<u32>>,
+    pub bones: Arc<Vec<crate::renderer::Ghoul2GpuBone>>,
+}
+impl PartialEq for BakedFxMesh {
+    fn eq(&self, other: &Self) -> bool { self.mesh_key == other.mesh_key }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -222,11 +237,13 @@ pub enum FxDraw {
         indices: Vec<u32>,
         lighting_origin: [f32; 3],
     },
-    /// An opaque baked mesh in render axes relative to `lighting_origin`.
+    /// Rigid opaque baked frame; all geometry is shared by asset/frame.
     BakedLitMesh {
-        vertices: Arc<Vec<crate::renderer::DynamicModelVertex>>,
-        indices: Arc<Vec<u32>>,
+        mesh: Arc<BakedFxMesh>,
+        axis: [[f32; 3]; 3],
+        origin: [f32; 3],
         lighting_origin: [f32; 3],
+        color: [f32; 4],
     },
     /// RT_CYLINDER: `start_radius` ring at start, `end_radius` ring at end.
     Cylinder { start: [f32; 3], end: [f32; 3], axis: [f32; 3], start_radius: f32, end_radius: f32, rgba: [u8; 4], shader: Arc<str> },
@@ -604,11 +621,13 @@ pub struct FxSystem {
     /// Set through the ordered FX worker command queue, not GPU readback.
     gpu_owned: HashSet<u64>,
     gpu_offloaded_last_frame: usize,
-    sounds: Vec<FxSound>,
-    shakes: Vec<FxShake>,
-    decal_spawns: Vec<FxDecalSpawn>,
+    sounds: Vec<(u32, FxSound)>,
+    shakes: Vec<(u32, FxShake)>,
+    decal_spawns: Vec<(u32, FxDecalSpawn)>,
     /// FxRunner PlayEffect calls made while creating a primitive.
-    runner_queue: Vec<(EffectId, [f32; 3], Axis, FxClass)>,
+    combat_scope: u32,
+    hidden_combat_owners: u32,
+    runner_queue: Vec<(EffectId, [f32; 3], Axis, FxClass, u32)>,
     time: i32,
     old_time: i32,
     frame_time: i32,
@@ -660,6 +679,8 @@ impl FxSystem {
             sounds: Vec::new(),
             shakes: Vec::new(),
             decal_spawns: Vec::new(),
+            combat_scope: 0,
+            hidden_combat_owners: 0,
             runner_queue: Vec::new(),
             time: 0,
             old_time: 0,
@@ -766,6 +787,9 @@ impl FxSystem {
         self.active.clear();
         self.scheduled.clear();
         self.sounds.clear();
+        self.shakes.clear();
+        self.runner_queue.clear();
+        self.combat_scope = 0;
         self.decal_spawns.clear();
     }
 
@@ -837,6 +861,31 @@ impl FxSystem {
         id
     }
 
+    /// Leave substantial capacity for effects not known at gamestate (mods,
+    /// map events, subsequent clients). This is an optional preload budget,
+    /// not a new limit on ordinary effect registration.
+    pub(crate) fn can_preload_more(&self) -> bool {
+        self.effects.len() < MAX_EFFECTS / 2
+    }
+
+    /// Walk only registered roots and their resolved children; do not spawn FX.
+    pub(crate) fn preload_media(&self, roots: &[EffectId]) -> Vec<(PrimType, String)> {
+        let mut pending = roots.to_vec();
+        let mut seen = HashSet::new();
+        let mut media = Vec::new();
+        while let Some(id) = pending.pop() {
+            if id == 0 || !seen.insert(id) { continue; }
+            let Some(effect) = self.effects.get(id as usize - 1) else { continue; };
+            for prim in &effect.template.primitives {
+                media.extend(prim.media.iter().cloned().map(|name| (prim.kind, name)));
+            }
+            for link in &effect.links {
+                pending.extend(link.impact.iter().chain(&link.death).chain(&link.emitter).chain(&link.play).copied());
+            }
+        }
+        media
+    }
+
     #[cfg(test)]
     pub fn effect_name(&self, id: EffectId) -> Option<&str> {
         self.effects.get((id as usize).checked_sub(1)?).map(|effect| effect.template.name.as_str())
@@ -868,6 +917,20 @@ impl FxSystem {
 
     pub fn time_ms(&self) -> i32 { self.time }
 
+    pub fn set_combat_scope(&mut self, owners: u32) { self.combat_scope = owners; }
+
+    /// Drop hidden combat trees without running their death/emitter FX. World
+    /// and map-runner primitives have a zero owner mask and are not touched.
+    pub fn set_hidden_combat_owners(&mut self, hidden: u32) {
+        self.hidden_combat_owners = hidden;
+        self.scheduled.retain(|p| p.combat_owners & hidden == 0);
+        self.active.retain(|p| p.combat_owners & hidden == 0);
+        self.runner_queue.retain(|p| p.4 & hidden == 0);
+        self.sounds.retain(|p| p.0 & hidden == 0);
+        self.shakes.retain(|p| p.0 & hidden == 0);
+        self.decal_spawns.retain(|p| p.0 & hidden == 0);
+    }
+
     /// CFxScheduler::PlayEffect(id, origin, forward).
     pub fn play_effect_dir(&mut self, id: EffectId, origin: [f32; 3], forward: [f32; 3]) {
         self.play_effect_dir_class(id, origin, forward, FxClass::General);
@@ -881,15 +944,16 @@ impl FxSystem {
         class: FxClass,
     ) {
         let (right, up) = make_normal_vectors(forward);
-        self.play_effect_class(id, origin, [forward, right, up], class);
+        self.play_effect_class(id, origin, [forward, right, up], class, self.combat_scope);
     }
 
     /// CFxScheduler::PlayEffect(id, origin, axis) for unbolted effects.
     pub fn play_effect(&mut self, id: EffectId, origin: [f32; 3], axis: Axis) {
-        self.play_effect_class(id, origin, axis, FxClass::General);
+        self.play_effect_class(id, origin, axis, FxClass::General, self.combat_scope);
     }
 
-    fn play_effect_class(&mut self, id: EffectId, origin: [f32; 3], axis: Axis, class: FxClass) {
+    fn play_effect_class(&mut self, id: EffectId, origin: [f32; 3], axis: Axis, class: FxClass, combat_owners: u32) {
+        if combat_owners & self.hidden_combat_owners != 0 { return; }
         if crate::fx::diagnostics::enabled() {
             *self.population_plays.entry(id).or_default() += 1;
         }
@@ -948,7 +1012,7 @@ impl FxSystem {
                     self.effects[(id - 1) as usize].template.primitives[index].spawn_delay.get(&mut self.rng) as i32
                 };
                 if delay < 1 {
-                    self.create_effect(id, index, origin, axis, -delay, class, auto_light_driver);
+                    self.create_effect(id, index, origin, axis, -delay, class, combat_owners, auto_light_driver);
                 } else if self.scheduled.len() < MAX_SCHEDULED {
                     self.scheduled.push(Scheduled {
                         start_time: self.time + delay,
@@ -957,6 +1021,7 @@ impl FxSystem {
                         origin,
                         axis,
                         class,
+                        combat_owners,
                         auto_light_driver,
                     });
                 } else {
@@ -964,8 +1029,8 @@ impl FxSystem {
                 }
             }
         }
-        while let Some((id, origin, axis, class)) = self.runner_queue.pop() {
-            self.play_effect_class(id, origin, axis, class);
+        while let Some((id, origin, axis, class, owners)) = self.runner_queue.pop() {
+            self.play_effect_class(id, origin, axis, class, owners);
         }
     }
 
@@ -1006,14 +1071,15 @@ impl FxSystem {
                 scheduled.axis,
                 0,
                 scheduled.class,
+                scheduled.combat_owners,
                 scheduled.auto_light_driver,
             );
         }
 
         let mut out = FxFrame {
-            decals: std::mem::take(&mut self.decal_spawns),
-            sounds: std::mem::take(&mut self.sounds),
-            shakes: std::mem::take(&mut self.shakes),
+            decals: std::mem::take(&mut self.decal_spawns).into_iter().map(|(_, value)| value).collect(),
+            sounds: std::mem::take(&mut self.sounds).into_iter().map(|(_, value)| value).collect(),
+            shakes: std::mem::take(&mut self.shakes).into_iter().map(|(_, value)| value).collect(),
             ..FxFrame::default()
         };
         let mut deaths = Vec::new();
@@ -1032,7 +1098,7 @@ impl FxSystem {
                 if prim.flags & FX_DEATH_RUNS_FX != 0 && prim.flags & FX_KILL_ON_IMPACT == 0 && prim.death_fx != 0 {
                     // CParticle::Die: death effect in a random direction.
                     let dir = normalize([rng.flrand(-1.0, 1.0), rng.flrand(-1.0, 1.0), rng.flrand(-1.0, 1.0)]);
-                    deaths.push((prim.death_fx, prim.origin, dir, prim.class));
+                    deaths.push((prim.death_fx, prim.origin, dir, prim.class, prim.combat_owners));
                 }
                 return false;
             }
@@ -1107,14 +1173,15 @@ impl FxSystem {
             }
             self.population_plays.clear();
         }
-        for (id, origin, dir, class) in deaths {
-            self.play_effect_dir_class(id, origin, dir, class);
+        for (id, origin, dir, class, owners) in deaths {
+            let (right, up) = make_normal_vectors(dir);
+            self.play_effect_class(id, origin, [dir, right, up], class, owners);
         }
-        for (id, origin, axis, class) in emits {
-            self.play_effect_class(id, origin, axis, class);
+        for (id, origin, axis, class, owners) in emits {
+            self.play_effect_class(id, origin, axis, class, owners);
         }
-        while let Some((id, origin, axis, class)) = self.runner_queue.pop() {
-            self.play_effect_class(id, origin, axis, class);
+        while let Some((id, origin, axis, class, owners)) = self.runner_queue.pop() {
+            self.play_effect_class(id, origin, axis, class, owners);
         }
         if self.gpu_staging {
             out.gpu_sparks = Some(super::gpu_sparks::GpuSparkCommands {
@@ -1140,6 +1207,7 @@ impl FxSystem {
         axis: Axis,
         late_time: i32,
         class: FxClass,
+        combat_owners: u32,
         auto_light_driver: bool,
     ) {
         // FX_Add* refuse new primitives while paused (mFrameTime < 1).
@@ -1280,7 +1348,7 @@ impl FxSystem {
                         {
                             if !links.impact.is_empty() {
                                 let picked = links.impact[rng.irand(0, links.impact.len() as i32 - 1) as usize];
-                                self.runner_queue.push((picked, hit.end, impact_axis(hit.normal), class));
+                                self.runner_queue.push((picked, hit.end, impact_axis(hit.normal), class, combat_owners));
                             }
                         }
                     }
@@ -1312,25 +1380,25 @@ impl FxSystem {
         match fx.kind {
             PrimType::Sound => {
                 if let Some(qpath) = shader {
-                    self.sounds.push(FxSound::auto(org, qpath.to_owned()));
+                    self.sounds.push((combat_owners, FxSound::auto(org, qpath.to_owned())));
                 }
                 return;
             }
             PrimType::FxRunner => {
                 let target = pick(&links.play, rng);
                 if target != 0 {
-                    self.runner_queue.push((target, org, ax, class));
+                    self.runner_queue.push((target, org, ax, class, combat_owners));
                 }
                 return;
             }
             PrimType::CameraShake => {
                 // FxScheduler: theFxHelper.CameraShake(org, elasticity, radius, life).
-                self.shakes.push(FxShake {
+                self.shakes.push((combat_owners, FxShake {
                     origin: org,
                     intensity: fx.elasticity.get(rng),
                     radius: fx.radius.get(rng) as i32,
                     time_ms: fx.life.get(rng) as i32,
-                });
+                }));
                 return;
             }
             PrimType::Decal => {
@@ -1341,7 +1409,7 @@ impl FxSystem {
                 if let Some(shader) = shader {
                     let size = fx.size_start.get(rng).max(0.0);
                     if size > 0.0 {
-                        self.decal_spawns.push(FxDecalSpawn {
+                        self.decal_spawns.push((combat_owners, FxDecalSpawn {
                             origin: org,
                             normal: normalize(ax[0]),
                             radius: size,
@@ -1363,7 +1431,7 @@ impl FxSystem {
                             life_ms: 10_000,
                             class,
                             ghoul2: fx.flags & FX_GHOUL2_DECALS != 0,
-                        });
+                        }));
                     }
                 }
                 return;
@@ -1410,6 +1478,7 @@ impl FxSystem {
             gpu_spawn: None,
             gpu_sleeping: false,
             class,
+            combat_owners,
             kind: fx.kind,
             auto_light,
             flags,
@@ -1458,7 +1527,7 @@ impl FxSystem {
 
     /// Publish an eligible GPU staging record after the CPU primitive is complete.
     fn stage_gpu_spawn(&mut self, primitive: &mut Primitive, class: FxClass) {
-        if self.gpu_staging && !(crate::ninja_fire_debug::promote()
+        if self.gpu_staging && primitive.combat_owners == 0 && !(crate::ninja_fire_debug::promote()
             && matches!(class, FxClass::MapRunner(_))
             && crate::ninja_fire_debug::original_flame_shader(&primitive.shader))
         {
@@ -1510,7 +1579,7 @@ fn update_primitive(
     frame_time: i32,
     rng: &mut Rng,
     out: &mut FxFrame,
-    emits: &mut Vec<(EffectId, [f32; 3], Axis, FxClass)>,
+    emits: &mut Vec<(EffectId, [f32; 3], Axis, FxClass, u32)>,
     visible: bool,
     physics_mode: u32,
     world: Option<&mut dyn TraceWorld>,
@@ -1559,7 +1628,7 @@ fn update_primitive(
                     if distance_squared(org, prim.old_origin) >= step {
                         step = prim.density + rng.flrand(-prim.variance, prim.variance);
                         step *= step;
-                        emits.push((prim.emitter_fx, org, prim.axis, prim.class));
+                        emits.push((prim.emitter_fx, org, prim.axis, prim.class, prim.combat_owners));
                         prim.old_origin = org;
                         prim.old_velocity = v;
                         dif = 0;
@@ -1712,7 +1781,7 @@ fn physics_step(
     real_time: f32,
     mode: u32,
     world: Option<&mut dyn TraceWorld>,
-    emits: &mut Vec<(EffectId, [f32; 3], Axis, FxClass)>,
+    emits: &mut Vec<(EffectId, [f32; 3], Axis, FxClass, u32)>,
 ) -> PhysicsStep {
     if mode == 0 || prim.flags & FX_APPLY_PHYSICS == 0 || prim.flags & FX_PLAYER_VIEW != 0 {
         return PhysicsStep::Free;
@@ -1741,7 +1810,7 @@ fn physics_step(
         prim.vel = [0.0; 3];
         prim.accel = [0.0; 3];
         if prim.flags & FX_GHOUL2_TRACE != 0 && prim.flags & FX_IMPACT_RUNS_FX != 0 && prim.impact_fx != 0 {
-            emits.push((prim.impact_fx, trace.end, impact_axis([0.0, 1.0, 0.0]), prim.class));
+            emits.push((prim.impact_fx, trace.end, impact_axis([0.0, 1.0, 0.0]), prim.class, prim.combat_owners));
         }
         prim.flags &= !(FX_APPLY_PHYSICS | FX_IMPACT_RUNS_FX);
         return PhysicsStep::Handled;
@@ -1751,7 +1820,7 @@ fn physics_step(
     }
 
     if prim.flags & FX_IMPACT_RUNS_FX != 0 && trace.surface_flags & SURF_NOIMPACT == 0 && prim.impact_fx != 0 {
-        emits.push((prim.impact_fx, trace.end, impact_axis(trace.normal), prim.class));
+        emits.push((prim.impact_fx, trace.end, impact_axis(trace.normal), prim.class, prim.combat_owners));
     }
     if prim.flags & FX_KILL_ON_IMPACT != 0 {
         return PhysicsStep::Die;
@@ -2008,6 +2077,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn combat_owner_cull_preserves_unowned_world_and_visible_actor_primitives() {
+        const PARTICLE: &str = "Particle\n{\nlife 700\nshaders\n[\ngfx/misc/steam\n]\n}\n";
+        let mut fx = FxSystem::new();
+        let id = fx.register("test/steam", &mut read_fixture(&[("effects/test/steam.efx", PARTICLE)]));
+        assert_ne!(id, 0);
+        fx.adjust_time(1000);
+        fx.adjust_time(1010);
+        for owners in [0, 1 << 3, 1 << 5] {
+            fx.set_combat_scope(owners);
+            fx.play_effect_dir(id, [0.0; 3], [0.0, 0.0, 1.0]);
+        }
+        assert!(fx.active.iter().any(|p| p.combat_owners == 1 << 5));
+        fx.set_hidden_combat_owners(1 << 5);
+        assert!(fx.active.iter().all(|p| p.combat_owners != 1 << 5));
+        assert!(fx.active.iter().any(|p| p.combat_owners == 0));
+        assert!(fx.active.iter().any(|p| p.combat_owners == 1 << 3));
+        let n = fx.active.len();
+        fx.set_combat_scope(1 << 5);
+        fx.play_effect_dir(id, [0.0; 3], [0.0, 0.0, 1.0]);
+        assert_eq!(fx.active.len(), n);
+    }
+
+    #[test]
     fn rate_limited_frame_span_uses_previous_simulation_tick() {
         let mut fx = FxSystem::new();
         fx.adjust_time(1000);
@@ -2067,7 +2159,7 @@ mod tests {
         fx.adjust_time(1000);
         fx.adjust_time(1016);
         let axis = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-        fx.create_effect(id, 0, [0.0; 3], axis, 0, FxClass::General, false);
+        fx.create_effect(id, 0, [0.0; 3], axis, 0, FxClass::General, 0, false);
         let first = &fx.active[0];
         assert_eq!(first.shader.as_ref(), "gfx/test/a");
         assert_eq!(first.time_end, 1016 + 194);
@@ -2077,7 +2169,7 @@ mod tests {
         // Missing links must keep the old empty-list behavior and consume no
         // random choices. Fixed seeded results catch changes to RNG ordering.
         fx.effects[(id - 1) as usize].links.clear();
-        fx.create_effect(id, 0, [0.0; 3], axis, 0, FxClass::General, false);
+        fx.create_effect(id, 0, [0.0; 3], axis, 0, FxClass::General, 0, false);
         let second = &fx.active[1];
         assert_eq!(second.shader.as_ref(), "gfx/test/b");
         assert_eq!(second.time_end, 1016 + 177);

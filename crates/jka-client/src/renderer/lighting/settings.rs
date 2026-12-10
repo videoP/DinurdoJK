@@ -297,8 +297,10 @@ impl Renderer {
                 self.world.as_ref().map_or(0, |world| world.pbr_baked_color_flags),
             ],
             deluxe: [
+                // x: read compiled deluxemaps (else lightgrid direction);
+                // y: Sunny's effective deluxe_specular_scale.
                 f32::from(self.pbr_enabled && self.deluxe_mapping_enabled),
-                self.deluxe_specular,
+                self.effective_deluxe_specular(),
                 f32::from(self.detail_texture_fade),
                 self.detail_texture_fade_distance,
             ],
@@ -355,11 +357,16 @@ impl Renderer {
     pub(in crate::renderer) fn build_blob_shadow_marks(
         &mut self,
         dynamic_models: &[DynamicModelSurface],
+        capsule_frame: Option<&super::capsule_shadows::CapsuleFrame>,
     ) {
         let mut vertices = std::mem::take(&mut self.dynamic_model_renderer.blob_mesh_vertices);
         let mut indices = std::mem::take(&mut self.dynamic_model_renderer.blob_mesh_indices);
         vertices.clear();
         indices.clear();
+        let mut marker_vertices = std::mem::take(&mut self.dynamic_model_renderer.ground_marker_mesh_vertices);
+        let mut marker_indices = std::mem::take(&mut self.dynamic_model_renderer.ground_marker_mesh_indices);
+        marker_vertices.clear();
+        marker_indices.clear();
         let surfaces = self
             .world
             .as_ref()
@@ -373,22 +380,38 @@ impl Renderer {
                 else {
                     continue;
                 };
+                let (batch_vertices, batch_indices) = if sprites.ground_marker {
+                    (&mut marker_vertices, &mut marker_indices)
+                } else {
+                    (&mut vertices, &mut indices)
+                };
                 for request in sprites.instances.iter() {
+                    let center = Vec3::new(request.origin[0], request.origin[1], request.origin[2]);
+                    let left = Vec3::new(request.left[0], request.left[1], request.left[2]);
+                    let up = Vec3::new(request.up[0], request.up[1], request.up[2]);
+                    let mut shade = request.origin[3];
+                    if !sprites.ground_marker && request.up[3] <= 0.5 {
+                        if self.thermal_vision != 0 { continue; }
+                        if let Some(world) = self.world.as_mut() {
+                            shade *= self.capsule_shadows.contact_scale(capsule_frame, world, request.left[3] as u16, center, left, up);
+                        }
+                    }
                     project_blob_shadow_mark(
                         &surfaces,
                         &mut self.blob_mark_buffer,
-                        Vec3::new(request.origin[0], request.origin[1], request.origin[2]),
-                        Vec3::new(request.left[0], request.left[1], request.left[2]),
-                        Vec3::new(request.up[0], request.up[1], request.up[2]),
-                        request.origin[3],
+                        center, left, up,
+                        request.color,
+                        shade,
                         request.up[3] > 0.5,
-                        &mut vertices,
-                        &mut indices,
+                        batch_vertices,
+                        batch_indices,
                     );
                 }
             }
         }
         self.dynamic_model_renderer.blob_mesh_vertices = vertices;
         self.dynamic_model_renderer.blob_mesh_indices = indices;
+        self.dynamic_model_renderer.ground_marker_mesh_vertices = marker_vertices;
+        self.dynamic_model_renderer.ground_marker_mesh_indices = marker_indices;
     }
 }

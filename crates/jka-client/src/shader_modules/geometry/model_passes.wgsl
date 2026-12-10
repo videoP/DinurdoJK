@@ -142,3 +142,18 @@ fn fs_studio_identity_alpha(input: VertexOut) -> @location(0) vec4<f32> {
     return vec4<f32>(1.0);
 }
 // @djk-endsection
+
+// @djk-section fs_capsule_receiver
+fn fs_capsule_receiver(input: VertexOut) -> @location(0) vec4<f32> {
+    let n=input.normal*inverseSqrt(max(dot(input.normal,input.normal),1e-12));
+    return vec4<f32>(n*0.5+vec3<f32>(0.5),1.0);
+}
+// @djk-endsection
+
+// @djk-section fs_capsule_receiver_alpha
+fn fs_capsule_receiver_alpha(input: VertexOut) -> @location(0) vec4<f32> {
+    if textureSample(base_texture,base_sampler,input.uv).a<0.5 {discard;}
+    let n=input.normal*inverseSqrt(max(dot(input.normal,input.normal),1e-12));
+    return vec4<f32>(n*0.5+vec3<f32>(0.5),1.0);
+}
+// @djk-endsection

@@ -1,5 +1,6 @@
+// Live on Vulkan (renderer/ui_slang.rs). Keep in step with hdr_output.wgsl.
 #include "fullscreen.slang"
-[shader("vertex")] float4 vs_main(uint index : SV_VertexID) : SV_Position {return fullscreen(index).position;}
+[shader("vertex")] float4 vs_main(uint index : SV_VulkanVertexID) : SV_Position {return fullscreen(index).position;}
 struct OutputSettings {float4 values;};
 [[vk::binding(0, 0)]] Texture2D<float4> image : register(t0, space0);
 [[vk::binding(1, 0)]] ConstantBuffer<OutputSettings> settings : register(b1, space0);

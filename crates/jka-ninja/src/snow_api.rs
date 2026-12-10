@@ -2,6 +2,18 @@
 
 pub const SNOW_MAX_CONTACTS: usize = 96;
 
+/// BSP fragment templates that have a Ninja snow composition in Slang.
+#[derive(Clone, Copy)]
+pub enum SnowWorldSlang {
+    Encoded,
+    Enhanced,
+    Lean,
+    RtEnhancedScalar,
+    RtEnhancedGlass,
+    RtLeanScalar,
+    RtLeanGlass,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SnowProfile {
     Minimal,

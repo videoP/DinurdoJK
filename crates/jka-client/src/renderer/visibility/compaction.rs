@@ -391,6 +391,9 @@ pub(in crate::renderer) fn instantiate_portal_draw_plans(
     inline_full_start: usize,
     cull_records: &mut Vec<GpuCullRecord>,
     initial_indirect: &mut Vec<DrawIndexedIndirectArgs>,
+    // HMM relief margin (0 without r_hmm): recipe bounds come from authored
+    // positions, like the FULL pieces' bounds that upload widened.
+    bounds_margin: f32,
 ) -> Option<Auto4Instance> {
     if plan.plan_by_cluster.is_empty() || full_batches.is_empty() {
         return None;
@@ -496,8 +499,8 @@ pub(in crate::renderer) fn instantiate_portal_draw_plans(
         batch.lava_owned = !members.is_empty() && members.iter().all(|&i| full_batches.get(i).is_some_and(|b| b.lava_owned));
         batch.slime_owned = !members.is_empty() && members.iter().all(|&i| full_batches.get(i).is_some_and(|b| b.slime_owned));
         batch.compact_group = None;
-        batch.bounds_min = variant.bounds_min;
-        batch.bounds_max = variant.bounds_max;
+        batch.bounds_min = variant.bounds_min.map(|value| value - bounds_margin);
+        batch.bounds_max = variant.bounds_max.map(|value| value + bounds_margin);
 
         let index_count = batch
             .indexed_range
@@ -506,15 +509,15 @@ pub(in crate::renderer) fn instantiate_portal_draw_plans(
         let cull_index = u32::try_from(cull_records.len()).unwrap_or(u32::MAX);
         cull_records.push(GpuCullRecord {
             minimum: [
-                variant.bounds_min[0],
-                variant.bounds_min[1],
-                variant.bounds_min[2],
+                batch.bounds_min[0],
+                batch.bounds_min[1],
+                batch.bounds_min[2],
                 0.0,
             ],
             maximum: [
-                variant.bounds_max[0],
-                variant.bounds_max[1],
-                variant.bounds_max[2],
+                batch.bounds_max[0],
+                batch.bounds_max[1],
+                batch.bounds_max[2],
                 0.0,
             ],
             draw: [
@@ -628,6 +631,8 @@ pub(in crate::renderer) fn auto4_set_geometry_range(
         auto4_upload_variant_record(queue, world, batch_index);
     }
     world.auto4_geometry_variants[geometry] = variants;
+    // A recipe holding streamed HMM surfaces draws an index copy instead.
+    crate::renderer::world::hmm::auto4_geometry_changed(world, geometry, range);
 }
 
 /// Flag the geometries referenced by `plan_id` so eviction keeps them.

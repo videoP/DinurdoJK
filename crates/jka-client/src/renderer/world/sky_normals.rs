@@ -116,7 +116,11 @@ impl Renderer {
     /// Lazy once per map for vertices, once per renderer for pipelines, and
     /// once per render-size change for the target. Time/sun never enter a key.
     pub(in crate::renderer) fn ensure_realtime_sky_normals(&mut self) {
-        if !self.realtime_sky_normals_active() { return; }
+        self.ensure_realtime_sky_normals_for(false);
+    }
+
+    pub(in crate::renderer) fn ensure_realtime_sky_normals_for(&mut self, rc: bool) {
+        if !rc && !self.realtime_sky_normals_active() { return; }
         let world = self.world.as_mut().unwrap();
         if world.sky_normal_buffer.is_none() {
             let ranges = world.full_batches.iter().filter(|b| !b.is_inline_entity

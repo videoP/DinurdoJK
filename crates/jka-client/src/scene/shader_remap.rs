@@ -405,6 +405,7 @@ fn resolve_remap_targets(
 ) -> Result<(BTreeMap<String, SurfaceMaterial>, Textures), String> {
     let mut assets = AssetSearchPath::open_game(root, game).map_err(|error| error.to_string())?;
     assets.set_allow_asset_overrides(options.allow_asset_overrides);
+    assets.set_pbr_asset_overrides(options.asset_overrides_pbr_only && options.pbr_materials);
     let mut textures = Textures::new();
     textures.set_pbr_companions(options.pbr_materials);
     let texture_base = map.textures.len();

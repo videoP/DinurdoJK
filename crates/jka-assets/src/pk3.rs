@@ -813,6 +813,10 @@ pub struct AssetSearchPath {
     /// assets0..assets3 provider whenever the qpath exists there. Explicit
     /// material-source reads intentionally bypass this protection.
     allow_asset_overrides: bool,
+    /// "Only for PBR" policy: with ordinary overrides off, a retail qpath may
+    /// still be replaced when the replacing provider also ships PBR maps for it.
+    /// The caller decides what counts as PBR (see `Textures::decode`).
+    pbr_asset_overrides: bool,
 }
 
 impl AssetSearchPath {
@@ -877,6 +881,7 @@ impl AssetSearchPath {
             shared,
             archives,
             allow_asset_overrides: true,
+            pbr_asset_overrides: false,
         }
     }
 
@@ -887,6 +892,7 @@ impl AssetSearchPath {
         let mut fork = Self::from_shared(Arc::clone(&self.shared), None);
         fork.jk2_version = self.jk2_version;
         fork.allow_asset_overrides = self.allow_asset_overrides;
+        fork.pbr_asset_overrides = self.pbr_asset_overrides;
         fork
     }
 
@@ -921,10 +927,12 @@ impl AssetSearchPath {
     pub fn refresh(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         let (shared, archives) = shared_index(&self.shared.search_dirs, self.jk2_version)?;
         let allow_asset_overrides = self.allow_asset_overrides;
+        let pbr_asset_overrides = self.pbr_asset_overrides;
         let jk2_version = self.jk2_version;
         *self = Self::from_shared(shared, archives);
         self.jk2_version = jk2_version;
         self.allow_asset_overrides = allow_asset_overrides;
+        self.pbr_asset_overrides = pbr_asset_overrides;
         Ok(())
     }
 
@@ -1119,6 +1127,29 @@ impl AssetSearchPath {
 
     pub fn asset_overrides_allowed(&self) -> bool {
         self.shared.jk2_pure.is_some() || self.allow_asset_overrides
+    }
+
+    /// Enable the "only for PBR" exemption. Meaningful only while ordinary
+    /// overrides are off; the caller also gates it on r_pbr.
+    pub fn set_pbr_asset_overrides(&mut self, allow: bool) {
+        self.pbr_asset_overrides = allow;
+    }
+
+    pub fn pbr_asset_overrides_allowed(&self) -> bool {
+        self.shared.jk2_pure.is_none() && !self.allow_asset_overrides && self.pbr_asset_overrides
+    }
+
+    /// Provider that wins this exact qpath when retail protection is ignored,
+    /// and whether it is a retail assets0..assets3 archive.
+    pub fn unprotected_provider(&self, name: &str) -> Option<(&Path, bool)> {
+        validate_asset_name(name).ok()?;
+        let entry = self.shared.find(&normalize_asset_name(name))?;
+        let provider = &entry.first;
+        let path = match provider {
+            Provider::Archive { archive, .. } => self.shared.archive_paths[*archive].as_path(),
+            Provider::Loose { path } => path.as_path(),
+        };
+        Some((path, self.provider_is_stock(provider)))
     }
 
     /// Read only from a retail assets0..assets3 provider for this exact qpath.

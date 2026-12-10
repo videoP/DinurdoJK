@@ -1,7 +1,7 @@
 //! Server-authored `restricts` bits (CS_SERVERINFO) and NWH compatibility.
 //!
 //! The server advertises the mask; client-side rendering/commands must obey it.
-//! NWH JK2 1.02 additionally blocks player labels after verification.
+//! NWH JK2 1.02 additionally blocks player labels and live strafe trails after verification.
 //! Keep the policy in one place so live configstring changes are picked up by
 //! the HUD, command handlers, camera and strafe-trail presenter alike.
 
@@ -32,11 +32,10 @@ impl ServerRestrictions {
         self.0 & bit != 0
     }
 
-    /// NWH uses the same effective restriction as `restricts & PLAYER_LABELS`.
-    /// This masks the feature without modifying the saved cg_drawPlayerNames cvar,
-    /// so the user's preference resumes after leaving the NWH server.
+    /// NWH blocks player labels and live player trails using the existing bits.
+    /// Keep the saved preferences; they resume after leaving the NWH server.
     pub(in crate::app) fn with_nwh_102(self, nwh_102: bool) -> Self {
-        if nwh_102 { Self(self.0 | PLAYER_LABELS) } else { self }
+        if nwh_102 { Self(self.0 | PLAYER_LABELS | STRAFE_TRAILS) } else { self }
     }
 
     /// jaPRO restricts: do not submit through-wall spectator silhouettes for
@@ -100,10 +99,10 @@ mod tests {
     }
 
     #[test]
-    fn nwh_102_blocks_player_labels_without_changing_other_restrictions() {
+    fn nwh_102_blocks_player_labels_and_live_trails_without_changing_other_restrictions() {
         let vanilla = ServerRestrictions::default();
         assert_eq!(vanilla.with_nwh_102(false), vanilla);
-        assert_eq!(vanilla.with_nwh_102(true), ServerRestrictions(PLAYER_LABELS));
+        assert_eq!(vanilla.with_nwh_102(true), ServerRestrictions(PLAYER_LABELS | STRAFE_TRAILS));
         let existing = ServerRestrictions(STRAFE_TRAILS | DO);
         assert_eq!(existing.with_nwh_102(false), existing);
         let restricted = existing.with_nwh_102(true);

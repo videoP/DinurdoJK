@@ -194,7 +194,9 @@ fn build_pipelines(device: &wgpu::Device) -> Pipelines {
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(kernel.entry()), bind_group_layouts: &groups, immediate_size: 0,
         });
-        pipelines.push(device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let mut bindings: Vec<&[u32]> = vec![kernel.bindings(), &[0]];
+        if kernel.transfer() { bindings.push(&[0]); }
+        pipelines.push(crate::renderer::models::native::compute(device,include_str!("../../shader_modules/slang/models/cloth_unified.slang"),&bindings,(256,1,1),&wgpu::ComputePipelineDescriptor {
             label: Some(kernel.entry()), layout: Some(&pipeline_layout), module: &shader,
             entry_point: Some(kernel.entry()), compilation_options: Default::default(),
             cache: crate::pipeline_cache::get().as_ref(),

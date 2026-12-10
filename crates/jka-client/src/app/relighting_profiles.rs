@@ -76,8 +76,7 @@ fn profile_definition(def: &super::commands::registry::CvarDefinition) -> bool {
     (LIGHTING_CVARS.contains(&name)
         || name.starts_with("r_cloud")
         || name.starts_with("r_blueSky")
-        || name == "r_blueCloudQuality")
-        && name != "r_blueSkyCubeAB"
+        || matches!(name, "r_blueCloudQuality" | "r_blueCloudImpostors"))
         && def.runtime.entry.latch == crate::console::LatchScope::None
         && def.config.archive.is_some()
         && def.config.load_video.is_some()

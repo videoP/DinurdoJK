@@ -84,12 +84,15 @@ fn vs_main(input: VertexIn) -> VertexOut {
 fn lit_color(normal: vec3<f32>, world_position: vec3<f32>, tex_in: vec4<f32>) -> vec4<f32> {
     // BSP Lightgrid is CPU-packed into vertex colors. Irradiance Volume mode
     // instead samples the actual map's ambient-cube atlas in world space.
-    let sky_gain = sky_world_model_gain(normal, world_position);
     let brightness = bitcast<f32>(entity_lighting.values.y);
     if (entity_lighting.values.x == 2u) {
-        return vec4<f32>(tex_in.rgb * brightness * sky_gain
-            * model_irradiance_volume_light(world_position, normal), tex_in.a);
+        let probe = model_irradiance_sample(world_position, normal);
+        let sky_gain = sky_world_model_gain_with_share(normal, world_position, probe.a);
+        return vec4<f32>(tex_in.rgb * brightness * (sky_gain
+            * probe.rgb
+            + model_indirect_probe_light(world_position, normal)), tex_in.a);
     }
+    let sky_gain = sky_world_model_gain(normal, world_position);
     return vec4<f32>(tex_in.rgb * brightness * sky_gain, tex_in.a);
 }
 
@@ -305,5 +308,12 @@ fn fs_prepass_mask_motion(input: PrepassVertexOut) -> PrepassOut {
 // @djk-include geometry/model_passes.wgsl#fs_studio_identity
 @fragment
 // @djk-include geometry/model_passes.wgsl#fs_studio_identity_alpha
+
+// Reuse the existing depth-tested capsule receiver draw with interpolated
+// model normals instead of trying to reconstruct them from triangle depth.
+@fragment
+// @djk-include geometry/model_passes.wgsl#fs_capsule_receiver
+@fragment
+// @djk-include geometry/model_passes.wgsl#fs_capsule_receiver_alpha
 
 @fragment fn fs_glass_mask(input: VertexOut) -> @location(0) vec4<f32> { return glass_mask_value(input.world_position,input.normal,camera.camera_pos_time.xyz,camera.camera_forward.xyz); }

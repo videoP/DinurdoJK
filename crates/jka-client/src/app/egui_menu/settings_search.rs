@@ -26,9 +26,7 @@ fn category(item: SearchItem) -> &'static str {
             VideoSection::Display => "Display & graphics",
             VideoSection::Geometry => "Geometry",
             VideoSection::Lighting => "Lighting",
-            VideoSection::Relighting => "Relighting",
             VideoSection::EnvironmentLooks => "Looks & profiles",
-            VideoSection::AdvancedEnvironment => "Advanced environment",
             VideoSection::Materials => "Material rendering",
             VideoSection::Effects => "Effects",
             VideoSection::PostProcessing => "Post processing",
@@ -148,8 +146,11 @@ impl App {
     pub(in crate::app) fn open_settings_search_hit(&mut self, query: &str, index: usize) -> Option<&'static str> {
         let (results, _) = self.ranked_settings_search(query);
         let &(_, item) = results.get(index)?;
-        self.open_search_item(item);
-        Some(item.label)
+        let target = if item.section == Some(VideoSection::Lighting) {
+            self.lighting_search_target(item.label)
+        } else { item.label };
+        self.open_search_item(SearchItem { label: target, ..item });
+        Some(target)
     }
 
     fn open_search_item(&mut self, item: SearchItem) {

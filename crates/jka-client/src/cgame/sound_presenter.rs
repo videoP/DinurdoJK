@@ -12,7 +12,7 @@ use jka_assets::{
     pk3::AssetSearchPath,
     saber::{load_saber_definitions, SaberDefinitions},
     siege::SiegeClassVisual,
-    vehicle::{load_vehicle_definitions, VehicleDefinitions},
+    vehicle::{load_vehicle_definitions, VehicleDefinitions, VehicleWeaponTable},
 };
 use std::{collections::{HashMap, HashSet, VecDeque}, sync::Arc};
 use super::impact_saber_definition;
@@ -270,6 +270,7 @@ pub(crate) fn prepare_sound_event(
     siege_classes: &[SiegeClassVisual],
     prep: &SoundPrepData,
 ) -> PreparedSoundEvent {
+    if game.duel_hides_combat_event(event) { return Ok(None); }
     let definitions = &prep.saber_definitions;
     match event.event {
         EntityEvent::EV_SABER_ATTACK => {
@@ -321,6 +322,7 @@ impl RiverFootContact {
 }
 
 pub struct SoundPresenter {
+    vehicle_weapon_table: VehicleWeaponTable,
     emote_warmup: Option<std::sync::mpsc::Receiver<SoundDecodeResult>>,
     assets: SoundAssets,
     backend: Option<AudioBackend>,
@@ -448,6 +450,7 @@ impl SoundPresenter {
         assets.set_mixer_rate(mix_rate);
         let ambient_sets = load_ambient_sets(&mut assets);
         Self {
+            vehicle_weapon_table: VehicleWeaponTable::default(),
             assets,
             emote_warmup: None,
             backend,
@@ -744,7 +747,9 @@ impl SoundPresenter {
                 Err(error) => self.warn_once(&shot.qpath, &error),
             }
         }
+        self.vehicle_weapon_table.sync(&self.prep.vehicle_definitions, game.vehicle_registration_order());
         for entity in audio_entities(entities, followed_entity) {
+            if game.duel_hides_missile(entity) { continue; }
             let killed = self.killed_loop_entities.contains(&entity.number);
             if !killed {
                 if let Some(mut request) = entity_loop(entity, game, &self.prep.ambient_sets, &self.inline_model_midpoints) {
@@ -752,7 +757,20 @@ impl SoundPresenter {
                     requests.push(request);
                 }
                 if entity.entity_type == ET_MISSILE {
-                    if let Some(request) = missile_loop(entity) {
+                    // CG_Missile custom effects suppress stock missile loops.
+                    let other = entity.state.field_i32("otherEntityNum2").unwrap_or(0);
+                    let flags = entity.state.field_i32("eFlags").unwrap_or(0);
+                    if jka_assets::pk3::active_jk2().is_none() && other != 0 && entity.state.field_i32("weapon") != Some(WP_SABER) {
+                        if flags & (1 << 11) != 0 {
+                            if let Some(weapon) = self.vehicle_weapon_table.get(&self.prep.vehicle_definitions, other)
+                                .filter(|w| w.shot_fx.is_some() || w.model.is_some()) {
+                                if let Some(qpath) = &weapon.loop_sound {
+                                    requests.push(LoopRequest { pitch: None, emitter: (u64::from(entity.number) << 8) | 3,
+                                        qpath: qpath.clone(), origin: SoundOrigin::Fixed(entity.origin), volume: 1.0 });
+                                }
+                            }
+                        }
+                    } else if let Some(request) = missile_loop(entity) {
                         requests.push(request);
                     }
                 }
@@ -1052,6 +1070,12 @@ impl SoundPresenter {
     }
 
     /// `spawnspeaker`: a VFS sound of any supported format, uncached.
+    pub(crate) fn gameplay_media_source(&self) -> SoundAssets { self.assets.gameplay_media_source() }
+
+    pub(crate) fn install_gameplay_media(&mut self, source: SoundAssets) -> bool {
+        self.assets.install_gameplay_media(source)
+    }
+
     pub fn register_test_sound(&mut self, qpath: &str) -> Result<Arc<crate::audio::RegisteredSound>, String> {
         self.assets.read_test_sound(qpath)
     }
@@ -2532,9 +2556,7 @@ pub(super) fn local_ps(game: &ClientGameState, field: &str) -> i32 {
 /// `cg.predictedPlayerState.duelInProgress && clientNum != c && duelIndex != c`:
 /// the event belongs to someone outside the viewer's duel.
 pub(super) fn duel_hides(game: &ClientGameState, client: i32) -> bool {
-    local_ps(game, "duelInProgress") != 0
-        && local_client(game).map_or(-1, i32::from) != client
-        && local_ps(game, "duelIndex") != client
+    game.duel_hides_actor(client)
 }
 
 fn local_sound(game: &ClientGameState, qpath: &str, channel: i32) -> Option<SoundRequest> {
@@ -2679,9 +2701,6 @@ fn complex_sound_event(
             Some(Ok(Some(PreparedSound::with_ops(vec![SoundOp::LoopStop { entity: joined }]))))
         }
         E::EV_PAIN => {
-            if duel_hides(game, client_num) {
-                return none;
-            }
             simple(&|sound| sound.gate = SoundGate::Pain)
         }
         E::EV_JUMP => {
@@ -2700,9 +2719,6 @@ fn complex_sound_event(
             simple(&|sound| sound.fallback = Some("*taunt.wav".to_owned()))
         }
         E::EV_DEATH1 | E::EV_DEATH2 | E::EV_DEATH3 => {
-            if duel_hides(game, client_num) {
-                return none;
-            }
             let dramatic = event.parm != 0 && local_client(game) == Some(entity);
             let dramatic_failure = local_sound(game, DRAMATIC_FAILURE, CHAN_LOCAL);
             simple(&|sound| {
@@ -2893,9 +2909,6 @@ fn complex_sound_event(
             one(SoundRequest { qpath: DRAIN_SOUND.to_owned(), entity: owner, channel: CHAN_AUTO, origin: at_entity })
         }
         E::EV_GIB_PLAYER => {
-            if duel_hides(game, number) {
-                return none;
-            }
             if prep.game_sounds.blood > 0 {
                 one(play(GIB_SOUND, CHAN_BODY))
             } else if es.field_i32("eFlags").unwrap_or(0) & EF_DEAD == 0 {
@@ -2907,9 +2920,6 @@ fn complex_sound_event(
             }
         }
         E::EV_PLAYER_TELEPORT_IN | E::EV_PLAYER_TELEPORT_OUT => {
-            if duel_hides(game, client_num) {
-                return none;
-            }
             let qpath = if event.event == E::EV_PLAYER_TELEPORT_IN { TELE_IN_SOUND } else { TELE_OUT_SOUND };
             one(play(qpath, CHAN_AUTO))
         }

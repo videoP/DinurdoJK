@@ -42,29 +42,43 @@ impl DynamicModelRenderer {
         if sprites.blob_shadow {
             // Requests were clipped onto the rendered floor by the renderer
             // and arrive as an ordinary mesh drawn through the CPU path.
-            if !self.blob_mesh_indices.is_empty() {
+            let (mut mark_vertices, mut mark_indices) = if sprites.ground_marker {
+                (std::mem::take(&mut self.ground_marker_mesh_vertices),
+                 std::mem::take(&mut self.ground_marker_mesh_indices))
+            } else {
+                (std::mem::take(&mut self.blob_mesh_vertices),
+                 std::mem::take(&mut self.blob_mesh_indices))
+            };
+            if !mark_indices.is_empty() {
                 self.record_cpu_geometry(crate::renderer::ModelGeometrySource::BlobShadow,
-                    self.blob_mesh_vertices.len(), self.blob_mesh_indices.len());
+                    mark_vertices.len(), mark_indices.len());
                 let base_vertex = vertices.len() as u32;
                 let first_index = indices.len() as u32;
-                vertices.extend_from_slice(self.blob_mesh_vertices.as_slice());
+                vertices.extend_from_slice(mark_vertices.as_slice());
                 indices.extend(
-                    self.blob_mesh_indices
+                    mark_indices
                         .iter()
                         .map(|index| base_vertex.saturating_add(*index)),
                 );
                 self.draws.push(DynamicPreparedDraw {
                     entity_num: surface.entity_num, portal_only: surface.portal_only,
                     first_index,
-                    index_count: self.blob_mesh_indices.len() as u32,
+                    index_count: mark_indices.len() as u32,
                     base_vertex: 0,
                     texture_key: texture_key.clone(),
                     alpha_mode: surface.alpha_mode,
                     wireframe_class: surface.wireframe_class,
                     authored_glow: surface.authored_glow,
                 });
-                self.blob_mesh_vertices.clear();
-                self.blob_mesh_indices.clear();
+            }
+            mark_vertices.clear();
+            mark_indices.clear();
+            if sprites.ground_marker {
+                self.ground_marker_mesh_vertices = mark_vertices;
+                self.ground_marker_mesh_indices = mark_indices;
+            } else {
+                self.blob_mesh_vertices = mark_vertices;
+                self.blob_mesh_indices = mark_indices;
             }
             return true;
         }
@@ -1657,13 +1671,14 @@ impl DynamicModelRenderer {
         pass: &mut wgpu::RenderPass<'a>,
         camera: &'a wgpu::BindGroup,
         reverse_z: bool,
+        entities: Option<&std::collections::HashSet<u16>>,
     ) {
         let Some([md3, md3_mask, skin, skin_mask]) =
             self.entity_shadow_pipelines[usize::from(reverse_z)].as_ref()
         else {
             return;
         };
-        self.draw_depth_only(pass, camera, [(md3, skin), (md3_mask, skin_mask)]);
+        self.draw_depth_only_filtered(pass, camera, [(md3, skin), (md3_mask, skin_mask)], entities);
     }
 
     /// Shared opaque + alpha-tested entity draw loop for every depth-only pass.

@@ -1,6 +1,6 @@
 //! Environment clouds.
 use crate::renderer::{
-    cloud_noise, CloudForegroundBlade, Mat4, Renderer, Vec3, MAX_CLOUD_FOREGROUND_BLADES,
+    CloudForegroundBlade, Mat4, Renderer, Vec3, MAX_CLOUD_FOREGROUND_BLADES,
 };
 use wgpu::util::DeviceExt;
 
@@ -16,20 +16,6 @@ pub(in crate::renderer) struct CloudNoiseResources {
 }
 
 impl Renderer {
-    pub(in crate::renderer) fn ensure_cloud_noise_resources(&mut self) -> bool {
-        if self.cloud_noise_resources.is_some() {
-            return false;
-        }
-        rverbose!(
-            1,
-            "Volumetric clouds: baking {}^2 Perlin-Worley weather map + {}^3 Worley detail volume",
-            cloud_noise::WEATHER_SIZE,
-            cloud_noise::DETAIL_SIZE
-        );
-        self.cloud_noise_resources = Some(create_cloud_noise_resources(&self.device, &self.queue));
-        true
-    }
-
     pub(in crate::renderer) fn set_cloud_foreground(&mut self, blades: &[CloudForegroundBlade]) {
         if self.cloud_foreground != blades {
             self.cloud_foreground.clear();
@@ -194,70 +180,8 @@ pub(in crate::renderer) fn create_cloud_fallback_resources(
     }
 }
 
-pub(in crate::renderer) fn create_cloud_noise_resources(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-) -> CloudNoiseResources {
-    let weather_data = cloud_noise::bake_weather_map();
-    let weather_size = cloud_noise::WEATHER_SIZE;
-    let weather_texture = device.create_texture_with_data(
-        queue,
-        &wgpu::TextureDescriptor {
-            label: Some("JKA cloud Perlin-Worley weather map"),
-            size: wgpu::Extent3d {
-                width: weather_size,
-                height: weather_size,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            // The remap contrast channel is negative across its whole range, so
-            // this cannot be a unorm format.
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        },
-        wgpu::util::TextureDataOrder::LayerMajor,
-        &weather_data,
-    );
-    let weather_view = weather_texture.create_view(&wgpu::TextureViewDescriptor {
-        label: Some("JKA cloud weather map view"),
-        ..Default::default()
-    });
-
-    let detail_data = cloud_noise::bake_detail_volume();
-    let detail_size = cloud_noise::DETAIL_SIZE;
-    let detail_texture = device.create_texture_with_data(
-        queue,
-        &wgpu::TextureDescriptor {
-            label: Some("JKA cloud Worley detail volume"),
-            size: wgpu::Extent3d {
-                width: detail_size,
-                height: detail_size,
-                depth_or_array_layers: detail_size,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D3,
-            format: wgpu::TextureFormat::R16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        },
-        wgpu::util::TextureDataOrder::LayerMajor,
-        &detail_data,
-    );
-    let detail_view = detail_texture.create_view(&wgpu::TextureViewDescriptor {
-        label: Some("JKA cloud detail volume view"),
-        dimension: Some(wgpu::TextureViewDimension::D3),
-        ..Default::default()
-    });
-
-    CloudNoiseResources {
-        _detail_texture: detail_texture,
-        detail_view,
-        _weather_texture: weather_texture,
-        weather_view,
-        sampler: create_cloud_noise_sampler(device, "JKA cloud repeating noise sampler"),
+impl Renderer {
+    pub(in crate::renderer) fn active_host_cloud_noise(&self) -> &CloudNoiseResources {
+        &self.cloud_noise_fallback
     }
 }

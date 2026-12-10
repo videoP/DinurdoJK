@@ -1,5 +1,5 @@
 // WP06: port of fx_sprite.wgsl, including referenced named WGSL sections.
-// Candidate only; consult port.json for ABI and compiler status.
+// Live on Vulkan. Keep in step with fx_sprite.wgsl, the other-backend path.
 struct Camera {
     column_major float4x4 view_proj;
     float4 camera_pos_time;
@@ -127,7 +127,7 @@ VertexOut lightning_vertex(InstanceIn input, uint vertex_index) {
 }
 
 [shader("vertex")]
-VertexOut vs_main(InstanceIn input, uint vertex_index : SV_VertexID) {
+VertexOut vs_main(InstanceIn input, uint vertex_index : SV_VulkanVertexID) {
     if (input.origin.w > 0.5) {
         return lightning_vertex(input, vertex_index);
     }

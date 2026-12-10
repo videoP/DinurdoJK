@@ -55,6 +55,36 @@ fn native_sky_surface_visible(sky_backend: u8, fast_sky: u8, flat_bsp_world: boo
 }
 
 impl crate::renderer::Renderer {
+    /// Static relighting owns its environment independently of the visible sky
+    /// backend. Quantize the direction to avoid restarting on tiny sun drift;
+    /// cloud motion is frozen in the GI snapshot, not part of its identity.
+    pub(in crate::renderer) fn cached_relight_environment_key(&self) -> Option<u64> {
+        if !self.sun_override || self.relighting_mode != 1 || self.sky_world_lighting_strength <= 0.0 {
+            return None;
+        }
+        let s = self.blue_water_environment.sanitize();
+        let sun = self.active_sun();
+        let q = |v: f32, scale: f32| (v * scale).round() as i32;
+        let mut h = 0x534b595f47495f31u64;
+        let values = [
+            q(sun.direction[0], 200.0), q(sun.direction[1], 200.0), q(sun.direction[2], 200.0),
+            sun.intensity.to_bits() as i32, s.quality as i32,
+            s.rayleigh.to_bits() as i32, s.turbidity.to_bits() as i32,
+            s.mie.to_bits() as i32, s.mie_g.to_bits() as i32, s.multiple.to_bits() as i32,
+            s.moon_phase.to_bits() as i32, s.moon_custom as i32,
+            s.moon_elevation.to_bits() as i32, s.moon_azimuth.to_bits() as i32,
+            s.effective_moon_intensity().to_bits() as i32, s.night_sky.to_bits() as i32,
+            self.clouds_enabled as i32, q(self.cloud_coverage, 100.0),
+            s.cloud_quality as i32, s.genus as i32, s.high_genus as i32,
+            s.altitude.to_bits() as i32, s.thickness.to_bits() as i32,
+            s.horizon.to_bits() as i32, s.ambient.to_bits() as i32, s.base_shadow.to_bits() as i32,
+            s.high_amount.to_bits() as i32, s.high_altitude.to_bits() as i32,
+            s.cloud_altitude_rebase as i32,
+        ];
+        for value in values { h = (h ^ u64::from(value as u32)).wrapping_mul(0x100000001b3); }
+        Some(h)
+    }
+
     pub(in crate::renderer) fn native_sky_surface_visible(&self) -> bool {
         native_sky_surface_visible(
             self.sky_backend,
@@ -71,7 +101,7 @@ impl crate::renderer::Renderer {
         let relighting_environment = self.sun_override && self.sky_world_lighting_strength > 0.0;
         let requested = sky_visible || relighting_environment || self.blue_water_environment.world_lighting > 0.0
             || self.blue_water_environment.weather_backend == 1
-            || (self.cloud_backend == 1 && self.clouds_enabled)
+            || (self.clouds_enabled)
             // Water may still need the environment map when Shitter hides the
             // BSP sky; that is a real consumer, unlike the saved sky preference.
             || (self.sky_backend == 1 && self.ocean_enabled && self.ocean_settings.backend != 0);
@@ -87,7 +117,7 @@ impl crate::renderer::Renderer {
             target: (self.targets.render_size.0, self.targets.render_size.1, self.msaa_samples, self.scene_format()),
             quality: settings.quality,
             cloud_quality: settings.cloud_quality,
-            clouds: self.cloud_backend == 1 && self.clouds_enabled,
+            clouds: self.clouds_enabled,
             weather: settings.weather_backend == 1,
             aerial: sky_visible,
             picmip: self.picmip.min(16),
@@ -144,7 +174,7 @@ impl crate::renderer::Renderer {
                 config.target, &camera, [0.0; 2],
                 0.0, sun.direction.map(|value| -value), sea_plane, config.aerial, config.clouds, coverage,
                 wind, settings, render_scale, sun.intensity, 0.0, false);
-            atmosphere.render_image(&device, &queue, &mut encoder, None, false);
+            atmosphere.render_image(&device, &queue, &mut encoder, None);
             queue.submit([encoder.finish()]);
             // The view may have moved while compilation ran. First use must
             // start fresh temporal histories using the current frame's camera.
@@ -161,6 +191,7 @@ impl crate::renderer::Renderer {
 pub(in crate::renderer) struct AtmosphereRenderer {
     config: AtmosphereConfig,
     pub sky: Sky,
+    pub(in crate::renderer) cached_relight_environment_key: Option<u64>,
     pub clouds: ::blue_water_clouds::CloudLayer,
     weather: ::blue_water_clouds::weather::Weather,
     weather_reactive: Option<::blue_water_clouds::reactive::WeatherReactive>,
@@ -169,12 +200,17 @@ pub(in crate::renderer) struct AtmosphereRenderer {
     scene: super::blue_water_scene::Scene,
     settings: crate::blue_water_environment::Settings,
     last_time: f32,
+    /// Raw host time at the previous frame, and the total time the clouds were paused for (alt-tab, stalls).
+    last_raw_time: f32,
+    time_paused: f32,
     frozen_time: Option<f32>,
     pub aerial: ::blue_water_render::AerialVolume,
     air_composite: super::blue_water_air::AirComposite,
     aerial_pass: ::blue_water_clouds::aerial::AerialPerspective,
     frame_camera: Option<::blue_water_render::CameraUniforms>,
     map_height: f32,
+    /// Renderer-space unit vector toward the sun; w = 1 when valid (opaque air shelter).
+    air_sun: [f32; 4],
     last_view: Option<(math::Vec3, math::Vec3, f32)>,
     last_scene: Option<SkyScene>,
     aerial_reuse: Option<(AerialReuseKey, f32)>,
@@ -182,21 +218,31 @@ pub(in crate::renderer) struct AtmosphereRenderer {
     sea_heights: Option<wgpu::TextureView>,
     preview_strike: Option<math::Vec3>,
     show_atmosphere: bool,
+    /// Authored JKA sky polygons are drawn (r_skyBackend 0, r_fastsky 0, not the
+    /// flat-BSP world). The cached cloud panorama then composites clouds only
+    /// over the authored sky stages instead of replacing the whole sky.
+    vanilla_sky_surfaces: bool,
     clouds_active: bool,
     key: (u32, u32, u32, wgpu::TextureFormat),
-    // Clear-sky display evaluates the original dome fragment on BSP sky
-    // pixels directly. Only native clouds still need the offscreen image.
-    image: Option<wgpu::TextureView>,
-    direct: bool,
-    camera: wgpu::Buffer,
-    portal_camera: wgpu::Buffer,
-    portal_group: wgpu::BindGroup,
-    group: wgpu::BindGroup,
-    pipeline: wgpu::RenderPipeline,
     baked: BakedSkyCube,
+    panorama_cap: u32,
+    panorama_profiler_generation: u64,
+    panorama_environment_tick: Option<std::time::Instant>,
+    /// Last time the sky/sun inputs changed while the cached panorama was active.
+    panorama_scene_changed: Option<std::time::Instant>,
+    /// Cloud-affecting settings the cached capture was frozen with.
+    panorama_cloud_key: Option<(u8, u8, f32, i32, bool)>,
     frame_host_vp: glam::Mat4,
 }
 impl AtmosphereRenderer {
+    pub(in crate::renderer) fn force_relight_environment_update(&mut self) {
+        self.panorama_environment_tick = None;
+    }
+
+    /// Set before `prepare`: whether authored JKA sky polygons are drawn this frame.
+    pub(in crate::renderer) fn set_vanilla_sky_surfaces(&mut self, visible: bool) {
+        self.vanilla_sky_surfaces = visible;
+    }
     pub(in crate::renderer) fn can_display_sky(&self) -> bool {
         self.config.aerial
     }
@@ -329,15 +375,11 @@ impl AtmosphereRenderer {
         let weather_reactive = config.weather.then(||
             ::blue_water_clouds::reactive::WeatherReactive::new(device, weather.draw_layouts()));
         let scene = super::blue_water_scene::Scene::new(device, key, &sky, &clouds);
-        // With native clouds disabled, draw the original Blue Water sky
-        // radiance directly into the JKA scene; no screen-sized intermediate.
-        let direct = !config.clouds && config.aerial;
-        let (image, camera, group, pipeline) = Self::targets(device, key, &sky, direct);
-        let (portal_camera, portal_group) = Self::portal_binding(device, image.as_ref(), &pipeline);
         let baked = BakedSkyCube::new(device, key, registry.render(baked_cube_id).clone(), &sky, baked_skies, config.picmip, baked_format);
         Self {
             config,
             sky,
+            cached_relight_environment_key: None,
             clouds,
             weather,
             weather_reactive,
@@ -346,12 +388,15 @@ impl AtmosphereRenderer {
             scene,
             settings,
             last_time: 0.0,
+            last_raw_time: 0.0,
+            time_paused: 0.0,
             frozen_time: None,
             aerial,
             air_composite,
             aerial_pass,
             frame_camera: None,
             map_height: 0.0,
+            air_sun: [0.0; 4],
             last_view: None,
             last_scene: None,
             aerial_reuse: None,
@@ -359,275 +404,30 @@ impl AtmosphereRenderer {
             sea_heights: None,
             preview_strike: None,
             show_atmosphere: true,
+            vanilla_sky_surfaces: false,
             clouds_active: false,
             key,
-            image,
-            direct,
-            camera,
-            portal_camera,
-            portal_group,
-            group,
-            pipeline,
             baked,
+            panorama_cap: 8192,
+            panorama_profiler_generation: 0,
+            panorama_environment_tick: None,
+            panorama_scene_changed: None,
+            panorama_cloud_key: None,
             frame_host_vp: glam::Mat4::IDENTITY,
         }
     }
-    fn portal_binding(
-        device: &wgpu::Device,
-        image: Option<&wgpu::TextureView>,
-        pipeline: &wgpu::RenderPipeline,
-    ) -> (wgpu::Buffer, wgpu::BindGroup) {
-        let camera = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Blue Water sky portal camera"),
-            size: 64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut entries = vec![wgpu::BindGroupEntry {
-            binding: 0,
-            resource: camera.as_entire_binding(),
-        }];
-        if let Some(image) = image {
-            entries.push(wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(image),
-            });
-        }
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Blue Water sky portal display"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &entries,
-        });
-        (camera, group)
-    }
     pub fn write_portal_camera(&self, queue: &wgpu::Queue, matrix: glam::Mat4) {
-        queue.write_buffer(
-            &self.portal_camera,
-            0,
-            bytemuck::bytes_of(&matrix.to_cols_array_2d()),
-        );
         self.baked.write_portal_camera(queue, matrix, [self.key.0, self.key.1]);
     }
-    pub fn bind_portal<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
-        if self.baked.active {
-            self.baked.bind_portal(pass, &self.sky);
-        } else {
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.portal_group, &[]);
-            if self.direct { pass.set_bind_group(1, self.sky.bind_group(), &[]); }
+    pub fn bind_portal<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) -> bool {
+        if !self.baked.active { return false; }
+        if self.clouds.panorama_enabled() {
+            if let Some((_, group)) = self.clouds.panorama_display() {
+                if self.baked.bind_panorama(pass, group, true) { return true; }
+            }
         }
-    }
-    fn targets(
-        device: &wgpu::Device,
-        key: (u32, u32, u32, wgpu::TextureFormat),
-        sky: &Sky,
-        direct: bool,
-    ) -> (
-        Option<wgpu::TextureView>,
-        wgpu::Buffer,
-        wgpu::BindGroup,
-        wgpu::RenderPipeline,
-    ) {
-        if direct {
-            // Same atmosphere/celestial WGSL library as Sky::draw_dome,
-            // but the host BSP sky mask supplies coverage and reversed depth.
-            let camera = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Blue Water direct BSP sky camera"),
-                size: 64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let module = ::blue_water_sky::shaders::shader_module_with(
-                device,
-                include_str!("blue_water_sky_direct.wgsl"),
-                "jka/blue_water_sky_direct.wgsl",
-                &[],
-                &[("SKY_SDR", ::blue_water_sky::host_shader_defs::sdr_scene(key.3))],
-            );
-            let group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("Blue Water direct sky mask camera"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                }],
-            });
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Blue Water direct sky camera"),
-                layout: &group_layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: camera.as_entire_binding(),
-                }],
-            });
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("Blue Water direct BSP sky"),
-                bind_group_layouts: &[Some(&group_layout), Some(sky.bind_group_layout())],
-                immediate_size: 0,
-            });
-            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("Blue Water direct BSP sky"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("sky_mask"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<GpuVertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &[wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x3,
-                            offset: 0,
-                            shader_location: 0,
-                        }],
-                    })],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("sky_color"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: key.3,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: crate::renderer::depth_format(),
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: wgpu::MultisampleState { count: key.2, ..Default::default() },
-                multiview_mask: None,
-                cache: crate::pipeline_cache::get().as_ref(),
-            });
-            return (None, camera, group, pipeline);
-        }
-        let image = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("Blue Water atmosphere screen"),
-                size: wgpu::Extent3d {
-                    width: key.0.max(1),
-                    height: key.1.max(1),
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba16Float,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
-        let camera = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Blue Water BSP sky camera"),
-            size: 64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Blue Water BSP sky display"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Blue Water BSP sky display"),
-            layout: &layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: camera.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&image),
-                },
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Blue Water BSP sky display"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Blue Water BSP sky display"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("blue_water_sky.wgsl").into()),
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Blue Water BSP sky display"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("sky_mask"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<GpuVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[wgpu::VertexAttribute {
-                        format: wgpu::VertexFormat::Float32x3,
-                        offset: 0,
-                        shader_location: 0,
-                    }],
-                })],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("sky_color"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: key.3,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: crate::renderer::depth_format(),
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: key.2,
-                ..Default::default()
-            },
-            multiview_mask: None,
-            cache: crate::pipeline_cache::get().as_ref(),
-        });
-        (Some(image), camera, group, pipeline)
+        self.baked.bind_portal(pass, &self.sky);
+        true
     }
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
@@ -657,6 +457,10 @@ impl AtmosphereRenderer {
         // half-rebuilt atmosphere must never reach frame recording.
         debug_assert_eq!(self.key, key);
         let sun = math::Vec3::from_array(toward_sun).normalize_or_zero();
+        let sun_length = toward_sun.iter().map(|v| v * v).sum::<f32>().sqrt();
+        self.air_sun = if sun_length > 1e-6 {
+            [toward_sun[0] / sun_length, toward_sun[1] / sun_length, toward_sun[2] / sun_length, 1.0]
+        } else { [0.0; 4] };
         let elevation = f64::from(sun.y.clamp(-1.0, 1.0).asin().to_degrees());
         let azimuth = f64::from(sun.x.atan2(sun.z).to_degrees());
         self.show_atmosphere = show_atmosphere;
@@ -669,10 +473,27 @@ impl AtmosphereRenderer {
             self.frozen_time = None;
             (time, frame_dt)
         };
+        // The cloud drift follows absolute host time, so a long frame gap (alt-tab, a stall) would jump the
+        // clouds ahead. Pause the sky clock across such a gap instead: the clouds resume where they left off.
+        let time = {
+            if self.last_raw_time > 0.0 && time - self.last_raw_time > 0.75 { self.time_paused += time - self.last_raw_time; }
+            self.last_raw_time = time;
+            time - self.time_paused
+        };
         debug_assert_eq!(self.config.quality, settings.quality);
         debug_assert_eq!(self.config.cloud_quality, settings.cloud_quality);
+        // The cache depends on the clouds, not the sky display: the Blue Water sky draws it with the
+        // clear-sky faces, the authored JKA sky gets the clouds only (premultiplied over its stages).
+        let panorama_mode = settings.cloud_impostors && clouds_enabled
+            && (show_atmosphere || self.vanilla_sky_surfaces) && settings.cloud_debug == 0 && settings.cloud_composite;
+        if self.clouds.panorama_enabled() != panorama_mode || self.settings.cloud_panorama_rays != settings.cloud_panorama_rays || self.settings.cloud_panorama_size != settings.cloud_panorama_size {
+            self.panorama_cap = settings.cloud_panorama_rays;
+            self.panorama_environment_tick = None;
+            self.baked.panorama_pipeline = None;
+        }
         self.settings = settings;
         self.clouds.set_render_scale(cloud_render_scale);
+        self.clouds.set_panorama(panorama_mode);
         self.clouds.set_tuning(::blue_water_clouds::layer::CloudTuning {
             debug: settings.cloud_debug,
             shadow_mode: settings.cloud_shadow_mode,
@@ -822,9 +643,63 @@ impl AtmosphereRenderer {
                 &mut ::blue_water_render::UploadSink::Queue(queue), &self.sky, &cloud_view);
         }
         if let Some(profiler) = profiler.as_deref_mut() { profiler.write_encoder_timestamp(encoder, GpuPass::BlueWaterEnvironment, false); }
-        self.sky.update_environment(queue, encoder);
+        if !panorama_mode || self.panorama_environment_tick.is_none_or(|t| t.elapsed().as_millis() >= 16) {
+            self.sky.update_environment(queue, encoder);
+            self.panorama_environment_tick = Some(std::time::Instant::now());
+        }
         if let Some(profiler) = profiler.as_deref_mut() { profiler.write_encoder_timestamp(encoder, GpuPass::BlueWaterEnvironment, true); }
-        if clouds_enabled { self.clouds.encode_shadows(encoder); }
+        if clouds_enabled {
+            if let Some(p) = profiler.as_deref_mut() { p.write_encoder_timestamp(encoder, GpuPass::BlueWaterCloudShadows, false); }
+            self.clouds.encode_shadows(encoder);
+            if let Some(p) = profiler.as_deref_mut() { p.write_encoder_timestamp(encoder, GpuPass::BlueWaterCloudShadows, true); }
+        }
+        if panorama_mode {
+            let size = settings.cloud_panorama_size.min(device.limits().max_texture_dimension_2d);
+            // Keep the full resolution. Use delayed GPU timings to reduce the ray cap (when
+            // perf capture is enabled), never to change texture size. Bound adjustment to avoid oscillation.
+            if let Some(p) = profiler.as_deref() {
+                let generation = p.latest_generation();
+                if settings.cloud_panorama_rays != 0 && p.enabled() && generation != self.panorama_profiler_generation {
+                    self.panorama_profiler_generation = generation;
+                    if let Some(ms) = p.latest_timing().and_then(|t| t.milliseconds[GpuPass::BlueWaterCloudCapture.index()]).filter(|ms| *ms > 0.02) {
+                        let ratio = (0.15 / ms).clamp(0.5, 1.15);
+                        self.panorama_cap = ((self.panorama_cap as f64 * ratio) as u32 / 64 * 64).clamp(64, settings.cloud_panorama_rays);
+                    }
+                }
+                if !p.enabled() { self.panorama_cap = settings.cloud_panorama_rays; }
+            }
+            let tune = ::blue_water_clouds::layer::PanoramaTune { wind_scale: settings.cloud_panorama_wind, height: settings.cloud_panorama_height };
+            // A changed sun/sky invalidates both the clear-sky faces and the frozen capture inputs.
+            // Rebake the clear sky at once (live slider), drop the stale capture, and restart the
+            // clouds once the inputs have been stable for a moment.
+            let sky_key = BakedSkyCube::bake_key(self.last_scene, settings);
+            if sky_key.is_some() && self.baked.last_key.is_some() && sky_key != self.baked.last_key {
+                self.clouds.panorama_cancel();
+                self.baked.update(queue, encoder, self.last_scene, settings);
+                self.panorama_scene_changed = Some(std::time::Instant::now());
+            }
+            // Cloud settings outside the sky scene (quality, step scale, sun steps) also change the capture.
+            let cloud_key = Some((settings.quality, settings.cloud_quality, settings.cloud_far_step_scale, settings.cloud_sun_steps, settings.cloud_altitude_rebase));
+            if self.panorama_cloud_key.is_some() && self.panorama_cloud_key != cloud_key {
+                self.clouds.panorama_cancel();
+                self.panorama_scene_changed = Some(std::time::Instant::now());
+            }
+            self.panorama_cloud_key = cloud_key;
+            let settling = self.panorama_scene_changed.is_some_and(|t| t.elapsed().as_millis() < 60);
+            let start = !settling && self.clouds.panorama_needs_start(size, settings.cloud_panorama_rays, tune);
+            // The existing dedicated clear-sky face instances also supply frozen atmosphere
+            // tables/uniforms to the cloud marcher. Do not mutate them during a capture.
+            if start { self.baked.update(queue, encoder, self.last_scene, settings); }
+            if self.baked.last_key.is_some() {
+                if let Some(p) = profiler.as_deref_mut() { p.write_encoder_timestamp(encoder, GpuPass::BlueWaterCloudCapture, false); }
+                self.clouds.encode_panorama(device, queue, encoder, &self.baked.bake_skies[2], size,
+                    self.panorama_cap.min(settings.cloud_panorama_rays), key.3 != wgpu::TextureFormat::Rgba16Float, start, tune);
+                if let Some(p) = profiler.as_deref_mut() { p.write_encoder_timestamp(encoder, GpuPass::BlueWaterCloudCapture, true); }
+                if let Some((layout, _)) = self.clouds.panorama_display() {
+                    self.baked.ensure_panorama_pipeline(device, key, layout, !show_atmosphere);
+                }
+            }
+        }
         let vp = sky_view.projection * cloud_view.view;
         let camera_uniforms = ::blue_water_render::CameraUniforms {
             view: cloud_view.view.to_cols_array(),
@@ -852,7 +727,7 @@ impl AtmosphereRenderer {
         };
         // Do not retain a hidden-room/old-weather volume for the next outdoor
         // camera. Cloud march and native lightning remain fully per-frame.
-        let can_cache_aerial = show_atmosphere && !diagnostic_skip_aerial && !clouds_enabled
+        let can_cache_aerial = show_atmosphere && !diagnostic_skip_aerial && (!clouds_enabled || self.clouds.panorama_serving())
             && settings.weather_backend != 1;
         let aerial_key = AerialReuseKey {
             scene,
@@ -892,15 +767,7 @@ impl AtmosphereRenderer {
         self.aerial_reuse = can_cache_aerial.then_some((aerial_key, time));
         self.frame_camera = Some(camera_uniforms);
         self.frame_host_vp = camera.view_projection_jittered(key.0, key.1, jitter);
-        queue.write_buffer(
-            &self.camera,
-            0,
-            bytemuck::bytes_of(
-                &camera
-                    .view_projection_jittered(key.0, key.1, jitter)
-                    .to_cols_array_2d(),
-            ),
-        );
+
     }
     /// The probe is encoded after the ocean's current camera/boundary writes and before this march.
     pub fn render_image(
@@ -909,40 +776,25 @@ impl AtmosphereRenderer {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         probe: Option<&wgpu::TextureView>,
-        baked_requested: bool,
     ) {
-        if baked_requested && self.show_atmosphere && !self.clouds_active
-            && self.settings.weather_backend != 1
-            && self.baked.update(queue, encoder, self.last_scene, self.settings)
-        {
-            self.baked.write_camera(queue, self.frame_host_vp, [self.key.0, self.key.1]);
-            return;
-        }
-        self.baked.active = false;
         let next_probe = probe.cloned();
         if self.probe != next_probe {
             self.clouds.set_underwater_probe(next_probe.clone());
             self.probe = next_probe;
         }
-        // Direct BSP sky rendering uses no intermediate and submits no dome pass.
-        let Some(image) = self.image.as_ref() else { return; };
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("Blue Water original atmosphere dome"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: image,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-        crate::renderer::tile_probe_scissor_surface(&mut pass);
-        if self.show_atmosphere {
-            self.sky.draw_dome(&mut pass);
+        if self.clouds.panorama_enabled() && self.baked.panorama_pipeline.is_some()
+            && self.baked.panorama_clouds_only == !self.show_atmosphere && self.clouds.panorama_display().is_some() {
+            self.baked.active = true;
+            self.baked.write_camera(queue, self.frame_host_vp, [self.key.0, self.key.1]);
+            return;
         }
+        if self.show_atmosphere && self.baked.update(queue, encoder, self.last_scene, self.settings)
+        {
+            self.baked.write_camera(queue, self.frame_host_vp, [self.key.0, self.key.1]);
+            return;
+        }
+        self.baked.active = false;
+
     }
     pub fn apply_scene(
         &mut self,
@@ -965,6 +817,7 @@ impl AtmosphereRenderer {
         model_sky: Option<(&wgpu::Buffer, u64, f32, bool)>,
         // r_skyWorldGainMode calibration shared by the fullscreen pass and models.
         gain: [f32; 4],
+        _profiler: Option<&mut GpuProfiler>,
     ) -> bool {
         let flash = if self.settings.weather_backend == 1 {
             self.weather.light().flash
@@ -976,13 +829,14 @@ impl AtmosphereRenderer {
             self.scene.model_sky_light(queue, encoder, &self.sky, strength, isolation, moon_light, (buffer, offset), gain);
             true
         } else { false };
+        let native_clouds = self.clouds_active && !self.clouds.panorama_serving();
         let scene_lighting = self.frame_camera.is_some()
             && (world_strength > 0.0 || (self.clouds_active && shadows) || flash > 0.0);
         // Baked and Off retain the existing cloud/lightning-only copy policy.
         // Realtime additionally evaluates the original fullscreen sky pass.
         if scene_lighting {
             self.scene.copy.capture(device, encoder, color, depth);
-        } else if self.clouds_active {
+        } else if native_clouds {
             // Pure cloud marching needs only the reversed-Z depth copy. Do
             // not read/copy scene color, which may be a non-sampleable swapchain
             // in maximum-FPS direct presentation mode.
@@ -1011,7 +865,7 @@ impl AtmosphereRenderer {
                 );
             }
         }
-        if self.clouds_active {
+        if native_clouds {
             if let (Some(camera), Some((portal_depth, inverse_scale))) = (&self.frame_camera, portal) {
                 self.scene
                     .merge_portal_depth(device, queue, encoder, camera, portal_depth, inverse_scale);
@@ -1165,18 +1019,19 @@ impl AtmosphereRenderer {
         if self.show_atmosphere {
             if let Some(camera) = &self.frame_camera {
                 self.air_composite
-                    .draw(device, queue, encoder, camera, color, resolve, depth, &self.aerial, roof, self.map_height);
+                    .draw(device, queue, encoder, camera, color, resolve, depth, &self.aerial, roof, self.map_height, self.air_sun);
             }
         }
     }
-    pub fn bind<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
-        if self.baked.active {
-            self.baked.bind(pass, &self.sky);
-        } else {
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.group, &[]);
-            if self.direct { pass.set_bind_group(1, self.sky.bind_group(), &[]); }
+    pub fn bind<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) -> bool {
+        if !self.baked.active { return false; }
+        if self.clouds.panorama_enabled() {
+            if let Some((_, group)) = self.clouds.panorama_display() {
+                if self.baked.bind_panorama(pass, group, false) { return true; }
+            }
         }
+        self.baked.bind(pass, &self.sky);
+        true
     }
 }
 
@@ -1245,6 +1100,10 @@ struct BakedSkyCube {
     picmip: u32,
     bake_pipeline: wgpu::RenderPipeline,
     display_pipeline: wgpu::RenderPipeline,
+    display_layout: wgpu::BindGroupLayout,
+    panorama_pipeline: Option<wgpu::RenderPipeline>,
+    /// `panorama_pipeline` draws clouds only (authored JKA sky) rather than the cached sky + clouds.
+    panorama_clouds_only: bool,
     screen_camera: wgpu::Buffer,
     portal_camera: wgpu::Buffer,
     screen_group: wgpu::BindGroup,
@@ -1405,9 +1264,62 @@ impl BakedSkyCube {
         Self {
             _texture: texture, faces, _down_texture: down_texture, down_face, face_array,
             face_size, picmip,
-            bake_pipeline, display_pipeline, screen_camera, portal_camera,
+            bake_pipeline, display_pipeline, display_layout: layout, panorama_pipeline: None, panorama_clouds_only: false, screen_camera, portal_camera,
             screen_group, portal_group, last_key: None, active: false, bake_skies,
         }
+    }
+    fn ensure_panorama_pipeline(&mut self, device: &wgpu::Device, key: (u32,u32,u32,wgpu::TextureFormat), clouds: &wgpu::BindGroupLayout, clouds_only: bool) {
+        if self.panorama_pipeline.is_some() && self.panorama_clouds_only == clouds_only { return; }
+        self.panorama_clouds_only = clouds_only;
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Blue Water panorama BSP layout"), bind_group_layouts: &[Some(&self.display_layout), Some(clouds)], immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("Blue Water panorama fallback"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("blue_water_sky_panorama.wgsl").into()) });
+        let pipeline_cache = crate::pipeline_cache::get();
+        let desc = wgpu::RenderPipelineDescriptor {
+            label: Some("Blue Water panorama BSP sky"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader, entry_point: Some("sky_mask"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<GpuVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x3,
+                        offset: 0, shader_location: 0,
+                    }],
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader, entry_point: Some(if clouds_only { "sky_clouds" } else { "sky_color" }),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: key.3,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: crate::renderer::depth_format(), depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: Default::default(), bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: key.2, ..Default::default() },
+            multiview_mask: None, cache: pipeline_cache.as_ref(),
+        };
+        let slang = include_str!("../../shader_modules/slang/sky_weather/blue_water_sky_panorama.slang");
+        self.panorama_pipeline = Some(crate::renderer::models::native::render(device,
+            crate::renderer::models::native::Recipe { vertex: slang, fragment: slang, groups: &[&[0,1,2,3], &[0,1,2,3]] }, &desc));
+    }
+    fn bind_panorama<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, group: &'a wgpu::BindGroup, portal: bool) -> bool {
+        let Some(pipeline) = &self.panorama_pipeline else { return false; };
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, if portal { &self.portal_group } else { &self.screen_group }, &[]);
+        pass.set_bind_group(1, group, &[]);
+        true
     }
     fn write_camera_buffer(queue: &wgpu::Queue, buffer: &wgpu::Buffer,
                            vp: glam::Mat4, size: [u32; 2]) {
@@ -1424,21 +1336,24 @@ impl BakedSkyCube {
     fn write_portal_camera(&self, queue: &wgpu::Queue, vp: glam::Mat4, size: [u32; 2]) {
         Self::write_camera_buffer(queue, &self.portal_camera, vp, size);
     }
-    fn update(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder,
-              scene: Option<SkyScene>, settings: crate::blue_water_environment::Settings) -> bool {
-        let Some(scene) = scene else { self.active = false; return false; };
-        // Only the sky configuration participates in cache invalidation.
-        // Camera position, orientation, FOV and player movement must never
-        // regenerate the six world-space sky faces.
-        let key = SkyBakeKey {
-            scene,
+    /// Only the sky configuration participates in cache invalidation.
+    /// Camera position, orientation, FOV and player movement must never
+    /// regenerate the six world-space sky faces.
+    fn bake_key(scene: Option<SkyScene>, settings: crate::blue_water_environment::Settings) -> Option<SkyBakeKey> {
+        Some(SkyBakeKey {
+            scene: scene?,
             visibility: settings.visibility,
             night_sky: settings.night_sky,
             sun_size: settings.sun_size,
             moon_size: settings.moon_size,
             moon_intensity: settings.effective_moon_intensity(),
             moon_intensity_custom: settings.moon_intensity_custom,
-        };
+        })
+    }
+    fn update(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder,
+              scene: Option<SkyScene>, settings: crate::blue_water_environment::Settings) -> bool {
+        let Some(scene) = scene else { self.active = false; return false; };
+        let Some(key) = Self::bake_key(Some(scene), settings) else { return false; };
         // Active selects this frame's draw path, not texture validity. Indoor
         // sky suppression and live-mode comparisons must retain the capture.
         // Only the first use or changed sky inputs require another bake.
@@ -1547,25 +1462,6 @@ mod native_tests {
         }
     }
 
-    #[test]
-    fn direct_sky_shader_composes_for_sdr_and_fp16() {
-        // Shader correctness can be checked without creating a GPU device.
-        // In particular, group 0 is JKA's BSP camera, and group 1 is the
-        // original Blue Water atmosphere/table/celestial bind group.
-        for format in [wgpu::TextureFormat::Bgra8UnormSrgb, wgpu::TextureFormat::Rgba16Float] {
-            let definition = ::blue_water_sky::host_shader_defs::sdr_scene(format);
-            let shader = ::blue_water_sky::shaders::compose_with(
-                include_str!("blue_water_sky_direct.wgsl"),
-                "jka/blue_water_sky_direct.wgsl",
-                &[],
-                &[("SKY_SDR", definition)],
-            ).expect("direct sky shader must compose over upstream atmosphere modules");
-            wgpu::naga::valid::Validator::new(
-                wgpu::naga::valid::ValidationFlags::all(),
-                wgpu::naga::valid::Capabilities::default(),
-            ).validate(&shader).expect("direct sky shader must validate");
-        }
-    }
     #[test]
     fn aerial_reuse_window_expires_and_rejects_rewinds() {
         assert!(aerial_reuse_time_valid(5.0, 5.0));
@@ -1727,7 +1623,7 @@ mod native_tests {
                             "live frames use the quarter-resolution reconstruction"
                         );
                     }
-                    atmosphere.render_image(&device, &queue, &mut encoder, None, false);
+                    atmosphere.render_image(&device, &queue, &mut encoder, None);
                     {
                         let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1771,6 +1667,7 @@ mod native_tests {
                         (&roof.0, &motion, false, None),
                         None,
                         [0.0; 4],
+                        None,
                     );
                     atmosphere.apply_opaque_air(
                         &device,
@@ -1810,8 +1707,8 @@ mod native_tests {
                         assert_eq!(uniforms.frame[3], 0.0, "each new diagnostic drops its history");
                         assert_eq!(atmosphere.clouds.layers().0[0].altitude, 0.0);
                         assert_eq!(Some(atmosphere.last_time), atmosphere.frozen_time);
-                        atmosphere.render_image(&device, &queue, &mut encoder, None, false);
-                        atmosphere.apply_scene(&device, &queue, &mut encoder, &color, resolve, &depth, true, None, None, None, (&roof.0, &motion, false, None), None, [0.0; 4]);
+                        atmosphere.render_image(&device, &queue, &mut encoder, None);
+                        atmosphere.apply_scene(&device, &queue, &mut encoder, &color, resolve, &depth, true, None, None, None, (&roof.0, &motion, false, None), None, [0.0; 4], None);
                         queue.submit(Some(encoder.finish()));
                         device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
                     }

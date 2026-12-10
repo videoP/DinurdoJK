@@ -20,7 +20,7 @@ float3 runtime_dynamic_light_debug(VertexOut input) {
     let normal = normalize(input.world_normal);
     RtRisReservoir rt_reservoir = (RtRisReservoir)0;
     var rt_rng = rt_emitter_seed(input) ^ 0x6A09E667u;
-    for (uint i = 0u; i < min(cluster.count, 32u); i += 1u) {
+    for (uint i = 0u; i < min(cluster.count, 64u); i += 1u) {
         let rt_source = dynamic_lights[cluster.indices[i]];
         let rt_count = rt_local_sample_count(rt_source);
         let rt_seed = rt_emitter_seed(input);
@@ -62,7 +62,7 @@ float3 runtime_dynamic_light_debug(VertexOut input) {
             * local_light_surface_scale(light);
      break; }
             if (!ENABLE_RAY_TRACED_SHADOWS || rt_source.shadow.w < 0.5) { result += rt_candidate_0; } else { rt_ris_update(rt_reservoir, rt_light, rt_candidate_0, float3(0.0), rt_rng); }
-            let rt_last = i + 1u == min(cluster.count, 32u) && rt_sample_index + 1u == rt_count;
+            let rt_last = i + 1u == min(cluster.count, 64u) && rt_sample_index + 1u == rt_count;
             if (rt_reservoir.count >= rt_ray_rate() || rt_last) {
                 if (rt_reservoir.selected_target_function > 0.0) {
                     let rt_visibility = rt_local_shadow_rgb(rt_reservoir.light, input.world_position, normal) * rt_ris_unbiased_weight(rt_reservoir);
@@ -90,7 +90,7 @@ LegacyDynamicLighting clustered_dynamic_light_legacy(VertexOut input, WeatherSur
     let view_direction = normalize(camera.camera_pos_time.xyz - input.world_position);
     RtRisReservoir rt_reservoir = (RtRisReservoir)0;
     var rt_rng = rt_emitter_seed(input) ^ 0x6A09E667u;
-    for (uint i = 0u; i < min(cluster.count, 32u); i += 1u) {
+    for (uint i = 0u; i < min(cluster.count, 64u); i += 1u) {
         let rt_source = dynamic_lights[cluster.indices[i]];
         let rt_count = rt_local_sample_count(rt_source);
         let rt_seed = rt_emitter_seed(input);
@@ -143,7 +143,7 @@ LegacyDynamicLighting clustered_dynamic_light_legacy(VertexOut input, WeatherSur
      break; }
             if (!ENABLE_RAY_TRACED_SHADOWS || rt_source.shadow.w < 0.5) { result.diffuse_factor += rt_candidate_0;
 result.wet_specular += rt_candidate_1; } else { rt_ris_update(rt_reservoir, rt_light, rt_candidate_0, rt_candidate_1, rt_rng); }
-            let rt_last = i + 1u == min(cluster.count, 32u) && rt_sample_index + 1u == rt_count;
+            let rt_last = i + 1u == min(cluster.count, 64u) && rt_sample_index + 1u == rt_count;
             if (rt_reservoir.count >= rt_ray_rate() || rt_last) {
                 if (rt_reservoir.selected_target_function > 0.0) {
                     let rt_visibility = rt_local_shadow_rgb(rt_reservoir.light, input.world_position, normal) * rt_ris_unbiased_weight(rt_reservoir);
@@ -172,7 +172,7 @@ float3 clustered_dynamic_light_pbr(VertexOut input, float3 albedo, float2 uv, We
     var illumination = float3(0.0);
     RtRisReservoir rt_reservoir = (RtRisReservoir)0;
     var rt_rng = rt_emitter_seed(input) ^ 0x6A09E667u;
-    for (uint i = 0u; i < min(cluster.count, 32u); i += 1u) {
+    for (uint i = 0u; i < min(cluster.count, 64u); i += 1u) {
         let rt_source = dynamic_lights[cluster.indices[i]];
         let rt_count = rt_local_sample_count(rt_source);
         let rt_seed = rt_emitter_seed(input);
@@ -225,7 +225,7 @@ float3 clustered_dynamic_light_pbr(VertexOut input, float3 albedo, float2 uv, We
             radiance, ndotl, local_light_already_baked(light,input));
      break; }
             if (!ENABLE_RAY_TRACED_SHADOWS || rt_source.shadow.w < 0.5) { illumination += rt_candidate_0; } else { rt_ris_update(rt_reservoir, rt_light, rt_candidate_0, float3(0.0), rt_rng); }
-            let rt_last = i + 1u == min(cluster.count, 32u) && rt_sample_index + 1u == rt_count;
+            let rt_last = i + 1u == min(cluster.count, 64u) && rt_sample_index + 1u == rt_count;
             if (rt_reservoir.count >= rt_ray_rate() || rt_last) {
                 if (rt_reservoir.selected_target_function > 0.0) {
                     let rt_visibility = rt_local_shadow_rgb(rt_reservoir.light, input.world_position, n) * rt_ris_unbiased_weight(rt_reservoir);

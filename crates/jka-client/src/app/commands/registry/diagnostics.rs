@@ -3,6 +3,14 @@ use crate::app::{demo_recording_timestamp, App, GameSession, RenderCommand, Sess
 
 use super::{CommandDef, CommandResult, CommandScope};
 commands! {
+    cmd_shadercache_build ["shadercache_build"] ("shadercache_build [cancel]", "Start (or cancel) Setup > Debug & tools > Build shader cache from the main menu.", CommandScope::Always) |self, command| {
+        if command.split_whitespace().nth(1).is_some_and(|word| word.eq_ignore_ascii_case("cancel")) {
+            self.cancel_shader_cache_build();
+        } else {
+            self.start_shader_cache_build();
+        }
+        CommandResult::Handled
+    }
     cmd_jk2_demo_info ["jk2_demoInfo"] ("jk2_demoInfo <demoname or absolute path>", "Decode an entire JK2 demo and report its version, map, duration, and snapshot integrity. Names resolve under fs_jk2basepath/base/demos, then fs_jk2cdpath/base/demos.", CommandScope::Always) |self, command| {
         let args = jka_protocol::commands::tokenize(command.as_bytes());
         let result = (|| {
@@ -367,6 +375,18 @@ commands! {
                 "^2IGPU AUDIT ARMED^7 Keep camera still; run will automatically finish and restore settings. Output: {}.csv/.json",
                 stem.display())),
             Err(error) => self.push_console_line(format!("^1igpu_audit:^7 {error}")),
+        }
+        CommandResult::Handled
+    }
+
+    cmd_surfel_stats ["surfel_stats", ] ("surfel_stats", "Measure eight frames of Wicked surfel gathers, temporal blending, history-only reuse and candidate contribution. Results appear in latest.log.", CommandScope::Always) |self, _command| {
+        if crate::renderer::rc_method() != 3
+            || (crate::renderer::rc_debug_mode() == 0 && crate::renderer::rc_world_bounce_mode() == 0)
+        {
+            self.push_console_line("surfel_stats requires active Wicked surfel GI (r_rcMethod 3).".to_owned());
+        } else {
+            crate::renderer::request_surfel_stats();
+            self.push_console_line("[SurfelStats] Armed for eight surfel frames.".to_owned());
         }
         CommandResult::Handled
     }

@@ -1,5 +1,6 @@
+// Live on Vulkan (renderer/ui_slang.rs). Keep in step with renderer/ui_gamma_composite.wgsl, the other-backend path.
 #include "fullscreen.slang"
-[shader("vertex")] FullscreenOut vs_main(uint index : SV_VertexID) {return fullscreenAlternate(index);}
+[shader("vertex")] FullscreenOut vs_main(uint index : SV_VulkanVertexID) {return fullscreenAlternate(index);}
 #include "color.slang"
 struct UiGamma {float gamma; float srgb; float unused1; float unused2;};
 [[vk::binding(0, 0)]] Texture2D<float4> src : register(t0, space0);

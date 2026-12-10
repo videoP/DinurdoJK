@@ -49,7 +49,7 @@ impl Renderer {
         // attachment into FP16. Native volumetric clouds and weather still
         // need the float scene for their HDR scene/flash composites.
         if self.hdr_enabled
-            || (self.cloud_backend == 1 && self.clouds_enabled)
+            || (self.clouds_enabled)
             || self.blue_water_environment.weather_backend == 1
             || self.glow_mode.enabled()
             || self.halation_enabled
@@ -274,11 +274,10 @@ impl Renderer {
             self.glow_mode.authored(),
             self.depth_of_field_strength > 0.001,
             self.ssao_enabled,
-            self.ssao_resolution,
             self.ssr_enabled,
             self.needs_resolved_depth_target(),
             self.taa_enabled || self.rt_taa_mode > 0,
-            self.clouds_enabled && self.cloud_backend == 0,
+            false,
             self.cloud_render_resolution,
             (self.config.width, self.config.height),
         );
@@ -346,7 +345,6 @@ impl Renderer {
             // relatively rare; a transactional async format switch is separate
             // work because old targets must remain valid until all PSOs are ready.
             self.rebuild_world_pipelines();
-            self.cloud_shadow_opaque_pipeline = None;
             self.cull_debug_pipeline = None;
             self.wireframe_pipeline = Default::default();
             self.world_wireframe_pipelines.clear();
@@ -470,6 +468,10 @@ pub(in crate::renderer) fn material_uniform(
     detail_texture_eligible: bool,
 ) -> MaterialUniform {
     let mut out = MaterialUniform::default();
+    // Reserved wave_funcs.w is a stable authored lightmap page ID + 1.
+    // No new uniform bytes or shader specialization key; zero = no chart.
+    out.wave_funcs[3] = source.lightmap.and_then(|i| u32::try_from(i).ok())
+        .and_then(|i| i.checked_add(1)).unwrap_or(0);
     match source.tc_gen {
         TcGen::Base => out.header[0] = 0,
         TcGen::Lightmap => out.header[0] = 1,
@@ -1002,7 +1004,7 @@ impl Renderer {
 /// Submerged Hybrid: Blue Water's own clipmap vertices (`OceanVertex`) through
 /// the Godot ocean material, `vs_ocean_native` with the ocean key's `fs_main`
 /// state, so only the mesh differs from the Godot water drawn above. With
-/// `wireframe`, its r_showtris overlay (`fs_wireframe`, lines, no depth test).
+/// `wireframe`, its r_showtris overlay (`fs_wireframe`, lines, depth tested).
 pub(in crate::renderer) fn create_ocean_native_mesh_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
@@ -1039,7 +1041,7 @@ pub(in crate::renderer) fn create_ocean_native_mesh_pipeline(
         depth_stencil: Some(wgpu::DepthStencilState {
             format: depth_format(),
             depth_write_enabled: Some(!wireframe),
-            depth_compare: Some(if wireframe { wgpu::CompareFunction::Always } else { camera_depth_compare() }),
+            depth_compare: Some(camera_depth_compare()),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
@@ -1114,6 +1116,7 @@ pub(in crate::renderer) fn create_sky_box_pipelines(
     shader: &wgpu::ShaderModule,
     format: wgpu::TextureFormat,
     samples: u32,
+    enhanced: bool,
 ) -> [wgpu::RenderPipeline; 6] {
     // Built on the render thread before the first world frame. Each face
     // re-specializes the whole BSP WGSL module, so compile the six concurrently.
@@ -1121,7 +1124,7 @@ pub(in crate::renderer) fn create_sky_box_pipelines(
     let pipelines = compile_pipeline_jobs("sky-box-faces", faces, |face| {
         let vertex = format!("vs_sky_box_{face}");
         let fragment = format!("fs_sky_box_{face}");
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        crate::renderer::world::shader_input::create_sky_pipeline(device, enhanced, &wgpu::RenderPipelineDescriptor {
             label: Some("JKA sky box face pipeline"),
             layout: Some(layout),
             vertex: wgpu::VertexState {
@@ -1171,6 +1174,7 @@ pub(in crate::renderer) fn create_sky_cloud_pipeline(
     format: wgpu::TextureFormat,
     samples: u32,
     blend: BlendMode,
+    enhanced: bool,
 ) -> wgpu::RenderPipeline {
     let blend = match blend {
         BlendMode::Opaque => None,
@@ -1184,7 +1188,7 @@ pub(in crate::renderer) fn create_sky_cloud_pipeline(
             Some(wgpu::BlendState { color: component, alpha: component })
         }
     };
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    crate::renderer::world::shader_input::create_sky_pipeline(device, enhanced, &wgpu::RenderPipelineDescriptor {
         label: Some("JKA sky cloud layer pipeline"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -1247,7 +1251,7 @@ impl Renderer {
                 .filter(|(pending, _)| *pending == key)
                 .and_then(|(_, handle)| handle.join().ok());
             let pipelines = prewarmed.unwrap_or_else(||
-                create_sky_box_pipelines(&self.device, layout, shader, key.0, key.1));
+                create_sky_box_pipelines(&self.device, layout, shader, key.0, key.1, enhanced));
             self.sky_box_pipelines = Some((key, pipelines));
             self.sky_cloud_pipelines.clear();
             self.sky_cloud_world = None;
@@ -1259,7 +1263,7 @@ impl Renderer {
         for batch in world.coarse_batches.iter().filter(|batch| is_sky_cloud_stage(&batch.source)) {
             let blend = batch.source.pipeline.blend;
             self.sky_cloud_pipelines.entry(blend).or_insert_with(|| {
-                create_sky_cloud_pipeline(&self.device, layout, shader, key.0, key.1, blend)
+                create_sky_cloud_pipeline(&self.device, layout, shader, key.0, key.1, blend, enhanced)
             });
         }
         self.sky_cloud_world = Some(world.index_buffer.clone());
@@ -1282,7 +1286,7 @@ impl Renderer {
         let device = self.device.clone();
         self.sky_box_prewarm = std::thread::Builder::new()
             .name("sky-box-prewarm".into())
-            .spawn(move || create_sky_box_pipelines(&device, &layout, &shader, key.0, key.1))
+            .spawn(move || create_sky_box_pipelines(&device, &layout, &shader, key.0, key.1, enhanced))
             .ok()
             .map(|handle| (key, handle));
     }
@@ -1299,7 +1303,7 @@ impl Renderer {
             (&self.world_pipeline_layout_lean, &self.world_shader_lean)
         };
         let pipelines = create_sky_box_pipelines(&self.device, layout, shader,
-            crate::renderer::reflections::planar::PLANAR_COLOR_FORMAT, 1);
+            crate::renderer::reflections::planar::PLANAR_COLOR_FORMAT, 1, enhanced);
         self.planar_sky_box_pipelines = Some((enhanced, pipelines));
     }
 }
@@ -2499,7 +2503,7 @@ fn create_world_mrt_prepass_pipeline(
     if sky { targets.push(Some(wgpu::ColorTargetState {
         format: wgpu::TextureFormat::Rg16Float, blend: None, write_mask: wgpu::ColorWrites::ALL,
     })); }
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    crate::renderer::screen_slang::render(device, crate::renderer::screen_slang::ScreenShader::DepthPrepass, &wgpu::RenderPipelineDescriptor {
         label: Some(if alpha_test { "JKA alpha-tested depth prepass pipeline" } else { "JKA AO depth prepass pipeline" }),
         layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -2540,7 +2544,7 @@ pub(in crate::renderer) fn create_rain_depth_prepass_pipeline(
     shader: &wgpu::ShaderModule,
     alpha_test: bool,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    crate::renderer::screen_slang::render(device, crate::renderer::screen_slang::ScreenShader::DepthPrepass, &wgpu::RenderPipelineDescriptor {
         label: Some(if alpha_test {
             "JKA rain lean alpha-tested depth prepass pipeline"
         } else {
@@ -2587,7 +2591,7 @@ pub(in crate::renderer) fn create_hiz_prepass_pipeline(
     shader: &wgpu::ShaderModule,
     alpha_test: bool,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    crate::renderer::screen_slang::render(device, crate::renderer::screen_slang::ScreenShader::DepthPrepass, &wgpu::RenderPipelineDescriptor {
         label: Some(if alpha_test {
             "JKA Hi-Z early alpha-tested depth pipeline"
         } else {
@@ -2651,7 +2655,9 @@ pub(in crate::renderer) fn create_entity_prepass_pipeline(
     motion: Option<&'static str>,
     label: &'static str,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let skin = vertex_layout.array_stride == std::mem::size_of::<crate::renderer::Ghoul2GpuVertex>() as u64;
+    let pipeline_cache = crate::pipeline_cache::get();
+    let desc = wgpu::RenderPipelineDescriptor {
         label: Some(label),
         layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -2704,8 +2710,10 @@ pub(in crate::renderer) fn create_entity_prepass_pipeline(
             ],
         }),
         multiview_mask: None,
-        cache: crate::pipeline_cache::get().as_ref(),
-    })
+        cache: pipeline_cache.as_ref(),
+    };
+    use crate::renderer::models::native::{self, Variant};
+    native::render(device,native::model(skin,if motion.is_some() { Variant::Motion } else { Variant::Ordinary }),&desc)
 }
 
 pub(in crate::renderer) fn create_entity_rain_prepass_pipeline(
@@ -2716,7 +2724,9 @@ pub(in crate::renderer) fn create_entity_rain_prepass_pipeline(
     alpha_test: bool,
     label: &'static str,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let skin = vertex_layout.array_stride == std::mem::size_of::<crate::renderer::Ghoul2GpuVertex>() as u64;
+    let pipeline_cache = crate::pipeline_cache::get();
+    let desc = wgpu::RenderPipelineDescriptor {
         label: Some(label),
         layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -2748,8 +2758,10 @@ pub(in crate::renderer) fn create_entity_rain_prepass_pipeline(
             })],
         }),
         multiview_mask: None,
-        cache: crate::pipeline_cache::get().as_ref(),
-    })
+        cache: pipeline_cache.as_ref(),
+    };
+    use crate::renderer::models::native::{self, Variant};
+    native::render(device,native::model(skin,Variant::Ordinary),&desc)
 }
 
 /// Depth-only entity pipeline for the Entity map shadow pass. Reuses each entity
@@ -2768,7 +2780,9 @@ pub(in crate::renderer) fn create_entity_shadow_pipeline(
     unclipped_depth: bool,
     label: &'static str,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let skin = vertex_layout.array_stride == std::mem::size_of::<crate::renderer::Ghoul2GpuVertex>() as u64;
+    let pipeline_cache = crate::pipeline_cache::get();
+    let desc = wgpu::RenderPipelineDescriptor {
         label: Some(label),
         layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -2813,8 +2827,10 @@ pub(in crate::renderer) fn create_entity_shadow_pipeline(
             targets: &[],
         }),
         multiview_mask: None,
-        cache: crate::pipeline_cache::get().as_ref(),
-    })
+        cache: pipeline_cache.as_ref(),
+    };
+    use crate::renderer::models::native::{self, Variant};
+    native::render(device,native::model(skin,Variant::Ordinary),&desc)
 }
 
 #[cfg(test)]

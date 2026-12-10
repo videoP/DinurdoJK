@@ -69,7 +69,10 @@ pub enum SessionEvent {
     Snapshot(Snapshot),
     /// Decoded server-message bytes suitable for CL_WriteDemoMessage framing.
     /// `full_snapshot` is true when this same message established a non-delta snapshot.
-    DemoMessage { sequence: i32, payload: Vec<u8>, full_snapshot: bool },
+    DemoMessage { sequence: i32, payload: Vec<u8>, full_snapshot: bool,
+        /// Receive-time gamestate immediately BEFORE the first full packet.
+        /// None for JK2 and ordinary packets.
+        prelude: Option<Result<Vec<u8>, String>> },
     MapChange,
     Download(DownloadBlock),
     Disconnected(String),
@@ -179,6 +182,8 @@ pub struct ClientSession {
     pending_snapshot: bool,
     /// Avoid carrying decoded packet payloads through SessionEvent unless recording.
     demo_capture: bool,
+    received_configstrings: std::collections::BTreeMap<u16, Vec<u8>>,
+    gamestate_command_sequence: i32,
     /// OpenJK `demowaiting`: force clc_moveNoDelta until the recording gets a full snapshot.
     demo_waiting_for_full_snapshot: bool,
 }
@@ -257,6 +262,8 @@ impl ClientSession {
             events: VecDeque::new(),
             pending_snapshot: false,
             demo_capture: false,
+            received_configstrings: Default::default(),
+            gamestate_command_sequence: 0,
             demo_waiting_for_full_snapshot: false,
         };
         session.events.push_back(SessionEvent::StateChanged(ConnectionState::Connecting));
@@ -268,6 +275,18 @@ impl ClientSession {
     pub fn state(&self) -> ConnectionState { self.state }
     pub fn has_gamestate(&self) -> bool { self.gamestate_received }
     pub fn decoder(&self) -> &Decoder { &self.decoder }
+    /// Command watermark of the initial gamestate, not the latest received command.
+    pub fn gamestate_command_sequence(&self) -> i32 { self.gamestate_command_sequence }
+    /// Receive-side table for recording and standalone network probes only.
+    /// Gameplay must use ClientGameState::configstrings at CG_TransitionSnapshot.
+    pub fn received_configstrings(&self) -> &std::collections::BTreeMap<u16, Vec<u8>> {
+        if self.jk2.is_some() { &self.decoder.configstrings } else { &self.received_configstrings }
+    }
+
+    pub fn synthesize_jka_demo_gamestate(&self) -> Result<Vec<u8>, crate::message::Error> {
+        crate::demo::synthesize_gamestate_with_configstrings(&self.decoder,
+            self.reliable_sequence, self.server_command_sequence, &self.received_configstrings)
+    }
     pub fn jk2_version(&self) -> Option<crate::jk2::Version> { self.jk2.as_ref().map(|state| state.version) }
     pub fn jk2_decoder(&self) -> Option<&crate::jk2::Decoder> {
         self.jk2.as_ref().map(|state| &state.wire)
@@ -496,12 +515,22 @@ impl ClientSession {
             self.drop_connection(format!("CL_Netchan_Decode: {error}"));
             return;
         }
+        // Capture BEFORE parsing this packet: its own reliable commands must
+        // still execute at their original sequence during playback. Refresh
+        // the prelude while waiting, so skipped delta packets cannot lose cs.
+        let needs_prelude = self.demo_capture && self.demo_waiting_for_full_snapshot && self.jk2.is_none();
+        let prelude = if needs_prelude && !self.big_config.pending() {
+            Some(self.synthesize_jka_demo_gamestate().map_err(|error| error.to_string()))
+        } else { None };
         self.server_message_sequence = message.sequence;
         self.parse_server_message(message.sequence, &message.payload, realtime);
         if self.demo_capture && self.state != ConnectionState::Disconnected {
             let full_snapshot = self.decoder.latest_snapshot().is_some_and(|snapshot| {
                 snapshot.message_num == message.sequence && snapshot.delta_num < 0
             });
+            // A split configstring cannot be reconstructed from its tail alone.
+            // Keep requesting full snapshots until the pre-packet state is whole.
+            let full_snapshot = full_snapshot && (!needs_prelude || prelude.is_some());
             if full_snapshot {
                 self.demo_waiting_for_full_snapshot = false;
             }
@@ -509,6 +538,7 @@ impl ClientSession {
                 sequence: message.sequence,
                 payload: message.payload,
                 full_snapshot,
+                prelude: if full_snapshot { prelude } else { None },
             });
         }
     }
@@ -614,12 +644,18 @@ impl ClientSession {
         if self.reliable_acknowledge < self.reliable_sequence - MAX_RELIABLE_COMMANDS as i32 {
             self.reliable_acknowledge = self.reliable_sequence;
         }
-        for event in result.events {
+        // Decoder::parse_packet has already installed the last gamestate
+        // in this message. A command before that gamestate must not replace
+        // its newer configstrings. Preserve normal reliable event delivery.
+        let last_gamestate = result.events.iter().rposition(|event| matches!(event, Event::Gamestate { .. }));
+        for (event_index, event) in result.events.into_iter().enumerate() {
             match event {
                 Event::Nop => {}
-                Event::ServerCommand(command) => self.server_command(command),
+                Event::ServerCommand(command) => self.server_command_with_gamestate(command,
+                    last_gamestate.is_none_or(|index| event_index > index)),
                 Event::Gamestate { server_command_sequence, .. } => {
                     self.server_command_sequence = server_command_sequence;
+                    self.gamestate_command_sequence = server_command_sequence;
                     self.gamestate_parsed();
                     // Join JK2 servers as a spectator once per connection. Later
                     // gamestates (map change / restart) keep the server's
@@ -651,7 +687,12 @@ impl ClientSession {
 
     /// CL_ParseCommandString (dedupe already done by the decoder) plus the
     /// client-level parts of CL_GetServerCommand that must not wait for CGame.
+    #[cfg(test)]
     fn server_command(&mut self, command: ServerCommand) {
+        self.server_command_with_gamestate(command, true);
+    }
+
+    fn server_command_with_gamestate(&mut self, command: ServerCommand, update_gamestate: bool) {
         self.server_command_sequence = command.sequence;
         let mut stored = command.text.clone();
         stored.truncate(MAX_STRING_CHARS - 1);
@@ -677,7 +718,29 @@ impl ClientSession {
         };
         if let Some(text) = cs {
             let args = tokenize(&text);
-            if args.len() >= 3 && args[0] == b"cs" && atoi(&args[1]) == i32::from(CS_SYSTEMINFO) {
+            if self.jk2.is_none() {
+                // A later gamestate in this packet supersedes this command.
+                if update_gamestate {
+                    // Maintain a receive-time mirror exclusively for recording.
+                    // Prediction and rendering use snapshot-timed CGame state.
+                    // Do not mutate the decoder's initial CG_Init gamestate.
+                    if args.len() >= 2 && args[0].eq_ignore_ascii_case(b"cs") {
+                        let index = std::str::from_utf8(&args[1]).ok()
+                            .and_then(|text| text.parse::<u16>().ok())
+                            .filter(|&index| index < crate::gamestate::MAX_CONFIGSTRINGS);
+                        if let Some(index) = index {
+                            // Cmd_ArgsFrom(2), preserving legacy bytes and quoted
+                            // whitespace. Empty values clear an occupied slot.
+                            let value = args[2..].join(&b' ');
+                            if index == CS_SYSTEMINFO {
+                                self.system_info_changed(&value);
+                            }
+                            self.received_configstrings.insert(index, value);
+                        }
+                    }
+                }
+            } else if args.len() >= 3 && args[0] == b"cs" && atoi(&args[1]) == i32::from(CS_SYSTEMINFO) {
+                // JK2 owns its native and translated configstring updates.
                 self.system_info_changed(&args[2..].join(&b' '));
             }
         }
@@ -697,6 +760,7 @@ impl ClientSession {
 
     /// CL_ParseGamestate's client-state side (CL_ClearState + serverId).
     fn gamestate_parsed(&mut self) {
+        self.received_configstrings.clone_from(&self.decoder.configstrings);
         self.gamestate_received = true;
         self.awaiting_gamestate_since = None;
         let info = self.decoder.configstrings.get(&CS_SYSTEMINFO).cloned().unwrap_or_default();
@@ -1174,6 +1238,29 @@ mod tests {
         assert!(session.take_outgoing().is_empty());
         session.send_commands(4200, 30);
         assert_eq!(session.take_outgoing().len(), 1);
+    }
+
+    #[test]
+    fn jka_reliable_model_configstrings_survive_mid_match_demo_gamestate() {
+        let mut session = ClientSession::connect(addr(), USERINFO.to_vec(), 4321, 777, 0);
+        let mut send = |sequence, text: &[u8]| {
+            session.server_command(ServerCommand { sequence, text: text.to_vec() });
+        };
+        send(1, br#"cs 304 "$tie-fighter""#);
+        send(2, br#"bcs0 301 "$x-""#);
+        send(3, br#"bcs2 301 "wing""#);
+        send(4, br#"cs 300 "models/players/tie_fighter/model.glm""#);
+        assert_eq!(session.received_configstrings().get(&304).map(Vec::as_slice), Some(b"$tie-fighter".as_slice()));
+        assert_eq!(session.received_configstrings().get(&301).map(Vec::as_slice), Some(b"$x-wing".as_slice()));
+        let payload = session.synthesize_jka_demo_gamestate().unwrap();
+        let mut replay = Decoder::new();
+        replay.parse_packet(10, &payload).unwrap();
+        assert_eq!(&replay.configstrings, session.received_configstrings());
+        assert!(session.decoder.configstrings.is_empty());
+        session.server_command(ServerCommand { sequence: 5, text: br#"cs 304 """#.to_vec() });
+        assert_eq!(session.received_configstrings().get(&304).map(Vec::as_slice), Some(b"".as_slice()));
+        session.server_command_with_gamestate(ServerCommand { sequence: 6, text: br#"cs 304 "$old""#.to_vec() }, false);
+        assert_eq!(session.received_configstrings().get(&304).map(Vec::as_slice), Some(b"".as_slice()));
     }
 
     #[test]

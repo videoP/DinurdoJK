@@ -116,7 +116,7 @@ impl DynamicModelRenderer {
                 label: Some("JKA Ghoul2 RT compute skinning shader"),
                 source: wgpu::ShaderSource::Wgsl(source.into()),
             });
-            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            let pipeline = super::native::compute(&device,include_str!("../../shader_modules/slang/models/ghoul2_skin_compute.slang"), &[&[0,1],&[0,1,2]],(64,1,1),&wgpu::ComputePipelineDescriptor {
                 label: Some("JKA Ghoul2 RT compute skinning pipeline"),
                 layout: Some(&pipeline_layout),
                 module: &shader,

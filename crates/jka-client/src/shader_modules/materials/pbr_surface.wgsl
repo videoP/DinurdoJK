@@ -31,7 +31,10 @@ fn cotangent_frame(input: VertexOut) -> mat3x3<f32> {
     let duv1 = dpdx(input.uv);
     let duv2 = dpdy(input.uv);
     let determinant = duv1.x * duv2.y - duv1.y * duv2.x;
-    if (abs(determinant) < 1e-8) {
+    // Relative test (sine of the angle between the UV gradients). An absolute
+    // threshold trips on close-up texels (tiny per-pixel UV change) and swaps
+    // in the arbitrary geometric frame past a fixed view distance.
+    if (abs(determinant) <= 1e-4 * length(duv1) * length(duv2)) {
         return geometric_frame(input);
     }
     let tangent = normalize((dp1 * duv2.y - dp2 * duv1.y) / determinant);
@@ -148,6 +151,55 @@ fn cotangent_normal(input: VertexOut, uv: vec2<f32>, shared_frame: mat3x3<f32>) 
         frame = cotangent_frame(input);
     }
     return normalize(frame[0] * map_normal.x + frame[1] * map_normal.y + frame[2] * map_normal.z);
+}
+// @djk-endsection
+
+// @djk-section material_map_debug
+override MATERIAL_MAP_DEBUG: u32 = 1u;
+
+@fragment fn fs_material_map_debug(input: VertexOut) -> @location(0) vec4<f32> {
+    let flags = material_flags();
+    let map_flag = select(MATERIAL_FLAG_NORMAL_MAP, MATERIAL_FLAG_HEIGHT_MAP, MATERIAL_MAP_DEBUG == 2u);
+    let has_map = (flags & map_flag) != 0u;
+    // The opaque stage establishes coverage. Ignore decorative blended
+    // stages, but let a diffuse filter stage replace a preceding lightmap.
+    if ((flags & MATERIAL_FLAG_OPAQUE_STAGE) == 0u
+        && !has_map && (material_flags_w() & MATERIAL_FLAG_REVERSE_LIGHTMAP_DIFFUSE) == 0u) {
+        discard;
+    }
+    if (ENABLE_ALPHA_TEST && material.params.x != 0.0) {
+        let texture_alpha = textureSample(base_texture, base_sampler, input.uv).a;
+        var stage_alpha = material.color.a;
+        if ((flags & MATERIAL_FLAG_ALPHA_VERTEX) != 0u) {
+            stage_alpha *= input.color.a;
+        } else if ((flags & MATERIAL_FLAG_ALPHA_ONE_MINUS_VERTEX) != 0u) {
+            stage_alpha *= 1.0 - input.color.a;
+        }
+        let alpha = texture_alpha * apply_wave_gens(vec4<f32>(1.0, 1.0, 1.0, stage_alpha)).a;
+        let mask_alpha = select(alpha, texture_alpha * material.color.a, (flags & MATERIAL_FLAG_MASK_TEXTURE_ALPHA) != 0u);
+        if (material_alpha_rejects(mask_alpha)) {
+            discard;
+        }
+    }
+
+    // Use pre-parallax UVs to show the height pattern without its own UV shift.
+    var rgb = vec3<f32>(1.0, 0.0, 1.0);
+    if (has_map) {
+        if (MATERIAL_MAP_DEBUG == 2u) {
+            let height = companion_sample_height(input.uv, dpdx(input.uv), dpdy(input.uv));
+            rgb = vec3<f32>(select(height.r, height.a, (flags & MATERIAL_FLAG_HEIGHT_FROM_ALPHA) != 0u));
+        } else {
+            rgb = companion_sample_normal(input.uv).rgb;
+        }
+    }
+    if (!LEGACY_WORLD_ENCODED_BLEND) {
+        rgb = legacy_rgb_decode(rgb);
+    }
+    return vec4<f32>(rgb, 1.0);
+}
+
+@fragment fn fs_material_map_skip() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
 }
 // @djk-endsection
 

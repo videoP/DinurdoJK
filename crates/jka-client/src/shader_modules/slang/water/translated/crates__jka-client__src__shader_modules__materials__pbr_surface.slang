@@ -29,7 +29,7 @@ float3x3 cotangent_frame(VertexOut wp_input) {
     let duv1 = ddx(wp_input.uv);
     let duv2 = ddy(wp_input.uv);
     let determinant = duv1.x * duv2.y - duv1.y * duv2.x;
-    if (abs(determinant) < 1e-8) {
+    if (abs(determinant) <= 1e-4 * length(duv1) * length(duv2)) {
         return geometric_frame(wp_input);
     }
     let tangent = normalize((dp1 * duv2.y - dp2 * duv1.y) / determinant);

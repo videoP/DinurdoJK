@@ -505,6 +505,8 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     /// changes, never uploaded or reconstructed during a render frame.
     pub(in crate::renderer) irradiance_volume_view: wgpu::TextureView,
     pub(in crate::renderer) irradiance_volume_info_buffer: wgpu::Buffer,
+    pub(in crate::renderer) indirect_probe_view: wgpu::TextureView,
+    pub(in crate::renderer) indirect_probe_info: wgpu::Buffer,
     pub(in crate::renderer) _irradiance_fallback_texture: wgpu::Texture,
     pub(in crate::renderer) irradiance_fallback_view: wgpu::TextureView,
     pub(in crate::renderer) irradiance_fallback_info_buffer: wgpu::Buffer,
@@ -515,6 +517,9 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     pub(in crate::renderer) celestial_fallback_view: wgpu::TextureView,
     pub(in crate::renderer) fallback_caster_bind_group: wgpu::BindGroup,
     pub(in crate::renderer) entity_ambient_lighting: EntityAmbientLightingMode,
+    /// The RC lightmap bake's probe volume is bound: models use it
+    /// (irradiance-volume mode) whatever r_entityAmbientLighting says.
+    pub(in crate::renderer) baked_probe_volume: bool,
     /// Set by the renderer each frame before `prepare`; None keeps the stock
     /// lightgrid sample untouched.
     pub(in crate::renderer) entity_sun_relight: Option<EntitySunRelight>,
@@ -551,6 +556,9 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     /// Lazy per-alpha-mode pipelines; built only for modes with draws.
     pub(in crate::renderer) model_pipelines:
         [Option<wgpu::RenderPipeline>; DynamicModelAlphaMode::COUNT],
+    pub(in crate::renderer) model_vertices: [Option<super::native::VertexStage>; DynamicModelAlphaMode::COUNT],
+    pub(in crate::renderer) skin_vertices: [Option<super::native::VertexStage>; DynamicModelAlphaMode::COUNT],
+    pub(in crate::renderer) skin_source_vertices: [Option<super::native::VertexStage>; DynamicModelAlphaMode::COUNT],
     /// Single-sample scene-view pipelines for TaystJK-style mirror portals.
     pub(in crate::renderer) planar_model_pipelines:
         [Option<wgpu::RenderPipeline>; DynamicModelAlphaMode::COUNT],
@@ -668,6 +676,8 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     /// `FxGpuSprites::blob_shadow` surface, built by the renderer before `prepare`.
     pub(in crate::renderer) blob_mesh_vertices: Vec<DynamicModelVertex>,
     pub(in crate::renderer) blob_mesh_indices: Vec<u32>,
+    pub(in crate::renderer) ground_marker_mesh_vertices: Vec<DynamicModelVertex>,
+    pub(in crate::renderer) ground_marker_mesh_indices: Vec<u32>,
     pub(in crate::renderer) ghoul2_meshes: HashMap<Arc<str>, Ghoul2GpuMesh>,
     pub(in crate::renderer) ghoul2_prepare_serial: u64,
     pub(in crate::renderer) skin_bone_buffer: wgpu::Buffer,

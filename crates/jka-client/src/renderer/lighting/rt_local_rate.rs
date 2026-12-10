@@ -312,9 +312,9 @@ impl Compute {
         };
         let mut light_entry = rt_alpha_storage_entry::<GpuPointLight>(6);
         light_entry.visibility = wgpu::ShaderStages::COMPUTE;
-        // One count plus 32 indices: explicit layouts must advertise at least
+        // One count plus 64 indices: explicit layouts must advertise at least
         // the shader's complete first ClusterRecord, rather than one u32.
-        let mut cluster_entry = rt_alpha_storage_entry::<[u32; 33]>(7);
+        let mut cluster_entry = rt_alpha_storage_entry::<[u32; 65]>(7);
         cluster_entry.visibility = wgpu::ShaderStages::COMPUTE;
         let input_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("RT local rate inputs"),
@@ -359,14 +359,25 @@ impl Compute {
                     .into(),
             ),
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let cache = crate::pipeline_cache::get();
+        let desc = wgpu::ComputePipelineDescriptor {
             label: Some("RT local rate"),
             layout: Some(&layout),
             module: &module,
             entry_point: Some("main"),
             compilation_options: Default::default(),
-            cache: crate::pipeline_cache::get().as_ref(),
-        });
+            cache: cache.as_ref(),
+        };
+        // The Slang port carries the default receiver features only.
+        let pipeline = if crate::renderer::lighting::rt_diagnostics::config().receiver.glass {
+            crate::renderer::screen_slang::compute(
+                device,
+                crate::renderer::screen_slang::ComputeShader::RtLocalRate,
+                &desc,
+            )
+        } else {
+            device.create_compute_pipeline(&desc)
+        };
         Self {
             input_layout,
             scene_layout,

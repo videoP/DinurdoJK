@@ -1,6 +1,6 @@
 //! Setup > Video > Material rendering, natively (egui
 //! `egui_material_rendering`).
-use super::video::{act, step};
+use super::video::{act, modes, step};
 use super::video_lighting::{on_off, vreset};
 use super::{Rows, Value};
 use crate::app::App;
@@ -35,7 +35,7 @@ impl App {
         rows.reset_by(on_off(d.pbr_cubemaps), vreset(u::VIDEO_ROW_PBR_CUBEMAPS));
         rows.disable_last(!v.pbr);
         rows.switch(step(u::VIDEO_ROW_DELUXE_MAPPING, usize::from(v.deluxe_mapping)), "Deluxe mapping",
-            "Directional lightmaps for normal and specular response. Uses q3map2 deluxemaps when present; maps without them keep the BSP-lightgrid directional fallback.",
+            "Reads q3map2 deluxemaps for the baked light direction. Off (or maps without deluxemaps) uses the BSP lightgrid direction instead; with this off, baked specular runs at full strength as in JKSunny's renderer.",
             "r_deluxeMapping", v.deluxe_mapping);
         rows.reset_by(on_off(d.deluxe_mapping), vreset(u::VIDEO_ROW_DELUXE_MAPPING));
         rows.disable_last(!v.pbr);
@@ -45,17 +45,24 @@ impl App {
                 app.mark_config_dirty();
             }),
             "Deluxe specular",
-            "Specular from directional baked lighting. Scales only that lobe; 0 disables baked-direction specular while keeping diffuse deluxe relighting.",
+            "Scales the baked-light specular lobe while Deluxe mapping is on. 0 removes it, which leaves fully metallic surfaces lit only by cubemap reflections.",
             "r_deluxeSpecular", v.deluxe_specular, 0.0, 1.0, 0.01);
         rows.display_last(&format!("{:.2}×", v.deluxe_specular));
         rows.reset_by(&format!("{:.2}×", d.deluxe_specular), vreset(u::VIDEO_ROW_DELUXE_SPECULAR));
         rows.disable_last(!v.pbr || !v.deluxe_mapping);
 
         rows.section("Texture sources");
-        rows.switch(step(u::VIDEO_ROW_ASSET_OVERRIDES, usize::from(v.allow_asset_overrides)), "Allow asset overrides",
-            "Lets addons replace retail assets. JKA/OpenJK VFS policy: higher-priority addon PK3s and loose files may replace assets from retail assets0-3.pk3. When off, ordinary lookups protect those retail paths; active PBR .mtr materials may still load their referenced textures from the material's own package. Also applies without PBR. With a map loaded, Apply Video Settings reloads it.",
-            "", v.allow_asset_overrides);
-        rows.reset_by(on_off(d.allow_asset_overrides), vreset(u::VIDEO_ROW_ASSET_OVERRIDES));
+        let labels = ["Off", "Only for PBR", "On"];
+        let current = usize::from(v.asset_override_mode());
+        rows.choice(step(u::VIDEO_ROW_ASSET_OVERRIDES, current), "Allow asset overrides",
+            "Lets addons replace retail assets. JKA/OpenJK VFS policy: higher-priority addon PK3s and loose files may replace assets from retail assets0-3.pk3. When protected, ordinary lookups keep those retail paths; active PBR .mtr materials may still load their referenced textures from the material's own package. With a map loaded, Apply Video Settings reloads it.",
+            "fs_allowAssetOverrides", &labels, current);
+        rows.append_help(&modes(&[
+            ("Off", "Retail assets are never replaced."),
+            ("Only for PBR", "Needs PBR on. A retail texture is replaced only by an addon that also ships PBR maps (_n, _rmo, _height, ...) for it; everything else stays retail. With PBR off this behaves like Off."),
+            ("On", "Addons replace retail assets as in stock JKA."),
+        ]));
+        rows.reset_by(labels[usize::from(d.asset_override_mode())], vreset(u::VIDEO_ROW_ASSET_OVERRIDES));
         rows.pending_key("asset_overrides");
 
         ("Material rendering".to_owned(), "Physically based material shading and texture sources.".to_owned())

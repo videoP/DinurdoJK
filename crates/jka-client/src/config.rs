@@ -623,6 +623,14 @@ pub fn load_video_settings(primary: &Path) -> VideoSettings {
         }
     }
 
+    // The old direct-capsule toggle migrates once; nothing else is kept.
+    if settings.capsule_shadows & 1 != 0 {
+        settings.dynamic_shadows = DynamicShadowsMode::Realistic;
+    }
+    settings.capsule_shadows = 0;
+    settings.dynamic_shadows = settings.dynamic_shadows.menu_mode();
+    settings.cascaded_shadows = settings.dynamic_shadows.is_csm();
+
     settings.ocean_settings.wind = settings.weather_wind;
     if let (Some(width), Some(height)) = (context.custom_width, context.custom_height) {
         settings.resolution = [width, height];
@@ -686,7 +694,7 @@ fn config_section(name: &str) -> usize {
         3
     } else if matches(&["r_ghoul2", "r_lod", "r_pvs", "r_novis", "r_faceplane", "r_world", "r_model", "r_grass", "r_terrain", "r_distancecull", "r_occlusion", "r_patch", "r_bsp", "r_foliage", "fs_allowasset"] ) {
         4
-    } else if matches(&["r_sun", "r_shadow", "r_light", "r_rt", "r_ambient", "r_ssr", "r_reflect", "r_mirror", "r_cascade", "r_contactshadow", "r_staticbspao", "r_ssao", "r_entitysun"]) {
+    } else if matches(&["r_sun", "r_shadow", "r_light", "r_rt", "r_ambient", "r_ssr", "r_reflect", "r_mirror", "r_cascade", "r_contactshadow", "r_staticbspao", "r_ssao", "r_aofields", "r_capsuleshadows", "r_entitysun"]) {
         5
     } else if matches(&["r_gamma", "r_hdr", "r_tonemap", "r_autoexposure", "r_glow", "r_bloom", "r_fxaa", "r_smaa", "r_taa", "r_halation", "r_color", "r_lut", "r_crt", "r_film", "r_saturation", "r_contrast", "r_vibrance", "r_exposure", "r_splittoning", "r_post", "r_brightness", "r_dof", "r_depthoffield", "r_motionblur"]) {
         6
@@ -1524,17 +1532,17 @@ mod tests {
         // The former full-scene CSM should retain its static caster setting.
         std::fs::write(&path, "seta r_dynamicShadows \"csm\"\nseta r_relightMap \"1\"\n").unwrap();
         let legacy = load_video_settings(&path);
-        assert_eq!(legacy.dynamic_shadows, DynamicShadowsMode::CascadedShadowMapsEntities);
+        assert_eq!(legacy.dynamic_shadows, DynamicShadowsMode::Realistic);
         assert!(legacy.static_world_csm);
-        assert_eq!(legacy.effective_shadow_mode(), DynamicShadowsMode::CascadedShadowMaps);
+        assert_eq!(legacy.effective_shadow_mode(), DynamicShadowsMode::Realistic);
 
         // New independent switch overrides legacy full-scene configs.
         std::fs::write(&path, "seta r_dynamicShadows \"csm\"\nseta r_staticWorldCsm \"0\"\nseta r_relightMap \"1\"\n").unwrap();
         let override_off = load_video_settings(&path);
         assert!(!override_off.static_world_csm);
-        assert_eq!(override_off.effective_shadow_mode(), DynamicShadowsMode::CascadedShadowMapsEntities);
+        assert_eq!(override_off.effective_shadow_mode(), DynamicShadowsMode::Realistic);
 
-        // New entity-only CSM remains entity-only by default.
+        // Legacy entity-only selection migrates; the old static preference remains archived.
         std::fs::write(&path, "seta r_dynamicShadows \"csm_entities\"\nseta r_relightMap \"1\"\n").unwrap();
         assert!(!load_video_settings(&path).static_world_csm);
 
@@ -1549,8 +1557,8 @@ mod tests {
         ).unwrap();
         let round_trip = load_video_settings(&path);
         assert!(round_trip.static_world_csm);
-        assert_eq!(round_trip.dynamic_shadows, DynamicShadowsMode::CascadedShadowMapsEntities);
-        assert_eq!(round_trip.effective_shadow_mode(), DynamicShadowsMode::CascadedShadowMaps);
+        assert_eq!(round_trip.dynamic_shadows, DynamicShadowsMode::Realistic);
+        assert_eq!(round_trip.effective_shadow_mode(), DynamicShadowsMode::Realistic);
         let _ = std::fs::remove_file(path);
     }
 
@@ -2363,7 +2371,7 @@ mod sky_cloud_archive_regression {
         let file = std::env::temp_dir().join(format!("djk-sky-cloud-{}-{:?}.cfg", std::process::id(), std::thread::current().id()));
         let mut settings = VideoSettings::default();
         settings.sky_backend = 1;
-        settings.cloud_backend = 1;
+        settings.blue_water_environment.cloud_impostors = true;
         settings.cloud_portal_depth = 2;
         settings.clouds = true;
         settings.relight_time = 22.25;
@@ -2371,12 +2379,12 @@ mod sky_cloud_archive_regression {
         save_video_settings(&file, settings, &crate::keybinds::Bindings::default(),
             &ClientPresentationSettings::default(), &AudioSettings::default()).unwrap();
         let text = fs::read_to_string(&file).unwrap();
-        for name in ["r_skyBackend", "r_cloudBackend", "r_cloudPortalDepth", "r_relightTime", "r_relightMatchSystemTime"] {
+        for name in ["r_skyBackend", "r_blueCloudImpostors", "r_cloudPortalDepth", "r_relightTime", "r_relightMatchSystemTime"] {
             assert!(text.contains(&format!("seta {name} ")), "missing archived {name}");
         }
         let loaded = load_video_settings(&file);
         assert_eq!(loaded.sky_backend, 1);
-        assert_eq!(loaded.cloud_backend, 1);
+        assert!(loaded.blue_water_environment.cloud_impostors);
         assert_eq!(loaded.cloud_portal_depth, 2);
         assert!(loaded.clouds);
         assert_eq!(loaded.relight_time, 22.25);

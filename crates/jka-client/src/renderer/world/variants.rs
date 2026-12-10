@@ -54,6 +54,9 @@ pub(in crate::renderer) struct WorldShaderVariantKey {
     pub(in crate::renderer) classic_render_flags: bool,
     /// Cached BSP ambient occlusion applied to baked light.
     pub(in crate::renderer) static_bsp_ao: bool,
+    /// Static AO read from the world-density atlas (bindings 18/19); implies
+    /// `static_bsp_ao`.
+    pub(in crate::renderer) static_bsp_ao_atlas: bool,
     /// Compile BSP baked-sun separation only when actually selected.
     pub(in crate::renderer) baked_sun_relight: bool,
     /// An r_planarDebug view is selected.
@@ -68,6 +71,8 @@ pub(in crate::renderer) struct WorldShaderVariantKey {
     pub(in crate::renderer) surface_deformation: bool,
     /// r_dynamicLightDebug receiver view.
     pub(in crate::renderer) dynamic_light_debug: bool,
+    /// 0 uses the authored material, 1 shows the normal map, 2 shows height.
+    pub(in crate::renderer) material_map_debug: u8,
     /// Sky cost probe or the experimental fractal sky override is active.
     pub(in crate::renderer) sky_debug: bool,
     /// r_fragmentShaderMode 1: base-pass PSOs are also compiled per
@@ -483,6 +488,10 @@ impl WorldShaderVariantKey {
         ];
         // Keep this at the end so established specialization indices stay stable.
         constants.push(("JK2_LEGACY_COLOR", f64::from(u8::from(self.jk2_legacy_color))));
+        constants.push((
+            "ENABLE_STATIC_BSP_AO_ATLAS",
+            f64::from(u8::from(self.static_bsp_ao && self.static_bsp_ao_atlas)),
+        ));
         // The stock BSP shaders intentionally do not declare the experimental
         // ray-query override. Only the lazily-created RT shader receives it, so
         // selecting any raster shadow mode keeps the normal WGSL/layout exactly
@@ -584,7 +593,7 @@ impl WorldShaderVariantKey {
         }
         if self.baked_sun_relight { enabled.push("baked-light"); }
         if self.static_bsp_ao {
-            enabled.push("static-ao");
+            enabled.push(if self.static_bsp_ao_atlas { "static-ao-atlas" } else { "static-ao" });
         }
         if self.planar_debug {
             enabled.push("planar-debug");
@@ -604,6 +613,11 @@ impl WorldShaderVariantKey {
         }
         if self.dynamic_light_debug {
             enabled.push("dlight-debug");
+        }
+        match self.material_map_debug {
+            1 => enabled.push("normal-map-debug"),
+            2 => enabled.push("height-map-debug"),
+            _ => {}
         }
         if self.material_specialization {
             enabled.push(match self.program_mode {

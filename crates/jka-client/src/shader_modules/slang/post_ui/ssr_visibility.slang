@@ -1,5 +1,5 @@
 #include "fullscreen.slang"
-[shader("vertex")] FullscreenOut vs_main(uint index : SV_VertexID) {return fullscreen(index);}
+[shader("vertex")] FullscreenOut vs_main(uint index : SV_VulkanVertexID) {return fullscreen(index);}
 [[vk::binding(0, 0)]] Texture2D<float> scene_depth : register(t0, space0);
 [[vk::binding(1, 0)]] Texture2D<float> prepass_depth : register(t1, space0);
 [shader("fragment")] float fs_main(FullscreenOut input):SV_Target0 {

@@ -296,6 +296,9 @@ pub(in crate::renderer) struct WorldBatch {
     pub(in crate::renderer) inline_group: u32,
     pub(in crate::renderer) bounds_min: [f32; 3],
     pub(in crate::renderer) bounds_max: [f32; 3],
+    /// `indexed_range` points at an HMM copy of the draw (renderer/world/hmm.rs)
+    /// whose layout differs from the authored face runs.
+    pub(in crate::renderer) hmm_redirected: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -552,6 +555,9 @@ pub(in crate::renderer) struct InlineModelGpu {
     /// Local indices for opaque RT casting. Kept CPU-side only until the user
     /// selects RT Shadows, at which point an immutable mover BLAS is built.
     pub(in crate::renderer) rt_indices: Vec<u32>,
+    /// Opaque compiled-pose triangles for this mover's cached AO field
+    /// (`r_aoFields`); `None` when it has none or is too large for a field.
+    pub(in crate::renderer) ao_field_triangles: Option<Arc<Vec<[[f32; 3]; 3]>>>,
     /// Authored alpha-tested stages that have no opaque depth-writing sibling.
     /// These are added to the same mover BLAS as non-opaque geometries.
     pub(in crate::renderer) rt_mask_sources: Vec<RtAlphaMaskSource>,
@@ -599,6 +605,24 @@ impl WorldGpu {
     }
 }
 
+pub(in crate::renderer) struct CachedGiReceiver {
+    pub id: u64,
+    pub view: wgpu::TextureView,
+    pub layout: wgpu::Buffer,
+}
+impl CachedGiReceiver {
+    pub(in crate::renderer) fn new(device: &wgpu::Device, neutral: &wgpu::TextureView,
+        source: Option<(u64, &wgpu::TextureView, &wgpu::Buffer)>) -> Self {
+        use wgpu::util::DeviceExt;
+        if let Some((id,view,layout)) = source {
+            return Self { id, view:view.clone(), layout:layout.clone() };
+        }
+        Self { id:0, view:neutral.clone(), layout: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Cached World GI neutral layout"), contents: bytemuck::cast_slice(&[0u32;4]), usage: wgpu::BufferUsages::STORAGE,
+        }) }
+    }
+}
+
 pub(in crate::renderer) struct WorldGpu {
     /// Rend2 tr.hdrLighting is set only by authored HDR lightmaps, not by
     /// promoting an ordinary lightmap into an FP16 GPU texture.
@@ -606,6 +630,7 @@ pub(in crate::renderer) struct WorldGpu {
     pub(in crate::renderer) pbr_baked_color_flags: u32,
     /// Static BSP world-geometry centre (X,Z), for deterministic weather strikes.
     pub(in crate::renderer) weather_anchor: [f32; 2],
+    /// Cube worldsize analogue: power-of-two horizontal static BSP span.
     pub(in crate::renderer) collision_mesh: Option<crate::renderer::collision_world::CollisionGpuMesh>,
     /// Shitter reuses the native BSP geometry and its current PVS selection.
     /// Only this compact draw-argument stream is lazily allocated.
@@ -621,6 +646,17 @@ pub(in crate::renderer) struct WorldGpu {
     pub(in crate::renderer) shitter_prepared: bool,
     /// Immutable index source retained for material-only AUTO4 recipe rebinding.
     pub(in crate::renderer) remap_index_source: Arc<Vec<u32>>,
+    /// Optional map-local RC material table built before decoded texels are released.
+    pub(in crate::renderer) rc_static_scene: Option<crate::renderer::lighting::radiance_cascades::static_scene::StaticScene>,
+    /// RC lightmap bake (r_rcMethod 2) layer views per lightmap page, bound in
+    /// slot 34 in place of the composed local-light pages while non-empty.
+    pub(in crate::renderer) rnm_lightmaps: Vec<GpuImage>,
+    /// The bake those views belong to; 0 when none is bound.
+    pub(in crate::renderer) rnm_lightmaps_id: u64,
+    pub(in crate::renderer) cached_gi: CachedGiReceiver,
+    pub(in crate::renderer) cached_gi_neutral: wgpu::TextureView,
+    /// The bake whose probe volume models sample; 0 for the lightgrid volume.
+    pub(in crate::renderer) rnm_probe_volume_id: u64,
     /// Remap-only reuse key; never consulted by frame/draw code.
     pub(in crate::renderer) remap_asset_source: std::path::PathBuf,
     pub(in crate::renderer) remap_asset_hash: u64,
@@ -694,6 +730,8 @@ pub(in crate::renderer) struct WorldGpu {
     pub(in crate::renderer) inline_models: Vec<InlineModelGpu>,
     pub(in crate::renderer) inline_transform: Option<super::inline_transform::InlineTransformGpu>,
     pub(in crate::renderer) vertex_buffer: wgpu::Buffer,
+    /// Streamed Tesseract HMM relief (r_hmm); None with r_hmm 0.
+    pub(in crate::renderer) hmm: Option<super::hmm::HmmStream>,
     /// Separate, immutable lighting normals. Authored material/caster normals
     /// and CPU/GPU mover transforms never overwrite this static-world stream.
     pub(in crate::renderer) sky_normal_buffer: Option<wgpu::Buffer>,
@@ -746,6 +784,16 @@ pub(in crate::renderer) struct WorldGpu {
     pub(in crate::renderer) dynamic_lights: Vec<scene::DynamicLight>,
     pub(in crate::renderer) runtime_light_count: usize,
     pub(in crate::renderer) static_bake_sources: Vec<(usize, scene::DynamicLight)>,
+    /// Real-time emitter pieces of merged area fixtures, by `dynamic_lights`
+    /// index: `[x, y, z, area fraction]` (scene::lighting::fixture_pieces).
+    pub(in crate::renderer) lamp_pieces: std::collections::HashMap<usize, scene::LampShape>,
+    /// BSP clusters each `dynamic_lights` entry's influence box touches
+    /// (None = unknown, fail open). A light none of whose clusters is in the
+    /// camera's PVS cannot reach a visible surface; upload_light_buffer
+    /// removes it from the cluster lists.
+    pub(in crate::renderer) light_clusters: Vec<Option<Vec<usize>>>,
+    /// Camera cluster the light buffer was last uploaded for.
+    pub(in crate::renderer) light_pvs_cluster: std::cell::Cell<Option<Option<usize>>>,
     /// Static physical-fixture identity for every source (32-unit grouping).
     /// Source lighting is still independent; at most one group member gets
     /// a local-shadow cubemap slot.
@@ -755,6 +803,8 @@ pub(in crate::renderer) struct WorldGpu {
     pub(in crate::renderer) cluster_compute_bind_group: wgpu::BindGroup,
     pub(in crate::renderer) lighting_bind_group: wgpu::BindGroup,
     pub(in crate::renderer) lighting_bind_group_lean: wgpu::BindGroup,
+    /// Static BSP AO atlas (group 2 bindings 18/19); neutral until baked.
+    pub(in crate::renderer) static_ao_atlas: crate::renderer::static_ao::atlas_gpu::StaticAoAtlasGpu,
     pub(in crate::renderer) _static_light_grid: StaticLightGridGpu,
     /// CPU copy retained only for classic dynamic-entity lightgrid sampling.
     pub(in crate::renderer) entity_light_grid: Option<scene::ClassicEntityLightGrid>,
@@ -767,6 +817,10 @@ pub(in crate::renderer) struct WorldGpu {
     pub(in crate::renderer) raster_glass_static: Vec<crate::renderer::lighting::glass_transmission::RasterGlassTriangle>,
     pub(in crate::renderer) raster_glass_dynamic: Vec<crate::renderer::lighting::glass_transmission::RasterGlassTriangle>,
     pub(in crate::renderer) sun: Option<DirectionalSun>,
+    /// q3map2 sky surfacelight as uniform sky radiance (scene::authored_sky_light).
+    pub(in crate::renderer) authored_sky_light: Option<[f32; 3]>,
+    /// Non-sky q3map2 surfacelight radiance per BSP shader index (RC emission).
+    pub(in crate::renderer) authored_surface_emission: Vec<Option<[f32; 3]>>,
     /// Direct irradiance measured from paired sunlit/shadowed BSP surfaces.
     pub(in crate::renderer) baked_sun_radiance: Option<[f32; 3]>,
     pub(in crate::renderer) sun_bake: crate::renderer::lighting::sun_bake::SunBake,
@@ -835,7 +889,6 @@ pub(in crate::renderer) struct WorldGpu {
     pub(in crate::renderer) static_ao_source: Option<StaticAoWorldSource>,
     pub(in crate::renderer) static_ao_source_to_gpu: Vec<u32>,
     pub(in crate::renderer) static_ao_gpu_vertices: Vec<GpuVertex>,
-    pub(in crate::renderer) static_ao_lightmap_active: bool,
     pub(in crate::renderer) texture_clamp: Vec<bool>,
     /// AUTO detail image index keyed by the already-bound base texture index.
     /// This keeps detail selection packing-neutral: batches that can share a draw
@@ -865,17 +918,13 @@ pub(in crate::renderer) const STATIC_AO_LIGHTMAP_BIAS: f32 = 0.75;
 
 pub(in crate::renderer) const STATIC_AO_VERTEX_BIAS: f32 = 2.0;
 
-pub(in crate::renderer) const STATIC_AO_HQ_CONTACT_RADIUS: f32 = 32.0;
-
-pub(in crate::renderer) const STATIC_AO_HQ_MEDIUM_RADIUS: f32 = 128.0;
-
-pub(in crate::renderer) const STATIC_AO_HQ_BROAD_RADIUS: f32 = 384.0;
-
-pub(in crate::renderer) const STATIC_AO_HQ_CONTACT_WEIGHT: f32 = 0.65;
-
-pub(in crate::renderer) const STATIC_AO_HQ_MEDIUM_WEIGHT: f32 = 0.30;
-
-pub(in crate::renderer) const STATIC_AO_HQ_BROAD_WEIGHT: f32 = 0.05;
+/// Occlusion radius of the baked AO: the fraction of the hemisphere's solid
+/// angle blocked by geometry within this distance (uniformly weighted GT-VBAO
+/// quantity). Not the live pass's nominal 96: ssao_temporal clamps its radius
+/// to 96 *pixels*, about view distance / 10 world units at 1440p, so at play
+/// distances it is a contact-scale AO. 24 matched its crease depth on mp/ffa3
+/// (2026-12-08); 96 darkened whole walls the live pass leaves untouched.
+pub(in crate::renderer) const STATIC_AO_RADIUS: f32 = 24.0;
 
 pub(in crate::renderer) const STATIC_AO_BVH_LEAF_TRIANGLES: usize = 8;
 

@@ -6,6 +6,7 @@ use crate::cgame::player_presenter::{
 
 #[derive(Debug)]
 pub(in crate::cgame::player_presenter) struct Ghoul2GpuMeshSource {
+    pub(in crate::cgame::player_presenter) ao_groups: std::sync::OnceLock<Arc<Vec<crate::renderer::GlmAoGroup>>>,
     /// Original GLM geometry key/topology used whenever jiggle is off.
     pub(in crate::cgame::player_presenter) base_key: Arc<str>,
     pub(in crate::cgame::player_presenter) base_vertices: Arc<Vec<Ghoul2GpuVertex>>,
@@ -222,7 +223,31 @@ mod fpls_tests {
     }
 }
 
+// A circular blob is deliberately a coarse footprint, not a posed silhouette.
+// Use visible LOD0 bind geometry in model space, excluding bolt/hidden surfaces.
+// The max radial extent covers off-centre meshes as well as wide vehicles.
+fn blob_bind_radius(glm: &GlmModel, surfaces: &[PlayerSurfaceAsset]) -> Option<f32> {
+    let lod = glm.lods.first()?;
+    let mut radius = 0.0_f32;
+    for surface in &lod.surfaces {
+        if !surfaces.iter().any(|asset| asset.surface_index == surface.surface_index
+            && asset.default_visible && matches!(asset.alpha_mode,
+                DynamicModelAlphaMode::Opaque | DynamicModelAlphaMode::Mask |
+                DynamicModelAlphaMode::MaskBlend | DynamicModelAlphaMode::StageMaskBlend |
+                DynamicModelAlphaMode::BlendDepthWrite | DynamicModelAlphaMode::BlendUnlitDepthWrite)) {
+            continue;
+        }
+        for vertex in &surface.vertices {
+            let [x, y, _] = vertex.position;
+            let r = x.hypot(y);
+            if r.is_finite() { radius = radius.max(r); }
+        }
+    }
+    (radius > 0.0).then_some(radius)
+}
+
 pub(in crate::cgame::player_presenter) struct PlayerModelAsset {
+    pub(in crate::cgame::player_presenter) blob_bind_radius: std::sync::OnceLock<Option<f32>>,
     pub(in crate::cgame::player_presenter) body_shape_available: bool,
     pub(in crate::cgame::player_presenter) body_shape_binding: Option<Arc<jka_assets::body_shape::BodyShapeBinding>>,
     pub(in crate::cgame::player_presenter) key: String,
@@ -272,6 +297,10 @@ pub(in crate::cgame::player_presenter) struct IdleEffect {
 }
 
 impl PlayerModelAsset {
+    pub(in crate::cgame::player_presenter) fn blob_bind_radius(&self) -> Option<f32> {
+        *self.blob_bind_radius.get_or_init(|| blob_bind_radius(&self.glm, &self.surfaces))
+    }
+
     /// Source/UE model jigglebones are authored, while native GLM jiggle
     /// bindings are the hair* springs synthesized during model registration.
     /// No per-frame surface-name scan or mesh rebuild is necessary.
@@ -406,6 +435,7 @@ fn ground_source_emote(markers:&[GroundMarker],pose:&mut [crate::cgame::player_p
 }
 
 pub(in crate::cgame::player_presenter) struct SaberModelAsset {
+    pub(in crate::cgame::player_presenter) blob_bind_radius: std::sync::OnceLock<Option<f32>>,
     pub(in crate::cgame::player_presenter) glm: Arc<GlmModel>,
     pub(in crate::cgame::player_presenter) gla: Arc<GlaAnimation>,
     pub(in crate::cgame::player_presenter) animation_gla: Arc<GlaAnimation>,
@@ -418,6 +448,10 @@ pub(in crate::cgame::player_presenter) struct SaberModelAsset {
 }
 
 impl SaberModelAsset {
+    pub(in crate::cgame::player_presenter) fn blob_bind_radius(&self) -> Option<f32> {
+        *self.blob_bind_radius.get_or_init(|| blob_bind_radius(&self.glm, &self.surfaces))
+    }
+
     pub(in crate::cgame::player_presenter) fn bind_animation_pose(
         &self, pose: Vec<crate::cgame::player_presenter::Matrix3x4>,
     ) -> Result<Vec<crate::cgame::player_presenter::Matrix3x4>, String> {

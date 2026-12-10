@@ -679,6 +679,8 @@ impl StudioDemoSource {
         session
             .player_presenter
             .set_skinning_mode(video.ghoul2_skinning);
+        session.player_presenter.set_capsule_proxy_enabled(
+            video.capsule_shadows != 0 || video.capsule_shadow_debug, video.capsule_shadow_geometry);
         session.player_presenter.set_lod_bias(video.ghoul2_lod_bias);
         session
             .entity_presenter

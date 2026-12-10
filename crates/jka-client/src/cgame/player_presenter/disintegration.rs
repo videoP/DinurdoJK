@@ -29,6 +29,7 @@ fn tagged_surface(
     let tag = (if burn { BURN_MARKER } else { BASE_MARKER }) + progress;
     let hit_render = crate::scene::render_position(hit);
     surface.rt_rigid = None;
+    surface.ao_glm = None;
     surface.rt_skinned_key = None;
     surface.lighting_origin = None;
     surface.authored_glow = false;

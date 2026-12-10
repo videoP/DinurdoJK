@@ -2394,6 +2394,12 @@ impl Device {
         } else { None };
         #[cfg(not(feature = "spirv"))]
         let imported_spirv_id = None;
+        #[cfg(feature = "spirv")]
+        let djk_slang_bridge = matches!(&source, pipeline::ShaderModuleSource::SpirV(..))
+            && self.backend() == wgt::Backend::Dx12
+            && desc.label.as_deref() == Some("DinurdoJK Slang logical SPIR-V DX12 bridge");
+        #[cfg(not(feature = "spirv"))]
+        let djk_slang_bridge = false;
         let (module, source) = match source {
             #[cfg(feature = "wgsl")]
             pipeline::ShaderModuleSource::Wgsl(code) => {
@@ -2542,6 +2548,7 @@ impl Device {
             device: self.clone(),
             interface: ShaderMetaData::Interface(interface),
             djk_slang_capture_id,
+            djk_slang_bridge,
             label: desc.label.to_string(),
         };
 
@@ -2655,6 +2662,7 @@ impl Device {
             raw: ManuallyDrop::new(raw),
             device: self.clone(),
             djk_slang_capture_id,
+            djk_slang_bridge: false,
             interface: ShaderMetaData::Passthrough(PassthroughInterface {
                 entry_point_names: descriptor
                     .entry_points
@@ -4212,7 +4220,7 @@ impl Device {
             inputs.add(if shader_module.interface.interface().is_some() {
                 Origin::Naga
             } else {
-                Origin::Unknown
+                progress::native_compute().unwrap_or(Origin::Unknown)
             });
             progress::report(inputs);
         }
@@ -4235,6 +4243,11 @@ impl Device {
                     }
                 },
             )?;
+
+        if self.backend() == wgt::Backend::Dx12 && shader_module.interface.interface().is_some() {
+            hal::djk_shader_progress::report_dx12_stage(desc.label.as_deref(), "compute",
+                &final_entry_point_name, shader_module.djk_slang_bridge);
+        }
 
         let immediate_slots_required =
             shader_module
@@ -5142,6 +5155,30 @@ impl Device {
                 },
             )?
         };
+
+        if self.backend() == wgt::Backend::Dx12 {
+            let label = desc.label.as_deref();
+            let report = |module: &pipeline::ShaderModule, stage: &str, entry: Option<&str>| {
+                if module.interface.interface().is_some() {
+                    hal::djk_shader_progress::report_dx12_stage(label, stage,
+                        entry.unwrap_or("<inferred>"), module.djk_slang_bridge);
+                }
+            };
+            match &desc.vertex {
+                pipeline::RenderPipelineVertexProcessor::Vertex(vertex) => {
+                    report(&vertex.stage.module, "vertex", vertex.stage.entry_point.as_deref());
+                }
+                pipeline::RenderPipelineVertexProcessor::Mesh(task, mesh) => {
+                    if let Some(task) = task {
+                        report(&task.stage.module, "task", task.stage.entry_point.as_deref());
+                    }
+                    report(&mesh.stage.module, "mesh", mesh.stage.entry_point.as_deref());
+                }
+            }
+            if let Some(fragment) = &desc.fragment {
+                report(&fragment.stage.module, "fragment", fragment.stage.entry_point.as_deref());
+            }
+        }
 
         let pass_context = RenderPassContext {
             attachments: AttachmentData {

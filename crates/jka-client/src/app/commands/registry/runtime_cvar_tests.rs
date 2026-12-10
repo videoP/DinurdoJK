@@ -735,7 +735,7 @@ fn baked_local_controls_apply_live_and_round_trip_independently() {
     app.set_console_cvar("r_sunShadowStrength","0.75").unwrap();
     app.set_console_cvar("r_playerContactShadows","1").unwrap();
     app.set_console_cvar("r_playerContactShadows","2.5").unwrap();
-    assert_eq!(app.video.player_blob_shadow_settings().opacity, 1.875);
+    assert_eq!(app.video.player_blob_shadow_settings().opacity, 2.5);
     app.set_console_cvar("r_playerContactShadows","0").unwrap();
     assert!(app.video.cascaded_shadows);
     assert_eq!(app.video.player_contact_shadows, 0.0);
@@ -744,7 +744,7 @@ fn baked_local_controls_apply_live_and_round_trip_independently() {
     app.flush_config();let restored=crate::config::load_video_settings(&path);
     assert_eq!(restored.added_map_light_sources(), 0);assert_eq!(restored.baked_local_sources,2|8|16|32);
     assert_eq!(restored.player_contact_shadows, 0.0);
-    assert_eq!(restored.dynamic_shadows, crate::ui::DynamicShadowsMode::CascadedShadowMapsEntities);
+    assert_eq!(restored.dynamic_shadows, crate::ui::DynamicShadowsMode::Realistic);
     assert!(restored.cascaded_shadows);
     assert_eq!(restored.sun_shadow_strength, 0.75);
     assert!(app.set_console_cvar("r_bakedLocalLights","banana").is_err());

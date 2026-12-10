@@ -715,6 +715,7 @@ fn finish_source_player_model(
         source_jiggles,
         source_jiggles_enabled: descriptor.jigglebones,
         emote_contacts: Default::default(),
+        blob_bind_radius: Default::default(),
         // A Source player is driven by `players/_humanoid/`, so it takes the
         // ordinary multiplayer animation and BG_G2PlayerAngles path.
         humanoid: true,

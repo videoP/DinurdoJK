@@ -36,7 +36,7 @@ struct SnowOut {
 };
 
 [shader("vertex")]
-SnowOut vs_main(uint vertex_index : SV_VertexID, uint instance_index : SV_InstanceID) {
+SnowOut vs_main(uint vertex_index : SV_VulkanVertexID, uint instance_index : SV_VulkanInstanceID) {
     SnowOut result_out;
     let particle = particles[instance_index];
     if (particle.position_state.w < 0.5) {

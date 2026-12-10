@@ -4,7 +4,7 @@
 //! testable; the trace and drawing live in the app and UI layers.
 use super::{
     field_i32, info_value, parse_i32_ascii, ClientGameState, PresentedEntity, CLASS_VEHICLE, CS_PLAYERS, ET_MOVER,
-    ET_NPC, MAX_CLIENTS, TEAM_SPECTATOR,
+    ET_NPC, ET_PLAYER, MAX_CLIENTS, TEAM_SPECTATOR,
 };
 use jka_protocol::gamestate::EntityState;
 
@@ -43,6 +43,55 @@ impl CrosshairViewer {
     pub fn spectator(&self) -> bool {
         self.team == TEAM_SPECTATOR
     }
+}
+
+/// The recorded playerState identifies both duel participants. A demo camera
+/// following the recorded opponent can reverse the pair, but bolt1 alone does
+/// not identify a different player's opponent.
+pub(crate) fn duel_opponent_for(style: &crate::japro_cg::StyleViewer, client: i32) -> Option<i32> {
+    if !style.dueling || style.free_spectator
+        || !(0..MAX_CLIENTS as i32).contains(&style.duel_index)
+        || style.client_num == style.duel_index
+    {
+        return None;
+    }
+    if client == style.client_num { Some(style.duel_index) }
+    else if client == style.duel_index { Some(style.client_num) }
+    else { None }
+}
+
+/// TaystJK CG_CrosshairTrace -> CG_ClipMoveToEntities(crosshairTrace=true).
+/// The private-duel branch applies to crosshair rays as well as movement;
+/// the non-dueling collision exclusions intentionally do not. Keep this
+/// predicate local to presentation traces, never change the shared solid list.
+/// Use the same snapshot style as CG_Player, even for a reconstructed demo POV.
+pub(crate) fn trace_skips(
+    style: &crate::japro_cg::StyleViewer,
+    camera_client: i32,
+    number: i32,
+    entity_type: i32,
+    state: Option<&EntityState>,
+) -> bool {
+    if number == camera_client { return true; }
+    if style.dueling && !style.free_spectator {
+        // In a reconstructed opponent POV, both members of the recorded
+        // pair are valid; the camera's own entity was excluded above.
+        let outsider = number != style.duel_index && number != style.client_num;
+        if style.japro && outsider && entity_type != ET_MOVER { return true; }
+        if style.japlus && style.japlus_duel_alpha >= 0 && outsider
+            && entity_type == ET_PLAYER && (0..MAX_CLIENTS as i32).contains(&number)
+        {
+            return true;
+        }
+    }
+    // Local consistency extension: if CG_Player's style rules hide a body
+    // (including race/style settings), it cannot intercept a presentation
+    // ray or retain a cached identity. Visible dim/ghost models remain valid.
+    if entity_type == ET_PLAYER && (0..MAX_CLIENTS as i32).contains(&number) {
+        let bolt1 = state.map_or(0, |s| field_i32(s, "bolt1"));
+        return !crate::japro_cg::classify(style, number, bolt1, false).visible;
+    }
+    false
 }
 
 /// Client info key read straight from `CS_PLAYERS + client`.
@@ -427,6 +476,54 @@ mod tests {
         // Upstream tests nonzero bolt1, not only its duel (1) value.
         assert!(crosshair_name(&game, &viewer, 3, false, Some(&racer), 1.0, true, 1.0).is_none());
         assert!(crosshair_name(&game, &viewer, 3, false, Some(&normal), 1.0, true, 1.0).is_some());
+    }
+
+    #[test]
+    fn japro_crosshair_trace_passes_through_bystanders_but_not_movers_or_opponent() {
+        let style = crate::japro_cg::StyleViewer {
+            japro: true, client_num: 0, dueling: true, duel_index: 7,
+            ..Default::default()
+        };
+        // No HIDE_NONDUELERS bit: jaPRO trace culling is unconditional in a duel.
+        assert!(trace_skips(&style, 0, 3, ET_PLAYER, Some(&state(&[]))));
+        assert!(trace_skips(&style, 0, 9, ET_PLAYER, Some(&state(&[("bolt1", 1)]))));
+        assert!(!trace_skips(&style, 0, 7, ET_PLAYER, None));
+        assert!(!trace_skips(&style, 0, 100, ET_MOVER, None));
+        assert!(trace_skips(&style, 0, 101, ET_NPC, None));
+        // Same predicate invalidates a cached bystander even outside current PVS.
+        assert!(trace_skips(&style, 0, 3, ET_PLAYER, None));
+        // Reconstructed opponent POV: preserve the actual pair, not client zero
+        // as a default opponent or a newly guessed duel partner.
+        assert_eq!(duel_opponent_for(&style, 7), Some(0));
+        assert_eq!(duel_opponent_for(&style, 3), None);
+        assert!(!trace_skips(&style, 7, 0, ET_PLAYER, None));
+        assert!(trace_skips(&style, 7, 7, ET_PLAYER, None));
+        assert!(trace_skips(&style, 7, 3, ET_PLAYER, None));
+    }
+
+    #[test]
+    fn crosshair_trace_preserves_visible_players_outside_duels_and_ja_plus_alpha_rules() {
+        let mut style = crate::japro_cg::StyleViewer {
+            japro: true, client_num: 0, ..Default::default()
+        };
+        let dueler = state(&[("bolt1", 1)]);
+        assert!(!trace_skips(&style, 0, 3, ET_PLAYER, Some(&dueler)));
+        style.style_player = crate::japro_cg::style::HIDE_DUELERS;
+        assert!(trace_skips(&style, 0, 3, ET_PLAYER, Some(&dueler)));
+        style = crate::japro_cg::StyleViewer {
+            japlus: true, client_num: 0, dueling: true, duel_index: 7,
+            japlus_duel_alpha: -1, ..Default::default()
+        };
+        assert!(!trace_skips(&style, 0, 3, ET_PLAYER, None));
+        style.japlus_duel_alpha = 0;
+        assert!(trace_skips(&style, 0, 3, ET_PLAYER, None));
+        assert!(!trace_skips(&style, 0, 7, ET_PLAYER, None));
+        assert!(!trace_skips(&style, 0, 101, ET_NPC, None));
+        style.free_spectator = true;
+        assert!(!trace_skips(&style, -1, 3, ET_PLAYER, None));
+        style.japlus = false;
+        style.dueling = false;
+        assert!(!trace_skips(&style, -1, 3, ET_PLAYER, None));
     }
 
     #[test]

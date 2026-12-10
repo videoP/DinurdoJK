@@ -125,7 +125,7 @@ float3 runtime_dynamic_light_debug(VertexOut wp_input) {
 
     let cluster = cluster_for_fragment(wp_input);
     let normal = normalize(wp_input.world_normal);
-    for (var i = 0u; i < min(cluster.count, 32u); i += 1u) {
+    for (var i = 0u; i < min(cluster.count, 64u); i += 1u) {
         let light = dynamic_lights[cluster.indices[i]];
         let is_area = light.emitter.w >= 0.5 && light.emitter.w < 2.5;
         
@@ -394,7 +394,7 @@ LegacyDynamicLighting clustered_dynamic_light_legacy(VertexOut wp_input, Weather
     let normal = normalize(wp_input.world_normal);
     let specular_normal = weather_reflection_normal(normal, weather);
     let view_direction = normalize(camera.camera_pos_time.xyz - wp_input.world_position);
-    for (var i = 0u; i < min(cluster.count, 32u); i += 1u) {
+    for (var i = 0u; i < min(cluster.count, 64u); i += 1u) {
         let light = dynamic_lights[cluster.indices[i]];
         let already_baked=local_light_already_baked(light,wp_input);
         if (already_baked && !(ENABLE_WEATHER_SURFACE && (weather.wetness > 0.001 || weather.puddle > 0.001))) { continue; }
@@ -454,7 +454,7 @@ float3 clustered_dynamic_light_pbr(VertexOut wp_input, float3 albedo, float2 uv,
     let n = surface.n;
     let v = surface.v;
     var illumination = float3(0.0);
-    for (var i = 0u; i < min(cluster.count, 32u); i += 1u) {
+    for (var i = 0u; i < min(cluster.count, 64u); i += 1u) {
         let light = dynamic_lights[cluster.indices[i]];
         if (local_light_already_baked(light,wp_input)) { continue; }
         if (!direct_light_source_enabled(light)) {

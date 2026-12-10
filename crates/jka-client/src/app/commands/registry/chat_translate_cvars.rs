@@ -60,6 +60,25 @@ app_cvars! {
         implementations: []
     }
 
+    APP_CG_CHATTRANSLATERECENT {
+        runtime: CvarDef::new("cg_chatTranslateRecent", "", "language codes",
+            "Recent outgoing chat translation destinations, most recent first (up to five).",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.chat_translation.settings.outgoing_recent.join(" ")),
+            |app, value| {
+                app.chat_translation.settings.set_outgoing_recent(&value.to_string());
+                Ok(())
+            }),
+        config: CvarBinding {
+            load_presentation: Some(|settings, _name, value| {
+                settings.chat_translate.set_outgoing_recent(value);
+            }),
+            archive: Some((28162, |state| state.presentation.chat_translate.outgoing_recent.join(" "))),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
     APP_CG_CHATTRANSLATEDISPLAY {
         runtime: CvarDef::new("cg_chatTranslateDisplay", "0", "0..2",
             "How translated chat is shown: 0 translation replaces the message, 1 original with the translation under it, 2 original only (translations on request in the console).",

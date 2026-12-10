@@ -45,7 +45,6 @@ mod cgame;
 mod global_cosmetics;
 mod profile_wire;
 mod chat_log;
-mod cloud_noise;
 mod cloud_wind;
 mod color_grading;
 mod gamma;

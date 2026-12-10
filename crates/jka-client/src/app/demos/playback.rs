@@ -425,6 +425,8 @@ impl GameSession {
         self.messages = 0;
         self.snapshots = 0;
         self.phase = SessionPhase::WaitingForMap;
+        self.gameplay_media_finished = false;
+        self.gameplay_media_load = None;
         self.map_name = None;
         self.pending_snapshot = None;
         self.current_snapshot = None;
@@ -977,6 +979,7 @@ impl App {
             return;
         }
 
+        if !self.preload_session_combat() { return; }
         let now = Instant::now();
         let launch_seek_ms = self.demo_launch_seek_ms.take();
         let result = {
@@ -1166,7 +1169,6 @@ impl App {
             ),
         };
         // CG_DrawStats -> CG_DrawVehicleHud inputs for this frame (cg.time).
-        self.update_vehicle_hud(sample.server_time);
         // CG_DrawActiveFrame: trap->SetUserCmdValue(..., bUseFighterPitch)
         // selects m_pitchVeh for a fighter under bg_fighterAltControl.
         self.fighter_pitch_controls = sample.policy.vehicle_num != 0
@@ -1194,6 +1196,7 @@ impl App {
             self.camera.pitch = -view.angles[0].to_radians();
             self.camera.roll = view.angles[2].to_radians();
             self.apply_falling_death_camera(&sample);
+            self.update_vehicle_hud(sample.server_time);
             return;
         }
         let latch_input_available = sample.policy.health > 0
@@ -1312,6 +1315,7 @@ impl App {
                 }
             }
             self.apply_falling_death_camera(&sample);
+            self.update_vehicle_hud(sample.server_time);
             return;
         }
         self.camera.position = glam::Vec3::from_array(sample.eye_position);
@@ -1334,6 +1338,7 @@ impl App {
             self.render_view_latch = ViewLatchMode::Direct;
         }
         self.apply_falling_death_camera(&sample);
+        self.update_vehicle_hud(sample.server_time);
     }
 
     pub(in crate::app) fn apply_demo_fake_camera(
@@ -1611,7 +1616,7 @@ impl App {
         self.sync_demo_camera_capture();
         let speed = DEMO_FREE_SPEEDS[self.demo_free_speed_index];
         self.console_status =
-            format!("DEMO CAMERA: FREE · {speed:.0} U/S (MOVE BINDS, WEAPNEXT/WEAPPREV SPEED)");
+            format!("DEMO CAMERA: FREE Â· {speed:.0} U/S (MOVE BINDS, WEAPNEXT/WEAPPREV SPEED)");
         self.publish_transient_ui();
     }
 
@@ -1752,6 +1757,7 @@ impl App {
             .net
             .as_ref()
             .and_then(|net| u16::try_from(net.session().client_num()).ok());
+        let world_debug_allowed = self.world_visibility_debug_allowed();
         let (advance, sample, debug_lines) = {
             let playback = self
                 .game_session
@@ -1826,12 +1832,17 @@ impl App {
             playback
                 .player_presenter
                 .set_skinning_mode(self.video.ghoul2_skinning);
+            playback.player_presenter.set_capsule_proxy_enabled(
+                self.video.capsule_shadows != 0 || (world_debug_allowed && self.video.capsule_shadow_debug), self.video.capsule_shadow_geometry);
             playback
                 .player_presenter
                 .set_early_frustum_cull(self.video.ghoul2_early_cull);
             playback
                 .entity_presenter
-                .set_draw_map_models(self.video.draw_map_models);
+                .set_draw_map_models(!world_debug_allowed || self.video.draw_map_models);
+            playback.entity_presenter.set_ao_fields_enabled(
+                self.video.ao_fields && self.video.thermal_vision == 0,
+            );
             playback.entity_presenter.set_entity_pvs_enabled(self.video.pvs_mode != crate::ui::PvsMode::Off);
             playback.entity_presenter.set_md3_geometry_cache(self.video.md3_geometry_cache);
             playback.entity_presenter.set_md3_lod_settings(
@@ -1901,11 +1912,17 @@ impl App {
                 // Dynamic saber cuts run their mesh work on the shared lane.
                 playback.player_presenter.set_background_cpu(self.background_jobs.cpu_handle());
             }
-            let rt_rigid_casters_enabled = self.video.dynamic_lights == DynamicLightsMode::RayTracedHardware;
+            playback.player_presenter.set_ao_fields_enabled(
+                self.video.ao_fields && self.video.thermal_vision == 0,
+            );
+            let rt_rigid_casters_enabled = self.video.dynamic_lights == DynamicLightsMode::RayTracedHardware
+                || crate::renderer::surfel_ray_queries_requested()
+                || (crate::renderer::cached_world_gi_requested(self.video.sun_override,self.video.active_relighting_mode())
+                    && crate::renderer::gi_source_enabled(crate::renderer::GI_DYNAMIC));
             let blob_shadow_settings = self.video.player_blob_shadow_settings();
             playback
                 .weapon_fx
-                .set_rt_lighting(self.video.dynamic_lights == DynamicLightsMode::RayTracedHardware);
+                .set_rt_lighting(rt_rigid_casters_enabled);
             if let Some(sound) = playback.sound_presenter.as_mut() {
                 sound.set_connection_client_num(if playback.live && !playback.local {
                     connection_client_num
@@ -2006,7 +2023,8 @@ impl App {
                 let mut predict = |snap: &ProtocolSnapshot,
                                    next: Option<&ProtocolSnapshot>,
                                    entities: &[PresentedEntity],
-                                   duel_states: [crate::cgame::PrivateDuelState; 2]| {
+                                   duel_states: [crate::cgame::PrivateDuelState; 2],
+                                   configstrings: &std::collections::BTreeMap<u16, Vec<u8>>| {
                     if jk2 {
                         let Some(world) = world.as_mut() else { return Ok(None) };
                         let native = predictor.jk2.get_or_insert_with(Default::default);
@@ -2046,6 +2064,7 @@ impl App {
                     };
                     let input = crate::net::PredictionInput {
                         session,
+                        configstrings,
                         snap,
                         next,
                         time: server_time,

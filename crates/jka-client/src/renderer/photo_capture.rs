@@ -2,6 +2,7 @@
 //! not reflection probes or repeated screenshots of the swapchain.
 use super::{block_on, Renderer, RenderSnapshot, ScreenshotFormat, ViewLatchMode};
 use super::capture::ScreenshotDestination;
+use super::screen_slang;
 #[path = "photo_plan.rs"]
 pub(crate) mod plan;
 #[path = "photo_stream.rs"]
@@ -287,7 +288,7 @@ impl CaptureSceneState {
 struct CapturePreparation {
     jobs: (u64, u64, u64, u64, usize, usize),
     world: Option<super::WorldShaderVariantKey>,
-    lighting: Option<(u64, bool, bool, bool)>,
+    lighting: Option<(u64, bool, bool)>,
     atmosphere: bool,
     ocean: bool,
     ninja_pools: u8,
@@ -301,13 +302,13 @@ impl CapturePreparation {
         Self {
             jobs: (jobs.queued, jobs.completed, jobs.stale, jobs.failed, jobs.compiling, jobs.ready),
             world: world.map(|w| w.active_pipeline_variant),
-            lighting: world.map(|w| (w.static_sun.generation, w.sun_bake.ready, w.sun_bake.has_masks(), w.static_ao_lightmap_active)),
+            lighting: world.map(|w| (w.static_sun.generation, w.sun_bake.ready, w.sun_bake.has_masks())),
             atmosphere: source.blue_water_sky.is_some(),
             ocean: source.ocean_render_ready(),
             ninja_pools: source.ocean.as_ref().map_or(0, |o| o.capture_ninja_ready_mask()),
             river_owners: source.river_promotion_active,
             pending: jobs.compiling != 0 || source.scene_rebuild_pending || source.world_variant_pending.is_some()
-                || source.static_ao_pending.is_some() || source.baked_brightness.busy
+                || source.static_ao_busy() || source.baked_brightness.busy
                 || world.is_some_and(|w| w.sun_bake.capture_pending() || w.static_sun.capture_pending()),
         }
     }
@@ -798,7 +799,7 @@ fn wait_capture_preparation(source: &mut Renderer, deadline: std::time::Instant,
         if state.jobs.3 != 0 {
             return Err("Screenshot pipeline compilation failed; no image saved (see renderer console)".into());
         }
-        let baking = source.static_ao_pending.is_some() || source.world.as_ref().is_some_and(|w|
+        let baking = source.static_ao_busy() || source.world.as_ref().is_some_and(|w|
             w.sun_bake.capture_pending() || w.static_sun.capture_pending());
         // Ready PSOs are installed only by their owning frame preparation
         // code. Return to render when compilation and CPU bake work are idle.
@@ -823,8 +824,13 @@ fn downsample(source: &Renderer, input: &wgpu::Texture, size: [u32;2], factor: u
         source: wgpu::ShaderSource::Wgsl(include_str!("photo_downsample.wgsl")
             .replace("FACTOR_VALUE", &format!("{factor}i")).into()),
     });
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("Photo spatial AA resolve"), layout: None,
+    // Explicit layout: the Slang route cannot derive one.
+    let layout = screen_slang::single_group_layout(device, "Photo spatial AA resolve", wgpu::ShaderStages::FRAGMENT, &[
+        wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+    ]);
+    let pipeline = screen_slang::render_defined(device, screen_slang::ScreenShader::PhotoDownsample,
+        &format!("#define DJK_FACTOR {factor}\n"), &wgpu::RenderPipelineDescriptor {
+        label: Some("Photo spatial AA resolve"), layout: Some(&layout),
         vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_main"), buffers: &[], compilation_options: Default::default() },
         fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_main"), targets: &[Some(wgpu::ColorTargetState { format: input.format(), blend: None, write_mask: wgpu::ColorWrites::ALL })], compilation_options: Default::default() }),
         primitive: Default::default(), depth_stencil: None, multisample: Default::default(), multiview_mask: None, cache: None,

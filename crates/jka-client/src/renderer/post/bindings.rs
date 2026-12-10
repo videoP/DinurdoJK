@@ -201,6 +201,7 @@ pub(in crate::renderer) fn create_post_bind_group(
     cloud_detail_view: &wgpu::TextureView,
     cloud_noise_sampler: &wgpu::Sampler,
     cloud_transfer_view: &wgpu::TextureView,
+    tess_inside_probe_view: &wgpu::TextureView,
     weather_occlusion_view: &wgpu::TextureView,
     rain_haze_mask_view: &wgpu::TextureView,
     cloud_weather_view: &wgpu::TextureView,
@@ -296,6 +297,10 @@ pub(in crate::renderer) fn create_post_bind_group(
                 resource: wgpu::BindingResource::TextureView(cloud_transfer_view),
             },
             wgpu::BindGroupEntry {
+                binding: 28,
+                resource: wgpu::BindingResource::TextureView(tess_inside_probe_view),
+            },
+            wgpu::BindGroupEntry {
                 binding: 18,
                 resource: wgpu::BindingResource::TextureView(weather_occlusion_view),
             },
@@ -376,31 +381,32 @@ pub(in crate::renderer) fn create_bloom_bind_groups(
     scene_view: &wgpu::TextureView,
     authored_glow_view: Option<&wgpu::TextureView>,
     bloom: Option<&BloomPyramid>,
+    mode_buffer: &wgpu::Buffer,
 ) -> Option<[wgpu::BindGroup; 3]> {
     let bloom = bloom?;
-    let sources = [scene_view, &bloom.views[0], &bloom.views[1]];
-    let authored_sources = [
-        authored_glow_view.unwrap_or(scene_view),
-        &bloom.views[0],
-        &bloom.views[1],
+    let sources = [
+        (scene_view, authored_glow_view.unwrap_or(scene_view)),
+        (&bloom.views[0], &bloom.views[0]),
+        (&bloom.views[1], &bloom.views[1]),
     ];
-    Some(std::array::from_fn(|level| {
+    Some(sources.map(|(source, authored)| {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("JKA bloom downsample bind group"),
             layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(sources[level]),
+                    resource: wgpu::BindingResource::TextureView(source),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(authored_sources[level]),
+                    resource: wgpu::BindingResource::TextureView(authored),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(sampler),
                 },
+                wgpu::BindGroupEntry { binding: 3, resource: mode_buffer.as_entire_binding() },
             ],
         })
     }))

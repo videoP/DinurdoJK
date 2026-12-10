@@ -57,7 +57,7 @@ fn hv_local_light_scattering(froxel: vec3<u32>, world: vec3<f32>, depth: f32, ra
     }
     let cluster = cluster_for_froxel(froxel, depth);
     var result = vec3<f32>(0.0);
-    for (var i = 0u; i < min(cluster.count, 32u); i++) {
+    for (var i = 0u; i < min(cluster.count, 64u); i++) {
         let index = cluster.indices[i];
         if (index >= lighting_settings.values.y || index >= arrayLength(&dynamic_lights)) {
             continue;

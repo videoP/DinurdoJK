@@ -199,7 +199,7 @@ fn fogged(c:vec4<f32>,p:vec3<f32>,b:bool)->vec4<f32>{{return c;}}
                     Mode::DstColorAdd,
                     Mode::SightShellNoDepth,
                 ] {
-                    let pipeline = super::super::pipelines::create_dynamic_model_pipeline(
+                    let pipeline = super::super::pipelines::create_dynamic_model_pipeline_recipe(
                         &device,
                         &layout,
                         &shader,
@@ -208,6 +208,8 @@ fn fogged(c:vec4<f32>,p:vec3<f32>,b:bool)->vec4<f32>{{return c;}}
                         mode,
                         false,
                         false,
+                        false,
+                        super::super::native::model(false,super::super::native::Variant::Encoded),
                     );
                     for background in [0.02, 0.2, 0.6] {
                         for layers in [1, 2] {

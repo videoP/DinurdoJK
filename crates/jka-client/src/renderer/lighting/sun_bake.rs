@@ -284,10 +284,7 @@ fn cache_path(source: &Source, key: u64) -> PathBuf {
         .collect();
     source
         .cache
-        .directory
-        .parent()
-        .unwrap_or(&source.cache.directory)
-        .join("relighting")
+        .relighting_directory
         .join(format!(
             "{name}-{:016x}-{key:016x}.sunpng",
             source.cache.map_hash

@@ -363,13 +363,17 @@ pub(in crate::scene) fn prepare_static_light_grid(
             };
             (shift(ambient), shift(directed))
         };
+        // Faces are the renderer's world axes (+X -X +Y -Y +Z -Z, Y up), as
+        // Bevy's world-aligned ambient cubes: bsp.wgsl and the model shaders
+        // index them with the renderer-space normal. Expressed here in JKA
+        // space (renderer [x, y, z] = JKA [x, z, -y]) to dot with `direction`.
         let axes = [
             [1.0_f32, 0.0, 0.0],
             [-1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, -1.0, 0.0],
             [0.0, 0.0, 1.0],
             [0.0, 0.0, -1.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0],
         ];
         for (face_index, axis) in axes.into_iter().enumerate() {
             let ndotl =
@@ -491,11 +495,20 @@ pub(in crate::scene) fn prepare_static_light_grid(
     }))
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(in crate::scene) struct SurfaceLightCandidate {
     pub(in crate::scene) light: DynamicLight,
     pub(in crate::scene) weight: f32,
+    /// Merged fixtures only: q3map2-style axial pieces, `[x, y, z, area
+    /// fraction]` in render space (already nudged off the emitter like the
+    /// fixture position). Empty when the fixture is a single piece.
+    pub(in crate::scene) pieces: Vec<[f32; 4]>,
+    /// Merged fixtures only: the fitted emitter rectangle.
+    pub(in crate::scene) quad: Option<crate::scene::LampQuad>,
 }
+
+/// Per-fixture emitter shapes keyed by the fixture lamp's position bits.
+pub type StaticLampPieces = Vec<([u32; 3], crate::scene::LampShape)>;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(in crate::scene) struct SurfaceLightBuildStats {
@@ -589,6 +602,8 @@ fn append_emitting_triangle(
                 shader_promotion_mask,
             },
             weight: area * luminance * value,
+            pieces: Vec::new(),
+            quad: None,
         });
     }
 }
@@ -615,7 +630,7 @@ pub(in crate::scene) fn append_surface_light_triangle(
 pub(in crate::scene) fn bsp_surface_lights(
     mesh: &jka_assets::bsp::Mesh,
     materials: &[SurfaceMaterial],
-) -> (Vec<DynamicLight>, Vec<DynamicLight>, SurfaceLightBuildStats, Vec<DynamicLight>) {
+) -> (Vec<DynamicLight>, Vec<DynamicLight>, SurfaceLightBuildStats, Vec<DynamicLight>, StaticLampPieces) {
     let mut authored_candidates = Vec::new();
     let mut promoted_candidates = Vec::new();
     let mut static_promoted_candidates = Vec::new();
@@ -660,8 +675,11 @@ pub(in crate::scene) fn bsp_surface_lights(
                     0
                 };
                 // One emitter per evidence part: each toggle adds only its
-                // own stages' light, and enabled parts sum.
-                for part in promoted.parts.iter().flatten() {
+                // own stages' light, and enabled parts sum. Time-independent
+                // parts are lit by their per-fixture lamp (bake list, below,
+                // uncapped); this capped runtime pool keeps only flickering
+                // parts, which have no fixture lamp.
+                for part in promoted.parts.iter().flatten().filter(|part| part.bake_value <= 0.0) {
                     append_emitting_triangle(
                         &mut promoted_candidates,
                         positions,
@@ -677,14 +695,14 @@ pub(in crate::scene) fn bsp_surface_lights(
         }
         if let Some(authored) = surface_light {
             append_emitting_patches(&mut static_authored_candidates, &patches,
-                authored.value, authored.color, two_sided, 0);
+                authored.value, authored.color, authored.subdivide, two_sided, 0);
         }
         if let Some(promoted) = material.shader_light.filter(|p| p.bake_reasons != 0) {
             let overlap = if surface_light.is_some() { materials::SHADER_LIGHT_AUTHORED_OVERLAP } else { 0 };
             // Time-independent stages only, one static lamp per evidence part.
             for part in promoted.parts.iter().flatten().filter(|part| part.bake_value > 0.0) {
                 append_emitting_patches(&mut static_promoted_candidates, &patches,
-                    part.bake_value, part.bake_color, two_sided, part.reasons | overlap);
+                    part.bake_value, part.bake_color, promoted.subdivide, two_sided, part.reasons | overlap);
             }
         }
     }
@@ -717,6 +735,13 @@ pub(in crate::scene) fn bsp_surface_lights(
     let mut bake_candidates:Vec<_>=static_authored_candidates.into_iter()
         .chain(static_promoted_candidates).collect();
     bake_candidates.sort_by(|a,b|b.weight.total_cmp(&a.weight));
+    let lamp_pieces: StaticLampPieces = bake_candidates.iter()
+        .filter(|candidate| candidate.pieces.len() > 1 || candidate.quad.is_some())
+        .map(|candidate| (candidate.light.position.map(f32::to_bits), crate::scene::LampShape {
+            pieces: candidate.pieces.clone(),
+            quad: candidate.quad,
+        }))
+        .collect();
     let static_bake_lights=bake_candidates.into_iter().map(|candidate|candidate.light).collect();
     authored_candidates.truncate(MAX_REALTIME_SURFACE_LIGHTS);
     promoted_candidates.truncate(MAX_REALTIME_SURFACE_LIGHTS);
@@ -726,7 +751,7 @@ pub(in crate::scene) fn bsp_surface_lights(
     let mut lights = Vec::with_capacity(stats.authored_selected + stats.promoted_selected);
     lights.extend(authored_candidates.into_iter().map(|candidate| candidate.light));
     lights.extend(promoted_candidates.into_iter().map(|candidate| candidate.light));
-    (lights, gi_authored_lights, stats, static_bake_lights)
+    (lights, gi_authored_lights, stats, static_bake_lights, lamp_pieces)
 }
 
 /// Merge triangles sharing an edge and emitting in the same direction. A
@@ -734,7 +759,7 @@ pub(in crate::scene) fn bsp_surface_lights(
 fn append_emitting_patches(
     candidates: &mut Vec<SurfaceLightCandidate>,
     triangles: &[([Vec3; 3], Vec3)],
-    value: f32, color: [f32; 3], two_sided: bool, mask: u32,
+    value: f32, color: [f32; 3], subdivide: f32, two_sided: bool, mask: u32,
 ) {
     use std::collections::HashMap;
     fn root(parents: &mut [usize], mut i: usize) -> usize {
@@ -755,15 +780,17 @@ fn append_emitting_patches(
             edges.get_mut(&edge).unwrap().push(i);
         }
     }
-    let mut groups = std::collections::BTreeMap::<usize,(Vec3,Vec3,f32)>::new();
+    let mut groups = std::collections::BTreeMap::<usize,(Vec3,Vec3,f32,Vec<usize>)>::new();
     for (i,(p,n)) in triangles.iter().enumerate() {
         let area = (p[1]-p[0]).cross(p[2]-p[0]).length()*0.5;
         if !area.is_finite() || area <= 0.01 { continue; }
-        let group = groups.entry(root(&mut parents,i)).or_insert((Vec3::ZERO,Vec3::ZERO,0.0));
-        group.0 += (p[0]+p[1]+p[2])*(area/3.0); group.1 += *n*area; group.2 += area;
+        let group = groups.entry(root(&mut parents,i)).or_insert((Vec3::ZERO,Vec3::ZERO,0.0,Vec::new()));
+        group.0 += (p[0]+p[1]+p[2])*(area/3.0); group.1 += *n*area; group.2 += area; group.3.push(i);
     }
-    for (_, (centroid,normal,area)) in groups {
+    for (_, (centroid,normal,area,members)) in groups {
         let normal = normal.normalize_or_zero();
+        let pieces = fixture_pieces(triangles, &members, area, subdivide, normal);
+        let quad = fixture_quad(triangles, &members, centroid / area, normal);
         // q3map2 RadSubdivideDiffuseLight: photons = value * area * areaScale.
         // Subdivision only splits that total across pieces; one fixture keeps it.
         let photons = value * area * Q3MAP_AREA_SCALE;
@@ -783,8 +810,117 @@ fn append_emitting_patches(
                 extra_distance:(area/std::f32::consts::PI).sqrt(),
                 shader_promotion_mask:mask,
             }, weight:area*surface_light_luminance(color).max(0.0)*value,
+            pieces, quad,
         });
     }
+}
+
+/// Largest number of pieces a fixture is shaded with in real time.
+const MAX_FIXTURE_PIECES: usize = 12;
+
+/// q3map2 RadSubdivideDiffuseLight splits an emitting winding on axial planes
+/// until its bounds fit `subdivide`, and makes each piece its own area light
+/// (photons = value * piece area * areaScale) at the piece's bounds centre.
+/// q3map2 then integrates each piece's polygon (PointToPolygonFormFactor);
+/// the runtime evaluates points, so pieces must be much smaller than
+/// q3map2's default 999 for a strip or panel to light as a strip or panel
+/// rather than one blob. The piece size is the shader's
+/// `q3map_lightSubdivide` capped at 128, widened only to bound the count.
+fn fixture_pieces(
+    triangles: &[([Vec3; 3], Vec3)], members: &[usize], area: f32, subdivide: f32, normal: Vec3,
+) -> Vec<[f32; 4]> {
+    if members.is_empty() || !(area > 0.0) { return Vec::new(); }
+    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    for &i in members { for p in triangles[i].0 { lo = lo.min(p); hi = hi.max(p); } }
+    let extent = (hi - lo).max_element();
+    let mut size = subdivide.clamp(32.0, 128.0).max((area / 8.0).sqrt());
+    if extent <= size { return Vec::new(); }
+    loop {
+        // Fine fragments (longest-edge bisection, as for runtime samples),
+        // binned into axial cells of `size`: the same partition q3map2's
+        // recursive bounds-midpoint split produces for a regular fixture.
+        let limit = (size * 0.5).max(8.0);
+        let mut cells = std::collections::BTreeMap::<[i32; 3], (Vec3, f32)>::new();
+        for &i in members {
+            let mut pending = vec![(triangles[i].0, 0_u8)];
+            while let Some((t, depth)) = pending.pop() {
+                let e = [t[0].distance(t[1]), t[1].distance(t[2]), t[2].distance(t[0])];
+                let longest = if e[0] >= e[1] && e[0] >= e[2] { 0 } else if e[1] >= e[2] { 1 } else { 2 };
+                if e[longest] > limit && depth < 12 {
+                    let (a, b, c) = match longest { 0 => (t[0], t[1], t[2]), 1 => (t[1], t[2], t[0]), _ => (t[2], t[0], t[1]) };
+                    let m = (a + b) * 0.5;
+                    pending.push(([a, m, c], depth + 1));
+                    pending.push(([m, b, c], depth + 1));
+                    continue;
+                }
+                let piece_area = (t[1] - t[0]).cross(t[2] - t[0]).length() * 0.5;
+                if !(piece_area > 0.0) { continue; }
+                let centre = (t[0] + t[1] + t[2]) / 3.0;
+                let key = ((centre - lo) / size).floor().as_ivec3().to_array();
+                let cell = cells.entry(key).or_insert((Vec3::ZERO, 0.0));
+                cell.0 += centre * piece_area;
+                cell.1 += piece_area;
+            }
+        }
+        if cells.len() <= MAX_FIXTURE_PIECES {
+            let total: f32 = cells.values().map(|c| c.1).sum();
+            if cells.len() <= 1 || !(total > 0.0) { return Vec::new(); }
+            return cells.values().map(|(sum, a)| {
+                let p = *sum / *a + normal * 8.0;
+                [p.x, p.y, p.z, *a / total]
+            }).collect();
+        }
+        size *= 1.5;
+    }
+}
+
+/// Minimum-area rectangle around a fixture's vertices on its plane (0.5
+/// degree search over a quarter turn). The direct light integrates this
+/// polygon exactly, at the fixture's q3map2 radiance spread over its area.
+fn fixture_quad(
+    triangles: &[([Vec3; 3], Vec3)], members: &[usize], origin: Vec3, normal: Vec3,
+) -> Option<crate::scene::LampQuad> {
+    if members.is_empty() || normal.length_squared() < 0.5 || !origin.is_finite() { return None; }
+    let (b1, b2) = quad_basis(normal);
+    let points: Vec<[f32; 2]> = members.iter()
+        .flat_map(|&i| triangles[i].0)
+        .map(|p| { let d = p - origin; [d.dot(b1), d.dot(b2)] })
+        .collect();
+    let mut best: Option<(f32, f32, [f32; 4])> = None;
+    for step in 0..180 {
+        let angle = (step as f32 * 0.5).to_radians();
+        let (s, c) = angle.sin_cos();
+        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for p in &points {
+            let x = p[0] * c + p[1] * s;
+            let y = -p[0] * s + p[1] * c;
+            lo = [lo[0].min(x), lo[1].min(y)];
+            hi = [hi[0].max(x), hi[1].max(y)];
+        }
+        let area = (hi[0] - lo[0]) * (hi[1] - lo[1]);
+        if area.is_finite() && best.is_none_or(|(a, _, _)| area < a) {
+            best = Some((area, angle, [lo[0], lo[1], hi[0], hi[1]]));
+        }
+    }
+    let (_, angle, [x0, y0, x1, y1]) = best?;
+    let (s, c) = angle.sin_cos();
+    let tx = b1 * c + b2 * s;
+    let ty = normal.cross(tx);
+    let center = origin + tx * ((x0 + x1) * 0.5) + ty * ((y0 + y1) * 0.5);
+    Some(crate::scene::LampQuad {
+        center: center.to_array(),
+        axis_x: (tx * ((x1 - x0) * 0.5).max(1.0)).to_array(),
+        half_y: ((y1 - y0) * 0.5).max(1.0),
+    })
+}
+
+/// Duff et al. 2017 orthonormal basis; light_interface.wgsl
+/// quad_light_basis_x/y must match.
+pub fn quad_basis(n: Vec3) -> (Vec3, Vec3) {
+    let s = if n.z >= 0.0 { 1.0 } else { -1.0 };
+    let a = -1.0 / (s + n.z);
+    let b = n.x * n.y * a;
+    (Vec3::new(1.0 + s * n.x * n.x * a, s * b, -s * n.x), Vec3::new(b, s + n.y * n.y * a, -n.y))
 }
 
 /// q3map2 `areaScale` default (q3map2.h).
@@ -806,7 +942,7 @@ mod static_lamp_tests {
         let a=Vec3::ZERO; let b=Vec3::X*64.0; let c=Vec3::Z*32.0; let d=b+c;
         let triangles=vec![([a,b,c],n),([b,d,c],n),([a+Vec3::X*256.0,b+Vec3::X*256.0,c+Vec3::X*256.0],n)];
         let mut lamps=Vec::new();
-        append_emitting_patches(&mut lamps,&triangles,300.0,[1.0;3],false,materials::SHADER_LIGHT_GLOW);
+        append_emitting_patches(&mut lamps,&triangles,300.0,[1.0;3],999.0,false,materials::SHADER_LIGHT_GLOW);
         assert_eq!(lamps.len(),2);
         // q3map2 photons = value * area * 0.25, stored as photons / 255.
         assert!((lamps[0].light.intensity-300.0*2048.0*0.25/255.0).abs()<1e-3);
@@ -1243,7 +1379,7 @@ pub(in crate::scene) fn build_voxel_probe_gi(
     })
 }
 
-pub(in crate::scene) const STATIC_BSP_AO_CACHE_VERSION: u32 = 11;
+pub(in crate::scene) const STATIC_BSP_AO_CACHE_VERSION: u32 = 16;
 
 // NetRadiant Custom q3map2 defaults for the Quake3/JKA lighting model. Keep
 // these next to source-map parsing: runtime/FX dlights intentionally retain the

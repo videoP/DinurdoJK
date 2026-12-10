@@ -1,5 +1,6 @@
 use super::{GrassDrawPath, GrassPreparedDraw, GrassRenderer, create_grass_shadow_pipeline, texture_entry};
 use crate::pipeline_jobs::{PipelineJobKey, PipelineJobManager};
+use crate::renderer::screen_slang::ScreenShader;
 
 pub(super) struct NinjaGrass {
     pub(super) draw_paths: [GrassDrawPath; 2],
@@ -29,7 +30,7 @@ impl NinjaGrass {
         let layout = self.shadow_layout.clone();
         let shader = self.shadow_shader.clone();
         jobs.request(key, "grass blade material shadow", move || {
-            create_grass_shadow_pipeline(&device, &layout, &shader, reverse_z)
+            create_grass_shadow_pipeline(&device, &layout, &shader, ScreenShader::NinjaGrassShadow, reverse_z)
         });
         false
     }
@@ -106,6 +107,8 @@ impl GrassRenderer {
                 texture_entry(8),
                 sampler_entry(9, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT),
                 texture_entry(10),
+                super::tuft_params_layout_entry(),
+                super::burn::layout_entry(),
             ],
         });
         let wind_view = self.wind_noise_texture().create_view(&Default::default());
@@ -123,10 +126,12 @@ impl GrassRenderer {
                 texture_binding(8, mask),
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::Sampler(&sampler) },
                 texture_binding(10, noise),
+                wgpu::BindGroupEntry { binding: 11, resource: self.tuft_defaults.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&self.burn.view) },
             ],
         });
 
-        let draw_path = |instances, base, vertex_offset, tangent| {
+        let draw_path = |instances, base, vertex_offset, tangent, slang| {
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Grass blade material draw layout"),
                 bind_group_layouts: &[
@@ -139,7 +144,7 @@ impl GrassRenderer {
             wgsl.push_str(source.wind);
             wgsl.push('\n');
             wgsl.push_str(source.material);
-            GrassDrawPath::new(pipeline_layout, blade_shader(device, wgsl))
+            GrassDrawPath::new(pipeline_layout, blade_shader(device, wgsl), slang)
         };
         let draw_paths = [
             draw_path(
@@ -147,12 +152,14 @@ impl GrassRenderer {
                 include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/grass.wgsl")),
                 "vertex_m += ninja_grass_offset(height_factor, wind_strength_turbulence, vec2<f32>(sin_turn, cos_turn)) * world_scale;",
                 "out.blade_tangent = vec2<f32>(cos_turn, -sin_turn);",
+                ScreenShader::NinjaGrass,
             ),
             draw_path(
                 &self.prepared_layout,
                 include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/grass_prepared.wgsl")),
                 "vertex_m += ninja_grass_offset(height_factor, turbulence, vec2<f32>(instance.sin_turn, instance.cos_turn)) * (world_scale * instance.crushed_factor);",
                 "out.blade_tangent = vec2<f32>(instance.cos_turn, -instance.sin_turn);",
+                ScreenShader::NinjaGrassPrepared,
             ),
         ];
         let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

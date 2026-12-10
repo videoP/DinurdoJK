@@ -473,6 +473,7 @@ fn flash_surface(flash: &EventFlash, current_time: i32) -> Option<DynamicModelSu
         indices: Arc::new(indices),
         lighting_origin: None,
         rt_rigid: None,
+        ao_glm: None,
         rt_skinned_key: None,
         ghoul2_gpu: None,
         cloth_gpu: None, fx_gpu_sprites: None,

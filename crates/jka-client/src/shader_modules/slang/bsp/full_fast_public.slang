@@ -187,6 +187,8 @@ static const uint MATERIAL_FLAG_LEGACY_CONSTANT_TINT = 0x08000000u;
 
 static const uint MATERIAL_FLAG_ENCODED_MODULATION = 0x10000000u;
 
+static const uint MATERIAL_FLAG_WORLD_SPECULAR_ALPHA = 0x20000000u;
+
 static const uint MATERIAL_SURFACE_KIND_SHIFT = 8u;
 
 [[vk::binding(1, 0)]] Texture2D<float4> foliage_wind_noise : register(t1, space0);
@@ -232,6 +234,8 @@ Material djk_value_additive_stage1() { Material m; m.header = additive_stage1.he
 Material djk_value_additive_stage2() { Material m; m.header = additive_stage2.header; m.vector_s = additive_stage2.vector_s; m.vector_t = additive_stage2.vector_t; m.mods[0] = additive_stage2.mods[0]; m.mods[1] = additive_stage2.mods[1]; m.mods[2] = additive_stage2.mods[2]; m.mods[3] = additive_stage2.mods[3]; m.mods[4] = additive_stage2.mods[4]; m.mods[5] = additive_stage2.mods[5]; m.mods[6] = additive_stage2.mods[6]; m.mods[7] = additive_stage2.mods[7]; m.color = additive_stage2.color; m.params = additive_stage2.params; m.pbr_params0 = additive_stage2.pbr_params0; m.pbr_params1 = additive_stage2.pbr_params1; m.reflection_probe = additive_stage2.reflection_probe; m.planar_plane = additive_stage2.planar_plane; m.wave_rgb = additive_stage2.wave_rgb; m.wave_alpha = additive_stage2.wave_alpha; m.wave_funcs = additive_stage2.wave_funcs; m.ocean_color = additive_stage2.ocean_color; m.ocean_material = additive_stage2.ocean_material; m.ocean_waves = additive_stage2.ocean_waves; m.ocean_blend_color = additive_stage2.ocean_blend_color; m.deform_move_vector = additive_stage2.deform_move_vector; m.deform_move_wave = additive_stage2.deform_move_wave; return m; }
 
 float tc_stretch_wave(uint kind, float phase);
+
+float world_specular_alpha(float3 position, float3 normal, float3 viewer);
 
 float wave_noise(float t);
 
@@ -381,6 +385,19 @@ let x = frac(phase);
     let a = frac(sin(n0 * 127.1) * 43758.5453) * 2.0 - 1.0;
     let b = frac(sin((n0 + 1.0) * 127.1) * 43758.5453) * 2.0 - 1.0;
     return lerp(a, b, t*t*(3.0 - 2.0*t));
+}
+
+
+float world_specular_alpha(float3 position, float3 normal, float3 viewer) {
+let light_delta = float3(-960.0, 96.0, -1980.0) - position;
+    let view_delta = viewer - position;
+    let light = light_delta * rsqrt(max(dot(light_delta, light_delta), 1e-12));
+    let view = view_delta * rsqrt(max(dot(view_delta, view_delta), 1e-12));
+    let n = normal * rsqrt(max(dot(normal, normal), 1e-12));
+    let reflected = 2.0 * dot(n, light) * n - light;
+    let l = clamp(dot(reflected, view), 0.0, 1.0);
+    let l2 = l * l;
+    return floor(l2 * l2 * 255.0) / 255.0;
 }
 
 
@@ -566,6 +583,9 @@ VertexOut output = (VertexOut)0;
     output.color = input.color;
     if (((material.header.w & MATERIAL_FLAG_BAKED_ADDITIVE) != 0u)) {
         output.color = baked_additive_vertex_gain(input.color, input.lightmap_uv.x);
+    }
+    if (((material.header.w & MATERIAL_FLAG_WORLD_SPECULAR_ALPHA) != 0u)) {
+        output.color.a = world_specular_alpha(world_position, input.normal, camera.camera_pos_time.xyz);
     }
     
     

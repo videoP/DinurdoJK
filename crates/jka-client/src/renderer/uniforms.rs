@@ -47,7 +47,7 @@ pub(in crate::renderer) struct MaterialUniform {
     // `rgbGen wave` / `alphaGen wave`: base, amplitude, phase, frequency.
     pub(in crate::renderer) wave_rgb: [f32; 4],
     pub(in crate::renderer) wave_alpha: [f32; 4],
-    // x: rgb waveform id, y: alpha waveform id (see jka_assets::shader::WaveFunc::id).
+    // x/y: rgb/alpha waveform IDs; z: move waveform ID; w: authored lightmap page + 1 (0 = none).
     pub(in crate::renderer) wave_funcs: [u32; 4],
     pub(in crate::renderer) ocean_color: [f32; 4],
     // xyz authored reflectance (-1 = default), w roughness (-1 = default).
@@ -312,7 +312,7 @@ pub(in crate::renderer) struct PostCloudTemporalTuningSettings {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(in crate::renderer) struct PostCloudVariationSettings {
-    pub(in crate::renderer) values: [f32; 4], // thickness variation, cloud size, wind variation gate, shape evolution gate
+    pub(in crate::renderer) values: [f32; 4], // x: Legacy thickness variation / Tesseract world span; yzw: cloud size, gust, wind shift
 }
 
 #[repr(C)]

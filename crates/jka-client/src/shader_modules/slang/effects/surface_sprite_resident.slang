@@ -1,5 +1,5 @@
 // WP06: port of surface_sprite_resident.wgsl, including referenced named WGSL sections.
-// Candidate only; consult port.json for ABI and compiler status.
+// Live on Vulkan. Keep in step with surface_sprite_resident.wgsl, the other-backend path.
 struct Camera {
     column_major float4x4 view_proj;
     float4 camera_pos_time;
@@ -44,7 +44,7 @@ struct VertexOutput {
 };
 
 [shader("vertex")]
-VertexOutput vs_main(uint vertex_index : SV_VertexID, uint instance_index : SV_InstanceID) {
+VertexOutput vs_main(uint vertex_index : SV_VulkanVertexID, uint instance_index : SV_VulkanInstanceID) {
     VertexOutput output;
     let sprite = instances[instance_index];
     let emitter = emitters[sprite.emitter];

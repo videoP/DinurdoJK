@@ -69,7 +69,7 @@ struct PointLight {
 
 struct ClusterRecord {
     uint count;
-    uint indices[32];
+    uint indices[64];
 };
 
 struct LightingSettings {
@@ -421,6 +421,7 @@ static const bool PBR_VERTEX_LIGHTGRID = WP_OVERRIDE_PBR_VERTEX_LIGHTGRID;
 [[vk::binding(34, 1)]] Texture2DArray<float4> baked_local_texture : register(t34, space1);
 
 [[vk::binding(35, 1)]] Texture2D<float4> static_sun_aux : register(t35, space1);
+[[vk::binding(38, 1)]] Texture2D<float4> static_sun_detail : register(t38, space1);
 [[vk::binding(2, 1)]] Texture2D<float4> lightmap_texture : register(t2, space1);
 [[vk::binding(3, 1)]] SamplerState lightmap_sampler : register(s3, space1);
 [[vk::binding(4, 1)]] ConstantBuffer<Material> material : register(b4, space1);
@@ -1603,7 +1604,7 @@ float3x3 cotangent_frame(VertexOut wp_input) {
     let duv1 = ddx(wp_input.uv);
     let duv2 = ddy(wp_input.uv);
     let determinant = duv1.x * duv2.y - duv1.y * duv2.x;
-    if (abs(determinant) < 1e-8) {
+    if (abs(determinant) <= 1e-4 * length(duv1) * length(duv2)) {
         return geometric_frame(wp_input);
     }
     let tangent = normalize((dp1 * duv2.y - dp2 * duv1.y) / determinant);
@@ -2222,7 +2223,7 @@ float3 runtime_dynamic_light_debug(VertexOut wp_input) {
 
     let cluster = cluster_for_fragment(wp_input);
     let normal = normalize(wp_input.world_normal);
-    for (var i = 0u; i < min(cluster.count, 32u); i += 1u) {
+    for (var i = 0u; i < min(cluster.count, 64u); i += 1u) {
         let light = dynamic_lights[cluster.indices[i]];
         let is_area = light.emitter.w >= 0.5 && light.emitter.w < 2.5;
         
@@ -2491,7 +2492,7 @@ LegacyDynamicLighting clustered_dynamic_light_legacy(VertexOut wp_input, Weather
     let normal = normalize(wp_input.world_normal);
     let specular_normal = weather_reflection_normal(normal, weather);
     let view_direction = normalize(camera.camera_pos_time.xyz - wp_input.world_position);
-    for (var i = 0u; i < min(cluster.count, 32u); i += 1u) {
+    for (var i = 0u; i < min(cluster.count, 64u); i += 1u) {
         let light = dynamic_lights[cluster.indices[i]];
         let already_baked=local_light_already_baked(light,wp_input);
         if (already_baked && !(ENABLE_WEATHER_SURFACE && (weather.wetness > 0.001 || weather.puddle > 0.001))) { continue; }
@@ -2774,7 +2775,7 @@ StaticPbrLighting static_baked_pbr(VertexOut wp_input, float3 albedo, float2 uv,
     let deluxe_sample = wp_sample(deluxemap_texture, lightmap_sampler, wp_input.lightmap_uv);
     let jka_direction = deluxe_sample.rgb * 2.0 - float3(1.0);
     let renderer_direction = float3(jka_direction.x, jka_direction.z, -jka_direction.y);
-    let compiled_deluxe = deluxe_sample.a > 0.5 && dot(renderer_direction, renderer_direction) >= 1e-5;
+    let compiled_deluxe = pbr_settings.deluxe.x > 0.5 && deluxe_sample.a > 0.5 && dot(renderer_direction, renderer_direction) >= 1e-5;
     if (compiled_deluxe) {
         l = normalize(renderer_direction);
     } else if (static_lightgrid.origin_enabled.w > 0.5) {
@@ -2951,7 +2952,7 @@ float3 clustered_dynamic_light_pbr(VertexOut wp_input, float3 albedo, float2 uv,
     let n = surface.n;
     let v = surface.v;
     var illumination = float3(0.0);
-    for (var i = 0u; i < min(cluster.count, 32u); i += 1u) {
+    for (var i = 0u; i < min(cluster.count, 64u); i += 1u) {
         let light = dynamic_lights[cluster.indices[i]];
         if (local_light_already_baked(light,wp_input)) { continue; }
         if (!direct_light_source_enabled(light)) {
@@ -3554,7 +3555,7 @@ float3 ocean_dynamic_lighting(VertexOut wp_input, float3 n, float3 view_dir, flo
     let cluster = cluster_for_fragment(wp_input);
     var illumination = float3(0.0);
     let f0 = float3(0.02);
-    for (var i = 0u; i < min(cluster.count, 32u); i += 1u) {
+    for (var i = 0u; i < min(cluster.count, 64u); i += 1u) {
         let light = dynamic_lights[cluster.indices[i]];
         if (!direct_light_source_enabled(light)) {
             continue;
@@ -4281,6 +4282,7 @@ float3 light_bsp_surface(float3 lightmap, float flux, VertexOut wp_input) {
     } else {
         unshadowed = select(composed_lightmap_receiver(wp_input), lightmap, remove_baked_sun(lightmap, flux, wp_input));
     }
+    if (static_receiver && (lighting_settings.baked_sun_debug_mode.w & (1u<<11u))!=0u) return unshadowed;
     var remaining = unshadowed;
     if (!fully_realtime) { remaining = shade_baked_local(unshadowed, wp_input); }
     if (static_receiver || lighting_settings.baked_sun_debug_mode.x != 0u
@@ -7550,7 +7552,93 @@ float lightmap_moving_sun_visibility(VertexOut wp_input) {
 
 
 
-float4 static_csm_composed_sun(float3 lightmap, float flux, VertexOut wp_input) {
+// Compact fine celestial flux residuals in the existing sun-aux mip 1.
+uint adaptive_sun_word(uint offset,uint width) {
+    uint4 bytes=uint4(round(static_sun_detail.Load(int3(int(offset%width),int(offset/width),0))*255.0));
+    return bytes.x | (bytes.y<<8u) | (bytes.z<<16u) | (bytes.w<<24u);
+}
+uint adaptive_sun_cell(uint2 cell,uint blocks_x,uint width) {
+    uint2 block=cell/8u;
+    uint table=adaptive_sun_word(4u+block.y*blocks_x+block.x,width);
+    if (table==0u) return 0u;
+    uint2 local=cell%8u;
+    return adaptive_sun_word(table+local.y*8u+local.x,width);
+}
+float adaptive_sun_value(uint tile,uint2 p,uint width) {
+    if (tile==0u) return 0.0;
+    uint2 local=p%8u;
+    uint i=local.y*8u+local.x;
+    uint byte=(adaptive_sun_word(tile+i/4u,width)>>((i%4u)*8u))&255u;
+    return (float(byte)-128.0)/127.0;
+}
+// Exact coarse reference at fine-grid coordinates, only needed where
+// the fine bilinear footprint straddles a coarse texel center.
+float adaptive_sun_coarse(uint tile,uint2 cell,float2 at,uint width) {
+    float2 q=clamp((at-float2(cell*8u)+0.5)*0.125+0.5,float2(0.0),float2(2.0));
+    uint2 lo=min(uint2(floor(q)),uint2(1u));
+    float2 f=q-float2(lo);
+    uint i=tile+16u+lo.y*3u+lo.x;
+    float a=asfloat(adaptive_sun_word(i,width));
+    float b=asfloat(adaptive_sun_word(i+1u,width));
+    float c=asfloat(adaptive_sun_word(i+3u,width));
+    float d=asfloat(adaptive_sun_word(i+4u,width));
+    return lerp(lerp(a,b,f.x),lerp(c,d,f.x),f.y);
+}
+float2 adaptive_sun_lookup(float2 uv) {
+    uint width,height,levels;
+    static_sun_detail.GetDimensions(0u,width,height,levels);
+    if (width*height<4u || adaptive_sun_word(0u,width)!=0x34414e53u) return float2(0.0);
+    uint2 dims=uint2(adaptive_sun_word(1u,width),adaptive_sun_word(2u,width));
+    if (any(dims==uint2(0u))) return float2(0.0);
+    uint blocks_x=(dims.x+7u)/8u;
+    float2 at=clamp(uv,float2(0.0),float2(1.0))*float2(dims*8u)-0.5;
+    int2 p=int2(floor(at)); float2 f=frac(at);
+    int2 hi=int2(dims*8u)-1;
+    uint2 a=uint2(clamp(p,int2(0),hi));
+    uint2 b=uint2(clamp(p+int2(1,0),int2(0),hi));
+    uint2 c=uint2(clamp(p+int2(0,1),int2(0),hi));
+    uint2 d=uint2(clamp(p+int2(1,1),int2(0),hi));
+    uint tile=adaptive_sun_cell(a/8u,blocks_x,width);
+    uint tb=tile,tc=tile,td=tile;
+    if (any(b/8u!=a/8u)) tb=adaptive_sun_cell(b/8u,blocks_x,width);
+    if (any(c/8u!=a/8u)) tc=adaptive_sun_cell(c/8u,blocks_x,width);
+    if (all(d/8u==b/8u)) td=tb;
+    else if (all(d/8u==c/8u)) td=tc;
+    else if (any(d/8u!=a/8u)) td=adaptive_sun_cell(d/8u,blocks_x,width);
+    if ((tile|tb|tc|td)==0u) return float2(0.0);
+    float delta=lerp(lerp(adaptive_sun_value(tile,a,width),adaptive_sun_value(tb,b,width),f.x),
+        lerp(adaptive_sun_value(tc,c,width),adaptive_sun_value(td,d,width),f.x),f.y);
+    float coverage=lerp(lerp(tile!=0u?1.0:0.0,tb!=0u?1.0:0.0,f.x),lerp(tc!=0u?1.0:0.0,td!=0u?1.0:0.0,f.x),f.y);
+    if ((a.x%8u==3u && b.x==a.x+1u) || (a.y%8u==3u && c.y==a.y+1u)) {
+        uint anchor=tile; uint2 cell=a/8u;
+        if (anchor==0u) {anchor=tb; cell=b/8u;}
+        if (anchor==0u) {anchor=tc; cell=c/8u;}
+        if (anchor==0u) {anchor=td; cell=d/8u;}
+        float ca=adaptive_sun_coarse(anchor,cell,float2(a),width);
+        float cb=adaptive_sun_coarse(anchor,cell,float2(b),width);
+        float cc=adaptive_sun_coarse(anchor,cell,float2(c),width);
+        float cd=adaptive_sun_coarse(anchor,cell,float2(d),width);
+        float2 query_at=lerp(lerp(float2(a),float2(b),f.x),lerp(float2(c),float2(d),f.x),f.y);
+        float actual=adaptive_sun_coarse(anchor,cell,query_at,width);
+        delta+=coverage*(lerp(lerp(ca,cb,f.x),lerp(cc,cd,f.x),f.y)-actual);
+    }
+    return float2(delta,coverage);
+}
+float adaptive_sun_delta(float2 uv) {return adaptive_sun_lookup(uv).x;}
+
+float4 refine_composed_sun(float3 lightmap,float flux,VertexOut wp_input) {
+    if ((lighting_settings.baked_sun_debug_mode.w & (1u<<10u))==0u || lighting_settings.runtime_sun_radiance.w<0.5) return float4(lightmap,flux);
+    float delta=adaptive_sun_delta(wp_input.lightmap_uv);
+    if (delta==0.0) return float4(lightmap,flux);
+    float3 gain=float3(1.0);
+    if ((lighting_settings.baked_sun_debug_mode.w & (1u<<8u))!=0u) gain=baked_sky_overlay_gain(wp_input.lightmap_uv);
+    float gain_y=max(baked_luminance(gain),1e-4);
+    float corrected=max(flux+delta*gain_y,0.0);
+    float applied=(corrected-flux)/gain_y;
+    return float4(max(lightmap+lighting_settings.runtime_sun_radiance.rgb*gain*applied,float3(0.0)),corrected);
+}
+
+float4 static_csm_composed_sun(float3 lightmap, float flux, VertexOut wp_input, float4 refined) {
     if ((lighting_settings.baked_sun_debug_mode.z & 8u) == 0u || lighting_settings.runtime_sun_radiance.w < 0.5) {
         return vec4(0.0);
     }
@@ -7565,20 +7653,25 @@ float4 static_csm_composed_sun(float3 lightmap, float flux, VertexOut wp_input) 
     let radiance = lighting_settings.runtime_sun_radiance.rgb;
     let csm = max(lightmap + radiance * (unshadowed * sun_shadow_transmission(wp_input, wp_input.world_normal) - flux), vec3(0.0));
     if (inside >= 1.0) { return vec4(csm, 1.0); }
-    var baked = lightmap;
-    if (flux > 0.0) {
-        baked = max(lightmap - radiance * flux * (1.0 - lightmap_moving_sun_visibility(wp_input)) * shadow_settings.params.z, vec3(0.0));
+    var baked = refined.rgb;
+    if (refined.a > 0.0) {
+        baked = max(refined.rgb - radiance * refined.a * (1.0 - lightmap_moving_sun_visibility(wp_input)) * shadow_settings.params.z, vec3(0.0));
     }
     return vec4(lerp(baked, csm, inside), 1.0);
 }
 
 float3 shade_composed_sun(float3 lightmap, float flux, VertexOut wp_input) {
-    let static_csm = static_csm_composed_sun(lightmap, flux, wp_input);
+    if ((lighting_settings.baked_sun_debug_mode.w & (1u<<11u))!=0u) {
+        float support=adaptive_sun_lookup(wp_input.lightmap_uv).y;
+        return lerp(float3(0.13,0.02,0.02),float3(0.05,1.0,0.15),support);
+    }
+    let refined=refine_composed_sun(lightmap,flux,wp_input);
+    let static_csm = static_csm_composed_sun(lightmap, flux, wp_input,refined);
     if (static_csm.w > 0.5) { return static_csm.rgb; }
-    if (flux <= 0.0) { return lightmap; }
+    if (refined.a <= 0.0) { return refined.rgb; }
     let visibility = lightmap_moving_sun_visibility(wp_input);
     if (lighting_settings.runtime_sun_radiance.w > 0.5) {
-        return max(lightmap-lighting_settings.runtime_sun_radiance.rgb*flux*(1.0-visibility)*shadow_settings.params.z,vec3(0.0));
+        return max(refined.rgb-lighting_settings.runtime_sun_radiance.rgb*refined.a*(1.0-visibility)*shadow_settings.params.z,vec3(0.0));
     }
     if (visibility >= 0.9999) { return lightmap; }
     

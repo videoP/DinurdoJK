@@ -278,6 +278,7 @@ impl PlayerPresenter {
         // limited to actively grappling characters.
         if game.is_japro() || game.is_japlus() {
             for ent in entities.iter().filter(|ent| ent.entity_type == crate::cgame::ET_MISSILE) {
+                if game.duel_hides_missile(ent) { continue; }
                 if let Some(owner) = crate::cgame::grapple::grapple_owner(ent, game) {
                     self.grapple_owners.insert(owner);
                 }
@@ -568,8 +569,8 @@ impl PlayerPresenter {
                 }
                 body_alpha = fade.alpha / 255.0;
             }
-            if entity.entity_type != ET_BODY && entity_eflags & EF_DISINTEGRATION == 0 {
-                self.queue_blob_shadow(entity);
+            if entity.entity_type == ET_PLAYER && entity_eflags & EF_DISINTEGRATION == 0 {
+                self.queue_blob_shadow(entity, None);
             }
             if entity.entity_type == ET_NPC
                 && entity.state.field_i32("NPC_class").unwrap_or(0) == crate::cgame::CLASS_VEHICLE
@@ -669,7 +670,14 @@ impl PlayerPresenter {
                 view,
                 false, // Snapshot entityState does not contain authoritative pm_type.
             ) {
-                Ok(mut player_draws) => draws.append(&mut player_draws),
+                Ok(mut player_draws) => {
+                    if !hidden && !player_draws.is_empty()
+                        && self.enemy_ground_marker_eligible(entity, info.team)
+                    {
+                        self.queue_ground_mark(entity, None, true, info.team);
+                    }
+                    draws.append(&mut player_draws);
+                }
                 Err(error) => {
                     self.report_player_status(
                         entity.number,
@@ -847,7 +855,7 @@ impl PlayerPresenter {
             && entity.state.field_i32("eFlags").unwrap_or(0) & EF_NODRAW == 0
             && entity.state.field_i32("eFlags2").unwrap_or(0) & EF2_SHIP_DEATH == 0
         {
-            self.queue_blob_shadow(entity);
+            self.queue_blob_shadow(entity, None);
         }
         if entity.entity_type == ET_PLAYER && i32::from(entity.number) == self.viewer_client {
             self.viewer_anim_debug = None;
@@ -941,6 +949,7 @@ impl PlayerPresenter {
         let mut draws = result?;
         for draw in &mut draws {
             draw.rt_rigid = None;
+            draw.ao_glm = None;
             draw.rt_skinned_key = None;
         }
         Ok(draws)
@@ -1082,6 +1091,14 @@ impl PlayerPresenter {
                 },
             }
         };
+        // NPC blobs need the actual model chosen by registration, not the
+        // player-sized guess formerly emitted before model lookup. Race ghosts
+        // do not carry an NPC model request and cannot enter this path.
+        if npc_model_request.is_some() && self.npc_blob_shadow_enabled(entity) {
+            if let Some(radius) = model.blob_bind_radius() {
+                self.queue_blob_shadow(entity, Some(radius));
+            }
+        }
         let local_emote = if entity.entity_type == ET_PLAYER
             && npc_model_request.is_none()
         {
@@ -2539,6 +2556,7 @@ impl PlayerPresenter {
                         let mut ghost = surface.clone();
                         ghost.alpha_mode = DynamicModelAlphaMode::Blend;
                         ghost.rt_rigid = None;
+                        ghost.ao_glm = None;
                         ghost.rt_skinned_key = None;
                         ghost.lighting_origin = None;
                         ghost.authored_glow = false;
@@ -2666,6 +2684,7 @@ impl PlayerPresenter {
                         _ => DynamicModelAlphaMode::Blend,
                     };
                     base.rt_rigid = None;
+                    base.ao_glm = None;
                     base.rt_skinned_key = None;
                     draws.push(base);
                 }
@@ -2731,6 +2750,7 @@ impl PlayerPresenter {
                     surface.authored_lighting = false;
                     surface.authored_glow = false;
                     surface.rt_rigid = None;
+                    surface.ao_glm = None;
                     surface.rt_skinned_key = None;
                 }
             }
@@ -2760,6 +2780,7 @@ impl PlayerPresenter {
                     surface.authored_lighting = false;
                     surface.authored_glow = false;
                     surface.rt_rigid = None;
+                    surface.ao_glm = None;
                     surface.rt_skinned_key = None;
                 }
             }
@@ -2867,6 +2888,7 @@ impl PlayerPresenter {
                     self.custom_shell_cpu_geometry(&mut shell, surface, uv_xform, env_map, bulge_height);
                     shell.authored_glow = authored_glow;
                     shell.rt_rigid = None;
+                    shell.ao_glm = None;
                     shell.rt_skinned_key = None;
                     draws.push(shell);
                     for (overlay_texture, overlay_mode, overlay_uv, overlay_glow, overlay_env) in &overlays {
@@ -2886,6 +2908,7 @@ impl PlayerPresenter {
                         self.custom_shell_cpu_geometry(&mut overlay, surface, *overlay_uv, *overlay_env, bulge_height);
                         overlay.authored_glow = *overlay_glow;
                         overlay.rt_rigid = None;
+                        overlay.ao_glm = None;
                         overlay.rt_skinned_key = None;
                         draws.push(overlay);
                     }

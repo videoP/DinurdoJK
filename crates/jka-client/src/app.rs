@@ -134,6 +134,7 @@ mod map_mod_ent;
 mod egui_emote_radial;
 mod shader_remap_editor;
 mod settings_page;
+mod shader_cache_build;
 mod server_browser_page;
 mod profile_page;
 mod profile_force;
@@ -722,12 +723,17 @@ pub struct App {
     vote_map_candidate: Option<(String, Instant)>,
     vote_map_prewarm: Option<map_loading::VoteMapPrewarm>,
     vote_map_prewarm_token: u64,
+    /// Setup > Debug & tools "Build shader cache" job.
+    shader_cache: shader_cache_build::ShaderCacheBuilder,
     vote_map_frame_us: Arc<std::sync::atomic::AtomicU32>,
     window: Option<Arc<Window>>,
     render: Option<RenderThread>,
     /// Avoid enqueuing empty combat HUD updates every gameplay tick.
     combat_ui_was_active: bool,
     startup_first_frame_seen: bool,
+    /// Startup continued before any frame presented (Alt+Tab during launch);
+    /// the eventual first present is then only a presentation milestone.
+    startup_continued_unpresented: bool,
     camera: Camera,
     /// Render-only mapping from the newest real local viewangles onto the camera.
     /// Third-person data is produced by the existing OpenJK camera port.
@@ -1061,6 +1067,7 @@ pub struct App {
     console_scale: f32,
     console_hl2: bool,
     console_hl2_rect: [f32; 4],
+    console_hl2_layout: console_state::Hl2LogLayout,
     /// One-shot HL2 log scroll request; the classic console has its own scroll index.
     console_hl2_scroll_to: Option<usize>,
     /// Keyboard PageUp/PageDown distance pending for the HL2 log viewport.
@@ -1278,6 +1285,7 @@ pub struct App {
     display_transition_until: Option<Instant>,
     loading: Option<MapLoadingState>,
     static_ao_progress: Option<(u32, u32)>,
+    world_gi_progress: Option<(u32, &'static str)>,
     sun_bake_progress: Option<(u32, crate::renderer::SunBakeStage)>,
     /// Live calibrated coefficient from render thread; never stored in r_bakedSunRemoval.
     baked_sun_auto_status: crate::renderer::BakedSunAutoStatus,

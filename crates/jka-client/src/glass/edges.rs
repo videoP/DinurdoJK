@@ -1,6 +1,7 @@
 //! Geometry coverage and nearest-boundary coordinates, shared by all glass paths.
 //! The private depth target contains glass only: foreground actors cannot invent
 //! pane boundaries. Normal discontinuities also seed bevels on faceted models.
+use crate::renderer::screen_slang::{self, ComputeShader};
 use wgpu::util::DeviceExt;
 
 // Coverage has a private glass-only depth attachment. It is always 32-bit,
@@ -194,7 +195,7 @@ impl Resources {
             immediate_size: 0,
         });
         let pipeline = |entry| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            screen_slang::compute(device, ComputeShader::GlassEdges, &wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&pipeline_layout),
                 module: &shader,
@@ -414,7 +415,8 @@ impl Bounds {
             immediate_size: 0,
         });
         let pipeline = |entry| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            let slang = if entry == "reduce" { ComputeShader::GlassBoundsReduce } else { ComputeShader::GlassBoundsFinalize };
+            screen_slang::compute(device, slang, &wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&pipeline_layout),
                 module: &shader,

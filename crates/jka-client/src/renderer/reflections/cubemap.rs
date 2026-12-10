@@ -6,6 +6,7 @@ use crate::renderer::{
 use wgpu::util::DeviceExt;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+use crate::renderer::screen_slang::{self, ScreenShader};
 const SOURCE: &str = include_str!("cubemap.wgsl");
 #[path = "cubemap_view.rs"]
 mod view;
@@ -53,9 +54,33 @@ fn filter_pipeline(
     shader: &wgpu::ShaderModule,
     entry: &str,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let (slang, layout) = if entry == "fs_brdf" {
+        let empty = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(entry),
+            bind_group_layouts: &[],
+            immediate_size: 0,
+        });
+        (ScreenShader::CubemapBrdf, empty)
+    } else {
+        let filter = screen_slang::single_group_layout(
+            device,
+            entry,
+            wgpu::ShaderStages::FRAGMENT,
+            &[
+                wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::Cube,
+                    multisampled: false,
+                },
+                wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                screen_slang::buffer(wgpu::BufferBindingType::Uniform),
+            ],
+        );
+        (ScreenShader::CubemapFilter, filter)
+    };
+    screen_slang::render(device, slang, &wgpu::RenderPipelineDescriptor {
         label: Some(entry),
-        layout: None,
+        layout: Some(&layout),
         vertex: wgpu::VertexState {
             module: shader,
             entry_point: Some("vs_fullscreen"),
@@ -215,8 +240,8 @@ impl Renderer {
             pbr: true,
             pom: self.pom_enabled,
             pom_mip_aware: true,
-            deluxe: self.deluxe_mapping_enabled,
-            deluxe_specular: self.deluxe_specular > 0.0,
+            deluxe: true,
+            deluxe_specular: self.effective_deluxe_specular() > 0.0,
             pbr_vertex_lightgrid: world.active_pipeline_variant.pbr_vertex_lightgrid,
             baked_sun_relight: world.active_pipeline_variant.baked_sun_relight,
             ..Default::default()

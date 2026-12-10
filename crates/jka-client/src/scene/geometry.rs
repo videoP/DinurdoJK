@@ -19,6 +19,7 @@ pub(in crate::scene) struct WorldGeometryChunk {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::scene) struct GrassPatchKey {
+    pub(in crate::scene) tuft: crate::materials::GrassTuftMaterial,
     pub(in crate::scene) cell_x: i32,
     pub(in crate::scene) cell_z: i32,
     pub(in crate::scene) pvs_signature: Vec<u64>,
@@ -26,6 +27,7 @@ pub(in crate::scene) struct GrassPatchKey {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(in crate::scene) struct GrassWorkerPatchKey {
+    pub(in crate::scene) tuft: crate::materials::GrassTuftMaterial,
     pub(in crate::scene) cell_x: i32,
     pub(in crate::scene) cell_z: i32,
     pub(in crate::scene) signature_id: u32,
@@ -47,6 +49,10 @@ pub(in crate::scene) struct GroupKey {
     pub(in crate::scene) fog_num: i32,
     pub(in crate::scene) transparent_order: usize,
     pub(in crate::scene) planar_group: Option<PlanarGroupKey>,
+    /// Streamed HMM surfaces draw apart from the rest of their material, so
+    /// their draws never share index ranges with patch or compiled-model LOD.
+    /// Always false with r_hmm 0.
+    pub(in crate::scene) hmm: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

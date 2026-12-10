@@ -23,6 +23,122 @@ pub(in crate::app) struct ConsolePathLink {
     pub(in crate::app) target: PathBuf,
 }
 
+/// A scroll position in logical text, independent of the current wrap width.
+/// `inset` is the viewport top relative to the visual row containing `col`.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::app) struct Hl2LogAnchor {
+    pub line: usize,
+    pub col: usize,
+    pub inset: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Hl2RowMetric {
+    height: f32,
+    fresh: bool,
+}
+
+/// Keep last-known heights as estimates during reflow. Only visible records
+/// must be exact immediately; the rest are measured in bounded batches.
+/// Absolute f64 prefix offsets permit O(1) front eviction and append without
+/// shifting the whole ring (even in a long-running console session).
+#[derive(Default)]
+pub(in crate::app) struct Hl2LogLayout {
+    pub width: f32,
+    pub pixels_per_point: f32,
+    pub allow_hex_colors: bool,
+    rows: std::collections::VecDeque<Hl2RowMetric>,
+    offsets: std::collections::VecDeque<f64>,
+    dirty_from: Option<usize>,
+    next_stale: usize,
+    pub anchor: Option<Hl2LogAnchor>, // None = follow the live bottom
+    pub font_refresh_frames: u8,
+}
+
+impl Hl2LogLayout {
+    pub fn invalidate(&mut self) {
+        self.rows.clear();
+        self.offsets.clear();
+        self.dirty_from = None;
+        self.next_stale = 0;
+        self.anchor = None;
+    }
+
+    pub fn invalidate_row(&mut self, index: usize) {
+        if let Some(row) = self.rows.get_mut(index) {
+            row.fresh = false;
+            self.next_stale = self.next_stale.min(index);
+        }
+    }
+
+    pub fn invalidate_metrics(&mut self) {
+        for row in &mut self.rows { row.fresh = false; }
+        self.next_stale = 0;
+    }
+
+    pub fn drop_front(&mut self) {
+        if self.rows.pop_front().is_some() {
+            self.offsets.pop_front();
+            self.dirty_from = self.dirty_from.map(|i| i.saturating_sub(1));
+            self.next_stale = self.next_stale.saturating_sub(1);
+        }
+        if let Some(anchor) = &mut self.anchor {
+            if anchor.line == 0 { anchor.col = 0; anchor.inset = 0.0; }
+            anchor.line = anchor.line.saturating_sub(1);
+        }
+    }
+
+    pub fn sync_count(&mut self, count: usize, estimate: f32) {
+        if self.rows.len() > count { self.invalidate(); }
+        if self.offsets.is_empty() { self.offsets.push_back(0.0); }
+        while self.rows.len() < count {
+            self.rows.push_back(Hl2RowMetric { height: estimate, fresh: false });
+            let next = self.offsets.back().copied().unwrap_or(0.0) + f64::from(estimate);
+            self.offsets.push_back(next);
+        }
+    }
+
+    pub fn needs_measurement(&self, index: usize) -> bool {
+        !self.rows[index].fresh
+    }
+
+    pub fn set_height(&mut self, index: usize, height: f32) {
+        let row = &mut self.rows[index];
+        if row.height != height {
+            row.height = height;
+            self.dirty_from = Some(self.dirty_from.map_or(index, |i| i.min(index)));
+        }
+        row.fresh = true;
+    }
+
+    pub fn next_stale(&mut self) -> Option<usize> {
+        while self.next_stale < self.rows.len() && self.rows[self.next_stale].fresh {
+            self.next_stale += 1;
+        }
+        (self.next_stale < self.rows.len()).then_some(self.next_stale)
+    }
+
+    pub fn sync_offsets(&mut self) {
+        if let Some(start) = self.dirty_from.take() {
+            for i in start..self.rows.len() {
+                self.offsets[i + 1] = self.offsets[i] + f64::from(self.rows[i].height);
+            }
+        }
+    }
+
+    pub fn offset(&self, index: usize) -> f32 {
+        (self.offsets[index] - self.offsets[0]) as f32
+    }
+
+    pub fn height(&self, index: usize) -> f32 { self.rows[index].height }
+
+    pub fn row_at(&self, y: f32) -> usize {
+        let absolute = self.offsets[0] + f64::from(y);
+        self.offsets.partition_point(|&offset| offset <= absolute)
+            .saturating_sub(1).min(self.rows.len().saturating_sub(1))
+    }
+}
+
 /// One physical text row, referring to a visible-character interval in an
 /// unchanged logical console message. Explicit line breaks are separate sources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +303,7 @@ impl App {
 
     pub(in crate::app) fn clear_console_output(&mut self) {
         self.console_reflow.borrow_mut().valid = false;
+        self.console_hl2_layout.invalidate();
         self.console_lines.clear();
         self.console_line_kinds.clear();
         // TaystJK's Con_Clear_f blanks the console text backing the recent
@@ -233,6 +350,7 @@ impl App {
         let preserve_scroll = self.console_scroll > 0;
         if self.console_lines.len() >= MAX_CONSOLE_LINES {
             self.console_reflow.borrow_mut().valid = false;
+            self.console_hl2_layout.drop_front();
             self.console_lines.pop_front();
             self.console_line_kinds.pop_front();
             self.console_path_links.pop_front();
@@ -321,6 +439,7 @@ impl App {
             .collect();
         if keep.iter().all(|&keep| keep) { return; }
         let mut cursor = 0;
+        self.console_hl2_layout.invalidate();
         self.console_lines.retain(|_| { let keep = keep[cursor]; cursor += 1; keep });
         let mut cursor = 0;
         self.console_line_kinds.retain(|_| { let keep = keep[cursor]; cursor += 1; keep });
@@ -1073,9 +1192,9 @@ impl App {
         else {
             return;
         };
-        // The floating HL2 log uses logical (unwrapped) record rows. Let its
-        // scroll area reveal the requested line rather than changing the
-        // classic console's physical-row scroll offset.
+        // The floating HL2 log has its own variable-height record index.
+        // Let its scroll area reveal the requested line rather than changing
+        // the classic console's physical-row scroll offset.
         if self.console_hl2 {
             self.console_hl2_scroll_to = Some(hit.line);
             return;

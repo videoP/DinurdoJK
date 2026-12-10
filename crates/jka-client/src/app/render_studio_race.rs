@@ -789,6 +789,7 @@ pub(in crate::app) fn silhouettes(
             shell.texture = None;
             shell.lighting_origin = None;
             shell.rt_rigid = None;
+            shell.ao_glm = None;
             shell.rt_skinned_key = None;
             shell.authored_glow = false;
             if let Some(gpu) = shell.ghoul2_gpu.as_mut() {

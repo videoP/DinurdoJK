@@ -321,6 +321,7 @@ fn local_cubemap_captured_entity_blocks_baked_light_on_all_faces_on_gpu() {
             vertices: Arc::new(vertices),
             lighting_origin: None,
             rt_rigid: None,
+            ao_glm: None,
             rt_skinned_key: None,
             ghoul2_gpu: None,
             cloth_gpu: None, fx_gpu_sprites: None,

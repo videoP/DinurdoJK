@@ -284,17 +284,33 @@ impl App {
         } else {
             Arc::new(Vec::new())
         };
+        let world_allowed = self.world_visibility_debug_allowed();
+        crate::renderer::set_world_visibility_debug_allowed(world_allowed);
         RenderSnapshot {
+            visibility_debug: crate::renderer::VisibilityDebugPolicy {
+                world_allowed,
+                wireframe_allowed: !self.nwh_visibility_restricted(),
+                wireframe_mask: self.video.wireframe_mask,
+                draw_inline_models: self.video.draw_inline_models,
+                draw_bsp_model_surfaces: self.video.draw_bsp_model_surfaces,
+                world_stage_probe: self.video.world_stage_probe,
+                competitive_ab: self.video.competitive_ab,
+                debug_world_vertex_alpha_one: self.video.debug_world_vertex_alpha_one,
+                draw_triggers: self.video.draw_triggers,
+                draw_clip_brushes: self.video.draw_clip_brushes,
+                cull_debug: self.video.cull_debug,
+                capsule_shadow_debug: self.video.capsule_shadow_debug,
+            },
             window_focused: self.window_focused,
             window_hidden: !self.window_focused && (self.window_occluded
                 || self.window.as_ref().and_then(|window| window.is_minimized()).unwrap_or(false)),
             background_world_ready_request: (!self.video_restart_in_flight()
                 && !self.renderer_restart_loading && self.renderer_restart_started.is_none()
                 && !self.shader_remap_upload && !studio_demo
-                && self.frontend_background_request_id != Some(self.latest_request_id)
-                && self.map_edit_preview_request_id != Some(self.latest_request_id)
-                && (self.game_session.as_ref().is_some_and(|session| session.live && !session.local)
-                    || (self.game_session.is_none() && self.live_join_timing.is_some())))
+                && self.map_edit_preview_request_id != Some(self.latest_request_id))
+                // Every other map (connect, solo, demo, menu background, shader
+                // cache build) finishes loading while the window is hidden or
+                // its frames are not being presented; Alt+Tab must not stall it.
                 .then_some(self.latest_request_id),
             frontend_scene: self.frontend_scene_token(),
             river_wake_debug_subject: if !isolated_preview && !self.front_end && jka_river::river_ninja::wake_debug_active() {
@@ -406,6 +422,8 @@ impl App {
                 || Arc::new(Vec::new()), |s| s.water_wake.normal_contacts()),
             ocean_actors: self.game_session.as_ref().map_or_else(
                 || Arc::new(Vec::new()), |s| Arc::clone(&s.ocean_actors)),
+            grass_actors: if isolated_preview || self.front_end || self.loading.is_some() { Arc::new(Vec::new()) } else { self.game_session.as_ref().map_or_else(|| Arc::new(Vec::new()), |s| Arc::clone(&s.grass_actors)) },
+            grass_impacts: if isolated_preview || self.front_end || self.loading.is_some() { Arc::new(Vec::new()) } else { self.game_session.as_ref().map_or_else(|| Arc::new(Vec::new()), |s| Arc::clone(&s.grass_impacts)) },
             ninja_entities: self.game_session.as_ref().and_then(|s| s.ninja_entities.clone()),
             area_mask: self
                 .game_session
@@ -560,7 +578,8 @@ impl App {
     pub(in crate::app) fn publish_snapshot(&self) {
         // Loading (16) and menus (8) can spare more cores than live play (4).
         crate::pipeline_jobs::set_runtime_compile_mode(
-            self.loading.is_some(), self.front_end || self.egui_menu_active());
+            self.loading.is_some() || self.shader_cache.running(), self.front_end || self.egui_menu_active());
+        crate::renderer::set_world_visibility_debug_allowed(self.world_visibility_debug_allowed());
         if let Some(render) = &self.render {
             render.publish(self.render_snapshot());
         }

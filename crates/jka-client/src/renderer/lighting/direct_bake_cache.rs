@@ -1,0 +1,268 @@
+//! Lossless, independently keyed direct-lighting CPU bake results. All disk
+//! work runs on the existing bake worker; a miss/corrupt file is a normal bake.
+use super::{Geometry, Key, SunTraceCasters, StaticSun, GpuImage, VertexSkySample, TransportBake, Arc, scene};
+use std::{collections::HashSet, hash::Hasher, io::{self, Read, Write}, path::{Path, PathBuf}, sync::atomic::{AtomicBool, AtomicU64, Ordering}};
+
+const MAGIC: &[u8; 8] = b"JKADIR01";
+const MAX_PAYLOAD: usize = 256 * 1024 * 1024;
+const RESIDENT_BYTES: u64 = 256 * 1024 * 1024;
+const RESIDENT_COUNT: usize = 4;
+const DISK_BYTES_PER_KIND: u64 = 512 * 1024 * 1024;
+const DISK_COUNT_PER_KIND: usize = 64;
+
+// Cache only completed immutable GPU pages. The active state remains the
+// authoritative shader input. Generation is deliberately NOT restored.
+pub(super) struct Resident {
+    key: Key,
+    adaptive_sun: Vec<Arc<[u32]>>,
+    flux: Vec<GpuImage>, local_flux: Vec<GpuImage>, local_totals: Vec<GpuImage>,
+    sky_normals: Vec<GpuImage>, sky_transport: Vec<GpuImage>,
+    vertex_sky: Vec<VertexSkySample>, transport: Option<Arc<TransportBake>>,
+    bytes: u64,
+}
+
+fn image_bytes(images: &[GpuImage], bpp: u64) -> u64 {
+    images.iter().map(|i| {
+        let s = i._texture.size();
+        u64::from(s.width) * u64::from(s.height) * u64::from(s.depth_or_array_layers) * bpp
+    }).sum()
+}
+
+pub(super) fn remember(state: &mut StaticSun) {
+    let Some(key) = state.key.as_ref() else { return; };
+    if key.debug_layers != 0 { return; }
+    // Include retained CPU transport and vertices as well as texture storage.
+    // Conservative accounting double-counts pages shared by multiple entries.
+    let bytes = state.adaptive_sun.iter().map(|p| p.len() as u64 * 4).sum::<u64>() + image_bytes(&state.flux, 4) + image_bytes(&state.local_flux, 4)
+        + image_bytes(&state.local_totals, 4) + image_bytes(&state.sky_normals, 4)
+        + image_bytes(&state.sky_transport, 8)
+        + state.transport.as_ref().map_or(0, |t| t.pages.iter().map(|p| p.len() as u64 * 8).sum::<u64>())
+        + state.vertex_sky.len() as u64 * (std::mem::size_of::<VertexSkySample>() as u64 + 16);
+    if bytes > RESIDENT_BYTES { return; }
+    state.resident.retain(|e| e.key != *key);
+    state.resident.push_back(Resident {
+        key: key.clone(), adaptive_sun: state.adaptive_sun.clone(), flux: state.flux.clone(), local_flux: state.local_flux.clone(),
+        local_totals: state.local_totals.clone(), sky_normals: state.sky_normals.clone(),
+        sky_transport: state.sky_transport.clone(), vertex_sky: state.vertex_sky.clone(),
+        transport: state.transport.clone(), bytes,
+    });
+    while state.resident.len() > RESIDENT_COUNT || state.resident.iter().map(|e| e.bytes).sum::<u64>() > RESIDENT_BYTES {
+        state.resident.pop_front();
+    }
+}
+
+pub(super) fn restore(state: &mut StaticSun, key: &Key) -> bool {
+    let Some(index) = state.resident.iter().position(|e| e.key == *key) else {
+        remember(state);
+        return false;
+    };
+    let Some(e) = state.resident.remove(index) else { return false; };
+    // Remove the requested entry before archiving the departing one; the
+    // eviction budget must not evict the very entry we are switching to.
+    remember(state);
+    state.adaptive_sun = e.adaptive_sun;
+    state.flux = e.flux; state.local_flux = e.local_flux; state.local_totals = e.local_totals;
+    state.sky_normals = e.sky_normals; state.sky_transport = e.sky_transport;
+    state.vertex_sky = e.vertex_sky; state.transport = e.transport;
+    state.local_lights = key.locals.clone();
+    state.local_from = (!state.local_flux.is_empty()).then(|| key.clone());
+    state.sky_from = (!state.sky_normals.is_empty()).then(|| key.clone());
+    state.key = Some(key.clone()); state.failed = None;
+    state.bake_started = None;
+    // Force the compositor and world bindings to consume the restored pages.
+    state.generation = state.generation.wrapping_add(1).max(1);
+    println!("[DIRECT LIGHTMAP CACHE] resident hit: {} lamps, {} sun pages, {} sky pages", key.locals.len(), state.flux.len(), state.sky_normals.len());
+    true
+}
+
+pub(super) fn reuse_components(state: &mut StaticSun, key: &Key) {
+    if key.debug_layers != 0 { return; }
+    if !key.locals.is_empty() && !state.local_from.as_ref().is_some_and(|k| super::same_local_inputs(k, key)) {
+        if let Some(i) = state.resident.iter().rposition(|e| !e.local_flux.is_empty() && super::same_local_inputs(&e.key, key)) {
+            let e = state.resident.remove(i).unwrap();
+            state.local_flux = e.local_flux.clone(); state.local_totals = e.local_totals.clone();
+            state.local_from = Some(e.key.clone());
+            state.resident.push_back(e);
+        }
+    }
+    if key.sky != 0 && !state.sky_from.as_ref().is_some_and(|k| super::same_sky_inputs(k, key)) {
+        if let Some(i) = state.resident.iter().rposition(|e| !e.sky_normals.is_empty() && super::same_sky_inputs(&e.key, key)) {
+            let e = state.resident.remove(i).unwrap();
+            state.sky_normals = e.sky_normals.clone(); state.sky_from = Some(e.key.clone());
+            if key.sky_transport && e.transport.as_ref().is_some_and(|t| t.matches(key)) {
+                state.transport = e.transport.clone(); state.sky_transport = e.sky_transport.clone();
+            }
+            state.resident.push_back(e);
+        }
+    }
+}
+
+/// Hash exactly the static trace inputs, including material remaps and actual
+/// alpha image bytes (map name/BSP hash alone is not enough). No camera or
+/// celestial radiance. Source bytes version the direct bake implementation,
+/// including locally applied area-light patches, without a manual ABI guess.
+pub(super) fn geometry_key(geometry: &Geometry, key: &Key, casters: &SunTraceCasters) -> Option<u64> {
+    let cache = geometry.disk_cache.as_ref()?;
+    let mut h = scene::FoldHasher::default();
+    h.write(b"direct-geometry-v1"); h.write_u64(cache.map_hash);
+    h.write(include_bytes!("lightmap_sun.rs")); h.write(include_bytes!("lightmap_local.rs"));
+    h.write(include_bytes!("../static_ao/adaptive_density.rs"));
+    h.write(key.visibility.config_value().as_bytes()); h.write_u8(key.models as u8); h.write_u8(key.tinted as u8);
+    h.write_usize(casters.triangles.len()); h.write_usize(casters.sky.len());
+    for t in casters.triangles.iter().chain(&casters.sky) { h.write(bytemuck::cast_slice(&t.positions)); }
+    let mut batches = HashSet::new(); let mut images = HashSet::new();
+    for f in &casters.filters {
+        let Some((i, vertices, translucent)) = f else { h.write_u8(0); continue; };
+        h.write_u8(1 + u8::from(*translucent)); h.write_usize(*i);
+        h.write(bytemuck::cast_slice(vertices));
+        if batches.insert(*i) {
+            let b = &geometry.batches[*i];
+            h.write(format!("{:?} {:?} {:?} {:?} {:?} {:?}", b.alpha_cutoff, b.tc_gen, b.tc_mods, b.alpha_gen, b.color, b.texture).as_bytes());
+            if let Some(t) = b.texture.filter(|t| images.insert(*t)).and_then(|t| geometry.textures.get(t)) {
+                h.write_u32(t.width); h.write_u32(t.height); h.write_u8(t.clamp as u8);
+                h.write(t.rgba.as_slice());
+            }
+        }
+    }
+    for t in geometry.receivers.iter() {
+        h.write_u32(t.material); h.write_usize(t.texture); h.write_u32(t.owner);
+        h.write(bytemuck::cast_slice(&t.positions)); h.write(bytemuck::cast_slice(&t.normals)); h.write(bytemuck::cast_slice(&t.uvs));
+    }
+    Some(h.finish())
+}
+
+pub(super) struct FileKey { path: PathBuf, key: u64, counts: Vec<usize>, variable_pages: usize }
+fn page_counts(sizes: &[[u32; 2]], channels: usize) -> Option<Vec<usize>> {
+    sizes.iter().map(|s| (s[0] as usize).checked_mul(s[1] as usize)?.checked_mul(channels)).collect()
+}
+fn file_key(geometry: &Geometry, common: Option<u64>, kind: &str, inputs: &str, counts: Vec<usize>) -> Option<FileKey> {
+    let cache = geometry.disk_cache.as_ref()?;
+    let mut h = scene::FoldHasher::default(); h.write_u64(common?); h.write(kind.as_bytes()); h.write(inputs.as_bytes());
+    for &n in &counts { h.write_usize(n); }
+    let key = h.finish();
+    let bytes = counts.iter().try_fold(0usize, |n, &c| n.checked_add(c.checked_mul(4)?))?;
+    if bytes == 0 || bytes > MAX_PAYLOAD { return None; }
+    let map = crate::renderer::lighting::sky_openness_cache::safe_map_name(&cache.map_name);
+    let path = cache.relighting_directory.join("direct").join(kind).join(format!("{map}-{:016x}-{key:016x}.direct", cache.map_hash));
+    Some(FileKey { path, key, counts, variable_pages: 0 })
+}
+pub(super) fn lamps(geometry: &Geometry, common: Option<u64>, key: &Key) -> Option<FileKey> {
+    if key.locals.is_empty() || key.debug_layers != 0 { return None; }
+    let mut counts = page_counts(&key.local_sizes, key.locals.len()+3)?;
+    counts.extend(page_counts(&key.local_total_sizes, 3)?);
+    file_key(geometry, common, "lamps", &format!("{:?} {:?} {:?} {:016x}", key.local_sizes, key.local_total_sizes, key.locals, key.lamp_shape_hash), counts)
+}
+pub(super) fn sun(geometry: &Geometry, common: Option<u64>, key: &Key) -> Option<FileKey> {
+    if !key.bake_sun || key.debug_layers != 0 { return None; }
+    let counts=page_counts(&key.sizes,2)?;
+    let adaptive=super::adaptive_sun::enabled(key.cached_texel,key.aa,key.debug_layers);
+    let mut file=file_key(geometry, common, "sun", &format!("{:?} {:?} {} {} {} {} adaptive={adaptive} {}", key.sizes, key.direction, key.cloud_coverage_steps, key.aa, key.normals, key.terminator, include_str!("adaptive_sun.rs")), counts)?;
+    if adaptive { file.variable_pages=key.sizes.len(); }
+    Some(file)
+}
+
+impl FileKey {
+    pub(super) fn read(&self) -> Option<Vec<Vec<f32>>> {
+        let started = std::time::Instant::now();
+        let mut file = io::BufReader::new(std::fs::File::open(&self.path).ok()?);
+        let mut header = [0u8; 16]; file.read_exact(&mut header).ok()?;
+        if &header[..8] != MAGIC || u64::from_le_bytes(header[8..].try_into().ok()?) != self.key { return None; }
+        let mut r = flate2::read::DeflateDecoder::new(file);
+        let mut hash = scene::FoldHasher::default(); let mut pages = Vec::with_capacity(self.counts.len()+self.variable_pages);
+        for &n in &self.counts {
+            let mut page = vec![0.0f32; n]; let bytes = bytemuck::cast_slice_mut(&mut page);
+            r.read_exact(bytes).ok()?; hash.write(bytes); pages.push(page);
+        }
+        let mut total=0usize;
+        for _ in 0..self.variable_pages {
+            let mut len=[0u8;4]; r.read_exact(&mut len).ok()?; hash.write(&len);
+            let n=u32::from_le_bytes(len) as usize;
+            if n>super::adaptive_sun::MAX_PAGE_WORDS { return None; }
+            total=total.checked_add(super::adaptive_sun::physical_words(n))?;
+            if total>super::adaptive_sun::MAX_TOTAL_WORDS { return None; }
+            let mut page=vec![0.0f32;n]; let bytes=bytemuck::cast_slice_mut(&mut page);
+            r.read_exact(bytes).ok()?; hash.write(bytes); pages.push(page);
+        }
+        let mut sum = [0;8]; r.read_exact(&mut sum).ok()?;
+        if hash.finish() != u64::from_le_bytes(sum) || r.read(&mut [0]).ok()? != 0 { return None; }
+        prune(&self.path, "direct");
+        println!("[DIRECT LIGHTMAP CACHE] disk hit {} in {:.2}s", self.path.display(), started.elapsed().as_secs_f64());
+        Some(pages)
+    }
+    pub(super) fn write(&self, pages: &[&[f32]], cancel: &AtomicBool) {
+        if cancel.load(Ordering::Relaxed) || pages.len() != self.counts.len()+self.variable_pages || pages.iter().zip(&self.counts).any(|(p,n)| p.len()!=*n) { return; }
+        let variable=&pages[self.counts.len()..];
+        if variable.iter().any(|p|p.len()>super::adaptive_sun::MAX_PAGE_WORDS)
+            || variable.iter().map(|p|super::adaptive_sun::physical_words(p.len())).sum::<usize>()>super::adaptive_sun::MAX_TOTAL_WORDS {return;}
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let tmp = self.path.with_extension(format!("direct.{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let result = (|| -> io::Result<()> {
+            std::fs::create_dir_all(self.path.parent().unwrap())?;
+            let mut file = io::BufWriter::new(std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp)?);
+            file.write_all(MAGIC)?; file.write_all(&self.key.to_le_bytes())?;
+            let mut w = flate2::write::DeflateEncoder::new(file, flate2::Compression::fast());
+            let mut hash = scene::FoldHasher::default();
+            for (index,p) in pages.iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) { return Err(io::Error::new(io::ErrorKind::Interrupted,"cancelled")); }
+                if index>=self.counts.len() {
+                    let len=(p.len() as u32).to_le_bytes(); hash.write(&len); w.write_all(&len)?;
+                }
+                let bytes = bytemuck::cast_slice(*p); hash.write(bytes); w.write_all(bytes)?;
+            }
+            w.write_all(&hash.finish().to_le_bytes())?;
+            let mut file = w.finish()?; file.flush()?; drop(file);
+            if cancel.load(Ordering::Relaxed) { return Err(io::Error::new(io::ErrorKind::Interrupted,"cancelled")); }
+            // On Windows rename cannot replace an existing corrupt cache. Only
+            // replace our own exact key, never a sibling or arbitrary file.
+            if let Err(e) = std::fs::rename(&tmp, &self.path) {
+                if !self.path.is_file() { return Err(e); }
+                std::fs::remove_file(&self.path)?; std::fs::rename(&tmp, &self.path)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = result { let _ = std::fs::remove_file(&tmp); if e.kind()!=io::ErrorKind::Interrupted { eprintln!("[DIRECT LIGHTMAP CACHE] save failed: {e}"); } }
+        else { println!("[DIRECT LIGHTMAP CACHE] saved {}", self.path.display()); prune(&self.path, "direct"); }
+    }
+}
+fn touch(path: &Path) {
+    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) { let _ = f.set_modified(std::time::SystemTime::now()); }
+}
+/// LRU only in the new cache-owned directories. Never deletes legacy files or
+/// other extensions. Protect the entry just written/read during eviction.
+pub(in crate::renderer::lighting) fn prune(keep: &Path, extension: &str) -> usize {
+    touch(keep);
+    let Some(dir) = keep.parent() else { return 0; };
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0; };
+    let mut entries: Vec<_> = entries.flatten().filter_map(|e| {
+        let p = e.path(); if p.extension()?.to_str()? != extension { return None; }
+        let m = e.metadata().ok()?; if !m.is_file() { return None; }
+        Some((p,m.len(),m.modified().unwrap_or(std::time::UNIX_EPOCH)))
+    }).collect();
+    entries.sort_by_key(|e| e.2);
+    let mut bytes = entries.iter().map(|e| e.1).sum::<u64>(); let mut count=entries.len(); let mut removed=0;
+    for (path,size,_) in entries {
+        if bytes <= DISK_BYTES_PER_KIND && count <= DISK_COUNT_PER_KIND { break; }
+        if path != keep && std::fs::remove_file(path).is_ok() { bytes=bytes.saturating_sub(size); count-=1; removed+=1; }
+    }
+    removed
+}
+
+#[cfg(test)]
+mod adaptive_cache_tests {
+    use super::*;
+    #[test]
+    fn variable_tail_roundtrip_and_empty_page() {
+        let dir=std::env::temp_dir().join(format!("jka-adaptive-cache-test-{}",std::process::id()));
+        let file=FileKey {path:dir.join("test.direct"),key:1234,counts:vec![2,1],variable_pages:2};
+        let base0=[0.25,0.75]; let base1=[1.0];
+        let bits=[0x33414e53u32,0x7fc00001,0xffffffff,0x01020304];
+        let tail:Vec<f32>=bits.iter().copied().map(f32::from_bits).collect();
+        let cancel=AtomicBool::new(false);
+        file.write(&[&base0,&base1,&tail,&[]],&cancel);
+        let read=file.read().expect("variable pages roundtrip");
+        assert_eq!(read[0],base0); assert_eq!(read[1],base1);
+        assert_eq!(read[2].iter().map(|x|x.to_bits()).collect::<Vec<_>>(),bits);
+        assert!(read[3].is_empty());
+        let _=std::fs::remove_dir_all(dir);
+    }
+}

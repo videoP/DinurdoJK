@@ -1,5 +1,5 @@
 // WP06: port of world_flares.wgsl + world_flares_enhanced.wgsl, including referenced named WGSL sections.
-// Candidate only; consult port.json for ABI and compiler status.
+// Live on Vulkan. Keep in step with world_flares.wgsl + world_flares_enhanced.wgsl, the other-backend path.
 struct FlareCamera {
     column_major float4x4 view_proj;
     float4 right;
@@ -52,7 +52,7 @@ struct VsOut {
     [[vk::location(8)]] float3 flare_color : TEXCOORD8;
 };
 [shader("vertex")]
-VsOut vs(uint vertex : SV_VertexID, uint instance : SV_InstanceID) {
+VsOut vs(uint vertex : SV_VulkanVertexID, uint instance : SV_VulkanInstanceID) {
     float2 corners[6] = {
         float2(-1.0, -1.0), float2(1.0, -1.0), float2(-1.0, 1.0),
         float2(-1.0, 1.0), float2(1.0, -1.0), float2(1.0, 1.0)};
@@ -218,7 +218,7 @@ float2 unpack_enhanced_params(uint bits) {
 }
 
 [shader("vertex")]
-EnhancedOut vs_enhanced(uint vertex : SV_VertexID, uint instance : SV_InstanceID) {
+EnhancedOut vs_enhanced(uint vertex : SV_VulkanVertexID, uint instance : SV_VulkanInstanceID) {
     float2 corners[6] = {
         float2(-1.0, -1.0), float2(1.0, -1.0), float2(-1.0, 1.0),
         float2(-1.0, 1.0), float2(1.0, -1.0), float2(1.0, 1.0)};

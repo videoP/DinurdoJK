@@ -196,6 +196,8 @@ impl App {
                     None => None,
                 };
                 self.net = Some(net);
+                crate::renderer::set_world_visibility_debug_allowed(self.world_visibility_debug_allowed());
+                self.publish_snapshot();
                 self.start_live_cgame_prep();
                 if let Some(map_name) = hinted_map {
                     let source = scene::MapSource::Bsp(map_name.clone());
@@ -718,7 +720,7 @@ impl App {
                 if command.text.split(|byte| byte.is_ascii_whitespace()).next() == Some(b"map_restart".as_slice()) {
                     self.reset_remote_emotes();
                 }
-                // Decoder configstrings are current before this event is delivered.
+                // JKA CGame consumes cs at snapshot transition; transport state is separate.
                 if command.text.starts_with(b"cs 0 ") || command.text.starts_with(b"bcs2 0 ") {
                     self.send_userinfo();
                 }
@@ -769,8 +771,9 @@ impl App {
                 sequence,
                 payload,
                 full_snapshot,
+                prelude,
             } => {
-                self.record_demo_message(sequence, payload, full_snapshot);
+                self.record_demo_message(sequence, payload, full_snapshot, prelude);
             }
             SessionEvent::Download(block) => self.handle_live_download_block(block),
             SessionEvent::MapChange => {
@@ -825,6 +828,7 @@ impl App {
         self.preserve_game_state_on_next_map_upload = false;
         self.loading = None;
         self.static_ao_progress = None;
+        self.world_gi_progress = None;
         self.sun_bake_progress = None;
         self.baked_sun_auto_status = crate::renderer::BakedSunAutoStatus::Calibrating;
         self.baked_sun_direction_status = crate::renderer::BakedSunDirectionStatus::Idle;
@@ -921,7 +925,8 @@ impl App {
             (
                 map_name,
                 decoder.configstrings.clone(),
-                decoder.server_command_sequence,
+                if net.session().jk2_version().is_some() { decoder.server_command_sequence }
+                else { net.session().gamestate_command_sequence() },
                 decoder.client_number,
                 net.session().sv_pure(),
                 net.server_name.clone(),
@@ -1326,9 +1331,13 @@ impl App {
             {
                 return;
             }
-            session.phase = SessionPhase::WaitingForSnapshot;
             session.local
         };
+
+        if !self.preload_session_combat() { return; }
+        if let Some(session) = self.game_session.as_mut() {
+            session.phase = SessionPhase::WaitingForSnapshot;
+        }
 
         if is_local {
             // The local server already queued an active snapshot during map prep.

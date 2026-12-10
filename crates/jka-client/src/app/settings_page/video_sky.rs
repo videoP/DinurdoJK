@@ -59,20 +59,9 @@ impl App {
         rows.note(&if changed == 0 { "All at defaults".to_owned() } else { format!("{changed} changed from default") },
             if changed == 0 { Tone::Faint } else { Tone::Warning });
 
-        rows.section("Environment rendering");
-        let mode = if v.environment_mode == 0 { 0 } else if v.relighting_mode == 3 { 2 } else { 1 };
-        rows.choice(act(|app, value| if let Value::Index(k) = value {
-                app.video.relighting_mode = match k { 0 => 1, 1 => 2, _ => 3 };
-                app.set_environment_mode((k as u8).min(1));
-            }),
-            "Rendering mode",
-            "One quality/update mode for sky and relighting. Baked caches clear Blue Water sky faces and cached world illumination; editing time refreshes affected caches. Realtime additive evaluates sky and enabled relighting live over the authored lightmap. Fully realtime also ignores the authored lightmap (nothing is baked): flat ambient plus live sun/moon and map lights. Baked system time is sampled once per map load.",
-            "", &["Baked", "Realtime additive", "Fully realtime"], mode);
-        rows.note(if v.sun_override {
-            "World relighting is on: it follows this shared environment mode."
-        } else {
-            "World relighting is off: this mode still controls the sky; authored map illumination is unchanged."
-        }, Tone::Dim);
+        rows.buttons("World illumination is configured separately.", &[
+            (act(|app, _| app.video_section = VideoSection::Lighting).into(), "Open lighting", false),
+        ]);
 
         rows.section("Sky");
         let sky_mode = if v.fast_sky != 0 { 0 } else if v.sky_fractal_override { 3 } else if v.sky_backend == 1 { 2 } else { 1 };
@@ -85,23 +74,8 @@ impl App {
                 app.publish_ui();
             }),
             "Sky mode",
-            "Which sky is drawn behind the map. Fastsky is the flat r_fastsky colour. Vanilla draws authored BSP sky stages. Blue Water adds its atmosphere; Star Nest replaces BSP sky faces with the fractal renderer. Clouds are chosen separately; relighting and shadows are preserved when the sky mode changes.",
-            "r_fastsky", &["Fastsky", "Vanilla", "Blue Water", "Star Nest"], sky_mode);
-        if v.sky_backend == 1 && v.fast_sky == 0 {
-            rows.choice(act(|app, value| if let Value::Index(k) = value {
-                    if app.video.blue_water_environment.quality != k as u8 {
-                        app.video.blue_water_environment.quality = k.min(3) as u8;
-                        app.sync_post_effects();
-                        app.mark_config_dirty();
-                        app.publish_ui();
-                    }
-                }),
-                "Sky quality",
-                "Blue Water sky detail. Lookup tables, environment bake and native weather budget. Cloud quality is independent on the Clouds page.",
-                "r_blueSkyQuality", &["Low", "Medium", "High", "Ultra"], usize::from(v.blue_water_environment.quality.min(3)));
-            rows.set_default(Some(Value::Index(usize::from(Sky::default().quality.min(3)))));
-        }
-
+            "Which sky is drawn behind the map. Fastsky is the flat r_fastsky colour. Vanilla draws authored BSP sky stages. Realistic draws the cached atmosphere; Space replaces BSP sky faces with the fractal renderer. Clouds are chosen separately; relighting and shadows are preserved when the sky mode changes.",
+            "r_fastsky", &["Fastsky", "Vanilla", "Realistic", "Space"], sky_mode);
         rows.section("Time of day");
         let matching = v.relight_match_system_time;
         let time = if matching {
@@ -140,7 +114,7 @@ impl App {
             self.moon_rows(rows);
             self.atmosphere_rows(rows);
         }
-        ("Sky".to_owned(), "Sky renderer, sun and moon position, and atmosphere. Map illumination is controlled in Relighting.".to_owned())
+        ("Sky".to_owned(), "Sky renderer, sun and moon position, and atmosphere. Map illumination is controlled in Lighting.".to_owned())
     }
 
     fn sun_rows(&self, rows: &mut Rows, d: &VideoSettings) {
@@ -164,7 +138,6 @@ impl App {
                 app.mark_config_dirty();
                 app.publish_ui();
             }).into(), "Restore map sun", false),
-            (act(|app, _| app.video_section = VideoSection::Relighting).into(), "Open relighting", false),
             (act(|app, _| app.video_section = VideoSection::EnvironmentLooks).into(), "Save / load look", false),
         ]);
         let authored = self.map_sun_editor_values();
@@ -229,7 +202,7 @@ impl App {
         let s = &self.video.blue_water_environment;
         let e = Sky::default();
         rows.section("Moon");
-        rows.note("Relighting uses this moon with every sky mode; Blue Water also draws it. Sky-lightmap diagnostics are under Advanced environment.", Tone::Faint);
+        rows.note("Relighting uses this moon with every sky mode; Blue Water also draws it. Sky-lightmap diagnostics are under Lighting (developer settings).", Tone::Faint);
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_sky_environment(|s| s.moon_phase = n) }),
             "Moon phase", "0 and 1 are new moon; 0.5 is full. The automatic moon light follows phase, independently of its position lock.",
             "", s.moon_phase, 0.0, 1.0, 0.01);

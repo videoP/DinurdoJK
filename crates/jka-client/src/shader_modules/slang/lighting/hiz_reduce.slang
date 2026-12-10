@@ -1,3 +1,4 @@
+// DJK_NATIVE_DXIL_RECIPE hiz_reduce
 // WP03 source port; original WGSL remains authoritative until validation.
 #include "abi.slang"
 // Hi-Z pyramid, mips 1..: exact 2x2 reduction of the power-of-two pyramid.
@@ -5,8 +6,13 @@
 // Reversed-Z: the conservative occluder depth is the MINIMUM (farthest). Every
 // level is exactly half the one below (clamped at one texel on a short axis),
 // so no row or column is ever dropped and UV maps exactly onto texels.
+#ifdef DJK_NATIVE_DXIL
+Texture2D<float> source_depth : DJK_REG_0_0;
+RWTexture2D<float> target_depth : DJK_REG_0_1;
+#else
 [[vk::binding(0, 0)]] Texture2D<float> source_depth : register(t0, space0);
 [[vk::binding(1, 0)]] [[vk::image_format("r32f")]] RWTexture2D<float> target_depth : register(u1, space0);
+#endif
 
 [shader("compute")] [numthreads(8, 8, 1)]
 void cs_main(uint3 gid : SV_DispatchThreadID) {

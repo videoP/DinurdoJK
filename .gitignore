@@ -37,6 +37,8 @@
 !/tools/slang-fragment-probe/
 /tools/slang-fragment-probe/*
 !/tools/slang-fragment-probe/port_fragment.py
+!/tools/hmm-lab/
+/tools/hmm-lab/__pycache__/
 # Emote bundles and libraries are build artefacts (large); they are produced
 # with djk-fnemote and installed into a game `base`, never committed.
 /base/emotes/*.djk_fnemote

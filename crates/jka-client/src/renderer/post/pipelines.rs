@@ -1,5 +1,6 @@
 //! Post pipelines.
 use crate::materials::CullMode;
+use crate::renderer::screen_slang::{self, ScreenShader};
 use crate::renderer::{
     depth_texture_entry, GpuVertex, RenderTargets, depth_format, VERTEX_ATTRIBUTES,
 };
@@ -15,15 +16,17 @@ mod cull_debug_tests;
 // Only for the single-color, single-sample fullscreen passes with no depth,
 // blend, vertex buffers or shader overrides. Specializations and multi-target
 // passes keep their explicit pipeline descriptors.
-fn create_fullscreen_color_pipeline(
+fn fullscreen_color_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
     label: &str,
     fragment_entry: &str,
     format: wgpu::TextureFormat,
+    slang: Option<ScreenShader>,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let cache = crate::pipeline_cache::get();
+    let descriptor = wgpu::RenderPipelineDescriptor {
         label: Some(label),
         layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -46,8 +49,12 @@ fn create_fullscreen_color_pipeline(
             })],
         }),
         multiview_mask: None,
-        cache: crate::pipeline_cache::get().as_ref(),
-    })
+        cache: cache.as_ref(),
+    };
+    match slang {
+        Some(slang) => screen_slang::render(device, slang, &descriptor),
+        None => device.create_render_pipeline(&descriptor),
+    }
 }
 
 pub(in crate::renderer) fn create_planar_debug_pipeline(
@@ -56,7 +63,7 @@ pub(in crate::renderer) fn create_planar_debug_pipeline(
     shader: &wgpu::ShaderModule,
     format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
-    create_fullscreen_color_pipeline(device, layout, shader, "JKA planar reflection debug preview pipeline", "fs_main", format)
+    fullscreen_color_pipeline(device, layout, shader, "JKA planar reflection debug preview pipeline", "fs_main", format, Some(ScreenShader::PlanarDebug))
 }
 
 pub(in crate::renderer) fn create_gamma_post_pipeline(
@@ -65,24 +72,30 @@ pub(in crate::renderer) fn create_gamma_post_pipeline(
     shader: &wgpu::ShaderModule,
     surface_format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
-    create_fullscreen_color_pipeline(device, layout, shader, "JKA gamma-only post pipeline", "fs_main", surface_format)
+    fullscreen_color_pipeline(device, layout, shader, "JKA gamma-only post pipeline", "fs_main", surface_format, Some(ScreenShader::Gamma))
 }
 
 pub(in crate::renderer) fn create_dof_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
 ) -> wgpu::RenderPipeline {
-    create_fullscreen_color_pipeline(device, layout, shader, "JKA Gaussian DOF horizontal pipeline", "fs_horizontal", wgpu::TextureFormat::Rgba16Float)
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("JKA Slang gameplay DOF"),
+        source: wgpu::util::make_spirv(include_bytes!("../../shader_modules/slang/post_ui/dof.spv")),
+    });
+    fullscreen_color_pipeline(device, layout, &shader, "JKA gameplay DOF pipeline", "fs_horizontal", wgpu::TextureFormat::Rgba16Float, Some(ScreenShader::Dof))
 }
 
 pub(in crate::renderer) fn create_bloom_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
     fragment_entry: &str,
 ) -> wgpu::RenderPipeline {
-    create_fullscreen_color_pipeline(device, layout, shader, "JKA low-resolution bloom pipeline", fragment_entry, wgpu::TextureFormat::Rgba16Float)
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("JKA Slang gameplay bloom"),
+        source: wgpu::util::make_spirv(include_bytes!("../../shader_modules/slang/post_ui/bloom.spv")),
+    });
+    fullscreen_color_pipeline(device, layout, &shader, "JKA low-resolution bloom pipeline", fragment_entry, wgpu::TextureFormat::Rgba16Float, Some(ScreenShader::Bloom))
 }
 
 pub(in crate::renderer) fn create_ssao_temporal_pipeline(
@@ -90,7 +103,7 @@ pub(in crate::renderer) fn create_ssao_temporal_pipeline(
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
 ) -> wgpu::RenderPipeline {
-    create_fullscreen_color_pipeline(device, layout, shader, "JKA temporal SSAO pipeline", "fs_main", wgpu::TextureFormat::Rgba16Float)
+    fullscreen_color_pipeline(device, layout, shader, "JKA temporal SSAO pipeline", "fs_main", wgpu::TextureFormat::Rgba16Float, Some(ScreenShader::SsaoTemporal))
 }
 
 pub(in crate::renderer) fn create_ssr_visibility_resources(
@@ -128,7 +141,8 @@ pub(in crate::renderer) fn create_ssr_visibility_resources(
         bind_group_layouts: &[Some(&layout)],
         immediate_size: 0,
     });
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let slang = if msaa_samples > 1 { ScreenShader::SsrVisibilityMsaa } else { ScreenShader::SsrVisibility };
+    let pipeline = screen_slang::render(device, slang, &wgpu::RenderPipelineDescriptor {
         label: Some("JKA SSR frontmost visibility pipeline"),
         layout: Some(&pipeline_layout),
         vertex: wgpu::VertexState {
@@ -184,7 +198,7 @@ pub(in crate::renderer) fn create_ssr_temporal_pipeline(
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    screen_slang::render(device, ScreenShader::SsrTemporal, &wgpu::RenderPipelineDescriptor {
         label: Some("JKA half-resolution temporal SSR pipeline"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -218,29 +232,16 @@ pub(in crate::renderer) fn create_ssr_temporal_pipeline(
     })
 }
 
-pub(in crate::renderer) fn create_cloud_resolve_bind_group(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    cloud_march_view: &wgpu::TextureView,
-) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("JKA cloud resolve bind group"),
-        layout,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: wgpu::BindingResource::TextureView(cloud_march_view),
-        }],
-    })
-}
-
-pub(in crate::renderer) fn create_cloud_pass_pipeline(
+/// A single-target fullscreen pass of the main post shader (`post_shader`).
+pub(in crate::renderer) fn create_post_color_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
-    entry_point: &str,
     label: &str,
+    fragment_entry: &str,
+    format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
-    create_fullscreen_color_pipeline(device, layout, shader, label, entry_point, wgpu::TextureFormat::Rgba16Float)
+    fullscreen_color_pipeline(device, layout, shader, label, fragment_entry, format, Some(ScreenShader::Post))
 }
 
 pub(in crate::renderer) fn create_post_pipeline(
@@ -273,7 +274,7 @@ pub(in crate::renderer) fn create_post_pipeline_with_entry(
     entry: &str,
 ) -> wgpu::RenderPipeline {
     let constants = features.map(|mask| [("POST_FEATURES", f64::from(mask))]);
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    screen_slang::render(device, ScreenShader::Post, &wgpu::RenderPipelineDescriptor {
         label: Some(if features.is_some() {
             "JKA post-process pipeline (specialized)"
         } else {
@@ -313,7 +314,7 @@ pub(in crate::renderer) fn create_rain_post_pipeline(
     shader: &wgpu::ShaderModule,
     surface_format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
-    create_fullscreen_color_pipeline(device, layout, shader, "JKA rain-only post-process pipeline", "fs_rain_only", surface_format)
+    create_post_color_pipeline(device, layout, shader, "JKA rain-only post-process pipeline", "fs_rain_only", surface_format)
 }
 
 pub(in crate::renderer) fn create_taa_post_pipeline(
@@ -334,7 +335,30 @@ pub(in crate::renderer) fn create_taa_post_pipeline_with_entry(
     history_format: wgpu::TextureFormat,
     entry: &str,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    taa_post_pipeline(device, layout, shader, surface_format, history_format, entry, ScreenShader::Post)
+}
+
+/// `shader` is the post module rewritten by `rt_taa::source`.
+pub(in crate::renderer) fn create_rt_taa_post_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    surface_format: wgpu::TextureFormat,
+    history_format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    taa_post_pipeline(device, layout, shader, surface_format, history_format, "fs_main_taa", ScreenShader::RtTaa)
+}
+
+fn taa_post_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    surface_format: wgpu::TextureFormat,
+    history_format: wgpu::TextureFormat,
+    entry: &str,
+    slang: ScreenShader,
+) -> wgpu::RenderPipeline {
+    screen_slang::render(device, slang, &wgpu::RenderPipelineDescriptor {
         label: Some("JKA TAA/post-process pipeline"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -376,7 +400,7 @@ pub(in crate::renderer) fn create_cull_debug_pipeline(
     msaa_samples: u32,
     hiz_only: bool,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    screen_slang::render(device, ScreenShader::CullDebug, &wgpu::RenderPipelineDescriptor {
         label: Some("JKA cull rejection debug pipeline"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -444,7 +468,7 @@ pub(in crate::renderer) fn create_wireframe_pipeline(
     msaa_samples: u32,
     cull: CullMode,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    crate::renderer::screen_slang::render(device, crate::renderer::screen_slang::ScreenShader::Wireframe, &wgpu::RenderPipelineDescriptor {
         label: Some("JKA wireframe overlay pipeline"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -472,7 +496,7 @@ pub(in crate::renderer) fn create_wireframe_pipeline(
             unclipped_depth: false,
             conservative: false,
         },
-        // JKA r_showtris 1 is an x-ray diagnostic: its lines are never occluded.
+        // Wireframe is a depth-tested overlay; it must not reveal occluded geometry.
         // The world render pass still has a Depth32Float attachment, so wgpu
         // requires this pipeline to declare the same depth format even though
         // we intentionally ignore depth for the overlay. Compare Always makes
@@ -481,7 +505,7 @@ pub(in crate::renderer) fn create_wireframe_pipeline(
         depth_stencil: Some(wgpu::DepthStencilState {
             format: depth_format(),
             depth_write_enabled: Some(false),
-            depth_compare: Some(wgpu::CompareFunction::Always),
+            depth_compare: Some(super::super::camera_depth_compare()),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
@@ -516,7 +540,7 @@ pub(in crate::renderer) fn create_legacy_global_fog_pipeline(
     samples: u32,
     entry_point: &str,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    screen_slang::render(device, ScreenShader::Post, &wgpu::RenderPipelineDescriptor {
         label: Some("JKA legacy global fog (before entity FX)"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -550,69 +574,6 @@ pub(in crate::renderer) fn create_legacy_global_fog_pipeline(
                     color: wgpu::BlendComponent {
                         src_factor: wgpu::BlendFactor::SrcAlpha,
                         dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                    alpha: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::Zero,
-                        dst_factor: wgpu::BlendFactor::One,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                }),
-                write_mask: wgpu::ColorWrites::COLOR,
-            })],
-        }),
-        multiview_mask: None,
-        cache: crate::pipeline_cache::get().as_ref(),
-    })
-}
-
-/// Fullscreen multiply of the opaque scene *before* transparent shader stages.
-/// Uses the same cloud code as post; no scene sampling and no color copy.
-/// All inactive cloud feature paths are pruned from this specialized entry point.
-pub(in crate::renderer) fn create_cloud_shadow_opaque_pipeline(
-    device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
-    format: wgpu::TextureFormat,
-    samples: u32,
-) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("JKA clouds opaque-before-transparency multiplier"),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: shader,
-            entry_point: Some("vs_main"),
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        primitive: wgpu::PrimitiveState::default(),
-        // This fullscreen draw runs INSIDE the world/model render pass,
-        // which has a Depth32Float attachment. wgpu 30 requires the pipeline
-        // to declare the matching depth format even if it does not use depth.
-        // NEVER write/test scene depth here: cloud attenuation is computed
-        // from the independent opaque prepass, and this is a color-only blend.
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: depth_format(),
-            depth_write_enabled: Some(false),
-            depth_compare: Some(wgpu::CompareFunction::Always),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
-        multisample: wgpu::MultisampleState {
-            count: samples,
-            ..Default::default()
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some("fs_cloud_shadow_opaque"),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                // dst.rgb *= src.rgb; leave scene alpha entirely unchanged.
-                blend: Some(wgpu::BlendState {
-                    color: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::Zero,
-                        dst_factor: wgpu::BlendFactor::Src,
                         operation: wgpu::BlendOperation::Add,
                     },
                     alpha: wgpu::BlendComponent {

@@ -1,5 +1,6 @@
+// Live on Vulkan (renderer/ui_slang.rs). Keep in step with studio_lens.wgsl.
 #include "fullscreen.slang"
-[shader("vertex")] FullscreenOut vs_main(uint index : SV_VertexID) {return fullscreen(index);}
+[shader("vertex")] FullscreenOut vs_main(uint index : SV_VulkanVertexID) {return fullscreen(index);}
 struct Lens {float4 viewport;float4 optics;float4 projection;};
 [[vk::binding(0, 0)]] Texture2D<float4> image : register(t0, space0);
 [[vk::binding(1, 0)]] SamplerState image_sampler : register(s1, space0);

@@ -1,3 +1,4 @@
+// Live on Vulkan (renderer/ui_slang.rs). Keep in step with neon_menu/neon_signs.wgsl, the other-backend path.
 struct View {float4 size;float4 time;};
 struct ItemLight {float4 color;float4 state;float4 fault;};
 [[vk::binding(0, 0)]] ConstantBuffer<View> view : register(b0, space0);
@@ -5,7 +6,7 @@ struct ItemLight {float4 color;float4 state;float4 fault;};
 [[vk::binding(2, 0)]] StructuredBuffer<ItemLight> items : register(t2, space0);
 struct In {[[vk::location(0)]] float4 rect:TEXCOORD0;[[vk::location(1)]] uint4 range:TEXCOORD1;};
 struct Out {float4 position:SV_Position;[[vk::location(0)]] float2 pixel:TEXCOORD0;[[vk::location(1)]] nointerpolation uint4 range:TEXCOORD1;};
-[shader("vertex")] Out vs_main(uint vertex:SV_VertexID,In input) {
+[shader("vertex")] Out vs_main(uint vertex:SV_VulkanVertexID,In input) {
     const float2 corners[6]={float2(0,0),float2(1,0),float2(0,1),float2(0,1),float2(1,0),float2(1,1)};
     float2 p=lerp(input.rect.xy,input.rect.zw,corners[vertex]);Out o;o.position=float4(p/view.size.xy*float2(2,-2)+float2(-1,1),0,1);o.pixel=p;o.range=input.range;return o;
 }
