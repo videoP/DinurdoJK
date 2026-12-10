@@ -164,6 +164,7 @@ impl PlayerPresenter {
         self.dynamic_cuts.clear();
         self.saber_blade_lengths.clear();
         self.blob_shadow_instances.clear();
+        self.enemy_ground_marker_instances.clear();
         self.cloth.reset();
         self.ragdolls.reset_dynamic_for_seek();
         self.view_weapon_frame = 0;
@@ -410,10 +411,16 @@ impl PlayerPresenter {
             profile_selection: Default::default(),
             early_frustum_cull: true,
             rt_shadow_casters_enabled: false,
+            capsule_proxy_enabled: false,
+            capsule_proxy_lowest: false,
+            ao_fields_enabled: false,
             collision_world: None,
             blob_shadow_opacity: 0.0,
             blob_shadow_contact: false,
+            blob_shadow_npc_mode: 0,
             blob_shadow_instances: Vec::new(),
+            enemy_ground_markers: false,
+            enemy_ground_marker_instances: Vec::new(),
             blob_shadow_texture: None,
             blob_shadow_alpha_mode: DynamicModelAlphaMode::BlendUnlit,
             blob_shadow_texture_resolved: false,

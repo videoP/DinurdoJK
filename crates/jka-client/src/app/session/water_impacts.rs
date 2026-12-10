@@ -234,7 +234,7 @@ impl WaterImpacts {
 
     /// CG_SailingTrackProjectile for every presented ET_MISSILE this frame.
     pub(in crate::app) fn track_projectiles(&mut self, liquid: Liquid<'_>,
-        entities: &[crate::cgame::PresentedEntity], time: i32) {
+        entities: &[crate::cgame::PresentedEntity], time: i32, game: &crate::cgame::ClientGameState) {
         // cg.frametime for the first-sight lookback.
         let frametime = self.last_frame.map_or(0, |last| time.saturating_sub(last));
         self.last_frame = Some(time);
@@ -243,6 +243,10 @@ impl WaterImpacts {
         if world.is_none() && sheets.is_none() { return; }
         for entity in entities {
             if entity.presentation_kind() != crate::cgame::EntityPresentationKind::Missile { continue; }
+            if game.duel_hides_missile(entity) {
+                if let Some(slot) = self.projectiles.get_mut(usize::from(entity.number)) { *slot = Default::default(); }
+                continue;
+            }
             let state = &entity.state;
             let weapon = state.field_i32("weapon").unwrap_or(WP_NONE);
             if state.field_i32("pos.trType").unwrap_or(TR_STATIONARY) == TR_STATIONARY

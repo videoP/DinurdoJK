@@ -94,6 +94,20 @@ fn deform_profile_promoted_jiggle(
     }
 }
 
+fn glm_ao_source(
+    asset: &PlayerSurfaceAsset,
+    bones: &Arc<Vec<crate::renderer::Ghoul2GpuBone>>,
+    axis: [[f32; 3]; 3], origin: [f32; 3],
+) -> Option<Arc<crate::renderer::GlmAoSource>> {
+    let mesh = asset.gpu_meshes.iter().find_map(Option::as_ref)?;
+    let groups = mesh.ao_groups();
+    if groups.is_empty() { return None; }
+    Some(Arc::new(crate::renderer::GlmAoSource {
+        mesh_key: Arc::clone(&mesh.base_key), groups: Arc::clone(groups),
+        bones: Arc::clone(bones), axis, origin,
+    }))
+}
+
 impl PlayerPresenter {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::cgame::player_presenter) fn render_glm_surfaces(
@@ -246,6 +260,21 @@ impl PlayerPresenter {
 
         if self.skinning_mode == Ghoul2SkinningMode::Gpu {
             let (bones, heat_bone) = gpu_bones_with_heat_sources(pose, gla);
+            let capsule_proxy = self.capsule_proxy_enabled.then(|| {
+                let mut meshes: Vec<_> = surface_assets.iter().filter_map(|asset| {
+                    if !surface_selection.map_or(asset.default_visible, |selection| selection.contains(&asset.surface_index)) {return None;}
+                    let (alpha,glow)=custom_material.as_ref().map_or((asset.alpha_mode,asset.authored_glow),|(_,a,g)|(*a,*g));
+                    if glow || !matches!(alpha,DynamicModelAlphaMode::Opaque|DynamicModelAlphaMode::Mask) {return None;}
+                    let m = if self.capsule_proxy_lowest {
+                        asset.gpu_meshes.iter().rev().find_map(Option::as_ref)
+                    } else {
+                        asset.gpu_meshes.first().and_then(Option::as_ref).or_else(|| asset.gpu_meshes.get(lod_index).and_then(Option::as_ref))
+                    }?;
+                    Some(crate::renderer::CapsuleProxyMesh {key:Arc::clone(&m.base_key),vertices:Arc::clone(&m.base_vertices),indices:Arc::clone(&m.cpu_indices)})
+                }).collect();
+                meshes.sort_unstable_by(|a,b|a.key.cmp(&b.key));
+                Arc::new(crate::renderer::CapsuleProxySource {lowest:self.capsule_proxy_lowest,meshes})
+            });
             let empty_vertices = Arc::new(Vec::new());
 
             // r_clothSolver 1: the renderer's GPU cloth (gpu-cloth-sim port)
@@ -389,6 +418,7 @@ impl PlayerPresenter {
                         indices: Arc::clone(&cloth.indices),
                         lighting_origin: Some(origin),
                         rt_rigid: None,
+                        ao_glm: None,
                         rt_skinned_key: self.rt_shadow_casters_enabled.then(|| Arc::clone(&cloth.key)),
                         ghoul2_gpu: None,
                         cloth_gpu: Some(crate::renderer::ClothGpuSurface {
@@ -444,6 +474,7 @@ impl PlayerPresenter {
                             ),
                             lighting_origin: Some(origin),
                             rt_rigid: None,
+                            ao_glm: None,
                             rt_skinned_key: self.rt_shadow_casters_enabled.then(|| {
                                 Arc::clone(remesh.map_or(&gpu_mesh.base_key, |r| &r.key))
                             }),
@@ -487,8 +518,15 @@ impl PlayerPresenter {
                     indices: Arc::clone(draw_indices),
                     lighting_origin: Some(origin),
                     rt_rigid: None,
+                    ao_glm: if self.ao_fields_enabled && !gpu_jiggle_surface
+                        && !jiggle_profile.is_some_and(|p| p.affects_surface(lod_index, surface.surface_index))
+                        && alpha_mode == DynamicModelAlphaMode::Opaque && !authored_glow {
+                        glm_ao_source(asset, &bones, axis, origin)
+                    } else { None },
                     rt_skinned_key: self.rt_shadow_casters_enabled.then(|| Arc::clone(draw_key)),
-                    ghoul2_gpu: Some(Ghoul2GpuSkinning { skin_gore: None, foliage_wind: false,
+                    ghoul2_gpu: Some(Ghoul2GpuSkinning {
+                        capsule_proxy: capsule_proxy.clone(),
+                        skin_gore: None, foliage_wind: false,
                         mesh_key: Arc::clone(draw_key),
                         vertices: Arc::clone(draw_vertices),
                         indices: Arc::clone(draw_indices),
@@ -627,6 +665,7 @@ impl PlayerPresenter {
             origin,
         );
 
+        let ao_bones = self.ao_fields_enabled.then(|| super::mesh::gpu_bones_from_pose(pose));
         let mut draws = Vec::with_capacity(jobs.len());
         for (((asset, surface, gpu_mesh), skinned), remesh) in
             jobs.into_iter().zip(skinned).zip(&cloth_remeshes)
@@ -646,9 +685,12 @@ impl PlayerPresenter {
                     .vertices_skinned
                     .saturating_add(skinned.vertices.len() as u64);
             }
+            let cloth_output = cloth_outputs.remove(&surface.surface_index);
+            let ao_deformed = cloth_output.is_some() || remesh.is_some() || preview_remesh
+                || jiggle_profile.is_some_and(|p| p.affects_surface(lod_index, surface.surface_index));
             let vertices = Self::cpu_surface_vertices_with_cloth(
                 skinned,
-                cloth_outputs.remove(&surface.surface_index),
+                cloth_output,
                 axis,
                 origin,
                 surface_rgba,
@@ -687,6 +729,9 @@ impl PlayerPresenter {
                 indices: Arc::clone(draw_indices),
                 lighting_origin: Some(origin),
                 rt_rigid: None,
+                ao_glm: if !ao_deformed && alpha_mode == DynamicModelAlphaMode::Opaque && !authored_glow {
+                    ao_bones.as_ref().and_then(|bones| glm_ao_source(asset, bones, axis, origin))
+                } else { None },
                 rt_skinned_key: self.rt_shadow_casters_enabled.then(|| {
                     Arc::clone(remesh.as_ref().map_or(&gpu_mesh.base_key, |r| &r.key))
                 }),
@@ -747,6 +792,7 @@ impl PlayerPresenter {
                     [1.0, 1.0, 1.0, alpha],
                 );
                 surface.rt_rigid = None;
+                surface.ao_glm = None;
                 surface.rt_skinned_key = None;
                 Self::apply_stage(&mut surface, stage, alpha, seconds, frame);
                 surface
@@ -866,6 +912,7 @@ impl PlayerPresenter {
             [1.0, 1.0, 1.0, alpha],
         );
         surface.rt_rigid = None;
+        surface.ao_glm = None;
         surface.rt_skinned_key = None;
         surface.authored_glow = overlay.authored_glow;
         draws.push(surface);
@@ -897,7 +944,7 @@ impl PlayerPresenter {
         bulge_height: Option<f32>,
         env_map: Option<bool>,
     ) -> DynamicModelSurface {
-        let ghoul2_gpu = surface.ghoul2_gpu.as_ref().map(|skin| Ghoul2GpuSkinning { skin_gore: None, foliage_wind: skin.foliage_wind,
+        let ghoul2_gpu = surface.ghoul2_gpu.as_ref().map(|skin| Ghoul2GpuSkinning { capsule_proxy: skin.capsule_proxy.clone(), skin_gore: None, foliage_wind: skin.foliage_wind,
             mesh_key: Arc::clone(&skin.mesh_key),
             vertices: Arc::clone(&skin.vertices),
             indices: Arc::clone(&skin.indices),
@@ -954,6 +1001,7 @@ impl PlayerPresenter {
             indices: Arc::clone(&surface.indices),
             lighting_origin: surface.lighting_origin,
             rt_rigid: surface.rt_rigid.clone(),
+            ao_glm: None,
             rt_skinned_key: surface.rt_skinned_key.as_ref().map(Arc::clone),
             ghoul2_gpu,
             cloth_gpu, fx_gpu_sprites: None,

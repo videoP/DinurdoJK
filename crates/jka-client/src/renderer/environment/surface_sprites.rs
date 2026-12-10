@@ -562,7 +562,15 @@ impl SurfaceSpritePipelineRecipe {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &SURFACE_SPRITE_EFFECT_ATTRIBUTES,
         })];
-        self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        const EFFECT: &str = include_str!("../../shader_modules/slang/effects/surface_sprite_effect.slang");
+        const RESIDENT: &str = include_str!("../../shader_modules/slang/effects/surface_sprite_resident.slang");
+        let (source, groups): (&str, &[&[u32]]) = if self.resident {
+            (RESIDENT, &[&[0, 1, 2, 3, 4], &[0, 1], &[0, 1, 2]])
+        } else {
+            (EFFECT, &[&[0, 1, 2, 3, 4], &[0, 1]])
+        };
+        let native_recipe = crate::renderer::models::native::Recipe { vertex: source, fragment: source, groups };
+        crate::renderer::models::native::render(&self.device, native_recipe, &wgpu::RenderPipelineDescriptor {
             label: Some(match (self.resident, wireframe) {
                 (false, false) => "JKA surfaceSprites effect pipeline",
                 (false, true) => "JKA surfaceSprites wireframe pipeline",
@@ -588,7 +596,7 @@ impl SurfaceSpritePipelineRecipe {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: depth_format(),
                 depth_write_enabled: Some(depth_write && !wireframe),
-                depth_compare: Some(if wireframe { wgpu::CompareFunction::Always } else { camera_depth_compare() }),
+                depth_compare: Some(camera_depth_compare()),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),

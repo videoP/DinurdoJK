@@ -3,6 +3,7 @@ use crate::renderer::{GpuPass, GpuVertex, InlineModelGpu, InlineModelInstance, R
 use crate::ui::InlineTransformMode;
 use wgpu::util::DeviceExt;
 
+use crate::renderer::screen_slang::{self, ComputeShader};
 const SHADER: &str = include_str!("inline_transform.wgsl");
 
 #[repr(C)]
@@ -37,9 +38,19 @@ impl InlineTransformGpu {
             label: Some("Inline mover compute transform"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let layout = screen_slang::single_group_layout(
+            device,
+            "Inline mover compute transform",
+            wgpu::ShaderStages::COMPUTE,
+            &[
+                screen_slang::buffer(wgpu::BufferBindingType::Storage { read_only: true }),
+                screen_slang::buffer(wgpu::BufferBindingType::Storage { read_only: false }),
+                screen_slang::buffer(wgpu::BufferBindingType::Uniform),
+            ],
+        );
+        let pipeline = screen_slang::compute(device, ComputeShader::InlineTransform, &wgpu::ComputePipelineDescriptor {
             label: Some("Inline mover compute transform"),
-            layout: None,
+            layout: Some(&layout),
             module: &shader,
             entry_point: Some("transform"),
             compilation_options: Default::default(),

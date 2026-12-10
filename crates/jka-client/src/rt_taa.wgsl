@@ -10,7 +10,7 @@ fn rt_taa_mask(uv: vec2<f32>, depth: f32) -> bool {
     let tile = min(vec2<u32>(uv * vec2<f32>(16.0, 9.0)), vec2<u32>(15u, 8u));
     let slice = min(u32(clamp(log(max(depth, 1.0)) / log(65536.0), 0.0, 0.999999) * 24.0), 23u);
     let cluster_index = slice * 144u + tile.y * 16u + tile.x;
-    for (var i = 0u; i < min(rt_taa_clusters[cluster_index].count, 32u); i += 1u) {
+    for (var i = 0u; i < min(rt_taa_clusters[cluster_index].count, 64u); i += 1u) {
         let index = rt_taa_clusters[cluster_index].indices[i];
         if (index >= rt_taa_lighting.values.y) { continue; }
         let light = rt_taa_lights[index];

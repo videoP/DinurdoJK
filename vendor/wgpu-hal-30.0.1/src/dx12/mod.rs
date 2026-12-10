@@ -1327,9 +1327,22 @@ pub struct PipelineLayout {
     // in the root signature. This is required for binding descriptor sets.
     bind_group_infos: [Option<BindGroupInfo>; crate::MAX_BIND_GROUPS],
     naga_options: naga::back::hlsl::Options,
+    djk_bindings: Vec<(u32, wgt::BindGroupLayoutEntry)>,
 }
 
 impl crate::DynPipelineLayout for PipelineLayout {}
+
+/// Private first-party source transport, using the existing unsafe HLSL
+/// passthrough envelope ONLY to defer compilation until the actual PSO layout
+/// is available. The callback returns native DXIL, not HLSL.
+pub const DJK_SLANG_DXIL_PREFIX: &str = "// DJK_SLANG_NATIVE_DXIL_V1\n";
+pub type DjkSlangDxilCompiler = fn(&str, &str, naga::ShaderStage,
+    &naga::back::hlsl::Options, &[(u32, wgt::BindGroupLayoutEntry)]) -> Result<Vec<u8>, String>;
+static DJK_SLANG_DXIL_COMPILER: std::sync::OnceLock<DjkSlangDxilCompiler> = std::sync::OnceLock::new();
+pub fn set_djk_slang_dxil_compiler(compiler: DjkSlangDxilCompiler) {
+    let _ = DJK_SLANG_DXIL_COMPILER.set(compiler);
+}
+
 
 #[derive(Debug)]
 pub struct ShaderModule {

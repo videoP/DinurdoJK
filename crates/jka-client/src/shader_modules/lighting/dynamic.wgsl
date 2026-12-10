@@ -123,7 +123,7 @@ fn runtime_dynamic_light_debug(input: VertexOut) -> vec3<f32> {
 
     let cluster = cluster_for_fragment(input);
     let normal = normalize(input.world_normal);
-    for (var i = 0u; i < min(cluster.count, 32u); i += 1u) {
+    for (var i = 0u; i < min(cluster.count, 64u); i += 1u) {
         let light = dynamic_lights[cluster.indices[i]];
         let is_area = light.emitter.w >= 0.5 && light.emitter.w < 2.5;
         // Debug means "show the active direct-local light result", not only
@@ -140,6 +140,14 @@ fn runtime_dynamic_light_debug(input: VertexOut) -> vec3<f32> {
         let distance_to_light = length(delta);
         let radius = max(light.position_radius.w, 1.0);
         if (distance_to_light <= 0.0001 || distance_to_light >= radius) {
+            continue;
+        }
+        if (quad_light(light)) {
+            let form_factor = quad_light_form_factor(light, input.world_position, normal);
+            if (form_factor > 0.0) {
+                result += light.color_intensity.rgb * quad_light_radiance(light, distance_to_light) * form_factor
+                    * local_light_shadow_rgb(light, input.world_position, normal);
+            }
             continue;
         }
         let light_direction = delta / distance_to_light;
@@ -392,7 +400,7 @@ fn clustered_dynamic_light_legacy(input: VertexOut, weather: WeatherSurfaceRespo
     let normal = normalize(input.world_normal);
     let specular_normal = weather_reflection_normal(normal, weather);
     let view_direction = normalize(camera.camera_pos_time.xyz - input.world_position);
-    for (var i = 0u; i < min(cluster.count, 32u); i += 1u) {
+    for (var i = 0u; i < min(cluster.count, 64u); i += 1u) {
         let light = dynamic_lights[cluster.indices[i]];
         let already_baked=local_light_already_baked(light,input);
         if already_baked && !(ENABLE_WEATHER_SURFACE && (weather.wetness > 0.001 || weather.puddle > 0.001)) { continue; }
@@ -406,9 +414,28 @@ fn clustered_dynamic_light_legacy(input: VertexOut, weather: WeatherSurfaceRespo
             continue;
         }
         let light_direction = delta / distance_to_light;
+        if (quad_light(light)) {
+            // Rectangle fixture: exact diffuse polygon integral (LTC identity).
+            let form_factor = quad_light_form_factor(light, input.world_position, normal);
+            if (form_factor <= 0.0) {
+                continue;
+            }
+            let energy = light.color_intensity.rgb * quad_light_radiance(light, distance_to_light) * form_factor
+                * local_light_shadow_rgb(light, input.world_position, normal);
+            result.diffuse_factor += select(energy, vec3<f32>(0.0), already_baked);
+            if (ENABLE_WEATHER_SURFACE && (weather.wetness > 0.001 || weather.puddle > 0.001)) {
+                result.wet_specular += energy
+                    * weather_light_specular(specular_normal, view_direction, light_direction, weather);
+            }
+            continue;
+        }
         let ndotl = max(dot(normal, light_direction), 0.0);
         let emission_visibility = emitter_visibility(light, light_direction);
-        let shadow_visibility = local_light_shadow_rgb(light, input.world_position, normal);
+        // Every term below is scaled by the emitter facing, so a light that
+        // faces away adds nothing: skip its shadow lookups.
+        if (emission_visibility <= 0.0) {
+            continue;
+        }
         var energy = vec3<f32>(0.0);
         if (ENABLE_MAP_LIGHT_SIMULATION && light.shadow.y > 0.5) {
             let surface_angle = q3map_surface_angle(light, ndotl);
@@ -416,12 +443,19 @@ fn clustered_dynamic_light_legacy(input: VertexOut, weather: WeatherSurfaceRespo
             if (!q3map_fast_contribution_visible(light_scalar)) {
                 continue;
             }
+            let shadow_visibility = local_light_shadow_rgb(light, input.world_position, normal);
             energy = light.color_intensity.rgb
                 * light_scalar
                 * emission_visibility
                 * shadow_visibility;
             result.diffuse_factor += energy;
         } else {
+            // Diffuse and wet specular both need a lit side; nothing reaches a
+            // receiver facing away, so skip its shadow lookups too.
+            if (ndotl <= 0.0) {
+                continue;
+            }
+            let shadow_visibility = local_light_shadow_rgb(light, input.world_position, normal);
             let attenuation = local_light_attenuation(light, distance_to_light);
             energy = light.color_intensity.rgb
                 * light.color_intensity.a
@@ -459,7 +493,7 @@ fn clustered_dynamic_light_pbr(
     let n = surface.n;
     let v = surface.v;
     var illumination = vec3<f32>(0.0);
-    for (var i = 0u; i < min(cluster.count, 32u); i += 1u) {
+    for (var i = 0u; i < min(cluster.count, 64u); i += 1u) {
         let light = dynamic_lights[cluster.indices[i]];
         if local_light_already_baked(light,input) { continue; }
         if (!direct_light_source_enabled(light)) {
@@ -471,17 +505,31 @@ fn clustered_dynamic_light_pbr(
         if (distance_to_light >= radius || distance_to_light <= 0.0001) {
             continue;
         }
+        if (quad_light(light)) {
+            // Rectangle fixture: exact diffuse polygon integral (LTC identity),
+            // diffuse like the q3map branch below.
+            let form_factor = quad_light_form_factor(light, input.world_position, n);
+            if (form_factor > 0.0) {
+                illumination += albedo * light.color_intensity.rgb
+                    * quad_light_radiance(light, distance_to_light) * form_factor
+                    * local_light_shadow_rgb(light, input.world_position, n);
+            }
+            continue;
+        }
         let l = delta / distance_to_light;
         let h = normalize(v + l);
         let ndotl = max(dot(n, l), 0.0);
         let emission_visibility = emitter_visibility(light, l);
-        let shadow_visibility = local_light_shadow_rgb(light, input.world_position, n);
+        if (emission_visibility <= 0.0) {
+            continue;
+        }
         if (ENABLE_MAP_LIGHT_SIMULATION && light.shadow.y > 0.5) {
             let surface_angle = q3map_surface_angle(light, ndotl);
             let light_scalar = q3map_light_scalar(light, distance_to_light, surface_angle);
             if (!q3map_fast_contribution_visible(light_scalar)) {
                 continue;
             }
+            let shadow_visibility = local_light_shadow_rgb(light, input.world_position, n);
             // A compiled lightmap is diffuse irradiance modulation, not a runtime
             // microfacet light. Keep source-map q3map lights out of the PBR BRDF.
             let radiance = light.color_intensity.rgb
@@ -494,6 +542,7 @@ fn clustered_dynamic_light_pbr(
         if (ndotl <= 0.0) {
             continue;
         }
+        let shadow_visibility = local_light_shadow_rgb(light, input.world_position, n);
         let attenuation = local_light_attenuation(light, distance_to_light);
         let radiance = light.color_intensity.rgb
             * light.color_intensity.a

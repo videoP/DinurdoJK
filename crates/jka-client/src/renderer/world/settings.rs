@@ -169,6 +169,7 @@ impl Renderer {
         if self.detail_texture_game == next_game {
             return;
         }
+        self.reset_ninja_blood_media();
         self.detail_texture_game = next_game;
         self.grass_renderer.clear_ninja_material(&mut self.pipeline_jobs);
         // The HUD image worker holds a filesystem snapshot and parsed shaders
@@ -545,8 +546,16 @@ impl Renderer {
         let point_lights = self.point_lighting_enabled_for(source_map);
         let map_light_simulation = self.map_light_simulation_active_for(source_map);
         let shadowable_local_lights = point_lights || self.any_area_lights_enabled() || self.baked_local_shadows;
+        let material_map_debug = self.material_map_debug;
+        let debug_maps = material_map_debug != 0;
+        // RC receivers use the voxel-GI slots; the Slang BSP templates are
+        // regenerated from bsp.wgsl (regenerate_full_sources.py) and carry them.
+        let rc_world = !debug_maps && crate::renderer::rc_world_bounce_mode() != 0
+            && self.ray_tracing_supported;
         WorldShaderVariantKey {
-            shader_input_mode: self.shader_input_mode,
+            material_map_debug,
+            // The debug fragment entries are provided by the shared WGSL module.
+            shader_input_mode: if debug_maps { 0 } else { self.shader_input_mode },
             jk2_legacy_color: self.jk2_legacy_color,
             pbr: self.pbr_enabled && PBR_PROFILE_MATERIALS,
             pom: self.pbr_enabled && self.pom_enabled && PBR_PROFILE_PARALLAX_OCCLUSION,
@@ -566,7 +575,9 @@ impl Renderer {
             clustered_lite_dlights,
             area_lights: self.any_area_lights_enabled(),
             irradiance_volume: self.irradiance_volume_enabled,
-            voxel_gi: self.voxel_probe_gi_enabled,
+            // Reuse the cold-path Enhanced GI feature bit while the old voxel
+            // layout is retained. Only WGSL mode has the RC receiver ABI.
+            voxel_gi: self.voxel_probe_gi_enabled || rc_world,
             // Inferred lamps also need cube comparisons while leaving direct
             // illumination disabled.
             local_shadows: (self.local_light_shadows_enabled
@@ -575,8 +586,8 @@ impl Renderer {
                 && shadowable_local_lights,
             cascaded_shadows: self.cascaded_shadows_enabled,
             csm_coverage: self.cascaded_shadows_enabled && self.csm_coverage_ab,
-            ray_traced_shadows: self.hardware_rt_requested() && self.ray_tracing_supported,
-            rt_receiver_glass: self.hardware_rt_requested() && self.ray_tracing_supported
+            ray_traced_shadows: !debug_maps && self.hardware_rt_requested() && self.ray_tracing_supported,
+            rt_receiver_glass: !debug_maps && self.hardware_rt_requested() && self.ray_tracing_supported
                 && crate::renderer::lighting::rt_diagnostics::config().receiver.glass,
             planar_reflections: self.planar_reflection.active,
             // MAP/DEFAULT is a no-op on maps with no authored fog. FogSystem owns
@@ -590,15 +601,16 @@ impl Renderer {
             weather_surface: self.weather_surface_needed(),
             classic_render_flags: self.classic_world_render_flags() != 0,
             static_bsp_ao: self.static_bsp_ao_enabled,
+            static_bsp_ao_atlas: self.static_bsp_ao_enabled,
             baked_sun_relight: self.baked_lighting_shader_needed(),
             planar_debug: self.planar_reflection_debug_mode != PlanarReflectionDebugMode::Off,
             deluxe: self.deluxe_shader_enabled(),
-            deluxe_specular: self.deluxe_shader_enabled() && self.deluxe_specular > 0.0,
+            deluxe_specular: self.deluxe_shader_enabled() && self.effective_deluxe_specular() > 0.0,
             detail_textures_enabled: self.detail_textures_enabled,
             surface_deformation: self.surface_deformation_shader_needed(),
             dynamic_light_debug: self.dynamic_light_debug,
-            material_specialization: self.fragment_shader_mode >= 1,
-            minimal_entries: self.fragment_shader_mode == 2,
+            material_specialization: !debug_maps && self.fragment_shader_mode >= 1,
+            minimal_entries: !debug_maps && self.fragment_shader_mode == 2,
             program_mode: super::programs::WorldProgramMode::from_console(self.fragment_shader_mode),
             sky_debug: self.sky_debug_shader_needed(),
         }
@@ -683,10 +695,18 @@ impl Renderer {
         changed || ninja_changed
     }
 
-    /// Deluxe needs the PBR material path; the shader override is what removes its
-    /// cost, so this must match the key, not just the `pbr_settings.deluxe` uniform.
+    /// Directional baked PBR (`ENABLE_DELUXE`). JKSunny rd-vulkan keeps it with
+    /// r_deluxeMapping 0: the light direction then comes from the lightgrid
+    /// instead of compiled deluxemaps. `pbr_settings.deluxe.x` selects the
+    /// deluxemap at runtime, so toggling r_deluxeMapping does not re-key PSOs.
     pub(in crate::renderer) fn deluxe_shader_enabled(&self) -> bool {
-        self.pbr_enabled && PBR_PROFILE_MATERIALS && self.deluxe_mapping_enabled
+        self.pbr_enabled && PBR_PROFILE_MATERIALS
+    }
+
+    /// JKSunny vk_pipelines.cpp `deluxe_specular_scale`: r_deluxeSpecular while
+    /// r_deluxeMapping is on, 1.0 while it is off.
+    pub(in crate::renderer) fn effective_deluxe_specular(&self) -> f32 {
+        if self.deluxe_mapping_enabled { self.deluxe_specular } else { 1.0 }
     }
 
     /// True while anything could shade wetness or puddles. Thresholds match the
@@ -728,6 +748,7 @@ impl Renderer {
         let needed = self.weather_surface_needed();
         let classic = self.classic_world_render_flags() != 0;
         let static_ao = self.static_bsp_ao_enabled;
+        let static_ao_atlas = static_ao;
         let baked_sun_relight = self.baked_lighting_shader_needed();
         let planar_debug = self.planar_reflection_debug_mode != PlanarReflectionDebugMode::Off;
         let surface_deformation = self.surface_deformation_shader_needed();
@@ -740,13 +761,23 @@ impl Renderer {
                     || key.jk2_legacy_color != self.jk2_legacy_color
                     || key.classic_render_flags != classic
                     || key.static_bsp_ao != static_ao
+                    || key.static_bsp_ao_atlas != static_ao_atlas
                     || key.baked_sun_relight != baked_sun_relight
                     || key.planar_debug != planar_debug
                     || key.surface_deformation != surface_deformation
                     || key.dynamic_light_debug != dynamic_light_debug
+                    || key.material_map_debug != self.material_map_debug
                     || key.sky_debug != sky_debug
             })
         {
+            self.activate_world_pipeline_variant();
+        }
+    }
+
+    pub(in crate::renderer) fn set_material_map_debug(&mut self, mode: u8) {
+        if self.material_map_debug != mode {
+            self.material_map_debug = mode;
+            self.history_valid = false;
             self.activate_world_pipeline_variant();
         }
     }
@@ -786,7 +817,7 @@ impl Renderer {
             3 => eprintln!("[SHADER INPUT] mode 3 active ({reuse}). Naga."),
             5 => {
                 let (slang, naga) = super::shader_input::compiler_counts();
-                eprintln!("[SHADER INPUT] mode 5 request installed ({reuse}); successful Slang fragment pipeline requests={slang}, Naga fragment requests={naga} [session totals].");
+                eprintln!("[SHADER INPUT] mode 5 request installed ({reuse}); successful Slang-source fragment pipeline requests={slang}, non-Slang-source fragment requests={naga} [session totals; DX12 bridge uses Naga lowering].");
             },
             _ => eprintln!("[SHADER INPUT] mode {mode} active ({reuse})."),
         }
@@ -849,6 +880,9 @@ impl Renderer {
             self.pipeline_jobs.cancel_slot("world-variant", 0);
             if let Some(world) = &mut self.world {
                 world.active_pipeline_variant = key;
+                if current_key.material_map_debug != key.material_map_debug {
+                    self.history_valid = false;
+                }
                 self.world_variant_pending = None;
                 Self::log_active_shader_input(current_key, key, "cached");
                 rverbose!(1, "World lighting shaders active (cached): {}", key.short_label());
@@ -910,6 +944,9 @@ impl Renderer {
             if let Some(world) = &mut self.world {
                 world.pipeline_variants.insert(key, variant);
                 world.active_pipeline_variant = key;
+                if current_key.material_map_debug != key.material_map_debug {
+                    self.history_valid = false;
+                }
                 world.refresh_pso_slots();
                 self.world_pipeline_catalog.extend_from_variants(
                     &world.pipeline_variants, scene_format, samples,

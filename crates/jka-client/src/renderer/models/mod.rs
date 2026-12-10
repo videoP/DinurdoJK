@@ -16,3 +16,5 @@ pub(in crate::renderer) mod resident_fx;
 pub(in crate::renderer) mod lightning_gpu;
 
 pub(in crate::renderer) mod legacy_blend;
+
+pub(in crate::renderer) mod native;

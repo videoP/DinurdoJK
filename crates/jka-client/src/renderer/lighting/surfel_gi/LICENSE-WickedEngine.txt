@@ -1,0 +1,37 @@
+Wicked Engine — https://github.com/turanszkij/WickedEngine
+Upstream LICENSE.txt (MIT), copyright notice from the 2026 repository.
+The supplied source archive contains only the WickedEngine subdirectory; its
+repository-root license was not included.
+
+The MIT License (MIT)
+
+Copyright (c) 2026 Turánszki János
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+SH basis/projection/evaluation/convolution derived from Wicked's
+shaders/SH_Lite.hlsli, which credits MJP's SHforHLSL
+(https://github.com/TheRealMJP/SHforHLSL, https://therealmjp.github.io/).
+
+The RGBE and R11G11B10 routines in packing.wgsl are derived from the
+MiniEngine code distributed in Wicked Engine's PixelPacking headers.
+Copyright (c) Microsoft. All rights reserved. The MIT license above
+also applies to these routines.
+The supplied shader header explicitly states all code is MIT licensed.
+Preserve the original SHforHLSL attribution and the MIT terms above.

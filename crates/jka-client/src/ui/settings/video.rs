@@ -10,8 +10,11 @@ use crate::ui::{
 
 #[derive(Debug, Clone, Copy)]
 pub struct PlayerBlobShadowSettings {
+    pub enemy_ground_markers: bool,
     pub opacity: f32,
     pub contact: bool,
+    /// 0 players only; 1 non-vehicle NPCs; 2 all NPCs including vehicles.
+    pub npc_mode: u8,
 }
 
 /// Stock OpenJK `r_mode` indices from shared/sdl/sdl_window.cpp.
@@ -381,14 +384,21 @@ pub struct VideoSettings {
     pub glow: GlowMode,
     pub halation: bool,
     pub ssao: bool,
+    pub ao_fields: bool,
+    /// 0 = off, 1 = direct, 2 = indirect, 3 = both.
+    pub capsule_shadows: u8,
+    pub capsule_shadow_geometry: u8,
+    pub capsule_shadow_max_lights: u8,
+    pub capsule_shadow_inflate: f32,
+    pub capsule_shadow_extend: f32,
+    pub capsule_shadow_min_softness: f32,
+    pub capsule_shadow_direct_strength: f32,
+    pub capsule_shadow_debug: bool,
     /// 0 = half-resolution realtime AO, 1 = full-resolution realtime AO.
-    pub ssao_resolution: u8,
     pub static_bsp_ao: bool,
-    /// false = cached per-vertex AO, true = cached lightmap-space AO.
-    pub static_bsp_ao_lightmap: bool,
+    /// World units per atlas AO texel (STATIC_BSP_AO_TEXELS).
+    pub static_bsp_ao_texel: u32,
     pub static_bsp_ao_samples: u32,
-    /// Odd supersampling scales preserve the original lightmap sample lattice.
-    pub static_bsp_ao_resolution: u32,
     /// Baked AO blend strength, percentage (25..100).
     pub static_bsp_ao_strength: u32,
     /// Baked AO distance scale, percentage of the 32/128/512-unit defaults.
@@ -453,6 +463,8 @@ pub struct VideoSettings {
     pub lightmap_smoothing: u8,
     /// Bake-only static sunlight shadow-edge AA. 0=legacy, 1=edge filter, 2=2x2, 3=4x4.
     pub baked_sun_aa: u8,
+    /// Apparent full angular diameter in degrees, cached sun/moon only.
+    pub baked_sun_angular_diameter: f32,
     /// Session-only r_lightmapSignal: composed-lightmap signal debug view 0..11.
     pub lightmap_signal: u8,
     /// Session-only r_bakedSunNormals: 0 authored, 1 shared-edge, 2 auto-smooth.
@@ -487,13 +499,9 @@ pub struct VideoSettings {
     /// Experimental Star Nest procedural override of map-authored sky faces.
     pub sky_fractal_override: bool,
     pub sky_backend: u8,
-    /// Advanced override for the clear Blue Water sky in Environment Baked:
-    /// 0 = live atmospheric shader, 1 = cached sky faces.
-    pub blue_sky_cube_ab: u8,
     /// Session-only Blue Water GPU pass isolation; diagnostic, never archived.
     pub blue_sky_diag: u8,
     pub blue_water_environment: crate::blue_water_environment::Settings,
-    pub cloud_backend: u8,
     /// Sky-portal geometry vs volumetric clouds: 0 off (clouds draw over portal
     /// geometry), 1 redraw portal depth, 2 reuse the portal pass depth.
     pub cloud_portal_depth: u8,
@@ -544,6 +552,8 @@ pub struct VideoSettings {
     /// Runtime A/B diagnostic: hoist root wind/clump work to a compute pass.
     pub grass_precompute: bool,
     pub grass_ninja_style: bool,
+    pub grass_tesseract_style: bool,
+    pub grass_burning: bool,
     /// Runtime A/B diagnostic: use the 5-triangle middle blade LOD.
     pub grass_mid_lod: bool,
     /// Runtime A/B diagnostic: order opaque grass near-to-far for early-Z.
@@ -676,12 +686,23 @@ pub struct VideoSettings {
     pub saber_marks: SaberMarkMode,
     /// Master switch for the complete Rend2-style PBR material profile.
     pub pbr: bool,
+    /// Session-only raw normal or parallax height view.
+    pub material_map_debug: u8,
     pub pbr_cubemaps: bool,
     /// Scope base-color replacements owned by PBR-enhanced MTR materials to
     /// PBR map preparation instead of letting them override classic rendering.
     pub allow_asset_overrides: bool,
+    /// `fs_allowAssetOverrides 1`: ordinary overrides stay off,
+    /// but an addon may replace a retail texture when it also ships PBR maps
+    /// for it. Only with `pbr` on; never set together with `allow_asset_overrides`.
+    pub asset_overrides_pbr_only: bool,
     /// Generate a fallback normal map from diffuse luminance when no authored normal map exists.
     pub gen_normal_maps: bool,
+    pub hmm: crate::scene::HmmSettings,
+    /// Live `r_hmmDistance` (upstream `hmmdistance`): relief draw distance; 0 draws none.
+    pub hmm_distance: f32,
+    /// Live `r_hmmFadeDistance` (upstream `hmmfadedistance`): linear fade length.
+    pub hmm_fade_distance: f32,
     /// Use q3map2/Rend2 directional lightmaps when available; falls back to the BSP lightgrid.
     pub deluxe_mapping: bool,
     /// Scale the specular response produced by directional baked lighting.
@@ -691,6 +712,8 @@ pub struct VideoSettings {
     pub dynamic_shadows: DynamicShadowsMode,
     /// Ground-contact approximation, independent of directional/lamp shadows.
     pub player_contact_shadows: f32,
+    pub blob_shadow_npcs: u8,
+    pub enemy_ground_markers: bool,
     pub entity_shadow_light: EntityShadowLight,
     pub local_light_shadows: bool,
     /// Experimental RGB glass throughput for hardware RT local lights. Default OFF.
@@ -700,6 +723,28 @@ pub struct VideoSettings {
     pub cascaded_shadows: bool,
     pub cull_debug: CullDebugMode,
     pub planar_reflection_debug: PlanarReflectionDebugMode,
+}
+
+impl VideoSettings {
+    /// `fs_allowAssetOverrides`: 0 off, 1 only for PBR, 2 on.
+    pub fn asset_override_mode(&self) -> u8 {
+        if self.allow_asset_overrides { 2 } else if self.asset_overrides_pbr_only { 1 } else { 0 }
+    }
+
+    pub fn set_asset_override_mode(&mut self, mode: u8) {
+        self.allow_asset_overrides = mode == 2;
+        self.asset_overrides_pbr_only = mode == 1;
+    }
+
+    /// Parse `fs_allowAssetOverrides`: 0/off, 1/pbr, 2/on.
+    pub fn parse_asset_override_mode(value: &str) -> Option<u8> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0),
+            "1" | "pbr" => Some(1),
+            "2" | "on" | "true" | "yes" => Some(2),
+            _ => None,
+        }
+    }
 }
 
 impl VideoSettings {
@@ -1055,12 +1100,19 @@ impl Default for VideoSettings {
             glow: GlowMode::Off,
             halation: false,
             ssao: false,
-            ssao_resolution: 0,
+            ao_fields: false,
+            capsule_shadows: 0,
+            capsule_shadow_geometry: 0,
+            capsule_shadow_max_lights: 2,
+            capsule_shadow_inflate: 1.15,
+            capsule_shadow_extend: 0.2,
+            capsule_shadow_min_softness: 0.75,
+            capsule_shadow_direct_strength: 1.25,
+            capsule_shadow_debug: false,
             static_bsp_ao: false,
-            static_bsp_ao_lightmap: true,
+            static_bsp_ao_texel: 4,
             static_bsp_ao_samples: 32,
-            static_bsp_ao_resolution: 3,
-            static_bsp_ao_strength: 75,
+            static_bsp_ao_strength: 100,
             static_bsp_ao_range: 100,
             static_bsp_ao_current_cell: false,
             fxaa: false,
@@ -1095,7 +1147,8 @@ impl Default for VideoSettings {
             baked_sun_removal_contour: false,
             baked_sun_cache: true,
             lightmap_smoothing: 0,
-            baked_sun_aa: 1,
+            baked_sun_angular_diameter: 0.53,
+            baked_sun_aa: 3,
             lightmap_signal: 0,
             sun_receiver_normals: 1,
             sun_terminator: false,
@@ -1114,10 +1167,8 @@ impl Default for VideoSettings {
             distance_cull_scale: 0.0,
             sky_fractal_override: false,
             sky_backend: 0,
-            blue_sky_cube_ab: 1,
             blue_sky_diag: 0,
             blue_water_environment: crate::blue_water_environment::Settings::default(),
-            cloud_backend: 0,
             cloud_portal_depth: 0,
             clouds: true,
             cloud_type: CloudType::Storm,
@@ -1152,6 +1203,8 @@ impl Default for VideoSettings {
             grass: true,
             grass_precompute: true,
             grass_ninja_style: false,
+            grass_tesseract_style: false,
+            grass_burning: false,
             grass_mid_lod: true,
             grass_front_to_back: true,
             contact_shadow_debug: 0,
@@ -1209,12 +1262,12 @@ impl Default for VideoSettings {
             split_toning: Default::default(),
             gpu_driven: false,
             hiz_occlusion: false,
-            entity_ambient_lighting: EntityAmbientLightingMode::Off,
+            entity_ambient_lighting: EntityAmbientLightingMode::default(),
             dynamic_lights: DynamicLightsMode::Off,
             dynamic_light_debug: false,
             promote_fx_lights: 0,
             // No inferred lamp shadows until a source is explicitly selected.
-            baked_local_sources: 0,
+            baked_local_sources: 1,
             lamp_shadow_ab: 0,
             entity_fixture_lighting_ab: false,
             csm_coverage_ab: false,
@@ -1243,8 +1296,13 @@ impl Default for VideoSettings {
             saber_impact_fx: true,
             saber_marks: SaberMarkMode::Legacy,
             pbr: true,
-            allow_asset_overrides: true,
+            material_map_debug: 0,
+            allow_asset_overrides: false,
+            asset_overrides_pbr_only: true,
             gen_normal_maps: false,
+            hmm: Default::default(),
+            hmm_distance: 256.0,
+            hmm_fade_distance: 192.0,
             pbr_cubemaps: true,
             deluxe_mapping: true,
             deluxe_specular: 1.0,
@@ -1252,6 +1310,8 @@ impl Default for VideoSettings {
             voxel_probe_gi: false,
             dynamic_shadows: DynamicShadowsMode::Off,
             player_contact_shadows: 3.0,
+            blob_shadow_npcs: 0,
+            enemy_ground_markers: false,
             entity_shadow_light: EntityShadowLight::Lightgrid,
             local_light_shadows: false,
             tinted_glass: false,
@@ -1312,11 +1372,18 @@ impl VideoSettings {
     /// No sun or inferred lamp is needed for this contribution.
     pub fn player_blob_shadow_settings(&self) -> PlayerBlobShadowSettings {
         if self.dynamic_shadows == DynamicShadowsMode::Blob {
-            PlayerBlobShadowSettings { opacity: 1.0, contact: false }
+            PlayerBlobShadowSettings { opacity: 1.0, contact: false, npc_mode: self.blob_shadow_npcs, enemy_ground_markers: self.enemy_ground_markers }
         } else {
             PlayerBlobShadowSettings {
-                opacity: self.player_contact_shadows * self.sun_shadow_strength,
+                // Realistic uses the smaller adaptive contact mark; Off
+                // remains completely shadow-free. The render thread weights
+                // each mark using the same independent skeletal light list.
+                opacity: if self.dynamic_shadows.menu_mode() == DynamicShadowsMode::Realistic {
+                    self.player_contact_shadows.clamp(0.0, 4.0)
+                } else { 0.0 },
                 contact: true,
+                npc_mode: self.blob_shadow_npcs,
+                enemy_ground_markers: self.enemy_ground_markers,
             }
         }
     }
@@ -1351,10 +1418,23 @@ impl VideoSettings {
     /// World relighting needs CSM's sunlight visibility, including the static
     /// bake when the player's quality preset has shadows Off. Resolve this at
     /// render time instead of overwriting the user's saved shadow preference.
+    /// Canonical archived AO selection; renderer receives derived flags.
+    pub fn ambient_occlusion_mode(&self) -> u8 {
+        if self.ssao { 3 } else if self.static_bsp_ao { if self.ao_fields { 2 } else { 1 } } else { 0 }
+    }
+
+    pub fn set_ambient_occlusion_mode(&mut self, mode: u8) {
+        self.ssao = mode == 3;
+        self.static_bsp_ao = mode == 1 || mode == 2;
+        self.ao_fields = mode == 2;
+    }
+
     /// Baked uses entity cascades plus the static lightmap compositor unless
     /// nearby world casters were explicitly requested; Realtime needs world CSM.
     pub fn effective_shadow_mode(&self) -> DynamicShadowsMode {
-        if self.sun_override {
+        if self.dynamic_shadows.menu_mode() == DynamicShadowsMode::Realistic {
+            DynamicShadowsMode::Realistic
+        } else if self.sun_override {
             if self.static_world_csm || self.active_relighting_mode() >= 2 {
                 DynamicShadowsMode::CascadedShadowMaps
             } else {
@@ -1546,7 +1626,7 @@ mod relighting_tests {
         assert_eq!(protected.sky_world_bake_ab, 1);
         assert_eq!(protected.blue_water_environment.world_lighting, 0.0);
         assert!(protected.sun_lighting, "daytime sky gain is 1, so Realtime adds the sun explicitly");
-        assert_eq!(v.effective_shadow_mode(), DynamicShadowsMode::CascadedShadowMaps);
+        assert_eq!(v.effective_shadow_mode(), DynamicShadowsMode::Realistic);
         v.dynamic_shadows = DynamicShadowsMode::Off;
         let protected_minimal = v.effective_relighting();
         assert_eq!(v.effective_shadow_mode(), DynamicShadowsMode::CascadedShadowMaps);
@@ -1572,7 +1652,7 @@ mod relighting_tests {
         saved.baked_local_sources = 31;
         saved.dynamic_shadows = DynamicShadowsMode::CascadedShadowMapsEntities;
         saved.static_world_csm = true;
-        assert_eq!(saved.effective_shadow_mode(), DynamicShadowsMode::CascadedShadowMapsEntities);
+        assert_eq!(saved.effective_shadow_mode(), DynamicShadowsMode::Realistic);
         let off = saved.effective_relighting();
         assert!(!off.sun_lighting && !off.entity_sun_lighting);
         assert_eq!(off.baked_sun_removal, 0.0);
@@ -1586,7 +1666,7 @@ mod relighting_tests {
         assert_eq!(off.dynamic_shadows, saved.dynamic_shadows);
         assert_eq!(off.promote_fx_lights, saved.promote_fx_lights);
         saved.sun_override = true;
-        assert_eq!(saved.effective_shadow_mode(), DynamicShadowsMode::CascadedShadowMaps);
+        assert_eq!(saved.effective_shadow_mode(), DynamicShadowsMode::Realistic);
         let on = saved.effective_relighting();
         assert!(on.sun_lighting && on.entity_sun_lighting && on.emissive_area_lights && on.map_light_simulation);
         assert_eq!(on.added_map_light_sources(), crate::materials::SHADER_LIGHT_GLOW | crate::materials::ADDED_MAP_LIGHT_AUTHORED);
@@ -1621,4 +1701,12 @@ mod jk2mv_overbright_tests {
         settings.overbright_bits = 0;
         assert_eq!(settings.effective_map_overbright_bits(true), 1);
     }
+}
+
+/// Supported r_staticBspAoTexel values (world units per AO atlas texel).
+pub const STATIC_BSP_AO_TEXELS: [u32; 4] = [1, 2, 4, 8];
+
+/// Nearest supported AO atlas texel size.
+pub fn static_bsp_ao_texel_value(value: u32) -> u32 {
+    *STATIC_BSP_AO_TEXELS.iter().min_by_key(|&&v| v.abs_diff(value)).unwrap_or(&4)
 }

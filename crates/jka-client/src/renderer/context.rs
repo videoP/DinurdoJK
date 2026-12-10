@@ -150,11 +150,10 @@ impl Renderer {
             self.glow_mode.authored(),
             self.depth_of_field_strength > 0.001,
             self.ssao_enabled,
-            self.ssao_resolution,
             self.ssr_enabled,
             self.needs_resolved_depth_target(),
             self.taa_enabled || self.rt_taa_mode > 0,
-            self.clouds_enabled && self.cloud_backend == 0,
+            false,
             self.cloud_render_resolution,
             (self.config.width, self.config.height),
         );

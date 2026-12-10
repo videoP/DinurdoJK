@@ -20,6 +20,7 @@ use std::sync::{
 // Recycle oldest fading slots rather than rejecting new hits when full.
 const MAX_POOLS: usize = 32;
 const MAX_FADING_POOLS: usize = 8;
+pub(crate) const MAX_GPU_POOLS: usize = MAX_POOLS + MAX_FADING_POOLS;
 const MAX_LIQUID_POOLS: usize = 8;
 const FADE_MS: i32 = 5000;
 // An emitter injects airborne droplets, never a half-second ground blob.
@@ -410,6 +411,10 @@ pub(crate) struct BloodEvents {
     contacts: Vec<([f32; 3], i32, Option<TraceResult>)>,
 }
 impl BloodEvents {
+    pub(crate) fn install_spurt_clip(&mut self, clip: crate::ninja_blood_air::spurt::Clip) {
+        self.spurts.install_clip(clip);
+    }
+
     pub(crate) fn load_spurt(&mut self, base: &std::path::Path, game: Option<&std::path::Path>) -> Result<(), String> {
         self.spurts.load(base, game)
     }
@@ -631,9 +636,10 @@ impl BloodEvents {
                     .min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i));
             if let Some(index) = index {
                 hits[index].scale = scale;
-            } else if hits.len() < MAX_DROPLETS {
-                hits.push(BloodHit { victim: Some(victim), time, origin, direction: [0.0, 0.0, 1.0], count: 1, scale });
             }
+            // EV_PAIN carries remaining health, not MOD or attacker weapon.
+            // It may resize an already-confirmed hit but must never create
+            // a new bleeding wound (punches, kicks, falls, Force damage...).
         }
         for hit in hits.drain(..) {
             self.spray(hit.origin, hit.direction, hit.count, hit.scale);

@@ -28,7 +28,11 @@ for src in J['sources']:
     bindings=re.findall(r'\[\[vk::binding\((\d+),\s*(\d+)\)\]\]',s);check(len(bindings)==len(set(bindings)),'duplicate resource binding '+path.name)
 for stem in ('md3','ghoul2_skin'):
     actual=wg_entries(expand(stem+'.wgsl'))
-    expected=port_entries(stem)|port_entries(stem+'_glass')|{('fragment','fs_shadow_mask')}
+    # V6 appends these two fragments to the selected model module at runtime.
+    receiver=(ROOT.parent/'lighting'/'capsule_receiver.slang').read_text()
+    receiver_entries=set(re.findall(r'\[shader\("(fragment)"\)\]\s*\w+\s+(\w+)\(',receiver))
+    check(receiver_entries=={('fragment','fs_capsule_receiver'),('fragment','fs_capsule_receiver_alpha')},'capsule receiver composition mismatch')
+    expected=port_entries(stem)|port_entries(stem+'_glass')|receiver_entries
     check(actual==expected,stem+' expanded base entry mismatch: '+str(actual^expected))
     # Rust generates legacy encoded by changing one constant; only the eligible modes are live.
     check(port_entries(stem+'_encoded')=={('fragment',x) for x in ('fs_unlit','fs_unlit_fog_black','fs_stage_mask_blend')},stem+' encoded coverage')
@@ -137,6 +141,6 @@ for stem,wgsl in composed.items():
         required=closure(fs,name)
         # HLSL/Slang syntax conversion expands WGSL built-ins and rewrites intrinsics, not named helper algorithms.
         missing=required-sl.keys();check(not missing,stem+'.'+name+' missing named helpers '+str(sorted(missing)))
-print('Reconstructed 14 normalized source compositions; all 97 translated entry closures have every named reference helper.')
+print('Reconstructed 14 normalized source compositions; all recorded translated entry closures have every named reference helper.')
 print(f"PASS: {len(J['sources'])} modules; {sum(e['status']=='ported' for e in E.values())} translated entry records; {sum(e.get('live',False) for e in E.values())} live; {len(routes)} route records; {len(recipes)} distinct live stage recipes.")
 print('Static coverage/host contracts only; no compiler, reflection, GPU or numerical parity asserted.')

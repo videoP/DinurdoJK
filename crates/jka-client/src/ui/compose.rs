@@ -118,13 +118,11 @@ pub fn build_vertices(
     // the clickable `OverlayMode::Trace` egui menu (`app::egui_trace_menu`);
     // `ui.surface_inspector` still mirrors the selected entry for Ctrl+C, but
     // nothing draws it on the HUD any more.
-    if let Some(progress) = &ui.static_ao_progress {
-        build_background_progress(&mut out, progress, width, height);
-    }
-    if let Some(progress) = &ui.sun_bake_progress {
-        // Native WGPU HUD, not a second egui window. Shift above AO if both are baking.
-        let offset = if ui.static_ao_progress.is_some() { 52 } else { 0 };
-        build_background_progress(&mut out, progress, width, height.saturating_sub(offset));
+    // Stack background jobs in the same native HUD style as baked AO.
+    let mut offset=0u32;
+    for progress in [&ui.static_ao_progress,&ui.sun_bake_progress,&ui.world_gi_progress].into_iter().flatten() {
+        build_background_progress(&mut out,progress,width,height.saturating_sub(offset));
+        offset+=52;
     }
     if let Some(status) = &ui.shader_compile_hud {
         build_shader_compile_progress(&mut out, ui, small_font, status, width, height);

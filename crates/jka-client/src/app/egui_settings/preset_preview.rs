@@ -26,9 +26,9 @@ fn row_for_preset_cvar(name: &str) -> Option<theme::Reset> {
         "r_colorLutStrength" => Reset::Video(ui::VIDEO_ROW_LUT_STRENGTH),
         "r_glow" => Reset::Video(ui::VIDEO_ROW_GLOW),
         "r_halation" => Reset::Video(ui::VIDEO_ROW_HALATION),
-        "r_ssao" | "r_ssaoResolution" | "r_staticBspAo" => Reset::Video(ui::VIDEO_ROW_AMBIENT_OCCLUSION),
+        "r_ambientOcclusion" => Reset::Video(ui::VIDEO_ROW_AMBIENT_OCCLUSION),
         "r_staticBspAoSamples" => Reset::Video(ui::VIDEO_ROW_BAKED_AO_SAMPLES),
-        "r_staticBspAoResolution" => Reset::Video(ui::VIDEO_ROW_BAKED_AO_RESOLUTION),
+        "r_staticBspAoTexel" => Reset::Video(ui::VIDEO_ROW_BAKED_AO_RESOLUTION),
         "r_contactShadows" => Reset::Video(ui::VIDEO_ROW_CONTACT_SHADOWS),
         "r_distanceCullScale" => Reset::Video(ui::VIDEO_ROW_DISTANCE_CULL),
         "r_entityAmbientLighting" => Reset::Video(ui::VIDEO_ROW_ENTITY_AMBIENT_LIGHTING),
@@ -90,7 +90,7 @@ pub(in crate::app) fn preset_cvar_section(name: &str) -> Option<VideoSection> {
         | "r_texturemode" | "r_ext_texture_filter_anisotropic" | "r_autoDetailTextures" => S::Display,
         "r_distanceCullScale" | "r_subdivisions" | "r_lodCurveError" | "r_patchStitching"
         | "r_lodScale" | "r_lodbias" => S::Geometry,
-        "r_ssao" | "r_ssaoResolution" | "r_staticBspAo" | "r_staticBspAoSamples" | "r_staticBspAoResolution"
+        "r_ambientOcclusion" | "r_staticBspAoSamples" | "r_staticBspAoTexel"
         | "r_entityAmbientLighting" | "r_dynamicLights" | "r_promoteFxLights"
         | "r_voxelProbeGI"
         | "r_contactShadows" | "r_localLightShadows" | "r_dynamicShadows" => S::Lighting,
@@ -100,7 +100,7 @@ pub(in crate::app) fn preset_cvar_section(name: &str) -> Option<VideoSection> {
         | "r_colorLut" | "r_colorLutStrength" => S::Color,
         "r_glow" | "r_halation" | "r_motionBlur" | "r_dofMode" | "r_depthOfField"
         | "r_dofQuality" | "r_chromaticAberration" | "r_vignette" | "r_filmGrain" => S::PostProcessing,
-        "r_sunVisibility" => S::Sun,
+        "r_sunVisibility" => S::Lighting,
         "r_clouds" | "r_cloudShadows" => S::Clouds,
         "r_cloudQuality" | "r_cloudRenderResolution" | "r_cloudTemporal"
         | "r_cloudTemporalDepthFix" => S::Clouds,
@@ -217,19 +217,11 @@ fn preview_target_label_for_row(preset: QualityPreset, reset: theme::Reset) -> O
             Some("1") => "Modern Bloom".to_owned(),
             _ => return None,
         },
-        Reset::Video(ui::VIDEO_ROW_AMBIENT_OCCLUSION) => {
-            if preset_value(preset, "r_ssao") == Some("1") {
-                if preset_value(preset, "r_ssaoResolution") == Some("1") {
-                    "Full res".to_owned()
-                } else {
-                    "Half res".to_owned()
-                }
-            } else if preset_value(preset, "r_staticBspAo") == Some("1") {
-                "Baked".to_owned()
-            } else {
-                "Off".to_owned()
-            }
-        }
+        Reset::Video(ui::VIDEO_ROW_AMBIENT_OCCLUSION) => match preset_value(preset, "r_ambientOcclusion") {
+            Some("1" | "2") => "Baked".to_owned(),
+            Some("3") => "Realtime".to_owned(),
+            _ => "Off".to_owned(),
+        },
         Reset::Video(ui::VIDEO_ROW_ENTITY_AMBIENT_LIGHTING) => match preset_value(preset, "r_entityAmbientLighting") {
             Some("off") => "Off".to_owned(),
             Some("bsp_lightgrid") => "BSP lightgrid".to_owned(),
@@ -262,7 +254,7 @@ fn preview_target_label_for_row(preset: QualityPreset, reset: theme::Reset) -> O
             Some("off") => "Off".to_owned(),
             Some("blob") => "Blob".to_owned(),
             Some("entity_map") => "Entity map".to_owned(),
-            Some("csm" | "csm_entities") => "Cascaded Shadow Maps".to_owned(),
+            Some("realistic" | "csm" | "csm_entities") => "Realistic".to_owned(),
             Some("ray_traced") => "Ray traced".to_owned(),
             _ => return None,
         },

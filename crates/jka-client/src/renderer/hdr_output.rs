@@ -1,5 +1,5 @@
 //! Native display output. World, AA and UI compose in linear FP16 before encoding.
-use crate::renderer::Renderer;
+use crate::renderer::{ui_slang::UiShader, Renderer};
 use std::time::{Duration, Instant};
 use wgpu::util::DeviceExt;
 
@@ -128,7 +128,7 @@ fn pipeline(
         bind_group_layouts: &[Some(layout)],
         immediate_size: 0,
     });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    UiShader::HdrOutput.render(device, &wgpu::RenderPipelineDescriptor {
         label: Some("HDR output pipeline"),
         layout: Some(&layout),
         vertex: wgpu::VertexState {

@@ -4,6 +4,7 @@ use crate::renderer::{
     PipelineJobManager, Pod, UiVertex, Vec3, Zeroable, depth_format, UI_VERTEX_ATTRIBUTES,
     VERTEX_ATTRIBUTES,
 };
+use crate::renderer::ui_slang::UiShader;
 use wgpu::util::DeviceExt;
 
 #[repr(C)]
@@ -414,7 +415,7 @@ pub(in crate::renderer) fn create_debug_volume_pipeline(
     msaa_samples: u32,
     outline: bool,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    crate::renderer::screen_slang::render(device, crate::renderer::screen_slang::ScreenShader::VolumeDebug, &wgpu::RenderPipelineDescriptor {
         label: Some(if outline {
             "JKA debug volume outline pipeline"
         } else {
@@ -481,7 +482,7 @@ pub(in crate::renderer) fn create_sun_ray_pipeline(
     msaa_samples: u32,
     ghost: bool,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    crate::renderer::screen_slang::render(device, crate::renderer::screen_slang::ScreenShader::VolumeDebug, &wgpu::RenderPipelineDescriptor {
         label: Some(if ghost {
             "JKA sun ray ghost pipeline"
         } else {
@@ -540,7 +541,7 @@ pub(in crate::renderer) fn create_surface_inspector_pipeline(
     surface_format: wgpu::TextureFormat,
     msaa_samples: u32,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    crate::renderer::screen_slang::render(device, crate::renderer::screen_slang::ScreenShader::SurfaceInspector, &wgpu::RenderPipelineDescriptor {
         label: Some("JKA surface inspector highlight pipeline"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -594,6 +595,7 @@ pub(in crate::renderer) fn create_screen_fx_pipeline(
     shader: &wgpu::ShaderModule,
     surface_format: wgpu::TextureFormat,
     blend: FxBlend,
+    slang: UiShader,
 ) -> wgpu::RenderPipeline {
     let blend_state = match blend {
         FxBlend::Add => Some(wgpu::BlendState {
@@ -676,7 +678,7 @@ pub(in crate::renderer) fn create_screen_fx_pipeline(
         FxBlend::Opaque => None,
     };
     create_ui_color_pipeline(device, layout, shader, surface_format,
-        "JKA CGame screen FX pipeline", blend_state)
+        "JKA CGame screen FX pipeline", blend_state, Some(slang))
 }
 
 pub(in crate::renderer) fn create_ui_pipeline(
@@ -684,9 +686,11 @@ pub(in crate::renderer) fn create_ui_pipeline(
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
     surface_format: wgpu::TextureFormat,
+    // None for user-authored extension HUD WGSL, which has no Slang form.
+    slang: Option<UiShader>,
 ) -> wgpu::RenderPipeline {
     create_ui_color_pipeline(device, layout, shader, surface_format,
-        "JKA UI pipeline", Some(wgpu::BlendState::ALPHA_BLENDING))
+        "JKA UI pipeline", Some(wgpu::BlendState::ALPHA_BLENDING), slang)
 }
 
 fn create_ui_color_pipeline(
@@ -696,8 +700,10 @@ fn create_ui_color_pipeline(
     surface_format: wgpu::TextureFormat,
     label: &str,
     blend_state: Option<wgpu::BlendState>,
+    slang: Option<UiShader>,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let cache = crate::pipeline_cache::get();
+    let descriptor = wgpu::RenderPipelineDescriptor {
         label: Some(label),
         layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -724,6 +730,10 @@ fn create_ui_color_pipeline(
             })],
         }),
         multiview_mask: None,
-        cache: crate::pipeline_cache::get().as_ref(),
-    })
+        cache: cache.as_ref(),
+    };
+    match slang {
+        Some(slang) => slang.render(device, &descriptor),
+        None => device.create_render_pipeline(&descriptor),
+    }
 }

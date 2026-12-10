@@ -1,6 +1,7 @@
+// Live on Vulkan (renderer/ui_slang.rs). Keep in step with renderer/frame/studio_transition.wgsl.
 #include "fullscreen.slang"
-[shader("vertex")] float4 vs_main(uint index : SV_VertexID) : SV_Position {return fullscreenAlternate(index).position;}
-struct Params {float4 rect;float progress;uint effect;uint pad0;uint pad1;};
+[shader("vertex")] float4 vs_main(uint index : SV_VulkanVertexID) : SV_Position {return fullscreenAlternate(index).position;}
+struct Params {float4 rect;float progress;uint effect;uint _pad0;uint _pad1;};
 [[vk::binding(0, 0)]] Texture2D<float4> outgoing : register(t0, space0);
 [[vk::binding(1, 0)]] Texture2D<float4> incoming : register(t1, space0);
 [[vk::binding(2, 0)]] ConstantBuffer<Params> params : register(b2, space0);

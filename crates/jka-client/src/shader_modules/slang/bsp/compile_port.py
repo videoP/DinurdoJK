@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import struct
 import time
+from template_paths import slang
 
 HERE = Path(__file__).resolve().parent
 p = argparse.ArgumentParser(description=__doc__)
@@ -90,13 +91,13 @@ for e in entries:
         source = e['slang_source']
         if a.encoded: source = e['encoded_source'] if a.composition=='private' else e['encoded_public_source']
         elif a.composition=='public': source = e.get('public_slang_source', source)
-        source_path = HERE/source
+        source_path = slang(source)
         if a.recipe_file:
             from generate_recipe import generate
             recipe = json.loads(a.recipe_file.read_text())
             expected = 'GeneratedBasic' if '.generated_basic.' in e['id'] else 'GeneratedEnhanced'
             if recipe['material']['program'] != expected: p.error('recipe program does not match entry')
-            data, meta = generate((HERE/f'full_lean_{a.composition}.slang').read_text(), recipe)
+            data, meta = generate(slang(f'full_lean_{a.composition}.slang').read_text(), recipe)
             source_path = out/(e['id']+'.generated.slang')
             source_path.write_text(data)
             (out/(e['id']+'.recipe.json')).write_text(json.dumps(meta, indent=2)+'\n')

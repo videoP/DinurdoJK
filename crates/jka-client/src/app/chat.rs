@@ -54,8 +54,15 @@ fn chat_command_bytes(mode: ChatMode, message: &str) -> Vec<u8> {
     bytes
 }
 
+const MAX_SAY_BYTES: usize = 149;
+
+/// Reject an oversized translated draft instead of silently truncating it
+/// when Enter later applies the existing TaystJK wire substitutions.
+pub(super) fn chat_draft_fits_wire(message: &str) -> bool {
+    crate::cgame::unicode_input_wire_len(&taystjk_chat_wire_text(message)) <= MAX_SAY_BYTES
+}
+
 fn append_chat_body(bytes: &mut Vec<u8>, message: &str) {
-    const MAX_SAY_BYTES: usize = 149;
     let mut used = 0;
     let mut end = 0;
     for (index, ch) in message.char_indices() {
@@ -139,6 +146,7 @@ impl App {
     }
 
     pub(super) fn clear_chat_input(&mut self) {
+        self.cancel_outgoing_chat_translation();
         self.chat_input.clear();
         self.chat_cursor = 0;
         self.chat_input_selected = false;
@@ -155,6 +163,7 @@ impl App {
 
     /// Insert text already checked against the input limit and control keys.
     pub(super) fn insert_chat_at_cursor(&mut self, text: &str) {
+        self.cancel_outgoing_chat_translation();
         if self.chat_input_selected {
             self.clear_chat_input();
         }
@@ -263,6 +272,7 @@ impl App {
                 let replacement = &cycle.candidates[cycle.index];
                 self.chat_input.replace_range(word_start..self.chat_cursor, replacement);
                 self.chat_cursor = word_start + replacement.len();
+                self.cancel_outgoing_chat_translation();
                 self.publish_ui();
                 return;
             }
@@ -302,6 +312,7 @@ impl App {
         self.chat_input.replace_range(word_start..word_end, replacement);
         self.chat_cursor = word_start + replacement.len();
         self.chat_input_selected = false;
+        self.cancel_outgoing_chat_translation();
         self.chat_player_completion = Some(ChatPlayerCompletionCycle {
             word_start,
             candidates,
@@ -316,6 +327,13 @@ impl App {
         if self.chat_unavailable() {
             self.clear_chat_input();
             self.set_overlay(OverlayMode::None);
+            return;
+        }
+        // Do not accidentally send the original while translation is pending.
+        if self.chat_translation.outgoing_target().is_some() { return; }
+        if self.chat_translation.outgoing_menu {
+            self.chat_translation.outgoing_menu = false;
+            self.egui_repaint_requested = true;
             return;
         }
         self.chat_player_completion = None;
@@ -356,6 +374,17 @@ impl App {
 mod tests {
     use super::{taystjk_chat_command, chat_command_bytes, taystjk_chat_wire_text, taystjk_last_attacker_slot};
     use crate::ui::ChatMode;
+
+    #[test]
+    fn translated_draft_fits_after_wire_substitution() {
+        use super::chat_draft_fits_wire;
+        assert!(chat_draft_fits_wire(&"a".repeat(149)));
+        assert!(!chat_draft_fits_wire(&"a".repeat(150)));
+        assert!(chat_draft_fits_wire(&format!("{}Ж", "a".repeat(147))));
+        assert!(!chat_draft_fits_wire(&format!("{}Ж", "a".repeat(148))));
+        assert!(!chat_draft_fits_wire(&format!("{}%", "a".repeat(147))));
+        assert!(!chat_draft_fits_wire(&format!("{}\"", "a".repeat(148))));
+    }
 
     #[test]
     fn unicode_chat_forwarding_caps_console_and_explicit_commands() {

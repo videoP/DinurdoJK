@@ -811,7 +811,7 @@ pub(in crate::ui) fn console_text_sized(
     }
 }
 
-pub(in crate::ui) fn color_code(code: char, alpha: f32) -> Option<[f32; 4]> {
+pub(crate) fn color_code(code: char, alpha: f32) -> Option<[f32; 4]> {
     let rgb = match code {
         // JKA/Quake color escapes are saturated primaries/secondaries.
         // Do not pastelize these: ^2 in particular is the stock chat green.

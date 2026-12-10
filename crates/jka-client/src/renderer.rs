@@ -35,11 +35,23 @@ fn igpu_ab_model_upload(queue: &wgpu::Queue, buffer: &wgpu::Buffer, bytes: &[u8]
 
 // Session-only A/B: flat-shaded native BSP geometry (legacy cvar name).
 // Atomic allows a live console toggle without a frame-wide settings rebuild.
+static WORLD_VISIBILITY_DEBUG_ALLOWED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+pub(crate) fn set_world_visibility_debug_allowed(allowed: bool) {
+    WORLD_VISIBILITY_DEBUG_ALLOWED.store(allowed, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn world_visibility_debug_allowed() -> bool {
+    WORLD_VISIBILITY_DEBUG_ALLOWED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static COLLISION_WORLD_ONLY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 pub(crate) fn collision_world_only() -> bool {
-    COLLISION_WORLD_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+    world_visibility_debug_allowed()
+        && COLLISION_WORLD_ONLY.load(std::sync::atomic::Ordering::Relaxed)
 }
 pub(crate) fn set_collision_world_only(enabled: bool) {
     COLLISION_WORLD_ONLY.store(enabled, std::sync::atomic::Ordering::Relaxed);
@@ -55,6 +67,218 @@ pub(crate) fn lamp_shadow_debug_mode() -> u8 {
 }
 pub(crate) fn set_lamp_shadow_debug_mode(mode: u8) {
     LAMP_SHADOW_DEBUG_MODE.store(mode.min(2), std::sync::atomic::Ordering::Relaxed);
+}
+
+// Session-only RC irradiance diagnostic. Source mask is snapshotted once per frame.
+static RC_DEBUG_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub(crate) fn rc_debug_mode() -> u8 {
+    RC_DEBUG_MODE.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub(crate) fn set_rc_debug_mode(mode: u8) {
+    RC_DEBUG_MODE.store(mode.min(63), std::sync::atomic::Ordering::Relaxed);
+}
+
+// RC probe layout: [base probe spacing px, base directions per axis, cascades,
+// base interval length (f32 bits, map units), interval growth per cascade].
+// Read when the per-resolution RC cache is (re)built; a change rebuilds it.
+static RC_PROBE_SPACING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(24);
+static RC_RAY_DIM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(4);
+static RC_CASCADES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(4);
+/// Upstream DX12 RC3DSettings::rayLength0 = 5 MiniEngine units (cm) = 5/2.54
+/// map units (inches). 0 means unset (the default), since f32 math is not const.
+static RC_INTERVAL0: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(crate) const RC_DEFAULT_INTERVAL0: f32 = 5.0 / 2.54;
+/// 4 = DX12 (rayScalingFactor), 2 = rc_3d (interval doubles per cascade).
+static RC_INTERVAL_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(4);
+pub(crate) fn rc_interval0() -> f32 {
+    match RC_INTERVAL0.load(std::sync::atomic::Ordering::Relaxed) { 0 => RC_DEFAULT_INTERVAL0, bits => f32::from_bits(bits) }
+}
+pub(crate) fn set_rc_interval0(units: f32) {
+    RC_INTERVAL0.store(units.clamp(0.25, 256.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+pub(crate) fn set_rc_interval_scale(scale: u32) {
+    RC_INTERVAL_SCALE.store(if scale == 2 { 2 } else { 4 }, std::sync::atomic::Ordering::Relaxed);
+}
+/// World-position guided probe interpolation in merge and resolve (DX12
+/// depthAwareMerging; upstream default off, resolve then uses the nearest probe).
+static RC_DEPTH_AWARE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+pub(crate) fn set_rc_depth_aware(on: bool) {
+    RC_DEPTH_AWARE.store(u32::from(on), std::sync::atomic::Ordering::Relaxed);
+}
+/// Realtime receiver: 3 screen, 4 lightmap UV, 5 material UV. RNM (2) is internal to the cached bake.
+static RC_METHOD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(4);
+pub(crate) fn set_rc_method(method: u32) {
+    // Migrate old saved RC/RNM selections to the default realtime surfel receiver.
+    RC_METHOD.store(if (3..=5).contains(&method) { method } else { 4 }, std::sync::atomic::Ordering::Relaxed);
+}
+pub(crate) fn rc_method() -> u32 {
+    RC_METHOD.load(std::sync::atomic::Ordering::Relaxed)
+}
+// TaystJK com_maxfpsUnfocused: positive replaces com_maxfps while the window
+// is unfocused; 0 keeps com_maxfps. Default 30 keeps the existing alt-tab cap.
+static UNFOCUSED_FPS_CAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(30);
+pub(crate) fn unfocused_fps_cap() -> u32 {
+    UNFOCUSED_FPS_CAP.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub(crate) fn set_unfocused_fps_cap(cap: u32) {
+    UNFOCUSED_FPS_CAP.store(cap.min(10_000), std::sync::atomic::Ordering::Relaxed);
+}
+// Live surfel test controls. Scale changes invalidate the surfel placement;
+// ray-budget changes do not reallocate the maximum-size cache.
+static SURFEL_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static SURFEL_RAYS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100_000);
+static SURFEL_FORCE_REFRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SURFEL_STATS_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn surfel_force_refresh() -> bool {
+    SURFEL_FORCE_REFRESH.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub(crate) fn set_surfel_force_refresh(force: bool) {
+    SURFEL_FORCE_REFRESH.store(force, std::sync::atomic::Ordering::Relaxed);
+}
+pub(crate) fn request_surfel_stats() {
+    SURFEL_STATS_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+fn take_surfel_stats_request() -> bool {
+    SURFEL_STATS_REQUEST.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+pub(crate) fn surfel_scale() -> f32 {
+    match SURFEL_SCALE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => 100.0 / 2.54,
+        bits => f32::from_bits(bits),
+    }
+}
+pub(crate) fn set_surfel_scale(scale: f32) {
+    SURFEL_SCALE.store(scale.clamp(0.5, 128.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+pub(crate) fn surfel_ray_budget() -> u32 {
+    SURFEL_RAYS.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub(crate) fn set_surfel_ray_budget(rays: u32) {
+    SURFEL_RAYS.store(rays.clamp(1, 100_000), std::sync::atomic::Ordering::Relaxed);
+}
+static SURFEL_ATLAS_TEXELS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(65_536);
+pub(crate) fn surfel_atlas_texels() -> u32 {
+    SURFEL_ATLAS_TEXELS.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub(crate) fn set_surfel_atlas_texels(texels: u32) {
+    SURFEL_ATLAS_TEXELS.store(texels.clamp(1, 262_144), std::sync::atomic::Ordering::Relaxed);
+}
+// Zero selects authored BSP pages. Positive values specify a square packed atlas.
+static SURFEL_ATLAS_SIZE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(crate) fn surfel_atlas_size() -> u32 {
+    SURFEL_ATLAS_SIZE.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub(crate) fn set_surfel_atlas_size(size: u32) {
+    if matches!(size, 0 | 1024 | 2048 | 4096 | 8192) {
+        SURFEL_ATLAS_SIZE.store(size, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+static SURFEL_MATERIAL_DENSITY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(16);
+pub(crate) fn surfel_material_density() -> u32 {
+    SURFEL_MATERIAL_DENSITY.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub(crate) fn set_surfel_material_density(density: u32) {
+    SURFEL_MATERIAL_DENSITY.store(density.clamp(4, 64), std::sync::atomic::Ordering::Relaxed);
+}
+/// Split RC base probe spacing (f32 bits, map units); 0 = Chandra's default.
+static RC_SPLIT_GRID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(crate) fn rc_split_grid() -> f32 {
+    match RC_SPLIT_GRID.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => lighting::radiance_cascades::split::DEFAULT_GRID, bits => f32::from_bits(bits),
+    }
+}
+pub(crate) fn set_rc_split_grid(units: f32) {
+    RC_SPLIT_GRID.store(units.clamp(0.5, 256.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+/// Split RC log2 of the cascade-0 probe budget (Chandra base_probes).
+static RC_SPLIT_PROBES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(17);
+pub(crate) fn set_rc_split_probes(log2: u32) {
+    RC_SPLIT_PROBES.store(log2.clamp(12, 20), std::sync::atomic::Ordering::Relaxed);
+}
+/// Cached world lighting density (JKA world units per texel). Shared by
+/// direct sun, local lamps, sky and the persistent indirect bake.
+static CACHED_WORLD_TEXEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(8);
+static WORLD_GI_SAMPLES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1024);
+// -1: maximum bounded work; 0: monitor refresh; positive: explicit target FPS.
+static WORLD_GI_BAKE_FPS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+pub(crate) fn set_world_gi_bake_fps(v:i32) { WORLD_GI_BAKE_FPS.store(v.clamp(-1,1000),std::sync::atomic::Ordering::Relaxed); }
+pub(crate) fn world_gi_bake_fps()->i32 { WORLD_GI_BAKE_FPS.load(std::sync::atomic::Ordering::Relaxed) }
+static WORLD_GI_BOUNCES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(8);
+pub(crate) fn set_cached_world_texel(v: u32) { CACHED_WORLD_TEXEL.store(v.clamp(1, 64), std::sync::atomic::Ordering::Relaxed); }
+pub(crate) fn cached_world_texel() -> u32 { CACHED_WORLD_TEXEL.load(std::sync::atomic::Ordering::Relaxed) }
+pub(crate) fn set_world_gi_samples(v: u32) { WORLD_GI_SAMPLES.store(v.clamp(64, 16384).div_ceil(16)*16, std::sync::atomic::Ordering::Relaxed); }
+pub(crate) fn world_gi_samples() -> u32 { WORLD_GI_SAMPLES.load(std::sync::atomic::Ordering::Relaxed) }
+pub(crate) fn set_world_gi_bounces(v: u32) { WORLD_GI_BOUNCES.store(v.clamp(1, 16), std::sync::atomic::Ordering::Relaxed); }
+pub(crate) fn world_gi_bounces() -> u32 { WORLD_GI_BOUNCES.load(std::sync::atomic::Ordering::Relaxed) }
+pub(crate) fn rc_quality() -> [u32; 10] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [RC_PROBE_SPACING.load(Relaxed), RC_RAY_DIM.load(Relaxed), RC_CASCADES.load(Relaxed),
+        rc_interval0().to_bits(), RC_INTERVAL_SCALE.load(Relaxed), RC_DEPTH_AWARE.load(Relaxed),
+        rc_method(), rc_split_grid().to_bits(), RC_SPLIT_PROBES.load(Relaxed),
+        0]
+}
+pub(crate) fn set_rc_probe_spacing(px: u32) {
+    RC_PROBE_SPACING.store(px.clamp(2, 64), std::sync::atomic::Ordering::Relaxed);
+}
+pub(crate) fn set_rc_ray_dim(dim: u32) {
+    RC_RAY_DIM.store(dim.clamp(2, 8), std::sync::atomic::Ordering::Relaxed);
+}
+// RC sky: 0 the map's q3map2 sky surfacelight (skybox faces when it has none),
+// 1 always the skybox faces.
+static RC_SKY_SOURCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub(crate) fn rc_sky_source() -> u8 {
+    RC_SKY_SOURCE.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub(crate) fn set_rc_sky_source(source: u8) {
+    RC_SKY_SOURCE.store(source.min(1), std::sync::atomic::Ordering::Relaxed);
+}
+pub(crate) fn set_rc_cascades(levels: u32) {
+    RC_CASCADES.store(levels.clamp(1, 8), std::sync::atomic::Ordering::Relaxed);
+}
+
+// Shaded GI source ownership. Method 4 uses independent histories; legacy
+// experiments use one shared cache. Keep one atomic snapshot per frame.
+pub(crate) const GI_WORLD: u8 = 1;
+pub(crate) const GI_DYNAMIC: u8 = 2;
+static GI_SOURCES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub(crate) fn gi_sources() -> u8 {
+    GI_SOURCES.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub(crate) fn gi_source_enabled(source: u8) -> bool {
+    gi_sources() & source != 0
+}
+pub(crate) fn set_gi_source_enabled(source: u8, enabled: bool) {
+    let source = source & (GI_WORLD | GI_DYNAMIC);
+    if enabled {
+        GI_SOURCES.fetch_or(source, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        GI_SOURCES.fetch_and(!source, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+// Legacy console group action: 1 enables both source classes, 0 disables both.
+pub(crate) fn rc_world_bounce_mode() -> u8 {
+    u8::from(gi_sources() != 0)
+}
+pub(crate) fn set_rc_world_bounce_mode(mode: u8) {
+    GI_SOURCES.store(if mode != 0 { GI_WORLD | GI_DYNAMIC } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+}
+pub(crate) fn rc_material_capture_requested() -> bool {
+    rc_debug_mode() != 0 || rc_world_bounce_mode() != 0
+}
+
+/// Cached World GI always uses camera-independent RNM (internal method 2).
+/// The accompanying live lane uses method 4 for independent histories.
+pub(crate) fn cached_world_gi_requested(sun_override: bool, relighting_mode: u8) -> bool {
+    rc_debug_mode() == 0 && gi_source_enabled(GI_WORLD) && sun_override && relighting_mode == 1
+}
+
+/// Request shared ray-query geometry independently of direct lighting.
+pub(crate) fn surfel_ray_queries_requested() -> bool {
+    match rc_method() {
+        3 => rc_material_capture_requested(),
+        4 | 5 => rc_debug_mode() == 0 && rc_world_bounce_mode() != 0,
+        _ => false,
+    }
 }
 
 // Opt-in static Shitter vertex stream; ordinary rendering is unchanged.
@@ -87,7 +311,9 @@ static COMPETITIVE_AB_MODE: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
 
 pub(crate) fn competitive_ab_mode() -> u32 {
-    COMPETITIVE_AB_MODE.load(std::sync::atomic::Ordering::Relaxed)
+    if world_visibility_debug_allowed() {
+        COMPETITIVE_AB_MODE.load(std::sync::atomic::Ordering::Relaxed)
+    } else { 0 }
 }
 
 pub(crate) fn set_competitive_ab_mode(mode: u32) {
@@ -189,6 +415,7 @@ use overlay::ScreenFxBatch;
 use frametime_graph::FrameTimeGraph;
 use world::deferred_bundles::{DeferredCommand, DeferredResources, DeferredWorldBundles};
 use world::videos::{Mp4Video, RoqWorker, VideoDecoder, WorldVideoPlayer};
+mod ao_fields;
 mod api;
 mod bindings;
 mod capture;
@@ -228,10 +455,12 @@ mod lighting;
 mod live_river;
 mod models;
 mod neon_menu;
+pub(crate) mod screen_slang;
 mod overlay;
 pub(crate) mod chat_emoji;
 mod unicode_fonts;
 mod ui_gamma;
+mod ui_slang;
 mod portal_depth;
 mod post;
 mod reflections;
@@ -280,10 +509,11 @@ pub use api::{
     ClientFramePerf, ClothGpuCollider, ClothGpuFrame, ClothGpuGarment, ClothGpuSurface, ClothGpuTuning, UnifiedClothSettings,
     CloudForegroundBlade, CompanionId, CompanionSceneView, DynamicModelAlphaMode,
     DynamicModelSurface, DynamicModelVertex, DynamicWireframeClass, EguiRenderData, ModelGeometrySource,
-    FxGpuSpriteInstance, FxGpuSprites, FxGpuResidentSprites, FxGpuResidentFrame, Ghoul2GpuBone, Ghoul2GpuSkinning, Ghoul2GpuVertex, Ghoul2SkinGore,
+    CapsuleProxyMesh, CapsuleProxySource,
+    FxGpuSpriteInstance, FxGpuSprites, FxGpuResidentSprites, FxGpuResidentFrame, Ghoul2GpuBone, Ghoul2GpuSkinning, Ghoul2GpuVertex, Ghoul2SkinGore, GlmAoGroup, GlmAoSource,
     InlineModelInstance, InspectorEntityHint, PostEffects, RayTracedRigidInstance, RenderCommand, SunBakeStage,
     BakedSunAutoStatus, BakedSunDirectionStatus,
-    RenderSnapshot, FrontendSceneToken, TileCostCommand, ScreenshotFormat, SourceMaterialParams, SpectatorHighlight,
+    RenderSnapshot, VisibilityDebugPolicy, FrontendSceneToken, TileCostCommand, ScreenshotFormat, SourceMaterialParams, SpectatorHighlight,
     StudioSourceFrame, StudioSceneFrame, StudioSceneLighting,
     SpectatorHighlightTeam, TransientLight, PBR_PROFILE_COMPANION_COMPRESSION,
     PBR_PROFILE_COMPANION_SAMPLER_TRILINEAR, PBR_PROFILE_MATERIALS, PBR_PROFILE_PARALLAX_OCCLUSION,
@@ -401,10 +631,11 @@ use post::bindings::{
 use post::color_lut::create_color_lut_texture;
 use post::crt::CrtResources;
 use post::pipelines::{
-    create_bloom_pipeline, create_cloud_pass_pipeline, create_cloud_resolve_bind_group,
+    create_bloom_pipeline,
+    create_post_color_pipeline,
     create_cull_debug_pipeline, create_dof_pipeline, create_gamma_post_pipeline,
     create_planar_debug_pipeline, create_post_pipeline, create_post_pipeline_for, create_rain_post_pipeline,
-    create_cloud_shadow_opaque_pipeline, create_legacy_global_fog_pipeline,
+    create_legacy_global_fog_pipeline,
     create_ssao_temporal_pipeline,
     create_ssr_temporal_pipeline, create_ssr_visibility_resources, create_taa_post_pipeline,
     create_wireframe_pipeline, wireframe_cull_slot,
@@ -423,20 +654,16 @@ use reflections::planar::{
 pub use render_thread::{RenderThread, STUDIO_SCENE_OUT_OF_GPU_MEMORY};
 use spectator_highlight::SpectatorHighlightResources;
 use static_ao::bake::{
-    collect_static_ao_lightmap_triangles, collect_static_ao_render_triangles,
+    collect_static_ao_lightmap_triangles, collect_static_ao_render_facing, collect_static_ao_render_triangles,
     collect_static_ao_vertex_receivers, run_static_ao_worker,
 };
 use static_ao::bvh::{
-    bake_static_structural_vertex_ao, dilate_static_ao_mask, dilate_static_ao_owners,
-    rasterize_static_ao_owners, rasterize_static_ao_texels, spread_static_ao_mask,
-    static_ao_cache_path, static_ao_hq_visibility, static_ao_sample_pattern,
-    static_ao_worker_count, StaticAoBvh,
+    static_ao_hq_visibility, static_ao_worker_count, StaticAoBvh,
 };
 use static_ao::types::{
-    StaticAoBakeData, StaticAoBakeMode, StaticAoBakedLightmap, StaticAoBaseLightmap,
-    StaticAoJobKey, StaticAoLightmapTriangle, StaticAoPendingJob, StaticAoRenderTriangle,
-    StaticAoTexelSample, StaticAoTraceTriangle, StaticAoWorkerResult, StaticAoWorkerUpdate,
-    StaticAoWorldSource,
+    StaticAoJobControl, StaticAoJobKey, StaticAoLightmapTriangle, StaticAoPendingJob,
+    StaticAoRenderTriangle, StaticAoTexelSample, StaticAoTraceTriangle, StaticAoWorkerResult,
+    StaticAoWorkerUpdate, StaticAoWorldSource,
 };
 use targets::{
     create_menu_backdrop_resources, create_targets, BloomPyramid, CompanionSceneSlot,
@@ -521,9 +748,7 @@ use world::types::{
     WorldAnimationFrame, WorldBatchAnimation,
     WorldDrawGroup, WorldGpu, WorldPipelineCompilePlan, WorldPipelineVariant,
     STATIC_AO_ADAPTIVE_MAX_CENTER_ERROR, STATIC_AO_ADAPTIVE_MAX_VISIBILITY_RANGE,
-    STATIC_AO_ADAPTIVE_MIN_NORMAL_DOT, STATIC_AO_BVH_LEAF_TRIANGLES, STATIC_AO_HQ_BROAD_RADIUS,
-    STATIC_AO_HQ_BROAD_WEIGHT, STATIC_AO_HQ_CONTACT_RADIUS, STATIC_AO_HQ_CONTACT_WEIGHT,
-    STATIC_AO_HQ_MEDIUM_RADIUS, STATIC_AO_HQ_MEDIUM_WEIGHT, STATIC_AO_LIGHTMAP_BIAS,
+    STATIC_AO_ADAPTIVE_MIN_NORMAL_DOT, STATIC_AO_BVH_LEAF_TRIANGLES, STATIC_AO_RADIUS, STATIC_AO_LIGHTMAP_BIAS,
     STATIC_AO_VERTEX_BIAS,
 };
 use world::upload::build_world;
@@ -581,7 +806,6 @@ use jka_assets::{
 };
 use std::{
     collections::{hash_map::Entry, BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-    fs,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
     sync::{
@@ -661,8 +885,10 @@ const CLUSTER_X: u32 = 16;
 const CLUSTER_Y: u32 = 9;
 const CLUSTER_Z: u32 = 24;
 const CLUSTER_COUNT: u32 = CLUSTER_X * CLUSTER_Y * CLUSTER_Z;
-const MAX_CLUSTER_LIGHTS: u32 = 32;
-const MAX_DYNAMIC_LIGHTS: usize = 256;
+const MAX_CLUSTER_LIGHTS: u32 = 64;
+// Fully Realtime lights every fixture per pixel, and merged area fixtures
+// add their q3map2 pieces; clusters cull this list per tile.
+const MAX_DYNAMIC_LIGHTS: usize = 512;
 const MAX_LOCAL_SHADOW_LIGHTS: usize = 4;
 const LOCAL_SHADOW_CACHE_SLOTS: usize = 8;
 const LOCAL_SHADOW_MAP_SIZE: u32 = 512;
@@ -721,13 +947,6 @@ const PLANAR_AUTHORED_SCALE_DIVISOR: u32 = 1;
 const PLANAR_ENVIRONMENT_SCALE_DIVISOR: u32 = 4;
 const PLANAR_REFLECTION_SLOTS: usize = 4;
 const PLANAR_REFLECTION_HYSTERESIS: f32 = 1.15;
-/// Cloud shape now comes from `cloud_noise`: a tileable Perlin-Worley weather
-/// map plus a tileable Worley detail volume, matching the reference the cloud
-/// renderer is ported from. The old single 96^3 value-noise volume baked four
-/// FBM octaves into one texture, but only the lowest two were above Nyquist at
-/// that resolution, so the "high detail" channels contributed aliasing rather
-/// than shape.
-use crate::cloud_noise;
 use crate::cloud_wind;
 
 fn camera_depth_clear() -> f32 {
@@ -1181,6 +1400,7 @@ struct Renderer {
     /// Native weapon/Force icon atlas owns JK2/JKA-specific image bytes and
     /// shader resolution; unlike extension art it is not keyed by qpaths.
     ui_icon_scope: Option<(Option<PathBuf>, Option<u8>)>,
+    ui_icon_job: Option<overlay::NativeIconJob>,
     /// Team overlay model/weapon/powerup art packed on demand (UI texture source 6).
     _ui_team_icons: GpuImage,
     ui_team_icon_key: Vec<String>,
@@ -1268,7 +1488,7 @@ struct Renderer {
     // desaturated backdrop. Normal gameplay and the VIDEO setup tab do not
     // compile or allocate this pass.
     menu_backdrop: Option<MenuBackdropResources>,
-    /// Renderer-drawn frontend main page (rainy café window).
+    /// Renderer-drawn frontend main page (rainy cafÃƒÂ© window).
     neon_menu: neon_menu::NeonMenu,
     world: Option<WorldGpu>,
     studio_active_world: Option<(u64, crate::scene::ShaderRemapState)>,
@@ -1330,17 +1550,29 @@ struct Renderer {
     glow_mode: GlowMode,
     halation_enabled: bool,
     ssao_enabled: bool,
+    ao_fields_enabled: bool,
+    ao_fields: ao_fields::AoFields,
+    capsule_shadow_mode: u8,
+    capsule_shadow_geometry: u8,
+    capsule_shadow_max_lights: u8,
+    capsule_shadow_inflate: f32,
+    capsule_shadow_extend: f32,
+    capsule_shadow_min_softness: f32,
+    capsule_shadow_direct_strength: f32,
+    capsule_shadow_debug: bool,
+    capsule_shadows: lighting::capsule_shadows::CapsuleShadows,
     /// 0 = half-res AO, 1 = full-res AO.
-    ssao_resolution: u8,
     static_bsp_ao_enabled: bool,
-    static_bsp_ao_lightmap: bool,
+    /// World units per AO atlas texel.
+    static_bsp_ao_texel: u32,
     static_bsp_ao_samples: u32,
-    static_bsp_ao_resolution: u32,
     static_bsp_ao_strength: u32,
     static_bsp_ao_range: u32,
     static_bsp_ao_current_cell: bool,
     static_ao_pending: Option<StaticAoPendingJob>,
     static_ao_deferred_force_rebuild: bool,
+    /// Restart once the (cancelled) pending job reports back.
+    static_ao_restart: bool,
     fxaa_enabled: bool,
     smaa_enabled: bool,
     taa_enabled: bool,
@@ -1374,6 +1606,7 @@ struct Renderer {
     baked_sun_cache: bool,
     lightmap_smoothing: u8,
     baked_sun_aa: u8,
+    baked_sun_angular_diameter: f32,
     /// Session diagnostics: r_lightmapSignal, r_bakedSunNormals, r_bakedSunTerminator.
     lightmap_signal: u8,
     sun_receiver_normals: u8,
@@ -1397,12 +1630,9 @@ struct Renderer {
     baked_indirect_highlight_preserve: f32,
     sky_fractal_override: bool,
     sky_backend: u8,
-    /// Visible clear Blue Water sky A/B for Relighting Baked: 0 live, 1 cached cube.
-    blue_sky_cube_ab: u8,
     /// Opt-in Blue Water pass-isolation A/B; zero leaves all rendering unchanged.
     blue_sky_diag: u8,
     blue_water_environment: crate::blue_water_environment::Settings,
-    cloud_backend: u8,
     /// `r_cloudPortalDepth`: 0 off, 1 redraw portal depth, 2 reuse portal pass depth.
     cloud_portal_depth: u8,
     /// Portal-camera depth the cloud passes clip against; see `portal_depth.rs`.
@@ -1493,7 +1723,6 @@ struct Renderer {
     // The existing color grading texture contains JK2's output transfer when
     // SDR grading is active and there are no intervening lens/rain effects.
     jk2_gamma_baked: bool,
-    cloud_noise_resources: Option<CloudNoiseResources>,
     cloud_noise_fallback: CloudNoiseResources,
     frame_plan: FramePlan,
     foliage_wind_enabled: bool,
@@ -1631,9 +1860,13 @@ struct Renderer {
     /// the shared worker pool. The current hot variant remains active meanwhile.
     world_variant_pending: Option<WorldShaderVariantKey>,
     pbr_enabled: bool,
+    material_map_debug: u8,
     pbr_cubemaps: bool,
     /// Parallax occlusion on top of PBR (`r_pom`). Only meaningful while PBR is on.
     pom_enabled: bool,
+    /// Live `r_hmmDistance` / `r_hmmFadeDistance` (upstream `hmmdistance`,
+    /// `hmmfadedistance`), consumed by the HMM fade compute pass.
+    hmm_fade: [f32; 2],
     deluxe_mapping_enabled: bool,
     deluxe_specular: f32,
     bc_compression_supported: bool,
@@ -1662,6 +1895,12 @@ struct Renderer {
     depth_prepass_pipeline: wgpu::RenderPipeline,
     depth_prepass_mask_pipeline: wgpu::RenderPipeline,
     realtime_sky_normals: Option<world::sky_normals::RealtimeSkyNormals>,
+    rc_preview: Option<lighting::radiance_cascades::preview::PreviewCache>,
+    rc_cached_preview: Option<lighting::radiance_cascades::preview::PreviewCache>,
+    // One hidden compute submission in flight; shared across map changes so
+    // rapid toggles cannot flood the queue with abandoned bake batches.
+    world_gi_background_in_flight: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    world_gi_bake_budget: u32,
     /// Rain-only variant: writes only R32 linear depth + hardware depth.
     rain_depth_prepass_pipeline: wgpu::RenderPipeline,
     rain_depth_prepass_mask_pipeline: wgpu::RenderPipeline,
@@ -1718,20 +1957,15 @@ struct Renderer {
     post_specialize: bool,
     post_specialized: HashMap<(wgpu::TextureFormat, u32), wgpu::RenderPipeline>,
     /// Deferred cloud-shadow multiplier for opaque light only. No work when disabled.
-    cloud_shadow_opaque_pipeline: Option<wgpu::RenderPipeline>,
     /// In-scene OpenJK global fog before entity FX, keyed by (attachment
     /// format, samples). Only compiled while a Legacy mode has BSP global fog.
     legacy_global_fog_pipeline: Option<((wgpu::TextureFormat, u32), wgpu::RenderPipeline)>,
     /// Like the post bindings, but never samples the scene attachment being written.
-    cloud_shadow_opaque_bind_group: wgpu::BindGroup,
+    legacy_fog_bind_group: wgpu::BindGroup,
     /// Specialized rain-only full-screen post, compiled lazily for A/B testing.
     rain_post_pipeline: Option<wgpu::RenderPipeline>,
     taa_post_pipeline: Option<wgpu::RenderPipeline>,
     rt_taa_resources: Option<post::rt_taa::RtTaaResources>,
-    cloud_march_pipeline: wgpu::RenderPipeline,
-    cloud_resolve_pipeline: wgpu::RenderPipeline,
-    cloud_resolve_layout: wgpu::BindGroupLayout,
-    cloud_resolve_bind_group: wgpu::BindGroup,
     post_sampler: wgpu::Sampler,
     post_buffer: wgpu::Buffer,
     post_bind_groups: [[[[wgpu::BindGroup; 2]; 2]; 2]; 2],
@@ -1749,14 +1983,13 @@ struct Renderer {
     ssr_visibility_bind_group: Option<wgpu::BindGroup>,
     bloom_layout: wgpu::BindGroupLayout,
     bloom_pipeline_layout: wgpu::PipelineLayout,
-    bloom_extract_modern_pipeline: Option<wgpu::RenderPipeline>,
-    bloom_extract_authored_pipeline: Option<wgpu::RenderPipeline>,
-    bloom_extract_authored_halation_pipeline: Option<wgpu::RenderPipeline>,
-    bloom_extract_combined_pipeline: Option<wgpu::RenderPipeline>,
+    bloom_extract_pipeline: Option<wgpu::RenderPipeline>,
     bloom_downsample_pipeline: Option<wgpu::RenderPipeline>,
+    bloom_mode_buffer: wgpu::Buffer,
     bloom_bind_groups: Option<[wgpu::BindGroup; 3]>,
     dof_layout: wgpu::BindGroupLayout,
-    dof_pipeline: wgpu::RenderPipeline,
+    dof_pipeline_layout: wgpu::PipelineLayout,
+    dof_pipeline: Option<wgpu::RenderPipeline>,
     dof_buffer: wgpu::Buffer,
     dof_bind_group: Option<wgpu::BindGroup>,
     gamma_post_layout: wgpu::BindGroupLayout,

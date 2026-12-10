@@ -1,5 +1,5 @@
 // WP06: port of surface_sprite_effect.wgsl, including referenced named WGSL sections.
-// Candidate only; consult port.json for ABI and compiler status.
+// Live on Vulkan. Keep in step with surface_sprite_effect.wgsl, the other-backend path.
 struct Camera {
     column_major float4x4 view_proj;
     float4 camera_pos_time;

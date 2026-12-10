@@ -52,7 +52,7 @@ struct PointLight {
 
 struct ClusterRecord {
     uint count;
-    uint indices[32];
+    uint indices[64];
 
 };
 
@@ -441,7 +441,7 @@ float3 local_light_scattering(uint3 gid, float3 world, float camera_depth, float
     }
     let cluster = cluster_for_froxel(gid, camera_depth);
     var result = float3(0.0);
-    let count = min(cluster.count, 32u);
+    let count = min(cluster.count, 64u);
     for (var i = 0u; i < count; i = i + 1u) {
         let light_index = cluster.indices[i];
         if (light_index >= lighting_settings.values.y || light_index >= djk_light_count()) {

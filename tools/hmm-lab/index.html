@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HMM Lab</title>
+  <script type="importmap">{"imports":{"three":"/vendor/three.module.min.js"}}</script>
+  <style>
+    :root { color-scheme: dark; --bg:#101416; --panel:#171c1f; --line:#30393e; --muted:#9eabb1; --text:#ebf0f1; --accent:#a7def0; font: 14px/1.45 system-ui,sans-serif; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--bg); color:var(--text); }
+    button,input,select { font:inherit; color:inherit; }
+    button,select,input[type=number] { border:1px solid var(--line); background:#20272b; border-radius:6px; padding:7px 10px; }
+    button,select,input[type=checkbox],input[type=range] { cursor:pointer; }
+    button:hover,select:hover { background:#283237; border-color:#52646e; }
+    :focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+    input[type=checkbox],input[type=range] { accent-color:var(--accent); }
+    input[type=number], select { width:100%; min-width:0; }
+    h1,h2,p,dl,dd { margin:0; }
+    header { min-height:62px; border-bottom:1px solid var(--line); display:flex; align-items:center; padding:0 22px; gap:12px; }
+    header h1 { font-size:21px; font-weight:700; letter-spacing:-.03em; }
+    header p { color:var(--muted); font-size:13px; padding-left:12px; border-left:1px solid var(--line); }
+    .layout { display:grid; grid-template-columns:300px minmax(0,1fr); min-height:calc(100vh - 62px); }
+    aside { background:var(--panel); border-right:1px solid var(--line); }
+    aside section { display:grid; gap:10px; padding:15px 18px; border-bottom:1px solid var(--line); }
+    h2 { font-weight:650; font-size:14px; }
+    label { display:grid; gap:5px; color:var(--muted); font-size:12px; }
+    label input,label select { color:var(--text); font-size:13px; }
+    .paired { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+    .upload { display:flex; align-items:center; justify-content:center; text-align:center; border:1px dashed #63808d; border-radius:7px; padding:11px; color:var(--accent); cursor:pointer; background:#1c272d; }
+    .upload input { position:absolute; width:1px; height:1px; opacity:0; }
+    .upload:focus-within,.upload.drag { outline:2px solid var(--accent); outline-offset:2px; }
+    .presets { display:flex; flex-wrap:wrap; gap:6px; }
+    .presets button { font-size:12px; padding:5px 8px; }
+    .map { display:flex; gap:10px; align-items:center; }
+    .map canvas { width:72px; height:72px; object-fit:contain; border:1px solid var(--line); border-radius:5px; background:#101416; }
+    .map strong { display:block; font-size:12px; overflow-wrap:anywhere; }
+    .map small { display:block; color:var(--muted); }
+    .check { display:flex; align-items:center; gap:6px; }
+    .check input { margin:0; }
+    fieldset { padding:0; margin:0; border:0; min-width:0; }
+    fieldset:disabled { opacity:.45; }
+    main { display:grid; grid-template-rows:minmax(420px,1fr) auto; gap:14px; padding:15px; min-width:0; }
+    .preview { display:grid; grid-template-rows:auto minmax(0,1fr) auto; min-height:0; border:1px solid var(--line); border-radius:10px; background:var(--panel); overflow:hidden; }
+    .preview-bar { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; padding:10px 13px; border-bottom:1px solid var(--line); }
+    .view-actions { display:flex; gap:11px; flex-wrap:wrap; align-items:center; }
+    .view-actions select,.view-actions button { width:auto; padding:5px 8px; font-size:12px; }
+    #viewport { background:radial-gradient(ellipse at 50% 43%,#263137,#13191c 76%); min-height:320px; position:relative; }
+    #viewport canvas { display:block; width:100%; height:100%; position:absolute; inset:0; touch-action:none; }
+    .preview-foot { padding:9px 13px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px 14px; border-top:1px solid var(--line); }
+    #status { color:var(--accent); font-size:12px; overflow-wrap:anywhere; }
+    #status.error { color:#ffb8aa; }
+    .gestures { color:var(--muted); font-size:12px; }
+    .stats { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; }
+    .stats div { background:var(--panel); border:1px solid var(--line); padding:10px 12px; border-radius:8px; }
+    dt { color:var(--muted); font-size:12px; }
+    dd { font-size:21px; line-height:1.2; margin-top:3px; font-variant-numeric:tabular-nums; }
+    @media(max-width:740px) {
+      .layout { grid-template-columns:1fr; }
+      aside { border-right:0; }
+      main { grid-row:1; grid-template-rows:minmax(360px,54vh) auto; }
+      .stats { grid-template-columns:repeat(2,1fr); }
+      header p { display:none; }
+    }
+  </style>
+</head>
+<body>
+  <header><h1>HMM Lab</h1><p>Heightmap meshing preview</p></header>
+  <div class="layout">
+    <aside aria-label="Meshing controls">
+      <section>
+        <h2>Input</h2>
+        <label class="upload" id="drop">Choose or drop a texture<input id="file" type="file" accept="image/png,image/jpeg,.tga,.hdr"></label>
+        <div class="presets" aria-label="Sample textures">
+          <button data-sample="demo">Demo ribs</button>
+          <button data-sample="ribs">Quicktrip ribs</button>
+          <button data-sample="crate">Crate lid</button>
+        </div>
+        <div class="map">
+          <canvas id="heightmap" width="1" height="1" aria-label="Prepared heightmap"></canvas>
+          <div><strong id="filename">Loading texture…</strong><small id="dimensions">Prepared heightmap</small></div>
+        </div>
+        <label>Height channel<select id="channel"><option value="red">Red / grayscale</option><option value="alpha">Alpha (_nh texture)</option><option value="rend2">Rend2 from diffuse</option></select></label>
+      </section>
+      <section id="settings">
+        <h2>Meshing</h2>
+        <label>Algorithm<select id="algorithm">
+          <option value="0">0 · Upstream HMM</option>
+          <option value="1">1 · Simplify projected mesh</option>
+          <option value="2" selected>2 · Straight strips / bevels</option>
+          <option value="3">3 · Feature-aligned contours</option>
+          <option value="4">4 · Regularized shapes</option>
+          <option value="5">5 · Primitive prior</option>
+        </select></label>
+        <div class="paired">
+          <label title="Vertical error as a fraction of the black-to-white height range">Height error<input id="tolerance" type="number" min="0" max="1" step="any" value="0.16" required></label>
+          <label>Triangle budget<input id="budget" type="number" min="2" max="32768" step="1" value="8192" required></label>
+          <label>Max dimension<input id="size" type="number" min="16" max="1024" step="1" value="512" required></label>
+          <label>Texture repeats<select id="repeats"><option value="1">1 × 1</option><option value="2">2 × 2</option><option value="3">3 × 3</option></select></label>
+        </div>
+      </section>
+      <section>
+        <h2>Preprocessing</h2>
+        <label class="check"><input id="bilateral" type="checkbox"> Bilateral filter</label>
+        <fieldset id="filter-settings" class="paired" disabled>
+          <label>Radius (texels)<input id="radius" type="number" min="1" max="8" step="1" value="6" required></label>
+          <label>Height sigma (0–255)<input id="sigma" type="number" min="1" max="255" step="any" value="24" required></label>
+        </fieldset>
+      </section>
+      <section>
+        <h2>Relief</h2>
+        <label>Height exaggeration <output id="height-value" for="height">2×</output><input id="height" type="range" min="0" max="8" step="0.1" value="2"></label>
+      </section>
+    </aside>
+    <main>
+      <section class="preview" aria-labelledby="mesh-title">
+        <div class="preview-bar">
+          <h2 id="mesh-title">Projected mesh</h2>
+          <div class="view-actions">
+            <label class="check"><input id="wireframe" type="checkbox"> Wireframe</label>
+            <label class="check"><input id="height-overlay" type="checkbox"> Height texture</label>
+            <button id="rebuild" type="button">Rebuild mesh</button>
+            <button id="reset" type="button">Reset camera</button>
+          </div>
+        </div>
+        <div id="viewport" aria-label="Interactive 3D mesh"></div>
+        <div class="preview-foot">
+          <p id="status" role="status" aria-live="polite">Starting preview…</p>
+          <p class="gestures">Drag to orbit · Right drag to pan · Scroll to zoom</p>
+        </div>
+      </section>
+      <dl class="stats">
+        <div><dt>Source triangles</dt><dd id="source-count">–</dd></div>
+        <div><dt>Output triangles</dt><dd id="output-count">–</dd></div>
+        <div title="Maximum sample-height residual reported by the source mesher, before projection"><dt>Source residual</dt><dd id="residual">–</dd></div>
+        <div><dt>Build time</dt><dd id="elapsed">–</dd></div>
+      </dl>
+    </main>
+  </div>
+  <script type="module" src="/viewer.js"></script>
+</body>
+</html>

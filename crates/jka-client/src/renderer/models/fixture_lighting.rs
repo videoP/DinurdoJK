@@ -1,5 +1,4 @@
 //! Opt-in, model-only authored fixture accent. No resources or shader changes in A.
-use super::pipelines::create_ghoul2_skin_pipeline;
 use crate::renderer::*;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
@@ -24,7 +23,7 @@ pub(in crate::renderer) struct FixtureLighting {
     model_shader: wgpu::ShaderModule,
     skin_shader: wgpu::ShaderModule,
     // Mode and Source-material variants are lazy and never replace control PSOs.
-    pipelines: HashMap<(DynamicModelAlphaMode, bool, bool), wgpu::RenderPipeline>,
+    pipelines: HashMap<(DynamicModelAlphaMode, bool, bool), super::native::TrackedPipeline>,
     pub raw_colors: Vec<[f32; 4]>,
     pub raw_buffer: Option<wgpu::Buffer>,
     raw_capacity: usize,
@@ -277,7 +276,11 @@ impl FixtureLighting {
         skin: bool,
         source: bool,
     ) -> Option<&wgpu::RenderPipeline> {
-        self.pipelines.get(&(mode, skin, source))
+        self.pipelines.get(&(mode, skin, source)).map(|p| &p.pipeline)
+    }
+
+    pub fn vertex(&self,mode:DynamicModelAlphaMode,skin:bool,source:bool)->Option<&super::native::VertexStage> {
+        self.pipelines.get(&(mode,skin,source)).map(|p| &p.vertex)
     }
 
     pub fn ensure(
@@ -311,13 +314,13 @@ impl FixtureLighting {
         let key = self.key;
         jobs.request(job_key, "Entity fixture B model variant", move || {
             if skin {
-                create_ghoul2_skin_pipeline(
-                    &device, &layout, &shader, key.0, key.1, mode, key.2, key.3, false, source,
+                super::pipelines::create_ghoul2_skin_pipeline_variant_tracked(
+                    &device, &layout, &shader, key.0, key.1, mode, key.2, key.3, source, super::native::Variant::Fixture,
                 )
             } else {
                 // Same raw-tint stream as the RT receiver, without ray tracing.
-                create_dynamic_model_pipeline_inner(
-                    &device, &layout, &shader, key.0, key.1, mode, key.2, key.3, true, false, false,
+                super::pipelines::create_dynamic_model_pipeline_recipe_tracked(
+                    &device, &layout, &shader, key.0, key.1, mode, key.2, key.3, true, super::native::model(false, super::native::Variant::Fixture),
                 )
             }
         });
@@ -629,31 +632,16 @@ mod tests {
                 DynamicModelAlphaMode::Mask,
                 DynamicModelAlphaMode::BlendDepthWrite,
             ] {
-                let _md3 = create_dynamic_model_pipeline_inner(
-                    &device,
-                    &fixtures.model_layout,
-                    &fixtures.model_shader,
-                    wgpu::TextureFormat::Rgba16Float,
-                    1,
-                    mode,
-                    false,
-                    false,
-                    true,
-                    false,
-                    false,
+                let _md3 = super::super::pipelines::create_dynamic_model_pipeline_recipe(
+                    &device,&fixtures.model_layout,&fixtures.model_shader,
+                    wgpu::TextureFormat::Rgba16Float,1,mode,false,false,true,
+                    super::super::native::model(false,super::super::native::Variant::Fixture),
                 );
-                for source in [false, true] {
-                    let _skin = create_ghoul2_skin_pipeline(
-                        &device,
-                        &fixtures.skin_layout,
-                        &fixtures.skin_shader,
-                        wgpu::TextureFormat::Rgba16Float,
-                        1,
-                        mode,
-                        false,
-                        false,
-                        false,
-                        source,
+                for source in [false,true] {
+                    let _skin=super::super::pipelines::create_ghoul2_skin_pipeline_variant(
+                        &device,&fixtures.skin_layout,&fixtures.skin_shader,
+                        wgpu::TextureFormat::Rgba16Float,1,mode,false,false,source,
+                        super::super::native::Variant::Fixture,
                     );
                 }
             }

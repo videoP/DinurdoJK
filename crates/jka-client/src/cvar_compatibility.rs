@@ -105,7 +105,9 @@ pub(crate) fn digest(text: &str) -> String {
         .replace(", relight_time: 15.0", "")
         .replace(", baked_sun_cache: false", "")
         .replace(", lightmap_smoothing: 0", "")
+        .replace(", baked_sun_angular_diameter: 0.53", "")
         .replace(", baked_sun_aa: 1", "")
+        .replace(", baked_sun_aa: 3", "")
         .replace(", lightmap_signal: 0, sun_receiver_normals: 1, sun_terminator: false", "")
         .replace(", sky_world_bake_ab: 0", "")
         .replace(", sky_world_bake_ab: 1", "")
@@ -138,7 +140,7 @@ pub(crate) fn digest(text: &str) -> String {
         .replace(", dismember_style: 0", "")
         .replace(", hair_self_collision: false", "")
         .replace(", cloth_unified: UnifiedClothSettings { substeps: 30, compliance: 0.0, constraint_damping: 0.0, particle_radius: 0.1, self_collision: false, particle_collision: true, sor: 1.5, friction_static: 0.4, friction_kinetic: 0.2, max_depenetration_speed: 5.0 }", "")
-        .replace(", chat_translate: Settings { mode: Off, target: \"\", display: Translated, provider: MyMemory, libre_url: \"\", team: false, demos: false, codepage: Auto, max_chars: 300 }", "")
+        .replace(", chat_translate: Settings { mode: Off, target: \"\", outgoing_recent: [], display: Translated, provider: MyMemory, libre_url: \"\", team: false, demos: false, codepage: Auto, max_chars: 300 }", "")
         .replace(", chat_llm: Settings { translate_url: \"\", translate_prompt: \"\", censor: false, censor_hold: true, censor_severity: 3, censor_action: Cleanse, censor_ragebait: false, assist_url: \"\", censor_prompt: \"\", summary_prompt: \"\", threads: 0, translate_ignore_self: true }", "");
     for byte in projected.bytes() {
         hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
@@ -181,6 +183,7 @@ pub(crate) fn assert_snapshot(name: &str, actual: &str) {
                     && !line.starts_with("seta r_bakedSunCache ")
                     && !line.starts_with("seta r_lightmapSmoothing ")
                     && !line.starts_with("seta r_bakedSunAA ")
+                    && !line.starts_with("seta r_bakedSunAngularDiameter ")
                     && !line.starts_with("seta r_sunShadowStrength ")
                     && !line.starts_with("seta r_sunLighting ")
                     && !line.starts_with("seta r_bakedSunShadowMap ")
@@ -795,7 +798,7 @@ fn blue_cloud_quality_loads_and_archives_independently_of_sky_and_resolution() {
     assert_eq!(loaded.blue_water_environment, video.blue_water_environment);
     assert_eq!(loaded.cloud_render_resolution, video.cloud_render_resolution);
     fs::write(&path, "seta r_blueSkyQuality 0\nseta r_blueCloudQuality NaN\n").unwrap();
-    assert_eq!(config::load_video_settings(&path).blue_water_environment.cloud_quality(), blue_water_sky::SkyQuality::Low);
+    assert_eq!(config::load_video_settings(&path).blue_water_environment.cloud_quality(), blue_water_sky::SkyQuality::Ultra);
 }
 
 #[test]
@@ -836,7 +839,7 @@ fn baked_sun_aa_cvar_loads_and_archives() {
 fn bake_threads_cvar_loads_and_archives() {
     let fixture = Fixture::new();
     let path = fixture.0.join("bake-threads.cfg");
-    assert_eq!(crate::ui::VideoSettings::default().baked_sun_aa, 1);
+    assert_eq!(crate::ui::VideoSettings::default().baked_sun_aa, 3);
     assert_eq!(crate::ui::VideoSettings::default().bake_threads, 0);
     fs::write(&path, "seta r_bakeThreads \"12\"\n").unwrap();
     let video = config::load_video_settings(&path);

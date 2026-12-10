@@ -988,6 +988,12 @@ pub struct VehicleHudInfo {
     pub icon_back: i32,
     pub icon_left: i32,
     pub icon_right: i32,
+    pub crosshair_shader: i32,
+    pub height: f32,
+    pub max_passengers: i32,
+    pub turret_ammo_max: [i32; 2],
+    pub turret_passenger: [i32; 2],
+    pub turret_muzzles: [[i32; 2]; 2],
 }
 
 /// The loaded vehicle type `name` (CS_MODELS without `$`; swoop_mp fallback).

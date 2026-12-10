@@ -9,7 +9,7 @@ float4 rt_model_color(VertexOut input, float4 tex) {
     var irradiance = float3(0.0);
     RtRisReservoir rt_reservoir = (RtRisReservoir)0;
     var rt_rng = rt_emitter_seed(input) ^ 0x6A09E667u;
-    for (uint i = 0u; i < min(cluster.count, 32u); i += 1u) {
+    for (uint i = 0u; i < min(cluster.count, 64u); i += 1u) {
         let rt_source = dynamic_lights[cluster.indices[i]];
         let rt_count = rt_local_sample_count(rt_source);
         let rt_seed = rt_emitter_seed(input);
@@ -38,7 +38,7 @@ float4 rt_model_color(VertexOut input, float4 tex) {
             * rt_ris_candidate_shadow_rgb(light, input.world_position, normal);
      break; }
             if (!ENABLE_RAY_TRACED_SHADOWS || rt_source.shadow.w < 0.5) { irradiance += rt_candidate_0; } else { rt_ris_update(rt_reservoir, rt_light, rt_candidate_0, float3(0.0), rt_rng); }
-            let rt_last = i + 1u == min(cluster.count, 32u) && rt_sample_index + 1u == rt_count;
+            let rt_last = i + 1u == min(cluster.count, 64u) && rt_sample_index + 1u == rt_count;
             if (rt_reservoir.count >= rt_ray_rate() || rt_last) {
                 if (rt_reservoir.selected_target_function > 0.0) {
                     let rt_visibility = rt_local_shadow_rgb(rt_reservoir.light, input.world_position, normal) * rt_ris_unbiased_weight(rt_reservoir);

@@ -473,6 +473,12 @@ impl ApplicationHandler<UserEvent> for App {
                 crate::startup_console::reveal();
                 crate::logging::activate_console_output();
                 self.sync_gamma_focus();
+                if std::mem::take(&mut self.startup_continued_unpresented)
+                    && self.renderer_restart_started.is_none() {
+                    // Startup already ran while the window was hidden; this is
+                    // its first present, not the end of a renderer restart.
+                    return;
+                }
                 if self.startup_first_frame_seen {
                     if self.front_end || self.live_without_world || self.demo_without_world {
                         self.renderer_restart_loading = false;
@@ -494,47 +500,21 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     return;
                 }
-                self.startup_first_frame_seen = true;
-                if self.updater.auto_check && !headless() && !self.video.skip_ui {
-                    self.check_for_updates(false);
+                self.continue_startup_after_first_frame();
+            }
+            UserEvent::RendererStartupUnpresented => {
+                // Alt+Tab before the first frame: the window is minimized or
+                // unfocused and cannot present. Startup must not wait for it.
+                if self.startup_first_frame_seen {
+                    return;
                 }
-                if self.front_end {
-                    // A console map request may already own startup, even while
-                    // front_end remains true during CPU preparation.
-                    if !self.pending_frontend_map_launch && self.loading.is_none() {
-                        self.console_status = "MAIN MENU".into();
-                        self.publish_ui();
-                    }
-                    // Frontend prep was already requested in resumed(). Any
-                    // subsequent +map/+connect cancels the speculative request
-                    // through the existing monotonically increasing request ID.
-                    if self.video.skip_ui {
-                        // A developer who disabled the UI still needs a map;
-                        // in that case no egui-containing frame can arrive.
-                        self.startup_first_menu_frame_seen = true;
-                        if let Some(prepared) = self.deferred_frontend_map.take() {
-                            let _ = self.proxy.send_event(prepared);
-                        }
-                    }
-                } else {
-                    let initial_source = self.initial_source.clone();
-                    self.request_map(initial_source);
-                    self.console_map_barrier =
-                        !self.startup_commands.is_empty() || !self.startup_autoexec_deferred.is_empty();
-                }
-                // While the mandatory recovery UI is open, do not run launch
-                // commands that could start a map or connect with missing assets.
-                // Save & Restart replays unrelated launch arguments afterward.
-                if self.asset_mapping.is_none() {
-                    let deferred = std::mem::take(&mut self.startup_autoexec_deferred);
-                    self.append_console_commands(deferred);
-                    for command in std::mem::take(&mut self.startup_commands) {
-                        println!("STARTUP COMMAND: {command}");
-                        self.push_console_command_echo(format!("^7] {command}"));
-                        self.append_console_commands(split_console_script(&command));
-                    }
-                    if let Some(path) = self.startup_demo_file.take() {
-                        self.play_demo_file(&path);
+                println!("[STARTUP] window not presenting (Alt+Tab); continuing startup without the first frame");
+                self.startup_continued_unpresented = true;
+                self.continue_startup_after_first_frame();
+                if !self.startup_first_menu_frame_seen {
+                    self.startup_first_menu_frame_seen = true;
+                    if let Some(prepared) = self.deferred_frontend_map.take() {
+                        let _ = self.proxy.send_event(prepared);
                     }
                 }
             }
@@ -744,6 +724,10 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::BakedSunAutoStatus(status) => {
                 self.baked_sun_auto_status = status;
+                self.publish_ui();
+            }
+            UserEvent::WorldGiProgress { progress } => {
+                self.world_gi_progress=progress;
                 self.publish_ui();
             }
             UserEvent::StaticAoProgress { completed, total } => {
@@ -1688,6 +1672,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.loading = None;
 
                 if self.front_end && self.frontend_background_request_id == Some(request_id) {
+                    self.shader_cache_map_failed(request_id);
                     self.frontend_background_request_id = None;
                     self.frontend_cinematic = None;
                     self.console_status = format!("MAIN MENU - 3D BACKGROUND UNAVAILABLE: {error}");
@@ -2156,7 +2141,7 @@ impl ApplicationHandler<UserEvent> for App {
                     if upload_timings.studio_world_reused { "RESTORED" } else { "LOADED" },
                     first_frame_ms / 1000.0);
                 self.push_console_line(format!("^2{}", self.console_status));
-                self.loading = None;
+                let completed_loading = self.loading.take();
                 // Runtime shader-remap uploads go straight to the render thread
                 // and therefore finish here (there is no MapPrepared event).
                 self.shader_remap_upload = false;
@@ -2186,7 +2171,18 @@ impl ApplicationHandler<UserEvent> for App {
                 // latency. Our equivalent boundary is WorldUploaded: the render
                 // thread has produced the first real world frame, so initialize
                 // the demo clock from the first snapshot now.
-                if presented { self.start_demo_after_map_load(&name); }
+                // A demo loaded behind Alt+Tab starts too, like any other map.
+                // Keep the native levelshot and original map rows while the
+                // gameplay media barrier runs. World upload is already done.
+                self.loading = completed_loading.map(|mut loading| {
+                    loading.begin_upload();
+                    loading.world_uploaded = true;
+                    loading
+                });
+                self.start_demo_after_map_load(&name);
+                if self.game_session.as_ref().is_none_or(|session| session.gameplay_media_load.is_none()) {
+                    self.loading = None;
+                }
                 if self.studio_demo_scene_active() {
                     self.render_command(RenderCommand::SetAssetPreviewMode(false));
                 }
@@ -3721,6 +3717,57 @@ pub(in crate::app) static BENCH_TURN_PERIOD: std::sync::atomic::AtomicI32 =
 static BENCH_TURN_STEP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 impl App {
+    /// Startup work that waits for the first frame: launch commands, the
+    /// startup map/demo and the update check. Runs at the first present, or
+    /// without one when the game was Alt+Tabbed away before it ever showed.
+    fn continue_startup_after_first_frame(&mut self) {
+        self.startup_first_frame_seen = true;
+        if self.updater.auto_check && !headless() && !self.video.skip_ui {
+            self.check_for_updates(false);
+        }
+        if self.front_end {
+            // A console map request may already own startup, even while
+            // front_end remains true during CPU preparation.
+            if !self.pending_frontend_map_launch && self.loading.is_none() {
+                self.console_status = "MAIN MENU".into();
+                self.publish_ui();
+            }
+            // Frontend prep was already requested in resumed(). Any
+            // subsequent +map/+connect cancels the speculative request
+            // through the existing monotonically increasing request ID.
+            if self.video.skip_ui {
+                // A developer who disabled the UI still needs a map;
+                // in that case no egui-containing frame can arrive.
+                self.startup_first_menu_frame_seen = true;
+                if let Some(prepared) = self.deferred_frontend_map.take() {
+                    let _ = self.proxy.send_event(prepared);
+                }
+            }
+        } else if self.loading.as_ref().is_some_and(|loading| loading.request_id == 0) {
+            // Only the startup map placeholder is waiting for first present.
+            // A console devmap can already be loading or playing here.
+            let initial_source = self.initial_source.clone();
+            self.request_map(initial_source);
+            self.console_map_barrier =
+                !self.startup_commands.is_empty() || !self.startup_autoexec_deferred.is_empty();
+        }
+        // While the mandatory recovery UI is open, do not run launch
+        // commands that could start a map or connect with missing assets.
+        // Save & Restart replays unrelated launch arguments afterward.
+        if self.asset_mapping.is_none() {
+            let deferred = std::mem::take(&mut self.startup_autoexec_deferred);
+            self.append_console_commands(deferred);
+            for command in std::mem::take(&mut self.startup_commands) {
+                println!("STARTUP COMMAND: {command}");
+                self.push_console_command_echo(format!("^7] {command}"));
+                self.append_console_commands(split_console_script(&command));
+            }
+            if let Some(path) = self.startup_demo_file.take() {
+                self.play_demo_file(&path);
+            }
+        }
+    }
+
     fn execute_terminal_console_command(&mut self, command: String) {
         // Route terminal input through the exact in-game console parser while
         // preserving any partially typed line in the graphical console.

@@ -677,64 +677,81 @@ impl GameSession {
     ) {
         let event_workers::PreparedPresentationEvent {
             event,
+            duel_hidden,
             sound,
             fx,
             visual,
         } = prepared;
-        // OpenJK EV_DESTROY_WEAPON_MODEL mutates the target Ghoul2 model before
-        // this frame's player/body rendering. Event-worker preparation never
-        // owns or mutates presenter state; ordered application stays here.
-        self.player_presenter.apply_entity_event(
-            &event,
-            target_server_time,
-            fx.is_mechanical_saber_hit(),
-        );
-        self.entity_presenter.note_shield_hit(&event);
-        self.note_out_of_ammo(&event);
-        self.note_view_kick(&event);
-        self.note_weapon_shake(&event);
-        self.note_water_impact(&event, target_server_time);
-        if self.live && !self.seeking_demo
-            && matches!(event.event, EntityEvent::EV_FIRE_WEAPON | EntityEvent::EV_ALT_FIRE)
-        {
-            let player = self.presented_player_state().cloned();
-            if let Some(ps) = player.as_ref() {
-                let local = ps.field_i32("clientNum").unwrap_or(-1);
-                let spectator = ps.field_i32("pm_flags").unwrap_or(0) & 4096 != 0;
-                if !spectator && i32::from(event.entity_num) == local {
-                    let ping = self.current_snapshot.as_ref().map_or(0, |snap| snap.ping);
-                    self.weapon_fx.note_simulated_projectile(
-                        &event, ps, &self.client_game, target_server_time, ping,
-                    );
+        // Keep discovery, protocol bookkeeping, diagnostics and extensions
+        // intact. Only the presentation fan-out is gated, before any emitter,
+        // skin wound, sound, shield, water/grass impact, or gib is committed.
+        let dispatch = if duel_hidden {
+            crate::cgame::event_presenter::EventDispatchResult::Handled("DUEL_HIDDEN")
+        } else {
+            // OpenJK EV_DESTROY_WEAPON_MODEL mutates the target Ghoul2 model before
+            // this frame's player/body rendering. Event-worker preparation never
+            // owns or mutates presenter state; ordered application stays here.
+            self.player_presenter.apply_entity_event(
+                &event,
+                target_server_time,
+                fx.is_mechanical_saber_hit(),
+            );
+            self.entity_presenter.note_shield_hit(&event);
+            self.note_out_of_ammo(&event);
+            self.note_view_kick(&event);
+            self.note_weapon_shake(&event);
+            self.note_water_impact(&event, target_server_time);
+            if let Some(impact) = crate::grass::interaction::GrassImpact::from_event(&event) {
+                let impacts = std::sync::Arc::make_mut(&mut self.grass_impacts);
+                impacts.retain(|old| target_server_time.saturating_sub(old.time_ms) < crate::grass::interaction::IMPACT_HISTORY_MS && old.time_ms <= target_server_time);
+                crate::grass::interaction::push_impact(impacts, impact);
+            }
+            if self.live && !self.seeking_demo
+                && matches!(event.event, EntityEvent::EV_FIRE_WEAPON | EntityEvent::EV_ALT_FIRE)
+            {
+                let player = self.presented_player_state().cloned();
+                if let Some(ps) = player.as_ref() {
+                    let local = ps.field_i32("clientNum").unwrap_or(-1);
+                    let spectator = ps.field_i32("pm_flags").unwrap_or(0) & 4096 != 0;
+                    if !spectator && i32::from(event.entity_num) == local {
+                        let ping = self.current_snapshot.as_ref().map_or(0, |snap| snap.ping);
+                        self.weapon_fx.note_simulated_projectile(
+                            &event, ps, &self.client_game, target_server_time, ping,
+                        );
+                    }
                 }
             }
-        }
-        self.note_item_pickup(&event);
-        self.note_hud_events(&event);
-        self.note_siege_events(&event);
-        self.note_obituary(&event);
-        self.note_kill_message(&event);
-        self.note_stringed_messages(&event);
-        let fx_dispatch = self.weapon_fx.entity_event_prepared(&event, &fx);
-        let sound_dispatch_started = Instant::now();
-        let sound_dispatch = if self.suppress_audio {
-            None
-        } else {
-            match (self.sound_presenter.as_mut(), sound) {
-                (Some(presenter), Some(sound)) => presenter.dispatch_prepared(
-                    &event,
-                    &self.client_game,
-                    &self.siege_classes,
-                    target_server_time,
-                    sound,
-                ),
-                _ => None,
-            }
+            self.note_item_pickup(&event);
+            self.note_hud_events(&event);
+            self.note_siege_events(&event);
+            self.note_obituary(&event);
+            self.note_kill_message(&event);
+            self.note_stringed_messages(&event);
+            self.weapon_fx.sync_vehicle_weapons(&self.client_game);
+            let owners = self.client_game.combat_event_owner_mask(&event);
+            if owners != 0 { self.weapon_fx.set_combat_scope(owners); }
+            let fx_dispatch = self.weapon_fx.entity_event_prepared(&event, &fx);
+            if owners != 0 { self.weapon_fx.set_combat_scope(0); }
+            let sound_dispatch_started = Instant::now();
+            let sound_dispatch = if self.suppress_audio {
+                None
+            } else {
+                match (self.sound_presenter.as_mut(), sound) {
+                    (Some(presenter), Some(sound)) => presenter.dispatch_prepared(
+                        &event,
+                        &self.client_game,
+                        &self.siege_classes,
+                        target_server_time,
+                        sound,
+                    ),
+                    _ => None,
+                }
+            };
+            self.client_perf.audio_ms += sound_dispatch_started.elapsed().as_secs_f64() * 1000.0;
+            sound_dispatch
+                .or(fx_dispatch)
+                .unwrap_or_else(|| self.event_presenter.dispatch_prepared(&event, visual))
         };
-        self.client_perf.audio_ms += sound_dispatch_started.elapsed().as_secs_f64() * 1000.0;
-        let dispatch = sound_dispatch
-            .or(fx_dispatch)
-            .unwrap_or_else(|| self.event_presenter.dispatch_prepared(&event, visual));
         self.record_event_stat(event.event, event.server_time, dispatch.class());
         if !self.seeking_demo && self.extension_events.len() < 1024 {
             self.extension_events.push(crate::extensions::GameEvent::from_accepted(

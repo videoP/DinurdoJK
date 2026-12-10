@@ -62,7 +62,8 @@ impl App {
                 target = riding;
             }
         }
-        if !(MAX_CLIENTS..ENTITYNUM_WORLD).contains(&target) {
+        if target == ps.field_i32("m_iVehicleNum").unwrap_or(0)
+            || !(MAX_CLIENTS..ENTITYNUM_WORLD).contains(&target) {
             return None;
         }
         let (info, state) = self.presented_vehicle_info(target)?;
@@ -96,6 +97,67 @@ impl App {
                 self.extensions.hud_shaders.clone(),
             ));
         }
+    }
+
+    /// CG_BracketEntity + CG_DrawBracketedEntities, using the presented state
+    /// and the existing opaque collision trace. Projection is render-thread late-latched.
+    fn collect_vehicle_brackets(&mut self, vehicle_num: i32, ps: &jka_protocol::server::PlayerState,
+        vps: &jka_protocol::server::PlayerState) -> Vec<crate::ui::VehicleBracket> {
+        use jka_movement::TraceWorld;
+        let Some(session) = self.game_session.as_ref() else { return Vec::new(); };
+        let game = &session.client_game;
+        let definitions = session.weapon_fx.vehicle_definitions();
+        let entities = &session.presented_entities;
+        let Some(own) = entities.iter().find(|e| i32::from(e.number) == vehicle_num) else { return Vec::new(); };
+        let primary = crate::net::vehicle_type_name(game.configstrings(), &own.state)
+            .and_then(|name| definitions.get(&name))
+            .and_then(|v| v.weapons[0].as_deref())
+            .and_then(|name| definitions.weapon_definition(name))
+            .filter(|w| w.projectile && !w.has_gravity && w.homing == 0.0 && w.speed != 0.0);
+        let camera = glam::Vec3::from_array(crate::scene::jka_position(self.camera.position.to_array()));
+        let own_origin = glam::Vec3::from_array(vps.field_vec3("origin").unwrap_or(own.origin));
+        let client = ps.field_i32("clientNum").unwrap_or(0);
+        let local_team = game.client_info(client as usize, &session.siege_classes).map_or(0, |info| info.team);
+        let lock = ps.field_i32("rocketLockIndex").unwrap_or(ENTITYNUM_WORLD);
+        let solids = crate::net::solid_entities(entities, session.current_snapshot.as_ref().map_or(0, |s| s.server_time));
+        let mut brackets = Vec::new();
+        for entity in entities {
+            if i32::from(entity.number) == vehicle_num { continue; }
+            let state = &entity.state;
+            let vehicle = entity.entity_type == crate::cgame::ET_NPC && state.field_i32("NPC_class") == Some(53);
+            if !vehicle && state.field_i32("eFlags2").unwrap_or(0) & (1 << 6) == 0 { continue; }
+            let origin = glam::Vec3::from_array(entity.origin);
+            let distance = origin.distance(camera);
+            let client_num = state.field_i32("clientNum").unwrap_or(i32::from(entity.number));
+            let targeted = lock == client_num || self.crosshair_vehicle.is_some_and(|(n, at)| n == client_num && self.crosshair_seen.is_some_and(|seen| seen.on_target && seen.is_pilot && seen.at == at))
+                || self.crosshair_seen.is_some_and(|seen| seen.on_target && seen.entity == client_num);
+            if !targeted {
+                if distance < 2000.0 { continue; }
+                let Some(world) = self.map_collision.as_mut() else { continue; };
+                let trace = crate::net::PredictionWorld { world, solids: &solids, client_num: client }
+                    .trace(jka_movement::TraceQuery { start: camera.to_array(), end: entity.origin,
+                        mins: [0.0; 3], maxs: [0.0; 3], pass_entity: -1, mask: 0x8000 });
+                if trace.fraction < 1.0 { continue; }
+            }
+            let driver = state.field_i32("m_iVehicleNum").unwrap_or(0) - 1;
+            let teamowner = state.field_i32("teamowner").unwrap_or(0);
+            let driver_team = (0..MAX_CLIENTS).contains(&driver).then(|| game.client_info(driver as usize, &session.siege_classes)).flatten().map(|info| info.team);
+            let team = driver_team.or_else(|| (teamowner != 0).then_some(teamowner));
+            let enemy = team.is_some_and(|t| game.gametype() < 6 || t != local_team);
+            let color = if enemy { [1.0, 0.0, 0.0, 1.0] } else if team.is_some() { [0.0, 1.0, 0.0, 1.0] } else { [1.0; 4] };
+            let radius = crate::net::vehicle_type_name(game.configstrings(), state)
+                .and_then(|name| definitions.get(&name)).map(|v| v.g2_radius).filter(|r| *r != 0.0)
+                .or_else(|| state.field_i32("g2radius").map(|r| r as f32).filter(|r| *r != 0.0)).unwrap_or(64.0);
+            let velocity = glam::Vec3::from_array(std::array::from_fn(|axis| {
+                state.field_f32(["pos.trDelta[0]", "pos.trDelta[1]", "pos.trDelta[2]"][axis]).unwrap_or(0.0)
+            }));
+            let lead = if self.crosshair.vehicle_lead_indicator && enemy && vehicle && velocity != glam::Vec3::ZERO {
+                primary.map(|w| crate::scene::render_position((origin + velocity * (origin.distance(own_origin) / w.speed)).to_array()))
+            } else { None };
+            brackets.push(crate::ui::VehicleBracket { origin: crate::scene::render_position(entity.origin),
+                lead, size: (radius * 400.0 / distance.max(1.0)).max(1.0), color });
+        }
+        brackets
     }
 
     fn collect_vehicle_hud(&mut self, time: i32) -> Option<VehicleHudState> {
@@ -173,6 +235,8 @@ impl App {
             ammo_warning,
             damage,
             target,
+            crosshair_shader: shader(info.crosshair_shader),
+            brackets: if info.kind == VH_FIGHTER { self.collect_vehicle_brackets(vehicle_num, &ps, &vps) } else { Vec::new() },
         })
     }
 }

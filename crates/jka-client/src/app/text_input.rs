@@ -633,6 +633,15 @@ impl App {
         }
         match code {
             KeyCode::Escape => {
+                if self.chat_translation.outgoing_menu {
+                    self.chat_translation.outgoing_menu = false;
+                    self.egui_repaint_requested = true;
+                    return;
+                }
+                if self.chat_translation.outgoing_target().is_some() {
+                    self.cancel_outgoing_chat_translation();
+                    return;
+                }
                 if self.chat_emoji_picker.open {
                     self.chat_emoji_picker.open = false;
                     self.egui_ctx.memory_mut(|memory| if let Some(focused) = memory.focused() {
@@ -684,6 +693,7 @@ impl App {
                         (_, true) => (cursor, Self::console_word_right(input, cursor)),
                         (_, false) => (cursor, Self::console_next_boundary(input, cursor)),
                     };
+                    if start != end { self.cancel_outgoing_chat_translation(); }
                     self.chat_input.replace_range(start..end, "");
                     self.chat_cursor = start;
                     self.chat_player_completion = None;

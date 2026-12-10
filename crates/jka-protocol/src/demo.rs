@@ -90,12 +90,22 @@ pub fn synthesize_gamestate_payload(
     decoder: &Decoder,
     reliable_sequence: i32,
 ) -> Result<Vec<u8>, MessageError> {
+    synthesize_gamestate_with_configstrings(decoder, reliable_sequence,
+        decoder.server_command_sequence, &decoder.configstrings)
+}
+
+/// Recording owns a receive-time table and command watermark. Keep it separate
+/// from the gamestate installed for CG_Init and snapshot-timed simulation.
+pub fn synthesize_gamestate_with_configstrings(
+    decoder: &Decoder, reliable_sequence: i32, command_sequence: i32,
+    configstrings: &std::collections::BTreeMap<u16, Vec<u8>>,
+) -> Result<Vec<u8>, MessageError> {
     let mut writer = MessageWriter::new(MAX_MESSAGE_BYTES)?;
     writer.write_bits(reliable_sequence, 32)?;
     writer.write_bits(i32::from(SVC_GAMESTATE), 8)?;
-    writer.write_bits(decoder.server_command_sequence, 32)?;
+    writer.write_bits(command_sequence, 32)?;
 
-    for (&index, value) in &decoder.configstrings {
+    for (&index, value) in configstrings {
         writer.write_bits(i32::from(SVC_CONFIGSTRING), 8)?;
         writer.write_bits(i32::from(index), 16)?;
         write_string(&mut writer, value)?;

@@ -162,6 +162,10 @@ typedef struct jka_vehicle_hud_info_s {
     int32_t weapon_id[2], weapon_ammo_max[2], weapon_linkable[2];
     int32_t dmg_frame, dmg_shield, dmg_background;
     int32_t icon_front, icon_back, icon_left, icon_right;
+    int32_t crosshair_shader;
+    float height;
+    int32_t max_passengers;
+    int32_t turret_ammo_max[2], turret_passenger[2], turret_muzzles[2][2];
 } jka_vehicle_hud_info;
 
 typedef struct jka_vehicle_event_s {

@@ -88,6 +88,7 @@ fn legacy_base_view<'a>(source: &DrawBatch, base: &'a GpuImage) -> &'a wgpu::Tex
 fn common_surface_entries<'a>(
     local_view: &'a wgpu::TextureView,
     sun_aux_view: &'a wgpu::TextureView,
+    sun_detail_view: &'a wgpu::TextureView,
     base_view: &'a wgpu::TextureView,
     base_sampler: &'a wgpu::Sampler,
     explicit_lightmap: &'a GpuImage,
@@ -102,7 +103,7 @@ fn common_surface_entries<'a>(
     clamp_sampler: &'a wgpu::Sampler,
     deformation_field_views: [&'a wgpu::TextureView; 2],
     deformation_field_sampler: &'a wgpu::Sampler,
-) -> [wgpu::BindGroupEntry<'a>; 24] {
+) -> [wgpu::BindGroupEntry<'a>; 25] {
     [
         wgpu::BindGroupEntry {
             binding: 34,
@@ -112,6 +113,7 @@ fn common_surface_entries<'a>(
             binding: 35,
             resource: wgpu::BindingResource::TextureView(sun_aux_view),
         },
+        wgpu::BindGroupEntry { binding: 38, resource: wgpu::BindingResource::TextureView(sun_detail_view) },
         wgpu::BindGroupEntry {
             binding: 0,
             resource: wgpu::BindingResource::TextureView(base_view),
@@ -218,6 +220,7 @@ pub(in crate::renderer) fn create_fast_world_bind_group(
     local_lightmaps: &[GpuImage],
     // Composed static-sun auxiliary pages (r_staticWorldCsm), or empty.
     sun_aux: &[GpuImage],
+    sun_detail: &[Option<GpuImage>],
     texture_clamp: &[bool],
     fallback_skybox: Option<[usize; 6]>,
     footprint_marks: &[&wgpu::TextureView; 2],
@@ -232,6 +235,7 @@ pub(in crate::renderer) fn create_fast_world_bind_group(
     let local_view = source.lightmap.and_then(|i| local_lightmaps.get(i)).map_or(&fallback_local, |i| &i.view);
     // White marks "no auxiliary data" (G = 1); the shader then keeps baked shadows.
     let sun_aux_view = source.lightmap.and_then(|i| sun_aux.get(i)).map_or(&white.view, |i| &i.view);
+    let sun_detail_view = source.lightmap.and_then(|i| sun_detail.get(i)).and_then(Option::as_ref).map_or(&white.view, |i| &i.view);
     let explicit_lightmap = source
         .lightmap
         .and_then(|index| lightmaps.get(index))
@@ -248,7 +252,7 @@ pub(in crate::renderer) fn create_fast_world_bind_group(
         label: Some("JKA fast BSP surface bind group"),
         layout: surface_layout,
         entries: &common_surface_entries(
-            local_view, sun_aux_view, legacy_base_view(source, base), base_sampler, explicit_lightmap,
+            local_view, sun_aux_view, sun_detail_view, legacy_base_view(source, base), base_sampler, explicit_lightmap,
             lightmap_sampler, material_buffer, sky_faces, overlay_sampler,
             additive_uniforms, repeat_sampler, surface_deformation_buffer,
             footprint_marks, clamp_sampler, deformation_field_views, deformation_field_sampler,
@@ -273,8 +277,10 @@ pub(in crate::renderer) fn create_world_bind_group(
     textures: &[GpuImage],
     lightmaps: &[GpuImage],
     local_lightmaps: &[GpuImage],
+    gi_lightmaps: &[GpuImage],
     // Composed static-sun auxiliary pages (r_staticWorldCsm), or empty.
     sun_aux: &[GpuImage],
+    sun_detail: &[Option<GpuImage>],
     deluxemaps: &[GpuImage],
     texture_clamp: &[bool],
     fallback_skybox: Option<[usize; 6]>,
@@ -290,8 +296,10 @@ pub(in crate::renderer) fn create_world_bind_group(
 ) -> wgpu::BindGroup {
     let fallback_local = white._texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
     let local_view = source.lightmap.and_then(|i| local_lightmaps.get(i)).map_or(&fallback_local, |i| &i.view);
+    let gi_view = source.lightmap.and_then(|i| gi_lightmaps.get(i)).map_or(&fallback_local, |i| &i.view);
     // White marks "no auxiliary data" (G = 1); the shader then keeps baked shadows.
     let sun_aux_view = source.lightmap.and_then(|i| sun_aux.get(i)).map_or(&white.view, |i| &i.view);
+    let sun_detail_view = source.lightmap.and_then(|i| sun_detail.get(i)).and_then(Option::as_ref).map_or(&white.view, |i| &i.view);
     let explicit_lightmap = source
         .lightmap
         .and_then(|index| lightmaps.get(index))
@@ -358,8 +366,8 @@ pub(in crate::renderer) fn create_world_bind_group(
         source, textures, missing, texture_clamp, fallback_skybox,
         clamp_sampler, repeat_sampler, sky_sampler,
     );
-    let [b34, b35, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b32, b33, b31, b21, b22, b23, b24, b25, b26, b27] = common_surface_entries(
-        local_view, sun_aux_view, legacy_base_view(source, base), base_sampler, explicit_lightmap,
+    let [b34, b35, b38, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b32, b33, b31, b21, b22, b23, b24, b25, b26, b27] = common_surface_entries(
+        local_view, sun_aux_view, sun_detail_view, legacy_base_view(source, base), base_sampler, explicit_lightmap,
         lightmap_sampler, material_buffer, sky_faces, overlay_sampler,
         additive_uniforms, repeat_sampler, surface_deformation_buffer,
         footprint_marks, clamp_sampler, deformation_field_views, deformation_field_sampler,
@@ -369,7 +377,9 @@ pub(in crate::renderer) fn create_world_bind_group(
         layout: surface_layout,
         entries: &[
             b34,
+            wgpu::BindGroupEntry { binding: 37, resource: wgpu::BindingResource::TextureView(gi_view) },
             b35,
+            b38,
             b0,
             b1,
             b2,
@@ -593,6 +603,8 @@ pub(in crate::renderer) fn rebuild_world_bind_groups(
         primary_skybox,
         reflection_probes,
         footprint_mark_textures,
+        rnm_lightmaps,
+        rnm_lightmaps_id,
         ..
     } = world;
     // `world.lightmaps` already contains the selected original or composed pages.
@@ -611,9 +623,11 @@ pub(in crate::renderer) fn rebuild_world_bind_groups(
     // reads shared wgpu handles and writes its own batch, so it runs on the
     // rayon pool. wgpu bind group creation is thread-safe, and a full rebuild
     // (lightmap composition, snow field, AO) is ~25k batches on large maps.
+    // Direct lamp composition and indirect irradiance have independent slots.
     let composed_local_flux = if baked_sun_cache.as_ref().is_some_and(|c| c.active && c.has_composition())
         && static_sun.local_ready() { static_sun.local_flux.as_slice() } else { &[] };
     let sun_aux = baked_sun_cache.as_ref().filter(|c| c.active).map_or(&[][..], |c| c.sun_aux());
+    let sun_detail = baked_sun_cache.as_ref().filter(|c| c.active).map_or(&[][..], |c| c.sun_detail());
     let world_lightmaps = lightmaps.as_slice();
     let unbaked_inline_lightmaps = baked_sun_cache.as_ref().filter(|c| c.active)
         .map_or(world_lightmaps, |c| c.original.as_slice());
@@ -627,8 +641,11 @@ pub(in crate::renderer) fn rebuild_world_bind_groups(
     use rayon::prelude::*;
     // Batches with an equal WorldBindKey get identical bind groups: create one
     // set per distinct key (in parallel) and share the handles.
+    let surfel_atlas = *rnm_lightmaps_id & crate::renderer::lighting::surfel_gi::ATLAS_PAGE_ID_BIT != 0;
     let lighting_set = |batch: &crate::renderer::WorldBatch| {
-        u8::from(batch.is_inline_entity && !batch.inline_baked_lightmap)
+        let unbaked_inline = batch.is_inline_entity && !batch.inline_baked_lightmap;
+        let exclude_atlas = batch.is_inline_entity && surfel_atlas;
+        u8::from(unbaked_inline) | (u8::from(exclude_atlas) << 1)
     };
     let keys: Vec<Option<WorldBindKey>> = coarse_batches.iter().chain(full_batches.iter())
         .map(|batch| {
@@ -654,11 +671,16 @@ pub(in crate::renderer) fn rebuild_world_bind_groups(
         let local_lightmaps = if !batch.is_inline_entity || batch.inline_baked_lightmap {
             composed_local_flux
         } else { &[] };
+        let gi_lightmaps = if !batch.is_inline_entity || (batch.inline_baked_lightmap && !surfel_atlas) {
+            rnm_lightmaps.as_slice()
+        } else { &[] };
         // Only model surfaces with original BSP lightmap charts use the
         // composed bake; vertex-lit/no-chart surfaces retain authored pages.
         let lightmaps = if batch.is_inline_entity && !batch.inline_baked_lightmap {
             unbaked_inline_lightmaps
         } else { world_lightmaps };
+        // Do not apply a static correction to an authored-only moving inline page.
+        let sun_detail = if batch.is_inline_entity && !batch.inline_baked_lightmap { &[][..] } else { sun_detail };
         let selected_detail_texture = detail_texture_for_source(
             &batch.source,
             detail_texture,
@@ -680,7 +702,7 @@ pub(in crate::renderer) fn rebuild_world_bind_groups(
             sky_sampler,
             selected_detail_texture,
             textures,
-            lightmaps, local_lightmaps, sun_aux,
+            lightmaps, local_lightmaps, gi_lightmaps, sun_aux, sun_detail,
             deluxemaps,
             texture_clamp,
             *primary_skybox,
@@ -704,7 +726,7 @@ pub(in crate::renderer) fn rebuild_world_bind_groups(
             lightmap_sampler,
             sky_sampler,
             textures,
-            lightmaps, local_lightmaps, sun_aux,
+            lightmaps, local_lightmaps, sun_aux, sun_detail,
             texture_clamp,
             *primary_skybox,
             footprint_marks,
@@ -720,7 +742,7 @@ pub(in crate::renderer) fn rebuild_world_bind_groups(
                 device, surface_layout, white, missing, flat_normal,
                 repeat_sampler, clamp_sampler, pbr_repeat_sampler, pbr_clamp_sampler,
                 lightmap_sampler, sky_sampler, selected_detail_texture,
-                textures, lightmaps, local_lightmaps, sun_aux, deluxemaps, texture_clamp, *primary_skybox,
+                textures, lightmaps, local_lightmaps, gi_lightmaps, sun_aux, sun_detail, deluxemaps, texture_clamp, *primary_skybox,
                 footprint_marks, reflection_probes, &batch.source,
                 &batch._material_buffer, &batch.additive_uniforms, glow_fog, surface_deformation_buffer,
                 deformation_field_views, deformation_field_sampler,
@@ -734,14 +756,14 @@ pub(in crate::renderer) fn rebuild_world_bind_groups(
                     device, surface_layout, white, missing, flat_normal,
                     repeat_sampler, clamp_sampler, pbr_repeat_sampler, pbr_clamp_sampler,
                     lightmap_sampler, sky_sampler, selected_detail_texture,
-                    textures, lightmaps, local_lightmaps, sun_aux, deluxemaps, texture_clamp, *primary_skybox,
+                    textures, lightmaps, local_lightmaps, gi_lightmaps, sun_aux, sun_detail, deluxemaps, texture_clamp, *primary_skybox,
                     footprint_marks, reflection_probes, alternate,
                     &batch._material_buffer, &batch.additive_uniforms, &batch._fog_buffer, surface_deformation_buffer,
                     deformation_field_views, deformation_field_sampler,
                 ),
                 fast: create_fast_world_bind_group(
                     device, fast_surface_layout, white, missing, repeat_sampler, clamp_sampler,
-                    lightmap_sampler, sky_sampler, textures, lightmaps, local_lightmaps, sun_aux, texture_clamp,
+                    lightmap_sampler, sky_sampler, textures, lightmaps, local_lightmaps, sun_aux, sun_detail, texture_clamp,
                     *primary_skybox, footprint_marks, alternate, &batch._material_buffer,
             &batch.additive_uniforms,
                     surface_deformation_buffer, deformation_field_views, deformation_field_sampler,
@@ -751,7 +773,7 @@ pub(in crate::renderer) fn rebuild_world_bind_groups(
                         device, surface_layout, white, missing, flat_normal,
                         repeat_sampler, clamp_sampler, pbr_repeat_sampler, pbr_clamp_sampler,
                         lightmap_sampler, sky_sampler, selected_detail_texture,
-                        textures, lightmaps, local_lightmaps, sun_aux, deluxemaps, texture_clamp, *primary_skybox,
+                        textures, lightmaps, local_lightmaps, gi_lightmaps, sun_aux, sun_detail, deluxemaps, texture_clamp, *primary_skybox,
                         footprint_marks, reflection_probes, alternate,
                         &batch._material_buffer, &batch.additive_uniforms, glow_fog, surface_deformation_buffer,
                         deformation_field_views, deformation_field_sampler,

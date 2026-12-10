@@ -183,7 +183,7 @@ void cs_main(uint3 global_id : SV_DispatchThreadID, uint local_index : SV_GroupI
         // Sample airflow at a living flake so it stays tied to world space as the anchor advances.
         let representative_index = min(workgroup_id.x * SNOW_GROUP_SIZE, sim.counts.x - 1u);
         let representative = particles[representative_index];
-        let wind_sample_xz = select(representative.position_state.w >= 0.5, representative.position_state.xz, snow_group_center(workgroup_id.x));
+        let wind_sample_xz = select(bool2(representative.position_state.w >= 0.5), representative.position_state.xz, snow_group_center(workgroup_id.x));
         shared_wind_velocity = snow_airflow(wind_sample_xz);
     }
     GroupMemoryBarrierWithGroupSync();

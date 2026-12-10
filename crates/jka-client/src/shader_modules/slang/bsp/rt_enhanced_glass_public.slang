@@ -132,7 +132,7 @@ struct PointLight {
 
 struct ClusterRecord {
     uint count;
-    uint indices[32];
+    uint indices[64];
 };
 
 struct LightingSettings {
@@ -168,6 +168,7 @@ struct IrradianceVolumeSettings {
     float4 falloff_intensity;
     float4 volume_enabled_pad;
 };
+
 
 struct VoxelProbeGiSettings {
     float4 origin_enabled;
@@ -574,6 +575,11 @@ static const bool ENABLE_BAKED_SUN_RELIGHT = DJK_ENABLE_BAKED_SUN_RELIGHT;
 #endif
 static const bool ENABLE_STATIC_BSP_AO = DJK_ENABLE_STATIC_BSP_AO;
 
+#ifndef DJK_ENABLE_STATIC_BSP_AO_ATLAS
+#define DJK_ENABLE_STATIC_BSP_AO_ATLAS false
+#endif
+static const bool ENABLE_STATIC_BSP_AO_ATLAS = DJK_ENABLE_STATIC_BSP_AO_ATLAS;
+
 #ifndef DJK_ENABLE_DELUXE
 #define DJK_ENABLE_DELUXE true
 #endif
@@ -676,8 +682,10 @@ static const bool PBR_VERTEX_LIGHTGRID = DJK_PBR_VERTEX_LIGHTGRID;
 [[vk::binding(1, 1)]] SamplerState base_sampler : register(s1, space1);
 
 [[vk::binding(34, 1)]] Texture2DArray<float4> baked_local_texture : register(t34, space1);
+[[vk::binding(37, 1)]] Texture2DArray<float4> gi_atlas_texture : register(t37, space1);
 
 [[vk::binding(35, 1)]] Texture2D<float4> static_sun_aux : register(t35, space1);
+[[vk::binding(38, 1)]] Texture2D<float4> static_sun_detail : register(t38, space1);
 
 [[vk::binding(2, 1)]] Texture2D<float4> lightmap_texture : register(t2, space1);
 
@@ -767,6 +775,31 @@ uint djk_length_light_clusters() { uint n, stride; light_clusters.GetDimensions(
 
 [[vk::binding(16, 2)]] StructuredBuffer<uint> legacy_dlight_surface_masks : register(t16, space2);
 
+[[vk::binding(19, 2)]] Texture2D<float4> static_ao_atlas : register(t19, space2);
+[[vk::binding(20, 2)]] Texture2DArray<float4> cached_world_atlas : register(t20, space2);
+[[vk::binding(21, 2)]] StructuredBuffer<uint> cached_world_gi : register(t21, space2);
+uint4 cached_world_grid() {
+    return uint4(cached_world_gi[0],cached_world_gi[1],cached_world_gi[2],cached_world_gi[3]);
+}
+float2 cached_world_uv(float2 uv) {
+    let grid=cached_world_grid(); let page=material.wave_funcs.w;
+    if (grid.x==0u || page==0u || page>grid.w) return float2(-1.0);
+    let record=page*4u;
+    let size=uint2(cached_world_gi[record],cached_world_gi[record+1u]);
+    let p=min(uint2(clamp(uv,float2(0.0),float2(1.0))*float2(size)),size-1u);
+    let chart=cached_world_gi[cached_world_gi[record+2u]+p.y*size.x+p.x];
+    if (chart==0u) return float2(-1.0);
+    let t=asfloat(uint4(cached_world_gi[chart],cached_world_gi[chart+1u],cached_world_gi[chart+2u],cached_world_gi[chart+3u]));
+    return uv*t.xy+t.zw;
+}
+
+float static_ao_visibility(float ao, float2 uv) {
+    if (ENABLE_STATIC_BSP_AO_ATLAS && ao > 2.0) {
+        return 1.0 - static_ao_atlas.SampleLevel(static_lightgrid_sampler, uv, 0.0).r;
+    }
+    return clamp(ao, 0.0, 1.0);
+}
+
 uint djk_length_legacy_dlight_surface_masks() { uint n, stride; legacy_dlight_surface_masks.GetDimensions(n,stride); return n; }
 
 [[vk::binding(0, 3)]] Texture2DArray<float> shadow_texture : register(t0, space3);
@@ -828,6 +861,12 @@ uint djk_length_coastal_lookup() { uint n, stride; coastal_lookup.GetDimensions(
 [[vk::binding(17, 2)]] StructuredBuffer<RasterGlassSlot> raster_glass_slots : register(t17, space2);
 
 uint djk_length_raster_glass_slots() { uint n, stride; raster_glass_slots.GetDimensions(n,stride); return n; }
+
+static const float3 RNM_BASIS[3] = {
+    float3(0.81649661064147949, 0.0, 0.57735025882720947),
+    float3(-0.40824833512306213, 0.70710676908493042, 0.57735025882720947),
+    float3(-0.40824821591377258, -0.7071068286895752, 0.57735025882720947),
+};
 
 #ifndef DJK_LEGACY_WORLD_ENCODED_BLEND
 #define DJK_LEGACY_WORLD_ENCODED_BLEND false
@@ -960,6 +999,8 @@ static const uint MATERIAL_FLAG_LEGACY_CONSTANT_TINT = 0x08000000u;
 
 static const uint MATERIAL_FLAG_ENCODED_MODULATION = 0x10000000u;
 
+static const uint MATERIAL_FLAG_WORLD_SPECULAR_ALPHA = 0x20000000u;
+
 static const uint MATERIAL_SURFACE_KIND_SHIFT = 8u;
 
 [[vk::binding(1, 0)]] Texture2D<float4> foliage_wind_noise : register(t1, space0);
@@ -1035,6 +1076,8 @@ CoastalSample sample_coastal(float3 position);
 
 float4 sample_ocean_interaction(float3 position);
 
+float world_specular_alpha(float3 position, float3 normal, float3 viewer);
+
 float wave_noise(float t);
 
 float wave_value(uint func, float4 p, float time);
@@ -1097,6 +1140,8 @@ VertexIn autosprite2_input(VertexIn original);
 
 VertexIn moved_shader_input(VertexIn original);
 
+float3 material_gi_vertex_coord(uint index, uint instance);
+
 float3x3 geometric_frame(VertexOut input);
 
 float3x3 cotangent_frame(VertexOut input);
@@ -1140,6 +1185,22 @@ float3 sun_shadow_transmission(VertexOut input, float3 normal);
 float3 local_light_shadow_rgb(PointLight light, float3 world_position, float3 receiver_normal);
 
 float emitter_visibility(PointLight light, float3 direction_to_light);
+
+bool quad_light(PointLight light);
+
+float3 quad_light_basis_x(float3 n);
+
+float3 quad_light_basis_y(float3 n);
+
+float3 quad_light_edge(float3 v1, float3 v2);
+
+float3 quad_light_horizon(float3 a, float3 b, float3 n);
+
+float3 quad_light_clipped_edge(float3 a, float3 b, float3 n);
+
+float quad_light_form_factor(PointLight light, float3 p, float3 n);
+
+float quad_light_radiance(PointLight light, float distance_to_light);
 
 bool direct_light_source_enabled(PointLight light);
 
@@ -1194,6 +1255,21 @@ StaticPbrLighting evaluate_baked_pbr_value(StaticPbrLighting initial, PbrSurface
 BevyIrradianceVolumeSample bevy_irradiance_volume_light(float3 world_position, float3 N);
 
 float3 sample_voxel_gi_volume(float3 world_position, bool area);
+
+float3x3 rnm_frame(float3 n);
+
+float3 cached_world_layer(float2 uv, uint layer);
+float3 cached_world_indirect(VertexOut input, float3 albedo, float2 uv, WeatherSurfaceResponse weather, float3x3 shared_frame, PbrSurface shared_surface);
+
+float3 rnm_layer(float2 uv, int layer);
+
+float3 surfel_atlas_layer(float2 uv);
+
+float4 rc_probe_irradiance(float3 position, float3 n);
+
+bool rc_probe_covers(VertexOut input);
+
+bool rc_receiver_covered(VertexOut input);
 
 float3 voxel_probe_indirect(VertexOut input, float3 albedo, float2 uv, WeatherSurfaceResponse weather, float3x3 shared_frame, PbrSurface shared_surface);
 
@@ -1485,7 +1561,7 @@ float sample_dynamic_cascade(float3 world_position, float3 normal, int cascade);
 
 float lightmap_moving_sun_visibility(VertexOut input);
 
-float4 static_csm_composed_sun(float3 lightmap, float flux, VertexOut input);
+float4 static_csm_composed_sun(float3 lightmap, float flux, VertexOut input, float4 refined);
 
 float3 shade_composed_sun(float3 lightmap, float flux, VertexOut input);
 
@@ -1657,6 +1733,19 @@ if ((ocean_interaction.domains[0].controls.w < 0.5)) { return float4(0.0); }
         return float4(field.xyz*domain.controls.z, domain.controls.y);
     }
     return float4(0.0);
+}
+
+
+float world_specular_alpha(float3 position, float3 normal, float3 viewer) {
+let light_delta = float3(-960.0, 96.0, -1980.0) - position;
+    let view_delta = viewer - position;
+    let light = light_delta * rsqrt(max(dot(light_delta, light_delta), 1e-12));
+    let view = view_delta * rsqrt(max(dot(view_delta, view_delta), 1e-12));
+    let n = normal * rsqrt(max(dot(normal, normal), 1e-12));
+    let reflected = 2.0 * dot(n, light) * n - light;
+    let l = clamp(dot(reflected, view), 0.0, 1.0);
+    let l2 = l * l;
+    return floor(l2 * l2 * 255.0) / 255.0;
 }
 
 
@@ -2290,12 +2379,19 @@ VertexOut output = (VertexOut)0;
         output.color = baked_additive_vertex_gain(input.color, input.lightmap_uv.x);
     }
     output.sky_dir_ao = float4(world_position - camera.camera_pos_time.xyz, input.static_ao);
+    if ((ENABLE_VOXEL_GI && voxel_gi.origin_enabled.w > 4.5)) {
+        
+        output.sky_dir_ao = float4(0.0,0.0,0.0,input.static_ao);
+    }
     output.world_position = world_position;
     output.world_normal = normalize(source_normal);
     if ((ENABLE_SURFACE_DEFORMATION)) {
         output.world_normal = surface_deformation_vertex_normal(
             source_position, source_normal, material_flags_w(), instance_index, allow_shell
         );
+    }
+    if (((material_flags_w() & MATERIAL_FLAG_WORLD_SPECULAR_ALPHA) != 0u)) {
+        output.color.a = world_specular_alpha(world_position, output.world_normal, camera.camera_pos_time.xyz);
     }
     output.baked_sun_fit = float4(0.0);
     if ((ENABLE_BAKED_SUN_RELIGHT && instance_index == 0u)) {
@@ -2438,15 +2534,35 @@ return world_vertex(moved_shader_input(input), instance_index, legacy_dlight_sur
 }
 
 
-[shader("vertex")]
-VertexOut vs_main(VertexIn input, uint instance_index : SV_InstanceID) {
-return world_vertex(input, instance_index, 0xffffffffu);
+float3 material_gi_vertex_coord(uint index, uint instance) {
+if ((!ENABLE_VOXEL_GI || voxel_gi.origin_enabled.w <= 4.5 || instance != 0u)) {return float3(0.0);}
+    let dim=textureDimensions(voxel_gi_area);
+    if ((index>=dim.x*dim.y*dim.z/2u)) {return float3(0.0);}
+    let i=index*2u;
+    let p=int3(int(i%dim.x),int((i/dim.x)%dim.y),int(i/(dim.x*dim.y)));
+    let a=textureLoad(voxel_gi_area,p,0);
+    let b=textureLoad(voxel_gi_area,p+int3(1,0,0),0);
+    return float3(a.xy+b.xy,a.z);
 }
 
 
 [shader("vertex")]
-VertexOut vs_main_legacy(VertexIn input, [[vk::location(6)]] uint legacy_dlight_surface_id : TEXCOORD6, uint instance_index : SV_InstanceID) {
-return world_vertex(input, instance_index, legacy_dlight_surface_id);
+VertexOut vs_main(VertexIn input, uint instance_index : SV_InstanceID, uint vertex_index : SV_VertexID) {
+var output=world_vertex(input, instance_index, 0xffffffffu);
+    if ((ENABLE_VOXEL_GI && voxel_gi.origin_enabled.w > 4.5)) {
+        output.sky_dir_ao=float4(material_gi_vertex_coord(vertex_index,instance_index),output.sky_dir_ao.w);
+    }
+    return output;
+}
+
+
+[shader("vertex")]
+VertexOut vs_main_legacy(VertexIn input, [[vk::location(6)]] uint legacy_dlight_surface_id : TEXCOORD6, uint instance_index : SV_InstanceID, uint vertex_index : SV_VertexID) {
+var output=world_vertex(input, instance_index, legacy_dlight_surface_id);
+    if ((ENABLE_VOXEL_GI && voxel_gi.origin_enabled.w > 4.5)) {
+        output.sky_dir_ao=float4(material_gi_vertex_coord(vertex_index,instance_index),output.sky_dir_ao.w);
+    }
+    return output;
 }
 
 
@@ -2469,7 +2585,10 @@ let geometric = normalize(input.world_normal);
     let duv1 = ddx(input.uv);
     let duv2 = ddy(input.uv);
     let determinant = duv1.x * duv2.y - duv1.y * duv2.x;
-    if ((abs(determinant) < 1e-8)) {
+    
+    
+    
+    if ((abs(determinant) <= 1e-4 * length(duv1) * length(duv2))) {
         return geometric_frame(input);
     }
     let tangent = normalize((dp1 * duv2.y - dp2 * duv1.y) / determinant);
@@ -2695,7 +2814,12 @@ if (shadow_settings.params.w > 1.5) {
         return 1.0;
     }
     let uv = ndc.xy * float2(0.5, -0.5) + float2(0.5, 0.5);
-    return min(sample_shadow_map_bevy_castano(uv, ndc.z, cascade), sample_dynamic_cascade(input.world_position, normal, cascade));
+    let moving = sample_dynamic_cascade(input.world_position, normal, cascade);
+    let static_vis = sample_shadow_map_bevy_castano(uv, ndc.z, cascade);
+    if (shadow_settings.params.w > 1.1 && shadow_settings.params.w < 1.5) {
+        return 1.0 - (1.0 - moving) * static_vis;
+    }
+    return min(static_vis, moving);
 }
 
 
@@ -2777,7 +2901,11 @@ if ((!ENABLE_CASCADED_SHADOWS || camera.render_flags.x != 0u)) {
                 );
             }
         }
-        return visibility * shader_sun_sky_admission(input, cascade);
+        let sky = shader_sun_sky_admission(input, cascade);
+        if (shadow_settings.params.w > 1.1 && shadow_settings.params.w < 1.5) {
+            return 1.0 - (1.0 - visibility) * sky;
+        }
+        return visibility * sky;
     }
 
     var visibility = sample_cascade_shadow_legacy(input, normal, cascade);
@@ -3005,6 +3133,117 @@ if ((light.shadow.w >= 0.5 && light.emitter.w > 2.5)) {
         return abs(facing);
     }
     return max(facing, 0.0);
+}
+
+
+bool quad_light(PointLight light) {
+return light.shadow.w < -0.5 && light.emitter.w >= 0.5 && light.emitter.w < 2.5;
+}
+
+
+float3 quad_light_basis_x(float3 n) {
+let s = djk_select(-1.0, 1.0, n.z >= 0.0);
+    let a = -1.0 / (s + n.z);
+    return float3(1.0 + s * n.x * n.x * a, s * n.x * n.y * a, -s * n.x);
+}
+
+
+float3 quad_light_basis_y(float3 n) {
+let s = djk_select(-1.0, 1.0, n.z >= 0.0);
+    let a = -1.0 / (s + n.z);
+    return float3(n.x * n.y * a, s + n.y * n.y * a, -n.y);
+}
+
+
+float3 quad_light_edge(float3 v1, float3 v2) {
+let x = dot(v1, v2);
+    let y = abs(x);
+    let a = 0.8543985 + (0.4965155 + 0.0145206 * y) * y;
+    let b = 3.4175940 + (4.1616724 + y) * y;
+    let v = a / b;
+    let theta_sintheta = djk_select(0.5 * rsqrt(max(1.0 - x * x, 1.0e-7)) - v, v, x > 0.0);
+    return cross(v1, v2) * theta_sintheta;
+}
+
+
+float3 quad_light_horizon(float3 a, float3 b, float3 n) {
+let da = dot(a, n);
+    let db = dot(b, n);
+    return a + (b - a) * (da / (da - db));
+}
+
+
+float3 quad_light_clipped_edge(float3 a, float3 b, float3 n) {
+let da = dot(a, n);
+    let db = dot(b, n);
+    if ((da <= 0.0 && db <= 0.0)) {
+        return float3(0.0);
+    }
+    if ((da > 0.0 && db > 0.0)) {
+        return quad_light_edge(normalize(a), normalize(b));
+    }
+    let crossing = a + (b - a) * (da / (da - db));
+    if ((da > 0.0)) {
+        return quad_light_edge(normalize(a), normalize(crossing));
+    }
+    return quad_light_edge(normalize(crossing), normalize(b));
+}
+
+
+float quad_light_form_factor(PointLight light, float3 p, float3 n) {
+let ln = normalize(light.emitter.xyz);
+    let half_y = length(light.emitter.xyz);
+    let half_x = -light.shadow.w;
+    let center = light.position_radius.xyz - ln * 8.0;
+    if ((light.emitter.w < 1.5 && dot(p - center, ln) <= 0.0)) {
+        return 0.0;
+    }
+    let angle = (frac(light.emitter.w) - 0.25) * (6.28318530718 / 0.2);
+    let tx = quad_light_basis_x(ln) * cos(angle) + quad_light_basis_y(ln) * sin(angle);
+    let ex = tx * half_x;
+    let ey = cross(ln, tx) * half_y;
+    let d = center - p;
+    let c0 = d - ex - ey;
+    let c1 = d + ex - ey;
+    let c2 = d + ex + ey;
+    let c3 = d - ex + ey;
+    let h0 = dot(c0, n) > 0.0;
+    let h1 = dot(c1, n) > 0.0;
+    let h2 = dot(c2, n) > 0.0;
+    let h3 = dot(c3, n) > 0.0;
+    if ((!h0 && !h1 && !h2 && !h3)) {
+        return 0.0;
+    }
+    
+    
+    var sum = quad_light_clipped_edge(c0, c1, n) + quad_light_clipped_edge(c1, c2, n)
+        + quad_light_clipped_edge(c2, c3, n) + quad_light_clipped_edge(c3, c0, n);
+    if ((!(h0 && h1 && h2 && h3))) {
+        var leave = float3(0.0);
+        var enter = float3(0.0);
+        if ((h0 && !h1)) { leave = quad_light_horizon(c0, c1, n); }
+        if ((!h0 && h1)) { enter = quad_light_horizon(c0, c1, n); }
+        if ((h1 && !h2)) { leave = quad_light_horizon(c1, c2, n); }
+        if ((!h1 && h2)) { enter = quad_light_horizon(c1, c2, n); }
+        if ((h2 && !h3)) { leave = quad_light_horizon(c2, c3, n); }
+        if ((!h2 && h3)) { enter = quad_light_horizon(c2, c3, n); }
+        if ((h3 && !h0)) { leave = quad_light_horizon(c3, c0, n); }
+        if ((!h3 && h0)) { enter = quad_light_horizon(c3, c0, n); }
+        sum += quad_light_edge(normalize(leave), normalize(enter));
+    }
+    return abs(dot(sum, n));
+}
+
+
+float quad_light_radiance(PointLight light, float distance_to_light) {
+let quarter = max(light.position_radius.w * 0.25, 16.0);
+    let intensity = light.color_intensity.a * quarter * quarter * (0.75 * 0.75 * 0.35);
+    let area = 4.0 * max(-light.shadow.w, 1.0) * max(length(light.emitter.xyz), 1.0);
+    
+    let x = distance_to_light / max(light.position_radius.w, 1.0);
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    return 3.0 * intensity / area * clamp(1.0 - x4 * x4, 0.0, 1.0);
 }
 
 
@@ -3462,7 +3701,7 @@ StaticPbrLighting result = (StaticPbrLighting)0;
     let deluxe_sample = textureSample(deluxemap_texture, lightmap_sampler, input.lightmap_uv);
     let jka_direction = deluxe_sample.rgb * 2.0 - float3(1.0);
     let renderer_direction = float3(jka_direction.x, jka_direction.z, -jka_direction.y);
-    let compiled_deluxe = deluxe_sample.a > 0.5 && dot(renderer_direction, renderer_direction) >= 1e-5;
+    let compiled_deluxe = pbr_settings.deluxe.x > 0.5 && deluxe_sample.a > 0.5 && dot(renderer_direction, renderer_direction) >= 1e-5;
     if ((compiled_deluxe)) {
         l = normalize(renderer_direction);
     } else if ((static_lightgrid.origin_enabled.w > 0.5)) {
@@ -3591,6 +3830,159 @@ let grid = (world_position - voxel_gi.origin_enabled.xyz) * voxel_gi.inv_cell.xy
 }
 
 
+float3x3 rnm_frame(float3 n) {
+let reference = djk_select(float3(0.0, 0.0, 1.0), float3(1.0, 0.0, 0.0), abs(n.z) > 0.9);
+    let t = normalize(cross(reference, n));
+    return float3x3(t, cross(n, t), n);
+}
+
+
+
+float3 cached_world_layer(float2 uv, uint layer) {
+    let grid = cached_world_grid();
+    if (grid.x == 0u) { return float3(0.0); }
+    let slot = layer;
+    let dims = int2(grid.yz);
+    let stride = (dims + 127) / 128 * 128;
+    let origin = int2(int(slot % grid.x), int(slot / grid.x)) * stride;
+    let at = uv * float2(dims) - 0.5;
+    let p = int2(floor(at)); let f = frac(at);
+    let a = textureLoad(cached_world_atlas, origin + clamp(p, int2(0), dims - 1), 0, 0);
+    let b = textureLoad(cached_world_atlas, origin + clamp(p + int2(1, 0), int2(0), dims - 1), 0, 0);
+    let c = textureLoad(cached_world_atlas, origin + clamp(p + int2(0, 1), int2(0), dims - 1), 0, 0);
+    let d = textureLoad(cached_world_atlas, origin + clamp(p + int2(1, 1), int2(0), dims - 1), 0, 0);
+    let w=float4((1.0-f.x)*(1.0-f.y),f.x*(1.0-f.y),(1.0-f.x)*f.y,f.x*f.y)*float4(a.a,b.a,c.a,d.a);
+    let total=dot(w,float4(1.0));
+    return max((a.rgb*w.x+b.rgb*w.y+c.rgb*w.z+d.rgb*w.w)/max(total,1e-6),float3(0.0));
+}
+float3 cached_world_indirect(VertexOut input, float3 albedo, float2 uv, WeatherSurfaceResponse weather, float3x3 shared_frame, PbrSurface shared_surface) {
+    let original_lm = input.lightmap_uv;
+    if ((!ENABLE_VOXEL_GI || cached_world_grid().x == 0u || camera.render_flags.x != 0u
+        || any(original_lm < float2(0.0)) || any(original_lm > float2(1.0)) || !lightmapped_shadow_receiver(input))) {
+        return float3(0.0);
+    }
+    let lm=cached_world_uv(original_lm);
+    if (any(lm<float2(0.0)) || any(lm>float2(1.0))) return float3(0.0);
+    var incoming = cached_world_layer(lm, 0u);
+    var diffuse_weight = 1.0;
+    var ambient_occlusion = 1.0;
+    if ((ENABLE_PBR)) {
+        let surface = pbr_surface_for_path(input, albedo, uv, weather, shared_frame, shared_surface);
+        if (((material_flags() & (MATERIAL_FLAG_ROUGHNESS_MAP | MATERIAL_FLAG_METALLIC_MAP)) != 0u)) {
+            diffuse_weight = 1.0 - surface.metallic; ambient_occlusion = surface.ao;
+        }
+        if (((material_flags() & MATERIAL_FLAG_NORMAL_MAP) != 0u)) {
+            let frame = rnm_frame(normalize(input.world_normal));
+            var dp = float3(saturate(dot(surface.n, mul(RNM_BASIS[0], frame))),
+                saturate(dot(surface.n, mul(RNM_BASIS[1], frame))), saturate(dot(surface.n, mul(RNM_BASIS[2], frame))));
+            dp *= dp;
+            let sum = dp.x + dp.y + dp.z;
+            if ((sum > 1e-5)) {
+                incoming = (dp.x * cached_world_layer(lm,1u) + dp.y * cached_world_layer(lm,2u) + dp.z * cached_world_layer(lm,3u)) / sum;
+            }
+        }
+    }
+    return incoming * albedo * diffuse_weight * ambient_occlusion * (1.0 / 3.141592653589793);
+}
+
+float3 rnm_layer(float2 uv, int layer) {
+int2 dims = int2(textureDimensions(gi_atlas_texture));
+    int2 origin = int2(0);
+    int slice = layer;
+    let grid = uint4(voxel_gi.inv_cell);
+    if (voxel_gi.origin_enabled.w > 2.5 && voxel_gi.origin_enabled.w < 3.5 && grid.x != 0u) {
+        let page = material.wave_funcs.w;
+        if (page == 0u || page > grid.w || all(dims == int2(1))) { return float3(0.0); }
+        let slot = (page - 1u) * 4u + uint(layer);
+        dims = int2(grid.yz);
+        let stride = (dims + 127) / 128 * 128;
+        origin = int2(int(slot % grid.x), int(slot / grid.x)) * stride;
+        slice = 0;
+    }
+    let at = uv * float2(dims) - 0.5;
+    let p = int2(floor(at)); let f = frac(at);
+    let a = textureLoad(gi_atlas_texture, origin + clamp(p, int2(0), dims - 1), slice, 0).rgb;
+    let b = textureLoad(gi_atlas_texture, origin + clamp(p + int2(1, 0), int2(0), dims - 1), slice, 0).rgb;
+    let c = textureLoad(gi_atlas_texture, origin + clamp(p + int2(0, 1), int2(0), dims - 1), slice, 0).rgb;
+    let d = textureLoad(gi_atlas_texture, origin + clamp(p + int2(1, 1), int2(0), dims - 1), slice, 0).rgb;
+    return max(lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y), float3(0.0));
+}
+
+
+float3 surfel_atlas_layer(float2 uv) {
+let atlas_grid = uint4(voxel_gi.inv_cell);
+    if ((atlas_grid.x == 0u)) { return rnm_layer(uv, 0); }
+    let page_plus_one = material.wave_funcs.w;
+    if ((page_plus_one == 0u || page_plus_one > atlas_grid.w)) { return float3(0.0); }
+    let page = page_plus_one - 1u;
+    let tile = int2(atlas_grid.yz);
+    let origin = int2(int(page % atlas_grid.x), int(page / atlas_grid.x)) * tile;
+    let at = uv * float2(tile) - 0.5;
+    let p = int2(floor(at)); let f = frac(at);
+    let a = textureLoad(gi_atlas_texture, origin + clamp(p, int2(0), tile - 1), 0, 0).rgb;
+    let b = textureLoad(gi_atlas_texture, origin + clamp(p + int2(1, 0), int2(0), tile - 1), 0, 0).rgb;
+    let c = textureLoad(gi_atlas_texture, origin + clamp(p + int2(0, 1), int2(0), tile - 1), 0, 0).rgb;
+    let d = textureLoad(gi_atlas_texture, origin + clamp(p + int2(1, 1), int2(0), tile - 1), 0, 0).rgb;
+    return max(lerp(lerp(a,b,f.x),lerp(c,d,f.x),f.y),float3(0.0));
+}
+
+
+float4 rc_probe_irradiance(float3 position, float3 n) {
+if ((voxel_gi.bounds_strength.y < 1.5)) { return float4(0.0); }
+    let dims = float3(textureDimensions(voxel_gi_point));
+    let lanes = voxel_gi.bounds_strength.z > 1.5 ? 2.0 : 1.0;
+    let res = float3(dims.x / lanes, dims.y, dims.z / 6.0);
+    
+    let cell = (position + n * 8.0 - voxel_gi.origin_enabled.xyz) / voxel_gi.bounds_strength.x + 0.5;
+    let stp = clamp(cell, float3(0.5), res - float3(0.5));
+    let nn = n * n;
+    let fx = djk_select(0.0, 1.0, n.x < 0.0);
+    let fy = djk_select(2.0, 3.0, n.y < 0.0);
+    let fz = djk_select(4.0, 5.0, n.z < 0.0);
+    let sx = textureSampleLevel(voxel_gi_point, static_lightgrid_sampler, float3(stp.xy, stp.z + fx * res.z) / dims, 0.0);
+    let sy = textureSampleLevel(voxel_gi_point, static_lightgrid_sampler, float3(stp.xy, stp.z + fy * res.z) / dims, 0.0);
+    let sz = textureSampleLevel(voxel_gi_point, static_lightgrid_sampler, float3(stp.xy, stp.z + fz * res.z) / dims, 0.0);
+    let first = sx * nn.x + sy * nn.y + sz * nn.z;
+    if (lanes < 1.5) return first;
+    let offset = float3(0.5, 0.0, 0.0);
+    let dx = textureSampleLevel(voxel_gi_point, static_lightgrid_sampler, float3(stp.xy, stp.z + fx * res.z) / dims + offset, 0.0);
+    let dy = textureSampleLevel(voxel_gi_point, static_lightgrid_sampler, float3(stp.xy, stp.z + fy * res.z) / dims + offset, 0.0);
+    let dz = textureSampleLevel(voxel_gi_point, static_lightgrid_sampler, float3(stp.xy, stp.z + fz * res.z) / dims + offset, 0.0);
+    let second = dx * nn.x + dy * nn.y + dz * nn.z;
+    let sum = (first.a > 0.05 ? first.rgb / max(first.a, 0.05) : float3(0.0))
+        + (second.a > 0.05 ? second.rgb / max(second.a, 0.05) : float3(0.0));
+    return float4(sum, max(first.a, second.a) > 0.05 ? 1.0 : 0.0);
+}
+
+
+bool rc_probe_covers(VertexOut input) {
+return rc_probe_irradiance(input.world_position, normalize(input.world_normal)).a > 0.05;
+}
+
+
+bool rc_receiver_covered(VertexOut input) {
+if ((!ENABLE_VOXEL_GI || camera.render_flags.x != 0u || voxel_gi.origin_enabled.w < 0.5)) {
+        return false;
+    }
+    if ((voxel_gi.origin_enabled.w > 4.5)) {
+        let c = input.sky_dir_ao.xyz;
+        let dims = float3(textureDimensions(voxel_gi_point));
+        let page = round(c.z);
+        return !(page < 1.0 || page > dims.z || abs(c.z - page) > 0.001 || input.ocean_vertex > 0.0 || input.shell_kind != 0u
+            || any(c.xy < float2(0.0)) || any(c.xy > dims.xy));
+    }
+    if ((voxel_gi.origin_enabled.w > 3.5)) {
+        if (voxel_gi.bounds_strength.z < 0.0) return false;
+        let lm = input.lightmap_uv;
+        let atlas = !(any(lm < float2(0.0)) || any(lm > float2(1.0))
+            || all(textureDimensions(gi_atlas_texture) == uint2(1u))
+            || !lightmapped_shadow_receiver(input));
+        return atlas || (input.ocean_vertex <= 0.0 && input.shell_kind == 0u && rc_probe_covers(input));
+    }
+    return voxel_gi.origin_enabled.w > 1.5;
+}
+
+
 float3 voxel_probe_indirect(VertexOut input, float3 albedo, float2 uv, WeatherSurfaceResponse weather, float3x3 shared_frame, PbrSurface shared_surface) {
 if ((!ENABLE_VOXEL_GI
         || camera.render_flags.x != 0u
@@ -3608,6 +4000,78 @@ if ((!ENABLE_VOXEL_GI
             diffuse_weight = 1.0 - surface.metallic;
             ambient_occlusion = surface.ao;
         }
+    }
+    
+    
+    
+    
+    if ((voxel_gi.origin_enabled.w > 4.5)) {
+        let c=input.sky_dir_ao.xyz;
+        let dims=float3(textureDimensions(voxel_gi_point));
+        let page=round(c.z);
+        if ((page<1.0 || page>dims.z || abs(c.z-page)>0.001 || input.ocean_vertex>0.0 || input.shell_kind!=0u
+            || any(c.xy<float2(0.0)) || any(c.xy>dims.xy))) {return float3(0.0);}
+        let coord=float3(c.xy/dims.xy,(page-0.5)/dims.z);
+        let incoming=max(textureSampleLevel(voxel_gi_point,static_lightgrid_sampler,coord,0.0).rgb,float3(0.0));
+        return incoming*albedo*diffuse_weight*ambient_occlusion*(voxel_gi.bounds_strength.w/3.141592653589793);
+    }
+    
+    
+    
+    if ((voxel_gi.origin_enabled.w > 3.5)) {
+        let lm = input.lightmap_uv;
+        if ((any(lm < float2(0.0)) || any(lm > float2(1.0))
+            || all(textureDimensions(gi_atlas_texture)==uint2(1u))
+            || !lightmapped_shadow_receiver(input))) {
+            
+            
+            if ((input.ocean_vertex > 0.0 || input.shell_kind != 0u)) { return float3(0.0); }
+            let probe = rc_probe_irradiance(input.world_position, n);
+            if ((probe.a <= 0.05)) { return float3(0.0); }
+            return probe.rgb / probe.a * albedo * diffuse_weight * ambient_occlusion
+                * (voxel_gi.bounds_strength.w / 3.141592653589793);
+        }
+        return surfel_atlas_layer(lm) * albedo * diffuse_weight * ambient_occlusion
+            * (voxel_gi.bounds_strength.w / 3.141592653589793);
+    }
+    
+    
+    
+    
+    
+    
+    if ((voxel_gi.origin_enabled.w > 2.5)) {
+        let lm = input.lightmap_uv;
+        if (lm.x < 0.0 || all(textureDimensions(gi_atlas_texture) == uint2(1u))) { return float3(0.0); }
+        var incoming = rnm_layer(lm, 0);
+        if ((ENABLE_PBR && (material_flags() & MATERIAL_FLAG_NORMAL_MAP) != 0u)) {
+            let frame = rnm_frame(normalize(input.world_normal));
+            var dp = float3(saturate(dot(n, mul(RNM_BASIS[0], frame))),
+                saturate(dot(n, mul(RNM_BASIS[1], frame))), saturate(dot(n, mul(RNM_BASIS[2], frame))));
+            dp *= dp;
+            let sum = dp.x + dp.y + dp.z;
+            if ((sum > 1e-5)) {
+                incoming = (dp.x * rnm_layer(lm, 1) + dp.y * rnm_layer(lm, 2) + dp.z * rnm_layer(lm, 3)) / sum;
+            }
+        }
+        return incoming * albedo * diffuse_weight * ambient_occlusion * (voxel_gi.bounds_strength.w / 3.141592653589793);
+    }
+    
+    
+    
+    if ((voxel_gi.origin_enabled.w > 1.5)) {
+        let size = textureDimensions(voxel_gi_point);
+        let pixel = uint2(input.clip_position.xy);
+        if ((any(pixel >= size.xy))) { return float3(0.0); }
+        let coord = int3(int2(pixel), 0);
+        let relative = textureLoad(voxel_gi_area, coord, 0);
+        let current = input.world_position - camera.camera_pos_time.xyz;
+        
+        if ((relative.w < 0.5 || distance(relative.xyz, current) > max(1.0, length(current) * 0.002))) {
+            return float3(0.0);
+        }
+        let incoming = max(textureLoad(voxel_gi_point, coord, 0).rgb, float3(0.0));
+        return incoming * albedo * diffuse_weight * ambient_occlusion * (voxel_gi.bounds_strength.w / 3.141592653589793);
     }
     let sample_position = input.world_position + n * voxel_gi.inv_cell.w * 0.72;
     
@@ -4207,7 +4671,7 @@ var indirect = albedo * ocean.sky_ambient.rgb * 0.68;
 
     
     
-    if ((ENABLE_VOXEL_GI && voxel_gi.origin_enabled.w > 0.5 && camera.render_flags.x == 0u)) {
+    if ((ENABLE_VOXEL_GI && voxel_gi.origin_enabled.w > 0.5 && voxel_gi.origin_enabled.w < 1.5 && camera.render_flags.x == 0u)) {
         let sample_position = input.world_position + n * voxel_gi.inv_cell.w * 0.72;
         let gi = sample_voxel_gi_volume(sample_position, false)
             + sample_voxel_gi_volume(sample_position, true);
@@ -4853,12 +5317,16 @@ let fully_realtime = (lighting_settings.baked_sun_debug_mode.w & (1u << 9u)) != 
     let static_receiver = !fully_realtime && static_sun_lightmap_receiver(input);
     float3 unshadowed = (float3)0;
     if (fully_realtime) {
-        unshadowed = float3(0.25 * lighting_settings.baked_indirect_adjust.x);
+        
+        
+        
+        unshadowed = float3(djk_select(0.25 * lighting_settings.baked_indirect_adjust.x, 0.025 * lighting_settings.baked_indirect_adjust.x, rc_receiver_covered(input)));
     } else if (static_receiver) {
         unshadowed = shade_composed_sun(lightmap, flux, input);
     } else {
         unshadowed = djk_select(remove_baked_sun(lightmap, flux, input), lightmap, composed_lightmap_receiver(input));
     }
+    if (static_receiver && (lighting_settings.baked_sun_debug_mode.w & (1u<<11u))!=0u) return unshadowed;
     var remaining = unshadowed;
     if (!fully_realtime) { remaining = shade_baked_local(unshadowed, input); }
     if ((static_receiver || lighting_settings.baked_sun_debug_mode.x != 0u
@@ -5335,14 +5803,16 @@ var input = vertex;
     
     if ((ENABLE_STATIC_BSP_AO && (camera.render_flags.y & 1u) != 0u && classic_flags == 0u
         && (material_tc_gen() == 1u || (material_flags() & MATERIAL_FLAG_IMPLICIT_LIGHTMAP) != 0u || (material_flags() & MATERIAL_FLAG_VERTEX_LIT) != 0u))) {
-        let static_ao = clamp(input.sky_dir_ao.w, 0.0, 1.0);
+        let static_ao = static_ao_visibility(input.sky_dir_ao.w, input.ocean_uv_m);
         base = float4(base.rgb * static_ao, base.a);
     }
     if ((ENABLE_PBR && (material_flags() & MATERIAL_FLAG_REFLECTION_PROBE) != 0u)) {
         base = float4(base.rgb + reflection_probe_specular(input, albedo, surface_uv, weather, shared_frame, shared_pbr, reflection_lighting), base.a);
     }
     if (((material_flags() & MATERIAL_FLAG_DYNAMIC_RECEIVER) != 0u)) {
-        base = float4(base.rgb + voxel_probe_indirect(input, albedo, surface_uv, weather, shared_frame, shared_pbr), base.a);
+        if ((ENABLE_VOXEL_GI && voxel_gi.origin_enabled.w < 1.5)) {
+            base = float4(base.rgb + voxel_probe_indirect(input, albedo, surface_uv, weather, shared_frame, shared_pbr), base.a);
+        }
         
         
         if ((lighting_settings.runtime_sun_radiance.w < 0.5 && !static_sun_lightmap_receiver(input))) {
@@ -5351,6 +5821,14 @@ var input = vertex;
         let sun_facing = max(dot(normalize(input.world_normal), -light_direction), 0.0);
         let shadow_strength = shadow_settings.params.z * sun_facing;
         base = float4(base.rgb * (float3(1.0) - shadow_strength * (float3(1.0) - shadow_rgb)), base.a);
+        }
+        
+        
+        if ((ENABLE_VOXEL_GI && voxel_gi.origin_enabled.w > 1.5)) {
+            base = float4(base.rgb + voxel_probe_indirect(input, albedo, surface_uv, weather, shared_frame, shared_pbr), base.a);
+        }
+        if (ENABLE_VOXEL_GI && cached_world_grid().x != 0u) {
+            base = float4(base.rgb + cached_world_indirect(input, albedo, surface_uv, weather, shared_frame, shared_pbr), base.a);
         }
         
         
@@ -7382,7 +7860,93 @@ float lightmap_moving_sun_visibility(VertexOut input) {
     return visibility;
 }
 
-float4 static_csm_composed_sun(float3 lightmap, float flux, VertexOut input) {
+// Compact fine celestial flux residuals in the existing sun-aux mip 1.
+uint adaptive_sun_word(uint offset,uint width) {
+    uint4 bytes=uint4(round(static_sun_detail.Load(int3(int(offset%width),int(offset/width),0))*255.0));
+    return bytes.x | (bytes.y<<8u) | (bytes.z<<16u) | (bytes.w<<24u);
+}
+uint adaptive_sun_cell(uint2 cell,uint blocks_x,uint width) {
+    uint2 block=cell/8u;
+    uint table=adaptive_sun_word(4u+block.y*blocks_x+block.x,width);
+    if (table==0u) return 0u;
+    uint2 local=cell%8u;
+    return adaptive_sun_word(table+local.y*8u+local.x,width);
+}
+float adaptive_sun_value(uint tile,uint2 p,uint width) {
+    if (tile==0u) return 0.0;
+    uint2 local=p%8u;
+    uint i=local.y*8u+local.x;
+    uint byte=(adaptive_sun_word(tile+i/4u,width)>>((i%4u)*8u))&255u;
+    return (float(byte)-128.0)/127.0;
+}
+// Exact coarse reference at fine-grid coordinates, only needed where
+// the fine bilinear footprint straddles a coarse texel center.
+float adaptive_sun_coarse(uint tile,uint2 cell,float2 at,uint width) {
+    float2 q=clamp((at-float2(cell*8u)+0.5)*0.125+0.5,float2(0.0),float2(2.0));
+    uint2 lo=min(uint2(floor(q)),uint2(1u));
+    float2 f=q-float2(lo);
+    uint i=tile+16u+lo.y*3u+lo.x;
+    float a=asfloat(adaptive_sun_word(i,width));
+    float b=asfloat(adaptive_sun_word(i+1u,width));
+    float c=asfloat(adaptive_sun_word(i+3u,width));
+    float d=asfloat(adaptive_sun_word(i+4u,width));
+    return lerp(lerp(a,b,f.x),lerp(c,d,f.x),f.y);
+}
+float2 adaptive_sun_lookup(float2 uv) {
+    uint width,height,levels;
+    static_sun_detail.GetDimensions(0u,width,height,levels);
+    if (width*height<4u || adaptive_sun_word(0u,width)!=0x34414e53u) return float2(0.0);
+    uint2 dims=uint2(adaptive_sun_word(1u,width),adaptive_sun_word(2u,width));
+    if (any(dims==uint2(0u))) return float2(0.0);
+    uint blocks_x=(dims.x+7u)/8u;
+    float2 at=clamp(uv,float2(0.0),float2(1.0))*float2(dims*8u)-0.5;
+    int2 p=int2(floor(at)); float2 f=frac(at);
+    int2 hi=int2(dims*8u)-1;
+    uint2 a=uint2(clamp(p,int2(0),hi));
+    uint2 b=uint2(clamp(p+int2(1,0),int2(0),hi));
+    uint2 c=uint2(clamp(p+int2(0,1),int2(0),hi));
+    uint2 d=uint2(clamp(p+int2(1,1),int2(0),hi));
+    uint tile=adaptive_sun_cell(a/8u,blocks_x,width);
+    uint tb=tile,tc=tile,td=tile;
+    if (any(b/8u!=a/8u)) tb=adaptive_sun_cell(b/8u,blocks_x,width);
+    if (any(c/8u!=a/8u)) tc=adaptive_sun_cell(c/8u,blocks_x,width);
+    if (all(d/8u==b/8u)) td=tb;
+    else if (all(d/8u==c/8u)) td=tc;
+    else if (any(d/8u!=a/8u)) td=adaptive_sun_cell(d/8u,blocks_x,width);
+    if ((tile|tb|tc|td)==0u) return float2(0.0);
+    float delta=lerp(lerp(adaptive_sun_value(tile,a,width),adaptive_sun_value(tb,b,width),f.x),
+        lerp(adaptive_sun_value(tc,c,width),adaptive_sun_value(td,d,width),f.x),f.y);
+    float coverage=lerp(lerp(tile!=0u?1.0:0.0,tb!=0u?1.0:0.0,f.x),lerp(tc!=0u?1.0:0.0,td!=0u?1.0:0.0,f.x),f.y);
+    if ((a.x%8u==3u && b.x==a.x+1u) || (a.y%8u==3u && c.y==a.y+1u)) {
+        uint anchor=tile; uint2 cell=a/8u;
+        if (anchor==0u) {anchor=tb; cell=b/8u;}
+        if (anchor==0u) {anchor=tc; cell=c/8u;}
+        if (anchor==0u) {anchor=td; cell=d/8u;}
+        float ca=adaptive_sun_coarse(anchor,cell,float2(a),width);
+        float cb=adaptive_sun_coarse(anchor,cell,float2(b),width);
+        float cc=adaptive_sun_coarse(anchor,cell,float2(c),width);
+        float cd=adaptive_sun_coarse(anchor,cell,float2(d),width);
+        float2 query_at=lerp(lerp(float2(a),float2(b),f.x),lerp(float2(c),float2(d),f.x),f.y);
+        float actual=adaptive_sun_coarse(anchor,cell,query_at,width);
+        delta+=coverage*(lerp(lerp(ca,cb,f.x),lerp(cc,cd,f.x),f.y)-actual);
+    }
+    return float2(delta,coverage);
+}
+float adaptive_sun_delta(float2 uv) {return adaptive_sun_lookup(uv).x;}
+
+float4 refine_composed_sun(float3 lightmap,float flux,VertexOut input) {
+    if ((lighting_settings.baked_sun_debug_mode.w & (1u<<10u))==0u || lighting_settings.runtime_sun_radiance.w<0.5) return float4(lightmap,flux);
+    float delta=adaptive_sun_delta(input.lightmap_uv);
+    if (delta==0.0) return float4(lightmap,flux);
+    float3 gain=float3(1.0);
+    if ((lighting_settings.baked_sun_debug_mode.w & (1u<<8u))!=0u) gain=baked_sky_overlay_gain(input.lightmap_uv);
+    float gain_y=max(baked_luminance(gain),1e-4);
+    float corrected=max(flux+delta*gain_y,0.0);
+    float applied=(corrected-flux)/gain_y;
+    return float4(max(lightmap+lighting_settings.runtime_sun_radiance.rgb*gain*applied,float3(0.0)),corrected);
+}
+
+float4 static_csm_composed_sun(float3 lightmap, float flux, VertexOut input, float4 refined) {
     if ((lighting_settings.baked_sun_debug_mode.z & 8u) == 0u || lighting_settings.runtime_sun_radiance.w < 0.5) {
         return float4(0.0);
     }
@@ -7397,20 +7961,25 @@ float4 static_csm_composed_sun(float3 lightmap, float flux, VertexOut input) {
     let radiance = lighting_settings.runtime_sun_radiance.rgb;
     let csm = max(lightmap + radiance * (unshadowed * sun_shadow_transmission(input, input.world_normal) - flux), float3(0.0));
     if (inside >= 1.0) { return float4(csm, 1.0); }
-    var baked = lightmap;
-    if (flux > 0.0) {
-        baked = max(lightmap - radiance * flux * (1.0 - lightmap_moving_sun_visibility(input)) * shadow_settings.params.z, float3(0.0));
+    var baked = refined.rgb;
+    if (refined.a > 0.0) {
+        baked = max(refined.rgb - radiance * refined.a * (1.0 - lightmap_moving_sun_visibility(input)) * shadow_settings.params.z, float3(0.0));
     }
     return float4(lerp(baked, csm, inside), 1.0);
 }
 
 float3 shade_composed_sun(float3 lightmap, float flux, VertexOut input) {
-    let static_csm = static_csm_composed_sun(lightmap, flux, input);
+    if ((lighting_settings.baked_sun_debug_mode.w & (1u<<11u))!=0u) {
+        float support=adaptive_sun_lookup(input.lightmap_uv).y;
+        return lerp(float3(0.13,0.02,0.02),float3(0.05,1.0,0.15),support);
+    }
+    let refined=refine_composed_sun(lightmap,flux,input);
+    let static_csm = static_csm_composed_sun(lightmap, flux, input,refined);
     if (static_csm.w > 0.5) { return static_csm.rgb; }
-    if (flux <= 0.0) { return lightmap; }
+    if (refined.a <= 0.0) { return refined.rgb; }
     let visibility = lightmap_moving_sun_visibility(input);
     if (lighting_settings.runtime_sun_radiance.w > 0.5) {
-        return max(lightmap-lighting_settings.runtime_sun_radiance.rgb*flux*(1.0-visibility)*shadow_settings.params.z,float3(0.0));
+        return max(refined.rgb-lighting_settings.runtime_sun_radiance.rgb*refined.a*(1.0-visibility)*shadow_settings.params.z,float3(0.0));
     }
     if (visibility >= 0.9999) { return lightmap; }
 
@@ -7594,7 +8163,7 @@ float3 runtime_dynamic_light_debug(VertexOut input) {
     let normal = normalize(input.world_normal);
     RtRisReservoir rt_reservoir = (RtRisReservoir)0;
     var rt_rng = rt_emitter_seed(input) ^ 0x6A09E667u;
-    for (uint i = 0u; i < min(cluster.count, 32u); i += 1u) {
+    for (uint i = 0u; i < min(cluster.count, 64u); i += 1u) {
         let rt_source = dynamic_lights[cluster.indices[i]];
         let rt_count = rt_local_sample_count(rt_source);
         let rt_seed = rt_emitter_seed(input);
@@ -7636,7 +8205,7 @@ float3 runtime_dynamic_light_debug(VertexOut input) {
             * local_light_surface_scale(light);
      break; }
             if (!ENABLE_RAY_TRACED_SHADOWS || rt_source.shadow.w < 0.5) { result += rt_candidate_0; } else { rt_ris_update(rt_reservoir, rt_light, rt_candidate_0, float3(0.0), rt_rng); }
-            let rt_last = i + 1u == min(cluster.count, 32u) && rt_sample_index + 1u == rt_count;
+            let rt_last = i + 1u == min(cluster.count, 64u) && rt_sample_index + 1u == rt_count;
             if (rt_reservoir.count >= rt_ray_rate() || rt_last) {
                 if (rt_reservoir.selected_target_function > 0.0) {
                     let rt_visibility = rt_local_shadow_rgb(rt_reservoir.light, input.world_position, normal) * rt_ris_unbiased_weight(rt_reservoir);
@@ -7664,7 +8233,7 @@ LegacyDynamicLighting clustered_dynamic_light_legacy(VertexOut input, WeatherSur
     let view_direction = normalize(camera.camera_pos_time.xyz - input.world_position);
     RtRisReservoir rt_reservoir = (RtRisReservoir)0;
     var rt_rng = rt_emitter_seed(input) ^ 0x6A09E667u;
-    for (uint i = 0u; i < min(cluster.count, 32u); i += 1u) {
+    for (uint i = 0u; i < min(cluster.count, 64u); i += 1u) {
         let rt_source = dynamic_lights[cluster.indices[i]];
         let rt_count = rt_local_sample_count(rt_source);
         let rt_seed = rt_emitter_seed(input);
@@ -7717,7 +8286,7 @@ LegacyDynamicLighting clustered_dynamic_light_legacy(VertexOut input, WeatherSur
      break; }
             if (!ENABLE_RAY_TRACED_SHADOWS || rt_source.shadow.w < 0.5) { result.diffuse_factor += rt_candidate_0;
 result.wet_specular += rt_candidate_1; } else { rt_ris_update(rt_reservoir, rt_light, rt_candidate_0, rt_candidate_1, rt_rng); }
-            let rt_last = i + 1u == min(cluster.count, 32u) && rt_sample_index + 1u == rt_count;
+            let rt_last = i + 1u == min(cluster.count, 64u) && rt_sample_index + 1u == rt_count;
             if (rt_reservoir.count >= rt_ray_rate() || rt_last) {
                 if (rt_reservoir.selected_target_function > 0.0) {
                     let rt_visibility = rt_local_shadow_rgb(rt_reservoir.light, input.world_position, normal) * rt_ris_unbiased_weight(rt_reservoir);
@@ -7746,7 +8315,7 @@ float3 clustered_dynamic_light_pbr(VertexOut input, float3 albedo, float2 uv, We
     var illumination = float3(0.0);
     RtRisReservoir rt_reservoir = (RtRisReservoir)0;
     var rt_rng = rt_emitter_seed(input) ^ 0x6A09E667u;
-    for (uint i = 0u; i < min(cluster.count, 32u); i += 1u) {
+    for (uint i = 0u; i < min(cluster.count, 64u); i += 1u) {
         let rt_source = dynamic_lights[cluster.indices[i]];
         let rt_count = rt_local_sample_count(rt_source);
         let rt_seed = rt_emitter_seed(input);
@@ -7799,7 +8368,7 @@ float3 clustered_dynamic_light_pbr(VertexOut input, float3 albedo, float2 uv, We
             radiance, ndotl, local_light_already_baked(light,input));
      break; }
             if (!ENABLE_RAY_TRACED_SHADOWS || rt_source.shadow.w < 0.5) { illumination += rt_candidate_0; } else { rt_ris_update(rt_reservoir, rt_light, rt_candidate_0, float3(0.0), rt_rng); }
-            let rt_last = i + 1u == min(cluster.count, 32u) && rt_sample_index + 1u == rt_count;
+            let rt_last = i + 1u == min(cluster.count, 64u) && rt_sample_index + 1u == rt_count;
             if (rt_reservoir.count >= rt_ray_rate() || rt_last) {
                 if (rt_reservoir.selected_target_function > 0.0) {
                     let rt_visibility = rt_local_shadow_rgb(rt_reservoir.light, input.world_position, n) * rt_ris_unbiased_weight(rt_reservoir);
@@ -7822,7 +8391,7 @@ float3 ocean_dynamic_lighting(VertexOut input, float3 n, float3 view_dir, float3
     let f0 = float3(0.02);
     RtRisReservoir rt_reservoir = (RtRisReservoir)0;
     var rt_rng = rt_emitter_seed(input) ^ 0x6A09E667u;
-    for (uint i = 0u; i < min(cluster.count, 32u); i += 1u) {
+    for (uint i = 0u; i < min(cluster.count, 64u); i += 1u) {
         let rt_source = dynamic_lights[cluster.indices[i]];
         let rt_count = rt_local_sample_count(rt_source);
         let rt_seed = rt_emitter_seed(input);
@@ -7876,7 +8445,7 @@ float3 ocean_dynamic_lighting(VertexOut input, float3 n, float3 view_dir, float3
         rt_candidate_0 += (diffuse + specular) * radiance * ndotl;
      break; }
             if (!ENABLE_RAY_TRACED_SHADOWS || rt_source.shadow.w < 0.5) { illumination += rt_candidate_0; } else { rt_ris_update(rt_reservoir, rt_light, rt_candidate_0, float3(0.0), rt_rng); }
-            let rt_last = i + 1u == min(cluster.count, 32u) && rt_sample_index + 1u == rt_count;
+            let rt_last = i + 1u == min(cluster.count, 64u) && rt_sample_index + 1u == rt_count;
             if (rt_reservoir.count >= rt_ray_rate() || rt_last) {
                 if (rt_reservoir.selected_target_function > 0.0) {
                     let rt_visibility = rt_local_shadow_rgb(rt_reservoir.light, input.world_position, n) * rt_ris_unbiased_weight(rt_reservoir);

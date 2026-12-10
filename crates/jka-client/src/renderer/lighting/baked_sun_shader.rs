@@ -15,6 +15,33 @@ fn sky_octahedral_decode(e:vec2<f32>)->vec3<f32> {
 // The Blue Water sky world illumination of blue_water_scene.wgsl `light`,
 // evaluated once per luxel with the bake's smoothed normal (and optional sky
 // visibility) instead of a per-pixel depth-derived facet normal.
+// Direct diffuse sky in Cached mode, independent of authored lightmaps and
+// separately evaluated directional sunlight. Use the existing ambient
+// calibration (0.5) and packed cosine-weighted visibility. The conditional
+// mean excludes the native environment's synthetic ocean below the horizon.
+fn cached_sky_diffuse(at:vec2<i32>)->vec3<f32> {
+    if parameters.sky.y<0.5 || parameters.sky.y>1.5 || parameters.sky.x<=0.0 { return vec3(0.0); }
+    let packed=textureLoad(sky_normals,at,0).r;
+    if (packed & 0x80000000u)==0u { return vec3(0.0); }
+    let e=vec2(f32((packed>>11u)&1023u),f32((packed>>21u)&1023u))/1023.0*2.0-1.0;
+    let n=sky_octahedral_decode(e);
+    let visibility=f32(packed&63u)/63.0;
+    if visibility<=0.0 { return vec3(0.0); }
+    let t=normalize(cross(n,select(vec3(0.0,1.0,0.0),vec3(1.0,0.0,0.0),abs(n.y)>0.9)));
+    let b=cross(n,t);
+    var sum=vec3<f32>(0.0);
+    var count=0.0;
+    for (var i=0u;i<16u;i+=1u) {
+        let u=(f32(i)+0.5)/16.0;
+        let phi=f32(i)*2.39996323;
+        let d=sqrt(u)*(cos(phi)*t+sin(phi)*b)+sqrt(1.0-u)*n;
+        if d.y>0.0 {
+            sum+=max(env_radiance(sky_atlas,sky_atlas_sampler,sky_environment,d,0.0),vec3(0.0));
+            count+=1.0;
+        }
+    }
+    return sum/max(count,1.0)*visibility*parameters.sky.x*0.5;
+}
 fn sky_world_gain(at:vec2<i32>)->vec3<f32> {
     if parameters.sky.y<0.5 { return vec3(1.0); }
     let packed=textureLoad(sky_normals,at,0).r;
@@ -73,11 +100,11 @@ pub(crate) fn cache_shader() -> String {
     let start = world.find("fn baked_file_to_linear(").unwrap();
     let end = world.find("fn sample_authored_baked_sun(").unwrap();
     let shader = format!(
-        r#"#import naval_sky::environment::{{SkyEnvironment, env_irradiance}}
+        r#"#import naval_sky::environment::{{SkyEnvironment, env_irradiance, env_radiance}}
 struct Settings {{ baked_sun_direction_strength:vec4<f32>, baked_sun_radiance:vec4<f32>, baked_sun_debug_mode:vec4<u32>, baked_indirect_adjust:vec4<f32>, baked_indirect_curve:vec4<f32> }}
 var<private> lighting_settings:Settings;
 struct VertexOut {{baked_sun_fit:vec4<f32>,world_normal:vec3<f32>}}
-struct Parameters {{fit:vec4<f32>,radiance_strength:vec4<f32>,adjust:vec4<f32>,curve:vec4<f32>,sun:vec4<f32>,direction_strength:vec4<f32>, smoothing:vec4<f32>, sky:vec4<f32>, moon:vec4<f32>, gain:vec4<f32>}}
+struct Parameters {{fit:vec4<f32>,radiance_strength:vec4<f32>,adjust:vec4<f32>,curve:vec4<f32>,sun:vec4<f32>,direction_strength:vec4<f32>, smoothing:vec4<f32>, sky:vec4<f32>, moon:vec4<f32>, gain:vec4<f32>, authored_ambient:vec4<f32>, authored_minlight:vec4<f32>}}
 @group(0) @binding(0) var source:texture_2d<f32>;
 @group(0) @binding(1) var corrected:texture_storage_2d<rgba16float,write>;
 @group(0) @binding(2) var<uniform> parameters:Parameters;
@@ -279,7 +306,9 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>) {{
     // Subtract each original luxel BEFORE resampling, matching normal filtering.
     let at=(vec2<f32>(id.xy)+0.5)*vec2<f32>(textureDimensions(source))/vec2<f32>(dims)-0.5;
     let base=filtered_source(at);
+    let cached=parameters.authored_ambient.w>0.5;
     var result=base;
+    if cached {{ result=vec4(baked_indirect_tone(base.rgb),0.0); }}
     if parameters.sun.w>0.0 {{
         let incident=max(textureLoad(sun_flux,vec2<i32>(id.xy),0).r,0.0);
         let indirect=baked_indirect_tone(base.rgb);
@@ -305,7 +334,7 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>) {{
     var local=vec3<f32>(0.0);
     // Existing sky-isolation behavior adds promoted map lamps after tint.
     // Vanilla sky similarly preserves promoted lights irrespective of toggle.
-    let keep_local=parameters.smoothing.w>0.5 || parameters.sky.y>1.5;
+    let keep_local=cached || parameters.smoothing.w>0.5 || parameters.sky.y>1.5;
     if parameters.curve.z > 0.0 {{
         if parameters.sun.w <= 0.0 {{ result = vec4(baked_indirect_tone(base.rgb),0.0); }}
         let uv=(vec2<f32>(id.xy)+0.5)/vec2<f32>(dims);
@@ -313,10 +342,15 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>) {{
         if !keep_local {{ result = vec4(result.rgb + local, result.a); }}
     }}
     let explicit_sun=parameters.sun.w>0.0 && parameters.sun.w<1.5;
-    let gain=sky_world_gain(vec2<i32>(id.xy));
+    var gain=vec3<f32>(1.0);
+    if !cached {{ gain=sky_world_gain(vec2<i32>(id.xy)); }}
     let gain_y=max(baked_luminance(gain),1e-4);
     result=vec4(result.rgb*gain,result.a*select(1.0,gain_y,explicit_sun));
     if keep_local {{ result = vec4(result.rgb + local, result.a); }}
+    if cached {{
+        result=vec4(max(result.rgb+cached_sky_diffuse(vec2<i32>(id.xy))+parameters.authored_ambient.rgb,
+            parameters.authored_minlight.rgb),result.a);
+    }}
     if parameters.sky.z>0.5 || parameters.sky.x>0.0 {{
         // Unshadowed minus baked static sunlight, in alpha units: inside
         // cascade range the static-world CSM re-applies visibility to it.

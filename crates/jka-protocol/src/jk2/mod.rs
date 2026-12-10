@@ -248,12 +248,8 @@ impl Decoder {
                 kind: ErrorKind::Limit("JK2 message bytes"),
             });
         }
-        if sequence < 0 {
-            return Err(Error {
-                bit: 0,
-                kind: ErrorKind::InvalidValue("JK2 message sequence"),
-            });
-        }
+        // Any sequence is valid, as in JK2MV CL_ReadDemoMessage. CL_Record_f
+        // numbers its gamestate serverMessageSequence - 1, which can be -1.
         let mut reader = MessageReader::new(payload)?;
         self.reliable_acknowledge = reader.read_long()?;
         let mut events = Vec::new();
@@ -441,7 +437,10 @@ impl Decoder {
         let version = self.version.or(self.live_version).unwrap();
         let server_time = reader.read_long()?;
         let distance = i32::from(reader.read_byte()?);
-        let delta_num = (distance != 0).then_some(sequence - distance);
+        // CL_ParseSnapshot: a base of zero or below is an uncompressed frame.
+        let delta_num = (distance != 0)
+            .then(|| sequence.wrapping_sub(distance))
+            .filter(|&base| base > 0);
         let snap_flags = reader.read_byte()?;
         let old = delta_num
             .and_then(|n| {

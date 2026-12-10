@@ -25,6 +25,7 @@ pub(in crate::renderer) fn live_csm_region(
     matrix: Mat4,
     models: &[crate::renderer::DynamicModelSurface],
     include_models: bool,
+    entities: Option<&std::collections::HashSet<u16>>,
     include_inline: bool,
     include_grass: bool,
     include_animated_static: bool,
@@ -46,7 +47,7 @@ pub(in crate::renderer) fn live_csm_region(
     }
     if include_models {
         let mut min=Vec3::splat(f32::INFINITY); let mut max=Vec3::splat(f32::NEG_INFINITY);
-        for model in models.iter().filter(|m|m.raster_visible && matches!(m.alpha_mode,
+        for model in models.iter().filter(|m|m.raster_visible && entities.is_none_or(|e| e.contains(&m.entity_num)) && matches!(m.alpha_mode,
             crate::renderer::DynamicModelAlphaMode::Opaque | crate::renderer::DynamicModelAlphaMode::Mask)) {
             if let Some(skin)=model.ghoul2_gpu.as_ref() {
                 let Some((origin,radius))=renderer.shadow_skin_sphere(skin) else {return [-1.0,-1.0,1.0,1.0];};
@@ -69,6 +70,7 @@ pub(in crate::renderer) fn live_csm_coverage(
     matrix: Mat4,
     models: &[crate::renderer::DynamicModelSurface],
     include_models: bool,
+    entities: Option<&std::collections::HashSet<u16>>,
     include_inline: bool,
     include_grass: bool,
     include_animated_static: bool,
@@ -87,7 +89,7 @@ pub(in crate::renderer) fn live_csm_coverage(
         }
     }
     if include_models {
-        for model in models.iter().filter(|m| m.raster_visible && matches!(m.alpha_mode,
+        for model in models.iter().filter(|m| m.raster_visible && entities.is_none_or(|e| e.contains(&m.entity_num)) && matches!(m.alpha_mode,
             crate::renderer::DynamicModelAlphaMode::Opaque | crate::renderer::DynamicModelAlphaMode::Mask)) {
             if let Some(skin) = model.ghoul2_gpu.as_ref() {
                 let Some((origin, radius)) = renderer.shadow_skin_sphere(skin) else { return FULL_COVERAGE; };
@@ -434,8 +436,7 @@ impl Renderer {
         self.dynamic_model_renderer.draw_entity_shadow(
             &mut pass,
             &self.entity_shadow.cameras[0].1,
-            false,
-        );
+            false, None);
     }
 
     /// Same depth-clip behaviour as the BSP cascade casters.
@@ -501,6 +502,7 @@ impl Renderer {
                 } else { 1.0 },
                 if !bevy_mode { 0.0 }
                 else if self.cascaded_shadow_mode == crate::renderer::DynamicShadowsMode::CascadedShadowMapsEntities { 2.0 }
+                else if self.cascaded_shadow_mode == crate::renderer::DynamicShadowsMode::Realistic && !self.sun_override { 1.25 }
                 else { 1.0 },
             ],
             camera_forward: [

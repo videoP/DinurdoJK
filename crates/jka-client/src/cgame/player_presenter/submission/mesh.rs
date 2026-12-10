@@ -1110,6 +1110,7 @@ pub(in crate::cgame::player_presenter) fn build_gpu_mesh_source(
         Arc::clone(&cpu_indices)
     };
     Ok(Arc::new(Ghoul2GpuMeshSource {
+        ao_groups: std::sync::OnceLock::new(),
         base_key,
         base_vertices,
         cpu_indices,
@@ -1287,5 +1288,89 @@ mod source_morph_tests {
         for i in 3..6 {
             assert_eq!(vertices[i].position, original[i], "hand vertex {i} must remain fixed");
         }
+    }
+}
+
+/// Approximate one skinned triangle by its strongest *combined* skinning
+/// bone. Use the same residual final weight as Ghoul2 skinning. Assign once,
+/// not once per influencing bone: overlapping duplicate casters would compound AO.
+fn ao_triangle_bone(vertices: [&Ghoul2GpuVertex; 3]) -> Option<u32> {
+    let mut totals = [(0u32, 0.0f32); 12];
+    let mut used = 0usize;
+    for v in vertices {
+        let count = v.weight_count as usize;
+        if !(1..=4).contains(&count) { return None; }
+        let mut sum = 0.0f32;
+        for i in 0..count {
+            let w = if i + 1 == count { 1.0 - sum } else {
+                sum += v.weights[i]; v.weights[i]
+            };
+            if !w.is_finite() || w < -1e-5 { return None; }
+            if w <= 0.0 { continue; }
+            let bone = v.bone_indices[i];
+            if let Some(entry) = totals[..used].iter_mut().find(|entry| entry.0 == bone) {
+                entry.1 += w;
+            } else {
+                totals[used] = (bone, w);
+                used += 1;
+            }
+        }
+    }
+    // Stable tie-break independent of triangle winding or vertex order.
+    totals[..used].iter().max_by(|a, b| {
+        a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0))
+    }).map(|entry| entry.0)
+}
+
+#[cfg(test)]
+mod ao_group_tests {
+    use super::*;
+
+    fn vertex(bones: [u32; 4], weights: [f32; 4], count: u32) -> Ghoul2GpuVertex {
+        let mut v: Ghoul2GpuVertex = bytemuck::Zeroable::zeroed();
+        v.bone_indices = bones;
+        v.weights = weights;
+        v.weight_count = count;
+        v
+    }
+
+    #[test]
+    fn blended_triangle_uses_combined_residual_weights() {
+        let a = vertex([1, 2, 0, 0], [0.6, 0.0, 0.0, 0.0], 2);
+        let b = vertex([1, 2, 0, 0], [0.2, 0.0, 0.0, 0.0], 2);
+        let c = vertex([3, 2, 0, 0], [0.6, 0.0, 0.0, 0.0], 2);
+        assert_eq!(ao_triangle_bone([&a, &b, &c]), Some(2));
+        assert_eq!(ao_triangle_bone([&c, &b, &a]), Some(2));
+        assert_eq!(ao_triangle_bone([&a, &a, &a]), Some(1));
+    }
+}
+
+impl Ghoul2GpuMeshSource {
+    pub(in crate::cgame::player_presenter) fn ao_groups(&self) -> &Arc<Vec<crate::renderer::GlmAoGroup>> {
+        self.ao_groups.get_or_init(|| {
+            use std::collections::{BTreeMap, HashSet};
+            let mut groups = BTreeMap::<u32, Vec<[[f32; 3]; 3]>>::new();
+            let mut seen = HashSet::new();
+            // cpu_indices can contain reverse-winding duplicates for two-sided materials.
+            for t in self.cpu_indices.chunks_exact(3) {
+                let [a,b,c] = [t[0] as usize,t[1] as usize,t[2] as usize];
+                let (Some(va), Some(vb), Some(vc)) = (
+                    self.base_vertices.get(a), self.base_vertices.get(b), self.base_vertices.get(c)
+                ) else { continue; };
+                let mut key = [a,b,c]; key.sort_unstable();
+                if !seen.insert(key) { continue; }
+                // Sort the indices before summing so even floating-point ties
+                // cannot choose a different owner for reversed triangles.
+                let Some(bone) = ao_triangle_bone(key.map(|i| &self.base_vertices[i])) else { continue; };
+                let positions = [va.position, vb.position, vc.position];
+                let [p,q,r] = positions.map(Vec3::from_array);
+                if !p.is_finite() || !q.is_finite() || !r.is_finite()
+                    || (q-p).cross(r-p).length_squared() <= 1e-12 { continue; }
+                groups.entry(bone).or_default().push(positions);
+            }
+            Arc::new(groups.into_iter().map(|(bone, triangles)| crate::renderer::GlmAoGroup {
+                bone, triangles: Arc::new(triangles),
+            }).collect())
+        })
     }
 }

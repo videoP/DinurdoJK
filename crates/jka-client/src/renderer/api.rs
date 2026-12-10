@@ -299,7 +299,20 @@ pub struct Ghoul2SkinGore {
 }
 
 #[derive(Clone, Debug)]
+pub struct CapsuleProxyMesh {
+    pub key: Arc<str>,
+    pub vertices: Arc<Vec<Ghoul2GpuVertex>>,
+    pub indices: Arc<Vec<u32>>,
+}
+#[derive(Clone, Debug)]
+pub struct CapsuleProxySource {
+    // Complete visible authored geometry, independent of raster LOD.
+    pub lowest: bool,
+    pub meshes: Vec<CapsuleProxyMesh>,
+}
+#[derive(Clone, Debug)]
 pub struct Ghoul2GpuSkinning {
+    pub capsule_proxy: Option<Arc<CapsuleProxySource>>,
     pub skin_gore: Option<Ghoul2SkinGore>,
     /// Also used by rigid MD3 instances routed through the GPU model path.
     pub foliage_wind: bool,
@@ -594,6 +607,8 @@ pub struct FxGpuSprites {
     /// dynamic mesh. origin = center on the collision plane (w = shade), left/up =
     /// in-plane half axes of length `radius` (left.w = entity number).
     pub blob_shadow: bool,
+    /// Separate red-ring material batch; only valid for blob-style floor marks.
+    pub ground_marker: bool,
     /// Segmented 24-step bolt; vs_main expands each instance into a ribbon.
     pub lightning: bool,
     /// Joined grappling rope expanded by a separate lazily-created vertex shader.
@@ -622,6 +637,25 @@ pub struct FxGpuResidentFrame {
     /// Never infer readiness from a requested compilation job. The shared mask
     /// is cleared on pipeline rebuild or on disabling GPU residency.
     pub ready_modes: Arc<std::sync::atomic::AtomicU16>,
+}
+
+/// Immutable bind-space triangles assigned to one dominant skinning bone.
+/// Blended triangles are a rigid AO proxy, not a replacement for skinning.
+/// Shared by all instances of this registered GLM mesh, built only for AO.
+#[derive(Clone, Debug)]
+pub struct GlmAoGroup {
+    pub bone: u32,
+    pub triangles: Arc<Vec<[[f32; 3]; 3]>>,
+}
+
+/// Independent AO metadata for either CPU or GPU Ghoul2 submission.
+#[derive(Clone, Debug)]
+pub struct GlmAoSource {
+    pub mesh_key: Arc<str>,
+    pub groups: Arc<Vec<GlmAoGroup>>,
+    pub bones: Arc<Vec<Ghoul2GpuBone>>,
+    pub axis: [[f32; 3]; 3],
+    pub origin: [f32; 3],
 }
 
 /// Presentation provenance and the coordinate space of CPU geometry.
@@ -661,9 +695,11 @@ pub struct DynamicModelSurface {
     /// JKA-space point used for classic BSP entity-lighting lookup. Effects and
     /// other deliberately-unlit transient geometry leave this unset.
     pub lighting_origin: Option<[f32; 3]>,
-    /// Transform-only rigid source for hardware RT shadow casting. This is
+    /// Transform-only rigid source for hardware RT shadows or localized AO. This is
     /// deliberately absent for FX and deforming/Ghoul2 geometry.
     pub rt_rigid: Option<RayTracedRigidInstance>,
+    /// Optional bone-relative AO field source; not used by RT shadows.
+    pub ao_glm: Option<Arc<GlmAoSource>>,
     /// Stable deforming GLM surface identity. Present only while RT Shadows is
     /// active so CPU- and GPU-skinned Ghoul2 can share one dynamic BLAS path.
     pub rt_skinned_key: Option<Arc<str>>,
@@ -976,8 +1012,27 @@ pub struct FrontendSceneToken {
     pub camera: [u32; 6],
 }
 
+/// Connection policy plus saved preferences. Applied at the actual frame
+/// boundary after render commands, so menu/config/console paths cannot bypass it.
+#[derive(Clone, Copy)]
+pub struct VisibilityDebugPolicy {
+    pub world_allowed: bool,
+    pub wireframe_allowed: bool,
+    pub wireframe_mask: u32,
+    pub draw_inline_models: bool,
+    pub draw_bsp_model_surfaces: bool,
+    pub world_stage_probe: u8,
+    pub competitive_ab: u32,
+    pub debug_world_vertex_alpha_one: bool,
+    pub draw_triggers: bool,
+    pub draw_clip_brushes: bool,
+    pub cull_debug: CullDebugMode,
+    pub capsule_shadow_debug: bool,
+}
+
 #[derive(Clone)]
 pub struct RenderSnapshot {
+    pub visibility_debug: VisibilityDebugPolicy,
     pub window_focused: bool,
     pub window_hidden: bool,
     /// Only a remote live map may complete loading without a presented frame.
@@ -1006,6 +1061,8 @@ pub struct RenderSnapshot {
     pub vanilla_wake_mode: u8,
     pub vanilla_wake_contacts: Arc<Vec<crate::ocean::interaction::VanillaWakeContact>>,
     pub ocean_actors: Arc<Vec<crate::ocean::interaction::ActorSample>>,
+    pub grass_actors: Arc<Vec<crate::ocean::interaction::ActorSample>>,
+    pub grass_impacts: Arc<Vec<crate::grass::interaction::GrassImpact>>,
     pub ninja_entities: Option<Arc<Vec<jka_river::river_ninja::ActorSample>>>,
     /// Current server snapshot portal-area mask. Set bits are areas closed off
     /// by areaportals/doors. `None` for solo/offline scenes with no snapshot.
@@ -1098,12 +1155,18 @@ pub struct PostEffects {
     pub glow: GlowMode,
     pub halation: bool,
     pub ssao: bool,
-    /// 0 = half resolution, 1 = full resolution.
-    pub ssao_resolution: u8,
+    pub ao_fields: bool,
+    pub capsule_shadows: u8,
+    pub capsule_shadow_geometry: u8,
+    pub capsule_shadow_max_lights: u8,
+    pub capsule_shadow_inflate: f32,
+    pub capsule_shadow_extend: f32,
+    pub capsule_shadow_min_softness: f32,
+    pub capsule_shadow_direct_strength: f32,
+    pub capsule_shadow_debug: bool,
     pub static_bsp_ao: bool,
-    pub static_bsp_ao_lightmap: bool,
+    pub static_bsp_ao_texel: u32,
     pub static_bsp_ao_samples: u32,
-    pub static_bsp_ao_resolution: u32,
     pub static_bsp_ao_strength: u32,
     pub static_bsp_ao_range: u32,
     pub static_bsp_ao_current_cell: bool,
@@ -1138,6 +1201,8 @@ pub struct PostEffects {
     pub baked_sun_cache: bool,
     pub lightmap_smoothing: u8,
     pub baked_sun_aa: u8,
+    /// Apparent full angular diameter in degrees, cached sun/moon only.
+    pub baked_sun_angular_diameter: f32,
     /// Session diagnostics: lightmap signal view 0..11, receiver normals 0..2,
     /// shadow-terminator ray origins.
     pub lightmap_signal: u8,
@@ -1161,7 +1226,6 @@ pub struct PostEffects {
     pub sky_fractal_override: bool,
     pub sky_backend: u8,
     pub blue_water_environment: crate::blue_water_environment::Settings,
-    pub cloud_backend: u8,
     pub cloud_portal_depth: u8,
     pub clouds: bool,
     pub cloud_type: CloudType,
@@ -1373,6 +1437,11 @@ pub enum TileCostCommand {
 }
 
 pub enum RenderCommand {
+    /// Map-load barrier: populate normal dynamic material and native HUD caches.
+    PreloadCombatMedia { textures: Vec<Arc<crate::materials::TextureData>>, screen: Vec<Arc<crate::materials::TextureData>>,
+        icons: bool, cancel: Arc<std::sync::atomic::AtomicBool>, reply: std::sync::mpsc::SyncSender<Result<bool, String>> },
+    PollGameplayBlood { cancel: Arc<std::sync::atomic::AtomicBool>, reply: std::sync::mpsc::SyncSender<Result<bool, String>> },
+    PollGameplayMediaPipelines { modes: Vec<DynamicModelAlphaMode>, cancel: Arc<std::sync::atomic::AtomicBool>, reply: std::sync::mpsc::SyncSender<(u32, u32, u32)> },
     LoadStudioSource { id: u64, game: Option<PathBuf>, map: Box<PreparedMap>, video: crate::ui::VideoSettings, progress: Arc<crate::runtime::LoadProgress> },
     ReleaseStudioSources,
     RemoveStudioSource(u64),
@@ -1479,7 +1548,8 @@ pub enum RenderCommand {
     SetPostEffects(PostEffects),
     SetFootprintMode(FootprintMode),
     SetGrassEnabled(bool),
-    SetGrassStyle(bool),
+    SetGrassStyle(u8),
+    SetGrassBurning(bool),
     SetGrassPrecompute(bool),
     SetGrassMidLod(bool),
     SetGrassFrontToBack(bool),
@@ -1523,12 +1593,12 @@ pub enum RenderCommand {
     SetFoliageWind(bool),
     SetLavaPromotion(bool),
     SetPom(bool),
+    /// Live Tesseract hmmdistance / hmmfadedistance for baked HMM relief.
+    SetHmmFade { distance: f32, fade: f32 },
     SetGpuTimings(bool),
     /// Blue Water diagnosis: 1 skip sky pixels, 2 skip aerial build/composite,
     /// 4 skip aerial composite only, 8 skip Blue Water scene-light/cloud pass.
     SetBlueSkyDiag(u8),
-    /// Switch clear-sky display in Relighting Baked without changing lighting bakes.
-    SetBlueSkyCubeAB(u8),
     SetFxZeroAlphaDiscard(bool),
     /// A/B diagnostic for BSP `alphaGen vertex`, no WGSL runtime branch.
     SetDebugWorldVertexAlphaOne(bool),
@@ -1576,6 +1646,7 @@ pub enum RenderCommand {
     SetTintedGlass(bool),
     SetTintedGlassDebug(u32),
     SetEntityShadowLight(EntityShadowLight),
+    SetMaterialMapDebug(u8),
     SetPbrSettings {
         enabled: bool,
         cubemaps: bool,

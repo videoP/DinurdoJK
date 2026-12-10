@@ -1,6 +1,5 @@
 # Client source templates expanded at build time (paths relative to src).
 atmosphere.wgsl
-bloom.wgsl
 bsp.wgsl
 bsp_complexity.wgsl
 bsp_fast.wgsl
@@ -11,7 +10,6 @@ collision_world_textured.wgsl
 crt_lottes.wgsl
 crt_lottes_fast.wgsl
 depth_prepass.wgsl
-dof.wgsl
 froxel_fog.wgsl
 fx_resident_sprite.wgsl
 fx_rope.wgsl
@@ -22,6 +20,7 @@ grass.wgsl
 grass_prepare.wgsl
 grass_prepared.wgsl
 grass_shadow.wgsl
+grass_tuft_shadow.wgsl
 md3.wgsl
 menu_backdrop.wgsl
 neon_menu/neon_blur.wgsl

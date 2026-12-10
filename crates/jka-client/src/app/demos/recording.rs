@@ -1,6 +1,6 @@
 //! Demo recording.
 use crate::app::{demo, App, File, PathBuf};
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
 #[cfg(windows)]
@@ -159,7 +159,7 @@ impl App {
                 let payload = if let Some(wire) = session.jk2_decoder() {
                     jka_protocol::jk2::demo::synthesize_gamestate_payload(wire, session.reliable_sequence())
                 } else {
-                    demo::synthesize_gamestate_payload(session.decoder(), session.reliable_sequence())
+                    session.synthesize_jka_demo_gamestate()
                 };
                 payload.map(|payload| (session.server_message_sequence().wrapping_sub(1), payload))
             });
@@ -263,6 +263,7 @@ impl App {
         sequence: i32,
         payload: Vec<u8>,
         full_snapshot: bool,
+        prelude: Option<Result<Vec<u8>, String>>,
     ) {
         if self.demo_recording.as_ref().is_some_and(|recording| recording.rollover_pending) {
             self.rollover_demo_recording(sequence, payload);
@@ -271,13 +272,20 @@ impl App {
         let Some(recording) = self.demo_recording.as_mut() else {
             return;
         };
-        if recording.waiting_for_full_snapshot {
-            if !full_snapshot {
-                return;
+        let result = (|| -> std::io::Result<()> {
+            if recording.waiting_for_full_snapshot {
+                if !full_snapshot { return Ok(()); }
+                if let Some(prelude) = prelude {
+                    let prelude = prelude.map_err(std::io::Error::other)?;
+                    recording.file.seek(SeekFrom::Start(0))?;
+                    recording.file.set_len(0)?;
+                    demo::write_record(&mut recording.file, sequence.wrapping_sub(1), &prelude)?;
+                }
+                recording.waiting_for_full_snapshot = false;
             }
-            recording.waiting_for_full_snapshot = false;
-        }
-        if let Err(error) = demo::write_record(&mut recording.file, sequence, &payload) {
+            demo::write_record(&mut recording.file, sequence, &payload)
+        })();
+        if let Err(error) = result {
             let path = recording.path.clone();
             self.demo_recording = None;
             if let Some(net) = self.net.as_mut() {

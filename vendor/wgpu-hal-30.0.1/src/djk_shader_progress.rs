@@ -30,8 +30,30 @@ mod imp {
     use super::{Inputs, Origin};
     use core::cell::Cell;
 
+    static NAGA_STAGE: std::sync::OnceLock<fn(Option<&str>, &str, &str)> = std::sync::OnceLock::new();
+    static DX12_STAGE: std::sync::OnceLock<fn(Option<&str>, &str, &str, bool)> = std::sync::OnceLock::new();
+
+    pub fn set_dx12_stage_observer(observer: fn(Option<&str>, &str, &str, bool)) {
+        let _ = DX12_STAGE.set(observer);
+    }
+
+    pub fn report_dx12_stage(label: Option<&str>, stage: &str, entry: &str, slang_bridge: bool) {
+        if let Some(observer) = DX12_STAGE.get() { observer(label, stage, entry, slang_bridge); }
+    }
+
+    /// Told about every pipeline stage built from a Naga module (label, stage,
+    /// entry), whichever client code asked for the pipeline.
+    pub fn set_naga_stage_observer(observer: fn(Option<&str>, &str, &str)) {
+        let _ = NAGA_STAGE.set(observer);
+    }
+
+    pub fn report_naga_stage(label: Option<&str>, stage: &str, entry: &str) {
+        if let Some(observer) = NAGA_STAGE.get() { observer(label, stage, entry); }
+    }
+
     std::thread_local! {
         static OBSERVER: Cell<Option<fn(Inputs)>> = const { Cell::new(None) };
+        static NATIVE_COMPUTE: Cell<Option<Origin>> = const { Cell::new(None) };
         static NATIVE_PAIR: Cell<Option<(Origin, Origin)>> = const { Cell::new(None) };
     }
 
@@ -55,6 +77,18 @@ mod imp {
         build()
     }
 
+    /// Explicit origin for a single native compute entry. Keep graphics pair
+    /// provenance independent so nesting cannot relabel a graphics stage.
+    pub fn with_native_compute<T>(origin: Option<Origin>, build: impl FnOnce() -> T) -> T {
+        struct Restore(Option<Origin>);
+        impl Drop for Restore {
+            fn drop(&mut self) { NATIVE_COMPUTE.set(self.0); }
+        }
+        let _restore = Restore(NATIVE_COMPUTE.replace(origin));
+        build()
+    }
+
+    pub fn native_compute() -> Option<Origin> { NATIVE_COMPUTE.get() }
     pub fn native_pair() -> Option<(Origin, Origin)> { NATIVE_PAIR.get() }
     pub fn report(inputs: Inputs) {
         if let Some(observer) = OBSERVER.get() { observer(inputs); }
@@ -66,8 +100,16 @@ mod imp {
     use super::{Inputs, Origin};
     pub fn observe<T>(_: fn(Inputs), build: impl FnOnce() -> T) -> T { build() }
     pub fn with_native_pair<T>(_: Option<(Origin, Origin)>, build: impl FnOnce() -> T) -> T { build() }
+    pub fn with_native_compute<T>(_: Option<Origin>, build: impl FnOnce() -> T) -> T { build() }
+    pub fn native_compute() -> Option<Origin> { None }
     pub fn native_pair() -> Option<(Origin, Origin)> { None }
     pub fn report(_: Inputs) {}
+    pub fn set_naga_stage_observer(_: fn(Option<&str>, &str, &str)) {}
+    pub fn report_naga_stage(_: Option<&str>, _: &str, _: &str) {}
+    pub fn set_dx12_stage_observer(_: fn(Option<&str>, &str, &str, bool)) {}
+    pub fn report_dx12_stage(_: Option<&str>, _: &str, _: &str, _: bool) {}
 }
 
-pub use imp::{native_pair, observe, report, with_native_pair};
+pub use imp::{native_compute, native_pair, observe, report, report_naga_stage,
+    set_naga_stage_observer, with_native_compute, with_native_pair,
+    set_dx12_stage_observer, report_dx12_stage};

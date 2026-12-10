@@ -110,6 +110,7 @@ impl PlayerPresenter {
         );
         overlay.indices = indices;
         overlay.rt_rigid = None;
+        overlay.ao_glm = None;
         overlay.rt_skinned_key = None;
         overlay.authored_glow = false;
         overlay.lighting_origin = None;

@@ -36,6 +36,81 @@ pub(in crate::scene) fn authored_sun<'a>(
     Some(render_sun(sun))
 }
 
+/// q3map2 sky `q3map_surfacelight` as a uniform sky radiance in engine light
+/// units (lightmap value / 255, the same convention as the authored sun).
+///
+/// q3map2 (light_bounce.cpp RadSubdivideDiffuseLight, light.cpp exact area
+/// branch) lights a sample with `formFactor * value * formFactorValueScale(3)
+/// * areaScale(0.25)`; a fully open hemisphere has form factor 1. Its colour
+/// (shaders.cpp LoadShaderImages) is the raw-byte average of q3map_lightimage,
+/// else the shader image, normalized by its largest channel (ColorNormalize).
+/// A uniform sky radiance L lights an open receiver the same in engine units.
+/// Not modeled: q3map2's `-fast` point approximation and qer_editorimage
+/// fallback; partial sky openings use the RC visibility instead of sky polygons.
+pub(in crate::scene) fn authored_sky_light<'a>(
+    shader_names: impl Iterator<Item = &'a str>,
+    library: &BTreeMap<String, Shader>,
+    assets: &mut jka_assets::pk3::AssetSearchPath,
+    warnings: &mut Vec<String>,
+) -> Option<[f32; 3]> {
+    let (name, shader) = shader_names
+        .filter_map(|name| library.get(name).map(|shader| (name, shader)))
+        .filter(|(_, shader)| shader.sky && shader.surface_light > 0.0)
+        .max_by(|a, b| a.1.surface_light.total_cmp(&b.1.surface_light))?;
+    let radiance = q3map2_area_radiance(name, shader, assets);
+    if radiance.is_none() {
+        let image = shader.light_image.as_deref().unwrap_or(name);
+        warnings.push(format!("sky surfacelight image {image} for {name} not found; no authored sky light"));
+    }
+    radiance
+}
+
+/// q3map2 area-light radiance of one `q3map_surfacelight` shader in engine
+/// light units; see `authored_sky_light` for the derivation. The same exact
+/// area-light path lights from sky and non-sky emitter surfaces.
+fn q3map2_area_radiance(
+    name: &str,
+    shader: &Shader,
+    assets: &mut jka_assets::pk3::AssetSearchPath,
+) -> Option<[f32; 3]> {
+    let image = shader.light_image.as_deref().unwrap_or(name);
+    let color = crate::materials::texture_lookup_candidates(image).iter().find_map(|candidate| {
+        let asset = assets.read(candidate, 64 * 1024 * 1024).ok()??;
+        let data = crate::materials::decode_texture_data(candidate, &asset.bytes, false, false).ok()?;
+        let texels = data.width as usize * data.height as usize;
+        let mut sum = [0.0f64; 3];
+        for pixel in data.rgba.get(..texels * 4)?.chunks_exact(4) {
+            for (total, &byte) in sum.iter_mut().zip(pixel) { *total += f64::from(byte); }
+        }
+        let max = sum.iter().copied().fold(0.0, f64::max);
+        Some(if max > 0.0 { sum.map(|c| (c / max) as f32) } else { [1.0; 3] })
+    })?;
+    let scale = 0.75 * shader.surface_light / 255.0;
+    Some(color.map(|c| c * scale))
+}
+
+/// Emitted radiance of non-sky `q3map_surfacelight` shaders, indexed by BSP
+/// shader-table index (the draw batches' `bsp_shader_index`). Empty when the
+/// map has none. RC treats these surfaces as Lambertian emitters.
+pub(in crate::scene) fn authored_surface_emission(
+    bsp_shader_names: &[String],
+    library: &BTreeMap<String, Shader>,
+    assets: &mut jka_assets::pk3::AssetSearchPath,
+    warnings: &mut Vec<String>,
+) -> Vec<Option<[f32; 3]>> {
+    let mut out = Vec::new();
+    for (index, name) in bsp_shader_names.iter().enumerate() {
+        let Some(shader) = library.get(name).filter(|s| !s.sky && s.surface_light > 0.0) else { continue };
+        let Some(radiance) = q3map2_area_radiance(name, shader, assets) else {
+            warnings.push(format!("surfacelight image for {name} not found; RC emission omitted"));
+            continue;
+        };
+        if out.is_empty() { out.resize(bsp_shader_names.len(), None); }
+        out[index] = Some(radiance);
+    }
+    out
+}
+
 pub(in crate::scene) fn validate_map_name(name: &str) -> Result<(), String> {
     if name.is_empty()
         || name.split('/').any(|segment| {

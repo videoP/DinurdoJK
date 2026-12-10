@@ -1,0 +1,212 @@
+"""Serve the Three.js HMM lab on localhost and rebuild its native mesher on demand."""
+
+import argparse
+import http.server
+import json
+import math
+import os
+from pathlib import Path
+import random
+import struct
+import subprocess
+import threading
+import urllib.parse
+import webbrowser
+import zipfile
+import zlib
+
+
+LAB = Path(__file__).resolve().parent
+ROOT = LAB.parents[1]
+CLIENT = ROOT / "crates/jka-client/src"
+MODULES = {
+    name: CLIENT / f"scene/hmm/{name}.rs" for name in ("algorithm", "source", "project", "simplify")
+}
+MODULES["generated_height"] = CLIENT / "materials/generated_height.rs"
+LIBRARIES = ("spade", "glam", "meshopt", "bytemuck", "image")
+SAMPLES = {
+    "/sample/ribs": ("assets1.pk3", "textures/quicktrip/qt_wall_insets.jpg"),
+    "/sample/crate": ("assets8_pbr1.pk3", "textures/desert/crate2_lid_nh.tga"),
+}
+SETTINGS = {
+    "algorithm": "0", "channel": "red", "tolerance": "0.16", "budget": "8192",
+    "size": "512", "repeats": "1", "radius": "0", "sigma": "24", "format": "auto",
+}
+UPLOAD_LIMIT = 32 * 1024 * 1024
+NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+
+class Mesher:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.profile = ROOT / "target/fast"
+        suffix = ".exe" if os.name == "nt" else ""
+        self.executable = self.profile / f"hmm-lab{suffix}"
+
+    def dependencies(self):
+        # Match the Cargo fingerprints of one game build. The profile can
+        # contain old non-LTO rlibs with the same crate name.
+        fingerprints = self.profile / ".fingerprint"
+        builds = sorted(fingerprints.glob("DinurdoJK-*/bin-DinurdoJK.json"),
+                        key=lambda path: path.stat().st_mtime_ns, reverse=True)
+        for build in builds:
+            dependencies = {name: digest.to_bytes(8, "little").hex()
+                            for _, name, _, digest in json.loads(build.read_text())["deps"]}
+            if not all(name in dependencies for name in LIBRARIES):
+                continue
+            libraries = {}
+            for name in LIBRARIES:
+                for marker in fingerprints.glob(f"{name}-*/lib-{name}"):
+                    rlib = self.profile / "deps" / f"lib{marker.parent.name}.rlib"
+                    if rlib.is_file() and marker.read_text().strip() == dependencies[name]:
+                        libraries[name] = rlib
+                        break
+            if len(libraries) == len(LIBRARIES):
+                return libraries
+        raise RuntimeError("No compatible game dependencies in target/fast. Run .\\build.ps1 -Fast first.")
+
+    def prepare(self):
+        with self.lock:
+            deps = self.profile / "deps"
+            libraries = self.dependencies()
+
+            adapter = LAB / "mesher.rs"
+            watch = [Path(__file__), adapter, *MODULES.values(), *libraries.values()]
+            watch.extend((CLIENT / "scene/hmm/source").glob("*.rs"))
+            if self.executable.exists() and self.executable.stat().st_mtime_ns >= max(p.stat().st_mtime_ns for p in watch):
+                return self.executable
+
+            declarations = "\n".join(f'#[path = "{path.as_posix()}"] mod {name};' for name, path in MODULES.items())
+            source = adapter.read_text(encoding="utf-8").replace("// SHARED_MODULES", declarations)
+            command = ["rustc", "-", "--crate-name", "hmm_lab", "--edition=2024", "-Adead_code",
+                       "-Copt-level=2", "-Cpanic=abort", "-Clto=thin", "-Cdebuginfo=0",
+                       "-L", f"dependency={deps}", "-o", str(self.executable)]
+            for name, path in libraries.items():
+                command.extend(("--extern", f"{name}={path}"))
+            print("Building the HMM lab mesher from the renderer sources…", flush=True)
+            build = subprocess.run(command, input=source.encode(), capture_output=True, cwd=ROOT, creationflags=NO_WINDOW)
+            if build.returncode:
+                raise RuntimeError(build.stderr.decode(errors="replace").strip())
+            return self.executable
+
+
+def demo_image():
+    """A deterministic noisy ridge pattern, encoded as a grayscale PNG."""
+    rng = random.Random(133)
+    size = 256
+    rows = bytearray()
+    for y in range(size):
+        rows.append(0)  # PNG filter type
+        for x in range(size):
+            phase = x / 32 % 1
+            rib = max(0, min(1, (phase - 0.17) / 0.10, (0.67 - phase) / 0.14))
+            wear = 6 * math.cos(y / size * 4 * math.pi) + rng.gauss(0, 4)
+            rows.append(round(max(0, min(255, 66 + 94 * rib + wear))))
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    header = struct.pack(">IIBBBBB", size, size, 8, 0, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+
+class LabHandler(http.server.BaseHTTPRequestHandler):
+    def send_data(self, data, content_type):
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_GET(self):
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/":
+            self.send_data((LAB / "index.html").read_bytes(), "text/html; charset=utf-8")
+        elif path == "/standalone.html":
+            self.send_data((LAB / "standalone.html").read_bytes(), "text/html; charset=utf-8")
+        elif path == "/viewer.js":
+            self.send_data((LAB / "viewer.js").read_bytes(), "text/javascript; charset=utf-8")
+        elif path in ("/vendor/three.module.min.js", "/vendor/OrbitControls.js"):
+            self.send_data((LAB / path.lstrip("/")).read_bytes(), "text/javascript; charset=utf-8")
+        elif path == "/sample/demo":
+            self.send_data(self.server.demo, "image/png")
+        elif path in SAMPLES:
+            package, entry = SAMPLES[path]
+            for folder in self.server.assets:
+                try:
+                    with zipfile.ZipFile(folder / package) as archive:
+                        self.send_data(archive.read(entry), "application/octet-stream")
+                        return
+                except (FileNotFoundError, KeyError, zipfile.BadZipFile):
+                    continue
+            self.send_error(404, "Sample unavailable. Start with --assets pointing to your JKA base folder.")
+        elif path == "/favicon.ico":
+            self.send_response(204)
+            self.end_headers()
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        url = urllib.parse.urlsplit(self.path)
+        if url.path != "/mesh":
+            self.send_error(404)
+            return
+        origin = self.headers.get("Origin")
+        if origin and origin != f"http://127.0.0.1:{self.server.server_port}":
+            self.send_error(403)
+            return
+        params = urllib.parse.parse_qs(url.query)
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= UPLOAD_LIMIT:
+                self.send_error(413, "Choose an image under 32 MiB.")
+                return
+            image = self.rfile.read(length)
+            executable = self.server.mesher.prepare()
+            args = [params.get(key, [default])[0] for key, default in SETTINGS.items()]
+            result = subprocess.run([str(executable), *args], input=image, capture_output=True,
+                                    timeout=45, creationflags=NO_WINDOW)
+            if result.returncode:
+                message = result.stderr.decode(errors="replace").strip() or "Mesher exited unexpectedly."
+                self.send_error(422, message)
+            else:
+                self.send_data(result.stdout, "application/octet-stream")
+        except subprocess.TimeoutExpired:
+            self.send_error(504, "Meshing timed out. Try a smaller heightmap, filter radius, or triangle budget.")
+        except (ValueError, OSError, RuntimeError) as error:
+            print(error, flush=True)
+            self.send_error(500, "Could not run the mesher. See the server terminal for details.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--assets", type=Path, action="append", default=[], help="JKA base directory for the game presets")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--no-browser", action="store_true")
+    args = parser.parse_args()
+    mesher = Mesher()
+    try:
+        mesher.prepare()
+    except (OSError, RuntimeError) as error:
+        parser.exit(1, f"{error}\n")
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", args.port), LabHandler) as server:
+        server.mesher = mesher
+        server.assets = [*args.assets, ROOT / "base", Path("C:/Games/JK Assets/JKA/base")]
+        server.demo = demo_image()
+        url = f"http://127.0.0.1:{server.server_port}/"
+        print(f"HMM Lab · {url}", flush=True)
+        if not args.no_browser:
+            webbrowser.open(url)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()

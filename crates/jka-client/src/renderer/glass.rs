@@ -5,6 +5,7 @@ use super::{
     VERTEX_ATTRIBUTES,
 };
 use crate::materials::CullMode;
+use crate::renderer::screen_slang::{self, ScreenShader};
 use std::collections::BTreeMap;
 
 pub(super) struct WorldPipeline {
@@ -74,9 +75,10 @@ impl Renderer {
         let pipelines = [CullMode::None, CullMode::Front, CullMode::Back]
             .into_iter()
             .map(|cull| {
-                let pipeline =
-                    self.device
-                        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                let pipeline = screen_slang::render(
+                    &self.device,
+                    ScreenShader::GlassWorld,
+                    &wgpu::RenderPipelineDescriptor {
                             label: Some("Glass transmission (all styles)"),
                             layout: Some(&layout),
                             vertex: wgpu::VertexState {
@@ -120,7 +122,8 @@ impl Renderer {
                             }),
                             multiview_mask: None,
                             cache: crate::pipeline_cache::get().as_ref(),
-                        });
+                    },
+                );
                 (cull, pipeline)
             })
             .collect();
@@ -187,7 +190,8 @@ fn mask_pipeline(
     cull: CullMode,
     samples: u32,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let pipeline_cache = crate::pipeline_cache::get();
+    let desc = wgpu::RenderPipelineDescriptor {
         label: Some("Glass geometry coverage"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -230,8 +234,12 @@ fn mask_pipeline(
             })],
         }),
         multiview_mask: None,
-        cache: crate::pipeline_cache::get().as_ref(),
-    })
+        cache: pipeline_cache.as_ref(),
+    };
+    use crate::renderer::models::native::{self, Variant};
+    if attributes == &GHOUL2_GPU_VERTEX_ATTRIBUTES[..] { native::render(device,native::model(true,Variant::Ordinary),&desc) }
+    else if attributes == &DYNAMIC_MODEL_VERTEX_ATTRIBUTES[..] { native::render(device,native::model(false,Variant::Ordinary),&desc) }
+    else {screen_slang::render(device,ScreenShader::GlassWorldMask,&desc)}
 }
 
 impl WorldPipeline {

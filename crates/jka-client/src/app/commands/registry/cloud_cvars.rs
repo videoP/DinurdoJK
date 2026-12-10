@@ -2,6 +2,102 @@
 use super::cvar_prelude::*;
 
 app_cvars! {
+    APP_R_BLUECLOUDIMPOSTORS {
+        runtime: CvarDef::new("r_blueCloudImpostors", "1", "0..1",
+            "Blue Water only: 0 native temporal raymarch; 1 cached HDR cloud panorama (default) on BSP sky, incremental five-second target, animated sampling. No regional billboards or warm-up fallback.",
+            CvarType::Int { min: 0, max: 1 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Int(app.video.blue_water_environment.cloud_impostors as i32),
+            |app, value| {
+                let CvarValue::Int(value) = value else { unreachable!() };
+                app.video.blue_water_environment.cloud_impostors = value != 0;
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Ok(v) = value.parse::<u8>() { settings.blue_water_environment.cloud_impostors = v != 0; }
+            }),
+            archive: Some((36379, |state| i32::from(state.video.blue_water_environment.cloud_impostors).to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+    APP_R_BLUECLOUDPANORAMASIZE {
+        runtime: CvarDef::new("r_blueCloudPanoramaSize", "2048", "1024,2048,4096",
+            "HDR cubemap face resolution for the cached panorama, independent of picmip and native render scale. 4096 uses about 1.5 GiB for the two RGBA16F cubes alone.",
+            CvarType::Int { min: 1024, max: 4096 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Int(app.video.blue_water_environment.cloud_panorama_size as i32),
+            |app, value| {
+                let CvarValue::Int(value) = value else { unreachable!() };
+                if !matches!(value, 1024 | 2048 | 4096) { return Err("Use 1024, 2048 or 4096".into()); }
+                app.video.blue_water_environment.cloud_panorama_size = value as u32;
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Ok(v) = value.parse::<u32>() { if matches!(v, 1024 | 2048 | 4096) { settings.blue_water_environment.cloud_panorama_size = v; } }
+            }),
+            archive: Some((36380, |state| state.video.blue_water_environment.cloud_panorama_size.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+    APP_R_BLUECLOUDPANORAMARAYS {
+        runtime: CvarDef::new("r_blueCloudPanoramaRays", "8192", "0..32768",
+            "Hard cap on capture rays per frame (rounded down to multiples of 64); 0 freezes after the first complete panorama. Lower cap extends capture duration, not resolution. GPU profiler feedback may further reduce work.",
+            CvarType::Int { min: 0, max: 32768 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Int(app.video.blue_water_environment.cloud_panorama_rays as i32),
+            |app, value| {
+                let CvarValue::Int(value) = value else { unreachable!() };
+                app.video.blue_water_environment.cloud_panorama_rays = value as u32 / 64 * 64;
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Ok(v) = value.parse::<u32>() { settings.blue_water_environment.cloud_panorama_rays = v.min(32768) / 64 * 64; }
+            }),
+            archive: Some((36381, |state| state.video.blue_water_environment.cloud_panorama_rays.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+    APP_R_BLUECLOUDPANORAMAWIND {
+        runtime: CvarDef::new("r_blueCloudPanoramaWind", "1", "0..4",
+            "Multiplier on the wind advection applied to a cached cloud panorama between captures. Raise above 1 if clouds lurch forward when a new capture swaps in; lower if they jump back.",
+            CvarType::Float { min: 0.0, max: 4.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.blue_water_environment.cloud_panorama_wind),
+            |app, value| {
+                let CvarValue::Float(value) = value else { unreachable!() };
+                app.video.blue_water_environment.cloud_panorama_wind = value.clamp(0.0, 4.0);
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Ok(v) = value.parse::<f32>() { if v.is_finite() { settings.blue_water_environment.cloud_panorama_wind = v.clamp(0.0, 4.0); } }
+            }),
+            archive: Some((36383, |state| state.video.blue_water_environment.cloud_panorama_wind.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+    APP_R_BLUECLOUDPANORAMAHEIGHT {
+        runtime: CvarDef::new("r_blueCloudPanoramaHeight", "0.25", "0..1",
+            "Parallax layer height for cached cloud panoramas as a fraction of the cloud deck (0 base, 1 top). Lower makes apparent cloud motion faster; applies from the next capture.",
+            CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.blue_water_environment.cloud_panorama_height),
+            |app, value| {
+                let CvarValue::Float(value) = value else { unreachable!() };
+                app.video.blue_water_environment.cloud_panorama_height = value.clamp(0.0, 1.0);
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Ok(v) = value.parse::<f32>() { if v.is_finite() { settings.blue_water_environment.cloud_panorama_height = v.clamp(0.0, 1.0); } }
+            }),
+            archive: Some((36384, |state| state.video.blue_water_environment.cloud_panorama_height.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
     APP_R_BLUECLOUDDEBUG {
         runtime: CvarDef::new("r_blueCloudDebug", "0", "0..5",
             "0 normal; 1 cloud opacity without lighting/air; 2 sun transmittance; 3 selected Beer cascade; 4 Beer UV coverage (green valid, red outside); 5 copied scene depth. Diagnostics are not performance comparisons.",
@@ -246,12 +342,6 @@ app_cvars! {
         config:CvarBinding {load_video:Some(|settings,_name,value,_context| {if let Ok(v)=value.parse::<f32>() {if v.is_finite() {settings.blue_water_environment.visibility=v.clamp(200.0, 100000.0) as f32;}}}),archive:Some((27318,|state|state.video.blue_water_environment.visibility.to_string())),..CvarBinding::NONE},
         implementations:[impl App {fn cvar_set_bluesky_visibility(app:&mut Self,name:&str,value:&str)->Result<(),String>{app.video.blue_water_environment.visibility=App::parse_cvar_finite(name,value)?.clamp(200.0,100000.0) as f32; app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
     }
-    APP_R_BLUESKYQUALITY {
-        runtime:CvarDef::new("r_blueSkyQuality","","0..3","Native quality",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
-            |app:&App|CvarValue::String(app.video.blue_water_environment.quality.to_string()),|app,value|App::cvar_set_bluesky_quality(app,APP_R_BLUESKYQUALITY.entry.name,&value.to_string())).with_text_setter(App::cvar_set_bluesky_quality,None),
-        config:CvarBinding {load_video:Some(|settings,_name,value,_context| {if let Ok(v)=value.parse::<f32>() {if v.is_finite() {settings.blue_water_environment.quality=v.clamp(0.0, 3.0) as u8;}}}),archive:Some((27319,|state|state.video.blue_water_environment.quality.to_string())),..CvarBinding::NONE},
-        implementations:[impl App {fn cvar_set_bluesky_quality(app:&mut Self,name:&str,value:&str)->Result<(),String>{app.video.blue_water_environment.quality=App::parse_cvar_finite(name,value)?.clamp(0.0,3.0) as u8; app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
-    }
     APP_R_BLUECLOUDQUALITY {
         runtime:CvarDef::new("r_blueCloudQuality","4","0..4","Blue Water clouds: 0 Low, 1 Medium, 2 High, 3 Ultra, 4 match sky quality. Controls march detail, lighting and cloud shadow budgets independently of the sky.",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
             |app:&App|CvarValue::String(app.video.blue_water_environment.cloud_quality.to_string()),|app,value|App::cvar_set_bluecloud_quality(app,APP_R_BLUECLOUDQUALITY.entry.name,&value.to_string())).with_text_setter(App::cvar_set_bluecloud_quality,None),
@@ -355,30 +445,6 @@ app_cvars! {
         config: CvarBinding::NONE,
         implementations: []
     }
-    APP_R_BLUESKYCUBEAB {
-        runtime: CvarDef::new("r_blueSkyCubeAB", "1", "0|1",
-            "Clear Blue Water sky A/B in Environment Baked (r_environmentMode baked): 0 original live atmosphere on BSP sky polygons, 1 cached five r_picmip-scaled faces (2048x2048 at picmip 0) + a 2x2 down face. Default 1 preserves existing Baked behavior. Native clouds or Blue Water native weather use the live fallback. Does NOT change r_skyWorldBakeAB, world lighting, CSM, or the sky environment used by ocean/models. Saved in video settings; benchmark with fixed time/camera and r_gpuTimings 1.",
-            CvarType::Int { min: 0, max: 1 }, CvarFlags::ARCHIVE, LatchScope::None,
-            |app: &App| CvarValue::Int(app.video.blue_sky_cube_ab as i32),
-            |app, value| {
-                let CvarValue::Int(value) = value else { unreachable!() };
-                app.video.blue_sky_cube_ab = value as u8;
-                app.render_command(RenderCommand::SetBlueSkyCubeAB(if app.video.environment_mode == 0 { value as u8 } else { 0 }));
-                app.mark_config_dirty();
-                app.publish_ui();
-                app.push_console_line(format!("^3BLUE SKY CUBE A/B:^7 {} ({}). Active with r_skyBackend 1, r_environmentMode baked, r_fastsky 0, native clouds/weather off; Realtime stays live.", value,
-                    if value == 0 { "A: live atmosphere" } else { "B: cached cube" }));
-                Ok(())
-            }),
-        config: CvarBinding {
-            load_video: Some(|settings, _name, value, _context| {
-                if let Ok(mode) = value.trim().parse::<u8>() { settings.blue_sky_cube_ab = mode.min(1); }
-            }),
-            archive: Some((36843, |state| state.video.blue_sky_cube_ab.to_string())),
-            ..CvarBinding::NONE
-        },
-        implementations: []
-    }
     APP_R_SKYBACKEND {
         runtime: CvarDef::new("r_skyBackend", "0", "0|1",
             "0 authored JKA sky; 1 Blue Water atmosphere and celestial bodies. Relighting uses the same lighting and shadows for both displays. Fastsky and Star Nest remain separate archived compatibility cvars.",
@@ -397,25 +463,6 @@ app_cvars! {
                 if let Ok(mode) = value.trim().parse::<u8>() { settings.sky_backend = mode.min(1); }
             }),
             archive: Some((36370, |state| state.video.sky_backend.to_string())),
-            ..CvarBinding::NONE
-        },
-        implementations: []
-    }
-    APP_R_CLOUDBACKEND {
-        runtime: CvarDef::new("r_cloudBackend", "0", "0|1",
-            "0 JKA volumetric clouds; 1 original Blue Water cloud march, reconstruction and shadows. r_clouds is the master enable.",
-            CvarType::Int { min: 0, max: 1 }, CvarFlags::ARCHIVE, LatchScope::None,
-            |app: &App| CvarValue::Int(app.video.cloud_backend as i32),
-            |app, value| {
-                let CvarValue::Int(backend) = value else { unreachable!() };
-                app.video.cloud_backend = backend as u8;
-                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
-            }),
-        config: CvarBinding {
-            load_video: Some(|settings, _name, value, _context| {
-                if let Ok(mode) = value.trim().parse::<u8>() { settings.cloud_backend = mode.min(1); }
-            }),
-            archive: Some((36371, |state| state.video.cloud_backend.to_string())),
             ..CvarBinding::NONE
         },
         implementations: []
@@ -485,107 +532,7 @@ app_cvars! {
         },
         implementations: []
     }
-    APP_R_CLOUDAERIAL {
-        runtime: CvarDef::new(
-                "r_cloudAerial",
-                "",
-                "custom",
-                "Controls r_cloudAerial.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_cloudaerial(app)),
-                |app, value| {
-                    App::cvar_set_r_cloudaerial(app, APP_R_CLOUDAERIAL.entry.name, &value.to_string())
-                },
-            )
-            .with_text_setter(App::cvar_set_r_cloudaerial, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.cloud_aerial = value
-                            .parse::<f32>()
-                            .ok()
-                            .map(|v| v.clamp(0.0, 1.0))
-                            .unwrap_or(settings.cloud_aerial)
-                    }
-                }),
-                archive: Some((80, |state| {
-                    let settings = state.video;
-                    format!("{:.3}", settings.cloud_aerial)
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_cloudaerial(&self) -> String {
-                    format!("{:.3}", self.video.cloud_aerial)
-                }
-                fn cvar_set_r_cloudaerial(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let amount = Self::parse_cvar_finite(name, value)?;
-                    let video = &mut self.video;
-                    video.cloud_aerial = amount.clamp(0.0, 1.0);
-                    self.sync_post_effects();
-                    self.mark_config_dirty();
-                    self.publish_ui();
-                    Ok(())
-                }
-            }
-        ]
-    }
 
-    APP_R_CLOUDBASEVARIATION {
-        runtime: CvarDef::new(
-                "r_cloudBaseVariation",
-                "",
-                "custom",
-                "Controls r_cloudBaseVariation.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_cloudbasevariation(app)),
-                |app, value| {
-                    App::cvar_set_r_cloudbasevariation(
-                        app,
-                        APP_R_CLOUDBASEVARIATION.entry.name,
-                        &value.to_string(),
-                    )
-                },
-            )
-            .with_text_setter(App::cvar_set_r_cloudbasevariation, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.cloud_base_variation = value
-                            .parse::<f32>()
-                            .ok()
-                            .map(|v| v.clamp(0.0, 1.0))
-                            .unwrap_or(settings.cloud_base_variation)
-                    }
-                }),
-                archive: Some((76, |state| {
-                    let settings = state.video;
-                    format!("{:.3}", settings.cloud_base_variation)
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_cloudbasevariation(&self) -> String {
-                    format!("{:.3}", self.video.cloud_base_variation)
-                }
-                fn cvar_set_r_cloudbasevariation(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let amount = Self::parse_cvar_finite(name, value)?;
-                    let video = &mut self.video;
-                    video.cloud_base_variation = amount.clamp(0.0, 1.0);
-                    self.sync_post_effects();
-                    self.mark_config_dirty();
-                    self.publish_ui();
-                    Ok(())
-                }
-            }
-        ]
-    }
 
     APP_R_CLOUDCOVERAGE {
         runtime: CvarDef::new(
@@ -632,300 +579,11 @@ app_cvars! {
         ]
     }
 
-    APP_R_CLOUDEMPTYSKIP {
-        runtime: CvarDef::new(
-                "r_cloudEmptySkip",
-                "",
-                "0..1",
-                "A/B adaptive empty-space skipping in the primary volumetric cloud march.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_cloudemptyskip(app)),
-                |app, value| {
-                    App::cvar_set_r_cloudemptyskip(app, APP_R_CLOUDEMPTYSKIP.entry.name, &value.to_string())
-                },
-            )
-            .with_text_setter(App::cvar_set_r_cloudemptyskip, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.cloud_empty_skip = parse_bool(value).unwrap_or(settings.cloud_empty_skip)
-                    }
-                }),
-                archive: Some((79, |state| {
-                    let settings = state.video;
-                    format!("{}", u8::from(settings.cloud_empty_skip))
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_cloudemptyskip(&self) -> String {
-                    bool_value(self.video.cloud_empty_skip)
-                }
-                fn cvar_set_r_cloudemptyskip(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let enabled = Self::parse_cvar_bool(name, value)?;
-                    self.video.cloud_empty_skip = enabled;
-                    self.sync_post_effects();
-                    self.mark_config_dirty();
-                    self.publish_ui();
-                    Ok(())
-                }
-            }
-        ]
-    }
 
-    APP_R_CLOUDHEIGHT {
-        runtime: CvarDef::new(
-                "r_cloudHeight",
-                "",
-                "custom",
-                "Controls r_cloudHeight.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_cloudheight(app)),
-                |app, value| {
-                    App::cvar_set_r_cloudheight(app, APP_R_CLOUDHEIGHT.entry.name, &value.to_string())
-                },
-            )
-            .with_text_setter(App::cvar_set_r_cloudheight, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.cloud_height = value
-                            .parse::<f32>()
-                            .ok()
-                            .filter(|v| v.is_finite())
-                            .map(|v| v.clamp(CLOUD_HEIGHT_MIN, CLOUD_HEIGHT_MAX))
-                            .unwrap_or(settings.cloud_height)
-                    }
-                }),
-                archive: Some((68, |state| {
-                    let settings = state.video;
-                    format!("{:.1}", settings.cloud_height)
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_cloudheight(&self) -> String {
-                    format!("{:.1}", self.video.cloud_height)
-                }
-                fn cvar_set_r_cloudheight(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    self.set_cloud_height(Self::parse_cvar_finite(name, value)?);
-                    Ok(())
-                }
-            }
-        ]
-    }
 
-    APP_R_CLOUDHISTORYBLEND {
-        runtime: CvarDef::new(
-                "r_cloudHistoryBlend",
-                "",
-                "custom",
-                "Controls r_cloudHistoryBlend.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_cloudhistoryblend(app)),
-                |app, value| {
-                    App::cvar_set_r_cloudhistoryblend(
-                        app,
-                        APP_R_CLOUDHISTORYBLEND.entry.name,
-                        &value.to_string(),
-                    )
-                },
-            )
-            .with_text_setter(App::cvar_set_r_cloudhistoryblend, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.cloud_history_blend = value
-                            .parse::<f32>()
-                            .ok()
-                            .map(|v| v.clamp(0.0, 0.98))
-                            .unwrap_or(settings.cloud_history_blend)
-                    }
-                }),
-                archive: Some((82, |state| {
-                    let settings = state.video;
-                    format!("{:.3}", settings.cloud_history_blend)
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_cloudhistoryblend(&self) -> String {
-                    format!("{:.3}", self.video.cloud_history_blend)
-                }
-                fn cvar_set_r_cloudhistoryblend(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let amount = Self::parse_cvar_finite(name, value)?;
-                    let video = &mut self.video;
-                    video.cloud_history_blend = amount.clamp(0.0, 0.98);
-                    self.sync_post_effects();
-                    self.mark_config_dirty();
-                    self.publish_ui();
-                    Ok(())
-                }
-            }
-        ]
-    }
 
-    APP_R_CLOUDHISTORYDEPTHREJECT {
-        runtime: CvarDef::new(
-                "r_cloudHistoryDepthReject",
-                "",
-                "custom",
-                "Controls r_cloudHistoryDepthReject.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_cloudhistorydepthreject(app)),
-                |app, value| {
-                    App::cvar_set_r_cloudhistorydepthreject(
-                        app,
-                        APP_R_CLOUDHISTORYDEPTHREJECT.entry.name,
-                        &value.to_string(),
-                    )
-                },
-            )
-            .with_text_setter(App::cvar_set_r_cloudhistorydepthreject, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.cloud_history_depth_reject =
-                            parse_bool(value).unwrap_or(settings.cloud_history_depth_reject)
-                    }
-                }),
-                archive: Some((84, |state| {
-                    let settings = state.video;
-                    format!("{}", u8::from(settings.cloud_history_depth_reject))
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_cloudhistorydepthreject(&self) -> String {
-                    bool_value(self.video.cloud_history_depth_reject)
-                }
-                fn cvar_set_r_cloudhistorydepthreject(
-                    &mut self,
-                    name: &str,
-                    value: &str,
-                ) -> Result<(), String> {
-                    let enabled = Self::parse_cvar_bool(name, value)?;
-                    self.video.cloud_history_depth_reject = enabled;
-                    self.sync_post_effects();
-                    self.mark_config_dirty();
-                    self.publish_ui();
-                    Ok(())
-                }
-            }
-        ]
-    }
 
-    APP_R_CLOUDMOTIONREJECT {
-        runtime: CvarDef::new(
-                "r_cloudMotionReject",
-                "",
-                "custom",
-                "Controls r_cloudMotionReject.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_cloudmotionreject(app)),
-                |app, value| {
-                    App::cvar_set_r_cloudmotionreject(
-                        app,
-                        APP_R_CLOUDMOTIONREJECT.entry.name,
-                        &value.to_string(),
-                    )
-                },
-            )
-            .with_text_setter(App::cvar_set_r_cloudmotionreject, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.cloud_motion_reject = value
-                            .parse::<f32>()
-                            .ok()
-                            .map(|v| v.clamp(0.0, 1.0))
-                            .unwrap_or(settings.cloud_motion_reject)
-                    }
-                }),
-                archive: Some((83, |state| {
-                    let settings = state.video;
-                    format!("{:.3}", settings.cloud_motion_reject)
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_cloudmotionreject(&self) -> String {
-                    format!("{:.3}", self.video.cloud_motion_reject)
-                }
-                fn cvar_set_r_cloudmotionreject(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let amount = Self::parse_cvar_finite(name, value)?;
-                    let video = &mut self.video;
-                    video.cloud_motion_reject = amount.clamp(0.0, 1.0);
-                    self.sync_post_effects();
-                    self.mark_config_dirty();
-                    self.publish_ui();
-                    Ok(())
-                }
-            }
-        ]
-    }
 
-    APP_R_CLOUDQUALITY {
-        runtime: CvarDef::new(
-                "r_cloudQuality",
-                "",
-                "custom",
-                "JKA cloud raymarch quality (0..1): steps, shadow samples and detailed distance. Blue Water clouds use r_blueCloudQuality.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_cloudquality(app)),
-                |app, value| {
-                    App::cvar_set_r_cloudquality(app, APP_R_CLOUDQUALITY.entry.name, &value.to_string())
-                },
-            )
-            .with_text_setter(App::cvar_set_r_cloudquality, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.cloud_quality = value
-                            .parse::<f32>()
-                            .ok()
-                            .filter(|v| v.is_finite())
-                            .map(|v| v.clamp(0.0, 1.0))
-                            .unwrap_or(settings.cloud_quality)
-                    }
-                }),
-                archive: Some((66, |state| {
-                    let settings = state.video;
-                    format!("{:.3}", settings.cloud_quality)
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_cloudquality(&self) -> String {
-                    format!("{:.3}", self.video.cloud_quality)
-                }
-                fn cvar_set_r_cloudquality(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    {
-                        self.set_cloud_quality(Self::parse_cvar_finite(name, value)?);
-                    }
-                    Ok(())
-                }
-            }
-        ]
-    }
 
     APP_R_CLOUDRENDERRESOLUTION {
         runtime: CvarDef::new(
@@ -1069,498 +727,15 @@ app_cvars! {
         ]
     }
 
-    APP_R_CLOUDSHAPEEVOLUTION {
-        runtime: CvarDef::new(
-                "r_cloudShapeEvolution",
-                "",
-                "0..1",
-                "Enable slow relative evolution of cloud detail and billows.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_cloudshapeevolution(app)),
-                |app, value| {
-                    App::cvar_set_r_cloudshapeevolution(
-                        app,
-                        APP_R_CLOUDSHAPEEVOLUTION.entry.name,
-                        &value.to_string(),
-                    )
-                },
-            )
-            .with_text_setter(App::cvar_set_r_cloudshapeevolution, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.cloud_shape_evolution =
-                            parse_bool(value).unwrap_or(settings.cloud_shape_evolution)
-                    }
-                }),
-                archive: Some((77, |state| {
-                    let settings = state.video;
-                    format!("{}", u8::from(settings.cloud_shape_evolution))
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_cloudshapeevolution(&self) -> String {
-                    bool_value(self.video.cloud_shape_evolution)
-                }
-                fn cvar_set_r_cloudshapeevolution(
-                    &mut self,
-                    name: &str,
-                    value: &str,
-                ) -> Result<(), String> {
-                    let enabled = Self::parse_cvar_bool(name, value)?;
-                    self.video.cloud_shape_evolution = enabled;
-                    self.sync_post_effects();
-                    self.mark_config_dirty();
-                    self.publish_ui();
-                    Ok(())
-                }
-            }
-        ]
-    }
 
-    APP_R_CLOUDSHEAR {
-        runtime: CvarDef::new(
-                "r_cloudShear",
-                "",
-                "custom",
-                "Controls r_cloudShear.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_cloudshear(app)),
-                |app, value| {
-                    App::cvar_set_r_cloudshear(app, APP_R_CLOUDSHEAR.entry.name, &value.to_string())
-                },
-            )
-            .with_text_setter(App::cvar_set_r_cloudshear, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.cloud_shear = value
-                            .parse::<f32>()
-                            .ok()
-                            .map(|v| v.clamp(0.0, 1.0))
-                            .unwrap_or(settings.cloud_shear)
-                    }
-                }),
-                archive: Some((75, |state| {
-                    let settings = state.video;
-                    format!("{:.3}", settings.cloud_shear)
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_cloudshear(&self) -> String {
-                    format!("{:.3}", self.video.cloud_shear)
-                }
-                fn cvar_set_r_cloudshear(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let amount = Self::parse_cvar_finite(name, value)?;
-                    let video = &mut self.video;
-                    video.cloud_shear = amount.clamp(0.0, 1.0);
-                    self.sync_post_effects();
-                    self.mark_config_dirty();
-                    self.publish_ui();
-                    Ok(())
-                }
-            }
-        ]
-    }
 
-    APP_R_CLOUDSIZE {
-        runtime: CvarDef::new(
-                "r_cloudSize",
-                "",
-                "custom",
-                "Controls r_cloudSize.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_cloudsize(app)),
-                |app, value| App::cvar_set_r_cloudsize(app, APP_R_CLOUDSIZE.entry.name, &value.to_string()),
-            )
-            .with_text_setter(App::cvar_set_r_cloudsize, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.cloud_size = value
-                            .parse::<f32>()
-                            .ok()
-                            .map(|v| v.clamp(0.0, 1.0))
-                            .unwrap_or(settings.cloud_size)
-                    }
-                }),
-                archive: Some((86, |state| {
-                    let settings = state.video;
-                    format!("{:.3}", settings.cloud_size)
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_cloudsize(&self) -> String {
-                    format!("{:.3}", self.video.cloud_size)
-                }
-                fn cvar_set_r_cloudsize(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let amount = Self::parse_cvar_finite(name, value)?;
-                    let video = &mut self.video;
-                    video.cloud_size = amount.clamp(0.0, 1.0);
-                    self.sync_post_effects();
-                    self.mark_config_dirty();
-                    self.publish_ui();
-                    Ok(())
-                }
-            }
-        ]
-    }
 
-    APP_R_CLOUDSKYAMBIENT {
-        runtime: CvarDef::new(
-                "r_cloudSkyAmbient",
-                "",
-                "custom",
-                "Controls r_cloudSkyAmbient.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_cloudskyambient(app)),
-                |app, value| {
-                    App::cvar_set_r_cloudskyambient(
-                        app,
-                        APP_R_CLOUDSKYAMBIENT.entry.name,
-                        &value.to_string(),
-                    )
-                },
-            )
-            .with_text_setter(App::cvar_set_r_cloudskyambient, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.cloud_sky_ambient = parse_bool(value).unwrap_or(settings.cloud_sky_ambient)
-                    }
-                }),
-                archive: Some((81, |state| {
-                    let settings = state.video;
-                    format!("{}", u8::from(settings.cloud_sky_ambient))
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_cloudskyambient(&self) -> String {
-                    bool_value(self.video.cloud_sky_ambient)
-                }
-                fn cvar_set_r_cloudskyambient(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let enabled = Self::parse_cvar_bool(name, value)?;
-                    self.video.cloud_sky_ambient = enabled;
-                    self.sync_post_effects();
-                    self.mark_config_dirty();
-                    self.publish_ui();
-                    Ok(())
-                }
-            }
-        ]
-    }
 
-    APP_R_CLOUDTEMPORAL {
-        runtime: CvarDef::new(
-                "r_cloudTemporal",
-                "",
-                "custom",
-                "Controls r_cloudTemporal.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_cloudtemporal(app)),
-                |app, value| {
-                    App::cvar_set_r_cloudtemporal(app, APP_R_CLOUDTEMPORAL.entry.name, &value.to_string())
-                },
-            )
-            .with_text_setter(App::cvar_set_r_cloudtemporal, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.cloud_temporal = parse_bool(value).unwrap_or(settings.cloud_temporal)
-                    }
-                }),
-                archive: Some((73, |state| {
-                    let settings = state.video;
-                    format!("{}", u8::from(settings.cloud_temporal))
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_cloudtemporal(&self) -> String {
-                    bool_value(self.video.cloud_temporal)
-                }
-                fn cvar_set_r_cloudtemporal(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let enabled = Self::parse_cvar_bool(name, value)?;
-                    self.video.cloud_temporal = enabled;
-                    self.sync_post_effects();
-                    self.mark_config_dirty();
-                    self.publish_ui();
-                    Ok(())
-                }
-            }
-        ]
-    }
 
-    APP_R_CLOUDTEMPORALDEPTHFIX {
-        runtime: CvarDef::new(
-                "r_cloudTemporalDepthFix",
-                "",
-                "custom",
-                "Controls r_cloudTemporalDepthFix.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_cloudtemporaldepthfix(app)),
-                |app, value| {
-                    App::cvar_set_r_cloudtemporaldepthfix(
-                        app,
-                        APP_R_CLOUDTEMPORALDEPTHFIX.entry.name,
-                        &value.to_string(),
-                    )
-                },
-            )
-            .with_text_setter(App::cvar_set_r_cloudtemporaldepthfix, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.cloud_temporal_depth_fix =
-                            parse_bool(value).unwrap_or(settings.cloud_temporal_depth_fix)
-                    }
-                }),
-                archive: Some((74, |state| {
-                    let settings = state.video;
-                    format!("{}", u8::from(settings.cloud_temporal_depth_fix))
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_cloudtemporaldepthfix(&self) -> String {
-                    bool_value(self.video.cloud_temporal_depth_fix)
-                }
-                fn cvar_set_r_cloudtemporaldepthfix(
-                    &mut self,
-                    name: &str,
-                    value: &str,
-                ) -> Result<(), String> {
-                    let enabled = Self::parse_cvar_bool(name, value)?;
-                    self.video.cloud_temporal_depth_fix = enabled;
-                    self.sync_post_effects();
-                    self.mark_config_dirty();
-                    self.publish_ui();
-                    Ok(())
-                }
-            }
-        ]
-    }
 
-    APP_R_CLOUDTERRAININTERACTION {
-        runtime: CvarDef::new(
-                "r_cloudTerrainInteraction",
-                "",
-                "0..1",
-                "Enable terrain-driven lifting of low cloud shapes.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_cloudterraininteraction(app)),
-                |app, value| {
-                    App::cvar_set_r_cloudterraininteraction(
-                        app,
-                        APP_R_CLOUDTERRAININTERACTION.entry.name,
-                        &value.to_string(),
-                    )
-                },
-            )
-            .with_text_setter(App::cvar_set_r_cloudterraininteraction, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.cloud_terrain_interaction =
-                            parse_bool(value).unwrap_or(settings.cloud_terrain_interaction)
-                    }
-                }),
-                archive: Some((78, |state| {
-                    let settings = state.video;
-                    format!("{}", u8::from(settings.cloud_terrain_interaction))
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_cloudterraininteraction(&self) -> String {
-                    bool_value(self.video.cloud_terrain_interaction)
-                }
-                fn cvar_set_r_cloudterraininteraction(
-                    &mut self,
-                    name: &str,
-                    value: &str,
-                ) -> Result<(), String> {
-                    let enabled = Self::parse_cvar_bool(name, value)?;
-                    self.video.cloud_terrain_interaction = enabled;
-                    self.sync_post_effects();
-                    self.mark_config_dirty();
-                    self.publish_ui();
-                    Ok(())
-                }
-            }
-        ]
-    }
 
-    APP_R_CLOUDTHICKNESS {
-        runtime: CvarDef::new(
-                "r_cloudThickness",
-                "",
-                "custom",
-                "Controls r_cloudThickness.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_cloudthickness(app)),
-                |app, value| {
-                    App::cvar_set_r_cloudthickness(app, APP_R_CLOUDTHICKNESS.entry.name, &value.to_string())
-                },
-            )
-            .with_text_setter(App::cvar_set_r_cloudthickness, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.cloud_thickness = value
-                            .parse::<f32>()
-                            .ok()
-                            .filter(|v| v.is_finite())
-                            .map(|v| v.clamp(CLOUD_THICKNESS_MIN, CLOUD_THICKNESS_MAX))
-                            .unwrap_or(settings.cloud_thickness)
-                    }
-                }),
-                archive: Some((69, |state| {
-                    let settings = state.video;
-                    format!("{:.1}", settings.cloud_thickness)
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_cloudthickness(&self) -> String {
-                    format!("{:.1}", self.video.cloud_thickness)
-                }
-                fn cvar_set_r_cloudthickness(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    self.set_cloud_thickness(Self::parse_cvar_finite(name, value)?);
-                    Ok(())
-                }
-            }
-        ]
-    }
 
-    APP_R_CLOUDTHICKNESSVARIATION {
-        runtime: CvarDef::new(
-                "r_cloudThicknessVariation",
-                "",
-                "custom",
-                "Controls r_cloudThicknessVariation.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_cloudthicknessvariation(app)),
-                |app, value| {
-                    App::cvar_set_r_cloudthicknessvariation(
-                        app,
-                        APP_R_CLOUDTHICKNESSVARIATION.entry.name,
-                        &value.to_string(),
-                    )
-                },
-            )
-            .with_text_setter(App::cvar_set_r_cloudthicknessvariation, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.cloud_thickness_variation = value
-                            .parse::<f32>()
-                            .ok()
-                            .map(|v| v.clamp(0.0, 1.0))
-                            .unwrap_or(settings.cloud_thickness_variation)
-                    }
-                }),
-                archive: Some((85, |state| {
-                    let settings = state.video;
-                    format!("{:.3}", settings.cloud_thickness_variation)
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_cloudthicknessvariation(&self) -> String {
-                    format!("{:.3}", self.video.cloud_thickness_variation)
-                }
-                fn cvar_set_r_cloudthicknessvariation(
-                    &mut self,
-                    name: &str,
-                    value: &str,
-                ) -> Result<(), String> {
-                    let amount = Self::parse_cvar_finite(name, value)?;
-                    let video = &mut self.video;
-                    video.cloud_thickness_variation = amount.clamp(0.0, 1.0);
-                    self.sync_post_effects();
-                    self.mark_config_dirty();
-                    self.publish_ui();
-                    Ok(())
-                }
-            }
-        ]
-    }
 
-    APP_R_CLOUDTYPE {
-        runtime: CvarDef::new(
-                "r_cloudType",
-                "",
-                "custom",
-                "Controls r_cloudType.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_cloudtype(app)),
-                |app, value| App::cvar_set_r_cloudtype(app, APP_R_CLOUDTYPE.entry.name, &value.to_string()),
-            )
-            .with_text_setter(App::cvar_set_r_cloudtype, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.cloud_type = CloudType::from_config(value).unwrap_or(settings.cloud_type)
-                    }
-                }),
-                archive: Some((65, |state| {
-                    let settings = state.video;
-                    format!("{}", settings.cloud_type.config_value())
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_cloudtype(&self) -> String {
-                    self.video.cloud_type.config_value().to_owned()
-                }
-                fn cvar_set_r_cloudtype(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    {
-                        self.video.cloud_type = ui::CloudType::from_config(value)
-                            .ok_or_else(|| format!("{name}: expected cumulus|stratus|storm"))?;
-                        self.sync_post_effects();
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
-                    Ok(())
-                }
-            }
-        ]
-    }
     APP_R_SKYFRACTAL {
         runtime: CvarDef::new(
                 "r_skyFractal", "", "0|1",

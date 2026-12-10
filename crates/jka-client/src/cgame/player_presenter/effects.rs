@@ -489,21 +489,78 @@ impl PlayerPresenter {
         self.cosmetic_draws.extend(draws);
     }
 
+    /// Reject excluded NPC classes before even touching the asset's lazy bounds.
+    pub(in crate::cgame::player_presenter) fn npc_blob_shadow_enabled(&self, entity: &PresentedEntity) -> bool {
+        self.blob_shadow_opacity > 0.0 && entity.entity_type == ET_NPC
+            && self.blob_shadow_npc_mode > 0
+            && (self.blob_shadow_npc_mode == 2
+                || entity.state.field_i32("NPC_class").unwrap_or(0) != crate::cgame::CLASS_VEHICLE)
+    }
+
     /// OpenJK MP CG_PlayerShadow for cg_shadows 1. The original submits a
     /// temporary mark via CG_ImpactMark/R_MarkFragments, which clips the mark
-    /// onto the *rendered* BSP surfaces. We keep the trace, stock markShadow
-    /// image, radius, yaw, fade and eligibility rules and submit one plane-aligned
+    /// onto the *rendered* BSP surfaces. We keep the stock markShadow
+    /// image, projection, yaw and fade, with opt-in model-sized NPC blobs and submit one plane-aligned
     /// request per blob at the collision hit; the renderer does the fragment
     /// clipping against the rendered floor and batches every blob into one mesh.
     pub(in crate::cgame::player_presenter) fn queue_blob_shadow(
         &mut self,
         entity: &PresentedEntity,
+        npc_bind_radius: Option<f32>,
     ) {
-        if self.blob_shadow_opacity <= 0.0 {
+        self.queue_ground_mark(entity, npc_bind_radius, false, 0);
+    }
+
+    /// Use the same team and duel information as normal player presentation.
+    /// Never add a marker to hidden, translucent, race or private-duel ghosts.
+    pub(in crate::cgame::player_presenter) fn enemy_ground_marker_eligible(
+        &self, entity: &PresentedEntity, target_team: i32,
+    ) -> bool {
+        if !self.enemy_ground_markers || entity.entity_type != ET_PLAYER
+            || self.viewer_client < 0 || i32::from(entity.number) == self.viewer_client
+            || self.force_sight_team == TEAM_SPECTATOR || target_team == TEAM_SPECTATOR
+            || self.viewer_style.free_spectator || self.viewer_style.racemode
+            || self.look != crate::japro_cg::Appearance::NORMAL
+        {
+            return false;
+        }
+        if self.viewer_style.dueling && i32::from(entity.number) != self.viewer_style.duel_index {
+            return false;
+        }
+        if self.force_sight_gametype >= 6 { // GT_TEAM and above
+            return matches!(self.force_sight_team, 1 | 2)
+                && matches!(target_team, 1 | 2) && target_team != self.force_sight_team;
+        }
+        true
+    }
+
+    pub(in crate::cgame::player_presenter) fn enemy_ground_marker_tint(
+        &self, target_team: i32,
+    ) -> [f32; 4] {
+        match target_team {
+            crate::cgame::TEAM_RED => [1.0, 0.20, 0.20, 1.0],
+            crate::cgame::TEAM_BLUE => [0.20, 0.45, 1.0, 1.0],
+            _ => [1.0, 0.92, 0.18, 1.0],
+        }
+    }
+
+    pub(in crate::cgame::player_presenter) fn queue_ground_mark(
+        &mut self, entity: &PresentedEntity, npc_bind_radius: Option<f32>, ground_marker: bool,
+        marker_team: i32,
+    ) {
+        if ground_marker {
+            if !self.enemy_ground_markers || entity.entity_type != ET_PLAYER { return; }
+        } else if self.blob_shadow_opacity <= 0.0 {
+            return;
+        }
+        let contact = !ground_marker && self.blob_shadow_contact;
+        let is_npc = entity.entity_type == ET_NPC;
+        if entity.entity_type != ET_PLAYER && (!self.npc_blob_shadow_enabled(entity) || npc_bind_radius.is_none()) {
             return;
         }
         let state = &entity.state;
-        if state.field_i32("eFlags").unwrap_or(0) & EF_DEAD != 0
+        if state.field_i32("eFlags").unwrap_or(0) & (EF_DEAD | EF_NODRAW | super::EF_DISINTEGRATION) != 0
+            || state.field_i32("eFlags2").unwrap_or(0) & EF2_SHIP_DEATH != 0
             || state.field_i32("powerups").unwrap_or(0) & (1 << PW_CLOAKED) != 0
             || entity_is_mind_tricked(entity, self.viewer_client)
         {
@@ -516,17 +573,38 @@ impl PlayerPresenter {
             return;
         }
 
+        let base_radius = if is_npc {
+            npc_bind_radius.unwrap_or(BLOB_SHADOW_RADIUS)
+        } else if npc_class == CLASS_REMOTE || npc_class == CLASS_SEEKER {
+            BLOB_SHADOW_DROID_RADIUS
+        } else {
+            BLOB_SHADOW_RADIUS
+        };
+        // Model scale is the same percent value used by Ghoul2 rendering.
+        // Bound giant decals to avoid unbounded BSP mark work on modded assets.
+        let contact_scale = if contact
+            && (is_npc || (npc_class != CLASS_REMOTE && npc_class != CLASS_SEEKER)) { 0.75 } else { 1.0 };
+        let mut radius = (base_radius * super::ghoul2_model_scale(entity) * contact_scale)
+            .clamp(0.25, 512.0);
+        if ground_marker {
+            // Keep the enemy ring a little tighter than the classic blob mark.
+            radius *= 0.80;
+        }
+        // Do not enlarge the collision trace to the full wingspan: doing so
+        // would hit nearby walls instead of finding the ground below the actor.
+        // Shrink it for very small NPCs/models instead.
+        let trace_scale = (radius / BLOB_SHADOW_RADIUS).min(1.0);
+        let start = if is_npc { super::ghoul2_render_origin(entity) } else { entity.origin };
         let Some(world) = self.collision_world.as_mut() else {
             return;
         };
-        let mut end = entity.origin;
-        // Supplemental contact blobs stay close to the feet and fade quickly
-        // with height; the explicit classic Blob mode retains its long drop.
-        end[2] -= if self.blob_shadow_contact { 96.0 } else { BLOB_SHADOW_DISTANCE };
+        let mut end = start;
+        // Preserve the stock drop distance and the supplemental contact fade.
+        end[2] -= if contact { 96.0 } else { BLOB_SHADOW_DISTANCE };
         let trace = world.trace(TraceQuery {
-            start: entity.origin,
-            mins: BLOB_SHADOW_MINS,
-            maxs: BLOB_SHADOW_MAXS,
+            start,
+            mins: BLOB_SHADOW_MINS.map(|v| v * if is_npc { trace_scale } else { 1.0 }),
+            maxs: BLOB_SHADOW_MAXS.map(|v| v * if is_npc { trace_scale } else { 1.0 }),
             end,
             pass_entity: 0,
             mask: MASK_PLAYERSOLID,
@@ -543,19 +621,22 @@ impl PlayerPresenter {
             .get(&entity.number)
             .map(|runtime| runtime.player_angles.legs_yaw_angle)
             .unwrap_or(entity.angles[1]);
-        let radius = if npc_class == CLASS_REMOTE || npc_class == CLASS_SEEKER {
-            BLOB_SHADOW_DROID_RADIUS
-        } else {
-            BLOB_SHADOW_RADIUS * if self.blob_shadow_contact { 0.75 } else { 1.0 }
-        };
         // Allow contact multipliers above one to strengthen the texture's soft
         // edges. Opacity does not change the footprint or height fade.
         // JKA's classic markShadow uses alphaGen vertex with alpha 1; its RGB
         // height fade has no effect on the black texture. Keep contact's fade.
-        let shade = if self.blob_shadow_contact {
+        let shade = if contact {
             (1.0 - trace.fraction).clamp(0.0, 1.0) * self.blob_shadow_opacity
         } else { 1.0 };
-        self.push_blob_shadow_request(entity.number, trace.end, trace.normal, yaw, radius, shade);
+        let tint = if ground_marker {
+            let mut tint = self.enemy_ground_marker_tint(marker_team);
+            // Hold at 50% opacity until the last 100 units of the blob trace.
+            // Use remaining trace distance so the fade follows the stock range.
+            let remaining = BLOB_SHADOW_DISTANCE * (1.0 - trace.fraction);
+            tint[3] = 0.5 * (remaining / 100.0).clamp(0.0, 1.0);
+            tint
+        } else { [0.0, 0.0, 0.0, 1.0] };
+        self.push_blob_shadow_request(entity.number, trace.end, trace.normal, yaw, radius, shade, ground_marker, tint);
     }
 
     pub(in crate::cgame::player_presenter) fn push_blob_shadow_request(
@@ -566,6 +647,8 @@ impl PlayerPresenter {
         yaw_degrees: f32,
         radius: f32,
         shade: f32,
+        ground_marker: bool,
+        tint: [f32; 4],
     ) {
         let normal = Vec3::from_array(normal).normalize_or_zero();
         if normal.length_squared() < 1.0e-8 {
@@ -591,7 +674,7 @@ impl PlayerPresenter {
         // frame must stay right-handed with the hit normal: tangent0 x
         // bitangent0 = normal, and a rotation about it preserves that. The
         // render-space swizzle is a proper rotation, so it does too.
-        self.blob_shadow_instances.push(FxGpuSpriteInstance {
+        let request = FxGpuSpriteInstance {
             origin: {
                 let c = scene::render_position(origin);
                 [c[0], c[1], c[2], shade]
@@ -602,10 +685,15 @@ impl PlayerPresenter {
             },
             up: {
                 let b = scene::render_position(bitangent.to_array());
-                [b[0], b[1], b[2], f32::from(!self.blob_shadow_contact)]
+                [b[0], b[1], b[2], f32::from(!ground_marker && !self.blob_shadow_contact)]
             },
-            color: [0.0; 4],
-        });
+            color: tint,
+        };
+        if ground_marker {
+            self.enemy_ground_marker_instances.push(request);
+        } else {
+            self.blob_shadow_instances.push(request);
+        }
     }
 }
 
@@ -615,28 +703,9 @@ impl PlayerPresenter {
 /// The viewer's state as jaPRO's `CG_Player` reads it (`cg.snap->ps`).
 pub(in crate::cgame::player_presenter) fn viewer_style_from(
     ps: &jka_protocol::server::PlayerState,
-    japro: bool,
-    japlus: bool,
-    japlus_duel_alpha: i32,
-    plugin_disable: i32,
-    style_player: u32,
+    japro: bool, japlus: bool, japlus_duel_alpha: i32, plugin_disable: i32, style_player: u32,
 ) -> crate::japro_cg::StyleViewer {
-    const PMF_FOLLOW: i32 = 4096;
-    const PERS_TEAM: usize = 3;
-    let pm_flags = ps.field_i32("pm_flags").unwrap_or(0);
-    crate::japro_cg::StyleViewer {
-        japro,
-        japlus,
-        japlus_duel_alpha,
-        plugin_disable,
-        style_player,
-        client_num: ps.field_i32("clientNum").unwrap_or(-1),
-        dueling: ps.field_i32("duelInProgress").unwrap_or(0) != 0,
-        duel_index: ps.field_i32("duelIndex").unwrap_or(-1),
-        racemode: japro && ps.stats[crate::japro_cg::STAT_RACEMODE] != 0,
-        coop_race: ps.stats[crate::japro_cg::STAT_MOVEMENTSTYLE] == crate::japro_cg::MV_COOP_JKA,
-        free_spectator: ps.persistant[PERS_TEAM] == TEAM_SPECTATOR && pm_flags & PMF_FOLLOW == 0,
-    }
+    crate::japro_cg::viewer_style_from(ps, japro, japlus, japlus_duel_alpha, plugin_disable, style_player)
 }
 
 pub(in crate::cgame::player_presenter) fn player_entity_rgb(entity: &PresentedEntity) -> [f32; 3] {

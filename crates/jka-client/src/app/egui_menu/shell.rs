@@ -97,7 +97,7 @@ impl App {
                     && self.window.is_some() && self.render.is_some());
         }
         self.egui_menu_active()
-            || self.chat_emoji_picker_visible()
+            || self.chat_composer_actions_visible()
             || (self.classic_console_chat_menu_open()
                 && self.video_confirmation.is_none()
                 && self.window.is_some()
@@ -197,7 +197,7 @@ impl App {
         // The chat editor still owns all keyboard shortcuts. Only pointer
         // interaction (and text typed into the picker's Search field) goes to
         // egui, so clicking a thumbnail cannot trigger gameplay binds.
-        if !confirmation && self.chat_emoji_picker_visible() {
+        if !confirmation && self.chat_composer_actions_visible() {
             let search_focused = self.chat_emoji_picker.open && self.egui_ctx.egui_wants_keyboard_input();
             let pointer = matches!(event, WindowEvent::CursorMoved { .. }
                 | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. });
@@ -601,7 +601,7 @@ impl App {
         if self.emote_gallery_active() {
             return;
         }
-        if self.video.draw_entities {
+        if self.video.draw_entities && self.world_visibility_debug_allowed() {
             self.egui_entity_labels(ui);
         }
         self.egui_positional_audio_debug(ui);

@@ -156,6 +156,7 @@ fn inline_transform_gpu_matches_cpu() {
                 gpu_vertex_start: start,
                 base: base.clone(),
                 rt_indices: Vec::new(),
+                ao_field_triangles: None,
                 rt_mask_sources: Vec::new(),
                 raster_glass_local: Vec::new(),
                 coarse_batches: Vec::new(),

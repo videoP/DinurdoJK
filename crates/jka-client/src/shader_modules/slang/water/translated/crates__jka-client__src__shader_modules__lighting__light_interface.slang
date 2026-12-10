@@ -16,7 +16,7 @@ struct PointLight {
 
 struct ClusterRecord {
     uint count;
-    uint indices[32];
+    uint indices[64];
 };
 
 

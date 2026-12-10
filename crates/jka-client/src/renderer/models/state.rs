@@ -41,12 +41,14 @@ impl DynamicModelRenderer {
                 depth_array_texture_entry(7),
                 comparison_sampler_entry(8),
                 uniform_entry(9, wgpu::ShaderStages::FRAGMENT),
+                texture_3d_entry(10),
+                uniform_entry(11, wgpu::ShaderStages::FRAGMENT),
             ],
         });
         let entity_lighting_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("JKA dynamic model entity lighting uniform"),
             contents: bytemuck::bytes_of(&DynamicEntityLightingUniform::new(
-                EntityAmbientLightingMode::Off,
+                EntityAmbientLightingMode::default(),
                 EntityLegacyFog::default(),
                 1.0,
                 [0.0; 4],
@@ -198,6 +200,8 @@ impl DynamicModelRenderer {
         });
         let irradiance_volume_view = irradiance_fallback_view.clone();
         let irradiance_volume_info_buffer = irradiance_fallback_info_buffer.clone();
+        let indirect_probe_view = irradiance_fallback_view.clone();
+        let indirect_probe_info = irradiance_fallback_info_buffer.clone();
         let celestial_fallback = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("model celestial shadow fallback"),
             size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
@@ -248,6 +252,8 @@ impl DynamicModelRenderer {
                     resource: wgpu::BindingResource::Sampler(&celestial_shadow_sampler) },
                 wgpu::BindGroupEntry { binding: 9,
                     resource: celestial_shadow_uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&indirect_probe_view) },
+                wgpu::BindGroupEntry { binding: 11, resource: indirect_probe_info.as_entire_binding() },
             ],
         });
         let vertex_capacity = 4096;
@@ -385,6 +391,8 @@ impl DynamicModelRenderer {
             entity_lighting_buffer,
             irradiance_volume_view,
             irradiance_volume_info_buffer,
+            indirect_probe_view,
+            indirect_probe_info,
             _irradiance_fallback_texture: irradiance_fallback_texture,
             irradiance_fallback_view,
             irradiance_fallback_info_buffer,
@@ -396,7 +404,8 @@ impl DynamicModelRenderer {
             fallback_caster_bind_group: fallback_bind_group.clone(),
             celestial_shadow_sampler,
             celestial_shadow_uniform,
-            entity_ambient_lighting: EntityAmbientLightingMode::Off,
+            entity_ambient_lighting: EntityAmbientLightingMode::default(),
+            baked_probe_volume: false,
             entity_sun_relight: None,
             entity_dlights: Vec::new(),
             studio_lights: Vec::new(),
@@ -418,6 +427,9 @@ impl DynamicModelRenderer {
             shader,
             wireframe_pipeline: None,
             model_pipelines: Default::default(),
+            model_vertices: Default::default(),
+            skin_vertices: Default::default(),
+            skin_source_vertices: Default::default(),
             planar_model_pipelines: Default::default(),
             planar_skin_pipelines: Default::default(),
             planar_skin_source_pipelines: Default::default(),
@@ -499,6 +511,8 @@ impl DynamicModelRenderer {
             scratch_fx_sprite_instances: Vec::new(),
             blob_mesh_vertices: Vec::new(),
             blob_mesh_indices: Vec::new(),
+            ground_marker_mesh_vertices: Vec::new(),
+            ground_marker_mesh_indices: Vec::new(),
             ghoul2_meshes: HashMap::new(),
             ghoul2_prepare_serial: 0,
             skin_bone_buffer,
@@ -1022,6 +1036,8 @@ impl DynamicModelRenderer {
                         resource: wgpu::BindingResource::Sampler(&self.celestial_shadow_sampler) },
                     wgpu::BindGroupEntry { binding: 9,
                         resource: self.celestial_shadow_uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&self.indirect_probe_view) },
+                    wgpu::BindGroupEntry { binding: 11, resource: self.indirect_probe_info.as_entire_binding() },
                 ];
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(&format!("JKA dynamic model texture {}", texture.label)),
@@ -1059,7 +1075,31 @@ impl DynamicModelRenderer {
         };
         self.irradiance_volume_view = view;
         self.irradiance_volume_info_buffer = info;
+        self.baked_probe_volume = false;
+        self.indirect_probe_view = self.irradiance_fallback_view.clone();
+        self.indirect_probe_info = self.irradiance_fallback_info_buffer.clone();
         self.rebind_model_lighting(device);
+    }
+
+    /// Bind the RC lightmap bake's probe volume (atlas view, Bevy volume
+    /// uniform) for models, or restore the map's lightgrid volume with None.
+    pub(in crate::renderer) fn install_baked_irradiance_volume(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        volume: Option<(wgpu::TextureView, wgpu::Buffer)>,
+        world_grid: Option<&StaticLightGridGpu>,
+    ) {
+        match volume {
+            Some((view, info)) => {
+                self.irradiance_volume_view = view;
+                self.irradiance_volume_info_buffer = info;
+                self.baked_probe_volume = true;
+                self.rebind_model_lighting(device);
+            }
+            None => self.install_irradiance_volume(device, world_grid),
+        }
+        self.write_entity_lighting(queue);
     }
 
     /// Reuse the renderer's existing cascades. Texture identity changes only
@@ -1075,11 +1115,22 @@ impl DynamicModelRenderer {
         self.rebind_model_lighting(device);
     }
 
+    /// Install additive GI without replacing the authored lightgrid volume.
+    pub(in crate::renderer) fn install_indirect_probe_volume(&mut self, device: &wgpu::Device, volume: Option<(&wgpu::TextureView, &wgpu::Buffer)>) {
+        let (view, info) = volume.unwrap_or((&self.irradiance_fallback_view, &self.irradiance_fallback_info_buffer));
+        if &self.indirect_probe_view == view && &self.indirect_probe_info == info { return; }
+        self.indirect_probe_view = view.clone();
+        self.indirect_probe_info = info.clone();
+        self.rebind_model_lighting(device);
+    }
+
     fn rebind_model_lighting(&mut self, device: &wgpu::Device) {
         let layout = &self.texture_layout;
         let lighting_buffer = &self.entity_lighting_buffer;
         let irradiance_view = &self.irradiance_volume_view;
         let irradiance_info = &self.irradiance_volume_info_buffer;
+        let indirect_probe_view = &self.indirect_probe_view;
+        let indirect_probe_info = &self.indirect_probe_info;
         let volume_sampler = &self.clamp_sampler;
         let repeat_sampler = &self.repeat_sampler;
         let clamp_sampler = &self.clamp_sampler;
@@ -1112,6 +1163,8 @@ impl DynamicModelRenderer {
                         resource: wgpu::BindingResource::Sampler(celestial_sampler) },
                     wgpu::BindGroupEntry { binding: 9,
                         resource: celestial_uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(indirect_probe_view) },
+                    wgpu::BindGroupEntry { binding: 11, resource: indirect_probe_info.as_entire_binding() },
                 ],
             })
         };
@@ -1186,7 +1239,8 @@ impl DynamicModelRenderer {
     }
 
     pub(in crate::renderer) fn write_entity_lighting(&self, queue: &wgpu::Queue) {
-        let mut uniform=DynamicEntityLightingUniform::new(self.entity_ambient_lighting,self.entity_legacy_fog,
+        let ambient = if self.baked_probe_volume { EntityAmbientLightingMode::BevyIrradianceVolume } else { self.entity_ambient_lighting };
+        let mut uniform=DynamicEntityLightingUniform::new(ambient,self.entity_legacy_fog,
             self.model_brightness,self.cloud_shadow_sun,self.entity_weather);
         uniform.values[2]=self.studio_lights.len().min(32) as u32;
         if let Some(env)=self.studio_environment {

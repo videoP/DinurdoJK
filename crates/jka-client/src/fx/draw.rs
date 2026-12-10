@@ -410,6 +410,7 @@ fn shitter_blade_surface(batch: Batch) -> Option<DynamicModelSurface> {
         indices: Arc::new(batch.indices),
         lighting_origin: None,
         rt_rigid: None,
+        ao_glm: None,
         rt_skinned_key: None,
         ghoul2_gpu: None,
         cloth_gpu: None, fx_gpu_sprites: None,
@@ -526,6 +527,7 @@ fn tessellate_impl<const FILTER: bool, D: FxDrawSource + ?Sized>(
             indices: Arc::new(batch.indices),
             lighting_origin: None,
             rt_rigid: None,
+            ao_glm: None,
             rt_skinned_key: None,
             ghoul2_gpu: None,
             cloth_gpu: None, fx_gpu_sprites: None,
@@ -639,6 +641,7 @@ fn tessellate_workers_impl<const FILTER: bool, D: FxDrawSource + ?Sized>(
                 indices: Arc::new(batch.indices),
                 lighting_origin: None,
                 rt_rigid: None,
+                ao_glm: None,
                 rt_skinned_key: None,
                 ghoul2_gpu: None,
                 cloth_gpu: None, fx_gpu_sprites: None,
@@ -860,6 +863,7 @@ fn tessellate_gpu_particles_impl<const FILTER: bool, D: FxDrawSource + ?Sized>(
             indices: Arc::new(batch.indices),
             lighting_origin: None,
             rt_rigid: None,
+            ao_glm: None,
             rt_skinned_key: None,
             ghoul2_gpu: None,
             cloth_gpu: None, fx_gpu_sprites: None,
@@ -884,10 +888,11 @@ fn tessellate_gpu_particles_impl<const FILTER: bool, D: FxDrawSource + ?Sized>(
                 indices: Arc::new(Vec::new()),
                 lighting_origin: None,
                 rt_rigid: None,
+                ao_glm: None,
                 rt_skinned_key: None,
                 ghoul2_gpu: None,
                 cloth_gpu: None, fx_gpu_sprites: Some(FxGpuSprites {
-                resident: None, instances: Arc::new(instances), blob_shadow: false, lightning, rope }),
+                resident: None, instances: Arc::new(instances), blob_shadow: false, ground_marker: false, lightning, rope }),
                 texture: slot_texture(&mat, slot, view.seconds),
                 alpha_mode: mat.blend.alpha_mode(),
                 authored_glow: mat.authored_glow,
@@ -974,6 +979,7 @@ pub fn tessellate_resident_sprites(
             indices: Arc::new(Vec::new()),
             lighting_origin: None,
             rt_rigid: None,
+            ao_glm: None,
             rt_skinned_key: None,
             ghoul2_gpu: None,
             cloth_gpu: None, fx_gpu_sprites: Some(FxGpuSprites {
@@ -981,7 +987,7 @@ pub fn tessellate_resident_sprites(
                     frame: Arc::clone(&frame), slots: Arc::new(slots),
                 }),
                 instances: Arc::new(fallback_instances),
-                blob_shadow: false,
+                blob_shadow: false, ground_marker: false,
                 lightning: false,
                 rope: false,
             }),
@@ -1005,13 +1011,14 @@ pub fn tessellate_resident_sprites(
             indices: Arc::new(Vec::new()),
             lighting_origin: None,
             rt_rigid: None,
+            ao_glm: None,
             rt_skinned_key: None,
             ghoul2_gpu: None,
             cloth_gpu: None, fx_gpu_sprites: Some(FxGpuSprites {
                 resident: Some(crate::renderer::FxGpuResidentSprites {
                     frame: Arc::clone(&frame), slots: Arc::new(Vec::new()),
                 }),
-                instances: Arc::new(Vec::new()), blob_shadow: false, lightning: false, rope: false,
+                instances: Arc::new(Vec::new()), blob_shadow: false, ground_marker: false, lightning: false, rope: false,
             }),
             texture: None,
             alpha_mode: DynamicModelAlphaMode::BlendUnlit,
@@ -1026,9 +1033,20 @@ pub fn tessellate_resident_sprites(
 /// real normals and a lighting origin, which the shared unlit FX batches lack.
 /// Back-face culling is on in the dynamic pipeline, so one winding is enough.
 fn lit_mesh_surface(draw: &FxDraw) -> Option<DynamicModelSurface> {
-    if let FxDraw::BakedLitMesh { vertices, indices, lighting_origin } = draw {
-        let mut surface = opaque_fx_surface(Arc::clone(vertices), Arc::clone(indices), *lighting_origin);
-        surface.geometry_source = crate::renderer::ModelGeometrySource::TranslatedFx;
+    if let FxDraw::BakedLitMesh { mesh, axis, origin, lighting_origin, color } = draw {
+        // Rigid MD3s already use this one-bone GPU path. The renderer caches
+        // vertex/index buffers by mesh_key; only instance data changes.
+        let mut surface = opaque_fx_surface(Arc::default(), Arc::default(), *lighting_origin);
+        surface.ghoul2_gpu = Some(crate::renderer::Ghoul2GpuSkinning {
+            capsule_proxy: None, skin_gore: None, foliage_wind: false,
+            mesh_key: Arc::clone(&mesh.mesh_key),
+            vertices: Arc::clone(&mesh.vertices), indices: Arc::clone(&mesh.indices),
+            bones: Arc::clone(&mesh.bones), heat_bone: 0,
+            axis: *axis, origin: *origin, color: *color,
+            uv_xform: [1.0, 1.0, 0.0, 0.0], uv_cross: [0.0; 4],
+            specular: None, bulge_height: 0.0, env_map: false,
+            jiggle_offsets: Default::default(), source_material: None,
+        });
         return Some(surface);
     }
     let FxDraw::LitMesh { positions, normals, rgba, indices, lighting_origin } = draw else {
@@ -1085,6 +1103,7 @@ fn opaque_fx_surface(
         indices,
         lighting_origin: Some(lighting_origin),
         rt_rigid: None,
+        ao_glm: None,
         rt_skinned_key: None,
         ghoul2_gpu: None,
         cloth_gpu: None, fx_gpu_sprites: None,

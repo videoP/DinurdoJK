@@ -13,7 +13,7 @@ pub use hud::movement::{FORCE_ICON_NAMES, FORCE_EXTENSION_ICON_NAMES, FORCE_POWE
 pub use text::ProportionalGlyph;
 pub(crate) use text::UnicodeFallbackScope;
 pub(crate) use chat_emoji::{ChatEmojiAtlas, ChatEmojiCell, tayst_emoji_trigger};
-pub(crate) use text::{console_character_cells, console_column_offset};
+pub(crate) use text::{color_code, console_character_cells, console_column_offset};
 mod chat;
 mod chat_emoji;
 mod compose;
@@ -248,7 +248,9 @@ pub use settings::rendering::{
     VIDEO_ROW_CRT_CURVATURE, VIDEO_ROW_CRT_CORNER,
     VIDEO_ROW_VOXEL_PROBE_GI, VIDEO_ROW_VSYNC, VIDEO_ROW_WIREFRAME, VIDEO_ROW_WORLD_LIGHTING,
 };
-pub use settings::video::{PlayerBlobShadowSettings, VideoSettings};
+pub use settings::video::{
+    static_bsp_ao_texel_value, PlayerBlobShadowSettings, VideoSettings, STATIC_BSP_AO_TEXELS,
+};
 pub(crate) use settings::video::OPENJK_R_MODES;
 pub use text::{
     build_world_player_label_vertices, fallback_font_rgba, parse_fontdat, ProportionalFont,
@@ -1141,7 +1143,20 @@ pub struct VehicleHudState {
     pub damage: Option<VehicleDamageHud>,
     /// CG_CheckTargetVehicle: the targeted fighter's damage indicator.
     pub target: Option<VehicleDamageHud>,
+    /// Authored crosshairShader in the ridden .veh, resolved via the HUD atlas.
+    pub crosshair_shader: Option<String>,
+    pub brackets: Vec<VehicleBracket>,
 }
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VehicleBracket {
+    pub origin: [f32; 3], // render space, for late-latched projection
+    pub lead: Option<[f32; 3]>,
+    pub size: f32, // virtual HUD units
+    pub color: [f32; 4],
+}
+
+pub(crate) use hud::vehicle::build_bracket;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct VehicleDamageHud {
@@ -1209,6 +1224,9 @@ pub struct CrosshairSettings {
     pub scope_mode: u8,
     /// JKA-compatible cg_crosshairSize value. 24 preserves the stock default.
     pub size: f32,
+    /// cg_crosshairSizeScale: 640x480 HUD units instead of physical pixels.
+    pub size_scale: bool,
+    pub vehicle_lead_indicator: bool,
     /// RGBA, matching TaystJK's cg_crosshairColor 0..255 convention.
     pub color: [u8; 4],
     /// Visibility, 0..=2, 1 = as authored. Below 1 fades the crosshair; above 1
@@ -1294,6 +1312,8 @@ impl Default for CrosshairSettings {
             image: 0,
             scope_mode: 0,
             size: 24.0,
+            size_scale: true, // TaystJK default
+            vehicle_lead_indicator: true,
             // Keep DinurdoJK's existing white crosshair by default while using
             // TaystJK's four-component cg_crosshairColor storage convention.
             color: [255, 255, 255, 230],
@@ -1946,6 +1966,7 @@ pub struct UiSnapshot {
     pub chat_input_selected: bool,
     /// The chat composer has a usable emoji picker button.
     pub chat_emoji_picker_available: bool,
+    pub chat_translate_outgoing_available: bool,
     pub chat_lines: Vec<UiChatLine>,
     pub chat_settings: ChatSettings,
     /// Renderer-owned atlas of TaystJK named PNG emotes; not transmitted in chat.
@@ -2068,6 +2089,7 @@ pub struct UiSnapshot {
     /// Signed GitHub release prompt, composed by native Taffy/WGPU only.
     pub(crate) update_notice: Option<update_notice::UpdateNoticeUi>,
     pub static_ao_progress: Option<MapLoadingBar>,
+    pub world_gi_progress: Option<MapLoadingBar>,
     pub sun_bake_progress: Option<MapLoadingBar>,
     /// Renderer-owned status of background pipeline builds and resident reuse.
     pub(crate) shader_compile_hud: Option<ShaderCompileHud>,
@@ -2118,6 +2140,7 @@ impl Default for UiSnapshot {
             chat_cursor: 0,
             chat_input_selected: false,
             chat_emoji_picker_available: false,
+            chat_translate_outgoing_available: false,
             chat_lines: Vec::new(),
             chat_settings: ChatSettings::default(),
             chat_emoji_atlas: None,
@@ -2191,6 +2214,7 @@ impl Default for UiSnapshot {
             loading: None,
             update_notice: None,
             static_ao_progress: None,
+            world_gi_progress: None,
             sun_bake_progress: None,
             shader_compile_hud: None,
         }

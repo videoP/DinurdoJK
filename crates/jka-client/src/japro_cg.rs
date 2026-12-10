@@ -283,6 +283,32 @@ pub struct StyleViewer {
     pub free_spectator: bool,
 }
 
+pub(crate) fn viewer_style_from(
+    ps: &jka_protocol::server::PlayerState,
+    japro: bool,
+    japlus: bool,
+    japlus_duel_alpha: i32,
+    plugin_disable: i32,
+    style_player: u32,
+) -> crate::japro_cg::StyleViewer {
+    const PMF_FOLLOW: i32 = 4096;
+    const PERS_TEAM: usize = 3;
+    let pm_flags = ps.field_i32("pm_flags").unwrap_or(0);
+    crate::japro_cg::StyleViewer {
+        japro,
+        japlus,
+        japlus_duel_alpha,
+        plugin_disable,
+        style_player,
+        client_num: ps.field_i32("clientNum").unwrap_or(-1),
+        dueling: ps.field_i32("duelInProgress").unwrap_or(0) != 0,
+        duel_index: ps.field_i32("duelIndex").unwrap_or(-1),
+        racemode: japro && ps.stats[crate::japro_cg::STAT_RACEMODE] != 0,
+        coop_race: ps.stats[crate::japro_cg::STAT_MOVEMENTSTYLE] == crate::japro_cg::MV_COOP_JKA,
+        free_spectator: ps.persistant[PERS_TEAM] == 3 /* TEAM_SPECTATOR */ && pm_flags & PMF_FOLLOW == 0,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ghost {
     None,
@@ -373,6 +399,24 @@ pub fn ja_plus_other_dimension(
 
 pub const STAT_RACEMODE: usize = 11;
 pub const STAT_MOVEMENTSTYLE: usize = 13;
+
+/// TaystJK cg_ents.c CG_DuelCull, with its FFA/race/duel branch order.
+/// CG_Missile exempts the local player before calling this helper.
+pub fn duel_cull_projectile(viewer: &StyleViewer, viewer_bolt1: i32, owner: i32, owner_bolt1: i32) -> bool {
+    let bit = |mask| viewer.style_player & mask != 0;
+    if owner == viewer.client_num { return false; }
+    if viewer_bolt1 == 0 {
+        return (bit(style::HIDE_DUELERS) && owner_bolt1 == 1)
+            || (bit(style::HIDE_RACERS_FFA) && owner_bolt1 == 2);
+    }
+    if viewer.racemode {
+        if viewer.coop_race && viewer.dueling && owner == viewer.duel_index { return false; }
+        return (bit(style::HIDE_DUELERS) && owner_bolt1 == 1)
+            || (bit(style::HIDE_RACERS_IF_RACER) && owner_bolt1 == 2)
+            || bit(style::HIDE_NONRACERS_IF_RACER);
+    }
+    viewer_bolt1 == 1 && owner_bolt1 != 1
+}
 
 /// `CG_Player` culling and styling for another player. `bolt1` is the target's
 /// entity `bolt1`: 0 FFA, 1 dueling, 2 racing (jaPRO).

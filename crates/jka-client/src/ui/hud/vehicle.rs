@@ -56,6 +56,8 @@ pub(crate) fn append_vehicle_hud_images(images: &mut Vec<String>, hud: Option<&V
         images,
         [FRAME, GRID, GRID2, HEALTH_TICK, TURBO_TICK, ARMOR_TICK, AMMO_TICK],
     );
+    super::append_unique_hud_images(images, hud.crosshair_shader.iter().map(String::as_str));
+    super::append_unique_hud_images(images, ["gfx/menus/radar/lead"]);
     for damage in hud.damage.iter().chain(&hud.target) {
         super::append_unique_hud_images(images, damage.images.iter().flatten().map(String::as_str));
     }
@@ -256,4 +258,36 @@ pub(in crate::ui) fn build(out: &mut Vec<UiVertex>, ui: &UiSnapshot, width: u32,
         return false;
     }
     true
+}
+
+/// CG_BracketEntity's eight white-shader segments and ten dotted lead samples.
+/// Input points are late-latched framebuffer pixels.
+pub(crate) fn build_bracket(out: &mut Vec<UiVertex>, ui: &UiSnapshot, bracket: &crate::ui::VehicleBracket,
+    current: [f32; 2], lead: Option<[f32; 2]>, width: u32, height: u32) {
+    let sx = width.max(1) as f32 / 640.0;
+    let sy = height.max(1) as f32 / 480.0;
+    let coef = crate::lagometer::width_ratio_coef(width, height);
+    let [x, y] = [current[0] / sx, current[1] / sy];
+    let size = bracket.size;
+    let len = (size * 0.1).max(0.5);
+    let mut p = Painter { out, ui, width, height };
+    let (left, top) = (x - size * 0.5 * coef, y - size * 0.5);
+    for right in [false, true] {
+        for bottom in [false, true] {
+            let hx = left + if right { (size - len) * coef } else { 0.0 };
+            let hy = top + if bottom { size - 1.0 } else { 0.0 };
+            p.white(hx, hy, len * coef, 1.0, bracket.color);
+            let vx = left + if right { (size - 1.0) * coef } else { 0.0 };
+            let vy = top + if bottom { size - len } else { 0.0 };
+            p.white(vx, vy, coef, len, bracket.color);
+        }
+    }
+    if let Some([lx, ly]) = lead {
+        let (lx, ly) = (lx / sx, ly / sy);
+        for i in 0..10 {
+            let t = i as f32 / 10.0;
+            p.white(x + (lx - x) * t - 0.5, y + (ly - y) * t - 0.5, coef, 1.0, [1.0, 0.0, 0.0, 0.5]);
+        }
+        p.pic("gfx/menus/radar/lead", lx - 8.0 * coef, ly - 8.0, 16.0 * coef, 16.0, CT_RED);
+    }
 }

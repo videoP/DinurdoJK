@@ -18,7 +18,7 @@ const SOURCES: &[(&str, usize, &str)] = &[
     ("src/app/settings_page/video_debug.rs", 3, "DebugTools"),
     ("src/app/settings_page/video_physics.rs", 3, "Physics"),
     ("src/app/settings_page/video_sky.rs", 3, "Sun"),
-    ("src/app/settings_page/video_relighting.rs", 3, "Relighting"),
+    ("src/app/settings_page/video_relighting.rs", 3, "Lighting"),
     ("src/app/settings_page/video_looks.rs", 3, "EnvironmentLooks"),
     ("src/app/settings_page/video_clouds.rs", 3, "Clouds"),
     ("src/app/settings_page/video_weather.rs", 3, "Weather"),

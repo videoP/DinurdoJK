@@ -1,5 +1,5 @@
 //! Native crt-lottes-fast presentation pass.
-use crate::renderer::{ui, Renderer};
+use crate::renderer::{ui, ui_slang::UiShader, Renderer};
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
@@ -148,8 +148,9 @@ impl CrtResources {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
+        let cache = crate::pipeline_cache::get();
         let make_pipeline = |entry: &'static str, label: &'static str| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            UiShader::CrtLottesFast.render(device, &wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
@@ -172,12 +173,12 @@ impl CrtResources {
                     })],
                 }),
                 multiview_mask: None,
-                cache: crate::pipeline_cache::get().as_ref(),
+                cache: cache.as_ref(),
             })
         };
         let fast_pipeline = make_pipeline("fs_fast", "JKA CRT Lottes fast 2-tap pipeline");
         let quality_pipeline = make_pipeline("fs_quality", "JKA CRT Lottes quality 8-tap pipeline");
-        let lottes_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let lottes_pipeline = UiShader::CrtLottes.render(device, &wgpu::RenderPipelineDescriptor {
             label: Some("JKA CRT Lottes original pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
@@ -200,7 +201,7 @@ impl CrtResources {
                 })],
             }),
             multiview_mask: None,
-            cache: crate::pipeline_cache::get().as_ref(),
+            cache: cache.as_ref(),
         });
         Self {
             width,

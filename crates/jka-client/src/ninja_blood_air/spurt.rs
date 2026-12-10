@@ -1,10 +1,10 @@
 use crate::{
-    fx::system::{FxDraw, FxFrame},
-    renderer::DynamicModelVertex,
+    fx::system::{BakedFxMesh, FxDraw, FxFrame},
+    renderer::{Ghoul2GpuBone, Ghoul2GpuVertex},
 };
 use glam::{Quat, Vec3};
 use jka_assets::pk3::AssetSearchPath;
-use std::{num::NonZeroU32, path::Path, sync::Arc};
+use std::{hash::{Hash, Hasher}, num::NonZeroU32, path::Path, sync::Arc};
 
 const MESH_ASSET: &str = "effects/dinurdo/blood/impact.djkspurt";
 const MAX_MESH_BYTES: usize = 8 * 1024 * 1024;
@@ -21,6 +21,7 @@ pub(crate) struct MeshFrame {
 
 pub(crate) struct Clip {
     pub(crate) frames: Vec<MeshFrame>,
+    content_hash: u64,
     fps_numerator: u16,
     fps_denominator: u16,
     pub(crate) last_visible_frame: usize,
@@ -64,8 +65,13 @@ fn decode_normal([x, y]: [u8; 2]) -> Vec3 {
 impl Clip {
     /// Shared asset and validation for blood and lava; neither effect owns the other.
     pub(crate) fn load(base: &Path, game: Option<&Path>) -> Result<Self, String> {
-        let asset = AssetSearchPath::open_game(base, game)
-            .and_then(|mut assets| assets.read(MESH_ASSET, MAX_MESH_BYTES))
+        let mut assets = AssetSearchPath::open_game(base, game)
+            .map_err(|error| format!("could not open spurt assets: {error}"))?;
+        Self::load_from_assets(&mut assets)
+    }
+
+    pub(crate) fn load_from_assets(assets: &mut AssetSearchPath) -> Result<Self, String> {
+        let asset = assets.read(MESH_ASSET, MAX_MESH_BYTES)
             .map_err(|error| format!("could not read {MESH_ASSET}: {error}"))?
             .ok_or_else(|| {
                 format!("missing {MESH_ASSET}. Install the local spurt PK3 and run fs_refresh")
@@ -76,6 +82,9 @@ impl Clip {
     }
 
     fn decode(mut bytes: &[u8]) -> Option<Self> {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        let content_hash = hasher.finish();
         if bytes.len() > MAX_MESH_BYTES || take_chunk::<8>(&mut bytes)? != b"DJKSPRT1" {
             return None;
         }
@@ -155,6 +164,7 @@ impl Clip {
             .rposition(|area| *area >= peak_area * 0.25)?;
         bytes.is_empty().then_some(Self {
             frames,
+            content_hash,
             fps_numerator,
             fps_denominator,
             last_visible_frame,
@@ -169,16 +179,43 @@ impl Clip {
     }
 }
 
+/// Prepare asset-local geometry once at registration, never on a hit or
+/// animation tick. The lava renderer still uses the original Clip directly.
+struct BloodClip {
+    clip: Clip,
+    meshes: Vec<Arc<BakedFxMesh>>,
+}
+impl BloodClip {
+    fn new(clip: Clip) -> Self {
+        let bones = Arc::new(vec![Ghoul2GpuBone {
+            row0: [1.0, 0.0, 0.0, 0.0],
+            row1: [0.0, 1.0, 0.0, 0.0],
+            row2: [0.0, 0.0, 1.0, 0.0],
+        }]);
+        let meshes = clip.frames[..=clip.last_visible_frame].iter().enumerate()
+            .map(|(frame, source)| Arc::new(BakedFxMesh {
+                mesh_key: Arc::from(format!("blood-spurt:{:016x}:{frame}", clip.content_hash)),
+                vertices: Arc::new(source.vertices.iter().map(|&(p, n)| Ghoul2GpuVertex {
+                    position: (p - source.anchor).to_array(), normal: n.to_array(), uv: [0.0; 2],
+                    bone_indices: [0; 4], weights: [1.0, 0.0, 0.0, 0.0], weight_count: 1,
+                    jiggle_region: u32::MAX, jiggle_weight: 0.0, jiggle_coord: 4.0,
+                }).collect()),
+                indices: Arc::clone(&source.indices), bones: Arc::clone(&bones),
+            })).collect();
+        Self { clip, meshes }
+    }
+}
+
 struct Spurt {
     id: NonZeroU32,
-    clip: Arc<Clip>,
+    clip: Arc<BloodClip>,
     previous_position: Vec3,
     position: Vec3,
     rotation: Quat,
     scale: f32,
     start_ms: i32,
     impact: Option<(i32, Vec3)>,
-    prepared: Option<(usize, Arc<Vec<DynamicModelVertex>>)>,
+    impact_support: Option<(usize, Vec3)>,
 }
 
 impl Spurt {
@@ -189,56 +226,39 @@ impl Spurt {
     }
 
     fn draw(&mut self, frame: usize, phase: f32) -> FxDraw {
-        let mesh = &self.clip.frames[frame];
-        let (_, vertices) = self.prepared.get_or_insert_with(|| {
-            // Rebase each baked shape onto the simulated droplet's travel.
-            // At contact the receiver plane supports the lowest part of the mesh.
-            let mut anchor = mesh.anchor;
-            if let Some((_, normal)) = self.impact {
-                let axis = self.rotation.inverse() * normal;
-                let bottom = mesh
-                    .vertices
-                    .iter()
-                    .map(|(p, _)| p.dot(axis))
-                    .fold(f32::INFINITY, f32::min);
-                anchor += axis * (bottom - anchor.dot(axis));
-            }
-            let [r, g, b] = crate::ninja_blood::blood_pigment(1.0);
-            let vertices = mesh
-                .vertices
-                .iter()
-                .map(|&(position, normal)| DynamicModelVertex {
-                    position: crate::scene::render_position(
-                        (self.rotation * ((position - anchor) * self.scale)).to_array(),
-                    ),
-                    normal: crate::scene::render_position((self.rotation * normal).to_array()),
-                    uv: [0.0; 2],
-                    color: [r, g, b, 1.0],
-                    depth_hack: 0.0,
-                    water_wetness: 0.0,
-                    foliage_wind: 0.0,
-                })
-                .collect();
-            (frame, Arc::new(vertices))
-        });
-        // Interpolate only between completed sweeps. Landing snaps to the
-        // contact point used by the density seed on that same simulation tick.
-        let origin = if let Some((_, normal)) = self.impact {
-            self.position + normal * 0.15
+        let mesh = &self.clip.clip.frames[frame];
+        // Keep the previous landing geometry exactly: its support plane
+        // shifts the instance origin instead of rebuilding its vertices.
+        let (lighting_origin, anchor_offset) = if let Some((_, normal)) = self.impact {
+            let offset = match self.impact_support {
+                Some((sample, offset)) if sample == frame => offset,
+                _ => {
+                    let axis = self.rotation.inverse() * normal;
+                    let bottom = mesh.vertices.iter().map(|(p, _)| p.dot(axis))
+                        .fold(f32::INFINITY, f32::min);
+                    let offset = axis * (bottom - mesh.anchor.dot(axis));
+                    self.impact_support = Some((frame, offset));
+                    offset
+                }
+            };
+            (self.position + normal * 0.15, offset)
         } else {
-            self.previous_position.lerp(self.position, phase)
+            (self.previous_position.lerp(self.position, phase), Vec3::ZERO)
         };
+        let origin = lighting_origin - self.rotation * (anchor_offset * self.scale);
+        let [r, g, b] = crate::ninja_blood::blood_pigment(1.0);
         FxDraw::BakedLitMesh {
-            vertices: Arc::clone(vertices),
-            indices: Arc::clone(&mesh.indices),
-            lighting_origin: origin.to_array(),
+            mesh: Arc::clone(&self.clip.meshes[frame]),
+            axis: [Vec3::X, Vec3::Y, Vec3::Z].map(|v| (self.rotation * v * self.scale).to_array()),
+            origin: origin.to_array(), lighting_origin: lighting_origin.to_array(),
+            color: [r, g, b, 1.0],
         }
     }
 }
 
 #[derive(Default)]
 pub(crate) struct SpurtEffects {
-    clip: Option<Arc<Clip>>,
+    clip: Option<Arc<BloodClip>>,
     active: Vec<Spurt>,
     next_id: u32,
 }
@@ -246,8 +266,12 @@ pub(crate) struct SpurtEffects {
 impl SpurtEffects {
     pub(crate) fn load(&mut self, base: &Path, game: Option<&Path>) -> Result<(), String> {
         self.clip = None;
-        self.clip = Some(Arc::new(Clip::load(base, game)?));
+        self.clip = Some(Arc::new(BloodClip::new(Clip::load(base, game)?)));
         Ok(())
+    }
+
+    pub(crate) fn install_clip(&mut self, clip: Clip) {
+        self.clip = Some(Arc::new(BloodClip::new(clip)));
     }
 
     pub(crate) fn clear(&mut self) {
@@ -288,7 +312,7 @@ impl SpurtEffects {
             scale: MAP_UNITS_PER_SOURCE_UNIT * size_scale,
             start_ms: time_ms,
             impact: None,
-            prepared: None,
+            impact_support: None,
         });
         Some(id)
     }
@@ -312,7 +336,7 @@ impl SpurtEffects {
         if let Some(spurt) = self.active.iter_mut().find(|spurt| spurt.id == id) {
             spurt.position = position;
             spurt.impact = Some((time_ms, normal));
-            spurt.prepared = None;
+            spurt.impact_support = None;
         }
     }
 
@@ -324,16 +348,9 @@ impl SpurtEffects {
             if !spurt.alive(time_ms) {
                 return false;
             }
-            let Some(frame) = spurt.clip.sample(spurt.start_ms, time_ms) else {
+            let Some(frame) = spurt.clip.clip.sample(spurt.start_ms, time_ms) else {
                 return false;
             };
-            if spurt
-                .prepared
-                .as_ref()
-                .is_some_and(|(previous, _)| *previous != frame)
-            {
-                spurt.prepared = None;
-            }
             out.draws.push(spurt.draw(frame, phase));
             true
         });

@@ -127,6 +127,15 @@ pub(crate) fn active_compiles() -> usize {
     ACTIVE_COMPILES.load(Ordering::Relaxed)
 }
 
+/// Worker jobs queued or running across every live manager, for app-thread
+/// readers (Setup's shader cache builder). A completion counts once the
+/// render thread polls it, so this can lag a finished job by one UI refresh.
+static PENDING_JOBS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn pending_jobs() -> usize {
+    PENDING_JOBS.load(Ordering::Relaxed)
+}
+
 pub(crate) fn pipeline_trace_enabled() -> bool {
     PIPELINE_TRACE.load(Ordering::Relaxed)
 }
@@ -514,6 +523,7 @@ impl PipelineJobManager {
             }
             self.burst_total = self.burst_total.saturating_add(1);
             self.burst_pending = self.burst_pending.saturating_add(1);
+            PENDING_JOBS.fetch_add(1, Ordering::Relaxed);
             self.burst_needs_save = true;
             true
         } else {
@@ -545,6 +555,13 @@ impl PipelineJobManager {
     pub fn is_compiling(&mut self, key: PipelineJobKey) -> bool {
         self.poll();
         matches!(self.states.get(&key), Some(JobState::Compiling { .. }))
+    }
+
+    /// A failed job is terminal for this configuration; a load barrier must
+    /// not wait forever for a pipeline that the worker could not build.
+    pub fn is_failed(&mut self, key: PipelineJobKey) -> bool {
+        self.poll();
+        matches!(self.states.get(&key), Some(JobState::Failed))
     }
 
     /// Returns a finished pipeline without ever waiting for a worker.
@@ -645,6 +662,9 @@ impl PipelineJobManager {
     fn poll(&mut self) {
         while let Ok(done) = self.done_rx.try_recv() {
             // Count even superseded jobs: they still consumed real compiler work.
+            if self.burst_pending != 0 {
+                PENDING_JOBS.fetch_sub(1, Ordering::Relaxed);
+            }
             self.burst_pending = self.burst_pending.saturating_sub(1);
             self.burst_finished = self.burst_finished.saturating_add(1);
             self.burst_world.lock().unwrap_or_else(|e| e.into_inner()).finish_job(done.id);
@@ -682,6 +702,7 @@ impl PipelineJobManager {
 impl Drop for PipelineJobManager {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Release);
+        PENDING_JOBS.fetch_sub(self.burst_pending as usize, Ordering::Relaxed);
         // Cancel in-flight jobs too, not only queued ones. A world variant
         // checks this token between native PSOs; without it a vid_restart's
         // retiring renderer kept compiling the whole variant (tens of seconds

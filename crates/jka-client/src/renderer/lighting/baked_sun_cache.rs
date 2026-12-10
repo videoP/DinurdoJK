@@ -1,5 +1,6 @@
 //! Shared change-triggered lightmap composition: authored-sun removal, indirect
 //! tone and static replacement sunlight. Always rebuild from immutable sources.
+use crate::renderer::screen_slang::{self, ComputeShader};
 use crate::renderer::{GpuImage, Renderer};
 use wgpu::util::DeviceExt;
 
@@ -21,8 +22,12 @@ struct Composition {
     /// Sky illumination from the shared relighting environment:
     /// strength and quantized input key, so unchanged frames do not recompose.
     sky: Option<(f32, [i32; 6])>,
+    sky_environment_key: Option<u64>,
     /// r_skyWorldGainMode calibration (mode, authored toward-sun Y, valid).
     gain: [f32; 4],
+    // xyz authored ambient to restore; w cached physical composition flag.
+    authored_ambient: [f32; 4],
+    authored_minlight: [f32; 4],
 }
 
 /// Shared BSP sky-bake inputs. Runtime relighting always uses the physical
@@ -53,6 +58,9 @@ pub(in crate::renderer) struct LightmapCache {
     has_charts: bool,
     /// Rgba8 per page: R = shadowed static sun / 4, G = 1 when absent.
     sun_aux: Vec<GpuImage>,
+    adaptive_sun: Vec<std::sync::Arc<[u32]>>,
+    adaptive_uploaded: Option<u64>,
+    adaptive_images: Vec<Option<GpuImage>>,
     dummy_aux: GpuImage,
     dummy_normals: GpuImage,
     dummy_environment: (GpuImage, wgpu::Sampler, wgpu::Buffer),
@@ -74,6 +82,9 @@ struct Parameters {
     sky: [f32; 4],
     moon: [f32; 4],
     gain: [f32; 4],
+    // xyz authored ambient to restore; w cached physical composition flag.
+    authored_ambient: [f32; 4],
+    authored_minlight: [f32; 4],
 }
 
 /// GPU-only, change-triggered sky gain for static LIGHTMAP_BY_VERTEX BSP
@@ -119,9 +130,28 @@ impl VertexSkyGpu {
             label: Some("static BSP vertex sky bake"),
             source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(module)),
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let storage = |read_only| screen_slang::buffer(wgpu::BufferBindingType::Storage { read_only });
+        let uniform = screen_slang::buffer(wgpu::BufferBindingType::Uniform);
+        let layout = screen_slang::single_group_layout(
+            device,
+            "static BSP vertex sky bake",
+            wgpu::ShaderStages::COMPUTE,
+            &[
+                storage(true),
+                storage(false),
+                wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                uniform,
+                uniform,
+            ],
+        );
+        let pipeline = screen_slang::compute(device, ComputeShader::VertexSky, &wgpu::ComputePipelineDescriptor {
             label: Some("static BSP vertex sky bake"),
-            layout: None,
+            layout: Some(&layout),
             module: &shader,
             entry_point: Some("main"),
             compilation_options: Default::default(),
@@ -215,10 +245,12 @@ fn sun_aux_images(device: &wgpu::Device, sizes: &[[u32; 2]]) -> Vec<GpuImage> {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let view = texture.create_view(&Default::default());
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            usage: Some(wgpu::TextureUsages::TEXTURE_BINDING), ..Default::default()
+        });
         GpuImage::new(texture, view)
     }).collect()
 }
@@ -284,6 +316,13 @@ impl LightmapCache {
 
     /// True only after a composed sky page with the overlay gain has been
     /// installed. Other composition modes leave overlay shaders unchanged.
+    pub(in crate::renderer) fn sun_detail(&self) -> &[Option<GpuImage>] {
+        &self.adaptive_images
+    }
+    pub(in crate::renderer) fn adaptive_sun_active(&self) -> bool {
+        self.active && self.signal==0 && self.composition.as_ref().is_some_and(|c|c.mode==1.0)
+            && self.adaptive_images.iter().any(Option::is_some)
+    }
     pub(in crate::renderer) fn sky_overlay_active(&self) -> bool {
         self.active && self.signal == 0 && !self.sun_aux.is_empty()
             && self.composition.as_ref().and_then(|c| c.sky).is_some_and(|s| s.0 > 0.0)
@@ -438,7 +477,7 @@ impl LightmapCache {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let pipeline = screen_slang::compute(device, ComputeShader::LightmapCompose, &wgpu::ComputePipelineDescriptor {
             label: Some("shared lightmap composition"),
             layout: Some(&pipeline_layout),
             module: &shader,
@@ -520,6 +559,9 @@ impl LightmapCache {
             charts,
             has_charts,
             sun_aux: Vec::new(),
+            adaptive_sun: Vec::new(),
+            adaptive_uploaded: None,
+            adaptive_images: Vec::new(),
             dummy_aux,
             dummy_normals,
             dummy_environment,
@@ -656,14 +698,23 @@ impl LightmapCache {
         sky: Option<SkyInputs<'_>>,
     ) {
         let mut sizes: Vec<_> = if composition.is_some() {
-            // Sky-only and local-light compositions are valid without a sun
-            // bake. Size every main-map page from its source in that state;
-            // the optional stacked sun-flux image only overrides its size.
+            // The sun and sky shaders address their receiver images in output
+            // pixels, so match those dimensions exactly when active. Local
+            // lightmaps use normalized UVs; do not downsample their high-res
+            // sum to the original BSP page in a lamp-only composition.
+            let c = composition.unwrap();
             self.original.iter().take(self.bake_page_count).enumerate()
-                .map(|(index, original)| flux.get(index).map_or(
-                    [original._texture.width(), original._texture.height()],
-                    |i| [i._texture.width(), i._texture.height() / 2]))
-                .collect()
+                .map(|(index, original)| {
+                    let authored = [original._texture.width(), original._texture.height()];
+                    if let Some(i) = flux.get(index).filter(|_| c.mode > 0.0) {
+                        [i._texture.width(), i._texture.height() / 2]
+                    } else if let Some(i) = sky.as_ref().filter(|_| c.sky.is_some()).and_then(|s| s.normals.get(index)) {
+                        [i._texture.width(), i._texture.height()]
+                    } else if let Some(i) = local_flux.get(index) {
+                        let local = [i._texture.width(), i._texture.height()];
+                        if c.adjust[0] > 0.0 { [local[0].max(authored[0]), local[1].max(authored[1])] } else { local }
+                    } else { authored }
+                }).collect()
         } else {
             let original_sizes: Vec<_> = self.original.iter().take(self.bake_page_count)
                 .map(|i| [i._texture.width(), i._texture.height()])
@@ -697,12 +748,50 @@ impl LightmapCache {
         }
         let static_csm = composition.is_some_and(|c| c.static_csm);
         let sky_strength = composition.and_then(|c| c.sky).map_or(0.0, |(strength, _)| strength);
+        let fine_enabled = signal==0 && composition.is_some_and(|c| c.mode==1.0);
+        let detail = if fine_enabled { self.adaptive_sun.as_slice() } else { &[] };
+        let fine_page = |i:usize,s:[u32;2]| detail.get(i).is_some_and(|p| super::lightmap_sun::adaptive_sun::valid(s,p));
+        let any_fine = sizes.iter().take(self.bake_page_count).enumerate().any(|(i,&s)| fine_page(i,s));
         if !static_csm && sky_strength <= 0.0 {
             self.sun_aux.clear();
         } else if self.sun_aux.len() != self.bake_page_count || self.sun_aux.iter().zip(&sizes)
-            .any(|(i, s)| i._texture.width() != s[0] || i._texture.height() != s[1])
-        {
-            self.sun_aux = sun_aux_images(device, &sizes[..self.bake_page_count]);
+            .any(|(i,s)| i._texture.width()!=s[0] || i._texture.height()!=s[1]) {
+            self.sun_aux = sun_aux_images(device,&sizes[..self.bake_page_count]);
+        }
+        let generation=composition.map(|c|c.generation);
+        if !any_fine {
+            self.adaptive_images.clear(); self.adaptive_uploaded=None;
+        } else if self.adaptive_uploaded!=generation || self.adaptive_images.len()!=self.bake_page_count {
+            self.adaptive_images=sizes.iter().take(self.bake_page_count).enumerate().map(|(i,&size)| {
+                if !fine_page(i,size) { return None; }
+                let payload=detail[i].as_ref();
+                let [w,h]=super::lightmap_sun::adaptive_sun::texture_extent(payload.len());
+                if w>device.limits().max_texture_dimension_2d || h>device.limits().max_texture_dimension_2d {return None;}
+                let extent=wgpu::Extent3d {width:w,height:h,depth_or_array_layers:1};
+                let texture=device.create_texture(&wgpu::TextureDescriptor {
+                    label:Some("independent adaptive celestial detail atlas"), size:extent,
+                    mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,
+                    format:wgpu::TextureFormat::Rgba8Unorm,
+                    usage:wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_DST,
+                    view_formats:&[],
+                });
+                // Only the last row may need padding. Do not pad the CPU cache.
+                let padded;
+                let upload=if payload.len()==w as usize*h as usize {payload} else {
+                    padded={let mut v=payload.to_vec(); v.resize(w as usize*h as usize,0); v};
+                    padded.as_slice()
+                };
+                queue.write_texture(wgpu::TexelCopyTextureInfo {
+                    texture:&texture,mip_level:0,origin:wgpu::Origin3d::ZERO,aspect:wgpu::TextureAspect::All,
+                },bytemuck::cast_slice(upload),wgpu::TexelCopyBufferLayout {
+                    offset:0,bytes_per_row:Some(w*4),rows_per_image:Some(h),
+                },extent);
+                let view=texture.create_view(&Default::default());
+                Some(GpuImage::new(texture,view))
+            }).collect();
+            self.adaptive_uploaded=generation;
+            let bytes=self.adaptive_images.iter().flatten().map(|i| u64::from(i._texture.width())*u64::from(i._texture.height())*4).sum::<u64>();
+            eprintln!("[WorldLighting] adaptive sun detail resident: {:.2} MiB (independent texture pages)",bytes as f64/1048576.0);
         }
         let sky = sky.filter(|_| sky_strength > 0.0);
         let colors_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -767,6 +856,8 @@ impl LightmapCache {
                     )
                 }),
                 gain: composition.map_or([0.0; 4], |c| c.gain),
+                authored_ambient: composition.map_or([0.0; 4], |c| c.authored_ambient),
+                authored_minlight: composition.map_or([0.0; 4], |c| c.authored_minlight),
             };
             let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
@@ -776,6 +867,11 @@ impl LightmapCache {
             let fallback_local = original._texture.create_view(&wgpu::TextureViewDescriptor {
                 dimension: Some(wgpu::TextureViewDimension::D2Array),
                 ..Default::default()
+            });
+            // The aux image is independent of the adaptive detail atlas.
+            let aux_storage = self.sun_aux.get(index).unwrap_or(&self.dummy_aux)._texture.create_view(&wgpu::TextureViewDescriptor {
+                base_mip_level:0, mip_level_count:Some(1),
+                usage:Some(wgpu::TextureUsages::STORAGE_BINDING), ..Default::default()
             });
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("lightmap composition inputs"),
@@ -816,7 +912,7 @@ impl LightmapCache {
                     wgpu::BindGroupEntry {
                         binding: 7,
                         resource: wgpu::BindingResource::TextureView(
-                            &self.sun_aux.get(index).unwrap_or(&self.dummy_aux).view,
+                            &aux_storage,
                         ),
                     },
                     wgpu::BindGroupEntry {
@@ -919,12 +1015,18 @@ impl Renderer {
     /// All callers meet here: sun changes, removal controls, AO uploads and
     /// worker completion only invalidate inputs; warm frames allocate nothing.
     pub(in crate::renderer) fn sync_baked_sun_lightmap_cache(&mut self) {
-        // Keep the last *complete* lightmap composition visible during a UI
-        // drag. Deferring a ray trace must not turn off sky gain, sun removal
-        // or residual-light grading for the duration of a mouse press.
-        // Realtime sky-only lighting changes are GPU recompositions over fixed
-        // receivers, not CPU traces. Keep them responsive during slider drags.
-        if self.sun_bake_deferred && !(self.sun_override && self.relighting_mode >= 2) { return; }
+        // Cached mode can preview an explicit celestial light with its existing
+        // full-world CSM. Do not use the old bake's flux with the new direction:
+        // remove the baked directional term and let the live BSP path add it.
+        // Other modes retain their existing deferral semantics.
+        let live_preview = self.sun_bake_deferred && self.sun_override
+            && self.relighting_mode == 1 && self.baked_sun_debug_mode == 0
+            && self.cascaded_shadow_mode.has_static_cascades()
+            && (self.sun_lighting || self.blue_water_night()
+                || self.world.as_ref().and_then(|w| w.baked_sun_cache.as_ref())
+                    .is_some_and(|c| c.composition.as_ref().is_some_and(|c| c.mode == 1.0)));
+        if self.sun_bake_deferred && !live_preview
+            && !(self.sun_override && self.relighting_mode >= 2) { return; }
         let sun = self.relit_celestial();
         let moon_light = if self.blue_water_night() {
             let direction = self.blue_water_moon_toward();
@@ -940,7 +1042,11 @@ impl Renderer {
         let Some(world) = self.world.as_ref() else {
             return;
         };
-        let supported = (self.baked_sun_cache || (self.added_map_light_sources() != 0)) && !world.source_map;
+        let cached_relight = self.sun_override && self.relighting_mode == 1 && !world.source_map;
+        let restore = (1.0 - self.baked_indirect_scale).clamp(0.0, 1.0);
+        let ambient = world.source_map_lighting.ambient.map(|v| v.max(0.0) * restore);
+        let minlight = world.source_map_lighting.minlight.map(|v| if restore > 0.0 { v.max(0.0) } else { 0.0 });
+        let supported = (cached_relight || self.baked_sun_cache || (self.added_map_light_sources() != 0)) && !world.source_map;
         let removal = supported
             && world.baked_sun_encoding.is_some()
             && world.baked_sun_radiance.is_some()
@@ -949,6 +1055,10 @@ impl Renderer {
         let sun_ready = self.baked_sun_cache
             && world.static_sun.ready()
             && (removal || requested_removal <= 0.0 || world.sun.is_none());
+        // The worker continues to defer directional tracing during the drag.
+        // Mode zero omits the old direct sun, and the existing shader's live
+        // sun path supplies current direction, radiance and CSM visibility.
+        let compose_sun = sun_ready && !live_preview;
         // A Realtime protected sky needs cached receivers, not a cached sun.
         // Its sky openness/transport is independent of time and sun direction.
         let sky_ready = self.baked_sun_cache && world.static_sun.sky_ready();
@@ -956,6 +1066,11 @@ impl Renderer {
             && world.static_sun.local_ready();
         let explicit_sun = self.sun_lighting || (self.sun_override && self.blue_water_night());
         // All sky displays share the relighting environment and celestial key.
+        let environment_key = self.cached_relight_environment_key();
+        if environment_key.is_some() && !self.blue_water_sky.as_ref().is_some_and(|a|
+            a.cached_relight_environment_key == environment_key && a.sky.environment().generation != 0) {
+            return;
+        }
         let sky_light = if sky_ready && self.sun_override && self.sky_world_bake_ab != 0
             && self.sky_world_lighting_strength > 0.0 {
             let q = |v: f32, scale: f32| (v * scale).round() as i32;
@@ -973,26 +1088,37 @@ impl Renderer {
                 ])
             })
         } else { None };
+        // Freeze the sky composition key during the drag so changing time does
+        // not dispatch the full lightmap compositor or rebuild bindings every
+        // mouse event. The first preview composition uses current sky inputs;
+        // release restores the normal sky update path. The cached-relight
+        // environment key embeds the sun direction, so it is held too.
+        let previous = world.baked_sun_cache.as_ref().and_then(|c| c.composition.as_ref());
+        let (sky_light, environment_key) = if live_preview && sky_light.is_some() {
+            (previous.and_then(|c| c.sky).or(sky_light),
+             previous.filter(|c| c.sky.is_some()).map_or(environment_key, |c| c.sky_environment_key))
+        } else { (sky_light, environment_key) };
         let composition = (supported
-            && (sun_ready || sky_light.is_some() || local_ready)
+            && (sun_ready || sky_light.is_some() || local_ready
+                || (cached_relight && self.baked_indirect_scale != 1.0))
             && self.baked_sun_debug_mode == 0)
             .then(|| Composition {
                 generation: world.static_sun.generation,
                 // With no baked replacement sun, none of these terms is read
                 // by the compositor. Keep them stable so realtime sun edits
                 // only recompose when the actual sky gain changes.
-                radiance: if sun_ready { sun.color.map(|c| c * sun.intensity.max(0.0) / 255.0) }
+                radiance: if compose_sun { sun.color.map(|c| c * sun.intensity.max(0.0) / 255.0) }
                     else { [0.0; 3] },
-                direction: if sun_ready { sun.direction } else { [0.0; 3] },
-                strength: if !sun_ready
+                direction: if compose_sun { sun.direction } else { [0.0; 3] },
+                strength: if !compose_sun
                     || self.cascaded_shadow_mode == crate::renderer::DynamicShadowsMode::CascadedShadowMapsEntities {
                     0.0
                 } else { self.sun_shadow_strength * overcast_direct },
                 // The legacy/indirect mode must soften moving and static
                 // contrast together. Explicit-sun mode instead receives the
                 // already attenuated radiance from relit_celestial().
-                moving_strength: if sun_ready { self.sun_shadow_strength * overcast_direct } else { 0.0 },
-                mode: if !sun_ready {
+                moving_strength: if compose_sun { self.sun_shadow_strength * overcast_direct } else { 0.0 },
+                mode: if !compose_sun {
                     0.0
                 } else if explicit_sun {
                     1.0
@@ -1013,14 +1139,17 @@ impl Renderer {
                 ],
                 isolate_sky: self.sky_world_light_isolation,
                 gain: self.sky_gain_calibration(),
-                static_csm: sun_ready && explicit_sun
-                    && self.cascaded_shadow_mode == crate::renderer::DynamicShadowsMode::CascadedShadowMaps,
+                authored_ambient: if cached_relight { [ambient[0], ambient[1], ambient[2], 1.0] } else { [0.0; 4] },
+                authored_minlight: if cached_relight { [minlight[0], minlight[1], minlight[2], 0.0] } else { [0.0; 4] },
+                static_csm: compose_sun && explicit_sun
+                    && self.cascaded_shadow_mode.has_static_cascades(),
                 sky: sky_light,
+                sky_environment_key: environment_key,
             });
         // Smoothing is also available without relighting, including vanilla maps.
         let smoothing = self.lightmap_smoothing.min(2);
         // Transport diagnostics require the isolated relighting path.
-        let signal = if (9..=11).contains(&self.lightmap_signal)
+        let signal = if self.lightmap_signal == 15 { 0 } else if (9..=11).contains(&self.lightmap_signal)
             && (!self.sky_world_light_isolation || !self.sun_override) {
             0
         } else { self.lightmap_signal.min(14) };
@@ -1037,7 +1166,7 @@ impl Renderer {
             Some(c) if c.active == desired && c.composition == composition && same_inputs(c) => return,
             Some(c) if c.active && desired && same_inputs(c) => {
                 if let (Some(old), Some(new)) = (c.composition.as_ref(), composition.as_ref()) {
-                    sky_only = Composition { sky: new.sky, ..old.clone() } == *new
+                    sky_only = Composition { sky: new.sky, sky_environment_key: new.sky_environment_key, ..old.clone() } == *new
                         && old.sky.is_some() && new.sky.is_some();
                     let drift = sky_only && old.sky.map(|s| s.0) == new.sky.map(|s| s.0);
                     if drift && c.sky_composed_at.is_some_and(|t| t.elapsed().as_secs_f32() < 1.0) {
@@ -1065,6 +1194,9 @@ impl Renderer {
                 LightmapCache::new(&self.device, &self.queue, &world.lightmaps, &charts, world.baked_sun_lightmap_count)
             });
             laps.lap(if created { "cache create (pipeline + chart textures)" } else { "cache reuse" });
+            c.adaptive_sun = if sun_ready && self.sun_override && self.relighting_mode==1 {
+                world.static_sun.adaptive_sun.clone()
+            } else {Vec::new()};
             c.compose(
                 &self.device,
                 &self.queue,
@@ -1283,7 +1415,7 @@ mod tests {
                         generation: 1, radiance: [0.0; 3], direction: [0.0, -1.0, 0.0],
                         strength: 0.0, moving_strength: 0.0, mode: 0.0,
                         adjust: [1.0, 1.0, 0.0, 0.0], curve: [1.0, 1.0, 0.0, 0.0],
-                        static_csm: false, isolate_sky: isolated, sky: Some((strength, [0; 6])), gain: [0.0; 4],
+                        static_csm: false, isolate_sky: isolated, sky: Some((strength, [0; 6])), sky_environment_key: None, gain: [0.0; 4], authored_ambient: [0.0; 4], authored_minlight: [0.0; 4],
                     };
                     let encoding = old_removal.then_some(crate::scene::BakedSunEncoding {
                         exposure: 0.0, gamma: 1.0, compensate: 1.0, brightness: 1.0,
@@ -1433,7 +1565,9 @@ mod tests {
                     static_csm: false,
                     isolate_sky: false,
                     sky: None,
+                    sky_environment_key: None,
                     gain: [0.0; 4],
+                    authored_ambient: [0.0; 4], authored_minlight: [0.0; 4],
                 };
                 cache.compose(
                     &device,
@@ -1686,7 +1820,7 @@ fn baked_local_moving_visibility(light:PointLight,position:vec3<f32>,normal:vec3
                             generation: 0, radiance: [0.0; 3], direction: [0.0; 3],
                             strength: 0.0, moving_strength: 0.0, mode: 0.0,
                             adjust: [1.0, 1.0, 0.0, 0.0], curve: [1.0, 1.0, 0.0, 0.0],
-                            static_csm: false, isolate_sky: false, sky, gain: [0.0; 4],
+                            static_csm: false, isolate_sky: false, sky, sky_environment_key: None, gain: [0.0; 4], authored_ambient: [0.0; 4], authored_minlight: [0.0; 4],
                         };
                         pending.compose(&device, &queue, None, [0.0; 3], 0.0,
                             Some(&composition), 2, 0, &[], &[], &[], None);

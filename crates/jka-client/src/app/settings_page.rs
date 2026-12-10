@@ -76,6 +76,7 @@ const FADE_OUT_SECS: f32 = 0.32;
 /// Brushing past the card edge should not flicker it.
 const LEAVE_GRACE: Duration = Duration::from_millis(140);
 const FLASH: Duration = Duration::from_millis(1800);
+const LABEL_DOUBLE_CLICK: Duration = Duration::from_millis(450);
 const MAX_RESULTS: usize = 80;
 
 /// What a row does when used.
@@ -175,6 +176,7 @@ pub(in crate::app) struct Rows {
 #[derive(Clone, Debug)]
 struct TextRow {
     value: String,
+    default: Option<&'static str>,
     password: bool,
     multiline: bool,
     /// Leaving the field applies it (no Apply button).
@@ -211,7 +213,7 @@ impl Rows {
             _ => String::new(),
         };
         let values = ItemValues { current, ..Default::default() };
-        self.items.push(Item { kind, help: help.to_owned(), cvar: cvar.to_owned(), values });
+        self.items.push(Item { kind, help: help.to_owned(), cvar: cvar.to_owned(), values, indent: 0 });
         self.ids.push(id);
         self.ranges.push(None);
         self.buttons.push(Vec::new());
@@ -341,6 +343,16 @@ impl Rows {
     pub(in crate::app) fn pending_key(&mut self, key: &'static str) {
         if let Some(slot) = self.pending_keys.last_mut() {
             *slot = Some(key);
+        }
+    }
+
+    /// Visually nest a group's rows under their parent control. All row IDs,
+    /// resets, hit testing and preset mappings remain unchanged.
+    pub(in crate::app) fn subsettings(&mut self, build: impl FnOnce(&mut Self)) {
+        let start = self.items.len();
+        build(self);
+        for item in &mut self.items[start..] {
+            item.indent = item.indent.saturating_add(1);
         }
     }
 
@@ -476,7 +488,20 @@ impl Rows {
             hint: hint.to_owned(),
             action: action.map(str::to_owned),
         });
-        self.attach_text(TextRow { value: value.to_owned(), password, multiline: false, commit_on_blur: action.is_none() });
+        let default = (!password && !cvar.is_empty()).then(|| super::cvar_registry().find(cvar)).flatten()
+            .map(|def| def.entry.default);
+        if let Some((default, item)) = default.zip(self.items.last_mut()) {
+            item.values.current = value.to_owned();
+            item.values.default = default.to_owned();
+            item.values.modified = value != default && !matches!(
+                (value.parse::<f64>(), default.parse::<f64>()),
+                (Ok(value), Ok(default)) if value == default
+            );
+            item.values.resettable = true;
+        }
+        self.attach_text(TextRow {
+            value: value.to_owned(), default, password, multiline: false, commit_on_blur: action.is_none(),
+        });
         if action.is_some() {
             if let Some(ids) = self.buttons.last_mut() {
                 *ids = vec![id];
@@ -491,7 +516,9 @@ impl Rows {
             hint: hint.to_owned(),
             rows,
         }, id.into(), help, "");
-        self.attach_text(TextRow { value: value.to_owned(), password: false, multiline: true, commit_on_blur: false });
+        self.attach_text(TextRow {
+            value: value.to_owned(), default: None, password: false, multiline: true, commit_on_blur: false,
+        });
     }
 
     fn attach_text(&mut self, text: TextRow) {
@@ -595,6 +622,7 @@ pub(in crate::app) struct SettingsPageUi {
     active: bool,
     pointer: [f32; 2],
     hover: Option<Hit>,
+    label_click: Option<(usize, Id, Instant)>,
     open: Option<usize>,
     drag: Option<usize>,
     scroll_drag: Option<(SettingsScroll, ScrollDrag)>,
@@ -1023,6 +1051,7 @@ impl App {
             let ui = &mut self.settings_page;
             if ui.active {
                 ui.active = false;
+                ui.label_click = None;
                 ui.open = None;
                 ui.picker = None;
                 ui.number = None;
@@ -1122,6 +1151,7 @@ impl App {
         }
         if ui.page_key != Some(key) {
             ui.page_key = Some(key);
+            ui.label_click = None;
             ui.preset_dialog = None;
             ui.detail = None;
             ui.text = None;
@@ -1196,6 +1226,7 @@ impl App {
             }
             WindowEvent::Focused(false) | WindowEvent::Resized(_) => {
                 self.settings_page.scroll_drag = None;
+                self.settings_page.label_click = None;
                 false
             }
             WindowEvent::CursorLeft { .. } => {
@@ -1205,11 +1236,15 @@ impl App {
                 }
                 ui.inside = false;
                 ui.hover = None;
+                ui.label_click = None;
                 self.publish_ui();
                 false
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
                 self.settings_click()
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Middle, .. } => {
+                self.settings_middle_click()
             }
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
                 if self.settings_page.scroll_drag.take().is_some() {
@@ -1282,8 +1317,21 @@ impl App {
     }
 
     fn settings_click(&mut self) -> bool {
+        let previous_label = self.settings_page.label_click.take();
         let Some((view, rows, l)) = self.settings_layout() else { return false };
         let hit = page::hit(&l, &view, self.settings_page.pointer);
+        let reset_label = if let Some(Hit::Label(i)) = hit {
+            let id = rows.ids[i];
+            let now = Instant::now();
+            let double_click = previous_label.is_some_and(|(last, last_id, at)|
+                last == i && last_id == id && now.duration_since(at) <= LABEL_DOUBLE_CLICK);
+            if !double_click {
+                self.settings_page.label_click = Some((i, id, now));
+            }
+            double_click
+        } else {
+            false
+        };
         // Clicking anywhere but the value box being typed into applies it.
         if self.settings_page.number.as_ref().is_some_and(|n| hit != Some(Hit::Value(n.item))) {
             self.settings_commit_number(&rows);
@@ -1452,13 +1500,10 @@ impl App {
             Hit::Packages(hit) => self.packages_hit(hit),
             Hit::Downloads(hit) => self.downloads_hit(hit),
             Hit::Result(i) => self.settings_apply(rows.ids[i], Value::Press),
+            Hit::Label(i) if reset_label => self.settings_reset_row(&rows, i),
             Hit::Reset => {
                 if let Some(i) = view.focus {
-                    if let Some(Some(reset)) = rows.resets.get(i).copied() {
-                        self.settings_apply(reset, Value::Press);
-                    } else if let Some(Some(default)) = rows.defaults.get(i).copied() {
-                        self.settings_apply_row(&rows, i, default);
-                    }
+                    self.settings_reset_row(&rows, i);
                 }
             }
             Hit::Preset(k) => self.settings_page.preset_dialog = Some(k),
@@ -1472,11 +1517,52 @@ impl App {
                 self.egui_repaint_requested = true;
             }
             Hit::Discard => self.discard_video_changes(),
-            Hit::Row(_) | Hit::Card => {}
+            Hit::Label(_) | Hit::Row(_) | Hit::Card => {}
         }
         self.settings_refresh_hover();
         self.publish_ui();
         true
+    }
+
+    fn settings_middle_click(&mut self) -> bool {
+        self.settings_page.label_click = None;
+        let Some((view, rows, l)) = self.settings_layout() else { return false };
+        let Some(hit) = page::hit(&l, &view, self.settings_page.pointer) else { return false };
+        let Some(i) = hit.item() else { return false };
+        if matches!(hit, Hit::Option(..) | Hit::Picker(..)) || !view.items[i].values.resettable {
+            return false;
+        }
+        self.settings_reset_row(&rows, i);
+        self.settings_refresh_hover();
+        self.publish_ui();
+        true
+    }
+
+    fn settings_reset_row(&mut self, rows: &Rows, i: usize) {
+        let id = rows.ids[i];
+        let ui = &mut self.settings_page;
+        if ui.number.as_ref().is_some_and(|edit| edit.item == i) {
+            ui.number = None;
+        }
+        if rows.texts[i].is_some() && ui.text.as_ref().is_some_and(|edit| edit.id == id) {
+            ui.text = None;
+        }
+        if ui.open == Some(i) {
+            ui.open = None;
+            ui.picker = None;
+        }
+        if ui.drag == Some(i) {
+            ui.drag = None;
+            ui.staged = None;
+            self.settings_sync_relight_defer();
+        }
+        if let Some(reset) = rows.resets[i] {
+            self.settings_apply(reset, Value::Press);
+        } else if let Some(default) = rows.defaults[i] {
+            self.settings_apply_row(rows, i, default);
+        } else if let Some(default) = rows.texts[i].as_ref().and_then(|text| text.default) {
+            self.settings_apply_text(id, default.to_owned());
+        }
     }
 
     fn settings_drag_to(&mut self, i: usize) {
@@ -1558,6 +1644,7 @@ impl App {
     }
 
     fn settings_wheel(&mut self, delta: &MouseScrollDelta) -> bool {
+        self.settings_page.label_click = None;
         let Some((view, _, l)) = self.settings_layout() else { return false };
         let p = self.settings_page.pointer;
         if self.settings_page.open.is_some() {

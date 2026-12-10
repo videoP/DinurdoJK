@@ -1158,7 +1158,7 @@ fn create_rain_haze_resources(device: &wgpu::Device) -> RainHazeResources {
         bind_group_layouts: &[Some(&layout)],
         immediate_size: 0,
     });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+    let pipeline = crate::renderer::screen_slang::compute(device, crate::renderer::screen_slang::ComputeShader::RainHazeMask, &wgpu::ComputePipelineDescriptor {
         label: Some("JKA rain haze exposure pipeline"),
         layout: Some(&pipeline_layout),
         module: &shader,
@@ -1572,7 +1572,7 @@ fn create_rain_gpu_resources(
         bind_group_layouts: &[Some(&sim_layout)],
         immediate_size: 0,
     });
-    let sim_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+    let sim_pipeline = crate::renderer::screen_slang::compute(device, crate::renderer::screen_slang::ComputeShader::RainSim, &wgpu::ComputePipelineDescriptor {
         label: Some("JKA GPU rain simulation pipeline"),
         layout: Some(&sim_pipeline_layout),
         module: &sim_shader,
@@ -1665,7 +1665,7 @@ fn create_rain_drop_pipeline(
     surface_format: wgpu::TextureFormat,
     sample_count: u32,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    crate::renderer::screen_slang::render(device, crate::renderer::screen_slang::ScreenShader::Rain, &wgpu::RenderPipelineDescriptor {
         label: Some("JKA GPU rain drop pipeline"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -1706,7 +1706,7 @@ fn create_rain_splash_pipeline(
     surface_format: wgpu::TextureFormat,
     sample_count: u32,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    crate::renderer::screen_slang::render(device, crate::renderer::screen_slang::ScreenShader::Rain, &wgpu::RenderPipelineDescriptor {
         label: Some("JKA GPU rain splash pipeline"),
         layout: Some(layout),
         vertex: wgpu::VertexState {

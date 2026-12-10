@@ -1331,6 +1331,7 @@ fn build_character_model(
         source_jiggles: (!hair_jiggles.is_empty()).then(|| Arc::new(hair_jiggles)),
         source_jiggles_enabled: promoted_hair > 0,
         emote_contacts: Default::default(),
+        blob_bind_radius: Default::default(),
         humanoid,
         animations,
         anim_events,
@@ -1572,7 +1573,90 @@ pub(in crate::cgame::player_presenter) fn build_static_glm(
         gla.skeleton.len(),
         gla_qpath,
     );
-    Ok(SaberModelAsset { glm, gla, animation_gla, retargeter, animations, surfaces })
+    Ok(SaberModelAsset { blob_bind_radius: Default::default(), glm, gla, animation_gla, retargeter, animations, surfaces })
+}
+
+pub(crate) struct PlayerMediaSource {
+    assets: AssetSearchPath,
+    shared: Arc<ModelLoadShared>,
+    models: HashMap<String, Arc<SaberModelAsset>>,
+}
+
+pub(crate) struct PlayerMediaPrepared {
+    source: PlayerMediaSource,
+    textures: Textures,
+    arcs: HashMap<usize, Arc<TextureData>>,
+    pub uploads: Vec<Arc<TextureData>>,
+    pub spurt: Option<Result<crate::ninja_blood_air::spurt::Clip, String>>,
+}
+
+impl PlayerMediaSource {
+    pub(crate) fn prepare(mut self, models: &std::collections::BTreeSet<String>, sabers: &[SaberDefinition],
+        shaders: &std::collections::BTreeSet<String>, blood: bool, cancel: &std::sync::atomic::AtomicBool,
+        progress: impl Fn(usize, usize, usize)) -> Result<PlayerMediaPrepared, String> {
+        let mut uploads = Vec::new();
+        let paths = models.iter().filter(|path| path.to_ascii_lowercase().ends_with(".glm"))
+            .map(|path| (path.as_str(), None, path.as_str()))
+            .chain(sabers.iter().map(|s| (s.model.as_str(), s.custom_skin.as_deref(), s.name.as_str())));
+        let total = paths.clone().count();
+        for (i, (path, skin, label)) in paths.enumerate() {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) { return Err("cancelled".into()); }
+            let key = static_model_key(path, skin, false);
+            if !self.models.contains_key(&key) {
+                if let Ok(model) = build_static_glm(&mut WorkerModelSource { vfs: &mut self.assets, shared: &self.shared }, path, skin, label, false) {
+                    self.models.insert(key.clone(), Arc::new(model));
+                }
+            }
+            if let Some(asset) = self.models.get(&key) { collect_gameplay_glm_textures(asset, &mut uploads); }
+            progress(0, i + 1, total);
+        }
+        progress(0, 1, 1);
+        let mut textures = Textures::new();
+        let mut arcs = HashMap::new();
+        let mut load = |assets: &mut AssetSearchPath, image: &str, clamp: bool| {
+            if image.is_empty() || image.starts_with('$') { return; }
+            if let Some(index) = textures.load(assets, image, clamp) {
+                let texture = arcs.entry(index).or_insert_with(|| Arc::new(textures.images[index].clone()));
+                uploads.push(texture.clone());
+            }
+        };
+        for (i, shader) in shaders.iter().enumerate() {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) { return Err("cancelled".into()); }
+            if shader.starts_with("powerups/") || shader.starts_with("gfx/misc/") || shader.starts_with("gfx/damage/") {
+                let effective = self.shared.shader_remaps.effective_name(shader);
+                if let Some(authored) = jka_assets::shader::find_shader(&self.shared.shaders, &effective) {
+                    for stage in &authored.stages { load(&mut self.assets, &stage.image, stage.clamp); }
+                } else { load(&mut self.assets, &effective, false); }
+            }
+            progress(1, i + 1, shaders.len() + usize::from(blood));
+        }
+        drop(load);
+        if blood && !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(assets) = crate::cgame::skin_gore::ensure_assets(&mut self.assets) {
+                uploads.extend([assets.albedo.clone(), assets.normal.clone(), assets.metallic.clone(), assets.detail.clone()]);
+            }
+        }
+        let spurt = if blood && crate::ninja_blood::enabled() && !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            Some(crate::ninja_blood_air::spurt::Clip::load_from_assets(&mut self.assets))
+        } else { None };
+        progress(1, 1, 1);
+        Ok(PlayerMediaPrepared { source: self, textures, arcs, uploads, spurt })
+    }
+}
+
+fn collect_gameplay_glm_textures(asset: &SaberModelAsset, textures: &mut Vec<Arc<TextureData>>) {
+    for surface in &asset.surfaces {
+        textures.extend(surface.texture.iter().cloned());
+        if let Some(animation) = &surface.animation { textures.extend(animation.textures.iter().flatten().cloned()); }
+        for stage in &surface.stages {
+            textures.extend(stage.texture.iter().cloned());
+            if let Some(animation) = &stage.animation { textures.extend(animation.textures.iter().flatten().cloned()); }
+        }
+        if let Some(overlay) = &surface.overlay {
+            textures.extend(overlay.texture.iter().cloned());
+            if let Some(animation) = &overlay.animation { textures.extend(animation.textures.iter().flatten().cloned()); }
+        }
+    }
 }
 
 impl PlayerPresenter {
@@ -1937,6 +2021,37 @@ impl PlayerPresenter {
             );
         }
         Ok(retried)
+    }
+
+    /// Force the ordinary gameplay model cache to be populated before the
+    /// first draw (rather than enqueueing the async model job on first use).
+    pub(crate) fn gameplay_media_source(&self) -> PlayerMediaSource {
+        PlayerMediaSource { assets: self.assets.fork(), shared: self.load_shared.clone(), models: self.saber_models.clone() }
+    }
+
+    pub(crate) fn install_gameplay_media(&mut self, prepared: PlayerMediaPrepared) -> bool {
+        if !Arc::ptr_eq(&self.load_shared, &prepared.source.shared)
+            || self.assets.index_token() != prepared.source.assets.index_token()
+            || self.assets.asset_overrides_allowed() != prepared.source.assets.asset_overrides_allowed()
+            || self.assets.pbr_asset_overrides_allowed() != prepared.source.assets.pbr_asset_overrides_allowed() { return false; }
+        let base = self.textures.merge_gameplay_media(prepared.textures);
+        self.texture_arcs.extend(prepared.arcs.into_iter().map(|(i, arc)| (base + i, arc)));
+        for (key, model) in prepared.source.models { self.saber_models.entry(key).or_insert(model); }
+        true
+    }
+
+    pub(crate) fn preload_equipped_sabers(&self, game: &crate::cgame::ClientGameState,
+        siege: &[jka_assets::siege::SiegeClassVisual]) -> Vec<SaberDefinition> {
+        let mut definitions = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for client in 0..32 {
+            let Some(info) = game.client_info(client, siege) else { continue; };
+            for definition in self.equipped_sabers(&info).into_iter().flatten() {
+                if !seen.insert(definition.name.clone()) { continue; }
+                definitions.push(definition);
+            }
+        }
+        definitions
     }
 
     pub(in crate::cgame::player_presenter) fn register_client_saber_assets(

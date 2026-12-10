@@ -818,7 +818,7 @@ pub(in crate::renderer) fn generated_source(
         let _ = writeln!(generated, "@location({location}) {flat}{name}: {ty},");
     }
     let surface_id_input = if baked { "@location(6) legacy_dlight_surface_id: u32, " } else { "" };
-    let _ = writeln!(generated, "}};\n@vertex fn vs_generated(input: VertexIn, {surface_id_input}@builtin(instance_index) instance_index: u32) -> GeneratedVertexOut {{\nvar output: GeneratedVertexOut;");
+    let _ = writeln!(generated, "}};\n@vertex fn vs_generated(input: VertexIn, {surface_id_input}@builtin(instance_index) instance_index: u32, @builtin(vertex_index) vertex_index: u32) -> GeneratedVertexOut {{\nvar output: GeneratedVertexOut;");
     if enhanced {
         let surface_id = if baked { "legacy_dlight_surface_id" } else { "0xffffffffu" };
         let _ = writeln!(generated, "let surface = world_vertex(input, instance_index, {surface_id});\noutput.clip_position = surface.clip_position;");
@@ -841,6 +841,9 @@ pub(in crate::renderer) fn generated_source(
         if v.static_bsp_ao {
             generated.push_str("output.sky_dir_ao = vec4<f32>(vec3<f32>(0.0), input.static_ao);\n");
         }
+    }
+    if fields.iter().any(|(name, _)| *name == "static_ao_uv") {
+        generated.push_str("let ao_uv = static_ao_vertex_uv(vertex_index, instance_index);\nif (ao_uv.x >= 0.0) { output.static_ao_uv = ao_uv; output.sky_dir_ao.w = 3.0; }\n");
     }
     if has_wave {
         generated.push_str("output.wave_color = vertex_wave_gens(vec4<f32>(1.0));\n");
@@ -886,6 +889,9 @@ pub(in crate::renderer) fn generated_source(
                     "1.0"
                 },
             );
+        if !fields.iter().any(|(name, _)| *name == "static_ao_uv") {
+            body = body.replace("input.static_ao_uv", "vec2<f32>(-1.0)");
+        }
         if !needs_color {
             body = body.replace("input.color", "vec4<f32>(1.0)");
         }
@@ -922,6 +928,7 @@ impl GeneratedInterface {
             (shape.vertex_color, ("color", "vec4<f32>")),
             (needs_position, ("world_position", "vec3<f32>")),
             (v.static_bsp_ao, ("sky_dir_ao", "vec4<f32>")),
+            (v.static_bsp_ao && v.static_bsp_ao_atlas, ("static_ao_uv", "vec2<f32>")),
             (enhanced, ("world_normal", "vec3<f32>")),
             (v.surface_deformation, ("shell_kind", "u32")),
             (v.surface_deformation, ("shell_coverage", "f32")),

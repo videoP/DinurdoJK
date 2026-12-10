@@ -14,6 +14,89 @@ use crate::renderer::{
     WorldUploadTimings, PBR_PROFILE_MATERIALS, PBR_PROFILE_PARALLAX_OCCLUSION,
 };
 
+// Reserved, not committed. Unoptimized builds need over 8 MiB for scene
+// initialization, and Slang compiles run on the calling thread.
+const RENDER_STACK_BYTES: usize = 32 * 1024 * 1024;
+
+const BAKE_INITIAL: u32 = 131_072;
+const BAKE_MIN: u32 = 4096;
+const BAKE_MAX: u32 = 524_288;
+
+/// Work allowance in estimated ray queries, including next-event visibility.
+/// Feedback is successful frame cadence (including present/pacer), not CPU
+/// encoder time. A pause still runs cache state transitions and periodic
+/// recovery measurements; no rendering FPS cap is imposed here.
+struct WorldGiPacer {
+    budget:u32, last:Option<Instant>, seconds:f64, frames:u32,
+    monitor_hz:f64, monitor_checked:Option<Instant>, last_target:f64, last_report:Option<Instant>,
+}
+impl Default for WorldGiPacer {
+    fn default()->Self {Self{budget:BAKE_INITIAL,last:None,seconds:0.0,frames:0,monitor_hz:60.0,monitor_checked:None,last_target:0.0,last_report:None}}
+}
+impl WorldGiPacer {
+    fn step(&mut self, now:Instant, renderer:&Renderer, fps_cap:u32, previous_presented:bool, hidden:bool)->u32 {
+        if hidden {
+            self.last=None;self.seconds=0.0;self.frames=0;
+            self.budget=BAKE_INITIAL;
+            return BAKE_MAX;
+        }
+        if !renderer.background_world_gi_pending() {
+            self.last=None;self.seconds=0.0;self.frames=0;self.budget=BAKE_INITIAL;
+            return BAKE_INITIAL;
+        }
+        let mode=crate::renderer::world_gi_bake_fps();
+        if mode<0 {self.last=None;self.seconds=0.0;self.frames=0;return BAKE_MAX;}
+        if self.monitor_checked.is_none_or(|t|now.saturating_duration_since(t)>=Duration::from_secs(1)) {
+            self.monitor_checked=Some(now);
+            if let Some(hz)=renderer.window.current_monitor().and_then(|m|m.refresh_rate_millihertz()) {
+                self.monitor_hz=(f64::from(hz)/1000.0).max(1.0);
+            }
+        }
+        let mut target=if mode==0 {self.monitor_hz}else{f64::from(mode)};
+        if fps_cap>0 {target=target.min(f64::from(fps_cap));}
+        if (target-self.last_target).abs()>0.1 {
+            self.last_target=target;self.seconds=0.0;self.frames=0;self.last=None;self.budget=BAKE_INITIAL;
+        }
+        let last=self.last.replace(now);
+        if previous_presented {
+            if let Some(last)=last {
+                let dt=now.saturating_duration_since(last).as_secs_f64();
+                if dt>0.0 && dt<1.0 {self.seconds+=dt;self.frames+=1;}
+            }
+        } else {self.seconds=0.0;self.frames=0;}
+        if self.seconds>=0.20 && self.frames>=2 {
+            let ratio=self.seconds*target/f64::from(self.frames);
+            self.budget=adjust_world_gi_budget(self.budget,ratio);
+            if self.last_report.is_none_or(|t|now.saturating_duration_since(t)>=Duration::from_secs(3)) {
+                eprintln!("[WorldGI] bake pacing: target {:.1} FPS, measured {:.1} FPS, allowance {} / {} estimated ray queries/frame",target,f64::from(self.frames)/self.seconds,self.budget,BAKE_MAX);
+                self.last_report=Some(now);
+            }
+            self.seconds=0.0;self.frames=0;
+        }
+        self.budget
+    }
+}
+fn adjust_world_gi_budget(budget:u32, frame_ratio:f64)->u32 {
+    if frame_ratio>1.04 {
+        if budget<=BAKE_MIN {0}else{(f64::from(budget)*0.65/frame_ratio).max(f64::from(BAKE_MIN)) as u32}
+    }else if frame_ratio<=1.01 {
+        // Slowly probe available headroom (including a capped/vsynced game).
+        if budget==0 {BAKE_MIN}else{(budget+ (budget/4).max(1024)).min(BAKE_MAX)}
+    }else{budget}
+}
+#[cfg(test)]
+mod world_gi_pacer_tests {
+    use super::*;
+    #[test] fn backs_off_and_recovers(){
+        let mut b=BAKE_INITIAL;
+        for _ in 0..32 {b=adjust_world_gi_budget(b,1.5);}
+        assert_eq!(b,0);
+        for _ in 0..64 {b=adjust_world_gi_budget(b,0.8);}
+        assert_eq!(b,BAKE_MAX);
+        assert_eq!(adjust_world_gi_budget(BAKE_MIN,1.02),BAKE_MIN);
+    }
+}
+
 /// Newest app snapshot plus a publish counter, so the render loop can skip the
 /// clone and every mailbox setter when no new snapshot arrived since the last
 /// frame (the renderer often runs faster than the app publishes).
@@ -83,6 +166,38 @@ fn stop_for_device_loss(
 
 // Mailbox-only updates: do not run these for each late-latched render frame.
 #[inline]
+fn enforce_visibility_debug_policy(
+    renderer: &mut Renderer,
+    policy: super::VisibilityDebugPolicy,
+    previous: &mut Option<super::VisibilityDebugPolicy>,
+) {
+    let restore_world = previous.is_some_and(|p| !p.world_allowed) && policy.world_allowed;
+    let restore_wire = previous.is_some_and(|p| !p.wireframe_allowed) && policy.wireframe_allowed;
+    if !policy.wireframe_allowed || restore_wire {
+        renderer.set_wireframe_mask(if policy.wireframe_allowed { policy.wireframe_mask } else { 0 });
+    }
+    if !policy.world_allowed || restore_world {
+        let inline = !policy.world_allowed || policy.draw_inline_models;
+        let bsp_models = !policy.world_allowed || policy.draw_bsp_model_surfaces;
+        let probe = if policy.world_allowed { policy.world_stage_probe } else { 0 };
+        renderer.set_draw_inline_models(inline);
+        if renderer.draw_bsp_model_surfaces != bsp_models || renderer.world_stage_probe != probe {
+            renderer.set_world_stage_debug(bsp_models, probe);
+        }
+        renderer.set_competitive_ab(if policy.world_allowed { policy.competitive_ab } else { 0 });
+        renderer.set_debug_world_vertex_alpha_one(policy.world_allowed && policy.debug_world_vertex_alpha_one);
+        renderer.debug_volumes.triggers_enabled = policy.world_allowed && policy.draw_triggers;
+        renderer.debug_volumes.clips_enabled = policy.world_allowed && policy.draw_clip_brushes;
+        if !policy.world_allowed {
+            renderer.debug_volumes.entities_enabled = false;
+        }
+        renderer.set_cull_debug(if policy.world_allowed { policy.cull_debug } else { crate::ui::CullDebugMode::Off });
+        renderer.capsule_shadow_debug = policy.world_allowed && policy.capsule_shadow_debug
+            && renderer.thermal_vision == 0 && renderer.capsule_shadow_geometry == 0;
+    }
+    *previous = Some(policy);
+}
+
 fn apply_snapshot_overlays(renderer: &mut Renderer, snapshot: &RenderSnapshot) {
     // HUD input/velocity/health are mailbox state just like the camera:
     // update only the tiny hot vertex buffer when they actually change.
@@ -117,6 +232,7 @@ fn prepare_frame_snapshot(renderer: &mut Renderer, snapshot: &RenderSnapshot) {
     renderer.vanilla_wake_mode = snapshot.vanilla_wake_mode;
     renderer.vanilla_wake_contacts = Arc::clone(&snapshot.vanilla_wake_contacts);
     renderer.river_actors = Arc::clone(&snapshot.ocean_actors);
+    renderer.grass_renderer.set_interaction_sources(Arc::clone(&snapshot.grass_actors), Arc::clone(&snapshot.grass_impacts));
     renderer.river_ninja_entities = snapshot.ninja_entities.clone();
     if let Some(ocean) = renderer.ocean.as_mut() {
         ocean.set_lake_actors(&snapshot.ocean_actors);
@@ -253,6 +369,7 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::SetFootprintMode(..) => "SetFootprintMode",
         RenderCommand::SetGrassEnabled(..) => "SetGrassEnabled",
         RenderCommand::SetGrassStyle(..) => "SetGrassStyle",
+        RenderCommand::SetGrassBurning(..) => "SetGrassBurning",
         RenderCommand::SetGrassPrecompute(..) => "SetGrassPrecompute",
         RenderCommand::SetGrassMidLod(..) => "SetGrassMidLod",
         RenderCommand::SetGrassFrontToBack(..) => "SetGrassFrontToBack",
@@ -273,7 +390,6 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::SetPerfTrace(..) => "SetPerfTrace",
         RenderCommand::SetGpuTimings(..) => "SetGpuTimings",
         RenderCommand::SetBlueSkyDiag(..) => "SetBlueSkyDiag",
-        RenderCommand::SetBlueSkyCubeAB(..) => "SetBlueSkyCubeAB",
         RenderCommand::SetFxZeroAlphaDiscard(..) => "SetFxZeroAlphaDiscard",
         RenderCommand::SetDebugWorldVertexAlphaOne(..) => "SetDebugWorldVertexAlphaOne",
         RenderCommand::SetGhoul2BatchDraws(..) => "SetGhoul2BatchDraws",
@@ -309,6 +425,7 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::SetTintedGlass(..) => "SetTintedGlass",
         RenderCommand::SetTintedGlassDebug(..) => "SetTintedGlassDebug",
         RenderCommand::SetEntityShadowLight(..) => "SetEntityShadowLight",
+        RenderCommand::SetMaterialMapDebug(_) => "SetMaterialMapDebug",
         RenderCommand::SetPbrSettings { .. } => "SetPbrSettings",
         RenderCommand::SetCascadedShadows(..) => "SetCascadedShadows",
         RenderCommand::SetCsmCoverageAB(..) => "SetCsmCoverageAB",
@@ -316,6 +433,7 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::SetFoliageWind(..) => "SetFoliageWind",
         RenderCommand::SetLavaPromotion(..) => "SetLavaPromotion",
         RenderCommand::SetPom(..) => "SetPom",
+        RenderCommand::SetHmmFade { .. } => "SetHmmFade",
         RenderCommand::SetPlanarReflectionDebug(..) => "SetPlanarReflectionDebug",
         RenderCommand::SetPuddleDebug(..) => "SetPuddleDebug",
         RenderCommand::SetPuddleSkyBlend { .. } => "SetPuddleSkyBlend",
@@ -358,6 +476,9 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::RemoveStudioSource(..) => "RemoveStudioSource",
         RenderCommand::UnloadMap => "UnloadMap",
         RenderCommand::GrowInlineInstances { .. } => "GrowInlineInstances",
+        RenderCommand::PreloadCombatMedia { .. } => "PreloadCombatMedia",
+        RenderCommand::PollGameplayBlood { .. } => "PollGameplayBlood",
+        RenderCommand::PollGameplayMediaPipelines { .. } => "PollGameplayMediaPipelines",
         RenderCommand::LoadMap { .. } => "LoadMap",
         RenderCommand::RemapMap { .. } => "RemapMap",
         RenderCommand::Shutdown => "Shutdown",
@@ -499,7 +620,7 @@ impl RenderThread {
             .name("jka-render".into())
             // Full scene initialization and rendering have large descriptor
             // frames. Studio can enter an independent scene from this worker.
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(RENDER_STACK_BYTES)
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     render_thread_main(
@@ -748,7 +869,6 @@ pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, v
         .set_mode(&renderer.queue, video.footprints);
     let effective_lighting = video.effective_relighting();
     // Session-only A/B still needs to apply if changed before renderer startup.
-    renderer.blue_sky_cube_ab = if video.environment_mode == 0 { video.blue_sky_cube_ab.min(1) } else { 0 };
     renderer.set_post_effects(PostEffects {
         thermal_vision: video.thermal_vision,
         hdr: video.hdr,
@@ -759,11 +879,18 @@ pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, v
         glow: video.glow,
         halation: video.halation,
         ssao: video.ssao,
-        ssao_resolution: video.ssao_resolution,
+        ao_fields: video.ao_fields,
+        capsule_shadows: video.capsule_shadows,
+        capsule_shadow_geometry: video.capsule_shadow_geometry,
+        capsule_shadow_max_lights: video.capsule_shadow_max_lights,
+        capsule_shadow_inflate: video.capsule_shadow_inflate,
+        capsule_shadow_extend: video.capsule_shadow_extend,
+        capsule_shadow_min_softness: video.capsule_shadow_min_softness,
+        capsule_shadow_direct_strength: video.capsule_shadow_direct_strength,
+        capsule_shadow_debug: video.capsule_shadow_debug,
         static_bsp_ao: video.static_bsp_ao,
-        static_bsp_ao_lightmap: video.static_bsp_ao_lightmap,
+        static_bsp_ao_texel: video.static_bsp_ao_texel,
         static_bsp_ao_samples: video.static_bsp_ao_samples,
-        static_bsp_ao_resolution: video.static_bsp_ao_resolution,
         static_bsp_ao_strength: video.static_bsp_ao_strength,
         static_bsp_ao_range: video.static_bsp_ao_range,
         static_bsp_ao_current_cell: video.static_bsp_ao_current_cell,
@@ -774,7 +901,7 @@ pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, v
         dlss_mode: video.dlss_mode,
         dlss_model: video.dlss_model,
         rt_taa: video.rt_taa,
-        contact_shadows: video.contact_shadows,
+        contact_shadows: video.contact_shadows && video.dynamic_shadows.menu_mode() == crate::ui::DynamicShadowsMode::Realistic,
         fog_mode: video.fog_mode,
         fog_strength: video.fog_strength,
         relighting_mode: video.active_relighting_mode(),
@@ -794,6 +921,7 @@ pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, v
         baked_sun_cache: effective_lighting.baked_sun_cache,
         lightmap_smoothing: video.lightmap_smoothing,
         baked_sun_aa: video.baked_sun_aa,
+        baked_sun_angular_diameter: video.baked_sun_angular_diameter,
         lightmap_signal: video.lightmap_signal,
         sun_receiver_normals: video.sun_receiver_normals,
         sun_terminator: video.sun_terminator,
@@ -812,7 +940,6 @@ pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, v
         sky_fractal_override: video.sky_fractal_override,
         sky_backend: video.sky_backend,
         blue_water_environment: effective_lighting.blue_water_environment,
-        cloud_backend: video.cloud_backend,
         cloud_portal_depth: video.cloud_portal_depth,
         clouds: video.clouds,
         cloud_type: video.cloud_type,
@@ -879,7 +1006,8 @@ pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, v
         split_toning: video.split_toning,
     });
     renderer.set_grass_enabled(video.grass);
-    renderer.grass_renderer.set_ninja_style(video.grass_ninja_style);
+    renderer.grass_renderer.set_style(if video.grass_tesseract_style { 2 } else { u8::from(video.grass_ninja_style) });
+    renderer.grass_renderer.set_burning(video.grass_burning);
     renderer.set_grass_precompute(video.grass_precompute);
     renderer.set_grass_mid_lod(video.grass_mid_lod);
     renderer.set_grass_front_to_back(video.grass_front_to_back);
@@ -962,6 +1090,8 @@ pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, v
     renderer.foliage_wind_enabled = video.foliage_wind;
     renderer.set_lava_promotion(video.lava_promotion);
     renderer.set_pom_enabled(video.pom);
+    renderer.set_material_map_debug(video.material_map_debug);
+    renderer.hmm_fade = [video.hmm_distance, video.hmm_fade_distance];
     renderer.set_planar_reflection_debug(video.planar_reflection_debug);
 }
 
@@ -1004,11 +1134,8 @@ pub(in crate::renderer) fn render_thread_main(
             return;
         }
     };
-    rverbose!(
-        1,
-        "[RENDER INIT] base device/resources/pipelines {:.1} ms",
-        renderer_init_started.elapsed().as_secs_f64() * 1000.0
-    );
+    let base_init_ms = renderer_init_started.elapsed().as_secs_f64() * 1000.0;
+    rverbose!(1, "[RENDER INIT] base device/resources/pipelines {base_init_ms:.1} ms");
     renderer.world_pipeline_catalog.encoded_specialization = initial_ui.video.encoded_world_specialization;
     renderer.set_vsync(initial_ui.video.vsync);
     {
@@ -1053,11 +1180,12 @@ pub(in crate::renderer) fn render_thread_main(
     renderer.set_ninja_fire_scene(snapshot.ninja_fire.clone(), snapshot.weather_server_time_ms);
     renderer.set_ninja_blood_scene(snapshot.ninja_blood.clone());
     renderer.ninja_fog.set_scene(snapshot.ninja_fog.as_ref());
-    rverbose!(
-        1,
-        "[RENDER INIT] ready after applying video state {:.1} ms total",
-        renderer_init_started.elapsed().as_secs_f64() * 1000.0
-    );
+    let ready_ms = renderer_init_started.elapsed().as_secs_f64() * 1000.0;
+    if ready_ms > 3000.0 {
+        eprintln!("[RENDER INIT SLOW] base {base_init_ms:.1} ms, ready after video state {ready_ms:.1} ms");
+    } else {
+        rverbose!(1, "[RENDER INIT] ready after applying video state {ready_ms:.1} ms total");
+    }
     // The UI must see the same HDR capability verdict used to select the
     // actual presentation format. Query even when SDR was requested.
     let hdr_capabilities = renderer.surface.get_capabilities(&renderer.adapter);
@@ -1102,6 +1230,7 @@ pub(in crate::renderer) fn render_thread_main(
     let mut competitive_submit_ms = 0.0;
     // Graph stage attribution is only taken from a completed render frame.
     let mut previous_graph_frame_complete = false;
+    let mut world_gi_pacer=WorldGiPacer::default();
     let mut presentmon = crate::presentmon::Controller::default();
     let mut last_r_speeds = Instant::now();
     let mut last_fx_diag_gpu = Instant::now();
@@ -1121,6 +1250,9 @@ pub(in crate::renderer) fn render_thread_main(
     let mut frontend_capture: Option<(PathBuf, bool, crate::renderer::FrontendSceneToken)> = None;
     let mut frontend_capture_token = None;
     let mut pending_background_present: Option<(u64, String)> = None;
+    // When the current pending world finished uploading; see the unfocused
+    // background-ready fallback after the frame result.
+    let mut pending_world_uploaded_at = Instant::now();
     let mut surface_retry_at: Option<Instant> = None;
     let mut was_preparation_only = false;
     let mut pending_world_uploaded: Option<(
@@ -1138,6 +1270,7 @@ pub(in crate::renderer) fn render_thread_main(
     // The render thread can run several times faster than camera/input updates.
     // Track the previous *camera snapshot* rather than the previous rendered frame
     // so camera motion remains visible instead of collapsing to zero at 2000+ FPS.
+    let mut previous_visibility_debug = None;
     let mut motion_reference_camera = snapshot.camera;
     let mut shake_rng = crate::camera::ShakeRng::default();
     let mut motion_camera_sample_dt = 1.0 / 120.0;
@@ -1152,6 +1285,11 @@ pub(in crate::renderer) fn render_thread_main(
     let mut last_render_returned: Option<Instant> = None;
     // Mailbox generation already applied; MAX forces the first frame to apply.
     let mut applied_snapshot_generation = u64::MAX;
+    // The HUD bar clears only on a final progress event; a job that finishes
+    // within one frame can be retired before its last event is read.
+    let mut static_ao_progress_shown = false;
+    let mut last_world_gi_progress:Option<(u32,&'static str)>=None;
+    let mut last_world_gi_event=Instant::now();
     let mut tile_probe_reported_at = Instant::now();
 
     // Opt-in console diagnostics. Keep the normal maximum-FPS path free of
@@ -1205,6 +1343,9 @@ pub(in crate::renderer) fn render_thread_main(
     let mut shader_progress_polled_at = Instant::now() - Duration::from_millis(100);
     let mut gamma_preparation = None;
     let mut first_frame_notified = false;
+    // Unfocused frames that did not present, since this instant (startup fallback).
+    let mut unfocused_unpresented_since: Option<Instant> = None;
+    let mut startup_unpresented_notified = false;
     let mut restart_loading_notified = false;
     let mut first_menu_frame_notified = false;
     let mut neon_compositor_ready_notified = false;
@@ -1257,7 +1398,7 @@ pub(in crate::renderer) fn render_thread_main(
                     // Renderer initialization needs the same stack budget as
                     // the primary render thread (large pipeline/future state).
                     match thread::Builder::new().name("studio-scene-init".into())
-                        .stack_size(8 * 1024 * 1024).spawn(move || {
+                        .stack_size(RENDER_STACK_BYTES).spawn(move || {
                         // Error scopes are per thread, and every allocation of
                         // this scene happens here: running out of VRAM fails
                         // this scene instead of hitting wgpu's fatal handler.
@@ -1386,6 +1527,7 @@ pub(in crate::renderer) fn render_thread_main(
                 crate::thread_activity::Task::RenderCommands,
             );
             if let Some((request_id, started, name, map, studio_world)) = deferred_load_map.take() {
+                renderer.reset_ninja_blood_media();
                 let map: Box<PreparedMap> = map;
                 let triangles = map.triangles;
                 let batches = map.batches.len();
@@ -1401,6 +1543,7 @@ pub(in crate::renderer) fn render_thread_main(
                 let upload_ended_at = Instant::now();
                 let upload_ms = upload_ended_at.duration_since(upload_started).as_secs_f64() * 1000.0;
                 pending_first_world_phases = Some((started, received_at, upload_started, upload_ended_at));
+                pending_world_uploaded_at = upload_ended_at;
                 pending_world_uploaded = Some((
                     request_id, started, name, triangles, batches, upload_ms,
                     upload_timings, timings, bsp_stats,
@@ -1416,6 +1559,7 @@ pub(in crate::renderer) fn render_thread_main(
                 world_request_id = Some(request_id);
                 last_baked_sun_auto_status = None;
                 let upload_ms = upload_started.elapsed().as_secs_f64() * 1000.0;
+                pending_world_uploaded_at = Instant::now();
                 pending_world_uploaded = Some((
                     request_id, started, name, triangles, batches, upload_ms,
                     upload_timings, timings, bsp_stats,
@@ -1772,7 +1916,10 @@ pub(in crate::renderer) fn render_thread_main(
                         renderer.set_grass_enabled(enabled)
                     }
                     Ok(RenderCommand::SetGrassStyle(enabled)) => {
-                        renderer.grass_renderer.set_ninja_style(enabled);
+                        renderer.grass_renderer.set_style(enabled);
+                    }
+                    Ok(RenderCommand::SetGrassBurning(enabled)) => {
+                        renderer.grass_renderer.set_burning(enabled);
                     }
                     Ok(RenderCommand::SetGrassPrecompute(enabled)) => {
                         renderer.set_grass_precompute(enabled)
@@ -1893,16 +2040,11 @@ pub(in crate::renderer) fn render_thread_main(
                             if enabled { "enabled" } else { "disabled" }
                         );
                     }
-                    Ok(RenderCommand::SetBlueSkyCubeAB(mode)) => {
-                        renderer.blue_sky_cube_ab = mode.min(1);
-                        println!("[BLUE SKY CUBE A/B] {} (Baked Relighting only; clouds/weather fall back live)",
-                            if renderer.blue_sky_cube_ab == 0 { "A: live" } else { "B: cached cube" });
-                    }
                     Ok(RenderCommand::SetBlueSkyDiag(mask)) => {
                         renderer.blue_sky_diag = mask & 15;
                         println!("[BLUE SKY DIAG] mask={} sky_backend={} relighting={} clouds={} cloud_backend={} native_world_lighting={:.2} scene_format={:?} aerial_skip={} composite_skip={}",
                             renderer.blue_sky_diag, renderer.sky_backend, renderer.relighting_mode,
-                            renderer.clouds_enabled, renderer.cloud_backend,
+                            renderer.clouds_enabled, 1,
                             renderer.blue_water_environment.world_lighting, renderer.scene_format(),
                             renderer.blue_sky_diag & 2 != 0, renderer.blue_sky_diag & 6 != 0);
                     }
@@ -2048,6 +2190,9 @@ pub(in crate::renderer) fn render_thread_main(
                     Ok(RenderCommand::SetEntityShadowLight(source)) => {
                         renderer.set_entity_shadow_light(source);
                     }
+                    Ok(RenderCommand::SetMaterialMapDebug(mode)) => {
+                        renderer.set_material_map_debug(mode);
+                    }
                     Ok(RenderCommand::SetPbrSettings {
                         enabled,
                         cubemaps,
@@ -2070,6 +2215,9 @@ pub(in crate::renderer) fn render_thread_main(
                     }
                     Ok(RenderCommand::SetPom(enabled)) => {
                         renderer.set_pom_enabled(enabled);
+                    }
+                    Ok(RenderCommand::SetHmmFade { distance, fade }) => {
+                        renderer.hmm_fade = [distance, fade];
                     }
                     Ok(RenderCommand::SetPlanarReflectionDebug(mode)) => {
                         renderer.set_planar_reflection_debug(mode);
@@ -2413,6 +2561,35 @@ pub(in crate::renderer) fn render_thread_main(
                         renderer.load_map(*map);
                         last_baked_sun_auto_status = None;
                     }
+                    Ok(RenderCommand::PollGameplayBlood { cancel, reply }) => {
+                        if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
+                        let _ = reply.send(renderer.poll_ninja_blood_media());
+                        break;
+                    }
+                    Ok(RenderCommand::PollGameplayMediaPipelines { modes, cancel, reply }) => {
+                        if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
+                        let counts = renderer.dynamic_model_renderer.poll_gameplay_media_pipelines(
+                            &mut renderer.pipeline_jobs, &renderer.device, &modes);
+                        let _ = reply.send(counts);
+                        // Draw the retained loading screen between polls.
+                        break;
+                    }
+                    Ok(RenderCommand::PreloadCombatMedia { textures, screen, icons, cancel, reply }) => {
+                        if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
+                        // frame_texture_keys is pointer-keyed scratch; clear it
+                        // before and after a non-frame batch.
+                        renderer.dynamic_model_renderer.frame_texture_keys.clear();
+                        for texture in &textures {
+                            renderer.dynamic_model_renderer.ensure_texture(&mut renderer.baked_brightness,
+                                &renderer.device, &renderer.queue, Some(texture), None);
+                        }
+                        renderer.dynamic_model_renderer.frame_texture_keys.clear();
+                        for texture in &screen { renderer.ensure_screen_fx_texture(texture); }
+                        let result = if icons { renderer.load_ui_icons(true) } else { Ok(true) };
+                        let _ = reply.send(result);
+                        // A bounded upload batch, then a chance to present.
+                        break;
+                    }
                     Ok(RenderCommand::LoadMap {
                         request_id,
                         started,
@@ -2497,10 +2674,29 @@ pub(in crate::renderer) fn render_thread_main(
                 .unwrap_or(0.0);
             loop_sections.drain_ms = lap(&mut loop_mark);
             if let Some((completed, total)) = renderer.poll_static_ao_progress() {
+                static_ao_progress_shown = completed < total;
                 let _ = proxy.send_event(UserEvent::StaticAoProgress { completed, total });
+            }
+            let world_gi_progress=if crate::renderer::cached_world_gi_requested(renderer.sun_override,renderer.relighting_mode) {
+                renderer.rc_cached_preview.as_ref().and_then(|c|c.preview.as_ref()).and_then(|p|p.cached_progress())
+                    .map(|(percent,stage)| {
+                        if renderer.world_gi_bake_budget==0 && matches!(stage,"WORLD GI: PREVIEW"|"WORLD GI: BAKING"|"WORLD GI: RESOLVE"|"WORLD GI: PROBES") {
+                            (percent,"WORLD GI: PAUSED (FPS TARGET)")
+                        }else{(percent,stage)}
+                    })
+            }else{None};
+            if world_gi_progress!=last_world_gi_progress && (world_gi_progress.map(|p|p.1)!=last_world_gi_progress.map(|p|p.1)
+                || last_world_gi_event.elapsed()>=std::time::Duration::from_millis(100)) {
+                last_world_gi_progress=world_gi_progress;
+                last_world_gi_event=Instant::now();
+                let _=proxy.send_event(UserEvent::WorldGiProgress{progress:world_gi_progress});
             }
             renderer.poll_static_ao_updates();
             renderer.poll_static_ao_worker();
+            if static_ao_progress_shown && renderer.static_ao_pending.is_none() {
+                static_ao_progress_shown = false;
+                let _ = proxy.send_event(UserEvent::StaticAoProgress { completed: 1, total: 1 });
+            }
             let next = {
                 let latest = match latest_snapshot.lock() {
                     Ok(latest) => latest,
@@ -2620,6 +2816,10 @@ pub(in crate::renderer) fn render_thread_main(
         }
 
         let frame_loop_started = Instant::now();
+        let bake_cap=if background_pace && !preparation_only {
+            match crate::renderer::unfocused_fps_cap(){0=>fps_cap,cap=>cap}
+        }else{fps_cap};
+        renderer.world_gi_bake_budget=world_gi_pacer.step(frame_loop_started,&renderer,bake_cap,previous_graph_frame_complete,preparation_only);
         if !preparation_only { renderer.frame_time_graph.sample(
             frame_loop_started,
             previous_graph_frame_complete.then_some(&last_info),
@@ -2638,7 +2838,7 @@ pub(in crate::renderer) fn render_thread_main(
             let measured_ms = first_world_command_drain_ms
                 + first_world_rebuild_ms + first_world_inline_ms;
             rverbose!(2, "[MAP RENDER SETTINGS] sky backend={} | clouds enabled={} backend={} | sun override={} | ocean enabled={} backend={}",
-                renderer.sky_backend, renderer.clouds_enabled, renderer.cloud_backend,
+                renderer.sky_backend, renderer.clouds_enabled, 1,
                 renderer.sun_override, renderer.ocean_enabled, renderer.ocean_settings.backend);
             rverbose!(2, "[MAP PRE-RENDER] post-upload {:.1} ms | command drain {:.1} ms ({} commands, slowest {:.1}: {}) | scene rebuild {:.1} | inline models {:.1} | remaining {:.1} ms (other loop work)",
                 post_upload_ms, first_world_command_drain_ms, first_world_command_count,
@@ -2683,6 +2883,7 @@ pub(in crate::renderer) fn render_thread_main(
             crate::renderer::diagnostics::perf_capture::set_first_world_frame_trace(true);
         }
         let render_result = {
+            enforce_visibility_debug_policy(&mut renderer, snapshot.visibility_debug, &mut previous_visibility_debug);
             prepare_frame_snapshot(&mut renderer, &snapshot);
             if !preparation_only {
                 if let Some(probe) = tile_probe.as_mut() { probe.begin_frame(&mut renderer); }
@@ -2845,6 +3046,12 @@ pub(in crate::renderer) fn render_thread_main(
             competitive_encode_ms = 0.0;
             competitive_submit_ms = 0.0;
         }
+        let prepared_without_present = matches!(render_result, Err(RenderError::PreparationOnly));
+        unfocused_unpresented_since = if render_result.is_ok() || snapshot.window_focused {
+            None
+        } else {
+            Some(unfocused_unpresented_since.unwrap_or_else(Instant::now))
+        };
         match render_result {
             Ok(info) => {
                 surface_retry_at = None;
@@ -3240,27 +3447,9 @@ pub(in crate::renderer) fn render_thread_main(
                 // unknown-map frame has completed present().
                 renderer.resolve_pending_ui_levelshot();
             }
-            Err(RenderError::PreparationOnly) => {
-                // For a remote multiplayer map, loading must not depend on the
-                // compositor accepting a frame. Keep demo/Studio/restart and
-                // frontend presentation contracts intact.
-                if renderer.world.is_some() && pending_world_uploaded.as_ref().is_some_and(|pending|
-                    world_request_id == Some(pending.0)
-                        && snapshot.background_world_ready_request == Some(pending.0)) {
-                    if let Some((request_id, started, name, triangles, batches, upload_ms,
-                        upload_timings, timings, bsp_stats)) = pending_world_uploaded.take() {
-                        pending_first_world_phases = None;
-                        pending_background_present = Some((request_id, name.clone()));
-                        rverbose!(1, "[MAP BACKGROUND READY] {name}: GPU world prepared without presenting");
-                        let _ = proxy.send_event(UserEvent::WorldUploaded {
-                            presented: false, request_id, name, triangles, batches,
-                            upload_ms, upload_timings,
-                            first_frame_ms: started.elapsed().as_secs_f64() * 1000.0,
-                            timings, bsp_stats,
-                        });
-                    }
-                }
-            }
+            // Reported after the match: loading must not depend on the
+            // compositor accepting a frame.
+            Err(RenderError::PreparationOnly) => {}
             Err(RenderError::DeviceLost) => {
                 stop_for_device_loss(&proxy, renderer, companion_renderers);
                 return;
@@ -3268,7 +3457,16 @@ pub(in crate::renderer) fn render_thread_main(
             Err(RenderError::Lost | RenderError::Outdated) => {
                 renderer.reconfigure("surface_lost_or_outdated")
             }
-            Err(RenderError::Timeout) => {}
+            Err(RenderError::Timeout) => {
+                // Some unfocused surfaces time out instead of reporting
+                // Occluded. Give background compute a chance to progress.
+                // Only while a bake is pending: otherwise an unfocused but
+                // visible window would freeze for a second on any timeout.
+                if !snapshot.window_focused && !external_consumer && !preparation_only
+                    && renderer.background_world_gi_pending() {
+                    surface_retry_at = Some(Instant::now() + Duration::from_secs(1));
+                }
+            }
             Err(RenderError::Occluded) => {
                 if !snapshot.window_focused && !external_consumer {
                     surface_retry_at = Some(Instant::now() + Duration::from_secs(1));
@@ -3286,6 +3484,40 @@ pub(in crate::renderer) fn render_thread_main(
                     "GPU surface validation error".into(),
                 ));
             }
+        }
+
+        // A map must finish loading while the game is Alt+Tabbed. A hidden
+        // window prepares frames without presenting; an unfocused one can also
+        // keep timing out or reporting Occluded. Either way, report the
+        // resident world as loaded (without presenting) so the connection,
+        // session, demo and menu work carry on. The app withholds the request
+        // id only for restart/remap/Studio/map-edit loads that need a frame.
+        let unpresented = prepared_without_present
+            || (!snapshot.window_focused
+                && pending_world_uploaded_at.elapsed() >= Duration::from_secs(2));
+        if unpresented && renderer.world.is_some() && pending_world_uploaded.as_ref().is_some_and(|pending|
+            world_request_id == Some(pending.0)
+                && snapshot.background_world_ready_request == Some(pending.0)) {
+            if let Some((request_id, started, name, triangles, batches, upload_ms,
+                upload_timings, timings, bsp_stats)) = pending_world_uploaded.take() {
+                pending_first_world_phases = None;
+                pending_background_present = Some((request_id, name.clone()));
+                rverbose!(1, "[MAP BACKGROUND READY] {name}: GPU world prepared without presenting");
+                let _ = proxy.send_event(UserEvent::WorldUploaded {
+                    presented: false, request_id, name, triangles, batches,
+                    upload_ms, upload_timings,
+                    first_frame_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    timings, bsp_stats,
+                });
+            }
+        }
+        // Alt+Tab during launch: the first frame never presents, and launch
+        // commands, the menu map and the startup map would wait for it. Release
+        // startup once the unfocused window has gone 2 s without presenting.
+        if !first_frame_notified && !startup_unpresented_notified
+            && unfocused_unpresented_since.is_some_and(|since| since.elapsed() >= Duration::from_secs(2)) {
+            startup_unpresented_notified = true;
+            let _ = proxy.send_event(UserEvent::RendererStartupUnpresented);
         }
 
         // Export readbacks map asynchronously; collect whatever finished.
@@ -3651,7 +3883,7 @@ pub(in crate::renderer) fn render_thread_main(
                 );
             }
             println!(
-"[JKA PERF GPU] frame={}ms rt_build={}ms world={}ms dlights={}ms dyn_models={}ms fx_sprites={}ms ocean_sim={}ms coastal_sim={}ms ocean_surface={}ms ocean_optics={}ms grass={}ms grass_prepare={}ms grass_draw={}ms rain_sim={}ms rain_draw={}ms rain_haze={}ms rain_froxel={}ms rain_lens={}ms post={}ms depth={}ms hiz={}ms cull={}ms cluster={}ms ui={}ms clouds={}ms ssr_visibility={}ms ssr_trace={}ms river_sim={}ms river_solve={}ms river_draw={}ms",
+"[JKA PERF GPU] frame={}ms rt_build={}ms world={}ms dlights={}ms dyn_models={}ms fx_sprites={}ms ocean_sim={}ms coastal_sim={}ms ocean_surface={}ms ocean_optics={}ms grass={}ms grass_prepare={}ms grass_draw={}ms rain_sim={}ms rain_draw={}ms rain_haze={}ms rain_froxel={}ms rain_lens={}ms post={}ms depth={}ms hiz={}ms cull={}ms cluster={}ms ui={}ms clouds={}ms ssr_visibility={}ms ssr_trace={}ms river_sim={}ms river_solve={}ms river_draw={}ms rc_trace={}ms rc_split_cache={}ms rc_split_rays={}ms rc_split_resolve={}ms rc_split_secondary={}ms",
                 gpu_ms(GpuPass::Frame),
                 gpu_ms(GpuPass::RtBuild),
                 gpu_ms(GpuPass::World),
@@ -3682,6 +3914,11 @@ pub(in crate::renderer) fn render_thread_main(
                 gpu_ms(GpuPass::RiverSim),
                 gpu_ms(GpuPass::RiverSolve),
                 gpu_ms(GpuPass::RiverDraw),
+                gpu_ms(GpuPass::RcTrace),
+                gpu_ms(GpuPass::RcSplitCache),
+                gpu_ms(GpuPass::RcSplitRays),
+                gpu_ms(GpuPass::RcSplitResolve),
+                gpu_ms(GpuPass::RcSplitSecondary),
             );
             println!(
                 "[JKA WEATHER PERF] ab[fast_post={} water_field={} fast_vertex={} lean_depth={} static_depth={} opaque_depth={} lean_models={} lean_post={} haze_2d={}] rain_only_depth={} rain_only_post={} rain[sim={}ms draw={}ms haze={}ms froxel={}ms lens={}ms] frame={}ms depth={}ms post={}ms",
@@ -4030,8 +4267,13 @@ pub(in crate::renderer) fn render_thread_main(
         let mut diag_pace_anchor_reset = false;
         // A Studio export is a serial request/readback loop: pacing would add
         // up to a whole frame to each exported frame. Its preview is throttled.
-        let effective_fps_cap = if preparation_only { 10 } else if background_pace {
-            if fps_cap == 0 { 30 } else { fps_cap.min(30) }
+        let effective_fps_cap = if preparation_only {
+            // This is a compute-service cadence, not a rendering FPS cap.
+            // One outstanding batch limits actual GPU throughput; restore the
+            // ordinary low-power 10 Hz cadence when the cache is resident.
+            if renderer.background_world_gi_pending() { 240 } else { 10 }
+        } else if background_pace {
+            match crate::renderer::unfocused_fps_cap() { 0 => fps_cap, cap => cap }
         } else { fps_cap };
         if preparation_only || (effective_fps_cap > 0 && renderer.studio_export_size.is_none()) {
             let target = Duration::from_secs_f64(1.0 / effective_fps_cap as f64);

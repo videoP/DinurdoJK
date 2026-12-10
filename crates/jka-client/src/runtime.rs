@@ -297,6 +297,9 @@ pub enum UserEvent {
     CompanionReady { id: u32 },
     CompanionError { id: u32, error: String },
     RendererFirstFrame,
+    /// No frame has presented yet and the window has been unfocused/hidden for
+    /// a while (Alt+Tab during launch): startup continues without one.
+    RendererStartupUnpresented,
     /// The outgoing renderer has presented the restart loading screen, so its
     /// swapchain can now be retired without exposing a stale gameplay frame.
     RendererRestartLoadingPresented,
@@ -330,6 +333,7 @@ pub enum UserEvent {
         completed: u32,
         total: u32,
     },
+    WorldGiProgress { progress: Option<(u32, &'static str)> },
     StaticAoProgress {
         completed: u32,
         total: u32,

@@ -1,5 +1,6 @@
+// Live on Vulkan (renderer/ui_slang.rs). Keep in step with neon_menu/neon_chrome.wgsl, the other-backend path.
 #include "fullscreen.slang"
-[shader("vertex")] FullscreenOut vs_main(uint index : SV_VertexID) {return fullscreen(index);}
+[shader("vertex")] FullscreenOut vs_main(uint index : SV_VulkanVertexID) {return fullscreen(index);}
 [[vk::binding(0, 0)]] Texture2D<float4> emission : register(t0, space0);
 [[vk::binding(1, 0)]] Texture2D<float4> halo : register(t1, space0);
 [[vk::binding(2, 0)]] SamplerState linear_sampler : register(s2, space0);

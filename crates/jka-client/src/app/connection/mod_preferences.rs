@@ -580,11 +580,26 @@ impl App {
         crate::net::mod_support::ServerMod::detect(self.cgame_server_info())
     }
 
+    /// Connection-scoped verified JK2 1.02 NWH identity, including map changes.
+    pub(in crate::app) fn nwh_visibility_restricted(&self) -> bool {
+        self.net.as_ref().is_some_and(crate::net::NetClient::is_nwh_server)
+    }
+
+    /// Local/offline development is allowed; remote servers must explicitly
+    /// advertise sv_cheats in authoritative systeminfo. Fail closed while joining.
+    pub(in crate::app) fn world_visibility_debug_allowed(&self) -> bool {
+        if let Some(net) = self.net.as_ref() {
+            return net.session().decoder().configstrings
+                .get(&jka_protocol::session::CS_SYSTEMINFO)
+                .and_then(|info| jka_protocol::commands::info_value(info, b"sv_cheats"))
+                == Some(b"1".as_slice());
+        }
+        !self.game_session.as_ref().is_some_and(|session| session.live && !session.local)
+    }
+
     pub(in crate::app) fn server_restrictions(&self) -> crate::app::restrictions::ServerRestrictions {
-        let nwh_live_102 = self.game_session.as_ref().is_some_and(|session| session.live)
-            && self.net.as_ref().is_some_and(crate::net::NetClient::is_nwh_server);
         crate::app::restrictions::ServerRestrictions::from_server_info(self.cgame_server_info())
-            .with_nwh_102(nwh_live_102)
+            .with_nwh_102(self.nwh_visibility_restricted())
     }
 
     pub(in crate::app) fn japro_do_restricted(&self) -> bool {

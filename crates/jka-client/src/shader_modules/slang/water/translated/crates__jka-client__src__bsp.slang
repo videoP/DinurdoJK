@@ -1833,7 +1833,7 @@ float3 ocean_dynamic_lighting(VertexOut wp_input, float3 n, float3 view_dir, flo
     let cluster = cluster_for_fragment(wp_input);
     var illumination = float3(0.0);
     let f0 = float3(0.02);
-    for (var i = 0u; i < min(cluster.count, 32u); i += 1u) {
+    for (var i = 0u; i < min(cluster.count, 64u); i += 1u) {
         let light = dynamic_lights[cluster.indices[i]];
         if (!direct_light_source_enabled(light)) {
             continue;

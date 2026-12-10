@@ -1,6 +1,6 @@
 //! Post settings.
 use crate::renderer::{
-    ui, AutoExposureState, CloudHistoryKey, ColorLutPreset, GammaPostUniform, PlanarReflectionMode,
+    ui, AutoExposureState, CloudHistoryKey, ColorLutPreset, GammaPostUniform, GlowMode, PlanarReflectionMode,
     PostEffects, ReflectionQuality, Renderer,
 };
 
@@ -9,16 +9,16 @@ impl Renderer {
         self.scene_post_effects = Some(effects);
         let old_scene_format = self.scene_format();
         self.thermal_vision = effects.thermal_vision.min(6);
+        let old_glow_mode = self.glow_mode;
+        let old_halation = self.halation_enabled;
         let old_auto_exposure_effective = self.effective_auto_exposure_strength() > 0.0;
         let old_bloom_pyramid = self.glow_mode.enabled() || self.halation_enabled;
         let old_authored_glow = self.glow_mode.authored();
         let old_ssao_enabled = self.ssao_enabled;
-        let old_ssao_resolution = self.ssao_resolution;
         let old_static_bsp_ao_enabled = self.static_bsp_ao_enabled;
         let old_ssr_enabled = self.ssr_enabled;
         let old_resolved_depth_target = self.targets._ssr_visibility_texture.is_some();
         let old_temporal_targets = self.taa_enabled || self.rt_taa_mode > 0;
-        let old_cloud_targets = self.clouds_enabled && self.cloud_backend == 0;
         let old_reflection_quality = self.reflection_quality;
         let old_reflection_debug = self.reflection_debug_enabled;
         let old_dof_enabled = self.depth_of_field_strength > 0.001;
@@ -73,8 +73,8 @@ impl Renderer {
             || (self.weather.rain.puddle_scatter - effects.puddle_scatter).abs() > 0.0005
             || self.weather.snow.enabled != effects.snow
             || (self.weather.snow.density_scale - effects.snow_density_scale).abs() > 0.0005;
-        let cloud_resolution_changed =
-            self.cloud_render_resolution != effects.cloud_render_resolution;
+        let new_cloud_resolution = effects.cloud_render_resolution;
+        let cloud_resolution_changed = self.cloud_render_resolution != new_cloud_resolution;
         // Anything that changes what the cloud history holds. Built from the
         // post-sanitised values the renderer actually stores, so an input the
         // sanitiser rewrites cannot look "changed" on every frame.
@@ -97,37 +97,69 @@ impl Renderer {
             crate::renderer::GlowMode::JkaAuthored
         } else if photographic_ir { crate::renderer::GlowMode::Off } else { effects.glow };
         self.halation_enabled = effects.halation && !photographic_ir;
+        if self.glow_mode != old_glow_mode || self.halation_enabled != old_halation {
+            // bloom.slang uses one draw-uniform mode for all extraction sources.
+            let mode: u32 = match self.glow_mode {
+                GlowMode::Off | GlowMode::ModernBloom => 0,
+                GlowMode::JkaAuthored if self.halation_enabled => 2,
+                GlowMode::JkaAuthored => 1,
+                GlowMode::JkaAndBloom => 3,
+            };
+            self.queue.write_buffer(&self.bloom_mode_buffer, 0, bytemuck::cast_slice(&[mode, 0, 0, 0]));
+        }
         self.ssao_enabled = effects.ssao && !photographic_ir;
-        self.ssao_resolution = effects.ssao_resolution.min(1);
+        let ao_fields_enabled = effects.ao_fields && self.thermal_vision == 0;
+        if self.ao_fields_enabled && !ao_fields_enabled {
+            self.ao_fields.disable();
+        }
+        self.ao_fields_enabled = ao_fields_enabled;
+        self.capsule_shadow_mode = if self.thermal_vision == 0 {
+            u8::from(self.cascaded_shadow_mode == crate::renderer::DynamicShadowsMode::Realistic)
+        } else {
+            0
+        };
+        self.capsule_shadow_geometry = effects.capsule_shadow_geometry.min(2);
+        self.capsule_shadow_max_lights = effects.capsule_shadow_max_lights.clamp(1, 4);
+        self.capsule_shadow_inflate = if effects.capsule_shadow_inflate.is_finite() && effects.capsule_shadow_inflate > 0.0 { effects.capsule_shadow_inflate.clamp(0.75, 2.0) } else { 1.15 };
+        self.capsule_shadow_extend = if effects.capsule_shadow_extend.is_finite() { effects.capsule_shadow_extend.clamp(0.0, 1.0) } else { 0.2 };
+        self.capsule_shadow_min_softness = if effects.capsule_shadow_min_softness.is_finite() && effects.capsule_shadow_min_softness > 0.0 { effects.capsule_shadow_min_softness.clamp(0.75, 12.0) } else { 0.75 };
+        self.capsule_shadow_direct_strength = if effects.capsule_shadow_direct_strength.is_finite() { effects.capsule_shadow_direct_strength.clamp(0.0, 3.0) } else { 1.25 };
+        self.capsule_shadow_debug = effects.capsule_shadow_debug && self.thermal_vision == 0 && self.capsule_shadow_geometry == 0;
         self.static_bsp_ao_enabled = effects.static_bsp_ao;
-        self.static_bsp_ao_lightmap = true;
         let old_bake_key = (
             self.static_bsp_ao_samples,
-            self.static_bsp_ao_resolution,
             self.static_bsp_ao_strength,
             self.static_bsp_ao_range,
             self.static_bsp_ao_current_cell,
+            self.static_bsp_ao_texel,
         );
         self.static_bsp_ao_samples = effects.static_bsp_ao_samples;
-        self.static_bsp_ao_resolution = effects.static_bsp_ao_resolution;
+        self.static_bsp_ao_texel = crate::ui::static_bsp_ao_texel_value(effects.static_bsp_ao_texel);
         self.static_bsp_ao_strength = effects.static_bsp_ao_strength;
         self.static_bsp_ao_range = effects.static_bsp_ao_range;
         self.static_bsp_ao_current_cell = effects.static_bsp_ao_current_cell;
         let bake_quality_changed = old_bake_key
             != (
                 self.static_bsp_ao_samples,
-                self.static_bsp_ao_resolution,
                 self.static_bsp_ao_strength,
                 self.static_bsp_ao_range,
                 self.static_bsp_ao_current_cell,
+                self.static_bsp_ao_texel,
             );
-        if old_static_bsp_ao_enabled && !self.static_bsp_ao_enabled {
-            self.restore_static_ao_lightmaps();
+        // Same refresh the removed lightmap-AO restore did on every pass
+        // while AO was on; turning AO off also releases the atlas.
+        if old_static_bsp_ao_enabled {
+            self.sync_baked_brightness_assets();
+            if !self.static_bsp_ao_enabled {
+                self.release_static_ao_atlas();
+            }
         }
         if old_static_bsp_ao_enabled != self.static_bsp_ao_enabled {
             self.request_static_ao(false);
         } else if self.static_bsp_ao_enabled && bake_quality_changed {
-            self.request_static_ao(true);
+            // Caches are keyed by every bake setting and hold raw occlusion
+            // (strength is applied after loading), so a change reuses them.
+            self.request_static_ao(false);
         }
         self.taa_enabled = desired_taa;
         self.rt_taa_mode = effects.rt_taa.min(2);
@@ -174,8 +206,9 @@ impl Renderer {
         self.baked_sun_removal_contour = effects.baked_sun_removal_contour;
         self.baked_sun_cache = effects.baked_sun_cache;
         self.lightmap_smoothing = effects.lightmap_smoothing.min(2);
+        self.baked_sun_angular_diameter = if effects.baked_sun_angular_diameter.is_finite() { effects.baked_sun_angular_diameter.clamp(0.0, 4.0) } else { 0.53 };
         self.baked_sun_aa = effects.baked_sun_aa.min(3);
-        self.lightmap_signal = effects.lightmap_signal.min(14);
+        self.lightmap_signal = effects.lightmap_signal.min(15);
         self.sun_receiver_normals = effects.sun_receiver_normals.min(2);
         self.sun_terminator = effects.sun_terminator;
         self.sky_world_bake_ab = effects.sky_world_bake_ab.min(1);
@@ -209,7 +242,7 @@ impl Renderer {
         // settings are installed. Otherwise the first slider change writes the
         // previous moon intensity, and moon-only changes may never upload it.
         self.sky_fractal_override = effects.sky_fractal_override;
-        if self.sky_backend != effects.sky_backend.min(1) || self.cloud_backend != effects.cloud_backend.min(1) {
+        if self.sky_backend != effects.sky_backend.min(1) {
             self.cloud_history_valid = false;
         }
         self.sky_backend = effects.sky_backend.min(1);
@@ -224,7 +257,6 @@ impl Renderer {
             self.blue_water_environment.moon_intensity,
             self.blue_water_environment.moon_intensity_custom,
         );
-        self.cloud_backend = effects.cloud_backend.min(1);
         let cloud_portal_depth = effects.cloud_portal_depth.min(2);
         if self.cloud_portal_depth != cloud_portal_depth {
             self.cloud_history_valid = false;
@@ -280,7 +312,7 @@ impl Renderer {
         };
         self.update_grass_environment();
         self.cloud_shadows_enabled = effects.cloud_shadows;
-        self.cloud_render_resolution = effects.cloud_render_resolution;
+        self.cloud_render_resolution = new_cloud_resolution;
         self.cloud_temporal_enabled = effects.cloud_temporal;
         self.cloud_temporal_depth_fix = effects.cloud_temporal_depth_fix;
         self.cloud_shear = effects.cloud_shear;
@@ -335,11 +367,6 @@ impl Renderer {
             self.cloud_history_read_index = 0;
             self.cloud_temporal_frame_index = 0;
         }
-        // Blue Water owns its cloud noise. The legacy CPU bake is only consumed
-        // by backend 0; doing it for the native menu blocks the render thread.
-        let cloud_resources_changed = self.clouds_enabled
-            && self.cloud_backend == 0
-            && self.ensure_cloud_noise_resources();
         let new_legacy_fog_effective = self.weather.fog.legacy_effective();
         let legacy_fog_pipeline_changed = old_legacy_fog_effective != new_legacy_fog_effective;
         self.weather.fog.write_legacy_control(&self.queue);
@@ -446,15 +473,12 @@ impl Renderer {
         let bloom_pyramid_changed =
             old_bloom_pyramid != (self.glow_mode.enabled() || self.halation_enabled);
         let authored_glow_resources_changed = old_authored_glow != self.glow_mode.authored();
-        let ssao_resources_changed = old_ssao_enabled != self.ssao_enabled
-            || (self.ssao_enabled && old_ssao_resolution != self.ssao_resolution);
+        let ssao_resources_changed = old_ssao_enabled != self.ssao_enabled;
         let ssr_resources_changed = old_ssr_enabled != self.ssr_enabled;
         let resolved_depth_changed =
             old_resolved_depth_target != self.needs_resolved_depth_target();
         let temporal_resources_changed =
             old_temporal_targets != (self.taa_enabled || self.rt_taa_mode > 0);
-        let cloud_targets_changed =
-            old_cloud_targets != (self.clouds_enabled && self.cloud_backend == 0);
         let reflection_policy_changed = old_reflection_quality != self.reflection_quality;
         let reflection_debug_changed = old_reflection_debug != self.reflection_debug_enabled;
         if reflection_policy_changed {
@@ -481,7 +505,6 @@ impl Renderer {
             || ssr_resources_changed
             || resolved_depth_changed
             || temporal_resources_changed
-            || cloud_targets_changed
             || cloud_resolution_changed
         {
             self.request_scene_rebuild();
@@ -489,9 +512,7 @@ impl Renderer {
             if legacy_fog_pipeline_changed {
                 self.activate_world_pipeline_variant();
             }
-            if cloud_resources_changed {
-                self.rebuild_post_bind_group();
-            } else if lut_binding_changed {
+            if lut_binding_changed {
                 self.rebuild_color_lut_bind_groups();
             }
             self.update_post_uniform();

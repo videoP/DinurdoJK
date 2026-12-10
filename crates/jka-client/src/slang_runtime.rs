@@ -1,11 +1,23 @@
-//! In-process, pinned Slang compiler for generated Vulkan shader stages.
+//! In-process, pinned Slang compiler for generated Vulkan and DX12 stages.
 //! Never consult PATH, the game/mod search paths, or launch an executable.
 use std::collections::BTreeMap;
 
-#[cfg(not(windows))]
+// SlangStage values from the same pinned slang.h as the fragment route.
+#[derive(Clone, Copy)]
+pub(crate) enum Stage { Vertex = 1, Fragment = 5, Compute = 6 }
+
 pub(crate) fn compile_fragment(
+    source: &str, entry: &str, defines: &BTreeMap<String, String>,
+    flags: &[&str], profile: &str, version: &str,
+) -> Result<Vec<u8>, String> {
+    compile_stage(source, entry, Stage::Fragment, defines, flags, profile, version)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn compile_stage(
     _source: &str,
     _entry: &str,
+    _stage: Stage,
     _defines: &BTreeMap<String, String>,
     _flags: &[&str],
     _profile: &str,
@@ -15,11 +27,11 @@ pub(crate) fn compile_fragment(
 }
 
 #[cfg(windows)]
-pub(crate) use windows::compile_fragment;
+pub(crate) use windows::{compile_stage, compile_dxil};
 
 #[cfg(windows)]
 mod windows {
-    use super::BTreeMap;
+    use super::{BTreeMap, Stage};
     use std::{
         ffi::{c_char, c_void, CStr, CString},
         os::windows::ffi::OsStrExt,
@@ -41,8 +53,8 @@ mod windows {
     type Handle = *mut c_void;
     type ResultCode = i32;
     const SOURCE_SLANG: i32 = 1;
-    const STAGE_FRAGMENT: u32 = 5;
     const TARGET_SPIRV: i32 = 6;
+    const TARGET_DXIL: i32 = 10;
     const PASS_THROUGH_SPIRV_OPT: i32 = 11;
 
     struct Dll(HMODULE);
@@ -188,30 +200,45 @@ mod windows {
             })
         }
 
-        fn compile_fragment(
+        fn compile_stage(
             &mut self,
             source: &str,
             entry: &str,
+            stage: Stage,
             defines: &BTreeMap<String, String>,
             flags: &[&str],
             profile: &str,
+            target_format: i32,
         ) -> Result<Vec<u8>, String> {
             let source = CString::new(source).map_err(|_| "NUL in Slang source")?;
             let entry = CString::new(entry).map_err(|_| "NUL in Slang entry")?;
             let profile = CString::new(profile).map_err(|_| "NUL in Slang profile")?;
             let profile = unsafe { (self.api.find_profile)(self.handle, profile.as_ptr()) };
             if profile == 0 {
-                return Err("Slang did not recognize the SPIR-V profile".into());
+                return Err("Slang did not recognize the target profile".into());
             }
             let mut args: Vec<CString> = flags
                 .iter()
                 .map(|flag| CString::new(*flag))
                 .collect::<Result<_, _>>()
                 .map_err(|_| "NUL in Slang flag")?;
-            for flag in ["-glslang-path", "-spirv-opt-path"] {
-                args.push(CString::new(flag).unwrap());
-                args.push(self.optimizer_path.clone());
+            if target_format == TARGET_SPIRV {
+                for flag in ["-glslang-path", "-spirv-opt-path"] {
+                    args.push(CString::new(flag).unwrap());
+                    args.push(self.optimizer_path.clone());
+                }
             }
+            let _dxil_dependencies = if target_format == TARGET_DXIL {
+                let validator = crate::dependency_dll::path("dxil.dll")?;
+                let compiler = crate::dependency_dll::path("dxcompiler.dll")?;
+                let stem = compiler.with_extension("");
+                args.push(c"-dxc-path".to_owned());
+                args.push(CString::new(stem.to_str().ok_or("DXC path is not UTF-8")?)
+                    .map_err(|_| "NUL in DXC path")?);
+                // The downstream loader adds the platform DLL extension. Load
+                // both exact client-owned libraries before Slang opens DXC.
+                Some((Dll::load(&validator)?, Dll::load(&compiler)?))
+            } else { None };
             for (name, value) in defines {
                 args.push(c"-D".to_owned());
                 args.push(
@@ -231,19 +258,20 @@ mod windows {
             // Use the API to register the target and profile before parsing
             // options. A CLI-style request without a positional source can
             // otherwise compile successfully without emitting target code.
-            let target = unsafe { (self.api.add_target)(handle, TARGET_SPIRV) };
+            let target = unsafe { (self.api.add_target)(handle, target_format) };
             if target < 0 {
-                return Err("could not register Slang SPIR-V target".into());
+                return Err("could not register Slang target".into());
             }
             unsafe {
                 (self.api.set_target_profile)(handle, target, profile);
             }
             let status = unsafe { (request.api.options)(handle, argv.as_ptr(), argc) };
             request.check(status, "configure Slang request")?;
-            let status =
-                unsafe { (request.api.check_optimizer)(self.handle, PASS_THROUGH_SPIRV_OPT) };
-            if status < 0 {
-                return Err(format!("Slang SPIR-V optimizer unavailable ({status:#x})"));
+            if target_format == TARGET_SPIRV {
+                let status = unsafe { (request.api.check_optimizer)(self.handle, PASS_THROUGH_SPIRV_OPT) };
+                if status < 0 {
+                    return Err(format!("Slang SPIR-V optimizer unavailable ({status:#x})"));
+                }
             }
             let unit = unsafe { (request.api.add_unit)(handle, SOURCE_SLANG, null()) };
             if unit < 0 {
@@ -253,16 +281,17 @@ mod windows {
                 (request.api.add_source)(handle, unit, c"world.slang".as_ptr(), source.as_ptr());
             }
             let entry_index =
-                unsafe { (request.api.add_entry)(handle, unit, entry.as_ptr(), STAGE_FRAGMENT) };
+                unsafe { (request.api.add_entry)(handle, unit, entry.as_ptr(), stage as u32) };
             if entry_index < 0 {
-                return Err("could not register Slang fragment entry".into());
+                return Err("could not register Slang shader entry".into());
             }
             let status = unsafe { (request.api.compile)(handle) };
-            request.check(status, "compile Slang fragment")?;
+            request.check(status, "compile Slang shader")?;
             let mut len = 0usize;
             let bytes = unsafe { (request.api.code)(handle, entry_index, &mut len) };
-            if bytes.is_null() || len < 20 || len % 4 != 0 || len > isize::MAX as usize {
-                return Err("Slang returned missing or malformed SPIR-V".into());
+            if bytes.is_null() || len == 0 || len > isize::MAX as usize
+                || (target_format == TARGET_SPIRV && (len < 20 || len % 4 != 0)) {
+                return Err("Slang returned missing or malformed target code".into());
             }
             // Slang owns the output; copy before the request is destroyed.
             Ok(unsafe { std::slice::from_raw_parts(bytes.cast::<u8>(), len) }.to_vec())
@@ -297,9 +326,10 @@ mod windows {
         }
     }
 
-    pub(crate) fn compile_fragment(
+    pub(crate) fn compile_stage(
         source: &str,
         entry: &str,
+        stage: Stage,
         defines: &BTreeMap<String, String>,
         flags: &[&str],
         profile: &str,
@@ -308,7 +338,15 @@ mod windows {
         // One global session serves one compile at a time; independent
         // sessions compile concurrently. No request survives a call.
         let mut lease = Lease::checkout(version)?;
-        lease.session().compile_fragment(source, entry, defines, flags, profile)
+        lease.session().compile_stage(source, entry, stage, defines, flags, profile, TARGET_SPIRV)
+    }
+
+    /// Slang owns downstream DXC compilation; no application HLSL emission.
+    pub(crate) fn compile_dxil(source: &str, entry: &str, stage: Stage,
+        defines: &BTreeMap<String, String>, flags: &[&str], profile: &str,
+        version: &str) -> Result<Vec<u8>, String> {
+        let mut lease = Lease::checkout(version)?;
+        lease.session().compile_stage(source, entry, stage, defines, flags, profile, TARGET_DXIL)
     }
 
     /// Concurrent Slang sessions during a burst of cache misses; pipeline

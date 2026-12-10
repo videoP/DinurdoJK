@@ -104,8 +104,6 @@ impl App {
         // AO modes are mutually exclusive so startup/config A/B tests never pay for both.
         if video.static_bsp_ao {
             video.ssao = false;
-            // BAKED is the hybrid HQ path; keep the user's bake tuning.
-            video.static_bsp_ao_lightmap = true;
         }
         // AA is a single user-facing choice. Resolve conflicting MSAA/FXAA/TAA
         // settings so disabled modes do not keep hidden cost.
@@ -529,11 +527,13 @@ impl App {
             vote_map_candidate: None,
             vote_map_prewarm: None,
             vote_map_prewarm_token: 0,
+            shader_cache: Default::default(),
             vote_map_frame_us: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             window: None,
             render: None,
             combat_ui_was_active: false,
             startup_first_frame_seen: false,
+            startup_continued_unpresented: false,
             camera: Camera::new_with_fov([0.0, 0.0, 0.0], 0.0, presentation.fov),
             render_view_latch: ViewLatchMode::Disabled,
             local_server: None,
@@ -764,6 +764,7 @@ impl App {
             console_scale: presentation.console_scale,
             console_hl2: presentation.console_hl2,
             console_hl2_rect: presentation.console_hl2_rect,
+            console_hl2_layout: Default::default(),
             console_hl2_scroll_to: None,
             console_hl2_page_delta: 0,
             console_selection_anchor: None,
@@ -884,6 +885,7 @@ impl App {
                 river_promotion: 0,
                 client_physics: video.client_physics,
                 gen_normal_maps: video.gen_normal_maps,
+                hmm: video.hmm,
                 float_lightmap: video.float_lightmap && (video.hdr || video.hdr_output != 0),
                 overbright_bits: video.effective_overbright_bits(false),
                 map_overbright_bits: video.effective_map_overbright_bits(false),
@@ -894,6 +896,7 @@ impl App {
                 pbr_materials: video.pbr,
                 glass_promotion: crate::materials::glass_promotion_enabled(),
                 allow_asset_overrides: video.allow_asset_overrides,
+                asset_overrides_pbr_only: video.asset_overrides_pbr_only,
                 steam_audio: audio.may_use_steam(),
                 steam_audio_unless_eal: audio.steam_audio_unless_eal(),
                 steam_audio_eal_probes: audio.steam_audio_eal_probes(),
@@ -919,6 +922,7 @@ impl App {
             display_transition_until: None,
             loading: initial_loading,
             static_ao_progress: None,
+            world_gi_progress: None,
             sun_bake_progress: None,
             baked_sun_auto_status: crate::renderer::BakedSunAutoStatus::Calibrating,
             baked_sun_direction_status: crate::renderer::BakedSunDirectionStatus::Idle,

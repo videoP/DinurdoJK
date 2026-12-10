@@ -93,4 +93,4 @@ def generate(template,recipe):
  s+='\n}\n';return s,{'program':p,'fields':fields,'surface_id':baked,'wave_vertex_only':wave,'shape':recipe,'sha256':hashlib.sha256(s.encode()).hexdigest()}
 
 if __name__=='__main__':
- p=argparse.ArgumentParser(description=__doc__);p.add_argument('recipe',type=Path);p.add_argument('output',type=Path);p.add_argument('--template',type=Path,default=HERE/'full_lean_private.slang');a=p.parse_args();s,m=generate(a.template.read_text(),json.loads(a.recipe.read_text()));a.output.write_text(s);a.output.with_suffix('.recipe.json').write_text(json.dumps(m,indent=2)+'\n')
+ p=argparse.ArgumentParser(description=__doc__);p.add_argument('recipe',type=Path);p.add_argument('output',type=Path);p.add_argument('--template',type=Path,default=HERE.parents[6]/'DinurdoJK-ninja/src/slang/bsp/full_lean_private.slang');a=p.parse_args();s,m=generate(a.template.read_text(),json.loads(a.recipe.read_text()));a.output.write_text(s);a.output.with_suffix('.recipe.json').write_text(json.dumps(m,indent=2)+'\n')

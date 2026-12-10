@@ -1,9 +1,13 @@
 //! Local RT light receivers for the existing transient model geometry stream.
 use super::*;
+use crate::renderer::models::native::{Recipe, TrackedPipeline, VertexStage};
+use crate::renderer::models::pipelines::create_dynamic_model_pipeline_recipe_tracked;
+use crate::renderer::screen_slang;
 
 struct CompiledRtModelReceivers {
     key: (wgpu::TextureFormat, u32, bool, bool),
     lights_layout: wgpu::BindGroupLayout,
+    vertex: VertexStage,
     opaque: wgpu::RenderPipeline,
     mask: wgpu::RenderPipeline,
     blend: wgpu::RenderPipeline,
@@ -14,6 +18,8 @@ pub(super) struct RtModelReceivers {
     pub key: (wgpu::TextureFormat, u32, bool, bool),
     pub lights_layout: wgpu::BindGroupLayout,
     pub lights: wgpu::BindGroup,
+    /// The accepted vertex stage of the opaque pipeline, reused by the capsule mask.
+    pub vertex: VertexStage,
     pub opaque: wgpu::RenderPipeline,
     pub mask: wgpu::RenderPipeline,
     pub blend: wgpu::RenderPipeline,
@@ -65,6 +71,7 @@ impl Renderer {
                     key: compiled.key,
                     lights_layout: compiled.lights_layout,
                     lights,
+                    vertex: compiled.vertex,
                     opaque: compiled.opaque,
                     mask: compiled.mask,
                     blend: compiled.blend,
@@ -97,18 +104,32 @@ impl Renderer {
                     label: Some("RT model receivers"),
                     source: wgpu::ShaderSource::Wgsl(source.into()),
                 });
-                let pipeline = |alpha| {
-                    create_dynamic_model_pipeline_inner(
-                        &device, &layout, &shader, key.0, key.1, alpha, key.2, true, true, false, false,
-                    )
+                // The Slang port carries the default receiver features only.
+                let slang = crate::renderer::lighting::rt_diagnostics::config()
+                    .receiver
+                    .glass
+                    .then(|| screen_slang::rt_model_source(key.3));
+                let pipeline = |alpha| match slang.as_deref() {
+                    Some(source) => create_dynamic_model_pipeline_recipe_tracked(
+                        &device, &layout, &shader, key.0, key.1, alpha, key.2, true, true,
+                        Recipe { vertex: source, fragment: source, groups: screen_slang::RT_MODEL_GROUPS },
+                    ),
+                    None => TrackedPipeline {
+                        pipeline: create_dynamic_model_pipeline_inner(
+                            &device, &layout, &shader, key.0, key.1, alpha, key.2, true, true, false, false,
+                        ),
+                        vertex: VertexStage { module: shader.clone(), slang: false, source_material: false },
+                    },
                 };
+                let opaque = pipeline(DynamicModelAlphaMode::Opaque);
                 CompiledRtModelReceivers {
                     key,
                     lights_layout,
-                    opaque: pipeline(DynamicModelAlphaMode::Opaque),
-                    mask: pipeline(DynamicModelAlphaMode::Mask),
-                    blend: pipeline(DynamicModelAlphaMode::Blend),
-                    mask_blend: pipeline(DynamicModelAlphaMode::MaskBlend),
+                    vertex: opaque.vertex,
+                    opaque: opaque.pipeline,
+                    mask: pipeline(DynamicModelAlphaMode::Mask).pipeline,
+                    blend: pipeline(DynamicModelAlphaMode::Blend).pipeline,
+                    mask_blend: pipeline(DynamicModelAlphaMode::MaskBlend).pipeline,
                 }
             });
     }
@@ -431,7 +452,7 @@ mod tests {
                 });
                 let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[] });
                 let lights = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &[] });
-                RtModelReceivers { key, lights_layout: layout, lights, opaque: pipeline.clone(), mask: pipeline.clone(), blend: pipeline.clone(), mask_blend: pipeline }
+                RtModelReceivers { key, lights_layout: layout, lights, vertex: VertexStage { module: shader.clone(), slang: false, source_material: false }, opaque: pipeline.clone(), mask: pipeline.clone(), blend: pipeline.clone(), mask_blend: pipeline }
             };
             let encode = |pipeline: &wgpu::RenderPipeline, key: (wgpu::TextureFormat, u32, bool, bool)| {
                 let target = device.create_texture(&wgpu::TextureDescriptor {
@@ -524,6 +545,9 @@ mod tests {
                     crate::renderer::depth_array_texture_entry(7),
                     crate::renderer::comparison_sampler_entry(8),
                     uniform_entry(9, wgpu::ShaderStages::FRAGMENT),
+                    // Surfel GI model probes (studio_lighting.wgsl).
+                    crate::renderer::texture_3d_entry(10),
+                    uniform_entry(11, wgpu::ShaderStages::FRAGMENT),
                 ],
             });
             let lights = light_layout(&device);

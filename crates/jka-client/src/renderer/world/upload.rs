@@ -2,8 +2,7 @@
 use crate::material_flags::*;
 use crate::renderer::{
     average_skybox_color, build_draw_compaction_groups, collect_planar_reflectors,
-    collect_static_ao_lightmap_triangles, collect_static_ao_render_triangles,
-    collect_static_ao_vertex_receivers, create_cull_debug_bind_group, create_fast_world_bind_group,
+    collect_static_ao_render_facing, collect_static_ao_render_triangles, collect_static_ao_vertex_receivers, create_cull_debug_bind_group, create_fast_world_bind_group,
     build_world_animation, WorldAnimationFrame,
     create_local_shadow_resources, create_snow_shell_gpu, create_world_bind_group,
     create_world_pipeline_variant_from_plan, detail_texture_for_source,
@@ -19,7 +18,7 @@ use crate::renderer::{
     GpuVertex, GrassRenderer, HashMap, IndexedGeometryBuilder, InlineModelGpu, InspectorVertex,
     Instant, MaterialUniform, PreparedMap, PreparedPortalPlanBatchRef, RtAlphaMaskSource,
     RuntimeOceanClipmap, OceanPromotionDecision,
-    StaticAoBaseLightmap, StaticAoWorldSource, SurfaceSpriteEffectGpu, SurfaceSpriteEffectRenderer,
+    StaticAoWorldSource, SurfaceSpriteEffectGpu, SurfaceSpriteEffectRenderer,
     texture_compression, TextureData, UniformArena, UniformSlot, WorldBatch, WorldGpu,
     WorldPipelineCompilePlan, WorldPipelineReuseCatalog, WorldShaderVariantKey,
     WorldUploadTimings, AUTO4_COLLAPSE_CACHE_BYTES, AUTO_DETAIL_ENABLED_BIT, CLUSTER_COUNT,
@@ -245,6 +244,7 @@ pub(in crate::renderer) fn build_world(
         legacy_dlight_triangle_surfaces,
         bsp_compiled_model_surfaces,
         legacy_dlight_surfaces,
+        hmm,
         batches: coarse_sources,
         pvs_batches: full_sources,
         portal_draw_plan,
@@ -256,9 +256,12 @@ pub(in crate::renderer) fn build_world(
         visibility,
         lights: dynamic_lights,
         static_bake_lights,
+        static_lamp_pieces,
         source_map_lighting,
         baked_sun_encoding,
         sun,
+        authored_sky_light,
+        authored_surface_emission,
         static_light_grid,
         voxel_probe_gi: voxel_probe_gi_data,
         reflection_probes: reflection_probe_data,
@@ -472,8 +475,7 @@ pub(in crate::renderer) fn build_world(
     // actual decoded data (not filenames) before aliasing GPU lightmaps, and
     // decline the shortcut while a runtime AO replacement is active.
     let reusable_lightmaps = reusable_world.filter(|previous| {
-        !previous.static_ao_lightmap_active
-            && !previous.sun_bake.has_masks()
+        !previous.sun_bake.has_masks()
             && !previous.baked_sun_cache.as_ref().is_some_and(|cache| cache.active)
             && previous.lightmaps.len() == lightmap_data.len()
             && previous.lightmap_base_data.len() == lightmap_data.len()
@@ -659,28 +661,20 @@ pub(in crate::renderer) fn build_world(
         .map(inspector_texture_meta)
         .collect::<Vec<_>>();
     // Three independent read-only walks over the world geometry.
-    let ((static_ao_lightmap_triangles, static_ao_vertex_receivers), static_ao_render_triangles) =
+    let (((static_ao_lightmap_triangles, static_ao_lightmap_triangle_vertices), static_ao_vertex_receivers), (static_ao_render_triangles, static_ao_render_facing)) =
         rayon::join(
             || rayon::join(
-                || collect_static_ao_lightmap_triangles(&vertices, &coarse_sources),
+                || crate::renderer::static_ao::bake::collect_static_ao_lightmap_triangles_with_vertices(&vertices, &coarse_sources),
                 || collect_static_ao_vertex_receivers(vertices.len(), &coarse_sources),
             ),
-            || collect_static_ao_render_triangles(&vertices, &coarse_sources),
+            || rayon::join(
+                || collect_static_ao_render_triangles(&vertices, &coarse_sources),
+                || collect_static_ao_render_facing(&vertices, &coarse_sources),
+            ),
         );
     let static_ao_lightmap_sizes = lightmap_data
         .iter()
         .map(|image| [image.width, image.height])
-        .collect::<Vec<_>>();
-    let static_ao_lightmap_bases = lightmap_data
-        .iter()
-        .map(|image| StaticAoBaseLightmap {
-            label: image.label.clone(),
-            width: image.width,
-            height: image.height,
-            rgba: image.rgba.clone(),
-            clamp: image.clamp,
-            srgb: image.srgb,
-        })
         .collect::<Vec<_>>();
     let static_ao_cache_source = static_bsp_ao_cache;
     segments.lap("static AO triangle/lightmap copies");
@@ -1089,6 +1083,38 @@ pub(in crate::renderer) fn build_world(
         }
         inline_gpu_starts.push(gpu_start);
     }
+    // Inline models' own atlas charts: self-occlusion only, so the bake stays
+    // valid in every mover pose. Only built when baked AO may run.
+    let static_ao_inline_atlas = if static_ao_cache_source.is_some() {
+        inline_model_sources
+            .iter()
+            .zip(&inline_gpu_starts)
+            .filter_map(|(model, &gpu_start)| {
+                let batches = inline_batch_sources.get(model.batches.clone())?;
+                let (triangles, firsts) = crate::renderer::static_ao::bake::collect_static_ao_lightmap_triangles_with_vertices(
+                    &inline_vertices, batches);
+                if triangles.is_empty() {
+                    return None;
+                }
+                let occluders = collect_static_ao_render_triangles(&inline_vertices, batches);
+                if occluders.is_empty() {
+                    return None;
+                }
+                let facing = collect_static_ao_render_facing(&inline_vertices, batches);
+                Some(crate::renderer::static_ao::types::StaticAoInlineAtlasSource {
+                    triangles,
+                    gpu_vertices: firsts
+                        .into_iter()
+                        .map(|first| gpu_start + first.saturating_sub(model.vertices.start))
+                        .collect(),
+                    occluders: Arc::new(occluders),
+                    facing: Arc::new(facing),
+                })
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     // The static sun's source includes copied inline BSP triangles beyond the
     // static-AO world prefix. Record each copied receiver's own draw-buffer
     // address, so LIGHTMAP_BY_VERTEX *N sky gain reaches actual BMODEL RGB.
@@ -1127,22 +1153,48 @@ pub(in crate::renderer) fn build_world(
     }
     segments.lap("sun/inspector vertex maps");
     let vertex_gpu_started = Instant::now();
-    let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("JKA indexed static world vertices"),
-        contents: bytemuck::cast_slice(&indexed_builder.vertices),
-        usage: world_vertex_usage,
-    });
-    let legacy_surface_ids = if indexed_builder.legacy_dlight_surface_ids.is_empty() {
+    // Streamed HMM relief (r_hmm != 0 only) keeps its vertex pool after the
+    // world vertices, in the same buffer, so every pass draws it unchanged.
+    let hmm_layout = hmm.as_ref().and_then(|_| super::hmm::HmmPoolLayout::new(device, indexed_builder.vertices.len()));
+    let vertex_buffer = match &hmm_layout {
+        Some(layout) => {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("JKA indexed static world vertices + HMM pool"),
+                size: layout.vertex_bytes(),
+                usage: world_vertex_usage,
+                mapped_at_creation: false,
+            });
+            if !indexed_builder.vertices.is_empty() {
+                queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&indexed_builder.vertices));
+            }
+            buffer
+        }
+        None => device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("JKA indexed static world vertices"),
+            contents: bytemuck::cast_slice(&indexed_builder.vertices),
+            usage: world_vertex_usage,
+        }),
+    };
+    let mut legacy_surface_ids = if indexed_builder.legacy_dlight_surface_ids.is_empty() {
         vec![u32::MAX]
     } else {
         indexed_builder.legacy_dlight_surface_ids.clone()
     };
+    // The per-vertex surface id stream must cover the HMM pool as well.
+    if let Some(layout) = &hmm_layout {
+        legacy_surface_ids.resize((layout.vertex_base + layout.vertex_capacity) as usize, u32::MAX);
+    }
     let legacy_dlight_surface_id_buffer =
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("JKA Legacy dlight BSP surface ids"),
             contents: bytemuck::cast_slice(&legacy_surface_ids),
-            usage: wgpu::BufferUsages::VERTEX,
+            usage: if hmm_layout.is_some() {
+                wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST
+            } else {
+                wgpu::BufferUsages::VERTEX
+            },
         });
+    drop(legacy_surface_ids);
     vertex_gpu_calls_ms += vertex_gpu_started.elapsed().as_secs_f64() * 1000.0;
     let static_index_count=indexed_builder.indices.len();
     let mut patch_lod = super::patch_lod::WorldPatchLod::prepare(
@@ -1183,8 +1235,20 @@ pub(in crate::renderer) fn build_world(
         * std::mem::size_of::<u32>() as u64;
     let auto4_cache_indices =
         u32::try_from(auto4_cache_bytes / std::mem::size_of::<u32>() as u64).unwrap_or(0);
+    // HMM draw copies follow the AUTO 4 collapse cache.
+    let hmm_index_base = base_index_count.saturating_add(auto4_cache_indices);
+    let hmm_layout = hmm_layout.filter(|layout| {
+        let room = max_extra_bytes.saturating_sub(auto4_cache_bytes) / std::mem::size_of::<u32>() as u64;
+        let fits = u64::from(layout.index_capacity) <= room;
+        if !fits {
+            println!("[HMM] no index room for draw copies on this adapter; relief disabled");
+        }
+        fits
+    });
+    let hmm_index_bytes = hmm_layout.map_or(0, |layout| u64::from(layout.index_capacity) * std::mem::size_of::<u32>() as u64);
     let index_buffer_size = base_index_bytes
         .saturating_add(auto4_cache_bytes)
+        .saturating_add(hmm_index_bytes)
         .max(std::mem::size_of::<u32>() as u64);
     let mut world_index_usage = wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST;
     if ray_tracing_supported {
@@ -1204,6 +1268,13 @@ pub(in crate::renderer) fn build_world(
             bytemuck::cast_slice(&auto4_source_indices[..static_index_count]),
         );
     }
+    let hmm = match (hmm.as_ref(), hmm_layout) {
+        (Some(prepared), Some(layout)) => super::hmm::HmmStream::new(
+            device, &vertex_buffer, layout, hmm_index_base, Arc::clone(prepared),
+            indexed_builder.legacy_dlight_surface_ids.clone(),
+        ),
+        _ => None,
+    };
     vertex_gpu_calls_ms += index_gpu_started.elapsed().as_secs_f64() * 1000.0;
     let source_vertex_count = vertices.len();
     let indexed_vertex_count = indexed_builder.vertices.len();
@@ -1583,7 +1654,15 @@ pub(in crate::renderer) fn build_world(
                 (sky_stage, buffer)
             });
             let cull_index = u32::try_from(cull_records.len()).unwrap_or(u32::MAX);
-            let record = make_cull_record(&source, source_vertices, &index_range);
+            let mut record = make_cull_record(&source, source_vertices, &index_range);
+            if let Some(margin) = hmm.as_ref().map(|hmm| hmm.margin).filter(|margin| *margin > 0.0) {
+                // The HMM fade pass moves displaced vertices back toward their
+                // base positions, which may leave the full-relief bounds.
+                for axis in 0..3 {
+                    record.minimum[axis] -= margin;
+                    record.maximum[axis] += margin;
+                }
+            }
             initial_indirect.push(DrawIndexedIndirectArgs {
                 index_count: record.draw[0],
                 instance_count: 1,
@@ -1691,7 +1770,7 @@ pub(in crate::renderer) fn build_world(
                 sky_sampler,
                 selected_detail_texture,
                 &textures,
-                &lightmaps, &[], &[],
+                &lightmaps, &[], &[], &[], &[],
                 &deluxemaps,
                 &texture_clamp,
                 primary_skybox,
@@ -1720,7 +1799,7 @@ pub(in crate::renderer) fn build_world(
                     sky_sampler,
                     selected_detail_texture,
                     &textures,
-                    &lightmaps, &[], &[],
+                    &lightmaps, &[], &[], &[], &[],
                     &deluxemaps,
                     &texture_clamp,
                     primary_skybox,
@@ -1750,7 +1829,7 @@ pub(in crate::renderer) fn build_world(
                     sky_sampler,
                     selected_detail_texture,
                     &textures,
-                    &lightmaps, &[], &[],
+                    &lightmaps, &[], &[], &[], &[],
                     &deluxemaps,
                     &texture_clamp,
                     primary_skybox,
@@ -1775,7 +1854,7 @@ pub(in crate::renderer) fn build_world(
                 lightmap_sampler,
                 sky_sampler,
                 &textures,
-                &lightmaps, &[], &[],
+                &lightmaps, &[], &[], &[],
                 &texture_clamp,
                 primary_skybox,
                 &footprint_marks,
@@ -1793,14 +1872,14 @@ pub(in crate::renderer) fn build_world(
                         device, surface_layout, white, missing, flat_normal,
                         repeat_sampler, clamp_sampler, pbr_repeat_sampler, pbr_clamp_sampler,
                         lightmap_sampler, sky_sampler, selected_detail_texture,
-                        &textures, &lightmaps, &[], &[], &deluxemaps, &texture_clamp,
+                        &textures, &lightmaps, &[], &[], &[], &[], &deluxemaps, &texture_clamp,
                         primary_skybox, &footprint_marks, &reflection_probes,
                         frame_source, &material_buffer, &additive_uniforms, &fog_buffer,
                         surface_deformation_buffer, deformation_field_views, deformation_field_sampler,
                     ),
                     fast: create_fast_world_bind_group(
                         device, fast_surface_layout, white, missing, repeat_sampler,
-                        clamp_sampler, lightmap_sampler, sky_sampler, &textures, &lightmaps, &[], &[],
+                        clamp_sampler, lightmap_sampler, sky_sampler, &textures, &lightmaps, &[], &[], &[],
                         &texture_clamp, primary_skybox, &footprint_marks, frame_source,
                         &material_buffer, &additive_uniforms, surface_deformation_buffer,
                         deformation_field_views, deformation_field_sampler,
@@ -1810,7 +1889,7 @@ pub(in crate::renderer) fn build_world(
                             device, surface_layout, white, missing, flat_normal,
                             repeat_sampler, clamp_sampler, pbr_repeat_sampler, pbr_clamp_sampler,
                             lightmap_sampler, sky_sampler, selected_detail_texture,
-                            &textures, &lightmaps, &[], &[], &deluxemaps, &texture_clamp,
+                            &textures, &lightmaps, &[], &[], &[], &[], &deluxemaps, &texture_clamp,
                             primary_skybox, &footprint_marks, &reflection_probes,
                             frame_source, &material_buffer, &additive_uniforms, glow_fog_buffer,
                             surface_deformation_buffer, deformation_field_views,
@@ -1898,6 +1977,7 @@ pub(in crate::renderer) fn build_world(
                 compact_group: None,
                 bounds_min,
                 bounds_max,
+                hmm_redirected: false,
             }
         }).collect::<Vec<_>>()
     };
@@ -2220,6 +2300,10 @@ pub(in crate::renderer) fn build_world(
                 gpu_vertex_start,
                 base: inline_vertices[model.vertices.start as usize..model.vertices.end as usize]
                     .to_vec(),
+                ao_field_triangles: inline_ao_field_triangles(
+                    &inline_vertices[model.vertices.start as usize..model.vertices.end as usize],
+                    &rt_indices,
+                ),
                 rt_indices,
                 raster_glass_local: crate::renderer::lighting::glass_transmission::raster_glass_triangles(&rt_mask_sources),
                 rt_mask_sources,
@@ -2259,6 +2343,7 @@ pub(in crate::renderer) fn build_world(
             inline_full_start,
             &mut cull_records,
             &mut initial_indirect,
+            hmm.as_ref().map_or(0.0, |hmm| hmm.margin),
         )
     } else {
         None
@@ -2548,6 +2633,28 @@ pub(in crate::renderer) fn build_world(
         if let Some(index)=dynamic_lights.iter().position(|l| { let mut candidate=*l; candidate.shader_promotion_mask=light.shader_promotion_mask; candidate==light }) { static_bake_sources.push((index,light)); }
         else { static_bake_sources.push((dynamic_lights.len(),light)); dynamic_lights.push(light); }
     }
+    let lamp_pieces: std::collections::HashMap<usize, crate::scene::LampShape> = static_lamp_pieces.into_iter()
+        .filter_map(|(key, pieces)| static_bake_sources.iter()
+            .find(|(_, light)| light.position.map(f32::to_bits) == key)
+            .map(|(index, _)| (*index, pieces)))
+        .collect();
+    let light_clusters = dynamic_lights.iter().enumerate().map(|(index, light)| {
+        let vis = visibility.as_ref()?;
+        // Area-fixture pieces sit across the fixture, away from its centre.
+        let spread = lamp_pieces.get(&index).map_or(0.0, |shape| shape.pieces.iter()
+            .map(|p| glam::Vec3::new(p[0], p[1], p[2]).distance(glam::Vec3::from_array(light.position)))
+            .fold(0.0_f32, f32::max)
+            .max(shape.quad.map_or(0.0, |q| glam::Vec3::from_array(q.center).distance(glam::Vec3::from_array(light.position))
+                + glam::Vec3::from_array(q.axis_x).length().hypot(q.half_y))));
+        let reach = light.radius + light.extra_distance.max(0.0) + spread;
+        if !reach.is_finite() { return None; }
+        let center = crate::scene::jka_position(light.position);
+        let mins = center.map(|v| v - reach);
+        let maxs = center.map(|v| v + reach);
+        let mut clusters: Vec<usize> = vis.box_leaves(mins, maxs)?.into_iter().map(|(cluster, _)| cluster).collect();
+        clusters.dedup();
+        Some(clusters)
+    }).collect::<Vec<_>>();
     // Group after map FX promotion so flare, EFX, authored and shader lamps
     // share the same shadow-cubemap fixture identity.
     let lamp_shadow_group_by_light = crate::renderer::lighting::local_shadows::static_lamp_shadow_groups(&dynamic_lights);
@@ -2628,10 +2735,17 @@ pub(in crate::renderer) fn build_world(
             },
         ],
     });
+    let static_ao_atlas = crate::renderer::static_ao::atlas_gpu::StaticAoAtlasGpu::neutral(device, queue);
+    let cached_gi_neutral = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Cached World GI neutral atlas"), size: wgpu::Extent3d { width:1,height:1,depth_or_array_layers:1 },
+        mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::Rgba16Float,
+        usage:wgpu::TextureUsages::TEXTURE_BINDING,view_formats:&[],
+    }).create_view(&wgpu::TextureViewDescriptor {dimension:Some(wgpu::TextureViewDimension::D2Array),..Default::default()});
+    let cached_gi = super::types::CachedGiReceiver::new(device,&cached_gi_neutral,None);
     let (lighting_bind_group, lighting_bind_group_lean) = create_world_lighting_bind_groups(
         device, lighting_layout, lighting_layout_lean, &light_buffer, &cluster_buffer,
         lighting_settings_buffer, pbr_settings_buffer, &local_shadows, &static_light_grid_gpu,
-        &voxel_probe_gi, &legacy_dlight_surface_mask_buffer,
+        &voxel_probe_gi, &legacy_dlight_surface_mask_buffer, &static_ao_atlas, &cached_gi,
     );
     upload_timings.lighting_resources_ms = lighting_started.elapsed().as_secs_f64() * 1000.0;
     segments.lap("lighting resources");
@@ -2829,7 +2943,8 @@ pub(in crate::renderer) fn build_world(
 
     segments.lap("AUTO 4 cache setup");
     let grass_started = Instant::now();
-    let grass = grass_renderer.upload_map(device, queue, &grass_patches, &grass_local_fogs);
+    let grass = grass_renderer.upload_map(device, queue, &grass_patches, &grass_local_fogs,
+        |index| textures.get(index).map(|texture| &texture.view));
     upload_timings.grass_upload_ms = grass_started.elapsed().as_secs_f64() * 1000.0;
     segments.lap("grass upload");
 
@@ -2838,11 +2953,14 @@ pub(in crate::renderer) fn build_world(
         vertices: Arc::new(vertices),
         vertex_ao_receivers: Arc::new(static_ao_vertex_receivers),
         lightmap_triangles: Arc::new(static_ao_lightmap_triangles),
+        lightmap_triangle_vertices: Arc::new(static_ao_lightmap_triangle_vertices),
         render_triangles: Arc::new(static_ao_render_triangles),
+        render_facing: Arc::new(static_ao_render_facing),
         lightmap_sizes: Arc::new(static_ao_lightmap_sizes),
-        lightmap_bases: Arc::new(static_ao_lightmap_bases),
+        inline_atlas: Arc::new(static_ao_inline_atlas),
     });
-    // The AO cache must stay world-only. Static sun calibration/receivers use
+    // The AO cache must stay world-only (inline_atlas is self-occlusion for
+    // atlas mode only). Static sun calibration/receivers use
     // their own immutable geometry snapshot, including lightmapped *N.
     let sun_bake_source = static_ao_source.as_ref().map(|source| {
         let mut out = source.clone();
@@ -2854,6 +2972,9 @@ pub(in crate::renderer) fn build_world(
     segments.lap("static AO source");
     // Both sun bakes live for the whole map; give them only the texels they
     // read so they do not pin every decoded image after upload.
+    // Only retain the full decoded table until RC's packed atlas has been built.
+    let rc_textures = (ray_tracing_supported && crate::renderer::rc_material_capture_requested())
+        .then(|| Arc::clone(&texture_data));
     let texture_data = sun_caster_textures(&texture_data, &sun_bake_batches);
     let static_sun = crate::renderer::lighting::lightmap_sun::StaticSun::new(
         sun_bake_source.as_ref().filter(|_| !source_map).map(|source|
@@ -2901,9 +3022,14 @@ pub(in crate::renderer) fn build_world(
         crate::renderer::collision_world::upload_shitter_precomputed(device, &static_ao_gpu_vertices)
     } else { None };
 
-    (
-        WorldGpu {
+    let mut world = WorldGpu {
             pbr_baked_color_flags,
+            rc_static_scene: None,
+            rnm_lightmaps: Vec::new(),
+            rnm_lightmaps_id: 0,
+            cached_gi,
+            cached_gi_neutral,
+            rnm_probe_volume_id: 0,
             weather_anchor,
             collision_mesh: None,
             native_grid_draw: None,
@@ -2959,6 +3085,7 @@ pub(in crate::renderer) fn build_world(
             inline_models,
             inline_transform: None,
             vertex_buffer,
+            hmm,
             index_buffer,
             rt_shadow_ranges,
             rt_shadow_masks,
@@ -2998,11 +3125,15 @@ pub(in crate::renderer) fn build_world(
             dynamic_lights,
         runtime_light_count,
         static_bake_sources,
+        lamp_pieces,
+        light_clusters,
+        light_pvs_cluster: std::cell::Cell::new(None),
         lamp_shadow_group_by_light,
         compiled_world_flare_count,
             cluster_compute_bind_group,
             lighting_bind_group,
             lighting_bind_group_lean,
+            static_ao_atlas,
             _static_light_grid: static_light_grid_gpu,
             entity_light_grid,
             voxel_probe_gi,
@@ -3011,6 +3142,8 @@ pub(in crate::renderer) fn build_world(
             light_count,
             local_shadows,
             sun,
+            authored_sky_light,
+            authored_surface_emission,
             baked_sun_radiance: None,
             sun_bake,
             baked_sun_encoding: None,
@@ -3061,7 +3194,6 @@ pub(in crate::renderer) fn build_world(
             static_ao_source_to_gpu,
             static_ao_gpu_vertices,
             sky_normal_buffer: None,
-            static_ao_lightmap_active: false,
             texture_clamp,
             detail_texture_by_base,
             material_debug,
@@ -3073,9 +3205,21 @@ pub(in crate::renderer) fn build_world(
             lava_exposure,
             slime_faces,
             slime_exposure,
-        },
-        upload_timings,
-    )
+        };
+    if let Some(textures) = rc_textures {
+        use crate::renderer::lighting::radiance_cascades::static_scene::StaticScene;
+        match StaticScene::new(device, &world, &textures, 128 * 1024 * 1024) {
+            Ok(scene) => {
+                eprintln!("[RC] map hit table: {} supported, {} unsupported triangles, {} bytes",
+                    scene.supported_triangles, scene.unsupported_triangles, scene.bytes);
+                world.rc_static_scene = Some(scene);
+            }
+            Err(error) => eprintln!("[RC] map hit table unavailable: {error}"),
+        }
+    }
+    // Find the draws that contain streamed HMM surfaces (no-op without r_hmm).
+    super::hmm::rebind(queue, &mut world);
+    (world, upload_timings)
 }
 
 /// The clustered-light render groups. Also rebuilt when an idle Studio scene
@@ -3093,6 +3237,8 @@ pub(in crate::renderer) fn create_world_lighting_bind_groups(
     static_light_grid_gpu: &super::types::StaticLightGridGpu,
     voxel_probe_gi: &super::types::VoxelProbeGiGpu,
     legacy_dlight_surface_mask_buffer: &wgpu::Buffer,
+    static_ao_atlas: &crate::renderer::static_ao::atlas_gpu::StaticAoAtlasGpu,
+    cached_gi: &super::types::CachedGiReceiver,
 ) -> (wgpu::BindGroup, wgpu::BindGroup) {
     let common_entries = || [
         wgpu::BindGroupEntry {
@@ -3143,8 +3289,16 @@ pub(in crate::renderer) fn create_world_lighting_bind_groups(
             binding: 17,
             resource: local_shadows.glass_buffer.as_entire_binding(),
         },
+        wgpu::BindGroupEntry {
+            binding: 18,
+            resource: static_ao_atlas.vertex_uv_buffer.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 19,
+            resource: wgpu::BindingResource::TextureView(&static_ao_atlas.view),
+        },
     ];
-    let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b16, b17] = common_entries();
+    let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b16, b17, b18, b19] = common_entries();
     let lighting_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("JKA clustered-light render bind group"),
         layout: lighting_layout,
@@ -3185,6 +3339,10 @@ pub(in crate::renderer) fn create_world_lighting_bind_groups(
             },
             b16,
             b17,
+            b18,
+            b19,
+            wgpu::BindGroupEntry { binding:20, resource:wgpu::BindingResource::TextureView(&cached_gi.view) },
+            wgpu::BindGroupEntry { binding:21, resource:cached_gi.layout.as_entire_binding() },
         ],
     });
 
@@ -3194,4 +3352,36 @@ pub(in crate::renderer) fn create_world_lighting_bind_groups(
         entries: &common_entries(),
     });
     (lighting_bind_group, lighting_bind_group_lean)
+}
+
+/// Largest compiled inline model (world units on its longest axis) that gets
+/// an AO field; bigger movers would need too coarse a field to help.
+const INLINE_AO_FIELD_MAX_EXTENT: f32 = 1024.0;
+
+/// Opaque compiled-pose triangles of one inline model for its AO field, from
+/// the same local opaque index list the RT mover BLAS uses.
+fn inline_ao_field_triangles(
+    base: &[GpuVertex],
+    rt_indices: &[u32],
+) -> Option<std::sync::Arc<Vec<[[f32; 3]; 3]>>> {
+    let mut triangles = Vec::with_capacity(rt_indices.len() / 3);
+    let (mut min, mut max) = (glam::Vec3::splat(f32::INFINITY), glam::Vec3::splat(f32::NEG_INFINITY));
+    for corners in rt_indices.chunks_exact(3) {
+        let Some(positions) = corners
+            .iter()
+            .map(|&i| base.get(i as usize).map(|v| v.position))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let p = [positions[0], positions[1], positions[2]];
+        for corner in p {
+            min = min.min(glam::Vec3::from_array(corner));
+            max = max.max(glam::Vec3::from_array(corner));
+        }
+        triangles.push(p);
+    }
+    let extent = (max - min).max_element();
+    (!triangles.is_empty() && extent.is_finite() && extent <= INLINE_AO_FIELD_MAX_EXTENT)
+        .then(|| std::sync::Arc::new(triangles))
 }

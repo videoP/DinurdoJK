@@ -1,19 +1,7 @@
-// WP06: port of grass_prepare.wgsl, including referenced named WGSL sections.
-// Candidate only; consult port.json for ABI and compiler status.
-#include "packing.slang"
+// Phase 3 grass source port; compile each entry independently.
+#include "grass_compat.slang"
 
-
-struct GrassGlobals {
-    float4 sun_direction_strength;
-    float4 sun_color;
-    float4 base_color;
-    float4 tip_color;
-    float4 sss_color;
-    float4 params;
-    float4 weather_wind;
-    float4 relight;
-};
-
+#include "grass_globals.slang"
 [[vk::binding(0, 0)]] Texture2D<float4> clump_noise : register(t0, space0);
 [[vk::binding(1, 0)]] Texture2D<float4> wind_noise : register(t1, space0);
 [[vk::binding(2, 0)]] SamplerState noise_sampler : register(s2, space0);
@@ -67,12 +55,12 @@ float hash12(float2 x) {
     let n = h32 ^ (h32 >> 16u);
     return float(n) * (1.0 / 4294967295.0);
 }
-
 float ease_in_quartic(float x) {
     let a = x * x;
     return a * a;
 }
 
+#include "grass_contact.slang"
 struct LoadedGrassInstance {
     float3 position;
     float height;
@@ -84,7 +72,7 @@ struct LoadedGrassInstance {
 
 LoadedGrassInstance load_grass_instance(uint index) {
     let base = index * 6u;
-    LoadedGrassInstance result;
+    var result: LoadedGrassInstance = (LoadedGrassInstance)0;
     result.position = asfloat(uint3(
         grass_instances[base + 0u],
         grass_instances[base + 1u],
@@ -104,7 +92,6 @@ LoadedGrassInstance load_grass_instance(uint index) {
 }
 
 void store_prepared(uint output_index, float3 root_world, float authored_height_scale, uint fog_slot, float camera_distance_m, float crushed_factor, float height_offset, float width_scale, float sin_turn, float cos_turn, float bend_base_coeff, float turbulence_base, float turbulence_tip, float blade_random, uint baked_light, uint ground_tint) {
-    // 44-byte stride; do not substitute an aligned storage struct.
     let base = output_index * PREPARED_WORDS;
     prepared_instances[base + 0u] = asuint(root_world.x);
     prepared_instances[base + 1u] = asuint(root_world.y);
@@ -112,11 +99,11 @@ void store_prepared(uint output_index, float3 root_world, float authored_height_
     prepared_instances[base + 3u] =
         (asuint(authored_height_scale) & 0xffffff00u) | (fog_slot & 0xffu);
 
-    prepared_instances[base + 4u] = pack2x16float(float2(camera_distance_m, crushed_factor));
-    prepared_instances[base + 5u] = pack2x16float(float2(height_offset, width_scale));
-    prepared_instances[base + 6u] = pack2x16float(float2(sin_turn, cos_turn));
-    prepared_instances[base + 7u] = pack2x16float(float2(bend_base_coeff, turbulence_base));
-    prepared_instances[base + 8u] = pack2x16float(float2(turbulence_tip, blade_random));
+    prepared_instances[base + 4u] = wp_pack_half(float2(camera_distance_m, crushed_factor));
+    prepared_instances[base + 5u] = wp_pack_half(float2(height_offset, width_scale));
+    prepared_instances[base + 6u] = wp_pack_half(float2(sin_turn, cos_turn));
+    prepared_instances[base + 7u] = wp_pack_half(float2(bend_base_coeff, turbulence_base));
+    prepared_instances[base + 8u] = wp_pack_half(float2(turbulence_tip, blade_random));
     prepared_instances[base + 9u] = baked_light;
     prepared_instances[base + 10u] = ground_tint;
 }
@@ -153,7 +140,7 @@ float blade_root_wetness(float3 root_world, float camera_distance_m, float world
                 uint2(uv * float2(float(dims.x), float(dims.y))),
                 dims - uint2(1u));
 
-            let cover_y = weather_occlusion_height.Load(int3(int2(texel), 0)).r;
+            let cover_y = wp_load(weather_occlusion_height, int2(texel), 0).r;
             exposure = weather_exposure_from_cover(cover_y, root_world.y);
         }
     }
@@ -161,7 +148,7 @@ float blade_root_wetness(float3 root_world, float camera_distance_m, float world
 }
 
 [shader("compute")]
-[numthreads(64,1,1)]
+[numthreads(64, 1, 1)]
 void cs_main(uint3 global_id : SV_DispatchThreadID, uint workgroup_lane : SV_GroupIndex) {
     let time = job.camera_pos_time.w;
     if (workgroup_lane == 0u) {
@@ -174,7 +161,6 @@ void cs_main(uint3 global_id : SV_DispatchThreadID, uint workgroup_lane : SV_Gro
         shared_wind_speed = max(grass.weather_wind.w, 0.0) * gust_scale;
         shared_wind_advection_offset = shared_base_wind_dir * max(grass.weather_wind.x, 0.0) * time;
     }
-    // All lanes must reach the shared wind barrier, even the final partial group.
     GroupMemoryBarrierWithGroupSync();
 
     let local_index = global_id.x;
@@ -183,8 +169,8 @@ void cs_main(uint3 global_id : SV_DispatchThreadID, uint workgroup_lane : SV_Gro
         return;
     }
 
-    uint visible_offset;
-    uint output_index;
+    var visible_offset: uint = (uint)0;
+    var output_index: uint = (uint)0;
     if (local_index < job.low_count) {
         visible_offset = job.low_visible_offset + local_index;
         output_index = job.low_output_offset + local_index;
@@ -219,14 +205,21 @@ void cs_main(uint3 global_id : SV_DispatchThreadID, uint workgroup_lane : SV_Gro
     let clump2 = instance.clump_values.z;
 
     let camera_distance_m = length(root_m3 - camera_m);
-    var crushed_factor = 1.0;
-    if (job.player_position_enabled.w > 0.5) {
-        let player_m = job.player_position_enabled.xyz * world_scale;
-        let player_distance = length(player_m - root_m3);
-
-        crushed_factor = min(player_distance * player_distance * 0.8333333, 1.0);
-    }
+    let contact = grass_contact(root_world, hash1);
+    let crushed_factor = contact.z;
     let wetness = blade_root_wetness(root_world, camera_distance_m, world_scale);
+    if (grass.interaction_info.x > 0.5) {
+        // Same 44-byte ABI; tuft mode stores angular impulse XY, wind XY,
+        // and independent yaw in the existing turn/bend/tip fields.
+        let wind = tuft_wind(root_world, hash1, time, prevailing_world_angle, wind_speed);
+        store_prepared(output_index, root_world,
+            max(instance.height / reference_sprite_height, 0.05), instance.fog_slot,
+            camera_distance_m, crushed_factor, 1.0, 1.0,
+            contact.x, contact.y, wind.x, wind.y, hash0, hash1,
+            (instance.baked_light & 0x00ffffffu) | (uint(clamp(wetness, 0.0, 1.0) * 255.0 + 0.5) << 24u),
+            (instance.ground_tint & 0x00ffffffu) | djk_select(0u, 0xff000000u, ((instance.ground_tint >> 31u) & 1u) != 0u));
+        return;
+    }
     let height_offset = lerp(0.4, 2.0, lerp(hash0, clump0, 0.8));
     let authored_height_scale = max(instance.height / reference_sprite_height, 0.05);
     let width_scale = 0.80
@@ -235,33 +228,27 @@ void cs_main(uint3 global_id : SV_DispatchThreadID, uint workgroup_lane : SV_Gro
 
     let turn_angle_base = (lerp(-0.15, 0.15, hash0) + clump2 * clumping_factor) * TAU;
     let advected_root = root_m3.xz - wind_advection_offset;
-    let direction_noise = wind_noise.SampleLevel(noise_sampler, advected_root.yx * 0.005, 0.0).x;
+    let direction_noise = wp_sample_level(wind_noise, noise_sampler, advected_root.yx * 0.005, 0.0).x;
     let local_world_angle = prevailing_world_angle + (direction_noise * 2.0 - 1.0) * (PI / 6.0);
     let wind_direction = 0.5 * PI - local_world_angle;
-    var wind_strength = lerp(
-        0.25,
-        1.0,
-        wind_noise.SampleLevel(noise_sampler, advected_root * 0.025, 0.0).x) * crushed_factor;
+    var wind_strength = lerp(0.25, 1.0, wp_sample_level(wind_noise, noise_sampler, advected_root * 0.025, 0.0).x) * crushed_factor;
     wind_strength *= wind_strength;
     wind_strength = min(wind_strength * lerp(0.6, 0.7, hash1) * wind_speed, 1.0);
-    let turn_angle = lerp(turn_angle_base, wind_direction, wind_strength);
+    var turn_angle = lerp(turn_angle_base, wind_direction, wind_strength);
+    if (crushed_factor < 0.999 && dot(contact.xy, contact.xy) > 0.0001) {
+        turn_angle = atan2(contact.x, contact.y);
+    }
 
     let bend_base_coeff = lerp(0.12, 0.25, hash1 + height_offset * 0.1) * PI;
     let turbulence_scale = lerp(0.16, 0.25 * hash0, clump1) * PI * min(wind_speed, 1.0);
 
-    var turbulence0 = lerp(
-        0.25,
-        1.0,
-        wind_noise.SampleLevel(noise_sampler, advected_root * 0.025, 0.0).x);
+    var turbulence0 = lerp(0.25, 1.0, wp_sample_level(wind_noise, noise_sampler, advected_root * 0.025, 0.0).x);
     turbulence0 *= turbulence0;
     turbulence0 *= turbulence_scale;
 
     let tip_root = root_m3.xz
         - base_wind_dir * max(grass.weather_wind.x, 0.0) * (time + 0.25);
-    var turbulence1 = lerp(
-        0.25,
-        1.0,
-        wind_noise.SampleLevel(noise_sampler, tip_root * 0.025, 0.0).x);
+    var turbulence1 = lerp(0.25, 1.0, wp_sample_level(wind_noise, noise_sampler, tip_root * 0.025, 0.0).x);
     turbulence1 *= turbulence1;
     turbulence1 *= turbulence_scale;
 
@@ -284,5 +271,6 @@ void cs_main(uint3 global_id : SV_DispatchThreadID, uint workgroup_lane : SV_Gro
         (instance.baked_light & 0x00ffffffu)
             | (uint(clamp(wetness, 0.0, 1.0) * 255.0 + 0.5) << 24u),
         (instance.ground_tint & 0x00ffffffu)
-            | ((((instance.ground_tint >> 31u) & 1u) != 0u) ? (0xff000000u) : (0u)));
+            | djk_select(0u, 0xff000000u, ((instance.ground_tint >> 31u) & 1u) != 0u));
 }
+

@@ -7,6 +7,7 @@ mod move_lean;
 pub(crate) mod source_vtf;
 mod assets;
 pub(crate) use assets::types::EMOTE_GROUND_SHIFT_MAX;
+pub(crate) use assets::loading::{PlayerMediaSource, PlayerMediaPrepared};
 mod attachments;
 mod breath;
 mod bodies;
@@ -299,7 +300,7 @@ pub struct PlayerPresenter {
     head_look_mode: u8,
     /// cg_swimTilt, client-side visual strength.
     swim_tilt: f32,
-    /// cg_swimTurnBank, bank into the curvature of swim velocity (max 60°).
+    /// cg_swimTurnBank, bank into the curvature of swim velocity (max 60Â°).
     swim_turn_bank: f32,
     /// cg_moveLean (0..1): airborne acceleration-first cosmetic lean.
     move_lean: f32,
@@ -469,12 +470,18 @@ pub struct PlayerPresenter {
     /// When true, camera-culled Ghoul2 models may still be submitted as
     /// shadow-only RT casters. Normal RT-off presentation is unchanged.
     rt_shadow_casters_enabled: bool,
+    capsule_proxy_enabled: bool,
+    capsule_proxy_lowest: bool,
+    ao_fields_enabled: bool,
     /// Map-scoped collision clone used only by OpenJK cg_shadows 1. Like the
     /// original CM_Trace call this traces static BSP collision, not entities.
     collision_world: Option<CollisionWorld>,
     blob_shadow_opacity: f32,
     blob_shadow_contact: bool,
+    blob_shadow_npc_mode: u8,
     blob_shadow_instances: Vec<FxGpuSpriteInstance>,
+    enemy_ground_markers: bool,
+    enemy_ground_marker_instances: Vec<FxGpuSpriteInstance>,
     blob_shadow_texture: Option<Arc<TextureData>>,
     blob_shadow_alpha_mode: DynamicModelAlphaMode,
     blob_shadow_texture_resolved: bool,

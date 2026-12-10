@@ -259,10 +259,14 @@ impl GameSession {
                 Option<&ProtocolSnapshot>,
                 &[PresentedEntity],
                 [crate::cgame::PrivateDuelState; 2], // retained snap/nextSnap duel state
+                &std::collections::BTreeMap<u16, Vec<u8>>, // current CGame gamestate
             ) -> Result<Option<LivePredictionFrame>, String>,
         >,
         input: Option<PlayerPresentationInput>,
     ) -> Result<(DemoAdvance, DemoCameraSample), String> {
+        if self.grass_impacts.iter().any(|e| e.time_ms > target_server_time || target_server_time.saturating_sub(e.time_ms) >= crate::grass::interaction::IMPACT_HISTORY_MS) {
+            Arc::make_mut(&mut self.grass_impacts).retain(|e| e.time_ms <= target_server_time && target_server_time.saturating_sub(e.time_ms) < crate::grass::interaction::IMPACT_HISTORY_MS);
+        }
         self.client_perf = ClientFramePerf::default();
         self.player_presenter.begin_perf_frame();
         self.player_presenter
@@ -308,6 +312,10 @@ impl GameSession {
         // FX_AdjustTime: effects spawned by this frame's events and entities
         // start at cg.time.
         self.weapon_fx.begin_frame(target_server_time);
+        let combat_visibility_changed = self.weapon_fx.set_hidden_combat_owners(self.client_game.hidden_combat_owners());
+        if self.weapon_fx.sync_duel_scope(self.client_game.presentation_duel()) || combat_visibility_changed {
+            self.player_presenter.clear_physics_gibs();
+        }
         self.presented_entities = self.client_game.present_entities_at_with_smoothing(
             presentation_time_ms, crate::cgame::remote_smoothing::mode() == 1)?;
         // Studio "Hide other players": drop other clients before any
@@ -336,6 +344,7 @@ impl GameSession {
                 self.next_snapshot.as_ref(),
                 &self.presented_entities,
                 duel_states,
+                self.client_game.configstrings(),
             )?,
             _ => None,
         };
@@ -713,11 +722,12 @@ impl GameSession {
         self.client_perf.events_ms = events_started.elapsed().as_secs_f64() * 1000.0;
 
         self.weapon_fx.update_local_ninja_blood(followed_entity.as_ref().filter(|_| !sample.following));
-        self.weapon_fx.disturb_ninja_blood(followed_entity.iter().chain(&self.presented_entities));
+        self.weapon_fx.disturb_ninja_blood(followed_entity.iter().chain(&self.presented_entities)
+            .filter(|entity| !self.client_game.duel_hides_actor(i32::from(entity.number))));
         self.player_position = Some(glam::Vec3::from_array(sample.player_position));
         // Presentation records, once per entity rather than once per model
         // surface. Explicit identity also covers first/third-person prediction.
-        let actors = Arc::make_mut(&mut self.ocean_actors);
+        let actors = Arc::make_mut(&mut self.grass_actors);
         actors.clear();
         let native_actors = self.ocean_interaction_enabled || self.lake_wakes_enabled || self.water_wake_mode != 0;
         let fog_requested = crate::ninja_fog_debug::wants_actors();
@@ -729,7 +739,8 @@ impl GameSession {
             || fog_requested || self.ocean_ninja_enabled;
         // The followed player owns the player-following Ninja fields (Coast, lake wake).
         jka_river::river_ninja::set_wake_owner((sample.policy.pm_type < 2).then_some(sample.client_num as u16));
-        if native_actors || ninja_requested {
+        // Grass uses these same presentation actors even when water effects are off.
+        {
         if sample.policy.pm_type < 2 && self.presented_player_state.as_ref()
             .is_none_or(|ps| ps.field_i32("m_iVehicleNum").unwrap_or(0) == 0) {
             actors.push(crate::ocean::interaction::ActorSample {
@@ -811,7 +822,7 @@ impl GameSession {
             if jka_river::river_ninja::wake_enabled() {
                 let (world, sheets) = self.weapon_fx.liquid_queries();
                 self.water_impacts.track_projectiles(super::water_impacts::Liquid { world, sheets },
-                    &self.presented_entities, target_server_time);
+                    &self.presented_entities, target_server_time, &self.client_game);
                 self.water_impacts.ripples.append_samples(target_server_time, records);
                 records.extend_from_slice(&self.water_impacts.probes);
             } else {
@@ -822,7 +833,7 @@ impl GameSession {
             self.water_impacts.clear();
         }
         // Ninja-only capture must not activate native ocean or river wakes.
-        if !native_actors { actors.clear(); }
+        self.ocean_actors = if native_actors { Arc::clone(&self.grass_actors) } else if self.ocean_actors.is_empty() { Arc::clone(&self.ocean_actors) } else { Arc::new(Vec::new()) };
         self.update_race_timer(target_server_time);
         // CG_AddLagometerFrameInfo: cg.time - cg.latestSnapshotTime, where the latest
         // snapshot is the newest one received, not just the newest one read.
@@ -950,7 +961,7 @@ impl GameSession {
         // Corpse segments physically displace existing Ninja density, even
         // with cg_blood 1. Force Grip and living ragdolls are excluded.
         if self.weapon_fx.blood_mode_enabled() {
-            let smears = self.player_presenter.physics_corpse_smear_samples(target_server_time);
+            let smears = self.player_presenter.physics_corpse_smear_samples(target_server_time, self.client_game.presentation_duel());
             self.weapon_fx.smear_physics_corpses(&smears);
         }
 
@@ -1403,6 +1414,9 @@ impl GameSession {
         dynamic_models.extend(self.entity_presenter.present_static_models(ghoul2_view));
         if let Some(blob_shadows) = self.player_presenter.finish_blob_shadow_frame() {
             dynamic_models.push(blob_shadows);
+        }
+        if let Some(markers) = self.player_presenter.finish_enemy_ground_marker_frame() {
+            dynamic_models.push(markers);
         }
         let fx_started = Instant::now();
         let fx_cpu_trace = crate::cgame::weapon_fx::fx_cpu_trace_enabled();

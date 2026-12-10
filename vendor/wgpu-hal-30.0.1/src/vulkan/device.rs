@@ -2488,6 +2488,9 @@ impl crate::Device for super::Device {
                     monolithic_trial.then(super::graphics_libraries::fragment_probe).flatten(),
                 )?;
                 stages.push(compiled.create_info);
+                if matches!(*stage.module, super::ShaderModule::Intermediate { .. }) {
+                    crate::djk_shader_progress::report_naga_stage(desc.label, "fragment", stage.entry_point);
+                }
                 Some(compiled)
             }
             None => None,
@@ -2592,6 +2595,7 @@ impl crate::Device for super::Device {
             let slot = super::pipeline_disk_cache::open(
                 &self.shared.raw,
                 self.shared.pipeline_cache_validation_key,
+                compiled_fs.as_ref().map(|stage| stage.spirv_hash),
                 ("render", self.shared.vendor_id, stage_keys, state),
             );
             progress.end(lookup, Operation::Lookup);
@@ -2707,6 +2711,9 @@ impl crate::Device for super::Device {
             naga::ShaderStage::Compute,
             &desc.layout.binding_map,
         )?;
+        if matches!(*desc.stage.module, super::ShaderModule::Intermediate { .. }) {
+            crate::djk_shader_progress::report_naga_stage(desc.label, "compute", desc.stage.entry_point);
+        }
 
         let vk_info = vk::ComputePipelineCreateInfo::default()
             .layout(desc.layout.raw)
@@ -2747,6 +2754,7 @@ impl crate::Device for super::Device {
                 super::pipeline_disk_cache::open(
                     &self.shared.raw,
                     self.shared.pipeline_cache_validation_key,
+                    None,
                     ("compute", self.shared.vendor_id, compiled.spirv_hash, compiled._entry_point.clone()),
                 )
             } else {

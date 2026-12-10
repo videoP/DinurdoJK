@@ -10,7 +10,7 @@ fn counted_source() -> String {
     source.push_str(r#"
 struct VertexOut { clip_position: vec4<f32>, world_position: vec3<f32> };
 struct Flags { flags: vec4<u32> };
-struct Cluster { count: u32, indices: array<u32, 32> };
+struct Cluster { count: u32, indices: array<u32, 64> };
 struct LegacyDynamicLighting { diffuse_factor: vec3<f32>, wet_specular: vec3<f32> };
 struct Settings { values: vec4<u32> };
 struct Counts { rays: atomic<u32>, raster: atomic<u32> };
@@ -44,7 +44,7 @@ fn evaluate(input: VertexOut) -> LegacyDynamicLighting {
     var result: LegacyDynamicLighting;
     let cluster = test_cluster;
     let normal = vec3<f32>(0.0, 0.0, 1.0);
-    for (var i = 0u; i < min(cluster.count, 32u); i += 1u) {
+    for (var i = 0u; i < min(cluster.count, 64u); i += 1u) {
         let light = dynamic_lights[cluster.indices[i]];
         if (light.color_intensity.a <= 0.0) { continue; }
         let shadow = rt_local_shadow_rgb(light, input.world_position, normal);

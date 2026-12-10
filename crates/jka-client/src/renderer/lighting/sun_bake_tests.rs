@@ -67,7 +67,8 @@ fn source() -> Source {
     };
     Source {
         cache: scene::StaticBspAoCacheInfo {
-            directory: "unused/static-bsp-ao".into(),
+            directory: "unused/ao/bsp".into(),
+            relighting_directory: "unused/relighting".into(),
             map_name: "fixture".into(),
             map_hash: 42,
             version: 1,
@@ -327,4 +328,21 @@ fn directional_fit_status_preserves_candidate_when_using_authored_sun() {
             confidence: fit.confidence,
             using_detected: true,
         });
+}
+
+#[test]
+fn relighting_paths_are_independent_of_ao_directory() {
+    let mut source = source();
+    let key = 123;
+    let sun = cache_path(&source, key);
+    let sky = super::super::sky_openness_cache::path(
+        &source.cache, super::super::sky_openness_cache::OPENNESS, key,
+    );
+    assert_eq!(sun.parent(), Some(source.cache.relighting_directory.as_path()));
+    assert_eq!(sky.parent(), Some(source.cache.relighting_directory.join("direct").join("sky").as_path()));
+    source.cache.directory = source.cache.directory.join("hmm");
+    assert_eq!(cache_path(&source, key), sun);
+    assert_eq!(super::super::sky_openness_cache::path(
+        &source.cache, super::super::sky_openness_cache::OPENNESS, key,
+    ), sky);
 }

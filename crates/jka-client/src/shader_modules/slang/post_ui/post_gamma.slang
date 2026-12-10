@@ -1,5 +1,5 @@
 #include "fullscreen.slang"
-[shader("vertex")] FullscreenOut vs_main(uint index : SV_VertexID) {return fullscreen(index);}
+[shader("vertex")] FullscreenOut vs_main(uint index : SV_VulkanVertexID) {return fullscreen(index);}
 #include "color.slang"
 struct GammaSettings {float4 values; float4 flags;};
 [[vk::binding(0, 0)]] Texture2D<float4> scene_texture : register(t0, space0);

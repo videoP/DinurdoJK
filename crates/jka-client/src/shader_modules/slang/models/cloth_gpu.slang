@@ -545,7 +545,7 @@ void cs_output(uint3 gid : SV_DispatchThreadID) {
     let render_position = jka_to_render(world);
     var render_normal = jka_to_render(world_normal);
     let nl = dot(render_normal, render_normal);
-    render_normal = select(nl > 1e-12, render_normal * rsqrt(nl), float3(0.0, 1.0, 0.0));
+    render_normal = select(bool3(nl > 1e-12), render_normal * rsqrt(nl), float3(0.0, 1.0, 0.0));
 
     var color = draw.color;
     if ((draw.params.w & 1u) != 0u) {

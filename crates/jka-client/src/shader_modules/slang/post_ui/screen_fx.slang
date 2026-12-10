@@ -1,3 +1,4 @@
+// Live on Vulkan (renderer/ui_slang.rs). Keep in step with screen_fx.wgsl, the other-backend path.
 #include "fullscreen.slang"
 struct VertexIn {
     [[vk::location(0)]] float2 position : POSITION;

@@ -1142,7 +1142,7 @@ pub(in crate::renderer) fn update(
     stats
 }
 
-fn upload_batch_range(
+pub(in crate::renderer) fn upload_batch_range(
     queue: &wgpu::Queue,
     records: &wgpu::Buffer,
     indirect: &wgpu::Buffer,

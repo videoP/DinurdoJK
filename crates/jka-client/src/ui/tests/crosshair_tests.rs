@@ -137,6 +137,7 @@ fn image_crosshair_is_a_centered_atlas_quad() {
         style: 1,
         image: 3,
         size: 32.0,
+        size_scale: false,
         ..CrosshairSettings::default()
     };
     build_crosshair(&mut vertices, crosshair, None, None, 1.0, width, height);
@@ -185,6 +186,7 @@ fn line_crosshair_is_a_short_vertical_line() {
     let crosshair = CrosshairSettings {
         style: CROSSHAIR_STYLE_LINE,
         size: 24.0,
+        size_scale: false,
         ..CrosshairSettings::default()
     };
     build_crosshair(&mut vertices, crosshair, None, None, 2.0, width, height);

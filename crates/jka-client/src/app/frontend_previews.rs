@@ -1430,7 +1430,9 @@ impl App {
         // launch) replace the menu scene; capturing then would cache that page
         // as the next launch's menu backdrop.
         let scene_page = !matches!(self.frontend_page, FrontendPage::RenderStudio | FrontendPage::Profile
-            | FrontendPage::AssetViewer | FrontendPage::MapViewer | FrontendPage::Screenshots);
+            | FrontendPage::AssetViewer | FrontendPage::MapViewer | FrontendPage::Screenshots)
+            // A shader cache build cycles other maps behind the menu.
+            && !self.shader_cache.running();
         if let Some(path) = self.frontend_scene_cache_path.as_ref().filter(|path| scene_page && !path.exists()) {
             self.render_command(RenderCommand::CaptureFrontendScene {
                 path: path.clone(),

@@ -131,7 +131,7 @@ impl Renderer {
                     bind_group_layouts: &[Some(&post_layout), Some(&input_layout)],
                     immediate_size: 0,
                 });
-                super::pipelines::create_taa_post_pipeline(
+                super::pipelines::create_rt_taa_post_pipeline(
                     &device, &layout, &shader, format.0, format.1,
                 )
             });
@@ -164,6 +164,8 @@ pub(super) fn source() -> Result<String, String> {
         "@group(1) @binding(0) var cloud_march_texture",
         "@group(2) @binding(0) var cloud_march_texture",
     );
+    source = source.replace("@group(1) @binding(1) var tess_cached_depth",
+        "@group(2) @binding(1) var tess_cached_depth");
     let anchor = "    let taa = taa_resolve_bevy(input.uv);";
     if !source.contains(anchor) {
         return Err("missing TAA fragment hook".into());

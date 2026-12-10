@@ -1,10 +1,9 @@
 //! Static ao bvh.
 use crate::renderer::{
-    scene, thread, Arc, BTreeMap, PathBuf, StaticAoJobKey, StaticAoRenderTriangle,
+    thread, Arc, BTreeMap, StaticAoRenderTriangle,
     StaticAoTexelSample, StaticAoTraceTriangle, StaticAoWorldSource, Vec2, Vec3,
-    STATIC_AO_BVH_LEAF_TRIANGLES, STATIC_AO_HQ_BROAD_RADIUS, STATIC_AO_HQ_BROAD_WEIGHT,
-    STATIC_AO_HQ_CONTACT_RADIUS, STATIC_AO_HQ_CONTACT_WEIGHT, STATIC_AO_HQ_MEDIUM_RADIUS,
-    STATIC_AO_HQ_MEDIUM_WEIGHT, STATIC_AO_LIGHTMAP_BIAS, STATIC_AO_VERTEX_BIAS,
+    STATIC_AO_BVH_LEAF_TRIANGLES, STATIC_AO_LIGHTMAP_BIAS, STATIC_AO_RADIUS,
+    STATIC_AO_VERTEX_BIAS,
 };
 
 #[derive(Clone, Copy)]
@@ -21,55 +20,12 @@ pub(in crate::renderer) struct StaticAoBvh {
     pub(in crate::renderer) triangles: Vec<StaticAoTraceTriangle>,
     pub(in crate::renderer) indices: Vec<u32>,
     pub(in crate::renderer) nodes: Vec<StaticAoBvhNode>,
-}
-
-pub(in crate::renderer) fn static_ao_cache_path(
-    cache: &scene::StaticBspAoCacheInfo,
-    key: StaticAoJobKey,
-) -> PathBuf {
-    let safe_name = cache
-        .map_name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>();
-    cache.directory.join(format!(
-        "{safe_name}-{:016x}-v{}-{}-{}s-{}x-{}pct-{}range{}.ao8",
-        cache.map_hash,
-        cache.version,
-        key.mode.label(),
-        key.samples,
-        key.scale,
-        key.strength,
-        key.range,
-        if key.current_cell_only { "-cell" } else { "" }
-    ))
-}
-
-pub(in crate::renderer) fn static_ao_rotation(seed: usize) -> f32 {
-    let mut x = seed as u32;
-    x ^= x >> 16;
-    x = x.wrapping_mul(0x7feb_352d);
-    x ^= x >> 15;
-    x = x.wrapping_mul(0x846c_a68b);
-    x ^= x >> 16;
-    (x as f32 / u32::MAX as f32) * std::f32::consts::TAU
+    /// Optional per-triangle oriented normals (static AO only, see `with_facing`).
+    pub(in crate::renderer) facing: Vec<Vec3>,
 }
 
 pub(in crate::renderer) fn cross2(a: Vec2, b: Vec2) -> f32 {
     a.x * b.y - a.y * b.x
-}
-
-pub(in crate::renderer) fn rasterize_static_ao_texels(
-    source: &StaticAoWorldSource,
-    scale: u32,
-) -> Vec<Vec<Option<StaticAoTexelSample>>> {
-    rasterize_lightmap_texels(&source.lightmap_triangles, &source.lightmap_sizes, scale)
 }
 
 // Both consumers use exactly the same texel centers, coverage tolerance and
@@ -284,13 +240,6 @@ fn closest_point_on_triangle_2d(q: Vec2, t: [Vec2; 3]) -> (Vec2, [f32; 3]) {
     (a + ab * v + ac * w, [1.0 - v - w, v, w])
 }
 
-pub(in crate::renderer) fn rasterize_static_ao_owners(
-    source: &StaticAoWorldSource,
-    scale: u32,
-) -> Vec<Vec<u32>> {
-    rasterize_lightmap_owners(&source.lightmap_triangles, &source.lightmap_sizes, scale)
-}
-
 pub(in crate::renderer) fn rasterize_lightmap_owners(
     triangles: &[crate::renderer::StaticAoLightmapTriangle],
     lightmap_sizes: &[[u32; 2]],
@@ -314,51 +263,48 @@ pub(in crate::renderer) fn rasterize_lightmap_owners(
     owners
 }
 
-pub(in crate::renderer) fn dilate_static_ao_owners(
-    owners: &mut [u32],
+/// Edge-aware 3x3 box over traced visibility: averages only texels of the same
+/// surface with a similar normal and on the same plane, so it softens the
+/// 1/N ray-count steps without bleeding across creases or chart borders.
+pub(in crate::renderer) fn smooth_static_ao_mask(
+    mask: &mut [u8],
+    texels: &[Option<crate::renderer::StaticAoTexelSample>],
+    owners: &[u32],
     width: u32,
     height: u32,
-    steps: u32,
 ) {
-    for _ in 0..steps.max(1) {
-        let previous = owners.to_vec();
-        let mut changed = false;
-        for y in 0..height as i32 {
-            for x in 0..width as i32 {
-                let index = y as usize * width as usize + x as usize;
-                if previous[index] != 0 {
-                    continue;
-                }
-                let mut chosen = 0u32;
-                let mut count = 0u32;
-                for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
-                    let nx = x + dx;
-                    let ny = y + dy;
-                    if nx < 0 || ny < 0 || nx >= width as i32 || ny >= height as i32 {
+    let source = mask.to_vec();
+    let (w, h) = (width as i32, height as i32);
+    for y in 0..h {
+        for x in 0..w {
+            let index = (y * w + x) as usize;
+            let Some(centre) = texels[index] else {
+                continue;
+            };
+            let owner = owners[index];
+            let normal = Vec3::from_array(centre.normal);
+            let position = Vec3::from_array(centre.position);
+            let mut total = 0u32;
+            let mut count = 0u32;
+            for ny in (y - 1).max(0)..=(y + 1).min(h - 1) {
+                for nx in (x - 1).max(0)..=(x + 1).min(w - 1) {
+                    let neighbor = (ny * w + nx) as usize;
+                    let Some(sample) = texels[neighbor] else {
+                        continue;
+                    };
+                    if owners[neighbor] != owner
+                        || normal.dot(Vec3::from_array(sample.normal)) < 0.9
+                        || normal.dot(Vec3::from_array(sample.position) - position).abs() > 1.0
+                    {
                         continue;
                     }
-                    let neighbor = ny as usize * width as usize + nx as usize;
-                    let owner = previous[neighbor];
-                    if owner == 0 {
-                        continue;
-                    }
-                    if count == 0 {
-                        chosen = owner;
-                    }
-                    if owner == chosen {
-                        count += 1;
-                    } else if count == 1 {
-                        chosen = owner;
-                    }
-                }
-                if chosen != 0 {
-                    owners[index] = chosen;
-                    changed = true;
+                    total += u32::from(source[neighbor]);
+                    count += 1;
                 }
             }
-        }
-        if !changed {
-            break;
+            if count != 0 {
+                mask[index] = ((total + count / 2) / count) as u8;
+            }
         }
     }
 }
@@ -409,67 +355,6 @@ pub(in crate::renderer) fn dilate_static_ao_mask(
     }
 }
 
-pub(in crate::renderer) fn spread_static_ao_mask(
-    mask: &mut [u8],
-    covered: &[u8],
-    owners: &[u32],
-    width: u32,
-    height: u32,
-    scale: u32,
-) {
-    // A deliberately conservative post-bake shoulder: only already-dark AO may
-    // spread, only across covered texels belonging to the same lightmap owner,
-    // and it fades to roughly 25% strength after about 1.25 native lightmap
-    // texels. This slightly fatter shoulder helps contact shadows read a bit
-    // farther from the seam without reverting to broad room-scale darkening.
-    // This fattens genuine contact shadows without reintroducing the old broad
-    // room/floor darkening from large AO radii.
-    let radius = (scale.max(1).saturating_mul(5) + 3) / 4;
-    let step_decay = 0.25f32.powf(1.0 / radius as f32);
-    let mut occlusion = mask
-        .iter()
-        .map(|&value| 255u8.saturating_sub(value))
-        .collect::<Vec<_>>();
-    for _ in 0..radius {
-        let previous = occlusion.clone();
-        for y in 0..height as i32 {
-            for x in 0..width as i32 {
-                let index = y as usize * width as usize + x as usize;
-                if covered[index] == 0 || owners[index] == 0 {
-                    continue;
-                }
-                let owner = owners[index];
-                let mut best = f32::from(previous[index]);
-                for (dx, dy) in [
-                    (-1, -1),
-                    (0, -1),
-                    (1, -1),
-                    (-1, 0),
-                    (1, 0),
-                    (-1, 1),
-                    (0, 1),
-                    (1, 1),
-                ] {
-                    let nx = x + dx;
-                    let ny = y + dy;
-                    if nx < 0 || ny < 0 || nx >= width as i32 || ny >= height as i32 {
-                        continue;
-                    }
-                    let neighbor = ny as usize * width as usize + nx as usize;
-                    if covered[neighbor] == 0 || owners[neighbor] != owner {
-                        continue;
-                    }
-                    best = best.max(f32::from(previous[neighbor]) * step_decay);
-                }
-                occlusion[index] = best.clamp(0.0, 255.0).round() as u8;
-            }
-        }
-    }
-    for (visibility, &darkness) in mask.iter_mut().zip(occlusion.iter()) {
-        *visibility = 255u8.saturating_sub(darkness);
-    }
-}
-
 pub(in crate::renderer) fn static_ao_trace_triangle(
     triangle: StaticAoRenderTriangle,
 ) -> StaticAoTraceTriangle {
@@ -511,7 +396,41 @@ impl StaticAoBvh {
             triangles,
             indices,
             nodes,
+            facing: Vec::new(),
         })
+    }
+
+    /// Attach `collect_static_ao_render_facing` normals (same triangle order),
+    /// enabling the backface and coincident-twin tests of `trace_ao`.
+    pub(in crate::renderer) fn with_facing(mut self, facing: &[[f32; 3]]) -> Self {
+        if facing.len() == self.triangles.len() {
+            self.facing = facing.iter().map(|n| Vec3::from_array(*n)).collect();
+        }
+        self
+    }
+
+    /// AO ray from a surface point (`surface`, `normal`). Skips the surface's
+    /// own back-to-back twin: a triangle facing the opposite way within
+    /// `STATIC_AO_TWIN_DISTANCE` of the point's plane, as in two-sided cloth
+    /// built from two reversed patches whose tessellations differ by a few
+    /// units. Returns the hit triangle's oriented normal (zero if unknown).
+    pub(in crate::renderer) fn trace_ao(
+        &self,
+        surface: Vec3,
+        normal: Vec3,
+        start: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+    ) -> Option<Vec3> {
+        const STATIC_AO_TWIN_DISTANCE: f32 = 8.0;
+        self.trace_hit_filtered(start, direction, max_distance, |triangle, _| {
+            let Some(&facing) = self.facing.get(triangle) else {
+                return true;
+            };
+            !(facing.dot(normal) < -0.9
+                && facing.dot(surface - self.triangles[triangle].origin).abs() < STATIC_AO_TWIN_DISTANCE)
+        })
+        .map(|(_, triangle, _)| self.facing.get(triangle).copied().unwrap_or(Vec3::ZERO))
     }
 
     pub(in crate::renderer) fn build_node(
@@ -764,12 +683,15 @@ impl StaticAoBvh {
     }
 }
 
+/// Stratified directions uniform in solid angle over the hemisphere:
+/// `[radial, z]` with z uniform in (0, 1). Uniform (not cosine) weighting is
+/// what the live "uniformly weighted" GT-VBAO integrates.
 pub(in crate::renderer) fn static_ao_sample_pattern(samples: u32) -> Vec<[f32; 2]> {
     let samples = samples.clamp(1, 128);
     (0..samples)
         .map(|sample| {
-            let u = (sample as f32 + 0.5) / samples as f32;
-            [u.sqrt(), (1.0 - u).sqrt()]
+            let z = (sample as f32 + 0.5) / samples as f32;
+            [(1.0 - z * z).max(0.0).sqrt(), z]
         })
         .collect()
 }
@@ -778,7 +700,6 @@ pub(in crate::renderer) fn static_ao_hq_visibility(
     bvh: &StaticAoBvh,
     render_position: [f32; 3],
     render_normal: [f32; 3],
-    sample_seed: usize,
     sample_pattern: &[[f32; 2]],
     range_scale: f32,
 ) -> u8 {
@@ -794,89 +715,108 @@ pub(in crate::renderer) fn static_ao_hq_visibility(
     };
     let tangent = normal.cross(helper).normalize_or_zero();
     let bitangent = normal.cross(tangent).normalize_or_zero();
-    let rotation = static_ao_rotation(sample_seed);
     let start = position + normal * STATIC_AO_LIGHTMAP_BIAS;
     const GOLDEN_COS: f32 = -0.737_368_8;
     const GOLDEN_SIN: f32 = 0.675_490_4;
-    let (mut sin_phi, mut cos_phi) = rotation.sin_cos();
-    let contact_radius = STATIC_AO_HQ_CONTACT_RADIUS * range_scale;
-    let medium_radius = STATIC_AO_HQ_MEDIUM_RADIUS * range_scale;
-    let broad_radius = STATIC_AO_HQ_BROAD_RADIUS * range_scale;
-    let mut contact = 0.0f32;
-    let mut medium = 0.0f32;
-    let mut broad = 0.0f32;
+    // One ray set for every texel (no per-texel rotation): the field is then
+    // smooth, so adaptive refinement interpolates it, instead of per-texel
+    // noise that 8-32 binary rays cannot average out.
+    let (mut sin_phi, mut cos_phi) = (0.0f32, 1.0f32);
+    // Same quantity as the live GT-VBAO: occluded fraction of the hemisphere's
+    // solid angle within the radius (binary, no distance falloff). The live
+    // pass estimates it from the depth buffer; here it is traced exactly.
+    let radius = STATIC_AO_RADIUS * range_scale;
+    let mut hits = 0u32;
     for &[radial, z] in sample_pattern {
         let direction = tangent * (radial * cos_phi) + bitangent * (radial * sin_phi) + normal * z;
         let next_cos = cos_phi * GOLDEN_COS - sin_phi * GOLDEN_SIN;
         let next_sin = sin_phi * GOLDEN_COS + cos_phi * GOLDEN_SIN;
         cos_phi = next_cos;
         sin_phi = next_sin;
-        let Some(distance) = bvh.trace(start, direction, broad_radius) else {
-            continue;
-        };
-        let contribution = |radius: f32| {
-            if distance >= radius {
-                0.0
-            } else {
-                let proximity = 1.0 - distance / radius;
-                proximity * proximity
-            }
-        };
-        contact += contribution(contact_radius);
-        medium += contribution(medium_radius);
-        broad += contribution(broad_radius);
+        if bvh.trace_ao(position, normal, start, direction, radius).is_some() {
+            hits += 1;
+        }
     }
-    let inv = 1.0 / sample_pattern.len() as f32;
-    let occlusion = STATIC_AO_HQ_CONTACT_WEIGHT * contact * inv
-        + STATIC_AO_HQ_MEDIUM_WEIGHT * medium * inv
-        + STATIC_AO_HQ_BROAD_WEIGHT * broad * inv;
-    let visibility = (1.0 - occlusion).clamp(0.0, 1.0);
+    let visibility = 1.0 - hits as f32 / sample_pattern.len() as f32;
     (visibility * 255.0 + 0.5) as u8
 }
 
-pub(in crate::renderer) fn static_ao_structural_visibility(
+/// Visibility of one surface point for the vertex-lit path (same quantity as
+/// `static_ao_hq_visibility`), or `None` when the point lies inside another
+/// solid: many rays then meet triangles from behind (against their shading
+/// orientation), e.g. where separate misc_model pieces interpenetrate.
+fn static_ao_point_visibility(
     bvh: &StaticAoBvh,
-    render_position: [f32; 3],
-    render_normal: [f32; 3],
-    sample_seed: usize,
+    position: Vec3,
+    normal: Vec3,
     sample_pattern: &[[f32; 2]],
-    range_scale: f32,
-) -> u8 {
-    let position = Vec3::from_array(render_position);
-    let normal = Vec3::from_array(render_normal).normalize_or_zero();
+    radius: f32,
+) -> Option<f32> {
     if normal.length_squared() < 0.5 || sample_pattern.is_empty() {
-        return 255;
+        return Some(1.0);
     }
-    let helper = if normal.z.abs() < 0.9 {
-        Vec3::Z
-    } else {
-        Vec3::Y
-    };
+    let helper = if normal.z.abs() < 0.9 { Vec3::Z } else { Vec3::Y };
     let tangent = normal.cross(helper).normalize_or_zero();
     let bitangent = normal.cross(tangent).normalize_or_zero();
-    let rotation = static_ao_rotation(sample_seed);
     let start = position + normal * STATIC_AO_VERTEX_BIAS;
-    let radius = STATIC_AO_HQ_MEDIUM_RADIUS * range_scale;
     const GOLDEN_COS: f32 = -0.737_368_8;
     const GOLDEN_SIN: f32 = 0.675_490_4;
-    let (mut sin_phi, mut cos_phi) = rotation.sin_cos();
-    let mut occlusion = 0.0f32;
-
+    let (mut sin_phi, mut cos_phi) = (0.0f32, 1.0f32);
+    let (mut hits, mut back) = (0u32, 0u32);
     for &[radial, z] in sample_pattern {
         let direction = tangent * (radial * cos_phi) + bitangent * (radial * sin_phi) + normal * z;
         let next_cos = cos_phi * GOLDEN_COS - sin_phi * GOLDEN_SIN;
         let next_sin = sin_phi * GOLDEN_COS + cos_phi * GOLDEN_SIN;
         cos_phi = next_cos;
         sin_phi = next_sin;
-        let Some(distance) = bvh.trace(start, direction, radius) else {
+        if let Some(facing) = bvh.trace_ao(position, normal, start, direction, radius) {
+            hits += 1;
+            if direction.dot(facing) > 0.0 {
+                back += 1;
+            }
+        }
+    }
+    let count = sample_pattern.len() as u32;
+    (back * 4 <= count).then(|| 1.0 - hits as f32 / count as f32)
+}
+
+/// Area-averaged AO of one vertex: the mean over the part of each adjacent
+/// triangle the vertex represents. A single trace at the vertex would let one
+/// crease vertex darken a whole long model triangle by interpolation.
+fn static_ao_vertex_region_visibility(
+    bvh: &StaticAoBvh,
+    source: &StaticAoWorldSource,
+    triangles: &[(u32, u8)],
+    sample_pattern: &[[f32; 2]],
+    radius: f32,
+) -> u8 {
+    let (mut total, mut weight) = (0.0f32, 0.0f32);
+    for &(base, corner) in triangles {
+        let Some(vertices) = source.vertices.get(base as usize..base as usize + 3) else {
             continue;
         };
-        let proximity = (1.0 - distance / radius).clamp(0.0, 1.0);
-        occlusion += proximity * proximity;
+        let p = [0, 1, 2].map(|i| Vec3::from_array(vertices[i].position));
+        let n = [0, 1, 2].map(|i| Vec3::from_array(vertices[i].normal));
+        let area = 0.5 * (p[1] - p[0]).cross(p[2] - p[0]).length();
+        if area < 1.0e-3 {
+            continue;
+        }
+        // Two points between the vertex and the triangle centroid.
+        for own in [0.85f32, 0.55] {
+            let mut b = [(1.0 - own) * 0.5; 3];
+            b[corner as usize] = own;
+            let position = p[0] * b[0] + p[1] * b[1] + p[2] * b[2];
+            let normal = (n[0] * b[0] + n[1] * b[1] + n[2] * b[2]).normalize_or_zero();
+            if let Some(visibility) =
+                static_ao_point_visibility(bvh, position, normal, sample_pattern, radius)
+            {
+                total += visibility * area;
+                weight += area;
+            }
+        }
     }
-
-    let visibility = (1.0 - occlusion / sample_pattern.len() as f32).clamp(0.0, 1.0);
-    (visibility * 255.0 + 0.5) as u8
+    let visibility = if weight > 0.0 { total / weight } else { 1.0 };
+    (visibility.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
 pub(in crate::renderer) fn static_ao_worker_count() -> usize {
@@ -895,15 +835,17 @@ pub(in crate::renderer) fn bake_static_structural_vertex_ao(
 ) -> Vec<u8> {
     let mut values = vec![255u8; source.vertices.len()];
     // Vertex AO is only for true LIGHTMAP_BY_VERTEX/static-model receivers.
-    // Lightmapped BSP is handled exclusively in lightmap space so large BSP
-    // polygons cannot smear one dark vertex across a huge floor or wall.
+    // Lightmapped BSP is handled exclusively in lightmap space.
+    // Unique (position, normal) -> every adjacent triangle (base, corner).
     let mut unique_lookup = BTreeMap::<[u32; 6], usize>::new();
-    let mut unique_vertices = Vec::<([f32; 3], [f32; 3], usize)>::new();
+    let mut unique_triangles = Vec::<Vec<(u32, u8)>>::new();
     let mut vertex_to_unique = vec![usize::MAX; source.vertices.len()];
     for (index, vertex) in source.vertices.iter().enumerate() {
-        if source.vertex_ao_receivers.get(index).copied().unwrap_or(0) == 0 {
+        let corner = source.vertex_ao_receivers.get(index).copied().unwrap_or(0);
+        if corner == 0 {
             continue;
         }
+        let corner = corner - 1;
         let key = [
             vertex.position[0].to_bits(),
             vertex.position[1].to_bits(),
@@ -912,37 +854,32 @@ pub(in crate::renderer) fn bake_static_structural_vertex_ao(
             vertex.normal[1].to_bits(),
             vertex.normal[2].to_bits(),
         ];
-        let unique_index = if let Some(&unique_index) = unique_lookup.get(&key) {
-            unique_index
-        } else {
-            let unique_index = unique_vertices.len();
-            unique_lookup.insert(key, unique_index);
-            unique_vertices.push((vertex.position, vertex.normal, index));
-            unique_index
-        };
+        let unique_index = *unique_lookup.entry(key).or_insert_with(|| {
+            unique_triangles.push(Vec::new());
+            unique_triangles.len() - 1
+        });
+        unique_triangles[unique_index].push(((index - usize::from(corner)) as u32, corner));
         vertex_to_unique[index] = unique_index;
     }
 
-    let mut unique_values = vec![255u8; unique_vertices.len()];
+    let radius = STATIC_AO_RADIUS * range_scale;
+    let mut unique_values = vec![255u8; unique_triangles.len()];
     let chunk_size = unique_values.len().div_ceil(workers).max(1);
     thread::scope(|scope| {
-        for (value_chunk, vertex_chunk) in unique_values
+        for (value_chunk, triangle_chunk) in unique_values
             .chunks_mut(chunk_size)
-            .zip(unique_vertices.chunks(chunk_size))
+            .zip(unique_triangles.chunks(chunk_size))
         {
             let bvh = Arc::clone(&bvh);
             let sample_pattern = Arc::clone(&sample_pattern);
             std::thread::Builder::new().name("jka-static-ao-vertex".into()).spawn_scoped(scope, move || {
-                for (visibility, &(position, normal, seed)) in
-                    value_chunk.iter_mut().zip(vertex_chunk.iter())
-                {
-                    *visibility = static_ao_structural_visibility(
+                for (visibility, triangles) in value_chunk.iter_mut().zip(triangle_chunk.iter()) {
+                    *visibility = static_ao_vertex_region_visibility(
                         &bvh,
-                        position,
-                        normal,
-                        seed,
+                        source,
+                        triangles,
                         &sample_pattern,
-                        range_scale,
+                        radius,
                     );
                 }
             }).expect("spawn named worker");
@@ -958,7 +895,7 @@ pub(in crate::renderer) fn bake_static_structural_vertex_ao(
         1,
         "Static BSP AO worker: vertex-lit AO baked {} receiver vertices / {} unique x {} rays ({} threads)",
         vertex_to_unique.iter().filter(|&&index| index != usize::MAX).count(),
-        unique_vertices.len(),
+        unique_triangles.len(),
         sample_pattern.len(),
         workers
     );

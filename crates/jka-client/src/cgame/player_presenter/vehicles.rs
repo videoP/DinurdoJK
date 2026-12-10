@@ -287,6 +287,13 @@ impl PlayerPresenter {
             }
         };
 
+        // Project the ground mark before camera culling: the vehicle itself
+        // can be outside the view while its floor shadow is still visible.
+        if self.npc_blob_shadow_enabled(entity) {
+            if let Some(radius) = model.blob_bind_radius() {
+                self.queue_blob_shadow(entity, Some(radius));
+            }
+        }
         let render_origin = ghoul2_render_origin(entity);
         let mut raster_visible = true;
         // An optional `*skin` suffix is not part of the `.veh` lookup name.
@@ -299,7 +306,8 @@ impl PlayerPresenter {
                 let radius = ghoul2_entity_radius(entity) * ghoul2_model_scale(entity);
                 if view.sphere_outside(render_origin, radius) {
                     self.perf.frustum_culled = self.perf.frustum_culled.saturating_add(1);
-                    if !self.rt_shadow_casters_enabled {
+                    if !self.rt_shadow_casters_enabled
+                        && !(self.ao_fields_enabled && !view.sphere_outside(render_origin, radius * 3.0)) {
                         // A visible rider can extend outside the vehicle's
                         // sphere. Its *driver bolt still needs the current pose.
                         let owner = entity.state.field_i32("owner").unwrap_or(1023);
@@ -549,6 +557,31 @@ impl PlayerPresenter {
             return Ok(None);
         };
         Ok(Some(g2_world_bolt_transform(&bolt, vehicle.lerp_angles, vehicle.lerp_origin, vehicle.scale)))
+    }
+
+    /// Current posed muzzle, for CG_CalcVehicleMuzzlePoint passenger aiming.
+    /// Use the same Ghoul2 bolt convention as the vehicle muzzle FX path.
+    pub(crate) fn vehicle_crosshair_muzzle(&self, number: i32, muzzle: i32, kind: i32, time: i32)
+        -> Option<([f32; 3], [f32; 3])>
+    {
+        if !(1..=12).contains(&muzzle) { return None; }
+        let vehicle = self.vehicle_snaps.get(&u16::try_from(number).ok()?)?;
+        if vehicle.frame_time != time { return None; }
+        let bolt = [format!("*muzzle{muzzle}"), format!("*flash{muzzle}")].iter()
+            .find_map(|tag| super::model_bolt_matrix(&vehicle.model.glm, &vehicle.model.gla,
+                &vehicle.pose, tag).ok().flatten())?;
+        // OpenJK CG_CalcVehMuzzle (cg_event.c): animals/walkers use yaw
+        // only, speeders retain roll but drop pitch. NoRecNoRot uses the
+        // internal bolt axes (no additional G2 postrotation).
+        let mut angles = vehicle.lerp_angles;
+        if matches!(kind, 1 | 4) { angles[0] = 0.0; angles[2] = 0.0; }
+        else if kind == 3 { angles[0] = 0.0; }
+        let axis = angles_to_axis(angles);
+        let start = transform_jka_model_point([bolt[0][3], bolt[1][3], bolt[2][3]],
+            axis.map(|a| a.map(|v| v * vehicle.scale)), vehicle.lerp_origin);
+        let dir = super::effects::normalize_vec3(super::effects::transform_jka_model_vector(
+            [-bolt[0][1], -bolt[1][1], -bolt[2][1]], axis));
+        Some((start, dir))
     }
 
     /// See `viewer_foot_bolts`; `None` until the viewer's model has been posed.

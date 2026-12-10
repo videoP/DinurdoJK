@@ -412,6 +412,34 @@ impl SoundAssets {
         self.emote_usage.insert(result.key.clone(), self.cache_clock);
         self.commit_decode(result)
     }
+    /// CPU-only loader; the audio backend/device never leaves its owner.
+    pub fn gameplay_media_source(&self) -> Self {
+        let mut source = Self::new(self.assets.fork());
+        source.mixer_rate = self.mixer_rate;
+        source.cache = self.cache.clone();
+        source.cached_samples = self.cached_samples;
+        source.sample_rate_counts = self.sample_rate_counts.clone();
+        source
+    }
+
+    pub fn install_gameplay_media(&mut self, source: Self) -> bool {
+        if self.assets.index_token() != source.assets.index_token()
+            || self.assets.asset_overrides_allowed() != source.assets.asset_overrides_allowed()
+            || self.assets.pbr_asset_overrides_allowed() != source.assets.pbr_asset_overrides_allowed()
+            || self.mixer_rate != source.mixer_rate { return false; }
+        for (key, sound) in source.cache {
+            if self.cache.contains_key(&key) { continue; }
+            if self.cached_samples.saturating_add(sound.cache_cost()) > MAX_CACHE_SAMPLES { continue; }
+            self.cached_samples += sound.cache_cost();
+            *self.sample_rate_counts.entry(sound.sample_rate.get()).or_insert(0) += 1;
+            self.predecoded.remove(&key);
+            self.predecode_errors.remove(&key);
+            self.failed.remove(&key);
+            self.cache.insert(key, sound);
+        }
+        true
+    }
+
     pub fn new(assets: AssetSearchPath) -> Self {
         Self {
             assets,

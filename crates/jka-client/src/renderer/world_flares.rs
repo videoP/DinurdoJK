@@ -6,6 +6,7 @@
 //! Material stages reuse the map material interpreter, with GPU textures and
 //! per-shader instanced groups. Visibility remains independent of the shader.
 use super::{camera_depth_compare, gpu_blend_factor, scene, Camera, GpuImage, PlanarReflectionView, Pod, Zeroable};
+use super::models::native;
 use crate::materials::{self, BlendFactor, BlendFunc, StageTexture};
 use jka_assets::shader::{AlphaGen, RgbGen, TcMod};
 use std::collections::BTreeMap;
@@ -212,6 +213,12 @@ impl Default for WorldFlareRenderer {
 // `camera` is used by both vs() and fs() (tcMods, rgb/alpha waves and fog).
 // A VERTEX-only binding compiles the Rust code but wgpu rejects the pipeline
 // as soon as r_worldFlares is activated.
+/// Legacy and enhanced draws share one Slang module and bind group layouts.
+const FLARE_RECIPE: native::Recipe<'static> = {
+    const SOURCE: &str = include_str!("../shader_modules/slang/effects/world_flares.slang");
+    native::Recipe { vertex: SOURCE, fragment: SOURCE, groups: &[&[0, 1, 2], &[0, 1, 2]] }
+};
+
 fn flare_draw_layout_entries() -> [wgpu::BindGroupLayoutEntry; 3] {
     [
         buffer_layout_entry(0, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT, true, true),
@@ -477,12 +484,20 @@ impl WorldFlareRenderer {
                 bind_group_layouts: &[Some(&self.compute_layout.as_ref().unwrap().1)],
                 immediate_size: 0,
             });
-            self.compute_pipeline = Some((samples, device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("RBSP world flare GPU center depth test"),
-                layout: Some(&pipeline_layout), module: &shader,
-                entry_point: Some("cs_main"), compilation_options: Default::default(),
-                cache: crate::pipeline_cache::get().as_ref(),
-            })));
+            // The in-process compiler takes one source: the sample count is
+            // prepended, which also keys the SPIR-V cache.
+            let slang = if samples > 1 {
+                format!("#define DJK_MSAA_SAMPLES {samples}\n{}", include_str!("../shader_modules/slang/effects/world_flare_occlusion_msaa.slang"))
+            } else {
+                include_str!("../shader_modules/slang/effects/world_flare_occlusion_single.slang").to_owned()
+            };
+            self.compute_pipeline = Some((samples, native::compute(device, &slang, &[&[0, 1, 2, 3]], (64, 1, 1),
+                &wgpu::ComputePipelineDescriptor {
+                    label: Some("RBSP world flare GPU center depth test"),
+                    layout: Some(&pipeline_layout), module: &shader,
+                    entry_point: Some("cs_main"), compilation_options: Default::default(),
+                    cache: crate::pipeline_cache::get().as_ref(),
+                })));
         }
         if self.stage_pipeline_format != Some((format, samples)) {
             self.stage_pipeline.clear();
@@ -507,7 +522,7 @@ impl WorldFlareRenderer {
                 for stage in stages { if !blends.contains(&stage.blend) { blends.push(stage.blend); } }
             }
             for blend in blends {
-                let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                let pipeline = native::render(device, FLARE_RECIPE, &wgpu::RenderPipelineDescriptor {
                     label: Some("RBSP legacy flare stage draw"),
                     layout: Some(&layout), vertex: wgpu::VertexState {
                         module: &shader, entry_point: Some("vs"), buffers: &[],
@@ -555,7 +570,7 @@ impl WorldFlareRenderer {
                 bind_group_layouts: &[Some(self.draw_layout.as_ref().unwrap()), Some(self.stage_layout.as_ref().unwrap())],
                 immediate_size: 0,
             });
-            self.enhanced_pipeline = Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            self.enhanced_pipeline = Some(native::render(device, FLARE_RECIPE, &wgpu::RenderPipelineDescriptor {
                 label: Some("RBSP enhanced flare procedural draw"),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_enhanced"),

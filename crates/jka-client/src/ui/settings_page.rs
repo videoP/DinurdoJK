@@ -20,6 +20,7 @@ use super::{
     kit::{alpha, inset, mix, size, FieldView, Painter, Rgba, Tone},
     UiSnapshot, UiVertex,
 };
+use std::{borrow::Cow, ops::Range};
 
 mod join_menu;
 
@@ -113,6 +114,8 @@ pub struct Item {
     pub help: String,
     pub cvar: String,
     pub values: ItemValues,
+    /// Nesting beneath a feature selector (native settings only).
+    pub indent: u8,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -177,6 +180,8 @@ pub enum Hit {
     Rail(usize),
     Search,
     SearchClear,
+    /// The label of a row that can be reset.
+    Label(usize),
     /// Anywhere on an item without its own action (hover only).
     Row(usize),
     Switch(usize),
@@ -212,7 +217,7 @@ pub enum Hit {
 impl Hit {
     pub fn item(self) -> Option<usize> {
         match self {
-            Hit::Row(i) | Hit::Switch(i) | Hit::Segment(i, _) | Hit::Dropdown(i) | Hit::Option(i, _)
+            Hit::Label(i) | Hit::Row(i) | Hit::Switch(i) | Hit::Segment(i, _) | Hit::Dropdown(i) | Hit::Option(i, _)
             | Hit::Slider(i) | Hit::Value(i) | Hit::Picker(i, _) | Hit::Button(i, _) | Hit::Result(i) | Hit::Text(i) => Some(i),
             _ => None,
         }
@@ -289,6 +294,13 @@ pub struct ItemLayout {
     /// Hairline under the row (not on a group's last row).
     pub divider: bool,
     pub visible: bool,
+}
+
+impl ItemLayout {
+    fn label_bounds(&self, has_subtitle: bool, scale: f32) -> Bounds {
+        let [x, y, w, _] = self.label;
+        if has_subtitle { [x, y + 5.0 * scale, w, 19.0 * scale] } else { self.label }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -468,7 +480,9 @@ pub fn layout(v: &SettingsView, width: u32, height: u32) -> Layout {
     for (index, (item, &(ry, grouped))) in v.items.iter().zip(&rel).enumerate() {
         let ih = if v.join { join_menu::row_height(item) } else { item_height(item) } * s;
         let (x0, w0) = if grouped { (inner_x + GROUP_PAD_X * s, inner_w - 2.0 * GROUP_PAD_X * s) } else { (inner_x, inner_w) };
-        let b = [x0, top + ry, w0, ih];
+        let inset = (f32::from(item.indent) * 18.0 * s).min(w0 * 0.18);
+        let w0 = (w0 - inset).max(1.0);
+        let b = [x0 + inset, top + ry, w0, ih];
         let control_w = (CONTROL_W * s).min(w0 * 0.5);
         let right = b[0] + b[2] - 16.0 * s;
         let next_is_row = v.items.get(index + 1)
@@ -753,6 +767,11 @@ pub fn hit(l: &Layout, v: &SettingsView, p: [f32; 2]) -> Option<Hit> {
         for (i, (il, item)) in l.items.iter().zip(&v.items).enumerate() {
             if !il.visible || !on(il.bounds) {
                 continue;
+            }
+            if item.values.resettable && matches!(item.kind, ItemKind::Row { .. })
+                && on(il.label_bounds(!subtitle(&item.help).is_empty(), l.scale))
+            {
+                return Some(Hit::Label(i));
             }
             return Some(match &item.kind {
                 ItemKind::Row { control, enabled: true, .. } => match control {
@@ -1208,10 +1227,8 @@ fn draw_content(p: &mut Painter, v: &SettingsView, l: &Layout) {
                 }
                 let warm = pending || preview;
                 let color = if !enabled { c.faint } else if warm { c.amber } else if hot { c.bright } else { c.text };
-                if sub.is_empty() {
-                    p.text(lb, label, ROW_TEXT, color);
-                } else {
-                    p.text([lb[0], lb[1] + 5.0 * s, lb[2], 19.0 * s], label, ROW_TEXT, color);
+                p.text(il.label_bounds(!sub.is_empty(), s), label, ROW_TEXT, color);
+                if !sub.is_empty() {
                     p.text([lb[0], lb[1] + 24.0 * s, lb[2], 16.0 * s], sub, size::SMALL,
                         if *enabled { alpha(c.dim, 0.85) } else { alpha(c.faint, 0.7) });
                 }
@@ -1509,6 +1526,80 @@ fn draw_text_area(p: &mut Painter, b: Bounds, field: &FieldView, hint: &str, hot
     }
 }
 
+enum HoveredValue<'a> {
+    Label(&'a str),
+    Toggle(&'a str, bool),
+    Swatch([f32; 3]),
+}
+
+fn hovered_value(item: &Item, i: usize, hover: Hit) -> Option<HoveredValue<'_>> {
+    let ItemKind::Row { control, .. } = &item.kind else { return None };
+    if hover.item() != Some(i) {
+        return None;
+    }
+    match (control, hover) {
+        (Control::Segmented { options, .. }, Hit::Segment(_, k))
+        | (Control::Dropdown { options, .. }, Hit::Option(_, k)) => {
+            options.get(k).map(|label| HoveredValue::Label(label))
+        }
+        (Control::Toggles { options, on }, Hit::Segment(_, k)) => {
+            options.get(k).zip(on.get(k)).map(|(label, &on)| HoveredValue::Toggle(label, on))
+        }
+        (Control::Color { presets, .. }, Hit::Option(_, k)) => {
+            presets.get(k).copied().map(HoveredValue::Swatch)
+        }
+        (_, Hit::Switch(_) | Hit::Dropdown(_) | Hit::Slider(_) | Hit::Value(_) | Hit::Text(_) | Hit::Picker(..))
+            if !item.values.current.is_empty() => Some(HoveredValue::Label(&item.values.current)),
+        _ => None,
+    }
+}
+
+/// Identify an option's clause when the help explicitly introduces it by name.
+fn option_help_range(help: &str, label: &str) -> Option<Range<usize>> {
+    if label.is_empty() {
+        return None;
+    }
+    // Numbered choices such as "1 Lowest" are introduced by number in the help.
+    let label = label.split_once(' ')
+        .filter(|(number, _)| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(label, |(number, _)| number);
+    let mut offset = 0;
+    for clause in help.split_inclusive(". ").flat_map(|sentence| sentence.split_inclusive("; ")) {
+        let text = clause.trim_start();
+        let start = offset + clause.len() - text.len();
+        offset += clause.len();
+        if text.get(..label.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(label))
+            && text[label.len()..].chars().next().is_none_or(|c| c.is_whitespace() || matches!(c, ':' | ',' | '.'))
+        {
+            return Some(start..start + text.trim_end().len());
+        }
+    }
+    None
+}
+
+/// Keep the paragraph wrapped while emphasizing just the matching clause.
+fn draw_option_help(p: &mut Painter, b: Bounds, help: &str, highlight: Range<usize>) -> f32 {
+    let c = p.c;
+    let [x, mut y, width, height] = b;
+    let bottom = y + height;
+    let size = size::BODY + 0.5;
+    let line_h = p.px(size) * 1.45;
+    for (start, end) in wrap_ranges(p, help, size, width) {
+        if y + line_h > bottom {
+            break;
+        }
+        let from = highlight.start.clamp(start, end);
+        let to = highlight.end.clamp(start, end);
+        let mut left = x;
+        for (text, color) in [(&help[start..from], c.dim), (&help[from..to], c.cyan), (&help[to..end], c.dim)] {
+            p.text([left, y, x + width - left, line_h], text, size, color);
+            left += p.width(text, size);
+        }
+        y += line_h;
+    }
+    y
+}
+
 fn draw_detail(p: &mut Painter, v: &SettingsView, l: &Layout, d: Bounds) {
     let c = p.c;
     let s = p.scale;
@@ -1519,8 +1610,8 @@ fn draw_detail(p: &mut Painter, v: &SettingsView, l: &Layout, d: Bounds) {
     let bottom = d[1] + d[3] - 20.0 * s;
     let kicker = [x, d[1] + 30.0 * s, max, 16.0 * s];
 
-    let focused = v.focus.and_then(|i| v.items.get(i));
-    let Some(item) = focused.filter(|item| matches!(item.kind, ItemKind::Row { .. } | ItemKind::Result { .. })) else {
+    let focused = v.focus.and_then(|i| v.items.get(i).map(|item| (i, item)));
+    let Some((i, item)) = focused.filter(|(_, item)| matches!(item.kind, ItemKind::Row { .. } | ItemKind::Result { .. })) else {
         // Overview: the page and its sections.
         spaced(p, kicker, "OVERVIEW", size::MICRO, alpha(c.cyan, 0.8), 2.0 * s);
         p.text([x, d[1] + DETAIL_LABEL_Y * s, max, 26.0 * s], &v.title, size::PANE + 2.0, c.bright);
@@ -1551,22 +1642,47 @@ fn draw_detail(p: &mut Painter, v: &SettingsView, l: &Layout, d: Bounds) {
         ItemKind::Row { label, .. } | ItemKind::Result { label, .. } => label.as_str(),
         _ => "",
     };
-    spaced(p, kicker, "SETTING", size::MICRO, alpha(c.cyan, 0.8), 2.0 * s);
+    let values = &item.values;
+    let hovered = v.hover.and_then(|hit| hovered_value(item, i, hit));
+    let (hovered_text, help_label, swatch) = match hovered {
+        Some(HoveredValue::Label(label)) => (Some(Cow::Borrowed(label)), Some(label), None),
+        Some(HoveredValue::Toggle(label, on)) => {
+            let state = if on { "On" } else { "Off" };
+            (Some(Cow::Owned(format!("{label} · {state}"))), Some(label), None)
+        }
+        Some(HoveredValue::Swatch(rgb)) => (Some(Cow::Owned(super::color_picker::hex(rgb))), None, Some(rgb)),
+        None => (None, None, None),
+    };
+    let current_hot = hovered_text.as_deref() == Some(values.current.as_str());
+    let default_hot = !current_hot && hovered_text.as_deref() == Some(values.default.as_str());
+    if let Some(value) = hovered_text.as_deref().filter(|_| !current_hot && !default_hot) {
+        spaced(p, kicker, "HOVERED", size::MICRO, c.cyan, 1.6 * s);
+        let mut left = x + 76.0 * s;
+        if let Some([r, g, b]) = swatch {
+            let bounds = [left, kicker[1] + 2.0 * s, 12.0 * s, 12.0 * s];
+            p.fill(bounds, [r, g, b, 1.0]);
+            p.outline(bounds, 1.0, alpha(c.bright, 0.45));
+            left += 20.0 * s;
+        }
+        p.text([left, kicker[1], x + max - left, kicker[3]], value, size::BODY, c.bright);
+    } else {
+        spaced(p, kicker, "SETTING", size::MICRO, alpha(c.cyan, 0.8), 2.0 * s);
+    }
     p.text([x, d[1] + DETAIL_LABEL_Y * s, max, 26.0 * s], label, size::PANE + 2.0, c.bright);
     p.hgradient([x, d[1] + (DETAIL_LABEL_Y + 34.0) * s, 42.0 * s, 2.0 * s], c.magenta, alpha(c.magenta, 0.0));
 
     let mut y = d[1] + DETAIL_VALUES_Y * s;
-    let values = &item.values;
     if !values.current.is_empty() {
-        for (caption, value, color) in [
-            ("CURRENT", values.current.as_str(), if values.modified { c.amber } else { c.bright }),
-            ("DEFAULT", values.default.as_str(), c.dim),
+        for (caption, value, color, hot) in [
+            ("CURRENT", values.current.as_str(), if values.modified { c.amber } else { c.bright }, current_hot),
+            ("DEFAULT", values.default.as_str(), c.dim, default_hot),
         ] {
             if value.is_empty() {
                 continue;
             }
-            spaced(p, [x, y, 80.0 * s, 22.0 * s], caption, size::MICRO, alpha(c.faint, 0.95), 1.6 * s);
-            p.text([x + 84.0 * s, y, max - 84.0 * s, 22.0 * s], value, size::BODY, color);
+            let caption_color = if hot { c.cyan } else { alpha(c.faint, 0.95) };
+            spaced(p, [x, y, 80.0 * s, 22.0 * s], caption, size::MICRO, caption_color, 1.6 * s);
+            p.text([x + 84.0 * s, y, max - 84.0 * s, 22.0 * s], value, size::BODY, if hot { c.cyan } else { color });
             y += 24.0 * s;
         }
     }
@@ -1589,7 +1705,9 @@ fn draw_detail(p: &mut Painter, v: &SettingsView, l: &Layout, d: Bounds) {
         y = lines(p, x, y, max, bottom, &v.pending_note, size::SMALL, alpha(c.amber, 0.8), 1.4);
     }
     y += 20.0 * s;
-    if !item.help.is_empty() {
+    if let Some(highlight) = help_label.and_then(|label| option_help_range(&item.help, label)) {
+        y = draw_option_help(p, [x, y, max, bottom - y], &item.help, highlight) + 14.0 * s;
+    } else if !item.help.is_empty() {
         y = lines(p, x, y, max, bottom, &item.help, size::BODY + 0.5, c.dim, 1.45) + 14.0 * s;
     }
     if !item.cvar.is_empty() && y + 30.0 * s < bottom {
@@ -1725,7 +1843,7 @@ mod tests {
     use super::*;
 
     fn item(kind: ItemKind) -> Item {
-        Item { kind, help: "Short summary. Longer detail.".into(), cvar: String::new(), values: ItemValues::default() }
+        Item { kind, help: "Short summary. Longer detail.".into(), cvar: String::new(), values: ItemValues::default(), indent: 0 }
     }
 
     fn view() -> SettingsView {

@@ -97,6 +97,8 @@ impl QualityPreset {
             for (name, value) in &mut settings {
                 match *name {
                     "r_footprints" => *value = "3d",
+                    "r_ambientOcclusion" => *value = "2",
+                    "r_dynamicShadows" => *value = "realistic",
                     "r_grass" => *value = "1",
                     "r_reflectionQuality" => *value = "low",
                     "r_glow" => *value = "authored",
@@ -124,7 +126,7 @@ impl QualityPreset {
                     "fx_physics" => *value = "3",
                     "r_promoteFxLights" => *value = "2",
                     "r_dynamicLights" => *value = "clustered_lite",
-                    "r_dynamicShadows" => *value = "csm_entities",
+                    "r_dynamicShadows" => *value = "realistic",
                     "r_glassPromotion" => *value = "1",
                     "r_hdr" => *value = "1",
                     "r_ocean" => *value = "1",
@@ -142,7 +144,7 @@ impl QualityPreset {
                     "r_ext_multisample" => *value = "4",
                     "r_taa" => *value = "0",
                     "r_dynamicLights" => *value = "ray_traced",
-                    "r_dynamicShadows" => *value = "csm_entities",
+                    "r_dynamicShadows" => *value = "realistic",
                     "r_hdr" => *value = "1",
                     _ => {}
                 }
@@ -175,10 +177,8 @@ impl QualityPreset {
                 ("r_autoExposure", "0"),
                 ("r_glow", "off"),
                 ("r_halation", "0"),
-                ("r_ssao", "0"),
-                ("r_staticBspAo", "0"),
+                ("r_ambientOcclusion", "0"),
                 ("r_staticBspAoSamples", "8"),
-                ("r_staticBspAoResolution", "1"),
                 ("r_fxaa", "0"),
                 ("r_smaa", "0"),
                 ("r_taa", "0"),
@@ -187,7 +187,6 @@ impl QualityPreset {
                 ("r_sunVisibility", "legacy"),
                 ("r_distanceCullScale", "0"),
                 ("r_clouds", "0"),
-                ("r_cloudQuality", "0.25"),
                 ("r_cloudShadows", "0"),
                 ("r_grass", "0"),
                 ("r_ocean", "0"),
@@ -209,7 +208,7 @@ impl QualityPreset {
                 ("r_genNormalMaps", "0"),
                 ("r_deluxeMapping", "0"),
                 ("r_deluxeSpecular", "1"),
-                ("r_dynamicShadows", "off"),
+                ("r_dynamicShadows", "blob"),
                 ("r_voxelProbeGI", "0"),
                 ("r_localLightShadows", "0"),
                 ("r_glassPromotion", "0"),
@@ -229,10 +228,8 @@ impl QualityPreset {
                 ("r_autoExposure", "0"),
                 ("r_glow", "off"),
                 ("r_halation", "0"),
-                ("r_ssao", "0"),
-                ("r_staticBspAo", "0"),
+                ("r_ambientOcclusion", "0"),
                 ("r_staticBspAoSamples", "8"),
-                ("r_staticBspAoResolution", "1"),
                 ("r_fxaa", "0"),
                 ("r_smaa", "0"),
                 ("r_taa", "0"),
@@ -241,7 +238,6 @@ impl QualityPreset {
                 ("r_sunVisibility", "sky"),
                 ("r_distanceCullScale", "0"),
                 ("r_clouds", "0"),
-                ("r_cloudQuality", "0.40"),
                 ("r_cloudShadows", "1"),
                 ("r_grass", "0"),
                 ("r_ocean", "0"),
@@ -604,7 +600,7 @@ mod tests {
                 assert_eq!(value("r_lodScale").parse::<f32>().unwrap(), crate::fx::LOD_SCALE_MAX);
             }
             if preset == QualityPreset::Ultra {
-                assert_eq!(value("r_dynamicShadows"), "csm_entities");
+                assert_eq!(value("r_dynamicShadows"), "realistic");
             }
             let mut names = std::collections::BTreeSet::new();
             assert!(settings.iter().all(|(name, _)| names.insert(*name)), "duplicate preset setting");

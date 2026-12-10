@@ -13,6 +13,20 @@ pub(super) const MAX_SOURCES: usize = 253;
 
 /// Original lightmap/illumination selection. World flares never generate
 /// irradiance, even when their independent lamp-shadow toggle is enabled.
+/// One q3map2 piece of a merged area fixture: its share of the photons
+/// (value * piece area * areaScale), its own envelope, and the disc spread of
+/// its own area rather than the whole fixture's.
+pub(in crate::renderer) fn piece_light(light: &scene::DynamicLight, piece: &[f32; 4]) -> scene::DynamicLight {
+    let fraction = piece[3].clamp(0.0, 1.0);
+    let photons = light.intensity * 255.0 * fraction;
+    let mut out = *light;
+    out.position = [piece[0], piece[1], piece[2]];
+    out.intensity = light.intensity * fraction;
+    out.radius = photons.max(0.0).sqrt().clamp(64.0, 16384.0);
+    out.extra_distance = light.extra_distance * fraction.sqrt();
+    out
+}
+
 pub(in crate::renderer) fn source_enabled(light: &scene::DynamicLight, mask: u32) -> bool {
     let reason = light.shader_promotion_mask & !FLARES;
     let authored = light.shader_promotion_mask == 0
@@ -72,6 +86,96 @@ fn budget_sizes(base: &[[u32; 2]], layers: usize, limit: u32) -> Vec<[u32; 2]> {
         }
         divisor *= 2;
     }
+}
+
+/// Fixed fixture geometry shared by direct and GI baking. Match the runtime
+/// rectangle's half extents, surface centre and cutoff (state.rs).
+pub(super) fn bake_quad(light: &scene::DynamicLight, shape: Option<&scene::LampShape>) -> Option<scene::LampQuad> {
+    if light.falloff != scene::DynamicLightFalloff::InverseSquare { return None; }
+    let q = shape?.quad?;
+    let n = Vec3::from_array(light.emitter_normal).normalize_or_zero();
+    (n.length_squared() > 0.5 && Vec3::from_array(q.axis_x).length_squared() > 0.0 && q.half_y > 0.0).then_some(q)
+}
+
+pub(super) fn quad_radius(light: &scene::DynamicLight, q: scene::LampQuad) -> f32 {
+    (light.radius * 0.5).max(32.0) + Vec3::from_array(q.axis_x).length().hypot(q.half_y)
+}
+
+/// Same normalized Lambert polygon integral as light_interface.wgsl (LTC
+/// identity transform). Clip to the receiver horizon before integrating.
+fn quad_form_factor(center: Vec3, ex: Vec3, ey: Vec3, p: Vec3, n: Vec3) -> f32 {
+    let d = center - p;
+    let corners = [d-ex-ey, d+ex-ey, d+ex+ey, d-ex+ey];
+    let mut clipped = [Vec3::ZERO; 8];
+    let mut len = 0;
+    for i in 0..4 {
+        let a = corners[i]; let b = corners[(i+1)%4];
+        let da = a.dot(n); let db = b.dot(n);
+        if da > 0.0 { clipped[len] = a; len += 1; }
+        if (da > 0.0) != (db > 0.0) {
+            clipped[len] = a + (b-a)*(da/(da-db)); len += 1;
+        }
+    }
+    if len < 3 { return 0.0; }
+    let mut sum = Vec3::ZERO;
+    for i in 0..len {
+        let a = clipped[i].normalize_or_zero(); let b = clipped[(i+1)%len].normalize_or_zero();
+        let x = a.dot(b).clamp(-1.0,1.0); let y = x.abs();
+        let v = (0.8543985+(0.4965155+0.0145206*y)*y)/(3.417594+(4.1616724+y)*y);
+        let k = if x > 0.0 { v } else { 0.5/(1.0-x*x).max(1e-7).sqrt()-v };
+        sum += a.cross(b)*k;
+    }
+    sum.dot(n).abs()
+}
+
+/// Sixteen equal-area cells, elongated along the major axis of strip lights.
+/// Direct baking integrates each cell and traces a visibility ray to its
+/// centre. Cached GI samples one cell per path hit with the reciprocal PDF.
+fn quad_grid(x: f32, y: f32) -> (u32,u32) {
+    if x >= 8.0*y { (16,1) } else if x >= 2.0*y { (8,2) }
+    else if y >= 8.0*x { (1,16) } else if y >= 2.0*x { (2,8) } else { (4,4) }
+}
+
+/// Returns unoccluded and visible irradiance in engine lightmap units. The
+/// per-fixture layer stays a single layer even when it has many pieces.
+pub(super) fn fixture_irradiance(light: &scene::DynamicLight, shape: Option<&scene::LampShape>,
+    p: Vec3, n: Vec3, visibility: impl Fn(Vec3) -> f32) -> (f32,f32) {
+    if let Some(q) = bake_quad(light, shape) {
+        let ln = Vec3::from_array(light.emitter_normal).normalize_or_zero();
+        let center = Vec3::from_array(q.center);
+        let ex = Vec3::from_array(q.axis_x);
+        let ey = ln.cross(ex.normalize_or_zero()) * q.half_y;
+        let side = (p-center).dot(ln);
+        if !light.emitter_two_sided && side <= 0.0 { return (0.0,0.0); }
+        let distance = (center + ln*8.0-p).length();
+        let radius = quad_radius(light,q);
+        if distance >= radius { return (0.0,0.0); }
+        let scale = 3.0*light.intensity/(4.0*ex.length().max(1.0)*q.half_y.max(1.0))
+            * (1.0-(distance/radius).powi(8)).clamp(0.0,1.0);
+        let (nx,ny) = quad_grid(ex.length(),q.half_y);
+        let sx = ex/nx as f32; let sy = ey/ny as f32;
+        let mut total = 0.0; let mut visible = 0.0;
+        for iy in 0..ny { for ix in 0..nx {
+            let c = center + sx*(2.0*ix as f32+1.0-nx as f32) + sy*(2.0*iy as f32+1.0-ny as f32);
+            let weight = quad_form_factor(c,sx,sy,p,n)*scale;
+            if weight > 0.0 {
+                total += weight;
+                // End just before the emitting plane, on the receiving side.
+                visible += weight*visibility(c+ln*if side>=0.0 {0.1} else {-0.1});
+            }
+        }}
+        return (total,visible);
+    }
+    let mut total = 0.0; let mut visible = 0.0;
+    let pieces = shape.filter(|_| light.falloff == scene::DynamicLightFalloff::InverseSquare)
+        .map_or(&[][..], |s| s.pieces.as_slice());
+    let mut accumulate = |l: &scene::DynamicLight| {
+        let weight = irradiance(l,p,n);
+        if weight > 0.0 { total += weight; visible += weight*visibility(Vec3::from_array(l.position)); }
+    };
+    if pieces.is_empty() { accumulate(light); }
+    else { for piece in pieces { accumulate(&piece_light(light,piece)); } }
+    (total,visible)
 }
 
 /// Matches the smooth local-light diffuse response used by the world shader.
@@ -135,6 +239,33 @@ mod tests {
     }
 
     #[test]
+    fn quad_cells_preserve_integral_and_strip_shape() {
+        let ex = Vec3::X * 128.0;
+        let ey = Vec3::Y * 4.0;
+        let p = Vec3::new(0.0, 0.0, 12.0);
+        let n = -Vec3::Z;
+        let full = quad_form_factor(Vec3::ZERO, ex, ey, p, n);
+        let (nx, ny) = quad_grid(ex.length(), ey.length());
+        assert_eq!((nx, ny), (16, 1));
+        let sx = ex / nx as f32;
+        let sy = ey / ny as f32;
+        let mut sum = 0.0;
+        for y in 0..ny {
+            for x in 0..nx {
+                let c = sx * (2.0*x as f32+1.0-nx as f32)
+                    + sy * (2.0*y as f32+1.0-ny as f32);
+                sum += quad_form_factor(c, sx, sy, p, n);
+            }
+        }
+        assert!(full > 0.0 && full <= 1.01);
+        assert!((full-sum).abs() < 0.002);
+        let along = quad_form_factor(Vec3::ZERO, ex, ey, p+Vec3::X*96.0, n);
+        let across = quad_form_factor(Vec3::ZERO, ex, ey, p+Vec3::Y*96.0, n);
+        assert!(along > across * 10.0);
+        assert_eq!(quad_form_factor(Vec3::ZERO, ex, ey, p, -n), 0.0);
+    }
+
+    #[test]
     fn local_light_budget_scales_all_pages_together() {
         let sizes = output_sizes(&[[2048, 2048], [1024, 1024]], 64, 8192);
         assert_eq!(sizes, [[256, 256], [128, 128]]);
@@ -143,14 +274,14 @@ mod tests {
 }
 
 /// An inferred static lamp is never an independent shadow mode. The source
-/// toggles are the only user-facing on/off controls, while CSM is the
+/// toggles are the only user-facing on/off controls, while Realistic is the
 /// renderer permission gate (including during live mode switches).
 pub(super) fn inferred_lamp_shadows_allowed(
     sources: u32,
     mode: crate::renderer::DynamicShadowsMode,
 ) -> bool {
     sources & ALL != 0
-        && mode.is_csm()
+        && mode == crate::renderer::DynamicShadowsMode::Realistic
 }
 
 #[cfg(test)]
@@ -163,8 +294,9 @@ mod lamp_shadow_gate_tests {
             assert!(!inferred_lamp_shadows_allowed(0, mode));
             assert_eq!(inferred_lamp_shadows_allowed(AUTHORED, mode), mode.is_csm());
         }
-        assert!(inferred_lamp_shadows_allowed(FX | AUTHORED, DynamicShadowsMode::CascadedShadowMaps));
-        assert!(inferred_lamp_shadows_allowed(FLARES, DynamicShadowsMode::CascadedShadowMaps));
+        assert!(inferred_lamp_shadows_allowed(FX | AUTHORED, DynamicShadowsMode::Realistic));
+        assert!(!inferred_lamp_shadows_allowed(FX | AUTHORED, DynamicShadowsMode::CascadedShadowMaps));
+        assert!(inferred_lamp_shadows_allowed(FLARES, DynamicShadowsMode::Realistic));
     }
 }
 
@@ -173,6 +305,87 @@ impl crate::renderer::Renderer {
     /// lightmap-space reconstruction. Lamp-shadow permissions are independent.
     pub(in crate::renderer) fn added_map_light_sources(&self) -> u32 {
         self.added_map_light_sources_mask
+    }
+
+    /// Lamps the Added map lights toggles enable, as surfel RC bounce sources.
+    /// The same smooth intensity conversion as `upload_light_buffer`, so their
+    /// bounce matches the direct light they put on screen. Nearest first under
+    /// the shared light cap: Wicked samples the frame's culled light list.
+    pub(in crate::renderer) fn rc_lamps(&self, camera: Option<[f32; 3]>) -> Vec<crate::renderer::lighting::surfel_gi::live::RcLamp> {
+        use crate::renderer::scene::DynamicLightFalloff;
+        const LIMIT: usize = 512;
+        let mask = self.added_map_light_sources();
+        let Some(world) = self.world.as_ref().filter(|_| mask != 0) else {
+            return Vec::new();
+        };
+        let camera = camera.map(glam::Vec3::from_array);
+        // Every fixture the toggles select (uncapped per-fixture bake list),
+        // whether its direct light comes from the lamp lightmap or forward+.
+        // Flickering shader parts have no fixture lamp; they stay in the
+        // runtime prefix as samples.
+        let flickering = world.dynamic_lights.iter().take(world.runtime_light_count)
+            .filter(|light| light.shader_promotion_mask & crate::materials::SHADER_LIGHT_ALL != 0
+                && light.emitter_normal.iter().any(|v| v.abs() > 1e-6));
+        // Merged fixtures enter as their q3map2-style pieces, so a strip or
+        // panel bounces light along its length rather than from its centroid.
+        let pieced = world.static_bake_sources.iter().flat_map(|(index, light)| {
+            let shape = world.lamp_pieces.get(index);
+            let quad = if camera.is_none() { bake_quad(light,shape) } else { None };
+            let pieces = if quad.is_some() || (camera.is_none() && light.falloff != DynamicLightFalloff::InverseSquare) {
+                &[][..]
+            } else { shape.map_or(&[][..], |p| p.pieces.as_slice()) };
+            let whole = pieces.is_empty().then_some((*light,quad));
+            whole.into_iter().chain(pieces.iter().map(|piece| (piece_light(light,piece),None)))
+        });
+        let flickering = flickering.copied().filter(|_| camera.is_some()).map(|light| (light,None));
+        let mut lamps: Vec<_> = pieced
+            .chain(flickering)
+            .filter(|(light,_)| light.surface_lighting && source_enabled(light, mask))
+            .filter_map(|(light,quad)| {
+                let area = light.emitter_normal.iter().any(|v| v.abs() > 1e-6);
+                let intensity = match light.falloff {
+                    DynamicLightFalloff::Smooth => light.intensity,
+                    DynamicLightFalloff::InverseSquare if area || camera.is_none() => {
+                        let quarter = (light.radius * 0.25).max(16.0);
+                        light.intensity / (quarter * quarter) / (0.75 * 0.75 * 0.35)
+                    }
+                    // Source-map q3map falloffs are not added map lights.
+                    _ => return None,
+                };
+                // bsp.wgsl local_light_surface_scale for smooth map lights.
+                let rgb = light.color.map(|c| c.max(0.0) * intensity * 0.35);
+                if !(light.radius.is_finite() && light.radius > 0.0)
+                    || !rgb.iter().all(|c| c.is_finite())
+                    || rgb.iter().all(|&c| c == 0.0)
+                {
+                    return None;
+                }
+                let gap = camera.map_or(0.0, |p| glam::Vec3::from_array(light.position).distance(p) - light.radius);
+                let sided = if !area { 0.0 } else if light.emitter_two_sided { 2.0 } else { 1.0 };
+                let n = if camera.is_none() { glam::Vec3::from_array(light.emitter_normal).normalize_or_zero().to_array() } else { light.emitter_normal };
+                let inverse = light.falloff == DynamicLightFalloff::InverseSquare;
+                let scale = quad.map_or(if inverse {1.0} else {0.35}, |q|
+                    3.0/(4.0*Vec3::from_array(q.axis_x).length().max(1.0)*q.half_y.max(1.0)));
+                let bake_rgb = light.color.map(|c| c.max(0.0) * light.intensity * scale);
+                let bake_spread = if inverse {light.extra_distance.max(0.0)} else {-1.0};
+                let (position,radius) = quad.map_or((light.position,light.radius), |q| {
+                    ((Vec3::from_array(q.center)+Vec3::from_array(n)*8.0).to_array(),quad_radius(&light,q))
+                });
+                Some((gap, crate::renderer::lighting::surfel_gi::live::RcLamp {
+                    position,
+                    radius,
+                    bake_quad: quad,
+                    rgb,
+                    bake_rgb, bake_spread,
+                    emitter: [n[0], n[1], n[2], sided],
+                }))
+            })
+            .collect();
+        if camera.is_some() && lamps.len() > LIMIT {
+            lamps.select_nth_unstable_by(LIMIT, |a, b| a.0.total_cmp(&b.0));
+            lamps.truncate(LIMIT);
+        }
+        lamps.into_iter().map(|(_, lamp)| lamp).collect()
     }
 
     pub(in crate::renderer) fn set_lamp_shadow_sources(&mut self, sources: u32) {
@@ -236,16 +449,55 @@ impl crate::renderer::Renderer {
         index: usize,
         light: &scene::DynamicLight,
     ) -> bool {
-        index < world.runtime_light_count
-            && light.surface_lighting
-            && if light.emitter_normal.iter().any(|v| v.abs() > 1e-6) {
-                // Once the lamp lightmap is composed, map area emitters are
-                // already baked: drawing their runtime samples per pixel too
-                // double-counted them and cost every frame.
-                self.static_area_light_enabled(light) && !self.baked_local_lightmap_active()
-            } else {
-                self.static_point_lighting_enabled()
-            }
+        if !light.surface_lighting {
+            return false;
+        }
+        if light.emitter_normal.iter().all(|v| v.abs() <= 1e-6) {
+            return index < world.runtime_light_count && self.static_point_lighting_enabled();
+        }
+        // Once the lamp lightmap is composed, map area emitters are already
+        // baked: drawing them per pixel too double-counted them. Otherwise
+        // (Fully realtime, or before the composition is ready) every fixture
+        // the Added map lights toggles select lights directly: one merged lamp
+        // per fixture from the uncapped bake list (appended after the runtime
+        // prefix), not the map-wide top-16 per-triangle samples.
+        // Shader-promoted samples in the runtime prefix are flickering parts
+        // only (scene::lighting), which have no fixture lamp.
+        let fixture = index >= world.runtime_light_count;
+        let flickering = !fixture && light.shader_promotion_mask != 0;
+        (fixture || flickering)
+            && self.static_area_light_enabled(light)
+            && !self.baked_local_lightmap_active()
+    }
+
+    /// A merged area fixture lit per pixel is shaded as its q3map2-style
+    /// pieces (`WorldGpu::lamp_pieces`), not one point at its centroid.
+    /// Baked, shadow-only and point lamps keep their single entry.
+    pub(in crate::renderer) fn runtime_lamp_pieces<'w>(
+        &self,
+        world: &'w crate::renderer::WorldGpu,
+        index: usize,
+        light: &scene::DynamicLight,
+    ) -> Option<&'w [[f32; 4]]> {
+        let shape = world.lamp_pieces.get(&index)?;
+        // A fitted rectangle replaces the pieces for direct light.
+        (shape.quad.is_none() && !shape.pieces.is_empty()
+            && light.falloff == scene::DynamicLightFalloff::InverseSquare
+            && self.static_runtime_light_enabled(world, index, light))
+            .then_some(shape.pieces.as_slice())
+    }
+
+    /// Fitted emitter rectangle of a runtime-lit q3map2 fixture.
+    pub(in crate::renderer) fn runtime_lamp_quad(
+        &self,
+        world: &crate::renderer::WorldGpu,
+        index: usize,
+        light: &scene::DynamicLight,
+    ) -> Option<scene::LampQuad> {
+        let quad = world.lamp_pieces.get(&index)?.quad?;
+        (light.falloff == scene::DynamicLightFalloff::InverseSquare
+            && self.static_runtime_light_enabled(world, index, light))
+            .then_some(quad)
     }
 
     pub(in crate::renderer) fn static_gpu_light_enabled(

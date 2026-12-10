@@ -254,28 +254,28 @@ app_cvars! {
     }
 
     APP_FS_ALLOWASSETOVERRIDES {
-        runtime: CvarDef::new("fs_allowAssetOverrides", "", "0..1", "Allow higher-priority addon/loose assets to replace qpaths supplied by retail assets0.pk3 through assets3.pk3. Active .mtr dependencies remain source-affine.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::MapLoadOrVidRestart, |app| CvarValue::String(App::cvar_get_fs_allowassetoverrides(app)), |app, value| App::cvar_set_fs_allowassetoverrides(app, APP_FS_ALLOWASSETOVERRIDES.entry.name, &value.to_string())).with_text_setter(App::cvar_set_fs_allowassetoverrides, Some(|name, value| { App::parse_cvar_bool(name, value).map(|enabled| u8::from(enabled).to_string()) })),
+        runtime: CvarDef::new("fs_allowAssetOverrides", "", "0..2", "Allow higher-priority addon/loose assets to replace qpaths supplied by retail assets0.pk3 through assets3.pk3. Active .mtr dependencies remain source-affine. 0 = off, 2 = on, 1 (default) = only for PBR: with r_pbr on, an addon may replace a retail texture only when it also ships PBR maps for it.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::MapLoadOrVidRestart, |app| CvarValue::String(App::cvar_get_fs_allowassetoverrides(app)), |app, value| App::cvar_set_fs_allowassetoverrides(app, APP_FS_ALLOWASSETOVERRIDES.entry.name, &value.to_string())).with_text_setter(App::cvar_set_fs_allowassetoverrides, Some(|name, value| { crate::ui::VideoSettings::parse_asset_override_mode(value).map(|mode| mode.to_string()).ok_or_else(|| format!("{name}: expected 0/1/2, off/pbr/on")) })),
         config: CvarBinding {
                 load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.allow_asset_overrides =
-                            parse_bool(value).unwrap_or(settings.allow_asset_overrides)
+                    if let Some(mode) = crate::ui::VideoSettings::parse_asset_override_mode(value) {
+                        settings.set_asset_override_mode(mode);
                     }
                 }),
                 apply_latched: Some(|settings, value| {
-                    settings.allow_asset_overrides =
-                        App::parse_console_bool(value).unwrap_or(settings.allow_asset_overrides)
+                    if let Some(mode) = crate::ui::VideoSettings::parse_asset_override_mode(value) {
+                        settings.set_asset_override_mode(mode);
+                    }
                 }),
                 archive: Some((137, |state| {
                     let settings = state.video;
-                    format!("{}", u8::from(settings.allow_asset_overrides))
+                    format!("{}", settings.asset_override_mode())
                 })),
                 ..CvarBinding::NONE
             },
         implementations: [
             impl App {
                 fn cvar_get_fs_allowassetoverrides(&self) -> String {
-                    bool_value(self.video.allow_asset_overrides)
+                    self.video.asset_override_mode().to_string()
                 }
                 fn cvar_set_fs_allowassetoverrides(
                     &mut self,
@@ -283,7 +283,9 @@ app_cvars! {
                     value: &str,
                 ) -> Result<(), String> {
                     {
-                        self.video.allow_asset_overrides = Self::parse_cvar_bool(name, value)?;
+                        let mode = crate::ui::VideoSettings::parse_asset_override_mode(value)
+                            .ok_or_else(|| format!("{name}: expected 0/1/2, off/pbr/on"))?;
+                        self.video.set_asset_override_mode(mode);
                         self.mark_config_dirty();
                         self.publish_ui();
                     }
@@ -567,7 +569,7 @@ app_cvars! {
                     {
                         self.video.cascaded_shadows = Self::parse_cvar_bool(name, value)?;
                         self.video.dynamic_shadows = if self.video.cascaded_shadows {
-                            DynamicShadowsMode::CascadedShadowMapsEntities
+                            DynamicShadowsMode::Realistic
                         } else {
                             DynamicShadowsMode::Off
                         };
@@ -1607,6 +1609,405 @@ app_cvars! {
         ]
     }
 
+    APP_R_RCDEBUG {
+        runtime: CvarDef::new("r_rcDebug", "", "0..63", "Session-only experimental raw world irradiance preview. 0 off; bit 1 RC finite direct (not surfel), bit 2 local bounce, bit 4 celestial bounce, bit 8 BSP emissive, bit 16 map skybox, bit 32 multibounce (surfel / RC cache methods). Requires hardware ray queries and map reload after enabling. Requires r_rcMethod 3 for raw display; ordinary SDR output only (SMAA and CRT off). Shaded GI is independent of these diagnostic restrictions. Not a final shaded lighting mode.", CvarType::String, CvarFlags::NONE, LatchScope::None,
+            |_app: &App| CvarValue::String(crate::renderer::rc_debug_mode().to_string()),
+            |app, value| App::cvar_set_rc_debug(app, APP_R_RCDEBUG.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_rc_debug, None),
+        config: CvarBinding::NONE,
+        implementations: [impl App {
+            fn cvar_set_rc_debug(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let mode = value.trim().parse::<u8>().ok().filter(|v| *v <= 63)
+                    .ok_or_else(|| format!("{name}: expected source mask 0..63"))?;
+                crate::renderer::set_rc_debug_mode(mode);
+                self.push_console_line(format!("[RC] preview mask {mode}; hardware ray queries required, reload map if no RC hit table, use SDR with SMAA/CRT off"));
+                Ok(())
+            }
+        }]
+    }
+
+    // Compatibility action, not an additional archived master toggle.
+    APP_R_RCWORLDBOUNCE {
+        runtime: CvarDef::new("r_rcWorldBounce", "0", "0|1", "Compatibility group action: 1 enables World GI and Dynamic GI; 0 disables both. Individual source cvars are r_worldGI and r_dynamicGI.", CvarType::String, CvarFlags::NONE, LatchScope::None,
+            |_app: &App| CvarValue::String(crate::renderer::rc_world_bounce_mode().to_string()),
+            |app, value| App::cvar_set_rc_world_bounce(app, APP_R_RCWORLDBOUNCE.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_rc_world_bounce, None),
+        config: CvarBinding {
+            load_video: Some(|_settings, _name, value, _context| {
+                if let Ok(mode) = value.trim().parse::<u32>() { crate::renderer::set_rc_world_bounce_mode(u8::from(mode != 0)); }
+            }),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_rc_world_bounce(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let mode = value.trim().parse::<u32>().ok()
+                    .ok_or_else(|| format!("{name}: expected 0 or 1"))?;
+                let had_hit_table_request = crate::renderer::rc_material_capture_requested();
+                crate::renderer::set_rc_world_bounce_mode(u8::from(mode != 0));
+                self.finish_gi_source_change(had_hit_table_request);
+                Ok(())
+            }
+
+            fn set_gi_source(&mut self, name: &str, value: &str, source: u8) -> Result<(), String> {
+                let on = Self::parse_cvar_bool(name, value)?;
+                let had_hit_table_request = crate::renderer::rc_material_capture_requested();
+                crate::renderer::set_gi_source_enabled(source, on);
+                self.finish_gi_source_change(had_hit_table_request);
+                Ok(())
+            }
+
+            fn finish_gi_source_change(&mut self, had_hit_table_request: bool) {
+                // Refresh the GI-capable variant without enabling legacy voxel GI.
+                self.sync_voxel_probe_gi();
+                self.mark_config_dirty();
+                let enabled = crate::renderer::gi_sources() != 0;
+                let rebuilt = enabled && !had_hit_table_request && !self.front_end
+                    && self.loading.is_none() && self.reupload_cached_map();
+                self.push_console_line(format!("[RC] World GI={} Dynamic GI={}{}",
+                    u8::from(crate::renderer::gi_source_enabled(crate::renderer::GI_WORLD)),
+                    u8::from(crate::renderer::gi_source_enabled(crate::renderer::GI_DYNAMIC)),
+                    if rebuilt { "; map re-uploaded for its hit table" }
+                    else if enabled && !had_hit_table_request && !self.front_end { "; reload the map to build its hit table" } else { "" }));
+                self.publish_ui();
+            }
+        }]
+    }
+
+    APP_R_WORLDGI {
+        runtime: CvarDef::new("r_worldGI", "0", "0|1", "Environmental indirect lighting from sun/moon, sky and enabled map lamps. Cached relighting uses the sparse RNM disk bake; other modes use realtime surfels. Method 4 has independent realtime history.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app: &App| CvarValue::String(bool_value(crate::renderer::gi_source_enabled(crate::renderer::GI_WORLD))),
+            |app, value| app.set_gi_source("r_worldGI", &value.to_string(), crate::renderer::GI_WORLD))
+            .with_text_setter(|app, name, value| app.set_gi_source(name, value, crate::renderer::GI_WORLD), None),
+        config: CvarBinding {
+            load_video: Some(|_settings, _name, value, _context| {
+                if let Some(on) = parse_bool(value) { crate::renderer::set_gi_source_enabled(crate::renderer::GI_WORLD, on); }
+            }),
+            archive: Some((17990, |_state| bool_value(crate::renderer::gi_source_enabled(crate::renderer::GI_WORLD)))),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_R_DYNAMICGI {
+        runtime: CvarDef::new("r_dynamicGI", "0", "0|1", "Indirect illumination from transient gameplay lights. Method 4 has independent realtime history and idles without transient emitters; methods 3 and 5 are experimental. Cached World GI uses method 4 for the dynamic companion.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app: &App| CvarValue::String(bool_value(crate::renderer::gi_source_enabled(crate::renderer::GI_DYNAMIC))),
+            |app, value| app.set_gi_source("r_dynamicGI", &value.to_string(), crate::renderer::GI_DYNAMIC))
+            .with_text_setter(|app, name, value| app.set_gi_source(name, value, crate::renderer::GI_DYNAMIC), None),
+        config: CvarBinding {
+            load_video: Some(|_settings, _name, value, _context| {
+                if let Some(on) = parse_bool(value) { crate::renderer::set_gi_source_enabled(crate::renderer::GI_DYNAMIC, on); }
+            }),
+            archive: Some((17991, |_state| bool_value(crate::renderer::gi_source_enabled(crate::renderer::GI_DYNAMIC)))),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_R_RCPROBESPACING {
+        runtime: CvarDef::new("r_rcProbeSpacing", "", "2..64", "RC base probe spacing in pixels (default 24). Lower = more probes, less shimmer, more cost and memory; the upstream DX12 demo uses 2. Applies live.", CvarType::String, CvarFlags::NONE, LatchScope::None,
+            |_app: &App| CvarValue::String(crate::renderer::rc_quality()[0].to_string()),
+            |app, value| App::cvar_set_rc_probe_spacing(app, APP_R_RCPROBESPACING.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_rc_probe_spacing, None),
+        config: CvarBinding::NONE,
+        implementations: [impl App {
+            fn cvar_set_rc_probe_spacing(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let px = value.trim().parse::<u32>().ok().filter(|v| (2..=64).contains(v))
+                    .ok_or_else(|| format!("{name}: expected 2..64"))?;
+                crate::renderer::set_rc_probe_spacing(px);
+                Ok(())
+            }
+        }]
+    }
+
+    APP_R_RCRAYDIM {
+        runtime: CvarDef::new("r_rcRayDim", "", "2..8", "RC base directions per axis (default 4 = 16 rays per probe, as upstream). Each higher cascade multiplies this by 2 per axis. Applies live.", CvarType::String, CvarFlags::NONE, LatchScope::None,
+            |_app: &App| CvarValue::String(crate::renderer::rc_quality()[1].to_string()),
+            |app, value| App::cvar_set_rc_ray_dim(app, APP_R_RCRAYDIM.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_rc_ray_dim, None),
+        config: CvarBinding::NONE,
+        implementations: [impl App {
+            fn cvar_set_rc_ray_dim(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let dim = value.trim().parse::<u32>().ok().filter(|v| (2..=8).contains(v))
+                    .ok_or_else(|| format!("{name}: expected 2..8"))?;
+                crate::renderer::set_rc_ray_dim(dim);
+                Ok(())
+            }
+        }]
+    }
+
+    APP_R_RCSKYSOURCE {
+        runtime: CvarDef::new("r_rcSkySource", "", "0|1", "RC sky light source (r_rcWorldBounce 1 / r_rcDebug 16). 0 map: the sky shader's q3map_surfacelight colour and strength, converted as q3map2 does (what the map's baked lightmaps used); falls back to the skybox when the map has none. 1 skybox: the map's six skybox images, as in the upstream DX12 demo. Applies live.", CvarType::String, CvarFlags::NONE, LatchScope::None,
+            |_app: &App| CvarValue::String(crate::renderer::rc_sky_source().to_string()),
+            |app, value| App::cvar_set_rc_sky_source(app, APP_R_RCSKYSOURCE.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_rc_sky_source, None),
+        config: CvarBinding::NONE,
+        implementations: [impl App {
+            fn cvar_set_rc_sky_source(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let source = value.trim().parse::<u8>().ok().filter(|v| *v <= 1)
+                    .ok_or_else(|| format!("{name}: expected 0 (map sky light) or 1 (skybox images)"))?;
+                crate::renderer::set_rc_sky_source(source);
+                Ok(())
+            }
+        }]
+    }
+
+    APP_R_RCCASCADES {
+        runtime: CvarDef::new("r_rcCascades", "", "1..8", "RC cascade count (default 4). Each cascade's interval is r_rcIntervalScale times the previous one, starting at r_rcInterval0 units; more cascades reach farther light and sky. Applies live.", CvarType::String, CvarFlags::NONE, LatchScope::None,
+            |_app: &App| CvarValue::String(crate::renderer::rc_quality()[2].to_string()),
+            |app, value| App::cvar_set_rc_cascades(app, APP_R_RCCASCADES.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_rc_cascades, None),
+        config: CvarBinding::NONE,
+        implementations: [impl App {
+            fn cvar_set_rc_cascades(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let levels = value.trim().parse::<u32>().ok().filter(|v| (1..=8).contains(v))
+                    .ok_or_else(|| format!("{name}: expected 1..8"))?;
+                crate::renderer::set_rc_cascades(levels);
+                Ok(())
+            }
+        }]
+    }
+
+    APP_R_RCINTERVAL0 {
+        runtime: CvarDef::new("r_rcInterval0", "", "0.25..256", "RC cascade 0 interval length in map units (default 1.97 = the upstream DX12 demo's 5 cm). Keep it short relative to the probe spacing in world units (penumbra condition). Applies live.", CvarType::String, CvarFlags::NONE, LatchScope::None,
+            |_app: &App| CvarValue::String(format!("{:.2}", crate::renderer::rc_interval0())),
+            |app, value| App::cvar_set_rc_interval0(app, APP_R_RCINTERVAL0.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_rc_interval0, None),
+        config: CvarBinding::NONE,
+        implementations: [impl App {
+            fn cvar_set_rc_interval0(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let units = value.trim().parse::<f32>().ok().filter(|v| (0.25..=256.0).contains(v))
+                    .ok_or_else(|| format!("{name}: expected 0.25..256"))?;
+                crate::renderer::set_rc_interval0(units);
+                Ok(())
+            }
+        }]
+    }
+
+    APP_R_RCINTERVALSCALE {
+        runtime: CvarDef::new("r_rcIntervalScale", "", "2|4", "RC interval growth per cascade. 4 (default): upstream DX12, each interval 4x the previous. 2: rc_3d, each interval 2x, which keeps the 3D penumbra condition (2x directions per axis, 2x probe spacing) but needs more cascades or a longer r_rcInterval0 to reach as far. Applies live.", CvarType::String, CvarFlags::NONE, LatchScope::None,
+            |_app: &App| CvarValue::String(crate::renderer::rc_quality()[4].to_string()),
+            |app, value| App::cvar_set_rc_interval_scale(app, APP_R_RCINTERVALSCALE.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_rc_interval_scale, None),
+        config: CvarBinding::NONE,
+        implementations: [impl App {
+            fn cvar_set_rc_interval_scale(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let scale = value.trim().parse::<u32>().ok().filter(|v| *v == 2 || *v == 4)
+                    .ok_or_else(|| format!("{name}: expected 2 or 4"))?;
+                crate::renderer::set_rc_interval_scale(scale);
+                Ok(())
+            }
+        }]
+    }
+
+    APP_R_RCDEPTHAWARE {
+        runtime: CvarDef::new("r_rcDepthAware", "", "0|1", "RC probe interpolation. 1 (default): world-position guided bilinear weights in merge and resolve (DX12 depthAwareMerging). 0: plain bilinear merge and nearest-probe resolve, the DX12 demo default. Applies live.", CvarType::String, CvarFlags::NONE, LatchScope::None,
+            |_app: &App| CvarValue::String(crate::renderer::rc_quality()[5].to_string()),
+            |app, value| App::cvar_set_rc_depth_aware(app, APP_R_RCDEPTHAWARE.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_rc_depth_aware, None),
+        config: CvarBinding::NONE,
+        implementations: [impl App {
+            fn cvar_set_rc_depth_aware(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let on = value.trim().parse::<u8>().ok().filter(|v| *v <= 1)
+                    .ok_or_else(|| format!("{name}: expected 0 or 1"))?;
+                crate::renderer::set_rc_depth_aware(on == 1);
+                Ok(())
+            }
+        }]
+    }
+
+    APP_R_RCMETHOD {
+        runtime: CvarDef::new("r_rcMethod", "4", "3|4|5", "Realtime GI receiver: 3 screen-space surfels, 4 BSP lightmap-space surfels (default; independent world/dynamic histories), 5 experimental material-space surfels (planar charts only). Cached World GI always uses internal RNM method 2 and its live dynamic companion uses method 4. Applies live.", CvarType::String, CvarFlags::NONE, LatchScope::None,
+            |_app: &App| CvarValue::String(crate::renderer::rc_quality()[6].to_string()),
+            |app, value| App::cvar_set_rc_method(app, APP_R_RCMETHOD.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_rc_method, None),
+        config: CvarBinding {
+            load_video: Some(|_settings, _name, value, _context| {
+                if let Ok(method) = value.trim().parse::<u32>() { crate::renderer::set_rc_method(method); }
+            }),
+            archive: Some((70, |_state| crate::renderer::rc_method().to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_rc_method(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let method = value.trim().parse::<u32>().ok().filter(|v| (3..=5).contains(v))
+                    .ok_or_else(|| format!("{name}: expected 3, 4 or 5; RNM (2) is automatic in Cached World GI"))?;
+                crate::renderer::set_rc_method(method);
+                self.sync_voxel_probe_gi();
+                self.mark_config_dirty();
+                Ok(())
+            }
+        }]
+    }
+
+    APP_R_SURFELSCALE {
+        runtime: CvarDef::new("r_surfelScale", "", "0.5..128", "Wicked surfel placement world-unit conversion; base radius is 3 times this value. Default 39.37 (inch-to-metre). Lower gives denser surfels. Live; resets cache. Only r_rcMethod 3, 4 or 5.", CvarType::String, CvarFlags::NONE, LatchScope::None,
+            |_app: &App| CvarValue::String(crate::renderer::surfel_scale().to_string()),
+            |app, value| App::cvar_set_surfel_scale(app, APP_R_SURFELSCALE.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_surfel_scale, None),
+        config: CvarBinding::NONE,
+        implementations: [impl App {
+            fn cvar_set_surfel_scale(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let scale = value.trim().parse::<f32>().ok().filter(|v| (0.5..=128.0).contains(v))
+                    .ok_or_else(|| format!("{name}: expected 0.5..128"))?;
+                crate::renderer::set_surfel_scale(scale);
+                Ok(())
+            }
+        }]
+    }
+
+    APP_R_SURFELRAYS {
+        runtime: CvarDef::new("r_surfelRays", "", "1..100000", "Maximum scheduled surfel bounce rays per frame across active GI lanes (Wicked default 100000). Does not include entity probe, spawn validation and shadow rays. Live; only r_rcMethod 3, 4 or 5.", CvarType::String, CvarFlags::NONE, LatchScope::None,
+            |_app: &App| CvarValue::String(crate::renderer::surfel_ray_budget().to_string()),
+            |app, value| App::cvar_set_surfel_rays(app, APP_R_SURFELRAYS.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_surfel_rays, None),
+        config: CvarBinding::NONE,
+        implementations: [impl App {
+            fn cvar_set_surfel_rays(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let budget = value.trim().parse::<u32>().ok().filter(|v| (1..=100_000).contains(v))
+                    .ok_or_else(|| format!("{name}: expected 1..100000"))?;
+                crate::renderer::set_surfel_ray_budget(budget);
+                Ok(())
+            }
+        }]
+    }
+
+    APP_R_SURFELFORCEREFRESH {
+        runtime: CvarDef::new("r_surfelForceRefresh", "0", "0|1", "Wicked surfel profiling. 1 gathers every visible tile each frame while keeping temporal blending and shaded output active. 0 uses the normal staggered schedule. Applies live for this session.", CvarType::Bool, CvarFlags::NONE, LatchScope::None,
+            |_app| CvarValue::Bool(crate::renderer::surfel_force_refresh()),
+            |_app, value| {
+                crate::renderer::set_surfel_force_refresh(matches!(value, CvarValue::Bool(true)));
+                Ok(())
+            }),
+        config: CvarBinding::NONE,
+        implementations: []
+    }
+
+    APP_R_SURFELATLASTEXELS {
+        runtime: CvarDef::new("r_surfelAtlasTexels", "65536", "1..262144", "Maximum receiver texels updated per frame in r_rcMethod 4 or 5. Applies live.", CvarType::Int { min: 1, max: 262_144 }, CvarFlags::NONE, LatchScope::None,
+            |_app| CvarValue::Int(crate::renderer::surfel_atlas_texels() as i32),
+            |_app, value| {
+                if let CvarValue::Int(texels) = value { crate::renderer::set_surfel_atlas_texels(texels as u32); }
+                Ok(())
+            }),
+        config: CvarBinding::NONE,
+        implementations: []
+    }
+
+    APP_R_SURFELATLASSIZE {
+        runtime: CvarDef::new("r_surfelAtlasSize", "0", "0|1024|2048|4096|8192", "Surfel lightmap layout in r_rcMethod 4. 0 uses native BSP pages. Positive values select the exact square packed atlas extent. Changing the size rebuilds the atlas and surfel cache.", CvarType::Enum(&["0", "1024", "2048", "4096", "8192"]), CvarFlags::NONE, LatchScope::None,
+            |_app| CvarValue::String(crate::renderer::surfel_atlas_size().to_string()),
+            |_app, value| {
+                let size = value.to_string().parse::<u32>().map_err(|error| error.to_string())?;
+                crate::renderer::set_surfel_atlas_size(size);
+                Ok(())
+            }),
+        config: CvarBinding::NONE,
+        implementations: []
+    }
+
+    APP_R_SURFELMATERIALDENSITY {
+        runtime: CvarDef::new("r_surfelMaterialDensity", "16", "4..64", "Lighting texels per axis of a base material UV repeat in r_rcMethod 5. Changing this rebuilds charts and surfel cache.", CvarType::Int { min: 4, max: 64 }, CvarFlags::NONE, LatchScope::None,
+            |_app| CvarValue::Int(crate::renderer::surfel_material_density() as i32),
+            |_app, value| {
+                if let CvarValue::Int(density) = value { crate::renderer::set_surfel_material_density(density as u32); }
+                Ok(())
+            }),
+        config: CvarBinding::NONE,
+        implementations: []
+    }
+
+    APP_R_CACHEDWORLDTEXEL {
+        runtime: CvarDef::new("r_cachedWorldTexel", "8", "1..64", "Target cached world lighting density in JKA units per texel: direct sun, lamps, sky and World GI. Existing BSP UV layout; device/bake budgets may reduce effective density. Changing this rebuilds generated lighting.", CvarType::Int { min: 1, max: 64 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app| CvarValue::Int(crate::renderer::cached_world_texel() as i32),
+            |app, value| {
+                if let CvarValue::Int(v) = value { crate::renderer::set_cached_world_texel(v as u32); app.mark_config_dirty(); app.publish_ui(); }
+                Ok(())
+            }),
+        config: CvarBinding {
+            load_video: Some(|_settings, _name, value, _context| { if let Ok(v) = value.parse::<u32>() { crate::renderer::set_cached_world_texel(v); } }),
+            archive: Some((17992, |_state| crate::renderer::cached_world_texel().to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_R_WORLDGISAMPLES {
+        runtime: CvarDef::new("r_worldGISamples", "1024", "64..16384", "Cached World GI paths per texel (rounded up to a multiple of 16). Invalidates disk cache.", CvarType::Int { min: 64, max: 16384 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app| CvarValue::Int(crate::renderer::world_gi_samples() as i32),
+            |app, value| {
+                if let CvarValue::Int(v) = value { crate::renderer::set_world_gi_samples(v as u32); app.mark_config_dirty(); app.publish_ui(); }
+                Ok(())
+            }),
+        config: CvarBinding {
+            load_video: Some(|_settings, _name, value, _context| { if let Ok(v) = value.parse::<u32>() { crate::renderer::set_world_gi_samples(v); } }),
+            archive: Some((17993, |_state| crate::renderer::world_gi_samples().to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_R_WORLDGIBAKEFPS {
+        runtime: CvarDef::new("r_worldGIBakeFPS", "0", "-1..1000", "Cached GI bake rate: 0 monitor refresh, -1 maximum bounded work, positive target foreground FPS. Does not invalidate the cache.", CvarType::Int { min: -1, max: 1000 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app| CvarValue::Int(crate::renderer::world_gi_bake_fps()),
+            |app, value| {
+                if let CvarValue::Int(v) = value { crate::renderer::set_world_gi_bake_fps(v); app.mark_config_dirty(); app.publish_ui(); }
+                Ok(())
+            }),
+        config: CvarBinding {
+            load_video: Some(|_settings, _name, value, _context| { if let Ok(v) = value.parse::<i32>() { crate::renderer::set_world_gi_bake_fps(v); } }),
+            archive: Some((17995, |_state| crate::renderer::world_gi_bake_fps().to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_R_WORLDGIBOUNCES {
+        runtime: CvarDef::new("r_worldGIBounces", "8", "1..16", "Cached World GI maximum diffuse surface bounces. Invalidates disk cache.", CvarType::Int { min: 1, max: 16 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app| CvarValue::Int(crate::renderer::world_gi_bounces() as i32),
+            |app, value| {
+                if let CvarValue::Int(v) = value { crate::renderer::set_world_gi_bounces(v as u32); app.mark_config_dirty(); app.publish_ui(); }
+                Ok(())
+            }),
+        config: CvarBinding {
+            load_video: Some(|_settings, _name, value, _context| { if let Ok(v) = value.parse::<u32>() { crate::renderer::set_world_gi_bounces(v); } }),
+            archive: Some((17994, |_state| crate::renderer::world_gi_bounces().to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_R_RCSPLITGRID {
+        runtime: CvarDef::new("r_rcSplitGrid", "", "0.5..256", "Split RC cascade-0 probe spacing in map units near the camera (doubles per LOD shell and per cascade). Default 3.94 = Chandra's base_grid_size 10 (cm) in inches. Smaller is sharper and uses more probes (r_rcSplitProbes). Applies live.", CvarType::String, CvarFlags::NONE, LatchScope::None,
+            |_app: &App| CvarValue::String(format!("{:.3}", crate::renderer::rc_split_grid())),
+            |app, value| App::cvar_set_rc_split_grid(app, APP_R_RCSPLITGRID.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_rc_split_grid, None),
+        config: CvarBinding::NONE,
+        implementations: [impl App {
+            fn cvar_set_rc_split_grid(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let units = value.trim().parse::<f32>().ok().filter(|v| (0.5..=256.0).contains(v))
+                    .ok_or_else(|| format!("{name}: expected 0.5..256"))?;
+                crate::renderer::set_rc_split_grid(units);
+                Ok(())
+            }
+        }]
+    }
+
+    APP_R_RCSPLITPROBES {
+        runtime: CvarDef::new("r_rcSplitProbes", "", "12..20", "Split RC log2 cascade-0 probe budget (Chandra base_probes). 17 (default) = 131072 probes, about 600 MB; each step doubles memory. Raise it if large maps run out of probes. Applies live.", CvarType::String, CvarFlags::NONE, LatchScope::None,
+            |_app: &App| CvarValue::String(crate::renderer::rc_quality()[8].to_string()),
+            |app, value| App::cvar_set_rc_split_probes(app, APP_R_RCSPLITPROBES.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_rc_split_probes, None),
+        config: CvarBinding::NONE,
+        implementations: [impl App {
+            fn cvar_set_rc_split_probes(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let log2 = value.trim().parse::<u32>().ok().filter(|v| (12..=20).contains(v))
+                    .ok_or_else(|| format!("{name}: expected 12..20"))?;
+                crate::renderer::set_rc_split_probes(log2);
+                Ok(())
+            }
+        }]
+    }
+
     APP_R_DYNAMICLIGHTDEBUG {
         runtime: CvarDef::new(
                 "r_dynamicLightDebug",
@@ -1858,7 +2259,7 @@ app_cvars! {
     }
 
     APP_R_BAKEDLOCALGLOW {
-        runtime: CvarDef::new("r_bakedLocalGlow", "", "0..1", "Use static shader glow emitters as lamp-shadow sources; does not authorize added illumination.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+        runtime: CvarDef::new("r_bakedLocalGlow", "1", "0..1", "Use static shader glow emitters as lamp-shadow sources; does not authorize added illumination.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app| CvarValue::String(App::cvar_get_r_bakedlocalglow(app)),
             |app, value| App::cvar_set_r_bakedlocalglow(app, APP_R_BAKEDLOCALGLOW.entry.name, &value.to_string()))
             .with_text_setter(App::cvar_set_r_bakedlocalglow, None),
@@ -2115,7 +2516,7 @@ app_cvars! {
     }
 
     APP_R_DYNAMICSHADOWS {
-        runtime: CvarDef::new("r_dynamicShadows", "", "off|blob|entity|csm|csm_entities", "Saved shadow method for ordinary rendering. Relight world temporarily enables entity CSM in Baked or full CSM in Realtime regardless of this preference; r_staticWorldCsm adds nearby world casters in Baked.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_r_dynamicshadows(app)), |app, value| App::cvar_set_r_dynamicshadows(app, APP_R_DYNAMICSHADOWS.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_dynamicshadows, None),
+        runtime: CvarDef::new("r_dynamicShadows", "", "off|blob|realistic", "Off, vanilla blob, or static/rigid shadow maps with skeletal capsule shadows. Legacy entity and CSM names select Realistic. Relighting can retain internal static visibility when Off or Blob is selected.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_r_dynamicshadows(app)), |app, value| App::cvar_set_r_dynamicshadows(app, APP_R_DYNAMICSHADOWS.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_dynamicshadows, None),
         config: CvarBinding {
                 load_video: Some(|settings, _name, value, context| {
                     if let Some(mode) = DynamicShadowsMode::from_config(value) {
@@ -2136,13 +2537,8 @@ app_cvars! {
                 }
                 fn cvar_set_r_dynamicshadows(&mut self, name: &str, value: &str) -> Result<(), String> {
                     {
-                        self.video.dynamic_shadows = match DynamicShadowsMode::from_config(value)
-                            .ok_or_else(|| format!("{name}: expected off|blob|entity|csm|csm_entities"))? {
-                            // The full-scene variant is no longer selected by the
-                            // primary shadow method; old configs migrate at load.
-                            DynamicShadowsMode::CascadedShadowMaps => DynamicShadowsMode::CascadedShadowMapsEntities,
-                            other => other,
-                        };
+                        self.video.dynamic_shadows = DynamicShadowsMode::from_config(value)
+                            .ok_or_else(|| format!("{name}: expected off|blob|realistic"))?.menu_mode();
                         self.video.cascaded_shadows =
                             self.video.dynamic_shadows.is_csm();
                         self.sync_cascaded_shadows();
@@ -2431,8 +2827,57 @@ app_cvars! {
         ]
     }
 
+    APP_CG_ENEMYGROUND_MARKERS {
+        runtime: CvarDef::new("cg_enemyGroundMarkers", "0", "0|1", "Draw a thin enemy ground ring beneath eligible opponents using the classic blob mark projector. In team games the ring follows the enemy team (red/blue); otherwise it stays yellow. Independent of shadow mode; off by default.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(bool_value(app.video.enemy_ground_markers)),
+            |app, value| App::cvar_set_cg_enemygroundmarkers(app, APP_CG_ENEMYGROUND_MARKERS.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_cg_enemygroundmarkers, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                settings.enemy_ground_markers = parse_bool(value).unwrap_or(settings.enemy_ground_markers);
+            }),
+            archive: Some((26081, |state| bool_value(state.video.enemy_ground_markers))),
+            ..CvarBinding::NONE
+        },
+        implementations: [ impl App {
+            fn cvar_set_cg_enemygroundmarkers(&mut self, name: &str, value: &str) -> Result<(), String> {
+                self.video.enemy_ground_markers = Self::parse_cvar_bool(name, value)?;
+                self.mark_config_dirty();
+                self.publish_ui();
+                Ok(())
+            }
+        } ]
+    }
+
+    APP_R_BLOBSHADOWNPCS {
+        runtime: CvarDef::new("r_blobShadowNPCs", "", "0..2", "Blob/contact shadow casters: 0 players only (default), 1 players and scaled non-vehicle NPCs, 2 also scaled vehicles. Uses cached GLM footprint and iModelScale.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.blob_shadow_npcs.to_string()),
+            |app, value| App::cvar_set_r_blobshadownpcs(app, APP_R_BLOBSHADOWNPCS.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_r_blobshadownpcs, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Ok(mode) = value.trim().parse::<u8>() {
+                    if mode <= 2 { settings.blob_shadow_npcs = mode; }
+                }
+            }),
+            archive: Some((26075, |state| state.video.blob_shadow_npcs.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [ impl App {
+            fn cvar_set_r_blobshadownpcs(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let mode = value.trim().parse::<u8>()
+                    .map_err(|_| format!("{name}: expected 0, 1 or 2"))?;
+                if mode > 2 { return Err(format!("{name}: expected 0, 1 or 2")); }
+                self.video.blob_shadow_npcs = mode;
+                self.mark_config_dirty();
+                self.publish_ui();
+                Ok(())
+            }
+        } ]
+    }
+
     APP_R_PLAYERCONTACTSHADOWS {
-        runtime: CvarDef::new("r_playerContactShadows", "", "0..4", "Player foot-contact opacity multiplier: 0 off, 1 normal, 2 double strength. Multiplies r_sunShadowStrength and preserves the airborne fade. Classic Blob mode is unchanged. Default 3.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+        runtime: CvarDef::new("r_playerContactShadows", "", "0..4", "Realistic player foot-contact opacity multiplier: 0 off, 1 normal, 2 double strength. Adaptive to directional shadow strength; preserves airborne fade. Classic Blob and Off are unchanged. Default 3.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app| CvarValue::String(format!("{:.3}", app.video.player_contact_shadows)),
             |app, value| App::cvar_set_r_playercontactshadows(app, APP_R_PLAYERCONTACTSHADOWS.entry.name, &value.to_string()))
             .with_text_setter(App::cvar_set_r_playercontactshadows, None),
@@ -2485,8 +2930,35 @@ app_cvars! {
         } ]
     }
 
+    APP_R_BAKEDSUNANGULARDIAMETER {
+        runtime: CvarDef::new("r_bakedSunAngularDiameter", "", "0..4 degrees", "Cached sun/moon full angular diameter, in degrees. 0 = hard directional source; 0.53 = realistic celestial disc. Finite-disc visibility integration; changes rebake static sunlight only. No runtime CSM changes.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(format!("{:.2}", app.video.baked_sun_angular_diameter)), |app, value| App::cvar_set_r_bakedsunangulardiameter(app, APP_R_BAKEDSUNANGULARDIAMETER.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_bakedsunangulardiameter, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Ok(v) = value.trim().parse::<f32>() {
+                    if v.is_finite() { settings.baked_sun_angular_diameter = (v.clamp(0.0, 4.0)*100.0).round()/100.0; }
+                }
+            }),
+            archive: Some((26051, |state| format!("{:.2}", state.video.baked_sun_angular_diameter))),
+            ..CvarBinding::NONE
+        },
+        implementations: [ impl App {
+            fn cvar_set_r_bakedsunangulardiameter(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let diameter=(Self::parse_cvar_finite(name,value)?.clamp(0.0,4.0)*100.0).round()/100.0;
+                if self.video.baked_sun_angular_diameter != diameter {
+                    self.video.baked_sun_angular_diameter=diameter;
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                }
+                self.console_status=format!("BAKED SUN/MOON ANGULAR DIAMETER: {diameter:.2} degrees");
+                Ok(())
+            }
+        } ]
+    }
+
+
     APP_R_BAKEDSUNAA {
-        runtime: CvarDef::new("r_bakedSunAA", "", "0..3", "Static sunlight bake A/B: 0 original single-ray luxels, 1 chart-aware visibility edge filter, 2 adaptive 2x2 subluxel tracing, 3 adaptive 4x4 subluxel tracing. Extra work only when rebaking; does not modify CSM or add per-frame BSP texture lookups.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(app.video.baked_sun_aa.to_string()), |app, value| App::cvar_set_r_bakedsunaa(app, APP_R_BAKEDSUNAA.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_bakedsunaa, None),
+        runtime: CvarDef::new("r_bakedSunAA", "", "0..3", "Static sunlight bake A/B: 0 original single-ray luxels, 1 chart-aware visibility edge filter, 2 adaptive 2x2 subluxel tracing, 3 adaptive 4x4 subluxel tracing (default; cached relighting additionally refines mixed cells to 8x8). Cached mode retains bounded fine edge tiles and samples them at runtime; other modes keep the original AA behavior.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(app.video.baked_sun_aa.to_string()), |app, value| App::cvar_set_r_bakedsunaa(app, APP_R_BAKEDSUNAA.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_bakedsunaa, None),
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
                 if let Ok(mode) = value.trim().parse::<u8>() {
@@ -2514,13 +2986,13 @@ app_cvars! {
     }
 
     APP_R_LIGHTMAPSIGNAL {
-        runtime: CvarDef::new("r_lightmapSignal", "", "0..14", "Composed-lightmap diagnostic (use with r_lightmap 1): 0 off, 1 authored lightmap as compiled, 2 authored residual after old-sun removal + indirect tone, 3 authored-sun flux that was removed, 4 new sun incident flux, 5 new sun cosine (bake normal . sun), 6 new sun visibility (green lit, red shadowed, blue facing away), 7 lightmap charts + receiver triangle edges, 8 bake-normal change from smoothing (0..20 degrees) + triangle edges, 9 direct white-sky response, 10 bounced white-sky response, 11 total white-sky response, 12 sky world gain multiplier, 13 sky gain direct (moon/sun) visibility, 14 sky gain ambient openness (12-14: magenta = luxel without a packed sky normal, gain neutral). 9-11 require Protect authored room lighting, Relight map, CSM and sky bake; grayscale sqrt display, magenta unavailable. Transport is a fixed-white-sky estimate, not authored daylight fraction. 7/8 rebake; other views recompose only. Session-only.", CvarType::String, CvarFlags::NONE, LatchScope::None, |app| CvarValue::String(app.video.lightmap_signal.to_string()), |app, value| App::cvar_set_r_lightmapsignal(app, APP_R_LIGHTMAPSIGNAL.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_lightmapsignal, None),
+        runtime: CvarDef::new("r_lightmapSignal", "", "0..15", "Composed-lightmap diagnostic (use with r_lightmap 1): 0 off, 1 authored lightmap as compiled, 2 authored residual after old-sun removal + indirect tone, 3 authored-sun flux that was removed, 4 new sun incident flux, 5 new sun cosine (bake normal . sun), 6 new sun visibility (green lit, red shadowed, blue facing away), 7 lightmap charts + receiver triangle edges, 8 bake-normal change from smoothing (0..20 degrees) + triangle edges, 9 direct white-sky response, 10 bounced white-sky response, 11 total white-sky response, 12 sky world gain multiplier, 13 sky gain direct (moon/sun) visibility, 14 sky gain ambient openness (12-14: magenta = luxel without a packed sky normal, gain neutral). 9-11 require Protect authored room lighting, Relight map, CSM and sky bake; grayscale sqrt display, magenta unavailable. Transport is a fixed-white-sky estimate, not authored daylight fraction. 15 runtime adaptive sun support (green refined, dark red coarse; r_lightmap 0); 7/8 rebake; other views recompose only. Session-only.", CvarType::String, CvarFlags::NONE, LatchScope::None, |app| CvarValue::String(app.video.lightmap_signal.to_string()), |app, value| App::cvar_set_r_lightmapsignal(app, APP_R_LIGHTMAPSIGNAL.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_lightmapsignal, None),
         config: CvarBinding::NONE,
         implementations: [ impl App {
             fn cvar_set_r_lightmapsignal(&mut self, name: &str, value: &str) -> Result<(), String> {
                 let mode = value.trim().parse::<u8>()
-                    .ok().filter(|mode| *mode <= 14)
-                    .ok_or_else(|| format!("{name}: expected 0..14"))?;
+                    .ok().filter(|mode| *mode <= 15)
+                    .ok_or_else(|| format!("{name}: expected 0..15"))?;
                 if (9..=11).contains(&mode) && (!self.video.sky_world_light_isolation || !self.video.sun_override) {
                     return Err(format!("{name}: sky transport views require Protect authored room lighting and Relight map"));
                 }
@@ -2532,7 +3004,7 @@ app_cvars! {
                     "off", "authored as compiled", "authored residual", "authored sun removed",
                     "new sun flux", "new sun cosine", "new sun visibility", "charts + triangles",
                     "normal smoothing", "direct white sky", "bounced white sky", "total white sky",
-                    "sky gain", "sky gain direct visibility", "sky gain ambient openness",
+                    "sky gain", "sky gain direct visibility", "sky gain ambient openness", "adaptive sun support",
                 ][mode as usize]);
                 Ok(())
             }
@@ -3532,6 +4004,288 @@ app_cvars! {
                 }
             }
         ]
+    }
+
+    APP_R_HMM {
+        runtime: CvarDef::new("r_hmm", "0", "0..2", "Heightmap meshing (Tesseract HMM, streamed near the camera): 0 off, 1 authored height maps (_nh alpha, or _height/_disp/_displacement/_h), 2 also generates height from the diffuse texture. Opaque single-image BSP faces and meshes; patches excluded. Applies on map load or vid_restart.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::MapLoadOrVidRestart,
+            |app| CvarValue::String(app.video.hmm.mode.to_string()),
+            |app, value| App::cvar_set_r_hmm(app, APP_R_HMM.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_r_hmm, Some(|name, value| (value.trim().parse::<u8>().ok().filter(|v| *v <= 2).ok_or_else(|| format!("{name}: expected 0, 1 or 2"))).map(|v| v.to_string()))),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| { if let Some(v) = value.parse::<u8>().ok().filter(|v| *v <= 2) { settings.hmm.mode = v; } }),
+            apply_latched: Some(|settings, value| { if let Some(v) = value.parse::<u8>().ok().filter(|v| *v <= 2) { settings.hmm.mode = v; } }),
+            archive: Some((38180, |state| state.video.hmm.mode.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_r_hmm(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let v = (value.trim().parse::<u8>().ok().filter(|v| *v <= 2).ok_or_else(|| format!("{name}: expected 0, 1 or 2")))?;
+                self.video.hmm.mode = v;
+                self.mark_config_dirty();
+                if self.map_prepare_restart_required() { self.console_status = "HMM: RUN VID_RESTART TO REBUILD WORLD GEOMETRY".into(); }
+                self.publish_ui();
+                Ok(())
+            }
+        }]
+    }
+
+    APP_R_HMMALGORITHM {
+        runtime: CvarDef::new("r_hmmAlgorithm", "0", "0..5", "HMM mesh algorithm: 0 upstream, 1 simplify projected geometry, 2 straight ribs and bevels, 3 feature-aligned contours, 4 regularized shapes, 5 primitive prior. Applies on map load or vid_restart.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::MapLoadOrVidRestart,
+            |app| CvarValue::String((app.video.hmm.algorithm as u8).to_string()),
+            |app, value| App::cvar_set_r_hmmalgorithm(app, APP_R_HMMALGORITHM.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_r_hmmalgorithm, Some(|name, value| {
+                crate::scene::HmmAlgorithm::parse(value)
+                    .map(|mode| (mode as u8).to_string())
+                    .ok_or_else(|| format!("{name}: expected an integer from 0 to 5"))
+            })),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Some(mode) = crate::scene::HmmAlgorithm::parse(value) {
+                    settings.hmm.algorithm = mode;
+                }
+            }),
+            apply_latched: Some(|settings, value| {
+                if let Some(mode) = crate::scene::HmmAlgorithm::parse(value) {
+                    settings.hmm.algorithm = mode;
+                }
+            }),
+            archive: Some((38191, |state| (state.video.hmm.algorithm as u8).to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_r_hmmalgorithm(&mut self, name: &str, value: &str) -> Result<(), String> {
+                self.video.hmm.algorithm = crate::scene::HmmAlgorithm::parse(value)
+                    .ok_or_else(|| format!("{name}: expected an integer from 0 to 5"))?;
+                self.mark_config_dirty();
+                if self.map_prepare_restart_required() {
+                    self.console_status = "HMM: RUN VID_RESTART TO REBUILD WORLD GEOMETRY".into();
+                }
+                self.publish_ui();
+                Ok(())
+            }
+        }]
+    }
+
+    APP_R_HMMQUALITY {
+        runtime: CvarDef::new("r_hmmQuality", "2", "0..2", "Upstream source quality: 0 quarter, 1 half, 2 full. Divides triangle cap and raises error threshold. Applies on map load or vid_restart.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::MapLoadOrVidRestart,
+            |app| CvarValue::String(app.video.hmm.quality.to_string()),
+            |app, value| App::cvar_set_r_hmmquality(app, APP_R_HMMQUALITY.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_r_hmmquality, Some(|name, value| (value.trim().parse::<u8>().map(|v| v.clamp(0, 2)).map_err(|_| format!("{name}: expected integer"))).map(|v| v.to_string()))),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| { if let Some(v) = value.parse::<u8>().ok().map(|v| v.clamp(0, 2)) { settings.hmm.quality = v; } }),
+            apply_latched: Some(|settings, value| { if let Some(v) = value.parse::<u8>().ok().map(|v| v.clamp(0, 2)) { settings.hmm.quality = v; } }),
+            archive: Some((38184, |state| state.video.hmm.quality.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_r_hmmquality(&mut self, name: &str, value: &str) -> Result<(), String> {
+                self.video.hmm.quality = (value.trim().parse::<u8>().map(|v| v.clamp(0, 2)).map_err(|_| format!("{name}: expected integer")))?;
+                self.mark_config_dirty();
+                if self.map_prepare_restart_required() { self.console_status = "HMM: RUN VID_RESTART TO REBUILD WORLD GEOMETRY".into(); }
+                self.publish_ui();
+                Ok(())
+            }
+        }]
+    }
+
+    APP_R_HMMMAXTRIS {
+        runtime: CvarDef::new("r_hmmMaxTris", "4096", "256..1048576", "Maximum adaptive triangles per source heightmap, before quality divisor. Not a surface or map budget. Applies on map load or vid_restart.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::MapLoadOrVidRestart,
+            |app| CvarValue::String(app.video.hmm.max_tris.to_string()),
+            |app, value| App::cvar_set_r_hmmmaxtris(app, APP_R_HMMMAXTRIS.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_r_hmmmaxtris, Some(|name, value| (value.trim().parse::<u32>().map(|v| v.clamp(256, 1048576)).map_err(|_| format!("{name}: expected integer"))).map(|v| v.to_string()))),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| { if let Some(v) = value.parse::<u32>().ok().map(|v| v.clamp(256, 1048576)) { settings.hmm.max_tris = v; } }),
+            apply_latched: Some(|settings, value| { if let Some(v) = value.parse::<u32>().ok().map(|v| v.clamp(256, 1048576)) { settings.hmm.max_tris = v; } }),
+            archive: Some((38185, |state| state.video.hmm.max_tris.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_r_hmmmaxtris(&mut self, name: &str, value: &str) -> Result<(), String> {
+                self.video.hmm.max_tris = (value.trim().parse::<u32>().map(|v| v.clamp(256, 1048576)).map_err(|_| format!("{name}: expected integer")))?;
+                self.mark_config_dirty();
+                if self.map_prepare_restart_required() { self.console_status = "HMM: RUN VID_RESTART TO REBUILD WORLD GEOMETRY".into(); }
+                self.publish_ui();
+                Ok(())
+            }
+        }]
+    }
+
+    APP_R_HMMMAXTEXSIZE {
+        runtime: CvarDef::new("r_hmmMaxTexSize", "512", "16..8192", "Maximum source heightmap dimension, preserving aspect ratio. Applies on map load or vid_restart.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::MapLoadOrVidRestart,
+            |app| CvarValue::String(app.video.hmm.max_tex_size.to_string()),
+            |app, value| App::cvar_set_r_hmmmaxtexsize(app, APP_R_HMMMAXTEXSIZE.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_r_hmmmaxtexsize, Some(|name, value| (value.trim().parse::<u32>().map(|v| v.clamp(16, 8192)).map_err(|_| format!("{name}: expected integer"))).map(|v| v.to_string()))),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| { if let Some(v) = value.parse::<u32>().ok().map(|v| v.clamp(16, 8192)) { settings.hmm.max_tex_size = v; } }),
+            apply_latched: Some(|settings, value| { if let Some(v) = value.parse::<u32>().ok().map(|v| v.clamp(16, 8192)) { settings.hmm.max_tex_size = v; } }),
+            archive: Some((38186, |state| state.video.hmm.max_tex_size.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_r_hmmmaxtexsize(&mut self, name: &str, value: &str) -> Result<(), String> {
+                self.video.hmm.max_tex_size = (value.trim().parse::<u32>().map(|v| v.clamp(16, 8192)).map_err(|_| format!("{name}: expected integer")))?;
+                self.mark_config_dirty();
+                if self.map_prepare_restart_required() { self.console_status = "HMM: RUN VID_RESTART TO REBUILD WORLD GEOMETRY".into(); }
+                self.publish_ui();
+                Ok(())
+            }
+        }]
+    }
+
+    APP_R_HMMGLOBALTHRESHOLD {
+        runtime: CvarDef::new("r_hmmGlobalThreshold", "1", "0..25", "Upstream source error threshold multiplier (base 0.04). Applies on map load or vid_restart.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::MapLoadOrVidRestart,
+            |app| CvarValue::String(f32::from_bits(app.video.hmm.threshold_bits).to_string()),
+            |app, value| App::cvar_set_r_hmmglobalthreshold(app, APP_R_HMMGLOBALTHRESHOLD.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_r_hmmglobalthreshold, Some(|name, value| (App::parse_cvar_finite(name, value).map(|v| v.clamp(0.0, 25.0))).map(|v| v.to_string()))),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| { if let Some(v) = value.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 25.0)) { settings.hmm.threshold_bits = v.to_bits(); } }),
+            apply_latched: Some(|settings, value| { if let Some(v) = value.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 25.0)) { settings.hmm.threshold_bits = v.to_bits(); } }),
+            archive: Some((38187, |state| f32::from_bits(state.video.hmm.threshold_bits).to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_r_hmmglobalthreshold(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let v = (App::parse_cvar_finite(name, value).map(|v| v.clamp(0.0, 25.0)))?;
+                self.video.hmm.threshold_bits = v.to_bits();
+                self.mark_config_dirty();
+                if self.map_prepare_restart_required() { self.console_status = "HMM: RUN VID_RESTART TO REBUILD WORLD GEOMETRY".into(); }
+                self.publish_ui();
+                Ok(())
+            }
+        }]
+    }
+
+    APP_R_HMMGLOBALSCALE {
+        runtime: CvarDef::new("r_hmmGlobalScale", "1", "0..8", "Upstream hmmglobalscale: multiplies the material relief (scale 0.06, bias -0.03 of world units per texture repeat). Applies on map load or vid_restart.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::MapLoadOrVidRestart,
+            |app| CvarValue::String(f32::from_bits(app.video.hmm.global_scale_bits).to_string()),
+            |app, value| App::cvar_set_r_hmmglobalscale(app, APP_R_HMMGLOBALSCALE.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_r_hmmglobalscale, Some(|name, value| (App::parse_cvar_finite(name, value).map(|v| v.clamp(0.0, 8.0))).map(|v| v.to_string()))),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| { if let Some(v) = value.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 8.0)) { settings.hmm.global_scale_bits = v.to_bits(); } }),
+            apply_latched: Some(|settings, value| { if let Some(v) = value.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 8.0)) { settings.hmm.global_scale_bits = v.to_bits(); } }),
+            archive: Some((38181, |state| f32::from_bits(state.video.hmm.global_scale_bits).to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_r_hmmglobalscale(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let v = (App::parse_cvar_finite(name, value).map(|v| v.clamp(0.0, 8.0)))?;
+                self.video.hmm.global_scale_bits = v.to_bits();
+                self.mark_config_dirty();
+                if self.map_prepare_restart_required() { self.console_status = "HMM: RUN VID_RESTART TO REBUILD WORLD GEOMETRY".into(); }
+                self.publish_ui();
+                Ok(())
+            }
+        }]
+    }
+
+    APP_R_HMMSEAMFADE {
+        runtime: CvarDef::new("r_hmmSeamFade", "4", "0..1024", "Upstream hmmseamfade: world-unit ramp over which relief fades to zero at seams with flat or incompatible neighbours. Applies on map load or vid_restart.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::MapLoadOrVidRestart,
+            |app| CvarValue::String(f32::from_bits(app.video.hmm.seam_fade_bits).to_string()),
+            |app, value| App::cvar_set_r_hmmseamfade(app, APP_R_HMMSEAMFADE.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_r_hmmseamfade, Some(|name, value| (App::parse_cvar_finite(name, value).map(|v| v.clamp(0.0, 1024.0))).map(|v| v.to_string()))),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| { if let Some(v) = value.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1024.0)) { settings.hmm.seam_fade_bits = v.to_bits(); } }),
+            apply_latched: Some(|settings, value| { if let Some(v) = value.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1024.0)) { settings.hmm.seam_fade_bits = v.to_bits(); } }),
+            archive: Some((38188, |state| f32::from_bits(state.video.hmm.seam_fade_bits).to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_r_hmmseamfade(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let v = (App::parse_cvar_finite(name, value).map(|v| v.clamp(0.0, 1024.0)))?;
+                self.video.hmm.seam_fade_bits = v.to_bits();
+                self.mark_config_dirty();
+                if self.map_prepare_restart_required() { self.console_status = "HMM: RUN VID_RESTART TO REBUILD WORLD GEOMETRY".into(); }
+                self.publish_ui();
+                Ok(())
+            }
+        }]
+    }
+
+    APP_R_HMMMATERIALSCALE {
+        runtime: CvarDef::new("r_hmmMaterialScale", "1", "0..2", "Per-material relief (JKA stand-in for upstream's per-slot parallaxscale): weights the relief by the surface's material type, e.g. sand/rock x1.5, concrete x0.8, metal x0.3. 0 = uniform upstream relief, 1 = the table, 2 = doubled differences. Applies on map load or vid_restart.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::MapLoadOrVidRestart,
+            |app| CvarValue::String(f32::from_bits(app.video.hmm.material_scale_bits).to_string()),
+            |app, value| App::cvar_set_r_hmmmaterialscale(app, APP_R_HMMMATERIALSCALE.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_r_hmmmaterialscale, Some(|name, value| (App::parse_cvar_finite(name, value).map(|v| v.clamp(0.0, 2.0))).map(|v| v.to_string()))),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| { if let Some(v) = value.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 2.0)) { settings.hmm.material_scale_bits = v.to_bits(); } }),
+            apply_latched: Some(|settings, value| { if let Some(v) = value.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 2.0)) { settings.hmm.material_scale_bits = v.to_bits(); } }),
+            archive: Some((38190, |state| f32::from_bits(state.video.hmm.material_scale_bits).to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_r_hmmmaterialscale(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let v = (App::parse_cvar_finite(name, value).map(|v| v.clamp(0.0, 2.0)))?;
+                self.video.hmm.material_scale_bits = v.to_bits();
+                self.mark_config_dirty();
+                if self.map_prepare_restart_required() { self.console_status = "HMM: RUN VID_RESTART TO REBUILD WORLD GEOMETRY".into(); }
+                self.publish_ui();
+                Ok(())
+            }
+        }]
+    }
+
+    APP_R_HMMTHREADS {
+        runtime: CvarDef::new("r_hmmThreads", "0", "0..64", "Upstream hmmthreads: worker threads for heightmap source generation; 0 uses all CPUs. Applies on map load or vid_restart.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::MapLoadOrVidRestart,
+            |app| CvarValue::String(app.video.hmm.threads.to_string()),
+            |app, value| App::cvar_set_r_hmmthreads(app, APP_R_HMMTHREADS.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_r_hmmthreads, Some(|name, value| (value.trim().parse::<u8>().map(|v| v.min(64)).map_err(|_| format!("{name}: expected integer"))).map(|v| v.to_string()))),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| { if let Some(v) = value.parse::<u8>().ok().map(|v| v.min(64)) { settings.hmm.threads = v; } }),
+            apply_latched: Some(|settings, value| { if let Some(v) = value.parse::<u8>().ok().map(|v| v.min(64)) { settings.hmm.threads = v; } }),
+            archive: Some((38189, |state| state.video.hmm.threads.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_r_hmmthreads(&mut self, name: &str, value: &str) -> Result<(), String> {
+                self.video.hmm.threads = (value.trim().parse::<u8>().map(|v| v.min(64)).map_err(|_| format!("{name}: expected integer")))?;
+                self.mark_config_dirty();
+                if self.map_prepare_restart_required() { self.console_status = "HMM: RUN VID_RESTART TO REBUILD WORLD GEOMETRY".into(); }
+                self.publish_ui();
+                Ok(())
+            }
+        }]
+    }
+
+    APP_R_HMMDISTANCE {
+        runtime: CvarDef::new("r_hmmDistance", "256", "0..1000000", "Upstream hmmdistance: relief is drawn out to this distance; 0 draws no relief. Updates live.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app| CvarValue::String(app.video.hmm_distance.to_string()),
+            |app, value| App::cvar_set_r_hmmdistance(app, APP_R_HMMDISTANCE.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_r_hmmdistance, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| { if let Some(v) = value.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1_000_000.0)) { settings.hmm_distance = v; } }),
+            archive: Some((38182, |state| state.video.hmm_distance.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_r_hmmdistance(&mut self, name: &str, value: &str) -> Result<(), String> {
+                self.video.hmm_distance = (App::parse_cvar_finite(name, value).map(|v| v.clamp(0.0, 1_000_000.0)))?;
+                self.mark_config_dirty();
+                self.render_command(RenderCommand::SetHmmFade { distance: self.video.hmm_distance, fade: self.video.hmm_fade_distance });
+                self.publish_ui();
+                Ok(())
+            }
+        }]
+    }
+
+    APP_R_HMMFADEDISTANCE {
+        runtime: CvarDef::new("r_hmmFadeDistance", "192", "0..1000000", "Upstream hmmfadedistance: relief fades linearly to zero over this many units before r_hmmDistance; 0 cuts off sharply. Updates live.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app| CvarValue::String(app.video.hmm_fade_distance.to_string()),
+            |app, value| App::cvar_set_r_hmmfadedistance(app, APP_R_HMMFADEDISTANCE.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_r_hmmfadedistance, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| { if let Some(v) = value.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1_000_000.0)) { settings.hmm_fade_distance = v; } }),
+            archive: Some((38183, |state| state.video.hmm_fade_distance.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_r_hmmfadedistance(&mut self, name: &str, value: &str) -> Result<(), String> {
+                self.video.hmm_fade_distance = (App::parse_cvar_finite(name, value).map(|v| v.clamp(0.0, 1_000_000.0)))?;
+                self.mark_config_dirty();
+                self.render_command(RenderCommand::SetHmmFade { distance: self.video.hmm_distance, fade: self.video.hmm_fade_distance });
+                self.publish_ui();
+                Ok(())
+            }
+        }]
     }
 
     APP_R_GENNORMALMAPS {
@@ -5719,6 +6473,28 @@ app_cvars! {
                 }
             }
         ]
+    }
+
+    APP_R_MATERIALMAPDEBUG {
+        runtime: CvarDef::new(
+                "r_materialMapDebug",
+                "0",
+                "0|1|2",
+                "Show BSP material inputs on the surfaces. 0 off, 1 normal RGB, 2 parallax height. Magenta indicates a missing map. Requires PBR companions loaded with the map. Live and session only.",
+                CvarType::Int { min: 0, max: 2 },
+                CvarFlags::NONE,
+                LatchScope::None,
+                |app| CvarValue::Int(i32::from(app.video.material_map_debug)),
+                |app, value| {
+                    app.video.material_map_debug = value.to_string().parse::<u8>()
+                        .ok().filter(|mode| *mode <= 2)
+                        .ok_or_else(|| "r_materialMapDebug expects 0, 1 or 2".to_string())?;
+                    app.render_command(RenderCommand::SetMaterialMapDebug(app.video.material_map_debug));
+                    Ok(())
+                },
+            ),
+        config: CvarBinding::NONE,
+        implementations: []
     }
 
     APP_R_PBR {

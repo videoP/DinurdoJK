@@ -1,7 +1,7 @@
 //! Per-map disk caches for sun-independent static bakes (sky openness, sky
 //! transport). They depend only on static geometry, receiver normals and the
-//! visibility mode, never on the sun/moon direction, so one file per map stays
-//! valid across Time of Day, relight and removal edits.
+//! visibility mode, never on the sun/moon direction. Retain independently
+//! keyed resolutions across Time of Day, relight and removal edits.
 //!
 //! Lossless: exact f32 values, byte-plane shuffled (all first bytes, then all
 //! second bytes, ...) so deflate sees long runs, stored in a PNG L8 container
@@ -21,15 +21,13 @@ fn checksum(bytes: &[u8]) -> u64 {
     hash.finish()
 }
 
-/// `<cache>/relighting/<map>-<map hash>-<key>.<extension>`, alongside `.sunpng` files.
+/// `<cache>/relighting/direct/sky/<map>-<map hash>-<key>.<extension>`.
 pub(super) fn path(
-    cache: &crate::renderer::scene::StaticBspAoCacheInfo, (folder, extension): (&str, &str), key: u64,
+    cache: &crate::renderer::scene::StaticBspAoCacheInfo, (_folder, extension): (&str, &str), key: u64,
 ) -> PathBuf {
     cache
-        .directory
-        .parent()
-        .unwrap_or(&cache.directory)
-        .join(folder)
+        .relighting_directory
+        .join("direct").join("sky")
         .join(format!("{}-{:016x}-{key:016x}.{extension}", safe_map_name(&cache.map_name), cache.map_hash))
 }
 
@@ -62,9 +60,10 @@ pub(in crate::renderer) fn prune_map_siblings(keep: &Path, map: &str, extension:
     removed
 }
 
-/// `prune_map_siblings` for a path built by [`path`].
-pub(super) fn prune(keep: &Path, map: &str, (_, extension): (&str, &str)) -> usize {
-    prune_map_siblings(keep, &safe_map_name(map), extension)
+/// Retain multiple resolution/settings keys. Only the cache-owned sky
+/// subdirectory is bounded; the authored sun-removal cache keeps its policy.
+pub(super) fn prune(keep: &Path, _map: &str, (_, extension): (&str, &str)) -> usize {
+    super::lightmap_sun::direct_bake_cache::prune(keep, extension)
 }
 
 /// Pages of `channels` f32 values per luxel at `sizes`.

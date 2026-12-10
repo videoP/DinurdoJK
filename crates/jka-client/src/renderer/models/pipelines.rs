@@ -10,6 +10,7 @@ use crate::renderer::{
     LEGACY_DLIGHT_SURFACE_ID_ATTRIBUTES, RT_RECEIVER_RAW_COLOR_ATTRIBUTES, VERTEX_ATTRIBUTES,
 };
 use crate::renderer::lighting::rt_diagnostics;
+use super::native::{self, Variant, Recipe};
 use crate::renderer::reflections::planar::PLANAR_COLOR_FORMAT;
 
 fn studio_capture_blend(mode:DynamicModelAlphaMode, mut blend:Option<wgpu::BlendState>, capture:bool) -> Option<wgpu::BlendState> {
@@ -59,6 +60,7 @@ impl DynamicModelRenderer {
         // ensure_model_pipelines for only the modes that have draws.
         self.model_bundles.clear();
         self.model_pipelines = Default::default();
+        self.model_vertices = Default::default();
         self.planar_model_pipelines = Default::default();
         self.planar_skin_pipelines = Default::default();
         self.planar_skin_source_pipelines = Default::default();
@@ -88,8 +90,10 @@ impl DynamicModelRenderer {
         self.fx_sprite_glow_pipelines = Default::default();
         if let Some(resident) = self.resident_fx.as_mut() { resident.rebuild(); }
         self.skin_pipelines = Default::default();
+        self.skin_vertices = Default::default();
         self.skin_glow_pipelines = Default::default();
         self.skin_source_pipelines = Default::default();
+        self.skin_source_vertices = Default::default();
         self.skin_alpha_mask = 0;
     }
 
@@ -112,7 +116,7 @@ impl DynamicModelRenderer {
             let legacy_fog = self.legacy_fog_compiled;
             let model_wet = self.model_wet_compiled;
             jobs.request(key, "Ghoul2 alpha variant", move || {
-                create_ghoul2_skin_pipeline(
+                create_ghoul2_skin_pipeline_winding(
                     &device,
                     &layout,
                     &shader,
@@ -121,8 +125,7 @@ impl DynamicModelRenderer {
                     alpha_mode,
                     legacy_fog,
                     model_wet,
-                    false,
-                    false,
+                    false, false, false, false, Variant::Ordinary,
                 )
             });
         } else {
@@ -133,7 +136,7 @@ impl DynamicModelRenderer {
             let legacy_fog = self.legacy_fog_compiled;
             let model_wet = self.model_wet_compiled;
             jobs.request(key, "dynamic model alpha variant", move || {
-                create_dynamic_model_pipeline(
+                create_dynamic_model_pipeline_inner_winding(
                     &device,
                     &layout,
                     &shader,
@@ -141,7 +144,7 @@ impl DynamicModelRenderer {
                     samples,
                     alpha_mode,
                     legacy_fog,
-                    model_wet,
+                    model_wet, false, false, false, false, Some(native::model(false, if alpha_mode == DynamicModelAlphaMode::Glass {Variant::Glass} else {Variant::Ordinary})),
                 )
             });
         }
@@ -166,7 +169,7 @@ impl DynamicModelRenderer {
         let legacy_fog = self.legacy_fog_compiled;
         let model_wet = self.model_wet_compiled;
         jobs.request(key, "Ghoul2 Source 1 material variant", move || {
-            create_ghoul2_skin_pipeline(
+            create_ghoul2_skin_pipeline_winding(
                 &device,
                 &layout,
                 &shader,
@@ -175,8 +178,7 @@ impl DynamicModelRenderer {
                 alpha_mode,
                 legacy_fog,
                 model_wet,
-                false,
-                true,
+                false, true, false, false, Variant::Ordinary,
             )
         });
     }
@@ -250,6 +252,51 @@ impl DynamicModelRenderer {
         }
     }
 
+    /// Poll only the variants selected by the gameplay media plan. Install
+    /// finished jobs into the same slots used by ordinary gameplay draws.
+    pub(in crate::renderer) fn poll_gameplay_media_pipelines(
+        &mut self, jobs: &mut PipelineJobManager, device: &wgpu::Device,
+        modes: &[DynamicModelAlphaMode],
+    ) -> (u32, u32, u32) {
+        let mut ready = 0;
+        let mut failed = 0;
+        let mut total = 0;
+        let model_config = pipeline_hash(&(self.fx_sprite_surface_format,
+            self.fx_sprite_samples, self.legacy_fog_compiled, self.model_wet_compiled));
+        let fx_config = pipeline_hash(&(self.fx_sprite_surface_format,
+            self.fx_sprite_samples, self.legacy_fog_compiled, self.fx_zero_alpha_discard));
+        for &mode in modes {
+            let index = mode.index();
+            total += 1;
+            let key = PipelineJobKey::new("dynamic-model", index as u32, model_config);
+            if self.model_pipelines[index].is_none() {
+                if let Some(pipeline) = jobs.take_ready::<native::TrackedPipeline>(key) {
+                    self.model_vertices[index] = Some(pipeline.vertex);
+                    self.model_pipelines[index] = Some(pipeline.pipeline);
+                } else {
+                    self.request_model_pipeline_variant(jobs, device, mode, false);
+                }
+            }
+            if self.model_pipelines[index].is_some() { ready += 1; }
+            else if jobs.is_failed(key) { failed += 1; }
+
+            // These authored model-only blend/depth modes have no sprite PSO.
+            if matches!(mode, DynamicModelAlphaMode::BlendDepthWrite
+                | DynamicModelAlphaMode::BlendUnlitDepthWrite | DynamicModelAlphaMode::Glass
+                | DynamicModelAlphaMode::SightShellNoDepth | DynamicModelAlphaMode::StageMaskBlend) {
+                continue;
+            }
+            total += 1;
+            self.ensure_fx_sprite_pipeline(jobs, device, mode);
+            if self.fx_sprite_pipeline_ready(mode) { ready += 1; }
+            else if jobs.is_failed(PipelineJobKey::new("fx-sprite-shader", 0, 0))
+                || jobs.is_failed(PipelineJobKey::new("fx-sprite", index as u32, fx_config)) {
+                failed += 1;
+            }
+        }
+        (ready, failed, total)
+    }
+
     /// Requests the MD3 / Ghoul2 pipelines for exactly the alpha modes that
     /// have draws this frame. Finished worker jobs are installed immediately;
     /// still-compiling variants are simply skipped by draw_phase for this frame.
@@ -296,24 +343,27 @@ impl DynamicModelRenderer {
             let index = alpha_mode.index();
             if model_mask & (1 << index) != 0 && self.model_pipelines[index].is_none() {
                 let key = PipelineJobKey::new("dynamic-model", index as u32, config);
-                if let Some(pipeline) = jobs.take_ready(key) {
-                    self.model_pipelines[index] = Some(pipeline);
+                if let Some(pipeline) = jobs.take_ready::<native::TrackedPipeline>(key) {
+                    self.model_vertices[index] = Some(pipeline.vertex);
+                    self.model_pipelines[index] = Some(pipeline.pipeline);
                 } else {
                     self.request_model_pipeline_variant(jobs, device, alpha_mode, false);
                 }
             }
             if skin_mask & (1 << index) != 0 && self.skin_pipelines[index].is_none() {
                 let key = PipelineJobKey::new("ghoul2-model", index as u32, config);
-                if let Some(pipeline) = jobs.take_ready(key) {
-                    self.skin_pipelines[index] = Some(pipeline);
+                if let Some(pipeline) = jobs.take_ready::<native::TrackedPipeline>(key) {
+                    self.skin_vertices[index] = Some(pipeline.vertex);
+                    self.skin_pipelines[index] = Some(pipeline.pipeline);
                 } else {
                     self.request_model_pipeline_variant(jobs, device, alpha_mode, true);
                 }
             }
             if skin_source_mask & (1 << index) != 0 && self.skin_source_pipelines[index].is_none() {
                 let key = PipelineJobKey::new("ghoul2-model-source", index as u32, config);
-                if let Some(pipeline) = jobs.take_ready(key) {
-                    self.skin_source_pipelines[index] = Some(pipeline);
+                if let Some(pipeline) = jobs.take_ready::<native::TrackedPipeline>(key) {
+                    self.skin_source_vertices[index] = Some(pipeline.vertex);
+                    self.skin_source_pipelines[index] = Some(pipeline.pipeline);
                 } else {
                     self.request_ghoul2_source_pipeline_variant(jobs, device, alpha_mode);
                 }
@@ -381,7 +431,7 @@ impl DynamicModelRenderer {
                     let model_wet = self.model_wet_compiled;
                     jobs.request(key, "mirror MD3 variant", move || {
                         create_dynamic_model_pipeline_inner_winding(&device, &layout, &shader,
-                            format, 1, mode, legacy_fog, model_wet, false, false, false, true)
+                            format, 1, mode, legacy_fog, model_wet, false, false, false, true, Some(native::model(false, Variant::Ordinary))).pipeline
                     });
                 }
             }
@@ -405,7 +455,7 @@ impl DynamicModelRenderer {
                     let model_wet = self.model_wet_compiled;
                     jobs.request(key, "mirror Ghoul2 variant", move || {
                         create_ghoul2_skin_pipeline_winding(&device, &layout, &shader, format,
-                            1, mode, legacy_fog, model_wet, false, source, true, false)
+                            1, mode, legacy_fog, model_wet, false, source, true, false, Variant::Ordinary).pipeline
                     });
                 }
             }
@@ -424,7 +474,7 @@ impl DynamicModelRenderer {
                         let wet = self.model_wet_compiled;
                         jobs.request(key, "camera portal MD3 variant", move || {
                             create_dynamic_model_pipeline_inner_winding(&device, &layout, &shader,
-                                format, 1, mode, fog, wet, false, false, false, false)
+                                format, 1, mode, fog, wet, false, false, false, false, Some(native::model(false, Variant::Ordinary))).pipeline
                         });
                     }
                 }
@@ -442,7 +492,7 @@ impl DynamicModelRenderer {
                         let wet = self.model_wet_compiled;
                         jobs.request(key, "camera portal Ghoul2 variant", move || {
                             create_ghoul2_skin_pipeline_winding(&device, &layout, &shader,
-                                format, 1, mode, fog, wet, false, source, false, false)
+                                format, 1, mode, fog, wet, false, source, false, false, Variant::Ordinary).pipeline
                         });
                     }
                 }
@@ -472,7 +522,7 @@ impl DynamicModelRenderer {
                 let discard = self.fx_zero_alpha_discard;
                 jobs.request(key, "mirror FX sprite variant", move || {
                     create_fx_sprite_pipeline(&device, &layout, &shader, format, 1, mode,
-                        fog, discard, false, false)
+                        fog, discard, false, FxShader::Sprite)
                 });
             }
         }
@@ -489,7 +539,7 @@ impl DynamicModelRenderer {
                     let discard = self.fx_zero_alpha_discard;
                     jobs.request(key, "mirror rope variant", move || {
                         create_fx_sprite_pipeline(&device, &layout, &shader, format, 1,
-                            DynamicModelAlphaMode::BlendUnlit, fog, discard, false, false)
+                            DynamicModelAlphaMode::BlendUnlit, fog, discard, false, FxShader::Rope)
                     });
                 }
             }
@@ -606,7 +656,7 @@ impl DynamicModelRenderer {
         jobs.request(key, "grappling rope blend pipeline", move || {
             create_fx_sprite_pipeline(&device, &layout, &shader, format,
                 samples, DynamicModelAlphaMode::BlendUnlit, fog,
-                zero_alpha_discard, false, false)
+                zero_alpha_discard, false, FxShader::Rope)
         });
     }
 
@@ -674,7 +724,7 @@ impl DynamicModelRenderer {
                 legacy_fog,
                 zero_alpha_discard,
                 false,
-                false,
+                FxShader::Sprite,
             )
         });
     }
@@ -723,7 +773,7 @@ impl DynamicModelRenderer {
                 legacy_fog,
                 zero_alpha_discard,
                 true,
-                false,
+                FxShader::Sprite,
             )
         });
     }
@@ -771,6 +821,7 @@ impl DynamicModelRenderer {
                             &shader,
                             surface_format,
                             samples,
+                            FxShader::Sprite,
                         )
                     });
                 }
@@ -790,7 +841,7 @@ impl DynamicModelRenderer {
                     let shader = shader.clone();
                     jobs.request(key, "grapple rope wireframe", move || {
                         create_fx_sprite_wireframe_pipeline(&device, &layout,
-                            &shader, surface_format, samples)
+                            &shader, surface_format, samples, FxShader::Rope)
                     });
                 }
             }
@@ -905,7 +956,8 @@ pub(in crate::renderer) fn create_dynamic_wireframe_pipeline(
     surface_format: wgpu::TextureFormat,
     samples: u32,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let pipeline_cache = crate::pipeline_cache::get();
+    let desc = wgpu::RenderPipelineDescriptor {
         label: Some("JKA dynamic model wireframe pipeline"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -930,7 +982,7 @@ pub(in crate::renderer) fn create_dynamic_wireframe_pipeline(
         depth_stencil: Some(wgpu::DepthStencilState {
             format: depth_format(),
             depth_write_enabled: Some(false),
-            depth_compare: Some(wgpu::CompareFunction::Always),
+            depth_compare: Some(camera_depth_compare()),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
@@ -949,8 +1001,9 @@ pub(in crate::renderer) fn create_dynamic_wireframe_pipeline(
             })],
         }),
         multiview_mask: None,
-        cache: crate::pipeline_cache::get().as_ref(),
-    })
+        cache: pipeline_cache.as_ref(),
+    };
+    native::render(device,native::model(false,Variant::Ordinary),&desc)
 }
 
 pub(in crate::renderer) fn create_ghoul2_wireframe_pipeline(
@@ -960,7 +1013,8 @@ pub(in crate::renderer) fn create_ghoul2_wireframe_pipeline(
     surface_format: wgpu::TextureFormat,
     samples: u32,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let pipeline_cache = crate::pipeline_cache::get();
+    let desc = wgpu::RenderPipelineDescriptor {
         label: Some("JKA Ghoul2 wireframe pipeline"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -985,7 +1039,7 @@ pub(in crate::renderer) fn create_ghoul2_wireframe_pipeline(
         depth_stencil: Some(wgpu::DepthStencilState {
             format: depth_format(),
             depth_write_enabled: Some(false),
-            depth_compare: Some(wgpu::CompareFunction::Always),
+            depth_compare: Some(camera_depth_compare()),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
@@ -1004,8 +1058,9 @@ pub(in crate::renderer) fn create_ghoul2_wireframe_pipeline(
             })],
         }),
         multiview_mask: None,
-        cache: crate::pipeline_cache::get().as_ref(),
-    })
+        cache: pipeline_cache.as_ref(),
+    };
+    native::render(device,native::model(true,Variant::Ordinary),&desc)
 }
 
 pub(in crate::renderer) fn fx_sprite_blend(
@@ -1142,6 +1197,7 @@ pub(in crate::renderer) fn project_blob_shadow_mark(
     center: Vec3,
     left: Vec3,
     up: Vec3,
+    tint: [f32; 4],
     shade: f32,
     legacy_blob: bool,
     vertices: &mut Vec<DynamicModelVertex>,
@@ -1189,8 +1245,9 @@ pub(in crate::renderer) fn project_blob_shadow_mark(
                     0.5 + delta.dot(v_axis) * inverse_diameter,
                 ],
                 // Stock markShadow uses alphaGen vertex and source-alpha
-                // blending. RGB-only fading does nothing to its black image.
-                color: [shade, shade, shade, shade],
+                // blending. Ground rings tint the projected white outline;
+                // classic blobs stay black and modulate only their alpha.
+                color: [tint[0], tint[1], tint[2], tint[3] * shade],
                 // Negative metadata tags classic blobs without a new vertex
                 // layout or changing the positive RF_DEPTHHACK values.
                 depth_hack: if legacy_blob { -1.0 } else { 0.0 },
@@ -1216,6 +1273,32 @@ pub(in crate::renderer) fn project_blob_shadow_mark(
     }
 }
 
+/// Which FX vertex/fragment module a sprite pipeline was built from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::renderer) enum FxShader {
+    /// Instanced quads and GPU lightning ribbons.
+    Sprite,
+    Rope,
+    /// Storage-pulled particles: no vertex buffer, extra bind group.
+    Resident,
+}
+
+impl FxShader {
+    fn recipe(self) -> Recipe<'static> {
+        const SPRITE: &str = include_str!("../../shader_modules/slang/effects/fx_sprite.slang");
+        const ROPE: &str = include_str!("../../shader_modules/slang/effects/fx_rope.slang");
+        const RESIDENT: &str = include_str!("../../shader_modules/slang/effects/fx_resident_sprite.slang");
+        const CAMERA: &[u32] = &[0, 1, 2, 3, 4];
+        const MATERIAL: &[u32] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let (source, groups): (&'static str, &'static [&'static [u32]]) = match self {
+            Self::Sprite => (SPRITE, &[CAMERA, MATERIAL]),
+            Self::Rope => (ROPE, &[CAMERA, MATERIAL]),
+            Self::Resident => (RESIDENT, &[CAMERA, MATERIAL, &[0, 1, 2]]),
+        };
+        Recipe { vertex: source, fragment: source, groups }
+    }
+}
+
 pub(in crate::renderer) fn create_fx_sprite_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
@@ -1226,14 +1309,14 @@ pub(in crate::renderer) fn create_fx_sprite_pipeline(
     legacy_fog: bool,
     zero_alpha_discard: bool,
     force_fog_black: bool,
-    resident: bool,
+    kind: FxShader,
 ) -> wgpu::RenderPipeline {
     let sprite_attributes = [Some(wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<FxGpuSpriteInstance>() as wgpu::BufferAddress,
         step_mode: wgpu::VertexStepMode::Instance,
         attributes: &FX_GPU_SPRITE_INSTANCE_ATTRIBUTES,
     })];
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    native::render(device, kind.recipe(), &wgpu::RenderPipelineDescriptor {
         label: Some(match alpha_mode {
             DynamicModelAlphaMode::Opaque => "JKA GPU FX sprite opaque pipeline",
             DynamicModelAlphaMode::Mask => "JKA GPU FX sprite alpha-test pipeline",
@@ -1258,7 +1341,7 @@ pub(in crate::renderer) fn create_fx_sprite_pipeline(
             module: shader,
             entry_point: Some("vs_main"),
             compilation_options: Default::default(),
-            buffers: if resident { &[] } else { &sprite_attributes },
+            buffers: if kind == FxShader::Resident { &[] } else { &sprite_attributes },
         },
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
@@ -1331,8 +1414,9 @@ pub(in crate::renderer) fn create_fx_sprite_wireframe_pipeline(
     shader: &wgpu::ShaderModule,
     surface_format: wgpu::TextureFormat,
     samples: u32,
+    kind: FxShader,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    native::render(device, kind.recipe(), &wgpu::RenderPipelineDescriptor {
         label: Some("JKA GPU FX sprite wireframe pipeline"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -1357,7 +1441,7 @@ pub(in crate::renderer) fn create_fx_sprite_wireframe_pipeline(
         depth_stencil: Some(wgpu::DepthStencilState {
             format: depth_format(),
             depth_write_enabled: Some(false),
-            depth_compare: Some(wgpu::CompareFunction::Always),
+            depth_compare: Some(camera_depth_compare()),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
@@ -1378,31 +1462,6 @@ pub(in crate::renderer) fn create_fx_sprite_wireframe_pipeline(
         multiview_mask: None,
         cache: crate::pipeline_cache::get().as_ref(),
     })
-}
-
-pub(in crate::renderer) fn create_dynamic_model_pipeline(
-    device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
-    surface_format: wgpu::TextureFormat,
-    samples: u32,
-    alpha_mode: DynamicModelAlphaMode,
-    legacy_fog: bool,
-    model_wet: bool,
-) -> wgpu::RenderPipeline {
-    create_dynamic_model_pipeline_inner(
-        device,
-        layout,
-        shader,
-        surface_format,
-        samples,
-        alpha_mode,
-        legacy_fog,
-        model_wet,
-        false,
-        false,
-        false,
-    )
 }
 
 pub(in crate::renderer) fn create_dynamic_model_glow_pipeline(
@@ -1446,7 +1505,23 @@ pub(in crate::renderer) fn create_dynamic_model_pipeline_inner(
 ) -> wgpu::RenderPipeline {
     create_dynamic_model_pipeline_inner_winding(device, layout, shader, surface_format,
         samples, alpha_mode, legacy_fog, model_wet, rt_receiver, force_fog_black,
-        studio_capture, false)
+        studio_capture, false, if rt_receiver { None } else { Some(native::model(false, if alpha_mode == DynamicModelAlphaMode::Glass { Variant::Glass } else { Variant::Ordinary })) }).pipeline
+}
+
+pub(in crate::renderer) fn create_dynamic_model_pipeline_recipe(
+    device:&wgpu::Device, layout:&wgpu::PipelineLayout, shader:&wgpu::ShaderModule,
+    format:wgpu::TextureFormat, samples:u32, mode:DynamicModelAlphaMode, fog:bool, wet:bool,
+    raw_tint:bool, recipe:Recipe<'_>,
+)->wgpu::RenderPipeline {
+    create_dynamic_model_pipeline_inner_winding(device,layout,shader,format,samples,mode,fog,wet,raw_tint,false,false,false,Some(recipe)).pipeline
+}
+
+pub(in crate::renderer) fn create_dynamic_model_pipeline_recipe_tracked(
+    device:&wgpu::Device, layout:&wgpu::PipelineLayout, shader:&wgpu::ShaderModule,
+    format:wgpu::TextureFormat, samples:u32, mode:DynamicModelAlphaMode, fog:bool, wet:bool,
+    raw_tint:bool, recipe:Recipe<'_>,
+)->native::TrackedPipeline {
+    create_dynamic_model_pipeline_inner_winding(device,layout,shader,format,samples,mode,fog,wet,raw_tint,false,false,false,Some(recipe))
 }
 
 fn create_dynamic_model_pipeline_inner_winding(
@@ -1462,7 +1537,8 @@ fn create_dynamic_model_pipeline_inner_winding(
     force_fog_black: bool,
     studio_capture: bool,
     mirror_view: bool,
-) -> wgpu::RenderPipeline {
+    recipe: Option<Recipe<'_>>,
+) -> native::TrackedPipeline {
     let mut fragment_constants = vec![
         ("ENABLE_LEGACY_FOG", f64::from(u8::from(legacy_fog))),
         ("FORCE_FOG_BLACK", f64::from(u8::from(force_fog_black))),
@@ -1488,7 +1564,8 @@ fn create_dynamic_model_pipeline_inner_winding(
     ];
     let blend = model_blend(alpha_mode);
     let blend=studio_capture_blend(alpha_mode,blend,studio_capture);
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let pipeline_cache = crate::pipeline_cache::get();
+    let desc = wgpu::RenderPipelineDescriptor {
         label: Some(match alpha_mode {
             DynamicModelAlphaMode::Opaque => "JKA dynamic model opaque pipeline",
             DynamicModelAlphaMode::Mask => "JKA dynamic model alpha-test pipeline",
@@ -1560,8 +1637,9 @@ fn create_dynamic_model_pipeline_inner_winding(
             })],
         }),
         multiview_mask: None,
-        cache: crate::pipeline_cache::get().as_ref(),
-    })
+        cache: pipeline_cache.as_ref(),
+    };
+    if let Some(recipe) = recipe { native::render_tracked(device, recipe, &desc) } else { native::wgsl_tracked(device,&desc) }
 }
 
 pub(in crate::renderer) fn create_ghoul2_skin_pipeline(
@@ -1577,7 +1655,7 @@ pub(in crate::renderer) fn create_ghoul2_skin_pipeline(
     source_material: bool,
 ) -> wgpu::RenderPipeline {
     create_ghoul2_skin_pipeline_winding(device, layout, shader, surface_format, samples,
-        alpha_mode, legacy_fog, model_wet, force_fog_black, source_material, false, false)
+        alpha_mode, legacy_fog, model_wet, force_fog_black, source_material, false, false, Variant::Ordinary).pipeline
 }
 
 /// Lazy, source-only overlay pipeline: Mask retains the stock Ghoul2 GPU
@@ -1587,7 +1665,23 @@ pub(in crate::renderer) fn create_ghoul2_skin_gore_pipeline(
     format: wgpu::TextureFormat, samples: u32, fog: bool, wet: bool,
 ) -> wgpu::RenderPipeline {
     create_ghoul2_skin_pipeline_winding(device,layout,shader,format,samples,
-        DynamicModelAlphaMode::Mask,fog,wet,false,false,false,true)
+        DynamicModelAlphaMode::Mask,fog,wet,false,false,false,true,Variant::Gore).pipeline
+}
+
+pub(in crate::renderer) fn create_ghoul2_skin_pipeline_variant(
+    device:&wgpu::Device,layout:&wgpu::PipelineLayout,shader:&wgpu::ShaderModule,
+    format:wgpu::TextureFormat,samples:u32,mode:DynamicModelAlphaMode,fog:bool,wet:bool,
+    source_material:bool,variant:Variant,
+)->wgpu::RenderPipeline {
+    create_ghoul2_skin_pipeline_winding(device,layout,shader,format,samples,mode,fog,wet,false,source_material,false,false,variant).pipeline
+}
+
+pub(in crate::renderer) fn create_ghoul2_skin_pipeline_variant_tracked(
+    device:&wgpu::Device,layout:&wgpu::PipelineLayout,shader:&wgpu::ShaderModule,
+    format:wgpu::TextureFormat,samples:u32,mode:DynamicModelAlphaMode,fog:bool,wet:bool,
+    source_material:bool,variant:Variant,
+)->native::TrackedPipeline {
+    create_ghoul2_skin_pipeline_winding(device,layout,shader,format,samples,mode,fog,wet,false,source_material,false,false,variant)
 }
 
 fn create_ghoul2_skin_pipeline_winding(
@@ -1603,9 +1697,11 @@ fn create_ghoul2_skin_pipeline_winding(
     source_material: bool,
     mirror_view: bool,
     skin_gore: bool,
-) -> wgpu::RenderPipeline {
+    variant: Variant,
+) -> native::TrackedPipeline {
     let blend = model_blend(alpha_mode);
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let pipeline_cache = crate::pipeline_cache::get();
+    let desc = wgpu::RenderPipelineDescriptor {
         label: Some(match alpha_mode {
             DynamicModelAlphaMode::Opaque => "JKA Ghoul2 GPU skin opaque pipeline",
             DynamicModelAlphaMode::Mask => "JKA Ghoul2 GPU skin alpha-test pipeline",
@@ -1700,8 +1796,9 @@ fn create_ghoul2_skin_pipeline_winding(
             })],
         }),
         multiview_mask: None,
-        cache: crate::pipeline_cache::get().as_ref(),
-    })
+        cache: pipeline_cache.as_ref(),
+    };
+    native::render_tracked(device,native::model(true, if alpha_mode == DynamicModelAlphaMode::Glass { Variant::Glass } else { variant }),&desc)
 }
 
 pub(in crate::renderer) fn create_world_wireframe_pipeline(
@@ -1715,14 +1812,23 @@ pub(in crate::renderer) fn create_world_wireframe_pipeline(
     let shader_constants = shader_variant.compilation_constants().into_iter()
         .filter(|(name, _)| *name != "JK2_LEGACY_COLOR")
         .collect::<Vec<_>>();
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let vertex_constants = shader_constants.iter().copied()
+        .filter(|(name, _)| !matches!(*name, "ENABLE_RAY_TRACED_SHADOWS" | "ENABLE_ALPHA_TEST"))
+        .collect::<Vec<_>>();
+    let input_modules = crate::renderer::world::shader_input::prepare(
+        device, layout, shader, shader_variant, None, "vs_main", "fs_wireframe",
+        &vertex_constants, &shader_constants, false, None,
+    );
+    let vertex_baked = input_modules.as_ref().is_some_and(|modules| modules.vertex_baked);
+    let pipeline_cache = crate::pipeline_cache::get();
+    let descriptor = wgpu::RenderPipelineDescriptor {
         label: Some("JKA deformed-world wireframe pipeline"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
-            module: shader,
+            module: input_modules.as_ref().map_or(shader, |modules| &modules.vertex),
             entry_point: Some("vs_main"),
             compilation_options: wgpu::PipelineCompilationOptions {
-                constants: &shader_constants,
+                constants: if vertex_baked { &[] } else { &shader_constants },
                 ..Default::default()
             },
             buffers: &[Some(wgpu::VertexBufferLayout {
@@ -1743,7 +1849,7 @@ pub(in crate::renderer) fn create_world_wireframe_pipeline(
         depth_stencil: Some(wgpu::DepthStencilState {
             format: depth_format(),
             depth_write_enabled: Some(false),
-            depth_compare: Some(wgpu::CompareFunction::Always),
+            depth_compare: Some(camera_depth_compare()),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
@@ -1752,10 +1858,10 @@ pub(in crate::renderer) fn create_world_wireframe_pipeline(
             ..Default::default()
         },
         fragment: Some(wgpu::FragmentState {
-            module: shader,
+            module: input_modules.as_ref().map_or(shader, |modules| &modules.fragment),
             entry_point: Some("fs_wireframe"),
             compilation_options: wgpu::PipelineCompilationOptions {
-                constants: &shader_constants,
+                constants: if input_modules.is_some() { &[] } else { &shader_constants },
                 ..Default::default()
             },
             targets: &[Some(wgpu::ColorTargetState {
@@ -1765,8 +1871,20 @@ pub(in crate::renderer) fn create_world_wireframe_pipeline(
             })],
         }),
         multiview_mask: None,
-        cache: crate::pipeline_cache::get().as_ref(),
-    })
+        cache: pipeline_cache.as_ref(),
+    };
+    if input_modules.is_none() {return device.create_render_pipeline(&descriptor);}
+    let internal=device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let validation=device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let pipeline=device.create_render_pipeline(&descriptor);
+    let v=futures_lite::future::block_on(validation.pop());
+    let i=futures_lite::future::block_on(internal.pop());
+    if let Some(error)=v.or(i){
+        crate::renderer::world::shader_input::log_slang_fallback(crate::renderer::world::shader_input::SlangFallback::Failed,&format!("world wireframe native PSO: {error}"));
+        let mut fallback=shader_variant;fallback.shader_input_mode=0;
+        return create_world_wireframe_pipeline(device,layout,shader,surface_format,msaa_samples,fallback);
+    }
+    pipeline
 }
 
 pub(in crate::renderer) fn create_world_pipeline(
@@ -1875,6 +1993,13 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
     final_cache: Option<&crate::renderer::world::shader_input::FinalIdentityCache>,
 ) -> wgpu::RenderPipeline {
     let shader_complexity = complexity_fragment.is_some();
+    let material_map_debug = shader_variant.map_or(0, |variant| variant.material_map_debug);
+    let debug_material = material_map_debug != 0
+        && !shader_complexity
+        && !reflection_capture
+        && key.class != DrawClass::Sky
+        && key != PipelineKey::authored_ocean();
+    let debug_skip = debug_material && (fog_pass || legacy_dlight_pass || key.additive_fusion_count >= 2);
     let blend = if shader_complexity {
         // Additive floating-point per-fragment accumulation, NOT alpha blending.
         Some(wgpu::BlendState {
@@ -1889,6 +2014,8 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
                 operation: wgpu::BlendOperation::Add,
             },
         })
+    } else if debug_material {
+        None
     } else if key.additive_fusion_count >= 2 && !legacy_dlight_pass {
         Some(wgpu::BlendState {
             color: wgpu::BlendComponent {
@@ -1942,7 +2069,7 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
     let blend = reflection_capture_blend(
         key.blend, key.additive_fusion_count, blend, reflection_capture,
     );
-    let color_write = wgpu::ColorWrites::ALL;
+    let color_write = if debug_skip { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL };
     // ENABLE_ALPHA_TEST is per pipeline rather than per variant: an Opaque stage
     // never has an alpha cutoff, and leaving the discard out keeps early depth
     // rejection for ordinary walls and floors.
@@ -1975,7 +2102,7 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
         "vs_generated"
     } else if minimal_entry {
         "vs_world_minimal"
-    } else if key.additive_fusion_count >= 2
+    } else if !debug_material && key.additive_fusion_count >= 2
         && !legacy_dlight_pass
         && !fog_pass
         && !(key.auto_sprite || key.auto_sprite2)
@@ -1997,6 +2124,12 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
     };
     let fragment_entry_point = if shader_complexity {
         "fs_cost"
+    } else if debug_material {
+        if debug_skip {
+            "fs_material_map_skip"
+        } else {
+            "fs_material_map_debug"
+        }
     } else if legacy_dlight_pass {
         "fs_legacy_dlight_pass"
     } else if fog_pass {
@@ -2026,6 +2159,9 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
         constants
     });
     let shader_constants = global_shader_constants.map(|mut constants| {
+        if fragment_entry_point == "fs_material_map_debug" {
+            constants.push(("MATERIAL_MAP_DEBUG", f64::from(material_map_debug)));
+        }
         if let Some(mut material) = material_key {
             if ordinary_fragment {
                 material = material.for_ordinary_fragment();
@@ -2145,7 +2281,7 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: depth_format(),
-            depth_write_enabled: Some(if shader_complexity || legacy_dlight_pass || key.depth_test_disabled {
+            depth_write_enabled: Some(if shader_complexity || debug_skip || legacy_dlight_pass || key.depth_test_disabled {
                 false
             } else {
                 key.depth_write
@@ -2208,11 +2344,11 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
     let input_error_scope = input_modules.as_ref().map(|_| device.push_error_scope(wgpu::ErrorFilter::Validation));
     let native_compile_started = std::time::Instant::now();
     use wgpu::hal::djk_shader_progress::{self as shader_progress, Origin};
-    // Selected modules, not r_shaderInputMode. The current Slang recipes
-    // replace only the fragment; the paired vertex is still Naga.
+    // Selected modules, not r_shaderInputMode.
+    let origin = |slang: bool| if slang { Origin::Slang } else { Origin::Naga };
     let native_pair = input_modules.as_ref().map(|modules| (
-        Origin::Naga,
-        if modules.slang { Origin::Slang } else { Origin::Naga },
+        origin(modules.slang_vertex),
+        origin(modules.slang),
     ));
     let pipeline = shader_progress::with_native_pair(native_pair, || {
         device.create_render_pipeline(&descriptor)
@@ -2223,8 +2359,9 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
         if let Some(error) = validation_error.or(internal_error) {
             let mut fallback_variant = shader_variant.expect("experimental shader pipeline requires a variant");
             let retry_naga = input_modules.as_ref().is_some_and(|modules| modules.slang);
-            fallback_variant.shader_input_mode = if retry_naga { 3 } else { 0 };
-            let fallback = if retry_naga { "Naga" } else { "WGSL" };
+            let retry_vulkan_spirv = retry_naga && device.adapter_info().backend == wgpu::Backend::Vulkan;
+            fallback_variant.shader_input_mode = if retry_vulkan_spirv { 3 } else { 0 };
+            let fallback = if retry_vulkan_spirv { "Naga SPIR-V" } else { "WGSL" };
             let reason = format!("experimental shader pipeline rejected vs={vertex_entry_point} fs={fragment_entry_point}: {error}; retrying {fallback}");
             // Layout and stage-interface failures apply to this pipeline.
             // Other recipes can reuse either stage.
@@ -2258,8 +2395,13 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
     }
     if shader_variant.is_some_and(|v| v.shader_input_mode == 5) {
         let slang = input_modules.as_ref().is_some_and(|m| m.slang);
+        let slang_vertex = input_modules.as_ref().is_some_and(|m| m.slang_vertex);
         crate::renderer::world::shader_input::record_compiler(slang, vertex_entry_point, fragment_entry_point,
-            if slang { "trusted fragment; Naga vertex" } else { "no accepted Slang fragment for this pass/backend" });
+            match (slang_vertex, slang) {
+                (true, _) => "trusted vertex and fragment",
+                (false, true) => "trusted fragment; Naga vertex",
+                (false, false) => "no accepted Slang fragment for this pass/backend",
+            });
     }
     if let Some(id) = compile_id {
         let kind = if is_rt { "RT" } else { "BSP" };

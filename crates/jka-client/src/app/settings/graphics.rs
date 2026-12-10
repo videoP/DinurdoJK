@@ -387,9 +387,6 @@ impl App {
             self.video.relighting_mode = mode.min(3);
         }
         self.set_sun_override(mode != 0, mode != 0);
-        self.render_command(RenderCommand::SetBlueSkyCubeAB(
-            if self.video.environment_mode == 0 { self.video.blue_sky_cube_ab } else { 0 },
-        ));
     }
 
     /// One shared Baked/Realtime choice, even if world relighting is off.
@@ -398,9 +395,6 @@ impl App {
         if self.video.sun_override {
             self.video.relighting_mode = self.video.enabled_relighting_mode();
         }
-        self.render_command(RenderCommand::SetBlueSkyCubeAB(
-            if self.video.environment_mode == 0 { self.video.blue_sky_cube_ab } else { 0 },
-        ));
         if self.video.environment_mode == 1 && self.video.relight_match_system_time {
             self.sync_relighting_system_clock(false, true);
         }
@@ -813,11 +807,18 @@ impl App {
             glow: self.video.glow,
             halation: self.video.halation,
             ssao: self.video.ssao,
-            ssao_resolution: self.video.ssao_resolution,
+            ao_fields: self.video.ao_fields,
+            capsule_shadows: self.video.capsule_shadows,
+            capsule_shadow_geometry: self.video.capsule_shadow_geometry,
+            capsule_shadow_max_lights: self.video.capsule_shadow_max_lights,
+            capsule_shadow_inflate: self.video.capsule_shadow_inflate,
+            capsule_shadow_extend: self.video.capsule_shadow_extend,
+            capsule_shadow_min_softness: self.video.capsule_shadow_min_softness,
+            capsule_shadow_direct_strength: self.video.capsule_shadow_direct_strength,
+            capsule_shadow_debug: self.video.capsule_shadow_debug,
             static_bsp_ao: self.video.static_bsp_ao,
-            static_bsp_ao_lightmap: self.video.static_bsp_ao_lightmap,
+            static_bsp_ao_texel: self.video.static_bsp_ao_texel,
             static_bsp_ao_samples: self.video.static_bsp_ao_samples,
-            static_bsp_ao_resolution: self.video.static_bsp_ao_resolution,
             static_bsp_ao_strength: self.video.static_bsp_ao_strength,
             static_bsp_ao_range: self.video.static_bsp_ao_range,
             static_bsp_ao_current_cell: self.video.static_bsp_ao_current_cell,
@@ -828,7 +829,7 @@ impl App {
             dlss_mode: self.video.dlss_mode,
             dlss_model: self.video.dlss_model,
             rt_taa: self.video.rt_taa,
-            contact_shadows: self.video.contact_shadows,
+            contact_shadows: self.video.contact_shadows && self.video.dynamic_shadows.menu_mode() == DynamicShadowsMode::Realistic,
             fog_mode: self.video.fog_mode,
             fog_strength: self.video.fog_strength,
             relighting_mode: self.video.active_relighting_mode(),
@@ -848,6 +849,7 @@ impl App {
             baked_sun_cache: effective.baked_sun_cache,
             lightmap_smoothing: self.video.lightmap_smoothing,
             baked_sun_aa: self.video.baked_sun_aa,
+            baked_sun_angular_diameter: self.video.baked_sun_angular_diameter,
             lightmap_signal: self.video.lightmap_signal,
             sun_receiver_normals: self.video.sun_receiver_normals,
             sun_terminator: self.video.sun_terminator,
@@ -866,7 +868,6 @@ impl App {
             sky_fractal_override: self.video.sky_fractal_override,
             sky_backend: self.video.sky_backend,
         blue_water_environment: effective.blue_water_environment,
-            cloud_backend: self.video.cloud_backend,
             cloud_portal_depth: self.video.cloud_portal_depth,
             clouds: self.video.clouds,
             cloud_type: self.video.cloud_type,
@@ -1019,6 +1020,7 @@ impl App {
     }
 
     pub(in crate::app) fn sync_pbr(&self) {
+        self.render_command(RenderCommand::SetMaterialMapDebug(self.video.material_map_debug));
         self.render_command(RenderCommand::SetPbrSettings {
             enabled: self.video.pbr,
             cubemaps: self.video.pbr_cubemaps,
@@ -1037,6 +1039,8 @@ impl App {
         self.render_command(RenderCommand::SetCascadedShadows(
             self.video.effective_shadow_mode(),
         ));
+        // The optional screen-space contact pass follows the same master mode.
+        self.sync_post_effects();
     }
 
     pub(in crate::app) fn sync_cull_debug(&self) {
@@ -1153,14 +1157,15 @@ impl App {
                 };
             }
             ui::VIDEO_ROW_ASSET_OVERRIDES => {
-                self.video.allow_asset_overrides = !self.video.allow_asset_overrides;
+                let mode = (i32::from(self.video.asset_override_mode()) + direction).rem_euclid(3) as u8;
+                self.video.set_asset_override_mode(mode);
                 self.mark_config_dirty();
                 self.console_status = format!(
                     "ALLOW ASSET OVERRIDES: {}{}",
-                    if self.video.allow_asset_overrides {
-                        "ON"
-                    } else {
-                        "OFF - RETAIL ASSETS PROTECTED"
+                    match mode {
+                        2 => "ON",
+                        1 => "ONLY FOR PBR - RETAIL ASSETS PROTECTED UNLESS AN ADDON SHIPS PBR MAPS",
+                        _ => "OFF - RETAIL ASSETS PROTECTED",
                     },
                     if self.map_prepare_restart_required() {
                         " - APPLY VIDEO SETTINGS OR RUN VID_RESTART"
@@ -1362,29 +1367,8 @@ impl App {
                 self.mark_config_dirty();
             }
             ui::VIDEO_ROW_AMBIENT_OCCLUSION => {
-                let mode = if self.video.ssao {
-                    if self.video.ssao_resolution == 1 { 3_i32 } else { 2 }
-                } else if self.video.static_bsp_ao {
-                    1
-                } else {
-                    0
-                };
-                match (mode + direction).rem_euclid(4) {
-                    0 => {
-                        self.video.ssao = false;
-                        self.video.static_bsp_ao = false;
-                    }
-                    1 => {
-                        self.video.ssao = false;
-                        self.video.static_bsp_ao = true;
-                        self.video.static_bsp_ao_lightmap = true;
-                    }
-                    resolution => {
-                        self.video.ssao = true;
-                        self.video.static_bsp_ao = false;
-                        self.video.ssao_resolution = (resolution - 2) as u8;
-                    }
-                }
+                let index = match self.video.ambient_occlusion_mode() { 1 | 2 => 1, 3 => 2, _ => 0 };
+                self.video.set_ambient_occlusion_mode([0, 2, 3][(index + direction).rem_euclid(3) as usize]);
                 self.sync_post_effects();
                 self.mark_config_dirty();
             }
@@ -1793,15 +1777,13 @@ impl App {
                 self.mark_config_dirty();
             }
             ui::VIDEO_ROW_BAKED_AO_RESOLUTION => {
-                // Odd scales keep original lightmap texel centers on the refined lattice,
-                // so AO=1 cannot brighten/smooth the authored lightmap like 2x/4x did.
-                const VALUES: [u32; 3] = [1, 3, 5];
-                let current = VALUES
+                let values = ui::STATIC_BSP_AO_TEXELS;
+                let current = values
                     .iter()
-                    .position(|&v| v == self.video.static_bsp_ao_resolution)
-                    .unwrap_or(1) as i32;
-                self.video.static_bsp_ao_resolution =
-                    VALUES[(current + direction).rem_euclid(VALUES.len() as i32) as usize];
+                    .position(|&v| v == self.video.static_bsp_ao_texel)
+                    .unwrap_or(2) as i32;
+                self.video.static_bsp_ao_texel =
+                    values[(current + direction).rem_euclid(values.len() as i32) as usize];
                 self.sync_post_effects();
                 self.mark_config_dirty();
             }

@@ -396,9 +396,9 @@ impl ColorLutPreset {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum EntityAmbientLightingMode {
-    #[default]
     Off,
     BspLightgridClassic,
+    #[default]
     BevyIrradianceVolume,
 }
 
@@ -526,16 +526,22 @@ pub enum DynamicShadowsMode {
     CascadedShadowMaps,
     /// Directional cascades for live entities; BSP lighting supplies static shadows.
     CascadedShadowMapsEntities,
+    /// Static/rigid shadow maps plus skeletal capsule shadows.
+    Realistic,
 }
 
 impl DynamicShadowsMode {
     /// Main Lighting menu modes; full-scene CSM is a Relighting add-on.
-    pub const ALL: [Self; 4] = [
-        Self::Off,
-        Self::Blob,
-        Self::EntityMap,
-        Self::CascadedShadowMapsEntities,
-    ];
+    pub const ALL: [Self; 3] = [Self::Off, Self::Blob, Self::Realistic];
+
+    /// Old selectable methods migrate to the unified user preference.
+    pub fn menu_mode(self) -> Self {
+        match self { Self::Off | Self::Blob => self, _ => Self::Realistic }
+    }
+
+    pub fn has_static_cascades(self) -> bool {
+        matches!(self, Self::CascadedShadowMaps | Self::Realistic)
+    }
 
     pub fn config_value(self) -> &'static str {
         match self {
@@ -544,16 +550,18 @@ impl DynamicShadowsMode {
             Self::EntityMap => "entity",
             Self::CascadedShadowMaps => "csm",
             Self::CascadedShadowMapsEntities => "csm_entities",
+            Self::Realistic => "realistic",
         }
     }
 
     pub fn is_csm(self) -> bool {
-        matches!(self, Self::CascadedShadowMaps | Self::CascadedShadowMapsEntities)
+        matches!(self, Self::CascadedShadowMaps | Self::CascadedShadowMapsEntities | Self::Realistic)
     }
 
     pub fn from_config(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "off" | "0" => Some(Self::Off),
+            "realistic" => Some(Self::Realistic),
             // `blob_stencil` was the old combined placeholder. Preserve old
             // configs by migrating it to the now-functional OpenJK blob mode.
             "blob" | "blob_stencil" | "1" => Some(Self::Blob),

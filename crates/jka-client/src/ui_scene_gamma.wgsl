@@ -17,6 +17,7 @@
 // Shader Remaps thumbnail slots; see renderer::set_remap_thumb.
 @group(0) @binding(10) var ui_remap_thumbs: texture_2d<f32>;
 @group(0) @binding(11) var ui_jura_fallback: texture_2d<f32>;
+@group(0) @binding(12) var ui_chat_emojis: texture_2d<f32>;
 
 // Same source controls both ordinary sRGB and encoded UNORM output.
 // In encoded mode the RGB sampled from the atlas is already encoded.
@@ -57,6 +58,13 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
         // Dynamic CG_DrawTeamOverlay model/weapon/powerup atlas.
         return compensate_ui(textureSampleLevel(ui_team_icons, ui_font_sampler, input.uv, 0.0) * input.color);
     } else if input.textured < 7.5 {
+        // Pixel-exact sprite crops: point read of the same atlas, as in ui.wgsl.
+        if input.textured > 7.125 {
+            let dim = textureDimensions(ui_ext_images);
+            let texel = clamp(vec2<i32>(floor(input.uv * vec2<f32>(dim))),
+                              vec2<i32>(0), vec2<i32>(dim) - vec2<i32>(1));
+            return compensate_ui(textureLoad(ui_ext_images, texel, 0) * input.color);
+        }
         // Game images requested by extension hud_image() calls.
         return compensate_ui(textureSampleLevel(ui_ext_images, ui_font_sampler, input.uv, 0.0) * input.color);
     } else if input.textured < 8.5 {
@@ -66,8 +74,14 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
     } else if input.textured < 10.5 {
         // Shader Remaps thumbnail slot atlas; see ui::shader_remap.
         return compensate_ui(textureSampleLevel(ui_remap_thumbs, ui_font_sampler, input.uv, 0.0) * input.color);
+    } else if input.textured > 13.5 {
+        return compensate_ui(textureSampleLevel(ui_chat_emojis, ui_font_sampler, input.uv, 0.0) * input.color);
     } else {
         glyph = textureSampleGrad(ui_jura_fallback, ui_font_sampler, input.uv, uv_dx, uv_dy);
+        if input.textured > 12.5 {
+            // Embedded color emoji keep their authored RGB and caller opacity.
+            return compensate_ui(vec4<f32>(glyph.rgb, input.color.a * glyph.a));
+        }
         if input.textured > 11.5 {
             glyph.a = min(glyph.a * 2.0, 1.0);
         }

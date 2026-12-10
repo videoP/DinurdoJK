@@ -262,6 +262,7 @@ pub(in crate::scene) struct GrassLightmapSources {
 
 #[derive(Clone)]
 pub(in crate::scene) struct GrassEmitterTriangle {
+    pub(in crate::scene) tuft: crate::materials::GrassTuftMaterial,
     pub(in crate::scene) positions: [[f32; 3]; 3],
     pub(in crate::scene) colors: [[u8; 4]; 3],
     pub(in crate::scene) lightmap_uv: Option<[[f32; 2]; 3]>,
@@ -269,6 +270,7 @@ pub(in crate::scene) struct GrassEmitterTriangle {
     pub(in crate::scene) relight: Option<(u32, [[f32; 2]; 3])>,
     pub(in crate::scene) signature_id: u32,
     pub(in crate::scene) triangle_seed: u32,
+    pub(in crate::scene) tuft_surface_seed: u32,
     pub(in crate::scene) height: f32,
     pub(in crate::scene) density: f32,
     pub(in crate::scene) ground_tint_rgba: [u8; 4],
@@ -416,6 +418,7 @@ pub(in crate::scene) fn collect_grass_emitters(
                     grass_hash(triangle_seed ^ (stage_index as u32).wrapping_mul(0x517c_c1b7))
                 };
                 emitters.push(GrassEmitterTriangle {
+                    tuft: grass.tuft,
                     positions,
                     colors,
                     lightmap_uv,
@@ -423,6 +426,10 @@ pub(in crate::scene) fn collect_grass_emitters(
                     relight,
                     signature_id,
                     triangle_seed: stage_seed,
+                    // Shared by all triangles of this BSP surface/stage, unlike
+                    // the original per-triangle random blade seed.
+                    tuft_surface_seed: grass_hash((batch.surface as u32).wrapping_mul(0x9e37_79b9)
+                        ^ (stage_index as u32).wrapping_mul(0x517c_c1b7) ^ 0xa341_316c),
                     height: grass.height.max(1.0),
                     density: grass.density,
                     ground_tint_rgba,
@@ -450,11 +457,13 @@ pub(in crate::scene) fn grass_fingerprint(
             .pod(&[
                 emitter.signature_id,
                 emitter.triangle_seed,
+                emitter.tuft_surface_seed,
                 emitter.height.to_bits(),
                 emitter.density.to_bits(),
                 u32::from_le_bytes(emitter.ground_tint_rgba),
                 u32::from(emitter.fog_slot),
             ])
+            .debug(&emitter.tuft)
             .debug(&emitter.lightmap_uv)
             .debug(&emitter.lightmap_page)
             .debug(&emitter.relight);
@@ -561,14 +570,10 @@ pub(in crate::scene) fn generate_grass_chunk(
             0
         };
         let count = (whole + extra).min(GRASS_MAX_BLADES_PER_TRIANGLE);
-        for blade in 0..count {
-            let seed = grass_hash(emitter.triangle_seed ^ (blade as u32).wrapping_mul(0x27d4_eb2d));
-            let r1 = grass_random(seed, 0x68bc_21eb).sqrt();
-            let r2 = grass_random(seed, 0x02e5_be93);
-            let bary = [1.0 - r1, r1 * (1.0 - r2), r1 * r2];
+        let mut plant = |bary: [f32; 3], tuft: crate::materials::GrassTuftMaterial| {
             let position = positions[0] * bary[0] + positions[1] * bary[1] + positions[2] * bary[2];
             if position.y < floor_y {
-                continue;
+                return;
             }
             let mut color = [0.0_f32; 3];
             for corner in 0..3 {
@@ -585,10 +590,12 @@ pub(in crate::scene) fn generate_grass_chunk(
                     color = baked;
                 }
             }
-            let cell_x = (position.x / GRASS_PATCH_SIZE).floor() as i32;
-            let cell_z = (position.z / GRASS_PATCH_SIZE).floor() as i32;
+            let patch_size = if tuft.texture.is_some() { 32.0 * crate::grass::TESSERACT_UNIT } else { GRASS_PATCH_SIZE };
+            let cell_x = (position.x / patch_size).floor() as i32;
+            let cell_z = (position.z / patch_size).floor() as i32;
             groups
                 .entry(GrassWorkerPatchKey {
+                    tuft,
                     cell_x,
                     cell_z,
                     signature_id: emitter.signature_id,
@@ -625,9 +632,59 @@ pub(in crate::scene) fn generate_grass_chunk(
                     }
                 });
             blade_count += 1;
+        };
+        // Original Godot roots, density, grouping and seeds are unchanged.
+        for blade in 0..count {
+            let seed = grass_hash(emitter.triangle_seed ^ (blade as u32).wrapping_mul(0x27d4_eb2d));
+            let r1 = grass_random(seed, 0x68bc_21eb).sqrt();
+            let r2 = grass_random(seed, 0x02e5_be93);
+            plant([1.0-r1, r1*(1.0-r2), r1*r2], Default::default());
+        }
+        if emitter.tuft.texture.is_some() {
+            for_each_tuft_root(positions, emitter.tuft_surface_seed, |bary| plant(bary, emitter.tuft));
         }
     }
     (groups, blade_count)
+}
+
+// Adapt grass.cpp build(): jitter one point per world-grid cell, then reject
+// outside the emitter polygon and intersect its plane. Cube Z-up becomes JKA
+// render Y-up; barycentric interpolation supplies BSP lightmap UVs as well.
+fn for_each_tuft_root(p: [Vec3; 3], seed: u32, mut plant: impl FnMut([f32; 3])) {
+    let a = p[1] - p[0];
+    let b = p[2] - p[0];
+    let det = a.x*b.z - a.z*b.x;
+    if !det.is_finite() || det.abs() <= 1.0e-4 { return; }
+    let spacing = 3.5 / 1.5_f32.sqrt() * crate::grass::TESSERACT_UNIT;
+    let min = p[0].min(p[1]).min(p[2]);
+    let max = p[0].max(p[1]).max(p[2]);
+    let x0 = (min.x/spacing).floor() as i32;
+    let x1 = (max.x/spacing).floor() as i32;
+    let z0 = (min.z/spacing).floor() as i32;
+    let z1 = (max.z/spacing).floor() as i32;
+    fn combine(seed: u32, v: u32) -> u32 {
+        grass_hash(seed ^ v.wrapping_add(0x9e37_79b9).wrapping_add(seed << 6).wrapping_add(seed >> 2))
+    }
+    fn unit(seed: u32) -> f32 { (grass_hash(seed) & 0xff_ffff) as f32 / 16_777_216.0 }
+    let mut accepted = 0usize;
+    let mut scanned = 0usize;
+    for z in z0..=z1 {
+        for x in x0..=x1 {
+            scanned += 1;
+            // Bounded work on malformed or pathological BSP triangles.
+            if scanned > GRASS_MAX_BLADES_PER_TRIANGLE.saturating_mul(16) { return; }
+            let cell = combine(combine(seed, x as u32), z as u32);
+            let px = (x as f32 + unit(cell))*spacing - p[0].x;
+            let pz = (z as f32 + unit(cell ^ 0xb529_7a4d))*spacing - p[0].z;
+            let v = (px*b.z - pz*b.x)/det;
+            let w = (a.x*pz - a.z*px)/det;
+            let u = 1.0-v-w;
+            if u < 0.0 || v < 0.0 || w < 0.0 { continue; }
+            plant([u,v,w]);
+            accepted += 1;
+            if accepted >= GRASS_MAX_BLADES_PER_TRIANGLE { return; }
+        }
+    }
 }
 
 pub(in crate::scene) fn grass_instance_lod_key(instance: &GrassInstance) -> u32 {
@@ -662,9 +719,19 @@ pub(in crate::scene) fn finish_grass_patch(
     }
     maximum.y += max_height * 4.0;
     minimum.y -= max_height * 0.5;
+    if key.tuft.texture.is_some() {
+        // Tufts use the fixed upstream grassheight (7 Cube units), up to 1.2x scale.
+        let tuft_height = 7.0 * crate::grass::TESSERACT_UNIT * 1.2;
+        maximum.y = maximum.y.max(minimum.y + 0.5 * max_height + tuft_height * 1.5);
+        let margin = tuft_height * (1.2 + 0.5 * f32::from_bits(key.tuft.width_ratio_bits));
+        let horizontal = Vec3::new(margin, 0.0, margin);
+        minimum -= horizontal;
+        maximum += horizontal;
+    }
     let center = (minimum + maximum) * 0.5;
     let radius = (maximum - center).length();
     Some(GrassPatch {
+        tuft: key.tuft,
         instances,
         pvs_signature: key.pvs_signature,
         center: center.to_array(),

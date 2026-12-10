@@ -85,6 +85,8 @@ pub(in crate::app) struct GameSession {
     pub(in crate::app) messages: usize,
     pub(in crate::app) snapshots: usize,
     pub(in crate::app) phase: SessionPhase,
+    pub(in crate::app) gameplay_media_finished: bool,
+    pub(in crate::app) gameplay_media_load: Option<super::gameplay_media::GameplayMediaLoad>,
     pub(in crate::app) map_name: Option<String>,
     pub(in crate::app) pending_snapshot: Option<ProtocolSnapshot>,
     pub(in crate::app) current_snapshot: Option<ProtocolSnapshot>,
@@ -117,6 +119,8 @@ pub(in crate::app) struct GameSession {
     pub(in crate::app) player_position: Option<glam::Vec3>,
     pub(super) ninja_fire_river_wet: Option<(u64, i32, crate::river_runtime::RiverAudioContact)>,
     pub(in crate::app) ocean_actors: Arc<Vec<crate::ocean::interaction::ActorSample>>,
+    pub(in crate::app) grass_actors: Arc<Vec<crate::ocean::interaction::ActorSample>>,
+    pub(in crate::app) grass_impacts: Arc<Vec<crate::grass::interaction::GrassImpact>>,
     // Non-player native collider sources exclusively for the Ninja painter.
     pub(in crate::app) ninja_entities: Option<Arc<Vec<jka_river::river_ninja::ActorSample>>>,
     /// japro sailing weapon ripples, emitted into `ninja_entities` as shared-wake points.

@@ -205,14 +205,20 @@ impl LightningGpu {
             bind_group_layouts: &[Some(camera_layout), Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("JKA lightning path and BSP contact compute"),
-            layout: Some(&pipeline_layout),
-            module: &shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let pipeline = super::native::compute(
+            device,
+            include_str!("../../shader_modules/slang/effects/lightning_compute.slang"),
+            &[&[0, 1, 2, 3, 4], &[0, 1, 2, 3, 4]],
+            (1, 1, 1),
+            &wgpu::ComputePipelineDescriptor {
+                label: Some("JKA lightning path and BSP contact compute"),
+                layout: Some(&pipeline_layout),
+                module: &shader,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            },
+        );
         let inputs = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("JKA lightning emitter inputs"),
             size: std::mem::size_of::<Bolt>() as u64,

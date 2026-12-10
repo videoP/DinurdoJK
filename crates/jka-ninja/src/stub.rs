@@ -58,6 +58,9 @@ pub fn fog_volume_wgsl() -> &'static str {
 
 pub fn flame_desc(_preset: FlamePreset) -> Option<FlameDesc> { None }
 pub fn flame_mesh(_preset: FlamePreset) -> Option<FlameMesh> { None }
+pub fn flame_demo_film_slang() -> &'static str {
+    "float3 ninja_demo_film(float3 color) { return color; }"
+}
 pub fn flame_demo_film_wgsl() -> &'static str {
     "fn ninja_demo_film(color: vec3<f32>) -> vec3<f32> { return color; }"
 }
@@ -158,12 +161,21 @@ impl RiverField {
     pub fn outputs(&self) -> RiverOutputs<'_> { match self.0 {} }
     pub fn wake_debug(&self) -> RiverWakeDebug<'_> { match self.0 {} }
 }
+pub fn grass_slang() -> Option<[&'static str; 3]> {
+    None
+}
+
 /// Public builds keep the host's existing blade shaders.
 pub fn grass_blade_wgsl() -> Option<crate::GrassBladeShaders> {
     None
 }
 
 pub fn snow_material_wgsl(_profile: crate::SnowProfile) -> Option<crate::SnowMaterialShaders> {
+    None
+}
+
+/// Public builds use the renderer's own `_public` templates.
+pub fn snow_world_slang(_template: crate::SnowWorldSlang) -> Option<&'static str> {
     None
 }
 

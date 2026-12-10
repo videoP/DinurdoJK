@@ -162,8 +162,10 @@ impl App {
         }
     }
 
-    pub(in crate::app) fn chat_emoji_picker_visible(&self) -> bool {
-        self.overlay == OverlayMode::Chat && self.chat_emoji_picker.can_show(self.chat_settings.emojis)
+    pub(in crate::app) fn chat_composer_actions_visible(&self) -> bool {
+        self.overlay == OverlayMode::Chat
+            && (self.chat_emoji_picker.can_show(self.chat_settings.emojis)
+                || self.chat_translation.settings.mode != crate::chat_translation::Mode::Off)
             && self.video_confirmation.is_none() && self.loading.is_none()
             && self.window.is_some() && self.render.is_some() && !self.video.skip_ui
     }
@@ -221,10 +223,114 @@ impl App {
         }
     }
 
+    fn egui_outgoing_chat_translation(&mut self, ctx: &egui::Context,
+        button_pos: egui::Pos2, button_size: egui::Vec2) {
+        use crate::chat_translation::lang;
+        let state = &self.chat_translation;
+        let pending = state.outgoing_target();
+        let label = if pending.is_some() { "…" } else if state.outgoing_error.is_some() { "Aa!" } else { "Aa" };
+        let provider = state.settings.provider.label();
+        let tooltip = if let Some(target) = pending {
+            format!("Translating to {} using {provider}; click to cancel", lang::name(target))
+        } else if let Some(error) = &state.outgoing_error {
+            error.clone()
+        } else {
+            format!("Translate your unsent message using {provider}")
+        };
+        let mut toggle = false;
+        egui::Area::new("chat_outgoing_translate_button".into()).order(egui::Order::Foreground)
+            .fixed_pos(button_pos).show(ctx, |ui| {
+                toggle = ui.add_sized(button_size, egui::Button::new(label))
+                    .on_hover_text(tooltip).clicked();
+            });
+        if toggle {
+            self.chat_translation.outgoing_menu = !self.chat_translation.outgoing_menu;
+            self.chat_emoji_picker.open = false;
+        }
+        if !self.chat_translation.outgoing_menu { return; }
+        let viewport = ctx.content_rect();
+        let width = 250.0f32.min((viewport.width() - 12.0).max(1.0));
+        let height = 350.0f32.min((viewport.height() - 18.0).max(1.0));
+        let x = (button_pos.x + button_size.x - width).clamp(6.0, (viewport.width() - width - 6.0).max(6.0));
+        let y = if self.chat_settings.docked() { (button_pos.y - height - 6.0).max(6.0) }
+            else { (button_pos.y + button_size.y + 6.0).min((viewport.height() - height - 6.0).max(6.0)) };
+        let mut target = None;
+        let mut cancel = false;
+        let mut close = false;
+        egui::Area::new("chat_outgoing_translate_menu".into()).order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(x, y)).show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width((width - 16.0).max(1.0));
+                    ui.horizontal(|ui| {
+                        ui.strong("Translate message");
+                        if ui.small_button("×").clicked() { close = true; }
+                    });
+                    ui.label(egui::RichText::new(provider).weak().small());
+                    if let Some(error) = &self.chat_translation.outgoing_error {
+                        ui.label(egui::RichText::new(error).color(ui.visuals().error_fg_color));
+                    }
+                    if let Some(code) = pending {
+                        ui.label(format!("Translating to {}…", lang::name(code)));
+                        if ui.button("Cancel translation").clicked() { cancel = true; }
+                    } else if self.chat_input.trim().is_empty() {
+                        ui.label("Type a message first.");
+                    } else {
+                        ui.label("Choose destination language:");
+                        let mut languages = egui::ScrollArea::vertical().id_salt("chat_outgoing_languages")
+                            .max_height((height - 100.0).max(40.0));
+                        // Reopening always starts at Recent, even after picking
+                        // a language near the bottom of the full list.
+                        if toggle { languages = languages.vertical_scroll_offset(0.0); }
+                        languages.show(ui, |ui| {
+                                let recent = &self.chat_translation.settings.outgoing_recent;
+                                if !recent.is_empty() {
+                                    ui.label(egui::RichText::new("Recent").strong().small());
+                                    for &code in recent {
+                                        if ui.selectable_label(false, lang::name(code)).clicked() {
+                                            target = Some(code);
+                                        }
+                                    }
+                                    ui.separator();
+                                    ui.label(egui::RichText::new("Other languages").weak().small());
+                                }
+                                for language in lang::targets().filter(|language| !recent.contains(&language.code)) {
+                                    if ui.selectable_label(false, language.name).clicked() {
+                                        target = Some(language.code);
+                                    }
+                                }
+                            });
+                    }
+                });
+            });
+        if close || cancel { self.chat_translation.outgoing_menu = false; }
+        if cancel { self.cancel_outgoing_chat_translation(); }
+        if let Some(target) = target {
+            if self.chat_translation.settings.remember_outgoing_target(target) {
+                self.config_dirty = true;
+            }
+            self.request_outgoing_chat_translation(target);
+        }
+    }
+
     pub(in crate::app) fn egui_chat_emoji_picker(&mut self, ctx: &egui::Context) {
-        if !self.chat_emoji_picker_visible() { return; }
-        self.poll_picker_icon_textures(ctx);
+        if !self.chat_composer_actions_visible() { return; }
         let Some(button_pos) = self.picker_button_position(ctx) else { return; };
+        let Some(window) = self.window.as_ref() else { return; };
+        let h = window.inner_size().height as f32;
+        let scale = if self.chat_settings.docked() { (h / 1080.0).clamp(0.6, 2.0) }
+            else { (h / 480.0).max(0.5) };
+        let unit = scale / ctx.pixels_per_point().max(0.01);
+        let button_size = egui::vec2(30.0 * unit, 26.0 * unit);
+        let emoji_available = self.chat_emoji_picker.can_show(self.chat_settings.emojis);
+        if self.chat_translation.settings.mode != crate::chat_translation::Mode::Off {
+            let mut translate_pos = button_pos;
+            if emoji_available {
+                translate_pos.x -= if self.chat_settings.docked() { 40.0 * unit } else { 43.0 * unit };
+            }
+            self.egui_outgoing_chat_translation(ctx, translate_pos, button_size);
+        }
+        if !emoji_available { return; }
+        self.poll_picker_icon_textures(ctx);
         let have_legacy = self.chat_emoji_picker.has_legacy(self.chat_settings.emojis);
         let have_unicode = self.chat_emoji_picker.has_unicode();
         if self.chat_emoji_picker.tab == PickerTab::Legacy && !have_legacy {
@@ -235,19 +341,22 @@ impl App {
         let mut toggled = false;
         egui::Area::new("chat_emoji_button".into()).order(egui::Order::Foreground)
             .fixed_pos(button_pos).show(ctx, |ui| {
-                if ui.add_sized([30.0, 26.0], egui::Button::new("☺"))
+                if ui.add_sized(button_size, egui::Button::new("☺"))
                     .on_hover_text("Insert emoji").clicked() { toggled = true; }
             });
-        if toggled { self.chat_emoji_picker.open = !self.chat_emoji_picker.open; }
+        if toggled {
+            self.chat_translation.outgoing_menu = false;
+            self.chat_emoji_picker.open = !self.chat_emoji_picker.open;
+        }
         if !self.chat_emoji_picker.open { return; }
         let viewport = ctx.content_rect();
         let popup_width = 386.0f32.min(viewport.width() - 12.0).max(180.0);
         let popup_height = 378.0f32.min(viewport.height() - 18.0).max(90.0);
-        let panel_x = (button_pos.x + 30.0 - popup_width).clamp(6.0, (viewport.width() - popup_width - 6.0).max(6.0));
+        let panel_x = (button_pos.x + button_size.x - popup_width).clamp(6.0, (viewport.width() - popup_width - 6.0).max(6.0));
         let panel_y = if self.chat_settings.docked() {
             (button_pos.y - popup_height - 6.0).max(6.0)
         } else {
-            (button_pos.y + 32.0).min((viewport.height() - popup_height - 6.0).max(6.0))
+            (button_pos.y + button_size.y + 6.0).min((viewport.height() - popup_height - 6.0).max(6.0))
         };
         let mut selection: Option<String> = None;
         let mut wanted_icons = Vec::new();

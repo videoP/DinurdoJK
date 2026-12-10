@@ -521,45 +521,15 @@ float dof_radius_px(float depth) {
     return smoothstep(0.015, 0.95, relative_defocus) * max_radius;
 }
 
-bool dof_use_high_quality(float radius) {
-    let quality = settings.camera_fx.w;
-    return quality > 1.5 || (quality > 0.5 && radius >= 6.0);
-}
+#include "dof_resolve.slang"
 
 float3 depth_of_field(float2 uv, float3 color, float depth) {
     let radius = dof_radius_px(depth);
     if (radius < 0.20) {
         return color;
     }
-
-    let texel_y = 1.0 / max(settings.aa.z, 1.0);
-    
-    let horizontal = dof_horizontal_texture.Sample(scene_sampler, uv);
-    if (horizontal.a < 0.5) {
-        return color;
-    }
-    let center = horizontal.rgb;
-    var blurred : float3 = float3(0.0);
-    if (dof_use_high_quality(radius)) {
-        let scale = radius / 7.30294072;
-        let o1 = 1.45842952 * scale * texel_y;
-        let o2 = 3.40398481 * scale * texel_y;
-        let o3 = 5.35180578 * scale * texel_y;
-        let o4 = 7.30294072 * scale * texel_y;
-        blurred = center * 0.13357122;
-        blurred += (dof_horizontal_texture.Sample(scene_sampler, uv + float2(0.0, o1)).rgb + dof_horizontal_texture.Sample(scene_sampler, uv - float2(0.0, o1)).rgb) * 0.23330843;
-        blurred += (dof_horizontal_texture.Sample(scene_sampler, uv + float2(0.0, o2)).rgb + dof_horizontal_texture.Sample(scene_sampler, uv - float2(0.0, o2)).rgb) * 0.13592781;
-        blurred += (dof_horizontal_texture.Sample(scene_sampler, uv + float2(0.0, o3)).rgb + dof_horizontal_texture.Sample(scene_sampler, uv - float2(0.0, o3)).rgb) * 0.05138318;
-        blurred += (dof_horizontal_texture.Sample(scene_sampler, uv + float2(0.0, o4)).rgb + dof_horizontal_texture.Sample(scene_sampler, uv - float2(0.0, o4)).rgb) * 0.01259497;
-    } else {
-        let scale = radius / 3.23076923;
-        let o1 = 1.38461538 * scale * texel_y;
-        let o2 = 3.23076923 * scale * texel_y;
-        blurred = center * 0.22702703;
-        blurred += (dof_horizontal_texture.Sample(scene_sampler, uv + float2(0.0, o1)).rgb + dof_horizontal_texture.Sample(scene_sampler, uv - float2(0.0, o1)).rgb) * 0.31621622;
-        blurred += (dof_horizontal_texture.Sample(scene_sampler, uv + float2(0.0, o2)).rgb + dof_horizontal_texture.Sample(scene_sampler, uv - float2(0.0, o2)).rgb) * 0.07027027;
-    }
-    return lerp(color, blurred, smoothstep(0.20, 1.25, radius));
+    let quality = settings.camera_fx.w;
+    return dof_vertical_resolve(dof_horizontal_texture, scene_sampler, uv, color, radius, quality, settings.aa.z);
 }
 
 float3 project_uv(float3 world) {

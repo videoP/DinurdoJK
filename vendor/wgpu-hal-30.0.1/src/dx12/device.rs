@@ -403,11 +403,27 @@ impl super::Device {
                     shader_model: naga_options.shader_model,
                 }
             }
-            super::ShaderModuleSource::HlslPassthrough(passthrough) => ShaderCacheKey {
-                source: passthrough.shader.clone(),
-                entry_point: stage.entry_point.to_string(),
-                stage: naga_stage,
-                shader_model: naga_options.shader_model,
+            super::ShaderModuleSource::HlslPassthrough(passthrough) => {
+                if let Some(slang) = passthrough.shader.strip_prefix(super::DJK_SLANG_DXIL_PREFIX) {
+                    if !self.djk_supports_dxil_sm60() {
+                        return Err(crate::PipelineError::Linkage(stage_bit, "Slang DXIL requires DXC/SM6".into()));
+                    }
+                    let compiler = super::DJK_SLANG_DXIL_COMPILER.get().ok_or_else(||
+                        crate::PipelineError::Linkage(stage_bit, "Slang DXIL compiler not registered".into()))?;
+                    let bytes = compiler(slang, stage.entry_point, naga_stage, naga_options, &layout.djk_bindings)
+                        .map_err(|error| crate::PipelineError::Linkage(stage_bit, error))?;
+                    if crate::djk_slang_capture::enabled() {
+                        let _ = crate::djk_slang_capture::save("slang-dx12-native", "dxil", &bytes,
+                            &format!("entry={}\nstage={naga_stage:?}\nshader_model={:?}", stage.entry_point, naga_options.shader_model));
+                    }
+                    return Ok(super::CompiledShader::Precompiled(bytes));
+                }
+                // Obsolete transport must never accidentally be handed to DXC.
+                if passthrough.shader.starts_with("// DJK_SLANG_DX12_V1\n") {
+                    return Err(crate::PipelineError::Linkage(stage_bit, "obsolete Slang HLSL transport".into()));
+                }
+                ShaderCacheKey { source: passthrough.shader.clone(), entry_point: stage.entry_point.to_string(),
+                    stage: naga_stage, shader_model: naga_options.shader_model }
             },
             super::ShaderModuleSource::DxilPassthrough(passthrough) => {
                 // First-party DinurdoJK minimal BSP DXIL ABI. Do not rely on
@@ -1532,6 +1548,10 @@ impl crate::Device for super::Device {
                 sampler_heap_root_index,
             },
             bind_group_infos,
+            djk_bindings: desc.bind_group_layouts.iter().enumerate()
+                .filter_map(|(group, layout)| layout.as_ref().map(|layout| (group, layout)))
+                .flat_map(|(group, layout)| layout.entries.iter().cloned().map(move |entry| (group as u32, entry)))
+                .collect(),
             naga_options: hlsl::Options {
                 shader_model: self.shared.private_caps.shader_model,
                 binding_map,

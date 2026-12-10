@@ -345,10 +345,10 @@ float4 glass_shade(float3 world, float3 world_normal, float4 fragment, float4x4 
     if (glass_settings.appearance.z<=0.0) { return float4(clear,1.0); }
     let v=normalize(eye-world);
     let original_n=normalize(world_normal);
-    var n=select(dot(original_n,v)>=0.0, original_n, -original_n);
+    var n=select(bool3(dot(original_n,v)>=0.0), original_n, -original_n);
     let style=uint(glass_settings.effects.w+0.5);
     if (glass_settings.detail.z>0.0) {
-        let axis=select(abs(n.y)>0.95, float3(1.0,0.0,0.0), float3(0.0,1.0,0.0));
+        let axis=select(bool3(abs(n.y)>0.95), float3(1.0,0.0,0.0), float3(0.0,1.0,0.0));
         let tangent=normalize(cross(axis,n)); let bitangent=cross(n,tangent);
         let phase=time*glass_settings.detail.w;
         let p=float2(dot(world,tangent),dot(world,bitangent))*0.045;

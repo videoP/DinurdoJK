@@ -13,6 +13,7 @@ pub(in crate::renderer) struct AuthoredGlowTarget {
 }
 
 pub(in crate::renderer) struct BloomPyramid {
+    // Half, quarter, and eighth resolution.
     pub(in crate::renderer) _textures: [wgpu::Texture; 3],
     pub(in crate::renderer) views: [wgpu::TextureView; 3],
 }
@@ -234,7 +235,7 @@ pub(in crate::renderer) fn create_menu_backdrop_resources(
         label: Some("JKA lazy menu backdrop shader"),
         source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/menu_backdrop.wgsl")).into()),
     });
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let pipeline = super::ui_slang::UiShader::MenuBackdrop.render(device, &wgpu::RenderPipelineDescriptor {
         label: Some("JKA lazy menu backdrop pipeline"),
         layout: Some(&pipeline_layout),
         vertex: wgpu::VertexState {
@@ -373,7 +374,6 @@ pub(in crate::renderer) fn create_targets(
     enable_authored_glow: bool,
     enable_dof: bool,
     enable_ssao: bool,
-    ssao_resolution: u8,
     enable_ssr: bool,
     enable_resolved_depth: bool,
     enable_temporal: bool,
@@ -447,7 +447,7 @@ pub(in crate::renderer) fn create_targets(
     });
     let bloom = enable_bloom.then(|| create_bloom_pyramid(device, width, height));
     let dof = enable_dof.then(|| create_dof_target(device, width, height));
-    let ssao_history = enable_ssao.then(|| create_temporal_ssao_history(device, width, height, ssao_resolution == 1));
+    let ssao_history = enable_ssao.then(|| create_temporal_ssao_history(device, width, height));
     let ssr_history = enable_ssr.then(|| create_temporal_ssr_history(device, width, height));
     // Inactive effects still need valid sampled bindings, but no viewport-sized
     // storage. Rebuild at full size before enabling their render passes.

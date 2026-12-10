@@ -197,6 +197,7 @@ pub(in crate::scene) fn prepare_map_document_with_assets_options(
     options: MapPrepareOptions,
 ) -> Result<PreparedMap, String> {
     assets.set_allow_asset_overrides(options.allow_asset_overrides);
+    assets.set_pbr_asset_overrides(options.asset_overrides_pbr_only && options.pbr_materials);
     let document = Arc::new(document);
     let world_indices: Vec<_> = document
         .entities
@@ -672,6 +673,7 @@ pub(in crate::scene) fn prepare_map_document_with_assets_options(
         legacy_dlight_triangle_surfaces: Vec::new(),
         bsp_compiled_model_surfaces: Vec::new(),
         legacy_dlight_surfaces: Vec::new(),
+        hmm: None,
         batches,
         pvs_batches: Vec::new(),
         portal_draw_plan: PreparedPortalDrawPlan::default(),
@@ -699,8 +701,11 @@ pub(in crate::scene) fn prepare_map_document_with_assets_options(
         visibility: None,
         lights,
         static_bake_lights: Vec::new(),
+        static_lamp_pieces: Vec::new(),
         source_map_lighting,
         sun,
+        authored_sky_light: None,
+        authored_surface_emission: Vec::new(),
         baked_sun_encoding: None,
         static_light_grid: None,
         voxel_probe_gi,

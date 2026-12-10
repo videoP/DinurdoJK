@@ -1,3 +1,4 @@
+// Live on Vulkan (renderer/ui_slang.rs). Keep in step with neon_menu/neon_text.wgsl, the other-backend path.
 struct View {float4 size;};
 [[vk::binding(0, 0)]] ConstantBuffer<View> view : register(b0, space0);
 [[vk::binding(1, 0)]] Texture2D<float4> aurebesh : register(t1, space0);

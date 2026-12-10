@@ -57,6 +57,11 @@ pub struct VehicleDefinition {
     pub weap_muzzles: [Option<String>; MAX_VEHICLE_MUZZLES],
     /// TaystJK VEH_LoadVehicle resolves these before any weapMuzzleN entries.
     pub weapons: [Option<String>; 2],
+    /// VF_WEAPON turret fields are resolved in file order, BEFORE the deferred
+    /// weap1/weap2/weapMuzzle1..10 fields in TaystJK VEH_LoadVehicle.
+    pub turret_weapon_registrations: Vec<String>,
+    pub turret_weapons: [Option<String>; 2],
+    pub g2_radius: f32,
 }
 
 /// Presentation-only view of the jaPRO .veh fields. The vendored C loader
@@ -101,14 +106,34 @@ impl VehicleDefinition {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct VehicleWeaponDefinition {
+    pub name: Option<String>,
     /// `.vwp` muzzleFX, shotFX, impactFX, model and loopSound (not CS_EFFECTS).
     pub muzzle_fx: Option<String>,
     pub shot_fx: Option<String>,
     pub impact_fx: Option<String>,
     pub model: Option<String>,
     pub loop_sound: Option<String>,
+    pub projectile: bool,
+    pub has_gravity: bool,
+    pub ion_weapon: bool,
+    pub saber_blockable: bool,
+    pub g2_mark_shader: Option<String>,
+    pub g2_mark_size: f32,
+    pub speed: f32,
+    pub homing: f32,
+    pub homing_fov: f32,
+    pub lock_on_time: i32,
+    pub damage: i32,
+    pub splash_damage: i32,
+    pub splash_radius: f32,
+    pub ammo_per_shot: i32,
+    pub health: i32,
+    pub width: f32,
+    pub height: f32,
+    pub lifetime: i32,
+    pub explode_on_expire: bool,
 }
 
 pub const MAX_VEHICLE_MUZZLES: usize = 12;
@@ -138,19 +163,41 @@ impl VehicleDefinitions {
         self.weapon_definitions.get(&weapon.to_ascii_lowercase())
     }
 
-    /// `VEH_LoadVehicle`: register weap1, weap2, then weapMuzzle1..10.
-    /// `VEH_VehWeaponIndexForName` deduplicates globally by weapon name and
-    /// assigns indices starting at 1 (0 is VEH_WEAPON_NONE).
+    /// TaystJK VEH_LoadVehicle/VehWeaponIndexForName; 0 is reserved and
+    /// MAX_VEH_WEAPONS is 16. The internal .vwp name is the dedup key.
     pub fn register_weapons_for_vehicle(&self, vehicle: &str, registered: &mut Vec<String>) {
         let Some(definition) = self.get(vehicle) else { return };
-        for name in definition.weapons.iter().chain(definition.weap_muzzles.iter().take(10)) {
-            let Some(name) = name.as_deref() else { continue };
-            if !self.weapon_definitions.contains_key(&name.to_ascii_lowercase()) { continue; }
-            if !registered.iter().any(|item| item.eq_ignore_ascii_case(name)) {
-                registered.push(name.to_ascii_lowercase());
+        for name in definition.turret_weapon_registrations.iter().map(String::as_str)
+            .chain(definition.weapons.iter().chain(definition.weap_muzzles.iter().take(10)).filter_map(Option::as_deref))
+        {
+            if registered.iter().any(|key| self.weapon_definition(key)
+                .and_then(|weapon| weapon.name.as_deref()).is_some_and(|n| n.eq_ignore_ascii_case(name))) {
+                continue;
             }
+            if registered.len() >= 15 { break; }
+            if self.weapon_definition(name).is_some() { registered.push(name.to_ascii_lowercase()); }
         }
     }
+}
+
+/// A native Rust mirror of the registration table for one cgame. Rebuild only
+/// when the ordered vehicle registration history changes (including demo seeks).
+#[derive(Debug, Default)]
+pub struct VehicleWeaponTable {
+    sources: Vec<String>,
+    pub names: Vec<String>,
+}
+impl VehicleWeaponTable {
+    pub fn sync(&mut self, definitions: &VehicleDefinitions, sources: &[String]) {
+        if self.sources.as_slice() == sources { return; }
+        self.names.clear();
+        for name in sources { definitions.register_weapons_for_vehicle(name, &mut self.names); }
+        self.sources = sources.to_vec();
+    }
+    pub fn get<'a>(&self, definitions: &'a VehicleDefinitions, id: i32) -> Option<&'a VehicleWeaponDefinition> {
+        definitions.weapon_definition(self.names.get(usize::try_from(id.checked_sub(1)?).ok()?)?)
+    }
+
 }
 
 pub fn load_vehicle_definitions(assets: &mut AssetSearchPath) -> Result<VehicleDefinitions, String> {
@@ -213,6 +260,26 @@ fn parse_weapon_file(
                 "impactfx" => weapon.impact_fx = parser.token(false)?.filter(|v| !v.is_empty()),
                 "model" => weapon.model = parser.token(false)?.filter(|v| !v.is_empty()),
                 "loopsound" => weapon.loop_sound = parser.token(false)?.filter(|v| !v.is_empty()),
+                "name" => { let value = parser.token(false)?; if weapon.name.is_none() { weapon.name = value; } }
+                "g2markshader" => weapon.g2_mark_shader = parser.token(false)?.filter(|v| !v.is_empty()),
+                "projectile" => weapon.projectile = parser.token(false)?.and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0) != 0.0,
+                "hasgravity" => weapon.has_gravity = parser.token(false)?.and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0) != 0.0,
+                "ionweapon" => weapon.ion_weapon = parser.token(false)?.and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0) != 0.0,
+                "saberblockable" => weapon.saber_blockable = parser.token(false)?.and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0) != 0.0,
+                "explodeonexpire" => weapon.explode_on_expire = parser.token(false)?.and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0) != 0.0,
+                "g2marksize" => weapon.g2_mark_size = parser.token(false)?.and_then(|v| v.parse().ok()).unwrap_or(0.0),
+                "speed" => weapon.speed = parser.token(false)?.and_then(|v| v.parse().ok()).unwrap_or(0.0),
+                "homing" => weapon.homing = parser.token(false)?.and_then(|v| v.parse().ok()).unwrap_or(0.0),
+                "homingfov" => weapon.homing_fov = parser.token(false)?.and_then(|v| v.parse().ok()).unwrap_or(0.0),
+                "splashradius" => weapon.splash_radius = parser.token(false)?.and_then(|v| v.parse().ok()).unwrap_or(0.0),
+                "width" => weapon.width = parser.token(false)?.and_then(|v| v.parse().ok()).unwrap_or(0.0),
+                "height" => weapon.height = parser.token(false)?.and_then(|v| v.parse().ok()).unwrap_or(0.0),
+                "lockontime" => weapon.lock_on_time = parser.token(false)?.and_then(|v| v.parse().ok()).unwrap_or(0),
+                "damage" => weapon.damage = parser.token(false)?.and_then(|v| v.parse().ok()).unwrap_or(0),
+                "splashdamage" => weapon.splash_damage = parser.token(false)?.and_then(|v| v.parse().ok()).unwrap_or(0),
+                "ammopershot" => weapon.ammo_per_shot = parser.token(false)?.and_then(|v| v.parse().ok()).unwrap_or(0),
+                "health" => weapon.health = parser.token(false)?.and_then(|v| v.parse().ok()).unwrap_or(0),
+                "lifetime" => weapon.lifetime = parser.token(false)?.and_then(|v| v.parse().ok()).unwrap_or(0),
                 _ => parser.skip_rest_of_line(),
             }
         }
@@ -244,6 +311,9 @@ fn parse_vehicle_file(
         let mut pod = PodracerDefinition::default();
         let mut weap_muzzles: [Option<String>; MAX_VEHICLE_MUZZLES] = Default::default();
         let mut weapons: [Option<String>; 2] = Default::default();
+        let mut turret_weapon_registrations = Vec::new();
+        let mut turret_weapons: [Option<String>; 2] = Default::default();
+        let mut g2_radius = 0.0;
         loop {
             let Some(key) = parser.token(true)? else {
                 return Err(format!("unexpected EOF while parsing vehicle {name:?}"));
@@ -274,6 +344,13 @@ fn parse_vehicle_file(
                 continue;
             }
             match lower.as_str() {
+                "turret1weap" | "turret2weap" => {
+                    let slot = usize::from(lower == "turret2weap");
+                    let value = parser.token(false)?.filter(|v| !v.is_empty() && v != "0");
+                    if let Some(name) = &value { turret_weapon_registrations.push(name.clone()); }
+                    turret_weapons[slot] = value;
+                }
+                "g2radius" => parse_camera_float(&mut parser, &mut g2_radius)?,
                 "weap1" | "weap2" => {
                     let slot = usize::from(lower == "weap2");
                     weapons[slot] = parser.token(false)?
@@ -349,6 +426,9 @@ fn parse_vehicle_file(
                     pod,
                     weap_muzzles,
                     weapons,
+                    turret_weapon_registrations,
+                    turret_weapons,
+                    g2_radius,
                 });
         }
     }
@@ -513,6 +593,24 @@ speed 2500
         assert_eq!(db.weapon_definition(&registered[1]).unwrap().model.as_deref(), Some("models/weapons2/tie/torpedo.md3"));
         db.register_weapons_for_vehicle("tie-fighter", &mut registered);
         assert_eq!(registered.len(), 2);
+    }
+
+    #[test]
+    fn turret_fields_register_in_file_order_before_deferred_weapons() {
+        let mut defs = BTreeMap::new();
+        parse_vehicle_file(b"ship {\nmodel ship\nweap1 laser\nturret2Weap rear\nturret1Weap front\nweap2 bomb\nweapMuzzle1 laser\n}", &mut defs).unwrap();
+        let mut weapons = BTreeMap::new();
+        for name in ["laser", "rear", "front", "bomb"] {
+            parse_weapon_file(format!("{name} {{\nname {name}\nprojectile 1\nspeed 1200\n}}\n").as_bytes(), &mut weapons).unwrap();
+        }
+        let db = VehicleDefinitions { definitions: defs, weapon_definitions: weapons };
+        let mut table = VehicleWeaponTable::default();
+        table.sync(&db, &["ship".to_owned()]);
+        assert_eq!(table.names, ["rear", "front", "laser", "bomb"]);
+        assert_eq!(table.get(&db, 4).unwrap().speed, 1200.0);
+        assert!(table.get(&db, 0).is_none());
+        table.sync(&db, &[]);
+        assert!(table.names.is_empty());
     }
 
 }

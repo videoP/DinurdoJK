@@ -301,7 +301,7 @@ struct LavaPipelines {
     surface: wgpu::RenderPipeline,
     /// Authored-glow source: same geometry and emissive, no depth write.
     glow: wgpu::RenderPipeline,
-    /// r_showtris lava bit: x-ray lines in the world pass format, created on first use.
+    /// r_showtris lava bit: depth-tested lines in the world pass format, created on first use.
     wire: Option<wgpu::RenderPipeline>,
     wire_failed: bool,
 }
@@ -1017,7 +1017,7 @@ enum LavaPipelineKind {
     Surface,
     /// Authored-glow source: same geometry and emissive, no depth write.
     Glow,
-    /// r_showtris: lines, never occluded (JKA DrawTris x-ray), no depth write.
+    /// r_showtris: depth-tested lines, no depth write.
     Wire,
 }
 
@@ -1030,7 +1030,7 @@ fn lava_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &
         LavaPipelineKind::Glow => ("Ninja lava authored-glow source", "lava_glow_fragment", false,
             super::camera_depth_compare(), wgpu::PolygonMode::Fill),
         LavaPipelineKind::Wire => ("Ninja lava wireframe", "lava_wire_fragment", false,
-            wgpu::CompareFunction::Always, wgpu::PolygonMode::Line),
+            super::camera_depth_compare(), wgpu::PolygonMode::Line),
     };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),

@@ -1,4 +1,5 @@
-// Source translation of fully composed neon_footer WGSL. WGSL column vectors are stored as Slang rows; use -matrix-layout-row-major.
+// Live on Vulkan (renderer/ui_slang.rs). Keep in step with neon_menu/neon_footer.wgsl, the other-backend path.
+// Source translation of fully composed neon_footer WGSL.
 #include "post_translation_ops.slang"
 struct Footer {
     float4 screen;
@@ -14,7 +15,7 @@ struct Out {
     [[vk::location(0)]] float2 uv : TEXCOORD0;
 };
 [shader("vertex")]
-Out vs_main(uint index : SV_VertexID) {
+Out vs_main(uint index : SV_VulkanVertexID) {
     let xy : float2[6] = {float2(0.,0.),float2(1.,0.),float2(0.,1.),float2(0.,1.),float2(1.,0.),float2(1.,1.)};
     let pos = xy[index];
     var djk_out : Out = {};

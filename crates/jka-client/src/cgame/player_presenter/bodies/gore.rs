@@ -482,6 +482,7 @@ impl PlayerPresenter {
                 overlay.ghoul2_gpu = Some(overlay_skin);
                 overlay.texture = Some(Arc::clone(&assets.albedo));
                 overlay.alpha_mode = crate::renderer::DynamicModelAlphaMode::Mask;
+                overlay.ao_glm = None;
                 overlay.rt_skinned_key = None;
                 overlay.authored_glow = false;
                 overlays.push(overlay);
@@ -610,8 +611,9 @@ impl PlayerPresenter {
                     indices: Arc::clone(&surface.indices),
                     lighting_origin: body.lighting_origin,
                     rt_rigid: None,
+                    ao_glm: None,
                     rt_skinned_key: None,
-                    ghoul2_gpu: Some(Ghoul2GpuSkinning { skin_gore: None, foliage_wind: false,
+                    ghoul2_gpu: Some(Ghoul2GpuSkinning { capsule_proxy: None, skin_gore: None, foliage_wind: false,
                         mesh_key: Arc::clone(&surface.key),
                         vertices: Arc::clone(&surface.vertices),
                         indices: Arc::clone(&surface.indices),

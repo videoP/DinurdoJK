@@ -163,6 +163,9 @@ override ENABLE_JUMP_SHADE: bool = false;
 override ENABLE_CLASSIC_RENDER_FLAGS: bool = true; // r_fullbright / r_vertexLight / r_lightmap
 override ENABLE_BAKED_SUN_RELIGHT: bool = false;
 override ENABLE_STATIC_BSP_AO: bool = true; // cached BSP ambient occlusion
+// r_staticBspAoMode atlas: AO from the world-density R8 atlas (bindings 18/19)
+// instead of the lightmap composite. Off = no atlas fetch or sample.
+override ENABLE_STATIC_BSP_AO_ATLAS: bool = false;
 override ENABLE_DELUXE: bool = true; // directional baked lighting (deluxemap / lightgrid) on PBR surfaces
 override ENABLE_DELUXE_SPECULAR: bool = true; // GGX lobe from the baked light direction
 override ENABLE_PLANAR_DEBUG: bool = true; // r_planarDebug views
@@ -205,8 +208,10 @@ override PBR_VERTEX_LIGHTGRID: bool = false;
 @group(1) @binding(0) var base_texture: texture_2d<f32>;
 @group(1) @binding(1) var base_sampler: sampler;
 @group(1) @binding(34) var baked_local_texture: texture_2d_array<f32>;
+@group(1) @binding(37) var gi_atlas_texture: texture_2d_array<f32>;
 // Composed static-sun shadow amount for r_staticWorldCsm (lightmap_sun.wgsl).
 @group(1) @binding(35) var static_sun_aux: texture_2d<f32>;
+@group(1) @binding(38) var static_sun_detail: texture_2d<f32>;
 @group(1) @binding(2) var lightmap_texture: texture_2d<f32>;
 @group(1) @binding(3) var lightmap_sampler: sampler;
 @group(1) @binding(4) var<uniform> material: Material;
@@ -254,6 +259,42 @@ override PBR_VERTEX_LIGHTGRID: bool = false;
 @group(2) @binding(13) var irradiance_volume: texture_3d<f32>;
 @group(2) @binding(14) var<uniform> irradiance_volume_info: IrradianceVolumeSettings;
 @group(2) @binding(16) var<storage, read> legacy_dlight_surface_masks: array<u32>;
+@group(2) @binding(18) var<storage, read> static_ao_atlas_uv: array<vec2<f32>>;
+@group(2) @binding(19) var static_ao_atlas: texture_2d<f32>;
+@group(2) @binding(20) var cached_world_atlas: texture_2d_array<f32>;
+@group(2) @binding(21) var<storage,read> cached_world_gi: array<u32>;
+fn cached_world_grid() -> vec4<u32> {
+    return vec4<u32>(cached_world_gi[0],cached_world_gi[1],cached_world_gi[2],cached_world_gi[3]);
+}
+fn cached_world_uv(uv:vec2<f32>) -> vec2<f32> {
+    let grid=cached_world_grid(); let page=material.wave_funcs.w;
+    if grid.x==0u || page==0u || page>grid.w { return vec2(-1.0); }
+    let record=page*4u;
+    let size=vec2<u32>(cached_world_gi[record],cached_world_gi[record+1u]);
+    let p=min(vec2<u32>(clamp(uv,vec2(0.0),vec2(1.0))*vec2<f32>(size)),size-1u);
+    let chart=cached_world_gi[cached_world_gi[record+2u]+p.y*size.x+p.x];
+    if chart==0u { return vec2(-1.0); }
+    let t=bitcast<vec4<f32>>(vec4<u32>(cached_world_gi[chart],cached_world_gi[chart+1u],cached_world_gi[chart+2u],cached_world_gi[chart+3u]));
+    return uv*t.xy+t.zw;
+}
+// Atlas coordinate of a static world vertex; negative when it has none (vertex
+// lit, moved, instanced shells, or vertices appended after the BSP set).
+fn static_ao_vertex_uv(vertex_index: u32, instance_index: u32) -> vec2<f32> {
+    if (!ENABLE_STATIC_BSP_AO_ATLAS || instance_index != 0u
+        || vertex_index >= arrayLength(&static_ao_atlas_uv)) {
+        return vec2<f32>(-1.0);
+    }
+    return static_ao_atlas_uv[vertex_index];
+}
+// AO visibility from the packed varying: w <= 1 is vertex AO; the vertex stage
+// writes 3 when the surface has atlas texels at `uv` (R8 occlusion, strength
+// already applied by the baker).
+fn static_ao_visibility(ao: f32, uv: vec2<f32>) -> f32 {
+    if (ENABLE_STATIC_BSP_AO_ATLAS && ao > 2.0) {
+        return 1.0 - textureSampleLevel(static_ao_atlas, static_lightgrid_sampler, uv, 0.0).r;
+    }
+    return clamp(ao, 0.0, 1.0);
+}
 @group(3) @binding(0) var shadow_texture: texture_depth_2d_array;
 @group(3) @binding(1) var shadow_sampler: sampler_comparison;
 @group(3) @binding(2) var<uniform> shadow_settings: ShadowSettings;
@@ -809,6 +850,10 @@ fn world_vertex(input: VertexIn, instance_index: u32, legacy_dlight_surface_id: 
         output.color = baked_additive_vertex_gain(input.color, input.lightmap_uv.x);
     }
     output.sky_dir_ao = vec4<f32>(world_position - camera.camera_pos_time.xyz, input.static_ao);
+    if (ENABLE_VOXEL_GI && voxel_gi.origin_enabled.w > 4.5) {
+        // No address for deforming/sprite/unsupported vertex paths by default.
+        output.sky_dir_ao = vec4<f32>(0.0,0.0,0.0,input.static_ao);
+    }
     output.world_position = world_position;
     output.world_normal = normalize(source_normal);
     if (ENABLE_SURFACE_DEFORMATION) {
@@ -907,16 +952,47 @@ fn world_vertex(input: VertexIn, instance_index: u32, legacy_dlight_surface_id: 
     return world_vertex(moved_shader_input(input), instance_index, legacy_dlight_surface_id);
 }
 
-@vertex fn vs_main(input: VertexIn, @builtin(instance_index) instance_index: u32) -> VertexOut {
-    return world_vertex(input, instance_index, 0xffffffffu);
+// Mode 5 only: immutable indexed-vertex table. No material or lightmap
+// lookup per fragment. Two FP16 texels preserve integer and fractional parts.
+fn material_gi_vertex_coord(index:u32,instance:u32)->vec3<f32> {
+    if (!ENABLE_VOXEL_GI || voxel_gi.origin_enabled.w <= 4.5 || instance != 0u) {return vec3<f32>(0.0);}
+    let dim=textureDimensions(voxel_gi_area);
+    if (index>=dim.x*dim.y*dim.z/2u) {return vec3<f32>(0.0);}
+    let i=index*2u;
+    let p=vec3<i32>(i32(i%dim.x),i32((i/dim.x)%dim.y),i32(i/(dim.x*dim.y)));
+    let a=textureLoad(voxel_gi_area,p,0);
+    let b=textureLoad(voxel_gi_area,p+vec3<i32>(1,0,0),0);
+    return vec3<f32>(a.xy+b.xy,a.z);
+}
+@vertex fn vs_main(input: VertexIn, @builtin(instance_index) instance_index: u32, @builtin(vertex_index) vertex_index:u32) -> VertexOut {
+    var output=world_vertex(input, instance_index, 0xffffffffu);
+    if (ENABLE_VOXEL_GI && voxel_gi.origin_enabled.w > 4.5) {
+        output.sky_dir_ao=vec4<f32>(material_gi_vertex_coord(vertex_index,instance_index),output.sky_dir_ao.w);
+    }
+    let ao_uv = static_ao_vertex_uv(vertex_index, instance_index);
+    if (ao_uv.x >= 0.0 && output.ocean_vertex <= 0.5) {
+        output.ocean_uv_m = ao_uv;
+        output.sky_dir_ao.w = 3.0;
+    }
+    return output;
 }
 
 @vertex fn vs_main_legacy(
     input: VertexIn,
     @location(6) legacy_dlight_surface_id: u32,
     @builtin(instance_index) instance_index: u32,
+    @builtin(vertex_index) vertex_index:u32,
 ) -> VertexOut {
-    return world_vertex(input, instance_index, legacy_dlight_surface_id);
+    var output=world_vertex(input, instance_index, legacy_dlight_surface_id);
+    if (ENABLE_VOXEL_GI && voxel_gi.origin_enabled.w > 4.5) {
+        output.sky_dir_ao=vec4<f32>(material_gi_vertex_coord(vertex_index,instance_index),output.sky_dir_ao.w);
+    }
+    let ao_uv = static_ao_vertex_uv(vertex_index, instance_index);
+    if (ao_uv.x >= 0.0 && output.ocean_vertex <= 0.5) {
+        output.ocean_uv_m = ao_uv;
+        output.sky_dir_ao.w = 3.0;
+    }
+    return output;
 }
 
 // Submerged Hybrid draws Blue Water's own clipmap (`OceanVertex`: offset from
@@ -999,7 +1075,9 @@ fn native_ocean_grid(input: NativeOceanVertexIn) -> vec2<f32> {
 // @djk-include geometry/sky.wgsl#sky_vertex
 
 @vertex fn vs_sky(input: VertexIn, @builtin(instance_index) instance_index: u32) -> VertexOut {
-    return sky_vertex(input, instance_index, 0xffffffffu);
+    var output=sky_vertex(input, instance_index, 0xffffffffu);
+    output.sky_dir_ao=vec4<f32>(output.world_position-camera.camera_pos_time.xyz,output.sky_dir_ao.w);
+    return output;
 }
 
 @vertex fn vs_sky_legacy(
@@ -1007,7 +1085,9 @@ fn native_ocean_grid(input: NativeOceanVertexIn) -> vec2<f32> {
     @location(6) legacy_dlight_surface_id: u32,
     @builtin(instance_index) instance_index: u32,
 ) -> VertexOut {
-    return sky_vertex(input, instance_index, legacy_dlight_surface_id);
+    var output=sky_vertex(input, instance_index, legacy_dlight_surface_id);
+    output.sky_dir_ao=vec4<f32>(output.world_position-camera.camera_pos_time.xyz,output.sky_dir_ao.w);
+    return output;
 }
 
 // @djk-include materials/pbr_surface.wgsl#geometric_frame
@@ -1067,7 +1147,14 @@ fn sample_cascade_shadow_bevy(input: VertexOut, normal: vec3<f32>, cascade: i32)
         return 1.0;
     }
     let uv = ndc.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5, 0.5);
-    return min(sample_shadow_map_bevy_castano(uv, ndc.z, cascade), sample_dynamic_cascade(input.world_position, normal, cascade));
+    let moving = sample_dynamic_cascade(input.world_position, normal, cascade);
+    let static_vis = sample_shadow_map_bevy_castano(uv, ndc.z, cascade);
+    // Original lightmaps already contain static shadowing. Only darken for
+    // newly blocked sunlight, using static visibility as an admission gate.
+    if shadow_settings.params.w > 1.1 && shadow_settings.params.w < 1.5 {
+        return 1.0 - (1.0 - moving) * static_vis;
+    }
+    return min(static_vis, moving);
 }
 
 fn shader_sun_sky_admission(input: VertexOut, cascade: i32) -> f32 {
@@ -1147,7 +1234,11 @@ fn cascaded_shadow_visibility(input: VertexOut, normal: vec3<f32>) -> f32 {
                 );
             }
         }
-        return visibility * shader_sun_sky_admission(input, cascade);
+        let sky = shader_sun_sky_admission(input, cascade);
+        if shadow_settings.params.w > 1.1 && shadow_settings.params.w < 1.5 {
+            return 1.0 - (1.0 - visibility) * sky;
+        }
+        return visibility * sky;
     }
 
     var visibility = sample_cascade_shadow_legacy(input, normal, cascade);
@@ -1215,7 +1306,7 @@ fn sample_local_shadow_visibility(light: PointLight, world_position: vec3<f32>, 
 fn sun_shadow_transmission(input: VertexOut, normal: vec3<f32>) -> vec3<f32> {
     if (!ENABLE_CASCADED_SHADOWS) { return vec3<f32>(1.0); }
     let opaque_visibility = cascaded_shadow_visibility(input, normal);
-    if (opaque_visibility <= 0.0 || shadow_settings.params.w > 1.5 || (lighting_settings.feature_flags.z & 0x200u) == 0u) {
+    if (opaque_visibility <= 0.0 || shadow_settings.params.w > 1.1 || (lighting_settings.feature_flags.z & 0x200u) == 0u) {
         return vec3<f32>(opaque_visibility);
     }
     let transmission = raster_sun_glass_throughput(input.world_position, normal);
@@ -1396,6 +1487,167 @@ fn sample_voxel_gi_volume(world_position: vec3<f32>, area: bool) -> vec3<f32> {
     return textureSampleLevel(voxel_gi_point, static_lightgrid_sampler, uvw, 0.0).rgb * 8.0;
 }
 
+// Source common_fxc.h bumpBasis, and the frame about the normal that the RC
+// lightmap bake (rnm_bake.wgsl rnm_frame) rotated it by.
+const RNM_BASIS = array<vec3<f32>, 3>(
+    vec3<f32>(0.81649661064147949, 0.0, 0.57735025882720947),
+    vec3<f32>(-0.40824833512306213, 0.70710676908493042, 0.57735025882720947),
+    vec3<f32>(-0.40824821591377258, -0.7071068286895752, 0.57735025882720947),
+);
+fn rnm_frame(n: vec3<f32>) -> mat3x3<f32> {
+    let reference = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.z) > 0.9);
+    let t = normalize(cross(reference, n));
+    return mat3x3<f32>(t, cross(n, t), n);
+}
+// Bilinear read of one bake layer (rgba16float array, unfilterable binding).
+
+fn cached_world_layer(uv: vec2<f32>, layer: u32) -> vec3<f32> {
+    let grid = cached_world_grid();
+    if (grid.x == 0u) { return vec3<f32>(0.0); }
+    let slot = layer;
+    let dims = vec2<i32>(grid.yz);
+    let stride = (dims + 127) / 128 * 128;
+    let origin = vec2<i32>(i32(slot % grid.x), i32(slot / grid.x)) * stride;
+    let at = uv * vec2<f32>(dims) - 0.5;
+    let p = vec2<i32>(floor(at)); let f = fract(at);
+    let a = textureLoad(cached_world_atlas, origin + clamp(p, vec2(0), dims - 1), 0, 0);
+    let b = textureLoad(cached_world_atlas, origin + clamp(p + vec2(1,0), vec2(0), dims - 1), 0, 0);
+    let c = textureLoad(cached_world_atlas, origin + clamp(p + vec2(0,1), vec2(0), dims - 1), 0, 0);
+    let d = textureLoad(cached_world_atlas, origin + clamp(p + vec2(1,1), vec2(0), dims - 1), 0, 0);
+    let w=vec4<f32>((1.0-f.x)*(1.0-f.y),f.x*(1.0-f.y),(1.0-f.x)*f.y,f.x*f.y)
+        *vec4<f32>(a.a,b.a,c.a,d.a);
+    let total=dot(w,vec4<f32>(1.0));
+    return max((a.rgb*w.x+b.rgb*w.y+c.rgb*w.z+d.rgb*w.w)/max(total,1e-6),vec3<f32>(0.0));
+}
+fn cached_world_indirect(input: VertexOut, albedo: vec3<f32>, uv: vec2<f32>, weather: WeatherSurfaceResponse,
+    shared_frame: mat3x3<f32>, shared_surface: PbrSurface) -> vec3<f32> {
+    let original_lm = input.lightmap_uv;
+    if (!ENABLE_VOXEL_GI || cached_world_grid().x == 0u || camera.render_flags.x != 0u
+        || any(original_lm < vec2<f32>(0.0)) || any(original_lm > vec2<f32>(1.0)) || !lightmapped_shadow_receiver(input)) {
+        return vec3<f32>(0.0);
+    }
+    let lm=cached_world_uv(original_lm);
+    if any(lm<vec2(0.0)) || any(lm>vec2(1.0)) {return vec3<f32>(0.0);}
+    var incoming = cached_world_layer(lm, 0u);
+    var diffuse_weight = 1.0;
+    var ambient_occlusion = 1.0;
+    if (ENABLE_PBR) {
+        let surface = pbr_surface_for_path(input, albedo, uv, weather, shared_frame, shared_surface);
+        if ((material_flags() & (MATERIAL_FLAG_ROUGHNESS_MAP | MATERIAL_FLAG_METALLIC_MAP)) != 0u) {
+            diffuse_weight = 1.0 - surface.metallic; ambient_occlusion = surface.ao;
+        }
+        if ((material_flags() & MATERIAL_FLAG_NORMAL_MAP) != 0u) {
+            let frame = rnm_frame(normalize(input.world_normal));
+            var dp = vec3<f32>(saturate(dot(surface.n, frame * RNM_BASIS[0])),
+                saturate(dot(surface.n, frame * RNM_BASIS[1])), saturate(dot(surface.n, frame * RNM_BASIS[2])));
+            dp *= dp;
+            let sum = dp.x + dp.y + dp.z;
+            if (sum > 1e-5) {
+                incoming = (dp.x * cached_world_layer(lm,1u) + dp.y * cached_world_layer(lm,2u) + dp.z * cached_world_layer(lm,3u)) / sum;
+            }
+        }
+    }
+    return incoming * albedo * diffuse_weight * ambient_occlusion * (1.0 / 3.141592653589793);
+}
+
+fn rnm_layer(uv: vec2<f32>, layer: i32) -> vec3<f32> {
+    var dims = vec2<i32>(textureDimensions(gi_atlas_texture));
+    var origin = vec2<i32>(0);
+    var slice = layer;
+    let grid = vec4<u32>(voxel_gi.inv_cell);
+    if (voxel_gi.origin_enabled.w > 2.5 && voxel_gi.origin_enabled.w < 3.5 && grid.x != 0u) {
+        let page = material.wave_funcs.w;
+        if (page == 0u || page > grid.w || all(dims == vec2<i32>(1))) { return vec3<f32>(0.0); }
+        let slot = (page - 1u) * 4u + u32(layer);
+        dims = vec2<i32>(grid.yz);
+        let stride = (dims + 127) / 128 * 128;
+        origin = vec2<i32>(i32(slot % grid.x), i32(slot / grid.x)) * stride;
+        slice = 0;
+    }
+    let at = uv * vec2<f32>(dims) - 0.5;
+    let p = vec2<i32>(floor(at)); let f = fract(at);
+    let a = textureLoad(gi_atlas_texture, origin + clamp(p, vec2(0), dims - 1), slice, 0).rgb;
+    let b = textureLoad(gi_atlas_texture, origin + clamp(p + vec2(1, 0), vec2(0), dims - 1), slice, 0).rgb;
+    let c = textureLoad(gi_atlas_texture, origin + clamp(p + vec2(0, 1), vec2(0), dims - 1), slice, 0).rgb;
+    let d = textureLoad(gi_atlas_texture, origin + clamp(p + vec2(1, 1), vec2(0), dims - 1), slice, 0).rgb;
+    return max(mix(mix(a, b, f.x), mix(c, d, f.x), f.y), vec3<f32>(0.0));
+}
+// Packed atlas: keep interpolation within its authored page tile, even if
+// the adjacent tile contains unrelated surfaces. Native page mode is unchanged.
+fn surfel_atlas_layer(uv: vec2<f32>) -> vec3<f32> {
+    let atlas_grid = vec4<u32>(voxel_gi.inv_cell);
+    if (atlas_grid.x == 0u) { return rnm_layer(uv, 0); }
+    let page_plus_one = material.wave_funcs.w;
+    if (page_plus_one == 0u || page_plus_one > atlas_grid.w) { return vec3<f32>(0.0); }
+    let page = page_plus_one - 1u;
+    let tile = vec2<i32>(atlas_grid.yz);
+    let origin = vec2<i32>(i32(page % atlas_grid.x), i32(page / atlas_grid.x)) * tile;
+    let at = uv * vec2<f32>(tile) - 0.5;
+    let p = vec2<i32>(floor(at)); let f = fract(at);
+    let a = textureLoad(gi_atlas_texture, origin + clamp(p, vec2(0), tile - 1), 0, 0).rgb;
+    let b = textureLoad(gi_atlas_texture, origin + clamp(p + vec2(1,0), vec2(0), tile - 1), 0, 0).rgb;
+    let c = textureLoad(gi_atlas_texture, origin + clamp(p + vec2(0,1), vec2(0), tile - 1), 0, 0).rgb;
+    let d = textureLoad(gi_atlas_texture, origin + clamp(p + vec2(1,1), vec2(0), tile - 1), 0, 0).rgb;
+    return max(mix(mix(a,b,f.x),mix(c,d,f.x),f.y),vec3<f32>(0.0));
+}
+// Surfel probe grid (method 4, surfel_gi/probes.wgsl): world-space ambient
+// cubes for receivers without BSP lightmap UVs. Six face slabs stacked in Z
+// (+X,-X,+Y,-Y,+Z,-Z); a = face coverage. Returns premultiplied rgb and the
+// N^2-weighted coverage; texel centres are clamped per slab, as Bevy's
+// irradiance volume does, so filtering never crosses faces.
+fn rc_probe_irradiance(position: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
+    if (voxel_gi.bounds_strength.y < 1.5) { return vec4<f32>(0.0); }
+    let dims = vec3<f32>(textureDimensions(voxel_gi_point));
+    let lanes = select(1.0, 2.0, voxel_gi.bounds_strength.z > 1.5);
+    let res = vec3<f32>(dims.x / lanes, dims.y, dims.z / 6.0);
+    // Lattice point i sits at origin + i * spacing, i.e. at texel centre i.
+    let cell = (position + n * 8.0 - voxel_gi.origin_enabled.xyz) / voxel_gi.bounds_strength.x + 0.5;
+    let stp = clamp(cell, vec3<f32>(0.5), res - vec3<f32>(0.5));
+    let nn = n * n;
+    let fx = select(0.0, 1.0, n.x < 0.0);
+    let fy = select(2.0, 3.0, n.y < 0.0);
+    let fz = select(4.0, 5.0, n.z < 0.0);
+    let sx = textureSampleLevel(voxel_gi_point, static_lightgrid_sampler, vec3<f32>(stp.xy, stp.z + fx * res.z) / dims, 0.0);
+    let sy = textureSampleLevel(voxel_gi_point, static_lightgrid_sampler, vec3<f32>(stp.xy, stp.z + fy * res.z) / dims, 0.0);
+    let sz = textureSampleLevel(voxel_gi_point, static_lightgrid_sampler, vec3<f32>(stp.xy, stp.z + fz * res.z) / dims, 0.0);
+    let first = sx * nn.x + sy * nn.y + sz * nn.z;
+    if lanes < 1.5 { return first; }
+    let offset = vec3<f32>(0.5, 0.0, 0.0);
+    let dx = textureSampleLevel(voxel_gi_point, static_lightgrid_sampler, vec3<f32>(stp.xy, stp.z + fx * res.z) / dims + offset, 0.0);
+    let dy = textureSampleLevel(voxel_gi_point, static_lightgrid_sampler, vec3<f32>(stp.xy, stp.z + fy * res.z) / dims + offset, 0.0);
+    let dz = textureSampleLevel(voxel_gi_point, static_lightgrid_sampler, vec3<f32>(stp.xy, stp.z + fz * res.z) / dims + offset, 0.0);
+    let second = dx * nn.x + dy * nn.y + dz * nn.z;
+    let sum = select(vec3<f32>(0.0), first.rgb / max(first.a, 0.05), first.a > 0.05)
+        + select(vec3<f32>(0.0), second.rgb / max(second.a, 0.05), second.a > 0.05);
+    return vec4<f32>(sum, select(0.0, 1.0, max(first.a, second.a) > 0.05));
+}
+fn rc_probe_covers(input: VertexOut) -> bool {
+    return rc_probe_irradiance(input.world_position, normalize(input.world_normal)).a > 0.05;
+}
+// Whether voxel_probe_indirect's active RC receiver can light this fragment.
+// Fully Realtime shrinks its flat ambient only there. Screen methods and the
+// lightmap bake keep their previous whole-world ownership.
+fn rc_receiver_covered(input: VertexOut) -> bool {
+    if (!ENABLE_VOXEL_GI || camera.render_flags.x != 0u || voxel_gi.origin_enabled.w < 0.5) {
+        return false;
+    }
+    if (voxel_gi.origin_enabled.w > 4.5) {
+        let c = input.sky_dir_ao.xyz;
+        let dims = vec3<f32>(textureDimensions(voxel_gi_point));
+        let page = round(c.z);
+        return !(page < 1.0 || page > dims.z || abs(c.z - page) > 0.001 || input.ocean_vertex > 0.0 || input.shell_kind != 0u
+            || any(c.xy < vec2<f32>(0.0)) || any(c.xy > dims.xy));
+    }
+    if (voxel_gi.origin_enabled.w > 3.5) {
+        if voxel_gi.bounds_strength.z < 0.0 { return false; } // dynamic-only GI does not replace world ambient
+        let lm = input.lightmap_uv;
+        let atlas = !(any(lm < vec2<f32>(0.0)) || any(lm > vec2<f32>(1.0))
+            || all(textureDimensions(gi_atlas_texture) == vec2<u32>(1u))
+            || !lightmapped_shadow_receiver(input));
+        return atlas || (input.ocean_vertex <= 0.0 && input.shell_kind == 0u && rc_probe_covers(input));
+    }
+    return voxel_gi.origin_enabled.w > 1.5;
+}
 fn voxel_probe_indirect(
     input: VertexOut,
     albedo: vec3<f32>,
@@ -1420,6 +1672,78 @@ fn voxel_probe_indirect(
             diffuse_weight = 1.0 - surface.metallic;
             ambient_occlusion = surface.ao;
         }
+    }
+    // Material texture-space resolve (mode 5). Chart addresses come from
+    // unwrapped BASE material UVs, never from authored BSP lightmap UVs.
+    // A 3D slice is sampled at its exact center: hardware bilinear XY, no
+    // mixing across pages. Each chart has the bake rasterizer's own gutters.
+    if (voxel_gi.origin_enabled.w > 4.5) {
+        let c=input.sky_dir_ao.xyz;
+        let dims=vec3<f32>(textureDimensions(voxel_gi_point));
+        let page=round(c.z);
+        if (page<1.0 || page>dims.z || abs(c.z-page)>0.001 || input.ocean_vertex>0.0 || input.shell_kind!=0u
+            || any(c.xy<vec2<f32>(0.0)) || any(c.xy>dims.xy)) {return vec3<f32>(0.0);}
+        let coord=vec3<f32>(c.xy/dims.xy,(page-0.5)/dims.z);
+        let incoming=max(textureSampleLevel(voxel_gi_point,static_lightgrid_sampler,coord,0.0).rgb,vec3<f32>(0.0));
+        return incoming*albedo*diffuse_weight*ambient_occlusion*(voxel_gi.bounds_strength.w/3.141592653589793);
+    }
+    // Surfel surface-space resolve (mode 4). Slot 34 is a native BSP page
+    // with physical diffuse irradiance. Missing/inline pages bind the 1x1
+    // white fallback, which MUST NOT be interpreted as illumination.
+    if (voxel_gi.origin_enabled.w > 3.5) {
+        let lm = input.lightmap_uv;
+        if (any(lm < vec2<f32>(0.0)) || any(lm > vec2<f32>(1.0))
+            || all(textureDimensions(gi_atlas_texture)==vec2<u32>(1u))
+            || !lightmapped_shadow_receiver(input)) {
+            // No lightmap texel (vertex-lit props, misc_models): read the
+            // same surfel cache through the world-space probe grid.
+            if (input.ocean_vertex > 0.0 || input.shell_kind != 0u) { return vec3<f32>(0.0); }
+            let probe = rc_probe_irradiance(input.world_position, n);
+            if (probe.a <= 0.05) { return vec3<f32>(0.0); }
+            return probe.rgb / probe.a * albedo * diffuse_weight * ambient_occlusion
+                * (voxel_gi.bounds_strength.w / 3.141592653589793);
+        }
+        return surfel_atlas_layer(lm) * albedo * diffuse_weight * ambient_occlusion
+            * (voxel_gi.bounds_strength.w / 3.141592653589793);
+    }
+    // RC lightmap bake (mode 3, radiance_cascades/rnm_bake.wgsl): the page's
+    // slot-34 layers hold flat irradiance and the three Source bump-basis
+    // irradiances. Normal-mapped materials blend the basis layers exactly as
+    // Source LightmappedGeneric (lightmappedgeneric_ps2_3_x.h: clamped dots
+    // with the basis, squared, normalized by their sum); others use the flat
+    // layer, as Source's unbumped lightmaps do.
+    if (voxel_gi.origin_enabled.w > 2.5) {
+        let lm = input.lightmap_uv;
+        if (lm.x < 0.0 || all(textureDimensions(gi_atlas_texture) == vec2<u32>(1u))) { return vec3<f32>(0.0); }
+        var incoming = rnm_layer(lm, 0);
+        if (ENABLE_PBR && (material_flags() & MATERIAL_FLAG_NORMAL_MAP) != 0u) {
+            let frame = rnm_frame(normalize(input.world_normal));
+            var dp = vec3<f32>(saturate(dot(n, frame * RNM_BASIS[0])),
+                saturate(dot(n, frame * RNM_BASIS[1])), saturate(dot(n, frame * RNM_BASIS[2])));
+            dp *= dp;
+            let sum = dp.x + dp.y + dp.z;
+            if (sum > 1e-5) {
+                incoming = (dp.x * rnm_layer(lm, 1) + dp.y * rnm_layer(lm, 2) + dp.z * rnm_layer(lm, 3)) / sum;
+            }
+        }
+        return incoming * albedo * diffuse_weight * ambient_occlusion * (voxel_gi.bounds_strength.w / 3.141592653589793);
+    }
+    // RC uses the two optional GI slots as screen-space one-slice images
+    // (not voxel probes). Check the reconstructed receiver against this
+    // material fragment to reject different-depth, displaced and portal hits.
+    if (voxel_gi.origin_enabled.w > 1.5) {
+        let size = textureDimensions(voxel_gi_point);
+        let pixel = vec2<u32>(input.clip_position.xy);
+        if (any(pixel >= size.xy)) { return vec3<f32>(0.0); }
+        let coord = vec3<i32>(vec2<i32>(pixel), 0);
+        let relative = textureLoad(voxel_gi_area, coord, 0);
+        let current = input.world_position - camera.camera_pos_time.xyz;
+        // Two half-float ULPs at distance, plus a small raster tolerance.
+        if (relative.w < 0.5 || distance(relative.xyz, current) > max(1.0, length(current) * 0.002)) {
+            return vec3<f32>(0.0);
+        }
+        let incoming = max(textureLoad(voxel_gi_point, coord, 0).rgb, vec3<f32>(0.0));
+        return incoming * albedo * diffuse_weight * ambient_occlusion * (voxel_gi.bounds_strength.w / 3.141592653589793);
     }
     let sample_position = input.world_position + n * voxel_gi.inv_cell.w * 0.72;
     // GI is its own feature. It consumes every baked radiance source in the
@@ -1773,7 +2097,7 @@ fn ocean_dynamic_lighting(
     let cluster = cluster_for_fragment(input);
     var illumination = vec3<f32>(0.0);
     let f0 = vec3<f32>(0.02);
-    for (var i = 0u; i < min(cluster.count, 32u); i += 1u) {
+    for (var i = 0u; i < min(cluster.count, 64u); i += 1u) {
         let light = dynamic_lights[cluster.indices[i]];
         if (!direct_light_source_enabled(light)) {
             continue;
@@ -1837,7 +2161,7 @@ fn ocean_indirect_lighting(input: VertexOut, n: vec3<f32>, albedo: vec3<f32>) ->
 
     // The optional voxel GI setting contributes the same low-frequency bounced
     // point/area radiance to ocean that it contributes to ordinary surfaces.
-    if (ENABLE_VOXEL_GI && voxel_gi.origin_enabled.w > 0.5 && camera.render_flags.x == 0u) {
+    if (ENABLE_VOXEL_GI && voxel_gi.origin_enabled.w > 0.5 && voxel_gi.origin_enabled.w < 1.5 && camera.render_flags.x == 0u) {
         let sample_position = input.world_position + n * voxel_gi.inv_cell.w * 0.72;
         let gi = sample_voxel_gi_volume(sample_position, false)
             + sample_voxel_gi_volume(sample_position, true);
@@ -2805,14 +3129,16 @@ fn shade_surface(vertex: VertexOut, front: bool) -> vec4<f32> {
     // than a second modern AO modulation.
     if (ENABLE_STATIC_BSP_AO && (camera.render_flags.y & 1u) != 0u && classic_flags == 0u
         && (material_tc_gen() == 1u || (material_flags() & MATERIAL_FLAG_IMPLICIT_LIGHTMAP) != 0u || (material_flags() & MATERIAL_FLAG_VERTEX_LIT) != 0u)) {
-        let static_ao = clamp(input.sky_dir_ao.w, 0.0, 1.0);
+        let static_ao = static_ao_visibility(input.sky_dir_ao.w, input.ocean_uv_m);
         base = vec4<f32>(base.rgb * static_ao, base.a);
     }
     if (ENABLE_PBR && (material_flags() & MATERIAL_FLAG_REFLECTION_PROBE) != 0u) {
         base = vec4<f32>(base.rgb + reflection_probe_specular(input, albedo, surface_uv, weather, shared_frame, shared_pbr, reflection_lighting), base.a);
     }
     if ((material_flags() & MATERIAL_FLAG_DYNAMIC_RECEIVER) != 0u) {
-        base = vec4<f32>(base.rgb + voxel_probe_indirect(input, albedo, surface_uv, weather, shared_frame, shared_pbr), base.a);
+        if (ENABLE_VOXEL_GI && voxel_gi.origin_enabled.w < 1.5) {
+            base = vec4<f32>(base.rgb + voxel_probe_indirect(input, albedo, surface_uv, weather, shared_frame, shared_pbr), base.a);
+        }
         // When direct sun is added explicitly, its visibility already casts
         // shadows. Legacy mode instead darkens the existing baked illumination.
         if (lighting_settings.runtime_sun_radiance.w < 0.5 && !static_sun_lightmap_receiver(input)) {
@@ -2821,6 +3147,14 @@ fn shade_surface(vertex: VertexOut, front: bool) -> vec4<f32> {
         let sun_facing = max(dot(normalize(input.world_normal), -light_direction), 0.0);
         let shadow_strength = shadow_settings.params.z * sun_facing;
         base = vec4<f32>(base.rgb * (vec3<f32>(1.0) - shadow_strength * (vec3<f32>(1.0) - shadow_rgb)), base.a);
+        }
+        // The RC diffuse bounce already contains source visibility; do not
+        // darken it a second time with the direct-sun shadow factor above.
+        if (ENABLE_VOXEL_GI && voxel_gi.origin_enabled.w > 1.5) {
+            base = vec4<f32>(base.rgb + voxel_probe_indirect(input, albedo, surface_uv, weather, shared_frame, shared_pbr), base.a);
+        }
+        if (ENABLE_VOXEL_GI && cached_world_grid().x != 0u) {
+            base = vec4<f32>(base.rgb + cached_world_indirect(input, albedo, surface_uv, weather, shared_frame, shared_pbr), base.a);
         }
         // Projected cloud shadows are applied once to the fully composited scene
         // in post.wgsl. Keeping them out of individual legacy material stages
@@ -3072,6 +3406,7 @@ fn hybrid_rendered_mesh_debug(input: VertexOut) -> vec4<f32> {
 // shading. Modes 11/12 use the prepared first BSP stage, retaining textured
 // alpha-test silhouettes where required. No lightmap, PBR, fog or stage fusion.
 // @djk-include materials/legacy_color.wgsl#competitive_one_stage
+// @djk-include materials/pbr_surface.wgsl#material_map_debug
 
 @fragment fn fs_main(input: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     if ((camera.render_flags.y & (3u << 24u)) != 0u) {

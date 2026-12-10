@@ -26,7 +26,7 @@ struct PointLight {
 };
 struct ClusterRecord {
     uint count;
-    uint indices[32];
+    uint indices[64];
 };
 [[vk::binding(0,2)]] StructuredBuffer<PointLight> dynamic_lights : register(t0, space2);
 [[vk::binding(1,2)]] StructuredBuffer<ClusterRecord> light_clusters : register(t1, space2);

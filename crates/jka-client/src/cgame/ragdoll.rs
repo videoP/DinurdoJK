@@ -567,7 +567,7 @@ impl RagdollWorld {
         Some(DynamicModelSurface { geometry_source: ModelGeometrySource::Fx, authored_lighting: false,
             material_trace: None, entity_num: u16::MAX, wireframe_class: DynamicWireframeClass::Effect,
             raster_visible: true, portal_only: false, vertices: Arc::new(vertices), indices: Arc::new(indices),
-            lighting_origin: None, rt_rigid: None, rt_skinned_key: None, ghoul2_gpu: None,
+            lighting_origin: None, rt_rigid: None, ao_glm: None, rt_skinned_key: None, ghoul2_gpu: None,
             cloth_gpu: None, fx_gpu_sprites: None, authored_glow: false, texture: None,
             alpha_mode: DynamicModelAlphaMode::SightShellNoDepth })
     }
@@ -2574,11 +2574,15 @@ impl RagdollWorld {
 
     /// Sample dragged/rolling *dead* ragdoll collider bottoms after Rapier.
     /// A real BSP floor contact is still required before disturbing a pool.
-    pub(crate) fn corpse_smear_samples(&mut self, now: i32) -> Vec<crate::ninja_blood::BloodDragSample> {
+    pub(crate) fn corpse_smear_samples(&mut self, now: i32, duel: Option<(i32, i32)>) -> Vec<crate::ninja_blood::BloodDragSample> {
         if !self.active() { return Vec::new(); }
         let bodies = &self.bodies;
         let mut samples = Vec::new();
-        for instance in self.instances.values_mut() {
+        for (&entity, instance) in &mut self.instances {
+            if duel.is_some_and(|(a, b)| i32::from(entity) != a && i32::from(entity) != b) {
+                for point in &mut instance.corpse_smear_points { point.last = None; }
+                continue;
+            }
             if instance.kind != RagdollKind::Corpse || now < instance.next_corpse_smear_ms {
                 continue;
             }
@@ -2649,6 +2653,18 @@ impl RagdollWorld {
             } else {
                 let glass = self.glass.remove(0);
                 if let Some(handle) = glass.body { self.remove_body(handle); }
+            }
+        }
+    }
+
+    pub(crate) fn clear_gibs(&mut self) {
+        let mut index = 0;
+        while index < self.debris.len() {
+            if self.debris[index].gib {
+                let fragment = self.debris.remove(index);
+                self.remove_body(fragment.body);
+            } else {
+                index += 1;
             }
         }
     }

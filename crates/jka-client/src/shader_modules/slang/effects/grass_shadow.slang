@@ -1,13 +1,10 @@
-// WP06: port of grass_shadow.wgsl, including referenced named WGSL sections.
-// Candidate only; consult port.json for ABI and compiler status.
-#include "packing.slang"
-
+// Phase 3 grass source port; compile each entry independently.
+#include "grass_compat.slang"
 
 struct ShadowCaster {
     column_major float4x4 view_proj;
     float4 camera_pos_time;
 };
-
 [[vk::binding(0, 0)]] ConstantBuffer<ShadowCaster> shadow : register(b0, space0);
 
 [[vk::binding(0, 1)]] StructuredBuffer<uint> prepared_instances : register(t0, space1);
@@ -23,11 +20,10 @@ struct VertexInput {
     [[vk::location(1)]] float2 uv : TEXCOORD1;
     uint instance_index : SV_InstanceID;
 };
-
 [shader("vertex")]
 float4 vs_main(VertexInput input) : SV_Position {
     let base = input.instance_index * PREPARED_WORDS;
-    let camera_crush = unpack2x16float(prepared_instances[base + 4u]);
+    let camera_crush = wp_unpack_half(prepared_instances[base + 4u]);
     let camera_distance_m = camera_crush.x;
 
     if (camera_distance_m >= MAX_SHADOW_METERS) {
@@ -39,10 +35,10 @@ float4 vs_main(VertexInput input) : SV_Position {
         prepared_instances[base + 1u],
         prepared_instances[base + 2u]));
     let authored_height_scale = asfloat(prepared_instances[base + 3u] & 0xffffff00u);
-    let hw = unpack2x16float(prepared_instances[base + 5u]);
-    let turn = unpack2x16float(prepared_instances[base + 6u]);
-    let bend0 = unpack2x16float(prepared_instances[base + 7u]);
-    let bend1 = unpack2x16float(prepared_instances[base + 8u]);
+    let hw = wp_unpack_half(prepared_instances[base + 5u]);
+    let turn = wp_unpack_half(prepared_instances[base + 6u]);
+    let bend0 = wp_unpack_half(prepared_instances[base + 7u]);
+    let bend1 = wp_unpack_half(prepared_instances[base + 8u]);
 
     let height_factor = 1.0 - input.uv.y;
     let h2 = height_factor * height_factor;
@@ -68,3 +64,4 @@ float4 vs_main(VertexInput input) : SV_Position {
     let world_position = root_world + vertex_m_turned / WORLD_SCALE;
     return mul(shadow.view_proj, float4(world_position , 1.0));
 }
+

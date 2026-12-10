@@ -515,7 +515,7 @@ impl PerfRow {
                 info.ocean.native_cpu.upload_bytes as f64,
                 f64::from(renderer.ocean_settings.adaptive_mesh),
                 f64::from(renderer.sky_backend),
-                f64::from(renderer.cloud_backend),
+                1.0,
                 gpu_timing.and_then(|timing| timing.milliseconds[crate::renderer::GpuPass::BlueWaterSkyPrepare.index()]).unwrap_or(f64::NAN),
                 gpu_timing.and_then(|timing| timing.milliseconds[crate::renderer::GpuPass::BlueWaterSkyDraw.index()]).unwrap_or(f64::NAN),
                 gpu_timing.and_then(|timing| timing.milliseconds[crate::renderer::GpuPass::BlueWaterClouds.index()]).unwrap_or(f64::NAN),

@@ -206,6 +206,7 @@ impl App {
         // actual parsing/reconstruction is triggered only after a stable save.
         self.tick_source_map_disk_reload(now);
         self.tick_display_transition(now);
+        self.tick_shader_cache_build(now);
 
         if let Some(confirmation) = self.video_confirmation {
             let remaining = confirmation.deadline.saturating_duration_since(now);
@@ -227,6 +228,7 @@ impl App {
         // Multiplayer advances flipkick only when an actual usercmd is authored
         // in tick_network. Render frames can greatly outnumber those commands.
         self.tick_network(dt);
+        self.poll_gameplay_media();
         self.tick_japro_userinfo_updates();
         self.tick_demo_scrub_preview(now);
         let studio_scene_started = Instant::now();
@@ -685,8 +687,10 @@ impl App {
             self.publish_transient_ui();
         }
 
-        if self.video.draw_entities {
+        if self.video.draw_entities && self.world_visibility_debug_allowed() {
             self.rebuild_entity_markers();
+        } else if self.entity_marker_cache.take().is_some() {
+            self.render_command(RenderCommand::SetEntityMarkers(None));
         }
         self.tick_egui_menu();
 

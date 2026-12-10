@@ -26,6 +26,7 @@ const MAX_EVENT_WORKERS: usize = 8;
 #[derive(Debug)]
 pub(crate) struct PreparedPresentationEvent {
     pub event: PresentationEvent,
+    pub duel_hidden: bool,
     pub sound: Option<PreparedSoundEvent>,
     pub fx: PreparedFxEvent,
     pub visual: PreparedEventVisual,
@@ -84,14 +85,17 @@ fn prepare_one(
     sound_prep: Option<&SoundPrepData>,
     fx_assets: FxEventAssets<'_>,
 ) -> PreparedPresentationEvent {
-    let fx = prepare_entity_event(&event, game, siege_classes, fx_assets);
+    let duel_hidden = game.duel_hides_combat_event(&event);
+    let fx = if duel_hidden { PreparedFxEvent::None }
+        else { prepare_entity_event(&event, game, siege_classes, fx_assets) };
     // Non-flesh saber impacts use the sound authored in the effect.
     let sound = sound_prep
-        .filter(|_| !fx.is_mechanical_saber_hit())
+        .filter(|_| !duel_hidden && !fx.is_mechanical_saber_hit())
         .map(|prep| prepare_sound_event(&event, game, siege_classes, prep));
     let visual = prepare_event_visual(&event, game);
     PreparedPresentationEvent {
         event,
+        duel_hidden,
         sound,
         fx,
         visual,

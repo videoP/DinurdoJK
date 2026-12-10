@@ -37,7 +37,9 @@ impl Projection {
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Photo projection"), bind_group_layouts: &[Some(&layout)], immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = crate::renderer::screen_slang::render_defined(device,
+            crate::renderer::screen_slang::ScreenShader::PhotoProjection,
+            &format!("#define DJK_SAMPLES {samples}u\n"), &wgpu::RenderPipelineDescriptor {
             label: Some("Photo projection"), layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_main"), buffers: &[], compilation_options: Default::default() },
             fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_main"),

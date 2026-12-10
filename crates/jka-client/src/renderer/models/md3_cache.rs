@@ -199,7 +199,7 @@ mod tests {
             }).collect()),
             indices: Arc::new(vec![0, 2, 1]),
             lighting_origin: Some([0.0; 3]),
-            rt_rigid: None, rt_skinned_key: None, ghoul2_gpu: None,
+            rt_rigid: None, ao_glm: None, rt_skinned_key: None, ghoul2_gpu: None,
             cloth_gpu: None, fx_gpu_sprites: None, authored_glow: false, texture: None,
             alpha_mode: DynamicModelAlphaMode::Blend,
         }

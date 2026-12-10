@@ -47,7 +47,7 @@ impl MaskUpload {
             wgpu::TextureFormat::Rgba8UnormSrgb,
         ]
         .map(|format| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            crate::renderer::screen_slang::render(device, crate::renderer::screen_slang::ScreenShader::SunMask, &wgpu::RenderPipelineDescriptor {
                 label: Some("baked sun alpha installation"),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {

@@ -2456,6 +2456,25 @@ app_cvars! {
         ]
     }
 
+    APP_COM_MAXFPSUNFOCUSED {
+        runtime: CvarDef::new(
+                "com_maxfpsUnfocused",
+                "30",
+                "0..10000",
+                "Render FPS cap while the window is unfocused (TaystJK). 0 uses com_maxfps.",
+                CvarType::Int { min: 0, max: 10_000 },
+                CvarFlags::NONE,
+                LatchScope::None,
+                |_app| CvarValue::Int(crate::renderer::unfocused_fps_cap() as i32),
+                |_app, value| {
+                    if let CvarValue::Int(cap) = value { crate::renderer::set_unfocused_fps_cap(cap.max(0) as u32); }
+                    Ok(())
+                },
+            ),
+        config: CvarBinding::NONE,
+        implementations: []
+    }
+
     APP_CON_HL2 {
         runtime: CvarDef::new(
             "con_hl2", "0", "0|1",

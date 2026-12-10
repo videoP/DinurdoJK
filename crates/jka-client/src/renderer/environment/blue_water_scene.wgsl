@@ -103,14 +103,23 @@ fn world_at(pixel:vec2<i32>)->vec4<f32> {
  let clip=frame.inverse_vp*vec4<f32>(uv.x*2.-1.,1.-uv.y*2.,d,1.);
  return vec4<f32>(clip.xyz/clip.w,select(0.,1.,d>0.));
 }
-// The step to the neighbour on the side of a depth discontinuity that stays on this pixel's surface. dpdx/dpdy mix the
-// foreground and background of a 2 x 2 quad at a silhouette, which gave the lit gain a wrong normal round every model.
+// Device depth of an on-screen pixel; -1 off screen (never a surface).
+fn depth_at(pixel:vec2<i32>)->f32 {
+ let q=clamp(pixel,vec2<i32>(0),vec2<i32>(textureDimensions(scene_depth))-1);
+ return select(-1.,textureLoad(scene_depth,q,0),all(q==pixel));
+}
+// The step to the neighbour on this pixel's own surface. dpdx/dpdy mix the foreground and background of a 2 x 2 quad at
+// a silhouette. Reversed-Z device depth is linear in screen space across a plane, so the side whose next two depths
+// extrapolate to this pixel's depth lies on the same surface. (Nearest-neighbour picking flipped sides pixel by pixel
+// along creases, leaving a dotted line of wrong normals that the cloud-shadow facing term left unshadowed.)
 // Both candidates point the way the pixel index grows, so the cross product keeps its handedness.
-fn step_across(centre:vec3<f32>,forward:vec4<f32>,back:vec4<f32>)->vec3<f32> {
- let a=forward.xyz-centre;let b=centre-back.xyz;
- let la=select(1e9,length(a),forward.w>0.&&length(a)>1e-6);
- let lb=select(1e9,length(b),back.w>0.&&length(b)>1e-6);
- return select(b,a,la<=lb);
+fn step_along(pixel:vec2<i32>,axis:vec2<i32>,centre:vec3<f32>,d0:f32)->vec3<f32> {
+ let f1=depth_at(pixel+axis);let f2=depth_at(pixel+axis*2);
+ let b1=depth_at(pixel-axis);let b2=depth_at(pixel-axis*2);
+ let ef=select(1e9,select(abs(f1-d0),abs(2.*f1-f2-d0),f2>0.),f1>0.);
+ let eb=select(1e9,select(abs(b1-d0),abs(2.*b1-b2-d0),b2>0.),b1>0.);
+ if ef<=eb {return world_at(pixel+axis).xyz-centre;}
+ return centre-world_at(pixel-axis).xyz;
 }
 fn sky_normal_decode(e:vec2<f32>)->vec3<f32> {
  var n=vec3(e,1.-abs(e.x)-abs(e.y));
@@ -122,8 +131,8 @@ fn sky_normal_decode(e:vec2<f32>)->vec3<f32> {
  let pixel=vec2<i32>(p.xy);let color=textureLoad(scene_color,pixel,0);let depth=textureLoad(scene_depth,pixel,0);
  let uv=p.xy*frame.viewport.zw;let clip=frame.inverse_vp*vec4<f32>(uv.x*2.-1.,1.-uv.y*2.,depth,1.);
  let world=clip.xyz/clip.w;
- let dx=step_across(world,world_at(pixel+vec2<i32>(1,0)),world_at(pixel-vec2<i32>(1,0)));
- let dy=step_across(world,world_at(pixel+vec2<i32>(0,1)),world_at(pixel-vec2<i32>(0,1)));
+ let dx=step_along(pixel,vec2<i32>(1,0),world,depth);
+ let dy=step_along(pixel,vec2<i32>(0,1),world,depth);
  let cross_n=cross(dx,dy);
  if depth<=0. || dot(cross_n,cross_n)<1e-12 {return color;}
  var normal=normalize(cross_n);if dot(normal,frame.eye.xyz-world)<0. {normal=-normal;}
@@ -133,7 +142,6 @@ fn sky_normal_decode(e:vec2<f32>)->vec3<f32> {
  let light_direction=select(env.light_direction,frame.moon_light.xyz,moon_active);
  let light_color=select(env.light_color,vec3<f32>(0.70,0.82,1.),moon_active);
  let light_intensity=select(env.light_intensity,frame.moon_light.w,moon_active);
- let incidence=max(dot(normal,light_direction),0.);
  let shade=select(1.,cloud_shadow(shadow_map,shadow_sampler,shadow,world),frame.options.y>0.5);
  // Fullscreen lighting always uses its own original screen-space policy.
  // The BSP lightmap bake does not suppress or supply its intensity.
@@ -159,6 +167,9 @@ fn sky_normal_decode(e:vec2<f32>)->vec3<f32> {
  // A model's prepass G carries smoothstep(0, 0.3, N.L) from its smooth normal
  // as code 26..126 (md3.wgsl cloud_shadow_facing_code); prefer it to the facet.
  let facing_code=policy.g*255.;
+ // Others use the same curve from the smooth BSP normal (flat depth normal when the
+ // static prepass supplied none): a raw N.L facet made every terrain triangle its own shade.
+ let incidence=smoothstep(0.,0.3,dot(sky_normal,light_direction));
  let facing=select(incidence,clamp((facing_code-26.)/100.,0.,1.),abs(mask-0.125)<0.06 && facing_code>25.5 && facing_code<126.5);
  var gain=vec3<f32>(mix(1.,shade,facing*0.7));
  if frame.options.x>0. && !lit_model {

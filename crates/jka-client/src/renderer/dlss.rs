@@ -366,8 +366,9 @@ impl DlssResources {
             label: Some("JKA DLSS copy shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("dlss_copy.wgsl").into()),
         });
+        let cache = crate::pipeline_cache::get();
         let pipeline = |label, target| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            let desc = wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
@@ -390,8 +391,9 @@ impl DlssResources {
                     })],
                 }),
                 multiview_mask: None,
-                cache: crate::pipeline_cache::get().as_ref(),
-            })
+                cache: cache.as_ref(),
+            };
+            crate::renderer::screen_slang::render(device, crate::renderer::screen_slang::ScreenShader::DlssCopy, &desc)
         };
         let to_input_pipeline = pipeline("JKA DLSS input copy", wgpu::TextureFormat::Rgba16Float);
         let to_output_pipeline = pipeline("JKA DLSS result copy", key.format);

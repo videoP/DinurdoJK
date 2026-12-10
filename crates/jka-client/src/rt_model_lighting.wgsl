@@ -9,7 +9,7 @@ fn rt_model_color(input: VertexOut, tex: vec4<f32>) -> vec4<f32> {
     let normal = input.normal * inverseSqrt(max(dot(input.normal, input.normal), 1e-12));
     let cluster = cluster_for_fragment(input);
     var irradiance = vec3<f32>(0.0);
-    for (var i = 0u; i < min(cluster.count, 32u); i += 1u) {
+    for (var i = 0u; i < min(cluster.count, 64u); i += 1u) {
         let light = dynamic_lights[cluster.indices[i]];
         let delta = light.position_radius.xyz - input.world_position;
         let distance_squared = dot(delta, delta);

@@ -1079,6 +1079,7 @@ pub struct ClientGameState {
     notices: VecDeque<CgameNotice>,
     big_config: jka_protocol::commands::BigConfigString,
     configstrings: BTreeMap<u16, Vec<u8>>,
+    vehicle_registration_order: Vec<String>,
     /// Effective player whose local-only HUD/audio/event feedback is being viewed.
     /// Demos may follow a client other than the one whose playerState was recorded.
     presentation_viewer: PresentationViewer,
@@ -1086,6 +1087,7 @@ pub struct ClientGameState {
     /// such as bit 3 (black-saber suppression). Server-consumed bits still
     /// travel through userinfo in `NetworkSettings`.
     plugin_disable: i32,
+    combat_style_player: u32,
     queued_server_commands: VecDeque<ServerCommand>,
     executed_server_command: i32,
     current_snapshot: Option<Snapshot>,
@@ -1157,8 +1159,10 @@ impl Default for ClientGameState {
             notices: VecDeque::new(),
             big_config: jka_protocol::commands::BigConfigString::default(),
             configstrings: BTreeMap::new(),
+            vehicle_registration_order: Vec::new(),
             presentation_viewer: PresentationViewer::Snapshot,
             plugin_disable: 1536,
+            combat_style_player: 0,
             queued_server_commands: VecDeque::new(),
             executed_server_command: 0,
             current_snapshot: None,
@@ -1232,6 +1236,141 @@ impl ClientGameState {
         (self.presentation_client_num() == Some(client)).then_some(&snapshot.player_state)
     }
 
+    /// The authoritative duel used by CG_Player's snapshot-view styling.
+    /// A reconstructed demo POV has no complete duelIndex; use the same
+    /// recorded playerState as the model presenter rather than silently
+    /// turning the event gate off when the camera changes.
+    pub(crate) fn presentation_duel(&self) -> Option<(i32, i32)> {
+        let ps = &self.current_snapshot.as_ref()?.player_state;
+        if ps.field_i32("duelInProgress")? == 0 { return None; }
+        let client = ps.field_i32("clientNum")?;
+        let opponent = ps.field_i32("duelIndex")?;
+        (client >= 0 && opponent >= 0 && client != opponent).then_some((client, opponent))
+    }
+
+    pub(crate) fn set_combat_style_player(&mut self, bits: u32) {
+        self.combat_style_player = bits;
+    }
+
+    fn combat_viewer(&self) -> Option<crate::japro_cg::StyleViewer> {
+        let ps = &self.current_snapshot.as_ref()?.player_state;
+        Some(crate::japro_cg::viewer_style_from(ps, self.is_japro(), self.is_japlus(),
+            self.japlus_duel_alpha().unwrap_or(0), self.plugin_disable(), self.combat_style_player))
+    }
+
+    fn combat_actor_bolt1(&self, actor: i32) -> Option<i32> {
+        let cent = self.entities.get(usize::try_from(actor).ok()?)?;
+        // Keep the last known dimension when the actor temporarily leaves PVS,
+        // as CG_DuelCull reads cg_entities[owner].currentState.
+        let state = cent.current_state.as_ref()?;
+        (state.field_i32("eType") == Some(ET_PLAYER)).then(|| state.field_i32("bolt1").unwrap_or(0))
+    }
+
+    pub(crate) fn duel_hides_actor(&self, actor: i32) -> bool {
+        let Some(viewer) = self.combat_viewer() else { return false; };
+        self.actor_hidden_for(&viewer, actor)
+    }
+
+    fn actor_hidden_for(&self, viewer: &crate::japro_cg::StyleViewer, actor: i32) -> bool {
+        if !(0..MAX_CLIENTS as i32).contains(&actor) { return false; }
+        if viewer.free_spectator || actor == viewer.client_num { return false; }
+        // CG_Player parity for effects attached to actors. Co-op partners are
+        // explicitly exempt from race culling just as CG_DuelCull exempts them.
+        if viewer.japro && viewer.racemode { return self.projectile_hidden_for(viewer, actor); }
+        !crate::japro_cg::classify(viewer, actor, self.combat_actor_bolt1(actor).unwrap_or(0), false).visible
+    }
+
+    /// CG_Missile uses the *networked* s.owner only on jaPRO. Never read
+    /// default owner=0 as an ownership claim on stock or JA+ missiles.
+    pub(crate) fn missile_combat_owner(&self, state: &EntityState) -> Option<i32> {
+        if !self.is_japro() { return None; }
+        let owner = state.field_i32("owner")?;
+        (0..MAX_CLIENTS as i32).contains(&owner).then_some(owner)
+    }
+
+    pub(crate) fn projectile_owner_hidden(&self, owner: i32) -> bool {
+        let Some(viewer) = self.combat_viewer() else { return false; };
+        self.projectile_hidden_for(&viewer, owner)
+    }
+
+    fn projectile_hidden_for(&self, viewer: &crate::japro_cg::StyleViewer, owner: i32) -> bool {
+        if !viewer.japro || viewer.free_spectator || owner == viewer.client_num { return false; }
+        // Local extension: CG_DuelCull admits unrelated private duelers.
+        // When duelIndex is known, use the actual pair (same as CG_Player).
+        if viewer.dueling && !viewer.racemode && viewer.duel_index >= 0 {
+            return owner != viewer.duel_index;
+        }
+        let viewer_bolt1 = self.combat_actor_bolt1(viewer.client_num)
+            .unwrap_or(if viewer.racemode { 2 } else if viewer.dueling { 1 } else { 0 });
+        crate::japro_cg::duel_cull_projectile(viewer, viewer_bolt1, owner,
+            self.combat_actor_bolt1(owner).unwrap_or(0))
+    }
+
+    pub(crate) fn duel_hides_missile(&self, entity: &PresentedEntity) -> bool {
+        if entity.entity_type != ET_MISSILE { return false; }
+        // TaystJK's JA+ grapple branch suppresses grapples in a private duel.
+        if self.is_japlus() && entity.state.field_i32("weapon") == Some(1)
+            && self.presentation_duel().is_some() { return true; }
+        self.missile_combat_owner(&entity.state).is_some_and(|owner| self.projectile_owner_hidden(owner))
+    }
+
+    /// Each bit represents a client whose authored combat EFX must be retired.
+    pub(crate) fn hidden_combat_owners(&self) -> u32 {
+        let Some(viewer) = self.combat_viewer() else { return 0; };
+        if viewer.free_spectator || (!viewer.dueling && viewer.style_player == 0) { return 0; }
+        (0..MAX_CLIENTS as i32).fold(0, |mask, actor| {
+            if self.actor_hidden_for(&viewer, actor) || self.projectile_hidden_for(&viewer, actor) { mask | (1u32 << actor) } else { mask }
+        })
+    }
+
+    /// Semantic event ownership. Never interpret normal/map event defaults as
+    /// jaPRO projectile ownership; client zero is a valid transmitted owner.
+    fn combat_event_actors(&self, event: &PresentationEvent) -> (Option<i32>, Option<i32>) {
+        use EntityEvent as E;
+        let field = |name: &str| event.state.field_i32(name).filter(|id| (0..MAX_CLIENTS as i32).contains(id));
+        let actor = Some(i32::from(event.entity_num)).filter(|id| (0..MAX_CLIENTS as i32).contains(id));
+        match event.event {
+            E::EV_SABER_HIT => (field("otherEntityNum2"), if event.parm != 0 { field("otherEntityNum") } else { None }),
+            E::EV_SABER_BLOCK => (field("otherEntityNum2"), None),
+            E::EV_PAIN | E::EV_GIB_PLAYER | E::EV_DEATH1 | E::EV_DEATH2 | E::EV_DEATH3
+            | E::EV_FIRE_WEAPON | E::EV_ALT_FIRE | E::EV_VEH_FIRE
+            | E::EV_SABER_ATTACK | E::EV_SABER_UNHOLSTER
+            | E::EV_WEAPON_CHARGE | E::EV_WEAPON_CHARGE_ALT => (actor, None),
+            E::EV_PLAYER_TELEPORT_IN | E::EV_PLAYER_TELEPORT_OUT => (field("clientNum"), None),
+            E::EV_SHIELD_HIT | E::EV_GHOUL2_MARK => (field("otherEntityNum"), None),
+            E::EV_FORCE_DRAINED | E::EV_CONC_ALT_IMPACT => (field("owner"), None),
+            E::EV_MISSILE_HIT if !event.event_only_entity => (self.missile_combat_owner(&event.state), field("otherEntityNum")),
+            E::EV_MISSILE_MISS | E::EV_MISSILE_MISS_METAL if !event.event_only_entity => (self.missile_combat_owner(&event.state), None),
+            E::EV_DISRUPTOR_MAIN_SHOT | E::EV_DISRUPTOR_SNIPER_SHOT => (Some(event.parm).filter(|id| (0..MAX_CLIENTS as i32).contains(id)), None),
+            _ => (None, None),
+        }
+    }
+
+    pub(crate) fn combat_event_owner_mask(&self, event: &PresentationEvent) -> u32 {
+        let (a,b) = self.combat_event_actors(event);
+        a.into_iter().chain(b).fold(0, |mask, actor| mask | (1u32 << actor))
+    }
+
+    pub(crate) fn duel_hides_combat_event(&self, event: &PresentationEvent) -> bool {
+        use EntityEvent as E;
+        let (a,b) = self.combat_event_actors(event);
+        if matches!(event.event, E::EV_MISSILE_HIT | E::EV_MISSILE_MISS | E::EV_MISSILE_MISS_METAL)
+            && a.is_some_and(|owner| self.projectile_owner_hidden(owner)) { return true; }
+        if a.into_iter().chain(b).any(|actor| self.duel_hides_actor(actor)) { return true; }
+        // No wire owner exists for these temporary hitscan impacts. Keep the
+        // original conservative isolated-duel behavior for these only; normal
+        // wall impacts with a jaPRO owner are no longer blanket-suppressed.
+        let isolated = self.combat_viewer().is_some_and(|v| v.dueling && !v.free_spectator
+            && (v.japro || (v.japlus && v.japlus_duel_alpha >= 0
+                && v.plugin_disable & crate::japro_cg::plugin_disable::DUEL_SEE_OTHERS == 0)
+                || (!v.japlus && v.style_player & crate::japro_cg::style::HIDE_NONDUELERS != 0)));
+        isolated && !self.is_japro() && matches!(event.event, E::EV_MISSILE_MISS | E::EV_MISSILE_MISS_METAL)
+            && a.is_none() && b.is_none()
+            || isolated && matches!(event.event, E::EV_DISRUPTOR_HIT | E::EV_DISRUPTOR_SNIPER_MISS
+            | E::EV_SABER_CLASHFLARE)
+            || isolated && event.event_only_entity && matches!(event.event, E::EV_MISSILE_HIT)
+    }
+
     pub fn reset_gamestate(
         &mut self,
         configstrings: &BTreeMap<u16, Vec<u8>>,
@@ -1243,6 +1382,12 @@ impl ClientGameState {
         self.vchat_until = [0; MAX_CLIENTS];
         self.big_config = jka_protocol::commands::BigConfigString::default();
         self.configstrings.clone_from(configstrings);
+        self.vehicle_registration_order.clear();
+        // CG_RegisterGraphics registers the initial contiguous CS_MODELS list.
+        for slot in 1..512 {
+            if self.configstring(CS_MODELS + slot).is_none_or(|v| v.is_empty()) { break; }
+            self.note_vehicle_registration(CS_MODELS + slot);
+        }
         self.presentation_viewer = PresentationViewer::Snapshot;
         self.queued_server_commands.clear();
         self.executed_server_command = server_command_sequence;
@@ -1430,6 +1575,7 @@ impl ClientGameState {
     /// entry as passive lookup data. Asset registration remains lazy in this
     /// client, so model/sound/effect ranges need no synchronous registration.
     fn configstring_modified(&mut self, index: u16) {
+        self.note_vehicle_registration(index);
         self.apply_configstring_state(index, true);
         if let Some(client) = index.checked_sub(CS_PLAYERS).filter(|&slot| usize::from(slot) < MAX_CLIENTS) {
             // An empty CS_PLAYERS slot is a disconnect, not a PVS exit.
@@ -1444,6 +1590,21 @@ impl ClientGameState {
             self.notices.push_back(CgameNotice::ScoreClientChanged {
                 client: i32::from(client), name, team,
             });
+        }
+    }
+
+    /// Snapshot-ordered registration history, not a re-sort of current slots.
+    pub(crate) fn vehicle_registration_order(&self) -> &[String] {
+        &self.vehicle_registration_order
+    }
+
+    fn note_vehicle_registration(&mut self, index: u16) {
+        if !(CS_MODELS..CS_MODELS + 512).contains(&index) { return; }
+        let Some(name) = self.configstring(index).and_then(|v| std::str::from_utf8(v).ok())
+            .and_then(|v| v.strip_prefix('$')).and_then(|v| v.split('*').next())
+            .filter(|v| !v.is_empty()) else { return; };
+        if !self.vehicle_registration_order.iter().any(|v| v.eq_ignore_ascii_case(name)) {
+            self.vehicle_registration_order.push(name.to_ascii_lowercase());
         }
     }
 
@@ -5098,6 +5259,62 @@ mod tests {
         Snapshot { server_time: message * 50, message_num: message, delta_num: -1,
             snap_flags: 0, ping: 0, server_command_num: 0, area_mask: [0; 32],
             player_state: ps, vehicle_player_state: None, entities: Vec::new() }
+    }
+
+    #[test]
+    fn private_duel_combat_events_use_owners_not_temporary_entity_numbers() {
+        let mut game = ClientGameState::new();
+        game.configstrings.insert(CS_SERVERINFO, br"\gamename\japro 1.4".to_vec());
+        game.set_initial_snapshot(&duel_snapshot(1, 0, 0)).unwrap();
+        let mut hit = PresentationEvent {
+            receive_sequence: 0, predicted_fire_command_time: None,
+            source_entity_num: 70, entity_num: 70,
+            event: EntityEvent::EV_SABER_HIT,
+            raw_event: EntityEvent::EV_SABER_HIT.as_i32(), parm: 1,
+            position: [0.0; 3], event_only_entity: true, server_time: 50,
+            state: entity(70, &[("otherEntityNum", 4), ("otherEntityNum2", 3)]),
+        };
+        assert!(!game.duel_hides_combat_event(&hit));
+        game.set_presentation_viewer(PresentationViewer::Client(4));
+        assert!(!game.duel_hides_combat_event(&hit));
+        hit.state = entity(70, &[("otherEntityNum", 4), ("otherEntityNum2", 5)]);
+        assert!(game.duel_hides_combat_event(&hit));
+        hit.state = entity(70, &[("otherEntityNum", 5), ("otherEntityNum2", 3)]);
+        assert!(game.duel_hides_combat_event(&hit));
+        hit.event = EntityEvent::EV_PAIN;
+        hit.entity_num = 5;
+        assert!(game.duel_hides_combat_event(&hit));
+        hit.entity_num = 4;
+        assert!(!game.duel_hides_combat_event(&hit));
+        hit.event = EntityEvent::EV_PLAY_EFFECT;
+        hit.entity_num = 70;
+        assert!(!game.duel_hides_combat_event(&hit));
+    }
+
+    #[test]
+    fn japro_missile_owner_controls_wall_impacts_and_client_zero_is_valid() {
+        let mut game = ClientGameState::new();
+        game.configstrings.insert(CS_SERVERINFO, br"\gamename\japro 1.4".to_vec());
+        game.set_initial_snapshot(&duel_snapshot(1, 0, 0)).unwrap();
+        let mut e = PresentationEvent {
+            receive_sequence: 0, predicted_fire_command_time: None,
+            source_entity_num: 70, entity_num: 70,
+            event: EntityEvent::EV_MISSILE_MISS,
+            raw_event: EntityEvent::EV_MISSILE_MISS.as_i32(), parm: 1,
+            position: [0.0; 3], event_only_entity: false, server_time: 50,
+            state: entity(70, &[("owner", 3)]),
+        };
+        assert!(!game.duel_hides_combat_event(&e));
+        assert_eq!(game.combat_event_owner_mask(&e), 1 << 3);
+        e.state = entity(70, &[("owner", 4)]);
+        assert!(!game.duel_hides_combat_event(&e));
+        e.state = entity(70, &[("owner", 0)]);
+        assert!(game.duel_hides_combat_event(&e));
+        assert_eq!(game.combat_event_owner_mask(&e), 1);
+        e.state = entity(70, &[("owner", 5)]);
+        assert!(game.duel_hides_combat_event(&e));
+        game.configstrings.insert(CS_SERVERINFO, br"\gamename\basejk".to_vec());
+        assert_eq!(game.missile_combat_owner(&e.state), None);
     }
 
     #[test]

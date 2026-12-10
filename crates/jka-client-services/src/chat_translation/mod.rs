@@ -79,6 +79,8 @@ pub struct Settings {
     pub mode: Mode,
     /// ISO 639-1 target; empty follows the Windows display language.
     pub target: String,
+    /// Most recently selected outgoing destinations, newest first.
+    pub outgoing_recent: Vec<&'static str>,
     pub display: Display,
     pub provider: ProviderKind,
     pub libre_url: String,
@@ -96,6 +98,7 @@ impl Default for Settings {
         Self {
             mode: Mode::Off,
             target: String::new(),
+            outgoing_recent: Vec::new(),
             display: Display::Translated,
             provider: ProviderKind::MyMemory,
             libre_url: String::new(),
@@ -104,6 +107,53 @@ impl Default for Settings {
             codepage: Codepage::Auto,
             max_chars: 300,
         }
+    }
+}
+
+impl Settings {
+    const RECENT_LIMIT: usize = 5;
+
+    /// Canonicalize config input and reject unknown or duplicate destinations.
+    pub fn set_outgoing_recent(&mut self, value: &str) {
+        self.outgoing_recent.clear();
+        for code in value.split_whitespace() {
+            if let Some(language) = lang::find(code).filter(|language| language.target) {
+                if !self.outgoing_recent.contains(&language.code) {
+                    self.outgoing_recent.push(language.code);
+                    if self.outgoing_recent.len() == Self::RECENT_LIMIT { break; }
+                }
+            }
+        }
+    }
+
+    pub fn remember_outgoing_target(&mut self, code: &str) -> bool {
+        let Some(language) = lang::find(code).filter(|language| language.target) else { return false; };
+        if self.outgoing_recent.first() == Some(&language.code) { return false; }
+        self.outgoing_recent.retain(|&old| old != language.code);
+        self.outgoing_recent.insert(0, language.code);
+        self.outgoing_recent.truncate(Self::RECENT_LIMIT);
+        true
+    }
+}
+
+#[cfg(test)]
+mod outgoing_recent_tests {
+    use super::Settings;
+
+    #[test]
+    fn recent_targets_are_canonical_unique_bounded_and_newest_first() {
+        let mut settings = Settings::default();
+        settings.set_outgoing_recent("ES unknown es pt fr de ru en");
+        assert_eq!(settings.outgoing_recent, ["es", "pt", "fr", "de", "ru"]);
+        assert!(settings.remember_outgoing_target("DE"));
+        assert_eq!(settings.outgoing_recent, ["de", "es", "pt", "fr", "ru"]);
+        assert!(!settings.remember_outgoing_target("de"));
+        assert!(settings.remember_outgoing_target("en"));
+        assert_eq!(settings.outgoing_recent, ["en", "de", "es", "pt", "fr"]);
+        let archived = settings.outgoing_recent.join(" ");
+        let mut restored = Settings::default();
+        restored.set_outgoing_recent(&archived);
+        assert_eq!(restored.outgoing_recent, settings.outgoing_recent);
     }
 }
 
@@ -233,13 +283,22 @@ impl Translator {
         }
     }
 
+    /// Drop a single abandoned consumer without disturbing a shared job.
+    pub fn forget_waiter(&mut self, id: u64) {
+        for waiting in self.pending.values_mut() {
+            waiting.retain(|&waiter| waiter != id);
+        }
+    }
+
     /// Finished requests as (waiting message ids, result). Cheap when idle.
     pub fn poll(&mut self) -> Vec<(Vec<u64>, Result<Translated, String>)> {
         let Some(workers) = &self.workers else { return Vec::new() };
         let mut done = Vec::new();
         while let Ok(job) = workers.results.try_recv() {
             let current = job.generation == self.generation.load(Ordering::Relaxed);
-            let Some(waiting) = self.pending.remove(&job.key).filter(|_| current) else { continue };
+            // A stale generation must not remove a newer job with the same key.
+            if !current { continue; }
+            let Some(waiting) = self.pending.remove(&job.key) else { continue };
             match &job.result {
                 Ok(translated) => {
                     self.status.translated += 1;

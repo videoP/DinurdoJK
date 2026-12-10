@@ -551,7 +551,9 @@ fn collect_draws(
         }
         match index.entries[entry as usize].piece {
             Piece::Static { first, count } => {
-                if let Some(slice) = source.get(first as usize..(first + count) as usize) {
+                // A streamed HMM surface is lit on its resident relief.
+                if world.hmm.as_ref().is_some_and(|hmm| hmm.append_static_run(first, count, indices)) {
+                } else if let Some(slice) = source.get(first as usize..(first + count) as usize) {
                     indices.extend_from_slice(slice);
                 }
             }

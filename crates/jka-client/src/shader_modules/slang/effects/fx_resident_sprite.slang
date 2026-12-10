@@ -1,5 +1,5 @@
 // WP06: port of fx_resident_sprite.wgsl, including referenced named WGSL sections.
-// Candidate only; consult port.json for ABI and compiler status.
+// Live on Vulkan. Keep in step with fx_resident_sprite.wgsl, the other-backend path.
 struct Camera {
     column_major float4x4 view_proj;
     float4 camera_pos_time;
@@ -71,7 +71,7 @@ float percent(uint flags, float parm, float birth, float death, float now) {
 }
 
 [shader("vertex")]
-VertexOut vs_main(uint vi : SV_VertexID, uint ii : SV_InstanceID) {
+VertexOut vs_main(uint vi : SV_VulkanVertexID, uint ii : SV_VulkanInstanceID) {
     float2 corners[6] = {
         float2( 1.0,  1.0), float2(-1.0,  1.0),
         float2( 1.0, -1.0), float2( 1.0, -1.0),

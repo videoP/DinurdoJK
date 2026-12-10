@@ -45,7 +45,7 @@ fn pipeline(
         bind_group_layouts: &[Some(layout)],
         immediate_size: 0,
     });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    crate::renderer::ui_slang::UiShader::PreviewBackground.render(device, &wgpu::RenderPipelineDescriptor {
         label: Some("Profile backdrop"),
         layout: Some(&layout),
         vertex: wgpu::VertexState {

@@ -279,6 +279,11 @@ impl App {
 
     pub(in crate::app) fn set_overlay(&mut self, overlay: OverlayMode) {
         let previous_overlay = self.overlay;
+        if previous_overlay == OverlayMode::Chat && overlay != OverlayMode::Chat {
+            self.cancel_outgoing_chat_translation();
+            self.chat_translation.outgoing_menu = false;
+            self.chat_emoji_picker.open = false;
+        }
         if previous_overlay != overlay {
             self.set_studio_mouse_look(false);
             self.render_studio.navigation.selected = false;

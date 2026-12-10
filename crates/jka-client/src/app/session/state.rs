@@ -36,6 +36,7 @@ impl GameSession {
         self.player_presenter.set_footstep_trace(game.footstep_trace);
         self.player_presenter.set_japro_options(japro);
         self.client_game.set_plugin_disable(plugin_disable);
+        self.client_game.set_combat_style_player(japro.style_player);
         self.japro_cg = japro;
     }
 
@@ -146,6 +147,8 @@ impl GameSession {
             messages: 0,
             snapshots: 0,
             phase: SessionPhase::WaitingForMap,
+            gameplay_media_finished: false,
+            gameplay_media_load: None,
             map_name: None,
             pending_snapshot: None,
             current_snapshot: None,
@@ -166,6 +169,8 @@ impl GameSession {
             player_position: None,
             ninja_fire_river_wet: None,
             ocean_actors: Arc::new(Vec::new()),
+            grass_actors: Arc::new(Vec::new()),
+            grass_impacts: Arc::new(Vec::new()),
             ninja_entities: None,
             water_impacts: Default::default(),
             ocean_interaction_enabled: false,

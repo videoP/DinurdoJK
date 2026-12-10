@@ -248,9 +248,19 @@ pub fn build_crosshair_vertices(
             10.0 * unit,
             color, w, h);
     } else {
-        build_crosshair_impl(
+        let crosshair = ui.crosshair;
+        // CG_DrawCrosshair selects the .veh crosshairShader in modes 0/1,
+        // not Smart (2). Keep DinurdoJK's fixed line helper separate.
+        let vehicle = ui.vehicle_hud.as_ref().filter(|_| crosshair.dynamic < 2
+            && crosshair.style != 0 && !crosshair.is_line_shape());
+        let size_factor = crosshair_size_factor(crosshair, vehicle.is_some(), w, h);
+        let drawn = vehicle.and_then(|hud| hud.crosshair_shader.as_ref()).is_some_and(|name| {
+            draw_vehicle_reticle(out, ui, name, screen_position, w, h, size_factor)
+        });
+        if !drawn {
+            build_crosshair_impl(
             out,
-            ui.crosshair,
+            crosshair,
             ui.crosshair_target.color,
             screen_position,
             ui.strafe_helper.line_width,
@@ -258,7 +268,9 @@ pub fn build_crosshair_vertices(
             h,
             Some(&ui.icon_atlas_uvs),
             Some(&ui.icon_shader_flags),
-        );
+            size_factor,
+            );
+        }
     }
     if ui.crosshair.style != 0 {
         draw_hacking_bar(out, ui, screen_position, w, h);
@@ -278,6 +290,39 @@ pub fn build_crosshair_vertices(
             v.position=[x*2.0/w as f32-1.0,1.0-y*2.0/h as f32];
         }
     }
+}
+
+/// CG_DrawCrosshair: scale in virtual 640x480 units only when requested.
+/// cg_drawCrosshair 10 remains physical pixels; image 10 represents that art.
+fn crosshair_size_factor(settings: CrosshairSettings, vehicle: bool, w: u32, h: u32) -> f32 {
+    if !settings.size_scale || settings.image == 10 { return 1.0; }
+    super::layout::hud_art_scale(w, h) * if vehicle { 2.0 } else { 1.0 }
+}
+
+/// Authored vehicle art uses the existing extension/vehicle HUD shader atlas.
+fn draw_vehicle_reticle(
+    out: &mut Vec<UiVertex>, ui: &UiSnapshot, name: &str,
+    screen_position: Option<[f32; 2]>, w: u32, h: u32, size_factor: f32,
+) -> bool {
+    use super::extensions::{EXT_IMAGE_SHADER_SOURCE_BASE, EXT_IMAGE_TEXTURE_SOURCE};
+    let Some(index) = ui.extension_images.iter().position(|slot| slot == name) else { return false };
+    let authored = ui.extension_shader_flags.get(index).copied().unwrap_or(false);
+    let (uv0, uv1, source) = if authored {
+        ([0.0, 0.0], [1.0, 1.0], EXT_IMAGE_SHADER_SOURCE_BASE + index as f32)
+    } else {
+        let Some(&(uv0, uv1)) = ui.extension_image_uvs.get(index) else { return false };
+        if uv0 == uv1 { return false; }
+        (uv0, uv1, EXT_IMAGE_TEXTURE_SOURCE)
+    };
+    let [cx, cy] = screen_position.unwrap_or([w as f32 * 0.5, h as f32 * 0.5]);
+    let side = ui.crosshair.size.clamp(4.0, 96.0) * size_factor;
+    let mut color = ui.crosshair_target.color.map_or_else(|| {
+        ui.crosshair.color.map(|c| f32::from(c) / 255.0)
+    }, |[r, g, b]| [r, g, b, 1.0]);
+    color[3] *= ui.crosshair.strength.clamp(0.0, 1.0);
+    textured_rect_with_source(out, cx - side * 0.5, cy - side * 0.5,
+        side, side, uv0, uv1, color, source, w, h);
+    true
 }
 
 /// Faithful TaystJK CG_DrawHaqrBar (cg_draw.c). The yellow region represents
@@ -344,14 +389,14 @@ pub(in crate::ui) fn build_crosshair(
     w: u32,
     h: u32,
 ) {
-    build_crosshair_impl(out, crosshair, target_color, screen_position, line_width, w, h, None, None);
+    build_crosshair_impl(out, crosshair, target_color, screen_position, line_width, w, h, None, None, crosshair_size_factor(crosshair, false, w, h));
 }
 
 /// Settings-page preview: one crosshair at `center` (pixels).
 pub(in crate::ui) fn draw_sample(out: &mut Vec<UiVertex>, sample: CrosshairSettings, center: [f32; 2],
     line_width: f32, w: u32, h: u32, ui: &UiSnapshot) {
     build_crosshair_impl(out, sample, None, Some(center), line_width, w, h,
-        Some(&ui.icon_atlas_uvs), Some(&ui.icon_shader_flags));
+        Some(&ui.icon_atlas_uvs), Some(&ui.icon_shader_flags), 1.0);
 }
 
 fn build_crosshair_impl(
@@ -364,6 +409,7 @@ fn build_crosshair_impl(
     h: u32,
     atlas_uvs: Option<&[([f32; 2], [f32; 2])]>,
     shader_flags: Option<&[bool]>,
+    size_factor: f32,
 ) {
     if crosshair.style == 0 {
         return;
@@ -373,7 +419,7 @@ fn build_crosshair_impl(
     // Stock JKA's default is cg_crosshairSize 24, but the source artwork has
     // transparent padding. Scale procedural geometry by 2/3 so 24 retains the
     // apparent size of DinurdoJK's previous 16px crosshair.
-    let size = crosshair.size.clamp(4.0, 96.0) * (2.0 / 3.0);
+    let size = crosshair.size.clamp(4.0, 96.0) * size_factor * (2.0 / 3.0);
     let half = size * 0.5;
     let thickness = (size / 8.0).clamp(1.0, 4.0);
     let gap_max = (half - thickness * 0.5).max(0.5);
@@ -403,7 +449,7 @@ fn build_crosshair_impl(
     if (1..=CROSSHAIR_IMAGE_COUNT).contains(&crosshair.image) {
         // The retail artwork carries transparent padding, so the image is drawn
         // `size` pixels square, which matches the apparent size of the shapes above.
-        let side = crosshair.size.clamp(4.0, 96.0);
+        let side = crosshair.size.clamp(4.0, 96.0) * size_factor;
         let index = ICON_CROSSHAIR_BASE + usize::from(crosshair.image) - 1;
         let shader_authored = shader_flags
             .and_then(|flags| flags.get(index).copied()).unwrap_or(false);

@@ -130,32 +130,63 @@ app_cvars! {
         runtime: CvarDef::new(
             "r_grassStyle",
             "",
-            "0|1",
-            "Procedural grass shading. 0 original blades, 1 Fluid Ninja shaded blades when local assets are available. Updates live.",
+            "0|1|2",
+            "Promoted grass style: 0 Godot blades, 1 Fluid Ninja blades, 2 Tesseract crossed tufts. Updates live.",
             CvarType::String,
             CvarFlags::ARCHIVE,
             LatchScope::None,
-            |app: &App| CvarValue::String(bool_value(app.video.grass_ninja_style)),
+            |app: &App| CvarValue::String(if app.video.grass_tesseract_style { "2".to_owned() } else { bool_value(app.video.grass_ninja_style) }),
             |app, value| App::cvar_set_r_grassstyle(app, APP_R_GRASSSTYLE.entry.name, &value.to_string()),
         )
         .with_text_setter(App::cvar_set_r_grassstyle, None),
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
                 settings.grass_ninja_style = matches!(value.trim(), "1");
+                settings.grass_tesseract_style = matches!(value.trim(), "2");
             }),
-            archive: Some((92, |state| bool_value(state.video.grass_ninja_style))),
+            archive: Some((92, |state| if state.video.grass_tesseract_style { "2".to_owned() } else { bool_value(state.video.grass_ninja_style) })),
             ..CvarBinding::NONE
         },
         implementations: [
             impl App {
                 fn cvar_set_r_grassstyle(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let enabled = match value.trim() {
-                        "0" => false,
-                        "1" => true,
-                        _ => return Err(format!("{name}: expected 0|1")),
+                    let style = match value.trim() {
+                        "0" => 0,
+                        "1" => 1,
+                        "2" => 2,
+                        _ => return Err(format!("{name}: expected 0|1|2")),
                     };
-                    self.video.grass_ninja_style = enabled;
-                    self.render_command(RenderCommand::SetGrassStyle(enabled));
+                    self.video.grass_ninja_style = style == 1;
+                    self.video.grass_tesseract_style = style == 2;
+                    self.render_command(RenderCommand::SetGrassStyle(style));
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                    Ok(())
+                }
+            }
+        ]
+    }
+
+    APP_R_GRASSBURNING {
+        runtime: CvarDef::new(
+            "r_grassBurning", "", "0..1",
+            "Shared persistent explosion burn field for promoted grass. Live, presentation only.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(bool_value(app.video.grass_burning)),
+            |app, value| App::cvar_set_r_grassburning(app, APP_R_GRASSBURNING.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_r_grassburning, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                settings.grass_burning = parse_bool(value).unwrap_or(settings.grass_burning)
+            }),
+            archive: Some((92, |state| bool_value(state.video.grass_burning))),
+            ..CvarBinding::NONE
+        },
+        implementations: [
+            impl App {
+                fn cvar_set_r_grassburning(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    self.video.grass_burning = Self::parse_cvar_bool(name, value)?;
+                    self.render_command(RenderCommand::SetGrassBurning(self.video.grass_burning));
                     self.mark_config_dirty();
                     self.publish_ui();
                     Ok(())

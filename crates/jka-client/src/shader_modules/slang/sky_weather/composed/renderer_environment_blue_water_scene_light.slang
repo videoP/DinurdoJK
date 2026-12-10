@@ -26,19 +26,28 @@ struct Frame {
 
 [[vk::binding(0, 0)]] ConstantBuffer<Frame> frame;
 
-float3 step_across(float3 centre, float4 forward, float4 back) {
- let a=forward.xyz-centre;let b=centre-back.xyz;
- let la=select(forward.w>0.&&length(a)>1e-6, length(a), 1e9);
- let lb=select(back.w>0.&&length(b)>1e-6, length(b), 1e9);
- return select(la<=lb, a, b);
-}
-
 float4 world_at(int2 pixel) {
  let q=clamp(pixel,int2(0),int2(djk_dimensions(scene_depth))-1);
  let d=djk_load(scene_depth,q,0);
  let uv=(float2(q)+0.5)*frame.viewport.zw;
  let clip=mul(float4(uv.x*2.-1.,1.-uv.y*2.,d,1.), frame.inverse_vp);
  return float4(clip.xyz/clip.w,select(d>0., 1., 0.));
+}
+
+// Device depth of an on-screen pixel; -1 off screen (never a surface).
+float depth_at(int2 pixel) {
+ let q=clamp(pixel,int2(0),int2(djk_dimensions(scene_depth))-1);
+ return select(all(q==pixel), djk_load(scene_depth,q,0), -1.);
+}
+
+// See blue_water_scene.wgsl step_along: pick the side whose depths stay planar with this pixel.
+float3 step_along(int2 pixel, int2 axis, float3 centre, float d0) {
+ let f1=depth_at(pixel+axis);let f2=depth_at(pixel+axis*2);
+ let b1=depth_at(pixel-axis);let b2=depth_at(pixel-axis*2);
+ let ef=select(f1>0., select(f2>0., abs(2.*f1-f2-d0), abs(f1-d0)), 1e9);
+ let eb=select(b1>0., select(b2>0., abs(2.*b1-b2-d0), abs(b1-d0)), 1e9);
+ if (ef<=eb) {return world_at(pixel+axis).xyz-centre;}
+ return centre-world_at(pixel-axis).xyz;
 }
 
 struct SkyEnvironment {
@@ -336,8 +345,8 @@ float4 light(float4 p : SV_Position) : SV_Target0 {
  let pixel=int2(p.xy);let color=djk_load(scene_color,pixel,0);let depth=djk_load(scene_depth,pixel,0);
  let uv=p.xy*frame.viewport.zw;let clip=mul(float4(uv.x*2.-1.,1.-uv.y*2.,depth,1.), frame.inverse_vp);
  let world=clip.xyz/clip.w;
- let dx=step_across(world,world_at(pixel+int2(1,0)),world_at(pixel-int2(1,0)));
- let dy=step_across(world,world_at(pixel+int2(0,1)),world_at(pixel-int2(0,1)));
+ let dx=step_along(pixel,int2(1,0),world,depth);
+ let dy=step_along(pixel,int2(0,1),world,depth);
  let cross_n=cross(dx,dy);
  if (depth<=0. || dot(cross_n,cross_n)<1e-12) {return color;}
  var normal=normalize(cross_n);if (dot(normal,frame.eye.xyz-world)<0.) {normal=-normal;}
@@ -346,7 +355,6 @@ float4 light(float4 p : SV_Position) : SV_Target0 {
  let light_direction=select(moon_active, frame.moon_light.xyz, env.light_direction);
  let light_color=select(moon_active, float3(0.70,0.82,1.), env.light_color);
  let light_intensity=select(moon_active, frame.moon_light.w, env.light_intensity);
- let incidence=max(dot(normal,light_direction),0.);
  let shade=select(frame.options.y>0.5, cloud_shadow(shadow_map,shadow_sampler,shadow,world), 1.);
 
  let mask_pixel=clamp(pixel,int2(0),int2(djk_dimensions(world_mask))-1);
@@ -367,6 +375,9 @@ float4 light(float4 p : SV_Position) : SV_Target0 {
  let lit_model=frame.moon_mode.w>0.5 && abs(mask-0.125)<0.06;
 
  let facing_code=policy.g*255.;
+ // Others use the same curve from the smooth BSP normal (flat depth normal when the
+ // static prepass supplied none): a raw N.L facet made every terrain triangle its own shade.
+ let incidence=smoothstep(0.,0.3,dot(sky_normal,light_direction));
  let facing=select(abs(mask-0.125)<0.06 && facing_code>25.5 && facing_code<126.5, clamp((facing_code-26.)/100.,0.,1.), incidence);
  var gain=float3(lerp(1.,shade,facing*0.7));
  if (frame.options.x>0. && !lit_model) {

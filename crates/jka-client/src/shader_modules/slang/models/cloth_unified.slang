@@ -194,12 +194,20 @@ void clear_hash(uint3 id : SV_DispatchThreadID) {
     InterlockedExchange(hash_head[id.x], -1, ignored);
 }
 
+// slangc 2026.8 access-violates when an InterlockedExchange result on a buffer
+// element is stored. Emit the atomic directly (Device scope, relaxed, as the
+// WGSL atomicExchange). Do not restore the intrinsic without testing that: the
+// in-process compiler would take the game down instead of falling back.
+int djk_atomic_swap(__ref int slot, int value) {
+    return spirv_asm { result:$$int = OpAtomicExchange &slot Device None $value; };
+}
+
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void build_hash(uint3 id : SV_DispatchThreadID) {
     if (id.x >= params.particle_count) { return; }
     let hash = cell_hash(world_to_cell(particles[id.x].position));
-    int prior; InterlockedExchange(hash_head[hash], int(id.x), prior); hash_next[id.x] = prior;
+    hash_next[id.x] = djk_atomic_swap(hash_head[hash], int(id.x));
 }
 
 [shader("compute")]

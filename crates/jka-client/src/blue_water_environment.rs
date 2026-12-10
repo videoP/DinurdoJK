@@ -5,6 +5,14 @@ pub struct Settings {
     pub quality: u8,
     /// 0..3 select a cloud tier independently; 4 preserves the shared sky tier.
     pub cloud_quality: u8,
+    /// Opt-in Blue Water HDR cloud panorama; native default is false.
+    pub cloud_impostors: bool,
+    pub cloud_panorama_size: u32,
+    pub cloud_panorama_rays: u32,
+    /// Wind advection multiplier for cached panoramas.
+    pub cloud_panorama_wind: f32,
+    /// Parallax layer height, fraction of the cloud deck (0 base, 1 top).
+    pub cloud_panorama_height: f32,
     /// Live experiments; deliberately not archived in the player's configuration.
     pub cloud_debug: u8,
     pub cloud_freeze: bool,
@@ -65,8 +73,13 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            quality: 2,
+            quality: 3,
             cloud_quality: 4,
+            cloud_impostors: true,
+            cloud_panorama_size: 2048,
+            cloud_panorama_rays: 8192,
+            cloud_panorama_wind: 1.0,
+            cloud_panorama_height: 0.25,
             cloud_debug: 0,
             cloud_freeze: false,
             cloud_shadow_mode: 0,
@@ -139,9 +152,13 @@ impl Settings {
                 };
             };
         }
-        self.quality = self.quality.min(3);
+        self.quality = 3;
         self.cloud_quality = self.cloud_quality.min(4);
+        self.cloud_panorama_size = match self.cloud_panorama_size { 1024 | 2048 | 4096 => self.cloud_panorama_size, _ => 2048 };
+        self.cloud_panorama_rays = self.cloud_panorama_rays.min(32768) / 64 * 64;
         self.cloud_debug = self.cloud_debug.min(5);
+        limit!(cloud_panorama_wind, 0.0, 4.0);
+        limit!(cloud_panorama_height, 0.0, 1.0);
         self.cloud_shadow_mode = self.cloud_shadow_mode.min(1);
         self.cloud_sun_steps = self.cloud_sun_steps.clamp(-1, 8);
         limit!(cloud_shadow_far, 0.0, 200000.0);
@@ -177,18 +194,15 @@ impl Settings {
         self
     }
     pub fn quality(self) -> SkyQuality {
-        match self.quality {
-            0 => SkyQuality::Low,
-            1 => SkyQuality::Medium,
-            3 => SkyQuality::Ultra,
-            _ => SkyQuality::High,
-        }
+        SkyQuality::Ultra
     }
     pub fn cloud_quality(self) -> SkyQuality {
-        Self {
-            quality: if self.cloud_quality < 4 { self.cloud_quality } else { self.quality },
-            ..self
-        }.quality()
+        match self.cloud_quality {
+            0 => SkyQuality::Low,
+            1 => SkyQuality::Medium,
+            2 => SkyQuality::High,
+            _ => SkyQuality::Ultra,
+        }
     }
     pub fn scene(
         self,
@@ -269,15 +283,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cloud_quality_override_preserves_legacy_sky_tiers() {
+    fn cloud_quality_is_independent_of_fixed_ultra_sky() {
         for (value, tier) in [SkyQuality::Low, SkyQuality::Medium, SkyQuality::High, SkyQuality::Ultra].into_iter().enumerate() {
-            let settings = Settings { quality: value as u8, ..Default::default() };
+            let settings = Settings { quality: value as u8, cloud_quality: value as u8, ..Default::default() };
             assert_eq!(settings.cloud_quality(), tier);
-            let override_settings = Settings { cloud_quality: 0, ..settings };
-            assert_eq!(override_settings.cloud_quality(), SkyQuality::Low);
-            assert_eq!(override_settings.quality(), tier);
+            assert_eq!(settings.quality(), SkyQuality::Ultra);
+            assert_eq!(settings.sanitize().quality, 3);
         }
-        assert_eq!(Settings { cloud_quality: 255, ..Default::default() }.sanitize().cloud_quality(), SkyQuality::High);
+        assert_eq!(Settings { cloud_quality: 255, ..Default::default() }.sanitize().cloud_quality(), SkyQuality::Ultra);
     }
 }
 

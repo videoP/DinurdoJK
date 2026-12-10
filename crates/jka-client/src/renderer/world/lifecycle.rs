@@ -104,6 +104,7 @@ impl Renderer {
     }
 
     fn load_map_internal(&mut self, mut map: PreparedMap, reuse: Option<usize>, resident: Option<StudioCachedWorld>, shared: Option<&crate::renderer::WorldGpu>) -> WorldUploadTimings {
+        self.grass_renderer.clear_interactions();
         let load_map_started = Instant::now();
         // Every upload path funnels here. The app restores released restart-
         // cache pixels with its exact VFS first; this covers the rest (remap
@@ -220,7 +221,8 @@ impl Renderer {
         // parked. Such entries are rebuilt from the retained prepared source.
         let resident = resident.filter(|entry| {
             let world = &entry.world;
-            world.remap_scene_format == self.scene_format()
+            (!crate::renderer::rc_material_capture_requested() || world.rc_static_scene.is_some())
+                && world.remap_scene_format == self.scene_format()
                 && world.remap_msaa_samples == self.msaa_samples
                 && world.remap_picmip == self.picmip
                 && world.remap_compression == if self.bc_compression_supported { self.texture_compression } else { 0 }
@@ -260,7 +262,7 @@ impl Renderer {
         }
         // Same conditions draw.rs uses for the box sky (minus per-frame debug
         // toggles); a mismatch only wastes the background build.
-        if self.sky_backend == 0 && self.cloud_backend == 0 && self.fast_sky == 0 {
+        if self.sky_backend == 0 && !self.clouds_enabled && self.fast_sky == 0 {
             self.prewarm_sky_box_pipelines(initial_shader_variant.family() == WorldShaderFamily::Enhanced);
         }
         let (world_pipeline_layout, world_shader) = match initial_shader_variant.family() {
@@ -342,7 +344,7 @@ impl Renderer {
         world.refresh_pso_slots();
         let active = world.active_pipeline_variant;
         let (slang, naga) = super::shader_input::compiler_counts();
-        eprintln!("[SHADER INPUT MAP] requested={} installed={} backend={:?} minimal_entries={} successful Slang requests={} Naga requests={} [session totals]",
+        eprintln!("[SHADER INPUT MAP] requested={} installed={} backend={:?} minimal_entries={} successful Slang-source requests={} non-Slang-source requests={} [session totals; DX12 bridge uses Naga lowering]",
             self.shader_input_mode, active.shader_input_mode, self.device.adapter_info().backend,
             active.minimal_entries, slang, naga);
         self.world_pipeline_catalog.extend_from_variants(
@@ -599,6 +601,8 @@ impl Renderer {
     }
 
     pub(in crate::renderer) fn unload_map(&mut self) {
+        self.reset_ninja_blood_media();
+        self.grass_renderer.clear_interactions();
         self.collision_world_job = None;
         self.clear_live_rivers();
         self.studio_active_world = None;

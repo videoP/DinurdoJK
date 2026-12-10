@@ -255,6 +255,7 @@ pub struct ShaderLightPart {
 
 #[derive(Debug, Clone, Copy)]
 pub struct GrassMaterial {
+    pub tuft: GrassTuftMaterial,
     /// Original JKA sprite-card width. Kept as an authored scale hint; the
     /// modern grass blade keeps GodotGrass' much slimmer blade aspect ratio.
     pub authored_width: f32,
@@ -267,6 +268,19 @@ pub struct GrassMaterial {
     /// ssAnyAngle explicitly permits emitter triangles outside the normal
     /// ground-slope filter.
     pub any_angle: bool,
+}
+
+/// Tesseract-Sauerbraten default grass sprite (packages/textures/grass_aard.png).
+const TESSERACT_GRASS_SPRITE: &str = "textures/japro/grass_aard.png";
+/// grass.cpp `grassblendthreshold` default.
+const TESSERACT_GRASS_BLEND_THRESHOLD: f32 = 0.7;
+
+/// Source material identity kept on a grass patch, never in each GPU instance.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GrassTuftMaterial {
+    pub texture: Option<usize>,
+    pub cutoff_bits: u32,
+    pub width_ratio_bits: u32,
 }
 
 /// Native JKA surfaceSprites stage, including vertical/flattened vegetation.
@@ -464,6 +478,9 @@ impl Default for SurfaceMaterial {
 
 #[path = "materials/shared_pixels.rs"]
 mod shared_pixels;
+mod generated_height;
+
+use generated_height::generated_height_samples;
 pub use shared_pixels::SharedPixels;
 
 #[derive(Debug, Clone)]
@@ -603,6 +620,9 @@ impl TextureReaders {
                 .fork()
         });
         let result = (|| {
+            if let Some((name, asset)) = read_pbr_override(&mut assets, candidates)? {
+                return Ok(Some((name, asset.source, asset.bytes)));
+            }
             if !self.overrides_allowed {
                 for name in candidates {
                     let asset = assets
@@ -978,6 +998,27 @@ pub struct VideoSource {
 }
 
 impl Textures {
+    /// Adopt a worker-local registry. All worker indices are rebased; existing
+    /// live keys and indices win. Pixel storage is already interned.
+    pub(crate) fn merge_gameplay_media(&mut self, mut other: Self) -> usize {
+        let base = self.images.len();
+        self.hashes.resize(base, 0);
+        other.hashes.resize(other.images.len(), 0);
+        self.images.append(&mut other.images);
+        self.hashes.append(&mut other.hashes);
+        for (key, index) in other.cache { self.cache.entry(key).or_insert(index.map(|i| base + i)); }
+        for (key, index) in other.source_cache { self.source_cache.entry(key).or_insert(index.map(|i| base + i)); }
+        for ((index, a, b), value) in other.shader_policy_cache {
+            self.shader_policy_cache.entry((base + index, a, b)).or_insert(base + value);
+        }
+        for (index, value) in other.generated_normal_cache {
+            self.generated_normal_cache.entry(base + index).or_insert(base + value);
+        }
+        for (key, index) in other.video_cache { self.video_cache.entry(key).or_insert(index.map(|i| base + i)); }
+        for mut video in other.videos { video.texture += base; self.videos.push(video); }
+        base
+    }
+
     pub fn set_seed(&mut self, seed: TextureSeed) {
         self.seed = Some(seed);
     }
@@ -1419,26 +1460,11 @@ impl Textures {
         let base_source = base.source.clone();
 
         let mut rgba = vec![0_u8; width * height * 4];
-
-        // OpenJK/Rend2 RGBAtoNormal(): convert RGB to its integer Y-like height
-        // channel, square it to approximate linear intensity, and level the
-        // maximum to 255 before taking derivatives. Do this on the source bytes
-        // exactly; the reference generator operates before sRGB GPU sampling.
-        let mut maximum = 1_u8;
-        for (src, dst) in base.rgba[..width * height * 4]
-            .chunks_exact(4)
-            .zip(rgba.chunks_exact_mut(4))
+        for (dst, value) in rgba
+            .chunks_exact_mut(4)
+            .zip(generated_height_samples(&base.rgba[..width * height * 4]))
         {
-            let y = (src[0] >> 2) as u16 + (src[1] >> 1) as u16 + (src[2] >> 2) as u16;
-            let linear = ((y * y) / 255).min(255) as u8;
-            dst[3] = linear;
-            maximum = maximum.max(linear);
-        }
-        if maximum < 255 {
-            let lift = 255_u8 - maximum;
-            for pixel in rgba.chunks_exact_mut(4) {
-                pixel[3] = pixel[3].saturating_add(lift);
-            }
+            dst[3] = value;
         }
 
         let coord = |value: isize, limit: usize, clamp: bool| -> usize {
@@ -1604,6 +1630,13 @@ impl Textures {
     ) -> Result<TextureData, String> {
         let candidates = texture_lookup_candidates(path);
 
+        let read_started = Instant::now();
+        let pbr_override = read_pbr_override(assets, &candidates)?;
+        self.load_stats.read_ms += read_started.elapsed().as_secs_f64() * 1000.0;
+        if let Some((name, asset)) = pbr_override {
+            return self.decode_asset(&name, asset, clamp, srgb);
+        }
+
         if !assets.asset_overrides_allowed() {
             for name in &candidates {
                 let read_started = Instant::now();
@@ -1630,6 +1663,60 @@ impl Textures {
             return self.decode_asset(name, asset, clamp, srgb);
         }
         Err(format!("Missing texture: {path}"))
+    }
+}
+
+impl Textures {
+    /// Height bytes of an already decoded image channel (mip 0 only).
+    pub(crate) fn image_channel(&self, index: usize, channel: usize) -> Option<(Vec<u8>, u32, u32)> {
+        let image = self.images.get(index)?;
+        let texels = image.width as usize * image.height as usize;
+        let rgba = image.rgba.get(..texels.checked_mul(4)?)?;
+        Some((rgba.chunks_exact(4).map(|pixel| pixel[channel]).collect(), image.width, image.height))
+    }
+
+    /// Generated height of a base image for HMM, without registering a texture.
+    /// Reuses an existing generated normal map's alpha when one was built.
+    pub(crate) fn generated_height(&self, base_index: usize) -> Option<(Vec<u8>, u32, u32)> {
+        if let Some(&index) = self.generated_normal_cache.get(&base_index) {
+            return self.image_channel(index, 3);
+        }
+        let base = self.images.get(base_index)?;
+        let texels = base.width as usize * base.height as usize;
+        let rgba = base.rgba.get(..texels.checked_mul(4)?)?;
+        Some((generated_height_samples(rgba), base.width, base.height))
+    }
+
+    /// Raw bytes of a base image's height companion, independent of r_pbr and
+    /// never registered or retained: `_nh` (height in alpha) before `_height`
+    /// family (red), the same precedence as the PBR material path. Returns
+    /// the resolved asset name, its bytes and whether height is in alpha.
+    pub(crate) fn read_height_companion(
+        &self,
+        assets: &mut AssetSearchPath,
+        base_index: usize,
+    ) -> Option<(String, Vec<u8>, bool)> {
+        let base = self.images.get(base_index)?;
+        let stem = companion_stem(&base.label).to_owned();
+        for (suffixes, alpha) in [(NORMAL_HEIGHT_SUFFIXES, true), (HEIGHT_SUFFIXES, false)] {
+            for suffix in suffixes {
+                let candidates = texture_lookup_candidates(&format!("{stem}{suffix}"));
+                // Same provider precedence as Textures::decode.
+                if !assets.asset_overrides_allowed() {
+                    for name in &candidates {
+                        if let Ok(Some(asset)) = assets.read_stock(name, MAX_TEXTURE_FILE_BYTES) {
+                            return Some((name.clone(), asset.bytes, alpha));
+                        }
+                    }
+                }
+                for name in &candidates {
+                    if let Ok(Some(asset)) = assets.read(name, MAX_TEXTURE_FILE_BYTES) {
+                        return Some((name.clone(), asset.bytes, alpha));
+                    }
+                }
+            }
+        }
+        None
     }
 }
 
@@ -2166,6 +2253,52 @@ fn build_mip_chain_reference(width: u32, height: u32, base: Vec<u8>) -> (Vec<u8>
     }
 
     (all, levels)
+}
+
+/// Every PBR companion family, for the "only for PBR" override policy.
+const PBR_COMPANION_FAMILIES: [&[&str]; 8] = [
+    NORMAL_HEIGHT_SUFFIXES, NORMAL_SUFFIXES, RMO_SUFFIXES, ROUGHNESS_SUFFIXES,
+    METALLIC_SUFFIXES, HEIGHT_SUFFIXES, SPECULAR_SUFFIXES, EMISSIVE_SUFFIXES,
+];
+
+/// "Only for PBR" asset-override policy (`fs_allowAssetOverrides 1`, r_pbr on).
+/// Ordinary overrides stay off, so retail textures are protected, except that a
+/// replacement base texture is accepted when the package or loose tree that
+/// supplies it also ships a PBR companion map (`_n`, `_rmo`, `_height`, ...) for
+/// the same stem. A PBR pack's retextured diffuse then lines up with its maps,
+/// while non-PBR addons keep being ignored. Returns that package for `name`.
+fn pbr_override_source(assets: &AssetSearchPath, name: &str) -> Option<PathBuf> {
+    if !assets.pbr_asset_overrides_allowed() {
+        return None;
+    }
+    let (source, stock) = assets.unprotected_provider(name)?;
+    if stock {
+        return None;
+    }
+    let stem = companion_stem(name);
+    let ships_pbr_maps = PBR_COMPANION_FAMILIES.iter().flat_map(|family| family.iter()).any(|suffix| {
+        texture_lookup_candidates(&format!("{stem}{suffix}"))
+            .iter()
+            .any(|candidate| assets.unprotected_provider(candidate).is_some_and(|(path, _)| path == source))
+    });
+    ships_pbr_maps.then(|| source.to_path_buf())
+}
+
+/// First candidate that the "only for PBR" policy lets an addon supply.
+fn read_pbr_override(
+    assets: &mut AssetSearchPath,
+    candidates: &[String],
+) -> Result<Option<(String, Asset)>, String> {
+    let Some((name, source)) = candidates
+        .iter()
+        .find_map(|name| pbr_override_source(assets, name).map(|source| (name, source)))
+    else {
+        return Ok(None);
+    };
+    assets
+        .read_from_source(name, MAX_TEXTURE_FILE_BYTES, &source)
+        .map(|asset| asset.map(|asset| (name.clone(), asset)))
+        .map_err(|error| format!("{name}: {error}"))
 }
 
 fn companion_stem(label: &str) -> &str {
@@ -3267,6 +3400,7 @@ pub fn describe(
                         if grass_sized {
                             godot_candidate = true;
                             let candidate = GrassMaterial {
+                                tuft: GrassTuftMaterial::default(),
                                 authored_width: sprite.width,
                                 height: sprite.height,
                                 density: sprite.density,
@@ -3313,6 +3447,34 @@ pub fn describe(
                                 "{name}: unsupported surfaceSprites blendFunc {}; using opaque blend",
                                 source.blend
                             ));
+                        }
+                        if godot_candidate {
+                            // Tesseract default_map_settings.cfg: autograss
+                            // "<agrad:0,0.2>textures/grass_aard.png" (agrad baked
+                            // into the pack copy). grass.cpp setDrawParams width =
+                            // grassheight * xs / (grassscale * ys); the shader applies
+                            // the 1/grassscale, so store the texture aspect. Alpha test
+                            // is grassblendthreshold 0.7. Without the asset, keep the
+                            // map's own sprite and its authored cutoff/aspect.
+                            let tuft = match textures.load_optional_srgb(assets, TESSERACT_GRASS_SPRITE, true) {
+                                Some(index) => {
+                                    let image = &textures.images[index];
+                                    GrassTuftMaterial {
+                                        texture: Some(index),
+                                        cutoff_bits: TESSERACT_GRASS_BLEND_THRESHOLD.to_bits(),
+                                        width_ratio_bits: (image.width as f32 / image.height.max(1) as f32).to_bits(),
+                                    }
+                                }
+                                None => GrassTuftMaterial {
+                                    texture: Some(texture),
+                                    cutoff_bits: alpha_cutoff(source).to_bits(),
+                                    width_ratio_bits: (sprite.width / sprite.height).to_bits(),
+                                },
+                            };
+                            if let Some(candidate) = grass_stages.last_mut() { candidate.tuft = tuft; }
+                            if grass_stages.len() == 1 {
+                                if let Some(candidate) = grass.as_mut() { candidate.tuft = tuft; }
+                            }
                         }
                         surface_sprite_effects.push(SurfaceSpriteEffectMaterial {
                             texture,

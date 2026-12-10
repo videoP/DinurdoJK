@@ -71,6 +71,8 @@ pub struct ShaderModule {
     pub(crate) device: Arc<Device>,
     pub(crate) interface: ShaderMetaData,
     pub(crate) djk_slang_capture_id: Option<String>,
+    /// Slang-source validated SPIR-V, not a direct DXIL shader and not WGSL.
+    pub(crate) djk_slang_bridge: bool,
     /// The `label` from the descriptor used to create the resource.
     pub(crate) label: String,
 }

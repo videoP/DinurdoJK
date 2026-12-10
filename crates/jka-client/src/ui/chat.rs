@@ -366,8 +366,9 @@ pub(in crate::ui) fn build_chat_input(
     let padding_y = 6.0 * scale;
     let underline = (2.0 * scale).max(1.0);
     let width = (w as f32 - margin * 2.0).max(big_char);
-    // Keep the right end of the native bar free for the egui emoji button.
-    let reserved_width = if ui.chat_emoji_picker_available { 43.0 * scale } else { 0.0 };
+    // Keep the right end of the native bar free for the egui composer actions.
+    let reserved_width = 43.0 * scale * (usize::from(ui.chat_emoji_picker_available)
+        + usize::from(ui.chat_translate_outgoing_available)) as f32;
     let text_width = (width - reserved_width).max(big_char);
     let max_columns = ((text_width - padding_x * 2.0) / big_char).floor().max(1.0) as usize;
 
