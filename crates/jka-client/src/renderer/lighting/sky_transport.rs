@@ -57,7 +57,7 @@ fn cosine_direction(normal: Vec3, u: f32, phi: f32) -> Vec3 {
 /// `surface`: None = cutout, Some(t) = accepted surface with transmission t.
 /// Transmitting layers are processed in hit order, never BVH traversal order.
 pub(super) fn sample(
-    position: Vec3, normal: Vec3, seed: u32,
+    position: Vec3, normal: Vec3, patch_group: u32, seed: u32,
     solid: Option<&StaticAoBvh>, sky: Option<&StaticAoBvh>,
     bounce_normals: &[Vec3], surface: &impl Fn(usize, [f32; 3]) -> Option<f32>,
     cancel: &AtomicBool,
@@ -67,6 +67,7 @@ pub(super) fn sample(
     for path in 0..PATHS {
         if cancel.load(Ordering::Relaxed) { return result; }
         let mut origin = position + normal * 0.5;
+        let (mut receiver, mut receiver_normal, mut group) = (position, normal, patch_group);
         let mut direction = cosine_direction(normal,
             (path as f32 + 0.5) / PATHS as f32, path as f32 * 2.399_963_1);
         let mut energy = 1.0 / PATHS as f32;
@@ -77,7 +78,8 @@ pub(super) fn sample(
                 let sky_distance = sky.and_then(|bvh| bvh.trace(origin, direction, MAX_DISTANCE));
                 let hit = solid.and_then(|bvh| bvh.trace_hit_filtered(
                     origin, direction, sky_distance.unwrap_or(MAX_DISTANCE),
-                    |index, bary| surface(index, bary).is_some(),
+                    |index, bary| !bvh.is_relight_twin(receiver, receiver_normal, group, index, bary)
+                        && surface(index, bary).is_some(),
                 ));
                 let Some((distance, index, bary)) = hit else {
                     if sky_distance.is_some() { result[usize::from(bounce != 0)] += energy; }
@@ -95,11 +97,12 @@ pub(super) fn sample(
                 // Backfaces absorb; bouncing off the inside of BSP walls
                 // would invent routes through sealed rooms.
                 if n.dot(direction) < -1e-5 && bounce < BOUNCES {
-                    reflected = Some((point, n));
+                    reflected = Some((point, n, solid.map_or(0, |bvh| bvh.relight_patch(index))));
                 }
                 break;
             }
-            let Some((point, n)) = reflected else { break; };
+            let Some((point, n, next_group)) = reflected else { break; };
+            (receiver, receiver_normal, group) = (point, n, next_group);
             energy *= REFLECTANCE;
             let random = hash(seed ^ (path as u32).wrapping_mul(0x9e37_79b9)
                 ^ (bounce as u32).wrapping_mul(0x85eb_ca6b));
@@ -166,7 +169,7 @@ pub(super) fn bake(
     }));
     // Per-map disk cache: luxel pages only. Vertex responses come from the
     // vertex sky stage and are rebuilt with it.
-    if let Some((path, disk_key, map)) = disk {
+    if let Some((path, disk_key, map)) = disk.filter(|_|key.run==0) {
         if let Some(pages) = crate::renderer::lighting::sky_openness_cache::read(path, disk_key, &key.sky_sizes, 2) {
             crate::renderer::lighting::sky_openness_cache::prune(path, map, crate::renderer::lighting::sky_openness_cache::TRANSPORT);
             println!("[SKY TRANSPORT] loaded from disk cache in {:.2}s", started.elapsed().as_secs_f64());
@@ -192,7 +195,7 @@ pub(super) fn bake(
             if cancel.load(Ordering::Relaxed) { return [-1.0; 2]; }
             receiver.map_or([-1.0; 2], |receiver| sample(
                 Vec3::from_array(receiver.position), Vec3::from_array(receiver.normal).normalize_or_zero(),
-                hash(page as u32) ^ i as u32, solid, sky, bounce_normals, surface, cancel,
+                receiver.patch_group, hash(page as u32) ^ i as u32, solid, sky, bounce_normals, surface, cancel,
             ))
         }).collect()
     }).collect();
@@ -258,8 +261,8 @@ mod tests {
         quad(&mut sky_triangles, [[-100., 20., -100.], [100., 20., -100.], [100., 20., 100.], [-100., 20., 100.]]);
         let sky = StaticAoBvh::build(Arc::new(sky_triangles)).unwrap();
         let surface = |_, _| Some(0.0);
-        let open = sample(Vec3::new(5., 0., 0.), Vec3::Y, 1, Some(&solid), Some(&sky), &normals, &surface, &cancel);
-        let shaded = sample(Vec3::new(-9.9, 4., 0.), Vec3::X, 1, Some(&solid), Some(&sky), &normals, &surface, &cancel);
+        let open = sample(Vec3::new(5., 0., 0.), Vec3::Y, 0, 1, Some(&solid), Some(&sky), &normals, &surface, &cancel);
+        let shaded = sample(Vec3::new(-9.9, 4., 0.), Vec3::X, 0, 1, Some(&solid), Some(&sky), &normals, &surface, &cancel);
         assert!(open[0] > 0.05);
         assert!(shaded[1] > 0.0, "covered courtyard wall receives bounced sky");
         assert!(open.iter().chain(&shaded).all(|v| v.is_finite() && *v >= 0.0));
@@ -268,8 +271,8 @@ mod tests {
         let mut closed_normals = normals;
         closed_normals.extend([Vec3::NEG_Y; 2]);
         let closed = StaticAoBvh::build(Arc::new(triangles)).unwrap();
-        assert_eq!(sample(Vec3::new(5., 0., 0.), Vec3::Y, 1, Some(&closed), Some(&sky), &closed_normals, &surface, &cancel), [0.0; 2]);
-        assert_eq!(sample(Vec3::ZERO, Vec3::Y, 1, None, None, &[], &surface, &cancel), [0.0; 2], "a BSP void is not a sky emitter");
+        assert_eq!(sample(Vec3::new(5., 0., 0.), Vec3::Y, 0, 1, Some(&closed), Some(&sky), &closed_normals, &surface, &cancel), [0.0; 2]);
+        assert_eq!(sample(Vec3::ZERO, Vec3::Y, 0, 1, None, None, &[], &surface, &cancel), [0.0; 2], "a BSP void is not a sky emitter");
     }
 
     #[test]
@@ -283,7 +286,7 @@ mod tests {
         let sky = StaticAoBvh::build(Arc::new(sky_triangles)).unwrap();
         let normals = [Vec3::NEG_Y; 2];
         let run = |surface: &dyn Fn(usize, [f32; 3]) -> Option<f32>| {
-            sample(Vec3::ZERO, Vec3::Y, 0, Some(&solid), Some(&sky), &normals, &surface, &cancel)
+            sample(Vec3::ZERO, Vec3::Y, 0, 0, Some(&solid), Some(&sky), &normals, &surface, &cancel)
         };
         assert_eq!(run(&|_, _| None), [1.0, 0.0], "cutout does not block sky");
         assert_eq!(run(&|_, _| Some(0.5)), [0.5, 0.0], "transmission attenuates sky without making a diffuse emitter");

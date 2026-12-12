@@ -143,7 +143,7 @@ impl Renderer {
             let (data,metrics)=crate::renderer::load_studio_overlay_font(&self.base,self.detail_texture_game.as_deref(),&choice);
             self.studio_race_font=Some((choice,None));
             if let Some(metrics)=metrics {
-                let image=crate::renderer::textures::upload_cached_texture(&self.device,&self.queue,&data);
+                let image=crate::renderer::textures::upload_cached_texture(&self.image_cache,&data);
                 let views=[&self._ui_font.view,&image.view,&self._ui_splash.view,&self._ui_keys.view,&self._ui_icons.view,&self._ui_team_icons.view,&self._ui_ext_images.view,&self._ui_clean_font.view,&self._ui_avatars.view,&self._ui_remap_thumbs.view,&self._ui_jura_font.view];
                 let mut entries=Vec::new();
                 for (index,view) in views.iter().enumerate() {

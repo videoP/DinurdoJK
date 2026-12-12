@@ -11,7 +11,7 @@ float3 runtime_dynamic_light_debug(VertexOut input) {
 
     let cluster_sources = ENABLE_AREA_LIGHTS
         || (!ENABLE_VERTEX_DLIGHTS && !ENABLE_LEGACY_DLIGHTS
-            && (ENABLE_POINT_LIGHTS || ENABLE_CLUSTERED_LITE_DLIGHTS));
+            && (ENABLE_POINT_LIGHTS));
     if (!cluster_sources) {
         return result;
     }
@@ -80,7 +80,7 @@ LegacyDynamicLighting clustered_dynamic_light_legacy(VertexOut input, WeatherSur
     LegacyDynamicLighting result = (LegacyDynamicLighting)0;
     result.diffuse_factor = float3(0.0);
     result.wet_specular = float3(0.0);
-    if (!(ENABLE_POINT_LIGHTS || ENABLE_CLUSTERED_LITE_DLIGHTS || ENABLE_AREA_LIGHTS) || camera.render_flags.x != 0u || lighting_settings.values.y == 0u) {
+    if (!(ENABLE_POINT_LIGHTS || ENABLE_AREA_LIGHTS) || camera.render_flags.x != 0u || lighting_settings.values.y == 0u) {
         return result;
     }
     if (baked_local_receiver(input) && (lighting_settings.baked_sun_debug_mode.w & 2u) != 0u && !(ENABLE_WEATHER_SURFACE && (weather.wetness > 0.001 || weather.puddle > 0.001))) { return result; }
@@ -159,7 +159,7 @@ result.wet_specular += rt_reservoir.specular * rt_visibility;
     return result;
 }
 float3 clustered_dynamic_light_pbr(VertexOut input, float3 albedo, float2 uv, WeatherSurfaceResponse weather, float3x3 shared_frame, PbrSurface shared_surface) {
-    if (!(ENABLE_POINT_LIGHTS || ENABLE_CLUSTERED_LITE_DLIGHTS || ENABLE_AREA_LIGHTS) || camera.render_flags.x != 0u || lighting_settings.values.y == 0u) {
+    if (!(ENABLE_POINT_LIGHTS || ENABLE_AREA_LIGHTS) || camera.render_flags.x != 0u || lighting_settings.values.y == 0u) {
         return float3(0.0);
     }
     if (baked_local_receiver(input) && (lighting_settings.baked_sun_debug_mode.w & 2u) != 0u && !dynamic_light_debug_enabled()) {
@@ -240,7 +240,7 @@ float3 clustered_dynamic_light_pbr(VertexOut input, float3 albedo, float2 uv, We
     return illumination;
 }
 float3 ocean_dynamic_lighting(VertexOut input, float3 n, float3 view_dir, float3 albedo, float roughness) {
-    if (!(ENABLE_POINT_LIGHTS || ENABLE_CLUSTERED_LITE_DLIGHTS || ENABLE_AREA_LIGHTS) || camera.render_flags.x != 0u || lighting_settings.values.y == 0u) {
+    if (!(ENABLE_POINT_LIGHTS || ENABLE_AREA_LIGHTS) || camera.render_flags.x != 0u || lighting_settings.values.y == 0u) {
         return float3(0.0);
     }
     let cluster = cluster_for_fragment(input);

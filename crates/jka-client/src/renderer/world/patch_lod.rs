@@ -1493,7 +1493,6 @@ mod tests {
                     patch_subdivisions_bits: subdivisions.to_bits(),
                     patch_stitching: stitching,
                     grass: false,
-                    voxel_probe_gi: false,
                     ocean: false,
                     client_physics: true,
                     ..Default::default()

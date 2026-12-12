@@ -680,7 +680,7 @@ impl StudioDemoSource {
             .player_presenter
             .set_skinning_mode(video.ghoul2_skinning);
         session.player_presenter.set_capsule_proxy_enabled(
-            video.capsule_shadows != 0 || video.capsule_shadow_debug, video.capsule_shadow_geometry);
+            video.capsule_shadow_debug, video.capsule_shadow_geometry);
         session.player_presenter.set_lod_bias(video.ghoul2_lod_bias);
         session
             .entity_presenter
@@ -739,6 +739,20 @@ impl StudioDemoSource {
             }
         }
         self.last_presentation_server_ms = Some(sample.presentation_time_ms.round() as i32);
+        // Ears: the head of the player the shot follows (or the recorded POV),
+        // exactly like demo playback; a free/detached camera or the scene
+        // observer hears from the camera. s_listenerPosition 0 forces camera.
+        let listener_head = if playing && clip.comparison.is_none() && !scene_view
+            && super::App::listener_at_head()
+            && matches!(key.source, StudioCameraSource::Demo { pov: StudioDemoPov::Recorded | StudioDemoPov::Follow, .. })
+        {
+            self.last_viewed_client
+                .filter(|&client| client != sample.client_num
+                    || sample.policy.pm_type != crate::cgame::PM_INTERMISSION)
+                .and_then(|client| self.demo_actor(sample, client).map(|actor| (client, scene::jka_position(actor.eye))))
+        } else {
+            None
+        };
         let session = &mut self.playback;
         let mut frame = StudioSourceFrame {
             shot_camera:camera,lens,environment:None,
@@ -762,6 +776,31 @@ impl StudioDemoSource {
             hud: None,
         };
         apply_scene_observer(&mut frame, observer, false);
+        if playing && clip.comparison.is_none() && !session.suppress_audio {
+            let camera_eye = scene::jka_position(frame.camera.position.to_array());
+            let (entity, eye) = listener_head.unwrap_or((sample.client_num, camera_eye));
+            let ahead = glam::Vec3::from_array(scene::jka_position(frame.camera.forward().to_array()))
+                .normalize_or_zero();
+            let left = glam::Vec3::Z.cross(ahead).normalize_or_zero();
+            let up = ahead.cross(left).normalize_or_zero();
+            let wet = session.sound_presenter.as_ref().is_some_and(|s| s.underwater_enabled())
+                && (session.player_presenter.audio_listener_in_bsp_water(eye)
+                    || crate::river_runtime::listener_in_river(eye));
+            if let Some(sound) = &mut session.sound_presenter {
+                sound.frame(
+                    crate::audio::Listener {
+                        entity: entity.max(0) as u16,
+                        origin: eye,
+                        ahead: ahead.to_array(),
+                        up: up.to_array(),
+                        left: left.to_array(),
+                    },
+                    &session.presented_entities,
+                    session.audio_followed_entity.as_ref(),
+                    wet,
+                );
+            }
+        }
         let mut view = crate::fx::draw::FxView::from_camera(&frame.camera);
         view.seconds = sample.presentation_time_ms as f32 / 1000.0;
         let jk2 = self.demo_protocol != 26;

@@ -189,8 +189,8 @@ impl Renderer {
 
     /// The direct light used by BSP Relighting, static-sun composition, and
     /// entity-sun replacement. One celestial key light at a time. Moon intensity
-    /// uses the same 0.2 direct-light gain as Blue Water's world-lighting pass,
-    /// converted to the renderer's /255 radiance convention.
+    /// uses the native Blue Water intensity units, converted to the same
+    /// reference scale as the sun editor (255 Q3 units = native 6.6).
     pub(in crate::renderer) fn relit_celestial(&self) -> DirectionalSun {
         let mut light = self.relit_sun();
         if self.sun_override && self.blue_water_night() {
@@ -198,7 +198,7 @@ impl Renderer {
             if let Some(toward_moon) = self.blue_water_moon_toward() {
                 light.direction = (-toward_moon).to_array();
                 light.color = [0.70, 0.82, 1.0];
-                light.intensity = self.blue_water_environment.effective_moon_intensity() * (255.0 * 0.2);
+                light.intensity = self.blue_water_environment.effective_moon_intensity() * (255.0 / crate::blue_water_environment::Settings::SUN_REFERENCE_INTENSITY);
             }
         }
         // Clouds scatter the celestial key into the diffuse sky. Keep the

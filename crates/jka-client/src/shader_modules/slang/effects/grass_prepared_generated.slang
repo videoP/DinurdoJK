@@ -722,7 +722,7 @@ let fog_factor = exp(-input.camera_distance_m * 0.017);
         ambient = baked * 0.52;
     }
     if (grass.relight.x > 2.5) {
-        ambient = float3(grass.relight.y);
+        ambient = grass.relight.yzw;
     }
 
     var lit = albedo * (ambient + direct) + djk_select(edge_transmission, float3(0.0), tuft);

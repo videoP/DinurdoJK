@@ -16,7 +16,7 @@ const GORE: &[u32] = &[0,1,2,3,10,11];
 const MOTION: &[u32] = &[16,17];
 
 #[derive(Clone, Copy)]
-pub(in crate::renderer) enum Variant { Ordinary, Encoded, Fixture, Glass, Gore, Motion }
+pub(in crate::renderer) enum Variant { Ordinary, Encoded, Glass, Gore, Motion }
 
 #[derive(Clone, Copy)]
 pub(in crate::renderer) struct Recipe<'a> {
@@ -34,8 +34,6 @@ pub(in crate::renderer) fn model(skin: bool, variant: Variant) -> Recipe<'static
         (true, Glass) => Recipe { vertex: SKIN, fragment: include_str!("../../shader_modules/slang/models/ghoul2_skin_glass.slang"), groups: &[CAMERA,MATERIAL,BONES,GLASS] },
         (false, Encoded) => Recipe { vertex: MD3, fragment: include_str!("../../shader_modules/slang/models/md3_encoded.slang"), groups: &[CAMERA,MATERIAL] },
         (true, Encoded) => Recipe { vertex: SKIN, fragment: include_str!("../../shader_modules/slang/models/ghoul2_skin_encoded.slang"), groups: &[CAMERA,MATERIAL,BONES] },
-        (false, Fixture) => { let src=include_str!("../../shader_modules/slang/models/md3_fixture.slang"); Recipe { vertex:src, fragment:src, groups:&[CAMERA,MATERIAL,FIXTURE] } },
-        (true, Fixture) => { let src=include_str!("../../shader_modules/slang/models/ghoul2_skin_fixture.slang"); Recipe { vertex:src, fragment:src, groups:&[CAMERA,MATERIAL,BONES,FIXTURE] } },
         (true, Gore) => Recipe { vertex:SKIN, fragment:SKIN, groups:&[CAMERA,MATERIAL,BONES,GORE] },
         (true, Motion) => Recipe { vertex:SKIN, fragment:SKIN, groups:&[CAMERA,MATERIAL,BONES,MOTION] },
         (false, Gore) => unreachable!("SkinGore only uses Ghoul2"),

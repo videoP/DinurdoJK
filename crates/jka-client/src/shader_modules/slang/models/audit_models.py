@@ -38,8 +38,6 @@ for stem in ('md3','ghoul2_skin'):
     check(port_entries(stem+'_encoded')=={('fragment',x) for x in ('fs_unlit','fs_unlit_fog_black','fs_stage_mask_blend')},stem+' encoded coverage')
     check('static const bool LEGACY_ENCODED_BLEND = true;' in (ROOT/(stem+'_encoded.slang')).read_text(),stem+' encoded constant')
     check('static const bool LEGACY_ENCODED_BLEND = false;' in (ROOT/(stem+'.slang')).read_text(),stem+' ordinary constant')
-    fixture_live={e['entry'] for e in E.values() if e.get('slang_source')==stem+'_fixture.slang' and e.get('live')}
-    check(fixture_live=={'vs_main','fs_main','fs_mask'},stem+' fixture host coverage')
 for stem in ('ghoul2_skin_compute','cloth_gpu','cloth_unified'):
     s=expand(stem+'.wgsl') if stem!='cloth_unified' else read(stem+'.wgsl');check(wg_entries(s)==port_entries(stem),stem+' compute entry mismatch')
 # Compare the exact Rust dispatch enums and per-kernel storage group layouts.
@@ -64,7 +62,7 @@ for stem in ('transfer','transfer_msaa','scene_resolve'):
 alpha=set(re.findall(r'DynamicModelAlphaMode::(\w+)',re.search(r'DYNAMIC_MODEL_ALPHA_ORDER:.*?=\s*\[(.*?)\];',read('renderer/api.rs'),re.S)[1]))
 for stem in ('md3','ghoul2_skin'):
     modes={r['alpha_modes'][0] for r in routes.values() if r['id'].startswith('models.route.'+stem+'.ordinary.')};check(modes==alpha,stem+' alpha modes mismatch')
-    for route,path in [('encoded','legacy_blend.rs'),('fixture','fixture_lighting.rs')]:
+    for route,path in [('encoded','legacy_blend.rs')]:
         eligible=read('renderer/models/'+path).split('fn eligible(',1)[1].split('\n}',1)[0];modes=set(re.findall(r'(?:Mode|DynamicModelAlphaMode)::(\w+)',eligible)); actual={r['alpha_modes'][0] for r in routes.values() if r['id'].startswith('models.route.'+stem+'.'+route+'.')};check(modes==actual,stem+' '+route+' eligibility mismatch')
 for e in E.values():
     if e['status']!='ported':check('owner' in e,'unowned pending source '+e['id']);continue
@@ -117,19 +115,6 @@ for stem,group in [('md3',2),('ghoul2_skin',3)]:
     composed[stem]=normal;composed[stem+'_glass']=normal
     old='const LEGACY_ENCODED_BLEND: bool = false;';check(normal.count(old)==1,'encoded rewrite anchor '+stem)
     composed[stem+'_encoded']=normal.replace(old,'const LEGACY_ENCODED_BLEND: bool = true;')
-    fixture=weather(base)+read('studio_lighting.wgsl')
-    for anchor in ['@fragment\nfn fs_glass(', '@fragment fn fs_glass_mask(']:
-        # Expansion preserves blank lines and include declarations; exact Rust anchor must exist.
-        check(anchor in fixture,'fixture missing rewrite anchor '+stem+' '+anchor);fixture=delete_decl(fixture,anchor)
-    if stem=='ghoul2_skin':
-        check('shaded_color(input, tex)' in fixture,'fixture skin rewrite anchor');fixture=fixture.replace('shaded_color(input, tex)','fixture_color(input, tex)')
-        fixture+='\nfn fixture_color(input: VertexOut, tex: vec4<f32>) -> vec4<f32> { let base = shaded_color(input,tex); let tint = skin_draws[input.draw_index].color; return vec4(base.rgb + tex.rgb*tint.rgb*model_brightness()*fixture_irradiance(input.world_position,input.normal),base.a); }\n'
-    else:
-        for before,after in [('struct VertexIn {','struct VertexIn {\n @location(7) fixture_raw: vec4<f32>,'),('struct VertexOut {','struct VertexOut {\n @location(8) fixture_raw: vec4<f32>,'),('output.color = input.color;','output.color = input.color;\n output.fixture_raw = input.fixture_raw;')]:
-            check(before in fixture,'fixture MD3 rewrite anchor '+before);fixture=fixture.replace(before,after,1)
-        check('lit_color(input.normal, input.world_position, tex) * input.color' in fixture,'fixture MD3 shading rewrite anchor');fixture=fixture.replace('lit_color(input.normal, input.world_position, tex) * input.color','fixture_color(input, tex)')
-        fixture+='\nfn fixture_color(input: VertexOut, tex: vec4<f32>) -> vec4<f32> { let base = lit_color(input.normal,input.world_position,tex)*input.color; return vec4(base.rgb + tex.rgb*input.fixture_raw.rgb*bitcast<f32>(entity_lighting.values.y)*fixture_irradiance(input.world_position,input.normal),base.a); }\n'
-    composed[stem+'_fixture']=fixture+read('renderer/models/fixture_lighting.wgsl').replace('FIXTURE_GROUP',str(group))
 for stem in ('ghoul2_skin_compute','cloth_gpu','cloth_unified'):
     composed[stem]=expand(stem+'.wgsl') if stem!='cloth_unified' else read(stem+'.wgsl')
 for stem in ('transfer','transfer_msaa','scene_resolve'):

@@ -29,6 +29,27 @@ fn legacy_rgb_output(color: vec4<f32>) -> vec4<f32> {
 }
 // @djk-endsection
 
+// @djk-section legacy_fog_output
+fn legacy_fog_output(color: vec4<f32>, world_position: vec3<f32>, pixel_position: vec2<f32>, fog_row: f32) -> vec4<f32> {
+    let shaded = legacy_rgb_output(apply_legacy_fog(color, world_position, fog_row));
+    if (surface_fog.flags.z != 1.0 || surface_fog.flags.y < 0.0) {
+        return shaded;
+    }
+    var fog = legacy_separate_fog(world_position, fog_row);
+    if (fog.a <= 0.0) {
+        return shaded;
+    }
+    if (legacy_fog.values.w >= 1.5) {
+        fog = legacy_fog_dither_alpha(fog, pixel_position);
+    }
+    // This draw replaces the destination. Blend over its final shaded color
+    // in the same display space as the legacy fog redraw.
+    let encoded = select(legacy_rgb_encode(shaded.rgb), shaded.rgb, LEGACY_WORLD_ENCODED_BLEND);
+    let fogged = mix(encoded, legacy_rgb_encode(fog.rgb), fog.a);
+    return vec4<f32>(select(legacy_rgb_decode(fogged), fogged, LEGACY_WORLD_ENCODED_BLEND), shaded.a);
+}
+// @djk-endsection
+
 // @djk-section uses_legacy_constant_tint
 fn uses_legacy_constant_tint(flags_w: u32) -> bool {
     return LEGACY_WORLD_ENCODED_BLEND && !JK2_LEGACY_COLOR

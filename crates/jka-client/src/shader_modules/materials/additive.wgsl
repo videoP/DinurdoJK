@@ -90,7 +90,7 @@ fn additive_vertex_output(base: VertexOut, count: u32) -> AdditiveVertexOut {
     out.world_normal = base.world_normal;
     out.lightmap_uv = base.lightmap_uv;
     out.shell_kind = base.shell_kind;
-    out.shell_coverage = base.shell_coverage;
+    out.shell_fog = base.shell_fog;
     let raw_uv = additive_untransform_uv(base.uv, material);
     out.additive_uv1 = additive_transform_uv(raw_uv, additive_stage1);
     out.additive_uv2 = vec2<f32>(0.0);

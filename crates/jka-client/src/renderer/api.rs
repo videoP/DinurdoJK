@@ -2,7 +2,7 @@
 use crate::renderer::{
     scene, ui, Arc, Camera, CloudRenderResolution, CloudType, ColorLutPreset, CullDebugMode,
     DlssMode, DlssModel, DofMode, DofQuality, Duration, DynamicLightsMode, DynamicShadowsMode,
-    EntityAmbientLightingMode, EntityShadowLight, FogMode, FootprintMode, Ghoul2BatchMode,
+    EntityAmbientLightingMode, FogMode, FootprintMode, Ghoul2BatchMode,
     Ghoul2SkinningMode, Hash, InputLatencySample, Instant, JumpShadeState, PathBuf, PhysicalSize,
     PlanarReflectionDebugMode, Pod, PreparedMap, PuddleQuality, PvsMode, RainIntensity,
     RayTracedRigidMeshKey, ReflectionQuality, SunVisibilityMode, SurfaceDeformationStamp,
@@ -15,7 +15,7 @@ use crate::renderer::StudioLens;
 /// Visibility bake status sent from render worker to the native HUD and Relighting UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SunBakeStage {
-    Off, Preparing, Tracing, Refining, SkyVisibility, Local, Uploading, Composing, Ready, Fallback, Failed,
+    Off, Preparing, Tracing, Refining, SkyVisibility, Local, Parallel, Uploading, Composing, Ready, Fallback, Failed,
 }
 /// Report of the original BSP sunlight calibration, independent of the live
 /// sun-lightmap bake and the user's saved manual removal multiplier.
@@ -50,6 +50,7 @@ impl SunBakeStage {
             Self::Refining => "Antialiasing shadow edges",
             Self::SkyVisibility => "Tracing sky visibility",
             Self::Local => "Baking map lights",
+            Self::Parallel => "Parallel lighting (CPU + GPU)",
             Self::Uploading => "Uploading lightmaps",
             Self::Composing => "Compositing lighting",
             Self::Ready => "Ready",
@@ -1156,7 +1157,6 @@ pub struct PostEffects {
     pub halation: bool,
     pub ssao: bool,
     pub ao_fields: bool,
-    pub capsule_shadows: u8,
     pub capsule_shadow_geometry: u8,
     pub capsule_shadow_max_lights: u8,
     pub capsule_shadow_inflate: f32,
@@ -1199,8 +1199,9 @@ pub struct PostEffects {
     /// Separate contour-guided direct + conservative bounce removal mode.
     pub baked_sun_removal_contour: bool,
     pub baked_sun_cache: bool,
-    pub lightmap_smoothing: u8,
     pub baked_sun_aa: u8,
+    pub baked_local_method: u8,
+    pub baked_sky_method: u8,
     /// Apparent full angular diameter in degrees, cached sun/moon only.
     pub baked_sun_angular_diameter: f32,
     /// Session diagnostics: lightmap signal view 0..11, receiver normals 0..2,
@@ -1213,11 +1214,12 @@ pub struct PostEffects {
     pub sky_world_light_isolation: bool,
     pub sky_world_gain_mode: u8,
     pub sky_world_lighting_strength: f32,
-    pub bake_threads: u8,
     pub baked_sun_shadow_map: bool,
     pub baked_sun_edge_softness: f32,
     pub baked_sun_direct_limit: f32,
     pub baked_indirect_scale: f32,
+    pub relight_ambient_auto: bool,
+    pub relight_ambient: f32,
     pub baked_indirect_saturation: f32,
     /// Nonlinear dimming of low irradiance: 1.0 = disabled.
     pub baked_indirect_power: f32,
@@ -1457,6 +1459,7 @@ pub enum RenderCommand {
     StartSkyPerfSweep { stem: PathBuf, frames: usize },
     TileCost(TileCostCommand),
     Resize(PhysicalSize<u32>),
+    AwaitVideoDisplayPresent(u64),
     SetVsync(VsyncMode),
     SetMaxFrameLatency(u32),
     SetEarlySubmit(bool),
@@ -1636,16 +1639,11 @@ pub enum RenderCommand {
     },
     SetAddedMapLightSources(u32),
     SetLampShadowSources(u32),
-    SetLampShadowAB(u8),
     SetLampShadowDebug(u8),
-    SetEntityFixtureLightingAB(bool),
-    SetCsmCoverageAB(bool),
     SetEntityAmbientLighting(EntityAmbientLightingMode),
-    SetVoxelProbeGi(bool),
     SetLocalLightShadows(bool),
     SetTintedGlass(bool),
     SetTintedGlassDebug(u32),
-    SetEntityShadowLight(EntityShadowLight),
     SetMaterialMapDebug(u8),
     SetPbrSettings {
         enabled: bool,

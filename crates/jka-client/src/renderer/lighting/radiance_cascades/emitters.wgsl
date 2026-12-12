@@ -108,6 +108,7 @@ fn local_irradiance(position: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
 // light_interface.wgsl. One of 16 equal-area subrectangles is selected per
 // path hit; multiplying its integral by 16 estimates the full fixture sum.
 var<private> map_lamp_seed: u32;
+var<private> map_lamp_weighted: bool;
 fn map_lamp_hash(v: u32) -> u32 {
     var x = v * 747796405u + 2891336453u;
     x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
@@ -165,14 +166,61 @@ fn map_quad_irradiance(e: Emitter, position: vec3<f32>, n: vec3<f32>, origin: ve
 fn map_lamp_irradiance(position: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
     let origin = position + n * camera.settings.x;
-    for (var i = 0u; i < camera.emitter_counts.x; i++) {
-        let e = emitters[i];
-        let delta = e.start_radius.xyz - position;
-        let dist = length(delta);
-        if (dist >= e.start_radius.w) { continue; }
+    // Traverse immutable sphere-AABB BVH; fallback to a linear scan if the
+    // buffer cannot hold the tree. Reservoir selection is unbiased: all
+    // overlapping lamps have equal inclusion probability, no truncation bias.
+    var chosen: array<u32,4>;
+    var weighted: array<u32,4>;
+    var weights: array<f32,4>;
+    var total_weight = 0.0;
+    var count = 0u;
+    let tree_end = camera.emitter_counts.w;
+    var cursor = select(0u,camera.emitter_counts.x,tree_end!=0u);
+    let end = select(camera.emitter_counts.x,tree_end,tree_end!=0u);
+    for (; cursor<end;) {
+        var i = cursor;
+        if (tree_end!=0u) {
+            let node=emitters[cursor];
+            let skip=bitcast<u32>(node.end_pad.w);
+            if (any(position<node.start_radius.xyz) || any(position>node.end_pad.xyz)) {cursor=skip;continue;}
+            i=bitcast<u32>(node.start_radius.w);
+            cursor+=1u;
+            if (i==NONE) {continue;}
+        } else {cursor+=1u;}
+        let e=emitters[i];
+        let delta=e.start_radius.xyz-position;
+        if (dot(delta,delta)>=e.start_radius.w*e.start_radius.w) {continue;}
+        count+=1u;
+        let random=map_lamp_hash(map_lamp_seed ^ (count*0x85ebca6bu));
+        let slot=select(random%count,count-1u,count<=4u);
+        if (slot<4u) {chosen[slot]=i;}
+        if (map_lamp_weighted) {
+            // Positive proxy for unoccluded contribution. Keep support for all
+            // candidates (even if a center-based estimate is zero).
+            let dist = length(delta);
+            let atten = max(1.0-dist/e.start_radius.w,0.0);
+            var factor = atten*atten;
+            if (e.radiance.w >= 0.0) { factor = 1.0/max(256.0,dist*dist+e.radiance.w*e.radiance.w); }
+            if (e.quad.w > 0.0) { factor = min(1.0,4.0*length(e.quad.xyz)*e.quad.w/max(1.0,dist*dist)); }
+            let weight = max(1e-8,max(max(e.radiance.r,e.radiance.g),e.radiance.b)*max(factor,1e-5));
+            total_weight += weight;
+            for (var j=0u;j<4u;j++) {
+                let rnd = f32(map_lamp_hash(map_lamp_seed ^ (count*0x85ebca6bu) ^ ((j+1u)*0xc2b2ae35u)) >> 8u)*(1.0/16777216.0);
+                if (count==1u || rnd < weight/total_weight) {weighted[j]=i;weights[j]=weight;}
+            }
+        }
+    }
+    for (var j=0u;j<min(count,4u);j++) {
+        var i=chosen[j];
+        var multiplier=1.0;
+        if (map_lamp_weighted && count>4u) { i=weighted[j]; multiplier=total_weight/(4.0*weights[j]); }
+        let e=emitters[i];
+        let delta=e.start_radius.xyz-position;
+        let dist=length(delta);
         if (e.quad.w>0.0) {
-            let cell=map_lamp_hash(map_lamp_seed ^ (i*0x9e3779b9u)) & 15u;
-            sum+=map_quad_irradiance(e,position,n,origin,dist,cell);
+            let slot_seed=select(0u,(j+1u)*0xc2b2ae35u,map_lamp_weighted && count>4u);
+            let cell=map_lamp_hash(map_lamp_seed ^ (i*0x9e3779b9u) ^ slot_seed) & 15u;
+            sum+=multiplier*map_quad_irradiance(e,position,n,origin,dist,cell);
             continue;
         }
         if (dist <= 0.0001) { continue; }
@@ -195,7 +243,8 @@ fn map_lamp_irradiance(position: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
         if (e.radiance.w >= 0.0) {
             falloff = 1.0 / max(256.0, dist*dist + e.radiance.w*e.radiance.w);
         }
-        sum += e.radiance.rgb * (falloff * cosine * facing);
+        sum += multiplier * e.radiance.rgb * (falloff * cosine * facing);
     }
-    return sum;
+    if (map_lamp_weighted && count>4u) { return sum; }
+    return sum * (f32(count)/f32(max(1u,min(count,4u))));
 }

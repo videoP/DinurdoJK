@@ -1,8 +1,8 @@
 //! Loading.
 use super::loading_layout::{self, ConnectionPromptUi};
 use crate::ui::{
-    lighten, rect, rect_gradient, text, textured_rect_with_source, with_alpha, MapLoadingBar,
-    MapLoadingPhase, MapLoadingUi, ShaderCompileHud, UiVertex, HUD_INK_BOTTOM, HUD_INK_TOP, HUD_VALUE,
+    lighten, rect, rect_gradient, textured_rect_with_source, with_alpha, MapLoadingBar,
+    MapLoadingPhase, MapLoadingUi, ShaderCompileHud, UiVertex, HUD_VALUE,
 };
 
 /// Neon edge (cyan to magenta) with a soft glow on `glow_dir` (+1 below, -1 above).
@@ -88,68 +88,148 @@ fn short_download_name(remote_name: &str, max_chars: usize) -> String {
     format!("{}...{}", filename.chars().take(head).collect::<String>(), suffix)
 }
 
-pub(in crate::ui) fn build_background_progress(
+// The existing workers publish work completion, not CPU/GPU utilization.
+// Identify the backend for the reported stage; a GPU mode can still perform
+// CPU preparation, special-material fallback and packing. Do not invent two
+// independent percentages from the single progress counter.
+#[derive(Clone, Copy)]
+enum BakeBackend { Cpu, Gpu, Mixed, Waiting }
+impl BakeBackend {
+    fn caption(self) -> &'static str {
+        match self { Self::Cpu => "CPU", Self::Gpu => "GPU", Self::Mixed => "CPU + GPU", Self::Waiting => "WAITING" }
+    }
+    fn color(self) -> [f32; 4] {
+        match self { Self::Cpu => LOAD_AMBER(), Self::Gpu => LOAD_CYAN(), Self::Mixed => LOAD_DONE(), Self::Waiting => LOAD_LABEL() }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BakeHudRow<'a> {
+    title: &'static str,
+    stage: &'a str,
+    backend: BakeBackend,
+    progress: &'a MapLoadingBar,
+    // GI reports stage-local completion, whereas direct lighting publishes a
+    // weighted job fraction. Cache checks/preparation have no measured total.
+    stage_fraction: bool,
+    indeterminate: bool,
+}
+
+fn direct_hud_stage(label: &str, method: u8, sky_method: u8) -> (&str, BakeBackend) {
+    use BakeBackend::*;
+    match label {
+        "BAKE: PARALLEL" => ("Parallel lighting / CPU + GPU", Mixed),
+        "BAKE: GEOMETRY" => ("Geometry / BVH", if matches!(method, 2 | 3 | 7) { Mixed } else { Cpu }),
+        "BAKE: SUN RAYS" => ("Sun / moon visibility", if method == 2 { Mixed } else { Cpu }),
+        "BAKE: EDGE AA" => ("Shadow edges / penumbra", Cpu),
+        "BAKE: SKY VISIBILITY" => match sky_method { 1 => ("Sky visibility / hardware RT", Mixed), 2 => ("Sky visibility / CPU-GPU test", Mixed), _ => ("Sky visibility", Cpu) },
+        "BAKE: MAP LIGHTS" => match method {
+            1 => ("Map lights / photons", Cpu),
+            2 => ("Map lights / hardware RT", Mixed),
+            3 => ("Map lights / GPU path", Mixed),
+            4 => ("Map lights / original photons", Cpu),
+            5 => ("Map lights / balanced photons", Cpu),
+            6 => ("Map lights / dense photons", Cpu),
+            7 => ("Map lights / GPU photons", Mixed),
+            _ => ("Map lights / receiver tracing", Cpu),
+        },
+        "BAKE: GPU UPLOAD" => ("Packing / GPU upload", Mixed),
+        _ => ("Compositing", Mixed),
+    }
+}
+
+fn gi_hud_stage(label: &str) -> (&str, BakeBackend, bool) {
+    use BakeBackend::*;
+    let stage = label.strip_prefix("WORLD GI: ").unwrap_or(label);
+    let (backend, indeterminate) = match stage {
+        "CACHE CHECK" | "SAVING CACHE" | "TRANSPORT CACHE" => (Cpu, true),
+        "PREPARING" => (Mixed, true),
+        "BUILDING TRANSPORT" | "INJECTING LIGHT" | "PROPAGATING" |
+        "PREVIEW" | "BAKING" | "RESOLVE" | "PROBES" => (Gpu, false),
+        "READBACK" | "RESTORING CACHE" => (Mixed, false),
+        s if s.starts_with("PAUSED") || s.starts_with("WAITING") => (Waiting, true),
+        _ => (Mixed, true),
+    };
+    (stage, backend, indeterminate)
+}
+
+/// One noninteractive top-right panel for all live shader and bake jobs.
+/// Each active job retains its own progress semantics and shares the real
+/// viewport, font metrics, background, accent edge and row layout.
+pub(in crate::ui) fn build_progress_hud(
     out: &mut Vec<UiVertex>,
-    progress: &MapLoadingBar,
+    ui: &crate::ui::UiSnapshot,
+    small_font: Option<&crate::ui::ProportionalFont>,
     w: u32,
     h: u32,
 ) {
-    let panel_w = 320.0;
-    let panel_h = 44.0;
-    let x = (w as f32 - panel_w - 18.0).max(8.0);
-    let y = (h as f32 - panel_h - 18.0).max(8.0);
-    rect_gradient(
-        out,
-        x,
-        y,
-        panel_w,
-        panel_h,
-        HUD_INK_TOP(),
-        HUD_INK_TOP(),
-        HUD_INK_BOTTOM(),
-        HUD_INK_BOTTOM(),
-        w,
-        h,
-    );
-    rect(out, x, y, panel_w, panel_h, [0.0, 0.0, 0.0, 0.10], w, h);
-    let l = with_alpha(LOAD_CYAN(), 0.9);
-    let r = with_alpha(LOAD_MAGENTA(), 0.9);
-    rect_gradient(out, x, y, panel_w, 1.5, l, r, l, r, w, h);
-    let fraction = loading_fraction(progress);
-    text(
-        out,
-        progress.label,
-        x + 12.0,
-        y + 9.0,
-        1.1,
-        LOAD_LABEL(),
-        w,
-        h,
-    );
-    let percent = format!("{}%", (fraction * 100.0).round() as u32);
-    let percent_w = percent.len() as f32 * 6.0 * 1.3;
-    text(
-        out,
-        &percent,
-        x + panel_w - 12.0 - percent_w,
-        y + 8.0,
-        1.3,
-        HUD_VALUE(),
-        w,
-        h,
-    );
-    progress_track(
-        out,
-        x + 12.0,
-        y + 29.0,
-        panel_w - 24.0,
-        5.0,
-        fraction,
-        with_alpha(LOAD_CYAN(), 0.55),
-        LOAD_CYAN(),
-        w,
-        h,
-    );
+    let ao = ui.static_ao_progress.as_ref().map(|progress| BakeHudRow {
+        title: "Baked AO", stage: "Occlusion / cache", backend: BakeBackend::Cpu,
+        progress, stage_fraction: false, indeterminate: progress.total == 0,
+    });
+    let direct = ui.sun_bake_progress.as_ref().map(|progress| {
+        let (stage, backend) = direct_hud_stage(progress.label, crate::renderer::BAKED_LOCAL_METHOD, crate::renderer::BAKED_SKY_METHOD);
+        BakeHudRow { title: "Direct lighting", stage, backend, progress,
+            stage_fraction: progress.label == "BAKE: MAP LIGHTS", indeterminate: progress.total == 0 }
+    });
+    let gi = ui.world_gi_progress.as_ref().map(|progress| {
+        let (stage, backend, indeterminate) = gi_hud_stage(progress.label);
+        BakeHudRow { title: "Global illumination", stage, backend, progress,
+            stage_fraction: true, indeterminate: indeterminate || progress.total == 0 }
+    });
+    let rows = [ao, direct, gi];
+    let shader = ui.shader_compile_hud.as_ref();
+    let bake_count = rows.iter().flatten().count();
+    if (shader.is_none() && bake_count == 0) || w == 0 || h == 0 { return; }
+
+    // The shader row needs one text line; bake rows also report the stage
+    // and backend. Only active rows consume height.
+    let shader_h = 37.0;
+    let bake_h = 58.0;
+    let panel_h_units = 10.0 + (if shader.is_some() { shader_h } else { 0.0 })
+        + bake_h * bake_count as f32;
+    let scale = (h as f32 / 900.0).clamp(0.75, 1.5)
+        .min(w as f32 / 410.0).min(h as f32 / (60.0 + panel_h_units + 16.0));
+    let panel_w = 380.0 * scale;
+    let panel_h = panel_h_units * scale;
+    let x = w as f32 - panel_w - 16.0 * scale;
+    let y = 60.0 * scale;
+    let left = x + 12.0 * scale;
+    let right = x + panel_w - 12.0 * scale;
+    let txt = UiText::new(ui, small_font, w, h);
+    rect(out, x, y, panel_w, panel_h, surface(pal::CONSOLE_BODY_BOTTOM(), 0.94), w, h);
+    let l = with_alpha(LOAD_CYAN(), 0.8);
+    let r = with_alpha(LOAD_MAGENTA(), 0.8);
+    rect_gradient(out, x, y, panel_w, scale, l, r, l, r, w, h);
+    let mut top = y + 5.0 * scale;
+    if let Some(status) = shader {
+        draw_shader_progress_row(out, &txt, status, left, right, top, scale, w, h);
+        top += shader_h * scale;
+    }
+    for (i, row) in rows.into_iter().flatten().enumerate() {
+        if shader.is_some() || i > 0 {
+            rect(out, left, top, right-left, scale, with_alpha(LOAD_FAINT(), 0.35), w, h);
+        }
+        let px = 16.0 * scale;
+        let small = 13.0 * scale;
+        let baseline = txt.baseline_in([left, top+3.0*scale, right-left, 19.0*scale], px);
+        let fraction = loading_fraction(row.progress);
+        let percent = if row.indeterminate { String::new() } else if row.stage_fraction {
+            format!("{}% stage", (fraction * 100.0).round() as u32)
+        } else { format!("{}%", (fraction * 100.0).round() as u32) };
+        txt.draw_right(out, &percent, right, baseline, px, LOAD_LABEL());
+        let title = ellipsize(&txt, row.title, px, right-left-txt.width(&percent, px)-10.0*scale);
+        txt.draw(out, &title, left, baseline, px, HUD_VALUE());
+        let backend = row.backend.caption();
+        let color = row.backend.color();
+        let stage_base = txt.baseline_in([left, top+23.0*scale, right-left, 17.0*scale], small);
+        txt.draw_right(out, backend, right, stage_base, small, color);
+        let stage = ellipsize(&txt, row.stage, small, right-left-txt.width(backend, small)-12.0*scale);
+        txt.draw(out, &stage, left, stage_base, small, LOAD_LABEL());
+        progress_track(out, left, top+45.0*scale, right-left, 8.0*scale,
+            if row.indeterminate { 0.0 } else { fraction }, with_alpha(color, 0.55), color, w, h);
+        top += bake_h * scale;
+    }
 }
 
 /// Complete fullscreen loading art, matching JKA/TaystJK's 2D fullscreen
@@ -576,40 +656,31 @@ pub(in crate::ui) fn LOAD_FAINT() -> [f32; 4] { pal::CONSOLE_FAINT() }
 /// A console surface token with its alpha replaced.
 fn surface(token: [f32; 4], alpha: f32) -> [f32; 4] { [token[0], token[1], token[2], alpha] }
 
-/// Noninteractive top-right indicator for live pipeline compilation and reuse.
-/// Uses the existing legacy UI draw list, so it works during gameplay even
-/// when the egui menu is closed and has no dependency on a freshly built PSO.
-pub(in crate::ui) fn build_shader_compile_progress(
+/// Segmented shader row in the shared progress panel. Preserve each PSO's
+/// observed cache outcome and Naga fallback marker rather than reducing it
+/// to a single percentage.
+fn draw_shader_progress_row(
     out: &mut Vec<UiVertex>,
-    ui: &crate::ui::UiSnapshot,
-    small_font: Option<&crate::ui::ProportionalFont>,
+    txt: &UiText<'_>,
     status: &ShaderCompileHud,
+    left: f32,
+    right: f32,
+    top: f32,
+    scale: f32,
     w: u32,
     h: u32,
 ) {
-    let txt = UiText::new(ui, small_font, w, h);
-    let scale = (h as f32 / 900.0).clamp(0.75, 1.5).min(w as f32 / 380.0);
-    let panel_w = 340.0 * scale;
-    let panel_h = 47.0 * scale;
-    let x = w as f32 - panel_w - 16.0 * scale;
-    let y = 60.0 * scale;
-    let left = x + 12.0 * scale;
-    let right = x + panel_w - 12.0 * scale;
     let bar_w = right - left;
     let pending = surface(super::kit::mix(pal::CONSOLE_BAR(), pal::CONSOLE_FAINT(), 0.35), 1.0);
-    rect(out, x, y, panel_w, panel_h, surface(pal::CONSOLE_BODY_BOTTOM(), 0.94), w, h);
-    rect_gradient(out, x, y, panel_w, scale,
-        with_alpha(LOAD_CYAN(), 0.8), with_alpha(LOAD_MAGENTA(), 0.8),
-        with_alpha(LOAD_CYAN(), 0.8), with_alpha(LOAD_MAGENTA(), 0.8), w, h);
     let finished = status.finished;
     let total = status.total;
-    let row = [left, y + 5.0 * scale, bar_w, 19.0 * scale];
+    let row = [left, top, bar_w, 19.0 * scale];
     let px = 16.0 * scale;
     let baseline = txt.baseline_in(row, px);
     txt.draw(out, "Preparing shaders", left, baseline, px, HUD_VALUE());
     txt.draw_right(out, &format!("{finished}/{total}"), right, baseline, px, LOAD_LABEL());
 
-    let bar_y = y + 29.0 * scale;
+    let bar_y = top + 24.0 * scale;
     let bar_h = 8.0 * scale;
     let segment = bar_w / total.max(1) as f32;
     let gap = (1.0 * scale).min(segment * 0.2);
@@ -629,7 +700,6 @@ pub(in crate::ui) fn build_shader_compile_progress(
             shader_fallback_x(out, x, bar_y, width, bar_h, scale, w, h);
         }
     }
-
 }
 
 /// Warning-colored X confined to one segment. For very narrow segments, keep

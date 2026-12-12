@@ -286,8 +286,8 @@ fn cache_path(source: &Source, key: u64) -> PathBuf {
         .cache
         .relighting_directory
         .join(format!(
-            "{name}-{:016x}-{key:016x}.sunpng",
-            source.cache.map_hash
+            "v{:016x}-{name}-{:016x}-{key:016x}.sunpng",
+            cache::version(),source.cache.map_hash
         ))
 }
 
@@ -323,16 +323,6 @@ fn run(
     }
     let cached = cache::read(&path, key, source.surfaces.len(), &sizes);
     let cache_hit = cached.is_some();
-    if cache_hit {
-        let pruned = super::sky_openness_cache::prune_map_siblings(
-            &path,
-            &super::sky_openness_cache::safe_map_name(&source.cache.map_name),
-            "sunpng",
-        );
-        if pruned != 0 {
-            println!("[BAKED SUN] removed {pruned} superseded cache file(s) for {}", source.cache.map_name);
-        }
-    }
     let data = if let Some(data) = cached {
         Some(data)
     } else {
@@ -398,14 +388,8 @@ fn run(
         if let Some(data) = data.as_ref() {
             match cache::write(&path, key, data) {
                 Ok(bytes) => {
-                    // One removal result per map: drop superseded keys.
-                    let pruned = super::sky_openness_cache::prune_map_siblings(
-                        &path,
-                        &super::sky_openness_cache::safe_map_name(&source.cache.map_name),
-                        "sunpng",
-                    );
                     println!(
-                        "[BAKED SUN] lossless cache saved: {:.2} MiB {} ({pruned} superseded removed)",
+                        "[BAKED SUN] lossless cache saved: {:.2} MiB {}",
                         bytes as f64 / 1048576.0,
                         path.display()
                     )
@@ -650,7 +634,7 @@ impl Renderer {
         }
         let desired = self.baked_sun_removal_auto || self.baked_sun_removal_contour
             || requested(self.effective_baked_sun_removal(), self.baked_sun_debug_mode);
-        let worker_override = self.bake_threads;
+        let worker_override = 0;
         let Some(world) = self.world.as_mut() else {
             return;
         };

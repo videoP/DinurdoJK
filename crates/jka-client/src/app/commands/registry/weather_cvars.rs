@@ -877,43 +877,6 @@ app_cvars! {
         ]
     }
 
-    APP_R_SUNOVERRIDE {
-        runtime: CvarDef::new(
-                "r_sunOverride",
-                "",
-                "0..1",
-                "Legacy alias for r_relightMap: enables runtime map relighting, including the editable sun.",
-                CvarType::String,
-                CvarFlags::NONE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_sunoverride(app)),
-                |app, value| {
-                    App::cvar_set_r_sunoverride(app, APP_R_SUNOVERRIDE.entry.name, &value.to_string())
-                },
-            )
-            .with_text_setter(App::cvar_set_r_sunoverride, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.sun_override = parse_bool(value).unwrap_or(settings.sun_override)
-                    }
-                }),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_sunoverride(&self) -> String {
-                    bool_value(self.video.sun_override)
-                }
-                fn cvar_set_r_sunoverride(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let enabled = Self::parse_cvar_bool(name, value)?;
-                    self.set_sun_override(enabled, enabled);
-                    Ok(())
-                }
-            }
-        ]
-    }
-
     APP_R_SUNPITCH {
         runtime: CvarDef::new(
                 "r_sunPitch",

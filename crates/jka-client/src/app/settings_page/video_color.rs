@@ -79,26 +79,20 @@ impl App {
             "Brightness using the selected method. Texture baking and hardware updates finish in the background.",
             "r_gamma", v.gamma, 0.5, 3.0, 0.01);
         rows.reset_by(&format!("{:.2}", d.gamma), vreset(u::VIDEO_ROW_BRIGHTNESS));
-        rows.switch(act(|app, value| if let Value::Bool(on) = value { app.set_model_brightness_locked(on) }),
-            "Model brightness follows master",
-            "Players, NPCs and props use the master brightness. Unlock to set models brighter or darker than the rest of the scene; unlocked values sit on the master's scale, so unlocking never changes the picture.",
-            "", v.model_brightness_locked);
-        rows.reset_by(on_off(d.model_brightness_locked), vreset(u::VIDEO_ROW_MODEL_BRIGHTNESS));
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_model_brightness(n) }),
             "Model brightness",
-            "Brightness of players, NPCs and props. Like r_ambientScale; used while unlocked.",
+            "Brightness of players, NPCs and props, like r_ambientScale. Locked, it follows the master brightness and adds nothing of its own. Unlock it to set models brighter or darker than the rest of the scene; unlocked values sit on the master's scale, so unlocking never changes the picture.",
             "", v.model_brightness, 0.5, 3.0, 0.01);
-        rows.disable_last(v.model_brightness_locked);
-        rows.switch(act(|app, value| if let Value::Bool(on) = value { app.set_dynamic_light_brightness_locked(on) }),
-            "Dynamic light brightness follows master",
-            "Runtime lights use the master brightness. Unlock to make blaster, saber and explosion lights stronger or weaker than the rest of the scene.",
-            "", v.dynamic_light_brightness_locked);
-        rows.reset_by(on_off(d.dynamic_light_brightness_locked), vreset(u::VIDEO_ROW_DLIGHT_BRIGHTNESS));
+        rows.reset_by("Locked", vreset(u::VIDEO_ROW_MODEL_BRIGHTNESS));
+        rows.lock_last(act(|app, value| if let Value::Bool(on) = value { app.set_model_brightness_locked(on) }),
+            v.model_brightness_locked);
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_dynamic_light_brightness(n) }),
             "Dynamic light brightness",
-            "Brightness of runtime lights. Blaster bolts, sabers and explosions; used while unlocked.",
+            "Brightness of runtime lights such as blaster bolts, sabers and explosions. Locked, it follows the master brightness and adds nothing of its own. Unlock it to make dynamic lights stronger or weaker than the rest of the scene.",
             "", v.dynamic_light_brightness, 0.5, 3.0, 0.01);
-        rows.disable_last(v.dynamic_light_brightness_locked);
+        rows.reset_by("Locked", vreset(u::VIDEO_ROW_DLIGHT_BRIGHTNESS));
+        rows.lock_last(act(|app, value| if let Value::Bool(on) = value { app.set_dynamic_light_brightness_locked(on) }),
+            v.dynamic_light_brightness_locked);
 
         rows.section("HDR");
         let hdr = v.hdr_mode() as usize;
@@ -123,6 +117,7 @@ impl App {
             "Encoding for Full HDR Output. Changing it in HDR Math Only does not change presentation. Styles this display does not accept are ignored.",
             "r_hdrStyle", &[outputs[1], outputs[2], outputs[3]], style);
         rows.reset_by(outputs[1], VideoId::Reset(R::Color("r_hdrStyle")));
+        rows.pending_key("hdr_output");
         rows.disable_last(hdr == 0 || !any_output);
         let native = self.hdr_output_active || (v.hdr_mode() == 2 && self.hdr_output_supported(v.hdr_output));
         rows.cvar_slider("HDR paper white",

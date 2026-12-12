@@ -1015,7 +1015,7 @@ fn hybrid_ocean_dry_stages_use_lean_programs() {
     assert_eq!(program_key(WorldShaderVariantKey { ocean: false, ..mode1 }, pipeline, wall).program, StageProgram::Specialized);
     // Another Enhanced feature or RT keeps the Enhanced program.
     for blocked in [
-        WorldShaderVariantKey { voxel_gi: true, ..mode1 },
+        WorldShaderVariantKey { irradiance_volume: true, ..mode1 },
         WorldShaderVariantKey { ray_traced_shadows: true, ..mode1 },
     ] {
         assert!(dry_variant(blocked).is_none());
@@ -1243,7 +1243,7 @@ fn specialized_reduction_preserves_material_effects_and_gi_receivers() {
     for word in [MATERIAL_FLAG_SKY_OVERLAY, MATERIAL_FLAG_VERTEX_OVERLAY] {
         assert!(effective(v, 0, word, 0).baked_sun_relight);
     }
-    for gi in [WorldShaderVariantKey { voxel_gi: true, ..v }, WorldShaderVariantKey { irradiance_volume: true, ..v }] {
+    for gi in [WorldShaderVariantKey { irradiance_volume: true, ..v }] {
         assert!(effective(gi, MATERIAL_FLAG_DYNAMIC_RECEIVER, 0, 0).pbr);
         assert!(!effective(gi, 0, 0, 0).pbr);
     }
@@ -1302,4 +1302,57 @@ fn specialized_reduction_keeps_generated_shared_and_minimal_policy() {
     let key = program_key_with_reduction(reduction_test_variant(), masked, cutout, true);
     assert_eq!(key.alpha_func, 2);
     assert_ne!(key.flags & MATERIAL_FLAG_MASK_TEXTURE_ALPHA, 0);
+}
+
+
+#[test]
+fn hybrid_live_gi_native_recipe_is_independent_of_cached_gi() {
+    use wgpu::naga::{self, ShaderStage};
+    let off = WorldShaderVariantKey {
+        program_mode: WorldProgramMode::Hybrid,
+        material_specialization: true,
+        ..Default::default()
+    };
+    let live = WorldShaderVariantKey { live_gi: true, ..off };
+    let mut pipeline = super::super::pipelines::ocean_pipeline_key();
+    pipeline.class = crate::renderer::DrawClass::Opaque;
+    let wall = MaterialFragmentKey::from_material([0, 0,
+        MATERIAL_FLAG_IMPLICIT_LIGHTMAP | MATERIAL_FLAG_HAS_LIGHTMAP | MATERIAL_FLAG_DYNAMIC_RECEIVER, 0], 0.0);
+    let prop = MaterialFragmentKey::from_material([0, 0,
+        MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_DYNAMIC_RECEIVER, 0], 0.0);
+    let overlay = MaterialFragmentKey::from_material([0, 0, 0, 0], 0.0);
+    assert_eq!(off.family(), WorldShaderFamily::Lean);
+    assert_eq!(live.family(), WorldShaderFamily::Enhanced); // existing GI descriptor layout only
+    assert!(supported_variant(live));
+    assert_eq!(active_mode(live), 5);
+    assert_eq!(program_key(off, pipeline, wall).program, StageProgram::Minimal);
+    let overlay_off = program_key(off, pipeline, overlay);
+    let overlay_live = program_key(live, pipeline, overlay);
+    assert_eq!(overlay_off, overlay_live);
+    assert_eq!(program_variant(off, overlay_off), program_variant(live, overlay_live));
+    for raw in [wall, prop] {
+        for cached in [false, true] {
+            let v = WorldShaderVariantKey { cached_world_gi: cached, ..live };
+            let material = program_key(v, pipeline, raw);
+            assert_eq!(material.program, StageProgram::GeneratedEnhanced);
+            let effective = program_variant(v, material);
+            assert!(effective.live_gi);
+            let source = generated_source(effective, material);
+            assert!(source.contains("fn live_gi_indirect("));
+            assert!(source.contains("material_gi_vertex_coord(vertex_index, instance_index)"));
+            let module = naga::front::wgsl::parse_str(&source)
+                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+            let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&module).unwrap();
+            let constants = effective.compilation_constants().into_iter()
+                .chain(material.compilation_constants()).chain([("ENABLE_ALPHA_TEST", 0.0)])
+                .map(|(name, value)| (name.to_owned(), value)).collect();
+            for (stage, entry) in [(ShaderStage::Vertex, "vs_generated"), (ShaderStage::Fragment, "fs_generated")] {
+                naga::back::pipeline_constants::process_overrides(&module, &info, Some((stage, entry)), &constants).unwrap();
+            }
+        }
+    }
+    let off_source = generated_source(off, MaterialFragmentKey { program: StageProgram::GeneratedEnhanced, ..wall });
+    assert!(!off_source.contains("fn live_gi_indirect("));
+    assert!(!off_source.contains("var voxel_gi_point:"));
 }

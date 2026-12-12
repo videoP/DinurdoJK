@@ -308,8 +308,7 @@ fn model_shader_source(map_lights: bool) -> Result<String, String> {
         @group(2) @binding(4) var local_shadow_texture: texture_depth_cube_array;\n\
         @group(2) @binding(5) var local_shadow_sampler: sampler_comparison;\n\
         const ENABLE_LOCAL_SHADOWS: bool = true;\n\
-        const ENABLE_RAY_TRACED_SHADOWS: bool = true;\n\
-        const ENABLE_CLUSTERED_LITE_DLIGHTS: bool = false;\n",
+        const ENABLE_RAY_TRACED_SHADOWS: bool = true;\n",
     );
     source.push_str(&format!(
         "const ENABLE_MAP_LIGHT_SIMULATION: bool = {map_lights};\n"

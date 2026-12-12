@@ -19,6 +19,8 @@ const _: () = assert!(std::mem::offset_of!(GpuVertex, normal) == 28);
 pub(in crate::renderer) struct StaticScene {
     pub(in crate::renderer) vertices: wgpu::Buffer,
     pub(super) content_hash: u64,
+    pub(super) transport_triangles: Vec<[u32;4]>,
+    pub(super) transport_vertices: Vec<GpuVertex>,
     pub(in crate::renderer) words: wgpu::Buffer,
     /// Lightmap page of each packed triangle (u32::MAX without a lightmap),
     /// for the lightmap bake's multi-bounce lookup at hits.
@@ -214,11 +216,26 @@ impl StaticScene {
         let mut words = Vec::with_capacity(size);
         words.extend([geometries.len() as u32,g as u32,t as u32,m as u32,d as u32,p as u32,materials.len() as u32,images.descriptors.len() as u32]);
         words.extend(geometries.into_iter().flatten());
-        words.extend(triangles.into_iter().flatten());
+        words.extend(triangles.iter().flatten().copied());
         words.extend(materials.into_iter().flatten());
         words.extend(images.descriptors.into_iter().flatten());
         words.extend(images.pixels);
-        let content_hash = super::cached_world::hash_bytes(super::cached_world::hash_bytes(0xcbf29ce484222325, bytemuck::cast_slice(&words)), bytemuck::cast_slice(&pages));
+        let mut content_hash = super::cached_world::hash_bytes(super::cached_world::hash_bytes(0xcbf29ce484222325, bytemuck::cast_slice(&words)), bytemuck::cast_slice(&pages));
+        // Include the actual static geometry and alpha casters. The mutable
+        // AO/lightmap attributes are not transport inputs.
+        for v in &world.static_ao_gpu_vertices {
+            content_hash=super::cached_world::hash_bytes(content_hash,bytemuck::cast_slice(&v.position));
+            content_hash=super::cached_world::hash_bytes(content_hash,bytemuck::cast_slice(&v.normal));
+            content_hash=super::cached_world::hash_bytes(content_hash,bytemuck::cast_slice(&v.uv));
+        }
+        for mask in &world.rt_shadow_masks {
+            content_hash=super::cached_world::hash_bytes(content_hash,bytemuck::cast_slice(&mask.vertices));
+            content_hash=super::cached_world::hash_bytes(content_hash,bytemuck::cast_slice(&mask.indices));
+            content_hash=super::cached_world::hash_bytes(content_hash,bytemuck::bytes_of(&mask.material.uniform));
+            let t=&mask.material.texture;
+            content_hash=super::cached_world::hash_bytes(content_hash,bytemuck::cast_slice(&[t.width,t.height,u32::from(t.clamp),u32::from(t.color),u32::from(mask.material.glass)]));
+            content_hash=super::cached_world::hash_bytes(content_hash,bytemuck::cast_slice(&t.pixels));
+        }
         let bytes = words.len() as u64 * 4;
         let words = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("RC static BSP hit/material atlas"), contents: bytemuck::cast_slice(&words), usage: wgpu::BufferUsages::STORAGE,
@@ -227,6 +244,6 @@ impl StaticScene {
             label: Some("RC static BSP triangle lightmap pages"), contents: bytemuck::cast_slice(&pages), usage: wgpu::BufferUsages::STORAGE,
         });
         let bytes = bytes + pages.size();
-        Ok(Self { vertices: world.vertex_buffer.clone(), content_hash, words, pages, supported_triangles:supported, unsupported_triangles:unsupported, bytes })
+        Ok(Self { vertices: world.vertex_buffer.clone(), content_hash, transport_triangles:triangles, transport_vertices:world.static_ao_gpu_vertices.to_vec(), words, pages, supported_triangles:supported, unsupported_triangles:unsupported, bytes })
     }
 }

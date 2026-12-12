@@ -173,6 +173,87 @@ pub(crate) fn vegetation_triangle_seed(v: [Vec3; 3], density: f32) -> Option<(f3
     Some((step, random_index, random_interval))
 }
 
+/// Large vertical billboards use the independent uniform jitter of TaystJK's
+/// Vulkan VBO sprite builder, rather than the old 256-value coordinate-sum
+/// table. Regular terrain grids alias that table and can reject every tree.
+/// Keep a local, triangle/stage-seeded stream so map workers, reloads and the
+/// CPU fallback agree without a global RNG or a change to legacy grass.
+pub(crate) struct VegetationRandom {
+    index: u8,
+    interval: u8,
+    vbo: Option<u32>,
+}
+
+impl VegetationRandom {
+    pub(crate) fn new(
+        v: [Vec3; 3], sprite: jka_assets::shader::SurfaceSprite,
+        index: u8, interval: u8,
+    ) -> Self {
+        let vbo = (sprite.kind == jka_assets::shader::SurfaceSpriteType::Vertical
+            && (sprite.width > 64.0 || sprite.height > 64.0)).then(|| {
+            let mut seed = 0x811c9dc5u32;
+            for value in v.iter().flat_map(|p| p.to_array()).chain([
+                sprite.width, sprite.height, sprite.density,
+            ]) {
+                seed = (seed ^ value.to_bits()).wrapping_mul(0x01000193);
+            }
+            // Avalanche the float-bit hash, including its high coordinate bits.
+            seed ^= seed >> 16;
+            seed = seed.wrapping_mul(0x7feb352d);
+            seed ^= seed >> 15;
+            seed = seed.wrapping_mul(0x846ca68b);
+            seed ^= seed >> 16;
+            if seed == 0 { 1 } else { seed }
+        });
+        Self { index, interval, vbo }
+    }
+
+    fn uniform(state: &mut u32) -> f32 {
+        *state ^= *state << 13;
+        *state ^= *state >> 17;
+        *state ^= *state << 5;
+        (*state >> 8) as f32 * (1.0 / 16_777_216.0)
+    }
+
+    pub(crate) fn next(&mut self) -> f32 {
+        if let Some(state) = &mut self.vbo {
+            Self::uniform(state)
+        } else {
+            let value = surface_sprite_random(self.index);
+            self.index = self.index.wrapping_add(self.interval);
+            value
+        }
+    }
+
+    /// Independent width/height variance and skew on the VBO distribution;
+    /// exact old table indexing for the legacy distribution.
+    pub(crate) fn attributes(&mut self, sprite: jka_assets::shader::SurfaceSprite)
+        -> (f32, f32, [f32; 2])
+    {
+        if let Some(state) = &mut self.vbo {
+            let width = sprite.width * (1.0 + sprite.variance[0] * Self::uniform(state));
+            let height = sprite.height * (1.0 + sprite.variance[1] * Self::uniform(state));
+            let skew = [
+                (Self::uniform(state) * 2.0 - 1.0) * sprite.height * sprite.vert_skew,
+                (Self::uniform(state) * 2.0 - 1.0) * sprite.height * sprite.vert_skew,
+            ];
+            (width, height, skew)
+        } else {
+            let variance = surface_sprite_random(self.index);
+            let mut width = sprite.width * (1.0 + sprite.variance[0] * variance);
+            let height = sprite.height * (1.0 + sprite.variance[1] * variance);
+            if surface_sprite_random(self.index.wrapping_add(1)) > 0.5 {
+                width = -width;
+            }
+            let skew = [
+                (surface_sprite_random(self.index.wrapping_add(2)) * 2.0 - 1.0) * height * sprite.vert_skew,
+                (surface_sprite_random(self.index.wrapping_add(3)) * 2.0 - 1.0) * height * sprite.vert_skew,
+            ];
+            (width, height, skew)
+        }
+    }
+}
+
 /// The static half of `append_jka_vegetation_surface_sprites`: the same
 /// triangle walk and Raven RNG sequence, without the camera-dependent fade test
 /// (a faded sprite never advances the RNG differently).
@@ -207,9 +288,10 @@ pub fn build_vegetation_instances(
             continue;
         }
         let v = triangle.positions_jka.map(Vec3::from_array);
-        let Some((step, mut random_index, random_interval)) = vegetation_triangle_seed(v, sprite.density) else {
+        let Some((step, random_index, random_interval)) = vegetation_triangle_seed(v, sprite.density) else {
             continue;
         };
+        let mut random = VegetationRandom::new(v, sprite, random_index, random_interval);
         let mut right_index = 0usize;
         let mut sprites = 0usize;
         let mut cells = 0usize;
@@ -218,16 +300,13 @@ pub fn build_vegetation_instances(
             let mut pos_j = 0.0_f32;
             while pos_j < 1.0 - pos_i && sprites < MAX_SPRITES_PER_TRIANGLE && cells < MAX_CELLS_PER_TRIANGLE {
                 cells += 1;
-                let fa = pos_i + surface_sprite_random(random_index) * step;
-                random_index = random_index.wrapping_add(random_interval);
-                let fb = pos_j + surface_sprite_random(random_index) * step;
-                random_index = random_index.wrapping_add(random_interval);
+                let fa = pos_i + random.next() * step;
+                let fb = pos_j + random.next() * step;
                 right_index = (right_index + 1) & 3;
                 if fa <= 1.0 && fb <= 1.0 - fa {
                     let fc = 1.0 - fa - fb;
                     let fade_start = fade_range
-                        + (1.0 - fade_range) * surface_sprite_random(random_index);
-                    random_index = random_index.wrapping_add(random_interval);
+                        + (1.0 - fade_range) * random.next();
                     let position = v[0] * fa + v[1] * fb + v[2] * fc;
                     let spread = fa * (v[0] - position).length_squared()
                         + fb * (v[1] - position).length_squared()
@@ -235,23 +314,7 @@ pub fn build_vegetation_instances(
                     let light = f32::from(triangle.light[0]) * fa
                         + f32::from(triangle.light[1]) * fb
                         + f32::from(triangle.light[2]) * fc;
-                    let mut size_index = random_index;
-                    let variance = surface_sprite_random(size_index);
-                    let mut width = sprite.width * (1.0 + sprite.variance[0] * variance);
-                    let height = sprite.height * (1.0 + sprite.variance[1] * variance);
-                    size_index = size_index.wrapping_add(1);
-                    if surface_sprite_random(size_index) > 0.5 {
-                        width = -width;
-                    }
-                    size_index = size_index.wrapping_add(1);
-                    let skew = if sprite.vert_skew != 0.0 {
-                        let x = surface_sprite_random(size_index) * 2.0 - 1.0;
-                        size_index = size_index.wrapping_add(1);
-                        let y = surface_sprite_random(size_index) * 2.0 - 1.0;
-                        [x * height * sprite.vert_skew, y * height * sprite.vert_skew]
-                    } else {
-                        [0.0, 0.0]
-                    };
+                    let (width, height, skew) = random.attributes(sprite);
                     out.push(SurfaceSpriteInstance {
                         position_spread: [position.x, position.y, position.z, spread],
                         size_fade_light: [width, height, fade_start, light],
@@ -343,6 +406,38 @@ mod tests {
                 light: [200; 3],
             }],
             pvs_signature: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn sparse_large_sprites_survive_regular_terrain_grid() {
+        let mut source = emitter(SurfaceSpriteType::Vertical, 0.0);
+        source.sprite.width = 256.0;
+        source.sprite.height = 256.0;
+        let template = source.triangles[0].clone();
+        source.triangles.clear();
+        for x in 0..64 {
+            for y in 0..32 {
+                let x = x as f32 * 64.0;
+                let y = y as f32 * 64.0;
+                for positions in [
+                    [[x, y, 0.0], [x+64.0, y, 0.0], [x, y+64.0, 0.0]],
+                    [[x+64.0, y+64.0, 0.0], [x, y+64.0, 0.0], [x+64.0, y, 0.0]],
+                ] {
+                    let mut triangle = template.clone();
+                    triangle.positions_jka = positions;
+                    source.triangles.push(triangle);
+                }
+            }
+        }
+        for density in [192.0, 256.0, 512.0, 768.0] {
+            source.sprite.density = density;
+            let mut first = Vec::new();
+            let mut second = Vec::new();
+            build_vegetation_instances(&source, 0, &mut first);
+            build_vegetation_instances(&source, 0, &mut second);
+            assert!(!first.is_empty(), "density {density}");
+            assert_eq!(first, second);
         }
     }
 

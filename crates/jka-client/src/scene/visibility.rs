@@ -213,9 +213,11 @@ pub(crate) fn draw_batches_share_state(a: &DrawBatch, b: &DrawBatch) -> bool {
         && a.no_picmip == b.no_picmip
         && a.authored_environment_composite == b.authored_environment_composite
         && a.fog == b.fog
+        && a.fog_plane == b.fog_plane
+        && a.fog_only == b.fog_only
         && a.fog_is_global == b.fog_is_global
         && a.fog_color_override == b.fog_color_override
-        && a.legacy2_fog_in_stage_safe == b.legacy2_fog_in_stage_safe
+        && a.blend_local_fog_in_stage == b.blend_local_fog_in_stage
         && a.legacy_additive_only == b.legacy_additive_only
         && a.global_fog_post_eligible == b.global_fog_post_eligible
         && a.skybox == b.skybox

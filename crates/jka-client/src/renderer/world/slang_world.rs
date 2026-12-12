@@ -15,6 +15,9 @@ use std::{
     sync::OnceLock,
 };
 
+#[path = "slang_entry_cache.rs"]
+mod entry_cache;
+
 const COMPAT: &str = include_str!("../../shader_modules/slang/bsp/full_compat.slang");
 const PROFILE: &str = "spirv_1_3";
 const FLAGS: &[&str] = &[
@@ -64,6 +67,84 @@ struct Source {
     text: String,
     digest: [u8; 32],
     override_types: BTreeMap<&'static str, &'static str>,
+    fragment_index: OnceLock<Option<entry_cache::Index>>,
+    vertex_index: OnceLock<Option<entry_cache::Index>>,
+}
+
+// Apply the same output blend as materials/legacy_color.wgsl to both public
+// and private snow templates. Their fog-redraw functions supply the opacity.
+fn compose_legacy_fog_output(text: String) -> String {
+    const MAIN: &str = "return legacy_rgb_output(apply_legacy_fog(apply_jump_shade(shaded, input.world_position), input.world_position));";
+    const MINIMAL: &str = "result = apply_legacy_fog(result, input.world_ao.xyz);";
+    const PROTOTYPE: &str = "float4 legacy_rgb_output(float4 color);";
+    const OUTPUT: &str = r#"
+float4 legacy_fog_output(float4 color, float3 world_position, float2 pixel_position, float fog_row) {
+    float4 shaded = legacy_rgb_output(apply_legacy_fog(color, world_position, fog_row));
+    if (surface_fog.flags.z != 1.0 || surface_fog.flags.y < 0.0) {
+        return shaded;
+    }
+    float4 fog = legacy_separate_fog(world_position, fog_row);
+    if (fog.a <= 0.0) {
+        return shaded;
+    }
+    if (legacy_fog.values.w >= 1.5) {
+        fog = legacy_fog_dither_alpha(fog, pixel_position);
+    }
+    float3 encoded = LEGACY_WORLD_ENCODED_BLEND ? shaded.rgb : legacy_rgb_encode(shaded.rgb);
+    float3 fogged = lerp(encoded, legacy_rgb_encode(fog.rgb), fog.a);
+    return float4(LEGACY_WORLD_ENCODED_BLEND ? fogged : legacy_rgb_decode(fogged), shaded.a);
+}
+"#;
+    if !text.contains(MAIN) || !text.contains(PROTOTYPE)
+        || !text.contains("float4 legacy_separate_fog(float3 world_position)")
+        || (text.contains("float4 fs_world_minimal(") && !text.contains(MINIMAL))
+    {
+        return text;
+    }
+    // Public and private templates share the same generated fog block. Replace
+    // it once per template, before computing the entry cache fingerprint.
+    const BOX: &str = "float2 local_fog_ray_box(float3 origin, float3 direction, float3 mins, float3 maxs)";
+    const DISTANCE: &str = "float local_brush_fog_distance(float3 world_position);";
+    const CLIP: &str = "    var local_normalized = radial_normalized;
+    if ((has_map_fog && surface_fog.flags.x < 0.5)) {
+        local_normalized = local_brush_fog_distance(world_position) / max(authored_depth, 0.001);
+    }";
+    // include_str! preserves checkout line endings, while Rust string
+    // literals use LF. The multiline matches below need a common form.
+    let mut text = if text.contains('\r') { text.replace("\r\n", "\n") } else { text };
+    let Some(start) = text.find(&format!("{BOX} {{")) else { return text; };
+    let Some(end) = text[start..].find("float4 apply_legacy_fog(") else { return text; };
+    text.replace_range(start..start + end, include_str!("../../shader_modules/slang/bsp/legacy_local_fog.slang"));
+    let mut text = text
+        .replace(&format!("{BOX};"), "float local_fog_row(float3 world_position);")
+        .replace(DISTANCE, "float openjk_local_fog_alpha(float forward_normalized, float row);")
+        .replace("struct SurfaceFogSettings {\n    float4 color_depth;\n    float4 flags;",
+            "struct SurfaceFogSettings {\n    float4 color_depth;\n    float4 flags;\n    float4 plane;")
+        .replace("float shell_coverage : TEXCOORD7;", "float2 shell_fog : TEXCOORD7;")
+        .replace("input.shell_coverage", "input.shell_fog.x")
+        .replace("output.shell_coverage = deformation.w;", "output.shell_fog = float2(deformation.w, local_fog_row(world_position));")
+        .replace("djk_out.shell_coverage = base.shell_coverage;", "djk_out.shell_fog = base.shell_fog;")
+        .replace("float4 world_ao : TEXCOORD3;", "float4 world_ao : TEXCOORD3;\n    [[vk::location(5)]] float fog_row : TEXCOORD5;")
+        .replace("output.world_ao = float4(world_position, input.static_ao);", "output.world_ao = float4(world_position, input.static_ao);\n    output.fog_row = local_fog_row(world_position);")
+        .replace(CLIP, "")
+        .replace("sqrt(clamp(local_normalized * authored_scale, 0.0, 1.0))",
+            "openjk_local_fog_alpha(forward_distance / max(authored_depth, 1.0) * authored_scale, fog_row)")
+        .replace("apply_legacy_fog(float4 color, float3 world_position)", "apply_legacy_fog(float4 color, float3 world_position, float fog_row)")
+        .replace("legacy_separate_fog(float3 world_position)", "legacy_separate_fog(float3 world_position, float fog_row)")
+        .replace("legacy_fog_color_amount(float3 world_position)", "legacy_fog_color_amount(float3 world_position, float fog_row)")
+        .replace("apply_ocean_legacy_fog(float4 color, float3 world_position)", "apply_ocean_legacy_fog(float4 color, float3 world_position, float fog_row)")
+        .replace("legacy_fog_color_amount(world_position)", "legacy_fog_color_amount(world_position, fog_row)")
+        .replace("legacy_separate_fog(input.world_position)", "legacy_separate_fog(input.world_position, input.shell_fog.y)")
+        .replace("apply_legacy_fog(result, input.world_position)", "apply_legacy_fog(result, input.world_position, input.shell_fog.y)")
+        .replace("apply_ocean_legacy_fog(ocean_color, input.world_position)", "apply_ocean_legacy_fog(ocean_color, input.world_position, input.shell_fog.y)")
+        .replacen(PROTOTYPE, concat!(
+            "float4 legacy_rgb_output(float4 color);\n",
+            "float4 legacy_fog_output(float4 color, float3 world_position, float2 pixel_position, float fog_row);",
+        ), 1)
+        .replace(MAIN, "return legacy_fog_output(apply_jump_shade(shaded, input.world_position), input.world_position, input.clip_position.xy, input.shell_fog.y);")
+        .replace(MINIMAL, "return legacy_fog_output(result, input.world_ao.xyz, input.clip_position.xy, input.fog_row);");
+    text.push_str(OUTPUT);
+    text
 }
 
 fn make_source(template: &'static str) -> Source {
@@ -72,8 +153,13 @@ fn make_source(template: &'static str) -> Source {
         let (ty, name) = declaration.split_once(' ')?;
         (initializer.strip_suffix(';')? == name).then_some((name, ty))
     }).collect();
-    let text = template.replace("#include \"full_compat.slang\"", COMPAT);
-    Source { digest: Sha256::digest(text.as_bytes()).into(), text, override_types }
+    let text = template.replace("#include \"full_compat.slang\"", COMPAT)
+        // Old private generated templates still use the former scalar ambient.
+        .replace("float3(djk_select(0.25 * lighting_settings.baked_indirect_adjust.x, 0.025 * lighting_settings.baked_indirect_adjust.x, rc_receiver_covered(input)))", "lighting_settings.map_ambient.rgb")
+        .replace("float3(0.25 * lighting_settings.baked_indirect_adjust.x)", "lighting_settings.map_ambient.rgb");
+    let text = compose_legacy_fog_output(text);
+    Source { digest: Sha256::digest(text.as_bytes()).into(), text, override_types,
+        fragment_index: OnceLock::new(), vertex_index: OnceLock::new() }
 }
 
 /// The Ninja snow compositions live in the private repository; builds without
@@ -138,11 +224,33 @@ fn source(route: FragmentSource) -> &'static Source {
     })
 }
 
+// Keep the private snow composition intact. Only the live recipe receives
+// these static source additions; no new bindings or changed source when off.
+fn compose_live_gi_receiver(template: &str) -> Result<String, String> {
+    const STUB: &str = "bool rc_receiver_covered(VertexOut input) {\nreturn false;\n}";
+    const SHADE: &str = "float4 shade_surface(VertexOut vertex) {";
+    const RECEIVER: &str = "    if (((material_flags() & MATERIAL_FLAG_DYNAMIC_RECEIVER) != 0u)) {";
+    if template.matches(STUB).count() != 1 || template.matches(SHADE).count() != 1 {
+        return Err("live GI requires a compatible lean Slang template; regenerate private BSP sources".into());
+    }
+    let mut source = template.replacen(STUB, include_str!("live_gi_receiver.slang"), 1);
+    let start = source.find(SHADE).unwrap() + SHADE.len();
+    let body = braced_body(&source[start..]).ok_or("unterminated Slang surface function")?;
+    // The earlier dynamic-light debug branch is not a GI receiver. Insert
+    // into the final dynamic-receiver branch, after ordinary sun shadowing.
+    let offset = body.rfind(RECEIVER).ok_or("live GI shading anchor missing")? + start + RECEIVER.len();
+    source.insert_str(offset, concat!(
+        "\n        if (ENABLE_VOXEL_GI) {\n",
+        "            base = float4(base.rgb + live_gi_indirect(input, albedo, surface_uv, weather, shared_frame, shared_pbr), base.a);\n",
+        "        }"));
+    Ok(source)
+}
+
 fn generated_fragment(
     template: &str, v: WorldShaderVariantKey, material: MaterialFragmentKey,
 ) -> Result<String, String> {
     let interface = GeneratedInterface::new(v, material);
-    let mut source = template.to_owned();
+    let mut source = if v.live_gi { compose_live_gi_receiver(template)? } else { template.to_owned() };
     if interface.has_wave {
         // Read the flat result of the existing vertex waveform evaluator.
         let definition = "float4 apply_wave_gens(float4 color) {";
@@ -204,6 +312,9 @@ float4 apply_wave_gens(float4 color) {
         let position = if interface.needs_position { "input.world_position" } else { "float3(0.0)" };
         let ao = if v.static_bsp_ao { "input.sky_dir_ao.w" } else { "1.0" };
         let mut body = body.replace("input.world_ao.xyz", position).replace("input.world_ao.w", ao);
+        if !v.legacy_fog {
+            body = body.replace("input.fog_row", "0.0");
+        }
         if !interface.fields.iter().any(|&(name, _)| name == "static_ao_uv") {
             body = body.replace("input.static_ao_uv", "float2(-1.0)");
         }
@@ -251,9 +362,15 @@ fn generated_vertex(
         if interface.needs_position {
             vertex.push_str("    output.world_position = input.position;\n");
         }
+        if v.legacy_fog {
+            vertex.push_str("    output.fog_row = local_fog_row(input.position);\n");
+        }
         if v.static_bsp_ao {
             vertex.push_str("    output.sky_dir_ao = float4(float3(0.0), input.static_ao);\n");
         }
+    }
+    if v.live_gi {
+        vertex.push_str("    if (ENABLE_VOXEL_GI && voxel_gi.origin_enabled.w > 4.5) { output.sky_dir_ao = float4(material_gi_vertex_coord(vertex_index, instance_index), output.sky_dir_ao.w); }\n");
     }
     if interface.fields.iter().any(|&(name, _)| name == "static_ao_uv") {
         vertex.push_str("    float2 ao_uv = static_ao_vertex_uv(vertex_index, instance_index);\n    if (ao_uv.x >= 0.0) {\n        output.static_ao_uv = ao_uv;\n        output.sky_dir_ao.w = 3.0;\n    }\n");
@@ -382,6 +499,24 @@ fn prepare_stage(
     let map = if bridge { logical_map = logical_binding_map(map); &logical_map } else { map };
     let vertex = matches!(stage, Stage::Vertex);
     let source = source(route);
+    if !vertex
+        && (entry == "fs_main_legacy_fog"
+            || (matches!(entry, "fs_world_minimal" | "fs_generated")
+                && constants.iter().any(|&(name, value)| name == "ENABLE_LEGACY_FOG" && value != 0.0)))
+        && !source.text.contains("return legacy_fog_output(")
+    {
+        return Err("selected Slang template lacks the opaque legacy fog blend; use WGSL fallback".into());
+    }
+    // Old private templates must not silently swallow the cached receiver.
+    // The shader-input router can fall back to the equivalent WGSL recipe.
+    // Sky-only templates intentionally omit unreachable surface-GI helpers.
+    // They receive the common world constants but do not consume cached GI.
+    if !vertex && !matches!(route, FragmentSource::Sky(_))
+        && constants.iter().any(|&(name, value)| name == "ENABLE_CACHED_WORLD_GI" && value != 0.0)
+        && (!source.override_types.contains_key("ENABLE_CACHED_WORLD_GI")
+            || !source.text.contains("cached_world_debug_mode")) {
+        return Err("selected Slang template lacks current cached World GI receiver controls; use WGSL fallback or regenerate the private template".into());
+    }
     let defines = definitions(source, constants)?;
     let text = match route {
         FragmentSource::Generated(variant, material) if vertex => {
@@ -393,46 +528,35 @@ fn prepare_stage(
         _ if vertex => Cow::Owned(vulkan_indices(&source.text)),
         _ => Cow::Borrowed(source.text.as_str()),
     };
-    let source_digest: [u8; 32] = match &text {
+    let full_source_digest: [u8; 32] = match &text {
         Cow::Owned(text) => Sha256::digest(text.as_bytes()).into(),
         Cow::Borrowed(_) => source.digest,
     };
-    // Key only the Slang compiler's own inputs. The descriptor remap below is
-    // a cheap word patch applied per load, so a BSP layout change elsewhere in
-    // the renderer must not invalidate the Slang output. Entries store the
-    // unmapped Slang output (v3); v2 entries stored remapped words.
-    let mut identity = Sha256::new();
-    identity.update(b"dinurdojk/slang-encoded-vulkan-unmapped-v3\0");
-    if vertex {
-        identity.update(b"vertex-invariant-v1\0");
-    }
-    identity.update(VERSION.as_bytes());
-    identity.update(route.profile().as_bytes());
-    if route.is_rt() {
-        identity.update(b"\0rt-world-v1\0");
-        identity.update(route.name().as_bytes());
-    }
-    identity.update([0]);
-    for flag in FLAGS {
-        identity.update(flag.as_bytes());
-        identity.update([0]);
-    }
-    identity.update(entry.as_bytes());
-    identity.update(source_digest);
-    for (name, value) in &defines {
-        identity.update(name.as_bytes());
-        identity.update([0]);
-        identity.update(value.as_bytes());
-        identity.update([0]);
-    }
-    let digest: [u8; 32] = identity.finalize().into();
-    // One file per shader variant, whatever its source says today: `digest`
-    // (which covers the source) is checked inside the file, so a source change
-    // overwrites the entry instead of adding another one beside it.
-    let slot = slot_digest(route, entry, &defines);
+    // Generated material text is variant-specific. Ordinary templates share a
+    // lazily built index per stage for the lifetime of this process.
+    let fingerprint = if matches!(route, FragmentSource::Generated(..)) {
+        entry_cache::Index::new(&text).and_then(|index| index.fingerprint(entry, &defines))
+    } else {
+        let index = if vertex { &source.vertex_index } else { &source.fragment_index };
+        index.get_or_init(|| entry_cache::Index::new(&text)).as_ref()
+            .and_then(|index| index.fingerprint(entry, &defines))
+    };
+    let (source_digest, key_defines, dependency_key) = match &fingerprint {
+        Some(fp) => (fp.digest, &fp.defines, true),
+        None => (full_source_digest, &defines, false),
+    };
+    let digest = compiler_digest(route, vertex, entry, &source_digest, key_defines, dependency_key);
+    let slot = slot_digest(route, entry, key_defines);
     let id = hex_id(&slot);
     let root = CACHE_ROOT.get().map(|root| root.join("slang"));
     let path = root.as_ref().map(|root| root.join(format!("{id}.spv")));
+    // Adopt old entries without recompiling when the original full source and
+    // all original defines still match. Never infer an old dependency hash.
+    let legacy_digest = dependency_key.then(|| compiler_digest(route, vertex, entry,
+        &full_source_digest, &defines, false));
+    let legacy_path = root.as_ref().filter(|_| dependency_key).map(|root| {
+        root.join(format!("{}.spv", hex_id(&slot_digest(route, entry, &defines))))
+    });
     let (words, hit) = {
         let _lock = cache_write_lock(&slot);
         let existing = path.as_ref().and_then(|path| read_words(path, &digest))
@@ -441,6 +565,22 @@ fn prepare_stage(
                 validate_fragment(&words, route).is_ok().then_some(words)
             });
         if let Some(words) = existing {
+            (words, true)
+        } else if let Some((unmapped, words)) = legacy_path.as_ref().zip(legacy_digest.as_ref())
+            .and_then(|(path, digest)| read_words(path, digest))
+            .and_then(|unmapped| {
+                let mut words = unmapped.clone();
+                remap_bindings(&mut words, map).ok()?;
+                validate_fragment(&words, route).ok()?;
+                Some((unmapped, words))
+            }) {
+            if let (Some(root), Some(path)) = (&root, &path) {
+                let bytes = unmapped.iter().flat_map(|word| word.to_le_bytes()).collect();
+                if persist_cache(path, &digest, bytes) {
+                    let record = miss_record(route, entry, &source_digest, key_defines, dependency_key);
+                    let _ = std::fs::write(root.join(format!("{id}.key")), record.join("\n"));
+                }
+            }
             (words, true)
         } else {
             let binary = crate::slang_runtime::compile_stage(&text, entry, stage, &defines, FLAGS, route.profile(), VERSION)?;
@@ -459,8 +599,11 @@ fn prepare_stage(
                 if !vertex && !bridge {
                     retire_replaced(path, &unmapped, map);
                 }
-                persist_cache(path, &digest, unmapped);
-                report_miss(root, &id, &miss_record(route, entry, &source_digest, &defines));
+                if persist_cache(path, &digest, unmapped) {
+                    report_miss(root, &id, &miss_record(route, entry, &source_digest, key_defines, dependency_key));
+                } else {
+                    eprintln!("[SLANG CACHE MISS] route={} entry={entry}: cache write failed", route.name());
+                }
             }
             (words, false)
         }
@@ -468,10 +611,42 @@ fn prepare_stage(
     let module = if bridge { dx12_bridge_module(device, words, entry)? }
         else { module(device, words, entry, 3)? };
     if crate::pipeline_jobs::pipeline_trace_enabled() {
-        eprintln!("[WORLD SLANG {}] route={} entry={entry} shader_cache_hit={hit}",
-            if vertex { "VERTEX" } else { "FRAGMENT" }, route.name());
+        eprintln!("[WORLD SLANG {}] route={} entry={entry} shader_cache_hit={hit} key={} defines={}/{}",
+            if vertex { "VERTEX" } else { "FRAGMENT" }, route.name(),
+            if dependency_key { "entry-deps" } else { "full-source" }, key_defines.len(), defines.len());
     }
     Ok(module)
+}
+
+/// The legacy identity is deliberately byte-for-byte compatible, so a valid
+/// existing SPIR-V can be adopted into the new dependency-aware key.
+fn compiler_digest(route: FragmentSource, vertex: bool, entry: &str,
+    source_digest: &[u8; 32], defines: &BTreeMap<String, String>, dependency_key: bool,
+) -> [u8; 32] {
+    let mut identity = Sha256::new();
+    identity.update(b"dinurdojk/slang-encoded-vulkan-unmapped-v3\0");
+    if dependency_key { identity.update(b"entry-deps-v1\0"); }
+    if vertex { identity.update(b"vertex-invariant-v1\0"); }
+    identity.update(VERSION.as_bytes());
+    identity.update(route.profile().as_bytes());
+    if route.is_rt() {
+        identity.update(b"\0rt-world-v1\0");
+        identity.update(route.name().as_bytes());
+    }
+    identity.update([0]);
+    for flag in FLAGS {
+        identity.update(flag.as_bytes());
+        identity.update([0]);
+    }
+    identity.update(entry.as_bytes());
+    identity.update(source_digest);
+    for (name, value) in defines {
+        identity.update(name.as_bytes());
+        identity.update([0]);
+        identity.update(value.as_bytes());
+        identity.update([0]);
+    }
+    identity.finalize().into()
 }
 
 /// Everything that selects a shader variant, excluding anything an edit to the
@@ -518,6 +693,7 @@ fn retire_replaced(path: &std::path::Path, unmapped: &[u8], map: &BindingMap) {
 /// Readable cache-key inputs, written beside each entry as `<id>.key`.
 fn miss_record(
     route: FragmentSource, entry: &str, source_digest: &[u8; 32], defines: &BTreeMap<String, String>,
+    dependency_key: bool,
 ) -> Vec<String> {
     let mut lines = vec![
         format!("route={}", route.name()),
@@ -526,6 +702,7 @@ fn miss_record(
         format!("slang={VERSION}"),
         format!("flags={}", FLAGS.join(" ")),
         format!("source={}", &hex_id(source_digest)[..16]),
+        format!("key_mode={}", if dependency_key { "entry-deps" } else { "full-source" }),
     ];
     lines.extend(defines.iter().map(|(name, value)| format!("{name}={value}")));
     lines
@@ -562,4 +739,24 @@ fn report_miss(root: &std::path::Path, id: &str, record: &[String]) {
     eprintln!("[SLANG CACHE MISS] {} {}: {cause}", record[0], record[1]);
     crate::logging::shader_event(crate::logging::ShaderEvent::CacheMiss,
         &format!("Slang {} {}: {cause}", record[0], record[1]));
+}
+
+
+#[cfg(test)]
+mod live_gi_tests {
+    use super::*;
+    use crate::renderer::world::programs::{StageProgram, WorldProgramMode};
+    #[test]
+    fn hybrid_live_gi_splices_only_the_enabled_template() {
+        let template = include_str!("../../shader_modules/slang/bsp/full_lean_public.slang");
+        let off = WorldShaderVariantKey { program_mode: WorldProgramMode::Hybrid, ..Default::default() };
+        let material = MaterialFragmentKey { program: StageProgram::GeneratedEnhanced, ..Default::default() };
+        let before = generated_fragment(template, off, material).unwrap();
+        assert!(!before.contains("float3 live_gi_indirect("));
+        let live = WorldShaderVariantKey { live_gi: true, ..off };
+        let after = generated_vertex(template, live, material).unwrap();
+        assert_eq!(after.matches("float3 live_gi_indirect(").count(), 1);
+        assert!(after.contains("material_gi_vertex_coord(vertex_index, instance_index)"));
+        assert!(after.contains("base.rgb + live_gi_indirect("));
+    }
 }

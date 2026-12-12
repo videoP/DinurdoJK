@@ -1,4 +1,4 @@
-//! Underwater mode 5 (r_blueWaterUnderwaterMode / r_hybridUnderwaterMode /
+//! Underwater mode 5 (r_hybridUnderwaterMode /
 //! r_lakeUnderwaterMode): the Fluid Ninja river's submerged post material
 //! (Green Murky v2, `jka_ninja::underwater_wgsl`) in place of Blue Water's
 //! dim/light composite and motes, or the lakes' Godot submerged fog.

@@ -34,7 +34,9 @@ pub enum Control {
     /// Field that opens a list.
     Dropdown { options: Vec<String>, selected: usize },
     /// `fraction` 0..1 along the track; `text` is the formatted value.
-    Slider { fraction: f32, text: String },
+    /// `lock` adds a padlock at the row's right end: locked (`Some(true)`)
+    /// means the value follows something else, so the track is inert.
+    Slider { fraction: f32, text: String, lock: Option<bool> },
     /// Read-only state text.
     Status { text: String, tone: Tone },
     /// Single-line text field; `action` is an optional button beside it.
@@ -191,6 +193,8 @@ pub enum Hit {
     Slider(usize),
     /// A slider's value box: click to type a value.
     Value(usize),
+    /// A slider's padlock: toggles whether the value follows its master.
+    Lock(usize),
     /// The open colour picker of item `.0`.
     Picker(usize, super::color_picker::Part),
     Button(usize, usize),
@@ -218,7 +222,7 @@ impl Hit {
     pub fn item(self) -> Option<usize> {
         match self {
             Hit::Label(i) | Hit::Row(i) | Hit::Switch(i) | Hit::Segment(i, _) | Hit::Dropdown(i) | Hit::Option(i, _)
-            | Hit::Slider(i) | Hit::Value(i) | Hit::Picker(i, _) | Hit::Button(i, _) | Hit::Result(i) | Hit::Text(i) => Some(i),
+            | Hit::Slider(i) | Hit::Value(i) | Hit::Lock(i) | Hit::Picker(i, _) | Hit::Button(i, _) | Hit::Result(i) | Hit::Text(i) => Some(i),
             _ => None,
         }
     }
@@ -264,6 +268,8 @@ const ROW_H: f32 = 46.0;
 const ROW_PLAIN_H: f32 = 36.0;
 const CONTROL_W: f32 = 300.0;
 const CONTROL_H: f32 = 28.0;
+/// Width reserved at a lockable slider's right end for its padlock.
+const LOCK_W: f32 = 30.0;
 const OPTION_H: f32 = 28.0;
 const RAIL_ITEM_H: f32 = 36.0;
 /// Grouped rails compress their entries down to this to fit the card.
@@ -513,11 +519,15 @@ pub fn layout(v: &SettingsView, width: u32, height: u32) -> Layout {
                             px += pw;
                         }
                     }
-                    Control::Slider { .. } => {
+                    Control::Slider { lock, .. } => {
                         let value_w = 58.0 * s;
+                        let lock_w = if lock.is_some() { LOCK_W * s } else { 0.0 };
                         il.parts.push([control[0] + 8.0 * s, control[1] + control[3] * 0.5 - 2.0 * s,
-                            control[2] - value_w - 22.0 * s, 4.0 * s]);
-                        il.parts.push([right - value_w, control[1], value_w, control[3]]);
+                            control[2] - value_w - 22.0 * s - lock_w, 4.0 * s]);
+                        il.parts.push([right - lock_w - value_w, control[1], value_w, control[3]]);
+                        if lock.is_some() {
+                            il.parts.push([right - lock_w + 4.0 * s, control[1], lock_w - 4.0 * s, control[3]]);
+                        }
                     }
                     // State text may be longer than a control: give it the
                     // row's right half, still right-aligned.
@@ -780,6 +790,9 @@ pub fn hit(l: &Layout, v: &SettingsView, p: [f32; 2]) -> Option<Hit> {
                         il.parts.iter().position(|b| on(*b)).map_or(Hit::Row(i), |k| Hit::Segment(i, k))
                     }
                     Control::Dropdown { .. } | Control::Color { .. } if on(il.control) => Hit::Dropdown(i),
+                    Control::Slider { lock: Some(_), .. } if il.parts.get(2).is_some_and(|b| on(*b)) => Hit::Lock(i),
+                    // A locked slider follows its master: track and value box are inert.
+                    Control::Slider { lock: Some(true), .. } => Hit::Row(i),
                     // The value box beside the track takes a typed value; a
                     // click there must not drag the slider to its end.
                     Control::Slider { .. } if il.parts.get(1).is_some_and(|b| on(*b)) => Hit::Value(i),
@@ -996,6 +1009,33 @@ fn magnifier(p: &mut Painter, b: Bounds, color: Rgba, field: Rgba) {
     p.dot(c, 6.5 * s, color);
     p.dot(c, 4.8 * s, field);
     p.polyline(&[[c[0] + 4.4 * s, c[1] + 4.4 * s], [c[0] + 9.0 * s, c[1] + 9.0 * s]], 2.0 * s, color);
+}
+
+/// Padlock icon: closed and lit while the value follows its master, open
+/// (shackle lifted off one side) once it is free.
+fn padlock(p: &mut Painter, b: Bounds, locked: bool, enabled: bool, hot: bool) {
+    let c = p.c;
+    let s = p.scale;
+    let color = if !enabled { alpha(c.faint, 0.5) } else if locked { c.cyan } else if hot { c.bright } else { c.dim };
+    let (cx, cy) = (b[0] + b[2] * 0.5, b[1] + b[3] * 0.5);
+    if hot && enabled {
+        p.dot([cx, cy], 12.0 * s, alpha(c.cyan, 0.14));
+    }
+    let top = cy - 1.0 * s;
+    p.fill([cx - 6.0 * s, top, 12.0 * s, 9.0 * s], color);
+    p.fill([cx - 1.0 * s, top + 2.5 * s, 2.0 * s, 3.5 * s], c.field);
+    let r = 3.6 * s;
+    let lift = if locked { 0.0 } else { 2.5 * s };
+    let arc_y = top - 3.0 * s - lift;
+    let mut points = vec![[cx - r, top], [cx - r, arc_y]];
+    const STEPS: usize = 8;
+    for k in 1..STEPS {
+        let a = std::f32::consts::PI + std::f32::consts::PI * k as f32 / STEPS as f32;
+        points.push([cx + r * a.cos(), arc_y + r * a.sin()]);
+    }
+    points.push([cx + r, arc_y]);
+    points.push([cx + r, if locked { top } else { arc_y + 2.0 * s }]);
+    p.polyline(&points, 1.8 * s, color);
 }
 
 fn chevron(p: &mut Painter, center: [f32; 2], up: bool, color: Rgba) {
@@ -1383,8 +1423,12 @@ fn draw_control(p: &mut Painter, v: &SettingsView, il: &ItemLayout, i: usize, co
                 p.fill([b[0], b[1] + b[3] - 2.0 * s, b[2], 2.0 * s], c.cyan);
             }
         }
-        Control::Slider { fraction, text } => {
+        Control::Slider { fraction, text, lock } => {
             let (Some(track), Some(value)) = (il.parts.first().copied(), il.parts.get(1).copied()) else { return };
+            if let (Some(locked), Some(rect)) = (*lock, il.parts.get(2).copied()) {
+                padlock(p, rect, locked, enabled, v.hover == Some(Hit::Lock(i)));
+            }
+            let enabled = enabled && *lock != Some(true);
             let active = enabled && (v.drag == Some(i) || v.hover == Some(Hit::Slider(i)));
             let f = fraction.clamp(0.0, 1.0);
             p.fill(track, c.field);
@@ -1548,7 +1592,7 @@ fn hovered_value(item: &Item, i: usize, hover: Hit) -> Option<HoveredValue<'_>> 
         (Control::Color { presets, .. }, Hit::Option(_, k)) => {
             presets.get(k).copied().map(HoveredValue::Swatch)
         }
-        (_, Hit::Switch(_) | Hit::Dropdown(_) | Hit::Slider(_) | Hit::Value(_) | Hit::Text(_) | Hit::Picker(..))
+        (_, Hit::Switch(_) | Hit::Dropdown(_) | Hit::Slider(_) | Hit::Value(_) | Hit::Lock(_) | Hit::Text(_) | Hit::Picker(..))
             if !item.values.current.is_empty() => Some(HoveredValue::Label(&item.values.current)),
         _ => None,
     }
@@ -1863,7 +1907,7 @@ mod tests {
                 row("Switch", Control::Switch(true)),
                 row("Choice", Control::Segmented { options: vec!["Off".into(), "On".into()], selected: 0 }),
                 row("Drop", Control::Dropdown { options: vec!["A".into(), "B".into(), "C".into()], selected: 1 }),
-                row("Slide", Control::Slider { fraction: 0.5, text: "0.50".into() }),
+                row("Slide", Control::Slider { fraction: 0.5, text: "0.50".into(), lock: None }),
                 item(ItemKind::Buttons(vec![ButtonView { label: "Go".into(), primary: true, enabled: true }])),
             ],
             join: false,

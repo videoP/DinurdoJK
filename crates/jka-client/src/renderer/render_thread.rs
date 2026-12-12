@@ -19,81 +19,161 @@ use crate::renderer::{
 const RENDER_STACK_BYTES: usize = 32 * 1024 * 1024;
 
 const BAKE_INITIAL: u32 = 131_072;
+const BAKE_STAGE_START: u32 = 32_768;
 const BAKE_MIN: u32 = 4096;
-const BAKE_MAX: u32 = 524_288;
+const BAKE_MAX: u32 = crate::renderer::WORLD_GI_MAX_RAYS;
 
-/// Work allowance in estimated ray queries, including next-event visibility.
-/// Feedback is successful frame cadence (including present/pacer), not CPU
-/// encoder time. A pause still runs cache state transitions and periodic
-/// recovery measurements; no rendering FPS cap is imposed here.
+/// Successful present cadence remains the outer feedback loop; GPU time is a
+/// second, faster constraint on each submitted batch, not a render FPS cap.
 struct WorldGiPacer {
-    budget:u32, last:Option<Instant>, seconds:f64, frames:u32,
-    monitor_hz:f64, monitor_checked:Option<Instant>, last_target:f64, last_report:Option<Instant>,
+    budget: u32,
+    last: Option<Instant>, seconds: f64, frames: u32, slow_frames: u32,
+    monitor_hz: f64, monitor_checked: Option<Instant>, last_target: f64,
+    last_report: Option<Instant>,
+    stage: Option<&'static str>,
+    cost_ms_per_ray: Option<f64>, render_ms: Option<f64>, last_batch_ms: Option<f64>,
 }
 impl Default for WorldGiPacer {
-    fn default()->Self {Self{budget:BAKE_INITIAL,last:None,seconds:0.0,frames:0,monitor_hz:60.0,monitor_checked:None,last_target:0.0,last_report:None}}
+    fn default() -> Self {
+        Self { budget: BAKE_INITIAL, last: None, seconds: 0.0, frames: 0, slow_frames: 0,
+            monitor_hz: 60.0, monitor_checked: None, last_target: 0.0, last_report: None,
+            stage: None, cost_ms_per_ray: None, render_ms: None, last_batch_ms: None }
+    }
 }
 impl WorldGiPacer {
-    fn step(&mut self, now:Instant, renderer:&Renderer, fps_cap:u32, previous_presented:bool, hidden:bool)->u32 {
-        if hidden {
-            self.last=None;self.seconds=0.0;self.frames=0;
-            self.budget=BAKE_INITIAL;
-            return BAKE_MAX;
+    fn reset_window(&mut self) {
+        self.last = None; self.seconds = 0.0; self.frames = 0; self.slow_frames = 0;
+    }
+    fn reset(&mut self, renderer: &mut Renderer) {
+        if self.last_target != 0.0 || self.stage.is_some() {
+            renderer.world_gi_timing.invalidate();
         }
-        if !renderer.background_world_gi_pending() {
-            self.last=None;self.seconds=0.0;self.frames=0;self.budget=BAKE_INITIAL;
-            return BAKE_INITIAL;
+        self.reset_window(); self.last_target = 0.0;
+        self.stage = None; self.cost_ms_per_ray = None;
+        self.render_ms = None; self.last_batch_ms = None;
+        self.budget = BAKE_INITIAL;
+    }
+    fn step(&mut self, now: Instant, renderer: &mut Renderer, fps_cap: u32,
+        previous_presented: bool, hidden: bool) -> u32 {
+        // Drain any outstanding readback even on minimize/finish. The timing
+        // helper does not poll or allocate anything with no pending queries.
+        let samples = renderer.world_gi_timing.collect(&renderer.device);
+        if hidden || !renderer.background_world_gi_pending() {
+            self.reset(renderer);
+            return if hidden { BAKE_MAX } else { BAKE_INITIAL };
         }
-        let mode=crate::renderer::world_gi_bake_fps();
-        if mode<0 {self.last=None;self.seconds=0.0;self.frames=0;return BAKE_MAX;}
-        if self.monitor_checked.is_none_or(|t|now.saturating_duration_since(t)>=Duration::from_secs(1)) {
-            self.monitor_checked=Some(now);
-            if let Some(hz)=renderer.window.current_monitor().and_then(|m|m.refresh_rate_millihertz()) {
-                self.monitor_hz=(f64::from(hz)/1000.0).max(1.0);
+        let mode = crate::renderer::world_gi_bake_fps();
+        if mode < 0 { self.reset(renderer); return BAKE_MAX; }
+        if self.monitor_checked.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1)) {
+            self.monitor_checked = Some(now);
+            if let Some(hz) = renderer.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()) {
+                self.monitor_hz = (f64::from(hz) / 1000.0).max(1.0);
             }
         }
-        let mut target=if mode==0 {self.monitor_hz}else{f64::from(mode)};
-        if fps_cap>0 {target=target.min(f64::from(fps_cap));}
-        if (target-self.last_target).abs()>0.1 {
-            self.last_target=target;self.seconds=0.0;self.frames=0;self.last=None;self.budget=BAKE_INITIAL;
+        let mut target = if mode == 0 { self.monitor_hz } else { f64::from(mode) };
+        if fps_cap > 0 { target = target.min(f64::from(fps_cap)); }
+        let target_ms = 1000.0 / target;
+        let stage = renderer.world_gi_compute_stage();
+        if (target - self.last_target).abs() > 0.1 || stage != self.stage {
+            // Keep old work in flight, but do not calibrate a new stage using
+            // the old stage's cost (propagation, tracing and probes differ).
+            self.reset(renderer);
+            self.last_target = target;
+            self.stage = stage;
+            self.budget = BAKE_STAGE_START;
+        } else {
+            for sample in samples.into_iter().flatten() {
+                if Some(sample.stage) != stage { continue; }
+                self.render_ms = Some(smooth_cost(self.render_ms, sample.render_ms, 0.30, 0.12));
+                self.last_batch_ms = Some(sample.gi_ms);
+                if sample.calibrate {
+                    let cost = sample.gi_ms / f64::from(sample.allowance.max(1));
+                    // Learn expensive batches immediately; cheap batches may
+                    // be underfilled or have simpler ray traversal. Relax slowly.
+                    self.cost_ms_per_ray = Some(smooth_cost(self.cost_ms_per_ray, cost, 0.85, 0.08));
+                    // Respond to a measured overrun without waiting for the
+                    // slower FPS window. Bound the next whole GPU batch.
+                    let limit = time_budget(target_ms, self.render_ms.unwrap_or(0.0), self.cost_ms_per_ray.unwrap());
+                    self.budget = self.budget.min(limit);
+                }
+            }
         }
-        let last=self.last.replace(now);
+        if stage.is_none() {
+            // Keep cache IO/initialization moving. Never learn a ray cost from
+            // these stages, and never carry a huge compute allowance into them.
+            self.budget = BAKE_STAGE_START;
+            return self.budget;
+        }
+        // Measure successful cadence including skipped presents. A tail guard
+        // prevents a fast median from concealing repeated long stalls.
         if previous_presented {
-            if let Some(last)=last {
-                let dt=now.saturating_duration_since(last).as_secs_f64();
-                if dt>0.0 && dt<1.0 {self.seconds+=dt;self.frames+=1;}
+            if let Some(last) = self.last.replace(now) {
+                let dt = now.saturating_duration_since(last).as_secs_f64();
+                if dt > 0.0 && dt < 1.0 {
+                    self.seconds += dt; self.frames += 1;
+                    if dt * target > 1.6 { self.slow_frames += 1; }
+                } else { self.reset_window(); }
             }
-        } else {self.seconds=0.0;self.frames=0;}
-        if self.seconds>=0.20 && self.frames>=2 {
-            let ratio=self.seconds*target/f64::from(self.frames);
-            self.budget=adjust_world_gi_budget(self.budget,ratio);
-            if self.last_report.is_none_or(|t|now.saturating_duration_since(t)>=Duration::from_secs(3)) {
-                eprintln!("[WorldGI] bake pacing: target {:.1} FPS, measured {:.1} FPS, allowance {} / {} estimated ray queries/frame",target,f64::from(self.frames)/self.seconds,self.budget,BAKE_MAX);
-                self.last_report=Some(now);
+        }
+        if self.seconds >= 0.15 && self.frames >= 2 {
+            let ratio = self.seconds * target / f64::from(self.frames);
+            let tail = self.slow_frames >= 2 && self.slow_frames * 10 > self.frames;
+            self.budget = adjust_world_gi_budget(self.budget, ratio, tail);
+            if let (Some(render), Some(cost)) = (self.render_ms, self.cost_ms_per_ray) {
+                self.budget = self.budget.min(time_budget(target_ms, render, cost));
             }
-            self.seconds=0.0;self.frames=0;
+            if self.last_report.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(3)) {
+                eprintln!("[WorldGI] bake pacing: target {:.1} FPS, measured {:.1} FPS, allowance {} / {}, stage {}, GPU GI {:.2}ms, render {:.2}ms, tail {}/{}",
+                    target, f64::from(self.frames) / self.seconds, self.budget, BAKE_MAX,
+                    stage.unwrap_or("none"), self.last_batch_ms.unwrap_or(-1.0), self.render_ms.unwrap_or(-1.0), self.slow_frames, self.frames);
+                self.last_report = Some(now);
+            }
+            self.seconds = 0.0; self.frames = 0; self.slow_frames = 0;
+        }
+        // Re-clamp after outer-loop growth. A minimum-size dispatch remains
+        // possible even when the measured budget is tiny; cadence can pause it.
+        if let (Some(render), Some(cost)) = (self.render_ms, self.cost_ms_per_ray) {
+            self.budget = self.budget.min(time_budget(target_ms, render, cost));
         }
         self.budget
     }
 }
-fn adjust_world_gi_budget(budget:u32, frame_ratio:f64)->u32 {
-    if frame_ratio>1.04 {
-        if budget<=BAKE_MIN {0}else{(f64::from(budget)*0.65/frame_ratio).max(f64::from(BAKE_MIN)) as u32}
-    }else if frame_ratio<=1.01 {
-        // Slowly probe available headroom (including a capped/vsynced game).
-        if budget==0 {BAKE_MIN}else{(budget+ (budget/4).max(1024)).min(BAKE_MAX)}
-    }else{budget}
+fn smooth_cost(old: Option<f64>, new: f64, rise: f64, fall: f64) -> f64 {
+    old.map_or(new, |old| old + (new - old) * if new > old { rise } else { fall })
+}
+fn time_budget(target_ms: f64, render_ms: f64, cost: f64) -> u32 {
+    // Leave a small margin for CPU/present and costs outside the timed encoder.
+    // The normal outer FPS loop remains authoritative when CPU-bound/vsynced.
+    let available = (target_ms - render_ms - 0.35).max(0.10) * 0.90;
+    (available / cost.max(1e-12)).clamp(f64::from(BAKE_MIN), f64::from(BAKE_MAX)) as u32
+}
+fn adjust_world_gi_budget(budget: u32, frame_ratio: f64, tail: bool) -> u32 {
+    if frame_ratio > 1.05 || tail {
+        if budget <= BAKE_MIN { return 0; }
+        let gain = if frame_ratio > 1.05 { (1.0 / frame_ratio).clamp(0.55, 0.93) } else { 0.88 };
+        (f64::from(budget) * gain).max(f64::from(BAKE_MIN)) as u32
+    } else if frame_ratio <= 1.01 {
+        // Small probes near the target, faster ramp with substantial headroom.
+        let gain = (1.0 + (1.0 - frame_ratio).clamp(0.0, 1.0) * 0.55).clamp(1.03, 1.40);
+        if budget == 0 { BAKE_MIN } else { ((f64::from(budget) * gain) as u32).max(budget + 256).min(BAKE_MAX) }
+    } else { budget }
 }
 #[cfg(test)]
 mod world_gi_pacer_tests {
     use super::*;
-    #[test] fn backs_off_and_recovers(){
-        let mut b=BAKE_INITIAL;
-        for _ in 0..32 {b=adjust_world_gi_budget(b,1.5);}
-        assert_eq!(b,0);
-        for _ in 0..64 {b=adjust_world_gi_budget(b,0.8);}
-        assert_eq!(b,BAKE_MAX);
-        assert_eq!(adjust_world_gi_budget(BAKE_MIN,1.02),BAKE_MIN);
+    #[test] fn backs_off_and_recovers() {
+        let mut b = BAKE_INITIAL;
+        for _ in 0..32 { b = adjust_world_gi_budget(b, 1.5, false); }
+        assert_eq!(b, 0);
+        for _ in 0..128 { b = adjust_world_gi_budget(b, 0.8, false); }
+        assert_eq!(b, BAKE_MAX);
+        assert_eq!(adjust_world_gi_budget(BAKE_MIN, 1.02, false), BAKE_MIN);
+    }
+    #[test] fn gpu_budget_and_tail_guard() {
+        let allowance = time_budget(1000.0 / 144.0, 1.3, 20.0 / 1_000_000.0);
+        assert!((230_000..250_000).contains(&allowance));
+        assert!(adjust_world_gi_budget(allowance, 0.8, true) < allowance);
+        assert!(smooth_cost(Some(1.0), 3.0, 0.85, 0.08) > 2.5);
     }
 }
 
@@ -319,6 +399,7 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::BatchLabel(..) => "BatchLabel",
         RenderCommand::BatchEnd => "BatchEnd",
         RenderCommand::Resize(..) => "Resize",
+        RenderCommand::AwaitVideoDisplayPresent(..) => "AwaitVideoDisplayPresent",
         RenderCommand::SetVsync(..) => "SetVsync",
         RenderCommand::SetMaxFrameLatency(..) => "SetMaxFrameLatency",
         RenderCommand::SetEarlySubmit(..) => "SetEarlySubmit",
@@ -418,17 +499,13 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::SetAddedMapLightSources(..) => "SetAddedMapLightSources",
         RenderCommand::SetLampShadowSources(..) => "SetLampShadowSources",
         RenderCommand::SetLampShadowDebug(..) => "SetLampShadowDebug",
-        RenderCommand::SetEntityFixtureLightingAB(..) => "SetEntityFixtureLightingAB",
         RenderCommand::SetEntityAmbientLighting(..) => "SetEntityAmbientLighting",
-        RenderCommand::SetVoxelProbeGi(..) => "SetVoxelProbeGi",
         RenderCommand::SetLocalLightShadows(..) => "SetLocalLightShadows",
         RenderCommand::SetTintedGlass(..) => "SetTintedGlass",
         RenderCommand::SetTintedGlassDebug(..) => "SetTintedGlassDebug",
-        RenderCommand::SetEntityShadowLight(..) => "SetEntityShadowLight",
         RenderCommand::SetMaterialMapDebug(_) => "SetMaterialMapDebug",
         RenderCommand::SetPbrSettings { .. } => "SetPbrSettings",
         RenderCommand::SetCascadedShadows(..) => "SetCascadedShadows",
-        RenderCommand::SetCsmCoverageAB(..) => "SetCsmCoverageAB",
         RenderCommand::SetCullDebug(..) => "SetCullDebug",
         RenderCommand::SetFoliageWind(..) => "SetFoliageWind",
         RenderCommand::SetLavaPromotion(..) => "SetLavaPromotion",
@@ -490,7 +567,6 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::RiverSpawn(..) => "RiverSpawn",
         RenderCommand::SetAssetPreviewBackground(..) => "SetAssetPreviewBackground",
         RenderCommand::SetAssetPreviewCheckerboard => "SetAssetPreviewCheckerboard",
-        RenderCommand::SetLampShadowAB(..) => "SetLampShadowAB",
     }
 }
 
@@ -880,7 +956,6 @@ pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, v
         halation: video.halation,
         ssao: video.ssao,
         ao_fields: video.ao_fields,
-        capsule_shadows: video.capsule_shadows,
         capsule_shadow_geometry: video.capsule_shadow_geometry,
         capsule_shadow_max_lights: video.capsule_shadow_max_lights,
         capsule_shadow_inflate: video.capsule_shadow_inflate,
@@ -914,26 +989,28 @@ pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, v
         sun_lighting: effective_lighting.sun_lighting,
         sun_color: video.sun_color,
         sun_visibility: video.sun_visibility,
-        entity_sun_lighting: effective_lighting.entity_sun_lighting,
+        entity_sun_lighting: video.effective_entity_sun_lighting(),
         baked_sun_removal: effective_lighting.baked_sun_removal,
         baked_sun_removal_auto: effective_lighting.baked_sun_removal_auto,
         baked_sun_removal_contour: effective_lighting.baked_sun_removal_contour,
         baked_sun_cache: effective_lighting.baked_sun_cache,
-        lightmap_smoothing: video.lightmap_smoothing,
         baked_sun_aa: video.baked_sun_aa,
+        baked_local_method: crate::renderer::BAKED_LOCAL_METHOD,
+        baked_sky_method: crate::renderer::BAKED_SKY_METHOD,
         baked_sun_angular_diameter: video.baked_sun_angular_diameter,
         lightmap_signal: video.lightmap_signal,
         sun_receiver_normals: video.sun_receiver_normals,
         sun_terminator: video.sun_terminator,
-        sky_world_bake_ab: effective_lighting.sky_world_bake_ab,
+        sky_world_bake_ab: video.effective_sky_world_bake(),
         sky_world_light_isolation: effective_lighting.sky_world_light_isolation,
         sky_world_gain_mode: effective_lighting.sky_world_gain_mode,
         sky_world_lighting_strength: effective_lighting.sky_world_lighting_strength,
-        bake_threads: video.bake_threads,
         baked_sun_shadow_map: video.baked_sun_shadow_map,
         baked_sun_edge_softness: video.baked_sun_edge_softness,
         baked_sun_direct_limit: video.baked_sun_direct_limit,
         baked_indirect_scale: effective_lighting.baked_indirect_scale,
+        relight_ambient_auto: effective_lighting.relight_ambient_auto,
+        relight_ambient: effective_lighting.relight_ambient,
         baked_indirect_saturation: effective_lighting.baked_indirect_saturation,
         baked_indirect_power: effective_lighting.baked_indirect_power,
         baked_indirect_highlight_preserve: effective_lighting.baked_indirect_highlight_preserve,
@@ -1070,22 +1147,17 @@ pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, v
     renderer.set_map_light_simulation(effective_lighting.map_light_simulation);
     renderer.set_added_map_light_sources(video.added_map_light_sources());
     renderer.set_lamp_shadow_sources(video.baked_local_sources);
-    renderer.set_lamp_shadow_ab(video.lamp_shadow_ab);
-    renderer.set_entity_fixture_lighting_ab(video.entity_fixture_lighting_ab);
-    renderer.set_csm_coverage_ab(video.csm_coverage_ab);
     renderer.set_entity_ambient_lighting(video.entity_ambient_lighting);
-    renderer.set_voxel_probe_gi(video.voxel_probe_gi);
     renderer.set_local_light_shadows(video.local_light_shadows);
     renderer.set_tinted_glass(video.tinted_glass);
     renderer.set_tinted_glass_debug(video.tinted_glass_debug);
-    renderer.set_entity_shadow_light(video.entity_shadow_light);
     renderer.set_pbr_settings(
         video.pbr,
         video.pbr_cubemaps,
         video.deluxe_mapping,
         video.deluxe_specular,
     );
-    renderer.set_cascaded_shadows(video.effective_shadow_mode());
+    renderer.request_cascaded_shadows(video.effective_shadow_mode());
     renderer.set_cull_debug(video.cull_debug);
     renderer.foliage_wind_enabled = video.foliage_wind;
     renderer.set_lava_promotion(video.lava_promotion);
@@ -1250,6 +1322,7 @@ pub(in crate::renderer) fn render_thread_main(
     let mut frontend_capture: Option<(PathBuf, bool, crate::renderer::FrontendSceneToken)> = None;
     let mut frontend_capture_token = None;
     let mut pending_background_present: Option<(u64, String)> = None;
+    let mut pending_video_display_present: Option<u64> = None;
     // When the current pending world finished uploading; see the unfocused
     // background-ready fallback after the frame result.
     let mut pending_world_uploaded_at = Instant::now();
@@ -1696,6 +1769,7 @@ pub(in crate::renderer) fn render_thread_main(
                         }
                     }
                     Ok(RenderCommand::Resize(size)) => renderer.resize(size),
+                    Ok(RenderCommand::AwaitVideoDisplayPresent(token)) => pending_video_display_present = Some(token),
                     Ok(RenderCommand::SetVsync(vsync)) => {
                         if renderer.vsync != vsync {
                             renderer.set_vsync(vsync);
@@ -2160,23 +2234,11 @@ pub(in crate::renderer) fn render_thread_main(
                     Ok(RenderCommand::SetLampShadowSources(sources)) => {
                         renderer.set_lamp_shadow_sources(sources);
                     }
-                    Ok(RenderCommand::SetCsmCoverageAB(enabled)) => {
-                        renderer.set_csm_coverage_ab(enabled);
-                    }
-                    Ok(RenderCommand::SetLampShadowAB(mode)) => {
-                        renderer.set_lamp_shadow_ab(mode);
-                    }
                     Ok(RenderCommand::SetLampShadowDebug(mode)) => {
                         renderer.request_lamp_shadow_debug(mode);
                     }
-                    Ok(RenderCommand::SetEntityFixtureLightingAB(enabled)) => {
-                        renderer.set_entity_fixture_lighting_ab(enabled);
-                    }
                     Ok(RenderCommand::SetEntityAmbientLighting(mode)) => {
                         renderer.set_entity_ambient_lighting(mode);
-                    }
-                    Ok(RenderCommand::SetVoxelProbeGi(enabled)) => {
-                        renderer.set_voxel_probe_gi(enabled);
                     }
                     Ok(RenderCommand::SetLocalLightShadows(enabled)) => {
                         renderer.set_local_light_shadows(enabled);
@@ -2186,9 +2248,6 @@ pub(in crate::renderer) fn render_thread_main(
                     }
                     Ok(RenderCommand::SetTintedGlassDebug(mode)) => {
                         renderer.set_tinted_glass_debug(mode);
-                    }
-                    Ok(RenderCommand::SetEntityShadowLight(source)) => {
-                        renderer.set_entity_shadow_light(source);
                     }
                     Ok(RenderCommand::SetMaterialMapDebug(mode)) => {
                         renderer.set_material_map_debug(mode);
@@ -2202,7 +2261,7 @@ pub(in crate::renderer) fn render_thread_main(
                         renderer.set_pbr_settings(enabled, cubemaps, deluxe_mapping, deluxe_specular);
                     }
                     Ok(RenderCommand::SetCascadedShadows(mode)) => {
-                        renderer.set_cascaded_shadows(mode);
+                        renderer.request_cascaded_shadows(mode);
                     }
                     Ok(RenderCommand::SetCullDebug(mode)) => {
                         renderer.set_cull_debug(mode);
@@ -2678,12 +2737,16 @@ pub(in crate::renderer) fn render_thread_main(
                 let _ = proxy.send_event(UserEvent::StaticAoProgress { completed, total });
             }
             let world_gi_progress=if crate::renderer::cached_world_gi_requested(renderer.sun_override,renderer.relighting_mode) {
-                renderer.rc_cached_preview.as_ref().and_then(|c|c.preview.as_ref()).and_then(|p|p.cached_progress())
+                renderer.world_gi_status.filter(|s| s.starts_with("WORLD GI: PAUSED") || s.contains("UNAVAILABLE") || s.contains("FAILED"))
+                    .map(|status| (1000,status)).or_else(|| renderer.rc_cached_preview.as_ref().and_then(|c|c.preview.as_ref()).and_then(|p|p.cached_progress())
                     .map(|(percent,stage)| {
-                        if renderer.world_gi_bake_budget==0 && matches!(stage,"WORLD GI: PREVIEW"|"WORLD GI: BAKING"|"WORLD GI: RESOLVE"|"WORLD GI: PROBES") {
+                        if renderer.world.as_ref().is_some_and(|world| world.static_sun.capture_pending()) {
+                            (0, "WORLD GI: WAITING FOR DIRECT LIGHTING")
+                        } else if renderer.world_gi_bake_budget==0 && matches!(stage,"WORLD GI: PREVIEW"|"WORLD GI: BAKING"|"WORLD GI: RESOLVE"|"WORLD GI: PROBES") {
                             (percent,"WORLD GI: PAUSED (FPS TARGET)")
                         }else{(percent,stage)}
-                    })
+                    })).or_else(|| renderer.world_gi_status.map(|status| (1000,status)))
+                    .or(Some((1000,"WORLD GI: WAITING FOR PREPARATION")))
             }else{None};
             if world_gi_progress!=last_world_gi_progress && (world_gi_progress.map(|p|p.1)!=last_world_gi_progress.map(|p|p.1)
                 || last_world_gi_event.elapsed()>=std::time::Duration::from_millis(100)) {
@@ -2819,7 +2882,7 @@ pub(in crate::renderer) fn render_thread_main(
         let bake_cap=if background_pace && !preparation_only {
             match crate::renderer::unfocused_fps_cap(){0=>fps_cap,cap=>cap}
         }else{fps_cap};
-        renderer.world_gi_bake_budget=world_gi_pacer.step(frame_loop_started,&renderer,bake_cap,previous_graph_frame_complete,preparation_only);
+        renderer.world_gi_bake_budget=world_gi_pacer.step(frame_loop_started,&mut renderer,bake_cap,previous_graph_frame_complete,preparation_only);
         if !preparation_only { renderer.frame_time_graph.sample(
             frame_loop_started,
             previous_graph_frame_complete.then_some(&last_info),
@@ -3055,6 +3118,9 @@ pub(in crate::renderer) fn render_thread_main(
         match render_result {
             Ok(info) => {
                 surface_retry_at = None;
+                if let Some(token) = pending_video_display_present.take() {
+                    let _ = proxy.send_event(UserEvent::VideoDisplayPresented(token));
+                }
                 if let Some((request_id, name)) = pending_background_present.take() {
                     if world_request_id == Some(request_id) {
                         let _ = proxy.send_event(UserEvent::WorldFirstPresentedAfterBackground { request_id, name });
@@ -3431,6 +3497,7 @@ pub(in crate::renderer) fn render_thread_main(
                     }
                     let _ = proxy.send_event(UserEvent::WorldUploaded {
                         presented: true,
+                        rc_hit_table_needs_upload: renderer.world.as_ref().is_some_and(|w| w.rc_hit_table_needs_upload),
                         request_id,
                         name,
                         triangles,
@@ -3504,7 +3571,9 @@ pub(in crate::renderer) fn render_thread_main(
                 pending_background_present = Some((request_id, name.clone()));
                 rverbose!(1, "[MAP BACKGROUND READY] {name}: GPU world prepared without presenting");
                 let _ = proxy.send_event(UserEvent::WorldUploaded {
-                    presented: false, request_id, name, triangles, batches,
+                    presented: false,
+                    rc_hit_table_needs_upload: renderer.world.as_ref().is_some_and(|w| w.rc_hit_table_needs_upload),
+                    request_id, name, triangles, batches,
                     upload_ms, upload_timings,
                     first_frame_ms: started.elapsed().as_secs_f64() * 1000.0,
                     timings, bsp_stats,
@@ -4084,9 +4153,14 @@ pub(in crate::renderer) fn render_thread_main(
                 u8::from(renderer.grass_front_to_back_enabled),
             );
             let sprites = last_info.surface_sprites;
+            let sprite_renderer = &renderer.surface_sprite_effect_renderer;
+            let emitters = renderer.world.as_ref().map_or(0, |world| world.surface_sprite_effects.len());
             println!(
-                "[JKA SURFACE SPRITES PERF] gpu_path={} cpu={:.4}ms gpu={}ms cpu_sprites={} resident_instances={} draws={} chunks={}/{} upload_bytes={}",
-                u8::from(renderer.surface_sprite_effect_renderer.resident_enabled),
+                "[JKA SURFACE SPRITES PERF] enabled={} emitters={} pipelines_ready={} gpu_path={} cpu={:.4}ms gpu={}ms cpu_sprites={} resident_instances={} draws={} chunks={}/{} upload_bytes={}",
+                u8::from(sprite_renderer.enabled),
+                emitters,
+                sprite_renderer.pipelines.len(),
+                u8::from(sprite_renderer.resident_enabled),
                 trace_surface_sprite_cpu_ms / frames,
                 gpu_ms(GpuPass::SurfaceSprites),
                 sprites.cpu_sprites,
@@ -4212,7 +4286,7 @@ pub(in crate::renderer) fn render_thread_main(
                     },
                 );
             println!(
-                "[JKA PERF STATE] camera=[{:.2},{:.2},{:.2}] yaw={:.5} pitch={:.5} dlights={} point={} area={} gi={} world_path={} shader={} pipeline_variant={} cached_variants={} planar={} planar_active={} lights_total={} point_sources={} area_sources={} transient_sources={} active_lights={}",
+                "[JKA PERF STATE] camera=[{:.2},{:.2},{:.2}] yaw={:.5} pitch={:.5} dlights={} point={} area={} world_path={} shader={} pipeline_variant={} cached_variants={} planar={} planar_active={} lights_total={} point_sources={} area_sources={} transient_sources={} active_lights={}",
                 snapshot.camera.position.x,
                 snapshot.camera.position.y,
                 snapshot.camera.position.z,
@@ -4221,7 +4295,6 @@ pub(in crate::renderer) fn render_thread_main(
                 renderer.dynamic_lights_mode.config_value(),
                 u8::from(renderer.point_lighting_enabled()),
                 u8::from(renderer.any_area_lights_enabled()),
-                u8::from(renderer.voxel_probe_gi_enabled),
                 "unified",
                 if renderer.enhanced_world_shader_needed() {
                     "enhanced"
@@ -4269,9 +4342,9 @@ pub(in crate::renderer) fn render_thread_main(
         // up to a whole frame to each exported frame. Its preview is throttled.
         let effective_fps_cap = if preparation_only {
             // This is a compute-service cadence, not a rendering FPS cap.
-            // One outstanding batch limits actual GPU throughput; restore the
-            // ordinary low-power 10 Hz cadence when the cache is resident.
-            if renderer.background_world_gi_pending() { 240 } else { 10 }
+            // Poll bounded compute batches promptly; the hidden path sleeps
+            // rather than busy-spinning and returns to 10 Hz when resident.
+            if renderer.background_world_gi_pending() { 500 } else { 10 }
         } else if background_pace {
             match crate::renderer::unfocused_fps_cap() { 0 => fps_cap, cap => cap }
         } else { fps_cap };

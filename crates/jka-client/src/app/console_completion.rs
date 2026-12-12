@@ -750,35 +750,38 @@ impl App {
     }
 
     pub(in crate::app) fn browse_console_history(&mut self, direction: i32) {
-        if self.console_history.is_empty() {
+        let was_browsing = self.console_history_index.is_some();
+        let recalled = self.console_history.browse(&mut self.console_history_index, direction);
+        if !was_browsing && recalled.is_none() {
             return;
         }
-        let len = self.console_history.len();
-        let next = match (self.console_history_index, direction.signum()) {
-            (None, -1) => Some(len - 1),
-            (Some(index), -1) => Some(index.saturating_sub(1)),
-            (Some(index), 1) if index + 1 < len => Some(index + 1),
-            (Some(_), 1) => None,
-            (index, _) => index,
-        };
-        self.console_history_index = next;
+        if !was_browsing {
+            self.console_history_draft = (
+                self.console_input.clone(), self.console_cursor, self.console_input_selection_anchor,
+            );
+        }
         self.clear_console_input_selection();
         self.focus_console_input();
-        self.console_input = next
-            .map(|index| self.console_history[index].clone())
-            .unwrap_or_default();
-        if let Some((start, end)) = Self::console_first_token_span(&self.console_input) {
-            if end == self.console_input.len()
-                && crate::console::find_command(
-                    &self.console_input[start..end],
-                    self.console_scope(),
-                )
-                .is_some_and(|entry| entry.kind == crate::console::EntryKind::Cvar)
-            {
-                self.console_input.push(' ');
+        if let Some(command) = recalled {
+            self.console_input = command;
+            if let Some((start, end)) = Self::console_first_token_span(&self.console_input) {
+                if end == self.console_input.len()
+                    && crate::console::find_command(
+                        &self.console_input[start..end],
+                        self.console_scope(),
+                    )
+                    .is_some_and(|entry| entry.kind == crate::console::EntryKind::Cvar)
+                {
+                    self.console_input.push(' ');
+                }
             }
+            self.console_cursor = self.console_input.len();
+        } else {
+            let (input, cursor, anchor) = std::mem::take(&mut self.console_history_draft);
+            self.console_input = input;
+            self.console_cursor = cursor;
+            self.console_input_selection_anchor = anchor;
         }
-        self.console_cursor = self.console_input.len();
         self.console_scroll = 0;
         // A recalled command is not a search: keep Up/Down on history.
         self.console_suggest_reset();

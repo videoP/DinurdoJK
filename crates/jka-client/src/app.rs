@@ -15,6 +15,7 @@ mod spectator_broadcast;
 mod spectator_broadcast_map;
 mod spectator_broadcast_bars;
 mod capture;
+mod light_bench;
 mod chat;
 mod commands;
 pub(crate) use commands::registry::{cvar_definition, cvar_definitions, network_cvars, japro_cvars, command_registry, cvar_registry, video_cvar_registry, seta_adds_archive, CommandScope, GameCommand};
@@ -214,7 +215,7 @@ use crate::{
         self, ChatMode, CloudRenderResolution, CloudType, ColorLutPreset, ConsolePathLinkUi,
         ConsoleSearchMatch, ConsoleSelection, ConsoleSize, CrtMask, CrtQuality, CrtReferenceResolution, CrtScope, CrtStyle, CullDebugMode, DemoKillMarkerUi,
         DemoTimelineUi, DofMode, DofQuality, DynamicLightsMode, DynamicShadowsMode,
-        EntityAmbientLightingMode, EntityShadowLight, FogMode, FootprintMode, FullscreenMode,
+        EntityAmbientLightingMode, FogMode, FootprintMode, FullscreenMode,
         FxGeometryMode, Ghoul2BatchMode, Ghoul2SkinningMode, GlowMode, HudElementId, HudElementLayout,
         HudLayout, HudState,
         MapLoadingBar, MapLoadingUi, OverlayMode, PerfStats, PlanarReflectionDebugMode,
@@ -1038,8 +1039,9 @@ pub struct App {
     session_joined: Option<(String, Instant)>,
     vgs_menu: crate::vgs::Menu,
     log_rx: Receiver<crate::logging::LogRecord>,
-    console_history: Vec<String>,
-    console_history_index: Option<usize>,
+    console_history: crate::command_history::CommandHistory,
+    console_history_index: Option<u64>,
+    console_history_draft: (String, usize, Option<usize>),
     /// OpenJK Cbuf-style pending commands. `exec` and `vstr` insert at the
     /// front; interactive/startup commands append at the back.
     console_command_buffer: VecDeque<String>,
@@ -1177,6 +1179,12 @@ pub struct App {
     /// Keep the native levelshot on both sides of a renderer restart, until
     /// a new world/menu frame has actually presented.
     renderer_restart_loading: bool,
+    /// Request ID of the map refresh owned by Apply (including frontend maps).
+    video_apply_map_request: Option<u64>,
+    video_display_present_serial: u64,
+    video_display_present_wait: Option<u64>,
+    /// Requested compression captured when sending the actual world upload.
+    pending_world_upload_compression: Option<(u64, u8)>,
     video_confirmation: Option<VideoConfirmation>,
     /// A requested video mode/backend that has spawned but has not yet produced
     /// a visible world frame. The 15-second keep/revert clock must not run while
@@ -1285,7 +1293,9 @@ pub struct App {
     display_transition_until: Option<Instant>,
     loading: Option<MapLoadingState>,
     static_ao_progress: Option<(u32, u32)>,
+    light_bench: Option<light_bench::Batch>,
     world_gi_progress: Option<(u32, &'static str)>,
+    rc_hit_table_needs_upload: bool,
     sun_bake_progress: Option<(u32, crate::renderer::SunBakeStage)>,
     /// Live calibrated coefficient from render thread; never stored in r_bakedSunRemoval.
     baked_sun_auto_status: crate::renderer::BakedSunAutoStatus,
@@ -1338,6 +1348,12 @@ pub struct App {
     /// keeps the passive dashboard. Selection is made in the primary window so
     /// the companion never needs mouse/keyboard focus.
     companion_scene_target: Option<i32>,
+}
+
+impl App {
+    pub(crate) fn command_history(&self) -> crate::command_history::CommandHistory {
+        self.console_history.clone()
+    }
 }
 
 #[cfg(test)]

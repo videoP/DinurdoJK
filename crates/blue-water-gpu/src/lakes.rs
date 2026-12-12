@@ -637,7 +637,7 @@ impl LakePipeline {
         }
         texture.create_view(&Default::default())
     }
-    /// Animated normal map frames as one array layer each, with the authored
+    /// Source normal map array with the authored
     /// mip chains (each `layers` entry: every level, largest first, tightly packed).
     pub fn normal_array(
         device: &wgpu::Device,
@@ -648,7 +648,7 @@ impl LakePipeline {
         mips: u32,
     ) -> wgpu::TextureView {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Source water animated normal map"),
+            label: Some("Source water normal map"),
             size: wgpu::Extent3d {
                 width,
                 height,

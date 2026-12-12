@@ -28,7 +28,7 @@ $settings = @(
 # PNG metadata records the actual camera position/angles for verification.
 $commands = $settings + @('team free', 'noclip',
     'perfsample 3 startup', 'r_sunPitch', 'r_sunYaw', 'r_relightTime', 'r_skyBackend',
-    'r_skyWorldLightIsolation', 'r_dynamicShadows', 'r_blueSkyWorldLighting')
+    'r_skyWorldLightIsolation', 'cg_shadows', 'r_blueSkyWorldLighting')
 for ($i = 0; $i -lt $views.Count; $i++) {
     $commands += @("setviewpos_exact $($views[$i])", "perfsample 2 spot$($i+1)_off", 'viewpos', 'screenshot_png', 'wait 30')
 }

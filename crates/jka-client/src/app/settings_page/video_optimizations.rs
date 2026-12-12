@@ -288,9 +288,6 @@ impl App {
             "JKA boundary tests", "Water footprint test. Exact binned uses per-tile triangle candidates and keeps the precise footprint/PVS test.",
             "r_blueWaterBoundaryMode", &BOUNDARY.iter().map(|(_, l)| *l).collect::<Vec<_>>(),
             BOUNDARY.iter().position(|(m, _)| *m as f64 == o.blue_water_boundary_mode as f64).unwrap_or(usize::MAX));
-        rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.blue_water_prepare_godot_mesh = on) }),
-            "Update Godot mesh (A/B)", "Legacy clipmap index updates. Blue Water does not draw them; off avoids their CPU updates and uploads.",
-            "r_blueWaterPrepareGodotMesh", o.blue_water_prepare_godot_mesh);
         rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.blue_water_adapter = on) }),
             "Legacy wave adapter (A/B)", "Feeds old JKA water textures. Off leaves them stale; the native surface keeps using Blue Water waves.",
             "r_blueWaterAdapter", o.blue_water_adapter);

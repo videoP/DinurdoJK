@@ -157,6 +157,7 @@ impl App {
                 );
             }
             ui::VIDEO_ROW_PICMIP => {
+                self.latched_console_cvars.remove("r_picmip");
                 self.video.picmip = defaults.picmip;
                 self.render_command(RenderCommand::SetPicmip(self.video.picmip));
                 self.mark_config_dirty();
@@ -196,14 +197,17 @@ impl App {
                 self.mark_config_dirty();
             }
             ui::VIDEO_ROW_PBR => {
+                self.latched_console_cvars.remove("r_pbr");
                 self.video.pbr = defaults.pbr;
                 self.mark_config_dirty();
             }
             ui::VIDEO_ROW_ASSET_OVERRIDES => {
+                self.latched_console_cvars.remove("fs_allowassetoverrides");
                 self.video.set_asset_override_mode(defaults.asset_override_mode());
                 self.mark_config_dirty();
             }
             ui::VIDEO_ROW_GEN_NORMAL_MAPS => {
+                self.latched_console_cvars.remove("r_gennormalmaps");
                 self.video.gen_normal_maps = defaults.gen_normal_maps;
                 self.mark_config_dirty();
             }
@@ -376,21 +380,11 @@ impl App {
                 self.sync_post_effects();
                 self.mark_config_dirty();
             }
-            ui::VIDEO_ROW_VOXEL_PROBE_GI => {
-                self.video.voxel_probe_gi = defaults.voxel_probe_gi;
-                self.sync_voxel_probe_gi();
-                self.mark_config_dirty();
-            }
             ui::VIDEO_ROW_DYNAMIC_SHADOWS => {
                 self.video.dynamic_shadows = defaults.dynamic_shadows;
                 self.video.cascaded_shadows =
                     self.video.dynamic_shadows.is_csm();
                 self.sync_cascaded_shadows();
-                self.mark_config_dirty();
-            }
-            ui::VIDEO_ROW_ENTITY_SHADOW_LIGHT => {
-                self.video.entity_shadow_light = defaults.entity_shadow_light;
-                self.sync_entity_shadow_light();
                 self.mark_config_dirty();
             }
             ui::VIDEO_ROW_LOCAL_LIGHT_SHADOWS => {
@@ -423,6 +417,7 @@ impl App {
                 let _ = self.cvar_set_r_hdr("r_hdr", if defaults.hdr { "1" } else { "0" });
             }
             ui::VIDEO_ROW_FLOAT_LIGHTMAP => {
+                self.latched_console_cvars.remove("r_floatlightmap");
                 self.video.float_lightmap = defaults.float_lightmap;
                 self.mark_config_dirty();
             }
@@ -542,10 +537,12 @@ impl App {
                 self.mark_config_dirty();
             }
             ui::VIDEO_ROW_GPU_ADAPTER => {
+                self.latched_console_cvars.remove("r_gpuadapter");
                 self.video.gpu_adapter = defaults.gpu_adapter;
                 self.mark_config_dirty();
             }
             ui::VIDEO_ROW_RENDER_BACKEND => {
+                self.latched_console_cvars.remove("r_backend");
                 self.video.renderer_backend = defaults.renderer_backend;
                 self.mark_config_dirty();
                 self.console_status = format!(
@@ -742,11 +739,6 @@ impl App {
                 self.video.baked_sun_removal = defaults.baked_sun_removal;
                 self.video.baked_sun_removal_auto = defaults.baked_sun_removal_auto;
                 self.video.baked_sun_removal_contour = defaults.baked_sun_removal_contour;
-                self.sync_post_effects();
-                self.mark_config_dirty();
-            }
-            ui::ENV_ROW_ENTITY_SUN_LIGHTING => {
-                self.video.entity_sun_lighting = defaults.entity_sun_lighting;
                 self.sync_post_effects();
                 self.mark_config_dirty();
             }

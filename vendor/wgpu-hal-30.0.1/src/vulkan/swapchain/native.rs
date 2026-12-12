@@ -241,6 +241,18 @@ impl Surface for NativeSurface {
         let raw = match result {
             Ok(swapchain) => swapchain,
             Err(error) => {
+                // Preserve the native cause before HAL/core collapse it to InvalidSurface.
+                // Do not query the driver again or change swapchain recovery behavior.
+                log::error!(
+                    "[SWAPCHAIN FAILURE] vkCreateSwapchainKHR: {error:?} ({}) \
+                     extent={}x{} min_images={} format={:?} color_space={:?} \
+                     mode={:?} alpha={:?} usage={:?} transform={:?} flags={:?} \
+                     view_formats={raw_view_formats:?} old_swapchain={}",
+                    error.as_raw(), info.image_extent.width, info.image_extent.height,
+                    info.min_image_count, info.image_format, info.image_color_space,
+                    info.present_mode, info.composite_alpha, info.image_usage,
+                    info.pre_transform, info.flags, old_swapchain != vk::SwapchainKHR::null(),
+                );
                 return Err(match error {
                     vk::Result::ERROR_SURFACE_LOST_KHR
                     | vk::Result::ERROR_INITIALIZATION_FAILED => crate::SurfaceError::Lost,
@@ -254,8 +266,10 @@ impl Surface for NativeSurface {
             }
         };
 
-        let images = unsafe { functor.get_swapchain_images(raw) }
-            .map_err(crate::vulkan::map_host_device_oom_err)?;
+        let images = unsafe { functor.get_swapchain_images(raw) }.map_err(|error| {
+            log::error!("[SWAPCHAIN FAILURE] vkGetSwapchainImagesKHR: {error:?} ({})", error.as_raw());
+            crate::vulkan::map_host_device_oom_err(error)
+        })?;
 
         // This fence is only used to throttle acquisition on Windows. It is very important to
         // avoid bad frame pacing when the Vulkan driver is using a DXGI swapchain. See

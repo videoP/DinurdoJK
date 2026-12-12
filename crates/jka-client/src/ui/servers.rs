@@ -13,8 +13,8 @@ pub const HEADERS: [&str; COLUMNS] = ["NAME", "MAP", "MOD", "MODE", "PLAYERS", "
 pub const PROTOCOLS: [&str; 3] = ["JKA", "JK2 1.02", "JK2 1.04"];
 pub const SOURCES: [&str; 3] = ["INTERNET", "LAN", "FAVORITES"];
 
-const HEADER_H: f32 = 30.0;
-const ROW_H: f32 = 30.0;
+const HEADER_H: f32 = 36.0;
+const ROW_H: f32 = 42.0;
 const TITLE_GAS: [f32; 3] = [1.0, 0.24, 0.56];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -561,7 +561,7 @@ pub(crate) fn build(out: &mut Vec<UiVertex>, ui: &UiSnapshot, w: u32, h: u32) {
             name_box[0] += 10.0 * s;
             name_box[2] -= 10.0 * s;
         }
-        p.text(name_box, &row.name, size::BODY, c.text);
+        p.text(name_box, &row.name, size::TITLE, c.text);
         let ping_color = match row.ping_tone {
             PingTone::None => c.faint,
             PingTone::Good => [0.51, 0.84, 0.54, 1.0],

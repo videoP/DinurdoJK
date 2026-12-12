@@ -1,6 +1,5 @@
 //! models implementation modules.
 pub(in crate::renderer) mod draw;
-pub(in crate::renderer) mod fixture_lighting;
 pub(in crate::renderer) mod pipelines;
 pub(in crate::renderer) mod prepare;
 pub(in crate::renderer) mod md3_cache;

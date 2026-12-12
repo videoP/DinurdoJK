@@ -126,21 +126,6 @@ fn source_luxel(at:vec2<i32>)->vec4<f32> {{
     return vec4(rgb,texel.a);
 }}
 
-// Reconstruct from immutable luxels, not from previously smoothed output.
-// Both kernels use a 4x4 neighborhood only during the change-triggered bake.
-fn cubic_weight(d:f32, mode:f32)->f32 {{
-    let x=abs(d);
-    if mode > 1.5 {{
-        // Cubic B-spline: gentle low-pass with continuous gradients.
-        if x < 1.0 {{ return (4.0-6.0*x*x+3.0*x*x*x)/6.0; }}
-        if x < 2.0 {{ let t=2.0-x; return t*t*t/6.0; }}
-    }} else {{
-        // Catmull-Rom: interpolate the authored luxels without softening them.
-        if x < 1.0 {{ return 1.0-2.5*x*x+1.5*x*x*x; }}
-        if x < 2.0 {{ return 2.0-4.0*x+2.5*x*x-0.5*x*x*x; }}
-    }}
-    return 0.0;
-}}
 fn chart_at(at:vec2<i32>)->u32 {{
     if parameters.smoothing.z < 0.5 {{ return 0u; }}
     return textureLoad(charts,clamp(at,vec2(0),vec2<i32>(textureDimensions(charts))-1),0).r;
@@ -202,31 +187,7 @@ fn filtered_source(at:vec2<f32>)->vec4<f32> {{
     let c01=source_luxel(p+vec2(0,1));
     let c11=source_luxel(p+vec2(1,1));
     let bilinear=mix(mix(c00,c10,f.x),mix(c01,c11,f.x),f.y);
-    if parameters.smoothing.x < 0.5 {{ return bilinear; }}
-    // The chart of the nearest original luxel owns this output luxel. Taps
-    // from any other atlas chart are dropped and the kernel renormalized, so
-    // neighbouring islands in the packed lightmap can never bleed in.
-    let nearest=p+select(vec2(0),vec2(1),f>=vec2(0.5));
-    let owner=chart_at(nearest);
-    var value=vec4(0.0);
-    var weights=0.0;
-    var lo=vec4(1e30);
-    var hi=vec4(-1e30);
-    for (var y=0; y<4; y+=1) {{
-        for (var x=0; x<4; x+=1) {{
-            let offset=vec2<i32>(x-1,y-1);
-            if owner != 0u && chart_at(p+offset) != owner {{ continue; }}
-            let luxel=source_luxel(p+offset);
-            let weight=cubic_weight(f.x-f32(offset.x),parameters.smoothing.x)
-                       *cubic_weight(f.y-f32(offset.y),parameters.smoothing.x);
-            value+=luxel*weight;
-            weights+=weight;
-            // Limit halo/overshoot to the same-chart 2x2 footprint.
-            if all(offset>=vec2(0)) && all(offset<=vec2(1)) {{ lo=min(lo,luxel); hi=max(hi,luxel); }}
-        }}
-    }}
-    if weights <= 1e-4 {{ return source_luxel(nearest); }}
-    return clamp(value/weights,lo,hi);
+    return bilinear;
 }}
 fn raw_bilinear(at:vec2<f32>)->vec4<f32> {{
     let p=vec2<i32>(floor(at));

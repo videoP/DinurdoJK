@@ -26,7 +26,7 @@ use crate::renderer::{
     CloudRenderResolution, CloudRenderSettings, CloudSunSettings, CloudType, ColorLutPreset,
     CullDebugMode, CullDiagnosticsReadback, DebugVolumeRenderer, DeferredWorldBundles, DofMode, DofQuality,
     OceanVisibility,
-    DofUniform, DynamicLightsMode, DynamicModelRenderer, DynamicShadowsMode, EntityShadowLight,
+    DofUniform, DynamicLightsMode, DynamicModelRenderer, DynamicShadowsMode,
     EntityShadowState, FramePlan, FrameTimeGraph, GammaPostUniform, GpuCullSettings, GpuProfiler, GrassRenderer,
     HashMap, InlineDrawScratch, Instant, JumpShadeState, LightingSettings, Mat4, Path, PbrSettings,
     PipelineJobManager, PlanarReflectionDebugMode, PlanarReflectionMode,
@@ -45,7 +45,7 @@ use crate::renderer::{
 use crate::ui::GlowMode;
 use bytemuck::Zeroable;
 use wgpu::util::DeviceExt;
-use super::textures::upload_cached_texture;
+use super::{image_cache::DeviceImages, textures::upload_cached_texture};
 use super::screen_slang::{self, ComputeShader};
 
 /// CPU-only assets for the first UI. Decode while the same renderer requests
@@ -117,7 +117,7 @@ impl Renderer {
         let surface = primary.surface.clone();
         let base = primary.base.clone();
         let game = game.map(Path::to_path_buf);
-        let shared = (primary.adapter.clone(), primary.device.clone(), primary.queue.clone(), config);
+        let shared = (primary.adapter.clone(), Arc::clone(&primary.image_cache), config);
         async move {
             Box::pin(Self::new_inner(window, wgpu::Instance::default(), surface,
                 &base, game.as_deref(), 1, 0, "", 0, Some(shared))).await
@@ -128,10 +128,10 @@ impl Renderer {
         window: Arc<Window>, instance: wgpu::Instance, surface: Arc<wgpu::Surface<'static>>,
         base: &Path, game: Option<&Path>, desired_maximum_frame_latency: u32,
         hdr_output_mode: u32, _detail_texture_path: &str, gpu_adapter_mode: u8,
-        shared: Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue, wgpu::SurfaceConfiguration)>,
+        shared: Option<(wgpu::Adapter, Arc<DeviceImages>, wgpu::SurfaceConfiguration)>,
     ) -> Result<Self, String> {
         let offscreen = shared.is_some();
-        let size = shared.as_ref().map_or_else(|| window.inner_size(), |(_,_,_,c)|
+        let size = shared.as_ref().map_or_else(|| window.inner_size(), |(_,_,c)|
             winit::dpi::PhysicalSize::new(c.width, c.height));
         let wide_ui = size.width as f32 / size.height.max(1) as f32 >= 1.5;
         let ui_assets = if offscreen { None } else {
@@ -151,7 +151,7 @@ impl Renderer {
             }};
         }
         let adapter_started = Instant::now();
-        let adapter = if let Some((adapter,_,_,_)) = &shared { adapter.clone() }
+        let adapter = if let Some((adapter,_,_)) = &shared { adapter.clone() }
             else { crate::renderer::gpu_adapter::select(&instance, &surface, gpu_adapter_mode).await? };
         rverbose!(
             1,
@@ -355,17 +355,20 @@ impl Renderer {
             memory_hints,
             trace: wgpu::Trace::Off,
         };
-        let (device, queue) = if let Some((_, device, queue, _)) = &shared {
-            (device.clone(), queue.clone())
-        } else if let Some(pair) = super::dlss::try_request_device(&adapter, &device_descriptor, base) {
+        let image_cache = if let Some((_, image_cache, _)) = &shared {
+            Arc::clone(image_cache)
+        } else if let Some((device, queue)) = super::dlss::try_request_device(&adapter, &device_descriptor, base) {
             // NGX-capable NVIDIA Vulkan device (DX12 uses ordinary device creation).
-            pair
+            DeviceImages::new(device, queue)
         } else {
-            adapter
+            let (device, queue) = adapter
                 .request_device(&device_descriptor)
                 .await
-                .map_err(|e| format!("GPU device creation failed: {e}"))?
+                .map_err(|e| format!("GPU device creation failed: {e}"))?;
+            DeviceImages::new(device, queue)
         };
+        let device = image_cache.device.clone();
+        let queue = image_cache.queue.clone();
         super::dlss::detect_dx12_support(&adapter, &device);
         rverbose!(
             1,
@@ -487,7 +490,7 @@ impl Renderer {
         // especially important during backend restarts: the app can immediately
         // roll back to the last known-good renderer instead of waiting on the
         // video confirmation timeout with a dead screen.
-        if let Some((_,_,_,scene_config)) = &shared { config = scene_config.clone(); }
+        if let Some((_,_,scene_config)) = &shared { config = scene_config.clone(); }
         let present_config = super::context::presentation_config(&config, surface_linear_present);
         // Cached eligibility: never consult the presentation environment or
         // recompute the surface configuration in the per-frame HUD path.
@@ -500,6 +503,42 @@ impl Renderer {
         rverbose!(1, "Swapchain: {:?} view {:?} alpha {:?}", present_config.format, config.format, present_config.alpha_mode);
         surface.configure(&device, &present_config);
         if let Some(error) = error_scope.pop().await {
+            eprintln!("[SURFACE CONFIG FAILURE] GPU={:?} backend={:?} vendor={:#06x} device={:#06x} driver={:?} driver_info={:?}",
+                info.name, info.backend, info.vendor, info.device, info.driver, info.driver_info);
+            eprintln!("[SURFACE CONFIG FAILURE] initial_window_size={}x{} requested={config:?} actual_request={present_config:?} hdr_requested={hdr_output_mode} rgb565_requested={requested_rgb565}",
+                size.width, size.height);
+            eprintln!("[SURFACE CONFIG FAILURE] initial_caps={caps:?} display_hdr={display_info:?}");
+            // Do not call winit's inner_size() again: on Win32 it panics if
+            // GetClientRect fails, which is possible when the surface is lost.
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::{
+                    GetClientRect, IsIconic, IsWindow, IsWindowVisible,
+                }};
+                use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                match window.window_handle() {
+                    Ok(handle) => match handle.as_raw() {
+                        RawWindowHandle::Win32(handle) => {
+                            let hwnd = handle.hwnd.get() as *mut std::ffi::c_void;
+                            // SAFETY: HWND is borrowed from the live Window; these
+                            // Win32 queries accept invalid handles and report failure.
+                            let valid = unsafe { IsWindow(hwnd) } != 0;
+                            if valid {
+                                let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                                let client_size = (unsafe { GetClientRect(hwnd, &mut rect) } != 0)
+                                    .then(|| (rect.right - rect.left, rect.bottom - rect.top));
+                                let visible = unsafe { IsWindowVisible(hwnd) } != 0;
+                                let minimized = unsafe { IsIconic(hwnd) } != 0;
+                                eprintln!("[SURFACE CONFIG FAILURE] hwnd_valid=true client_size={client_size:?} visible={visible} minimized={minimized}");
+                            } else {
+                                eprintln!("[SURFACE CONFIG FAILURE] hwnd_valid=false");
+                            }
+                        }
+                        _ => eprintln!("[SURFACE CONFIG FAILURE] non-Win32 window handle"),
+                    },
+                    Err(error) => eprintln!("[SURFACE CONFIG FAILURE] window handle unavailable: {error}"),
+                }
+            }
             return Err(format!("Surface configuration failed: {error}"));
         }
         }
@@ -641,7 +680,7 @@ impl Renderer {
                 texture_entry(12),
                 texture_entry(13),
                 texture_entry(14),
-                uniform_entry(15, wgpu::ShaderStages::FRAGMENT),
+                uniform_entry(15, wgpu::ShaderStages::VERTEX_FRAGMENT),
                 texture_entry(16),
                 texture_entry(17),
                 texture_entry(18),
@@ -822,6 +861,9 @@ impl Renderer {
                     // Static BSP AO atlas: per-vertex coordinates, R8 occlusion.
                     storage_buffer_entry(18, true, wgpu::ShaderStages::VERTEX),
                     texture_entry(19),
+                    wgpu::BindGroupLayoutEntry { binding: 20, visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }, count: None },
+                    storage_buffer_entry(21, true, wgpu::ShaderStages::FRAGMENT),
                 ];
         let lighting_layout_lean = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("JKA clustered-light render layout (lean baseline)"),
@@ -1052,7 +1094,7 @@ impl Renderer {
                     baked_sun_direction_strength: [0.0; 4],
                     baked_sun_radiance: [0.0; 4],
                     original_sun_shadow_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
-                    original_sun_shadow_params: [0.0; 4],
+                    original_sun_shadow_params: [0.0, 0.0, 0.0, 1.0],
                     baked_indirect_adjust: [1.0, 1.0, 2.5, 0.48],
                     baked_indirect_curve: [1.0, 1.0, 0.0, 0.0],
                     baked_sun_debug_mode: [0; 4],
@@ -1346,14 +1388,14 @@ impl Renderer {
         let ui_assets = ui_assets.and_then(|worker| worker.join().ok())
             .unwrap_or_else(|| StartupUiAssets::load(base, game, wide_ui));
         let ui_font_data = ui_assets.font;
-        let ui_font = upload_cached_texture(&device, &queue, &ui_font_data);
+        let ui_font = upload_cached_texture(&image_cache, &ui_font_data);
         let (ui_small_font_data, ui_small_font_metrics) = ui_assets.hud;
-        let ui_small_font = upload_cached_texture(&device, &queue, &ui_small_font_data);
+        let ui_small_font = upload_cached_texture(&image_cache, &ui_small_font_data);
         let (ui_clean_font_data, ui_clean_font_metrics) = ui_assets.clean;
-        let ui_clean_font = upload_cached_texture(&device, &queue, &ui_clean_font_data);
+        let ui_clean_font = upload_cached_texture(&image_cache, &ui_clean_font_data);
         // The fallback slot is a transparent 1x1 until the first non-JKA
         // character is seen. No Jura/Noto file or atlas is opened at startup.
-        let ui_jura_font = upload_cached_texture(&device, &queue,
+        let ui_jura_font = upload_cached_texture(&image_cache,
             &empty_ui_font_texture("lazy Unicode fallback (not loaded)"));
         let ui_jura_metrics = Some(ui::UnicodeFallbackFont {
             colored: std::collections::HashSet::new(),
@@ -1363,10 +1405,10 @@ impl Renderer {
         });
         let ui_unicode_worker = super::unicode_fonts::UnicodeFontWorker::new(base, game);
         // Filled in the background the first time a scoreboard is shown.
-        let ui_avatars = upload_cached_texture(&device, &queue, &empty_ui_font_texture("JKA UI avatar atlas (not loaded)"));
-        let ui_remap_thumbs = upload_cached_texture(&device, &queue, &empty_ui_font_texture("Shader Remaps thumbnails (not loaded)"));
+        let ui_avatars = upload_cached_texture(&image_cache, &empty_ui_font_texture("JKA UI avatar atlas (not loaded)"));
+        let ui_remap_thumbs = upload_cached_texture(&image_cache, &empty_ui_font_texture("Shader Remaps thumbnails (not loaded)"));
         let (ui_splash_data, ui_splash_size) = ui_assets.splash;
-        let ui_splash = upload_cached_texture(&device, &queue, &ui_splash_data);
+        let ui_splash = upload_cached_texture(&image_cache, &ui_splash_data);
         // The movement key atlas (27 TGAs) is only drawn while cg_movementKeys is
         // on; set_ui loads it the first time that happens.
         let ui_keys = upload_texture(
@@ -1398,7 +1440,7 @@ impl Renderer {
         // can bind this immediately, present it once, and only then resolve the
         // real levelshot. Slow PK3/image I/O can no longer expose the clear color.
         let (ui_unknown_map_data, ui_unknown_map_size) = ui_assets.unknown;
-        let ui_unknown_map = upload_cached_texture(&device, &queue, &ui_unknown_map_data);
+        let ui_unknown_map = upload_cached_texture(&image_cache, &ui_unknown_map_data);
         init_mark!("UI textures");
         let ui_font_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("JKA UI font sampler"),
@@ -1519,8 +1561,7 @@ impl Renderer {
         init_mark!("samplers+white/missing textures");
         let dynamic_model_renderer =
         DynamicModelRenderer::new(
-            &device,
-            &queue,
+            Arc::clone(&image_cache),
             &camera_layout,
             &cloud_shadow_layout,
             config.format,
@@ -2454,6 +2495,7 @@ impl Renderer {
             scene_depth_capture: false,
             device,
             queue,
+            image_cache,
             pipeline_jobs,
             world_pipeline_catalog: WorldPipelineReuseCatalog::default(),
             scene_pipeline_compat: (config.format, msaa_samples),
@@ -2801,9 +2843,10 @@ impl Renderer {
             baked_sun_removal_auto: false,
             baked_sun_removal_contour: false,
             baked_sun_cache: true,
-            lightmap_smoothing: 0,
             baked_sun_angular_diameter: 0.53,
             baked_sun_aa: 3,
+            baked_local_method: 3,
+            baked_sky_method: 1,
             lightmap_signal: 0,
             sun_receiver_normals: 1,
             sun_terminator: false,
@@ -2811,13 +2854,14 @@ impl Renderer {
             sky_world_light_isolation: true,
             sky_world_gain_mode: 2,
             sky_world_lighting_strength: 1.0,
-            bake_threads: 0,
             sun_bake_deferred: false,
             baked_sun_debug_mode: 0,
             baked_sun_shadow_map: true,
             baked_sun_edge_softness: 2.5,
             baked_sun_direct_limit: 0.48,
             baked_indirect_scale: 1.0,
+            relight_ambient_auto: true,
+            relight_ambient: 0.025,
             baked_indirect_saturation: 1.0,
             baked_indirect_power: 1.0,
             baked_indirect_highlight_preserve: 1.0,
@@ -2828,10 +2872,11 @@ impl Renderer {
             cloud_portal_depth: 0,
             portal_depth,
             blue_water_sky: None,
-            clouds_enabled: true,
+            // Match the startup targets until the video settings are applied.
+            clouds_enabled: false,
             cloud_type: CloudType::Storm,
             cloud_quality: 1.0,
-            cloud_coverage: 0.6,
+            cloud_coverage: 0.3,
             cloud_height: 4600.0,
             cloud_thickness: 1200.0,
             weather_wind: crate::ocean::AtmosphericWind {
@@ -2980,15 +3025,10 @@ impl Renderer {
             dynamic_light_brightness: 1.0,
             added_map_light_sources_mask: 0,
             baked_local_sources: crate::renderer::lighting::lightmap_local::DEFAULT_SOURCES,
-            entity_fixture_lighting_ab: false,
             baked_local_shadows: false,
-            baked_local_had_casters: false,
-            lamp_shadow_ab: 0,
             lamp_shadow_debug_pending: false,
             lamp_shadow_debug_post_encode_pending: false,
-            csm_coverage_ab: false,
             irradiance_volume_enabled: false,
-            voxel_probe_gi_enabled: false,
             local_light_shadows_enabled: false,
             settings_batch_open: false,
             variant_activation_pending: false,
@@ -3003,8 +3043,9 @@ impl Renderer {
             bc_compression_supported,
             cascaded_shadows_enabled: false,
             cascaded_shadow_mode: DynamicShadowsMode::Off,
+            requested_cascaded_shadow_mode: DynamicShadowsMode::Off,
+            cached_sun_preview_hold: false,
             entity_shadow,
-            entity_shadow_light: EntityShadowLight::Lightgrid,
             cull_debug_mode: CullDebugMode::Off,
             planar_reflection_mode: PlanarReflectionMode::Off,
             planar_reflection_debug_mode: PlanarReflectionDebugMode::Off,
@@ -3028,8 +3069,11 @@ impl Renderer {
             realtime_sky_normals: None,
             rc_preview: None,
             rc_cached_preview: None,
-            world_gi_background_in_flight: None,
+            world_gi_status: None,
+            world_gi_background_in_flight: std::collections::VecDeque::new(),
             world_gi_bake_budget: 131_072,
+            world_gi_timing: Default::default(),
+            world_gi_receiver_controls: [1.0f32.to_bits(), 0],
             rain_depth_prepass_pipeline,
             rain_depth_prepass_mask_pipeline,
             hiz_prepass_pipeline,

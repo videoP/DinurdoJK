@@ -22,6 +22,20 @@ fn clock(time: f32) -> String {
     format!("{}:{:02} {}", if hh == 0 { 12 } else { hh }, minutes % 60, if hours < 12 { "AM" } else { "PM" })
 }
 
+/// The moon-position padlock: locked, the moon rides its arc from the sun
+/// angle and phase; unlocking starts from that automatic position.
+fn moon_position_lock(app: &mut App, value: Value) {
+    let Value::Bool(on) = value else { return };
+    let (elevation, azimuth) = app.automatic_moon();
+    app.edit_sky_environment(|s| {
+        if !on && !s.moon_custom {
+            s.moon_elevation = elevation;
+            s.moon_azimuth = azimuth;
+        }
+        s.moon_custom = !on;
+    });
+}
+
 impl App {
     /// Edit the Blue Water environment (sky, clouds, weather) as the egui
     /// page does: sanitize, sync and save.
@@ -140,7 +154,6 @@ impl App {
             }).into(), "Restore map sun", false),
             (act(|app, _| app.video_section = VideoSection::EnvironmentLooks).into(), "Save / load look", false),
         ]);
-        let authored = self.map_sun_editor_values();
         let (auto_yaw, auto_pitch, auto_intensity) =
             self.automatic_relighting_sun(self.relight_clock_effective.unwrap_or(v.relight_time));
         let locks = u32::from(v.sun_time_locks);
@@ -150,44 +163,38 @@ impl App {
                 app.environment_selected = u::ENV_ROW_SUN_YAW;
                 app.set_sun_yaw(n);
             }),
-            "Yaw / azimuth", "Sun compass direction. q3map sun azimuth: 0° east, 90° north.",
+            "Yaw / azimuth", "Sun compass direction. q3map sun azimuth: 0° east, 90° north. Locked, yaw follows the time of day; unlock for a persistent absolute override, independent of world relighting.",
             "", v.sun_yaw, 0.0, 360.0, 0.1);
-        rows.set_default(Some(Value::Number(authored.map_or(d.sun_yaw, |s| s.0))));
         rows.display_last(&format!("{:.1}°{}", v.sun_yaw, auto(SUN_YAW)));
         if locks & SUN_YAW == 0 {
             rows.append_help(&format!("Automatic now: {auto_yaw:.0}°."));
         }
-        rows.switch(act_n(|app, bit, value| if let Value::Bool(on) = value { app.set_sun_time_lock(bit as u8, on) }, SUN_YAW),
-            "Yaw follows time", "Locked yaw follows the time of day. Unlock for a persistent absolute override, independent of world relighting.",
-            "", locks & SUN_YAW != 0);
+        rows.lock_last(act_n(|app, bit, value| if let Value::Bool(on) = value { app.set_sun_time_lock(bit as u8, on) }, SUN_YAW),
+            locks & SUN_YAW != 0);
         rows.slider(act(|app, value| if let Value::Number(n) = value {
                 app.environment_selected = u::ENV_ROW_SUN_PITCH;
                 app.set_sun_pitch(n);
             }),
-            "Pitch / elevation", "Sun height, -90° to +90°. Negative values are below the horizon.",
+            "Pitch / elevation", "Sun height, -90° to +90°. Negative values are below the horizon. Locked, pitch follows the time of day; unlock for a persistent absolute override.",
             "", v.sun_pitch, -90.0, 90.0, 0.1);
-        rows.set_default(Some(Value::Number(authored.map_or(d.sun_pitch, |s| s.1))));
         rows.display_last(&format!("{:.1}°{}", v.sun_pitch, auto(SUN_PITCH)));
         if locks & SUN_PITCH == 0 {
             rows.append_help(&format!("Automatic now: {auto_pitch:.0}°."));
         }
-        rows.switch(act_n(|app, bit, value| if let Value::Bool(on) = value { app.set_sun_time_lock(bit as u8, on) }, SUN_PITCH),
-            "Pitch follows time", "Locked pitch follows the time of day. Unlock for a persistent absolute override.",
-            "", locks & SUN_PITCH != 0);
+        rows.lock_last(act_n(|app, bit, value| if let Value::Bool(on) = value { app.set_sun_time_lock(bit as u8, on) }, SUN_PITCH),
+            locks & SUN_PITCH != 0);
         rows.slider(act(|app, value| if let Value::Number(n) = value {
                 app.environment_selected = u::ENV_ROW_SUN_INTENSITY;
                 app.set_sun_intensity(n);
             }),
             "Intensity", "Sun strength. Locked follows daylight, fading to zero after sunset; unlocked holds a fixed value.",
             "", v.sun_intensity, 0.0, u::SUN_INTENSITY_MAX, 1.0);
-        rows.set_default(Some(Value::Number(authored.map_or(d.sun_intensity, |s| s.2))));
         rows.display_last(&format!("{:.0}{}", v.sun_intensity, auto(SUN_INTENSITY)));
         if locks & SUN_INTENSITY == 0 {
             rows.append_help(&format!("Automatic now: {auto_intensity:.0}."));
         }
-        rows.switch(act_n(|app, bit, value| if let Value::Bool(on) = value { app.set_sun_time_lock(bit as u8, on) }, SUN_INTENSITY),
-            "Intensity follows time", "Locked intensity follows daylight. Unlock to hold a fixed value.",
-            "", locks & SUN_INTENSITY != 0);
+        rows.lock_last(act_n(|app, bit, value| if let Value::Bool(on) = value { app.set_sun_time_lock(bit as u8, on) }, SUN_INTENSITY),
+            locks & SUN_INTENSITY != 0);
         rows.color(act(|app, value| if let Value::Color(color) = value {
                 app.environment_selected = u::ENV_ROW_SUN_COLOR;
                 app.set_sun_color(color);
@@ -211,11 +218,9 @@ impl App {
         let shown = if locked { s.phase_moon_intensity() } else { s.moon_intensity };
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_sky_environment(|s| s.moon_intensity = n) }),
             "Moon intensity",
-            "Direct moonlight for night relighting. With CSM shadows; follows the lunar phase (0 new, 2.5 full) while locked. The world needs Relight map; water always follows it. Separate from moon disc brightness.",
+            "Moonlight for direct and atmospheric illumination. Locked, it follows the lunar phase (0 new, 0.8 full); unlock to author 0 to 16 independently. The world needs Relight map; water also follows it. Separate from moon disc brightness.",
             "", shown, 0.0, 16.0, 0.01);
-        rows.set_default(Some(Value::Number(e.moon_intensity)));
-        rows.disable_last(locked);
-        rows.switch(act(|app, value| if let Value::Bool(on) = value {
+        rows.lock_last(act(|app, value| if let Value::Bool(on) = value {
                 app.edit_sky_environment(|s| {
                     if !on {
                         s.moon_intensity = s.phase_moon_intensity();
@@ -223,35 +228,19 @@ impl App {
                     s.moon_intensity_custom = !on;
                 });
             }),
-            "Moon intensity follows phase", "Locked moonlight follows the lunar phase. Unlock to author 0 to 16 independently.",
-            "", locked);
+            locked);
         let auto = !s.moon_custom;
         let (elevation, azimuth) = if auto { self.automatic_moon() } else { (s.moon_elevation, s.moon_azimuth) };
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_sky_environment(|s| s.moon_elevation = n) }),
-            "Moon elevation", "Moon height above the horizon. While automatic this is the computed position.",
+            "Moon elevation", "Moon height above the horizon. Locked, the moon rides its arc from the sun angle and phase and this is the computed position; unlock to place it manually.",
             "", elevation, -90.0, 90.0, 0.1);
-        rows.set_default(Some(Value::Number(e.moon_elevation)));
         rows.display_last(&format!("{elevation:.1}°"));
-        rows.disable_last(auto);
+        rows.lock_last(act(moon_position_lock), auto);
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_sky_environment(|s| s.moon_azimuth = n) }),
-            "Moon azimuth", "Moon compass direction. While automatic this is the computed position.",
+            "Moon azimuth", "Moon compass direction. Locked, the moon rides its arc from the sun angle and phase and this is the computed position; unlock to place it manually.",
             "", azimuth, 0.0, 360.0, 0.1);
-        rows.set_default(Some(Value::Number(e.moon_azimuth)));
         rows.display_last(&format!("{azimuth:.1}°"));
-        rows.disable_last(auto);
-        rows.switch(act(|app, value| if let Value::Bool(on) = value {
-                // Unlocking starts from the automatic position.
-                let (elevation, azimuth) = app.automatic_moon();
-                app.edit_sky_environment(|s| {
-                    if !on && !s.moon_custom {
-                        s.moon_elevation = elevation;
-                        s.moon_azimuth = azimuth;
-                    }
-                    s.moon_custom = !on;
-                });
-            }),
-            "Automatic moon position", "The moon rides its arc from the sun angle and phase. Unlock to place it manually.",
-            "", auto);
+        rows.lock_last(act(moon_position_lock), auto);
     }
 
     fn atmosphere_rows(&self, rows: &mut Rows) {

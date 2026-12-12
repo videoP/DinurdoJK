@@ -5,11 +5,7 @@ use crate::glass::Settings;
 impl App {
 
     pub(in crate::app) fn set_glass_menu_cvar(&mut self, name: &str, value: &str) {
-        let result = if name == "r_glassPromotion" {
-            self.set_console_cvar_from_console(name, value).map(|_| ())
-        } else {
-            self.set_console_cvar(name, value)
-        };
+        let result = self.set_settings_cvar(name, value);
         if let Err(error) = result {
             self.push_console_line(format!("^1{error}"));
         }

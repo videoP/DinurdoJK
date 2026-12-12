@@ -12,7 +12,7 @@ pub(super) fn record_query(slot:usize,lo:[f32;2],hi:[f32;2]) {
         let workspace=Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let map=crate::scene::prepare_with_options(&workspace.join("target/release/base"),
             Some(&workspace.join("target/release/japro")),"racearena_pro",crate::scene::MapPrepareOptions {
-                ocean:true,grass:false,voxel_probe_gi:false,client_physics:false,
+                ocean:true,grass:false,client_physics:false,
                 gen_normal_maps:false,steam_audio:false,planar_reflections:false,planar_environment:false,
                 ..Default::default()
             }).expect("prepare RaceArena");

@@ -562,7 +562,7 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
         ambient = baked * 0.52;
     }
     if (grass.relight.x > 2.5) {
-        ambient = float3(grass.relight.y);
+        ambient = grass.relight.yzw;
     }
 
     let lit = albedo * (ambient + direct) + edge_transmission;

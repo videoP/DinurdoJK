@@ -599,6 +599,9 @@ fn write_console(level: Level, text: &str, color_enabled: bool) {
         io::stdout().is_terminal()
     };
 
+    #[cfg(windows)]
+    let _input_line = crate::terminal_console::before_log_output(is_terminal);
+
     if !color_enabled || !is_terminal {
         let plain = strip_jka_colors(text);
         if use_stderr {

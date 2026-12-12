@@ -801,43 +801,6 @@ app_cvars! {
 
 
     // Legacy command/config adapter. No independently archived direct-shadow bit.
-    APP_R_CAPSULESHADOWS {
-        runtime: CvarDef::new(
-            "r_capsuleShadows", "0", "0..3",
-            "Legacy adapter: use r_dynamicShadows. 1/3 select Realistic; 0/2 do nothing.",
-            CvarType::String, CvarFlags::NONE, LatchScope::None,
-            |app: &App| CvarValue::String(u8::from(app.video.dynamic_shadows.menu_mode() == crate::ui::DynamicShadowsMode::Realistic).to_string()),
-            |app, value| App::cvar_set_capsuleshadows(app, APP_R_CAPSULESHADOWS.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_capsuleshadows, None),
-        config: CvarBinding {
-            load_video: Some(|settings, _name, value, _context| {
-                // Old direct (1/3) values migrate once in config.rs.
-                if let Ok(mode @ 0..=3) = value.parse::<u8>() {
-                    settings.capsule_shadows = mode;
-                }
-            }),
-            ..CvarBinding::NONE
-        },
-        implementations: [
-            impl App {
-                fn cvar_set_capsuleshadows(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let Ok(mode @ 0..=3) = value.parse::<u8>() else {
-                        return Err(format!("{name}: expected 0, 1, 2 or 3"));
-                    };
-                    if mode & 1 != 0 {
-                        self.video.dynamic_shadows = crate::ui::DynamicShadowsMode::Realistic;
-                        self.video.cascaded_shadows = true;
-                        self.sync_cascaded_shadows();
-                    }
-                    self.sync_post_effects();
-                    self.mark_config_dirty();
-                    self.publish_ui();
-                    Ok(())
-                }
-            }
-        ]
-    }
-
     APP_R_CAPSULESHADOWGEOMETRY {
         runtime: CvarDef::new(
             "r_capsuleShadowGeometry", "0", "0..2",
@@ -1302,8 +1265,8 @@ app_cvars! {
         runtime: CvarDef::new(
                 "r_staticBspAoStrength",
                 "",
-                "custom",
-                "Controls r_staticBspAoStrength.",
+                "0..100",
+                "Baked AO strength in percent: how dark baked occlusion may get.",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::None,
@@ -1319,12 +1282,8 @@ app_cvars! {
             .with_text_setter(App::cvar_set_r_staticbspaostrength, None),
         config: CvarBinding {
                 load_video: Some(|settings, _name, value, _context| {
-                    if let Ok(value) = value.parse::<u32>() {
-                        const VALUES: [u32; 4] = [25, 50, 75, 100];
-                        settings.static_bsp_ao_strength = *VALUES
-                            .iter()
-                            .min_by_key(|&&candidate| candidate.abs_diff(value))
-                            .unwrap_or(&75);
+                    if let Ok(value) = value.trim().parse::<f32>() {
+                        if value.is_finite() { settings.static_bsp_ao_strength = value.round().clamp(0.0, 100.0) as u32; }
                     }
                 }),
                 archive: Some((47, |state| {
@@ -1345,13 +1304,12 @@ app_cvars! {
                 ) -> Result<(), String> {
                     {
                         let requested = value
-                            .parse::<u32>()
-                            .map_err(|_| "usage: r_staticBspAoStrength <25|50|75|100>".to_string())?;
-                        let Some(&strength) = [25_u32, 50, 75, 100].iter().find(|&&v| v == requested)
-                        else {
-                            return Err("usage: r_staticBspAoStrength <25|50|75|100>".into());
-                        };
-                        self.video.static_bsp_ao_strength = strength;
+                            .trim()
+                            .parse::<f32>()
+                            .ok()
+                            .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
+                            .ok_or_else(|| "usage: r_staticBspAoStrength <0..100>".to_string())?;
+                        self.video.static_bsp_ao_strength = requested.round() as u32;
                         self.sync_post_effects();
                         self.mark_config_dirty();
                         self.publish_ui();

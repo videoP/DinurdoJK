@@ -37,8 +37,24 @@ impl Renderer {
         self.added_map_light_sources() != 0
     }
 
-    pub(in crate::renderer) fn transient_dlight_clusters_enabled(&self) -> bool {
-        self.dynamic_lights_mode == DynamicLightsMode::ClusteredLite
+    /// Requested map lamps are not necessarily realtime area lights. Once
+    /// composed, only selected baked lamps with GPU metadata can still feed
+    /// the cluster path (unbaked receivers / wet specular / light debug).
+    /// Keep the existing fallback while a bake is pending or unsupported.
+    pub(in crate::renderer) fn runtime_area_lights_needed(&self) -> bool {
+        if !self.any_area_lights_enabled() { return false; }
+        if !self.baked_local_lightmap_active() { return true; }
+        self.baked_local_shadows && self.world.as_ref().is_some_and(|world| {
+            world.local_shadows.active_light_indices.iter().any(|index| {
+                world.static_sun.local_lights.iter().any(|(source, _)| source == index)
+                    && self.inferred_shadow_source_enabled(world, *index)
+            })
+        })
+    }
+
+    pub(in crate::renderer) fn runtime_world_clusters_needed(&self) -> bool {
+        self.point_lighting_enabled()
+            || self.runtime_area_lights_needed()
     }
 
     pub(in crate::renderer) fn runtime_transient_lights_enabled(&self) -> bool {
@@ -47,7 +63,6 @@ impl Renderer {
                 self.dynamic_lights_mode,
                 DynamicLightsMode::Legacy
                     | DynamicLightsMode::Vertex
-                    | DynamicLightsMode::ClusteredLite
                     | DynamicLightsMode::PerPixelForwardPlus
                     | DynamicLightsMode::RayTracedHardware
             )
@@ -246,7 +261,6 @@ impl Renderer {
         let enabled=self.runtime_transient_lights_enabled();
         let baked=self.baked_local_lightmap_active();
         let brightness=self.dynamic_light_brightness;
-        let fixture_accents = self.dynamic_model_renderer.fixture_lighting.is_some();
         let models=&mut self.dynamic_model_renderer;
         models.entity_dlights_rt_per_pixel=rt_per_pixel;models.entity_dlights.clear();
         if enabled {
@@ -261,8 +275,6 @@ impl Renderer {
                 // receivers alone consume the baked lightmap.
                 let remaining=MAX_ENTITY_DLIGHTS.saturating_sub(models.entity_dlights.len());
                 models.entity_dlights.extend(world.static_sun.local_lights.iter()
-                    .filter(|(_,light)| !fixture_accents ||
-                        !super::lightmap_local::source_enabled(light, super::lightmap_local::AUTHORED))
                     .take(remaining).map(|(_,light)| if light.falloff == scene::DynamicLightFalloff::InverseSquare {
                         // add_entity_dlights adds 16 r^2 / d^2 grid units; this
                         // radius makes that exactly photons / d^2 (q3map units).
@@ -323,7 +335,7 @@ impl Renderer {
         }
 
         // Keep only the static source classes required by the selected mode.
-        // Legacy/Vertex/Clustered Lite intentionally exclude map point lights; they are
+        // Legacy/Vertex intentionally exclude map point lights; they are
         // for runtime-authored RE_AddLightToScene/FX sources. Area lights remain independently gated.
         let mut gpu_lights = Vec::with_capacity(MAX_DYNAMIC_LIGHTS);
         let mut extra_pieces = Vec::new();
@@ -489,12 +501,22 @@ impl Renderer {
             .write_buffer(&world.light_buffer, 0, bytemuck::cast_slice(&gpu_lights));
     }
 
-    pub(in crate::renderer) fn update_grass_environment(&self) {
-        let mode = if self.sun_override {
-            self.relighting_mode.max(1)
+    /// Shared ambient target for Baked and Live relighting.
+    /// Cached composition separately credits ambient retained in the authored lightmap.
+    pub(in crate::renderer) fn relight_ambient_target(&self) -> [f32; 3] {
+        if self.relight_ambient_auto {
+            self.world.as_ref().map_or([0.0; 3], |world| {
+                world.source_map_lighting.ambient.map(|v| v.max(0.0))
+            })
         } else {
-            0
-        };
+            [self.relight_ambient; 3]
+        }
+    }
+
+    pub(in crate::renderer) fn update_grass_environment(&self) {
+        // Grass shader contract: relight.x 0 authored, 1 Baked, 3 Live
+        // (shaders test > 2.5). r_relightMap Live is 2.
+        let mode = if !self.sun_override { 0 } else if self.relighting_mode >= 2 { 3 } else { 1 };
         let (sun, direct) = if mode == 0 {
             (self.active_sun(), self.pbr_enabled)
         } else {
@@ -512,7 +534,7 @@ impl Renderer {
             self.weather_wind,
             direct,
             mode,
-            0.25 * self.baked_indirect_scale,
+            if mode == 3 { self.relight_ambient_target() } else { [0.0; 3] },
         );
     }
 
@@ -539,7 +561,6 @@ impl Renderer {
                 self.dynamic_lights_mode,
                 DynamicLightsMode::Legacy
                     | DynamicLightsMode::Vertex
-                    | DynamicLightsMode::ClusteredLite
             )
             || self.any_area_lights_enabled();
         let source_map_lighting = self
@@ -549,6 +570,13 @@ impl Renderer {
             .map_or(scene::SourceMapLighting::default(), |world| {
                 world.source_map_lighting
             });
+        // Reuse existing RGB uniform slots; .w remains the RT sample count.
+        // Non-realtime paths retain the original source-map preview semantics.
+        let map_ambient = if self.fully_realtime_world() {
+            self.relight_ambient_target()
+        } else {
+            source_map_lighting.ambient
+        };
         // A BSP lightmap is one combined image, not a per-light decomposition.
         // Use a conservative estimate only for maps whose authored sun is known;
         // this path only subtracts its estimated direct contribution.
@@ -599,22 +627,11 @@ impl Renderer {
             ],
             feature_flags: [
                 u32::from(self.any_area_lights_enabled()),
-                u32::from(
-                    self.voxel_probe_gi_enabled
-                        && self
-                            .world
-                            .as_ref()
-                            .is_some_and(|world| world.voxel_probe_gi.enabled),
-                ),
-                // Used by cluster/froxel consumers. Clustered Lite builds transient-only
-                // lists. Legacy uses OpenJK-style BSP surface dlight masks instead.
-                (if self.point_lighting_enabled() {
-                    1
-                } else if self.transient_dlight_clusters_enabled() {
-                    2
-                } else {
-                    0
-                }) | (if self.ninja_fire.hvol_cluster_lights { 0x1000 } else { 0 })
+                // Retired CPU voxel GI volume flag; slot kept for layout.
+                0,
+                // Low byte enables point lights for cluster/froxel consumers.
+                // Legacy uses OpenJK-style BSP surface dlight masks instead.
+                u32::from(self.point_lighting_enabled()) | (if self.ninja_fire.hvol_cluster_lights { 0x1000 } else { 0 })
                     // Runtime FX were uploaded with the Forward+/RT 2.43 gain;
                     // HVOL undoes it (point mode 1 alone also covers map-light sim).
                     | (if self.runtime_transient_lights_enabled() && matches!(
@@ -631,9 +648,9 @@ impl Renderer {
                         && self.reflection_quality.pbr_probes_enabled()) << 8),
             ],
             map_ambient: [
-                source_map_lighting.ambient[0],
-                source_map_lighting.ambient[1],
-                source_map_lighting.ambient[2],
+                map_ambient[0],
+                map_ambient[1],
+                map_ambient[2],
                 self.rt_samples as f32,
             ],
             baked_sun_direction_strength: [old_toward.x, old_toward.y, old_toward.z, strength],
@@ -648,11 +665,11 @@ impl Renderer {
                 if self.baked_sun_shadow_map { 1.0 } else { 0.0 },
                 old_map.map_or(0.0, |cache| cache.texel_size),
                 if old_map.is_some() { 1.0 } else { 0.0 },
-                0.0,
+                crate::renderer::world_gi_strength(),
             ],
             baked_indirect_adjust: [
-                // Fully Realtime flat ambient; bsp.wgsl shrinks it to an offset
-                // where shaded RC covers the receiver (rc_receiver_covered).
+                // Residual authored lightmap grading only; realtime ambient
+                // is supplied independently via map_ambient.rgb.
                 self.baked_indirect_scale,
                 self.baked_indirect_saturation,
                 self.baked_sun_edge_softness,
@@ -663,14 +680,17 @@ impl Renderer {
                 self.baked_indirect_highlight_preserve,
                 baked_shadow_ids[0], baked_shadow_ids[1],
             ],
-            baked_sun_debug_mode: [if sun_bake_ready && self.lightmap_signal == 15 && self.sun_override && self.relighting_mode==1 { 3 } else if sun_bake_ready { self.baked_sun_debug_mode } else { 0 }, u32::from(self.baked_sun_cache_active()), u32::from(self.static_sun_lightmap_active()) | (u32::from(self.baked_local_lightmap_active()) << 1) | (u32::from(self.baked_local_shadows && !self.baked_local_lightmap_active()) << 2) | (u32::from(self.static_world_csm_composed()) << 3) | (u32::from(self.baked_sun_removal_contour && self.world.as_ref().is_some_and(|world| world.sun_bake.contour_masks.is_some())) << 4), u32::from(self.baked_local_moving_casters()) | (u32::from(all_local_baked)<<1) | (u32::from(self.lamp_shadow_ab == 4)<<2)
+            baked_sun_debug_mode: [if sun_bake_ready && self.lightmap_signal == 15 && self.sun_override && self.relighting_mode==1 { 3 } else if sun_bake_ready { self.baked_sun_debug_mode } else { 0 }, u32::from(self.baked_sun_cache_active()), u32::from(self.static_sun_lightmap_active()) | (u32::from(self.baked_local_lightmap_active()) << 1) | (u32::from(self.baked_local_shadows && !self.baked_local_lightmap_active()) << 2) | (u32::from(self.static_world_csm_composed()) << 3) | (u32::from(self.baked_sun_removal_contour && self.world.as_ref().is_some_and(|world| world.sun_bake.contour_masks.is_some())) << 4), u32::from(self.has_active_moving_lamp_faces()) | (u32::from(all_local_baked)<<1)
                 | (u32::from(self.world.as_ref().and_then(|w| w.baked_sun_cache.as_ref())
                     .is_some_and(|cache| cache.sky_overlay_active()))<<8)
                 // Bit 9: Fully Realtime. The shader never reads authored lightmaps.
                 | (u32::from(self.fully_realtime_world()) << 9)
                 | (u32::from(self.world.as_ref().and_then(|w|w.baked_sun_cache.as_ref())
                     .is_some_and(|c|c.adaptive_sun_active()))<<10)
-                | (u32::from(sun_bake_ready && self.lightmap_signal==15 && self.sun_override && self.relighting_mode==1)<<11)],
+                | (u32::from(sun_bake_ready && self.lightmap_signal==15 && self.sun_override && self.relighting_mode==1)<<11)
+                | (u32::from(self.world.as_ref().and_then(|w|w.baked_sun_cache.as_ref()).is_some_and(|c|c.adaptive_local_active()))<<15)
+                | self.world.as_ref().and_then(|w| w.baked_sun_cache.as_ref()).map_or(0, |c| c.vertex_relight_flags())
+                | (crate::renderer::world_gi_debug() << 16)],
             runtime_sun_direction: {
                 let toward = -Vec3::from_array(runtime_light.direction);
                 // w is reserved for the authored vanilla-sky night blend.

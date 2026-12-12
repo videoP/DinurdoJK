@@ -174,7 +174,12 @@ impl Library {
                 .to_path_buf();
             by_path.insert(portable(&relative), id);
             library.files.insert(id, relative);
-            library.profiles.insert(id, saved.profile);
+            let mut profile = saved.profile;
+            // Lighting cvars retired to fixed defaults; older profiles may still list them.
+            for retired in super::RETIRED_PROFILE_CVARS {
+                profile.values.remove(*retired);
+            }
+            library.profiles.insert(id, profile);
         }
         let index = root.join("_defaults.json");
         if index.try_exists().map_err(|e| e.to_string())? {

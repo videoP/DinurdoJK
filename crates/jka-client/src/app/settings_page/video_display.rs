@@ -242,6 +242,7 @@ impl App {
                 self.step_video_row(VIDEO_ROW_RENDER_BACKEND, current, next);
             }
             (DisplayId::GpuAdapter, Value::Index(k)) if k < crate::renderer::gpu_adapter::LABELS.len() => {
+                self.latched_console_cvars.remove("r_gpuadapter");
                 self.video.gpu_adapter = k as u8;
                 self.video_selected = VIDEO_ROW_GPU_ADAPTER;
                 self.mark_config_dirty();
@@ -250,10 +251,14 @@ impl App {
                 let current = index_of(&DISPLAY_MODES, v.fullscreen, 0);
                 self.step_video_row(VIDEO_ROW_FULLSCREEN, current, k);
             }
-            (DisplayId::Resolution, Value::Index(0)) => self.set_desktop_resolution(),
+            (DisplayId::Resolution, Value::Index(0)) => {
+                self.clear_resolution_latches();
+                self.set_desktop_resolution();
+            }
             (DisplayId::Resolution, Value::Index(k)) => {
                 let resolutions = Self::available_resolutions(self.window.as_deref(), v.resolution);
                 if let Some(&resolution) = resolutions.get(k - 1) {
+                    self.clear_resolution_latches();
                     self.set_custom_resolution(resolution);
                 }
             }

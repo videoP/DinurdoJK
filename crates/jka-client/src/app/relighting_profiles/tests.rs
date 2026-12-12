@@ -34,14 +34,9 @@ fn lighting_snapshot_covers_saved_controls_and_excludes_unrelated_settings() {
         "r_mode",
         "r_backend",
         "r_gpuTimings",
-        "r_bakeThreads",
         "r_blueSkyDiag",
         "r_blueSkyStrikePreview",
         "r_blueCloudFreeze",
-        "r_sunOverride",
-        "r_cascadedShadows",
-        "r_bakedLocalLights",
-        "r_promoteShaderLights",
     ] {
         assert!(
             !values.contains_key(name),

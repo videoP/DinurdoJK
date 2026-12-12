@@ -2673,7 +2673,6 @@
       "ENABLE_SOURCE_MAP_WORLD": "false",
       "ENABLE_LEGACY_DLIGHTS": "false",
       "ENABLE_VERTEX_DLIGHTS": "false",
-      "ENABLE_CLUSTERED_LITE_DLIGHTS": "false",
       "ENABLE_AREA_LIGHTS": "false",
       "ENABLE_VOXEL_GI": "false",
       "ENABLE_IRRADIANCE_VOLUME": "false",
@@ -4510,7 +4509,7 @@
       }
     },
     "composed_source_sha256": "08c875d9d9bf7117c37061661b0c413cfa195f32aa297d79ee411ddb8199ed77",
-    "slang_sha256": "0b0a1a5789242104a870b6a8949dfdf15e5fee975b887cc22b9543923c65bc7b",
+    "slang_sha256": "9dee4ecc6adfaa6934f1393283664511b123e085c2fcfe47925758da9b355a8e",
     "all_original_overrides": {
       "ENABLE_PBR": ": bool = false",
       "ENABLE_POM": ": bool = false",
@@ -4519,7 +4518,6 @@
       "ENABLE_SOURCE_MAP_WORLD": ": bool = false",
       "ENABLE_LEGACY_DLIGHTS": ": bool = false",
       "ENABLE_VERTEX_DLIGHTS": ": bool = false",
-      "ENABLE_CLUSTERED_LITE_DLIGHTS": ": bool = false",
       "ENABLE_AREA_LIGHTS": ": bool = false",
       "ENABLE_VOXEL_GI": ": bool = false",
       "ENABLE_IRRADIANCE_VOLUME": ": bool = false",
@@ -4590,7 +4588,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -4692,7 +4689,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -4794,7 +4790,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -4897,7 +4892,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -5000,7 +4994,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -5104,7 +5097,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -5210,7 +5202,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -5316,7 +5307,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -5402,7 +5392,6 @@
           "surface_fog"
         ],
         "possible_overrides": [
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DYNAMIC_LIGHT_DEBUG",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_LEGACY_FOG",
@@ -5525,7 +5514,6 @@
           "ENABLE_BAKED_SUN_RELIGHT",
           "ENABLE_CASCADED_SHADOWS",
           "ENABLE_CLASSIC_RENDER_FLAGS",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_CSM_COVERAGE",
           "ENABLE_DELUXE",
           "ENABLE_DELUXE_SPECULAR",
@@ -5838,7 +5826,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -5945,7 +5932,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -6052,7 +6038,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -6159,7 +6144,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -6446,7 +6430,6 @@
           "ENABLE_BAKED_SUN_RELIGHT",
           "ENABLE_CASCADED_SHADOWS",
           "ENABLE_CLASSIC_RENDER_FLAGS",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_CSM_COVERAGE",
           "ENABLE_DELUXE",
           "ENABLE_DELUXE_SPECULAR",
@@ -6817,7 +6800,6 @@
           "ENABLE_BAKED_SUN_RELIGHT",
           "ENABLE_CASCADED_SHADOWS",
           "ENABLE_CLASSIC_RENDER_FLAGS",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_CSM_COVERAGE",
           "ENABLE_DELUXE",
           "ENABLE_DELUXE_SPECULAR",
@@ -9787,7 +9769,6 @@
       "ENABLE_SOURCE_MAP_WORLD": "false",
       "ENABLE_LEGACY_DLIGHTS": "false",
       "ENABLE_VERTEX_DLIGHTS": "false",
-      "ENABLE_CLUSTERED_LITE_DLIGHTS": "false",
       "ENABLE_AREA_LIGHTS": "false",
       "ENABLE_VOXEL_GI": "false",
       "ENABLE_IRRADIANCE_VOLUME": "false",
@@ -11611,7 +11592,7 @@
       }
     },
     "composed_source_sha256": "d4462e7ead9c1ceba125f2f4e93f80018222d7735320f974c5571ce45262dde2",
-    "slang_sha256": "af83b68fc41d986e1ce76aac0d691e98b80eefb1597145964ec2b349ca37a62b",
+    "slang_sha256": "3d06be88e3b4b6d72c009dedb30402a528f498f1c571dfcd050cd7dd8b4c1d27",
     "all_original_overrides": {
       "ENABLE_PBR": ": bool = false",
       "ENABLE_POM": ": bool = false",
@@ -11620,7 +11601,6 @@
       "ENABLE_SOURCE_MAP_WORLD": ": bool = false",
       "ENABLE_LEGACY_DLIGHTS": ": bool = false",
       "ENABLE_VERTEX_DLIGHTS": ": bool = false",
-      "ENABLE_CLUSTERED_LITE_DLIGHTS": ": bool = false",
       "ENABLE_AREA_LIGHTS": ": bool = false",
       "ENABLE_VOXEL_GI": ": bool = false",
       "ENABLE_IRRADIANCE_VOLUME": ": bool = false",
@@ -11691,7 +11671,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -11786,7 +11765,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -11881,7 +11859,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -11977,7 +11954,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -12073,7 +12049,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -12170,7 +12145,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -12269,7 +12243,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -12368,7 +12341,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -12447,7 +12419,6 @@
           "surface_fog"
         ],
         "possible_overrides": [
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DYNAMIC_LIGHT_DEBUG",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_LEGACY_FOG",
@@ -12570,7 +12541,6 @@
           "ENABLE_BAKED_SUN_RELIGHT",
           "ENABLE_CASCADED_SHADOWS",
           "ENABLE_CLASSIC_RENDER_FLAGS",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_CSM_COVERAGE",
           "ENABLE_DELUXE",
           "ENABLE_DELUXE_SPECULAR",
@@ -12872,7 +12842,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -12972,7 +12941,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -13072,7 +13040,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -13172,7 +13139,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -13452,7 +13418,6 @@
           "ENABLE_BAKED_SUN_RELIGHT",
           "ENABLE_CASCADED_SHADOWS",
           "ENABLE_CLASSIC_RENDER_FLAGS",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_CSM_COVERAGE",
           "ENABLE_DELUXE",
           "ENABLE_DELUXE_SPECULAR",
@@ -13812,7 +13777,6 @@
           "ENABLE_BAKED_SUN_RELIGHT",
           "ENABLE_CASCADED_SHADOWS",
           "ENABLE_CLASSIC_RENDER_FLAGS",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_CSM_COVERAGE",
           "ENABLE_DELUXE",
           "ENABLE_DELUXE_SPECULAR",
@@ -16038,7 +16002,6 @@
       "ENABLE_SOURCE_MAP_WORLD": "false",
       "ENABLE_LEGACY_DLIGHTS": "false",
       "ENABLE_VERTEX_DLIGHTS": "false",
-      "ENABLE_CLUSTERED_LITE_DLIGHTS": "false",
       "ENABLE_AREA_LIGHTS": "false",
       "ENABLE_VOXEL_GI": "false",
       "ENABLE_LOCAL_SHADOWS": "false",
@@ -17228,7 +17191,7 @@
       }
     },
     "composed_source_sha256": "37be82cef9a1481839a3a6c91d06e48fcab1708f2ec09c94161bad955c1c3f92",
-    "slang_sha256": "e28f77ba2064d5cf202fef13ea63810f23c42e97b03fbceda44d873835d191e0",
+    "slang_sha256": "10bbd797f3cb702958465cfbb3ee945953d983463e5b07876abcd110ae21c047",
     "all_original_overrides": {
       "ENABLE_PBR": ": bool = false",
       "ENABLE_POM": ": bool = false",
@@ -17237,7 +17200,6 @@
       "ENABLE_SOURCE_MAP_WORLD": ": bool = false",
       "ENABLE_LEGACY_DLIGHTS": ": bool = false",
       "ENABLE_VERTEX_DLIGHTS": ": bool = false",
-      "ENABLE_CLUSTERED_LITE_DLIGHTS": ": bool = false",
       "ENABLE_AREA_LIGHTS": ": bool = false",
       "ENABLE_VOXEL_GI": ": bool = false",
       "ENABLE_IRRADIANCE_VOLUME": ": bool = false",
@@ -17298,7 +17260,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -17376,7 +17337,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -17454,7 +17414,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -17533,7 +17492,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -17612,7 +17570,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -17692,7 +17649,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -17773,7 +17729,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -17853,7 +17808,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -17925,7 +17879,6 @@
           "surface_fog"
         ],
         "possible_overrides": [
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DYNAMIC_LIGHT_DEBUG",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_LEGACY_FOG",
@@ -18027,7 +17980,6 @@
           "ENABLE_BAKED_SUN_RELIGHT",
           "ENABLE_CASCADED_SHADOWS",
           "ENABLE_CLASSIC_RENDER_FLAGS",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_CSM_COVERAGE",
           "ENABLE_DELUXE",
           "ENABLE_DELUXE_SPECULAR",
@@ -18296,7 +18248,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -18379,7 +18330,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -18462,7 +18412,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -18545,7 +18494,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -18797,7 +18745,6 @@
           "ENABLE_BAKED_SUN_RELIGHT",
           "ENABLE_CASCADED_SHADOWS",
           "ENABLE_CLASSIC_RENDER_FLAGS",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_CSM_COVERAGE",
           "ENABLE_DELUXE",
           "ENABLE_DELUXE_SPECULAR",
@@ -19108,7 +19055,6 @@
           "ENABLE_BAKED_SUN_RELIGHT",
           "ENABLE_CASCADED_SHADOWS",
           "ENABLE_CLASSIC_RENDER_FLAGS",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_CSM_COVERAGE",
           "ENABLE_DELUXE",
           "ENABLE_DELUXE_SPECULAR",
@@ -21341,7 +21287,6 @@
       "ENABLE_SOURCE_MAP_WORLD": "false",
       "ENABLE_LEGACY_DLIGHTS": "false",
       "ENABLE_VERTEX_DLIGHTS": "false",
-      "ENABLE_CLUSTERED_LITE_DLIGHTS": "false",
       "ENABLE_AREA_LIGHTS": "false",
       "ENABLE_VOXEL_GI": "false",
       "ENABLE_LOCAL_SHADOWS": "false",
@@ -22518,7 +22463,7 @@
       }
     },
     "composed_source_sha256": "dd1c7a31c7a7d52314c2a733fc6adfa7b00ee5aab78a99df7c46fe87f55eb967",
-    "slang_sha256": "8101f6b6a2624914637c0122e319738b5d2145d38292b36bbdacfe38367d001b",
+    "slang_sha256": "575e8bc0facb3d3b8188674abb2c237da3e9412fa0ad3c5980943058ec83695e",
     "all_original_overrides": {
       "ENABLE_PBR": ": bool = false",
       "ENABLE_POM": ": bool = false",
@@ -22527,7 +22472,6 @@
       "ENABLE_SOURCE_MAP_WORLD": ": bool = false",
       "ENABLE_LEGACY_DLIGHTS": ": bool = false",
       "ENABLE_VERTEX_DLIGHTS": ": bool = false",
-      "ENABLE_CLUSTERED_LITE_DLIGHTS": ": bool = false",
       "ENABLE_AREA_LIGHTS": ": bool = false",
       "ENABLE_VOXEL_GI": ": bool = false",
       "ENABLE_IRRADIANCE_VOLUME": ": bool = false",
@@ -22588,7 +22532,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -22659,7 +22602,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -22730,7 +22672,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -22802,7 +22743,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -22874,7 +22814,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -22947,7 +22886,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -23021,7 +22959,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -23094,7 +23031,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -23159,7 +23095,6 @@
           "surface_fog"
         ],
         "possible_overrides": [
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DYNAMIC_LIGHT_DEBUG",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_LEGACY_FOG",
@@ -23261,7 +23196,6 @@
           "ENABLE_BAKED_SUN_RELIGHT",
           "ENABLE_CASCADED_SHADOWS",
           "ENABLE_CLASSIC_RENDER_FLAGS",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_CSM_COVERAGE",
           "ENABLE_DELUXE",
           "ENABLE_DELUXE_SPECULAR",
@@ -23519,7 +23453,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -23595,7 +23528,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -23671,7 +23603,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -23747,7 +23678,6 @@
         ],
         "possible_overrides": [
           "ENABLE_BAKED_SUN_RELIGHT",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DELUXE",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_MAP_LIGHT_SIMULATION",
@@ -23992,7 +23922,6 @@
           "ENABLE_BAKED_SUN_RELIGHT",
           "ENABLE_CASCADED_SHADOWS",
           "ENABLE_CLASSIC_RENDER_FLAGS",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_CSM_COVERAGE",
           "ENABLE_DELUXE",
           "ENABLE_DELUXE_SPECULAR",
@@ -24292,7 +24221,6 @@
           "ENABLE_BAKED_SUN_RELIGHT",
           "ENABLE_CASCADED_SHADOWS",
           "ENABLE_CLASSIC_RENDER_FLAGS",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_CSM_COVERAGE",
           "ENABLE_DELUXE",
           "ENABLE_DELUXE_SPECULAR",
@@ -30184,7 +30112,6 @@
       "ENABLE_SOURCE_MAP_WORLD": "false",
       "ENABLE_LEGACY_DLIGHTS": "false",
       "ENABLE_VERTEX_DLIGHTS": "false",
-      "ENABLE_CLUSTERED_LITE_DLIGHTS": "false",
       "ENABLE_AREA_LIGHTS": "false",
       "ENABLE_VOXEL_GI": "false",
       "ENABLE_IRRADIANCE_VOLUME": "false",
@@ -31394,7 +31321,7 @@
       }
     },
     "composed_source_sha256": "a21fb04ea034c0d39753c6635189f225a7803c5bcc402047310cb629c453c373",
-    "slang_sha256": "1e6a186203ed832da4b1745f04a0cf7aac037b041fe271ede2229c9f9769fad6",
+    "slang_sha256": "59c177b0d152425ee933b259eeca7d0aaf2dad73ad4d0bd5899688e5a986347c",
     "all_original_overrides": {
       "ENABLE_PBR": ": bool = false",
       "ENABLE_POM": ": bool = false",
@@ -31403,7 +31330,6 @@
       "ENABLE_SOURCE_MAP_WORLD": ": bool = false",
       "ENABLE_LEGACY_DLIGHTS": ": bool = false",
       "ENABLE_VERTEX_DLIGHTS": ": bool = false",
-      "ENABLE_CLUSTERED_LITE_DLIGHTS": ": bool = false",
       "ENABLE_AREA_LIGHTS": ": bool = false",
       "ENABLE_VOXEL_GI": ": bool = false",
       "ENABLE_IRRADIANCE_VOLUME": ": bool = false",
@@ -31456,7 +31382,6 @@
           "surface_fog"
         ],
         "possible_overrides": [
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DYNAMIC_LIGHT_DEBUG",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_LEGACY_FOG",
@@ -31564,7 +31489,6 @@
           "ENABLE_BAKED_SUN_RELIGHT",
           "ENABLE_CASCADED_SHADOWS",
           "ENABLE_CLASSIC_RENDER_FLAGS",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_CSM_COVERAGE",
           "ENABLE_DELUXE",
           "ENABLE_DELUXE_SPECULAR",
@@ -32019,7 +31943,6 @@
           "ENABLE_BAKED_SUN_RELIGHT",
           "ENABLE_CASCADED_SHADOWS",
           "ENABLE_CLASSIC_RENDER_FLAGS",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_CSM_COVERAGE",
           "ENABLE_DELUXE",
           "ENABLE_DELUXE_SPECULAR",
@@ -32345,7 +32268,6 @@
           "ENABLE_BAKED_SUN_RELIGHT",
           "ENABLE_CASCADED_SHADOWS",
           "ENABLE_CLASSIC_RENDER_FLAGS",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_CSM_COVERAGE",
           "ENABLE_DELUXE",
           "ENABLE_DELUXE_SPECULAR",
@@ -34528,7 +34450,6 @@
       "ENABLE_SOURCE_MAP_WORLD": "false",
       "ENABLE_LEGACY_DLIGHTS": "false",
       "ENABLE_VERTEX_DLIGHTS": "false",
-      "ENABLE_CLUSTERED_LITE_DLIGHTS": "false",
       "ENABLE_AREA_LIGHTS": "false",
       "ENABLE_VOXEL_GI": "false",
       "ENABLE_IRRADIANCE_VOLUME": "false",
@@ -35727,7 +35648,7 @@
       }
     },
     "composed_source_sha256": "e153c59b0a0fbd77eadc5880dfb37a5de9122bdffa8c950ab73d5a1ee2b0ed73",
-    "slang_sha256": "6d3efbf9a8302bade9de4c23a94924a5b11043bda741a1d74ec12cf243386dbd",
+    "slang_sha256": "b2d4d5c835d2055c4cc0e85ca43eb1dba5412fde2465bc2f1c4eeb1e6e68ce7d",
     "all_original_overrides": {
       "ENABLE_PBR": ": bool = false",
       "ENABLE_POM": ": bool = false",
@@ -35736,7 +35657,6 @@
       "ENABLE_SOURCE_MAP_WORLD": ": bool = false",
       "ENABLE_LEGACY_DLIGHTS": ": bool = false",
       "ENABLE_VERTEX_DLIGHTS": ": bool = false",
-      "ENABLE_CLUSTERED_LITE_DLIGHTS": ": bool = false",
       "ENABLE_AREA_LIGHTS": ": bool = false",
       "ENABLE_VOXEL_GI": ": bool = false",
       "ENABLE_IRRADIANCE_VOLUME": ": bool = false",
@@ -35789,7 +35709,6 @@
           "surface_fog"
         ],
         "possible_overrides": [
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_DYNAMIC_LIGHT_DEBUG",
           "ENABLE_LEGACY_DLIGHTS",
           "ENABLE_LEGACY_FOG",
@@ -35897,7 +35816,6 @@
           "ENABLE_BAKED_SUN_RELIGHT",
           "ENABLE_CASCADED_SHADOWS",
           "ENABLE_CLASSIC_RENDER_FLAGS",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_CSM_COVERAGE",
           "ENABLE_DELUXE",
           "ENABLE_DELUXE_SPECULAR",
@@ -36341,7 +36259,6 @@
           "ENABLE_BAKED_SUN_RELIGHT",
           "ENABLE_CASCADED_SHADOWS",
           "ENABLE_CLASSIC_RENDER_FLAGS",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_CSM_COVERAGE",
           "ENABLE_DELUXE",
           "ENABLE_DELUXE_SPECULAR",
@@ -36656,7 +36573,6 @@
           "ENABLE_BAKED_SUN_RELIGHT",
           "ENABLE_CASCADED_SHADOWS",
           "ENABLE_CLASSIC_RENDER_FLAGS",
-          "ENABLE_CLUSTERED_LITE_DLIGHTS",
           "ENABLE_CSM_COVERAGE",
           "ENABLE_DELUXE",
           "ENABLE_DELUXE_SPECULAR",

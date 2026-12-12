@@ -73,11 +73,15 @@ impl VertexRecipe {
 
 /// The scoped experimental feature envelope. Other configurations retain mode 1.
 pub(in crate::renderer) fn supported_variant(v: WorldShaderVariantKey) -> bool {
-    v.family() == WorldShaderFamily::Lean
+    let recipe_family = if v.program_mode == WorldProgramMode::Hybrid {
+        WorldShaderVariantKey { live_gi: false, ..v }.family()
+    } else { v.family() };
+    recipe_family == WorldShaderFamily::Lean
+        // Compact/generated recipes do not evaluate clustered point lights.
+        && !v.point_lights
         && !v.source_map_world
         && !v.map_light_simulation
         && !v.vertex_dlights
-        && !v.clustered_lite_dlights
         && !v.local_shadows
         && !v.cascaded_shadows
         && !v.ray_traced_shadows
@@ -97,7 +101,7 @@ pub(in crate::renderer) fn supported_variant(v: WorldShaderVariantKey) -> bool {
 /// 0-9/16/17), so those programs are built against the Enhanced layout and draw
 /// with the frame's existing bind groups. RT variants keep their own modules.
 pub(in crate::renderer) fn dry_variant(v: WorldShaderVariantKey) -> Option<WorldShaderVariantKey> {
-    if !v.ocean || v.ray_traced_shadows {
+    if !v.ocean || v.ray_traced_shadows || v.point_lights {
         return None;
     }
     let dry = WorldShaderVariantKey { ocean: false, ..v };
@@ -110,6 +114,17 @@ pub(in crate::renderer) fn dry_variant(v: WorldShaderVariantKey) -> Option<World
 fn baked_relight_live(m: MaterialFragmentKey) -> bool {
     m.flags & (MATERIAL_FLAG_IMPLICIT_LIGHTMAP | MATERIAL_FLAG_EXPLICIT_LIGHTMAP) != 0 || (m.flags & MATERIAL_FLAG_VERTEX_LIT != 0 && m.flags & MATERIAL_FLAG_RGB_VERTEX != 0)
         || (m.flags_w & (MATERIAL_FLAG_SKY_OVERLAY | MATERIAL_FLAG_VERTEX_OVERLAY)) != 0
+}
+
+fn live_receiver(m: MaterialFragmentKey) -> bool {
+    // Vertex-lit BSP and inline models can receive the live probe lane too.
+    m.flags & MATERIAL_FLAG_DYNAMIC_RECEIVER != 0
+}
+
+fn cached_receiver(m: MaterialFragmentKey) -> bool {
+    m.flags & MATERIAL_FLAG_DYNAMIC_RECEIVER != 0
+        && (m.flags & (MATERIAL_FLAG_IMPLICIT_LIGHTMAP | MATERIAL_FLAG_EXPLICIT_LIGHTMAP | MATERIAL_FLAG_HAS_LIGHTMAP) != 0 || m.tc_gen == 1)
+        && m.flags_w & MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION == 0
 }
 
 fn disable_pom_features(v: &mut WorldShaderVariantKey) {
@@ -137,7 +152,8 @@ pub(in crate::renderer) fn effective_stage_variant(
 ) -> WorldShaderVariantKey {
     v = v.base_pass_key();
     let ninja_capable_snow = v.surface_deformation && m.vertex_recipe.surface_material == 14;
-    if !ninja_capable_snow && m.flags & MATERIAL_FLAGS_PBR == 0 {
+    if !ninja_capable_snow && !(v.cached_world_gi && cached_receiver(m))
+        && !(v.live_gi && live_receiver(m)) && m.flags & MATERIAL_FLAGS_PBR == 0 {
         disable_pbr_features(&mut v);
     }
     if m.flags_w & MATERIAL_FLAG_DETAIL == 0 {
@@ -152,6 +168,8 @@ pub(in crate::renderer) fn effective_stage_variant(
     if !baked_relight_live(m) {
         v.baked_sun_relight = false;
     }
+    v.cached_world_gi &= cached_receiver(m);
+    v.live_gi &= live_receiver(m);
     v
 }
 
@@ -165,6 +183,7 @@ const SPECIALIZED_DETAIL: u8 = 1 << 2;
 const SPECIALIZED_PLANAR: u8 = 1 << 3;
 const SPECIALIZED_DEFORMATION: u8 = 1 << 4;
 const SPECIALIZED_RELIGHT: u8 = 1 << 5;
+const SPECIALIZED_CACHED_GI: u8 = 1 << 6;
 
 fn specialized_feature_bits(v: WorldShaderVariantKey) -> u8 {
     (u8::from(v.pbr) * SPECIALIZED_PBR)
@@ -173,6 +192,7 @@ fn specialized_feature_bits(v: WorldShaderVariantKey) -> u8 {
         | (u8::from(v.planar_reflections) * SPECIALIZED_PLANAR)
         | (u8::from(v.surface_deformation) * SPECIALIZED_DEFORMATION)
         | (u8::from(v.baked_sun_relight) * SPECIALIZED_RELIGHT)
+        | (u8::from(v.cached_world_gi) * SPECIALIZED_CACHED_GI)
 }
 
 fn apply_specialized_features(mut v: WorldShaderVariantKey, features: u8) -> WorldShaderVariantKey {
@@ -188,6 +208,7 @@ fn apply_specialized_features(mut v: WorldShaderVariantKey, features: u8) -> Wor
     v.planar_reflections &= features & SPECIALIZED_PLANAR != 0;
     v.surface_deformation &= features & SPECIALIZED_DEFORMATION != 0;
     v.baked_sun_relight &= features & SPECIALIZED_RELIGHT != 0;
+    v.cached_world_gi &= features & SPECIALIZED_CACHED_GI != 0;
     v
 }
 
@@ -211,7 +232,8 @@ fn ordinary_specialized_features(
     let mut features = specialized_feature_bits(v);
     let snow = v.surface_deformation && u32::from(m.vertex_recipe.surface_material) == crate::renderer::MATERIAL_SNOW;
     let gi_receiver = m.flags & MATERIAL_FLAG_DYNAMIC_RECEIVER != 0
-        && (v.voxel_gi || v.irradiance_volume);
+        && (v.live_gi || v.irradiance_volume || (v.cached_world_gi && cached_receiver(m)));
+    if !cached_receiver(m) { features &= !SPECIALIZED_CACHED_GI; }
     if !snow && !gi_receiver && m.flags & MATERIAL_FLAGS_PBR == 0 {
         features &= !(SPECIALIZED_PBR | SPECIALIZED_POM);
     }
@@ -286,6 +308,8 @@ fn basic(v: WorldShaderVariantKey) -> bool {
         && !v.planar_reflections
         && !v.surface_deformation
         && !v.baked_sun_relight
+        && !v.cached_world_gi
+        && !v.live_gi
 }
 
 /// Classify the actual work of a BSP stage, NOT its texture name or numeric
@@ -319,6 +343,8 @@ fn hybrid_program(
         let minimal_variant = WorldShaderVariantKey {
             material_specialization: true,
             minimal_entries: true,
+            cached_world_gi: v.cached_world_gi && cached_receiver(m),
+            live_gi: v.live_gi && live_receiver(m),
             ..v
         };
         if minimal_variant.minimal_entry_compatible() {
@@ -388,7 +414,7 @@ fn program_key_with_reduction(
     // A uniform-driven shared relight measured 4-13% slower than mode-1
     // specialization (RTX 3060, costadelsol/ffa3): keep it specialized in mode 3.
     let shared_relight = v.program_mode == WorldProgramMode::Shared
-        && v.baked_sun_relight && baked_relight_live(m);
+        && ((v.baked_sun_relight && baked_relight_live(m)) || v.cached_world_gi);
     if !supported_variant(v) || !ordinary || shared_relight || baked_additive
         || v.program_mode == WorldProgramMode::Specialized
     {
@@ -429,7 +455,7 @@ fn program_key_with_reduction(
                 if matches!(choice, StageProgram::GeneratedBasic | StageProgram::GeneratedEnhanced) {
                     effective
                 } else {
-                    v
+                    WorldShaderVariantKey { cached_world_gi: false, live_gi: false, ..v }
                 },
                 alpha,
             );
@@ -494,10 +520,10 @@ pub(in crate::renderer) fn stage_rejection_reasons(
         exclude!(map_light_simulation, "map light simulation enabled");
         exclude!(source_map_world, "Source-style map world enabled");
         exclude!(vertex_dlights, "vertex dynamic lighting enabled");
-        exclude!(clustered_lite_dlights, "clustered-lite dynamic lighting enabled");
         exclude!(area_lights, "area lighting enabled");
         exclude!(irradiance_volume, "irradiance volume enabled");
-        exclude!(voxel_gi, "voxel GI enabled");
+        exclude!(live_gi, "live GI enabled");
+        exclude!(cached_world_gi, "cached World GI enabled");
         exclude!(local_shadows, "local shadows enabled");
         exclude!(cascaded_shadows, "cascaded shadows enabled");
         exclude!(ray_traced_shadows, "ray-traced shadows enabled");
@@ -512,26 +538,25 @@ pub(in crate::renderer) fn stage_rejection_reasons(
         exclude!(surface_deformation, "surface deformation enabled");
         exclude!(dynamic_light_debug, "dynamic-light debug enabled");
     } else {
-        if v.family() != WorldShaderFamily::Lean {
+        if (if v.program_mode == WorldProgramMode::Hybrid { WorldShaderVariantKey { live_gi: false, ..v }.family() } else { v.family() }) != WorldShaderFamily::Lean {
             reasons.push("world shader family is Enhanced (not Lean)");
             // `supported_variant` only tests family(), so report *which*
             // feature promoted the family. This is especially important for
             // Hybrid Ocean: the promoted world family covers dry BSP too.
             if v.ocean { reasons.push("global ocean shading forces Enhanced family"); }
-            if v.point_lights { reasons.push("point lighting forces Enhanced family"); }
+            if v.point_lights && !v.lean_point_lights { reasons.push("point lighting forces Enhanced family"); }
             if v.area_lights { reasons.push("area lighting forces Enhanced family"); }
             if v.irradiance_volume { reasons.push("irradiance volume forces Enhanced family"); }
-            if v.voxel_gi { reasons.push("voxel GI forces Enhanced family"); }
         }
         macro_rules! exclude { ($field:ident, $reason:literal) => {
             if v.$field { reasons.push($reason); }
         }; }
         // Must stay in sync with supported_variant(), not a broader list of
         // theoretically expensive features. PBR itself is allowed in 3/4.
+        exclude!(point_lights, "clustered point lighting requires full material entry");
         exclude!(source_map_world, "Source-style map world enabled");
         exclude!(map_light_simulation, "map light simulation enabled");
         exclude!(vertex_dlights, "vertex dynamic lighting enabled");
-        exclude!(clustered_lite_dlights, "clustered-lite dynamic lighting enabled");
         exclude!(local_shadows, "local shadows enabled");
         exclude!(cascaded_shadows, "cascaded shadows enabled");
         exclude!(ray_traced_shadows, "ray-traced shadows enabled");
@@ -661,6 +686,7 @@ pub(in crate::renderer) fn program_variant(
         StageProgram::Specialized | StageProgram::SpecializedLean => {
             m.specialized_features.map_or(v, |bits| apply_specialized_features(v, bits)).base_pass_key()
         }
+        StageProgram::Minimal => WorldShaderVariantKey { cached_world_gi: false, live_gi: false, ..v }.base_pass_key(),
         _ => v.base_pass_key(),
     }
 }
@@ -749,6 +775,21 @@ fn specialized_tc_mods(source: &str, recipe: VertexRecipe) -> String {
 
 /// Source generation is bounded by encountered normalized recipes. The module
 /// retains reusable helper definitions; only the generated entries are compiled.
+// Compose only the live Hybrid receiver. The normal lean module, native
+// descriptor layout and every GI-off generated source are byte-for-byte unchanged.
+fn compose_live_gi_receiver(mut source: String) -> String {
+    const STUB: &str = "fn rc_receiver_covered(input: VertexOut) -> bool { return false; }";
+    const ADD: &str = "        if ENABLE_CACHED_WORLD_GI && cached_world_debug_mode() != 0u && camera.render_flags.x == 0u {";
+    assert_eq!(source.matches(STUB).count(), 1, "live GI coverage anchor");
+    assert_eq!(source.matches(ADD).count(), 1, "live GI shading anchor");
+    source = source.replacen(STUB, include_str!("live_gi_receiver.wgsl"), 1);
+    source.replacen(ADD, concat!(
+        "        if (ENABLE_VOXEL_GI) {\n",
+        "            base = vec4<f32>(base.rgb + live_gi_indirect(input, albedo, surface_uv, weather, shared_frame, shared_pbr), base.a);\n",
+        "        }\n",
+        "        if ENABLE_CACHED_WORLD_GI && cached_world_debug_mode() != 0u && camera.render_flags.x == 0u {"), 1)
+}
+
 pub(in crate::renderer) fn generated_source(
     v: WorldShaderVariantKey,
     m: MaterialFragmentKey,
@@ -756,6 +797,9 @@ pub(in crate::renderer) fn generated_source(
     use std::fmt::Write;
     let mut source = crate::renderer::compose_world_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl")))
         .replace("\r\n", "\n");
+    if v.live_gi {
+        source = compose_live_gi_receiver(source);
+    }
     let mods = specialized_tc_mods(&source, m.vertex_recipe);
     replace_function_body(&mut source, "apply_tc_mods", &mods);
     let uv = match m.tc_gen {
@@ -838,9 +882,15 @@ pub(in crate::renderer) fn generated_source(
         if needs_position {
             generated.push_str("output.world_position = input.position;\n");
         }
+        if v.legacy_fog {
+            generated.push_str("output.fog_row = local_fog_row(input.position);\n");
+        }
         if v.static_bsp_ao {
             generated.push_str("output.sky_dir_ao = vec4<f32>(vec3<f32>(0.0), input.static_ao);\n");
         }
+    }
+    if v.live_gi {
+        generated.push_str("if (ENABLE_VOXEL_GI && voxel_gi.origin_enabled.w > 4.5) { output.sky_dir_ao = vec4<f32>(material_gi_vertex_coord(vertex_index, instance_index), output.sky_dir_ao.w); }\n");
     }
     if fields.iter().any(|(name, _)| *name == "static_ao_uv") {
         generated.push_str("let ao_uv = static_ao_vertex_uv(vertex_index, instance_index);\nif (ao_uv.x >= 0.0) { output.static_ao_uv = ao_uv; output.sky_dir_ao.w = 3.0; }\n");
@@ -872,6 +922,9 @@ pub(in crate::renderer) fn generated_source(
         );
     } else {
         let mut body = function_body(&source, "fs_world_minimal").to_owned();
+        if !v.legacy_fog {
+            body = body.replace("input.fog_row", "0.0");
+        }
         body = body
             .replace(
                 "input.world_ao.xyz",
@@ -927,11 +980,12 @@ impl GeneratedInterface {
             (shape.lightmap_uv, ("lightmap_uv", "vec2<f32>")),
             (shape.vertex_color, ("color", "vec4<f32>")),
             (needs_position, ("world_position", "vec3<f32>")),
-            (v.static_bsp_ao, ("sky_dir_ao", "vec4<f32>")),
+            (v.static_bsp_ao || v.live_gi, ("sky_dir_ao", "vec4<f32>")),
             (v.static_bsp_ao && v.static_bsp_ao_atlas, ("static_ao_uv", "vec2<f32>")),
             (enhanced, ("world_normal", "vec3<f32>")),
             (v.surface_deformation, ("shell_kind", "u32")),
-            (v.surface_deformation, ("shell_coverage", "f32")),
+            (enhanced && (v.surface_deformation || v.legacy_fog), ("shell_fog", "vec2<f32>")),
+            (!enhanced && v.legacy_fog, ("fog_row", "f32")),
             (baked, ("baked_sun_fit", "vec4<f32>")),
             (v.pbr && v.deluxe && v.pbr_vertex_lightgrid, ("pbr_lightgrid_direction", "vec4<f32>")),
             (v.pbr && v.deluxe && v.pbr_vertex_lightgrid, ("pbr_lightgrid_lighting", "vec4<f32>")),

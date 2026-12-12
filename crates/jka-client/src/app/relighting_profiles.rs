@@ -11,6 +11,10 @@ mod storage;
 mod tests;
 
 type Values = BTreeMap<String, String>;
+/// Former profile cvars now hardcoded to their defaults; dropped when loading.
+const RETIRED_PROFILE_CVARS: &[&str] = &[
+    "r_dynamicShadows", "r_blobShadowNPCs", "r_entitySunLighting", "r_staticWorldCsm", "r_entityShadowLight", "r_bakedLocalMethod",
+];
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PROFILES: usize = 256;
 
@@ -29,12 +33,9 @@ const LIGHTING_CVARS: &[&str] = &[
     "r_sunColor",
     "r_sunVisibility",
     "r_sunLighting",
-    "r_entitySunLighting",
     "r_sunShadowStrength",
-    "r_dynamicShadows",
-    "r_staticWorldCsm",
+    "cg_shadows",
     "r_entityAmbientLighting",
-    "r_entityShadowLight",
     "r_bakedSunRemoval",
     "r_bakedSunRemovalAuto",
     "r_bakedSunRemovalContour",
@@ -44,6 +45,8 @@ const LIGHTING_CVARS: &[&str] = &[
     "r_bakedSunEdgeSoftness",
     "r_bakedSunDirectLimit",
     "r_bakedIndirectScale",
+    "r_relightAmbientAuto",
+    "r_relightAmbient",
     "r_bakedIndirectSaturation",
     "r_bakedIndirectPower",
     "r_bakedIndirectHighlightPreserve",

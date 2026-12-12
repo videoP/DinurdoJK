@@ -925,9 +925,9 @@ pub(in crate::renderer) fn create_ocean_far_pipeline(
     constants.retain(|(name, _)| matches!(*name,
         "ENABLE_PBR" | "ENABLE_POINT_LIGHTS" | "ENABLE_MAP_LIGHT_SIMULATION"
         | "ENABLE_LEGACY_DLIGHTS" | "ENABLE_VERTEX_DLIGHTS"
-        | "ENABLE_CLUSTERED_LITE_DLIGHTS" | "ENABLE_AREA_LIGHTS"
+        | "ENABLE_AREA_LIGHTS"
         | "ENABLE_IRRADIANCE_VOLUME" | "ENABLE_VOXEL_GI"
-        | "ENABLE_LOCAL_SHADOWS" | "ENABLE_CASCADED_SHADOWS" | "ENABLE_CSM_COVERAGE"
+        | "ENABLE_LOCAL_SHADOWS" | "ENABLE_CASCADED_SHADOWS"
         | "ENABLE_PLANAR_REFLECTIONS" | "ENABLE_LEGACY_FOG"
         | "ENABLE_JUMP_SHADE"));
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {

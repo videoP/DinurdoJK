@@ -452,10 +452,6 @@ float local_light_attenuation(PointLight light, float distance_to_light) {
 #endif
 static const bool ENABLE_MAP_LIGHT_SIMULATION = DJK_ENABLE_MAP_LIGHT_SIMULATION;
 
-#ifndef DJK_ENABLE_CLUSTERED_LITE_DLIGHTS
-#define DJK_ENABLE_CLUSTERED_LITE_DLIGHTS false
-#endif
-static const bool ENABLE_CLUSTERED_LITE_DLIGHTS = DJK_ENABLE_CLUSTERED_LITE_DLIGHTS;
 
 float local_light_surface_scale(PointLight light) {
     if (light.shadow.y < 0.0) {
@@ -463,9 +459,6 @@ float local_light_surface_scale(PointLight light) {
     }
     if (ENABLE_MAP_LIGHT_SIMULATION && light.shadow.y > 0.5) {
         return 1.0;
-    }
-    if (ENABLE_CLUSTERED_LITE_DLIGHTS && light.shadow.w >= 0.5) {
-        return 2.20;
     }
     return 0.35;
 }

@@ -46,7 +46,7 @@ impl Forward {
             None => VoxelProbeGiUniform {origin_enabled:[0.0,0.0,0.0,mode],inv_cell:atlas_layout.map(|value|value as f32),bounds_strength:[size[0] as f32,size[1] as f32,if world_contributes {1.0} else {-1.0},1.0]},
         };
         let uniform_buffer=device.create_buffer_init(&wgpu::util::BufferInitDescriptor{label:Some("RC transient GI ABI"),contents:bytemuck::bytes_of(&params),usage:wgpu::BufferUsages::UNIFORM});
-        let gpu=VoxelProbeGiGpu{enabled:true,_point_texture:point,point_view,_area_texture:area,area_view,uniform_buffer};
+        let gpu=VoxelProbeGiGpu{_point_texture:point,point_view,_area_texture:area,area_view,uniform_buffer};
         let shader=crate::renderer::screen_slang::rc_program(device,"RC receiver pack",crate::renderer::screen_slang::RcShader::Forward,include_str!("forward.wgsl").to_owned());
         Ok(Self{gpu,pipeline:super::pipeline(device,&shader,"pack"),size,cached_group:None})
     }

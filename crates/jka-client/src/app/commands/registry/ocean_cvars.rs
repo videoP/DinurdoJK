@@ -54,16 +54,6 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
         range: "0.25..100 feet", description: "Lake fog distance in feet (Source $fogend), shared above and below the surface; also the depth below which submerged geometry is culled from above.",
         kind: CvarType::Float { min: 0.25, max: 100.0 }, field: ocean_settings.lake.opaque_depth, archive: 27375
     }
-    APP_R_LAKESOURCESTYLE {
-        name: "r_lakeSourceStyle", default: "0",
-        range: "0|1", description: "Lake water material: 0 HL2 canal water (animated normal, 128-unit tiles), 1 HL2 open coast water (static normal, three scrolling layers, 768-unit tiles).",
-        kind: CvarType::Int { min: 0, max: 1 }, field: ocean_settings.lake.source_style, archive: 27395
-    }
-    APP_R_LAKESOURCECUBEMAPFADE {
-        name: "r_lakeSourceCubemapFade", default: "50",
-        range: "0..500 m", description: "Lake water: distance where reflections start fading to the sky cubemap (HL2 cheap water), fully cubemap at 1.5x. 0 keeps real reflections at every distance.",
-        kind: CvarType::Float { min: 0.0, max: 500.0 }, field: ocean_settings.lake.source_cubemap_fade, archive: 27396
-    }
     APP_R_LAKEUNDERWATERMODE {
         name: "r_lakeUnderwaterMode", default: "4",
         range: "4|5|6", description: "Lakes submerged view: 4 Godot submerged fog (shared with Hybrid), 5 Fluid Ninja (the river's underwater post material: distortion, distance tint, meniscus, caustics), 6 Source (HL2 underwater view). Costs only while the camera is underwater.",
@@ -101,22 +91,22 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
     }
     APP_R_OCEANLONGWAVES {
         name: "r_oceanLongWaves", default: "0",
-        range: "0..4096", description: "Blue Water / Hybrid: rebuild the FFT's long waves (its largest tile) from this many stronger waves with the same total height, wavelength and direction spread, instead of thousands of weak ones. 0 = original spectrum. Shorter waves are unchanged. Look test for a wave count the server could sum.",
+        range: "0..4096", description: "Hybrid: rebuild the FFT's long waves (its largest tile) from this many stronger waves with the same total height, wavelength and direction spread, instead of thousands of weak ones. 0 = original spectrum. Shorter waves are unchanged. Look test for a wave count the server could sum.",
         kind: CvarType::Int { min: 0, max: 4096 }, field: ocean_settings.long_waves, archive: 27390
     }
     APP_R_OCEANMEDIUMWAVES {
         name: "r_oceanMediumWaves", default: "0",
-        range: "0..4096", description: "Blue Water / Hybrid: rebuild the FFT's medium waves (its second tile) from this many stronger waves with the same total height and spread. 0 = original spectrum. Pair with r_oceanLongWaves.",
+        range: "0..4096", description: "Hybrid: rebuild the FFT's medium waves (its second tile) from this many stronger waves with the same total height and spread. 0 = original spectrum. Pair with r_oceanLongWaves.",
         kind: CvarType::Int { min: 0, max: 4096 }, field: ocean_settings.medium_waves, archive: 27391
     }
     APP_R_OCEANSMALLWAVEDETAIL {
         name: "r_oceanSmallWaveDetail", default: "1",
-        range: "0..16", description: "Blue Water / Hybrid: height multiplier for the FFT's fine chop (its smallest tile). Raise it for more small surface variation. Visual only: physics never sums these waves. 1 = Blue Water's own spectrum.",
+        range: "0..16", description: "Hybrid: height multiplier for the FFT's fine chop (its smallest tile). Raise it for more small surface variation. Visual only: physics never sums these waves. 1 = Blue Water's own spectrum.",
         kind: CvarType::Float { min: 0.0, max: 16.0 }, field: ocean_settings.small_wave_detail, archive: 27392
     }
     APP_R_OCEANMEDIUMWAVEDETAIL {
         name: "r_oceanMediumWaveDetail", default: "1",
-        range: "0..16", description: "Blue Water / Hybrid: height multiplier for the FFT's medium waves (its second tile, a few metres to ~20 m). Raise it for more mid-size surface variation. 1 = Blue Water's own spectrum.",
+        range: "0..16", description: "Hybrid: height multiplier for the FFT's medium waves (its second tile, a few metres to ~20 m). Raise it for more mid-size surface variation. 1 = Blue Water's own spectrum.",
         kind: CvarType::Float { min: 0.0, max: 16.0 }, field: ocean_settings.medium_wave_detail, archive: 27393
     }
     APP_R_HYBRIDBREAKER {
@@ -136,12 +126,12 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
     }
     APP_R_OCEANWAKE {
         name: "r_oceanWake", default: "0",
-        range: "0..1", description: "Native / Hybrid ocean: 0 JKA's own water interaction only; 1 Blue Water's ship wake (dispersive wake field, trail foam, bow waves, hull foam, impact rings) for A/B. Drive it with the oceanwake command.",
+        range: "0..1", description: "Hybrid ocean: 0 JKA's own water interaction only; 1 Blue Water's ship wake (dispersive wake field, trail foam, bow waves, hull foam, impact rings) for A/B. Drive it with the oceanwake command.",
         kind: CvarType::Int { min: 0, max: 1 }, field: ocean_settings.blue_wake, archive: 27330
     }
     APP_R_OCEANSPINDRIFT {
         name: "r_oceanSpindrift", default: "0",
-        range: "0..1", description: "Native / Hybrid ocean: Blue Water's spindrift, wisps of spray torn off breaking crests from a gale's wind (13 m/s, set the wind in Water settings). 0 off.",
+        range: "0..1", description: "Hybrid ocean: Blue Water's spindrift, wisps of spray torn off breaking crests from a gale's wind (13 m/s, set the wind in Water settings). 0 off.",
         kind: CvarType::Int { min: 0, max: 1 }, field: ocean_settings.spindrift, archive: 27331
     }
     APP_R_HYBRIDREFRACTIONMODE {
@@ -354,35 +344,10 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
         range: "0..3", description: "0 exact JKA footprint+PVS; 1 bounds/PVS only; 2 no boundary/PVS test (diagnostic); 3 exact with per-tile candidate masks.",
         kind: CvarType::Int { min: 0, max: 3 }, field: ocean_settings.blue_water_boundary_mode, archive: 25192
     }
-    APP_R_BLUEWATERCAUSTICMODE {
-        name: "r_blueWaterCausticsMode", default: "0",
-        range: "0..3", description: "Native: 0 compute every frame, 1 on FFT updates, 2 disabled. Legacy 3 (Godot) now belongs to r_hybridCausticsMode.",
-        kind: CvarType::Int { min: 0, max: 3 }, field: ocean_settings.blue_water_caustics_mode, archive: 25193
-    }
-    APP_R_BLUEWATERUNDERWATERMODE {
-        name: "r_blueWaterUnderwaterMode", default: "0",
-        range: "0..5", description: "Native: 0 full, 1 no motes, 2 no composite, 3 submerged-only, 5 Fluid Ninja (the river's underwater post material). Legacy 4 now belongs to r_hybridUnderwaterMode.",
-        kind: CvarType::Int { min: 0, max: 5 }, field: ocean_settings.blue_water_underwater_mode, archive: 25197
-    }
-    APP_R_BLUEWATERPREPAREGODOTMESH {
-        name: "r_blueWaterPrepareGodotMesh", default: "0",
-        range: "0|1", description: "A/B: update Godot ocean clipmap indices above water in Blue Water mode. Hybrid mode always prepares them for submersion.",
-        kind: CvarType::Bool, field: ocean_settings.blue_water_prepare_godot_mesh, archive: 25194
-    }
     APP_R_BLUEWATERADAPTER {
         name: "r_blueWaterAdapter", default: "1",
         range: "0|1", description: "A/B: generate legacy displacement/normal textures for JKA water consumers. 0 freezes these textures, Blue Water surface unaffected.",
         kind: CvarType::Bool, field: ocean_settings.blue_water_adapter, archive: 25195
-    }
-    APP_R_BLUEWATERSSR {
-        name: "r_blueWaterSSR", default: "1",
-        range: "0|1", description: "A/B: native screen-space reflection rays only; sky/environment reflection remains.",
-        kind: CvarType::Bool, field: ocean_settings.blue_water_ssr, archive: 25196
-    }
-    APP_R_BLUEWATERREFRACTIONMODE {
-        name: "r_blueWaterRefractionMode", default: "2",
-        range: "0..2", description: "A/B: 0 off; 1 inexpensive Godot-style screen offset; 2 physical scene ray trace.",
-        kind: CvarType::Int { min: 0, max: 2 }, field: ocean_settings.blue_water_refraction_mode, archive: 25199
     }
     APP_R_OCEANSCREENLODPIXELS {
         name: "r_oceanScreenLodPixels", default: "0",
@@ -736,7 +701,7 @@ app_cvars! {
     }
     APP_R_BLUEWATERREFRACTION {
         runtime: CvarDef::new("r_blueWaterRefraction", "0.1", "0..0.15",
-            "Blue Water refraction strength; 0 disables. Select cheap screen offset or physical trace with r_blueWaterRefractionMode.",
+            "Blue Water refraction strength; 0 disables. Select cheap screen offset or physical trace with r_hybridRefractionMode.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.ocean_settings.blue_water_refraction.to_string()),
             |app, value| App::cvar_set_blue_water_refraction(app, APP_R_BLUEWATERREFRACTION.entry.name, &value.to_string()))
@@ -753,80 +718,6 @@ app_cvars! {
         implementations: [impl App {
             fn cvar_set_blue_water_refraction(&mut self, name: &str, value: &str) -> Result<(), String> {
                 self.video.ocean_settings.blue_water_refraction = Self::parse_cvar_finite(name, value)?.clamp(0.0, 0.15);
-                self.commit_ocean_settings();
-                Ok(())
-            }
-        }]
-    }
-    APP_R_BLUEWATERTRANSPARENCY {
-        runtime: CvarDef::new("r_blueWaterTransparency", "1", "0.1..10",
-            "Optical travel distance multiplier for Blue Water; higher is clearer, 1 preserves upstream calibration.",
-            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
-            |app: &App| CvarValue::String(app.video.ocean_settings.blue_water_optics.transparency.to_string()),
-            |app, value| App::cvar_set_blue_water_transparency(app, APP_R_BLUEWATERTRANSPARENCY.entry.name, &value.to_string()))
-            .with_text_setter(App::cvar_set_blue_water_transparency, None),
-        config: CvarBinding {
-            load_video: Some(|settings, _name, value, _context| {
-                if let Ok(v) = value.parse::<f32>() {
-                    if v.is_finite() { settings.ocean_settings.blue_water_optics.transparency = v.clamp(0.1, 10.0); }
-                }
-            }),
-            archive: Some((25155, |state| state.video.ocean_settings.blue_water_optics.transparency.to_string())),
-            ..CvarBinding::NONE
-        },
-        implementations: [impl App {
-            fn cvar_set_blue_water_transparency(&mut self, name: &str, value: &str) -> Result<(), String> {
-                self.video.ocean_settings.blue_water_optics.transparency = Self::parse_cvar_finite(name, value)?.clamp(0.1, 10.0);
-                self.commit_ocean_settings();
-                Ok(())
-            }
-        }]
-    }
-    APP_R_BLUEWATERWATERCOLOR {
-        runtime: CvarDef::new("r_blueWaterWaterColor", "", "r g b (0..1)",
-            "sRGB tint of the Blue Water body and transmitted crest light.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
-            |app: &App| { let c = app.video.ocean_settings.blue_water_optics.water_color;
-                CvarValue::String(format!("{} {} {}", c[0], c[1], c[2])) },
-            |app, value| App::cvar_set_blue_water_water_color(app, APP_R_BLUEWATERWATERCOLOR.entry.name, &value.to_string()))
-            .with_text_setter(App::cvar_set_blue_water_water_color, None),
-        config: CvarBinding {
-            load_video: Some(|settings, _name, value, _context| {
-                if let Some(c) = parse_vec3(value) {
-                    if c.iter().all(|v| v.is_finite()) { settings.ocean_settings.blue_water_optics.water_color = c.map(|v| v.clamp(0.0, 1.0)); }
-                }
-            }),
-            archive: Some((25156, |state| { let c = state.video.ocean_settings.blue_water_optics.water_color;
-                format!("{} {} {}", c[0], c[1], c[2]) })),
-            ..CvarBinding::NONE
-        },
-        implementations: [impl App {
-            fn cvar_set_blue_water_water_color(&mut self, name: &str, value: &str) -> Result<(), String> {
-                self.video.ocean_settings.blue_water_optics.water_color = Self::parse_cvar_floats(name, value)?;
-                self.commit_ocean_settings();
-                Ok(())
-            }
-        }]
-    }
-    APP_R_BLUEWATERFOGCOLOR {
-        runtime: CvarDef::new("r_blueWaterFogColor", "", "r g b (0..1)",
-            "sRGB color of Blue Water underwater scattering.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
-            |app: &App| { let c = app.video.ocean_settings.blue_water_optics.fog_color;
-                CvarValue::String(format!("{} {} {}", c[0], c[1], c[2])) },
-            |app, value| App::cvar_set_blue_water_fog_color(app, APP_R_BLUEWATERFOGCOLOR.entry.name, &value.to_string()))
-            .with_text_setter(App::cvar_set_blue_water_fog_color, None),
-        config: CvarBinding {
-            load_video: Some(|settings, _name, value, _context| {
-                if let Some(c) = parse_vec3(value) {
-                    if c.iter().all(|v| v.is_finite()) { settings.ocean_settings.blue_water_optics.fog_color = c.map(|v| v.clamp(0.0, 1.0)); }
-                }
-            }),
-            archive: Some((25157, |state| { let c = state.video.ocean_settings.blue_water_optics.fog_color;
-                format!("{} {} {}", c[0], c[1], c[2]) })),
-            ..CvarBinding::NONE
-        },
-        implementations: [impl App {
-            fn cvar_set_blue_water_fog_color(&mut self, name: &str, value: &str) -> Result<(), String> {
-                self.video.ocean_settings.blue_water_optics.fog_color = Self::parse_cvar_floats(name, value)?;
                 self.commit_ocean_settings();
                 Ok(())
             }
@@ -1010,7 +901,7 @@ app_cvars! {
     }
     APP_R_OCEANTYPE {
         runtime: CvarDef::new("r_oceanType", "4", "0..4",
-            "Water promotion: 0 stock JKA, 1 Godot ocean, 2 native Blue Water ocean, 3 Hybrid ocean, 4 Blue Water lakes/ponds (Source water, no FFT).",
+            "Water promotion: 0 stock JKA, 1 Godot ocean, 2 legacy alias for Hybrid, 3 Hybrid ocean, 4 lakes/ponds (Source water, no FFT).",
             CvarType::Int { min: 0, max: 4 }, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Int(i32::from(app.ocean_type())),
             |app, value| {
@@ -1024,7 +915,7 @@ app_cvars! {
                     if v <= 4 {
                         settings.ocean = v != 0;
                         if v != 0 {
-                            settings.ocean_settings.backend = v - 1;
+                            settings.ocean_settings.backend = if v == 2 { 2 } else { v - 1 };
                         }
                     }
                 }
@@ -1040,7 +931,7 @@ app_cvars! {
     }
     APP_R_OCEANSURFACEPIXELS {
         runtime: CvarDef::new("r_oceanSurfacePixels", "1", "0|1",
-            "Diagnostic A/B: 0 skips promoted ocean surface draws (Godot, native Blue Water, Hybrid and infinity); FFT, foam and mesh updates continue. 1 renders normally.",
+            "Diagnostic A/B: 0 skips promoted ocean surface draws (Godot, Hybrid and infinity); FFT, foam and mesh updates continue. 1 renders normally.",
             CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Bool(app.video.ocean_settings.surface_pixels),
             |app, value| {
@@ -1197,22 +1088,6 @@ app_cvars! {
                 let CvarValue::Int(v) = value else { unreachable!() };
                 app.video.ocean_settings.far_shader = v as u32;
                 app.commit_ocean_settings();
-                Ok(())
-            }),
-        config: CvarBinding::NONE,
-        implementations: []
-    }
-    APP_R_OCEANBACKEND {
-        runtime: CvarDef::new("r_oceanBackend", "0", "0|1",
-            "Legacy compatibility alias: 0 Godot; 1 native Blue Water. Use r_oceanType for Off/Hybrid.",
-            CvarType::Int { min: 0, max: 1 }, CvarFlags::NONE, LatchScope::None,
-            |app: &App| CvarValue::Int(i32::from(app.video.ocean_settings.backend != 0)),
-            |app, value| {
-                let CvarValue::Int(backend) = value else { unreachable!() };
-                let backend = backend as u8;
-                if app.video.ocean_settings.backend != backend || !app.video.ocean {
-                    app.set_ocean_type(backend + 1);
-                }
                 Ok(())
             }),
         config: CvarBinding::NONE,

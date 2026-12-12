@@ -48,7 +48,7 @@ mod ninja_coast_dump;
 mod ninja_underwater;
 pub(crate) mod source_underwater;
 pub(crate) use ninja_underwater::{Textures as NinjaUnderwaterTextures, View as NinjaUnderwaterView};
-/// r_blueWaterUnderwaterMode / r_hybridUnderwaterMode 5: the Fluid Ninja
+/// r_hybridUnderwaterMode 5: the Fluid Ninja
 /// river's submerged post material in place of Blue Water's composite.
 pub(crate) const NINJA_UNDERWATER_MODE: u8 = 5;
 /// r_lakeUnderwaterMode 6: HL2's underwater view for Source lake water.
@@ -1543,7 +1543,7 @@ impl CascadeSettings {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OceanSettings {
-    /// 0 Godot/Unified, 1 native Blue Water, 2 Hybrid, 3 lakes/ponds.
+    /// 0 Godot/Unified, 1 retired (migrates to 2), 2 Hybrid, 3 lakes/ponds.
     /// Off is represented by the existing r_ocean enable state.
     pub backend: u8,
     pub lake: LakeSettings,
@@ -1595,7 +1595,7 @@ pub struct OceanSettings {
     pub pixel_detail_debug: bool,
     pub blue_water_waves: BlueWaterWaves,
     /// Hybrid-only: 1 = original Blue Water FFT, 0 = authored Gerstner swell.
-    /// Independent of Godot's authored.slosh; Native backend ignores this setting.
+    /// Independent of Godot's authored.slosh.
     pub hybrid_fft_blend: f32,
     /// A/B: 0 original; 1 compression limit; 2 bounded spilling crests; 3 conservative spill.
     pub hybrid_breaker: u8,
@@ -1636,15 +1636,13 @@ pub struct OceanSettings {
     /// 0 full native, 1 native without motes, 2 no composite,
     /// 3 native only when submerged, 4 legacy composite when submerged.
     pub blue_water_underwater_mode: u8,
-    /// Allow legacy Godot clipmap index recomputation/upload while running Blue Water.
-    pub blue_water_prepare_godot_mesh: bool,
     /// Blue Water-to-JKA displacement/normal compute bridge (other water consumers).
     /// Disable for A/B only; downstream legacy effects may sample frozen data.
     pub blue_water_adapter: bool,
     /// Gate native screen-space reflection ray tracing (sky reflection remains).
     pub blue_water_ssr: bool,
     /// Hybrid-only choices: preserve the working Godot transmission, caustics,
-    /// submerged surface and cheaper refraction without modifying pure Blue Water.
+    /// submerged surface and cheaper refraction.
     pub hybrid_refraction_mode: u8,
     /// 0 native, 1 native FFT, 2 off, 3 Godot curvature, 4 procedural animated.
     pub hybrid_caustics_mode: u8,
@@ -1844,7 +1842,6 @@ impl Default for OceanSettings {
             blue_water_boundary_mode: 3,
             blue_water_caustics_mode: 0,
             blue_water_underwater_mode: 0,
-            blue_water_prepare_godot_mesh: false,
             blue_water_adapter: true,
             blue_water_ssr: true,
             hybrid_refraction_mode: 1,
@@ -1984,7 +1981,7 @@ impl OceanSettings {
     /// retains its own transparency-distance and user multiplier.
     pub fn underwater_cull_distance(self) -> f32 {
         // Underwater mode 5 (settings resolved for GPU): the Fluid Ninja look's host fade end.
-        if self.blue_water_underwater_mode == NINJA_UNDERWATER_MODE && matches!(self.backend, 1 | 2 | 3) {
+        if self.blue_water_underwater_mode == NINJA_UNDERWATER_MODE && matches!(self.backend, 2 | 3) {
             return ninja_underwater::cull_distance_units(self.ninja_underwater_distance_mult());
         }
         // Godot submerged under a Ninja surface: the same medium as compact Hybrid,
@@ -2015,7 +2012,7 @@ impl OceanSettings {
     /// the default keeps the authored Ninja look.
     pub fn ninja_underwater_distance_mult(self) -> f32 {
         let transparency = match self.backend {
-            1 | 2 => self.blue_water_optics.transparency,
+            2 => self.blue_water_optics.transparency,
             3 => self.lake.transparency / LakeSettings::default().transparency,
             _ => 1.0,
         };
@@ -2033,7 +2030,7 @@ impl OceanSettings {
             3 => (self.lake.opaque_depth * 0.3048 + self.lake.amplitude * 0.0254) * OCEAN_UNITS_PER_METER,
             2 if self.ninja_requested() => self.ninja_surface_cull_depth().unwrap_or_else(|| self.optics.cull_distance()),
             // Native and Hybrid keep the Blue Water surface above water in every underwater mode.
-            1 | 2 => self.blue_water_optics.absorption_cull_distance_units(),
+            2 => self.blue_water_optics.absorption_cull_distance_units(),
             _ => self.optics.cull_distance(),
         }
     }
@@ -2095,8 +2092,9 @@ impl OceanSettings {
     }
 
     /// Resolve experimental Hybrid optics into the existing Blue Water GPU
-    /// fields at the render boundary. Pure Blue Water remains independent.
+    /// fields at the render boundary.
     pub fn resolved_for_gpu(mut self) -> Self {
+        if self.backend == 1 { self.backend = 2; }
         if self.backend == 3 {
             // Lakes retain flat-plane classification; they share Hybrid's
             // submerged material/fog while all lake simulation stays disabled.
@@ -2105,7 +2103,6 @@ impl OceanSettings {
             self.blue_water_underwater_mode = self.lake.underwater_mode;
             self.blue_water_adapter = false;
             self.blue_water_ssr = false;
-            self.blue_water_prepare_godot_mesh = false;
             self.blue_wake = 0;
             self.spindrift = 0;
             self.sea_spray = false;
@@ -2134,7 +2131,6 @@ impl OceanSettings {
                 self.hybrid_fft_blend = if self.ninja_fft() { 1.0 } else { 0.0 };
                 self.blue_water_caustics_mode = 2;
                 self.blue_water_refraction_mode = 0;
-                self.blue_water_prepare_godot_mesh = false;
                 self.blue_wake = 0;
                 self.interaction = false;
                 self.spindrift = 0;
@@ -2146,8 +2142,7 @@ impl OceanSettings {
                 if self.hybrid_material == 2 { self.blue_water_ssr = false; }
             }
             // Both the Blue Water surface above and legacy submerged optics
-            // observe Hybrid's own appearance. Preserve each pure backend's
-            // saved appearance for switching/A-B.
+            // observe Hybrid's own appearance. Godot retains its own archived optics.
             self.blue_water_optics.transparency = self.hybrid_transparency;
             // One Hybrid color: the water color is also the underwater fog.
             self.blue_water_optics.fog_color = self.hybrid_water_color;
@@ -2159,11 +2154,6 @@ impl OceanSettings {
             self.optics.transparency = (optics::Settings::default().transparency
                 * self.hybrid_transparency).clamp(1.0, 65536.0);
             self.optics.fog_color = self.hybrid_water_color;
-        } else if self.backend == 1 {
-            // Old configs may still contain the pre-split hybrid-only modes.
-            // Never let them silently turn Godot optics back on in Native.
-            if self.blue_water_caustics_mode >= 3 { self.blue_water_caustics_mode = 0; }
-            if self.blue_water_underwater_mode == 4 { self.blue_water_underwater_mode = 0; }
         }
         if self.blue_water_underwater_mode == NINJA_UNDERWATER_MODE && !jka_ninja::INCLUDED {
             self.blue_water_underwater_mode = 0;
@@ -2195,7 +2185,7 @@ impl OceanSettings {
     }
 
     pub fn sanitize(mut self) -> Self {
-        self.backend = self.backend.min(3);
+        self.backend = if self.backend == 1 { 2 } else { self.backend.min(3) };
         self.hybrid_breaker = self.hybrid_breaker.min(3);
         self.hybrid_material = self.hybrid_material.min(4);
         self.ninja_preset = self.ninja_preset.min(1);
@@ -2471,7 +2461,7 @@ pub struct OceanGpu {
     blue_water: Option<blue_water::BlueWaterOcean>,
     lakes: Option<lakes::LakeRenderer>,
     lake_normal: wgpu::TextureView,
-    /// HL2 `dev/water_normal` frames for lake water, loaded on first use.
+    /// Static HL2 open-water normal, loaded on first use.
     source_water_normal: Option<wgpu::TextureView>,
     lake_actors: std::sync::Arc<Vec<interaction::ActorSample>>,
     /// Lazily created: only Hybrid classification asks for the real eye-wave height.
@@ -2922,7 +2912,7 @@ impl OceanGpu {
             });
             OceanLodSnapshot{_texture:texture,view,_bind_group:bind_group,foam,size}
         });
-        let blue_water = matches!(settings.backend, 1 | 2).then(|| blue_water::BlueWaterOcean::new(device));
+        let blue_water = (settings.backend == 2).then(|| blue_water::BlueWaterOcean::new(device));
         let render_displacement_view = blue_water.as_ref().map_or_else(|| displacement_view.clone(), |blue| blue.displacement_view.clone());
         let render_normal_view = blue_water.as_ref().map_or_else(|| normal_view.clone(), |blue| blue.normal_view.clone());
         let render_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor { label:Some("Ocean render bind group"), layout:render_layout, entries:&[
@@ -3173,7 +3163,7 @@ impl OceanGpu {
         promoted: impl Iterator<Item = &'a appearance::PromotedOcean> + Clone, overrides: &[(usize, OceanSettings)],
     ) {
         let enabled = enabled && self.settings.backend != 3
-            && !(self.settings.blue_water_coast && matches!(self.settings.backend,1|2));
+            && !(self.settings.blue_water_coast && self.settings.backend == 2);
         let pointer=atlas.map_or(0,|a|std::sync::Arc::as_ptr(a) as usize);
         if !enabled && self.coastal.is_none() {return;}
         let candidates=promoted.filter(|p|pool==0 || p.index+1==pool as usize);
@@ -4250,6 +4240,7 @@ mod tests {
         settings.hybrid_underwater_mode = 0;
         assert!(!settings.resolved_for_gpu().uses_godot_underwater());
         settings.backend = 1;
+        assert_eq!(settings.resolved_for_gpu().backend, 2);
         assert!(!settings.resolved_for_gpu().uses_godot_underwater());
     }
 
@@ -4359,17 +4350,13 @@ mod tests {
     }
 
     #[test]
-    fn hybrid_gerstner_settings_do_not_change_godot_or_native_backends() {
+    fn hybrid_gerstner_settings_do_not_change_godot_backend() {
         let mut settings = OceanSettings::default();
         let original = make_render_uniform(true, &settings);
         settings.hybrid_fft_blend = 0.0;
         settings.hybrid_swell.amplitude = 1024.0;
         assert_eq!(original.swell, make_render_uniform(true, &settings).swell);
         assert_eq!(original.map_scales, make_render_uniform(true, &settings).map_scales);
-        settings.backend = 1;
-        let data = hybrid_swell_uniform(&settings, 10.0);
-        assert_eq!(data[0][3], 0.0);
-        assert_eq!(data[1][2], 1.0);
     }
 
     #[test]
@@ -5078,7 +5065,7 @@ mod ocean_fft_heading_tests {
                 view_formats: &[],
             });
             let view = albedo.create_view(&Default::default());
-            for backend in [0, 1, 2] {
+            for backend in [0, 2] {
                 let settings = OceanSettings { backend, map_size: 256,
                     updates_per_second: 48.0, ..Default::default() };
                 let mut ocean = OceanGpu::new(&device, &queue, &layout, &view, settings);
@@ -5222,7 +5209,7 @@ mod ocean_backend_selection_tests {
         assert_eq!(resolved.blue_water_optics.transparency, 2.0);
         assert_eq!(settings.blue_water_optics, BlueWaterOptics::default());
         settings.backend = 1;
-        assert_eq!(settings.resolved_for_gpu().blue_water_optics, BlueWaterOptics::default());
+        assert_eq!(settings.resolved_for_gpu().blue_water_optics, resolved.blue_water_optics);
     }
 
     #[test]
@@ -5245,40 +5232,22 @@ mod ocean_backend_selection_tests {
             assert_eq!(resolved.godot_capture_caustics_strength(), 3.0);
             assert_eq!(resolved.sanitize().blue_water_caustics_mode, mode);
         }
-        let mut native = OceanSettings::default();
-        native.backend = 1;
-        native.optics.caustics = 3.0;
-        assert_eq!(native.resolved_for_gpu().godot_capture_caustics_strength(), 0.0);
         let mut godot = OceanSettings::default();
         godot.backend = 0;
         assert_eq!(godot.godot_capture_caustics_strength(), godot.optics.caustics);
     }
 
     #[test]
-    fn native_and_hybrid_optics_are_independent() {
-        let mut native = OceanSettings::default();
-        native.backend = 1;
-        assert_eq!(native.resolved_for_gpu().blue_water_refraction_mode, 2);
-        assert_eq!(native.resolved_for_gpu().blue_water_caustics_mode, 0);
-        assert_eq!(native.resolved_for_gpu().blue_water_underwater_mode, 0);
-        assert!(native.resolved_for_gpu().blue_water_ssr);
-
-        let mut hybrid = native;
-        hybrid.backend = 2;
-        let resolved = hybrid.resolved_for_gpu().sanitize();
-        assert_eq!(resolved.blue_water_refraction_mode, 1);
-        assert_eq!(resolved.blue_water_caustics_mode, 3);
-        assert_eq!(resolved.blue_water_underwater_mode, 4);
-        assert!(!resolved.blue_water_ssr);
-        // Old configs that contained Hybrid's former Bluewater controls must
-        // not make Native silently invoke the Godot receiver/submerged path.
-        native.blue_water_caustics_mode = 3;
-        native.blue_water_underwater_mode = 4;
-        assert_eq!(native.resolved_for_gpu().blue_water_caustics_mode, 0);
-        assert_eq!(native.resolved_for_gpu().blue_water_underwater_mode, 0);
-        // Resolving one backend must never overwrite the persisted selection
-        // for the other backend.
-        assert_eq!(hybrid.blue_water_refraction_mode, 2);
-        assert_eq!(hybrid.blue_water_caustics_mode, 0);
+    fn retired_native_backend_resolves_to_hybrid() {
+        let mut legacy = OceanSettings::default();
+        legacy.backend = 1;
+        let resolved = legacy.resolved_for_gpu().sanitize();
+        assert_eq!(resolved.backend, 2);
+        assert_eq!(legacy.sanitize().backend, 2);
+        assert_eq!(resolved.blue_water_refraction_mode, legacy.hybrid_refraction_mode);
+        assert_eq!(resolved.blue_water_caustics_mode, legacy.hybrid_caustics_mode);
+        assert_eq!(resolved.blue_water_underwater_mode, legacy.hybrid_underwater_mode);
+        assert_eq!(resolved.blue_water_ssr, legacy.hybrid_ssr);
     }
+
 }

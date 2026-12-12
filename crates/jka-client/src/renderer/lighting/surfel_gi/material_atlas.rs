@@ -301,6 +301,7 @@ pub(super) fn build(
                     material: 0,
                     texture: 0,
                     owner: 1,
+                    patch_group: 0,
                     positions: vs.map(|v| v.position),
                     normals: vs.map(|v| v.normal),
                     uvs: vs.map(|v| {

@@ -21,7 +21,8 @@ bool baked_local_receiver(VertexOut input) {
     return (lighting_settings.baked_sun_debug_mode.z & 2u) != 0u && composed_lightmap_receiver(input);
 }
 bool local_light_already_baked(PointLight light, VertexOut input) {
-    return light.shape.w > 0.5 && baked_local_receiver(input) && !dynamic_light_debug_enabled();
+    let cached_vertex_lamps = (lighting_settings.baked_sun_debug_mode.w & (1u << 14u)) != 0u && (material_flags() & (MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_OPAQUE_STAGE)) == (MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_OPAQUE_STAGE) && (material_flags() & (MATERIAL_FLAG_IMPLICIT_LIGHTMAP | MATERIAL_FLAG_EXPLICIT_LIGHTMAP | MATERIAL_FLAG_HAS_LIGHTMAP)) == 0u && (material_flags_w() & MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION) == 0u && input.shell_kind == 0u;
+    return light.shape.w > 0.5 && (baked_local_receiver(input) || cached_vertex_lamps) && !dynamic_light_debug_enabled();
 }
 
 float inferred_lamp_weight(PointLight light, float3 position, float3 normal) {

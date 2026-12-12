@@ -68,6 +68,9 @@ impl App {
         crate::startup_timeline::mark(crate::startup_timeline::Milestone::LutScanReady);
         let config_path = settings_dir.join("DinurdoJK.cfg");
         migrate_portable_config(&base, game.as_deref(), &settings_dir, &config_path)?;
+        // GI strength is a process-global live cvar. Start from its neutral
+        // default before restoring any explicit archived value for this config.
+        crate::renderer::set_world_gi_strength(1.0);
         let mut video = config::load_video_settings(&config_path);
         // These cvars keep real, independently archived values. Restore the
         // global renderer switches (especially RGB565/D16) before the first
@@ -749,8 +752,9 @@ impl App {
             session_joined: None,
             vgs_menu: crate::vgs::Menu::Main,
             log_rx,
-            console_history: Vec::with_capacity(128),
+            console_history: Default::default(),
             console_history_index: None,
+            console_history_draft: Default::default(),
             console_command_buffer: VecDeque::new(),
             console_wait: None,
             console_map_barrier: false,
@@ -849,6 +853,10 @@ impl App {
             applied_ocean: video.ocean,
             applied_texture_compression: video.texture_compression,
             renderer_restart_loading: false,
+            video_apply_map_request: None,
+            video_display_present_serial: 0,
+            video_display_present_wait: None,
+            pending_world_upload_compression: None,
             video_confirmation: None,
             pending_video_confirmation: None,
             pending_renderer_restart: None,
@@ -880,7 +888,6 @@ impl App {
                 patch_stitching: video.patch_stitching,
                 picmip: video.picmip,
                 grass: video.grass,
-                voxel_probe_gi: video.voxel_probe_gi,
                 ocean: video.ocean,
                 river_promotion: 0,
                 client_physics: video.client_physics,
@@ -922,7 +929,9 @@ impl App {
             display_transition_until: None,
             loading: initial_loading,
             static_ao_progress: None,
+            light_bench: None,
             world_gi_progress: None,
+            rc_hit_table_needs_upload: false,
             sun_bake_progress: None,
             baked_sun_auto_status: crate::renderer::BakedSunAutoStatus::Calibrating,
             baked_sun_direction_status: crate::renderer::BakedSunDirectionStatus::Idle,

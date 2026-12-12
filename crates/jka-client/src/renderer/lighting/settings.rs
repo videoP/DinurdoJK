@@ -85,7 +85,7 @@ impl Renderer {
         self.dynamic_lights_mode = mode;
         // Direct RT lighting shares Forward+ light selection and radiometry;
         // only transient visibility changes. Static map lights retain raster
-        // shadows. Legacy/Vertex/Clustered Lite stay separate.
+        // shadows. Legacy/Vertex stay separate.
         self.clustered_lighting_enabled = matches!(
             mode,
             DynamicLightsMode::PerPixelForwardPlus | DynamicLightsMode::RayTracedHardware
@@ -245,13 +245,6 @@ impl Renderer {
         self.dynamic_model_renderer
             .set_entity_ambient_lighting(&self.queue, mode);
         self.rebuild_frame_plan();
-        self.activate_world_pipeline_variant();
-    }
-
-    pub(in crate::renderer) fn set_voxel_probe_gi(&mut self, enabled: bool) {
-        self.voxel_probe_gi_enabled = enabled;
-        self.rebuild_frame_plan();
-        self.update_lighting_settings();
         self.activate_world_pipeline_variant();
     }
 

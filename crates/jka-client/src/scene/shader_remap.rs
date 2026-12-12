@@ -180,6 +180,7 @@ fn same_material_geometry(a: &DrawBatch, b: &DrawBatch) -> bool {
         && a.pvs_signature == b.pvs_signature
         && a.area_signature == b.area_signature
         && a.fog == b.fog
+        && a.fog_plane == b.fog_plane
         && a.fog_is_global == b.fog_is_global
 }
 
@@ -194,6 +195,7 @@ fn batch_shader_name<'a>(map: &'a PreparedMap, batch: &DrawBatch) -> Option<&'a 
 fn copy_geometry_specialization(source: &DrawBatch, replacement: &mut DrawBatch) {
     // These are geometric/map-position facts, not authored stage state. Preserve
     // them when the replacement shader opts into the corresponding feature.
+    replacement.fog_plane = source.fog_plane;
     replacement.planar_plane = source.planar_plane;
     replacement.planar_pvs_origin = source.planar_pvs_origin;
     replacement.reflection_probe = source.reflection_probe;

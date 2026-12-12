@@ -669,7 +669,6 @@ mod tests {
             let options = crate::scene::MapPrepareOptions {
                 ocean: true,
                 grass: false,
-                voxel_probe_gi: false,
                 client_physics: false,
                 gen_normal_maps: false,
                 steam_audio: false,

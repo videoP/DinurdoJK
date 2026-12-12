@@ -66,7 +66,6 @@ pub(in crate::app) const OPTIMIZATION_CVARS: &[(&str, &str, &str)] = &[
     ("r_oceanPixelDetail", "0", "0"),
     ("r_blueWaterSSRSteps", "16", "16"),
     ("r_blueWaterBoundaryMode", "3", "0"),
-    ("r_blueWaterPrepareGodotMesh", "0", "1"),
     ("r_blueWaterAdapter", "1", "1"),
 ];
 
@@ -102,13 +101,12 @@ impl App {
             let value = if reference { safe } else { default };
             // Some of these rebuild GPU state when written, so skip no-ops.
             if self
-                .console_cvar_value(name)
+                .requested_settings_cvar_value(name)
                 .is_some_and(|current| same_setting(&current, value))
             {
                 continue;
             }
-            self.latched_console_cvars.remove(&name.to_ascii_lowercase());
-            if let Err(error) = self.set_console_cvar(name, value) {
+            if let Err(error) = self.set_settings_cvar(name, value) {
                 eprintln!("[OPTIMIZATIONS] {title}: {error}");
             }
         }

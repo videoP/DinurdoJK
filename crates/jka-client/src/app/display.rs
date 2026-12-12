@@ -66,8 +66,32 @@ pub(in crate::app) enum ApplyVideoPath {
     RestartRenderer,
     /// Windowed/borderless and resolution changes on the running renderer.
     LiveDisplay,
-    /// Only prepared map data changed.
+    /// Resize and then rebuild the prepared world, in one Apply.
+    LiveDisplayAndMap,
+    /// Only prepared map data or map-scoped runtime settings changed.
     ReprepareMap,
+}
+
+impl ApplyVideoPath {
+    fn select(cold: bool, display: bool, live_display: bool, map: bool) -> Self {
+        if cold || (display && !live_display) { Self::RestartRenderer }
+        else if display && map { Self::LiveDisplayAndMap }
+        else if display { Self::LiveDisplay }
+        else { Self::ReprepareMap }
+    }
+}
+
+#[cfg(test)]
+mod apply_video_path_tests {
+    use super::ApplyVideoPath as P;
+    #[test]
+    fn mixed_display_and_map_does_not_drop_map_refresh() {
+        assert_eq!(P::select(false, true, true, true), P::LiveDisplayAndMap);
+        assert_eq!(P::select(false, true, true, false), P::LiveDisplay);
+        assert_eq!(P::select(false, false, false, true), P::ReprepareMap);
+        assert_eq!(P::select(true, true, true, true), P::RestartRenderer);
+        assert_eq!(P::select(false, true, false, true), P::RestartRenderer);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -237,6 +261,14 @@ impl App {
         self.publish_ui();
     }
 
+    // Explicit menu resolution choices supersede sibling console latches.
+    // Keep this out of the low-level setters used by latch consumption.
+    pub(in crate::app) fn clear_resolution_latches(&mut self) {
+        for name in ["r_mode", "r_customwidth", "r_customheight"] {
+            if self.latched_console_cvars.remove(name).is_some() { self.mark_config_dirty(); }
+        }
+    }
+
     /// Select one of OpenJK's stable numeric r_mode presets; do not infer a
     /// mode from dimensions, since -1 is valid even at a preset resolution.
     pub(in crate::app) fn set_preset_resolution(&mut self, index: usize) {
@@ -326,6 +358,7 @@ impl App {
     }
 
     pub(in crate::app) fn set_fullscreen_mode(&mut self, mode: FullscreenMode) {
+        if self.latched_console_cvars.remove("r_fullscreen").is_some() { self.mark_config_dirty(); }
         if mode == self.video.fullscreen {
             return;
         }
@@ -591,6 +624,7 @@ impl App {
             .position(|backend| *backend == self.video.renderer_backend)
             .unwrap_or(0) as i32;
         let next = (current + direction).rem_euclid(BACKENDS.len() as i32) as usize;
+        self.latched_console_cvars.remove("r_backend");
         self.video.renderer_backend = BACKENDS[next];
         self.mark_config_dirty();
         self.console_status = format!(
@@ -697,6 +731,15 @@ impl App {
         };
     }
 
+    /// A map uploaded without RC material capture needs one explicit Apply.
+    /// Disabling GI and re-enabling with a resident hit table are live changes.
+    pub(in crate::app) fn rc_hit_table_restart_pending(&self) -> bool {
+        self.rc_hit_table_needs_upload
+            && self.loading.is_none()
+            && self.loaded_map_prepare_options().is_some()
+            && crate::renderer::rc_material_capture_requested()
+    }
+
     pub(in crate::app) fn map_prepare_restart_required(&self) -> bool {
         let Some(prepared) = self.loaded_map_prepare_options() else {
             return false;
@@ -709,9 +752,10 @@ impl App {
         // Generated normals, FP16 lightmaps, PBR material-library selection, and
         // asset-override policy alter prepared material/texture data in both
         // directions, so any mismatch is restart-sensitive.
-        (requested.voxel_probe_gi && !prepared.voxel_probe_gi)
+        self.rc_hit_table_restart_pending()
             || requested.patch_subdivisions_bits != prepared.patch_subdivisions_bits
             || requested.patch_stitching != prepared.patch_stitching
+            || requested.river_promotion != prepared.river_promotion
             || requested.picmip != prepared.picmip
             || requested.gen_normal_maps != prepared.gen_normal_maps
             || requested.hmm != prepared.hmm
@@ -852,6 +896,17 @@ impl App {
             add("texture_compression", "Texture compression", format!("{} -> {}",
                 self.applied_texture_compression, self.video.texture_compression));
         }
+        if self.rc_hit_table_restart_pending() {
+            if crate::renderer::gi_source_enabled(crate::renderer::GI_WORLD) {
+                add("world_gi", "World GI", "Off -> On (prepare map hit table)".to_owned());
+            }
+            if crate::renderer::gi_source_enabled(crate::renderer::GI_DYNAMIC) {
+                add("dynamic_gi", "Dynamic GI", "Off -> On (prepare map hit table)".to_owned());
+            }
+            if crate::renderer::rc_debug_mode() != 0 {
+                add("rc_debug", "GI debug preview", "Prepare map hit table".to_owned());
+            }
+        }
 
         if let Some(prepared) = self.loaded_map_prepare_options() {
             let requested = self.active_map_prepare_options();
@@ -869,9 +924,6 @@ impl App {
                     "Texture quality",
                     format!("r_picmip {} -> {}", prepared.picmip, requested.picmip),
                 );
-            }
-            if requested.voxel_probe_gi && !prepared.voxel_probe_gi {
-                add("voxel_probe_gi", "Voxel / probe GI", "Off -> On".to_owned());
             }
             if requested.hmm != prepared.hmm {
                 add("hmm", "Heightmap meshing", "Rebuild world geometry".to_owned());
@@ -913,6 +965,12 @@ impl App {
                         self.video.reflection_quality.label()
                     ),
                 );
+            }
+            if requested.river_promotion != prepared.river_promotion {
+                add("cvar:r_riverpromotion", "River promotion", format!("{} -> {}", prepared.river_promotion, requested.river_promotion));
+            }
+            if requested.shitter_world != prepared.shitter_world {
+                add("cvar:r_collisionworld", "Collision world", "Rebuild world geometry".to_owned());
             }
             if requested.glass_promotion != prepared.glass_promotion {
                 add("glass_promotion", "Glass promotion", format!("{} -> {}",
@@ -996,6 +1054,11 @@ impl App {
                             target.resolution[1]
                         ),
                     ),
+                    "r_picmip" => add("picmip", "Texture quality", format!("pending value: {value}")),
+                    "r_ext_compress_textures" => add("texture_compression", "Texture compression", format!("pending value: {value}")),
+                    "r_subdivisions" => add("patch_subdivisions", "Curve detail", format!("pending value: {value}")),
+                    "r_overbrightbits" => add("overbright", "Output overbright", format!("pending value: {value}")),
+                    "r_mapoverbrightbits" => add("map_overbright", "Map overbright", format!("pending value: {value}")),
                     "r_pbr" => add(
                         "pbr",
                         "Physically based rendering (PBR)",
@@ -1040,7 +1103,7 @@ impl App {
     /// back to what the running renderer and loaded map actually use. Settings
     /// that already applied live are left alone.
     pub(in crate::app) fn discard_video_changes(&mut self) {
-        if self.video_restart_in_flight() {
+        if self.video_apply_busy() {
             return;
         }
         self.latched_console_cvars.clear();
@@ -1053,6 +1116,12 @@ impl App {
         self.video.resolution_mode = self.applied_resolution_mode;
 
         let mut restore = Vec::new();
+        if self.rc_hit_table_restart_pending() {
+            // No RC hit table was built, so none of these enables took effect.
+            restore.push(("r_worldGI", "0".to_owned()));
+            restore.push(("r_dynamicGI", "0".to_owned()));
+            restore.push(("r_rcDebug", "0".to_owned()));
+        }
         if self.video.grass && !self.applied_grass {
             restore.push(("r_grass", "0".to_owned()));
         }
@@ -1070,6 +1139,9 @@ impl App {
 
         if let Some(prepared) = self.loaded_map_prepare_options() {
             let requested = self.active_map_prepare_options();
+            if requested.river_promotion != prepared.river_promotion {
+                let _ = self.set_console_cvar("r_riverPromotion", &prepared.river_promotion.to_string());
+            }
             if requested.patch_subdivisions_bits != prepared.patch_subdivisions_bits {
                 self.video.patch_subdivisions = f32::from_bits(prepared.patch_subdivisions_bits);
             }
@@ -1079,10 +1151,6 @@ impl App {
             if requested.picmip != prepared.picmip {
                 self.video.picmip = prepared.picmip;
                 self.render_command(RenderCommand::SetPicmip(prepared.picmip));
-            }
-            if requested.voxel_probe_gi && !prepared.voxel_probe_gi {
-                self.video.voxel_probe_gi = false;
-                self.sync_voxel_probe_gi();
             }
             if requested.hmm != prepared.hmm { self.video.hmm = prepared.hmm; }
             if requested.gen_normal_maps != prepared.gen_normal_maps {
@@ -1156,6 +1224,7 @@ impl App {
     }
 
     pub(in crate::app) fn begin_pending_video_confirmation(&mut self) {
+        if self.video_display_present_wait.is_some() { return; }
         let Some(previous) = self.pending_video_confirmation.take() else {
             return;
         };
@@ -1215,6 +1284,7 @@ impl App {
         // identifies the last known-good video mode. Do not lie to the runtime by
         // overwriting applied_* before the HWND/display mode has actually rolled back.
         self.flush_config();
+        self.video_display_present_wait = None;
         let previous = if let Some(confirmation) = self.video_confirmation.take() {
             confirmation.previous
         } else if let Some(previous) = self.pending_video_confirmation.take() {
@@ -1276,7 +1346,8 @@ impl App {
     }
 
     pub(in crate::app) fn restart_renderer(&mut self) {
-        if self.video_restart_in_flight() {
+        if self.video_restart_in_flight() || self.renderer_restart_started.is_some()
+            || self.video_apply_map_request == Some(self.latest_request_id) {
             self.console_status =
                 "VIDEO SETTINGS ARE STILL APPLYING OR AWAITING CONFIRMATION".into();
             self.publish_ui();
@@ -1289,7 +1360,7 @@ impl App {
     /// First half of Apply Video Settings: settle any console latches, then say
     /// how much has to be rebuilt. `None` means an earlier apply is still running.
     pub(in crate::app) fn begin_apply_video_settings(&mut self) -> Option<ApplyVideoPath> {
-        if self.video_restart_in_flight() {
+        if self.video_apply_busy() {
             self.console_status =
                 "VIDEO SETTINGS ARE STILL APPLYING OR AWAITING CONFIRMATION".into();
             self.publish_ui();
@@ -1298,7 +1369,15 @@ impl App {
         // Snapshot the required restart path before consuming the latches:
         // they update the requested format atomics, but the active swapchain
         // and depth pipeline must be rebuilt once to use the new formats.
-        let framebuffer_restart = self.framebuffer_format_restart_pending();
+        if !self.video_restart_required() { return None; }
+        // These setters either invalidate the prepared cache or are consumed
+        // only by a cold renderer/world initialization. Capture their need
+        // BEFORE applying the latch. Phase 3 can narrow these fallback routes.
+        let output_gain_changed = self.latched_console_cvars.contains_key("r_overbrightbits");
+        let cold_restart = self.framebuffer_format_restart_pending()
+            || self.latched_console_cvars.keys().any(|name| matches!(name.as_str(),
+                "r_encodedworldspecialization" | "r_bspdiffuselighting"
+                | "r_detailtextures" | "r_glasspromotion"));
         self.apply_latched_console_cvars(ApplyLatchedScope::VidRestart);
         self.refresh_desktop_resolution();
         // Switching between a custom size and an indexed mode with the same
@@ -1306,29 +1385,58 @@ impl App {
         if !self.display_restart_required() {
             self.applied_resolution_mode = self.video.resolution_mode;
         }
-        Some(if framebuffer_restart {
-            ApplyVideoPath::RestartRenderer
-        } else if !self.display_restart_required() {
-            ApplyVideoPath::ReprepareMap
-        } else if self.live_display_change_possible() {
-            ApplyVideoPath::LiveDisplay
-        } else {
-            ApplyVideoPath::RestartRenderer
-        })
+        // A simultaneous display change and map work (including a pending RC
+        // hit table) use the combined live path, not a second Apply.
+        let map_or_settings = self.map_reprep_wanted()
+            || crate::app::cvar_registry().requires_restart(self) || output_gain_changed;
+        Some(ApplyVideoPath::select(cold_restart, self.display_restart_required(),
+            self.live_display_change_possible(), map_or_settings))
     }
 
-    /// Apply Video Settings. Unlike `vid_restart`, this only tears the renderer
-    /// down for a backend change, an actual framebuffer-format change or a real
-    /// exclusive-mode switch. Windowed and borderless changes resize the running
-    /// renderer; everything else staged is
-    /// prepared map data rebuilt on the map worker.
+    /// Apply Video Settings reuses the device where supported, combining
+    /// display and map work. Cold-only settings retain a full restart fallback.
     pub(in crate::app) fn apply_video_settings(&mut self) {
         match self.begin_apply_video_settings() {
             Some(ApplyVideoPath::RestartRenderer) => self.restart_renderer_internal(true),
             Some(ApplyVideoPath::LiveDisplay) => self.apply_display_live(true),
-            Some(ApplyVideoPath::ReprepareMap) => self.reprepare_map_in_place(),
+            Some(ApplyVideoPath::LiveDisplayAndMap) => self.apply_display_and_map(),
+            Some(ApplyVideoPath::ReprepareMap) => self.apply_map_settings(),
             None => {}
         }
+    }
+
+    /// Keep the existing display rollback contract: confirm the display only
+    /// after the combined map upload presents. If live resize falls back to a
+    /// full restart, that restart owns the map upload instead.
+    pub(in crate::app) fn apply_display_and_map(&mut self) {
+        self.apply_display_live_inner(true, true);
+        if self.pending_renderer_restart.is_none() && self.renderer_restart_started.is_none() {
+            self.apply_map_settings();
+            if self.video_apply_map_request != Some(self.latest_request_id) {
+                self.arm_live_display_confirmation();
+            }
+        }
+    }
+
+    pub(in crate::app) fn apply_map_settings(&mut self) {
+        self.video_apply_map_request = None;
+        let previous_request = self.latest_request_id;
+        self.reprepare_map_in_place();
+        if self.latest_request_id != previous_request
+            && (self.loading.is_some() || self.frontend_background_request_id == Some(self.latest_request_id))
+        {
+            self.video_apply_map_request = Some(self.latest_request_id);
+            self.publish_ui();
+        }
+    }
+
+    /// Apply-specific guard; do not reuse this in render snapshot readiness
+    /// checks (the renderer must be allowed to finish its background upload).
+    pub(in crate::app) fn video_apply_busy(&self) -> bool {
+        self.video_restart_in_flight() || self.renderer_restart_started.is_some()
+            || self.video_apply_map_request == Some(self.latest_request_id)
+            || self.frontend_background_request_id == Some(self.latest_request_id)
+            || self.loading.as_ref().is_some_and(|loading| !loading.world_uploaded)
     }
 
     /// True when the requested display change can be made on the running
@@ -1357,6 +1465,10 @@ impl App {
     /// Change window mode/size without touching the device, surface or map. The
     /// resulting Resized event drives the renderer's normal live resize.
     pub(in crate::app) fn apply_display_live(&mut self, confirm_on_change: bool) {
+        self.apply_display_live_inner(confirm_on_change, false);
+    }
+
+    fn apply_display_live_inner(&mut self, confirm_on_change: bool, defer_confirmation: bool) {
         self.restore_gamma_before_restart();
         let Some(window) = self.window.clone() else {
             return;
@@ -1389,13 +1501,21 @@ impl App {
         if confirm_on_change && applied != previous {
             self.pending_video_confirmation = Some(previous);
             self.set_capture(false);
-            self.begin_pending_video_confirmation();
+            if !defer_confirmation { self.arm_live_display_confirmation(); }
         } else {
             self.report_video_applied(applied);
         }
         self.normalize_video_selection();
         self.egui_repaint_requested = true;
         self.publish_ui();
+    }
+
+    /// A live resize must not spend its confirmation budget on swapchain work.
+    fn arm_live_display_confirmation(&mut self) {
+        if self.pending_video_confirmation.is_some() {
+            self.video_display_present_serial = self.video_display_present_serial.wrapping_add(1);
+            self.video_display_present_wait = Some(self.video_display_present_serial);
+        }
     }
 
     /// Once a live display transition has settled, adopt the size Windows
@@ -1408,7 +1528,7 @@ impl App {
             return;
         }
         self.display_transition_until = None;
-        let Some(window) = self.window.as_ref() else {
+        let Some(window) = self.window.clone() else {
             return;
         };
         if self.applied_fullscreen.is_windowed() && !window.is_maximized() {
@@ -1425,6 +1545,12 @@ impl App {
                     self.mark_config_dirty();
                 }
             }
+        }
+        if let Some(token) = self.video_display_present_wait {
+            let size = window.inner_size();
+            // Queue after the final observed HWND size, not before Resized.
+            self.render_command(RenderCommand::Resize(size));
+            self.render_command(RenderCommand::AwaitVideoDisplayPresent(token));
         }
         self.sync_gamma_focus();
     }
@@ -1449,6 +1575,10 @@ impl App {
             return;
         }
         if !self.map_reprep_wanted() {
+            self.render_command(RenderCommand::SetOverbrightBits {
+                bits: self.video.effective_overbright_bits(self.live_input.is_jk2() || self.fs_roots.active_jk2.is_some()),
+                jk2_mode: self.live_input.is_jk2() || self.fs_roots.active_jk2.is_some(),
+            });
             self.publish_ui();
             return;
         }

@@ -78,33 +78,6 @@ pub(crate) fn set_rc_debug_mode(mode: u8) {
     RC_DEBUG_MODE.store(mode.min(63), std::sync::atomic::Ordering::Relaxed);
 }
 
-// RC probe layout: [base probe spacing px, base directions per axis, cascades,
-// base interval length (f32 bits, map units), interval growth per cascade].
-// Read when the per-resolution RC cache is (re)built; a change rebuilds it.
-static RC_PROBE_SPACING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(24);
-static RC_RAY_DIM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(4);
-static RC_CASCADES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(4);
-/// Upstream DX12 RC3DSettings::rayLength0 = 5 MiniEngine units (cm) = 5/2.54
-/// map units (inches). 0 means unset (the default), since f32 math is not const.
-static RC_INTERVAL0: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-pub(crate) const RC_DEFAULT_INTERVAL0: f32 = 5.0 / 2.54;
-/// 4 = DX12 (rayScalingFactor), 2 = rc_3d (interval doubles per cascade).
-static RC_INTERVAL_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(4);
-pub(crate) fn rc_interval0() -> f32 {
-    match RC_INTERVAL0.load(std::sync::atomic::Ordering::Relaxed) { 0 => RC_DEFAULT_INTERVAL0, bits => f32::from_bits(bits) }
-}
-pub(crate) fn set_rc_interval0(units: f32) {
-    RC_INTERVAL0.store(units.clamp(0.25, 256.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
-}
-pub(crate) fn set_rc_interval_scale(scale: u32) {
-    RC_INTERVAL_SCALE.store(if scale == 2 { 2 } else { 4 }, std::sync::atomic::Ordering::Relaxed);
-}
-/// World-position guided probe interpolation in merge and resolve (DX12
-/// depthAwareMerging; upstream default off, resolve then uses the nearest probe).
-static RC_DEPTH_AWARE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-pub(crate) fn set_rc_depth_aware(on: bool) {
-    RC_DEPTH_AWARE.store(u32::from(on), std::sync::atomic::Ordering::Relaxed);
-}
 /// Realtime receiver: 3 screen, 4 lightmap UV, 5 material UV. RNM (2) is internal to the cached bake.
 static RC_METHOD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(4);
 pub(crate) fn set_rc_method(method: u32) {
@@ -127,14 +100,7 @@ pub(crate) fn set_unfocused_fps_cap(cap: u32) {
 // ray-budget changes do not reallocate the maximum-size cache.
 static SURFEL_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static SURFEL_RAYS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100_000);
-static SURFEL_FORCE_REFRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SURFEL_STATS_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub(crate) fn surfel_force_refresh() -> bool {
-    SURFEL_FORCE_REFRESH.load(std::sync::atomic::Ordering::Relaxed)
-}
-pub(crate) fn set_surfel_force_refresh(force: bool) {
-    SURFEL_FORCE_REFRESH.store(force, std::sync::atomic::Ordering::Relaxed);
-}
 pub(crate) fn request_surfel_stats() {
     SURFEL_STATS_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
 }
@@ -180,29 +146,55 @@ pub(crate) fn surfel_material_density() -> u32 {
 pub(crate) fn set_surfel_material_density(density: u32) {
     SURFEL_MATERIAL_DENSITY.store(density.clamp(4, 64), std::sync::atomic::Ordering::Relaxed);
 }
-/// Split RC base probe spacing (f32 bits, map units); 0 = Chandra's default.
-static RC_SPLIT_GRID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-pub(crate) fn rc_split_grid() -> f32 {
-    match RC_SPLIT_GRID.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => lighting::radiance_cascades::split::DEFAULT_GRID, bits => f32::from_bits(bits),
-    }
-}
-pub(crate) fn set_rc_split_grid(units: f32) {
-    RC_SPLIT_GRID.store(units.clamp(0.5, 256.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
-}
-/// Split RC log2 of the cascade-0 probe budget (Chandra base_probes).
-static RC_SPLIT_PROBES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(17);
-pub(crate) fn set_rc_split_probes(log2: u32) {
-    RC_SPLIT_PROBES.store(log2.clamp(12, 20), std::sync::atomic::Ordering::Relaxed);
-}
 /// Cached world lighting density (JKA world units per texel). Shared by
 /// direct sun, local lamps, sky and the persistent indirect bake.
 static CACHED_WORLD_TEXEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(8);
+
+// Session-only cold direct bake requests. No persisted cvar or filename nonce.
+static DIRECT_BAKE_REQUEST:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+static DIRECT_BAKE_SEQUENCE:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+pub(crate) fn direct_bake_request()->u64 {DIRECT_BAKE_REQUEST.load(std::sync::atomic::Ordering::Relaxed)}
+pub(crate) fn request_direct_bake(benchmark:bool) {let n=DIRECT_BAKE_SEQUENCE.fetch_add(1,std::sync::atomic::Ordering::Relaxed);DIRECT_BAKE_REQUEST.store(n*2+u64::from(benchmark),std::sync::atomic::Ordering::Relaxed);}
+pub(crate) fn normal_direct_bake(){DIRECT_BAKE_REQUEST.store(0,std::sync::atomic::Ordering::Relaxed);}
+pub(crate) fn finish_direct_rebuild(run:u64)->bool {DIRECT_BAKE_REQUEST.compare_exchange(run,0,std::sync::atomic::Ordering::Relaxed,std::sync::atomic::Ordering::Relaxed).is_ok()}
+
+// Cached GI bake quality (never read by gameplay receiver shaders).
+// 0 follows r_cachedWorldTexel.
+static WORLD_GI_TEXEL:std::sync::atomic::AtomicU32=std::sync::atomic::AtomicU32::new(24);
+pub(crate) fn world_gi_texel_setting()->u32{WORLD_GI_TEXEL.load(std::sync::atomic::Ordering::Relaxed)}
+pub(crate) fn set_world_gi_texel(v:u32){WORLD_GI_TEXEL.store(v.min(64),std::sync::atomic::Ordering::Relaxed);}
+pub(crate) fn world_gi_texel()->u32{let v=world_gi_texel_setting();if v==0{cached_world_texel()}else{v}}
+// Experimental static surface-sample sharing. 1 = original per-texel gather.
+static WORLD_GI_SURFEL_STRIDE:std::sync::atomic::AtomicU32=std::sync::atomic::AtomicU32::new(1);
+pub(crate) fn world_gi_surfel_stride()->u32 {WORLD_GI_SURFEL_STRIDE.load(std::sync::atomic::Ordering::Relaxed)}
+pub(crate) fn set_world_gi_surfel_stride(v:u32) {WORLD_GI_SURFEL_STRIDE.store(v.clamp(1,3),std::sync::atomic::Ordering::Relaxed);}
+// Bake scheduling only: not a lighting-quality/cache identity input.
+static WORLD_GI_RAY_WINDOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(32);
+pub(crate) fn world_gi_ray_window() -> u32 { WORLD_GI_RAY_WINDOW.load(std::sync::atomic::Ordering::Relaxed) }
+pub(crate) fn set_world_gi_ray_window(v: u32) { WORLD_GI_RAY_WINDOW.store(if v >= 128 {128} else if v >= 64 {64} else if v >= 32 {32} else if v >= 16 {16} else if v >= 8 {8} else {4}, std::sync::atomic::Ordering::Relaxed); }
+static WORLD_GI_TRANSPORT_RAYS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(32);
+pub(crate) fn world_gi_transport_rays() -> u32 { WORLD_GI_TRANSPORT_RAYS.load(std::sync::atomic::Ordering::Relaxed) }
+pub(crate) fn set_world_gi_transport_rays(v: u32) { WORLD_GI_TRANSPORT_RAYS.store(v.clamp(16, 256), std::sync::atomic::Ordering::Relaxed); }
+static WORLD_GI_TRANSPORT_SPACING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(64);
+pub(crate) fn world_gi_transport_spacing() -> u32 { WORLD_GI_TRANSPORT_SPACING.load(std::sync::atomic::Ordering::Relaxed) }
+pub(crate) fn set_world_gi_transport_spacing(v: u32) { WORLD_GI_TRANSPORT_SPACING.store(v.clamp(16, 256), std::sync::atomic::Ordering::Relaxed); }
+static WORLD_GI_LAMP_SAMPLES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(8);
+pub(crate) fn world_gi_lamp_samples() -> u32 { WORLD_GI_LAMP_SAMPLES.load(std::sync::atomic::Ordering::Relaxed) }
+pub(crate) fn set_world_gi_lamp_samples(v: u32) { WORLD_GI_LAMP_SAMPLES.store(v.clamp(1, 64), std::sync::atomic::Ordering::Relaxed); }
+pub(crate) fn world_gi_sampling_quality() -> [u32;3] { [world_gi_transport_rays(),world_gi_transport_spacing(),world_gi_lamp_samples()] }
 static WORLD_GI_SAMPLES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1024);
 // -1: maximum bounded work; 0: monitor refresh; positive: explicit target FPS.
+pub(in crate::renderer) const WORLD_GI_MAX_RAYS: u32 = 16_777_216;
 static WORLD_GI_BAKE_FPS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 pub(crate) fn set_world_gi_bake_fps(v:i32) { WORLD_GI_BAKE_FPS.store(v.clamp(-1,1000),std::sync::atomic::Ordering::Relaxed); }
 pub(crate) fn world_gi_bake_fps()->i32 { WORLD_GI_BAKE_FPS.load(std::sync::atomic::Ordering::Relaxed) }
+// Live receiver controls; deliberately excluded from bake/cache keys.
+static WORLD_GI_STRENGTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0f32.to_bits());
+static WORLD_GI_DEBUG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(crate) fn world_gi_strength() -> f32 { f32::from_bits(WORLD_GI_STRENGTH.load(std::sync::atomic::Ordering::Relaxed)) }
+pub(crate) fn set_world_gi_strength(v: f32) { if v.is_finite() { WORLD_GI_STRENGTH.store(v.clamp(0.0, 16.0).to_bits(), std::sync::atomic::Ordering::Relaxed); } }
+pub(crate) fn world_gi_debug() -> u32 { WORLD_GI_DEBUG.load(std::sync::atomic::Ordering::Relaxed) }
+pub(crate) fn set_world_gi_debug(v: u32) { WORLD_GI_DEBUG.store(v.min(3), std::sync::atomic::Ordering::Relaxed); }
 static WORLD_GI_BOUNCES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(8);
 pub(crate) fn set_cached_world_texel(v: u32) { CACHED_WORLD_TEXEL.store(v.clamp(1, 64), std::sync::atomic::Ordering::Relaxed); }
 pub(crate) fn cached_world_texel() -> u32 { CACHED_WORLD_TEXEL.load(std::sync::atomic::Ordering::Relaxed) }
@@ -210,34 +202,13 @@ pub(crate) fn set_world_gi_samples(v: u32) { WORLD_GI_SAMPLES.store(v.clamp(64, 
 pub(crate) fn world_gi_samples() -> u32 { WORLD_GI_SAMPLES.load(std::sync::atomic::Ordering::Relaxed) }
 pub(crate) fn set_world_gi_bounces(v: u32) { WORLD_GI_BOUNCES.store(v.clamp(1, 16), std::sync::atomic::Ordering::Relaxed); }
 pub(crate) fn world_gi_bounces() -> u32 { WORLD_GI_BOUNCES.load(std::sync::atomic::Ordering::Relaxed) }
-pub(crate) fn rc_quality() -> [u32; 10] {
-    use std::sync::atomic::Ordering::Relaxed;
-    [RC_PROBE_SPACING.load(Relaxed), RC_RAY_DIM.load(Relaxed), RC_CASCADES.load(Relaxed),
-        rc_interval0().to_bits(), RC_INTERVAL_SCALE.load(Relaxed), RC_DEPTH_AWARE.load(Relaxed),
-        rc_method(), rc_split_grid().to_bits(), RC_SPLIT_PROBES.load(Relaxed),
-        0]
-}
-pub(crate) fn set_rc_probe_spacing(px: u32) {
-    RC_PROBE_SPACING.store(px.clamp(2, 64), std::sync::atomic::Ordering::Relaxed);
-}
-pub(crate) fn set_rc_ray_dim(dim: u32) {
-    RC_RAY_DIM.store(dim.clamp(2, 8), std::sync::atomic::Ordering::Relaxed);
-}
-// RC sky: 0 the map's q3map2 sky surfacelight (skybox faces when it has none),
-// 1 always the skybox faces.
-static RC_SKY_SOURCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-pub(crate) fn rc_sky_source() -> u8 {
-    RC_SKY_SOURCE.load(std::sync::atomic::Ordering::Relaxed)
-}
-pub(crate) fn set_rc_sky_source(source: u8) {
-    RC_SKY_SOURCE.store(source.min(1), std::sync::atomic::Ordering::Relaxed);
-}
-pub(crate) fn set_rc_cascades(levels: u32) {
-    RC_CASCADES.store(levels.clamp(1, 8), std::sync::atomic::Ordering::Relaxed);
-}
-
 // Shaded GI source ownership. Method 4 uses independent histories; legacy
 // experiments use one shared cache. Keep one atomic snapshot per frame.
+/// Cached direct lighting uses the hardware GPU path integrator; the light
+/// benchmark may request another method for a single comparison run.
+pub(crate) const BAKED_LOCAL_METHOD: u8 = 3;
+/// Sky visibility bakes with GPU ray queries (CPU fallback without them).
+pub(crate) const BAKED_SKY_METHOD: u8 = 1;
 pub(crate) const GI_WORLD: u8 = 1;
 pub(crate) const GI_DYNAMIC: u8 = 2;
 static GI_SOURCES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -255,12 +226,9 @@ pub(crate) fn set_gi_source_enabled(source: u8, enabled: bool) {
         GI_SOURCES.fetch_and(!source, std::sync::atomic::Ordering::Relaxed);
     }
 }
-// Legacy console group action: 1 enables both source classes, 0 disables both.
+// 1 when any shaded GI source class is enabled.
 pub(crate) fn rc_world_bounce_mode() -> u8 {
     u8::from(gi_sources() != 0)
-}
-pub(crate) fn set_rc_world_bounce_mode(mode: u8) {
-    GI_SOURCES.store(if mode != 0 { GI_WORLD | GI_DYNAMIC } else { 0 }, std::sync::atomic::Ordering::Relaxed);
 }
 pub(crate) fn rc_material_capture_requested() -> bool {
     rc_debug_mode() != 0 || rc_world_bounce_mode() != 0
@@ -452,6 +420,7 @@ pub(crate) fn input_diag_win32_message(message: *const std::ffi::c_void) {
 }
 
 mod lighting;
+pub(crate) mod light_bench;
 mod live_river;
 mod models;
 mod neon_menu;
@@ -570,8 +539,6 @@ use input_diagnostic::{
 };
 pub use frame::late_latch::{InputLatencySample, ViewLatchMode};
 use lighting::cascades::{bevy_cascade_bounds, bevy_cascade_shadow_matrices};
-#[cfg(test)]
-use lighting::entity_shadows::best_authored_light_direction;
 use lighting::entity_shadows::EntityShadowState;
 use lighting::legacy_dlights::{
     barycentric_coordinates, legacy_dlight_diagnostic, legacy_dlight_surface_mask, ray_hits_aabb,
@@ -686,7 +653,7 @@ use uniforms::{
     PostCloudTemporalTuningSettings, PostCloudVariationSettings, PostCloudWindSettings,
     PostColorSettings, PostFilmSettings, PostGrainSettings, PostSceneSettings, PostUniform,
     ShadowCasterUniform, ShadowReceiverUniform, SsaoTemporalUniform, SsrTemporalUniform,
-    StaticLightGridUniform, VoxelProbeGiUniform, ENTITY_SHADOW_CAMERAS, ENTITY_SHADOW_LIGHT_RANGE,
+    StaticLightGridUniform, VoxelProbeGiUniform, ENTITY_SHADOW_CAMERAS,
     ENTITY_SHADOW_MAX_STRENGTH, ENTITY_SHADOW_MIN_ELEVATION, ENTITY_SHADOW_RADIUS,
     ENTITY_SHADOW_SMOOTHING_SECONDS,
 };
@@ -789,7 +756,7 @@ use crate::{
     ui::{
         self, CloudRenderResolution, CloudType, ColorLutPreset, CullDebugMode,
         DlssMode, DlssModel, DofMode, DofQuality, DynamicLightsMode, DynamicShadowsMode, EntityAmbientLightingMode,
-        EntityShadowLight, FogMode, FootprintMode, Ghoul2BatchMode, Ghoul2SkinningMode,
+        FogMode, FootprintMode, Ghoul2BatchMode, Ghoul2SkinningMode,
         PlanarReflectionDebugMode, PlanarReflectionMode, PuddleQuality, PvsMode, RainIntensity,
         ReflectionQuality, RendererBackend, SunVisibilityMode, TextureFilter, UiSnapshot, UiVertex,
         VsyncMode,
@@ -1131,6 +1098,7 @@ struct Renderer {
     scene_depth_capture: bool,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    image_cache: Arc<image_cache::DeviceImages>,
     pipeline_jobs: PipelineJobManager,
     /// Bounded device-local BSP PSO history; survives world/map replacements.
     world_pipeline_catalog: WorldPipelineReuseCatalog,
@@ -1196,8 +1164,7 @@ struct Renderer {
     ocean_inert_bind_group: wgpu::BindGroup,
     ocean_spray_albedo: GpuImage,
     lake_normal: wgpu::TextureView,
-    /// HL2 `textures/japro/water_normal.vtf` frames for lake water:
-    /// `None` until first selected, then the load result (kept on failure).
+    /// Static HL2 open-water normal (one array layer), lazily loaded.
     source_water_normal: Option<Option<wgpu::TextureView>>,
     detail_texture: GpuImage,
     detail_texture_auto: bool,
@@ -1604,8 +1571,9 @@ struct Renderer {
     baked_sun_removal_auto: bool,
     baked_sun_removal_contour: bool,
     baked_sun_cache: bool,
-    lightmap_smoothing: u8,
     baked_sun_aa: u8,
+    baked_local_method: u8,
+    baked_sky_method: u8,
     baked_sun_angular_diameter: f32,
     /// Session diagnostics: r_lightmapSignal, r_bakedSunNormals, r_bakedSunTerminator.
     lightmap_signal: u8,
@@ -1616,7 +1584,6 @@ struct Renderer {
     sky_world_light_isolation: bool,
     sky_world_gain_mode: u8,
     sky_world_lighting_strength: f32,
-    bake_threads: u8,
     /// UI drag guard: live sky and CSM remain responsive; static sun ray jobs wait.
     sun_bake_deferred: bool,
     /// 0 off, 1 removal amount, 2 authored-sun visibility.
@@ -1625,6 +1592,8 @@ struct Renderer {
     baked_sun_edge_softness: f32,
     baked_sun_direct_limit: f32,
     baked_indirect_scale: f32,
+    relight_ambient_auto: bool,
+    relight_ambient: f32,
     baked_indirect_saturation: f32,
     baked_indirect_power: f32,
     baked_indirect_highlight_preserve: f32,
@@ -1838,19 +1807,13 @@ struct Renderer {
     dynamic_light_brightness: f32,
     added_map_light_sources_mask: u32,
     baked_local_sources: u32,
-    entity_fixture_lighting_ab: bool,
     baked_local_shadows: bool,
-    baked_local_had_casters: bool,
-    /// Session-only lamp-shadow experiment: 0 baseline, 1 receiver octants, 2 caster prefilter, 3 both.
-    lamp_shadow_ab: u8,
     // Set by r_lampShadowDebug command; consumed on the next shadow-selection
     // update even if the entire shadow path is disabled.
     lamp_shadow_debug_pending: bool,
     // Deferred one-shot CPU caster probe, printed after the moving cubemap pass.
     lamp_shadow_debug_post_encode_pending: bool,
-    csm_coverage_ab: bool,
     irradiance_volume_enabled: bool,
-    voxel_probe_gi_enabled: bool,
     local_light_shadows_enabled: bool,
     /// Inside a settings batch: `activate_world_pipeline_variant` only records
     /// that it is owed, so intermediate setting combinations never compile.
@@ -1872,8 +1835,13 @@ struct Renderer {
     bc_compression_supported: bool,
     cascaded_shadows_enabled: bool,
     cascaded_shadow_mode: DynamicShadowsMode,
+    /// The app's selected cascade mode. Cached relighting temporarily lifts
+    /// entity-only cascades to world cascades for the live sun-drag preview.
+    requested_cascaded_shadow_mode: DynamicShadowsMode,
+    /// Set by a Cached sun-drag preview; holds world cascades until the
+    /// release rebake is resident.
+    cached_sun_preview_hold: bool,
     entity_shadow: EntityShadowState,
-    entity_shadow_light: EntityShadowLight,
     cull_debug_mode: CullDebugMode,
     planar_reflection_mode: PlanarReflectionMode,
     planar_reflection_debug_mode: PlanarReflectionDebugMode,
@@ -1897,10 +1865,12 @@ struct Renderer {
     realtime_sky_normals: Option<world::sky_normals::RealtimeSkyNormals>,
     rc_preview: Option<lighting::radiance_cascades::preview::PreviewCache>,
     rc_cached_preview: Option<lighting::radiance_cascades::preview::PreviewCache>,
-    // One hidden compute submission in flight; shared across map changes so
-    // rapid toggles cannot flood the queue with abandoned bake batches.
-    world_gi_background_in_flight: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    world_gi_status: Option<&'static str>,
+    // Bounded outstanding GI submissions, retained across map changes.
+    world_gi_background_in_flight: std::collections::VecDeque<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     world_gi_bake_budget: u32,
+    world_gi_timing: frame::world_gi_timing::WorldGiTiming,
+    world_gi_receiver_controls: [u32; 2],
     /// Rain-only variant: writes only R32 linear depth + hardware depth.
     rain_depth_prepass_pipeline: wgpu::RenderPipeline,
     rain_depth_prepass_mask_pipeline: wgpu::RenderPipeline,
@@ -2028,9 +1998,6 @@ mod shader_tests;
 #[path = "renderer/tests/smaa_tests.rs"]
 mod smaa_tests;
 
-#[cfg(test)]
-#[path = "renderer/tests/entity_shadow_tests.rs"]
-mod entity_shadow_tests;
 
 #[cfg(test)]
 #[path = "renderer/tests/entity_dlight_tests.rs"]

@@ -884,6 +884,7 @@ mod automatic_removal_tests {
                 let v = (local + 80.0 * strength * flux).round() as u8;
                 rgba.extend_from_slice(&[v, v, v, (flux * 255.0) as u8]);
                 samples.push(Some(StaticAoTexelSample {
+                    patch_group: 0,
                     position: [x as f32, 0.0, y as f32],
                     normal: Vec3::Y.to_array(),
                 }));
@@ -978,7 +979,7 @@ mod calibration_tests {
             let byte = ((1.0 - (-raw / 260.0).exp()) * 255.0).round() as u8;
             // Geometric edge is deliberately displaced one luxel into shadow.
             rgba.extend_from_slice(&[byte, byte, byte, if x < 7 { 0 } else { 255 }]);
-            texels.push(Some(crate::renderer::StaticAoTexelSample { position: [x as f32 * 16.0, 0.0, y as f32 * 16.0], normal: [0.0, 1.0, 0.0] }));
+            texels.push(Some(crate::renderer::StaticAoTexelSample { patch_group: 0, position: [x as f32 * 16.0, 0.0, y as f32 * 16.0], normal: [0.0, 1.0, 0.0] }));
         } }
         let original = rgba.clone();
         let make_flux = || original.chunks_exact(4).map(|p| p[3]).collect::<Vec<u8>>();

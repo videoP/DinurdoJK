@@ -27,7 +27,6 @@ pub struct Fog {
     /// Render units.
     pub start: f32,
     pub end: f32,
-    pub overlay: bool,
 }
 
 impl Fog {
@@ -36,7 +35,6 @@ impl Fog {
             color: lake.deep_color,
             start: 0.0,
             end: lake.opaque_depth * 0.3048 * super::OCEAN_UNITS_PER_METER,
-            overlay: lake.source_style == 1,
         }
     }
 
@@ -241,19 +239,17 @@ impl SourceUnderwater {
     ) {
         let material = view.fog;
         let (width, height) = (scene.key.0, scene.key.1);
-        // The overlay samples the coast normal: the last array layer.
-        let overlay = normals.filter(|_| material.overlay);
+        // The overlay samples the coast normal: the single array layer.
+        let overlay = normals;
         static FIRST: std::sync::Once = std::sync::Once::new();
         FIRST.call_once(|| {
             eprintln!(
-                "Source underwater: {} fog {}..{} units, overlay {}",
-                if material.overlay { "coast" } else { "canal" },
+                "Source underwater: coast fog {}..{} units, overlay {}",
                 material.start,
                 material.end,
-                match (material.overlay, normals.is_some()) {
-                    (false, _) => "none (canal beneath material has no $underwateroverlay)".to_owned(),
-                    (true, true) => format!("water_warp01 via {0}x{0} _rt_PowerOfTwoFB", power_of_two_size(scene.key.0, scene.key.1)),
-                    (true, false) => "skipped: Source water normals not loaded".to_owned(),
+                match normals.is_some() {
+                    true => format!("water_warp01 via {0}x{0} _rt_PowerOfTwoFB", power_of_two_size(scene.key.0, scene.key.1)),
+                    false => "skipped: Source water normals not loaded".to_owned(),
                 }
             );
         });

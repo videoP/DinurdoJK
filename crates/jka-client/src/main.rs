@@ -53,6 +53,9 @@ mod config;
 #[cfg(test)]
 mod cvar_compatibility;
 mod console;
+mod command_history;
+#[cfg(windows)]
+mod terminal_console;
 mod crash;
 mod dependency_dll;
 mod slang_runtime;
@@ -175,7 +178,7 @@ fn new_boxed_app(
     app::App::new(base, game, source, launch_map, proxy).map(Box::new)
 }
 
-fn spawn_terminal_command_reader(proxy: EventLoopProxy<UserEvent>) {
+fn spawn_terminal_command_reader(proxy: EventLoopProxy<UserEvent>, history: command_history::CommandHistory) {
     if !std::io::stdin().is_terminal() {
         return;
     }
@@ -184,6 +187,15 @@ fn spawn_terminal_command_reader(proxy: EventLoopProxy<UserEvent>) {
         .name("console-stdin".into())
         .spawn(move || {
             println!("Terminal command input enabled; type a console command and press Enter.");
+            #[cfg(windows)]
+            {
+                if terminal_console::run(&proxy, &history) {
+                    return;
+                }
+                println!("Shared terminal history unavailable on this console host; using native line input.");
+            }
+            #[cfg(not(windows))]
+            let _ = history;
             let stdin = std::io::stdin();
             for line in stdin.lock().lines() {
                 let line = match line {
@@ -198,7 +210,7 @@ fn spawn_terminal_command_reader(proxy: EventLoopProxy<UserEvent>) {
                     continue;
                 }
                 if proxy
-                    .send_event(UserEvent::ConsoleCommand(command))
+                    .send_event(UserEvent::ConsoleCommand(command, None))
                     .is_err()
                 {
                     break;
@@ -719,7 +731,7 @@ fn main() -> std::process::ExitCode {
         }
     };
     crate::startup_timeline::mark(crate::startup_timeline::Milestone::AppReady);
-    spawn_terminal_command_reader(terminal_proxy);
+    spawn_terminal_command_reader(terminal_proxy, application.command_history());
 
     match event_loop.run_app(&mut *application) {
         Ok(()) => std::process::ExitCode::SUCCESS,

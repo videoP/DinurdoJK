@@ -4,7 +4,7 @@ use super::cvar_prelude::*;
 app_cvars! {
     APP_S_KHZ {
         runtime: CvarDef::new("s_khz", "0", "0, 11, 22, 44, 48",
-            "Internal software mixer rate: 0 auto (JKA 44.1 / JK2 22.05 kHz), 11, 22, 44 or 48 kHz. Applied on snd_restart or new audio session; device rate remains independent.",
+            "Internal software mixer rate: 0 auto (44.1 kHz in both JKA and JK2), 11, 22, 44 or 48 kHz. Applied on snd_restart or new audio session; device rate remains independent.",
             CvarType::Enum(&["0", "11", "22", "44", "48"]), CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(app.audio.mix_khz.to_string()),
             |app, value| App::cvar_set_s_khz(app, APP_S_KHZ.entry.name, &value.to_string()))
@@ -1062,9 +1062,9 @@ app_cvars! {
 
     APP_S_POSITIONALAUDIO {
         runtime: CvarDef::new(
-            "s_positionalAudio", "0", "0..4",
-            "The acoustics engine for positional sounds. 0 Vanilla (OpenJK panning), 1 EAX (authored .eal reverb when s_acousticData permits, or s_ealFallback), 2 Steam Audio (HRTF, walls, paths, room reflections), 3 Echofield (BSP acoustics), 4 Vercidium 3D (Windows x64, optional native SDK, static BSP muffling and reverb). The Echofield soundscape (s_echoFieldEnhancements) is an add-on under any of them. Changes apply live.",
-            CvarType::Int { min: 0, max: 4 }, CvarFlags::ARCHIVE, LatchScope::None,
+            "s_positionalAudio", "0", "0..5",
+            "The acoustics engine for positional sounds. 0 Vanilla (OpenJK panning), 1 EAX (authored .eal reverb when s_acousticData permits, or s_ealFallback), 2 Steam Audio (HRTF, walls, paths, room reflections), 3 Echofield (BSP acoustics), 4 Vercidium 3D (Windows x64, optional native SDK, static BSP muffling and reverb), 5 Sauerract (baked voxel reverb, source occlusion, A* sound propagation). The Echofield soundscape (s_echoFieldEnhancements) is an add-on under any of them. Changes apply live.",
+            CvarType::Int { min: 0, max: 5 }, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Int(i32::from(app.audio.positional_audio.index())),
             |app, value| App::cvar_set_s_positionalaudio(app, APP_S_POSITIONALAUDIO.entry.name, &value.to_string()),
         ).with_text_setter(App::cvar_set_s_positionalaudio, None),
@@ -1084,7 +1084,7 @@ app_cvars! {
                     let mode = (index.fract() == 0.0)
                         .then(|| jka_audio::audio::PositionalAudio::from_index(index as i64))
                         .flatten()
-                        .ok_or_else(|| format!("{name} must be 0 (Vanilla), 1 (EAX), 2 (Steam Audio), 3 (Echofield) or 4 (Vercidium)"))?;
+                        .ok_or_else(|| format!("{name} must be 0 (Vanilla), 1 (EAX), 2 (Steam Audio), 3 (Echofield), 4 (Vercidium) or 5 (Sauerract)"))?;
                     self.audio.positional_audio = mode;
                     self.apply_positional_audio();
                     Ok(())

@@ -9,7 +9,7 @@ fn main() {
     cc::Build::new()
         .cpp(true).std("c++17").define("EAXMANVERSION", "3")
         .include("../../vendor/ealman")
-        .files(["native/eal_scene.cpp", "../../vendor/ealman/EalMan.cpp", "../../vendor/ealman/Chunk.cpp"])
+        .files(["native/sauerract/acoustics.cpp", "native/eal_scene.cpp", "../../vendor/ealman/EalMan.cpp", "../../vendor/ealman/Chunk.cpp"])
         .flag_if_supported("/EHsc")
         .compile("djk_eal_scene");
 }

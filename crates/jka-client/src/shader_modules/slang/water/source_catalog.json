@@ -4748,7 +4748,7 @@
     "overrides": {},
     "imports": [],
     "issues": [],
-    "source_sha256": "7db4927c167652e1b841fbad448e89e6cb9a5c0d5ab1966176fd7e2d37faf477",
+    "source_sha256": "2e7107b414226da641600b57198748e70fc646f916cf700da6f7093663b44b55",
     "slang_source": "translated/crates__blue-water-gpu__src__source_water.slang",
     "origin": "crates/blue-water-gpu/src/source_water.wgsl",
     "import_path": null
@@ -7147,10 +7147,6 @@
         "default": "false"
       },
       "ENABLE_VERTEX_DLIGHTS": {
-        "type": "bool",
-        "default": "false"
-      },
-      "ENABLE_CLUSTERED_LITE_DLIGHTS": {
         "type": "bool",
         "default": "false"
       },

@@ -401,16 +401,7 @@ impl App {
         }
 
         self.push_console_command_echo(format!("^7] {command}"));
-        if self
-            .console_history
-            .last()
-            .map_or(true, |previous| previous != &command)
-        {
-            self.console_history.push(command.clone());
-            if self.console_history.len() > 512 {
-                self.console_history.remove(0);
-            }
-        }
+        self.console_history.record(&command);
         self.console_history_index = None;
         self.append_console_commands(split_console_script(&command));
     }

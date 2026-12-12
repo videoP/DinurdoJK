@@ -160,7 +160,6 @@ pub(in crate::scene) fn map_content_hash(bytes: &[u8]) -> u64 {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PrepStageKeys {
     pub grass: Option<u64>,
-    pub gi: Option<u64>,
     pub portal: Option<u64>,
 }
 

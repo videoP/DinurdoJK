@@ -27,7 +27,8 @@ fn studio_alpha_gpu_preserves_light_coverage_and_normal_rendering() {
         let white=GpuImage::new(white.clone(), white.create_view(&Default::default()));
         let glass_layout=device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {label:None,entries:&[]});
         let format=wgpu::TextureFormat::Rgba8UnormSrgb;
-        let mut renderer=DynamicModelRenderer::new(&device,&queue,&camera_layout,&glass_layout,format,1,&white);
+        let image_cache = crate::renderer::image_cache::DeviceImages::new(device.clone(), queue.clone());
+        let mut renderer=DynamicModelRenderer::new(image_cache,&camera_layout,&glass_layout,format,1,&white);
         for samples in [1,4] {
             let mut render=|draws:&[(Mode,[f32;4],f32)],capture:bool,lights:&[crate::renderer::TransientLight]| -> Vec<u8> {
                 renderer.set_studio_lights(lights,&queue);

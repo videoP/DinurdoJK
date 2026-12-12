@@ -104,14 +104,10 @@ pub(crate) fn digest(text: &str) -> String {
         .replace(", sky_world_lighting_strength: 1.0", "")
         .replace(", relight_time: 15.0", "")
         .replace(", baked_sun_cache: false", "")
-        .replace(", lightmap_smoothing: 0", "")
         .replace(", baked_sun_angular_diameter: 0.53", "")
         .replace(", baked_sun_aa: 1", "")
         .replace(", baked_sun_aa: 3", "")
         .replace(", lightmap_signal: 0, sun_receiver_normals: 1, sun_terminator: false", "")
-        .replace(", sky_world_bake_ab: 0", "")
-        .replace(", sky_world_bake_ab: 1", "")
-        .replace(", bake_threads: 0", "")
         .replace(", sun_shadow_strength: 0.3", "")
         .replace(", sun_shadow_strength: 0.6", "")
         .replace(", sun_lighting: false", "")
@@ -181,7 +177,6 @@ pub(crate) fn assert_snapshot(name: &str, actual: &str) {
                     && !line.starts_with("seta cg_swimTilt ")
                     && !line.starts_with("seta r_bakedSunRemoval ")
                     && !line.starts_with("seta r_bakedSunCache ")
-                    && !line.starts_with("seta r_lightmapSmoothing ")
                     && !line.starts_with("seta r_bakedSunAA ")
                     && !line.starts_with("seta r_bakedSunAngularDiameter ")
                     && !line.starts_with("seta r_sunShadowStrength ")
@@ -264,7 +259,9 @@ pub(crate) fn assert_snapshot(name: &str, actual: &str) {
             .lines()
             .filter(|line| {
                 let cvar_name = line.split_whitespace().next().unwrap_or_default();
-                if matches!(cvar_name, "cg_predictbackend" | "cg_snapmode" | "r_detailtexture") {
+                if matches!(cvar_name, "cg_predictbackend" | "cg_snapmode" | "r_detailtexture"
+                    | "r_cascadedshadows" | "r_entityshadowlight" | "r_entitysunlighting"
+                    | "r_sunoverride" | "r_voxelprobegi") {
                     return false; // No longer registered; previous behavior is intentionally gone.
                 }
                 name != "config-matrix.txt" || (cvar_name != "r_hdr" && crate::app::cvar_registry().find(cvar_name).is_some())
@@ -273,7 +270,10 @@ pub(crate) fn assert_snapshot(name: &str, actual: &str) {
             .collect();
     }
     if name.ends_with(".cfg") {
-        expected = expected.lines().filter(|line| !line.starts_with("seta r_rtDenoiser ")).map(|line| format!("{line}\n")).collect();
+        // Retired lighting cvars are hardcoded to their defaults and no longer archived.
+        const RETIRED: [&str; 6] = ["seta r_rtDenoiser ", "seta r_sunOverride ", "seta r_entitySunLighting ",
+            "seta r_voxelProbeGI ", "seta r_cascadedShadows ", "seta r_entityShadowLight "];
+        expected = expected.lines().filter(|line| !RETIRED.iter().any(|key| line.starts_with(key))).map(|line| format!("{line}\n")).collect();
     }
     if name == "changed.cfg" {
         // The removed r_volumetricFog import used to override current r_drawfog.
@@ -292,6 +292,9 @@ pub(crate) fn assert_snapshot(name: &str, actual: &str) {
 fn cvar_compatibility_config_input_matrix() {
     let fixture = Fixture::new();
     let path = fixture.0.join("input.cfg");
+    // Keep the historical coverage baseline for the frozen parser hashes.
+    // The new default is verified by the archive snapshot and below.
+    assert_eq!(config::load_video_settings(&path).cloud_coverage, 0.3);
     let mut actual = String::new();
     for name in NAMES
         .lines()
@@ -306,7 +309,7 @@ fn cvar_compatibility_config_input_matrix() {
             } else { *value };
             fs::write(
                 &path,
-                format!("seta {} \"{value}\"\n", name.to_ascii_uppercase()),
+                format!("seta r_cloudCoverage \"0.600\"\nseta {} \"{value}\"\n", name.to_ascii_uppercase()),
             )
             .unwrap();
             let video = config::load_video_settings(&path);
@@ -753,6 +756,14 @@ fn lake_promoted_defaults_match_console_resets_and_archive_without_overriding_sa
     assert_eq!(previous.ocean_settings.backend, 0, "keep an explicitly saved Godot selection");
     // A stale r_lakeShader line from older configs is ignored.
     assert_eq!(previous.ocean_settings.lake.amplitude, 2.0);
+    fs::write(&path, "seta r_oceanType \"2\"\nseta r_lakeSourceStyle \"0\"\nseta r_lakeSourceCubemapFade \"50\"\nseta r_blueWaterSSR \"0\"\n").unwrap();
+    let migrated = config::load_video_settings(&path);
+    assert!(migrated.ocean);
+    assert_eq!(migrated.ocean_settings.backend, 2);
+    let presentation = config::load_client_presentation_settings(&path);
+    for name in ["r_lakeSourceStyle", "r_lakeSourceCubemapFade", "r_blueWaterSSR"] {
+        assert!(presentation.network.user_cvar(name).is_none());
+    }
 }
 
 #[test]
@@ -802,26 +813,10 @@ fn blue_cloud_quality_loads_and_archives_independently_of_sky_and_resolution() {
 }
 
 #[test]
-fn lightmap_smoothing_cvar_loads_and_archives_without_touching_legacy_matrix() {
-    let fixture = Fixture::new();
-    let path = fixture.0.join("lightmap-smoothing.cfg");
-    fs::write(&path, "seta r_lightmapSmoothing \"2\"\n").unwrap();
-    let video = config::load_video_settings(&path);
-    assert_eq!(video.lightmap_smoothing, 2);
-    config::save_video_settings(
-        &path, video,
-        &crate::keybinds::Bindings::default(),
-        &config::ClientPresentationSettings::default(),
-        &config::AudioSettings::default(),
-    ).unwrap();
-    assert!(fs::read_to_string(&path).unwrap().contains("seta r_lightmapSmoothing \"2\""));
-    assert_eq!(config::load_video_settings(&path).lightmap_smoothing, 2);
-}
-
-#[test]
 fn baked_sun_aa_cvar_loads_and_archives() {
     let fixture = Fixture::new();
     let path = fixture.0.join("baked-sun-aa.cfg");
+    assert_eq!(crate::ui::VideoSettings::default().baked_sun_aa, 3);
     fs::write(&path, "seta r_bakedSunAA \"3\"\n").unwrap();
     let video = config::load_video_settings(&path);
     assert_eq!(video.baked_sun_aa, 3);
@@ -833,25 +828,6 @@ fn baked_sun_aa_cvar_loads_and_archives() {
     ).unwrap();
     assert!(fs::read_to_string(&path).unwrap().contains("seta r_bakedSunAA \"3\""));
     assert_eq!(config::load_video_settings(&path).baked_sun_aa, 3);
-}
-
-#[test]
-fn bake_threads_cvar_loads_and_archives() {
-    let fixture = Fixture::new();
-    let path = fixture.0.join("bake-threads.cfg");
-    assert_eq!(crate::ui::VideoSettings::default().baked_sun_aa, 3);
-    assert_eq!(crate::ui::VideoSettings::default().bake_threads, 0);
-    fs::write(&path, "seta r_bakeThreads \"12\"\n").unwrap();
-    let video = config::load_video_settings(&path);
-    assert_eq!(video.bake_threads, 12);
-    config::save_video_settings(
-        &path, video,
-        &crate::keybinds::Bindings::default(),
-        &config::ClientPresentationSettings::default(),
-        &config::AudioSettings::default(),
-    ).unwrap();
-    assert!(fs::read_to_string(&path).unwrap().contains("seta r_bakeThreads \"12\""));
-    assert_eq!(config::load_video_settings(&path).bake_threads, 12);
 }
 
 #[test]

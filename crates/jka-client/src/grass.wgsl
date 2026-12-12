@@ -429,7 +429,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         ambient = baked * 0.52;
     }
     if grass.relight.x > 2.5 {
-        ambient = vec3<f32>(grass.relight.y);
+        ambient = grass.relight.yzw;
     }
 
     let lit = albedo * (ambient + direct) + select(edge_transmission, vec3<f32>(0.0), tuft);

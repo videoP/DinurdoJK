@@ -1,6 +1,6 @@
 //! Compose.
 use crate::ui::{
-    build_background_progress, build_shader_compile_progress, build_center_print, build_chat_history, build_chat_input,
+    build_progress_hud, build_center_print, build_chat_history, build_chat_input,
     build_console, build_console_notify, build_crosshair_name, build_crosshair_vertices,
     build_demo_timeline,
     build_follow_indicator, build_force_select, build_weapon_select, build_inventory_select, build_fps_simple, build_game_timer, build_hud,
@@ -43,9 +43,7 @@ pub fn build_vertices(
     }
     if let Some(loading) = &ui.loading {
         build_loading_screen(&mut out, ui, loading, small_font, width, height, splash_size);
-        if let Some(status) = &ui.shader_compile_hud {
-            build_shader_compile_progress(&mut out, ui, small_font, status, width, height);
-        }
+        build_progress_hud(&mut out, ui, small_font, width, height);
         // Keep the console usable during background map preparation/upload.
         // It is intentionally layered over the loading screen rather than
         // replacing it, so load progress remains visible behind the console.
@@ -118,15 +116,8 @@ pub fn build_vertices(
     // the clickable `OverlayMode::Trace` egui menu (`app::egui_trace_menu`);
     // `ui.surface_inspector` still mirrors the selected entry for Ctrl+C, but
     // nothing draws it on the HUD any more.
-    // Stack background jobs in the same native HUD style as baked AO.
-    let mut offset=0u32;
-    for progress in [&ui.static_ao_progress,&ui.sun_bake_progress,&ui.world_gi_progress].into_iter().flatten() {
-        build_background_progress(&mut out,progress,width,height.saturating_sub(offset));
-        offset+=52;
-    }
-    if let Some(status) = &ui.shader_compile_hud {
-        build_shader_compile_progress(&mut out, ui, small_font, status, width, height);
-    }
+    // Shader compilation and bake jobs share a single top-right panel.
+    build_progress_hud(&mut out, ui, small_font, width, height);
     // The release notice is above the menu world/chrome, not an egui area.
     // Drawing and hitboxes both come from ui::update_notice::layout.
     if let Some(notice) = &ui.update_notice {

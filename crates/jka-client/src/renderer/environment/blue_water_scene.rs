@@ -15,6 +15,7 @@ pub(super) struct Scene {
     replace: wgpu::RenderPipeline,
     over: wgpu::RenderPipeline,
     light: wgpu::RenderPipeline,
+    sdr_light_composite: Option<wgpu::RenderPipeline>,
     merge_layout: wgpu::BindGroupLayout,
     merge_uniform: wgpu::Buffer,
     merge: wgpu::RenderPipeline,
@@ -98,6 +99,30 @@ struct Output { @builtin(frag_depth) depth: f32 }
     return Output(min(depth, 1.0));
 }
 ";
+// Fixed-point color attachments clamp fragment outputs to [0,1] before
+// blending. Src*Dst + Dst*Src gives a factor in [0,2] per draw. For SDR
+// MSAA only, split the FP16 gain into factors of at most two; the later
+// draws discard pixels that do not need further brightening. No scene color
+// copy or per-sample fragment shading is needed, even for gains above one.
+const SDR_LIGHT_COMPOSITE: &str = r"
+@group(0) @binding(0) var image: texture_2d<f32>;
+struct VertexOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) step: u32,
+};
+@vertex fn vertex(@builtin(vertex_index) i:u32,
+                  @builtin(instance_index) step:u32)->VertexOut {
+    let p=array<vec2<f32>,3>(vec2<f32>(-1.,-1.),vec2<f32>(3.,-1.),vec2<f32>(-1.,3.));
+    return VertexOut(vec4<f32>(p[i],0.,1.),step);
+}
+@fragment fn fragment(input:VertexOut)->@location(0) vec4<f32> {
+    let gain=textureLoad(image,vec2<i32>(input.position.xy),0).rgb;
+    let scale=exp2(f32(input.step));
+    if input.step==0u {return vec4<f32>(clamp(gain,vec3<f32>(0.),vec3<f32>(2.))*0.5,1.);}
+    if max(max(gain.r,gain.g),gain.b)<=scale {discard;}
+    return vec4<f32>(clamp(gain/scale,vec3<f32>(1.),vec3<f32>(2.))*0.5,1.);
+}
+";
 impl Scene {
     pub fn new(
         device: &wgpu::Device,
@@ -141,9 +166,7 @@ impl Scene {
             label: Some("native scene blit"),
             entries: &[tex(0, false)],
         });
-        let light_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("native scene light"),
-            entries: &[
+        let mut light_entries = vec![
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -155,11 +178,15 @@ impl Scene {
                     count: None,
                 },
                 tex(1, true),
-                tex(2, false),
                 tex(3, false),
                 tex(4, false),
                 tex(5, false),
-            ],
+        ];
+        // Only the original 1x path samples the captured scene color.
+        if key.2 == 1 { light_entries.push(tex(2, false)); }
+        let light_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("native scene light"),
+            entries: &light_entries,
         });
         let csm_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("native world lighting CSM"),
@@ -236,7 +263,9 @@ impl Scene {
         let pipeline = |shader: &wgpu::ShaderModule,
                         entry: &str,
                         layouts: &[&wgpu::BindGroupLayout],
-                        blend| {
+                        blend,
+                        format: wgpu::TextureFormat,
+                        samples: u32| {
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("native scene"),
                 bind_group_layouts: &layouts.iter().map(|v| Some(*v)).collect::<Vec<_>>(),
@@ -256,7 +285,7 @@ impl Scene {
                     entry_point: Some(entry),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: key.3,
+                        format,
                         blend,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -264,14 +293,14 @@ impl Scene {
                 primitive: Default::default(),
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState {
-                    count: key.2,
+                    count: samples,
                     ..Default::default()
                 },
                 multiview_mask: None,
                 cache: None,
             })
         };
-        let replace = pipeline(&blit, "fragment", &[&image_layout], None);
+        let replace = pipeline(&blit, "fragment", &[&image_layout], None, key.3, key.2);
         // The cloud overlay over the scene: premultiplied colour, the scene's own alpha kept
         // (the overlay's alpha is the clouds' opacity, not a coverage the scene should take on).
         let cloud_over = wgpu::BlendState {
@@ -282,7 +311,7 @@ impl Scene {
                 operation: wgpu::BlendOperation::Add,
             },
         };
-        let over = pipeline(&blit, "fragment", &[&image_layout], Some(cloud_over));
+        let over = pipeline(&blit, "fragment", &[&image_layout], Some(cloud_over), key.3, key.2);
         let module = blue_water_clouds::shaders::compose(
             include_str!("blue_water_scene.wgsl"),
             "JKA native world light",
@@ -293,17 +322,43 @@ impl Scene {
             label: Some("native world light"),
             source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(module)),
         });
+        let sdr_msaa = key.2 > 1 && key.3 != wgpu::TextureFormat::Rgba16Float;
+        let multiply = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Dst,
+                dst_factor: wgpu::BlendFactor::Zero,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: cloud_over.alpha,
+        };
         let light = pipeline(
             &module,
-            "light",
+            if key.2 == 1 { "light" } else { "light_gain" },
             &[
                 &light_layout,
                 &clouds.shadow().bind_group_layout,
                 &sky.environment().bind_group_layout,
                 &csm_layout,
             ],
-            None,
+            if key.2 > 1 && !sdr_msaa { Some(multiply) } else { None },
+            if sdr_msaa { wgpu::TextureFormat::Rgba16Float } else { key.3 },
+            if sdr_msaa { 1 } else { key.2 },
         );
+        let sdr_light_composite = sdr_msaa.then(|| {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("native SDR MSAA lighting gain composite"),
+                source: wgpu::ShaderSource::Wgsl(SDR_LIGHT_COMPOSITE.into()),
+            });
+            let blend = wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Dst,
+                    dst_factor: wgpu::BlendFactor::Src,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: cloud_over.alpha,
+            };
+            pipeline(&shader, "fragment", &[&image_layout], Some(blend), key.3, key.2)
+        });
         let merge_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("native portal depth merge"),
             entries: &[
@@ -441,6 +496,7 @@ impl Scene {
             replace,
             over,
             light,
+            sdr_light_composite,
             merge_layout,
             merge_uniform,
             merge,
@@ -577,10 +633,7 @@ impl Scene {
         values[35] = u8::from(models_lit) as f32;
         values[36..40].copy_from_slice(&gain);
         queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&values));
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("native lighting inputs"),
-            layout: &self.light_layout,
-            entries: &[
+        let mut light_entries = vec![
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: self.uniform.as_entire_binding(),
@@ -588,10 +641,6 @@ impl Scene {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::TextureView(&self.copy.depth),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&self.copy.color),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -605,7 +654,17 @@ impl Scene {
                     binding: 5,
                     resource: wgpu::BindingResource::TextureView(world_mask.3.unwrap_or(world_mask.1)),
                 },
-            ],
+        ];
+        if self.copy.key.2 == 1 {
+            light_entries.push(wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&self.copy.color),
+            });
+        }
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("native lighting inputs"),
+            layout: &self.light_layout,
+            entries: &light_entries,
         });
         let csm_group = moon_csm.map(|(texture, sampler, uniform)| device.create_bind_group(
             &wgpu::BindGroupDescriptor {
@@ -618,14 +677,17 @@ impl Scene {
                 ],
             }
         ));
+        let sdr_msaa = self.sdr_light_composite.is_some();
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("native world lighting and cloud shadows"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: color,
+                // SDR needs the full gain range. Reuse the existing FP16 color
+                // scratch (not bound as an input) to hold the gain, not color.
+                view: if sdr_msaa { &self.copy.color } else { color },
                 depth_slice: None,
-                resolve_target: resolve,
+                resolve_target: if sdr_msaa { None } else { resolve },
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
+                    load: if sdr_msaa { wgpu::LoadOp::Clear(wgpu::Color::WHITE) } else { wgpu::LoadOp::Load },
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -638,6 +700,38 @@ impl Scene {
         pass.set_bind_group(2, &sky.environment().bind_group, &[]);
         pass.set_bind_group(3, csm_group.as_ref().unwrap_or(&self.csm_fallback), &[]);
         pass.draw(0..3, 0..1);
+        drop(pass);
+        if let Some(pipeline) = &self.sdr_light_composite {
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("native SDR MSAA gain input"),
+                layout: &self.image_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&self.copy.color),
+                }],
+            });
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("native SDR MSAA gain composite"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color,
+                    depth_slice: None,
+                    resolve_target: resolve,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            crate::renderer::tile_probe_scissor_surface(&mut pass);
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            // Modes A/B are bounded by 4; mode C normalizes tint by luma,
+            // so its upper bound is 2 / 0.0722 < 32. Flash is normally zero
+            // on SDR (native weather selects FP16), but include it if supplied.
+            let steps = if gain[0] >= 1.5 && gain[2] >= 0.5 { 5 } else { 2 };
+            let steps = steps + (1.0 + flash.max(0.0)).log2().ceil() as u32;
+            for step in 0..steps {
+                pass.draw(0..3, step..step + 1);
+            }
+        }
     }
 
     /// Refreshes the models' sky world light (`DynamicEntityLightingUniform::sky_world`

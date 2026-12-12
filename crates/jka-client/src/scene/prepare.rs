@@ -7,7 +7,6 @@ use crate::scene::{
     bsp_portal_surface_anchors, bsp_sky_portal, bsp_surface_lights, bsp_weather_occlusion_source,
     append_world_flare_shadow_sources,
     bsp_world_effect_registrations, bsp_worldspawn_distance_cull, build_prepared_portal_draw_plan,
-    build_voxel_probe_gi,
     cache_reflection_decisions, class_for, collect_grass_emitters,
     collect_surface_sprite_effect_emitters, embedded_deluxe_mapping, embedded_deluxemap_texture,
     embedded_lightmap_texture, external_lightmap_pages, finish_grass_patches_with_jobs,
@@ -786,7 +785,8 @@ pub(in crate::scene) fn prepare_internal(
             // Give this receiver layout its own version namespace; an existing
             // cache must not overwrite the copied charts with old atlas pixels.
             if let Some(cache) = static_bsp_ao_cache.as_mut() {
-                cache.version |= 1 << 31;
+                // Bit 30 distinguishes normal-aware chart separation from the old position-only layout.
+                cache.version |= (1 << 31) | (1 << 30);
             }
             println!("[LIGHTMAP ATLAS] separated {separated} aliased receiver charts; {}x{}; authored RGB preserved", atlas.width, atlas.height);
         }
@@ -1070,7 +1070,7 @@ pub(in crate::scene) fn prepare_internal(
     let tints_ms = tints_started.elapsed().as_secs_f64() * 1000.0;
 
     let lights_started = Instant::now();
-    let (surface_lights, gi_surface_lights, surface_light_stats, mut static_bake_lights, static_lamp_pieces) =
+    let (surface_lights, surface_light_stats, mut static_bake_lights, static_lamp_pieces) =
         bsp_surface_lights(&mesh, &surface_materials);
     let surface_lights_ms = lights_started.elapsed().as_secs_f64() * 1000.0;
 
@@ -1145,6 +1145,50 @@ pub(in crate::scene) fn prepare_internal(
             load_timings.surface_sprites_ms,
             surface_sprite_cpu_ms,
         );
+    }
+
+    // Cold-path diagnostics only. Aggregate by image so a terrain split into
+    // hundreds of BSP surfaces still produces one concise line per sprite image.
+    if crate::logging::developer_enabled(1) {
+        use jka_assets::shader::{SurfaceSpriteFacing, SurfaceSpriteType};
+        // emitter stages, triangles, slope-eligible, area-eligible, resident instances
+        let mut counts = BTreeMap::<usize, [usize; 5]>::new();
+        for (index, emitter) in surface_sprite_effects.iter().enumerate() {
+            let row = counts.entry(emitter.texture).or_default();
+            row[0] += 1;
+            row[1] += emitter.triangles.len();
+            if emitter.sprite.kind != SurfaceSpriteType::Effect {
+                for tri in &emitter.triangles {
+                    let eligible = tri.normal_z.iter().all(|&z| match emitter.sprite.facing {
+                        SurfaceSpriteFacing::AnyAngle => true,
+                        SurfaceSpriteFacing::HangDown => z <= -0.5,
+                        _ => z >= 0.5,
+                    });
+                    if eligible {
+                        row[2] += 1;
+                        if super::surface_sprite_bake::vegetation_triangle_seed(
+                            tri.positions_jka.map(Vec3::from_array), emitter.sprite.density,
+                        ).is_some() {
+                            row[3] += 1;
+                        }
+                    }
+                }
+            }
+            if let Some(range) = surface_sprite_bake.emitter_chunks.get(index) {
+                row[4] += surface_sprite_bake.chunks[range.start as usize..range.end as usize]
+                    .iter().map(|chunk| chunk.instances.len()).sum::<usize>();
+            }
+        }
+        println!("[JKA SPRITE BAKE] map={name} emitters={} instances={}",
+            surface_sprite_effects.len(), surface_sprite_bake.instances.len());
+        for (texture, [emitters, tris, slope, area, instances]) in counts {
+            let (label, max_alpha) = textures.images.get(texture).map_or(("<missing>", 0), |image| {
+                let max_alpha = image.rgba.iter().take(image.width as usize * image.height as usize * 4)
+                    .skip(3).step_by(4).copied().max().unwrap_or(0);
+                (image.label.as_str(), max_alpha)
+            });
+            println!("[JKA SPRITE BAKE] texture={label} emitters={emitters} tris={tris} slope_ok={slope} area_ok={area} instances={instances} max_alpha={max_alpha}");
+        }
     }
 
     // Grass blade generation is independent of ordinary BSP vertex packing once
@@ -1360,6 +1404,11 @@ pub(in crate::scene) fn prepare_internal(
             return None;
         }
         let surface = &bsp.surfaces[batch.surface];
+        if material.fog_volume && material.stages.is_empty()
+            && (style_slot != 0 || material.no_fog || surface.fog_num < 0)
+        {
+            return None;
+        }
         let lightmap_slot = if style_slot == 0 {
             (0..4).find(|&i| batch.lightmaps[i] >= 0 && batch.lightmap_styles[i] < 254)
         } else {
@@ -1736,6 +1785,7 @@ pub(in crate::scene) fn prepare_internal(
     let water_volumes = jka_assets::bsp::bathymetry::water_volume_shaders(&bsp);
     for (key, ordered_pieces) in ordered_groups {
         let material = &surface_materials[key.shader];
+        let fog_plane = crate::weather::fog::bsp_fog_plane(&bsp, key.fog_num);
         let not_a_water_volume = material.water && !water_volumes.contains(&key.shader);
         let material_debug_index = bsp.shaders.get(key.shader).and_then(|shader| {
             let shader_name = String::from_utf8_lossy(&shader.name);
@@ -1804,6 +1854,7 @@ pub(in crate::scene) fn prepare_internal(
                 &mut pvs_batches[stage_start..], &piece.vertices,
             );
             for batch in &mut pvs_batches[stage_start..] {
+                batch.fog_plane = fog_plane;
                 batch.shitter_grid = shitter_grid_of(key.shader);
             }
             if not_a_water_volume {
@@ -1843,6 +1894,7 @@ pub(in crate::scene) fn prepare_internal(
             &vertices[coarse_start as usize..coarse_end as usize],
         );
         for batch in &mut batches[stage_start..] {
+            batch.fog_plane = fog_plane;
             batch.shitter_grid = shitter_grid_of(key.shader);
         }
         if not_a_water_volume {
@@ -1897,6 +1949,7 @@ pub(in crate::scene) fn prepare_internal(
                 .map_err(|_| "inline vertex count exceeds u32")?;
             let batch_start = inline_batches.len();
             for (key, group) in model_groups {
+                let fog_plane = crate::weather::fog::bsp_fog_plane(&bsp, key.fog_num);
                 let offset = inline_vertices.len() as u32;
                 inline_patch_draws.extend(group.patches.into_iter().map(|mut patch| {
                     patch.vertices.start += offset; patch.vertices.end += offset; patch
@@ -1941,6 +1994,7 @@ pub(in crate::scene) fn prepare_internal(
                     &mut inline_batches[stage_start..], &group_vertices,
                 );
                 for batch in &mut inline_batches[stage_start..] {
+                    batch.fog_plane = fog_plane;
                     batch.shitter_grid = shitter_grid_of(key.shader);
                 }
             }
@@ -2009,68 +2063,19 @@ pub(in crate::scene) fn prepare_internal(
     phase_lap(&mut load_timings, 7, &mut phase_clock);
     let mut lights = bsp_dynamic_lights(&bsp);
     let entity_light_count = lights.len();
-    let mut gi_lights = lights.clone();
     let surface_light_count = surface_lights.len();
-    let gi_surface_light_count = gi_surface_lights.len();
     lights.extend(surface_lights);
-    gi_lights.extend(gi_surface_lights);
     if surface_light_stats.authored_candidates > 0 || surface_light_stats.promoted_candidates > 0 {
         devprintln!(
             1,
-            "{name}: surface emitters: authored {}/{} real-time, shader-promoted {}/{} real-time; {} total real-time sample(s); {} authored probe-GI sample(s); {entity_light_count} entity light(s) retained first",
+            "{name}: surface emitters: authored {}/{} real-time, shader-promoted {}/{} real-time; {} total real-time sample(s); {entity_light_count} entity light(s) retained first",
             surface_light_stats.authored_selected,
             surface_light_stats.authored_candidates,
             surface_light_stats.promoted_selected,
             surface_light_stats.promoted_candidates,
             surface_light_count,
-            gi_surface_light_count,
         );
     }
-    // GI reads immutable world geometry/lights only. Clone the modest render mesh
-    // snapshot and let a map worker voxelize/propagate while the loader continues
-    // reflection/planar/lightmap/spawn finalization on the map-loader thread.
-    let gi_key = options.voxel_probe_gi.then(|| {
-        let mut fingerprint = StageFingerprint::new("voxel-probe-gi");
-        fingerprint
-            .pod(&vertices)
-            .draw_batches(&mut batches)
-            .debug(&gi_lights)
-            .debug(&sun);
-        fingerprint.finish()
-    });
-    let gi_memo_hit = gi_key.and_then(|key| {
-        seed.filter(|seed| seed.stage_keys.gi == Some(key))
-            .map(|seed| seed.voxel_probe_gi.clone())
-    });
-    if gi_memo_hit.is_some() {
-        note_reused_stage(jobs, &mut reused, "voxel GI", Task::MapGi);
-    }
-    // Without a worker pool GI runs right here: the geometry vectors are handed to
-    // the PVS plan job further down, so nothing after this point may read them.
-    let mut gi_sync = None;
-    let gi_job = if options.voxel_probe_gi && gi_memo_hit.is_none() {
-        if let Some(jobs) = jobs {
-            let gi_vertices = vertices.clone();
-            let gi_batches = batches.clone();
-            // gi_lights already contains the full authored q3map emitter budget
-            // and deliberately excludes shader-promoted emitters so their live
-            // A/B toggles cannot leave stale indirect light in the probe volume.
-            let gi_lights = gi_lights.clone();
-            Some(jobs.submit(Task::MapGi, move || {
-                let started = Instant::now();
-                let grid = build_voxel_probe_gi(&gi_vertices, &gi_batches, &gi_lights, sun);
-                (grid, started.elapsed().as_secs_f64() * 1000.0)
-            })?)
-        } else {
-            let gi_stage = Instant::now();
-            let grid = build_voxel_probe_gi(&vertices, &batches, &gi_lights, sun);
-            gi_sync = Some((grid, gi_stage.elapsed().as_secs_f64() * 1000.0));
-            None
-        }
-    } else {
-        None
-    };
-
     let reflection_probes = if options.pbr_materials {
         load_reflection_probes(&bsp, &mut assets, name, &mut warnings)?
     } else { Vec::new() };
@@ -2324,28 +2329,6 @@ pub(in crate::scene) fn prepare_internal(
     }
 
     phase_lap(&mut load_timings, 11, &mut phase_clock);
-    // GI was queued after geometry became immutable. Joining it only after grass
-    // finalization allows the worker pool to overlap both CPU-heavy finishing stages.
-    let voxel_probe_gi = if let Some(hit) = gi_memo_hit {
-        hit
-    } else if let Some(handle) = gi_job {
-        let (grid, cpu_ms) = handle.join()?;
-        load_timings.gi_ms = cpu_ms;
-        grid
-    } else if let Some((grid, gi_ms)) = gi_sync {
-        load_timings.gi_ms = gi_ms;
-        grid
-    } else {
-        None
-    };
-    if let Some(grid) = &voxel_probe_gi {
-        devprintln!(
-            1,
-            "{name}: voxel/probe GI: {}x{}x{} probes, {:.1}-unit cells, {} occupied surface voxel(s)",
-            grid.bounds[0], grid.bounds[1], grid.bounds[2], grid.cell_size, grid.occupied_voxels
-        );
-    }
-
     let steam_audio_result = if let Some(handle) = steam_audio_job {
         Some(handle.join()?)
     } else {
@@ -2684,7 +2667,6 @@ pub(in crate::scene) fn prepare_internal(
         authored_sky_light,
         authored_surface_emission,
         static_light_grid,
-        voxel_probe_gi,
         reflection_probes,
         grass_patches,
         grass_local_fogs,
@@ -2712,7 +2694,6 @@ pub(in crate::scene) fn prepare_internal(
         vote_prepared_vfs: None,
         stage_keys: PrepStageKeys {
             grass: grass_key,
-            gi: gi_key,
             portal: portal_key,
         },
         texture_hashes,

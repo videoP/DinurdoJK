@@ -11,6 +11,7 @@ pub(in crate::renderer) mod sun_bake;
 mod sun_direction_fit;
 mod sun_bake_cache;
 mod sky_openness_cache;
+mod cache_compat;
 mod sun_bake_upload;
 pub(in crate::renderer) mod baked_sun_cache;
 pub(in crate::renderer) mod lightmap_sun;
@@ -32,3 +33,13 @@ pub(in crate::renderer) mod radiance_cascades;
 // Wicked surfel GI; static-world experimental frame-loop integration.
 #[allow(dead_code)]
 pub(in crate::renderer) mod surfel_gi;
+
+// WGPU requires the queue to become idle for swapchain configuration.
+// Serialize bake submissions with this cold surface operation only; the
+// ordinary frame loop does not acquire a lock. Bake dispatches hold it
+// through their bounded fence/readback, leaving no pending direct work
+// when the surface acquires it.
+static DIRECT_BAKE_SUBMISSION:std::sync::Mutex<()>=std::sync::Mutex::new(());
+pub(super) fn direct_bake_submit_guard()->std::sync::MutexGuard<'static,()> {
+    DIRECT_BAKE_SUBMISSION.lock().unwrap_or_else(|e|e.into_inner())
+}

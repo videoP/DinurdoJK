@@ -64,7 +64,7 @@ pub(in crate::renderer) struct GpuImageInner {
     pub(in crate::renderer) _texture: wgpu::Texture,
     pub(in crate::renderer) view: wgpu::TextureView,
     pub(in crate::renderer) _pixels: Option<super::image_cache::Pixels>,
-    pub(in crate::renderer) _cache: Option<std::sync::Arc<super::image_cache::DeviceImages>>,
+    shared: bool,
     /// Non-sRGB view format this allocation registered, if any.
     pub(in crate::renderer) encoded_format: Option<wgpu::TextureFormat>,
     encoded_view: std::sync::OnceLock<wgpu::TextureView>,
@@ -73,10 +73,10 @@ impl GpuImageInner {
     pub(in crate::renderer) fn new(
         texture: wgpu::Texture, view: wgpu::TextureView,
         pixels: Option<super::image_cache::Pixels>,
-        cache: Option<std::sync::Arc<super::image_cache::DeviceImages>>,
+        shared: bool,
         encoded_format: Option<wgpu::TextureFormat>,
     ) -> Self {
-        Self { _texture: texture, view, _pixels: pixels, _cache: cache, encoded_format, encoded_view: Default::default() }
+        Self { _texture: texture, view, _pixels: pixels, shared, encoded_format, encoded_view: Default::default() }
     }
     /// Samples the stored 8-bit values without sRGB decoding: the texel vanilla
     /// modulates in its encoded framebuffer. Same allocation, created once.
@@ -105,14 +105,14 @@ impl std::ops::Deref for GpuImage {
 }
 impl GpuImage {
     pub(in crate::renderer) fn new(texture: wgpu::Texture, view: wgpu::TextureView) -> Self {
-        Self(std::sync::Arc::new(GpuImageInner::new(texture, view, None, None, None)))
+        Self(std::sync::Arc::new(GpuImageInner::new(texture, view, None, false, None)))
     }
     /// For allocations created with `encoded_view_format` in `view_formats`.
     pub(in crate::renderer) fn new_encodable(texture: wgpu::Texture, view: wgpu::TextureView) -> Self {
         let format = encoded_view_format(texture.format());
-        Self(std::sync::Arc::new(GpuImageInner::new(texture, view, None, None, format)))
+        Self(std::sync::Arc::new(GpuImageInner::new(texture, view, None, false, format)))
     }
-    pub(in crate::renderer) fn is_shared(&self) -> bool { self._cache.is_some() }
+    pub(in crate::renderer) fn is_shared(&self) -> bool { self.shared }
     pub(in crate::renderer) fn detach_for_write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
         if !self.is_shared() { return false; }
         let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -132,16 +132,18 @@ impl GpuImage {
         queue.submit(Some(encoder.finish()));
         let view = texture.create_view(&Default::default());
         let encoded_format = self.encoded_format;
-        *self = Self(std::sync::Arc::new(GpuImageInner::new(texture, view, None, None, encoded_format)));
+        *self = Self(std::sync::Arc::new(GpuImageInner::new(texture, view, None, false, encoded_format)));
         true
     }
 }
 
-pub(in crate::renderer) fn upload_cached_texture(device: &wgpu::Device, queue: &wgpu::Queue, data: &TextureData) -> GpuImage {
-    upload_cached_texture_picmip(device, queue, data, 0)
+pub(in crate::renderer) fn upload_cached_texture(cache: &super::image_cache::DeviceImages, data: &TextureData) -> GpuImage {
+    upload_cached_texture_picmip(cache, data, 0)
 }
 
-pub(in crate::renderer) fn upload_cached_texture_picmip(device: &wgpu::Device, queue: &wgpu::Queue, data: &TextureData, picmip: u32) -> GpuImage {
+pub(in crate::renderer) fn upload_cached_texture_picmip(
+    cache: &super::image_cache::DeviceImages, data: &TextureData, picmip: u32,
+) -> GpuImage {
     use super::image_cache::{get_or_upload, ImageSpec, Pixels};
     let (width, height, mips, offset) = if data.rgba16f.is_some() { (data.width, data.height, data.mip_level_count, 0) }
         else { mip_upload_window(data, picmip, 4) };
@@ -151,8 +153,8 @@ pub(in crate::renderer) fn upload_cached_texture_picmip(device: &wgpu::Device, q
     };
     let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
         | if data.srgb && data.rgba16f.is_none() { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() };
-    get_or_upload(device, ImageSpec {width, height, mips, format, usage}, pixels,
-        || upload_texture_picmip(device, queue, data, picmip))
+    get_or_upload(cache, ImageSpec {width, height, mips, format, usage}, pixels,
+        |device, queue| upload_texture_picmip(device, queue, data, picmip))
 }
 
 pub(in crate::renderer) fn create_texture_sampler(

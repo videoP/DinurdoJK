@@ -23176,7 +23176,7 @@
         "jka_source_water_fragment"
       ]
     ],
-    "slang_sha256": "ae03c48805d3969a25e0bc956ce026aad1060202133c5d4f211830b6c3dbd505"
+    "slang_sha256": "f5ac901918076754692949853e0940c324d9e07af6729099503b37612a63b4fc"
   },
   "source_lake_wake_1": {
     "bindings": [
@@ -24563,7 +24563,7 @@
         "jka_source_water_fragment"
       ]
     ],
-    "slang_sha256": "865ea49876023098021f83847ef72a37459d8646e32a93c4c92879e0e7b6e88d"
+    "slang_sha256": "c00c556c88e2e64cac59f05b8738d23e1debc1ea66893773ebe23dcb3c154e16"
   },
   "direct_crates__blue-water-gpu__src__adaptive_tiles": {
     "bindings": [
@@ -28100,7 +28100,7 @@
     "overrides": {},
     "imports": [],
     "issues": [],
-    "source_sha256": "7db4927c167652e1b841fbad448e89e6cb9a5c0d5ab1966176fd7e2d37faf477",
+    "source_sha256": "2e7107b414226da641600b57198748e70fc646f916cf700da6f7093663b44b55",
     "slang_source": "composed/direct_crates__blue-water-gpu__src__source_water.slang",
     "original_sources": [
       "crates/blue-water-gpu/src/source_water.wgsl"
@@ -28115,7 +28115,7 @@
         "jka_source_water_fragment"
       ]
     ],
-    "slang_sha256": "8788d5678e81c6f00994cb3badcfdcd7ed590bc0abc97c0168e4523d93d3ea4c"
+    "slang_sha256": "43584eb30e24760b79bc223e232e8a0e01c8b987d9034d9416bcb4518dd0a441"
   },
   "direct_crates__blue-water-gpu__src__waterline_marker": {
     "bindings": [
@@ -112308,10 +112308,6 @@
         "type": "bool",
         "default": "false"
       },
-      "ENABLE_CLUSTERED_LITE_DLIGHTS": {
-        "type": "bool",
-        "default": "false"
-      },
       "ENABLE_AREA_LIGHTS": {
         "type": "bool",
         "default": "false"
@@ -115902,10 +115898,6 @@
         "default": "false"
       },
       "ENABLE_VERTEX_DLIGHTS": {
-        "type": "bool",
-        "default": "false"
-      },
-      "ENABLE_CLUSTERED_LITE_DLIGHTS": {
         "type": "bool",
         "default": "false"
       },

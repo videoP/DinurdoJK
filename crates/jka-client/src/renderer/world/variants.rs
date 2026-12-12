@@ -29,17 +29,19 @@ pub(in crate::renderer) struct WorldShaderVariantKey {
     pub(in crate::renderer) pbr_companion_sampler: bool,
     pub(in crate::renderer) pbr_vertex_lightgrid: bool,
     pub(in crate::renderer) point_lights: bool,
+    /// Physical family policy for non-PBR Forward+. Kept stable across material reductions.
+    pub(in crate::renderer) lean_point_lights: bool,
     pub(in crate::renderer) map_light_simulation: bool,
     pub(in crate::renderer) source_map_world: bool,
     pub(in crate::renderer) legacy_dlights: bool,
     pub(in crate::renderer) vertex_dlights: bool,
-    pub(in crate::renderer) clustered_lite_dlights: bool,
     pub(in crate::renderer) area_lights: bool,
     pub(in crate::renderer) irradiance_volume: bool,
-    pub(in crate::renderer) voxel_gi: bool,
+    /// Realtime RC receiver.
+    pub(in crate::renderer) live_gi: bool,
+    pub(in crate::renderer) cached_world_gi: bool,
     pub(in crate::renderer) local_shadows: bool,
     pub(in crate::renderer) cascaded_shadows: bool,
-    pub(in crate::renderer) csm_coverage: bool,
     pub(in crate::renderer) ray_traced_shadows: bool,
 
     /// Shader source/interface identity, frozen for the lifetime of the process.
@@ -130,8 +132,8 @@ impl MaterialFragmentKey {
         Self {
             flags: header[2] & !MATERIAL_FLAGS_UNREAD,
             flags_mask: !MATERIAL_FLAGS_UNREAD,
-            flags_w: header[3] & (MATERIAL_FLAG_DETAIL | MATERIAL_FLAGS_W_PLANAR | MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP | MATERIAL_FLAG_GLASS | MATERIAL_FLAG_SKY_OVERLAY | MATERIAL_FLAG_VERTEX_OVERLAY | MATERIAL_FLAG_BAKED_ADDITIVE | MATERIAL_FLAG_FOLIAGE_WIND | MATERIAL_FLAG_REVERSE_LIGHTMAP_DIFFUSE | MATERIAL_FLAG_VANILLA_WATER_WAKE | MATERIAL_FLAG_WORLD_SPECULAR_ALPHA),
-            flags_w_mask: MATERIAL_FLAG_DETAIL | MATERIAL_FLAGS_W_PLANAR | MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP | MATERIAL_FLAG_GLASS | MATERIAL_FLAG_SKY_OVERLAY | MATERIAL_FLAG_VERTEX_OVERLAY | MATERIAL_FLAG_BAKED_ADDITIVE | MATERIAL_FLAG_FOLIAGE_WIND | MATERIAL_FLAG_REVERSE_LIGHTMAP_DIFFUSE | MATERIAL_FLAG_VANILLA_WATER_WAKE | MATERIAL_FLAG_WORLD_SPECULAR_ALPHA,
+            flags_w: header[3] & (MATERIAL_FLAG_DETAIL | MATERIAL_FLAGS_W_PLANAR | MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP | MATERIAL_FLAG_GLASS | MATERIAL_FLAG_SKY_OVERLAY | MATERIAL_FLAG_VERTEX_OVERLAY | MATERIAL_FLAG_BAKED_ADDITIVE | MATERIAL_FLAG_FOLIAGE_WIND | MATERIAL_FLAG_REVERSE_LIGHTMAP_DIFFUSE | MATERIAL_FLAG_VANILLA_WATER_WAKE | MATERIAL_FLAG_WORLD_SPECULAR_ALPHA | MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION),
+            flags_w_mask: MATERIAL_FLAG_DETAIL | MATERIAL_FLAGS_W_PLANAR | MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP | MATERIAL_FLAG_GLASS | MATERIAL_FLAG_SKY_OVERLAY | MATERIAL_FLAG_VERTEX_OVERLAY | MATERIAL_FLAG_BAKED_ADDITIVE | MATERIAL_FLAG_FOLIAGE_WIND | MATERIAL_FLAG_REVERSE_LIGHTMAP_DIFFUSE | MATERIAL_FLAG_VANILLA_WATER_WAKE | MATERIAL_FLAG_WORLD_SPECULAR_ALPHA | MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION,
             tc_gen: header[0],
             alpha_func: if alpha_cutoff > 0.0 {
                 2
@@ -239,11 +241,19 @@ impl MaterialFragmentKey {
         if variant.map_light_simulation || variant.source_map_world {
             keep |= MATERIAL_FLAG_DYNAMIC_RECEIVER | MATERIAL_FLAG_VERTEX_LIT;
         }
-        if variant.voxel_gi
-            || variant.cascaded_shadows
+        if variant.cached_world_gi {
+            keep |= MATERIAL_FLAG_DYNAMIC_RECEIVER | MATERIAL_FLAG_HAS_LIGHTMAP;
+            keep_w |= MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION;
+            fix_tc_gen = true;
+        }
+        if variant.live_gi {
+            keep |= MATERIAL_FLAG_DYNAMIC_RECEIVER | MATERIAL_FLAG_HAS_LIGHTMAP;
+            keep_w |= MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION;
+            fix_tc_gen = true;
+        }
+        if variant.cascaded_shadows
             || variant.vertex_dlights
             || variant.legacy_dlights
-            || variant.clustered_lite_dlights
             || variant.point_lights
             || variant.area_lights
         {
@@ -252,7 +262,7 @@ impl MaterialFragmentKey {
         if variant.detail_textures_enabled {
             keep_w |= MATERIAL_FLAG_DETAIL;
         }
-        if variant.legacy_dlights {
+        if variant.legacy_dlights || variant.point_lights || variant.area_lights {
             keep_w |= MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP;
         }
         keep_w |= MATERIAL_FLAG_VANILLA_WATER_WAKE;
@@ -316,10 +326,10 @@ impl WorldShaderVariantKey {
             && !self.map_light_simulation
             && !self.source_map_world
             && !self.vertex_dlights
-            && !self.clustered_lite_dlights
             && !self.area_lights
             && !self.irradiance_volume
-            && !self.voxel_gi
+            && !self.live_gi
+            && !self.cached_world_gi
             && !self.local_shadows
             && !self.cascaded_shadows
             && !self.ray_traced_shadows
@@ -367,10 +377,10 @@ impl WorldShaderVariantKey {
     }
 
     pub(in crate::renderer) fn family(self) -> WorldShaderFamily {
-        if self.point_lights
+        if (self.point_lights && !self.lean_point_lights)
             || self.area_lights
             || self.irradiance_volume
-            || self.voxel_gi
+            || self.live_gi // existing GI-capable physical layout, not a recipe restriction
             || self.ocean
         {
             WorldShaderFamily::Enhanced
@@ -424,23 +434,16 @@ impl WorldShaderVariantKey {
                 "ENABLE_VERTEX_DLIGHTS",
                 f64::from(u8::from(self.vertex_dlights)),
             ),
-            (
-                "ENABLE_CLUSTERED_LITE_DLIGHTS",
-                f64::from(u8::from(self.clustered_lite_dlights)),
-            ),
             ("ENABLE_AREA_LIGHTS", f64::from(u8::from(self.area_lights))),
             (
                 "ENABLE_IRRADIANCE_VOLUME",
                 f64::from(u8::from(self.irradiance_volume)),
             ),
-            ("ENABLE_VOXEL_GI", f64::from(u8::from(self.voxel_gi))),
+            ("ENABLE_VOXEL_GI", f64::from(u8::from(self.live_gi))),
+            ("ENABLE_CACHED_WORLD_GI", f64::from(u8::from(self.cached_world_gi))),
             (
                 "ENABLE_LOCAL_SHADOWS",
                 f64::from(u8::from(self.local_shadows)),
-            ),
-            (
-                "ENABLE_CSM_COVERAGE",
-                f64::from(u8::from(self.csm_coverage)),
             ),
             (
                 "ENABLE_CASCADED_SHADOWS",
@@ -554,21 +557,16 @@ impl WorldShaderVariantKey {
         if self.vertex_dlights {
             enabled.push("vertex-dlight");
         }
-        if self.clustered_lite_dlights {
-            enabled.push("cluster-lite");
-        }
         if self.area_lights {
             enabled.push("area");
         }
-        if self.voxel_gi {
-            enabled.push("gi");
-        }
+        if self.live_gi { enabled.push("live-gi"); }
+        if self.cached_world_gi { enabled.push("cached-world-gi"); }
         if self.local_shadows {
             enabled.push("local-shadow");
         }
         if self.cascaded_shadows {
             enabled.push("sun-shadow");
-            if self.csm_coverage { enabled.push("csm-coverage-b"); }
         }
         if self.ray_traced_shadows {
             enabled.push("rt-local");
@@ -688,5 +686,29 @@ mod upload_fallback_tests {
         assert!(!fallback.material_specialization);
         assert_eq!(fallback.program_mode, WorldProgramMode::Specialized);
         assert!(fallback.cascaded_shadows && fallback.local_shadows);
+    }
+}
+
+#[cfg(test)]
+mod forward_plus_lean_tests {
+    use super::*;
+
+    #[test]
+    fn raster_forward_plus_uses_lean_without_losing_point_lights() {
+        let v = WorldShaderVariantKey { point_lights: true, lean_point_lights: true,
+            material_specialization: true, minimal_entries: true, ..Default::default() };
+        assert_eq!(v.family(), WorldShaderFamily::Lean);
+        assert!(!v.minimal_entry_compatible());
+        assert!(!super::super::programs::supported_variant(v));
+        assert!(v.compilation_constants().contains(&("ENABLE_POINT_LIGHTS", 1.0)));
+        let m = MaterialFragmentKey::from_material([0, 0, MATERIAL_FLAG_EXPLICIT_LIGHTMAP, MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP], 0.0);
+        assert_ne!(m.for_variant(v, false).flags_w & MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP, 0);
+        for enhanced in [WorldShaderVariantKey { lean_point_lights: false, ..v },
+            WorldShaderVariantKey { area_lights: true, ..v },
+            WorldShaderVariantKey { irradiance_volume: true, ..v },
+            WorldShaderVariantKey { live_gi: true, ..v },
+            WorldShaderVariantKey { ocean: true, ..v }] {
+            assert_eq!(enhanced.family(), WorldShaderFamily::Enhanced);
+        }
     }
 }

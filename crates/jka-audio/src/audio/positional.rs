@@ -19,10 +19,12 @@ pub enum PositionalAudio {
     Echofield,
     /// Vercidium raytraced acoustics with OpenAL Soft 3D playback.
     Vercidium,
+    /// Sauerract baked voxel acoustics and horizontal A* propagation.
+    Sauerract,
 }
 
 impl PositionalAudio {
-    pub const NAMES: [&'static str; 5] = ["Vanilla", "EAX", "Steam Audio", "Echofield", "Vercidium"];
+    pub const NAMES: [&'static str; 6] = ["Vanilla", "EAX", "Steam Audio", "Echofield", "Vercidium", "Sauerract"];
 
     pub fn from_index(index: i64) -> Option<Self> {
         Some(match index {
@@ -31,6 +33,7 @@ impl PositionalAudio {
             2 => Self::Steam,
             3 => Self::Echofield,
             4 => Self::Vercidium,
+            5 => Self::Sauerract,
             _ => return None,
         })
     }
@@ -42,6 +45,7 @@ impl PositionalAudio {
             Self::Steam => 2,
             Self::Echofield => 3,
             Self::Vercidium => 4,
+            Self::Sauerract => 5,
         }
     }
 
@@ -68,6 +72,7 @@ impl PositionalAudio {
             Self::Off => AcousticEngines::default(),
             Self::Steam => AcousticEngines { steam_eal: map_has_eal, ..steam },
             Self::Echofield => AcousticEngines { echo_eal: map_has_eal, ..echo },
+            Self::Sauerract => AcousticEngines { sauerract: true, ..AcousticEngines::default() },
             Self::Vercidium => AcousticEngines { vercidium: true, vercidium_eal: map_has_eal, ..AcousticEngines::default() },
             Self::Eal if map_has_eal => AcousticEngines { echofield_reverb: true, ..AcousticEngines::default() },
             Self::Eal => match fallback {
@@ -128,6 +133,7 @@ pub struct AcousticEngines {
     pub echo_eal: bool,
     /// Vercidium provides the acoustic results for OpenAL Soft.
     pub vercidium: bool,
+    pub sauerract: bool,
     /// Replace Vercidium's reverb groups with the EAL listener room.
     pub vercidium_eal: bool,
 }

@@ -5,15 +5,12 @@ fn only_blob_mode_projects_the_classic_blob() {
     let mut video = VideoSettings::default();
     for mode in DynamicShadowsMode::ALL {
         video.dynamic_shadows = mode;
-        video.player_contact_shadows = 2.0;
         for strength in [0.0, 0.25, 0.6, 1.0] {
             video.sun_shadow_strength = strength;
             let settings = video.player_blob_shadow_settings();
-            assert_eq!(settings.opacity, match mode { DynamicShadowsMode::Blob => 1.0, DynamicShadowsMode::Realistic => 2.0, _ => 0.0 });
+            assert_eq!(settings.opacity, match mode { DynamicShadowsMode::Blob => 1.0, DynamicShadowsMode::Realistic => 3.0, _ => 0.0 });
             assert_eq!(settings.contact, mode != DynamicShadowsMode::Blob);
         }
-        video.player_contact_shadows = 0.0;
-        assert_eq!(video.player_blob_shadow_settings().opacity, if mode == DynamicShadowsMode::Blob { 1.0 } else { 0.0 });
     }
 }
 
@@ -30,12 +27,6 @@ fn dynamic_shadow_modes_round_trip_and_keep_old_stencil_configs() {
         assert_eq!(
             DynamicShadowsMode::from_config(legacy),
             Some(DynamicShadowsMode::EntityMap)
-        );
-    }
-    for source in EntityShadowLight::ALL {
-        assert_eq!(
-            EntityShadowLight::from_config(source.config_value()),
-            Some(source)
         );
     }
 }

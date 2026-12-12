@@ -37,28 +37,6 @@ fn setu_creates_userinfo_cvar_and_seta_archives_it() {
 }
 
 #[test]
-fn entity_fixture_ab_is_live_opt_in_and_never_archived() {
-    use winit::platform::windows::EventLoopBuilderExtWindows;
-    let event_loop = winit::event_loop::EventLoop::<crate::runtime::UserEvent>::with_user_event()
-        .with_any_thread(true).build().unwrap();
-    let fixture = Fixture::new();
-    let path = fixture.0.join("DinurdoJK.cfg");
-    fs::write(&path, "").unwrap();
-    let mut app = App::new(fixture.0.clone(), None, crate::scene::MapSource::Bsp("mp/ffa3".into()),
-        false, event_loop.create_proxy()).unwrap();
-    assert_eq!(app.console_cvar_value("r_entityFixtureLightingAB").as_deref(),Some("0"));
-    let original_sources = app.video.added_map_light_sources();
-    app.set_console_cvar("r_entityFixtureLightingAB","1").unwrap();
-    assert!(app.video.entity_fixture_lighting_ab);
-    assert_eq!(app.video.added_map_light_sources(),original_sources,"entity accents must not enable world accents");
-    for invalid in ["2","-1","NaN"] { assert!(app.set_console_cvar("r_entityFixtureLightingAB",invalid).is_err()); }
-    app.flush_config();
-    assert!(!fs::read_to_string(path).unwrap().contains("r_entityFixtureLightingAB"));
-    app.set_console_cvar("r_entityFixtureLightingAB","0").unwrap();
-    assert!(!app.video.entity_fixture_lighting_ab);
-}
-
-#[test]
 fn cg_remaps_sets_immediately_without_latching_or_archiving() {
     use winit::platform::windows::EventLoopBuilderExtWindows;
     let event_loop = winit::event_loop::EventLoop::<crate::runtime::UserEvent>::with_user_event()
@@ -316,7 +294,9 @@ fn lake_promotion_switches_live_and_round_trips_without_overwriting_ocean() {
     fs::write(&path, "").unwrap();
     let mut app=App::new(fixture.0.clone(),None,crate::scene::MapSource::Bsp("mp/ffa3".into()),
         false,event_loop.create_proxy()).unwrap();
-    app.set_console_cvar("r_oceanType","3").unwrap();
+    app.set_console_cvar("r_oceanType","2").unwrap();
+    assert_eq!(app.ocean_type(), 3);
+    assert_eq!(app.video.ocean_settings.backend, 2);
     let ocean=app.video.ocean_settings;
     app.set_console_cvar("r_oceanType","4").unwrap();
     app.set_console_cvar("r_lakeDirection","-35").unwrap();
@@ -440,6 +420,13 @@ fn cvar_runtime_setters_and_latches_match_baseline() {
         event_loop.create_proxy(),
     )
     .unwrap();
+    assert_eq!(app.console_cvar_value("r_worldGIStrength").as_deref(), Some("1"));
+    app.set_console_cvar("r_worldGIStrength", "8.2").unwrap();
+    app.execute_command_line("reset r_worldGIStrength");
+    assert_eq!(app.console_cvar_value("r_worldGIStrength").as_deref(), Some("1"));
+    assert_eq!(app.console_cvar_value("r_cloudCoverage").as_deref(), Some("0.300"));
+    // Replay the frozen legacy matrix with its original starting coverage.
+    app.set_console_cvar("r_cloudCoverage", "0.600").unwrap();
     assert_command_encoding_ab_controls(&mut app);
     let names: Vec<_> = include_str!("../../../testdata/cvars/runtime-matrix.txt")
         .lines()
@@ -726,29 +713,22 @@ fn baked_local_controls_apply_live_and_round_trip_independently() {
     let fixture=Fixture::new();let path=fixture.0.join("DinurdoJK.cfg");fs::write(&path,"").unwrap();
     let mut app=App::new(fixture.0.clone(),None,crate::scene::MapSource::Bsp("mp/ffa3".into()),false,event_loop.create_proxy()).unwrap();
     let runtime_promotion=(app.video.promote_shader_glow,app.video.promote_shader_additive,app.video.promote_shader_emissive,app.video.emissive_area_lights,app.video.promote_fx_lights);
-    for (name,value) in [("r_bakedLocalLights","1"),("r_bakedLocalGlow","0"),("r_bakedLocalEmissive","0"),("r_bakedLocalAdditive","1"),("r_bakedLocalSurfacelight","1"),("r_bakedLocalFx","1"),("r_bakedLocalFlares","1")] {
+    for (name,value) in [("r_bakedLocalGlow","0"),("r_bakedLocalEmissive","0"),("r_bakedLocalAdditive","1"),("r_bakedLocalSurfacelight","1"),("r_bakedLocalFx","1"),("r_bakedLocalFlares","1")] {
         assert_eq!(crate::app::cvar_registry().find(name).unwrap().entry.latch,crate::console::LatchScope::None);
         app.set_console_cvar(name,value).unwrap();
     }
     assert_eq!(app.video.added_map_light_sources(), 0);assert_eq!(app.video.baked_local_sources,2|8|16|32);
-    app.set_console_cvar("r_dynamicShadows","csm_entities").unwrap();
+    app.set_console_cvar("cg_shadows","csm_entities").unwrap();
     app.set_console_cvar("r_sunShadowStrength","0.75").unwrap();
-    app.set_console_cvar("r_playerContactShadows","1").unwrap();
-    app.set_console_cvar("r_playerContactShadows","2.5").unwrap();
-    assert_eq!(app.video.player_blob_shadow_settings().opacity, 2.5);
-    app.set_console_cvar("r_playerContactShadows","0").unwrap();
+    assert_eq!(app.video.player_blob_shadow_settings().opacity, 3.0);
     assert!(app.video.cascaded_shadows);
-    assert_eq!(app.video.player_contact_shadows, 0.0);
     assert!(crate::app::cvar_registry().find("r_bakedLocalShadows").is_none(), "master cvar was removed");
     assert_eq!(runtime_promotion,(app.video.promote_shader_glow,app.video.promote_shader_additive,app.video.promote_shader_emissive,app.video.emissive_area_lights,app.video.promote_fx_lights));
     app.flush_config();let restored=crate::config::load_video_settings(&path);
     assert_eq!(restored.added_map_light_sources(), 0);assert_eq!(restored.baked_local_sources,2|8|16|32);
-    assert_eq!(restored.player_contact_shadows, 0.0);
     assert_eq!(restored.dynamic_shadows, crate::ui::DynamicShadowsMode::Realistic);
     assert!(restored.cascaded_shadows);
     assert_eq!(restored.sun_shadow_strength, 0.75);
-    assert!(app.set_console_cvar("r_bakedLocalLights","banana").is_err());
-    app.set_console_cvar("r_bakedLocalLights","0").unwrap();assert_eq!(app.video.added_map_light_sources(), 0);assert_eq!(app.video.baked_local_sources,2|8|16|32);
     // Selecting a lamp source does not turn on experimental illumination.
     assert_eq!(app.video.added_map_light_sources(), 0);assert_eq!(app.video.baked_local_sources,2|8|16|32);
     app.flush_config();let shadows_only=crate::config::load_video_settings(&path);
@@ -770,15 +750,13 @@ fn relighting_master_preserves_edits_and_round_trips_through_canonical_cvar() {
     assert!(!app.video.sun_override);
     app.map_authored_sun = Some(crate::scene::DirectionalSun::from_q3_angles([1.0, 0.5, 0.25], 650.0, 42.0, 30.0));
     app.set_console_cvar("r_relightMap", "1").unwrap();
-    assert_eq!(app.console_cvar_value("r_cascadedShadows").as_deref(), Some("0"));
     assert_eq!(app.video.dynamic_shadows, crate::ui::DynamicShadowsMode::Off);
     assert!(app.video.effective_shadow_mode().is_csm());
     assert!((app.video.sun_yaw - 42.0).abs() < 0.001);
     assert!((app.video.sun_pitch - 30.0).abs() < 0.001);
     assert_eq!(app.video.sun_intensity, 650.0);
     app.set_console_cvar("r_relightMap", "0").unwrap();
-    assert_eq!(app.console_cvar_value("r_cascadedShadows").as_deref(), Some("0"));
-    for (name, value) in [("r_sunYaw", "123"), ("r_skyWorldLightIsolation", "1"), ("r_sunLighting", "1"), ("r_bakedSunRemoval", "0.75"), ("r_bakedSunRemovalAuto", "1"), ("r_bakedLocalLights", "1"), ("r_bakedLocalGlow", "1")] {
+    for (name, value) in [("r_sunYaw", "123"), ("r_skyWorldLightIsolation", "1"), ("r_sunLighting", "1"), ("r_bakedSunRemoval", "0.75"), ("r_bakedSunRemovalAuto", "1"), ("r_bakedLocalGlow", "1")] {
         app.set_console_cvar(name, value).unwrap();
     }
     assert!(!app.video.effective_relighting().sun_lighting);
@@ -815,13 +793,11 @@ fn relighting_master_preserves_edits_and_round_trips_through_canonical_cvar() {
     app.set_console_cvar("r_skyWorldLightIsolation", "invalid").unwrap_err();
     app.set_console_cvar("r_skyWorldLightIsolation", "0").unwrap();
     assert!(!app.video.sky_world_light_isolation);
-    // Existing scripts and configs retain the old spelling as an alias.
-    app.set_console_cvar("r_sunOverride", "1").unwrap();
-    assert_eq!(app.console_cvar_value("r_relightMap").as_deref(), Some("1"));
+    assert!(crate::app::cvar_registry().find("r_sunOverride").is_none(), "legacy alias was removed");
     app.set_console_cvar("r_relightMap", "invalid").unwrap_err();
     for preset in crate::app::quality::QualityPreset::ALL {
         for (name, _) in preset.settings() {
-            assert!(!matches!(name, "r_relightMap" | "r_sunOverride" | "r_bakedSunRemoval" | "r_sunLighting" | "r_bakedLocalLights" | "r_promoteShaderLights" | "r_emissiveAreaLights"));
+            assert!(!matches!(name, "r_relightMap" | "r_bakedSunRemoval" | "r_sunLighting" | "r_emissiveAreaLights"));
         }
     }
 }

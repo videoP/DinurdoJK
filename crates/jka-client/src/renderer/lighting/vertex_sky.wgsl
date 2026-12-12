@@ -1,4 +1,4 @@
-#import naval_sky::environment::{SkyEnvironment, env_irradiance}
+#import naval_sky::environment::{SkyEnvironment, env_irradiance, env_radiance}
 // Change-triggered vertex-lit BSP sky bake. This uses the same Blue Water
 // environment/normal/exposure equation as the lightmap compositor, but never
 // runs in a frame's draw shaders. GpuVertex is 15 packed f32 (60 bytes); RGB
@@ -8,11 +8,20 @@ struct SkyVertex {
     packed: u32,
     reserved: vec2<u32>,
     authored_color: vec4<f32>,
+    lamp_flux: vec4<f32>,
+}
+struct VertexRelight {
+    adjust: vec4<f32>,
+    curve: vec4<f32>,
+    ambient: vec4<f32>,
+    minlight: vec4<f32>,
+    sun: vec4<f32>,
 }
 struct Settings {
     moon: vec4<f32>,
     flags: vec4<u32>, // x active, y moon, z strength bits; w bits 0 vanilla, 1 isolation, 2+ receiver offset
     gain: vec4<f32>, // r_skyWorldGainMode calibration (sky_gain_calibrated)
+    relight: VertexRelight,
 }
 @group(0) @binding(0) var<storage, read> receivers: array<SkyVertex>;
 @group(0) @binding(1) var<storage, read_write> world_vertex_words: array<u32>;
@@ -57,14 +66,54 @@ fn vertex_sky_gain(packed: u32, transport: vec2<f32>) -> vec3<f32> {
     return mix(vec3(1.0), full_gain,
         clamp(bitcast<f32>(settings.flags.z), 0.0, 1.0) * weight);
 }
+// Match cached_sky_diffuse in the lightmap compositor: upper hemisphere only.
+fn vertex_cached_sky(packed: u32) -> vec3<f32> {
+    let strength = bitcast<f32>(settings.flags.z);
+    if strength <= 0.0 || (packed & 0x80000000u) == 0u { return vec3(0.0); }
+    let e = vec2(f32((packed >> 11u) & 1023u), f32((packed >> 21u) & 1023u)) / 1023.0 * 2.0 - 1.0;
+    let n = sky_octahedral_decode(e);
+    let visibility = f32(packed & 63u) / 63.0;
+    if visibility <= 0.0 { return vec3(0.0); }
+    let t = normalize(cross(n, select(vec3(0.0,1.0,0.0), vec3(1.0,0.0,0.0), abs(n.y)>0.9)));
+    let b = cross(n,t);
+    var sum = vec3<f32>(0.0);
+    var count = 0.0;
+    for (var i=0u; i<16u; i+=1u) {
+        let u = (f32(i)+0.5)/16.0;
+        let phi = f32(i)*2.39996323;
+        let d = sqrt(u)*(cos(phi)*t+sin(phi)*b)+sqrt(1.0-u)*n;
+        if d.y > 0.0 {
+            sum += max(env_radiance(sky_atlas,sky_atlas_sampler,sky_environment,d,0.0),vec3(0.0));
+            count += 1.0;
+        }
+    }
+    return sum/max(count,1.0)*visibility*strength*0.5;
+}
+fn vertex_indirect_tone(rgb: vec3<f32>) -> vec3<f32> {
+    let lum = max(dot(rgb,vec3(0.2126,0.7152,0.0722)),0.0);
+    var curve_gain = 1.0;
+    if settings.relight.curve.x > 1.0001 {
+        curve_gain = mix(pow(clamp(lum,0.0,1.0),settings.relight.curve.x-1.0),1.0,
+            smoothstep(0.35,0.85,lum)*settings.relight.curve.y);
+    }
+    return max(mix(vec3(lum),rgb,settings.relight.adjust.y)*(settings.relight.adjust.x*curve_gain),vec3(0.0));
+}
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let index = id.x + (settings.flags.w >> 2u);
     if (index >= arrayLength(&receivers)) { return; }
     let receiver = receivers[index];
-    let gain = vertex_sky_gain(receiver.packed, bitcast<vec2<f32>>(receiver.reserved));
+    var rgb = receiver.authored_color.rgb;
+    if settings.flags.x != 0u && settings.relight.ambient.w > 0.5 && receiver.lamp_flux.w >= 0.0 {
+        rgb = vertex_indirect_tone(rgb) + vertex_cached_sky(receiver.packed) + settings.relight.ambient.rgb;
+        if settings.relight.sun.w > 0.5 { rgb += settings.relight.sun.rgb * receiver.lamp_flux.w; }
+        if settings.relight.minlight.w > 0.5 { rgb += receiver.lamp_flux.rgb; }
+        rgb = max(rgb,settings.relight.minlight.rgb);
+    } else {
+        rgb *= vertex_sky_gain(receiver.packed, bitcast<vec2<f32>>(receiver.reserved));
+    }
     let offset = receiver.gpu_index * 15u + 10u;
-    world_vertex_words[offset] = bitcast<u32>(receiver.authored_color.x * gain.x);
-    world_vertex_words[offset + 1u] = bitcast<u32>(receiver.authored_color.y * gain.y);
-    world_vertex_words[offset + 2u] = bitcast<u32>(receiver.authored_color.z * gain.z);
+    world_vertex_words[offset] = bitcast<u32>(rgb.x);
+    world_vertex_words[offset + 1u] = bitcast<u32>(rgb.y);
+    world_vertex_words[offset + 2u] = bitcast<u32>(rgb.z);
 }

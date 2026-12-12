@@ -42,17 +42,69 @@ struct EntityLightingSettings {
     studio_sun_direction: vec4<f32>,
     // Sky world light (sky_world_model_gain); w of [6] = 0 when off.
     sky_world: array<vec4<f32>, 8>,
+    // Local brush fog volumes, three vec4 each (see Rust types.rs).
+    local_fogs: array<vec4<f32>, 48>,
 };
 // @djk-endsection
 
 // @djk-section apply_self_legacy_fog
+// RB_FogPass blends over the 8-bit framebuffer in display space.
+fn entity_fog_encode(value: vec3<f32>) -> vec3<f32> {
+    let v = max(value, vec3<f32>(0.0));
+    return select(1.055 * pow(v, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055), 12.92 * v, v <= vec3<f32>(0.0031308));
+}
+
+fn entity_fog_decode(value: vec3<f32>) -> vec3<f32> {
+    let v = max(value, vec3<f32>(0.0));
+    return select(pow((v + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), v / 12.92, v <= vec3<f32>(0.04045));
+}
+
+fn apply_entity_local_fog(rgb: vec3<f32>, world_position: vec3<f32>) -> vec3<f32> {
+    let count = min(u32(entity_lighting.legacy_fog_params.z), 16u);
+    let camera_position = camera.camera_pos_time.xyz;
+    for (var index = 0u; index < count; index = index + 1u) {
+        let mins = entity_lighting.local_fogs[index * 3u];
+        let maxs = entity_lighting.local_fogs[index * 3u + 1u];
+        let color_depth = entity_lighting.local_fogs[index * 3u + 2u];
+        if (any(world_position < mins.xyz) || any(world_position > maxs.xyz)) {
+            continue;
+        }
+        var depth_here = 1.0;
+        var eye_depth = 1.0;
+        if (abs(mins.w) > 0.5) {
+            let axis = u32(abs(mins.w) + 0.5) - 1u;
+            let sign_axis = select(-1.0, 1.0, mins.w > 0.0);
+            depth_here = maxs.w - sign_axis * world_position[axis];
+            eye_depth = maxs.w - sign_axis * camera_position[axis];
+        }
+        // Same half-texel offsets and filtered table as the BSP pass.
+        var row = select(0.5, 30.5, depth_here >= 0.0);
+        if (eye_depth < 0.0) {
+            row = 0.5;
+            if (depth_here >= 1.0) {
+                row = 0.5 + 30.0 * depth_here / (depth_here - eye_depth);
+            }
+        }
+        let forward = dot(world_position - camera_position, normalize(camera.camera_forward.xyz));
+        let amount = openjk_local_fog_alpha(forward / max(color_depth.w, 1.0) * entity_lighting.legacy_fog_params.y, row);
+        return entity_fog_decode(mix(entity_fog_encode(rgb), entity_fog_encode(color_depth.rgb), amount));
+    }
+    return rgb;
+}
+
 fn apply_self_legacy_fog(rgb: vec3<f32>, world_position: vec3<f32>, fog_to_black: bool) -> vec3<f32> {
     if (!ENABLE_LEGACY_FOG) {
         return rgb;
     }
-    let mode = entity_lighting.legacy_fog_params.x;
+    let mode = max(entity_lighting.legacy_fog_params.x, entity_lighting.legacy_fog_params.w * 3.0);
     if (mode < 0.5) {
         return rgb;
+    }
+    if (mode > 2.5) {
+        if (fog_to_black) {
+            return rgb;
+        }
+        return apply_entity_local_fog(rgb, world_position);
     }
     let authored_depth = max(entity_lighting.legacy_fog_color_depth.a, 0.001);
     let scale = entity_lighting.legacy_fog_params.y;

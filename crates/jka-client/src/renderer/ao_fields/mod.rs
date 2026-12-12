@@ -342,8 +342,7 @@ fn start(id: AssetId, source: AssetSource, directory: PathBuf) -> Option<Pending
                 (AssetId::Glm { .. }, AssetSource::Glm(parts)) => {
                     let count = parts.iter().map(|(_, p)| p.len()).sum::<usize>();
                     if let Some((label, _)) = parts.first() {
-                        println!(
-                            "AO FIELDS: GLM {} ({} mesh parts, {} triangles)",
+                        rverbose!(2, "AO FIELDS: GLM {} ({} mesh parts, {} triangles)",
                             label,
                             parts.len(),
                             count
@@ -362,7 +361,7 @@ fn start(id: AssetId, source: AssetSource, directory: PathBuf) -> Option<Pending
                     }
                 }
                 (AssetId::Inline { .. }, AssetSource::Inline(triangles)) => {
-                    println!("AO FIELDS: inline BSP model ({} triangles)", triangles.len());
+                    rverbose!(2, "AO FIELDS: inline BSP model ({} triangles)", triangles.len());
                     triangles
                         .iter()
                         .map(|&positions| StaticAoRenderTriangle { positions })

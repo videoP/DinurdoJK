@@ -93,6 +93,7 @@ impl Atlas {
                                         key: (batch.surface, slot),
                                         page: batch.lightmaps[slot] as usize,
                                         positions: vertices.map(|v| Vec3::from_array(v.position)),
+                                        normals: vertices.map(|v| Vec3::from_array(v.normal)),
                                         uvs: vertices.map(|v| v.lightmap_uv[slot]),
                                     }
                                 },
@@ -110,7 +111,7 @@ impl Atlas {
         if size > 4 * 1024 * 1024 {
             return 0;
         }
-        let mut owners = vec![None::<(usize, Vec3)>; size];
+        let mut owners = vec![None::<(usize, Vec3, Vec3)>; size];
         let mut bounds = BTreeMap::<(usize, usize), [i32; 4]>::new();
         let width = self.width as i32;
         let height = self.height as i32;
@@ -192,10 +193,13 @@ impl Atlas {
                         let position = r.positions[0] * (1.0 - u - v)
                             + r.positions[1] * u
                             + r.positions[2] * v;
+                        let normal = (r.normals[0] * (1.0 - u - v)
+                            + r.normals[1] * u + r.normals[2] * v).normalize_or_zero();
                         let owner = &mut owners[y as usize * self.width as usize + x as usize];
-                        if let Some((other, previous)) = *owner {
+                        if let Some((other, previous, previous_normal)) = *owner {
                             if triangles[other].key != r.key
-                                && position.distance_squared(previous) > 1.0
+                                && (position.distance_squared(previous) > 1.0
+                                    || normal.dot(previous_normal) < -0.5)
                             {
                                 let other_key = triangles[other].key;
                                 let area = |key| {
@@ -209,7 +213,7 @@ impl Atlas {
                                 });
                             }
                         } else {
-                            *owner = Some((index, position));
+                            *owner = Some((index, position, normal));
                         }
                     }
                 }
@@ -297,6 +301,7 @@ struct Receiver {
     key: (usize, usize),
     page: usize,
     positions: [Vec3; 3],
+    normals: [Vec3; 3],
     uvs: [[f32; 2]; 3],
 }
 
@@ -313,6 +318,7 @@ mod tests {
                 Vec3::new(8.0, height, 0.0),
                 Vec3::new(0.0, height, 8.0),
             ],
+            normals: [Vec3::Y; 3],
             uvs: [[0.125, 0.125], [0.1875, 0.125], [0.125, 0.1875]],
         }
     }
@@ -381,6 +387,25 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn coincident_reverse_patch_sides_get_independent_charts() {
+        let rgb: Vec<u8> = (0..PAGE * PAGE * 3).map(|i| (i % 251) as u8).collect();
+        let original = Atlas::new(&rgb);
+        let mut atlas = Atlas::new(&rgb);
+        let front = receiver(1, 0.0, 0);
+        let mut back = receiver(2, 0.0, 0);
+        back.normals = [-Vec3::Y; 3];
+        assert_eq!(atlas.separate_triangles(&[front, back]), 1);
+        let uv = [0.15; 2];
+        let a = atlas.receiver_uv(0, uv, 1, 0);
+        let b = atlas.receiver_uv(0, uv, 2, 0);
+        assert_ne!(a, b);
+        let before = sample(&original, original.uv(0, uv));
+        for after in [sample(&atlas, a), sample(&atlas, b)] {
+            assert!(before.iter().zip(after).all(|(x, y)| (*x - y).abs() < 0.01));
         }
     }
 

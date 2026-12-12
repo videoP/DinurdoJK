@@ -174,9 +174,8 @@ fn reprepare_reuses_unchanged_stages_and_matches_a_fresh_build() {
     let fresh = prepare_with_options(&base, None, &name, second_options).unwrap();
 
     println!(
-            "first {first_ms:.0} ms, second {second_ms:.0} ms (plans {:.0}, gi {:.0}, bsp {:.0}), third plans {:.0} ms",
+            "first {first_ms:.0} ms, second {second_ms:.0} ms (plans {:.0}, bsp {:.0}), third plans {:.0} ms",
             second.load_timings.portal_plans_ms,
-            second.load_timings.gi_ms,
             second.load_timings.bsp_parse_ms,
             third.load_timings.portal_plans_ms,
         );
@@ -200,11 +199,6 @@ second timings {:?}",
         format!("{:?}", second.portal_draw_plan),
         format!("{:?}", fresh.portal_draw_plan),
         "plan"
-    );
-    assert_eq!(
-        format!("{:?}", second.voxel_probe_gi),
-        format!("{:?}", fresh.voxel_probe_gi),
-        "gi"
     );
     assert_eq!(
         second.grass_patches.len(),
@@ -1145,25 +1139,6 @@ fn q3map_surface_light_subdivision_preserves_area_scaled_energy() {
     assert!(candidates.iter().all(|candidate| {
         candidate.light.emitter_normal == Vec3::Z.to_array() && !candidate.light.emitter_two_sided
     }));
-}
-
-#[test]
-fn voxel_gi_propagation_does_not_cross_a_solid_wall() {
-    let bounds = [7, 3, 3];
-    let cell_count = bounds[0] as usize * bounds[1] as usize * bounds[2] as usize;
-    let mut occupied = vec![false; cell_count];
-    for z in 0..bounds[2] {
-        for y in 0..bounds[1] {
-            occupied[voxel_gi_index(3, y, z, bounds)] = true;
-        }
-    }
-    let mut source = vec![Vec3::ZERO; cell_count];
-    source[voxel_gi_index(1, 1, 1, bounds)] = Vec3::ONE;
-    let field = voxel_gi_propagate(&source, &occupied, bounds);
-
-    assert!(field[voxel_gi_index(2, 1, 1, bounds)].max_element() > 0.0);
-    assert_eq!(field[voxel_gi_index(4, 1, 1, bounds)], Vec3::ZERO);
-    assert_eq!(field[voxel_gi_index(5, 1, 1, bounds)], Vec3::ZERO);
 }
 
 #[test]

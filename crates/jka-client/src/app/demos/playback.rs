@@ -1833,7 +1833,7 @@ impl App {
                 .player_presenter
                 .set_skinning_mode(self.video.ghoul2_skinning);
             playback.player_presenter.set_capsule_proxy_enabled(
-                self.video.capsule_shadows != 0 || (world_debug_allowed && self.video.capsule_shadow_debug), self.video.capsule_shadow_geometry);
+                world_debug_allowed && self.video.capsule_shadow_debug, self.video.capsule_shadow_geometry);
             playback
                 .player_presenter
                 .set_early_frustum_cull(self.video.ghoul2_early_cull);

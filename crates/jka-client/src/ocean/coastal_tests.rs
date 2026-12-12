@@ -304,7 +304,6 @@ fn coastal_large_pool_runtime_maps() {
             crate::scene::MapPrepareOptions {
                 ocean: true,
                 grass: false,
-                voxel_probe_gi: false,
                 client_physics: false,
                 gen_normal_maps: false,
                 steam_audio: false,
@@ -488,7 +487,6 @@ fn coastal_racepack6_pool3_runtime_adapter() {
         crate::scene::MapPrepareOptions {
             ocean: true,
             grass: false,
-            voxel_probe_gi: false,
             client_physics: false,
             gen_normal_maps: false,
             steam_audio: false,

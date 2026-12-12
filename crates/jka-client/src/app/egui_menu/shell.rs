@@ -528,7 +528,7 @@ impl App {
                 }
                 // Live display and map-data changes keep the renderer and egui
                 // alive, so this frame must still be delivered; apply after it.
-                path @ (Some(ApplyVideoPath::LiveDisplay) | Some(ApplyVideoPath::ReprepareMap)) => {
+                path @ (Some(ApplyVideoPath::LiveDisplay) | Some(ApplyVideoPath::LiveDisplayAndMap) | Some(ApplyVideoPath::ReprepareMap)) => {
                     after_paint = path;
                 }
                 None => {}
@@ -556,7 +556,8 @@ impl App {
         self.egui_last_frame = Instant::now();
         match after_paint {
             Some(ApplyVideoPath::LiveDisplay) => self.apply_display_live(true),
-            Some(ApplyVideoPath::ReprepareMap) => self.reprepare_map_in_place(),
+            Some(ApplyVideoPath::LiveDisplayAndMap) => self.apply_display_and_map(),
+            Some(ApplyVideoPath::ReprepareMap) => self.apply_map_settings(),
             _ => {}
         }
     }

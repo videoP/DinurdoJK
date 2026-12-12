@@ -457,7 +457,6 @@ pub(in crate::renderer) struct StaticLightGridGpu {
 }
 
 pub(in crate::renderer) struct VoxelProbeGiGpu {
-    pub(in crate::renderer) enabled: bool,
     pub(in crate::renderer) _point_texture: wgpu::Texture,
     pub(in crate::renderer) point_view: wgpu::TextureView,
     pub(in crate::renderer) _area_texture: wgpu::Texture,
@@ -648,6 +647,8 @@ pub(in crate::renderer) struct WorldGpu {
     pub(in crate::renderer) remap_index_source: Arc<Vec<u32>>,
     /// Optional map-local RC material table built before decoded texels are released.
     pub(in crate::renderer) rc_static_scene: Option<crate::renderer::lighting::radiance_cascades::static_scene::StaticScene>,
+    /// True only if capture was skipped on supported hardware, not if it failed.
+    pub(in crate::renderer) rc_hit_table_needs_upload: bool,
     /// RC lightmap bake (r_rcMethod 2) layer views per lightmap page, bound in
     /// slot 34 in place of the composed local-light pages while non-empty.
     pub(in crate::renderer) rnm_lightmaps: Vec<GpuImage>,
@@ -655,8 +656,6 @@ pub(in crate::renderer) struct WorldGpu {
     pub(in crate::renderer) rnm_lightmaps_id: u64,
     pub(in crate::renderer) cached_gi: CachedGiReceiver,
     pub(in crate::renderer) cached_gi_neutral: wgpu::TextureView,
-    /// The bake whose probe volume models sample; 0 for the lightgrid volume.
-    pub(in crate::renderer) rnm_probe_volume_id: u64,
     /// Remap-only reuse key; never consulted by frame/draw code.
     pub(in crate::renderer) remap_asset_source: std::path::PathBuf,
     pub(in crate::renderer) remap_asset_hash: u64,

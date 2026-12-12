@@ -51,7 +51,6 @@ pub(in crate::renderer) struct LightmapCache {
     /// AO/source writes invalidate the whole composition through this key.
     pub strength: Option<u32>,
     composition: Option<Composition>,
-    smoothing: u8,
     signal: u8,
     /// Per-page R32Uint lightmap chart IDs at the original resolution (0 = none).
     charts: Vec<GpuImage>,
@@ -59,7 +58,10 @@ pub(in crate::renderer) struct LightmapCache {
     /// Rgba8 per page: R = shadowed static sun / 4, G = 1 when absent.
     sun_aux: Vec<GpuImage>,
     adaptive_sun: Vec<std::sync::Arc<[u32]>>,
-    adaptive_uploaded: Option<u64>,
+    adaptive_local: Vec<std::sync::Arc<[u32]>>,
+    adaptive_local_resident: bool,
+    adaptive_sun_resident: bool,
+    adaptive_uploaded: Option<(u64,bool,bool)>,
     adaptive_images: Vec<Option<GpuImage>>,
     dummy_aux: GpuImage,
     dummy_normals: GpuImage,
@@ -98,6 +100,18 @@ struct VertexSkyInput {
     packed: u32,
     reserved: [u32; 2],
     authored_color: [f32; 4],
+    lamp_flux: [f32; 4],
+}
+/// Same controls as the lightmap compositor. W of ambient enables physical vertex RGB,
+/// W of minlight enables the cached lamps; W of sun marks explicit cached direct light.
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+struct VertexRelight {
+    adjust: [f32; 4],
+    curve: [f32; 4],
+    ambient: [f32; 4],
+    minlight: [f32; 4],
+    sun: [f32; 4],
 }
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -105,6 +119,7 @@ struct VertexSkySettings {
     moon: [f32; 4],
     flags: [u32; 4],
     gain: [f32; 4],
+    relight: VertexRelight,
 }
 struct VertexSkyGpu {
     pipeline: wgpu::ComputePipeline,
@@ -119,6 +134,8 @@ struct VertexSkyGpu {
     strength: f32,
     isolate_sky: bool,
     gain: [f32; 4],
+    relight: VertexRelight,
+    has_physical: bool,
 }
 impl VertexSkyGpu {
     fn new(device: &wgpu::Device, generation: u64, samples: &[VertexSkyInput], static_vertex_count: usize) -> Self {
@@ -163,7 +180,7 @@ impl VertexSkyGpu {
             usage: wgpu::BufferUsages::STORAGE,
         });
         let inline_start = samples.partition_point(|s| (s.gpu_index as usize) < static_vertex_count) as u32;
-        Self { pipeline, source, generation, count: samples.len() as u32, inline_start, active: false, moon: None, vanilla_toward_sun: None, strength: 0.0, isolate_sky: false, gain: [0.0; 4] }
+        Self { pipeline, source, generation, count: samples.len() as u32, inline_start, active: false, moon: None, vanilla_toward_sun: None, strength: 0.0, isolate_sky: false, gain: [0.0; 4], relight: VertexRelight::default(), has_physical: samples.iter().any(|s| s.lamp_flux[3] >= 0.0) }
     }
 
     fn replace_samples(&mut self, device: &wgpu::Device, generation: u64, samples: &[VertexSkyInput], static_vertex_count: usize) {
@@ -175,6 +192,7 @@ impl VertexSkyGpu {
         });
         self.generation = generation;
         self.count = samples.len() as u32;
+        self.has_physical = samples.iter().any(|s| s.lamp_flux[3] >= 0.0);
         self.inline_start = samples.partition_point(|s| (s.gpu_index as usize) < static_vertex_count) as u32;
     }
 
@@ -183,7 +201,7 @@ impl VertexSkyGpu {
         environment: Option<&::blue_water_sky::environment::EnvironmentMap>,
         fallback: (&GpuImage, &wgpu::Sampler, &wgpu::Buffer),
         moon: Option<([f32; 3], f32)>, vanilla_toward_sun: Option<[f32; 3]>,
-        active: bool, strength: f32, isolate_sky: bool, receiver_offset: u32, gain: [f32; 4],
+        active: bool, strength: f32, isolate_sky: bool, receiver_offset: u32, gain: [f32; 4], relight: VertexRelight,
     ) {
         if receiver_offset >= self.count { return; }
         let settings = VertexSkySettings {
@@ -193,7 +211,7 @@ impl VertexSkyGpu {
             ),
             flags: [u32::from(active), u32::from(moon.is_some()), strength.to_bits(),
                 u32::from(vanilla_toward_sun.is_some()) | (u32::from(isolate_sky) << 1) | (receiver_offset << 2)],
-            gain,
+            gain, relight,
         };
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("static vertex sky bake parameters"),
@@ -298,6 +316,13 @@ impl LightmapCache {
         self.composition.is_some()
     }
 
+    /// Flags consumed only by true static vertex-only receivers.
+    pub(in crate::renderer) fn vertex_relight_flags(&self) -> u32 {
+        self.vertex_sky.as_ref().filter(|s| s.active && s.has_physical && s.relight.ambient[3] > 0.5)
+            .map_or(0, |s| (1 << 12) | (u32::from(s.relight.sun[3] > 0.5) << 13)
+                | (u32::from(s.relight.minlight[3] > 0.5) << 14))
+    }
+
     pub(in crate::renderer) fn vertex_sky_active(&self) -> bool {
         self.vertex_sky.as_ref().is_some_and(|state| state.active)
     }
@@ -321,7 +346,10 @@ impl LightmapCache {
     }
     pub(in crate::renderer) fn adaptive_sun_active(&self) -> bool {
         self.active && self.signal==0 && self.composition.as_ref().is_some_and(|c|c.mode==1.0)
-            && self.adaptive_images.iter().any(Option::is_some)
+            && self.adaptive_sun_resident
+    }
+    pub(in crate::renderer) fn adaptive_local_active(&self)->bool {
+        self.active && self.signal==0 && self.adaptive_local_resident
     }
     pub(in crate::renderer) fn sky_overlay_active(&self) -> bool {
         self.active && self.signal == 0 && !self.sun_aux.is_empty()
@@ -554,12 +582,14 @@ impl LightmapCache {
             active: false,
             strength: None,
             composition: None,
-            smoothing: 0,
             signal: 0,
             charts,
             has_charts,
             sun_aux: Vec::new(),
             adaptive_sun: Vec::new(),
+            adaptive_local: Vec::new(),
+            adaptive_local_resident: false,
+            adaptive_sun_resident: false,
             adaptive_uploaded: None,
             adaptive_images: Vec::new(),
             dummy_aux,
@@ -580,8 +610,10 @@ impl LightmapCache {
         sky: Option<(Option<&::blue_water_sky::environment::EnvironmentMap>, Option<([f32; 3], f32)>, Option<[f32; 3]>, f32, bool, [f32; 4])>,
         environment: Option<&::blue_water_sky::environment::EnvironmentMap>,
         _debug_alpha_one: bool,
+        relight: VertexRelight,
     ) {
-        if let Some((environment, moon, vanilla_toward_sun, strength, isolate_sky, gain)) = sky {
+        let sky = sky.or_else(|| (relight.ambient[3] > 0.5).then_some((environment, None, None, 0.0, false, [0.0; 4])));
+        if let Some((environment, moon, vanilla_toward_sun, strength, isolate_sky, gain)) = sky.filter(|_| !samples.is_empty()) {
             if !samples.is_empty() && self.vertex_sky.as_ref().is_none_or(|g| g.generation != generation) {
                 // Indexed upload interns coincident vertices across BSP
                 // batches. Writing one RGB slot from multiple workgroups would
@@ -596,25 +628,31 @@ impl LightmapCache {
                         .map_or(sample.authored_color, |vertex| vertex.color);
                     unique.entry(gpu_index).or_insert(VertexSkyInput {
                         gpu_index, packed: sample.packed, reserved: sample.transport.map(f32::to_bits),
-                        authored_color,
+                        authored_color, lamp_flux: sample.lamp_flux,
                     });
                 }
                 let gpu_samples: Vec<_> = unique.into_values().collect();
                 if !gpu_samples.is_empty() {
                     if let Some(state) = self.vertex_sky.as_mut() {
+                        if state.active && state.generation != u64::MAX {
+                            state.dispatch(device, queue, vertex_buffer, environment,
+                                (&self.dummy_environment.0, &self.dummy_environment.1, &self.dummy_environment.2),
+                                None, None, false, 0.0, false, 0, [0.0; 4], VertexRelight::default());
+                        }
                         state.replace_samples(device, generation, &gpu_samples, original.len());
                     } else {
                         self.vertex_sky = Some(VertexSkyGpu::new(device, generation, &gpu_samples, original.len()));
                     }
-                    println!("[SUN LIGHTMAP] {} vertex-lit BSP model receivers gain sky bake B", gpu_samples.len());
+                    rverbose!(1, "[SUN LIGHTMAP] {} vertex-lit BSP receivers installed (cached physical RGB and legacy sky)", gpu_samples.len());
                 }
             }
             if let Some(state) = self.vertex_sky.as_mut() {
                 state.dispatch(device, queue, vertex_buffer, environment,
                     (&self.dummy_environment.0, &self.dummy_environment.1, &self.dummy_environment.2),
-                    moon, vanilla_toward_sun, true, strength, isolate_sky, 0, gain);
+                    moon, vanilla_toward_sun, true, strength, isolate_sky, 0, gain, relight);
                 state.active = true;
                 state.gain = gain;
+                state.relight = relight;
                 state.moon = moon;
                 state.vanilla_toward_sun = vanilla_toward_sun;
                 state.strength = strength;
@@ -625,7 +663,7 @@ impl LightmapCache {
             // Water atlas. The dummy bindings make the zero-gain kernel safe.
             state.dispatch(device, queue, vertex_buffer, environment,
                 (&self.dummy_environment.0, &self.dummy_environment.1, &self.dummy_environment.2),
-                None, None, false, 0.0, false, 0, [0.0; 4]);
+                None, None, false, 0.0, false, 0, [0.0; 4], VertexRelight::default());
             state.active = false;
         }
     }
@@ -638,7 +676,7 @@ impl LightmapCache {
         if let Some(state) = &self.vertex_sky {
             state.dispatch(device, queue, vertices, environment,
                 (&self.dummy_environment.0, &self.dummy_environment.1, &self.dummy_environment.2),
-                state.moon, state.vanilla_toward_sun, state.active, state.strength, state.isolate_sky, 0, state.gain);
+                state.moon, state.vanilla_toward_sun, state.active, state.strength, state.isolate_sky, 0, state.gain, state.relight);
         }
     }
 
@@ -653,7 +691,7 @@ impl LightmapCache {
             state.dispatch(device, queue, vertices, environment,
                 (&self.dummy_environment.0, &self.dummy_environment.1, &self.dummy_environment.2),
                 state.moon, state.vanilla_toward_sun, true, state.strength,
-                state.isolate_sky, state.inline_start, state.gain);
+                state.isolate_sky, state.inline_start, state.gain, state.relight);
         }
     }
 
@@ -674,7 +712,6 @@ impl LightmapCache {
             strength,
             None,
             0,
-            0,
             &[],
             &[],
             &[],
@@ -690,7 +727,6 @@ impl LightmapCache {
         radiance: [f32; 3],
         strength: f32,
         composition: Option<&Composition>,
-        smoothing: u8,
         signal: u8,
         flux: &[GpuImage],
         local_flux: &[GpuImage],
@@ -716,22 +752,9 @@ impl LightmapCache {
                     } else { authored }
                 }).collect()
         } else {
-            let original_sizes: Vec<_> = self.original.iter().take(self.bake_page_count)
+            self.original.iter().take(self.bake_page_count)
                 .map(|i| [i._texture.width(), i._texture.height()])
-                .collect();
-            // 2x cached reconstruction is memory, not new lighting information.
-            // Cap the extra FP16 storage at 64 MiB; use 1x if atlas/limits exceed it.
-            let can_upsample = smoothing != 0
-                && original_sizes.iter().all(|&[w, h]| {
-                    w.saturating_mul(2) <= device.limits().max_texture_dimension_2d
-                        && h.saturating_mul(2) <= device.limits().max_texture_dimension_2d
-                })
-                && original_sizes.iter().map(|&[w, h]| u64::from(w)*u64::from(h)*32)
-                    .sum::<u64>() <= 64*1024*1024;
-            original_sizes.into_iter().map(|[w, h]| {
-                let factor = if can_upsample {2} else {1};
-                [w*factor, h*factor]
-            }).collect()
+                .collect()
         };
         // Keep the aggregate page table stable, but never apply the main
         // BSP's sunlight removal, sky gain or tone controls to imported pages.
@@ -749,27 +772,37 @@ impl LightmapCache {
         let static_csm = composition.is_some_and(|c| c.static_csm);
         let sky_strength = composition.and_then(|c| c.sky).map_or(0.0, |(strength, _)| strength);
         let fine_enabled = signal==0 && composition.is_some_and(|c| c.mode==1.0);
-        let detail = if fine_enabled { self.adaptive_sun.as_slice() } else { &[] };
-        let fine_page = |i:usize,s:[u32;2]| detail.get(i).is_some_and(|p| super::lightmap_sun::adaptive_sun::valid(s,p));
-        let any_fine = sizes.iter().take(self.bake_page_count).enumerate().any(|(i,&s)| fine_page(i,s));
+        let local_fine_enabled = signal==0 && composition.is_some_and(|c| c.authored_ambient[3]>0.5) && !local_flux.is_empty();
+        let sun_detail = if fine_enabled { self.adaptive_sun.as_slice() } else { &[] };
+        let local_detail = if local_fine_enabled { self.adaptive_local.as_slice() } else { &[] };
+        let any_fine = sizes.iter().take(self.bake_page_count).enumerate().any(|(i,&s)|
+            sun_detail.get(i).is_some_and(|p| super::lightmap_sun::adaptive_sun::valid(s,p)) ||
+            local_detail.get(i).is_some_and(|p| super::lightmap_sun::adaptive_sun::valid_local(s,p)));
         if !static_csm && sky_strength <= 0.0 {
             self.sun_aux.clear();
         } else if self.sun_aux.len() != self.bake_page_count || self.sun_aux.iter().zip(&sizes)
             .any(|(i,s)| i._texture.width()!=s[0] || i._texture.height()!=s[1]) {
             self.sun_aux = sun_aux_images(device,&sizes[..self.bake_page_count]);
         }
-        let generation=composition.map(|c|c.generation);
+        let generation=composition.map(|c|(c.generation,fine_enabled,local_fine_enabled));
         if !any_fine {
             self.adaptive_images.clear(); self.adaptive_uploaded=None;
+            self.adaptive_local_resident=false; self.adaptive_sun_resident=false;
         } else if self.adaptive_uploaded!=generation || self.adaptive_images.len()!=self.bake_page_count {
+            let mut sun_resident=false; let mut local_resident=false;
             self.adaptive_images=sizes.iter().take(self.bake_page_count).enumerate().map(|(i,&size)| {
-                if !fine_page(i,size) { return None; }
-                let payload=detail[i].as_ref();
+                let (payload,has_sun,has_local)=super::lightmap_sun::adaptive_sun::combine_detail(size,
+                    sun_detail.get(i).map_or(&[][..],|p|p.as_ref()),local_detail.get(i).map_or(&[][..],|p|p.as_ref()),device.limits().max_texture_dimension_2d);
+                if local_detail.get(i).is_some_and(|p| !p.is_empty()) && !has_local {
+                    eprintln!("[WorldLighting] adaptive local RGB page {i}: coarse fallback (composition dimensions or atlas budget)");
+                }
+                if payload.is_empty() {return None;}
+                let payload=payload.as_slice();
                 let [w,h]=super::lightmap_sun::adaptive_sun::texture_extent(payload.len());
                 if w>device.limits().max_texture_dimension_2d || h>device.limits().max_texture_dimension_2d {return None;}
                 let extent=wgpu::Extent3d {width:w,height:h,depth_or_array_layers:1};
                 let texture=device.create_texture(&wgpu::TextureDescriptor {
-                    label:Some("independent adaptive celestial detail atlas"), size:extent,
+                    label:Some("hardware-filtered adaptive direct-light tiles"), size:extent,
                     mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,
                     format:wgpu::TextureFormat::Rgba8Unorm,
                     usage:wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_DST,
@@ -787,11 +820,13 @@ impl LightmapCache {
                     offset:0,bytes_per_row:Some(w*4),rows_per_image:Some(h),
                 },extent);
                 let view=texture.create_view(&Default::default());
+                sun_resident|=has_sun;local_resident|=has_local;
                 Some(GpuImage::new(texture,view))
             }).collect();
+            self.adaptive_sun_resident=sun_resident; self.adaptive_local_resident=local_resident;
             self.adaptive_uploaded=generation;
             let bytes=self.adaptive_images.iter().flatten().map(|i| u64::from(i._texture.width())*u64::from(i._texture.height())*4).sum::<u64>();
-            eprintln!("[WorldLighting] adaptive sun detail resident: {:.2} MiB (independent texture pages)",bytes as f64/1048576.0);
+            eprintln!("[WorldLighting] adaptive direct detail resident: {:.2} MiB (hardware-filtered virtual tiles)",bytes as f64/1048576.0);
         }
         let sky = sky.filter(|_| sky_strength > 0.0);
         let colors_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -837,7 +872,7 @@ impl LightmapCache {
                 direction_strength: composition.map_or([0.0; 4], |c| {
                     [c.direction[0], c.direction[1], c.direction[2], c.strength]
                 }),
-                smoothing: [smoothing as f32, signal as f32, if self.has_charts { 1.0 } else { 0.0 },
+                smoothing: [0.0, signal as f32, if self.has_charts { 1.0 } else { 0.0 },
                     if composition.is_some_and(|c| c.isolate_sky) {
                         if sky.as_ref().is_some_and(|s| s.transport.get(index).is_some()) { 2.0 } else { 1.0 }
                     } else { 0.0 }],
@@ -968,7 +1003,6 @@ impl LightmapCache {
         self.grass_revision = NEXT_GRASS_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.strength = Some(strength.to_bits());
         self.composition = composition.cloned();
-        self.smoothing = smoothing;
         self.signal = signal;
     }
 }
@@ -1044,7 +1078,13 @@ impl Renderer {
         };
         let cached_relight = self.sun_override && self.relighting_mode == 1 && !world.source_map;
         let restore = (1.0 - self.baked_indirect_scale).clamp(0.0, 1.0);
-        let ambient = world.source_map_lighting.ambient.map(|v| v.max(0.0) * restore);
+        let target = self.relight_ambient_target();
+        let retained = self.baked_indirect_scale.clamp(0.0, 2.0);
+        // Credit ambient already present in the residual authored lightmap.
+        // Do not subtract uncertain authored illumination a second time.
+        let ambient = std::array::from_fn::<_, 3, _>(|i| {
+            (target[i] - world.source_map_lighting.ambient[i].max(0.0) * retained).max(0.0)
+        });
         let minlight = world.source_map_lighting.minlight.map(|v| if restore > 0.0 { v.max(0.0) } else { 0.0 });
         let supported = (cached_relight || self.baked_sun_cache || (self.added_map_light_sources() != 0)) && !world.source_map;
         let removal = supported
@@ -1100,7 +1140,7 @@ impl Renderer {
         } else { (sky_light, environment_key) };
         let composition = (supported
             && (sun_ready || sky_light.is_some() || local_ready
-                || (cached_relight && self.baked_indirect_scale != 1.0))
+                || (cached_relight && (self.baked_indirect_scale != 1.0 || !self.relight_ambient_auto)))
             && self.baked_sun_debug_mode == 0)
             .then(|| Composition {
                 generation: world.static_sun.generation,
@@ -1146,18 +1186,16 @@ impl Renderer {
                 sky: sky_light,
                 sky_environment_key: environment_key,
             });
-        // Smoothing is also available without relighting, including vanilla maps.
-        let smoothing = self.lightmap_smoothing.min(2);
         // Transport diagnostics require the isolated relighting path.
         let signal = if self.lightmap_signal == 15 { 0 } else if (9..=11).contains(&self.lightmap_signal)
             && (!self.sky_world_light_isolation || !self.sun_override) {
             0
         } else { self.lightmap_signal.min(14) };
         let desired = removal || composition.is_some()
-            || ((smoothing != 0 || signal != 0) && !world.source_map && !world.lightmaps.is_empty());
+            || (signal != 0 && !world.source_map && !world.lightmaps.is_empty());
         let strength = if removal { requested_removal } else { 0.0 };
         let same_inputs = |c: &LightmapCache| {
-            !desired || (c.strength == Some(strength.to_bits()) && c.smoothing == smoothing && c.signal == signal)
+            !desired || (c.strength == Some(strength.to_bits()) && c.signal == signal)
         };
         // A sky-light-only change rewrites the same composed pages in place: no
         // rebinding, pipeline change or TAA history reset.
@@ -1197,6 +1235,7 @@ impl Renderer {
             c.adaptive_sun = if sun_ready && self.sun_override && self.relighting_mode==1 {
                 world.static_sun.adaptive_sun.clone()
             } else {Vec::new()};
+            c.adaptive_local=if local_ready && cached_relight {world.static_sun.adaptive_local.clone()} else {Vec::new()};
             c.compose(
                 &self.device,
                 &self.queue,
@@ -1208,7 +1247,6 @@ impl Renderer {
                 world.baked_sun_radiance.unwrap_or([0.0; 3]),
                 strength,
                 composition.as_ref(),
-                smoothing,
                 signal,
                 &world.static_sun.flux,
                 // The full-resolution RGB lamp sum (layers R, G, B). Unit
@@ -1250,6 +1288,11 @@ impl Renderer {
                     self.sky_gain_calibration(),
                 )),
                 environment, self.debug_world_vertex_alpha_one,
+                composition.as_ref().filter(|_| cached_relight && signal == 0).map_or_else(VertexRelight::default, |p| VertexRelight {
+                    adjust: p.adjust, curve: p.curve, ambient: p.authored_ambient,
+                    minlight: [p.authored_minlight[0], p.authored_minlight[1], p.authored_minlight[2], if local_ready { 1.0 } else { 0.0 }],
+                    sun: [p.radiance[0], p.radiance[1], p.radiance[2], if p.mode == 1.0 { 1.0 } else { 0.0 }],
+                }),
             );
             c.sky_composed_at = sky_light.map(|_| std::time::Instant::now());
             laps.lap("vertex sky");
@@ -1260,11 +1303,10 @@ impl Renderer {
             world.lightmaps = c.corrected.clone();
             c.active = true;
             rebound = true;
-            println!(
-                "[SUN LIGHTMAP] composed {} page(s), removal {:.3}, static sunlight {}, local emitters {}, smoothing {} (chart-aware {}), signal {}, static-world CSM {}, sky world illumination {}",
+            rverbose!(1, "[SUN LIGHTMAP] composed {} page(s), removal {:.3}, static sunlight {}, local emitters {}, chart-aware {}, signal {}, static-world CSM {}, sky world illumination {}",
                 world.lightmaps.len(),
                 strength,
-                sun_ready, if local_ready {world.static_sun.local_lights.len()} else {0}, smoothing, c.has_charts, signal,
+                sun_ready, if local_ready {world.static_sun.local_lights.len()} else {0}, c.has_charts, signal,
                 c.static_csm_active(), sky_light.map_or(0.0, |s| s.0)
             );
         } else if let Some(c) = world.baked_sun_cache.as_mut() {
@@ -1276,7 +1318,7 @@ impl Renderer {
                 &self.device, &self.queue, &world.vertex_buffer,
                 &world.static_ao_gpu_vertices,
                 &[], world.static_sun.generation, None, environment,
-                self.debug_world_vertex_alpha_one,
+                self.debug_world_vertex_alpha_one, VertexRelight::default(),
             );
             rebound = true;
         }
@@ -1312,7 +1354,8 @@ mod tests {
     fn vertex_sky_bake_shader_and_packed_vertex_layout_validate() {
         assert_eq!(std::mem::size_of::<crate::renderer::GpuVertex>(), 15 * 4,
             "vertex sky compute RGB offsets require the packed indexed layout");
-        assert_eq!(std::mem::size_of::<VertexSkyInput>(), 32);
+        assert_eq!(std::mem::size_of::<VertexSkyInput>(), 48);
+        assert_eq!(std::mem::size_of::<VertexSkySettings>(), 128);
         let shader_text = format!("{}\n{}", include_str!("vertex_sky.wgsl"), include_str!("vanilla_sky_lighting.wgsl"));
         let sky = blue_water_clouds::shaders::compose(
             &shader_text, "static BSP vertex sky bake", &[],
@@ -1421,7 +1464,7 @@ mod tests {
                         exposure: 0.0, gamma: 1.0, compensate: 1.0, brightness: 1.0,
                         deviance: 0.0, samples: 1,
                     });
-                    cache.compose(&device, &queue, encoding, [0.4; 3], if old_removal { 0.5 } else { 0.0 }, Some(&composition), 0, 0,
+                    cache.compose(&device, &queue, encoding, [0.4; 3], if old_removal { 0.5 } else { 0.0 }, Some(&composition), 0,
                         &flux, if local { &locals } else { &[] },
                         if local { &[[1.0, 0.0, 0.0, 1.0]] } else { &[] },
                         Some(SkyInputs { normals: &normals, transport: &transport, environment: None,
@@ -1576,7 +1619,6 @@ mod tests {
                     [0.0; 3],
                     0.0,
                     Some(&composition),
-                    0,
                     0,
                     &flux,
                     if local_enabled { &local_flux } else { &[] },
@@ -1823,7 +1865,7 @@ fn baked_local_moving_visibility(light:PointLight,position:vec3<f32>,normal:vec3
                             static_csm: false, isolate_sky: false, sky, sky_environment_key: None, gain: [0.0; 4], authored_ambient: [0.0; 4], authored_minlight: [0.0; 4],
                         };
                         pending.compose(&device, &queue, None, [0.0; 3], 0.0,
-                            Some(&composition), 2, 0, &[], &[], &[], None);
+                            Some(&composition), 0, &[], &[], &[], None);
                         assert_eq!(pending.corrected.len(), page_count);
                         assert_eq!(pending.corrected[0]._texture.width(), data.width);
                         assert_eq!(pending.corrected[0]._texture.height(), data.height);

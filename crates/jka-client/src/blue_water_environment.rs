@@ -125,9 +125,9 @@ impl Default for Settings {
     }
 }
 impl Settings {
-    /// Full-moon key light in the Blue Water world-lighting gain (the moon
-    /// itself and the environment bake continue to use native phase lighting).
-    pub const FULL_MOON_WORLD_INTENSITY: f32 = 2.5;
+    /// Celestial intensities use the native Blue Water reference units.
+    pub const FULL_MOON_WORLD_INTENSITY: f32 = blue_water_sky::state::MOONLIGHT as f32;
+    pub const SUN_REFERENCE_INTENSITY: f32 = 6.6;
 
     pub fn phase_moon_intensity(self) -> f32 {
         let phase = self.moon_phase.clamp(0.0, 1.0);
@@ -216,7 +216,7 @@ impl Settings {
         let s = self.sanitize();
         let mut scene = SkyScene::north_atlantic(elevation, azimuth);
         // The existing sun editor stores q3 light units; 255 is one daylight scale.
-        scene.sun_intensity = f64::from(intensity.max(0.0) / 255.0) * 6.6;
+        scene.sun_intensity = f64::from(intensity.max(0.0) / 255.0 * Self::SUN_REFERENCE_INTENSITY);
         scene.moon_phase = f64::from(s.moon_phase);
         if s.moon_custom {
             scene.moon = Some(blue_water_sky::SkyAngles {

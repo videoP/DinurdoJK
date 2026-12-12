@@ -250,7 +250,6 @@ impl DynamicModelRenderer {
         self.rt_prepared = false;
         self.fx_water_split.set(super::types::FxWaterSplit::Off);
         self.cloth_gpu.begin_frame();
-        if let Some(fixtures) = &mut self.fixture_lighting { fixtures.raw_colors.clear(); }
         self.perf_phase_calls.set(ModelPhaseCalls::default());
         self.perf_phase_cpu_ms.set(0.0);
         self.capture_prepare = crate::renderer::diagnostics::perf_capture::enabled();
@@ -421,12 +420,6 @@ impl DynamicModelRenderer {
                     vertices.len() + count,
                     <crate::renderer::DynamicModelVertex as bytemuck::Zeroable>::zeroed(),
                 );
-                if let Some(fixtures) = &mut self.fixture_lighting {
-                    fixtures.raw_colors.resize(base_vertex as usize, [0.0; 4]);
-                    let lit = surface.lighting_origin.is_some() || surface.authored_lighting;
-                    fixtures.raw_colors.extend(std::iter::repeat_n(
-                        if lit { cloth.color } else { [0.0; 4] }, count));
-                }
                 indices.extend(surface.indices.iter().map(|index| base_vertex.saturating_add(*index)));
                 let water = (surface.wireframe_class == crate::renderer::DynamicWireframeClass::Player)
                     .then(|| self.entity_water.get(&surface.entity_num).copied())
@@ -533,14 +526,6 @@ impl DynamicModelRenderer {
             }
             let base_vertex = vertices.len() as u32;
             let first_index = indices.len() as u32;
-            if let Some(fixtures) = &mut self.fixture_lighting {
-                // Keep this stream aligned with CPU vertices, including gaps
-                // occupied by sprites/FX. Never derive albedo from baked RGB.
-                fixtures.raw_colors.resize(base_vertex as usize, [0.0;4]);
-                let lit = surface.lighting_origin.is_some() || surface.authored_lighting;
-                fixtures.raw_colors.extend(surface.vertices.iter().map(|v|
-                    if lit { v.color } else { [0.0;4] }));
-            }
             self.record_cpu_geometry(surface.geometry_source, surface.vertices.len(), surface.indices.len());
             let cached_md3 = self.md3_geometry_cache
                 && surface.geometry_source == crate::renderer::ModelGeometrySource::Md3
@@ -821,12 +806,6 @@ impl DynamicModelRenderer {
         }
 
         self.ensure_model_pipelines(jobs, device, prepare_authored_glow);
-        if let Some(fixtures) = &mut self.fixture_lighting {
-            fixtures.raw_colors.resize(vertices.len(), [0.0;4]);
-            fixtures.upload_raw(device, queue);
-            for draw in &self.draws { fixtures.ensure(device,jobs,draw.alpha_mode,false,false); }
-            for draw in &self.skin_draws { fixtures.ensure(device,jobs,draw.alpha_mode,true,draw.source_material); }
-        }
         self.upload_prepared_fx_sprites(jobs, device, queue, &fx_sprite_instances, prepare_authored_glow);
 
         let bone_bytes = bytemuck::cast_slice(bones.as_slice());
@@ -1046,10 +1025,7 @@ impl DynamicModelRenderer {
                 let Some(pipeline) = pipeline else {
                     continue;
                 };
-                let fixture = self.fixture_lighting.as_ref().filter(|f|
-                    legacy_effects != Some(true) && !studio_capture && !authored_glow_only && !self.rt_prepared
-                        && f.pipeline(alpha_mode,false,false).is_some());
-                if legacy_effects != Some(true) && !studio_capture && fixture.is_none() && alpha_mode != DynamicModelAlphaMode::Glass && (self.model_render_bundles || self.igpu_ab_mode & 4 != 0) && !preserve_order
+                if legacy_effects != Some(true) && !studio_capture && alpha_mode != DynamicModelAlphaMode::Glass && (self.model_render_bundles || self.igpu_ab_mode & 4 != 0) && !preserve_order
                     && super::bundles::eligible_pass(self.rt_prepared, excluded_entity, authored_glow_only)
                 {
                     if let Some((bundle, represented_draws, last_texture)) = self.model_bundles.executable(
@@ -1113,12 +1089,6 @@ impl DynamicModelRenderer {
                     } else {
                         pipeline
                     };
-                let pipeline = if let Some(fixture) = fixture {
-                    pass.set_bind_group(2,&fixture.bind_group,&[]);
-                    pass.set_vertex_buffer(1,fixture.raw_buffer.as_ref().expect("fixture raw tint prepared").slice(..));
-                    if capture_calls { calls.set_bind_group += 1; calls.set_vertex_buffer += 1; }
-                    fixture.pipeline(alpha_mode,false,false).unwrap()
-                } else { pipeline };
                 if capture_calls { calls.set_pipeline += 1; }
                 pass.set_pipeline(pipeline);
                 if alpha_mode == DynamicModelAlphaMode::Glass {
@@ -1348,13 +1318,6 @@ impl DynamicModelRenderer {
                     let Some(pipeline) = pipeline else {
                         continue;
                     };
-                    let fixture = self.fixture_lighting.as_ref().filter(|f|
-                        legacy_effects != Some(true) && !authored_glow_only && f.pipeline(alpha_mode,true,source_material).is_some());
-                    let pipeline = if let Some(fixture) = fixture {
-                        pass.set_bind_group(3,&fixture.bind_group,&[]);
-                        if capture_calls { calls.set_bind_group += 1; }
-                        fixture.pipeline(alpha_mode,true,source_material).unwrap()
-                    } else { pipeline };
                     if capture_calls { calls.set_pipeline += 1; }
                     pass.set_pipeline(pipeline);
                     if capture_calls { calls.set_bind_group += 1; }

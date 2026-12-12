@@ -29,6 +29,7 @@ struct EntityLightingSettings {
     float4 studio_sun;
     float4 studio_sun_direction;
     float4 sky_world[8];
+    float4 local_fogs[48];
 };
 
 struct VertexIn {
@@ -258,7 +259,6 @@ static const bool ENABLE_LOCAL_SHADOWS = true;
 
 static const bool ENABLE_RAY_TRACED_SHADOWS = true;
 
-static const bool ENABLE_CLUSTERED_LITE_DLIGHTS = false;
 
 #ifndef DJK_ENABLE_MAP_LIGHT_SIMULATION
 #define DJK_ENABLE_MAP_LIGHT_SIMULATION false
@@ -284,6 +284,14 @@ uint djk_length_raster_glass_slots() { uint n, stride; raster_glass_slots.GetDim
 [[vk::binding(15, 3)]] ConstantBuffer<RtShadowReceiverFlags> rt_shadow_flags : register(b15, space3);
 
 float4 lit_color(float3 normal, float3 world_position, float4 tex_in);
+
+float openjk_local_fog_alpha(float forward_normalized, float row);
+
+float3 entity_fog_encode(float3 value);
+
+float3 entity_fog_decode(float3 value);
+
+float3 apply_entity_local_fog(float3 rgb, float3 world_position);
 
 float3 apply_self_legacy_fog(float3 rgb, float3 world_position, bool fog_to_black);
 
@@ -459,13 +467,77 @@ let brightness = asfloat(entity_lighting.values.y);
 }
 
 
+float openjk_local_fog_alpha(float forward_normalized, float row) {
+let xy = clamp(float2(forward_normalized * 32.0, row), float2(0.0), float2(255.0, 31.0));
+    let base = floor(xy);
+    let columns = min(float2(base.x) + float2(0.0, 1.0), float2(255.0));
+    let scales = clamp((float2(base.y) + float2(-0.5, 0.5)) / 30.0, float2(0.0), float2(1.0));
+    let indices = floor(min(columns.xyxy * (1.0 / 32.0) * scales.xxyy, float4(1.0)) * 255.0);
+    let alpha = floor(sqrt(indices / 255.0) * 255.0) / 255.0;
+    let rows = lerp(alpha.xz, alpha.yw, float2(frac(xy.x)));
+    return lerp(rows.x, rows.y, frac(xy.y));
+}
+
+
+float3 entity_fog_encode(float3 value) {
+let v = max(value, float3(0.0));
+    return djk_select(1.055 * pow(v, float3(1.0 / 2.4)) - float3(0.055), 12.92 * v, v <= float3(0.0031308));
+}
+
+
+float3 entity_fog_decode(float3 value) {
+let v = max(value, float3(0.0));
+    return djk_select(pow((v + float3(0.055)) / 1.055, float3(2.4)), v / 12.92, v <= float3(0.04045));
+}
+
+
+float3 apply_entity_local_fog(float3 rgb, float3 world_position) {
+let count = min(uint(entity_lighting.legacy_fog_params.z), 16u);
+    let camera_position = camera.camera_pos_time.xyz;
+    for (var index = 0u; index < count; index = index + 1u) {
+        let mins = entity_lighting.local_fogs[index * 3u];
+        let maxs = entity_lighting.local_fogs[index * 3u + 1u];
+        let color_depth = entity_lighting.local_fogs[index * 3u + 2u];
+        if ((any(world_position < mins.xyz) || any(world_position > maxs.xyz))) {
+            continue;
+        }
+        var depth_here = 1.0;
+        var eye_depth = 1.0;
+        if ((abs(mins.w) > 0.5)) {
+            let axis = uint(abs(mins.w) + 0.5) - 1u;
+            let sign_axis = djk_select(-1.0, 1.0, mins.w > 0.0);
+            depth_here = maxs.w - sign_axis * world_position[axis];
+            eye_depth = maxs.w - sign_axis * camera_position[axis];
+        }
+
+        var row = djk_select(0.5, 30.5, depth_here >= 0.0);
+        if ((eye_depth < 0.0)) {
+            row = 0.5;
+            if ((depth_here >= 1.0)) {
+                row = 0.5 + 30.0 * depth_here / (depth_here - eye_depth);
+            }
+        }
+        let forward = dot(world_position - camera_position, normalize(camera.camera_forward.xyz));
+        let amount = openjk_local_fog_alpha(forward / max(color_depth.w, 1.0) * entity_lighting.legacy_fog_params.y, row);
+        return entity_fog_decode(lerp(entity_fog_encode(rgb), entity_fog_encode(color_depth.rgb), amount));
+    }
+    return rgb;
+}
+
+
 float3 apply_self_legacy_fog(float3 rgb, float3 world_position, bool fog_to_black) {
 if ((!ENABLE_LEGACY_FOG)) {
         return rgb;
     }
-    let mode = entity_lighting.legacy_fog_params.x;
+    let mode = max(entity_lighting.legacy_fog_params.x, entity_lighting.legacy_fog_params.w * 3.0);
     if ((mode < 0.5)) {
         return rgb;
+    }
+    if ((mode > 2.5)) {
+        if (fog_to_black) {
+            return rgb;
+        }
+        return apply_entity_local_fog(rgb, world_position);
     }
     let authored_depth = max(entity_lighting.legacy_fog_color_depth.a, 0.001);
     let scale = entity_lighting.legacy_fog_params.y;
@@ -1477,7 +1549,7 @@ let radius = max(light.position_radius.w, 1.0);
         let ratio = distance_to_light / radius;
         return pow(max(1.0 - ratio * ratio, 0.0), -light.shadow.y);
     }
-    if ((light.shadow.w >= 0.5 && !ENABLE_CLUSTERED_LITE_DLIGHTS)) {
+    if ((light.shadow.w >= 0.5)) {
         
         
         
@@ -1528,9 +1600,6 @@ if ((light.shadow.y < 0.0)) {
     }
     if ((ENABLE_MAP_LIGHT_SIMULATION && light.shadow.y > 0.5)) {
         return 1.0;
-    }
-    if ((ENABLE_CLUSTERED_LITE_DLIGHTS && light.shadow.w >= 0.5)) {
-        return 2.20;
     }
     return 0.35;
 }

@@ -493,9 +493,9 @@ impl PerfRow {
                 gpu_timing.and_then(|timing| timing.milliseconds[crate::renderer::GpuPass::OceanSurface.index()]).unwrap_or(f64::NAN),
                 gpu_timing.and_then(|timing| timing.milliseconds[crate::renderer::GpuPass::OceanOptics.index()]).unwrap_or(f64::NAN),
                 gpu_timing.and_then(|timing| timing.milliseconds[crate::renderer::GpuPass::BlueWaterUnderwater.index()]).unwrap_or(f64::NAN),
-                f64::from(renderer.lamp_shadow_ab),
-                f64::from(u8::from(renderer.csm_coverage_ab)),
-                f64::from(u8::from(renderer.world.as_ref().is_some_and(|world| world.active_pipeline_variant.csm_coverage))),
+                3.0, // lamp shadow mode (fixed: receiver + caster prefilter)
+                0.0, // CSM coverage A/B (retired)
+                0.0, // CSM coverage variant (retired)
                 gpu_timing.and_then(|timing| timing.milliseconds[crate::renderer::GpuPass::LocalShadowStatic.index()]).unwrap_or(f64::NAN),
                 gpu_timing.and_then(|timing| timing.milliseconds[crate::renderer::GpuPass::LocalShadowMoving.index()]).unwrap_or(f64::NAN),
                 renderer.world.as_ref().map_or(f64::NAN, |world| world.local_shadows.ab_last_cpu_ms),

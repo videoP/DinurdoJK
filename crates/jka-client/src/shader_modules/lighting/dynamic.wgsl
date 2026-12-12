@@ -9,9 +9,6 @@ fn local_light_surface_scale(light: PointLight) -> f32 {
     if (ENABLE_MAP_LIGHT_SIMULATION && light.shadow.y > 0.5) {
         return 1.0;
     }
-    if (ENABLE_CLUSTERED_LITE_DLIGHTS && light.shadow.w >= 0.5) {
-        return 2.20;
-    }
     return 0.35;
 }
 
@@ -84,9 +81,6 @@ fn direct_light_source_enabled(light: PointLight) -> bool {
         }
         return true;
     }
-    if (ENABLE_CLUSTERED_LITE_DLIGHTS) {
-        return light.shadow.w >= 0.5;
-    }
     return false;
 }
 // @djk-endsection
@@ -116,7 +110,7 @@ fn runtime_dynamic_light_debug(input: VertexOut) -> vec3<f32> {
 
     let cluster_sources = ENABLE_AREA_LIGHTS
         || (!ENABLE_VERTEX_DLIGHTS && !ENABLE_LEGACY_DLIGHTS
-            && (ENABLE_POINT_LIGHTS || ENABLE_CLUSTERED_LITE_DLIGHTS));
+            && (ENABLE_POINT_LIGHTS));
     if (!cluster_sources) {
         return result;
     }
@@ -130,7 +124,7 @@ fn runtime_dynamic_light_debug(input: VertexOut) -> vec3<f32> {
         // transient FX. In Vertex/Legacy modes runtime dlights are already
         // supplied by their mode-specific path, so the clustered side contributes
         // only active area emitters (authored q3map or shader-promoted). In
-        // Clustered/Forward+/RT the GPU list already contains exactly the source
+        // Forward+/RT the GPU list already contains exactly the source
         // classes enabled by the current settings.
         let debug_source = select(true, is_area, ENABLE_VERTEX_DLIGHTS || ENABLE_LEGACY_DLIGHTS);
         if (!debug_source || !direct_light_source_enabled(light)) {
@@ -392,7 +386,7 @@ fn clustered_dynamic_light_legacy(input: VertexOut, weather: WeatherSurfaceRespo
     var result: LegacyDynamicLighting;
     result.diffuse_factor = vec3<f32>(0.0);
     result.wet_specular = vec3<f32>(0.0);
-    if (!(ENABLE_POINT_LIGHTS || ENABLE_CLUSTERED_LITE_DLIGHTS || ENABLE_AREA_LIGHTS) || camera.render_flags.x != 0u || lighting_settings.values.y == 0u) {
+    if (!(ENABLE_POINT_LIGHTS || ENABLE_AREA_LIGHTS) || camera.render_flags.x != 0u || lighting_settings.values.y == 0u) {
         return result;
     }
     if baked_local_receiver(input) && (lighting_settings.baked_sun_debug_mode.w & 2u) != 0u && !(ENABLE_WEATHER_SURFACE && (weather.wetness > 0.001 || weather.puddle > 0.001)) { return result; }
@@ -482,7 +476,7 @@ fn clustered_dynamic_light_pbr(
     shared_frame: mat3x3<f32>,
     shared_surface: PbrSurface,
 ) -> vec3<f32> {
-    if (!(ENABLE_POINT_LIGHTS || ENABLE_CLUSTERED_LITE_DLIGHTS || ENABLE_AREA_LIGHTS) || camera.render_flags.x != 0u || lighting_settings.values.y == 0u) {
+    if (!(ENABLE_POINT_LIGHTS || ENABLE_AREA_LIGHTS) || camera.render_flags.x != 0u || lighting_settings.values.y == 0u) {
         return vec3<f32>(0.0);
     }
     if baked_local_receiver(input) && (lighting_settings.baked_sun_debug_mode.w & 2u) != 0u && !dynamic_light_debug_enabled() {

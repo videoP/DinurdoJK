@@ -5506,6 +5506,7 @@ impl Device {
                     &caps,
                     self.limits.max_texture_dimension_2d,
                 ) {
+                    log::error!("[SURFACE CONFIG FAILURE] validation: {error}; config={hal_config:?}; caps={caps:?}");
                     break 'error error;
                 }
 
@@ -5555,6 +5556,8 @@ impl Device {
                 match unsafe { surface_raw.configure(self.raw(), &hal_config) } {
                     Ok(()) => (),
                     Err(error) => {
+                        // These values are already available; format only on failure.
+                        log::error!("[SURFACE CONFIG FAILURE] backend={:?} HAL error={error:?}; config={hal_config:?}; caps={caps:?}", self.backend());
                         break 'error match error {
                             hal::SurfaceError::Outdated
                             | hal::SurfaceError::Lost

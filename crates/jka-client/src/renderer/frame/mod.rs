@@ -9,4 +9,5 @@ pub(in crate::renderer) mod plan;
 pub(in crate::renderer) mod preview;
 pub(in crate::renderer) mod preview_background;
 
+pub(in crate::renderer) mod world_gi_timing;
 mod world_sort;

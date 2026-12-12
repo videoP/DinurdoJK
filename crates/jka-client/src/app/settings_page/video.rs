@@ -224,7 +224,7 @@ impl App {
 
     /// Current text of `cvar` (its registry getter).
     pub(super) fn cv(&self, cvar: &str) -> String {
-        self.console_cvar_value(cvar).unwrap_or_default()
+        self.requested_settings_cvar_value(cvar).unwrap_or_default()
     }
 
     pub(super) fn cv_on(&self, cvar: &str) -> bool {
@@ -237,7 +237,7 @@ impl App {
 
     /// Write a cvar from a native row; errors go to the console status.
     pub(super) fn set_cv(&mut self, cvar: &str, value: &str) {
-        if let Err(error) = self.set_console_cvar(cvar, value) {
+        if let Err(error) = self.set_settings_cvar(cvar, value) {
             self.console_status = error;
         }
     }

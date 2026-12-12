@@ -378,7 +378,7 @@ pub(in crate::renderer) fn inline_batch_needs_fog(
 ) -> bool {
     fog.legacy_uses_separate_pass(
         batch.source.fog_is_global,
-        batch.source.legacy2_fog_in_stage_safe,
+        batch.source.blend_local_fog_in_stage,
         batch.source.global_fog_post_eligible,
         batch.source.legacy_additive_only,
     ) && (batch.source.fog[3] > 0.001 || fog.legacy_drawfog_value() == 1)
