@@ -118,7 +118,6 @@ pub(in crate::app) enum Action {
     PresetSave,
     PresetDelete,
     // Emotes
-    EmoteCubic,
     EmoteEffects,
     EmoteStop,
     EmoteRefresh,
@@ -1260,7 +1259,7 @@ impl App {
             | Action::Picker(_) => {}
             Action::ForceSide(_) | Action::ForcePower(..) | Action::PresetStep(_) | Action::PresetLoad(_)
             | Action::PresetSave | Action::PresetDelete => self.profile_force_action(action),
-            Action::EmoteCubic | Action::EmoteEffects | Action::EmoteStop | Action::EmoteRefresh
+            Action::EmoteEffects | Action::EmoteStop | Action::EmoteRefresh
             | Action::EmoteFilter(..) | Action::EditCategories
             | Action::CategoryRemove(_) | Action::CategoryAdd | Action::EmotePlay(_) | Action::EmoteStar(_)
             | Action::EmoteCategoryStep(..) | Action::EmoteCategorySet(..) | Action::EmoteVariantSet(_) => {

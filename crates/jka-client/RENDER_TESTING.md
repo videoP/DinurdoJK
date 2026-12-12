@@ -124,7 +124,6 @@ $testExe = Join-Path $testRun 'DinurdoJK.exe'
     +team free +noclip `
     +cg_thirdPerson 1 +cg_thirdPersonRange 50 +cg_thirdPersonVertOffset 0 `
     +setviewpos 700 -805 -140 16 19 `
-    +r_glassStyle liquid `
     +r_glassBlur 12 +r_glassFrost 0.75 +r_glassOpacity 0.04 `
     +r_glassRimStrength 0.15 +r_glassBackgroundRecovery 0 `
     +wait 600 +screenshot_png +wait 600 `
@@ -145,7 +144,7 @@ $testArguments = @(
     '+cg_thirdPerson', '1', '+cg_thirdPersonRange', '50',
     '+cg_thirdPersonVertOffset', '0',
     '+setviewpos', '700', '-805', '-140', '16', '19',
-    '+r_glassStyle', 'liquid', '+r_glassBlur', '12',
+    '+r_glassBlur', '12',
     '+r_glassFrost', '0.75', '+r_glassOpacity', '0.04',
     '+r_glassBackgroundRecovery', '1',
     '+wait', '600', '+screenshot_png', '+wait', '1200', '+quit'
@@ -170,7 +169,7 @@ Get-Content -LiteralPath (Join-Path $testOutput 'runtime-stdout.log') -Tail 20
 - `+team free` joins the local game before `+noclip`; spectator noclip is rejected.
 - `setviewpos` sets player origin, yaw, and optional pitch. Third-person camera
   range/offset changes the resulting camera position. Match all of them for A/B.
-- Choose `r_glassStyle` first: choosing a style resets its tuning controls.
+- Liquid is the only promoted glass style. Reset tuning from the Glass menu before A/B tests.
 - `screenshot_png` queues asynchronous readback/encoding. Leave time before quit;
   `PNG SCREENSHOT QUEUED` alone does **not** prove a file was written.
 - Look for `WROTE ...screenshots/shot....png`, map-load success, and any panic or

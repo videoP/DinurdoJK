@@ -5,15 +5,8 @@
 use super::{LavaDraw, LavaVertex, LavaExposure, WPO_MARGIN_UNITS, CHUNK_UNITS};
 use blue_water_gpu::{geometry::Clipmap, submerged_mesh::{submerged_indices, snapped_vertex_position, SubmergedDetail}};
 use crate::scene::ClassicEntityLightGrid;
-use std::{collections::{BTreeMap, HashMap}, sync::{Arc, mpsc, atomic::{AtomicBool, Ordering}}};
+use std::{collections::{BTreeMap, HashMap}, sync::{Arc, mpsc}};
 use wgpu::util::DeviceExt;
-
-static CLIPMAP: AtomicBool = AtomicBool::new(true);
-static DYNAMIC_UPDATES: AtomicBool = AtomicBool::new(false);
-pub(crate) fn clipmap_enabled() -> bool { CLIPMAP.load(Ordering::Relaxed) }
-pub(crate) fn set_clipmap_enabled(value: bool) { CLIPMAP.store(value, Ordering::Relaxed); }
-pub(crate) fn dynamic_updates() -> bool { DYNAMIC_UPDATES.load(Ordering::Relaxed) }
-pub(crate) fn set_dynamic_updates(value: bool) { DYNAMIC_UPDATES.store(value, Ordering::Relaxed); }
 
 struct Snapshot {
     _texture: wgpu::Texture,
@@ -244,10 +237,6 @@ impl Clipmaps {
         grid: Option<&ClassicEntityLightGrid>, visibility: Option<&jka_assets::bsp::Visibility>,
         original_draws: &[LavaDraw], original_visible: &[u32], camera: glam::Vec3,
         view_proj: glam::Mat4, pvs: Option<&jka_assets::bsp::Visibility>, cluster: Option<usize>, area_mask: Option<&[u8; 32]>) {
-        if !clipmap_enabled() {
-            for b in &mut self.bodies { b.active = false; }
-            return;
-        }
         if let Some((body, key, receiver)) = self.pending.take() {
             match receiver.try_recv() {
                 Ok(cpu) => {

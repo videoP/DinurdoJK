@@ -230,8 +230,6 @@ pub struct VideoSettings {
     /// filter factor. Matches jaPRO's own default of 0.3; only active strictly
     /// between 0 and 1 (0 or >=1 disables it).
     pub ghoul2_anim_smooth: f32,
-    /// Four-frame bounded Catmull-Rom for emote body, prop and contact tracks.
-    pub emote_cubic: bool,
     /// Baked Niagara particle effects on emotes (`cg_emoteEffects`).
     pub emote_effects: bool,
     /// Request a 1 ms Windows multimedia timer period for timeout/sleep waits.
@@ -262,8 +260,6 @@ pub struct VideoSettings {
     pub hair_physics: u8,
     /// cg_hairSelfCollision: cg_hairPhysics 3 hair strands/cards collide with each other.
     pub hair_self_collision: bool,
-    /// 0 = KawaiiPhysics-derived point solver, 1 = naelstrof/JigglePhysics Verlet solver.
-    pub jiggle_solver: u8,
     pub jiggle_strength: f32,
     pub jiggle_breast_strength: f32,
     pub jiggle_glute_strength: f32,
@@ -310,12 +306,6 @@ pub struct VideoSettings {
     pub jiggle_glute_damping: f32,
     pub jiggle_stomach_stiffness: f32,
     pub jiggle_stomach_damping: f32,
-    pub jiggle_jp_stiffness: f32,
-    pub jiggle_jp_drag: f32,
-    pub jiggle_jp_air_drag: f32,
-    pub jiggle_jp_stretch: f32,
-    pub jiggle_jp_soften: f32,
-    pub jiggle_jp_gravity: f32,
     /// OpenJK cg_dismember: 0 off, 1 limbs only, 2 full.
     pub dismemberment: u8,
     /// cg_dismemberStyle: 0 authored seams (server limbs), 1 dynamic saber cuts.
@@ -969,7 +959,6 @@ impl Default for VideoSettings {
             model_index_upload_cache: true,
             ghoul2_batch_key_cache: true,
             ghoul2_anim_smooth: 0.3,
-            emote_cubic: true,
             emote_effects: true,
             timer_resolution_1ms: false,
             input_latelatch: false,
@@ -986,7 +975,6 @@ impl Default for VideoSettings {
             jiggle_physics: 0,
             hair_physics: 2,
             hair_self_collision: false,
-            jiggle_solver: 0,
             jiggle_strength: 1.0,
             jiggle_breast_strength: 1.0,
             jiggle_glute_strength: 1.0,
@@ -1018,15 +1006,6 @@ impl Default for VideoSettings {
             jiggle_glute_damping: 1.0,
             jiggle_stomach_stiffness: 1.0,
             jiggle_stomach_damping: 1.0,
-            // Initial body-region preset for naelstrof/JigglePhysics semantics.
-            // Gravity intentionally starts at zero for soft tissue; raise it for
-            // deliberate sag while the solver controls remain upstream-shaped.
-            jiggle_jp_stiffness: 0.4,
-            jiggle_jp_drag: 0.4,
-            jiggle_jp_air_drag: 0.1,
-            jiggle_jp_stretch: 0.8,
-            jiggle_jp_soften: 0.0,
-            jiggle_jp_gravity: 0.0,
             dismemberment: 0,
             dismember_style: 0,
             dismember_max: 24,
@@ -1214,7 +1193,7 @@ impl Default for VideoSettings {
             thermal_vision: 0,
             motion_blur_strength: 0.0,
             depth_of_field_strength: 0.0,
-            dof_mode: DofMode::Off,
+            dof_mode: DofMode::default(),
             crt_scope: CrtScope::Off,
             crt_style: CrtStyle::LottesFast,
             crt_quality: CrtQuality::Fast,

@@ -1,14 +1,14 @@
 //! Setup > Video > Glass, natively (egui `egui_glass`). Every change goes
-//! through `set_glass_menu_cvar`; resets use the style preset like egui.
+//! through `set_glass_menu_cvar`; resets use the Liquid preset.
 use super::video::{act, act_n, VideoId};
 use super::{step_decimals, Rows, Value};
 use crate::app::egui_theme::Reset as R;
 use crate::app::App;
-use crate::glass::{Settings, Style};
+use crate::glass::Settings;
 use crate::ui::kit::Tone;
 
 /// (section index, label, cvar, min, max, step, help)
-const SLIDERS: [(u8, &str, &str, f32, f32, f32, &str); 25] = [
+const SLIDERS: [(u8, &str, &str, f32, f32, f32, &str); 23] = [
     (0, "Effect strength", "r_glassEffectStrength", 0.0, 1.0, 0.01, "Overall visibility of the effect. Zero shows the unchanged scene; turn promotion off and Apply to restore the authored shader."),
     (0, "Blur radius", "r_glassBlur", 0.0, 64.0, 0.5, "Background blur in screen pixels. Larger values soften more detail."),
     (0, "Frost strength", "r_glassFrost", 0.0, 1.0, 0.01, "Mix of sharp and blurred transmission. Zero keeps refraction sharp; one uses the full blur."),
@@ -31,16 +31,13 @@ const SLIDERS: [(u8, &str, &str, f32, f32, f32, &str); 25] = [
     (3, "Rim softness", "r_glassRimSoftness", 0.1, 32.0, 0.1, "Highlight feather in screen pixels."),
     (3, "Light direction", "r_glassRimAngle", 0.0, 360.0, 1.0, "Rim light direction in screen degrees."),
     (3, "Rim color saturation", "r_glassRimSaturation", 0.0, 4.0, 0.01, "Saturation of Color enhanced rims. One preserves saturation; White rims ignore it."),
-    (4, "Waviness", "r_glassWaviness", 0.0, 4.0, 0.01, "Wave distortion. Zero keeps the surface flat."),
-    (4, "Animation speed", "r_glassAnimationSpeed", 0.0, 4.0, 0.01, "Wave animation rate. Zero freezes the waves."),
     (5, "Foreground guard", "r_glassForegroundGuard", 0.0, 1.0, 0.01, "Less refraction at foreground silhouettes. Where the hidden background cannot be recovered."),
 ];
-const STYLES: [Style; 4] = [Style::Bevy, Style::Frosted, Style::Liquid, Style::Ocean];
 const PROFILES: [&str; 4] = ["convex", "squircle", "concave", "lip"];
 
 impl App {
     fn glass_sliders(&self, rows: &mut Rows, section: u8) {
-        let preset = Settings::preset(crate::glass::settings().style);
+        let preset = Settings::preset();
         for (index, &(group, label, cvar, lo, hi, step, help)) in SLIDERS.iter().enumerate() {
             if group != section {
                 continue;
@@ -58,7 +55,7 @@ impl App {
 
     pub(super) fn glass_rows(&self, rows: &mut Rows) -> (String, String) {
         let g = crate::glass::settings();
-        let preset = Settings::preset(g.style);
+        let preset = Settings::preset();
         let promotion = self.latched_console_cvars.get("r_glasspromotion")
             .and_then(|value| Self::parse_cvar_bool("r_glassPromotion", value).ok())
             .unwrap_or_else(crate::materials::glass_promotion_enabled);
@@ -67,24 +64,15 @@ impl App {
                 app.set_glass_menu_cvar("r_glassPromotion", if on { "1" } else { "0" });
             }),
             "Glass promotion",
-            "Enhance surfaces the map marks as glass. Off restores their original shaders. Apply Video Settings or reload the map after changing it.",
+            "Promote surfaces the map marks as glass to Liquid glass. Off restores their original shaders. Apply Video Settings or reload the map after changing it.",
             "r_glassPromotion", promotion);
         rows.reset_by("Off", VideoId::Reset(R::Glass("r_glassPromotion")));
         rows.pending_key("glass_promotion");
-        let labels = ["Bevy", "Frosted", "Liquid", "Ocean"];
-        rows.choice(act(|app, value| if let Value::Index(k) = value {
-                if let Some(style) = STYLES.get(k) { app.set_glass_menu_cvar("r_glassStyle", style.name()) }
-            }),
-            "Glass style",
-            "Look preset. Bevy: physical transmission. Frosted: soft blur. Liquid: refractive bevels and colored separation. Ocean: animated waves. Changing style resets all tuning below.",
-            "r_glassStyle", &labels, STYLES.iter().position(|s| *s == g.style).unwrap_or(0));
-        rows.reset_by("Liquid", VideoId::Reset(R::Glass("r_glassStyle")));
         rows.action(act(|app, _| {
-                let style = crate::glass::settings().style;
-                app.set_glass_menu_cvar("r_glassStyle", style.name());
-            }),
-            "Style tuning", "Tuning updates live. Restore the current style's preset values.", "Reset style tuning", false, true);
-
+                crate::glass::reset_settings();
+                app.mark_config_dirty();
+                app.publish_ui();
+            }), "Liquid tuning", "Restore the Liquid glass defaults.", "Reset tuning", false, true);
         rows.section("Appearance");
         self.glass_sliders(rows, 0);
         rows.color(act(|app, value| if let Value::Color(tint) = value {
@@ -122,8 +110,6 @@ impl App {
             VideoId::Reset(R::Glass("r_glassRimType")));
         self.glass_sliders(rows, 3);
 
-        rows.section("Animation");
-        self.glass_sliders(rows, 4);
 
         rows.section("Foreground handling");
         self.glass_sliders(rows, 5);
@@ -137,6 +123,6 @@ impl App {
         if self.latched_console_cvars.contains_key("r_glasspromotion") {
             rows.note("Glass promotion needs Apply Video Settings or a map reload.", Tone::Warning);
         }
-        ("Glass".to_owned(), "Glass promotion, transmission, frosting and refractive edges.".to_owned())
+        ("Glass".to_owned(), "Liquid glass promotion, transmission and refractive edges.".to_owned())
     }
 }

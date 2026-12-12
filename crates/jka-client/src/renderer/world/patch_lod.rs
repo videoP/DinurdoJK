@@ -140,7 +140,6 @@ pub(in crate::renderer) struct WorldPatchLod {
     /// `suppressed` of every grid (r_nocurves of the last pass).
     grids_suppressed: bool,
     stats: PatchLodStats,
-    last_log: Option<Instant>,
     pending_upload_bytes: u64,
     all_suppressed: bool,
 }
@@ -763,13 +762,12 @@ pub(in crate::renderer) fn update(
     view_proj: crate::renderer::Mat4,
     curve_error: f32,
     no_curves: bool,
-    speeds: i32,
     legacy_dlights: bool,
 ) -> PatchLodStats {
     if world.patch_lod.grids.is_empty() {
         return PatchLodStats::default();
     }
-    let diagnostics = speeds == 8 || crate::renderer::diagnostics::perf_capture::enabled();
+    let diagnostics = crate::renderer::diagnostics::perf_capture::enabled();
     let started = diagnostics.then(Instant::now);
     if no_curves
         && !diagnostics
@@ -1122,20 +1120,6 @@ pub(in crate::renderer) fn update(
         world.auto4_active_plan = plan;
     }
     stats.cpu_lod_ms = started.map_or(0.0, |start| start.elapsed().as_secs_f64() * 1000.0);
-    if speeds == 8 {
-        if lod
-            .last_log
-            .is_none_or(|last| last.elapsed().as_secs_f32() >= 1.0)
-        {
-            let reduction = if stats.full_triangles == 0 {
-                0.0
-            } else {
-                100.0 * (1.0 - stats.selected_triangles as f64 / stats.full_triangles as f64)
-            };
-            eprintln!("[JKA PATCH LOD] visible_patches={} full_triangles={} selected_triangles={} reduction={:.1}% lod_updates={} index_upload_bytes={} index_writes={} recipe_rewrites={} cpu_lod_ms={:.4}",stats.visible_patches,stats.full_triangles,stats.selected_triangles,reduction,stats.lod_updates,stats.index_upload_bytes,stats.index_writes,stats.recipe_rewrites,stats.cpu_lod_ms);
-            lod.last_log = Some(Instant::now());
-        }
-    }
     lod.all_suppressed = no_curves;
     lod.stats = stats;
     world.patch_lod = lod;

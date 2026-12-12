@@ -29,50 +29,21 @@ impl App {
         self.render_command(crate::renderer::RenderCommand::RiverDrains(drains));
     }
 
-    /// The current map's river collision, read on first use and again when
-    /// `r_riverCaptureMode 1` first needs the capture geometry.
-    pub(in crate::app) fn river_collision(
-        &mut self,
-    ) -> Result<std::sync::Arc<jka_assets::bsp::river::RiverCollision>, String> {
-        let key = format!("{:?}", self.initial_source);
-        let with_capture = jka_river::river_reach::capture_mode() == 1;
-        if let Some((_, cached)) = self
-            .river_collision
-            .as_ref()
-            .filter(|(k, c)| *k == key && (!with_capture || c.capture.is_some()))
-        {
-            return Ok(std::sync::Arc::clone(cached));
-        }
-        self.push_console_line(if with_capture {
-            "fluid spawn: reading map collision and capture geometry...".to_owned()
-        } else {
-            "fluid spawn: reading map collision (first use on this map)...".to_owned()
-        });
-        let collision = std::sync::Arc::new(crate::scene::river_collision_triangles(
-            &self.base,
-            self.game.as_deref(),
-            &self.initial_source,
-            self.video.allow_asset_overrides,
-            with_capture,
-        )?);
-        self.river_collision = Some((key, std::sync::Arc::clone(&collision)));
-        Ok(collision)
+    /// Do not read the BSP on the gameplay thread. Both new sources and
+    /// rebuilds use the same render-owned background queue and map cache.
+    pub(in crate::app) fn queue_river_spawn(&self, definition: crate::river_authoring::Definition) {
+        self.render_command(crate::renderer::RenderCommand::RiverSpawn(
+            definition,
+            crate::scene::RiverMapInput {
+                root: self.base.clone(),
+                game: self.game.clone(),
+                source: self.initial_source.clone(),
+                allow_asset_overrides: self.video.allow_asset_overrides,
+            },
+        ));
     }
 
     pub(in crate::app) fn rebuild_river(&mut self, id: Id) {
-        let key = format!("{:?}", self.initial_source);
-        if self.river_collision.as_ref().is_none_or(|(k, _)| *k != key) {
-            return;
-        }
-        let collision = match self.river_collision() {
-            Ok(collision) => collision,
-            Err(error) => {
-                if let Some(entry) = self.river_editor.entry_mut(id) {
-                    entry.error = Some(error);
-                }
-                return;
-            }
-        };
         let Some(entry) = self.river_editor.entry_mut(id) else {
             return;
         };
@@ -87,9 +58,7 @@ impl App {
         }
         entry.pending = true;
         entry.error = None;
-        self.render_command(crate::renderer::RenderCommand::RiverSpawn(
-            definition, collision,
-        ));
+        self.queue_river_spawn(definition);
     }
 }
 

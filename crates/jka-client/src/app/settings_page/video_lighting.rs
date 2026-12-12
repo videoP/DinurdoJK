@@ -236,6 +236,8 @@ impl App {
                 }
             }
         }
+        self.shadow_rows(rows, &d, developer);
+
         rows.section("Ambient occlusion");
         let ao = v.ambient_occlusion_mode();
         rows.cvar_choice("Ambient occlusion", "Baked combines cached BSP occlusion with MD3/GLM AO fields. Realtime uses full-resolution screen-space AO.",
@@ -245,7 +247,6 @@ impl App {
             rows.subsettings(|rows| self.baked_ao_rows(rows, &d, developer));
         }
 
-        self.shadow_rows(rows, &d, developer);
 
         rows.section("Models");
         let current = position(&AMBIENT, &v.entity_ambient_lighting, 0);

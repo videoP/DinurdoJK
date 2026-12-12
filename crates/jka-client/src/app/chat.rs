@@ -336,6 +336,23 @@ impl App {
             self.egui_repaint_requested = true;
             return;
         }
+        if !self.chat_input.trim().is_empty() {
+            if let Some(target) = self.chat_translation.outgoing_locked_target {
+                let already_translated = self.chat_translation.outgoing_prepared.as_ref()
+                    .is_some_and(|(text, code)| text == &self.chat_input && *code == target);
+                if !already_translated {
+                    self.request_outgoing_chat_translation(target, true);
+                    return;
+                }
+            }
+        }
+        self.send_chat_draft();
+    }
+
+    /// Send an already prepared draft. Called by the translation completion
+    /// path as well as normal Enter, without recursively translating it.
+    pub(in crate::app) fn send_chat_draft(&mut self) {
+        if self.overlay != OverlayMode::Chat || self.chat_unavailable() { return; }
         self.chat_player_completion = None;
         self.chat_input_selected = false;
         self.chat_cursor = 0;

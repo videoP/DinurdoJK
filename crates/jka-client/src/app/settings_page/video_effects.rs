@@ -149,26 +149,34 @@ impl App {
         let ocean = &v.ocean_settings;
         rows.section("Water wake");
         rows.cvar_choice("Water wake",
-            "Player wakes on every water type. Off disables all player wakes, including the Fluid Ninja river and ocean wake. Legacy uses the animated JKA wake on unpromoted water and the shared Fluid Ninja wake on Ninja rivers and ocean. Enhanced applies lake ripple normals to vanilla water instead of the wake shader and enables promoted-water deformation (Godot, Blue Water, Hybrid and lakes). Ship wakes and ambient wave foam are unchanged.",
+            "Player wakes on every water type. Off disables all player wakes, including the Fluid Ninja river and ocean wake. Legacy uses the animated JKA wake on unpromoted water and the shared Fluid Ninja wake on Ninja rivers and ocean. Enhanced applies lake ripple normals to vanilla water instead of the wake shader and enables promoted-water deformation (Godot, Hybrid and lakes). Enhanced also enables full-resolution lava and slime wakes. Ship wakes and ambient wave foam are unchanged.",
             "cg_waterwake", &[("0", "Off"), ("1", "Legacy"), ("2", "Enhanced")], &v.water_wake.to_string());
+        if v.water_wake == 0 {
+            return;
+        }
         rows.cvar_slider("Bullet / explosion ripples",
-            "Ripples from shots and explosions. Bullets and explosions disturb water and lava through the player wake (japro sailing route). 1 = japro's strengths, 0 off. Needs Water wake on.",
+            "Ripples from shots and explosions. Bullets and explosions disturb water and lava through the player wake (japro sailing route). 1 = japro's strengths, 0 off. Needs Water wake on; lava and slime require Enhanced.",
             "cg_waterImpactStrength", v.water_impact_strength, 0.0, 4.0, 0.05);
         rows.display_last(&format!("{:.2}x", v.water_impact_strength));
+        if v.water_wake != 2 {
+            return;
+        }
         rows.switch(act(|app, value| if let Value::Bool(on) = value {
                 app.video.ocean_settings.interaction = on;
                 app.commit_ocean_settings();
             }),
             "Player water deformation",
-            "Players push the water surface. Global displacement for Godot, Blue Water, Hybrid and supported lake surfaces. Requires Enhanced wake.",
+            "Players push the water surface. Global displacement for Godot, Hybrid and supported lake surfaces. Requires Enhanced wake.",
             "", ocean.interaction);
-        rows.slider(act(|app, value| if let Value::Number(n) = value {
-                app.video.ocean_settings.interaction_strength = n.max(0.0);
-                app.commit_ocean_settings();
-            }),
-            "Deformation strength",
-            "How far players push the water. Applies to all water renderers.",
-            "", ocean.interaction_strength, 0.0, 20.0, 0.1);
+        if ocean.interaction {
+            rows.slider(act(|app, value| if let Value::Number(n) = value {
+                    app.video.ocean_settings.interaction_strength = n.max(0.0);
+                    app.commit_ocean_settings();
+                }),
+                "Deformation strength",
+                "How far players push the water. Applies to all water renderers.",
+                "", ocean.interaction_strength, 0.0, 20.0, 0.1);
+        }
         rows.dropdown(act(|app, value| if let Value::Index(k) = value {
                 app.video.ocean_settings.interaction_splash_mode = k.min(SPLASH.len() - 1) as _;
                 app.commit_ocean_settings();

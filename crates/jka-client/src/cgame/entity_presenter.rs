@@ -2874,6 +2874,8 @@ impl EntityPresenter {
         let effective = self.shader_remaps.effective_name(&surface.shader);
         let shader = jka_assets::shader::find_shader(&self.shaders, &effective);
         let selected = shader.and_then(Shader::primary);
+        let folded_lightmap = alpha_mode == DynamicModelAlphaMode::Opaque
+            && shader.is_some_and(md3_neutral_lightmap_filter_pair);
         let mut lines = vec![
             format!("MD3 MODEL: {model_qpath}"),
             format!("MD3 SURFACE: {}", surface.name),
@@ -2889,14 +2891,21 @@ impl EntityPresenter {
                     let is_selected = selected.is_some_and(|primary| std::ptr::eq(primary, stage));
                     lines.push(format!(
                         "STAGE {index}{}: map={} blend={:?} alphaFunc={:?} rgbGen={:?} alphaGen={:?} tcGen={:?} tcMods={:?}",
-                        if is_selected { " [MD3 RESOLVER SELECTED]" }
+                        if folded_lightmap && index == 0 { " [WHITE LIGHTMAP FOLDED INTO BASE]" }
+                        else if folded_lightmap && is_selected { " [MD3 RESOLVER SELECTED: OPAQUE FOLDED BASE]" }
+                        else if is_selected { " [MD3 RESOLVER SELECTED]" }
+                        else if stage.image.is_empty() || (stage.image.starts_with('$')
+                            && !stage.image.eq_ignore_ascii_case("$whiteimage"))
+                            { " [NOT SUPPORTED BY MD3 STAGE PATH]" }
                         else if md3_extra_stage_supported(stage) { " [ADDITIONAL DRAW]" }
                         else { " [NOT SUPPORTED BY MD3 STAGE PATH]" },
                         stage.image, stage.blend, stage.alpha_test, stage.rgb_gen, stage.alpha_gen,
                         stage.tc_gen, stage.tc_mods,
                     ));
                 }
-                if shader.stages.len() > 1 {
+                if folded_lightmap {
+                    lines.push("EFFECTIVE MD3 BASE: LIGHTMAP_NONE -> white fallback; neutral filter pair folded to opaque depth-writing base (no authored diffuse lighting). Later supported stages remain separate.".into());
+                } else if shader.stages.len() > 1 {
                     lines.push("NOTICE: MD3 submits supported authored stages as separate material draws. Unsupported effects remain explicit in this trace.".into());
                 }
                 if selected.is_some_and(|stage| stage.image.eq_ignore_ascii_case("$whiteimage")) {
@@ -3728,7 +3737,13 @@ impl EntityPresenter {
         let (image_name, clamp, alpha_mode, authored_glow) = shader
             .and_then(Shader::primary)
             .map(|stage| {
-                let alpha_mode = if glass { DynamicModelAlphaMode::Glass } else { md3_stage_alpha_mode(stage) };
+                let alpha_mode = if glass {
+                    DynamicModelAlphaMode::Glass
+                } else if shader.is_some_and(md3_neutral_lightmap_filter_pair) {
+                    DynamicModelAlphaMode::Opaque
+                } else {
+                    md3_stage_alpha_mode(stage)
+                };
                 (stage.image.clone(), stage.clamp, alpha_mode, stage.glow)
             })
             .unwrap_or((
@@ -3757,6 +3772,43 @@ impl EntityPresenter {
             );
         }
     }
+}
+
+/// TaystJK rd-vanilla/tr_model.cpp registers MD3 materials with lightmapsNone.
+/// ParseStage substitutes white for an unavailable $lightmap, and
+/// CollapseMultitexture permits an opaque stage followed by either filter
+/// equation. For a neutral white first stage, the product is just the base
+/// image; retain the opaque/depth-writing state rather than blending against
+/// unrelated scene color. This is the conservative single-texture subset of
+/// that collapse, not a general rewrite of MD3 shader stages.
+fn md3_neutral_lightmap_filter_pair(shader: &Shader) -> bool {
+    let [lightmap, base, ..] = shader.stages.as_slice() else { return false; };
+    if shader.portal || shader.sky || shader.fog || shader.nodraw
+        || shader.translucent || shader.polygon_offset || shader.is_glass()
+        || shader.sort.is_some() || !shader.unsupported.is_empty()
+    {
+        return false;
+    }
+    let neutral = |stage: &Stage| {
+        stage.rgb_gen == RgbGen::Identity && stage.alpha_gen == AlphaGen::Identity
+            && !stage.entity_rgb && !stage.alpha_portal
+            && stage.color.is_none() && stage.alpha.is_none()
+            && stage.alpha_test.is_empty() && !stage.depth_equal
+            && !stage.depth_test_disabled && !stage.glow && !stage.detail
+            && !stage.video && stage.animation.is_none()
+            && stage.tc_mods.is_empty() && stage.surface_sprite.is_none()
+            && stage.unsupported.is_empty()
+    };
+    lightmap.image.eq_ignore_ascii_case("$lightmap")
+        && lightmap.blend.trim().is_empty()
+        && matches!(lightmap.tc_gen, TcGen::Base | TcGen::Lightmap)
+        && neutral(lightmap)
+        && !base.image.is_empty() && !base.image.starts_with('$')
+        && base.tc_gen == TcGen::Base && neutral(base)
+        && !base.depth_write
+        && crate::fx::draw::FxBlend::from_blend_func(&base.blend)
+            == crate::fx::draw::FxBlend::Modulate
+        && shader.primary().is_some_and(|stage| std::ptr::eq(stage, base))
 }
 
 /// Keep unsupported depth/video passes explicit, but preserve authored
@@ -4693,6 +4745,88 @@ mod tests {
         let draws = presenter.present_static_models(None);
         assert_eq!(draws.len(), 4);
         assert!(draws.iter().all(|draw| draw.ghoul2_gpu.is_none()));
+    }
+
+    #[test]
+    fn md3_missing_lightmap_filter_pair_is_opaque_and_preserves_glow() {
+        let (fixture, mut presenter) = synthetic_md3_presenter();
+        std::fs::create_dir_all(fixture.0.join("textures/test")).unwrap();
+        for name in ["door", "glow"] {
+            image::save_buffer(fixture.0.join(format!("textures/test/{name}.png")),
+                &[128, 128, 128, 255], 1, 1, image::ColorType::Rgba8).unwrap();
+        }
+        presenter.assets = AssetSearchPath::open(&fixture.0).unwrap();
+        let script = r#"
+door
+{
+    {
+        map $lightmap
+    }
+    {
+        map textures/test/door
+        blendFunc GL_DST_COLOR GL_ZERO
+    }
+    {
+        map textures/test/glow
+        blendFunc GL_ONE GL_ONE
+        glow
+        rgbGen identity
+    }
+}
+filter_only
+{
+    {
+        map textures/test/door
+        blendFunc GL_DST_COLOR GL_ZERO
+    }
+}
+"#;
+        Arc::make_mut(&mut presenter.shaders).extend(jka_assets::shader::parse(script).unwrap());
+        assert!(md3_neutral_lightmap_filter_pair(&presenter.shaders["door"]));
+        assert!(!md3_neutral_lightmap_filter_pair(&presenter.shaders["filter_only"]));
+        let mut remaps = scene::ShaderRemapState::default();
+        assert!(remaps.apply("test", "door", None));
+        presenter.set_shader_remaps(remaps.clone());
+        let origin = [0.0; 3];
+        let axis = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let draws = presenter.present_static_md3(1023, "synthetic.md3", origin, axis,
+            [1.0; 4], 0).unwrap();
+        assert_eq!(draws.len(), 2);
+        assert_eq!(draws[0].alpha_mode, DynamicModelAlphaMode::Opaque);
+        assert!(!draws[0].authored_lighting);
+        assert!(draws[0].texture.as_ref().unwrap().label.contains("textures/test/door"));
+        assert!(draws[0].material_trace.as_ref().unwrap().contains("WHITE LIGHTMAP FOLDED INTO BASE"));
+        assert_eq!(draws[1].alpha_mode, DynamicModelAlphaMode::AdditiveOne);
+        assert!(draws[1].authored_glow);
+        assert!(draws[1].texture.as_ref().unwrap().label.contains("textures/test/glow"));
+        assert!(remaps.apply("test", "filter_only", None));
+        presenter.set_shader_remaps(remaps);
+        let draws = presenter.present_static_md3(1023, "synthetic.md3", origin, axis,
+            [1.0; 4], 0).unwrap();
+        assert_eq!(draws.len(), 1);
+        assert_eq!(draws[0].alpha_mode, DynamicModelAlphaMode::Modulate);
+    }
+
+    #[test]
+    fn md3_white_lightmap_fold_rejects_non_neutral_and_nonmatching_pairs() {
+        let original = "test\n{\n{\nmap $lightmap\n}\n{\nmap textures/test/door\nblendFunc GL_DST_COLOR GL_ZERO\n}\n}\n";
+        for filter in ["GL_DST_COLOR GL_ZERO", "GL_ZERO GL_SRC_COLOR", "filter"] {
+            let script = original.replace("GL_DST_COLOR GL_ZERO", filter);
+            let shaders = jka_assets::shader::parse(&script).unwrap();
+            assert!(md3_neutral_lightmap_filter_pair(&shaders["test"]));
+        }
+        for script in [
+            original.replace("map $lightmap", "map $lightmap\nrgbGen wave sin 0.5 0.5 0 1"),
+            original.replace("map $lightmap", "map $lightmap\nblendFunc add"),
+            original.replace("map $lightmap", "map $lightmap\nalphaFunc GE128"),
+            original.replace("GL_DST_COLOR GL_ZERO", "GL_SRC_ALPHA GL_ONE_MINUS_SRC_ALPHA"),
+            original.replace("map textures/test/door", "map textures/test/door\ntcGen environment"),
+            original.replace("map textures/test/door", "map textures/test/door\ndepthFunc equal"),
+            original.replace("map textures/test/door", "map textures/test/door\nrgbGen lightingDiffuse"),
+        ] {
+            let shaders = jka_assets::shader::parse(&script).unwrap();
+            assert!(!md3_neutral_lightmap_filter_pair(&shaders["test"]), "{script}");
+        }
     }
 
     #[test]

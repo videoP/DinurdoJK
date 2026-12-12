@@ -1,36 +1,7 @@
-//! Live glass styles. BSP and model paths share the same GPU transmission math
-//! and the existing optical scene capture; style changes never rebuild a PSO.
+//! Liquid glass. BSP and model paths share transmission and scene capture.
 use bytemuck::{Pod, Zeroable};
 use std::sync::RwLock;
 pub(crate) mod edges;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Style {
-    Bevy,
-    Frosted,
-    Liquid,
-    Ocean,
-}
-
-impl Style {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Bevy => "bevy",
-            Self::Frosted => "frosted",
-            Self::Liquid => "liquid",
-            Self::Ocean => "ocean",
-        }
-    }
-    pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "bevy" | "clear" | "0" => Some(Self::Bevy),
-            "frosted" | "1" => Some(Self::Frosted),
-            "liquid" | "2" => Some(Self::Liquid),
-            "ocean" | "3" => Some(Self::Ocean),
-            _ => None,
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug)]
 pub enum EdgeProfile {
@@ -61,7 +32,6 @@ impl EdgeProfile {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
-    pub style: Style,
     pub blur: f32,
     pub distortion: f32,
     pub dispersion: f32,
@@ -86,8 +56,6 @@ pub struct Settings {
     pub rim_angle: f32,
     pub edge_blur: f32,
     pub edge_blur_mode: f32,
-    pub waviness: f32,
-    pub animation_speed: f32,
     pub rim_saturation: f32,
     pub rim_type: f32,
     pub dispersion_base: f32,
@@ -95,65 +63,32 @@ pub struct Settings {
 }
 
 impl Settings {
-    pub const fn preset(style: Style) -> Self {
-        let (blur, distortion, dispersion, roughness, thickness) = match style {
-            Style::Bevy => (0.0, 1.0, 0.0, 0.12, 6.0),
-            Style::Frosted => (8.0, 1.0, 0.0, 0.65, 8.0),
-            Style::Liquid => (2.5, 1.4, 0.06, 0.18, 18.0),
-            Style::Ocean => (1.0, 0.7, 0.025, 0.12, 8.0),
-        };
+    pub const fn preset() -> Self {
         Self {
-            style,
-            blur,
-            distortion,
-            dispersion,
-            roughness,
-            thickness,
+            blur: 2.5,
+            distortion: 1.4,
+            dispersion: 0.06,
+            roughness: 0.18,
+            thickness: 18.0,
             ior: 1.5,
             tint_strength: 0.12,
-            reflection: if matches!(style, Style::Liquid) {
-                0.25
-            } else {
-                1.0
-            },
+            reflection: 0.25,
             tint: [1.0; 3],
-            frost: if matches!(style, Style::Liquid) {
-                0.65
-            } else {
-                1.0
-            },
+            frost: 0.65,
             opacity: 0.0,
             effect_strength: 1.0,
             edge_width: 24.0,
-            edge_strength: if matches!(style, Style::Liquid) {
-                1.0
-            } else {
-                0.0
-            },
+            edge_strength: 1.0,
             edge_profile: EdgeProfile::Convex,
             foreground_guard: 1.0,
             max_displacement: 32.0,
             magnification: 0.0,
-            rim_strength: if matches!(style, Style::Liquid) {
-                0.3
-            } else {
-                0.0
-            },
+            rim_strength: 0.3,
             rim_width: 2.0,
             rim_softness: 2.0,
             rim_angle: 60.0,
             edge_blur: 0.0,
             edge_blur_mode: 0.0,
-            waviness: if matches!(style, Style::Ocean) {
-                1.0
-            } else {
-                0.0
-            },
-            animation_speed: if matches!(style, Style::Ocean) {
-                0.15
-            } else {
-                0.0
-            },
             rim_saturation: 1.0,
             rim_type: 1.0,
             dispersion_base: 1.0,
@@ -221,7 +156,7 @@ impl Settings {
                 self.dispersion,
                 self.roughness,
                 self.reflection,
-                self.style as u32 as f32,
+                0.0,
             ],
             environment: [sky[0], sky[1], sky[2], self.foreground_guard],
             appearance: [
@@ -245,8 +180,8 @@ impl Settings {
             detail: [
                 self.edge_blur,
                 self.edge_blur_mode,
-                self.waviness,
-                self.animation_speed,
+                0.0,
+                0.0,
             ],
             highlights: [
                 self.rim_saturation,
@@ -258,12 +193,12 @@ impl Settings {
     }
 }
 
-static SETTINGS: RwLock<Settings> = RwLock::new(Settings::preset(Style::Liquid));
+static SETTINGS: RwLock<Settings> = RwLock::new(Settings::preset());
 pub fn settings() -> Settings {
     *SETTINGS.read().unwrap_or_else(|e| e.into_inner())
 }
-pub fn set_style(style: Style) {
-    *SETTINGS.write().unwrap_or_else(|e| e.into_inner()) = Settings::preset(style);
+pub fn reset_settings() {
+    *SETTINGS.write().unwrap_or_else(|e| e.into_inner()) = Settings::preset();
 }
 pub fn value(name: &str) -> f32 {
     settings().value(name)
@@ -294,8 +229,6 @@ impl Settings {
             "r_glassRimAngle" => s.rim_angle,
             "r_glassEdgeBlur" => s.edge_blur,
             "r_glassEdgeBlurMode" => s.edge_blur_mode,
-            "r_glassWaviness" => s.waviness,
-            "r_glassAnimationSpeed" => s.animation_speed,
             "r_glassRimSaturation" => s.rim_saturation,
             "r_glassRimType" => s.rim_type,
             "r_glassDispersionBase" => s.dispersion_base,
@@ -338,8 +271,6 @@ pub fn set_value(name: &str, value: &str) -> Result<(), String> {
         "r_glassRimAngle" => (0.0, 360.0),
         "r_glassEdgeBlur" => (0.0, 64.0),
         "r_glassEdgeBlurMode" => (0.0, 1.0),
-        "r_glassWaviness" => (0.0, 4.0),
-        "r_glassAnimationSpeed" => (0.0, 4.0),
         "r_glassRimSaturation" => (0.0, 4.0),
         "r_glassRimType" => (0.0, 1.0),
         "r_glassDispersionBase" => (0.0, 4.0),
@@ -373,8 +304,6 @@ pub fn set_value(name: &str, value: &str) -> Result<(), String> {
         "r_glassRimAngle" => s.rim_angle = v,
         "r_glassEdgeBlur" => s.edge_blur = v,
         "r_glassEdgeBlurMode" => s.edge_blur_mode = v,
-        "r_glassWaviness" => s.waviness = v,
-        "r_glassAnimationSpeed" => s.animation_speed = v,
         "r_glassRimSaturation" => s.rim_saturation = v,
         "r_glassRimType" => s.rim_type = v,
         "r_glassDispersionBase" => s.dispersion_base = v,
@@ -453,12 +382,8 @@ mod tests {
 
     #[test]
     fn blur_levels_cover_every_lod_glass_shade_can_sample() {
-        // (preset, available, expected): radius 0.72 -> lod 1; 4.12 -> 2.04;
-        // Frosted 29.1 -> 4.86. Trilinear needs floor(lod) + 1.
-        for (style, expected) in [(Style::Bevy, 2), (Style::Liquid, 3), (Style::Frosted, 5)] {
-            assert_eq!(Settings::preset(style).blur_levels(6), expected, "{style:?}");
-        }
-        let mut wide = Settings::preset(Style::Frosted);
+        assert_eq!(Settings::preset().blur_levels(6), 3);
+        let mut wide = Settings::preset();
         wide.blur = 500.0;
         assert_eq!(wide.blur_levels(6), 6, "radius caps at 64 = lod 6, all levels");
         assert_eq!(wide.blur_levels(3), 3, "never more than the pyramid holds");
@@ -466,7 +391,7 @@ mod tests {
 
     #[test]
     fn blur_reach_holds_dispersed_displacement_and_pyramid_footprint() {
-        let liquid = Settings::preset(Style::Liquid);
+        let liquid = Settings::preset();
         // 32 * (1 + 0.06) = 33.92 -> 34, + 6 margin, + 2^(3 + 2).
         assert_eq!(liquid.blur_reach(3), 34 + 6 + 32);
         assert!(edges::edge_pad(liquid.edge_radius(2560, 1440)) >= 2 * liquid.edge_radius(2560, 1440));

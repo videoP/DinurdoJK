@@ -44,7 +44,6 @@ fn row_for_preset_cvar(name: &str) -> Option<theme::Reset> {
         "r_deluxeSpecular" => Reset::Video(ui::VIDEO_ROW_DELUXE_SPECULAR),
         "r_subdivisions" => Reset::Video(ui::VIDEO_ROW_PATCH_SUBDIVISIONS),
         "r_lodCurveError" => Reset::Video(ui::VIDEO_ROW_PATCH_LOD_ERROR),
-        "r_patchStitching" => Reset::Video(ui::VIDEO_ROW_PATCH_STITCHING),
         "r_lodScale" => Reset::Video(ui::VIDEO_ROW_MODEL_LOD_SCALE),
         "r_lodbias" => Reset::Video(ui::VIDEO_ROW_GHOUL2_LOD_BIAS),
         "r_reflectionQuality" => Reset::Video(ui::VIDEO_ROW_SSR),
@@ -87,7 +86,7 @@ pub(in crate::app) fn preset_cvar_section(name: &str) -> Option<VideoSection> {
         name if name.starts_with("r_glass") && row_for_preset_cvar(name).is_some() => S::Glass,
         "r_maxFrameLatency" | "r_dlss" | "r_ext_multisample" | "r_fxaa" | "r_smaa" | "r_taa"
         | "r_texturemode" | "r_ext_texture_filter_anisotropic" | "r_autoDetailTextures" => S::Display,
-        "r_distanceCullScale" | "r_subdivisions" | "r_lodCurveError" | "r_patchStitching"
+        "r_distanceCullScale" | "r_subdivisions" | "r_lodCurveError"
         | "r_lodScale" | "r_lodbias" => S::Geometry,
         "r_ambientOcclusion" | "r_staticBspAoSamples" | "r_staticBspAoTexel"
         | "r_entityAmbientLighting" | "r_dynamicLights" | "r_promoteFxLights"
@@ -158,7 +157,6 @@ fn preview_target_label_for_row(preset: QualityPreset, reset: theme::Reset) -> O
         | Reset::Video(ui::VIDEO_ROW_PBR_CUBEMAPS)
         | Reset::Video(ui::VIDEO_ROW_GEN_NORMAL_MAPS)
         | Reset::Video(ui::VIDEO_ROW_DELUXE_MAPPING)
-        | Reset::Video(ui::VIDEO_ROW_PATCH_STITCHING)
         | Reset::Environment(ui::ENV_ROW_CLOUDS)
         | Reset::Environment(ui::ENV_ROW_CLOUD_SHADOWS)
         | Reset::Environment(ui::ENV_ROW_CLOUD_TEMPORAL)
@@ -180,7 +178,6 @@ fn preview_target_label_for_row(preset: QualityPreset, reset: theme::Reset) -> O
                 Reset::Video(ui::VIDEO_ROW_PBR_CUBEMAPS) => "r_cubeMapping",
                 Reset::Video(ui::VIDEO_ROW_GEN_NORMAL_MAPS) => "r_genNormalMaps",
                 Reset::Video(ui::VIDEO_ROW_DELUXE_MAPPING) => "r_deluxeMapping",
-                Reset::Video(ui::VIDEO_ROW_PATCH_STITCHING) => "r_patchStitching",
                 Reset::Environment(ui::ENV_ROW_CLOUDS) => "r_clouds",
                 Reset::Environment(ui::ENV_ROW_CLOUD_SHADOWS) => "r_cloudShadows",
                 Reset::Environment(ui::ENV_ROW_CLOUD_TEMPORAL) => "r_cloudTemporal",

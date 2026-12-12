@@ -343,6 +343,7 @@ impl Renderer {
         ui_state.avatar_atlas.clone_from(&self.ui_avatar_atlas);
         ui_state.chat_emoji_atlas.clone_from(&self.ui_state.chat_emoji_atlas);
         ui_state.shader_compile_hud.clone_from(&self.ui_state.shader_compile_hud);
+        ui_state.fluid_spawn_progress = self.ui_state.fluid_spawn_progress;
         self.ui_state = ui_state;
         if needs_key_atlas {
             self.load_ui_key_atlas_now();
@@ -1269,9 +1270,17 @@ impl Renderer {
             let world = self.world.as_mut()?;
             if world.source_map { return None; }
             let contents = world.view_contents_collision.as_mut()?.point_contents(map_eye, jka_movement::ENTITY_NONE);
-            // Lava and slime have their own upstream tint branches. This change
-            // is deliberately scoped to water, not a second tint on those media.
-            if contents & 0x4 == 0 || contents & (0x2 | 0x8) != 0 { return None; }
+            // TaystJK CG_Draw2DScreenTints: lava then slime then water.
+            // CONTENTS_SLIME is 0x20000; CONTENTS_FOG (0x8) is not slime.
+            let phase = time as f32 * 0.001 * 0.4 * std::f32::consts::TAU;
+            if contents & 0x2 != 0 {
+                return Some([0.7, 0.0, 0.0, 0.5 + 0.15 * phase.sin()]);
+            }
+            if contents & 0x0002_0000 != 0 {
+                let color = crate::renderer::slime_color();
+                return Some([color[0], color[1], color[2], 0.4 + 0.1 * phase.sin()]);
+            }
+            if contents & 0x4 == 0 || contents & 0x8 != 0 { return None; }
             let promoted = world.ocean_surfaces.iter().enumerate().any(|(slot, surface)| {
                 slot < 8 && ocean_owners & (1u8 << slot) != 0
                     && eye[1] <= surface.plane_height
@@ -1298,7 +1307,6 @@ impl Renderer {
             });
             if promoted_river { return None; }
             // WAVE_FREQUENCY = 0.4 Hz, water alpha = .1 + .025 * sin(...).
-            let phase = time as f32 * 0.001 * 0.4 * std::f32::consts::TAU;
             Some([0.0, 0.2, 0.4, 0.1 + 0.025 * phase.sin()])
         });
         if tint != self.vanilla_water_tint {

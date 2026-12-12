@@ -246,15 +246,7 @@ let dims=float2(textureDimensions(glass_scene));
     let v=normalize(eye-world);
     let original_n=normalize(world_normal);
     var n=djk_select(-original_n,original_n,dot(original_n,v)>=0.0);
-    let style=uint(glass_settings.effects.w+0.5);
-    if ((glass_settings.detail.z>0.0)) {
-        let axis=djk_select(float3(0.0,1.0,0.0),float3(1.0,0.0,0.0),abs(n.y)>0.95);
-        let tangent=normalize(cross(axis,n)); let bitangent=cross(n,tangent);
-        let phase=time*glass_settings.detail.w;
-        let p=float2(dot(world,tangent),dot(world,bitangent))*0.045;
-        let warp=float2(sin(p.y+phase)*cos(p.x*0.73),sin(p.x*0.87-phase)*cos(p.y));
-        n=normalize(n+(tangent*warp.x+bitangent*warp.y)*0.12*glass_settings.detail.z);
-    }
+
     let surface_depth=max(dot(world-eye,forward),0.0);
     let background_depth=textureLoad(glass_depth,int2(fragment.xy),0).r;
     let gap=max(background_depth-surface_depth,0.0);
@@ -262,10 +254,7 @@ let dims=float2(textureDimensions(glass_scene));
     let exit_clip=mul(float4(world+ray*glass_settings.optical.y,1.0), view_proj);
     let exit_uv=exit_clip.xy/max(exit_clip.w,0.001)*float2(0.5,-0.5)+0.5;
     var displacement=(exit_uv-uv)*glass_settings.optical.z;
-    if ((style==3u)) {
-        let screen_n=(mul(float4(n,0.0), view_proj)).xy*float2(1.0,-1.0);
-        displacement=clamp(screen_n,float2(-1.0),float2(1.0))*0.012*glass_settings.optical.z*min(gap/48.0,1.0);
-    }
+
     var nearest=float4(-1.0);
     var edge_distance=1e6;
     var edge_direction=float2(0.0);

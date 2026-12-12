@@ -26,9 +26,10 @@ use std::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
-    #[default]
+    /// Internal inactive state for an explicitly unloaded local model.
     Off,
     /// Only messages the user asks for, from the console.
+    #[default]
     Manual,
     /// Every message detected as another language, plus manual requests.
     Auto,
@@ -96,7 +97,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            mode: Mode::Off,
+            mode: Mode::Manual,
             target: String::new(),
             outgoing_recent: Vec::new(),
             display: Display::Translated,

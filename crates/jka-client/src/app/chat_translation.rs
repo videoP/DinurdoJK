@@ -184,6 +184,7 @@ struct OutgoingDraft {
     id: u64,
     original: String,
     target: &'static str,
+    send_after: bool,
 }
 
 #[derive(Default)]
@@ -196,6 +197,8 @@ pub(in crate::app) struct ChatTranslation {
     // inserted into the incoming chat history or sent through its censor.
     outgoing: Option<OutgoingDraft>,
     pub(in crate::app) outgoing_menu: bool,
+    pub(in crate::app) outgoing_locked_target: Option<&'static str>,
+    pub(in crate::app) outgoing_prepared: Option<(String, &'static str)>,
     pub(in crate::app) outgoing_error: Option<String>,
     config: Option<Arc<ProviderConfig>>,
     in_session: bool,
@@ -689,10 +692,19 @@ impl App {
     }
 
     pub(in crate::app) fn request_chat_translation(&mut self, id: u64, ask: Ask) {
-        let state = &mut self.chat_translation;
-        if state.settings.mode == Mode::Off {
+        if self.chat_translation.settings.provider == ct::ProviderKind::Local
+            && !self.chat_model_can_start(self.chat_llm.settings.translate_model()) {
+            if matches!(ask, Ask::Manual) {
+                self.request_chat_model_download(super::chat_llm::ChatModelUse::Translation(Mode::Manual));
+            }
             return;
         }
+        if self.chat_translation.settings.mode == Mode::Off {
+            if !matches!(ask, Ask::Manual) { return; }
+            self.chat_translation.settings.mode = Mode::Manual;
+            self.chat_translation_settings_changed();
+        }
+        let state = &mut self.chat_translation;
         let Some(message) = state.message(id) else { return };
         if matches!(message.state, TranslationState::Pending { .. } | TranslationState::Done { .. }) {
             return;
@@ -779,9 +791,22 @@ impl App {
     /// Explicit outgoing translation. Use the same provider, credentials,
     /// queue, cache and manual detection policy as received chat. The editor
     /// already holds Unicode, not the incoming wire's legacy byte container.
-    pub(in crate::app) fn request_outgoing_chat_translation(&mut self, target: &'static str) {
-        if self.overlay != OverlayMode::Chat || self.chat_unavailable()
-            || self.chat_translation.settings.mode == Mode::Off { return; }
+    pub(in crate::app) fn request_outgoing_chat_translation(&mut self, target: &'static str, send_after: bool) {
+        if self.overlay != OverlayMode::Chat || self.chat_unavailable() { return; }
+        // Manual/automatic incoming mode must not hide outgoing translation.
+        // Never start a local model download without the existing confirmation.
+        if self.chat_translation.settings.provider == ct::ProviderKind::Local {
+            if !self.chat_model_can_start(self.chat_llm.settings.translate_model()) {
+                self.request_chat_model_download(super::chat_llm::ChatModelUse::Translation(Mode::Manual));
+                self.chat_translation.outgoing_error = Some("Confirm the model download in Setup > Interface, then retry.".into());
+                self.chat_translation.outgoing_menu = true;
+                return;
+            }
+            if self.chat_translation.settings.mode == Mode::Off {
+                self.chat_translation.settings.mode = Mode::Manual;
+                self.chat_translation_settings_changed();
+            }
+        }
         self.cancel_outgoing_chat_translation();
         let state = &mut self.chat_translation;
         state.outgoing_menu = false;
@@ -802,7 +827,7 @@ impl App {
         let config = state.config();
         state.next_id += 1;
         let id = state.next_id;
-        state.outgoing = Some(OutgoingDraft { id, original: self.chat_input.clone(), target });
+        state.outgoing = Some(OutgoingDraft { id, original: self.chat_input.clone(), target, send_after });
         let key = ct::Key { provider: config.kind, request };
         match state.translator.submit(key, id, &config) {
             Submit::Cached(translated) => self.finish_outgoing_chat_translation(id, Ok(translated)),
@@ -816,6 +841,7 @@ impl App {
     /// A provider call already in progress may still complete and be cached.
     pub(in crate::app) fn cancel_outgoing_chat_translation(&mut self) {
         let state = &mut self.chat_translation;
+        state.outgoing_prepared = None;
         if let Some(draft) = state.outgoing.take() {
             state.translator.forget_waiter(draft.id);
             self.egui_repaint_requested = true;
@@ -847,7 +873,12 @@ impl App {
                 self.chat_input_selected = false;
                 self.chat_player_completion = None;
                 self.note_chat_cursor_move();
-                self.publish_ui();
+                if draft.send_after && self.chat_translation.outgoing_locked_target == Some(draft.target) {
+                    self.send_chat_draft();
+                } else {
+                    self.chat_translation.outgoing_prepared = Some((self.chat_input.clone(), draft.target));
+                    self.publish_ui();
+                }
             }
             Err(error) => {
                 self.chat_translation.outgoing_error = Some(error);
@@ -1025,7 +1056,6 @@ impl App {
         let state = &self.chat_translation;
         let message = state.message(id)?;
         let mut action = None;
-        let off = state.settings.mode == Mode::Off;
         match &message.state {
             TranslationState::Pending { .. } => {
                 ui.label(egui::RichText::new("Translating...").weak());
@@ -1041,13 +1071,7 @@ impl App {
             }
             other => {
                 let label = if matches!(other, TranslationState::Failed(_)) { "Retry translation" } else { "Translate message" };
-                let response = ui.add_enabled(!off, egui::Button::new(label));
-                let response = if off {
-                    response.on_disabled_hover_text("Turn on chat translation in Setup > Interface > Translation.")
-                } else {
-                    response
-                };
-                if response.clicked() {
+                if ui.button(label).clicked() {
                     action = Some(ChatMenuAction::Translate(id));
                 }
                 match other {
@@ -1066,7 +1090,7 @@ impl App {
             action = Some(ChatMenuAction::Copy(decoded));
         }
         let rule_target = self.console_chat_translate_checked(id).is_some();
-        if rule_target && !off {
+        if rule_target {
             ui.separator();
             let (mode, source) = state.rule_for(message).map_or((RuleMode::Default, None), |rule| (rule.mode, rule.source));
             ui.label(egui::RichText::new(&message.sender_label).strong());
@@ -1104,7 +1128,7 @@ impl App {
             if mode == RuleMode::Default {
                 ui.label(egui::RichText::new("Following global chat setting").weak().small());
             }
-        } else if !off && !rule_target {
+        } else {
             // A translated line is not necessarily attributable to a current
             // player (e.g. old scrollback or servers that omit client IDs).
             // Don't silently hide the controls without explaining why.

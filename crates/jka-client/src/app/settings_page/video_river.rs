@@ -190,7 +190,7 @@ impl App {
         match p.kind {
             FluidKind::Water => {}
             FluidKind::Lava => rows.note("Drawn with the Fluid Ninja lava material; its crust settings follow Video > Lava. Without Fluid Ninja it falls back to the water preview.", Tone::Faint),
-            FluidKind::Slime => rows.note("Drawn with the Fluid Ninja slime material: colour and emission follow Video > Slime. Without Fluid Ninja it falls back to the water preview.", Tone::Faint),
+            FluidKind::Slime => rows.note("Drawn with the Fluid Ninja slime material: colour and emission follow Video > Surface. Without Fluid Ninja it falls back to the water preview.", Tone::Faint),
         }
         rows.text(act_text(|app, text| if let Some(v) = number(text).filter(|v| v.is_finite()) {
                 app.edit_river_source(|p| p.hydraulics.friction = v.clamp(0.0, 1.0) as f32);

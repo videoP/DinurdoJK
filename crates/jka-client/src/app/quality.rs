@@ -282,7 +282,6 @@ impl QualityPreset {
         settings.extend([
             ("r_subdivisions", subdivisions),
             ("r_lodCurveError", curve_error),
-            ("r_patchStitching", "1"),
             ("r_lodScale", model_scale),
         ]);
         // Reset Shitter's performance overrides when applying ANY other preset.
@@ -586,7 +585,6 @@ mod tests {
                 QualityPreset::Low | QualityPreset::Medium => "1000",
                 QualityPreset::High | QualityPreset::Ultra => "2500",
             });
-            assert_eq!(value("r_patchStitching"), "1");
             assert!(settings.iter().all(|(name, _)| !["r_nocurves", "r_speeds", "r_showtris"].contains(name)));
             if matches!(preset, QualityPreset::Medium | QualityPreset::High | QualityPreset::Ultra) {
                 assert_eq!(value("r_subdivisions"), "4");

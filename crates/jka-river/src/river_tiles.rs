@@ -243,16 +243,17 @@ struct BoundaryUniform {
 }
 
 /// Clipped map collision binned per lattice tile, built once per river.
+#[derive(Clone)]
 pub struct Bins {
     /// Landscape (mode 0: every clipped bed candidate).
-    triangles: Vec<[[f32; 3]; 3]>,
-    bins: Vec<Vec<u32>>,
+    triangles: std::sync::Arc<Vec<[[f32; 3]; 3]>>,
+    bins: std::sync::Arc<Vec<Vec<u32>>>,
     /// `r_riverCaptureMode 1`: structures above the reachable bed, captured
     /// from above and below. Empty in mode 0.
-    actors: Vec<[[f32; 3]; 3]>,
-    actor_bins: Vec<Vec<u32>>,
+    actors: std::sync::Arc<Vec<[[f32; 3]; 3]>>,
+    actor_bins: std::sync::Arc<Vec<Vec<u32>>>,
     /// Mode 1 stage 6 WaterInfo height per lattice cell; None in mode 0.
-    references: Option<crate::river_reach::References>,
+    references: Option<std::sync::Arc<crate::river_reach::References>>,
     lattice: Lattice,
     /// Map position of cell (0, 0)'s lower corner.
     min_map: [f64; 2],
@@ -341,6 +342,25 @@ impl Bins {
         tile: u32,
         anchor: [f64; 2],
     ) -> Result<(Self, crate::river_reach::Stats), String> {
+        Self::new_classified_interruptible(geometry, seed, water_level, cell_map, tile, anchor, &|| Ok(()))
+    }
+
+    pub(crate) fn new_classified_interruptible(
+        geometry: &jka_assets::bsp::river::CaptureGeometry,
+        seed: [f32; 3], water_level: f32, cell_map: f64, tile: u32, anchor: [f64; 2],
+        checkpoint: &impl Fn() -> Result<(), String>,
+    ) -> Result<(Self, crate::river_reach::Stats), String> {
+        Self::new_classified_cached(geometry, seed, water_level, cell_map, tile, anchor,
+            &mut crate::river_reach::SamplingCache::local(), checkpoint)
+    }
+
+    pub(crate) fn new_classified_cached(
+        geometry: &jka_assets::bsp::river::CaptureGeometry,
+        seed: [f32; 3], water_level: f32, cell_map: f64, tile: u32, anchor: [f64; 2],
+        sampling: &mut crate::river_reach::SamplingCache,
+        checkpoint: &impl Fn() -> Result<(), String>,
+    ) -> Result<(Self, crate::river_reach::Stats), String> {
+        checkpoint()?;
         validate_layout(cell_map, anchor)?;
         let cap = water_level + crate::river_reach::LEVEL_MARGIN;
         let mut lo = [f64::INFINITY; 2];
@@ -364,7 +384,7 @@ impl Bins {
         }
         let (lattice, min_map) = layout(lo, hi, cell_map, tile, anchor)?;
         let region = crate::river_reach::Region { min: min_map, cell: cell_map, dims: lattice.dimensions() };
-        let classified = crate::river_reach::classify(geometry, region, seed, water_level)?;
+        let classified = crate::river_reach::classify_cached(geometry, region, seed, water_level, sampling, checkpoint)?;
         if classified.landscape.is_empty() {
             return Err("no reachable river bed (r_riverCaptureMode 1)".into());
         }
@@ -410,11 +430,11 @@ impl Bins {
         let z_range = z_bounds(&triangles);
         let actor_z = z_bounds(&actors);
         Self {
-            bins: bin(&triangles),
-            actor_bins: if actors.is_empty() { Vec::new() } else { bin(&actors) },
-            triangles,
-            actors,
-            references,
+            bins: std::sync::Arc::new(bin(&triangles)),
+            actor_bins: std::sync::Arc::new(if actors.is_empty() { Vec::new() } else { bin(&actors) }),
+            triangles: std::sync::Arc::new(triangles),
+            actors: std::sync::Arc::new(actors),
+            references: references.map(std::sync::Arc::new),
             lattice,
             min_map,
             cell_map,
@@ -821,8 +841,98 @@ fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+// Device-local immutable pipelines. The fluid worker retains these across
+// sources; pool buffers, bind groups, depth targets and state stay private.
+struct SolverPipelines {
+    layout: wgpu::BindGroupLayout,
+    pipelines: Vec<wgpu::ComputePipeline>,
+    snapshot: Option<wgpu::ComputePipeline>,
+    occupancy: wgpu::ComputePipeline,
+    commit: wgpu::ComputePipeline,
+}
+
+impl SolverPipelines {
+    fn new(device: &wgpu::Device, storage: Storage) -> Self {
+        let mut entries = Vec::new();
+        for binding in [0u32, 5, 10, 12] {
+            entries.push(uniform_entry(binding));
+        }
+        for (binding, read_only) in [(1, true), (2, true), (3, false), (4, false), (6, false), (7, false), (8, true), (9, true), (13, true), (14, true), (15, false)] {
+            // History (4) and WaterInfo (8) exist only in native storage.
+            if storage.stores_history() || !matches!(binding, 4 | 8) {
+                entries.push(storage_entry(binding, read_only));
+            }
+        }
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sparse river stage layout"),
+            entries: &entries,
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sparse river pipeline layout"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("UE river stages, sparse addressing"),
+            source: wgpu::ShaderSource::Wgsl(storage.stage_shader(false).into()),
+        });
+        let make = |entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pipeline_layout),
+                module: &shader,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let pipelines = Kernel::ALL.iter().map(|&k| make(storage.stage_entry(k))).collect();
+        let snapshot = storage.stores_history().then(|| make("snapshot_bottom"));
+        let occupancy = make("tile_occupancy");
+
+        let tiles_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sparse river tile pool"),
+            source: wgpu::ShaderSource::Wgsl(storage.tiles_shader(TILES_BODY).into()),
+        });
+        let capture_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("commit_tile"),
+            layout: None,
+            module: &tiles_shader,
+            entry_point: Some("commit_tile"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        Self { layout, pipelines, snapshot, occupancy, commit: capture_pipeline }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PipelineCache {
+    solver: [Option<SolverPipelines>; 3],
+    gather: [Option<wgpu::ComputePipeline>; 3],
+    depth: Option<crate::river_capture::DepthPipelines>,
+}
+
+impl PipelineCache {
+    fn slot(storage: Storage) -> usize {
+        match storage { Storage::Native => 0, Storage::Lean => 1, Storage::Packed => 2 }
+    }
+    fn solver(&mut self, device: &wgpu::Device, storage: Storage) -> (&SolverPipelines, bool) {
+        let slot = &mut self.solver[Self::slot(storage)];
+        let reused = slot.is_some();
+        (slot.get_or_insert_with(|| SolverPipelines::new(device, storage)), reused)
+    }
+    fn gather(&mut self, device: &wgpu::Device, storage: Storage) -> wgpu::ComputePipeline {
+        self.gather[Self::slot(storage)].get_or_insert_with(|| Window::create_pipeline(device, storage)).clone()
+    }
+}
+
 impl SparseSimulation {
     pub fn new(device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, spawn: Spawn<'_>) -> Result<Self, String> {
+        Self::new_cached(device, encoder, spawn, &mut PipelineCache::default())
+    }
+
+    pub(crate) fn new_cached(device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, spawn: Spawn<'_>, cache: &mut PipelineCache) -> Result<Self, String> {
         let limits = device.limits();
         if limits.max_storage_buffers_per_shader_stage < 11
             || !device.features().contains(wgpu::Features::FLOAT32_FILTERABLE)
@@ -916,42 +1026,14 @@ impl SparseSimulation {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        let mut entries = Vec::new();
-        for binding in [0u32, 5, 10, 12] {
-            entries.push(uniform_entry(binding));
-        }
-        for (binding, read_only) in [(1, true), (2, true), (3, false), (4, false), (6, false), (7, false), (8, true), (9, true), (13, true), (14, true), (15, false)] {
-            // History (4) and WaterInfo (8) exist only in native storage.
-            if storage.stores_history() || !matches!(binding, 4 | 8) {
-                entries.push(storage_entry(binding, read_only));
-            }
-        }
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("sparse river stage layout"),
-            entries: &entries,
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("sparse river pipeline layout"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("UE river stages, sparse addressing"),
-            source: wgpu::ShaderSource::Wgsl(storage.stage_shader(false).into()),
-        });
-        let make = |entry: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&pipeline_layout),
-                module: &shader,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
-        let pipelines = Kernel::ALL.iter().map(|&k| make(storage.stage_entry(k))).collect();
-        let snapshot = storage.stores_history().then(|| make("snapshot_bottom"));
-        let occupancy = make("tile_occupancy");
+        let pipeline_started = std::time::Instant::now();
+        let (shared, reused) = cache.solver(device, storage);
+        let layout = shared.layout.clone();
+        let pipelines = shared.pipelines.clone();
+        let snapshot = shared.snapshot.clone();
+        let occupancy = shared.occupancy.clone();
+        let capture_pipeline = shared.commit.clone();
+        eprintln!("[RIVER] sparse solver pipelines {} {:.2}ms", if reused { "reused" } else { "created" }, pipeline_started.elapsed().as_secs_f64()*1000.0);
 
         // River-wide capture cameras, so every tile projects the same depths.
         let cm = f64::from(CENTIMETRES_PER_MAP_UNIT);
@@ -964,22 +1046,10 @@ impl SparseSimulation {
             near: 0.0,
             far: top - bottom + 2.0 * headroom,
         });
-        let depths = DepthCaptures::new(device, tile, tile as f32 * spawn.dx_cm, cameras)?;
+        let depths = DepthCaptures::new_cached(device, tile, tile as f32 * spawn.dx_cm, cameras, &mut cache.depth)?;
         let view = depths.depth_layers().create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
-        });
-        let tiles_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("sparse river tile pool"),
-            source: wgpu::ShaderSource::Wgsl(storage.tiles_shader(TILES_BODY).into()),
-        });
-        let capture_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("commit_tile"),
-            layout: None,
-            module: &tiles_shader,
-            entry_point: Some("commit_tile"),
-            compilation_options: Default::default(),
-            cache: None,
         });
         let capture = TileCapture {
             depths,
@@ -2323,6 +2393,26 @@ pub struct Window {
 impl Window {
     /// `storage`: the simulation's pool layout (the gather decodes it).
     pub fn new(device: &wgpu::Device, cells: u32, storage: Storage) -> Self {
+        Self::new_cached(device, cells, storage, &mut PipelineCache::default())
+    }
+
+    fn create_pipeline(device: &wgpu::Device, storage: Storage) -> wgpu::ComputePipeline {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sparse river window gather"),
+            source: wgpu::ShaderSource::Wgsl(storage.tiles_shader(TILES_BODY).into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gather_window"),
+            layout: None,
+            module: &shader,
+            entry_point: Some("gather_window"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        pipeline
+    }
+
+    pub(crate) fn new_cached(device: &wgpu::Device, cells: u32, storage: Storage, cache: &mut PipelineCache) -> Self {
         let state = crate::river_gpu::state_texture(device, [cells, cells], "sparse river window state");
         let count = u64::from(cells) * u64::from(cells);
         let output = |label| {
@@ -2339,18 +2429,7 @@ impl Window {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("sparse river window gather"),
-            source: wgpu::ShaderSource::Wgsl(storage.tiles_shader(TILES_BODY).into()),
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("gather_window"),
-            layout: None,
-            module: &shader,
-            entry_point: Some("gather_window"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let pipeline = cache.gather(device, storage);
         Self {
             cells,
             origin_cell: None,

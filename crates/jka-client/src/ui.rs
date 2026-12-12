@@ -4,7 +4,7 @@
 pub use console::{
     console_help_rect, console_suggest_chip_rect, console_suggest_geometry, ConsoleSuggestGeometry,
 };
-use hud::draw::{HUD_INK_BOTTOM, HUD_INK_TOP, HUD_VALUE};
+use hud::draw::HUD_VALUE;
 #[allow(unused_imports)]
 pub use hud::layout::HudAnchor;
 #[allow(unused_imports)]
@@ -119,6 +119,8 @@ pub(crate) mod flex;
 mod glyphs;
 mod killfeed;
 mod chat_dock;
+pub(crate) use chat_dock::composer_field as dock_chat_composer_field;
+pub(crate) use hud::layout::chat_hud_point;
 pub use killfeed::{KillfeedSettings, KillfeedStyle, UiKillfeed, UiKillfeedEntry};
 mod settings;
 mod text;
@@ -202,8 +204,8 @@ pub use settings::environment::{
     VIDEO_ROW_FILM_GRAIN,
 };
 pub use settings::rendering::{
-    VIDEO_ROW_PATCH_SUBDIVISIONS, VIDEO_ROW_PATCH_LOD_ERROR, VIDEO_ROW_PATCH_STITCHING,
-    VIDEO_ROW_DRAW_CURVES, VIDEO_ROW_PATCH_STATS, VIDEO_ROW_MODEL_LOD_SCALE,
+    VIDEO_ROW_PATCH_SUBDIVISIONS, VIDEO_ROW_PATCH_LOD_ERROR,
+    VIDEO_ROW_DRAW_CURVES, VIDEO_ROW_MODEL_LOD_SCALE,
     ColorLutPreset, CrtMask, CrtQuality, CrtReferenceResolution, CrtScope, CrtStyle, CullDebugMode,
     DlssMode, DlssModel, DofMode, DofQuality, DynamicLightsMode, GlowMode,
     DynamicShadowsMode, EntityAmbientLightingMode, FullscreenMode,
@@ -2088,6 +2090,7 @@ pub struct UiSnapshot {
     pub loading: Option<MapLoadingUi>,
     /// Signed GitHub release prompt, composed by native Taffy/WGPU only.
     pub(crate) update_notice: Option<update_notice::UpdateNoticeUi>,
+    pub fluid_spawn_progress: Option<MapLoadingBar>,
     pub static_ao_progress: Option<MapLoadingBar>,
     pub world_gi_progress: Option<MapLoadingBar>,
     pub sun_bake_progress: Option<MapLoadingBar>,
@@ -2213,6 +2216,7 @@ impl Default for UiSnapshot {
             startup_splash_art: true,
             loading: None,
             update_notice: None,
+            fluid_spawn_progress: None,
             static_ao_progress: None,
             world_gi_progress: None,
             sun_bake_progress: None,

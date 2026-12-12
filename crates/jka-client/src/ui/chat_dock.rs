@@ -114,6 +114,17 @@ fn dock_width(extent: f32, w: u32, h: u32, s: f32) -> f32 {
         .clamp(min_width, max_width)
 }
 
+/// Untransformed dock input geometry in physical pixels. Shared by the
+/// native composer and its egui actions, before applying the HUD placement.
+pub(crate) fn composer_field(extent: f32, open: f32, w: u32, h: u32) -> ([f32; 4], f32) {
+    let s = (h as f32 / 1080.0).clamp(0.6, 2.0);
+    let width = dock_width(extent, w, h, s);
+    let input_h = 38.0 * s;
+    let bottom = CHATBOX_Y / 480.0 * h as f32;
+    ([20.0 * s, bottom - input_h + (1.0 - open) * 10.0 * s,
+      width + 8.0 * s, input_h], s)
+}
+
 pub(in crate::ui) fn build(out: &mut Vec<UiVertex>, ui: &UiSnapshot, small_font: Option<&ProportionalFont>, w: u32, h: u32) {
     // Renderer initialization and Render Studio source changes can expose a
     // 1x1 placeholder target while gamma/video settings are being applied.
@@ -224,8 +235,7 @@ pub(in crate::ui) fn build(out: &mut Vec<UiVertex>, ui: &UiSnapshot, small_font:
     }
 
     // The field: mode tag, the text (or a hint), caret, and the pause dots.
-    let field_y = bottom - input_h + (1.0 - open) * 10.0 * s;
-    let field = [x0 - 4.0 * s, field_y, width + 8.0 * s, input_h];
+    let (field, _) = composer_field(ui.hud_layout.chat.extent[0], open, w, h);
     rect(out, field[0], field[1], field[2], field[3], pal::fade(pal::STRIP(), 0.95 * open), w, h);
     rect(out, field[0], field[1] + field[3] - (2.0 * s).max(1.0), field[2], (2.0 * s).max(1.0), pal::fade(pal::ACCENT(), 0.8 * open), w, h);
     let (tag, tone) = match ui.chat_mode {

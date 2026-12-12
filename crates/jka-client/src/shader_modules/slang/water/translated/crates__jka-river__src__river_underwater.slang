@@ -3,6 +3,9 @@
 
 
 float river_vertex_height(float2 uv, float3 eye) {
+    if (authored.underwater_depth.z > 0.5) {
+        return body.origin.z + river_live_field(sim_grid, uv).x + river_window_lip_lift(uv);
+    }
     let local = float3((uv - 0.5) * body.grid.xy, 0.0);
     let world = body.origin.xyz + local;
     return body.origin.z + river_live_grid_wpo(sim_grid, normals_rt, normal_sampler,
@@ -20,9 +23,15 @@ float4 river_eye_water_at(float3 eye) {
         return float4(0.0);
     }
     let f = river_live_field(sim_grid, uv);
-    let masks = river_surface_masks(river_edge_depth(sim_grid, uv, f.y), 1.0, uv, float2(wp_dims(sim_grid)), 1.0, 0.0, 3.0e38);
     let bed = body.origin.z + f.x - f.y;
-    if (masks.material_mask < 0.3333 || eye.z < bed) {
+    bool wet;
+    if (authored.underwater_depth.z > 0.5) {
+        wet = f.y > 1e-8 && river_edge_coverage(sim_grid, uv) >= 0.5;
+    } else {
+        let masks = river_surface_masks(river_edge_depth(sim_grid, uv, f.y), 1.0, uv, float2(wp_dims(sim_grid)), 1.0, 0.0, 3.0e38);
+        wet = masks.material_mask >= 0.3333;
+    }
+    if (!wet || eye.z < bed) {
         return float4(0.0);
     }
     let cell = floor(uv * body.grid.zw);
@@ -102,6 +111,13 @@ float4 vs_river_audio(uint index : SV_VertexID) : SV_Position {
 }
 [shader("fragment")]
 [[vk::location(0)]] float4 fs_river_audio() : SV_Target0 {
+    let kind = authored.underwater_depth.z;
+    if (kind > 0.5) {
+        let foot = river_eye_water_at(river_audio_listener.foot.xyz);
+        if (foot.z < 0.5) { return float4(0.0); }
+        let depth = clamp(round((foot.x - river_audio_listener.foot.z) / RIVER_CM_PER_UNIT), 0.0, 126.0);
+        return float4(0.0, 0.0, 0.0, ((kind > 1.5 ? 128.0 : 1.0) + depth) / 255.0);
+    }
     let eye = river_eye_water_at(river_audio_listener.eye.xyz);
     
     
@@ -109,7 +125,7 @@ float4 vs_river_audio(uint index : SV_VertexID) : SV_Position {
     
     
     let render_eye = river_eye_water_at(river_view.eye.xyz);
-    return float4(eye.z, foot.z, render_eye.z, 1.0);
+    return float4(eye.z, foot.z, render_eye.z, 0.0);
 }
 
 struct RiverSubmergedOut {

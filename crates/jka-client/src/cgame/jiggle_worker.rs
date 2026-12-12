@@ -167,10 +167,7 @@ impl AsyncJiggleSystem {
         tuning: JiggleTuning,
     ) {
         let hz = hz.clamp(30, 240);
-        if (self.settings.enabled() && !enabled)
-            || self.settings.tuning().solver != tuning.solver
-            || self.hz != hz
-        {
+        if (self.settings.enabled() && !enabled) || self.hz != hz {
             self.clear();
         }
         self.settings.set_config(enabled, hz, max_substeps, tuning);

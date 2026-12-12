@@ -40,7 +40,7 @@
 use crate::river_capture::wall_slab;
 use jka_assets::bsp::river::{CaptureBrush, CaptureGeometry, MeshFace};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{RwLock, atomic::{AtomicU8, AtomicUsize, Ordering}};
 
 static MODE: AtomicU8 = AtomicU8::new(1);
 
@@ -210,15 +210,9 @@ fn sample(item: &Item, geometry: &CaptureGeometry, p: [f32; 2]) -> Option<(f32, 
     }
 }
 
-fn items(geometry: &CaptureGeometry, region: Region, cutoff: f32) -> Vec<Item> {
+fn items(geometry: &CaptureGeometry, cell: f64) -> Vec<Item> {
     let mut items = Vec::new();
-    let rect_lo = region.min.map(|v| v as f32);
-    let rect_hi: [f32; 2] = std::array::from_fn(|a| (region.min[a] + f64::from(region.dims[a]) * region.cell) as f32);
-    let mut keep = |item: Item| {
-        if item.zmin <= cutoff && (0..2).all(|a| item.hi[a] >= rect_lo[a] && item.lo[a] <= rect_hi[a]) {
-            items.push(item);
-        }
-    };
+    let mut keep = |item: Item| items.push(item);
     for (i, brush) in geometry.brushes.iter().enumerate() {
         keep(Item {
             lo: [brush.mins[0], brush.mins[1]],
@@ -232,7 +226,7 @@ fn items(geometry: &CaptureGeometry, region: Region, cutoff: f32) -> Vec<Item> {
         let zmin = t.iter().map(|p| p[2]).fold(f32::INFINITY, f32::min);
         let shape = match mesh.face {
             MeshFace::Wall => {
-                let quad = wall_slab(&t, 0.75 * region.cell as f32, None).expect("slab without a level");
+                let quad = wall_slab(&t, 0.75 * cell as f32, None).expect("slab without a level");
                 Shape::Wall { quad, bottom: zmin }
             }
             MeshFace::Up | MeshFace::Down => {
@@ -246,9 +240,9 @@ fn items(geometry: &CaptureGeometry, region: Region, cutoff: f32) -> Vec<Item> {
                 Shape::Mesh { mesh: i as u32, plane: [-n[0] / n[2], -n[1] / n[2], d / n[2]] }
             }
         };
-        let points: Vec<[f32; 3]> = match shape {
-            Shape::Wall { quad, .. } => quad.to_vec(),
-            _ => t.to_vec(),
+        let points: &[[f32; 3]] = match &shape {
+            Shape::Wall { quad, .. } => quad,
+            _ => &t,
         };
         let lo = [0, 1].map(|a| points.iter().map(|p| p[a]).fold(f32::INFINITY, f32::min));
         let hi = [0, 1].map(|a| points.iter().map(|p| p[a]).fold(f32::NEG_INFINITY, f32::max));
@@ -265,9 +259,13 @@ struct Index {
 }
 
 impl Index {
-    fn new(items: &[Item], region: Region) -> Result<Self, String> {
+    fn new(items: &[Item], region: Region, budget: Option<usize>) -> Result<Self, String> {
         let blocks = region.dims.map(|n| n.div_ceil(BLOCK));
-        let count = blocks[0] as usize * blocks[1] as usize;
+        let count = (blocks[0] as usize).checked_mul(blocks[1] as usize)
+            .ok_or("river capture index size overflow")?;
+        if budget.is_some_and(|limit| count > limit / 4) {
+            return Err("map-wide river index exceeds budget".into());
+        }
         let ranges: Vec<_> = items
             .iter()
             .map(|item| {
@@ -276,6 +274,13 @@ impl Index {
                     .map(|(first, last)| (first.map(|v| v / BLOCK), last.map(|v| v / BLOCK)))
             })
             .collect();
+        if let Some(limit) = budget {
+            let entries = ranges.iter().flatten().try_fold(0usize, |sum, (lo, hi)| {
+                let area = ((hi[0] - lo[0] + 1) as usize).checked_mul((hi[1] - lo[1] + 1) as usize)?;
+                sum.checked_add(area)
+            }).ok_or("river capture index size overflow")?;
+            if entries > limit { return Err("map-wide river index exceeds budget".into()); }
+        }
         let mut offsets = vec![0u32; count + 1];
         for (first, last) in ranges.iter().flatten() {
             for y in first[1]..=last[1] {
@@ -310,22 +315,138 @@ impl Index {
     }
 }
 
+// Geometry-only samples, independent of source level, material and reachability.
+// The worker owns this cache; readers in vote() may share it. No solver-frame
+// code uses it. Keep one cell size and cap the retained column/interval data.
+type Interval = (f32, f32, u32);
+const MAX_CACHED_COLUMNS: usize = 524_288;
+const MAX_CACHED_INTERVALS: usize = 4_194_304;
+
+#[derive(Default)]
+struct ColumnSamples {
+    values: HashMap<[u32; 2], Box<[Interval]>>,
+    intervals: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct SamplingCache {
+    cell: Option<u64>,
+    all: Vec<Item>,
+    region: Option<Region>,
+    index: Option<Index>,
+    local_only: bool,
+    tried_world_index: bool,
+    world_index: bool,
+    samples: RwLock<ColumnSamples>,
+    hits: AtomicUsize,
+    retained: usize,
+    misses: AtomicUsize,
+}
+
+impl SamplingCache {
+    pub(crate) fn local() -> Self {
+        Self { local_only: true, ..Self::default() }
+    }
+
+    fn prepare(&mut self, geometry: &CaptureGeometry, region: Region) -> Result<(), String> {
+        if self.cell != Some(region.cell.to_bits()) {
+            *self = Self { local_only: self.local_only, ..Self::default() };
+            self.all = items(geometry, region.cell);
+            self.cell = Some(region.cell.to_bits());
+        }
+        // Build an immutable, level-independent index once when map bounds
+        // fit the memory budget. Very large maps keep the old region-bounded
+        // index; raw world-column samples are still reusable across regions.
+        if !self.local_only && !self.tried_world_index {
+            self.tried_world_index = true;
+            let lo: [f64; 2] = std::array::from_fn(|a| self.all.iter().map(|i| f64::from(i.lo[a])).fold(f64::INFINITY, f64::min));
+            let hi: [f64; 2] = std::array::from_fn(|a| self.all.iter().map(|i| f64::from(i.hi[a])).fold(f64::NEG_INFINITY, f64::max));
+            let min = lo.map(|v| ((v / region.cell).floor() - 1.0) * region.cell);
+            let dims: [f64; 2] = std::array::from_fn(|a| ((hi[a] - min[a]) / region.cell).ceil() + 2.0);
+            if dims.iter().all(|&v| v.is_finite() && v >= 1.0 && v <= f64::from(u32::MAX / 2)) {
+                let whole = Region { min, cell: region.cell, dims: dims.map(|v| v as u32) };
+                // Limit index entries to 32 MiB plus bounded offsets. This
+                // does not bound the solver's existing region-local fallback.
+                if let Ok(index) = Index::new(&self.all, whole, Some(8 * 1024 * 1024)) {
+                    self.index = Some(index);
+                    self.region = Some(whole);
+                    self.world_index = true;
+                }
+            }
+        }
+        if !self.world_index && self.region != Some(region) {
+            self.index = Some(Index::new(&self.all, region, None)?);
+            self.region = Some(region);
+        }
+        let samples = self.samples.get_mut().expect("river sampling cache");
+        if samples.values.len() >= MAX_CACHED_COLUMNS || samples.intervals >= MAX_CACHED_INTERVALS {
+            *samples = ColumnSamples::default();
+        }
+        self.retained = samples.values.len();
+        self.hits.store(0, Ordering::Relaxed);
+        self.misses.store(0, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
 struct Context<'a> {
     geometry: &'a CaptureGeometry,
     items: Vec<Item>,
-    index: Index,
+    // Translate the immutable map item IDs to this pass's ordered subset.
+    local_ids: Vec<u32>,
+    sampling: &'a SamplingCache,
     region: Region,
 }
 
-impl Context<'_> {
-    /// Every item's (bottom, top, item) on the cell centre's vertical line.
-    fn collect(&self, c: [u32; 2], out: &mut Vec<(f32, f32, u32)>) {
+impl<'a> Context<'a> {
+    fn new(geometry: &'a CaptureGeometry, sampling: &'a SamplingCache, region: Region, ids: impl IntoIterator<Item = usize>) -> Self {
+        let mut local_ids = vec![UNSET; sampling.all.len()];
+        let mut items = Vec::new();
+        for id in ids {
+            local_ids[id] = items.len() as u32;
+            items.push(sampling.all[id]);
+        }
+        Self { geometry, items, local_ids, sampling, region }
+    }
+
+    fn collect(&self, c: [u32; 2], out: &mut Vec<Interval>) {
         out.clear();
         let p = self.region.centre(c);
-        for &i in self.index.at(c) {
-            if let Some((lo, hi)) = sample(&self.items[i as usize], self.geometry, p) {
-                out.push((lo, hi, i));
+        // Use exact f32 sample coordinates, never quantize a point to another
+        // column: the source-specific pass must see the same solid intervals.
+        let key = p.map(f32::to_bits);
+        let append = |raw: &[Interval], out: &mut Vec<Interval>| {
+            for &(lo, hi, id) in raw {
+                let local = self.local_ids[id as usize];
+                if local != UNSET { out.push((lo, hi, local)); }
             }
+        };
+        {
+            let cache = self.sampling.samples.read().expect("river samples");
+            if let Some(raw) = cache.values.get(&key) {
+                self.sampling.hits.fetch_add(1, Ordering::Relaxed);
+                append(raw, out);
+                return;
+            }
+        }
+        self.sampling.misses.fetch_add(1, Ordering::Relaxed);
+        let mut raw = Vec::new();
+        let index_cell = if self.sampling.world_index {
+            self.sampling.region.expect("prepared region").cell_of(p)
+        } else { Some(c) };
+        if let Some(index_cell) = index_cell {
+            for &id in self.sampling.index.as_ref().expect("prepared index").at(index_cell) {
+                if let Some((lo, hi)) = sample(&self.sampling.all[id as usize], self.geometry, p) {
+                    raw.push((lo, hi, id));
+                }
+            }
+        }
+        append(&raw, out);
+        let mut cache = self.sampling.samples.write().expect("river samples");
+        if cache.values.len() < MAX_CACHED_COLUMNS && cache.intervals + raw.len() <= MAX_CACHED_INTERVALS
+            && !cache.values.contains_key(&key) {
+            cache.intervals += raw.len();
+            cache.values.insert(key, raw.into_boxed_slice());
         }
     }
 }
@@ -569,6 +690,13 @@ pub struct Stats {
     pub landscape_triangles: usize,
     pub actor_triangles: usize,
     pub millis: f64,
+    pub index_ms: f64,
+    pub reach_ms: f64,
+    pub vote_ms: f64,
+    pub overhang_ms: f64,
+    pub retained_columns: usize,
+    pub sample_hits: usize,
+    pub sample_misses: usize,
 }
 
 pub struct Classified {
@@ -582,6 +710,23 @@ pub struct Classified {
 /// `seed` (map units, a point just above the aimed-at ground) with surface
 /// `level`. Deterministic: depends only on geometry, region, seed and level.
 pub fn classify(geometry: &CaptureGeometry, region: Region, seed: [f32; 3], level: f32) -> Result<Classified, String> {
+    classify_interruptible(geometry, region, seed, level, &|| Ok(()))
+}
+
+/// The spawn worker supplies a cheap cancellation checkpoint. Do not change
+/// the deterministic flood ordering or the stage-6 reference rules.
+pub(crate) fn classify_interruptible(
+    geometry: &CaptureGeometry, region: Region, seed: [f32; 3], level: f32,
+    checkpoint: &impl Fn() -> Result<(), String>,
+) -> Result<Classified, String> {
+    classify_cached(geometry, region, seed, level, &mut SamplingCache::local(), checkpoint)
+}
+
+pub(crate) fn classify_cached(
+    geometry: &CaptureGeometry, region: Region, seed: [f32; 3], level: f32,
+    sampling: &mut SamplingCache, checkpoint: &impl Fn() -> Result<(), String>,
+) -> Result<Classified, String> {
+    checkpoint()?;
     region.validate()?;
     if seed.iter().any(|v| !v.is_finite()) || !level.is_finite() {
         return Err("invalid river capture classification seed".into());
@@ -589,11 +734,15 @@ pub fn classify(geometry: &CaptureGeometry, region: Region, seed: [f32; 3], leve
     let started = std::time::Instant::now();
     let cap = level + LEVEL_MARGIN;
     let climb = (region.cell as f32).max(8.0);
-    let context = {
-        let items = items(geometry, region, cap + PASSAGE);
-        let index = Index::new(&items, region)?;
-        Context { geometry, items, index, region }
-    };
+    sampling.prepare(geometry, region)?;
+    let rect_lo = region.min.map(|v| v as f32);
+    let rect_hi: [f32; 2] = std::array::from_fn(|a| (region.min[a] + f64::from(region.dims[a]) * region.cell) as f32);
+    let high_ids: Vec<usize> = sampling.all.iter().enumerate().filter_map(|(i, item)|
+        (0..2).all(|a| item.hi[a] >= rect_lo[a] && item.lo[a] <= rect_hi[a]).then_some(i)).collect();
+    let high: Vec<Item> = high_ids.iter().map(|&i| sampling.all[i]).collect();
+    let context = Context::new(geometry, sampling, region, high_ids.iter().copied()
+        .filter(|&i| sampling.all[i].zmin <= cap + PASSAGE));
+    let index_ms = started.elapsed().as_secs_f64() * 1000.0;
     let mut columns = Columns::new(region);
     let mut scratch = Vec::new();
 
@@ -631,7 +780,10 @@ pub fn classify(geometry: &CaptureGeometry, region: Region, seed: [f32; 3], leve
     // that actor's top, so the source's own floor held no water.
     let wall_cells = ((f64::from(WALL_DEPTH) / region.cell).ceil() as u32).max(1);
     let mut queue = VecDeque::from([(seed_cell, seed_gap)]);
+    let mut visited = 0usize;
     while let Some((c, g)) = queue.pop_front() {
+        visited += 1;
+        if visited % 1024 == 0 { checkpoint()?; }
         let a = columns.gaps[g as usize];
         if !a.floor.is_finite() {
             continue; // water falling into the void goes no further
@@ -656,10 +808,12 @@ pub fn classify(geometry: &CaptureGeometry, region: Region, seed: [f32; 3], leve
         }
     }
 
-    let mut stats = Stats { items: context.items.len(), columns: columns.spans.len(), ..Stats::default() };
+    let reach_ms = started.elapsed().as_secs_f64() * 1000.0 - index_ms;
+    let mut stats = Stats { items: context.items.len(), columns: columns.spans.len(), index_ms, reach_ms, ..Stats::default() };
     let mut reached = Vec::new();
     let mut references = References::new(region);
     for id in 0..columns.spans.len() as u32 {
+        if id % 4096 == 0 { checkpoint()?; }
         let Some(floor) = columns.bed(id) else { continue };
         let c = columns.cells[id as usize];
         reached.push((c, floor));
@@ -669,8 +823,9 @@ pub fn classify(geometry: &CaptureGeometry, region: Region, seed: [f32; 3], leve
         references.set(c, floor + REFERENCE_LIFT);
     }
     dilate(&mut references, &reached, region);
-
+    checkpoint()?;
     let (mut above, seen) = vote(&context, &reached);
+    checkpoint()?;
     // Items too small to contain any cell centre (railing posts, finely
     // tessellated patch spans) vote at their centroid's column.
     let floor_at = |p: [f32; 2]| {
@@ -722,9 +877,7 @@ pub fn classify(geometry: &CaptureGeometry, region: Region, seed: [f32; 3], leve
         }
         _ => false,
     };
-    let high = items(geometry, region, f32::INFINITY);
-    // `context.items` is the subsequence of `high` with zmin <= cap + PASSAGE
-    // (items() keeps one order for every cutoff).
+    // `context.items` is the ordered subsequence of `high` with zmin <= cap + PASSAGE.
     let mut above_high = vec![false; high.len()];
     {
         let mut i = 0;
@@ -738,13 +891,12 @@ pub fn classify(geometry: &CaptureGeometry, region: Region, seed: [f32; 3], leve
     }
     // Stage 6's scene: every item except skybox shells above the cap.
     let present: Vec<usize> = (0..high.len()).filter(|&j| high[j].zmin <= cap || !sky_shell(&high[j])).collect();
-    let full = {
-        let items: Vec<Item> = present.iter().map(|&j| high[j]).collect();
-        let index = Index::new(&items, region)?;
-        Context { geometry, items, index, region }
-    };
+    let full = Context::new(geometry, sampling, region, present.iter().map(|&j| high_ids[j]));
+    let before_overhang = started.elapsed().as_secs_f64() * 1000.0;
+    stats.vote_ms = before_overhang - index_ms - reach_ms;
     let actor_of = |k: usize| above_high[present[k]] || full.items[k].zmin > cap;
-    let landscape_floor = open_overhangs(&full, &actor_of, &mut references, climb, &mut stats);
+    let landscape_floor = open_overhangs(&full, &actor_of, &mut references, climb, &mut stats, checkpoint)?;
+    stats.overhang_ms = started.elapsed().as_secs_f64() * 1000.0 - before_overhang;
     for (k, item) in full.items.iter().enumerate() {
         let actor = above_high[present[k]] || (item.zmin > cap && !landscape_floor[k]);
         stats.actor_items += usize::from(actor);
@@ -779,9 +931,13 @@ pub fn classify(geometry: &CaptureGeometry, region: Region, seed: [f32; 3], leve
             }
         }
     }
+    checkpoint()?;
     stats.landscape_triangles = landscape.len();
     stats.actor_triangles = actors.len();
     stats.millis = started.elapsed().as_secs_f64() * 1000.0;
+    stats.retained_columns = sampling.retained;
+    stats.sample_hits = sampling.hits.load(Ordering::Relaxed);
+    stats.sample_misses = sampling.misses.load(Ordering::Relaxed);
     Ok(Classified { landscape, actors, references, stats })
 }
 
@@ -803,7 +959,8 @@ fn open_overhangs(
     references: &mut References,
     climb: f32,
     stats: &mut Stats,
-) -> Vec<bool> {
+    checkpoint: &impl Fn() -> Result<(), String>,
+) -> Result<Vec<bool>, String> {
     let region = full.region;
     let geometry = full.geometry;
     let mut landscape_floor = vec![false; full.items.len()];
@@ -821,6 +978,7 @@ fn open_overhangs(
     // 1. Actors with a floored gap directly beneath them at a sample point.
     let mut candidates = Vec::new();
     for (k, item) in full.items.iter().enumerate() {
+        if k % 1024 == 0 { checkpoint()?; }
         if !actor(k) {
             continue;
         }
@@ -857,16 +1015,17 @@ fn open_overhangs(
         let item = &full.items[k];
         let Some((first, last)) = region.cell_range(item.lo, item.hi) else { continue };
         for y in first[1]..=last[1] {
+            if y % 32 == 0 { checkpoint()?; }
             for x in first[0]..=last[0] {
                 let c = [x, y];
-                if underside(item, c).is_some() && references.get(c.map(i64::from)).is_none() {
+                if references.get(c.map(i64::from)).is_none() && !cells.contains_key(&c) && underside(item, c).is_some() {
                     cells.entry(c).or_insert(None);
                 }
             }
         }
     }
     if cells.is_empty() {
-        return landscape_floor;
+        return Ok(landscape_floor);
     }
 
     // 3. Level-floor flood, seeded from open air or referenced neighbours.
@@ -888,7 +1047,8 @@ fn open_overhangs(
     let mut keys: Vec<[u32; 2]> = cells.keys().copied().collect();
     keys.sort_unstable();
     let mut queue = VecDeque::new();
-    for &c in &keys {
+    for (i, &c) in keys.iter().enumerate() {
+        if i % 1024 == 0 { checkpoint()?; }
         for n in region.neighbours(c) {
             if cells.contains_key(&n) {
                 continue;
@@ -911,7 +1071,10 @@ fn open_overhangs(
             }
         }
     }
+    let mut visited = 0usize;
     while let Some(c) = queue.pop_front() {
+        visited += 1;
+        if visited % 1024 == 0 { checkpoint()?; }
         let Some(Some(g)) = cells.get(&c).copied() else { continue };
         let a = columns.gaps[g as usize];
         for n in region.neighbours(c) {
@@ -928,7 +1091,8 @@ fn open_overhangs(
     }
 
     // 4. Opened floors: the reference, and their floor items stay Landscape.
-    for (&c, &open) in &cells {
+    for (i, (&c, &open)) in cells.iter().enumerate() {
+        if i % 1024 == 0 { checkpoint()?; }
         let Some(g) = open else { continue };
         let floor = columns.gaps[g as usize].floor;
         references.set(c, floor + REFERENCE_LIFT);
@@ -952,6 +1116,7 @@ fn open_overhangs(
         let item = &full.items[k];
         let Some((first, last)) = region.cell_range(item.lo, item.hi) else { continue };
         'cells: for y in first[1]..=last[1] {
+            if y % 32 == 0 { checkpoint()?; }
             for x in first[0]..=last[0] {
                 let c = [x, y];
                 let Some(reference) = references.get(c.map(i64::from)) else { continue };
@@ -963,7 +1128,7 @@ fn open_overhangs(
             }
         }
     }
-    landscape_floor
+    Ok(landscape_floor)
 }
 
 /// Which items start above the bed floor of a reached column they cross

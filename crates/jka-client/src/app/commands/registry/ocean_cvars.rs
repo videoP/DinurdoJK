@@ -862,6 +862,7 @@ app_cvars! {
                     .map_err(|_| format!("{name} expects 0, 1 or 2"))?;
                 if mode > 2 { return Err(format!("{name} expects 0, 1 or 2")); }
                 self.video.water_wake = mode;
+                crate::renderer::set_lava_enhanced_wake(mode == 2);
                 if let Some(session) = self.game_session.as_mut() {
                     session.water_wake_mode = mode;
                 }
@@ -874,7 +875,7 @@ app_cvars! {
     }
     APP_CG_WATERIMPACTSTRENGTH {
         runtime: CvarDef::new("cg_waterImpactStrength", "1", "0..4",
-            "Bullet and explosion ripples on water and lava (Effects > Water wake), through the same wake as players: 1 = the japro sailing strengths, 0 off, up to 4x. Needs cg_waterwake.",
+            "Bullet and explosion ripples on water and lava (lava/slime require Enhanced water wake), through the same wake as players: 1 = the japro sailing strengths, 0 off, up to 4x. Needs cg_waterwake.",
             CvarType::Float { min: 0.0, max: 4.0 }, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Float(app.video.water_impact_strength),
             |app, value| App::cvar_set_water_impact_strength(app, APP_CG_WATERIMPACTSTRENGTH.entry.name, &value.to_string()))

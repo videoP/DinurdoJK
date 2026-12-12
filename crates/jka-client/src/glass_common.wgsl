@@ -124,16 +124,7 @@ fn glass_shade(world: vec3<f32>, world_normal: vec3<f32>, fragment: vec4<f32>,
     if (glass_settings.appearance.z<=0.0) { return vec4<f32>(clear,1.0); }
     let v=normalize(eye-world);
     let original_n=normalize(world_normal);
-    var n=select(-original_n,original_n,dot(original_n,v)>=0.0);
-    let style=u32(glass_settings.effects.w+0.5);
-    if (glass_settings.detail.z>0.0) {
-        let axis=select(vec3<f32>(0.0,1.0,0.0),vec3<f32>(1.0,0.0,0.0),abs(n.y)>0.95);
-        let tangent=normalize(cross(axis,n)); let bitangent=cross(n,tangent);
-        let phase=time*glass_settings.detail.w;
-        let p=vec2<f32>(dot(world,tangent),dot(world,bitangent))*0.045;
-        let warp=vec2<f32>(sin(p.y+phase)*cos(p.x*0.73),sin(p.x*0.87-phase)*cos(p.y));
-        n=normalize(n+(tangent*warp.x+bitangent*warp.y)*0.12*glass_settings.detail.z);
-    }
+    let n=select(-original_n,original_n,dot(original_n,v)>=0.0);
     let surface_depth=max(dot(world-eye,forward),0.0);
     let background_depth=textureLoad(glass_depth,vec2<i32>(fragment.xy),0).r;
     let gap=max(background_depth-surface_depth,0.0);
@@ -141,10 +132,6 @@ fn glass_shade(world: vec3<f32>, world_normal: vec3<f32>, fragment: vec4<f32>,
     let exit_clip=view_proj*vec4<f32>(world+ray*glass_settings.optical.y,1.0);
     let exit_uv=exit_clip.xy/max(exit_clip.w,0.001)*vec2<f32>(0.5,-0.5)+0.5;
     var displacement=(exit_uv-uv)*glass_settings.optical.z;
-    if (style==3u) {
-        let screen_n=(view_proj*vec4<f32>(n,0.0)).xy*vec2<f32>(1.0,-1.0);
-        displacement=clamp(screen_n,vec2<f32>(-1.0),vec2<f32>(1.0))*0.012*glass_settings.optical.z*min(gap/48.0,1.0);
-    }
     var nearest=vec4<f32>(-1.0);
     var edge_distance=1e6;
     var edge_direction=vec2<f32>(0.0);

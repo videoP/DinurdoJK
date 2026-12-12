@@ -89,14 +89,8 @@ impl App {
             ui::VIDEO_ROW_PATCH_LOD_ERROR => {
                 let _ = self.set_console_cvar("r_lodCurveError", &defaults.lod_curve_error.to_string());
             }
-            ui::VIDEO_ROW_PATCH_STITCHING => {
-                let _ = self.set_console_cvar("r_patchStitching", if defaults.patch_stitching { "1" } else { "0" });
-            }
             ui::VIDEO_ROW_DRAW_CURVES => {
                 let _ = self.set_console_cvar("r_nocurves", if defaults.no_curves { "1" } else { "0" });
-            }
-            ui::VIDEO_ROW_PATCH_STATS => {
-                let _ = self.set_console_cvar("r_speeds", &defaults.speeds.to_string());
             }
             ui::VIDEO_ROW_MODEL_LOD_SCALE => {
                 let _ = self.set_console_cvar("r_lodScale", &defaults.lod_scale.to_string());
@@ -652,13 +646,6 @@ impl App {
             PHYS_JIGGLE_GLUTE_DAMPING => {
                 self.video.jiggle_glute_damping = defaults.jiggle_glute_damping
             }
-            PHYS_JIGGLE_SOLVER => self.video.jiggle_solver = defaults.jiggle_solver,
-            PHYS_JIGGLE_JP_STIFFNESS => self.video.jiggle_jp_stiffness = defaults.jiggle_jp_stiffness,
-            PHYS_JIGGLE_JP_DRAG => self.video.jiggle_jp_drag = defaults.jiggle_jp_drag,
-            PHYS_JIGGLE_JP_AIR_DRAG => self.video.jiggle_jp_air_drag = defaults.jiggle_jp_air_drag,
-            PHYS_JIGGLE_JP_STRETCH => self.video.jiggle_jp_stretch = defaults.jiggle_jp_stretch,
-            PHYS_JIGGLE_JP_SOFTEN => self.video.jiggle_jp_soften = defaults.jiggle_jp_soften,
-            PHYS_JIGGLE_JP_GRAVITY => self.video.jiggle_jp_gravity = defaults.jiggle_jp_gravity,
             PHYS_DISMEMBERMENT => self.video.dismemberment = defaults.dismemberment,
             PHYS_DISMEMBER_STYLE => self.video.dismember_style = defaults.dismember_style,
             PHYS_DISMEMBER_MAX => self.video.dismember_max = defaults.dismember_max,

@@ -611,9 +611,11 @@ impl Renderer {
             self.refresh_water_boxes(camera.position);
         }
         // Live water rivers need a copyable scene (compact post path); switch the
-        // plan when the first appears or the last one goes. Opaque lava/slime
-        // patches draw in the world pass without that requirement.
-        let water_rivers = self.live_rivers.iter().any(|river| self.fluid_drawn_as_water(river.kind()));
+        // plan when water is present or a thick fluid may contain the eye.
+        // Opaque lava/slime otherwise draw directly without a scene copy.
+        let thick_medium_candidate = self.live_rivers.iter().any(|river|
+            !river.is_water() && river.draw_enabled() && river.contains_eye_xy(camera));
+        let water_rivers = thick_medium_candidate || self.live_rivers.iter().any(|river| self.fluid_drawn_as_water(river.kind()));
         if water_rivers != self.plan_has_rivers {
             self.plan_has_rivers = water_rivers;
             self.rebuild_frame_plan();
@@ -624,7 +626,7 @@ impl Renderer {
             && self.camera_water_surface <= crate::renderer::NO_WATER_SURFACE;
         if self.dof_mode == DofMode::UnderwaterOnly && self.depth_of_field_strength > 0.001 {
             let underwater = !river_dof_only || self.live_rivers.iter().any(|river| {
-                river.is_water() && river.draw_enabled() && river.contains_eye_xy(camera)
+                river.draw_enabled() && river.contains_eye_xy(camera)
             });
             if underwater != self.dof_plan_underwater {
                 self.dof_plan_underwater = underwater;
@@ -1857,7 +1859,7 @@ impl Renderer {
             if competitive_mask & probe::PATCH_LOD == 0 {
             info.patch_lod = crate::renderer::world::patch_lod::update(
                 &self.queue, world, camera, self.pvs_mode, area_mask, camera.view_projection(render_width,render_height),
-                self.patch_curve_error, self.patch_no_curves, self.patch_speeds, self.dynamic_lights_mode == DynamicLightsMode::Legacy,
+                self.patch_curve_error, self.patch_no_curves, self.dynamic_lights_mode == DynamicLightsMode::Legacy,
             );
             }
             // Compiled model LOD only changes primary raster index selections;
@@ -8065,8 +8067,9 @@ impl Renderer {
             // (no post, no MSAA) cannot be copied; encode_live_rivers reports it.
             if let Some(water) = self.river_surface.as_ref().filter(|water| {
                 (plan.use_post || self.msaa_samples > 1 || self.wireframe_mask & ui::wireframe::RIVER != 0)
-                    && water.ready_for(flare_scene_format, self.msaa_samples)
-                    && self.live_rivers.iter().any(|river| river.draw_enabled() && river.body_group().is_some() && fluid_drawn_as_water(&self.ninja_lava, &self.ninja_slime, river.kind()))
+                    && ((water.ready_for(flare_scene_format, self.msaa_samples)
+                        && self.live_rivers.iter().any(|river| river.draw_enabled() && river.body_group().is_some() && fluid_drawn_as_water(&self.ninja_lava, &self.ninja_slime, river.kind())))
+                        || (thick_medium_candidate && water.submerged_ready_for(flare_scene_format, self.msaa_samples, crate::renderer::depth_format())))
             }) {
                 drop(pass);
                 // Encoder endpoints: the river breaks the world pass anyway.
@@ -8074,7 +8077,9 @@ impl Renderer {
                 let copyable = plan.use_post || self.msaa_samples > 1;
                 water.classify_eyes(&mut encoder, &self.live_rivers);
                 river_eyes_classified = true;
-                if copyable {
+                let draw_water = water.ready_for(flare_scene_format, self.msaa_samples)
+                    && self.live_rivers.iter().any(|r| r.draw_enabled() && fluid_drawn_as_water(&self.ninja_lava, &self.ninja_slime, r.kind()));
+                if copyable && draw_water {
                     water.capture(&self.device, &mut encoder, color_view, &self.targets.depth_view);
                 }
                 pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -8085,7 +8090,7 @@ impl Renderer {
                 tile_cost::scissor(&mut pass, self.targets._scene_texture.width(), self.targets._scene_texture.height());
                 let environment = self.blue_water_sky.as_ref().filter(|_| self.sun_override || self.sky_backend == 1)
                     .map(|atmosphere| &atmosphere.sky.environment().bind_group);
-                if copyable {
+                if copyable && draw_water {
                     for river in self.live_rivers.iter().filter(|r| r.draw_enabled() && fluid_drawn_as_water(&self.ninja_lava, &self.ninja_slime, r.kind())) {
                         water.draw(&mut pass, &self.camera_bind_group, &self.shadow_resources.receiver_bind_group, environment, river);
                         // Water mesh quadtree tiles beyond the camera window.
@@ -8100,7 +8105,7 @@ impl Renderer {
                         water.draw_spray(&mut pass, &self.camera_bind_group, &self.shadow_resources.receiver_bind_group, environment, river);
                     }
                 }
-                if copyable && self.live_rivers.iter().any(|river| river.is_water() && river.draw_enabled() && river.contains_eye_xy(camera)) {
+                if copyable && self.live_rivers.iter().any(|river| river.draw_enabled() && river.contains_eye_xy(camera)) {
                     // Reuse the same copy allocation. The nearest depth now
                     // includes the exact displaced underside, ending absorption
                     // at the interface rather than fogging the air beyond it.
@@ -8112,11 +8117,11 @@ impl Renderer {
                         depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment {view:&self.targets.depth_view,depth_ops:Some(wgpu::Operations {load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store}),stencil_ops:None}),..Default::default()
                     });
                     tile_cost::scissor(&mut pass, self.targets._scene_texture.width(), self.targets._scene_texture.height());
-                    for river in self.live_rivers.iter().filter(|river| river.is_water() && river.draw_enabled() && river.contains_eye_xy(camera)) {
+                    for river in self.live_rivers.iter().filter(|river| river.draw_enabled() && river.contains_eye_xy(camera)) {
                         water.draw_submerged(&mut pass, river);
                     }
                 }
-                if self.wireframe_mask & ui::wireframe::RIVER != 0 {
+                if draw_water && self.wireframe_mask & ui::wireframe::RIVER != 0 {
                     for river in self.live_rivers.iter().filter(|r| r.draw_enabled()) {
                         water.draw_wire(&mut pass, &self.camera_bind_group, &self.shadow_resources.receiver_bind_group, environment, river);
                         water.draw_wire_far(&mut pass, &self.camera_bind_group, &self.shadow_resources.receiver_bind_group, environment, river);

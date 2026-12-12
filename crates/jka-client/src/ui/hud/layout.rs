@@ -1012,6 +1012,21 @@ pub fn snap_hud_neighbor_size(
     (result, matched)
 }
 
+fn chat_hud_anchor(w: u32, h: u32) -> [f32; 2] {
+    let sy = h as f32 / 480.0;
+    [30.0 * (w as f32 / 640.0), 373.0 * sy + 52.0 * sy]
+}
+
+/// Chat is scaled about the bottom-left of its stock rectangle. Keep the
+/// native vertices and egui composer actions on exactly the same transform.
+pub(crate) fn chat_hud_point(point: [f32; 2], layout: HudElementLayout, w: u32, h: u32) -> [f32; 2] {
+    let anchor = chat_hud_anchor(w, h);
+    let offset = hud_offset_to_pixels(layout.offset, w, h);
+    let scale = layout.scale.clamp(0.5, 2.0);
+    [anchor[0] + (point[0] - anchor[0]) * scale + offset[0],
+     anchor[1] + (point[1] - anchor[1]) * scale + offset[1]]
+}
+
 /// Scale a drawn element about the centre of its stock rectangle, then shift it.
 pub(crate) fn apply_hud_layout(
     vertices: &mut [UiVertex],
@@ -1032,7 +1047,8 @@ pub(crate) fn apply_hud_layout(
     // cannot visually drift outside the selected bounds. Other HUD elements keep
     // their historical centre-based scale behavior.
     let (anchor_x, anchor_y) = if id == HudElementId::Chat {
-        (stock.x, stock.y + stock.height)
+        let [x, y] = chat_hud_anchor(w, h);
+        (x, y)
     } else {
         (stock.x + stock.width * 0.5, stock.y + stock.height * 0.5)
     };

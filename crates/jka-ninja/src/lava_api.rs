@@ -42,18 +42,16 @@ pub const LAVA_STEAM_CONTRACT: () = ();
 /// VelocityDensityBuffer texel the material reads where the pawn-trail sim has
 /// no strokes: zero velocity, inverted (InvertFluidDensity) empty density = 1,
 /// export alpha floor .01. The host binds a 1 x 1 texture of this value where no
-/// `LavaTrailField` runs (r_lavaWake off, or no lava under the window).
+/// `LavaTrailField` runs (Enhanced water wake off, or no lava under the window).
 pub const LAVA_PAWN_TRAIL_IDLE: [f32; 4] = [0.0, 0.0, 1.0, 0.01];
 
 /// Pawn-trail interaction (`LavaTrailField`, NinjaLive_PawnTrail): a square
-/// window of `extent_cm` at `resolution` solver cells that follows the player.
+/// window of 60 m at 1600 solver cells that follows the player.
 /// Track positions are relative to the window centre (UE cm, z up, z = 0 at the
 /// lava sheet under the point). Its velocity/density export replaces
 /// `LAVA_PAWN_TRAIL_IDLE` as the material's VelocityDensityBuffer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LavaTrailDesc {
-    pub resolution: u32,
-    pub extent_cm: f32,
     pub max_tracks: u32,
 }
 

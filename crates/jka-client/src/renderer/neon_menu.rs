@@ -763,7 +763,7 @@ fn create_shared(device: &wgpu::Device, queue: &wgpu::Queue, p: &Pipelines) -> S
             mapped_at_creation: false,
         })
     };
-    let glass = crate::glass::Settings::preset(crate::glass::Style::Liquid).uniform([0.05, 0.07, 0.09]);
+    let glass = crate::glass::Settings::preset().uniform([0.05, 0.07, 0.09]);
     let glass = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("JKA neon menu Liquid glass"),
         contents: bytemuck::bytes_of(&glass),

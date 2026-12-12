@@ -349,7 +349,7 @@ pub(in crate::renderer) struct NinjaLavaState {
     spurts: spurt::LavaSpurts,
     /// r_lavaLights area placement and tile level readback.
     lights: lights::LavaLights,
-    /// r_lavaWake: NinjaLive_PawnTrail window.
+    /// enhanced water wake: NinjaLive_PawnTrail window.
     trail: trail::LavaTrail,
 }
 
@@ -696,7 +696,6 @@ impl Renderer {
         }
         let state = if acid { &mut self.ninja_slime } else { &mut self.ninja_lava };
         let mut cache_needed = false;
-        let dynamic_lod = lod::clipmap_enabled() && lod::dynamic_updates();
         if let Some(mesh) = state.mesh.as_mut() {
             let world = self.world.as_ref();
             let visibility = world.and_then(|world| world.visibility.as_ref());
@@ -709,7 +708,7 @@ impl Renderer {
                     mesh.visible.push(index as u32);
                     // Match the distance blend in ninja_lava.wgsl. A chunk
                     // straddling the threshold also needs a valid snapshot.
-                    if dynamic_lod && !cache_needed {
+                    if !cache_needed {
                         let far = (camera_position - glam::Vec3::from_array(draw.min)).abs()
                             .max((camera_position - glam::Vec3::from_array(draw.max)).abs());
                         cache_needed = far.length_squared() > 4096.0 * 4096.0;
@@ -784,10 +783,9 @@ impl Renderer {
         let eye = crate::scene::jka_position(camera_position.to_array());
         let cm = crate::ninja_fire_debug::CM_PER_MAP_UNIT;
         let eye_cm = [eye[0] * cm, eye[1] * cm];
-        // r_lavaWake (shared by lava and acid): the live trail window replaces the
+        // enhanced water wake (shared by lava and acid): the live trail window replaces the
         // idle texel (binding 5). Players wading and weapon impacts paint it.
         let mut trail = std::mem::take(&mut state.trail);
-        trail.acid = acid;
         let window_centre = {
             let state = if acid { &self.ninja_slime } else { &self.ninja_lava };
             let gpu = state.gpu.as_ref().expect("checked above");
@@ -919,7 +917,7 @@ impl Renderer {
                 sampler_entry(2, wgpu::SamplerBindingType::Filtering),
                 texture_entry(3, true),
                 sampler_entry(4, wgpu::SamplerBindingType::Filtering),
-                // Pawn trail (Rgba16Float): idle texel or the r_lavaWake export.
+                // Pawn trail (Rgba16Float): idle texel or the enhanced water wake export.
                 texture_entry(5, true),
                 sampler_entry(6, wgpu::SamplerBindingType::Filtering),
                 texture_entry(7, true),

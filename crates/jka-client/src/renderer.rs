@@ -422,6 +422,7 @@ pub(crate) fn input_diag_win32_message(message: *const std::ffi::c_void) {
 mod lighting;
 pub(crate) mod light_bench;
 mod live_river;
+mod fluid_spawn;
 mod models;
 mod neon_menu;
 pub(crate) mod screen_slang;
@@ -453,15 +454,12 @@ pub(crate) use ninja_lava::{upwelling as lava_upwelling, set_upwelling as set_la
     spurt_debug_mode as lava_spurt_debug_mode, set_spurt_debug_mode as set_lava_spurt_debug_mode,
     crust_flow as lava_crust_flow, set_crust_flow as set_lava_crust_flow,
     crust_viscosity as lava_crust_viscosity, set_crust_viscosity as set_lava_crust_viscosity};
-pub(crate) use ninja_lava::lod::{clipmap_enabled as lava_clipmap_enabled, set_clipmap_enabled as set_lava_clipmap_enabled,
-    dynamic_updates as lava_dynamic_updates, set_dynamic_updates as set_lava_dynamic_updates};
+pub(crate) use ninja_lava::trail::set_enhanced as set_lava_enhanced_wake;
 pub(crate) use ninja_lava::lights::{mode as lava_lights_mode, set_mode as set_lava_lights_mode,
     scale as lava_light_scale, set_scale as set_lava_light_scale};
 pub(crate) use ninja_lava_steam::{enabled as lava_steam_enabled, set_enabled as set_lava_steam_enabled};
 pub(crate) use ninja_fire::{lava_haze_enabled, set_lava_haze_enabled,
     lava_haze_debug_mode, set_lava_haze_debug_mode};
-pub(crate) use ninja_lava::trail::{mode as lava_wake_mode, set_mode as set_lava_wake_mode,
-    noise as lava_wake_noise, set_noise as set_lava_wake_noise};
 pub(crate) use ninja_hvol::{temporal_enabled as hvol_temporal_enabled, set_temporal_enabled as set_hvol_temporal_enabled};
 pub(crate) use ninja_fire::lava_embers::{mode as lava_embers_mode, set_mode as set_lava_embers_mode};
 mod brightness;

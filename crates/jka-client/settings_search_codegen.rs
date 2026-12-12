@@ -26,7 +26,6 @@ const SOURCES: &[(&str, usize, &str)] = &[
     ("src/app/settings_page/video_ocean.rs", 3, "Water"),
     ("src/app/settings_page/video_river.rs", 3, "River"),
     ("src/app/settings_page/video_lava.rs", 3, "Lava"),
-    ("src/app/settings_page/video_lava.rs", 3, "Slime"),
     ("src/app/settings_page/video_glass.rs", 3, "Glass"),
     ("src/app/settings_page/video_optimizations.rs", 3, "Optimizations"),
     ("src/app/settings_page/audio.rs", 4, "None"),
@@ -144,9 +143,6 @@ pub fn generate(manifest: &Path, out: &Path) -> std::io::Result<()> {
             let surface = text.find("fn egui_surface(").unwrap();
             let water = text.find("fn egui_water(").unwrap();
             if section == "Surface" { &text[surface..water] } else { &text[water..] }
-        } else if path.ends_with("settings_page/video_lava.rs") {
-            let slime = text.find("fn slime_rows(").unwrap();
-            if section == "Slime" { &text[slime..] } else { &text[..slime] }
         } else if path.ends_with("egui_settings/image.rs") {
             let visibility = text.find("fn egui_visibility(").unwrap();
             if section == "Display" { &text[..visibility] } else { &text[visibility..] }

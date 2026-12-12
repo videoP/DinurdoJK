@@ -113,6 +113,7 @@ struct BakeHudRow<'a> {
     // weighted job fraction. Cache checks/preparation have no measured total.
     stage_fraction: bool,
     indeterminate: bool,
+    step_count: bool,
 }
 
 fn direct_hud_stage(label: &str, method: u8, sky_method: u8) -> (&str, BakeBackend) {
@@ -165,19 +166,24 @@ pub(in crate::ui) fn build_progress_hud(
 ) {
     let ao = ui.static_ao_progress.as_ref().map(|progress| BakeHudRow {
         title: "Baked AO", stage: "Occlusion / cache", backend: BakeBackend::Cpu,
-        progress, stage_fraction: false, indeterminate: progress.total == 0,
+        progress, stage_fraction: false, indeterminate: progress.total == 0, step_count: false,
     });
     let direct = ui.sun_bake_progress.as_ref().map(|progress| {
         let (stage, backend) = direct_hud_stage(progress.label, crate::renderer::BAKED_LOCAL_METHOD, crate::renderer::BAKED_SKY_METHOD);
         BakeHudRow { title: "Direct lighting", stage, backend, progress,
-            stage_fraction: progress.label == "BAKE: MAP LIGHTS", indeterminate: progress.total == 0 }
+            stage_fraction: progress.label == "BAKE: MAP LIGHTS", indeterminate: progress.total == 0, step_count: false }
     });
     let gi = ui.world_gi_progress.as_ref().map(|progress| {
         let (stage, backend, indeterminate) = gi_hud_stage(progress.label);
         BakeHudRow { title: "Global illumination", stage, backend, progress,
-            stage_fraction: true, indeterminate: indeterminate || progress.total == 0 }
+            stage_fraction: true, indeterminate: indeterminate || progress.total == 0, step_count: false }
     });
-    let rows = [ao, direct, gi];
+    let fluid = ui.fluid_spawn_progress.as_ref().map(|progress| BakeHudRow {
+        title: "Fluid spawn", stage: progress.label,
+        backend: if progress.total == 0 { BakeBackend::Waiting } else if progress.completed < 2 { BakeBackend::Cpu } else { BakeBackend::Mixed },
+        progress, stage_fraction: false, indeterminate: progress.total == 0, step_count: true,
+    });
+    let rows = [ao, direct, gi, fluid];
     let shader = ui.shader_compile_hud.as_ref();
     let bake_count = rows.iter().flatten().count();
     if (shader.is_none() && bake_count == 0) || w == 0 || h == 0 { return; }
@@ -214,7 +220,9 @@ pub(in crate::ui) fn build_progress_hud(
         let small = 13.0 * scale;
         let baseline = txt.baseline_in([left, top+3.0*scale, right-left, 19.0*scale], px);
         let fraction = loading_fraction(row.progress);
-        let percent = if row.indeterminate { String::new() } else if row.stage_fraction {
+        let percent = if row.indeterminate { String::new() } else if row.step_count {
+            format!("Step {}/{}", row.progress.completed + 1, row.progress.total)
+        } else if row.stage_fraction {
             format!("{}% stage", (fraction * 100.0).round() as u32)
         } else { format!("{}%", (fraction * 100.0).round() as u32) };
         txt.draw_right(out, &percent, right, baseline, px, LOAD_LABEL());

@@ -193,9 +193,6 @@ impl App {
         rows.cvar_choice("Jiggle physics",
             "Who gets soft-tissue size and motion. Breast/glute size and breast/glute/stomach secondary motion, by the loaded model's authored sex. Client physics must also be on.",
             "r_jigglePhysics", &[("0", "Off"), ("1", "Female"), ("2", "Male"), ("3", "Both")], &v.jiggle_physics.to_string());
-        rows.cvar_choice("Solver",
-            "Secondary-motion algorithm. KawaiiPhysics uses fixed-step point integration; JigglePhysics ports naelstrof/JigglePhysics' relativistic Verlet with angle/length constraints for a Motionless Root virtual child.",
-            "r_jiggleSolver", &[("0", "KawaiiPhysics"), ("1", "JigglePhysics")], &v.jiggle_solver.to_string());
         for (label, tip, current, max, cvar) in [
             ("Overall motion", "Global multiplier for all soft-tissue displacement.", v.jiggle_strength, 2.0, "r_jiggleStrength"),
             ("Breast motion", "Multiplier for chest-region displacement only.", v.jiggle_breast_strength, 2.0, "r_jiggleBreastStrength"),
@@ -219,34 +216,21 @@ impl App {
             rows.cvar_slider(label, tip, cvar, current, -8.0, 8.0, 0.05);
             rows.display_last(&format!("{current:+.2} u"));
         }
-        if v.jiggle_solver == 0 {
-            rows.section("KawaiiPhysics");
-            rows.note("Overall multipliers apply to every region; breast/glute/stomach multipliers stack on top.", Tone::Faint);
-            for (label, tip, current, cvar) in [
-                ("Overall stiffness", "Stiffness multiplier for all regions. Higher pulls the soft point toward the animated pose faster.", v.jiggle_stiffness, "r_jiggleStiffness"),
-                ("Overall damping", "Damping multiplier for all regions. Higher removes secondary velocity faster.", v.jiggle_damping, "r_jiggleDamping"),
-                ("Breast stiffness", "Breast-only stiffness multiplier. Lower = slower, heavier bounce; higher = quicker and tighter.", v.jiggle_breast_stiffness, "r_jiggleBreastStiffness"),
-                ("Breast damping", "Breast-only damping multiplier. Lower bounces longer; higher settles sooner.", v.jiggle_breast_damping, "r_jiggleBreastDamping"),
-                ("Stomach stiffness", "Stomach-only stiffness multiplier. Lower gives a slower, heavier bounce.", v.jiggle_stomach_stiffness, "r_jiggleStomachStiffness"),
-                ("Stomach damping", "Stomach-only damping multiplier. Higher settles motion sooner.", v.jiggle_stomach_damping, "r_jiggleStomachDamping"),
-                ("Glute stiffness", "Glute-only stiffness multiplier. Lower = slower, heavier bounce; higher = quicker and tighter.", v.jiggle_glute_stiffness, "r_jiggleGluteStiffness"),
-                ("Glute damping", "Glute-only damping multiplier. Lower bounces longer; higher settles sooner.", v.jiggle_glute_damping, "r_jiggleGluteDamping"),
-            ] {
-                rows.cvar_slider(label, tip, cvar, current, 0.0, 3.0, 0.01);
-            }
-        } else {
-            rows.section("JigglePhysics");
-            for (label, tip, current, max, cvar) in [
-                ("Stiffness", "Target-angle constraint strength. 0 to 1.", v.jiggle_jp_stiffness, 1.0, "r_jiggleJPStiffness"),
-                ("Drag", "Mechanical drag. Damps motion relative to the parent/root (0 to 1).", v.jiggle_jp_drag, 1.0, "r_jiggleJPDrag"),
-                ("Air drag", "Damps inherited world/root motion. Separately from local oscillation (0 to 1).", v.jiggle_jp_air_drag, 1.0, "r_jiggleJPAirDrag"),
-                ("Stretch", "Length correction. 0 enforces authored length fully; 1 makes length correction track Stiffness.", v.jiggle_jp_stretch, 1.0, "r_jiggleJPStretch"),
-                ("Soften", "Less stiffness near the rest target. So small oscillation survives.", v.jiggle_jp_soften, 1.0, "r_jiggleJPSoften"),
-                ("Gravity", "Gravity multiplier. 0 is the body-tissue default here; raise it for deliberate droop.", v.jiggle_jp_gravity, 2.0, "r_jiggleJPGravity"),
-            ] {
-                rows.cvar_slider(label, tip, cvar, current, 0.0, max, 0.01);
-            }
+        rows.section("KawaiiPhysics");
+        rows.note("Overall multipliers apply to every region; breast/glute/stomach multipliers stack on top.", Tone::Faint);
+        for (label, tip, current, cvar) in [
+            ("Overall stiffness", "Stiffness multiplier for all regions. Higher pulls the soft point toward the animated pose faster.", v.jiggle_stiffness, "r_jiggleStiffness"),
+            ("Overall damping", "Damping multiplier for all regions. Higher removes secondary velocity faster.", v.jiggle_damping, "r_jiggleDamping"),
+            ("Breast stiffness", "Breast-only stiffness multiplier. Lower = slower, heavier bounce; higher = quicker and tighter.", v.jiggle_breast_stiffness, "r_jiggleBreastStiffness"),
+            ("Breast damping", "Breast-only damping multiplier. Lower bounces longer; higher settles sooner.", v.jiggle_breast_damping, "r_jiggleBreastDamping"),
+            ("Stomach stiffness", "Stomach-only stiffness multiplier. Lower gives a slower, heavier bounce.", v.jiggle_stomach_stiffness, "r_jiggleStomachStiffness"),
+            ("Stomach damping", "Stomach-only damping multiplier. Higher settles motion sooner.", v.jiggle_stomach_damping, "r_jiggleStomachDamping"),
+            ("Glute stiffness", "Glute-only stiffness multiplier. Lower = slower, heavier bounce; higher = quicker and tighter.", v.jiggle_glute_stiffness, "r_jiggleGluteStiffness"),
+            ("Glute damping", "Glute-only damping multiplier. Lower bounces longer; higher settles sooner.", v.jiggle_glute_damping, "r_jiggleGluteDamping"),
+        ] {
+            rows.cvar_slider(label, tip, cvar, current, 0.0, 3.0, 0.01);
         }
+
     }
 
     fn limb_cloth_rows(&self, rows: &mut Rows, d: &VideoSettings) {

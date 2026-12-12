@@ -17,7 +17,7 @@ fn acid_shade(in: LavaVertexOut, front: bool) -> NinjaLavaSurface {
 // as the SURFACE graph adds SimVelocity to TileMap1Velocity (zero for authored sheets).
 fn acid_shade_with_sim(world_xy: vec2<f32>, sim: vec4<f32>, trail_n: vec3<f32>, event_slope: vec2<f32>,
     tint: vec3<f32>, flow_velocity: vec2<f32>, front: bool) -> NinjaLavaSurface {
-    // r_lavaWake trail: RG velocity, B density (idle 0, 0, 1). Only a real furrow
+    // Enhanced water wake trail: RG velocity, B density (idle 0, 0, 1). Only a real furrow
     // (painted density) stirs: residual sim velocity is thresholded so it cannot
     // restyle the whole pool, and the colour advection is kept small.
     let furrow = 1.0 - clamp(sim.b, 0.0, 1.0);

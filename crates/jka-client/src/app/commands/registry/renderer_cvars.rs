@@ -776,18 +776,11 @@ app_cvars! {
             )
             .with_text_setter(App::cvar_set_r_depthoffield, None),
         config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.depth_of_field_strength = value
-                            .parse::<f32>()
-                            .ok()
-                            .filter(|strength| strength.is_finite())
-                            .map(|strength| strength.clamp(0.0, 1.0))
-                            .unwrap_or(settings.depth_of_field_strength);
-                        // Legacy configs predate r_dofMode. A nonzero strength
-                        // was equivalent to On, so maintain that behavior.
-                        if settings.depth_of_field_strength > 0.001 && settings.dof_mode == DofMode::Off {
-                            settings.dof_mode = DofMode::On;
+                load_video: Some(|settings, _name, value, context| {
+                    if let Ok(strength) = value.parse::<f32>() {
+                        if strength.is_finite() {
+                            settings.depth_of_field_strength = strength.clamp(0.0, 1.0);
+                            context.dof_strength_seen = true;
                         }
                     }
                 }),
@@ -3801,23 +3794,6 @@ app_cvars! {
         ]
     }
 
-    APP_CG_EMOTECUBIC {
-        runtime: CvarDef::new("cg_emoteCubic", "1", "0|1", "Bounded four-frame Catmull-Rom interpolation for emote body, props and source contact heights at render rate. Does not change playback speed or audio timing.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
-            |app: &App| CvarValue::String(bool_value(app.video.emote_cubic)),
-            |app,value|App::cvar_set_cg_emotecubic(app,APP_CG_EMOTECUBIC.entry.name,&value.to_string())).with_text_setter(App::cvar_set_cg_emotecubic,None),
-        config: CvarBinding {
-            load_video: Some(|settings,_name,value,_context|{settings.emote_cubic=parse_bool(value).unwrap_or(settings.emote_cubic);}),
-            archive:Some((27346,|state|bool_value(state.video.emote_cubic))),
-            ..CvarBinding::NONE
-        },
-        implementations:[impl App {
-            fn cvar_set_cg_emotecubic(&mut self,name:&str,value:&str)->Result<(),String>{
-                self.video.emote_cubic=Self::parse_cvar_bool(name,value)?;
-                crate::emotes::set_cubic_interpolation(self.video.emote_cubic);
-                self.mark_config_dirty();self.publish_ui();Ok(())
-            }
-        }]
-    }
     APP_CG_EMOTEEFFECTS {
         runtime: CvarDef::new("cg_emoteEffects", "1", "0|1", "Draw baked Niagara particle effects (sparkles, smoke, confetti, lights) on emotes. Effects are compiled offline; this does not run Unreal code.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(bool_value(app.video.emote_effects)),
@@ -4707,30 +4683,20 @@ app_cvars! {
         ]
     }
 
-    APP_R_GLASSSTYLE {
+
+    APP_R_GLASSBLUR {
         runtime: CvarDef::new(
-            "r_glassStyle", "", "bevy|frosted|liquid|ocean",
-            "Live glass style. Applies a preset and resets glass tuning controls: bevy=physical transmission, frosted=blur, liquid=static distortion/color separation, ocean=animated water-like distortion.",
+            "r_glassBlur", "", "0..64", "Additional transmission blur radius in screen pixels. Live for promoted Liquid glass.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
-            |_app: &App| CvarValue::String(crate::glass::settings().style.name().to_owned()),
-            |app, value| App::cvar_set_glass_style(app, APP_R_GLASSSTYLE.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_glass_style, None),
+            |_app: &App| CvarValue::String(crate::glass::value("r_glassBlur").to_string()),
+            |app, value| App::cvar_set_glass_control(app, APP_R_GLASSBLUR.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_glass_control, None),
         config: CvarBinding {
-            load_video: Some(|_settings, _name, value, _context| {
-                if let Some(style) = crate::glass::Style::parse(value) { crate::glass::set_style(style); }
-            }),
-            archive: Some((26005, |_state| crate::glass::settings().style.name().to_owned())),
+            load_video: Some(|_settings, _name, value, _context| { let _ = crate::glass::set_value("r_glassBlur", value); }),
+            archive: Some((26006, |_state| crate::glass::value("r_glassBlur").to_string())),
             ..CvarBinding::NONE
         },
-        implementations: [
-            impl App {
-                fn cvar_set_glass_style(&mut self, _name: &str, value: &str) -> Result<(), String> {
-                    let style = crate::glass::Style::parse(value).ok_or_else(|| "r_glassStyle: bevy, frosted, liquid, or ocean".to_owned())?;
-                    crate::glass::set_style(style);
-                    self.mark_config_dirty();
-                    self.publish_ui();
-                    Ok(())
-                }
+        implementations: [impl App {
                 fn cvar_set_glass_control(&mut self, name: &str, value: &str) -> Result<(), String> {
                     crate::glass::set_value(name, value)?;
                     self.mark_config_dirty();
@@ -4743,28 +4709,12 @@ app_cvars! {
                     self.publish_ui();
                     Ok(())
                 }
-            }
-        ]
-    }
-
-    APP_R_GLASSBLUR {
-        runtime: CvarDef::new(
-            "r_glassBlur", "", "0..64", "Additional transmission blur radius in screen pixels. Live for all promoted glass styles.",
-            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
-            |_app: &App| CvarValue::String(crate::glass::value("r_glassBlur").to_string()),
-            |app, value| App::cvar_set_glass_control(app, APP_R_GLASSBLUR.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_glass_control, None),
-        config: CvarBinding {
-            load_video: Some(|_settings, _name, value, _context| { let _ = crate::glass::set_value("r_glassBlur", value); }),
-            archive: Some((26006, |_state| crate::glass::value("r_glassBlur").to_string())),
-            ..CvarBinding::NONE
-        },
-        implementations: []
+            }]
     }
 
     APP_R_GLASSDISTORTION {
         runtime: CvarDef::new(
-            "r_glassDistortion", "", "0..8", "Refraction displacement multiplier; 0 disables distortion. Live for all promoted glass styles.",
+            "r_glassDistortion", "", "0..8", "Refraction displacement multiplier; 0 disables distortion. Live for promoted Liquid glass.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |_app: &App| CvarValue::String(crate::glass::value("r_glassDistortion").to_string()),
             |app, value| App::cvar_set_glass_control(app, APP_R_GLASSDISTORTION.entry.name, &value.to_string()),
@@ -4779,7 +4729,7 @@ app_cvars! {
 
     APP_R_GLASSDISPERSION {
         runtime: CvarDef::new(
-            "r_glassDispersion", "", "0..0.25", "Red/blue separation as a fraction of refraction displacement. Live for all promoted glass styles.",
+            "r_glassDispersion", "", "0..0.25", "Red/blue separation as a fraction of refraction displacement. Live for promoted Liquid glass.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |_app: &App| CvarValue::String(crate::glass::value("r_glassDispersion").to_string()),
             |app, value| App::cvar_set_glass_control(app, APP_R_GLASSDISPERSION.entry.name, &value.to_string()),
@@ -4794,7 +4744,7 @@ app_cvars! {
 
     APP_R_GLASSROUGHNESS {
         runtime: CvarDef::new(
-            "r_glassRoughness", "", "0..1", "Surface roughness controls Bevy-style transmission blur. Live for all promoted glass styles.",
+            "r_glassRoughness", "", "0..1", "Surface roughness controls Bevy-style transmission blur. Live for promoted Liquid glass.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |_app: &App| CvarValue::String(crate::glass::value("r_glassRoughness").to_string()),
             |app, value| App::cvar_set_glass_control(app, APP_R_GLASSROUGHNESS.entry.name, &value.to_string()),
@@ -4809,7 +4759,7 @@ app_cvars! {
 
     APP_R_GLASSTHICKNESS {
         runtime: CvarDef::new(
-            "r_glassThickness", "", "0.1..128", "Approximate glass thickness in map units; increases refraction. Live for all promoted glass styles.",
+            "r_glassThickness", "", "0.1..128", "Approximate glass thickness in map units; increases refraction. Live for promoted Liquid glass.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |_app: &App| CvarValue::String(crate::glass::value("r_glassThickness").to_string()),
             |app, value| App::cvar_set_glass_control(app, APP_R_GLASSTHICKNESS.entry.name, &value.to_string()),
@@ -4824,7 +4774,7 @@ app_cvars! {
 
     APP_R_GLASSIOR {
         runtime: CvarDef::new(
-            "r_glassIOR", "", "1..2.5", "Index of refraction; 1.5 is ordinary glass. Live for all promoted glass styles.",
+            "r_glassIOR", "", "1..2.5", "Index of refraction; 1.5 is ordinary glass. Live for promoted Liquid glass.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |_app: &App| CvarValue::String(crate::glass::value("r_glassIOR").to_string()),
             |app, value| App::cvar_set_glass_control(app, APP_R_GLASSIOR.entry.name, &value.to_string()),
@@ -4839,7 +4789,7 @@ app_cvars! {
 
     APP_R_GLASSTINTSTRENGTH {
         runtime: CvarDef::new(
-            "r_glassTintStrength", "", "0..1", "Amount of authored chromatic tint and r_glassTint applied to transmission. Live for all promoted glass styles.",
+            "r_glassTintStrength", "", "0..1", "Amount of authored chromatic tint and r_glassTint applied to transmission. Live for promoted Liquid glass.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |_app: &App| CvarValue::String(crate::glass::value("r_glassTintStrength").to_string()),
             |app, value| App::cvar_set_glass_control(app, APP_R_GLASSTINTSTRENGTH.entry.name, &value.to_string()),
@@ -4854,7 +4804,7 @@ app_cvars! {
 
     APP_R_GLASSREFLECTION {
         runtime: CvarDef::new(
-            "r_glassReflection", "", "0..1", "Fresnel environment contribution; 0 disables it. Live for all promoted glass styles.",
+            "r_glassReflection", "", "0..1", "Fresnel environment contribution; 0 disables it. Live for promoted Liquid glass.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |_app: &App| CvarValue::String(crate::glass::value("r_glassReflection").to_string()),
             |app, value| App::cvar_set_glass_control(app, APP_R_GLASSREFLECTION.entry.name, &value.to_string()),
@@ -5077,35 +5027,7 @@ app_cvars! {
         implementations: []
     }
 
-    APP_R_GLASSWAVINESS {
-        runtime: CvarDef::new(
-            "r_glassWaviness", "", "0..4", "Procedural surface waves; 0 keeps the flat center clear. Live for promoted glass.",
-            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
-            |_app: &App| CvarValue::String(crate::glass::value("r_glassWaviness").to_string()),
-            |app, value| App::cvar_set_glass_control(app, APP_R_GLASSWAVINESS.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_glass_control, None),
-        config: CvarBinding {
-            load_video: Some(|_settings, _name, value, _context| { let _ = crate::glass::set_value("r_glassWaviness", value); }),
-            archive: Some((26028, |_state| crate::glass::value("r_glassWaviness").to_string())),
-            ..CvarBinding::NONE
-        },
-        implementations: []
-    }
 
-    APP_R_GLASSANIMATIONSPEED {
-        runtime: CvarDef::new(
-            "r_glassAnimationSpeed", "", "0..4", "Surface wave animation rate; 0 freezes waves. Live for promoted glass.",
-            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
-            |_app: &App| CvarValue::String(crate::glass::value("r_glassAnimationSpeed").to_string()),
-            |app, value| App::cvar_set_glass_control(app, APP_R_GLASSANIMATIONSPEED.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_glass_control, None),
-        config: CvarBinding {
-            load_video: Some(|_settings, _name, value, _context| { let _ = crate::glass::set_value("r_glassAnimationSpeed", value); }),
-            archive: Some((26029, |_state| crate::glass::value("r_glassAnimationSpeed").to_string())),
-            ..CvarBinding::NONE
-        },
-        implementations: []
-    }
 
     APP_R_GLASSEDGEPROFILE {
         runtime: CvarDef::new(

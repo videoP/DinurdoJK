@@ -123,9 +123,8 @@ impl App {
         let a = f.content;
         let bottom = f.card[1] + f.card[3] - 18.0 * s;
         let mut y = a[1];
-        b.check([a[0], y, 180.0 * s, 30.0 * s], "Smooth emotes", self.video.emote_cubic, Action::EmoteCubic);
-        b.check([a[0] + 186.0 * s, y, 130.0 * s, 30.0 * s], "Effects", self.video.emote_effects, Action::EmoteEffects);
-        b.tip([a[0] + 186.0 * s, y, 130.0 * s, 30.0 * s], &["Particles, smoke, sparkles and lights", "Compiled from the emote's Niagara systems"]);
+        b.check([a[0], y, 130.0 * s, 30.0 * s], "Effects", self.video.emote_effects, Action::EmoteEffects);
+        b.tip([a[0], y, 130.0 * s, 30.0 * s], &["Particles, smoke, sparkles and lights", "Compiled from the emote's Niagara systems"]);
         let bw = 96.0 * s;
         b.button([a[0] + a[2] - 2.0 * bw - 8.0 * s, y, bw, 30.0 * s], "Stop", false, true, Action::EmoteStop);
         b.button([a[0] + a[2] - bw, y, bw, 30.0 * s], "Refresh", false, true, Action::EmoteRefresh);
@@ -282,10 +281,6 @@ impl App {
 
     pub(super) fn profile_emote_action(&mut self, action: Action) {
         match action {
-            Action::EmoteCubic => {
-                let on = !self.video.emote_cubic;
-                let _ = self.profile_set_cvar("cg_emoteCubic", if on { "1" } else { "0" });
-            }
             Action::EmoteEffects => {
                 let on = !self.video.emote_effects;
                 let _ = self.profile_set_cvar("cg_emoteEffects", if on { "1" } else { "0" });
