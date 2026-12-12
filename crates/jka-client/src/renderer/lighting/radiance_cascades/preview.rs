@@ -1,17 +1,14 @@
-//! Live RC frame dispatcher: raw diagnostic or experimental shaded BSP bounce.
-//! Existing direct-light backend is retained.
-use super::{Cascades, Config, emitters::{EmitterList, TransientCalibration},
-    receivers::Receivers, rigid_scene::RigidScene, static_scene::StaticScene,
+//! GI frame dispatcher: the realtime surfel methods (3-5) and the Cached
+//! World GI RNM producer (internal method 2).
+use super::{receivers::Receivers, rigid_scene::RigidScene, static_scene::StaticScene,
     trace::{self, Sources, Tracer}};
 use crate::{renderer::{TransientLight, lighting::ray_tracing::RayTracedShadowResources}, scene::DirectionalSun};
 use wgpu::util::DeviceExt;
 
-/// (render size, target format, shaded receiver path, [probe spacing, base
-/// directions per axis, cascades, base interval f32 bits, interval growth,
-/// depth-aware interpolation, method (0 SPWI, 1 Split RC), split grid f32
-/// bits, split log2 base probes]). Any change rebuilds the cascade storage.
-/// Atlas extent (method 4) or UV density (method 5), then shaded GI source
-/// selection. Source changes must not retain the previous bounce history.
+/// (render size, target format, shaded receiver path, quality words with the
+/// method in [6], atlas extent (method 4) or UV density (method 5), shaded GI
+/// source selection). Cached World GI (method 2) packs its bake settings into
+/// the quality words (draw.rs). Any change rebuilds the preview.
 pub(in crate::renderer) type PreviewKey = ([u32;2], wgpu::TextureFormat, bool, [u32;10], u32, u8);
 pub(in crate::renderer) struct PreviewCache {
     pub key: PreviewKey,
@@ -20,7 +17,7 @@ pub(in crate::renderer) struct PreviewCache {
 }
 impl PreviewCache {
     pub(in crate::renderer) fn new(device: &wgpu::Device, queue: &wgpu::Queue, adapter: &wgpu::Adapter, key: PreviewKey, bake: Option<super::rnm_bake::BakeSource>, world: Option<&crate::renderer::WorldGpu>) -> Self {
-        let [spacing,dim,levels,interval0,growth,depth_aware,method,..]=key.3;
+        let method=key.3[6];
         let validation = (method >= 3).then(|| device.push_error_scope(wgpu::ErrorFilter::Validation));
         let result = Preview::new(device, queue, adapter, key.0, key.1, key.2, key.3, key.4, bake, world);
         let result = match validation.and_then(|scope| crate::renderer::block_on(scope.pop())) {
@@ -28,9 +25,7 @@ impl PreviewCache {
             None => result,
         };
         let preview = match result {
-            Ok(preview) if method==1 => { eprintln!("[RC] split radiance cascades ready: {}x{}",key.0[0],key.0[1]); Some(preview) },
-            Ok(preview) if method>=2 => Some(preview),
-            Ok(preview) => { eprintln!("[RC] cascades ready: {}x{}, {levels} cascades, {spacing}px probe spacing, {dim}x{dim} base directions, interval {:.2} units x{growth}, depth-aware {depth_aware}",key.0[0],key.0[1],f32::from_bits(interval0)); Some(preview) },
+            Ok(preview) => Some(preview),
             Err(error) => { eprintln!("[RC] preview unavailable: {error}"); None },
         };
         Self { key, preview, atlas_map: None }
@@ -38,9 +33,6 @@ impl PreviewCache {
 }
 
 enum Method {
-    Spwi(Cascades),
-    Split(super::split::Split),
-    Bake(super::rnm_bake::RnmBake),
     Cached(super::cached_bake::CachedBake),
     Surfel(crate::renderer::lighting::surfel_gi::live::Live),
 }
@@ -55,10 +47,6 @@ pub(super) struct SinglePreview {
     display_params: wgpu::Buffer,
     pub(super) forward: Option<super::forward::Forward>,
     last_error: Option<String>,
-    last_skipped: Option<usize>,
-    /// World-to-clip and camera of the frame whose receiver images `forward`
-    /// holds; consumed by the next frame's FEEDBACK bounce.
-    history: Option<([[f32;4];4],[f32;3])>,
 }
 impl SinglePreview {
     pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue, adapter: &wgpu::Adapter, size: [u32;2], format: wgpu::TextureFormat, shaded: bool, quality: [u32;10], atlas_setting: u32,
@@ -66,7 +54,7 @@ impl SinglePreview {
         // Full resolution receiver + output, sparse screen-space cascade probes.
         // Cap allocations before creating pipelines; 4K can exceed binding limits.
         let atlas_mode = quality[6] >= 4;
-        let tracer = if quality[6]>=3 {None} else {Some(Tracer::new(device)?)};
+        let tracer = if quality[6]==2 {Some(Tracer::new(device)?)} else {None};
         let receivers = if atlas_mode { None }
             else { Some(Receivers::new(device,size,128*1024*1024).map_err(str::to_owned)?) };
         let method = if quality[6]>=3 {
@@ -83,24 +71,11 @@ impl SinglePreview {
             }));
             Method::Surfel(Live::new(device,queue,adapter,size,shaded,atlas_source,probe_source)?)
         } else if quality[6]==2 {
-            if !shaded { return Err("the lightmap bake (r_rcMethod 2) has no raw preview; use r_rcWorldBounce".into()); }
+            // Internal method 2 is only the Cached World GI RNM producer.
+            if !shaded || atlas_setting!=1 { return Err("RNM bake is reserved for Cached World GI".into()); }
             let source=bake.ok_or("lightmap bake: this map has no lightmap receivers")?;
-            if atlas_setting==1 {
-                Method::Cached(super::cached_bake::CachedBake::new(device,source,world.ok_or("cached World GI needs a BSP world")?)?)
-            } else {Method::Bake(super::rnm_bake::RnmBake::new(device,source)?)}
-        } else if quality[6]==1 {
-            Method::Split(super::split::Split::new(device,super::split::SplitConfig {
-                screen:size, log2_probes:quality[8], base_grid_size:f32::from_bits(quality[7]), cascades:4,
-            })?)
-        } else { Method::Spwi(Cascades::new(device,Config {
-            screen:size, base_spacing:quality[0], base_ray_dim:quality[1], levels:quality[2],
-            // Default: upstream DX12 RC3DSettings::rayLength0 = 5 MiniEngine
-            // units (cm) in map units (inches), growing x4 per cascade
-            // (rayScalingFactor). rc_3d instead doubles the interval per
-            // cascade. r_rcInterval0 / r_rcIntervalScale select either.
-            base_range:f32::from_bits(quality[3]), range_scale:quality[4] as f32, normal_bias:0.5, depth_aware:quality[5]!=0,
-            max_bytes:1024*1024*1024,
-        }).map_err(|e| format!("{e} (try a larger r_rcProbeSpacing, fewer r_rcRayDim or r_rcCascades)"))?) };
+            Method::Cached(super::cached_bake::CachedBake::new(device,source,world.ok_or("cached World GI needs a BSP world")?)?)
+        } else { return Err(format!("GI method {} is not available",quality[6])); };
         // Used when the sky source is off or the map has no skybox; the
         // tracer's static bind-group layout still needs a typed texture.
         let sky = device.create_texture(&wgpu::TextureDescriptor {
@@ -130,15 +105,14 @@ impl SinglePreview {
         let display_params=device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label:Some("RC preview display params"),contents:bytemuck::cast_slice(&params),usage:wgpu::BufferUsages::UNIFORM,
         });
-        let mode = if atlas_mode { quality[6] as f32 } else if matches!(method, Method::Bake(_) | Method::Cached(_)) { 3.0 } else { 2.0 };
+        let mode = if atlas_mode { quality[6] as f32 } else { 3.0 };
         let forward_size = if atlas_mode { [1,1] } else { size };
         let (atlas_layout, material_images, probe_volume) = match &method {
             Method::Surfel(surfel) => (surfel.atlas_layout(), surfel.material_images(), surfel.probe_volume()),
             Method::Cached(bake) => (bake.atlas_layout(),None,None),
-            _ => ([0;4], None, None),
         };
         let forward = if shaded && !matches!(&method,Method::Cached(_)) { Some(super::forward::Forward::new(device,forward_size,mode,atlas_layout,material_images,probe_volume,false,world_contributes)?) } else { None };
-        Ok(Self { method, receivers, tracer, black_sky, sky, display_pipeline, display_params, forward, last_error:None,last_skipped:None,history:None })
+        Ok(Self { method, receivers, tracer, black_sky, sky, display_pipeline, display_params, forward, last_error:None })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -148,25 +122,17 @@ impl SinglePreview {
         camera_pos_time:[f32;4],celestial:Option<DirectionalSun>,night:bool,
         lights:&[TransientLight],lamps:&[crate::renderer::lighting::surfel_gi::live::RcLamp],brightness:f32,
         sky_source:Option<super::sky_bake::SkySource>,sky_scale:f32, entity_probes_enabled:bool,
-        surfel_ray_budget:u32,
+        surfel_ray_budget:u32, direct:Option<&crate::renderer::lighting::lightmap_sun::StaticSun>,
         timer:&mut dyn FnMut(&mut wgpu::CommandEncoder,u8,bool)) -> Option<wgpu::Buffer> {
         let mut flags=0;
         if mode&1!=0 { flags|=trace::LOCAL_DIRECT; }
         if mode&2!=0 { flags|=trace::LOCAL_BOUNCE; }
         if mode&4!=0 { flags|=if night { trace::MOON_BOUNCE } else { trace::SUN_BOUNCE }; }
         if mode&8!=0 { flags|=trace::EMISSION; }
-        // Mode 32: multi-bounce. Split RC reads its own world-space cache at
-        // hits (Chandra sample_secondary + secondary rays); SPWI reads the
-        // previous frame's shaded receivers.
+        // Mode 32: multi-bounce. The RNM bake needs the hit triangle that
+        // CACHE_SECONDARY records for its direct-light cache lookup.
         let surfel = matches!(self.method, Method::Surfel(_));
-        let split = matches!(self.method, Method::Split(_) | Method::Bake(_) | Method::Cached(_));
-        if split && mode&32!=0 { flags|=trace::CACHE_SECONDARY; }
-        let feedback = (!split && !surfel && mode&32!=0).then_some(()).and(self.forward.as_ref()).zip(self.history);
-        if feedback.is_some() { flags|=trace::FEEDBACK; }
-        let history = feedback.map(|(forward,(view_projection,camera))| {
-            let (light,receiver) = forward.images();
-            trace::History { light, receiver, view_projection, camera }
-        });
+        if !surfel && mode&32!=0 { flags|=trace::CACHE_SECONDARY; }
         // Mode 16: sky radiance on outermost-cascade misses.
         let sky_source=sky_source.filter(|_| mode&16!=0);
         if sky_source.is_some() { flags|=trace::SKY; }
@@ -178,18 +144,6 @@ impl SinglePreview {
             let rgb=glam::Vec3::from_array(sun.color)*(sun.intensity.max(0.0)/255.0*std::f32::consts::PI);
             ([dir.x,dir.y,dir.z,131072.0],[rgb.x,rgb.y,rgb.z,0.0])
         });
-        let emitters=if !surfel && mode&3!=0 && brightness.is_finite() && brightness>0.0 {
-            // Deliberate provisional calibration in world units: these are
-            // finite luminous proxies, not legacy attenuation radii. The raw
-            // view is intended to expose undersampling and scale issues.
-            EmitterList::from_transients(lights,TransientCalibration {
-                saber_radius:2.0,point_radius:4.0,radiance_gain:brightness,
-            }).unwrap_or_default()
-        } else { EmitterList::default() };
-        if self.last_skipped!=Some(emitters.skipped) {
-            if emitters.skipped!=0 { eprintln!("[RC] omitted {} finite emitters (unsupported or cap)",emitters.skipped); }
-            self.last_skipped=Some(emitters.skipped);
-        }
         let sources=Sources {
             flags,camera_pos_time,
             sun_direction:if night {[0.0;4]} else {direction},
@@ -198,7 +152,7 @@ impl SinglePreview {
             moon_irradiance:if night {irradiance} else {[0.0;4]},
             surface_bias:0.5,sky_gain:if sky_source.is_some() {sky_scale} else {0.0},local_bounce_samples:2,sky_bounce_samples:1,sky_trace_distance:131072.0,
         };
-        if matches!(self.method,Method::Bake(_) | Method::Cached(_)) {
+        if let Method::Cached(bake)=&mut self.method {
             // Fixed map fixtures only, packed in the existing emitter binding
             // with the RNM-only MAP_LAMPS discriminator.
             let mut fixtures:Vec<_>=lamps.iter().map(|l|super::emitters::Emitter{
@@ -215,12 +169,7 @@ impl SinglePreview {
             };
             let sky=match sky_source {Some(source)=>self.sky.view(device,encoder,source),None=>&self.black_sky};
             let tracer=self.tracer.as_ref().expect("RC bake tracer");
-            let ready=match &mut self.method {
-                Method::Cached(bake)=>bake.record(device,queue,encoder,tracer,scene,rt,rigid,sky,sources,&fixtures,sky_hash,surfel_ray_budget,timer),
-                Method::Bake(bake)=>match tracer.record_bake(device,encoder,bake,scene,rt,rigid,sky,sources,&fixtures,sky_hash,131_072,timer) {
-                    Ok(())=>{self.last_error=None;true},Err(error)=>{if self.last_error.as_ref()!=Some(&error){eprintln!("[RC] frame skipped: {error}");}self.last_error=Some(error);false}
-                },_=>unreachable!(),
-            };
+            let ready=bake.record(device,queue,encoder,tracer,scene,rt,rigid,sky,sources,&fixtures,sky_hash,surfel_ray_budget,direct,timer);
             return if ready {self.receivers.as_ref().map(|r|r.buffer().clone())}else{None};
         }
         let Some((depth,normals)) = screen else { return None };
@@ -230,29 +179,19 @@ impl SinglePreview {
             None=>&self.black_sky,
         };
         use crate::renderer::lighting::surfel_gi::live::SurfelReceivers;
-        let result = match (&mut self.method, receivers) {
-            (Method::Spwi(cascades), Some(receivers)) => self.tracer.as_ref().expect("RC interval tracer").record(device,encoder,cascades,receivers,scene,rt,rigid,sky,sources,&emitters.emitters,history),
-            (Method::Split(split), Some(receivers)) => self.tracer.as_ref().expect("RC split tracer").record_split(device,encoder,split,receivers,scene,rt,rigid,sky,sources,&emitters.emitters,timer),
-            (Method::Surfel(surfel), receivers) => {
+        let result = match &mut self.method {
+            Method::Surfel(surfel) => {
                 let receivers = receivers.map_or(SurfelReceivers::Prepass(depth,normals), SurfelReceivers::Buffer);
                 surfel.record(device,encoder,receivers,inverse_vp,scene,rt,sky,mode,self.forward.as_ref().map(super::forward::Forward::images),sources,lights,lamps,brightness,entity_probes_enabled,surfel_ray_budget,timer)
             },
-            (Method::Spwi(_) | Method::Split(_), None) => Err("RC receivers were not allocated".into()),
-            (Method::Bake(_) | Method::Cached(_), _) => unreachable!("handled above"),
+            Method::Cached(_) => unreachable!("handled above"),
         };
         match result {
             Ok(output)=>{
                 self.last_error=None;
-                if let (Some(forward), Some(receivers)) = (self.forward.as_ref().filter(|_| !surfel), self.receivers.as_ref()) {
-                    forward.pack(device, encoder, receivers.buffer(), output, camera_pos_time);
-                    let view_projection = glam::Mat4::from_cols_array_2d(&inverse_vp).inverse();
-                    self.history = view_projection.is_finite().then(|| (view_projection.to_cols_array_2d(),
-                        [camera_pos_time[0],camera_pos_time[1],camera_pos_time[2]]));
-                }
                 Some(output.clone())
             },
             Err(error)=>{
-                self.history=None;
                 if self.last_error.as_ref()!=Some(&error) { eprintln!("[RC] frame skipped: {error}"); }
                 self.last_error=Some(error); None
             },
@@ -269,10 +208,8 @@ impl SinglePreview {
     /// Page-set identity and views for the RNM or texture-space surfel receiver.
     pub(in crate::renderer) fn bake_pages(&self) -> Option<(u64, &[crate::renderer::GpuImage])> {
         match &self.method {
-            Method::Bake(bake) => Some(bake.pages()),
             Method::Cached(bake) => bake.pages(),
             Method::Surfel(surfel) => surfel.atlas_pages(),
-            _ => None,
         }
     }
 
@@ -282,7 +219,7 @@ impl SinglePreview {
 
     /// The bake's model probe volume once it may replace the lightgrid volume.
     pub(in crate::renderer) fn bake_probe_volume(&self) -> Option<(u64, &wgpu::TextureView, &wgpu::Buffer)> {
-        match &self.method { Method::Bake(bake) => bake.probe_volume(), Method::Cached(bake)=>bake.probes(), _ => None }
+        match &self.method { Method::Cached(bake)=>bake.probes(), _ => None }
     }
 
     pub(in crate::renderer) fn forward_group(&mut self, device: &wgpu::Device,
@@ -335,17 +272,17 @@ impl Preview {
         camera_pos_time:[f32;4],celestial:Option<DirectionalSun>,night:bool,
         lights:&[TransientLight],lamps:&[crate::renderer::lighting::surfel_gi::live::RcLamp],brightness:f32,
         sky_source:Option<super::sky_bake::SkySource>,sky_scale:f32, entity_probes_enabled:bool,
-        cached_ray_budget:Option<u32>,
+        cached_ray_budget:Option<u32>, direct:Option<&crate::renderer::lighting::lightmap_sun::StaticSun>,
         timer:&mut dyn FnMut(&mut wgpu::CommandEncoder,u8,bool)) -> Option<wgpu::Buffer> {
         match self {
-            Self::Single(p)=>p.record(device,queue,encoder,screen,inverse_vp,scene,rt,rigid,mode,camera_pos_time,celestial,night,lights,lamps,brightness,sky_source,sky_scale,entity_probes_enabled,cached_ray_budget.unwrap_or_else(crate::renderer::surfel_ray_budget),timer),
+            Self::Single(p)=>p.record(device,queue,encoder,screen,inverse_vp,scene,rt,rigid,mode,camera_pos_time,celestial,night,lights,lamps,brightness,sky_source,sky_scale,entity_probes_enabled,cached_ray_budget.unwrap_or_else(crate::renderer::surfel_ray_budget),direct,timer),
             Self::Hybrid(h)=> {
                 use crate::renderer::{GI_WORLD,GI_DYNAMIC};
                 // A disabled lane is not traced, gathered or used as feedback.
                 let mut output=None;
                 let [world_rays,dynamic_rays]=h.ray_budgets(crate::renderer::surfel_ray_budget());
                 if h.selected & GI_WORLD != 0 {
-                    output=h.world.as_mut()?.record(device,queue,encoder,screen,inverse_vp,scene,rt,rigid,32|4|16,camera_pos_time,celestial,night,&[],lamps,brightness,sky_source,sky_scale,entity_probes_enabled,world_rays,timer);
+                    output=h.world.as_mut()?.record(device,queue,encoder,screen,inverse_vp,scene,rt,rigid,32|4|16,camera_pos_time,celestial,night,&[],lamps,brightness,sky_source,sky_scale,entity_probes_enabled,world_rays,None,timer);
                     if output.is_none() { return None; }
                 }
                 if h.selected & GI_DYNAMIC != 0 {
@@ -353,7 +290,7 @@ impl Preview {
                     // lanes run. RcTrace brackets their combined work.
                     let mut no_timer=|_:&mut wgpu::CommandEncoder,_:u8,_:bool| {};
                     let lane_timer: &mut dyn FnMut(&mut wgpu::CommandEncoder,u8,bool) = if h.selected & GI_WORLD != 0 { &mut no_timer } else { timer };
-                    output=h.dynamic.as_mut()?.record(device,queue,encoder,screen,inverse_vp,scene,rt,rigid,32|2,camera_pos_time,None,false,lights,&[],brightness,None,0.0,entity_probes_enabled,dynamic_rays,lane_timer);
+                    output=h.dynamic.as_mut()?.record(device,queue,encoder,screen,inverse_vp,scene,rt,rigid,32|2,camera_pos_time,None,false,lights,&[],brightness,None,0.0,entity_probes_enabled,dynamic_rays,None,lane_timer);
                     if output.is_none() { return None; }
                 }
                 if h.selected == (GI_WORLD|GI_DYNAMIC) {
@@ -374,6 +311,9 @@ impl Preview {
     }
     pub(in crate::renderer) fn cached_resident(&self)->bool {
         matches!(self,Self::Single(p) if matches!(&p.method,Method::Cached(b) if b.resident()))
+    }
+    pub(in crate::renderer) fn cached_failed(&self)->bool {
+        matches!(self,Self::Single(p) if matches!(&p.method,Method::Cached(b) if b.failed()))
     }
     pub(in crate::renderer) fn cached_progress(&self)->Option<(u32,&'static str)> {
         let Self::Single(p)=self else{return None};

@@ -63,11 +63,6 @@ def compose(base,family,glass,rt=True,map_lights=False,csm=False,runtime_overrid
         s+='\n'+load(f'rt_model_{suffix}.slang')+'\n'+load('rt_model_entries.slang')
         return s
     if family not in ['full','lean']:raise ValueError(family)
-    if runtime_overrides:
-        if 'static const bool ENABLE_CSM_COVERAGE = DJK_ENABLE_CSM_COVERAGE;' not in s:
-            raise ValueError('runtime CSM override missing from consumer')
-    else:
-        s=constant(s,'ENABLE_CSM_COVERAGE',csm)
     for file in ['lightmap_sun.slang','lightmap_local.slang','shadow_coverage.slang']:
         block=load(file)
         for n in names(block):s=cut(s,n,required=False)

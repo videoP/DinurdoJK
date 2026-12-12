@@ -176,7 +176,7 @@ use hud::scores::{build_enemy_info, build_game_timer, build_hud_score, build_min
 use hud::siege::build_siege_hud;
 use hud::team::{build_prediction_debug, build_team_overlay, player_icon_atlas_cell};
 use inspector::surface_inspector_frame;
-use loading::{build_background_progress, build_loading_modal, build_loading_screen, build_shader_compile_progress, build_splash_background};
+use loading::{build_loading_modal, build_loading_screen, build_progress_hud, build_splash_background};
 use scoreboard::build_scoreboard;
 pub(crate) use scoreboard::{
     grab_scrollbar as scoreboard_grab_scrollbar, hit_test as scoreboard_hit_test,
@@ -206,10 +206,10 @@ pub use settings::rendering::{
     VIDEO_ROW_DRAW_CURVES, VIDEO_ROW_PATCH_STATS, VIDEO_ROW_MODEL_LOD_SCALE,
     ColorLutPreset, CrtMask, CrtQuality, CrtReferenceResolution, CrtScope, CrtStyle, CullDebugMode,
     DlssMode, DlssModel, DofMode, DofQuality, DynamicLightsMode, GlowMode,
-    DynamicShadowsMode, EntityAmbientLightingMode, EntityShadowLight, FullscreenMode,
+    DynamicShadowsMode, EntityAmbientLightingMode, FullscreenMode,
     FxGeometryMode, Ghoul2BatchMode, Ghoul2SkinningMode, InlineTransformMode, PlanarReflectionDebugMode,
     PlanarReflectionMode, PvsMode, ReflectionQuality, RendererBackend, SunVisibilityMode,
-    TextureFilter, VsyncMode, ENV_ROW_BAKED_SUN_REMOVAL, ENV_ROW_ENTITY_SUN_LIGHTING, ENV_ROW_GRASS, ENV_ROW_OCEAN,
+    TextureFilter, VsyncMode, ENV_ROW_BAKED_SUN_REMOVAL, ENV_ROW_GRASS, ENV_ROW_OCEAN,
     ENV_ROW_OCEAN_SETTINGS, ENV_ROW_SUN_COLOR, ENV_ROW_SUN_INTENSITY, ENV_ROW_SUN_PITCH,
     ENV_ROW_SUN_SOURCE, ENV_ROW_SUN_VISIBILITY, ENV_ROW_SUN_YAW, ENV_ROW_VID_RESTART,
     ENV_ROW_WEATHER_DIRECTION_VARIATION, ENV_ROW_WEATHER_GUST_STRENGTH,
@@ -229,7 +229,7 @@ pub use settings::rendering::{
     VIDEO_ROW_PROMOTE_SHADER_ADDITIVE, VIDEO_ROW_PROMOTE_SHADER_EMISSIVE,
     VIDEO_ROW_PROMOTE_SHADER_GLOW,
     VIDEO_ROW_BAKED_LOCAL_GLOW, VIDEO_ROW_BAKED_LOCAL_ADDITIVE, VIDEO_ROW_BAKED_LOCAL_EMISSIVE, VIDEO_ROW_BAKED_LOCAL_SURFACELIGHT, VIDEO_ROW_BAKED_LOCAL_FX, VIDEO_ROW_BAKED_LOCAL_FLARES,
-    VIDEO_ROW_ENTITY_AMBIENT_LIGHTING, VIDEO_ROW_ENTITY_SHADOW_LIGHT, VIDEO_ROW_FLARES,
+    VIDEO_ROW_ENTITY_AMBIENT_LIGHTING, VIDEO_ROW_FLARES,
     VIDEO_ROW_FLOAT_LIGHTMAP, VIDEO_ROW_FPS_CAP, VIDEO_ROW_FULLSCREEN, VIDEO_ROW_FX_FPS,
     VIDEO_ROW_FX_FPS_SCOPE, VIDEO_ROW_FX_FPS_GAME, VIDEO_ROW_FX_GEOMETRY, VIDEO_ROW_FX_LOD, VIDEO_ROW_FX_PHYSICS,
     VIDEO_ROW_FX_ZERO_ALPHA_DISCARD, VIDEO_ROW_GEN_NORMAL_MAPS, VIDEO_ROW_GHOUL2_BATCH_DRAWS,
@@ -246,7 +246,7 @@ pub use settings::rendering::{
     VIDEO_ROW_CRT_SCOPE, VIDEO_ROW_CRT_STYLE, VIDEO_ROW_CRT_QUALITY, VIDEO_ROW_CRT_REFERENCE, VIDEO_ROW_CRT_MASK,
     VIDEO_ROW_CRT_SCANLINE, VIDEO_ROW_CRT_SHARPNESS, VIDEO_ROW_CRT_MASK_INTENSITY,
     VIDEO_ROW_CRT_CURVATURE, VIDEO_ROW_CRT_CORNER,
-    VIDEO_ROW_VOXEL_PROBE_GI, VIDEO_ROW_VSYNC, VIDEO_ROW_WIREFRAME, VIDEO_ROW_WORLD_LIGHTING,
+    VIDEO_ROW_VSYNC, VIDEO_ROW_WIREFRAME, VIDEO_ROW_WORLD_LIGHTING,
 };
 pub use settings::video::{
     static_bsp_ao_texel_value, PlayerBlobShadowSettings, VideoSettings, STATIC_BSP_AO_TEXELS,

@@ -44,7 +44,7 @@ fn preparation_phase(task: crate::thread_activity::Task) -> crate::ui::MapLoadin
         Task::MapBspParse | Task::MapShaderParse | Task::MapTextureDecode
         | Task::MapFxLightProfiles => Phase::Assets,
         Task::MapCollision | Task::MapMaterials | Task::MapGeometry
-        | Task::MapGi | Task::MapPortalPlans | Task::MapGrass
+        | Task::MapPortalPlans | Task::MapGrass
         | Task::MapOcean | Task::MapAcoustics => Phase::Build,
         _ => Phase::Build,
     }
@@ -88,7 +88,7 @@ pub(in crate::app) struct MapLoadingState {
     pub(in crate::app) active_game_dir: Option<String>,
     pub(in crate::app) preparation_finished: bool,
     pub(in crate::app) world_uploaded: bool,
-    pub(in crate::app) bars: [MapLoadingBarState; 12],
+    pub(in crate::app) bars: [MapLoadingBarState; 11],
 }
 
 impl MapLoadingState {
@@ -160,14 +160,6 @@ impl MapLoadingState {
                     no_work: false,
                 },
                 MapLoadingBarState {
-                    task: Task::MapGi,
-                    label: "VOXEL GI",
-                    completed: 0,
-                    total: 0,
-                    skipped: false,
-                    no_work: false,
-                },
-                MapLoadingBarState {
                     task: Task::MapPortalPlans,
                     label: "PVS DRAW PLANS",
                     completed: 0,
@@ -211,7 +203,6 @@ impl MapLoadingState {
         for (enabled, task) in [
             (!options.visual_only, Task::MapCollision),
             (options.grass, Task::MapGrass),
-            (options.voxel_probe_gi, Task::MapGi),
             (options.ocean, Task::MapOcean),
             (options.steam_audio || options.echo_acoustics, Task::MapAcoustics),
         ] {
@@ -697,7 +688,6 @@ impl App {
             patch_stitching: self.video.patch_stitching,
             picmip: self.video.picmip,
             grass: self.video.grass,
-            voxel_probe_gi: self.video.voxel_probe_gi,
             ocean: self.video.ocean,
             river_promotion: scene::river_promotion::mode(),
             client_physics: self.video.client_physics || self.video.breakables_enhanced,
@@ -1227,6 +1217,9 @@ impl App {
         {
             self.console_status = "MAP WORKER IS NOT AVAILABLE".into();
             self.loading = None;
+            if self.frontend_background_request_id == Some(request_id) {
+                self.frontend_background_request_id = None;
+            }
         }
         self.publish_ui();
     }
@@ -1334,9 +1327,6 @@ impl App {
             if prepare_options.grass {
                 cached.push(Task::MapGrass);
             }
-            if prepare_options.voxel_probe_gi {
-                cached.push(Task::MapGi);
-            }
             if prepare_options.steam_audio || prepare_options.echo_acoustics {
                 cached.push(Task::MapAcoustics);
             }
@@ -1360,6 +1350,7 @@ impl App {
             clone_ms
         );
         self.publish_ui();
+        self.pending_world_upload_compression = Some((request_id, self.video.texture_compression));
         self.render_command(RenderCommand::LoadMap {
             request_id,
             started,

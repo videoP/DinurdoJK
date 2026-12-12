@@ -100,6 +100,7 @@ unsafe extern "C" {
     pub fn jka_item_count() -> i32;
     // Pure q_math.c helpers (no host state; no lock needed).
     pub fn ByteToDir(b: i32, dir: *mut f32);
+    pub fn DirToByte(dir: *mut f32) -> i32;
     pub fn RotateAroundDirection(axis: *mut [f32; 3], yaw: f32);
     pub fn jka_item_pickup_sound(index: i32) -> *const c_char;
     pub fn jka_item_icon(index: i32) -> *const c_char;

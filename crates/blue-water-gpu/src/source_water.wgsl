@@ -1,58 +1,33 @@
-// Lakes & ponds material: Source engine water, a port of Valve's Water_DX90 expensive
-// path from the Source SDK 2013 (water_ps2x.fxc + water_ps2x_helper.h +
-// Water_vs20.fxc), blended into WaterCheap_ps2x's BLEND path (env_cubemap
-// reflection faded in by distance) when underwater.w > 0, combos REFLECT=1 REFRACT=1 ABOVEWATER=1 MULTITEXTURE=0|1
-// BASETEXTURE=0 BLURRY_REFRACT=0. Used with Valve's permission.
-//
-// Mapping onto the shared lake bindings/uniforms:
-//   material    appearance.y: 0 water_canals_water2, 1 water_coast01
-//   $normalmap  source_water_frames (binding 19, loaded on first use): the
-//               dev/water_normal frames, then water_coast01_normal as the last
-//               layer. Not loaded: the fallback normal map (binding 14) in the coast layers.
-//   proxies     AnimatedTexture 30 fps / TextureScroll, from the HL2 vmts;
-//               time runs at lake speed (1 = HL2 rate)
-//   $refractamount / $reflectamount -> the material's values (canal 2.1/.3,
-//               coast .5/.25) * transmission.y / 0.026 (the default = HL2)
-//   $reflecttint / $refracttint -> 1 (HL2's vmts leave both at [1 1 1];
-//               the Lake reflections slider does not apply)
-//   $fogcolor / $fogend -> deep_color.rgb / transmission.w (Opaque depth)
-//   _rt_WaterRefraction -> opaque scene copy; its alpha (the water height-fog
-//               of the refracted texel) is rebuilt from scene depth
-//   _rt_WaterReflection -> lake planar slot (SSR/sky modes unchanged)
+// Lakes & ponds: Source Water_DX90 open-water material (water_coast01).
+// Port from the Source SDK 2013; used with Valve's permission.
+// Three scrolling normal samples; expensive reflection/refraction at all distances.
+// Binding 19 holds a single static linear normal, with binding 14 as fallback.
+// Fog color/depth, normal speed and distortion use the shared lake uniforms.
 // Source's refraction target holds only geometry below the water plane. The
 // scene copy holds everything, so a displaced read that lands on above-water
 // geometry keeps the undisplaced texel.
 
 @group(1) @binding(19) var source_water_frames: texture_2d_array<f32>;
 
-// Brush texture tiling measured from HL2 BSP texinfo (40 JKA units = 1 m):
-// water_canals_water2 on d1_canals_07 repeats every 128 units, water_coast01
-// on d2_coast_01/03 every 768 units.
-const SOURCE_WATER_CANAL_TILE_M: f32 = 3.2;
+// Open coast texture tiling: 768 JKA units / 40 units per metre.
 const SOURCE_WATER_COAST_TILE_M: f32 = 19.2;
 
-fn source_water_coast() -> bool { return lake.appearance.y > 0.5; }
-
-// HL2 vmt $refractamount (x) and $reflectamount (y), scaled by the slider
-// relative to its 0.026 default.
 fn source_water_amounts() -> vec2<f32> {
-    let authored = select(vec2<f32>(2.1, 0.3), vec2<f32>(0.5, 0.25), source_water_coast());
-    return authored * (lake.transmission.y / 0.026);
+    return vec2<f32>(0.5, 0.25) * (lake.transmission.y / 0.026);
 }
 
 // Explicit gradients: the material and load branches below then carry no
 // uniformity requirement (derivatives are taken once, unconditionally).
 fn source_water_coast_sample(uv: vec2<f32>, gx: vec2<f32>, gy: vec2<f32>, loaded: bool) -> vec3<f32> {
     if loaded {
-        let layer = textureNumLayers(source_water_frames) - 1u;
-        return textureSampleGrad(source_water_frames, jka_lake_repeat, uv, layer, gx, gy).rgb;
+        return textureSampleGrad(source_water_frames, jka_lake_repeat, uv, 0, gx, gy).rgb;
     }
     return textureSampleGrad(lake_fallback_normal, jka_lake_repeat, uv, gx, gy).rgb;
 }
 
 // Returns Source's decoded tangent normal: xy along world X/Z, z up.
 // `beneath`: the $bottommaterial's proxies (water_coast01_beneath scrolls its
-// $bumptransform at .05 / 45 degrees; the canal beneath matches its surface).
+// $bumptransform at .05 / 45 degrees).
 fn source_water_normal(world: vec2<f32>, beneath: bool, ninja: vec2<f32>) -> vec3<f32> {
     let oriented = lake.wind.w > 0.5;
     let dir = lake.wind.xy;
@@ -63,30 +38,19 @@ fn source_water_normal(world: vec2<f32>, beneath: bool, ninja: vec2<f32>) -> vec
     let t = camera.time * lake.deformation.w;
     var n: vec3<f32>;
     let loaded = textureDimensions(source_water_frames).x > 1u;
-    if loaded && !source_water_coast() {
-        // water_canals_water2: AnimatedTexture on $bumpframe at 30 fps,
-        // TextureScroll .05 at 45 degrees, no $scroll1 (single sample).
-        let uv = local / SOURCE_WATER_CANAL_TILE_M + vec2<f32>(0.70710678, 0.70710678) * (0.05 * t);
-        let frames = max(textureNumLayers(source_water_frames), 2u) - 1u;
-        let frame = u32(floor(t * 30.0)) % frames;
-        n = textureSampleGrad(source_water_frames, jka_lake_repeat, uv, frame,
-            lx / SOURCE_WATER_CANAL_TILE_M, ly / SOURCE_WATER_CANAL_TILE_M).rgb * 2.0 - 1.0;
-    } else {
-        // water_coast01: Water_vs20 MULTITEXTURE with $scroll1 [.01 .01],
-        // $scroll2 [-.025 .025], TextureScroll .02 at 25 degrees; ps2x average.
-        let tc = local / SOURCE_WATER_COAST_TILE_M;
-        let gx = lx / SOURCE_WATER_COAST_TILE_M;
-        let gy = ly / SOURCE_WATER_COAST_TILE_M;
-        let f45 = vec2<f32>(tc.x + tc.y, tc.y - tc.x);
-        let scroll = select(vec2<f32>(0.90630779, 0.42261826) * 0.02,
-            vec2<f32>(0.70710678, 0.70710678) * 0.05, beneath);
-        let n0 = source_water_coast_sample(tc + scroll * t, gx, gy, loaded);
-        let n1 = source_water_coast_sample(f45 * 0.1 + vec2<f32>(0.01, 0.01) * t,
-            vec2<f32>(gx.x + gx.y, gx.y - gx.x) * 0.1, vec2<f32>(gy.x + gy.y, gy.y - gy.x) * 0.1, loaded);
-        let n2 = source_water_coast_sample(vec2<f32>(tc.y, tc.x) * 0.45 + vec2<f32>(-0.025, 0.025) * t,
-            gx.yx * 0.45, gy.yx * 0.45, loaded);
-        n = 0.33 * (n0 + n1 + n2) * 2.0 - 1.0;
-    }
+    // water_coast01: three scrolling layers, averaged as in Water_DX90.
+    let tc = local / SOURCE_WATER_COAST_TILE_M;
+    let gx = lx / SOURCE_WATER_COAST_TILE_M;
+    let gy = ly / SOURCE_WATER_COAST_TILE_M;
+    let f45 = vec2<f32>(tc.x + tc.y, tc.y - tc.x);
+    let scroll = select(vec2<f32>(0.90630779, 0.42261826) * 0.02,
+        vec2<f32>(0.70710678, 0.70710678) * 0.05, beneath);
+    let n0 = source_water_coast_sample(tc + scroll * t, gx, gy, loaded);
+    let n1 = source_water_coast_sample(f45 * 0.1 + vec2<f32>(0.01, 0.01) * t,
+        vec2<f32>(gx.x + gx.y, gx.y - gx.x) * 0.1, vec2<f32>(gy.x + gy.y, gy.y - gy.x) * 0.1, loaded);
+    let n2 = source_water_coast_sample(vec2<f32>(tc.y, tc.x) * 0.45 + vec2<f32>(-0.025, 0.025) * t,
+        gx.yx * 0.45, gy.yx * 0.45, loaded);
+    n = 0.33 * (n0 + n1 + n2) * 2.0 - 1.0;
     if oriented {
         n = vec3<f32>(dir.x * n.x - dir.y * n.y, dir.y * n.x + dir.x * n.y, n.z);
     }
@@ -145,13 +109,12 @@ fn source_water_reflection(world: vec3<f32>, up: vec3<f32>, offset: vec2<f32>,
 
 // r_lakeUnderwaterMode 6 (lake.underwater.x == 2): the $bottommaterial,
 // Water_DX90 with ABOVEWATER=0, REFRACT=1, REFLECT=0 (neither beneath vmt sets
-// $reflecttexture). water_canals_waterbeneath2 / water_coast01_beneath:
-// $refractamount .5 / 1. The lake's fog is applied by the underwater post pass.
+// $reflecttexture). water_coast01_beneath uses $refractamount 1. The lake's fog is applied by the underwater post pass.
 fn source_water_beneath(input: VertexOut, n: vec3<f32>) -> vec4<f32> {
     let size = vec2<i32>(textureDimensions(scene_depth));
     let pixel = clamp(vec2<i32>(input.clip.xy), vec2<i32>(0), size - 1);
     // waterFogDepthValue = 1 underwater, so the scale is not reduced.
-    let amount = select(0.5, 1.0, source_water_coast()) * (lake.transmission.y / 0.026);
+    let amount = lake.transmission.y / 0.026;
     let uv = input.clip.xy / vec2<f32>(size);
     let shifted = clamp(vec2<i32>(clamp(uv + n.xy * amount, vec2<f32>(0.0), vec2<f32>(1.0))
         * vec2<f32>(size)), vec2<i32>(0), size - 1);
@@ -264,16 +227,8 @@ fn jka_source_water_fragment(input: VertexOut) -> @location(0) vec4<f32> {
     let sky = env_radiance(sky_atlas, sky_sampler, sky_env,
         normalize(vec3<f32>(sky_dir.x, max(sky_dir.y, 0.0), sky_dir.z)),
         clamp(lake.appearance.x, 0.08, 1.0)) * jka_water_sky_admission(input.world.xz);
-    // WaterCheap BLEND: g_CheapWaterStart/End ($cheapwaterstartdistance /
-    // enddistance), here start = underwater.w metres and end = 1.5x start.
-    let start = lake.underwater.w;
-    let distance = length(camera.position - input.world);
-    let cheap = select(0.0, saturate((distance - start) / max(start * 0.5, 1e-3)), start > 0.0);
-    var reflection = sky;
-    if cheap < 1.0 {
-        reflection = source_water_reflection(input.world, up,
-            vec2<f32>(n.x, -n.y) * amounts.y, sky);
-    }
+    let reflection = source_water_reflection(input.world, up,
+        vec2<f32>(n.x, -n.y) * amounts.y, sky);
 
     // Fresnel against the unnormalized averaged normal, no F0, faded out
     // where the water is shallow (waterFogDepthValue < 0.1).
@@ -281,14 +236,6 @@ fn jka_source_water_fragment(input: VertexOut) -> @location(0) vec4<f32> {
     let grazing = pow(1.0 - n_dot_v, 5.0);
     let fresnel = grazing * saturate((fog - 0.05) * 20.0);
     var water = mix(refraction, reflection, fresnel);
-    if cheap > 0.0 {
-        // WaterCheap_ps2x over the refraction: env_cubemap (the lake's sky
-        // environment, baked from the map's skybox faces or the Blue Water
-        // sky) with alpha saturate(fresnel + distance fade), faded at the
-        // shore by the unwarped refraction alpha (REFRACTALPHA).
-        let alpha = saturate(grazing + cheap) * saturate((fog_unwarped - 0.05) * 20.0);
-        water = mix(water, mix(refraction, sky, alpha), cheap);
-    }
     // Wake foam: the Lake MI BaseColor (Color 1 white; its .1875 is inside ninja.z)
     // is a lit diffuse surface in UE (direct sun + sky), not sky-only. Light and
     // shadow as the vendor lake fragment (lake.wgsl `sun_direction` .. `daylight`)

@@ -371,7 +371,7 @@ impl Renderer {
         // the shared ocean's promoted pools, and an authored instance would claim
         // a pool it never draws. The app folds the map's values into the shared
         // settings instead (`effective_ocean_settings`).
-        if !self.ocean_enabled || matches!(self.ocean_settings.backend, 1 | 2) {
+        if !self.ocean_enabled || self.ocean_settings.backend == 2 {
             self.authored_oceans.clear();
             return;
         }
@@ -643,18 +643,13 @@ impl OceanVisibility {
     }
 }
 
-/// HL2 water normals for Source lake water, as one array: the canal
-/// `water_normal.vtf` frames (29 at 30 fps), then the `water_lake_normal`
-/// image (png/tga/jpg) as the last layer. Either missing: the other stands in for it. Both missing:
-/// Source water keeps the `textures/japro/water_normal` fallback normal map.
+/// Static HL2 open-water normal, stored as one array layer to preserve the shader ABI.
 fn load_source_water_normal(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     base: &std::path::Path,
     game: Option<&std::path::Path>,
 ) -> Option<wgpu::TextureView> {
-    const CANAL: &str = "textures/japro/water_normal.vtf";
-    const COAST: &str = "textures/japro/water_lake_normal";
     let mut assets = match crate::renderer::AssetSearchPath::open_game(base, game) {
         Ok(assets) => assets,
         Err(error) => {
@@ -662,65 +657,10 @@ fn load_source_water_normal(
             return None;
         }
     };
-    let mut load = |path: &str| -> Option<Vec<crate::materials::TextureData>> {
-        let asset = match assets.read(path, 32 * 1024 * 1024) {
-            Ok(Some(asset)) => asset,
-            Ok(None) => {
-                eprintln!("Source water normal: {path} not found");
-                return None;
-            }
-            Err(error) => {
-                eprintln!("Source water normal {path}: {error}");
-                return None;
-            }
-        };
-        crate::cgame::player_presenter::source_vtf::decode_linear_vtf_frames(path, &asset.bytes)
-            .map_err(|error| eprintln!("Source water normal: {error}"))
-            .ok()
-            .filter(|frames| !frames.is_empty())
-    };
-    let canal = load(CANAL);
-    // Single frame: an ordinary linear image (png/tga/jpg) with a generated mip
-    // chain, so a 256x256 map matches the canal frames' shape.
     let coast = crate::renderer::textures::try_load_texture_asset_from_search_path(
-        &mut assets, COAST, false, true, false, "Source water normal",
-    )
-    .map(|frame| vec![frame]);
-    let (canal, coast) = match (canal, coast) {
-        (Some(canal), Some(mut coast)) => {
-            let shape = |t: &crate::materials::TextureData| (t.width, t.height, t.mip_level_count);
-            if shape(&coast[0]) == shape(&canal[0]) {
-                (canal, coast.swap_remove(0))
-            } else {
-                eprintln!("Source water normal: {COAST} size differs from {CANAL}; using the canal normal for open water");
-                let first = canal[0].clone();
-                (canal, first)
-            }
-        }
-        (Some(canal), None) => {
-            let first = canal[0].clone();
-            (canal, first)
-        }
-        (None, Some(mut coast)) => {
-            let first = coast.swap_remove(0);
-            (vec![first.clone()], first)
-        }
-        (None, None) => {
-            eprintln!("Source water normal: using the textures/japro/water_normal fallback");
-            return None;
-        }
-    };
-    let layers: Vec<&[u8]> = canal
-        .iter()
-        .chain(std::iter::once(&coast))
-        .map(|frame| frame.rgba.as_slice())
-        .collect();
+        &mut assets, "textures/japro/water_lake_normal", false, true, false, "Source water normal",
+    )?;
     Some(blue_water_gpu::lakes::LakePipeline::normal_array(
-        device,
-        queue,
-        &layers,
-        coast.width,
-        coast.height,
-        coast.mip_level_count,
+        device, queue, &[coast.rgba.as_slice()], coast.width, coast.height, coast.mip_level_count,
     ))
 }

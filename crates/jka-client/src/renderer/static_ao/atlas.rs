@@ -331,7 +331,13 @@ pub(in crate::renderer) fn build_lighting_charts(
         lookup.extend(owners.into_iter().map(|owner| if owner==0 {0} else {transform_base+(owner-1)*4}));
     }
     for transform in transforms { lookup.extend_from_slice(&transform); }
-    eprintln!("[WorldGI] shared AO chart packing: requested {requested} units/texel, pack density {texel:.2}, {} charts, {width}x{height} ({} receiver triangles)",placements.len(),triangles.len());
+    let chart_count = placements.len();
+    let receiver_triangles = triangles.len();
+    let padded_chart_pixels: u64 = placements.iter().map(|p| u64::from(p.w) * u64::from(p.h)).sum();
+    let atlas_pixels = u64::from(width) * u64::from(height);
+    crate::renderer::light_bench::gi_note(crate::renderer::light_bench::gi_run(), || format!(
+        "gi_chart_requested_spacing={requested} gi_chart_packed_spacing={texel:.3} gi_chart_count={chart_count} gi_atlas_width={width} gi_atlas_height={height} gi_atlas_pixels={atlas_pixels} gi_padded_chart_pixels={padded_chart_pixels} gi_chart_triangles={receiver_triangles}"));
+    rverbose!(1, "[WorldGI] shared AO chart packing: requested {requested} units/texel, pack density {texel:.2}, {chart_count} charts, {width}x{height} ({receiver_triangles} receiver triangles)");
     Ok(LightingCharts{size:[width,height],triangles,lookup})
 }
 
@@ -404,6 +410,7 @@ pub(in crate::renderer) fn build_atlas_layout(
                 material: source_triangle.material,
                 texture: 0,
                 owner,
+                patch_group: source_triangle.patch_group,
                 positions: source_triangle.positions,
                 normals: source_triangle.normals,
                 uvs: uvs.map(|uv| uv.to_array()),
@@ -810,7 +817,7 @@ mod lighting_chart_tests {
     #[test]
     fn packed_chart_lookup_preserves_receiver_world_geometry() {
         let a = StaticAoLightmapTriangle {
-            material: 0, texture: 0, owner: 0,
+            material: 0, texture: 0, owner: 0, patch_group: 0,
             positions: [[0.,0.,0.],[64.,0.,0.],[0.,64.,0.]],
             normals: [[0.,0.,1.];3], uvs: [[0.1,0.1],[0.4,0.1],[0.1,0.4]],
         };

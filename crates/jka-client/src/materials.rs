@@ -3285,12 +3285,12 @@ pub fn describe(
     // TaystJK selects the sky pass from skyParms. Painted surfaces marked
     // SURF_SKY still use their authored stages and world depth.
     let sky = definition.sky_parms;
-    // A `surfaceparm fog` shader without stages only defines a fog volume; the
-    // engine never draws its brush faces or q3map2's fog hull. Without this the
-    // stageless-shader fallback below turns the hull into an opaque white box
-    // that encloses the viewer and hides the sky.
-    let stageless_fog = definition.fog && definition.stages.is_empty();
-    let base_hidden = definition.nodraw || flags & SURF_NODRAW != 0 || stageless_fog;
+    // TaystJK tr_shader.cpp:2348,3182-3186 keeps a stageless CONTENTS_FOG
+    // face for RB_FogPass. Suppress the implicit diffuse stage, but preserve
+    // the face so scene preparation can check its compiled fog assignment.
+    let stageless_fog = definition.fog && definition.stages.is_empty() && !sky;
+    let nodraw = definition.nodraw || flags & SURF_NODRAW != 0;
+    let base_hidden = nodraw || stageless_fog;
     let surface_sprite_cull_quirk = definition
         .stages
         .iter()
@@ -3434,13 +3434,20 @@ pub fn describe(
                             ));
                             continue;
                         }
-                        let Some(texture) = textures.load(assets, &source.image, source.clamp) else {
+                        // Use the same material-provider precedence as ordinary stages.
+                        let Some(texture) = preferred_source
+                            .and_then(|provider| textures.load_from_source(assets, &source.image, source.clamp, provider))
+                            .or_else(|| textures.load(assets, &source.image, source.clamp)) else {
                             textures.warnings.push(format!(
                                 "{name}: surfaceSprites texture {} could not be loaded",
                                 source.image
                             ));
+                            devprintln!(1, "[JKA SPRITE MATERIAL] {name}: missing texture {}", source.image);
                             continue;
                         };
+                        devprintln!(1, "[JKA SPRITE MATERIAL] {name}: image={} kind={:?} size={}x{} density={} fade={}..{} cutoff={}",
+                            source.image, sprite.kind, sprite.width, sprite.height, sprite.density,
+                            sprite.fade_dist, sprite.fade_max, alpha_cutoff(source));
                         let blend = stage_blend(source);
                         if !source.blend.is_empty() && blend.is_none() {
                             textures.warnings.push(format!(
@@ -3810,7 +3817,7 @@ pub fn describe(
         glass_tint,
         glass_reflectance,
         hidden: !sky
-            && (base_hidden
+            && (nodraw
                 || (explicit && stages.is_empty() && surface_sprite_effects.is_empty())),
         surface_light,
         shader_light,
@@ -3828,7 +3835,7 @@ pub fn describe(
         stages,
         cull: cull_mode(&definition.cull),
         offset: definition.polygon_offset,
-        sort: definition.sort,
+        sort: if stageless_fog { Some(12.0) } else { definition.sort }, // SS_FOG
         planar_reflection: definition.portal,
         authored_translucent: definition.translucent,
         water: definition.water,

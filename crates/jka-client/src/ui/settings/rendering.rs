@@ -441,17 +441,15 @@ pub enum DynamicLightsMode {
     Off,
     Legacy,
     Vertex,
-    ClusteredLite,
     PerPixelForwardPlus,
     RayTracedHardware,
 }
 
 impl DynamicLightsMode {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::Off,
         Self::Vertex,
         Self::Legacy,
-        Self::ClusteredLite,
         Self::PerPixelForwardPlus,
         Self::RayTracedHardware,
     ];
@@ -461,7 +459,6 @@ impl DynamicLightsMode {
             Self::Off => "off",
             Self::Legacy => "legacy",
             Self::Vertex => "vertex",
-            Self::ClusteredLite => "clustered_lite",
             Self::PerPixelForwardPlus => "forward_plus",
             Self::RayTracedHardware => "ray_traced",
         }
@@ -472,8 +469,8 @@ impl DynamicLightsMode {
             "off" => Some(Self::Off),
             "legacy" => Some(Self::Legacy),
             "vertex" => Some(Self::Vertex),
-            "clustered_lite" => Some(Self::ClusteredLite),
-            "forward_plus" => Some(Self::PerPixelForwardPlus),
+            // Migrate archived configs and old binds without retaining a renderer mode.
+            "clustered_lite" | "forward_plus" => Some(Self::PerPixelForwardPlus),
             "ray_traced" => Some(Self::RayTracedHardware),
             _ => None,
         }
@@ -554,6 +551,11 @@ impl DynamicShadowsMode {
         }
     }
 
+    /// OpenJK `cg_shadows` value: 0 off, 1 blob, 2 everything else (realistic).
+    pub fn cg_shadows_value(self) -> &'static str {
+        match self.menu_mode() { Self::Off => "0", Self::Blob => "1", _ => "2" }
+    }
+
     pub fn is_csm(self) -> bool {
         matches!(self, Self::CascadedShadowMaps | Self::CascadedShadowMapsEntities | Self::Realistic)
     }
@@ -582,36 +584,6 @@ impl DynamicShadowsMode {
             // Removed RT sun modes migrate to the highest supported sun method.
             "hybrid_csm_rt_entities" | "hybrid" | "csm_rt_entities" | "5" => Some(Self::CascadedShadowMaps),
             "ray_traced" | "raytraced" | "3" | "4" => Some(Self::CascadedShadowMaps),
-            _ => None,
-        }
-    }
-}
-
-/// Where the Entity map shadow mode aims its light.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum EntityShadowLight {
-    /// The BSP lightgrid's baked dominant direction at the local player.
-    #[default]
-    Lightgrid,
-    /// The strongest authored map light in range, taken from its real position
-    /// (falls back to the lightgrid direction when no light qualifies).
-    Authored,
-}
-
-impl EntityShadowLight {
-    pub const ALL: [Self; 2] = [Self::Lightgrid, Self::Authored];
-
-    pub fn config_value(self) -> &'static str {
-        match self {
-            Self::Lightgrid => "lightgrid",
-            Self::Authored => "authored",
-        }
-    }
-
-    pub fn from_config(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "lightgrid" | "grid" | "0" => Some(Self::Lightgrid),
-            "authored" | "light" | "lights" | "1" => Some(Self::Authored),
             _ => None,
         }
     }
@@ -1010,7 +982,6 @@ pub const VIDEO_ROW_EMISSIVE_AREA_LIGHTS: usize = 14;
 
 pub const VIDEO_ROW_AMBIENT_OCCLUSION: usize = 15;
 
-pub const VIDEO_ROW_VOXEL_PROBE_GI: usize = 16;
 
 pub const VIDEO_ROW_DYNAMIC_SHADOWS: usize = 17;
 
@@ -1145,7 +1116,6 @@ pub const VIDEO_ROW_FX_PHYSICS: usize = 78;
 
 pub const VIDEO_ROW_FX_LOD: usize = 79;
 
-pub const VIDEO_ROW_ENTITY_SHADOW_LIGHT: usize = 80;
 
 pub const VIDEO_ROW_DRAW_ENTITIES: usize = 81;
 
@@ -1216,7 +1186,6 @@ pub const ENV_ROW_WEATHER_GUST_STRENGTH: usize = 27;
 
 pub const ENV_ROW_WEATHER_DIRECTION_VARIATION: usize = 28;
 
-pub const ENV_ROW_ENTITY_SUN_LIGHTING: usize = 32;
 pub const ENV_ROW_BAKED_SUN_REMOVAL: usize = 43;
 
 pub const SUN_INTENSITY_MAX: f32 = 4000.0;

@@ -101,6 +101,72 @@ pub(super) fn quad_radius(light: &scene::DynamicLight, q: scene::LampQuad) -> f3
     (light.radius * 0.5).max(32.0) + Vec3::from_array(q.axis_x).length().hypot(q.half_y)
 }
 
+/// Exact conservative influence envelope of the existing fixture evaluator.
+/// Geometry, not promotion provenance, determines the footprint. A strip or
+/// a disconnected set of pieces must not be culled using only its centroid.
+pub(super) fn fixture_bounds(light: &scene::DynamicLight, shape: Option<&scene::LampShape>) -> (Vec3, Vec3) {
+    if let Some(q) = bake_quad(light, shape) {
+        let center = Vec3::from_array(q.center) + Vec3::from_array(light.emitter_normal).normalize_or_zero() * 8.0;
+        let radius = Vec3::splat(quad_radius(light, q));
+        return (center - radius, center + radius);
+    }
+    let pieces = shape.filter(|_| light.falloff == scene::DynamicLightFalloff::InverseSquare)
+        .map_or(&[][..], |s| s.pieces.as_slice());
+    if pieces.is_empty() {
+        let center = Vec3::from_array(light.position);
+        let radius = Vec3::splat(light.radius.max(0.0));
+        return (center - radius, center + radius);
+    }
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for piece in pieces {
+        let l = piece_light(light, piece);
+        let center = Vec3::from_array(l.position);
+        let radius = Vec3::splat(l.radius);
+        lo = lo.min(center - radius);
+        hi = hi.max(center + radius);
+    }
+    (lo, hi)
+}
+
+/// GPU local mode: ignore sub-display-quantization tails of promoted lights.
+/// The envelope is conservative for the maximum RGB channel, including all
+/// pieces of a fixture. The actual per-receiver integral is tested separately.
+pub(super) const GPU_LOCAL_CUTOFF:f32=1.0/1024.0;
+pub(super) fn gpu_promoted(light:&scene::DynamicLight)->bool {
+    light.shader_promotion_mask & crate::materials::SHADER_LIGHT_ALL != 0
+}
+pub(super) fn gpu_fixture_bounds(light:&scene::DynamicLight,shape:Option<&scene::LampShape>)->(Vec3,Vec3) {
+    let original=fixture_bounds(light,shape);
+    if !gpu_promoted(light) {return original;}
+    let strength=light.intensity.max(0.0)*light.color.into_iter().fold(0.0f32,f32::max);
+    if strength<=0.0 {return (Vec3::splat(f32::INFINITY),Vec3::splat(f32::NEG_INFINITY));}
+    let (lo,hi)=if let Some(q)=bake_quad(light,shape) {
+        // Conservative solid-angle upper bound; distance to any point of
+        // the rectangle, not its centroid (long strips retain their ends).
+        let center=Vec3::from_array(q.center);
+        let r=Vec3::splat(Vec3::from_array(q.axis_x).length().hypot(q.half_y)+(6.0*strength/GPU_LOCAL_CUTOFF).sqrt());
+        (center-r,center+r)
+    } else if light.falloff==scene::DynamicLightFalloff::InverseSquare {
+        let r=Vec3::splat((strength/GPU_LOCAL_CUTOFF).sqrt());
+        let pieces=shape.map_or(&[][..],|s|s.pieces.as_slice());
+        if pieces.is_empty() {let p=Vec3::from_array(light.position);(p-r,p+r)} else {
+            let mut lo=Vec3::splat(f32::INFINITY);let mut hi=Vec3::splat(f32::NEG_INFINITY);
+            for p in pieces {let p=Vec3::new(p[0],p[1],p[2]);lo=lo.min(p-r);hi=hi.max(p+r);}
+            (lo,hi)
+        }
+    } else {
+        let r=Vec3::splat(light.radius*(1.0-(GPU_LOCAL_CUTOFF/(0.35*strength)).sqrt()).clamp(0.0,1.0));
+        let p=Vec3::from_array(light.position);(p-r,p+r)
+    };
+    (original.0.max(lo),original.1.min(hi))
+}
+pub(super) fn gpu_cutoff_weight(light:&scene::DynamicLight,incident:f32)->f32 {
+    if !gpu_promoted(light) {return 1.0;}
+    let e=incident*light.color.into_iter().fold(0.0f32,f32::max);
+    ((e-GPU_LOCAL_CUTOFF)/GPU_LOCAL_CUTOFF).clamp(0.0,1.0)
+}
+
 /// Same normalized Lambert polygon integral as light_interface.wgsl (LTC
 /// identity transform). Clip to the receiver horizon before integrating.
 fn quad_form_factor(center: Vec3, ex: Vec3, ey: Vec3, p: Vec3, n: Vec3) -> f32 {
@@ -129,17 +195,47 @@ fn quad_form_factor(center: Vec3, ex: Vec3, ey: Vec3, p: Vec3, n: Vec3) -> f32 {
 }
 
 /// Sixteen equal-area cells, elongated along the major axis of strip lights.
-/// Direct baking integrates each cell and traces a visibility ray to its
-/// centre. Cached GI samples one cell per path hit with the reciprocal PDF.
+/// Direct baking starts at each cell centre and refines mixed visibility.
+/// Cached GI samples one cell per path hit with the reciprocal PDF.
 fn quad_grid(x: f32, y: f32) -> (u32,u32) {
     if x >= 8.0*y { (16,1) } else if x >= 2.0*y { (8,2) }
     else if y >= 8.0*x { (1,16) } else if y >= 2.0*x { (2,8) } else { (4,4) }
 }
 
+/// Small physical emitters do not need a 16-cell pilot. Retain at least two
+/// samples along every axis that the original aspect-ratio grid subdivides;
+/// long thin strips retain their long-axis samples. The grid is fixed per
+/// fixture, not per receiver, avoiding distance-dependent sampling seams.
+pub(super) fn quad_bake_grid(x: f32, y: f32) -> (u32, u32) {
+    let (nx, ny) = quad_grid(x, y);
+    let axis = |half: f32, cap: u32| ((2.0 * half / 8.0).ceil() as u32).max(2).min(cap);
+    (axis(x, nx), axis(y, ny))
+}
+
+/// Analytic unoccluded reference for the source-photon density estimator.
+/// Same rectangle normalization, cutoff and piece weights as receiver tracing.
+pub(super) fn fixture_unoccluded(light: &scene::DynamicLight, shape: Option<&scene::LampShape>, p: Vec3, n: Vec3) -> f32 {
+    if let Some(q) = bake_quad(light, shape) {
+        let ln=Vec3::from_array(light.emitter_normal).normalize_or_zero();
+        let center=Vec3::from_array(q.center);
+        if !light.emitter_two_sided && (p-center).dot(ln)<=0.0 {return 0.0;}
+        let distance=(center+ln*8.0-p).length();
+        let radius=quad_radius(light,q);
+        if distance>=radius {return 0.0;}
+        let ex=Vec3::from_array(q.axis_x);
+        let ey=ln.cross(ex.normalize_or_zero())*q.half_y;
+        let scale=3.0*light.intensity/(4.0*ex.length().max(1.0)*q.half_y.max(1.0))
+            *(1.0-(distance/radius).powi(8)).clamp(0.0,1.0);
+        return quad_form_factor(center,ex,ey,p,n)*scale;
+    }
+    let pieces=shape.filter(|_| light.falloff==scene::DynamicLightFalloff::InverseSquare).map_or(&[][..],|s|s.pieces.as_slice());
+    if pieces.is_empty() {irradiance(light,p,n)} else {pieces.iter().map(|piece|irradiance(&piece_light(light,piece),p,n)).sum()}
+}
+
 /// Returns unoccluded and visible irradiance in engine lightmap units. The
 /// per-fixture layer stays a single layer even when it has many pieces.
 pub(super) fn fixture_irradiance(light: &scene::DynamicLight, shape: Option<&scene::LampShape>,
-    p: Vec3, n: Vec3, visibility: impl Fn(Vec3) -> f32) -> (f32,f32) {
+    p: Vec3, n: Vec3, aa: u8, visibility: impl Fn(Vec3) -> f32) -> (f32,f32) {
     if let Some(q) = bake_quad(light, shape) {
         let ln = Vec3::from_array(light.emitter_normal).normalize_or_zero();
         let center = Vec3::from_array(q.center);
@@ -152,19 +248,56 @@ pub(super) fn fixture_irradiance(light: &scene::DynamicLight, shape: Option<&sce
         if distance >= radius { return (0.0,0.0); }
         let scale = 3.0*light.intensity/(4.0*ex.length().max(1.0)*q.half_y.max(1.0))
             * (1.0-(distance/radius).powi(8)).clamp(0.0,1.0);
-        let (nx,ny) = quad_grid(ex.length(),q.half_y);
+        let (nx,ny) = quad_bake_grid(ex.length(),q.half_y);
         let sx = ex/nx as f32; let sy = ey/ny as f32;
+        // Integrate analytic solid angle per cell, not equally weighted rays.
+        // Refine emitter-space visibility independently of receiver-space AA.
+        // The original 16-cell pilot remains the cheap fully-lit/blocked path.
+        let offset = ln * if side >= 0.0 { 0.1 } else { -0.1 };
+        let cell_center = |ix: u32, iy: u32| {
+            center + sx*(2.0*ix as f32+1.0-nx as f32) + sy*(2.0*iy as f32+1.0-ny as f32)
+        };
+        let mut pilot = [(0.0f32, 0.0f32); 16];
         let mut total = 0.0; let mut visible = 0.0;
+        let full = quad_form_factor(center,ex,ey,p,n)*scale;
+        if full <= 0.0 { return (0.0,0.0); }
         for iy in 0..ny { for ix in 0..nx {
-            let c = center + sx*(2.0*ix as f32+1.0-nx as f32) + sy*(2.0*iy as f32+1.0-ny as f32);
+            let c = cell_center(ix, iy);
             let weight = quad_form_factor(c,sx,sy,p,n)*scale;
             if weight > 0.0 {
+                let v = visibility(c+offset).clamp(0.0,1.0);
+                pilot[(iy*nx+ix) as usize] = (weight,v);
                 total += weight;
-                // End just before the emitting plane, on the receiving side.
-                visible += weight*visibility(c+ln*if side>=0.0 {0.1} else {-0.1});
             }
         }}
-        return (total,visible);
+        for iy in 0..ny { for ix in 0..nx {
+            let (weight,v) = pilot[(iy*nx+ix) as usize];
+            if weight <= 0.0 { continue; }
+            let mixed = aa >= 2 && ((v > 0.001 && v < 0.999) ||
+                (iy.saturating_sub(1)..=(iy+1).min(ny-1)).any(|y|
+                    (ix.saturating_sub(1)..=(ix+1).min(nx-1)).any(|x| {
+                        let (other,w) = pilot[(y*nx+x) as usize];
+                        other > 0.0 && (w-v).abs() > 0.0625
+                    })));
+            if !mixed { visible += weight*v; continue; }
+            let c = cell_center(ix,iy);
+            let mut sub_total=0.0; let mut sub_visible=0.0;
+            let dx=sx*0.5; let dy=sy*0.5;
+            for y in [-1.0,1.0] { for x in [-1.0,1.0] {
+                let child=c+dx*x+dy*y;
+                let w=quad_form_factor(child,dx,dy,p,n)*scale;
+                if w > 0.0 {
+                    sub_total+=w;
+                    sub_visible+=w*visibility(child+offset).clamp(0.0,1.0);
+                }
+            }}
+            // Normalize the partition to its original analytic cell integral;
+            // refinement changes visibility, not fixture energy or falloff.
+            visible += weight * if sub_total > 0.0 { sub_visible/sub_total } else { v };
+        }}
+        // Preserve the analytic whole-emitter irradiance even when the
+        // visibility quadrature uses fewer cells. Only visibility changes.
+        return (full, if total > 0.0 { full*(visible/total).clamp(0.0,1.0) } else { 0.0 });
     }
     let mut total = 0.0; let mut visible = 0.0;
     let pieces = shape.filter(|_| light.falloff == scene::DynamicLightFalloff::InverseSquare)
@@ -216,6 +349,20 @@ pub(super) fn irradiance(light: &scene::DynamicLight, position: Vec3, normal: Ve
 mod tests {
     use super::*;
     #[test]
+    fn gpu_promoted_cutoff_scales_with_strength_and_preserves_authored() {
+        let mut l=scene::DynamicLight {position:[0.0;3],color:[1.0;3],radius:512.0,intensity:0.1,shadow_power:1000.0,
+            falloff:scene::DynamicLightFalloff::Smooth,surface_lighting:true,emitter_normal:[0.0;3],emitter_two_sided:false,
+            angle_attenuation:true,angle_scale:0.0,extra_distance:0.0,shader_promotion_mask:crate::materials::SHADER_LIGHT_GLOW};
+        let weak=gpu_fixture_bounds(&l,None).1.x;
+        l.intensity=1.0;let strong=gpu_fixture_bounds(&l,None).1.x;
+        assert!(weak<strong && strong<=l.radius);
+        assert_eq!(gpu_cutoff_weight(&l,GPU_LOCAL_CUTOFF*0.5),0.0);
+        assert_eq!(gpu_cutoff_weight(&l,GPU_LOCAL_CUTOFF*2.0),1.0);
+        l.shader_promotion_mask=0;
+        assert_eq!(gpu_fixture_bounds(&l,None),fixture_bounds(&l,None));
+        assert_eq!(gpu_cutoff_weight(&l,0.0),1.0);
+    }
+    #[test]
     fn world_flare_provenance_does_not_enable_other_source_classes() {
         let mut light = scene::DynamicLight {
             position: [0.0; 3], color: [1.0; 3], radius: 256.0,
@@ -263,6 +410,14 @@ mod tests {
         let across = quad_form_factor(Vec3::ZERO, ex, ey, p+Vec3::Y*96.0, n);
         assert!(along > across * 10.0);
         assert_eq!(quad_form_factor(Vec3::ZERO, ex, ey, p, -n), 0.0);
+    }
+
+    #[test]
+    fn compact_emitters_and_strips_use_geometry_not_provenance() {
+        assert_eq!(quad_bake_grid(2.0, 2.0), (2, 2));
+        assert_eq!(quad_bake_grid(128.0, 4.0), (16, 1));
+        assert_eq!(quad_bake_grid(4.0, 128.0), (1, 16));
+        assert_eq!(quad_bake_grid(64.0, 64.0), (4, 4));
     }
 
     #[test]
@@ -417,9 +572,9 @@ impl crate::renderer::Renderer {
     }
     /// Fully Realtime relighting ignores the authored lightmap entirely: no
     /// sun/sky/lamp composition is built from it and the shader substitutes a
-    /// flat ambient term (`relighting_mode == 3`).
+    /// flat ambient term (`relighting_mode == 2`, Live).
     pub(in crate::renderer) fn fully_realtime_world(&self) -> bool {
-        self.sun_override && self.relighting_mode == 3
+        self.sun_override && self.relighting_mode == 2
     }
     pub(in crate::renderer) fn baked_local_lightmap_active(&self) -> bool {
         self.added_map_light_sources() != 0
@@ -537,8 +692,12 @@ impl crate::renderer::Renderer {
                 .iter()
                 .any(|(i, _)| *i == index);
             all_baked &= baked;
+            // Compact only the moving-shadow correction IDs, not the GPU
+            // light buffer or the baked illumination. Empty lamps must not
+            // enter a per-fragment correction loop at all.
             if self.inferred_shadow_source_enabled(world, index)
                 && world.local_shadows.active_light_indices.contains(&index)
+                && world.local_shadows.moving_faces_for_light(index) != 0
                 && count < 4
                 && gpu_index < 255
             {

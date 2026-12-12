@@ -65,7 +65,7 @@ impl crate::renderer::Renderer {
         let s = self.blue_water_environment.sanitize();
         let sun = self.active_sun();
         let q = |v: f32, scale: f32| (v * scale).round() as i32;
-        let mut h = 0x534b595f47495f31u64;
+        let mut h = 0x534b595f47495f32u64;
         let values = [
             q(sun.direction[0], 200.0), q(sun.direction[1], 200.0), q(sun.direction[2], 200.0),
             sun.intensity.to_bits() as i32, s.quality as i32,
@@ -832,14 +832,12 @@ impl AtmosphereRenderer {
         let native_clouds = self.clouds_active && !self.clouds.panorama_serving();
         let scene_lighting = self.frame_camera.is_some()
             && (world_strength > 0.0 || (self.clouds_active && shadows) || flash > 0.0);
-        // Baked and Off retain the existing cloud/lightning-only copy policy.
-        // Realtime additionally evaluates the original fullscreen sky pass.
-        if scene_lighting {
+        // The 1x path retains the original scene-color capture. With MSAA,
+        // the lighting pass blends gain into the actual samples, so the
+        // nearest-sample color copy must not replace their coverage.
+        if scene_lighting && self.scene.copy.key.2 == 1 {
             self.scene.copy.capture(device, encoder, color, depth);
-        } else if native_clouds {
-            // Pure cloud marching needs only the reversed-Z depth copy. Do
-            // not read/copy scene color, which may be a non-sampleable swapchain
-            // in maximum-FPS direct presentation mode.
+        } else if scene_lighting || native_clouds {
             self.scene.copy.capture_depth(device, encoder, color, depth);
         }
         if let Some(camera) = &self.frame_camera {

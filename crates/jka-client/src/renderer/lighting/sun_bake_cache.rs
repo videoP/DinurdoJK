@@ -6,6 +6,10 @@ use std::{hash::Hasher, io::Cursor, path::Path};
 
 const MAGIC: &[u8; 8] = b"JKASUN04";
 const ROW: u32 = 4096;
+pub(super) fn version()->u64 {
+    static V:std::sync::OnceLock<u64>=std::sync::OnceLock::new();
+    *V.get_or_init(||super::cache_compat::fingerprint(&[include_bytes!("sun_bake_cache.rs"),include_bytes!("sun_bake.rs"),include_bytes!("original_sun.rs"),include_bytes!("lightmap_sun.rs"),include_bytes!("lightmap_sun.wgsl"),include_bytes!("../static_ao/bvh.rs")]))
+}
 
 fn checksum(bytes: &[u8]) -> u64 {
     let mut hash = crate::scene::FoldHasher::default();
@@ -171,13 +175,17 @@ pub(super) fn decode(
 }
 
 pub(super) fn read(path: &Path, key: u64, surfaces: usize, sizes: &[[u32; 2]]) -> Option<BakeData> {
+    if let Some(dir)=path.parent(){super::cache_compat::prune_versions(dir,"sunpng",version(),super::cache_compat::named_key);}
     let limit = max_payload(surfaces, sizes)?
         .checked_mul(2)?
         .checked_add(1 << 20)?;
     if std::fs::metadata(path).ok()?.len() > limit as u64 {
-        return None;
+        super::cache_compat::discard(path);return None;
     }
-    decode(&std::fs::read(path).ok()?, key, surfaces, sizes)
+    let file=std::fs::read(path).ok()?;
+    let result=decode(&file,key,surfaces,sizes);
+    if result.is_none(){super::cache_compat::discard(path);}
+    result
 }
 
 pub(super) fn write(path: &Path, key: u64, data: &BakeData) -> Result<usize, String> {

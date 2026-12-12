@@ -127,14 +127,16 @@ fn sky_normal_decode(e:vec2<f32>)->vec3<f32> {
  n.x+=select(t,-t,n.x>=0.);n.y+=select(t,-t,n.y>=0.);
  return normalize(n);
 }
-@fragment fn light(@builtin(position) p:vec4<f32>)->@location(0) vec4<f32> {
- let pixel=vec2<i32>(p.xy);let color=textureLoad(scene_color,pixel,0);let depth=textureLoad(scene_depth,pixel,0);
+// RGB is the sky/cloud gain; A is the lightning factor. Keeping them separate
+// preserves the original arithmetic in the single-sample entry point.
+fn lighting_gain(p:vec4<f32>)->vec4<f32> {
+ let pixel=vec2<i32>(p.xy);let depth=textureLoad(scene_depth,pixel,0);
  let uv=p.xy*frame.viewport.zw;let clip=frame.inverse_vp*vec4<f32>(uv.x*2.-1.,1.-uv.y*2.,depth,1.);
  let world=clip.xyz/clip.w;
  let dx=step_along(pixel,vec2<i32>(1,0),world,depth);
  let dy=step_along(pixel,vec2<i32>(0,1),world,depth);
  let cross_n=cross(dx,dy);
- if depth<=0. || dot(cross_n,cross_n)<1e-12 {return color;}
+ if depth<=0. || dot(cross_n,cross_n)<1e-12 {return vec4<f32>(1.);}
  var normal=normalize(cross_n);if dot(normal,frame.eye.xyz-world)<0. {normal=-normal;}
  // At night the direct key is the authored or phase-derived moon, not
  // Sky::light's selected solar source. The environment remains indirect fill.
@@ -192,5 +194,16 @@ fn sky_normal_decode(e:vec2<f32>)->vec3<f32> {
  }
  let footprint=max(length(dx),length(dy));let expected=max(distance(world,frame.eye.xyz)*4./min(frame.viewport.x,frame.viewport.y),0.01);
  gain=mix(vec3<f32>(1.),gain,1.-smoothstep(expected*4.,expected*12.,footprint));
- return vec4<f32>(color.rgb*gain*(1.+frame.options.z),color.a);
+ return vec4<f32>(gain,1.+frame.options.z);
+}
+@fragment fn light(@builtin(position) p:vec4<f32>)->@location(0) vec4<f32> {
+ let color=textureLoad(scene_color,vec2<i32>(p.xy),0);
+ let gain=lighting_gain(p);
+ return vec4<f32>(color.rgb*gain.rgb*gain.a,color.a);
+}
+// Apply one gain per pixel via fixed-function blending, not a copied color.
+// The MSAA target retains every original color sample and its alpha.
+@fragment fn light_gain(@builtin(position) p:vec4<f32>)->@location(0) vec4<f32> {
+ let gain=lighting_gain(p);
+ return vec4<f32>(gain.rgb*gain.a,1.);
 }

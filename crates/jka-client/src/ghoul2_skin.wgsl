@@ -299,6 +299,7 @@ fn lit_color(normal: vec3<f32>, world_position: vec3<f32>, tex_in: vec4<f32>) ->
 // player and the floor at the same distance receive identical fog.
 // Manual fog (no authored map fog) uses the same path in both Legacy modes;
 // Legacy 1 authored global fog is instead applied in post from the prepass.
+// @djk-include lighting/world_fog.wgsl#openjk_local_fog_alpha
 // @djk-include lighting/model.wgsl#apply_self_legacy_fog
 
 // @djk-include lighting/entity_fog.wgsl#fogged

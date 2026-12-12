@@ -303,7 +303,7 @@ fn celestial_radiance(direction: vec3<f32>) -> vec3<f32> {
 
 // The same without the sun disc and stars: what a blurred reflection bake holds (`diffuseRadiance`).
 fn celestial_diffuse_radiance(direction: vec3<f32>) -> vec3<f32> {
-    var result = moon_glow(direction, sky.bake_spread);
+    var result = moon_glow(direction, sky.bake_spread) * sky.discs.z;
     if sky.milky_way > 0.0 {
         result += (milky_way(to_galactic(direction), sky.bake_level) + NIGHT_GLOW) * sky.milky_way;
     }

@@ -754,8 +754,8 @@ impl Sky {
     fn light_the_sea(&mut self) {
         let scene = self.scene;
         let moon_elevation = self.model.moon.y.clamp(-1.0, 1.0).asin().to_degrees();
-        // The moon's light on the scene: its phase's, or the set share of a full moon's (`set_moonlight`). The disc,
-        // its halo and the bake keep the phase's.
+        // The moon's light on the scene: its phase's, or the set share of a full moon's (`set_moonlight`).
+        // The visible disc remains phase-based.
         let moon_irradiance = match self.moonlight {
             Some(share) => state::moon_tint() * (state::MOONLIGHT * share),
             None => DVec3::from(self.uniforms.moon_irradiance.map(f64::from)),
@@ -960,13 +960,15 @@ impl Sky {
     }
 
     /// The moon's light on the scene (the sea, the ships, the clouds' shadow) as a share of a full moon's, or none to
-    /// follow its phase. The disc, its halo and the environment bake keep the phase's light. Costs no bake.
+    /// follow its phase. Also controls atmospheric scattering and the lighting environment;
+    /// the visible lunar disc keeps its phase-based appearance.
     pub fn set_moonlight(&mut self, share: Option<f64>) {
         let share = share.map(|value| if value.is_finite() { value.max(0.0) } else { 1.0 });
         if share == self.moonlight {
             return;
         }
         self.moonlight = share;
+        self.dirty.environment = true;
         self.light_the_sea();
     }
 
@@ -1220,7 +1222,14 @@ impl Sky {
         u.sun_scale = sky.map(|c| (c * dome) as f32);
         // The moon as a sun of its own colour (white balance and scale cancel): per channel, its irradiance over the
         // sun's in the tables' units.
-        let moon = u.moon_irradiance.map(f64::from);
+        let moon = self.moonlight.map_or_else(
+            || u.moon_irradiance.map(f64::from),
+            |share| (state::moon_tint() * (state::MOONLIGHT * share)).to_array(),
+        );
+        // The environment's blurred lunar disc must follow the same intensity;
+        // the displayed disc still reads the phase-based celestial uniforms.
+        u.discs[2] = self.moonlight.map_or(1.0, |share|
+            (share / state::moon_illumination(self.model.phase).max(1e-6)) as f32);
         let share = sky_grade::MOON * sky_grade::GAIN * self.moon_share;
         let sky_factors = model::sky_relative_luminance();
         u.moon_scale =

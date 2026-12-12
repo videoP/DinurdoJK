@@ -598,7 +598,6 @@ fn parse_portal_anchors(
             anchors.push(PortalSurfaceAnchor { origin: surface_origin, targeted: false, camera: None });
             continue;
         }
-        targeted_count += 1;
         let camera = entities.iter().find(|entity| {
             property(entity, "targetname").eq_ignore_ascii_case(target_name)
                 && property(entity, "classname").eq_ignore_ascii_case("misc_portal_camera")
@@ -623,6 +622,13 @@ fn parse_portal_anchors(
                     Vec3::from_array(render_position(direction)).normalize_or_zero()
                 });
             if forward_jka.length_squared() < 0.5 { return None; }
+            // locateCamera sends DirToByte(dir) and CG_Portal ByteToDir's it,
+            // so the renderer sees an exact bytedirs entry. Snapping matters:
+            // cos(90deg) float noise would otherwise flip PerpendicularVector's
+            // smallest-axis tie and roll the remote view 90 degrees.
+            let snapped = jka_movement::byte_to_dir(jka_movement::dir_to_byte(
+                crate::scene::jka_position(forward_jka.to_array())));
+            let forward_jka = Vec3::from_array(render_position(snapped));
             let flags = property(camera, "spawnflags").parse::<u32>().unwrap_or(0);
             Some(PortalCamera {
                 surface_origin,
@@ -633,6 +639,11 @@ fn parse_portal_anchors(
                 swing: flags & 4 == 0,
             })
         });
+        // g_misc.c locateCamera: a surface whose target cannot be found is
+        // G_FreeEntity'd and never reaches the renderer, so it must not shadow
+        // a valid co-located surface in R_GetPortalOrientations' first-match scan.
+        if camera.is_none() { continue; }
+        targeted_count += 1;
         anchors.push(PortalSurfaceAnchor { origin: surface_origin, targeted: true, camera });
     }
     (anchors, targeted_count)

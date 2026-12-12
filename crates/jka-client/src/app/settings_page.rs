@@ -134,14 +134,66 @@ pub(in crate::app) fn truthy(text: &str) -> bool {
         && text.parse::<f32>().map_or(true, |n| n != 0.0)
 }
 
-/// Decimals that show a slider step exactly (1, 0.5, 0.25, 0.05 ...).
+/// Decimals that show a slider step exactly (1, 0.5, 0.25, 0.0001 ...).
 fn step_decimals(step: f32) -> usize {
-    if step >= 1.0 {
-        0
-    } else if ((step * 10.0) - (step * 10.0).round()).abs() < 1e-4 {
-        1
-    } else {
-        2
+    if !step.is_finite() || step <= 0.0 {
+        return 2;
+    }
+    let mut scaled = step;
+    for decimals in 0..=6 {
+        let nearest = scaled.round();
+        if nearest >= 1.0 && (scaled - nearest).abs() < 1e-4 {
+            return decimals;
+        }
+        scaled *= 10.0;
+    }
+    6
+}
+
+#[derive(Clone, Copy)]
+struct SliderRange {
+    min: f32,
+    max: f32,
+    step: f32,
+    current: f32,
+    logarithmic: bool,
+}
+
+impl SliderRange {
+    // Shifted exponential/logarithmic pair: unlike a pure logarithmic slider,
+    // this retains a true zero and both endpoints. Only the UI track is warped.
+    const LOG_SPAN: f32 = 1000.0;
+
+    fn fraction(self, value: f32) -> f32 {
+        if self.max <= self.min {
+            return 0.0;
+        }
+        let t = (value - self.min) / (self.max - self.min);
+        if self.logarithmic {
+            (Self::LOG_SPAN * t.clamp(0.0, 1.0)).ln_1p() / Self::LOG_SPAN.ln_1p()
+        } else {
+            t
+        }
+    }
+
+    fn value_at(self, fraction: f32) -> f32 {
+        // Exact endpoints, even when the step is not an exact divisor.
+        if self.logarithmic && fraction <= 0.0 {
+            return self.min;
+        }
+        if self.logarithmic && fraction >= 1.0 {
+            return self.max;
+        }
+        let t = if self.logarithmic {
+            (fraction * Self::LOG_SPAN.ln_1p()).exp_m1() / Self::LOG_SPAN
+        } else {
+            fraction
+        };
+        let mut value = self.min + (self.max - self.min) * t;
+        if self.step > 0.0 {
+            value = (value / self.step).round() * self.step;
+        }
+        value.clamp(self.min, self.max)
     }
 }
 
@@ -152,8 +204,8 @@ fn step_decimals(step: f32) -> usize {
 pub(in crate::app) struct Rows {
     items: Vec<Item>,
     ids: Vec<Id>,
-    /// Slider (min, max, step, current).
-    ranges: Vec<Option<(f32, f32, f32, f32)>>,
+    /// Slider range, current value and optional nonlinear track mapping.
+    ranges: Vec<Option<SliderRange>>,
     buttons: Vec<Vec<Id>>,
     /// The value Reset applies, when the row's default is known.
     defaults: Vec<Option<Value>>,
@@ -171,6 +223,9 @@ pub(in crate::app) struct Rows {
     preset_keys: Vec<Option<super::egui_theme::Reset>>,
     /// Sliders that apply once, on release (expensive rebuilds per value).
     deferred: Vec<bool>,
+    /// Sliders with a padlock: what the lock applies, and the cvar it
+    /// writes when that is an `Id::Cvar` lock.
+    locks: Vec<Option<(Id, String)>>,
 }
 
 #[derive(Clone, Debug)]
@@ -225,6 +280,7 @@ impl Rows {
         self.pending_keys.push(None);
         self.preset_keys.push(None);
         self.deferred.push(false);
+        self.locks.push(None);
     }
 
     /// A control row. Its default comes from the cvar's registered default
@@ -381,11 +437,12 @@ impl Rows {
     pub(in crate::app) fn slider(&mut self, id: impl Into<Id>, label: &str, help: &str, cvar: &str,
         value: f32, min: f32, max: f32, step: f32) {
         let decimals = step_decimals(step);
-        let fraction = if max > min { (value - min) / (max - min) } else { 0.0 };
+        let range = SliderRange { min, max, step, current: value, logarithmic: false };
+        let fraction = range.fraction(value);
         let text = format!("{value:.decimals$}");
-        self.row(id, label, help, cvar, Control::Slider { fraction, text });
-        if let Some(range) = self.ranges.last_mut() {
-            *range = Some((min, max, step, value));
+        self.row(id, label, help, cvar, Control::Slider { fraction, text, lock: None });
+        if let Some(slot) = self.ranges.last_mut() {
+            *slot = Some(range);
         }
         // A default outside the slider range is not offered as a reset.
         if let Some(Some(Value::Number(n))) = self.defaults.last() {
@@ -393,6 +450,40 @@ impl Rows {
                 self.set_default(None);
             }
         }
+    }
+
+    /// Give the last slider finer control at the low end, keeping its actual
+    /// values, numeric editing, step and reset semantics in linear units.
+    pub(in crate::app) fn logarithmic_last(&mut self) {
+        if let (Some(Some(range)), Some(Item { kind: ItemKind::Row { control: Control::Slider { fraction, .. }, .. }, .. })) =
+            (self.ranges.last_mut(), self.items.last_mut())
+        {
+            range.logarithmic = true;
+            *fraction = range.fraction(range.current);
+        }
+    }
+
+    /// Give the last slider a padlock. Locked, the value follows its master
+    /// and the slider is inert; `id` receives `Value::Bool(locked)` when the
+    /// padlock is clicked. Reset on the row relocks it (unless the row has
+    /// its own reset routine, which then owns the lock).
+    pub(in crate::app) fn lock_last(&mut self, id: impl Into<Id>, locked: bool) {
+        self.set_lock(id.into(), "", locked);
+    }
+
+    /// `lock_last` for a lock stored in a cvar (`1` = locked).
+    pub(in crate::app) fn lock_cvar_last(&mut self, cvar: &str, locked: bool) {
+        self.set_lock(Id::Cvar, cvar, locked);
+    }
+
+    fn set_lock(&mut self, id: Id, cvar: &str, locked: bool) {
+        let (Some(item), Some(slot)) = (self.items.last_mut(), self.locks.last_mut()) else { return };
+        let ItemKind::Row { control: Control::Slider { lock, .. }, .. } = &mut item.kind else { return };
+        *lock = Some(locked);
+        *slot = Some((id, cvar.to_owned()));
+        item.values.resettable = true;
+        item.values.default = "Locked".to_owned();
+        item.values.modified = !locked;
     }
 
     /// Replace the value text the last slider shows (e.g. a percentage).
@@ -790,12 +881,13 @@ impl App {
                 }
             }
         }
-        if video && query.is_empty() && studio_section.is_none() {
+        if video && !self.video_apply_busy() {
             let pending = self.pending_video_changes();
             if !pending.is_empty() {
                 for ((item, key), cvar) in rows.items.iter_mut().zip(&rows.pending_keys).zip(&rows.cvars) {
                     item.values.pending = pending.iter().any(|change| {
                         key.is_some_and(|key| change.key == key)
+                            || (!cvar.is_empty() && self.latched_console_cvars.contains_key(&cvar.to_ascii_lowercase()))
                             || (!cvar.is_empty() && change.key.strip_prefix("cvar:")
                                 .is_some_and(|name| name.eq_ignore_ascii_case(cvar)))
                     });
@@ -804,11 +896,11 @@ impl App {
         }
         if let (Some((i, value)), Some(drag)) = (ui.staged, ui.drag) {
             if i == drag {
-                if let (Some(Item { kind: ItemKind::Row { control: Control::Slider { fraction, text }, .. }, values, .. }),
-                    Some(Some((min, max, step, _)))) = (rows.items.get_mut(i), rows.ranges.get(i).copied())
+                if let (Some(Item { kind: ItemKind::Row { control: Control::Slider { fraction, text, .. }, .. }, values, .. }),
+                    Some(Some(range))) = (rows.items.get_mut(i), rows.ranges.get(i).copied())
                 {
-                    *fraction = if max > min { (value - min) / (max - min) } else { 0.0 };
-                    let decimals = step_decimals(step);
+                    *fraction = range.fraction(value);
+                    let decimals = step_decimals(range.step);
                     *text = format!("{value:.decimals$}");
                     values.current = text.clone();
                 }
@@ -917,11 +1009,14 @@ impl App {
     }
 
     fn settings_footer(&self) -> FooterView {
-        let restart = self.video_restart_required();
+        let busy = self.video_apply_busy();
+        let restart = self.video_restart_required() && !busy;
         let changes = if restart { self.pending_video_changes() } else { Vec::new() };
         let map_only = restart && !self.display_restart_required()
             && !self.framebuffer_format_restart_pending() && self.map_reprep_wanted();
-        let hint = if map_only {
+        let hint = if busy {
+            "Applying video settings or awaiting confirmation..."
+        } else if map_only {
             "Map changes are staged. Apply Video Settings to reload the map."
         } else if restart {
             "Renderer changes are staged. Apply Video Settings to rebuild required resources."
@@ -952,7 +1047,7 @@ impl App {
         if self.settings_page.exit_confirmed
             || self.overlay != OverlayMode::Video
             || self.loading.is_some()
-            || self.video_restart_in_flight()
+            || self.video_apply_busy()
             || self.video.skip_ui
             || !self.video_restart_required()
             || self.pending_video_changes().is_empty()
@@ -1445,6 +1540,13 @@ impl App {
                     self.settings_apply_row(&rows, i, Value::Bool(!on));
                 }
             }
+            Hit::Lock(i) => {
+                if let Some(ItemKind::Row { control: Control::Slider { lock: Some(locked), .. }, .. }) =
+                    view.items.get(i).map(|it| &it.kind)
+                {
+                    self.settings_apply_lock(&rows, i, !locked);
+                }
+            }
             Hit::Option(i, k) if is_color(&view, i) => {
                 // A preset: apply it and keep the picker open on it.
                 if let Some(ItemKind::Row { control: Control::Color { presets, .. }, .. }) = view.items.get(i).map(|it| &it.kind) {
@@ -1464,9 +1566,9 @@ impl App {
             }
             Hit::Value(i) => {
                 if self.settings_page.number.as_ref().is_none_or(|n| n.item != i) {
-                    if let Some(Some((_, _, step, current))) = rows.ranges.get(i).copied() {
-                        let decimals = step_decimals(step);
-                        let text = format!("{current:.decimals$}");
+                    if let Some(Some(range)) = rows.ranges.get(i).copied() {
+                        let decimals = step_decimals(range.step);
+                        let text = format!("{:.decimals$}", range.current);
                         let edit = FieldEdit { caret: text.len(), all_selected: true };
                         self.settings_page.number = Some(NumberEditing { item: i, text, edit });
                     }
@@ -1558,6 +1660,8 @@ impl App {
         }
         if let Some(reset) = rows.resets[i] {
             self.settings_apply(reset, Value::Press);
+        } else if rows.locks[i].is_some() {
+            self.settings_apply_lock(rows, i, true);
         } else if let Some(default) = rows.defaults[i] {
             self.settings_apply_row(rows, i, default);
         } else if let Some(default) = rows.texts[i].as_ref().and_then(|text| text.default) {
@@ -1567,22 +1671,25 @@ impl App {
 
     fn settings_drag_to(&mut self, i: usize) {
         let Some((_, rows, l)) = self.settings_layout() else { return };
-        let (Some(fraction), Some(Some((min, max, step, current)))) =
+        let (Some(fraction), Some(Some(range))) =
             (page::slider_fraction(&l, i, self.settings_page.pointer[0]), rows.ranges.get(i).copied())
         else {
             return;
         };
-        let mut value = min + (max - min) * fraction;
-        if step > 0.0 {
-            value = (value / step).round() * step;
-        }
-        let value = value.clamp(min, max);
+        let value = range.value_at(fraction);
         if rows.deferred.get(i).copied().unwrap_or(false) {
             self.settings_page.staged = Some((i, value));
             self.publish_ui();
             return;
         }
-        if (value - current).abs() < (step * 0.5).max(1e-5) {
+        // A console/config value may be finer than the UI step. Still let the
+        // logarithmic slider explicitly reach its exact endpoints.
+        let unchanged = if range.logarithmic && (value == range.min || value == range.max) {
+            value == range.current
+        } else {
+            (value - range.current).abs() < (range.step * 0.5).max(1e-5)
+        };
+        if unchanged {
             return;
         }
         self.settings_apply_row(&rows, i, Value::Number(value));
@@ -1593,13 +1700,13 @@ impl App {
     /// typing; text that is not a number is dropped.
     fn settings_commit_number(&mut self, rows: &Rows) {
         let Some(number) = self.settings_page.number.take() else { return };
-        let (Some(value), Some(Some((min, max, _, current)))) =
+        let (Some(value), Some(Some(range))) =
             (crate::ui::kit::parse_number(&number.text), rows.ranges.get(number.item).copied())
         else {
             return;
         };
-        let value = value.clamp(min.min(max), max.max(min));
-        if value != current {
+        let value = value.clamp(range.min.min(range.max), range.max.max(range.min));
+        if value != range.current {
             self.settings_apply_row(rows, number.item, Value::Number(value));
         }
         self.publish_ui();
@@ -2006,14 +2113,26 @@ impl App {
                 .and_then(|values| values.get(k).cloned())
                 .unwrap_or_else(|| k.to_string()),
             Value::Number(n) => {
-                let decimals = rows.ranges.get(i).copied().flatten().map_or(2, |(_, _, step, _)| step_decimals(step));
+                let decimals = rows.ranges.get(i).copied().flatten().map_or(2, |range| step_decimals(range.step));
                 format!("{n:.decimals$}")
             }
             Value::Color([r, g, b]) => format!("{r:.3} {g:.3} {b:.3}"),
             Value::Press => return,
         };
-        if let Err(error) = self.set_console_cvar(cvar, &text) {
+        if let Err(error) = self.set_settings_cvar(cvar, &text) {
             self.console_status = error;
+        }
+    }
+
+    /// Set row `i`'s padlock: locked (`true`) or free.
+    fn settings_apply_lock(&mut self, rows: &Rows, i: usize, locked: bool) {
+        let Some((id, cvar)) = rows.locks.get(i).and_then(Option::as_ref) else { return };
+        if *id != Id::Cvar {
+            self.settings_apply(*id, Value::Bool(locked));
+        } else if !cvar.is_empty() {
+            if let Err(error) = self.set_settings_cvar(cvar, if locked { "1" } else { "0" }) {
+                self.console_status = error;
+            }
         }
     }
 

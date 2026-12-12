@@ -75,7 +75,7 @@ impl App {
             "s_riverVolume", a.river_volume, 0.0, 1.0, 0.01);
         rows.display_last(&percent(a.river_volume));
         rows.cvar_choice("Mixer rate",
-            "Internal software mixer rate. Independent of the output device; Auto picks 44.1 kHz for JKA and 22.05 kHz for JK2. Applies on snd_restart or a new game session.",
+            "Internal software mixer rate. Independent of the output device; Auto picks 44.1 kHz for both JKA and JK2. Applies on snd_restart or a new game session.",
             "s_khz", &[("0", "Auto"), ("11", "11.025"), ("22", "22.05"), ("44", "44.1"), ("48", "48 kHz")], &a.mix_khz.to_string());
         rows.cvar_switch("Mute when unfocused", "Silence the game while another window has focus.",
             "s_muteWhenUnfocused", a.mute_when_unfocused);
@@ -161,10 +161,11 @@ impl App {
         let positional = a.positional_audio;
         let eax = positional == PositionalAudio::Eal;
         let vercidium = positional == PositionalAudio::Vercidium;
+        let sauerract = positional == PositionalAudio::Sauerract;
         let authored_eax = eax && a.acoustic_data_eal;
         let echo_acoustics = positional == PositionalAudio::Echofield
             || (eax && a.eal_fallback == EalFallback::Echofield);
-        let openal = authored_eax || echo_acoustics || vercidium;
+        let openal = authored_eax || echo_acoustics || vercidium || sauerract;
         let steam = a.may_use_steam();
         let info = self.game_session.as_ref()
             .and_then(|playback| playback.sound_presenter.as_ref())
@@ -212,10 +213,17 @@ impl App {
             "s_positionalAudioPhysical", room::physical());
         if openal {
             rows.cvar_switch("OpenAL headphone HRTF",
-                "Binaural headphone positioning for OpenAL sources. Used by EAL, Echofield and Vercidium 3D; changing it reconfigures OpenAL Soft live.",
+                "Binaural headphone positioning for OpenAL sources. Used by EAL, Echofield, Vercidium and Sauerract; changing it reconfigures OpenAL Soft live.",
                 "s_ealHrtf", a.eal_hrtf);
         }
-        let (state, tone) = if vercidium {
+        let (state, tone) = if sauerract {
+            match &info {
+                Some(info) if info.eal_effects_error.is_some() => (format!("{} (dry OpenAL)", info.eal_effects_error.as_deref().unwrap_or_default()), Tone::Warning),
+                Some(info) if info.sauerract_ready => ("Baked voxel acoustics | A* propagation".to_owned(), Tone::Text),
+                Some(_) => ("Loading / baking Sauerract acoustic grid".to_owned(), Tone::Dim),
+                None => ("Load a BSP map to bake the grid".to_owned(), Tone::Dim),
+            }
+        } else if vercidium {
             match &info {
                 Some(info) if info.eal_effects_error.is_some() => (
                     format!("{} ({})", info.eal_effects_error.as_deref().unwrap_or_default(),
@@ -253,7 +261,7 @@ impl App {
             "Which acoustics the current map uses. Vercidium 3D loads the Windows x64 SDK from DinurdoJK/dependencies/vaudionative.dll.",
             &state, tone);
         if openal {
-            let (state, tone) = if !vercidium && !positional.may_use_echofield() {
+            let (state, tone) = if !vercidium && !sauerract && !positional.may_use_echofield() {
                 ("Select an OpenAL audio mode", Tone::Faint)
             } else if let Some(info) = &info {
                 if info.eal_effects_error.is_some() && !info.eal_effects_active {

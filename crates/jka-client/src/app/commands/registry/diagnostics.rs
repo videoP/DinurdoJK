@@ -277,6 +277,70 @@ commands! {
         }
     }
 
+    cmd_light_benchmark ["light_benchmark", "light_rebuild", "sky_benchmark"] ("light_benchmark [receiver|photons|photons_original|photons_balanced|photons_dense|photons_gpu|photons_all|gpu|path|current|all] [view] | stop | rebuild | normal | status | capture; sky_benchmark [view|stop]", "Cold cached direct-light comparison (no GI); all, photons_all, or a preset followed by view runs an automatic PNG/CSV comparison. stop restores settings; light_rebuild writes the normal cache.", CommandScope::Always) |self, command| {
+        let words:Vec<_>=command.split_whitespace().collect();
+        if words.first()==Some(&"sky_benchmark") {
+            if words.len()>2 || words.get(1).is_some_and(|&v|v!="view" && v!="stop") {self.push_console_line("Usage: sky_benchmark [view|stop]");return CommandResult::Handled;}
+            if words.get(1)==Some(&"stop") {self.stop_lighting_bench("stopped");return CommandResult::Handled;}
+            if self.video.effective_sky_world_bake()==0 || self.video.sky_world_lighting_strength<=0.0 || !self.video.baked_sun_cache || matches!(self.video.lightmap_signal,7|8) {self.push_console_line("Disable lightmap debug and enable baked sky world lighting and nonzero sky strength before sky_benchmark.");return CommandResult::Handled;}
+            self.start_lighting_bench(false,"sky_compare",words.get(1)==Some(&"view"));return CommandResult::Handled;
+        }
+        let preset=if words.first()==Some(&"light_rebuild") {"rebuild"}else{words.get(1).copied().unwrap_or("status")};
+        if preset=="stop" { self.stop_lighting_bench("stopped");return CommandResult::Handled; }
+        if matches!(preset,"all"|"photons_all"|"receiver"|"photons"|"photons_original"|"photons_balanced"|"photons_dense"|"photons_gpu"|"gpu"|"path"|"current") || words.get(2)==Some(&"view") {
+            if words.len()>3 || (words.len()==3 && words[2]!="view") {return CommandResult::Unhandled;}
+            self.start_lighting_bench(false,preset,words.get(2)==Some(&"view"));return CommandResult::Handled;
+        }
+        if words.len()>2 {return CommandResult::Unhandled;}
+        if self.light_bench.is_some() && preset!="status" {self.push_console_line("Stop the active benchmark first.".to_owned());return CommandResult::Handled;}
+        match preset {
+            "status"=>self.push_console_line(format!("Direct bake: local method {}, cold request {}, world GI {}. light_benchmark receiver|photons|photons_original|photons_balanced|photons_dense|photons_gpu|photons_all|gpu|path|current|rebuild|normal|capture",self.bench_bake_methods().0,crate::renderer::direct_bake_request(),crate::renderer::gi_source_enabled(crate::renderer::GI_WORLD))),
+            "capture"=>{self.request_screenshot_png();self.push_console_line("Direct benchmark PNG queued; capture only after bake ready.");},
+            "normal"=>{crate::renderer::normal_direct_bake();self.push_console_line("Ordinary direct cache reuse restored. GI remains as selected.");},
+            "rebuild"=>{
+                crate::renderer::request_direct_bake(false);
+                self.sync_post_effects();self.publish_ui();
+                self.push_console_line("Direct rebuild: cold sun/lamps/sky bake; write direct cache. Read [SUN LIGHTMAP] bake stages and tracing + texture upload in the console.".to_owned());
+            }
+            _=>self.push_console_line("Usage: light_benchmark receiver|photons|photons_original|photons_balanced|photons_dense|photons_gpu|photons_all|gpu|path|current|rebuild|normal|status|capture"),
+        }
+        CommandResult::Handled
+    }
+
+    cmd_gi_benchmark ["gi_benchmark", ] ("gi_benchmark [quick|standard|baseline|reference|samples|windows|density|surfels|all] [view] | stop | capture | status", "Select a cached GI sample preset (quick 64, standard 256, baseline 1024, reference 4096); all, samples, windows, density, surfels, quick, standard or a preset followed by view runs an automatic cold comparison with PNG and CSV. Remain stationary; stop restores settings.", CommandScope::Always) |self, command| {
+        let words: Vec<_> = command.split_whitespace().collect();
+        if words.get(1)==Some(&"stop") {self.stop_lighting_bench("stopped");return CommandResult::Handled;}
+        if matches!(words.get(1).copied(),Some("all"|"quick"|"standard"|"samples"|"windows"|"density"|"surfels")) || words.get(2)==Some(&"view") {
+            if words.len()>3 || (words.len()==3 && words[2]!="view") {return CommandResult::Unhandled;}
+            self.start_lighting_bench(true,words[1],words.get(2)==Some(&"view"));return CommandResult::Handled;
+        }
+        if self.light_bench.is_some() && words.get(1)!=Some(&"status") {self.push_console_line("Stop the active benchmark first.".to_owned());return CommandResult::Handled;}
+        match words.as_slice() {
+            [_] | [_, "status"] => {
+                let q=crate::renderer::world_gi_sampling_quality();
+                self.push_console_line(format!("GI benchmark: samples={} bounces={} rays={} spacing={} lamps={}",crate::renderer::world_gi_samples(),crate::renderer::world_gi_bounces(),q[0],q[1],q[2]));
+                self.push_console_line("gi_benchmark quick|standard|baseline|reference|samples|windows|density|surfels|all|capture".to_owned());
+            }
+            [_, "capture"] => {
+                self.request_screenshot_png();
+                self.push_console_line("GI benchmark PNG queued; only capture after the atlas is resident.".to_owned());
+            }
+            [_, preset] => {
+                if !matches!(*preset,"baseline"|"reference") {self.push_console_line("Unknown GI benchmark preset; use gi_benchmark status".to_owned());return CommandResult::Handled;}
+                let samples=crate::app::light_bench::gi_preset_samples(preset);
+                // Keep identical transport quality across sample presets.
+                crate::renderer::set_world_gi_samples(samples);
+                crate::renderer::set_world_gi_transport_rays(32);
+                crate::renderer::set_world_gi_transport_spacing(64);
+                crate::renderer::set_world_gi_lamp_samples(8);
+                self.mark_config_dirty();self.publish_ui();
+                self.push_console_line(format!("GI benchmark {preset}: samples={samples}, transport=32/64/8. Wait for resident; then gi_benchmark capture. Use the same camera and lighting."));
+            }
+            _=>return CommandResult::Unhandled,
+        }
+        CommandResult::Handled
+    }
+
     cmd_hybridwave ["hybridwave", ] ("hybridwave", "Write the Hybrid ocean wave-classification log (last ~600 frames + settings) to <game>/hybridwave/*.txt and queue a PNG screenshot at the same moment. Send both files.", CommandScope::Always) |self, command| {
         let words: Vec<_> = command.split_whitespace().collect();
         match words.as_slice() {

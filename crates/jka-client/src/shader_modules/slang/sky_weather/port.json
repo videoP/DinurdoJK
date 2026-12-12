@@ -15366,7 +15366,6 @@
         "DJK_ENABLE_BAKED_SUN_RELIGHT": "false",
         "DJK_ENABLE_VERTEX_DLIGHTS": "false",
         "DJK_ENABLE_MAP_LIGHT_SIMULATION": "false",
-        "DJK_ENABLE_CLUSTERED_LITE_DLIGHTS": "false",
         "DJK_MATERIAL_KEY_FLAGS_MASK": "0u",
         "DJK_MATERIAL_KEY_FLAGS": "0u",
         "DJK_PBR_VERTEX_LIGHTGRID": "false",
@@ -15393,7 +15392,6 @@
             "-DDJK_ENABLE_BAKED_SUN_RELIGHT=false",
             "-DDJK_ENABLE_VERTEX_DLIGHTS=false",
             "-DDJK_ENABLE_MAP_LIGHT_SIMULATION=false",
-            "-DDJK_ENABLE_CLUSTERED_LITE_DLIGHTS=false",
             "-DDJK_MATERIAL_KEY_FLAGS_MASK=0u",
             "-DDJK_MATERIAL_KEY_FLAGS=0u",
             "-DDJK_PBR_VERTEX_LIGHTGRID=false",
@@ -15432,7 +15430,6 @@
             "-DDJK_ENABLE_BAKED_SUN_RELIGHT=false",
             "-DDJK_ENABLE_VERTEX_DLIGHTS=false",
             "-DDJK_ENABLE_MAP_LIGHT_SIMULATION=false",
-            "-DDJK_ENABLE_CLUSTERED_LITE_DLIGHTS=false",
             "-DDJK_MATERIAL_KEY_FLAGS_MASK=0u",
             "-DDJK_MATERIAL_KEY_FLAGS=0u",
             "-DDJK_PBR_VERTEX_LIGHTGRID=false",
@@ -15752,7 +15749,6 @@
           ],
           [
             "main",
-            "ENABLE_CLUSTERED_LITE_DLIGHTS",
             "override"
           ],
           [
@@ -15918,10 +15914,6 @@
         },
         "ENABLE_MAP_LIGHT_SIMULATION": {
           "macro": "DJK_ENABLE_MAP_LIGHT_SIMULATION",
-          "wgsl_default": "false"
-        },
-        "ENABLE_CLUSTERED_LITE_DLIGHTS": {
-          "macro": "DJK_ENABLE_CLUSTERED_LITE_DLIGHTS",
           "wgsl_default": "false"
         },
         "MATERIAL_KEY_FLAGS_MASK": {
@@ -15974,7 +15966,6 @@
         "DJK_ENABLE_BAKED_SUN_RELIGHT": "false",
         "DJK_ENABLE_VERTEX_DLIGHTS": "false",
         "DJK_ENABLE_MAP_LIGHT_SIMULATION": "false",
-        "DJK_ENABLE_CLUSTERED_LITE_DLIGHTS": "false",
         "DJK_MATERIAL_KEY_FLAGS_MASK": "0u",
         "DJK_MATERIAL_KEY_FLAGS": "0u",
         "DJK_PBR_VERTEX_LIGHTGRID": "false",
@@ -16001,7 +15992,6 @@
             "-DDJK_ENABLE_BAKED_SUN_RELIGHT=false",
             "-DDJK_ENABLE_VERTEX_DLIGHTS=false",
             "-DDJK_ENABLE_MAP_LIGHT_SIMULATION=false",
-            "-DDJK_ENABLE_CLUSTERED_LITE_DLIGHTS=false",
             "-DDJK_MATERIAL_KEY_FLAGS_MASK=0u",
             "-DDJK_MATERIAL_KEY_FLAGS=0u",
             "-DDJK_PBR_VERTEX_LIGHTGRID=false",
@@ -16040,7 +16030,6 @@
             "-DDJK_ENABLE_BAKED_SUN_RELIGHT=false",
             "-DDJK_ENABLE_VERTEX_DLIGHTS=false",
             "-DDJK_ENABLE_MAP_LIGHT_SIMULATION=false",
-            "-DDJK_ENABLE_CLUSTERED_LITE_DLIGHTS=false",
             "-DDJK_MATERIAL_KEY_FLAGS_MASK=0u",
             "-DDJK_MATERIAL_KEY_FLAGS=0u",
             "-DDJK_PBR_VERTEX_LIGHTGRID=false",
@@ -16395,7 +16384,6 @@
           ],
           [
             "main",
-            "ENABLE_CLUSTERED_LITE_DLIGHTS",
             "override"
           ],
           [
@@ -16563,10 +16551,6 @@
           "macro": "DJK_ENABLE_MAP_LIGHT_SIMULATION",
           "wgsl_default": "false"
         },
-        "ENABLE_CLUSTERED_LITE_DLIGHTS": {
-          "macro": "DJK_ENABLE_CLUSTERED_LITE_DLIGHTS",
-          "wgsl_default": "false"
-        },
         "MATERIAL_KEY_FLAGS_MASK": {
           "macro": "DJK_MATERIAL_KEY_FLAGS_MASK",
           "wgsl_default": "0u"
@@ -16617,7 +16601,6 @@
         "DJK_ENABLE_BAKED_SUN_RELIGHT": "false",
         "DJK_ENABLE_VERTEX_DLIGHTS": "false",
         "DJK_ENABLE_MAP_LIGHT_SIMULATION": "false",
-        "DJK_ENABLE_CLUSTERED_LITE_DLIGHTS": "false",
         "DJK_MATERIAL_KEY_FLAGS_MASK": "0u",
         "DJK_MATERIAL_KEY_FLAGS": "0u",
         "DJK_PBR_VERTEX_LIGHTGRID": "false",
@@ -16644,7 +16627,6 @@
             "-DDJK_ENABLE_BAKED_SUN_RELIGHT=false",
             "-DDJK_ENABLE_VERTEX_DLIGHTS=false",
             "-DDJK_ENABLE_MAP_LIGHT_SIMULATION=false",
-            "-DDJK_ENABLE_CLUSTERED_LITE_DLIGHTS=false",
             "-DDJK_MATERIAL_KEY_FLAGS_MASK=0u",
             "-DDJK_MATERIAL_KEY_FLAGS=0u",
             "-DDJK_PBR_VERTEX_LIGHTGRID=false",
@@ -16683,7 +16665,6 @@
             "-DDJK_ENABLE_BAKED_SUN_RELIGHT=false",
             "-DDJK_ENABLE_VERTEX_DLIGHTS=false",
             "-DDJK_ENABLE_MAP_LIGHT_SIMULATION=false",
-            "-DDJK_ENABLE_CLUSTERED_LITE_DLIGHTS=false",
             "-DDJK_MATERIAL_KEY_FLAGS_MASK=0u",
             "-DDJK_MATERIAL_KEY_FLAGS=0u",
             "-DDJK_PBR_VERTEX_LIGHTGRID=false",
@@ -17003,7 +16984,6 @@
           ],
           [
             "main",
-            "ENABLE_CLUSTERED_LITE_DLIGHTS",
             "override"
           ],
           [
@@ -17171,10 +17151,6 @@
           "macro": "DJK_ENABLE_MAP_LIGHT_SIMULATION",
           "wgsl_default": "false"
         },
-        "ENABLE_CLUSTERED_LITE_DLIGHTS": {
-          "macro": "DJK_ENABLE_CLUSTERED_LITE_DLIGHTS",
-          "wgsl_default": "false"
-        },
         "MATERIAL_KEY_FLAGS_MASK": {
           "macro": "DJK_MATERIAL_KEY_FLAGS_MASK",
           "wgsl_default": "0u"
@@ -17225,7 +17201,6 @@
         "DJK_ENABLE_BAKED_SUN_RELIGHT": "false",
         "DJK_ENABLE_VERTEX_DLIGHTS": "false",
         "DJK_ENABLE_MAP_LIGHT_SIMULATION": "false",
-        "DJK_ENABLE_CLUSTERED_LITE_DLIGHTS": "false",
         "DJK_MATERIAL_KEY_FLAGS_MASK": "0u",
         "DJK_MATERIAL_KEY_FLAGS": "0u",
         "DJK_PBR_VERTEX_LIGHTGRID": "false",
@@ -17252,7 +17227,6 @@
             "-DDJK_ENABLE_BAKED_SUN_RELIGHT=false",
             "-DDJK_ENABLE_VERTEX_DLIGHTS=false",
             "-DDJK_ENABLE_MAP_LIGHT_SIMULATION=false",
-            "-DDJK_ENABLE_CLUSTERED_LITE_DLIGHTS=false",
             "-DDJK_MATERIAL_KEY_FLAGS_MASK=0u",
             "-DDJK_MATERIAL_KEY_FLAGS=0u",
             "-DDJK_PBR_VERTEX_LIGHTGRID=false",
@@ -17291,7 +17265,6 @@
             "-DDJK_ENABLE_BAKED_SUN_RELIGHT=false",
             "-DDJK_ENABLE_VERTEX_DLIGHTS=false",
             "-DDJK_ENABLE_MAP_LIGHT_SIMULATION=false",
-            "-DDJK_ENABLE_CLUSTERED_LITE_DLIGHTS=false",
             "-DDJK_MATERIAL_KEY_FLAGS_MASK=0u",
             "-DDJK_MATERIAL_KEY_FLAGS=0u",
             "-DDJK_PBR_VERTEX_LIGHTGRID=false",
@@ -17646,7 +17619,6 @@
           ],
           [
             "main",
-            "ENABLE_CLUSTERED_LITE_DLIGHTS",
             "override"
           ],
           [
@@ -17812,10 +17784,6 @@
         },
         "ENABLE_MAP_LIGHT_SIMULATION": {
           "macro": "DJK_ENABLE_MAP_LIGHT_SIMULATION",
-          "wgsl_default": "false"
-        },
-        "ENABLE_CLUSTERED_LITE_DLIGHTS": {
-          "macro": "DJK_ENABLE_CLUSTERED_LITE_DLIGHTS",
           "wgsl_default": "false"
         },
         "MATERIAL_KEY_FLAGS_MASK": {
@@ -20104,7 +20072,6 @@
         "DJK_MATERIAL_KEY_TC_GEN": "4294967295u",
         "DJK_ENABLE_BAKED_SUN_RELIGHT": "false",
         "DJK_ENABLE_VERTEX_DLIGHTS": "false",
-        "DJK_ENABLE_CLUSTERED_LITE_DLIGHTS": "false",
         "DJK_ENABLE_MAP_LIGHT_SIMULATION": "false",
         "DJK_MATERIAL_KEY_FLAGS_MASK": "0u",
         "DJK_MATERIAL_KEY_FLAGS": "0u",
@@ -20131,7 +20098,6 @@
             "-DDJK_MATERIAL_KEY_TC_GEN=4294967295u",
             "-DDJK_ENABLE_BAKED_SUN_RELIGHT=false",
             "-DDJK_ENABLE_VERTEX_DLIGHTS=false",
-            "-DDJK_ENABLE_CLUSTERED_LITE_DLIGHTS=false",
             "-DDJK_ENABLE_MAP_LIGHT_SIMULATION=false",
             "-DDJK_MATERIAL_KEY_FLAGS_MASK=0u",
             "-DDJK_MATERIAL_KEY_FLAGS=0u",
@@ -20170,7 +20136,6 @@
             "-DDJK_MATERIAL_KEY_TC_GEN=4294967295u",
             "-DDJK_ENABLE_BAKED_SUN_RELIGHT=false",
             "-DDJK_ENABLE_VERTEX_DLIGHTS=false",
-            "-DDJK_ENABLE_CLUSTERED_LITE_DLIGHTS=false",
             "-DDJK_ENABLE_MAP_LIGHT_SIMULATION=false",
             "-DDJK_MATERIAL_KEY_FLAGS_MASK=0u",
             "-DDJK_MATERIAL_KEY_FLAGS=0u",
@@ -20626,7 +20591,6 @@
           ],
           [
             "main",
-            "ENABLE_CLUSTERED_LITE_DLIGHTS",
             "override"
           ],
           [
@@ -20798,10 +20762,6 @@
         },
         "ENABLE_VERTEX_DLIGHTS": {
           "macro": "DJK_ENABLE_VERTEX_DLIGHTS",
-          "wgsl_default": "false"
-        },
-        "ENABLE_CLUSTERED_LITE_DLIGHTS": {
-          "macro": "DJK_ENABLE_CLUSTERED_LITE_DLIGHTS",
           "wgsl_default": "false"
         },
         "ENABLE_MAP_LIGHT_SIMULATION": {
@@ -20857,7 +20817,6 @@
         "DJK_MATERIAL_KEY_TC_GEN": "4294967295u",
         "DJK_ENABLE_BAKED_SUN_RELIGHT": "false",
         "DJK_ENABLE_VERTEX_DLIGHTS": "false",
-        "DJK_ENABLE_CLUSTERED_LITE_DLIGHTS": "false",
         "DJK_ENABLE_MAP_LIGHT_SIMULATION": "false",
         "DJK_MATERIAL_KEY_FLAGS_MASK": "0u",
         "DJK_MATERIAL_KEY_FLAGS": "0u",
@@ -20884,7 +20843,6 @@
             "-DDJK_MATERIAL_KEY_TC_GEN=4294967295u",
             "-DDJK_ENABLE_BAKED_SUN_RELIGHT=false",
             "-DDJK_ENABLE_VERTEX_DLIGHTS=false",
-            "-DDJK_ENABLE_CLUSTERED_LITE_DLIGHTS=false",
             "-DDJK_ENABLE_MAP_LIGHT_SIMULATION=false",
             "-DDJK_MATERIAL_KEY_FLAGS_MASK=0u",
             "-DDJK_MATERIAL_KEY_FLAGS=0u",
@@ -20923,7 +20881,6 @@
             "-DDJK_MATERIAL_KEY_TC_GEN=4294967295u",
             "-DDJK_ENABLE_BAKED_SUN_RELIGHT=false",
             "-DDJK_ENABLE_VERTEX_DLIGHTS=false",
-            "-DDJK_ENABLE_CLUSTERED_LITE_DLIGHTS=false",
             "-DDJK_ENABLE_MAP_LIGHT_SIMULATION=false",
             "-DDJK_MATERIAL_KEY_FLAGS_MASK=0u",
             "-DDJK_MATERIAL_KEY_FLAGS=0u",
@@ -21414,7 +21371,6 @@
           ],
           [
             "main",
-            "ENABLE_CLUSTERED_LITE_DLIGHTS",
             "override"
           ],
           [
@@ -21588,10 +21544,6 @@
           "macro": "DJK_ENABLE_VERTEX_DLIGHTS",
           "wgsl_default": "false"
         },
-        "ENABLE_CLUSTERED_LITE_DLIGHTS": {
-          "macro": "DJK_ENABLE_CLUSTERED_LITE_DLIGHTS",
-          "wgsl_default": "false"
-        },
         "ENABLE_MAP_LIGHT_SIMULATION": {
           "macro": "DJK_ENABLE_MAP_LIGHT_SIMULATION",
           "wgsl_default": "false"
@@ -21645,7 +21597,6 @@
         "DJK_MATERIAL_KEY_TC_GEN": "4294967295u",
         "DJK_ENABLE_BAKED_SUN_RELIGHT": "false",
         "DJK_ENABLE_VERTEX_DLIGHTS": "false",
-        "DJK_ENABLE_CLUSTERED_LITE_DLIGHTS": "false",
         "DJK_ENABLE_MAP_LIGHT_SIMULATION": "false",
         "DJK_MATERIAL_KEY_FLAGS_MASK": "0u",
         "DJK_MATERIAL_KEY_FLAGS": "0u",
@@ -21672,7 +21623,6 @@
             "-DDJK_MATERIAL_KEY_TC_GEN=4294967295u",
             "-DDJK_ENABLE_BAKED_SUN_RELIGHT=false",
             "-DDJK_ENABLE_VERTEX_DLIGHTS=false",
-            "-DDJK_ENABLE_CLUSTERED_LITE_DLIGHTS=false",
             "-DDJK_ENABLE_MAP_LIGHT_SIMULATION=false",
             "-DDJK_MATERIAL_KEY_FLAGS_MASK=0u",
             "-DDJK_MATERIAL_KEY_FLAGS=0u",
@@ -21711,7 +21661,6 @@
             "-DDJK_MATERIAL_KEY_TC_GEN=4294967295u",
             "-DDJK_ENABLE_BAKED_SUN_RELIGHT=false",
             "-DDJK_ENABLE_VERTEX_DLIGHTS=false",
-            "-DDJK_ENABLE_CLUSTERED_LITE_DLIGHTS=false",
             "-DDJK_ENABLE_MAP_LIGHT_SIMULATION=false",
             "-DDJK_MATERIAL_KEY_FLAGS_MASK=0u",
             "-DDJK_MATERIAL_KEY_FLAGS=0u",
@@ -22167,7 +22116,6 @@
           ],
           [
             "main",
-            "ENABLE_CLUSTERED_LITE_DLIGHTS",
             "override"
           ],
           [
@@ -22341,10 +22289,6 @@
           "macro": "DJK_ENABLE_VERTEX_DLIGHTS",
           "wgsl_default": "false"
         },
-        "ENABLE_CLUSTERED_LITE_DLIGHTS": {
-          "macro": "DJK_ENABLE_CLUSTERED_LITE_DLIGHTS",
-          "wgsl_default": "false"
-        },
         "ENABLE_MAP_LIGHT_SIMULATION": {
           "macro": "DJK_ENABLE_MAP_LIGHT_SIMULATION",
           "wgsl_default": "false"
@@ -22398,7 +22342,6 @@
         "DJK_MATERIAL_KEY_TC_GEN": "4294967295u",
         "DJK_ENABLE_BAKED_SUN_RELIGHT": "false",
         "DJK_ENABLE_VERTEX_DLIGHTS": "false",
-        "DJK_ENABLE_CLUSTERED_LITE_DLIGHTS": "false",
         "DJK_ENABLE_MAP_LIGHT_SIMULATION": "false",
         "DJK_MATERIAL_KEY_FLAGS_MASK": "0u",
         "DJK_MATERIAL_KEY_FLAGS": "0u",
@@ -22425,7 +22368,6 @@
             "-DDJK_MATERIAL_KEY_TC_GEN=4294967295u",
             "-DDJK_ENABLE_BAKED_SUN_RELIGHT=false",
             "-DDJK_ENABLE_VERTEX_DLIGHTS=false",
-            "-DDJK_ENABLE_CLUSTERED_LITE_DLIGHTS=false",
             "-DDJK_ENABLE_MAP_LIGHT_SIMULATION=false",
             "-DDJK_MATERIAL_KEY_FLAGS_MASK=0u",
             "-DDJK_MATERIAL_KEY_FLAGS=0u",
@@ -22464,7 +22406,6 @@
             "-DDJK_MATERIAL_KEY_TC_GEN=4294967295u",
             "-DDJK_ENABLE_BAKED_SUN_RELIGHT=false",
             "-DDJK_ENABLE_VERTEX_DLIGHTS=false",
-            "-DDJK_ENABLE_CLUSTERED_LITE_DLIGHTS=false",
             "-DDJK_ENABLE_MAP_LIGHT_SIMULATION=false",
             "-DDJK_MATERIAL_KEY_FLAGS_MASK=0u",
             "-DDJK_MATERIAL_KEY_FLAGS=0u",
@@ -22955,7 +22896,6 @@
           ],
           [
             "main",
-            "ENABLE_CLUSTERED_LITE_DLIGHTS",
             "override"
           ],
           [
@@ -23127,10 +23067,6 @@
         },
         "ENABLE_VERTEX_DLIGHTS": {
           "macro": "DJK_ENABLE_VERTEX_DLIGHTS",
-          "wgsl_default": "false"
-        },
-        "ENABLE_CLUSTERED_LITE_DLIGHTS": {
-          "macro": "DJK_ENABLE_CLUSTERED_LITE_DLIGHTS",
           "wgsl_default": "false"
         },
         "ENABLE_MAP_LIGHT_SIMULATION": {

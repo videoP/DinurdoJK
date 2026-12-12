@@ -706,7 +706,7 @@ impl Live {
                     depth_row: (vp.transpose().w_axis * upstream_units).to_array(),
                     controls: [
                         u32::from(placement.previous_vp.is_some()),
-                        u32::from(crate::renderer::surfel_force_refresh()),
+                        0,
                         read,
                         placement.write_plane * placement.plane,
                     ],

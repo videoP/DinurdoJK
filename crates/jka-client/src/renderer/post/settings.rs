@@ -7,7 +7,6 @@ use crate::renderer::{
 impl Renderer {
     pub(in crate::renderer) fn set_post_effects(&mut self, effects: PostEffects) {
         self.scene_post_effects = Some(effects);
-        let old_scene_format = self.scene_format();
         self.thermal_vision = effects.thermal_vision.min(6);
         let old_glow_mode = self.glow_mode;
         let old_halation = self.halation_enabled;
@@ -187,10 +186,6 @@ impl Renderer {
         self.relighting_mode = effects.relighting_mode.min(3);
         self.sun_override = effects.sun_override;
         self.sky_sun_custom = effects.sky_sun_custom;
-        if previous_sun.0 != self.sun_override && self.entity_fixture_lighting_ab {
-            if let Some(world) = &mut self.world { world.local_shadows.selection_position = None; }
-            if !self.sun_override { self.dynamic_model_renderer.fixture_lighting = None; }
-        }
         self.sun_yaw = effects.sun_yaw.rem_euclid(360.0);
         self.sun_pitch = effects.sun_pitch.clamp(-90.0, 90.0);
         self.sun_intensity = effects.sun_intensity.max(0.0);
@@ -205,9 +200,10 @@ impl Renderer {
         self.baked_sun_removal_auto = effects.baked_sun_removal_auto;
         self.baked_sun_removal_contour = effects.baked_sun_removal_contour;
         self.baked_sun_cache = effects.baked_sun_cache;
-        self.lightmap_smoothing = effects.lightmap_smoothing.min(2);
         self.baked_sun_angular_diameter = if effects.baked_sun_angular_diameter.is_finite() { effects.baked_sun_angular_diameter.clamp(0.0, 4.0) } else { 0.53 };
         self.baked_sun_aa = effects.baked_sun_aa.min(3);
+        self.baked_local_method = effects.baked_local_method.min(7);
+        self.baked_sky_method = effects.baked_sky_method.min(2);
         self.lightmap_signal = effects.lightmap_signal.min(15);
         self.sun_receiver_normals = effects.sun_receiver_normals.min(2);
         self.sun_terminator = effects.sun_terminator;
@@ -216,9 +212,11 @@ impl Renderer {
         self.sky_world_gain_mode = effects.sky_world_gain_mode.min(2);
         self.sky_world_lighting_strength = effects.sky_world_lighting_strength.clamp(0.0, 1.0);
         // Worker-count changes affect the next bake; do not cancel an active bake.
-        self.bake_threads = effects.bake_threads.min(32);
         let old_baked_sun_shadow_map = self.baked_sun_shadow_map;
         self.baked_sun_shadow_map = effects.baked_sun_shadow_map;
+        let old_ambient = (self.relight_ambient_auto, self.relight_ambient);
+        self.relight_ambient_auto = effects.relight_ambient_auto;
+        self.relight_ambient = effects.relight_ambient.clamp(0.0, 1.0);
         let old_indirect = (self.baked_indirect_scale, self.baked_indirect_saturation,
             self.baked_indirect_power, self.baked_indirect_highlight_preserve,
             self.baked_sun_edge_softness, self.baked_sun_direct_limit);
@@ -228,10 +226,14 @@ impl Renderer {
         self.baked_indirect_highlight_preserve = effects.baked_indirect_highlight_preserve.clamp(0.0, 1.0);
         self.baked_sun_edge_softness = effects.baked_sun_edge_softness.clamp(0.0, 24.0);
         self.baked_sun_direct_limit = effects.baked_sun_direct_limit.clamp(0.0, 0.9);
+        if old_relighting_mode != self.relighting_mode || previous_sun.0 != self.sun_override {
+            self.activate_world_pipeline_variant();
+        }
         let current_sun = (self.sun_override, self.sky_sun_custom, self.sun_yaw, self.sun_pitch,
                            self.sun_intensity, self.sun_color);
         let solar_uniforms_changed = old_baked_sun_removal != (self.baked_sun_removal, self.baked_sun_removal_auto, self.baked_sun_removal_contour)
             || old_baked_sun_shadow_map != self.baked_sun_shadow_map
+            || old_ambient != (self.relight_ambient_auto, self.relight_ambient)
             || old_indirect != (self.baked_indirect_scale, self.baked_indirect_saturation,
                 self.baked_indirect_power, self.baked_indirect_highlight_preserve,
                 self.baked_sun_edge_softness, self.baked_sun_direct_limit)
@@ -497,7 +499,11 @@ impl Renderer {
             self.ssr_history_valid = false;
         }
         let dof_resources_changed = old_dof_enabled != (self.depth_of_field_strength > 0.001);
-        if old_scene_format != self.scene_format()
+        let scene_format = self.scene_format();
+        // A settings change can leave existing targets and pipelines on the
+        // old format until the pending rebuild runs.
+        if self.scene_pipeline_compat != (scene_format, self.msaa_samples)
+            || self.targets._scene_texture.format() != scene_format
             || bloom_pyramid_changed
             || authored_glow_resources_changed
             || dof_resources_changed

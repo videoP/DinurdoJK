@@ -433,9 +433,12 @@ float3 light_bsp_surface(float3 lightmap, float flux, VertexOut wp_input) {
     
     let fully_realtime = (lighting_settings.baked_sun_debug_mode.w & (1u << 9u)) != 0u;
     let static_receiver = !fully_realtime && static_sun_lightmap_receiver(wp_input);
+    let cached_vertex = (lighting_settings.baked_sun_debug_mode.w & (1u << 12u)) != 0u && (material_flags() & (MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_OPAQUE_STAGE)) == (MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_OPAQUE_STAGE) && (material_flags() & (MATERIAL_FLAG_IMPLICIT_LIGHTMAP | MATERIAL_FLAG_EXPLICIT_LIGHTMAP | MATERIAL_FLAG_HAS_LIGHTMAP)) == 0u && (material_flags_w() & MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION) == 0u && wp_input.shell_kind == 0u;
     var unshadowed: float3 = (float3)0;
     if (fully_realtime) {
-        unshadowed = float3(0.25 * lighting_settings.baked_indirect_adjust.x);
+        unshadowed = lighting_settings.map_ambient.rgb;
+    } else if (cached_vertex) {
+        unshadowed = lightmap;
     } else if (static_receiver) {
         unshadowed = shade_composed_sun(lightmap, flux, wp_input);
     } else {
@@ -443,14 +446,14 @@ float3 light_bsp_surface(float3 lightmap, float flux, VertexOut wp_input) {
     }
     if (static_receiver && (lighting_settings.baked_sun_debug_mode.w & (1u<<11u))!=0u) return unshadowed;
     var remaining = unshadowed;
-    if (!fully_realtime) { remaining = shade_baked_local(unshadowed, wp_input); }
-    if (static_receiver || lighting_settings.baked_sun_debug_mode.x != 0u
+    if (!fully_realtime && !cached_vertex) { remaining = shade_baked_local(unshadowed, wp_input); }
+    if (static_receiver || (cached_vertex && (lighting_settings.baked_sun_debug_mode.w & (1u << 13u)) != 0u) || lighting_settings.baked_sun_debug_mode.x != 0u
         || lighting_settings.runtime_sun_radiance.w < 0.5) {
         return remaining;
     }
     let facing = max(dot(normalize(wp_input.world_normal), normalize(lighting_settings.runtime_sun_direction.xyz)), 0.0);
     if (facing <= 0.0 || all(lighting_settings.runtime_sun_radiance.rgb <= float3(0.0))) { return remaining; }
-    let visibility = sun_shadow_transmission(wp_input, wp_input.world_normal);
+    float3 visibility = sun_shadow_transmission(wp_input, wp_input.world_normal);
     return remaining + lighting_settings.runtime_sun_radiance.rgb * facing * visibility;
 }
 

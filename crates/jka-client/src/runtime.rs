@@ -273,7 +273,7 @@ pub enum UserEvent {
     /// Credential Manager enumeration completes on a separate thread; the main
     /// window must not wait for it to show its first interactive frame.
     SavedAccountsReady(Result<Vec<crate::credential_store::SavedAccount>, String>),
-    ConsoleCommand(String),
+    ConsoleCommand(String, Option<std::sync::mpsc::Sender<()>>),
     GammaPrepared(u64),
     HardwareGamma(crate::display_gamma::Status),
     ScreenshotFinished(Result<ScreenshotOutput, String>),
@@ -297,6 +297,8 @@ pub enum UserEvent {
     CompanionReady { id: u32 },
     CompanionError { id: u32, error: String },
     RendererFirstFrame,
+    /// Live display resize acknowledged by a successfully presented frame.
+    VideoDisplayPresented(u64),
     /// No frame has presented yet and the window has been unfocused/hidden for
     /// a while (Alt+Tab during launch): startup continues without one.
     RendererStartupUnpresented,
@@ -400,6 +402,7 @@ pub enum UserEvent {
     WorldFirstPresentedAfterBackground { request_id: u64, name: String },
     WorldUploaded {
         presented: bool,
+        rc_hit_table_needs_upload: bool,
         request_id: u64,
         name: String,
         triangles: usize,

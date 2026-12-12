@@ -762,7 +762,7 @@ float3 to_galactic(float3 direction) {
 static const float3 NIGHT_GLOW = float3(0.75, 1.15, 1.9);
 
 float3 celestial_diffuse_radiance(float3 direction) {
-    var result = moon_glow(direction, sky.bake_spread);
+    var result = moon_glow(direction, sky.bake_spread) * sky.discs.z;
     if (sky.milky_way > 0.0) {
         result += (milky_way(to_galactic(direction), sky.bake_level) + NIGHT_GLOW) * sky.milky_way;
     }

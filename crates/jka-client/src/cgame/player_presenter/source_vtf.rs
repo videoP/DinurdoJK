@@ -119,18 +119,6 @@ pub(super) fn decode_normal_vtf(label: &str, bytes: &[u8]) -> Result<TextureData
     decode_vtf(label, bytes, false)
 }
 
-/// Every frame of an animated (`AnimatedTexture` proxy) linear VTF, e.g. HL2's
-/// `dev/water_normal`. Each entry carries its own full mip chain.
-pub(crate) fn decode_linear_vtf_frames(label: &str, bytes: &[u8]) -> Result<Vec<TextureData>, String> {
-    let (first, frames) = decode_vtf_frame(label, bytes, false, 0)?;
-    let mut out = Vec::with_capacity(frames);
-    out.push(first);
-    for frame in 1..frames {
-        out.push(decode_vtf_frame(label, bytes, false, frame)?.0);
-    }
-    Ok(out)
-}
-
 fn decode_vtf(label: &str, bytes: &[u8], srgb: bool) -> Result<TextureData, String> {
     decode_vtf_frame(label, bytes, srgb, 0).map(|(data, _)| data)
 }

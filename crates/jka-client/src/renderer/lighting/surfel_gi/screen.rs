@@ -192,7 +192,7 @@ impl Screen {
             controls: [
                 u32::from(self.previous_view_projection.is_some()),
                 u32::from(
-                    matches!(output, Output::Raw(_)) || crate::renderer::surfel_force_refresh(),
+                    matches!(output, Output::Raw(_)),
                 ),
                 self.stats_capture
                     .as_ref()

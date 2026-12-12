@@ -34,6 +34,21 @@ pub(crate) struct LocalFogVolume {
     pub color_depth: [f32; 4], // linear RGB, mapper's depthForOpaque
 }
 
+/// TaystJK rd-vanilla/tr_bsp.cpp:1784-1797. The visible side can be
+/// non-axial. Keep its inward plane in render coordinates so dot(n,p)+w
+/// is positive inside. A missing plane yields zero (always inside).
+pub(crate) fn bsp_fog_plane(bsp: &Bsp, fog_num: i32) -> [f32; 4] {
+    let plane = (|| {
+        let fog = bsp.fogs.get(usize::try_from(fog_num).ok()?)?;
+        let brush = bsp.brushes.get(usize::try_from(fog.brush_num).ok()?)?;
+        let side = brush.sides.clone().nth(usize::try_from(fog.visible_side).ok()?)?;
+        bsp.planes.get(bsp.brush_sides.get(side)?.plane)
+    })();
+    let Some(plane) = plane else { return [0.0; 4]; };
+    let [x, y, z] = jka_render_core::coordinates::render_position(plane.normal);
+    [-x, -y, -z, plane.distance]
+}
+
 /// Extract BSP local brush fog as OpenJK R_LoadFogs does: the fog record names
 /// a brush, whose first six axial planes define its bounds. Global fog has
 /// brushNum == -1 and is handled separately. Invalid/unbounded brushes cannot
@@ -70,9 +85,20 @@ pub(crate) fn bsp_local_fog_volumes(
         let a = jka_render_core::coordinates::render_position(mins);
         let b = jka_render_core::coordinates::render_position(maxs);
         let linear = legacy_authored_fog_color([raw[0], raw[1], raw[2]]);
+        // R_LoadFogs `fog->surface`: the visible side's plane. Entities use it
+        // for RB_CalcFogTexCoords' T axis. `mins.w` = signed render axis + 1
+        // (0 = no surface) of the outward plane normal, `maxs.w` = plane
+        // distance in render space; depth into the fog = distance - n.p.
+        // Both are unused by the BSP and froxel readers, which take `.xyz`.
+        let [nx, ny, nz, distance] = bsp_fog_plane(bsp, index as i32);
+        let outward = [-nx, -ny, -nz];
+        let (plane_code, plane_distance) = (0..3)
+            .find(|&axis| outward[axis].abs() == 1.0)
+            .map(|axis| (outward[axis] * (axis as f32 + 1.0), distance))
+            .unwrap_or((0.0, 0.0));
         result.push(LocalFogVolume {
-            mins: [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2]), 0.0],
-            maxs: [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2]), 0.0],
+            mins: [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2]), plane_code],
+            maxs: [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2]), plane_distance],
             color_depth: [linear[0], linear[1], linear[2], raw[3]],
         });
     }
@@ -103,51 +129,6 @@ fn legacy_additive_blend(blend: Option<BlendFunc>) -> bool {
 
 pub(crate) fn material_legacy_additive_only(stages: &[MaterialStage]) -> bool {
     !stages.is_empty() && stages.iter().all(|stage| !stage.depth_write && legacy_additive_blend(stage.blend))
-}
-
-pub(crate) fn material_legacy2_in_stage_safe(stages: &[MaterialStage]) -> bool {
-    // Vanilla OpenGL can apply GL_EXP2 fog after every fixed-function stage.
-    // Our authored stages are separate WGPU pipelines, and destination-dependent
-    // blend equations cannot always reproduce that result in a linear/HDR target.
-    // Keep simple materials on the cheap in-stage path; complex ones get one
-    // post-material geometry pass using the same Legacy 2 EXP2 curve.
-    if stages.len() <= 1 {
-        return true;
-    }
-
-    let first_is_blended = stages.first().is_some_and(|stage| stage.blend.is_some());
-    for (index, stage) in stages.iter().enumerate() {
-        let Some(blend) = stage.blend else {
-            continue;
-        };
-        if matches!(
-            blend.src,
-            BlendFactor::DstColor
-                | BlendFactor::OneMinusDstColor
-                | BlendFactor::DstAlpha
-                | BlendFactor::OneMinusDstAlpha
-        ) || matches!(blend.dst, BlendFactor::DstAlpha | BlendFactor::OneMinusDstAlpha)
-        {
-            return false;
-        }
-
-        if index > 0
-            && matches!(
-                blend,
-                BlendFunc {
-                    src: BlendFactor::SrcAlpha,
-                    dst: BlendFactor::OneMinusSrcAlpha,
-                } | BlendFunc {
-                    src: BlendFactor::One,
-                    dst: BlendFactor::OneMinusSrcAlpha,
-                }
-            )
-            && !first_is_blended
-        {
-            return false;
-        }
-    }
-    true
 }
 
 pub(crate) fn stage_fog_color_override(
@@ -320,10 +301,11 @@ pub(crate) struct FroxelUniform {
 pub(crate) struct SurfaceFogUniform {
     color_depth: [f32; 4],
     // x: this surface uses the BSP global fog; y: OpenJK stage fog-color
-    // override (0 none, 1 black, 2 white); z: Legacy 2 can use the normal
-    // per-stage EXP2 path; w: this surface can be identified by the depth/policy
+    // override (0 none, 1 black, 2 white); z: 1 local fog in the opaque draw,
+    // 3 pure-additive material; w: this surface can be identified by the depth/policy
     // buffer for display-space Legacy 1 global fog.
     flags: [f32; 4],
+    plane: [f32; 4],
 }
 
 #[repr(C)]
@@ -465,13 +447,13 @@ impl FogSystem {
     pub(crate) fn legacy_uses_separate_pass(
         &self,
         fog_is_global: bool,
-        _legacy2_in_stage_safe: bool,
+        blend_local_fog_in_stage: bool,
         global_post_eligible: bool,
         additive_only: bool,
     ) -> bool {
-        // The additive material is fogged directly in its fragment program:
-        // blending a fog-color pass over it would also fog the background.
-        if additive_only { return false; }
+        // Single opaque replacements blend fog at color output. Pure additive
+        // materials attenuate their own contribution in the fragment program.
+        if additive_only || blend_local_fog_in_stage { return false; }
         // Depth-writing global-fog surfaces are fogged by the fullscreen
         // legacy global fog pass (see `legacy_global_fog_params`) in both
         // Legacy modes. Local brush fog and transparent-only global surfaces
@@ -521,7 +503,8 @@ impl FogSystem {
     ///
     /// Authored fog returns None in both Legacy modes: global fog is applied by
     /// the fullscreen pass from the depth prepass (entities are in it; grass
-    /// takes its ground's), and OpenJK leaves entities in local brushes unfogged.
+    /// takes its ground's). Entities inside a local brush are fogged by
+    /// `legacy_entity_local_fog` (TaystJK R_ComputeFogNum / R_GComputeFogNum).
     pub(crate) fn legacy_self_fog(&self) -> Option<([f32; 4], [f32; 4])> {
         if self.legacy_drawfog_value() == 0
             || self.map_fog.is_some()
@@ -532,6 +515,24 @@ impl FogSystem {
         // No authored fog: the strength slider is the manual Legacy fog, the
         // same neutral colour and 1024-unit curve BSP uses in both Legacy modes.
         Some(([0.55, 0.62, 0.70, 1024.0], [2.0, self.strength, 0.0, 0.0]))
+    }
+
+    /// TaystJK `R_ComputeFogNum` / `R_GComputeFogNum`: entities inside a local
+    /// brush fog are fogged by it (RB_FogPass over the entity's surfaces).
+    /// Returns (strength scale, volume count, volumes as three vec4 each).
+    /// BSP global fog keeps using the fullscreen pass, so a map with one
+    /// leaves entity fog to that pass.
+    pub(crate) fn legacy_entity_local_fog(&self) -> Option<(f32, usize, [[f32; 4]; MAX_LOCAL_FOG_VOLUMES * 3])> {
+        if self.legacy_drawfog_value() == 0 || self.global_fog.is_some() || self.local_fog_count == 0 {
+            return None;
+        }
+        let mut packed = [[0.0f32; 4]; MAX_LOCAL_FOG_VOLUMES * 3];
+        for (index, volume) in self.local_fogs[..self.local_fog_count].iter().enumerate() {
+            packed[index * 3] = volume.mins;
+            packed[index * 3 + 1] = volume.maxs;
+            packed[index * 3 + 2] = volume.color_depth;
+        }
+        Some((authored_fog_strength_scale(self.strength), self.local_fog_count, packed))
     }
 
     /// Strength multiplier used by local BSP fog redraws. A zero UI value is
@@ -637,9 +638,10 @@ impl FogSystem {
 /// The per-surface fog uniform. Callers pack these into a shared buffer.
 pub(crate) fn surface_fog_uniform(
     color_depth: [f32; 4],
+    plane: [f32; 4],
     is_global: bool,
     color_override: FogColorOverride,
-    legacy2_in_stage_safe: bool,
+    blend_local_fog_in_stage: bool,
     global_post_eligible: bool,
     additive_only: bool,
 ) -> SurfaceFogUniform {
@@ -648,6 +650,7 @@ pub(crate) fn surface_fog_uniform(
         // main-world loader does not replace every fogNum=-1 surface with
         // globalFog; it uses the compiled dsurface fog index.
         color_depth,
+        plane,
         flags: [
             if is_global { 1.0 } else { 0.0 },
             match color_override {
@@ -658,9 +661,7 @@ pub(crate) fn surface_fog_uniform(
                 // scene stage, it must be attenuated even in Legacy 1.
                 FogColorOverride::GlowReplayBlack => -1.0,
             },
-            // z > 1.5 is a shared, pure-additive material (both modes).
-            // Otherwise z retains the Legacy 2 in-stage-safe flag.
-            if additive_only { 3.0 } else if legacy2_in_stage_safe { 1.0 } else { 0.0 },
+            if additive_only { 3.0 } else if blend_local_fog_in_stage { 1.0 } else { 0.0 },
             if global_post_eligible { 1.0 } else { 0.0 },
         ],
     }
@@ -899,7 +900,7 @@ mod tests {
         assert!(!material_legacy_additive_only(&[MaterialStage {
             depth_write: true, ..first
         }]));
-        let glow = surface_fog_uniform([0.27, 0.15, 0.10, 1000.0], false,
+        let glow = surface_fog_uniform([0.27, 0.15, 0.10, 1000.0], [0.0; 4], false,
             FogColorOverride::GlowReplayBlack, true, false, true);
         assert_eq!(glow.flags[1], -1.0);
         assert!(glow.flags[2] > 1.5);

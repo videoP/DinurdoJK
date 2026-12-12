@@ -21,8 +21,7 @@ impl PreparedMap {
         let weather = self.weather_occlusion.as_ref().map_or(0, |w|
             bytes(&w.brushes) + bytes(&w.triangles) + bytes(&w.topography_triangles));
         let grid = self.static_light_grid.as_ref().map_or(0, |g|
-            bytes(&g.direction_rgba) + bytes(&g.lighting_rgba) + bytes(&g.irradiance_volume_rgba))
-            + self.voxel_probe_gi.as_ref().map_or(0, |g| bytes(&g.point_rgba) + bytes(&g.area_rgba));
+            bytes(&g.direction_rgba) + bytes(&g.lighting_rgba) + bytes(&g.irradiance_volume_rgba));
         [
             ("texture pixels", pixels(&self.textures, seen_pixels)),
             ("lightmap pixels", pixels(&self.lightmaps, seen_pixels) + pixels(&self.deluxemaps, seen_pixels)),

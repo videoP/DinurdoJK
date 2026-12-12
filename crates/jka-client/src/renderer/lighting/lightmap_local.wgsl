@@ -21,7 +21,8 @@ fn baked_local_receiver(input: VertexOut) -> bool {
     return (lighting_settings.baked_sun_debug_mode.z & 2u) != 0u && composed_lightmap_receiver(input);
 }
 fn local_light_already_baked(light: PointLight, input: VertexOut) -> bool {
-    return light.shape.w > 0.5 && baked_local_receiver(input) && !dynamic_light_debug_enabled();
+    let cached_vertex_lamps = (lighting_settings.baked_sun_debug_mode.w & (1u << 14u)) != 0u && (material_flags() & (MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_OPAQUE_STAGE)) == (MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_OPAQUE_STAGE) && (material_flags() & (MATERIAL_FLAG_IMPLICIT_LIGHTMAP | MATERIAL_FLAG_EXPLICIT_LIGHTMAP | MATERIAL_FLAG_HAS_LIGHTMAP)) == 0u && (material_flags_w() & MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION) == 0u && input.shell_kind == 0u;
+    return light.shape.w > 0.5 && (baked_local_receiver(input) || cached_vertex_lamps) && !dynamic_light_debug_enabled();
 }
 // Estimate a lamp's incident energy, not its share of the selected lamp set.
 // Original BSP RGB has no per-source decomposition, so this remains an estimate.

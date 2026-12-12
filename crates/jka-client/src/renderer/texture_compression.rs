@@ -197,13 +197,13 @@ pub(in crate::renderer) fn encode_world_textures_skipping(
 }
 
 pub(in crate::renderer) fn upload_cached_encoded_texture(
-    device: &wgpu::Device, queue: &wgpu::Queue, label: &str, encoded: &EncodedTexture,
+    cache: &super::image_cache::DeviceImages, label: &str, encoded: &EncodedTexture,
 ) -> GpuImage {
-    super::image_cache::get_or_upload(device, super::image_cache::ImageSpec {
+    super::image_cache::get_or_upload(cache, super::image_cache::ImageSpec {
         width: encoded.width, height: encoded.height, mips: encoded.mip_level_count,
         format: encoded.format, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
     }, super::image_cache::Pixels::U8(encoded.bytes.clone(), 0),
-        || upload_encoded_texture(device, queue, label, encoded))
+        |device, queue| upload_encoded_texture(device, queue, label, encoded))
 }
 
 pub(in crate::renderer) fn upload_encoded_texture(

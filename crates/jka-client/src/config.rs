@@ -2,7 +2,7 @@ pub(crate) mod cvars;
 use crate::camera::{SpectatorCameraSettings, ThirdPersonSettings, ViewBobSettings, ViewWeaponSettings, DEFAULT_CG_FOV};
 use crate::fx::{FX_FPS_LEGACY_JKA, FX_FPS_MAX, FX_FPS_MIN};
 use crate::player::MouseInputSettings;
-use crate::ui::{CrosshairSettings, HudLayout, MovementKeysSettings, PlayerNameSettings, StrafeHelperSettings, PvsMode, TextureFilter, DynamicShadowsMode, VideoSettings};
+use crate::ui::{CrosshairSettings, HudLayout, MovementKeysSettings, PlayerNameSettings, StrafeHelperSettings, PvsMode, TextureFilter, VideoSettings};
 #[cfg(test)]
 use crate::camera::SpectatorCameraMode;
 #[cfg(test)]
@@ -282,7 +282,7 @@ impl Default for GameOptions {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AudioSettings {
-    /// s_khz: 0 selects the current game default; otherwise an explicit mixer rate.
+    /// s_khz: 0 selects 44.1 kHz in both games; otherwise an explicit mixer rate.
     pub mix_khz: u8,
     pub effects_volume: f32,
     pub voice_volume: f32,
@@ -345,7 +345,7 @@ impl AudioSettings {
     }
 
     pub fn wants_bsp_acoustics(&self) -> bool {
-        self.may_use_echofield() || self.positional_audio == jka_audio::audio::PositionalAudio::Vercidium
+        self.may_use_echofield() || matches!(self.positional_audio, jka_audio::audio::PositionalAudio::Vercidium | jka_audio::audio::PositionalAudio::Sauerract)
     }
 }
 
@@ -546,6 +546,10 @@ pub fn load_client_presentation_settings(
         if assignment.name.eq_ignore_ascii_case("cg_ghoul2MarkMode")
             || assignment.name.eq_ignore_ascii_case("r_detailtexture")
             || assignment.name.eq_ignore_ascii_case("r_shitterTexture")
+            || ["r_lakeSourceStyle", "r_lakeSourceCubemapFade",
+                "r_blueWaterCausticsMode", "r_blueWaterUnderwaterMode", "r_blueWaterSSR", "r_blueWaterRefractionMode",
+                "r_blueWaterTransparency", "r_blueWaterWaterColor", "r_blueWaterFogColor", "r_blueWaterPrepareGodotMesh", "r_oceanBackend"]
+                .iter().any(|name| assignment.name.eq_ignore_ascii_case(name))
         {
             continue;
         }
@@ -603,31 +607,6 @@ pub fn load_video_settings(primary: &Path) -> VideoSettings {
     // config lines were read in.
     settings.sync_linked_brightness();
     // r_dynamicLights is the source of truth for all runtime-light techniques.
-    if context.dynamic_shadows_mode_seen {
-        settings.cascaded_shadows = settings.dynamic_shadows.is_csm();
-    } else {
-        settings.dynamic_shadows = if settings.cascaded_shadows {
-            // Older boolean-only configs implied the full-scene CSM mode.
-            DynamicShadowsMode::CascadedShadowMaps
-        } else {
-            DynamicShadowsMode::Off
-        };
-    }
-    if settings.dynamic_shadows == DynamicShadowsMode::CascadedShadowMaps {
-        settings.dynamic_shadows = DynamicShadowsMode::CascadedShadowMapsEntities;
-        // Legacy full-scene behavior is retained by the new Relighting switch.
-        // r_staticWorldCsm is archived after r_dynamicShadows in newly saved configs.
-        // A separate flag below overrides this migration when present.
-        if !context.static_world_csm_seen {
-            settings.static_world_csm = true;
-        }
-    }
-
-    // The old direct-capsule toggle migrates once; nothing else is kept.
-    if settings.capsule_shadows & 1 != 0 {
-        settings.dynamic_shadows = DynamicShadowsMode::Realistic;
-    }
-    settings.capsule_shadows = 0;
     settings.dynamic_shadows = settings.dynamic_shadows.menu_mode();
     settings.cascaded_shadows = settings.dynamic_shadows.is_csm();
 
@@ -1523,42 +1502,18 @@ mod tests {
     }
 
     #[test]
-    fn static_csm_relighting_setting_and_legacy_csm_migrate() {
+    fn legacy_csm_shadow_modes_migrate_to_realistic() {
         use crate::ui::DynamicShadowsMode;
         let path = std::env::temp_dir().join(format!(
-            "jka-static-world-csm-{}-{:?}.cfg",
+            "jka-legacy-csm-{}-{:?}.cfg",
             std::process::id(), std::thread::current().id()
         ));
-        // The former full-scene CSM should retain its static caster setting.
-        std::fs::write(&path, "seta r_dynamicShadows \"csm\"\nseta r_relightMap \"1\"\n").unwrap();
-        let legacy = load_video_settings(&path);
-        assert_eq!(legacy.dynamic_shadows, DynamicShadowsMode::Realistic);
-        assert!(legacy.static_world_csm);
-        assert_eq!(legacy.effective_shadow_mode(), DynamicShadowsMode::Realistic);
-
-        // New independent switch overrides legacy full-scene configs.
-        std::fs::write(&path, "seta r_dynamicShadows \"csm\"\nseta r_staticWorldCsm \"0\"\nseta r_relightMap \"1\"\n").unwrap();
-        let override_off = load_video_settings(&path);
-        assert!(!override_off.static_world_csm);
-        assert_eq!(override_off.effective_shadow_mode(), DynamicShadowsMode::Realistic);
-
-        // Legacy entity-only selection migrates; the old static preference remains archived.
-        std::fs::write(&path, "seta r_dynamicShadows \"csm_entities\"\nseta r_relightMap \"1\"\n").unwrap();
-        assert!(!load_video_settings(&path).static_world_csm);
-
-        // Save and reload two independent controls.
-        let mut saved = VideoSettings::default();
-        saved.sun_override = true;
-        saved.dynamic_shadows = DynamicShadowsMode::CascadedShadowMapsEntities;
-        saved.static_world_csm = true;
-        save_video_settings(
-            &path, saved, &crate::keybinds::Bindings::default(),
-            &ClientPresentationSettings::default(), &AudioSettings::default(),
-        ).unwrap();
-        let round_trip = load_video_settings(&path);
-        assert!(round_trip.static_world_csm);
-        assert_eq!(round_trip.dynamic_shadows, DynamicShadowsMode::Realistic);
-        assert_eq!(round_trip.effective_shadow_mode(), DynamicShadowsMode::Realistic);
+        for legacy in ["csm", "csm_entities"] {
+            std::fs::write(&path, format!("seta cg_shadows \"{legacy}\"\nseta r_relightMap \"1\"\n")).unwrap();
+            let loaded = load_video_settings(&path);
+            assert_eq!(loaded.dynamic_shadows, DynamicShadowsMode::Realistic);
+            assert_eq!(loaded.effective_shadow_mode(), DynamicShadowsMode::Realistic);
+        }
         let _ = std::fs::remove_file(path);
     }
 
@@ -1964,7 +1919,6 @@ mod tests {
         settings.sun_intensity = 777.0;
         settings.sun_color = [1.0, 0.625, 0.25];
         settings.sun_visibility = SunVisibilityMode::Filtered;
-        settings.entity_sun_lighting = true;
 
         let dir = std::env::temp_dir().join(format!(
             "jka-sun-cfg-{}-{:?}",
@@ -1990,7 +1944,6 @@ mod tests {
         assert!((loaded.sun_intensity - 777.0).abs() < 1e-3);
         assert_eq!(loaded.sun_color, [1.0, 0.625, 0.25]);
         assert_eq!(loaded.sun_visibility, SunVisibilityMode::Filtered);
-        assert!(loaded.entity_sun_lighting);
     }
 
     #[test]

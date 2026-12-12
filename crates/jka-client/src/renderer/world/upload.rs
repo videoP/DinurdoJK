@@ -167,8 +167,7 @@ mod inline_lightmap_receiver_tests {
 }
 
 pub(in crate::renderer) fn build_world(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    image_cache: &Arc<crate::renderer::image_cache::DeviceImages>,
     surface_layout: &wgpu::BindGroupLayout,
     fast_surface_layout: &wgpu::BindGroupLayout,
     pipeline_layout: &wgpu::PipelineLayout,
@@ -214,6 +213,8 @@ pub(in crate::renderer) fn build_world(
     requested_base_texture_count: usize,
     prefetch_lightmap_charts: bool,
 ) -> (WorldGpu, WorldUploadTimings) {
+    let device = &image_cache.device;
+    let queue = &image_cache.queue;
     let mut segments = crate::runtime::LapRecorder::started();
     // An R_RemapShader changes stage/material tables, not original decoded
     // images. Cache keys are checked here only on the remap command path;
@@ -263,7 +264,6 @@ pub(in crate::renderer) fn build_world(
         authored_sky_light,
         authored_surface_emission,
         static_light_grid,
-        voxel_probe_gi: voxel_probe_gi_data,
         reflection_probes: reflection_probe_data,
         grass_patches,
         grass_local_fogs,
@@ -351,6 +351,7 @@ pub(in crate::renderer) fn build_world(
             .is_some_and(|vertices| inline_original_lightmap_receiver(
                 batch.lightmap, batch.pipeline.class, vertices, baked_sun_lightmap_count))
     }).collect();
+    let mut sun_patch_ranges: Vec<_> = patch_draws.iter().map(|patch| patch.vertices.clone()).collect();
     let mut sun_bake_batches = if !source_map { coarse_sources.clone() } else { Vec::new() };
     let mut inline_bake_batches = 0usize;
     let mut inline_vertex_sky_batches = 0usize;
@@ -386,6 +387,11 @@ pub(in crate::renderer) fn build_world(
                     baked.extend_from_slice(&inline_vertices[key.0 as usize..key.1 as usize]);
                     let range = start..u32::try_from(baked.len()).expect("inline bake vertices exceed u32");
                     inline_sun_gpu_ranges.push((range.clone(), slot, key.0));
+                    for patch in &inline_patch_draws {
+                        if patch.vertices.start >= key.0 && patch.vertices.end <= key.1 {
+                            sun_patch_ranges.push((range.start + patch.vertices.start - key.0)..(range.start + patch.vertices.end - key.0));
+                        }
+                    }
                     range
                 });
                 let mut receiver = batch.clone();
@@ -407,11 +413,13 @@ pub(in crate::renderer) fn build_world(
     // plus band raster over every receiver (~1 s on large maps). Its inputs are
     // final here, so compute it while the rest of the upload runs. Same
     // receivers and sizes the StaticSun geometry below will use.
+    let sun_patch_groups = crate::renderer::lighting::lightmap_sun::reversed_patch_groups(
+        inline_bake_vertices.as_deref().unwrap_or(&vertices), sun_patch_ranges);
     let chart_prefetch = (prefetch_lightmap_charts && !source_map && static_bsp_ao_cache.is_some()
         && baked_sun_lightmap_count > 0)
         .then(|| {
-            let receivers = crate::renderer::collect_static_ao_lightmap_triangles(
-                inline_bake_vertices.as_deref().unwrap_or(&vertices), &sun_bake_batches);
+            let receivers = crate::renderer::lighting::lightmap_sun::collect_relight_receivers(
+                inline_bake_vertices.as_deref().unwrap_or(&vertices), &sun_bake_batches, &sun_patch_groups);
             let sizes = lightmap_data.iter().take(baked_sun_lightmap_count)
                 .map(|image| [image.width, image.height]).collect();
             crate::renderer::lighting::lightmap_sun::ChartPrefetch::spawn(receivers, sizes)
@@ -529,13 +537,14 @@ pub(in crate::renderer) fn build_world(
             .and_then(|(world, old_index)| world.textures.get(old_index).cloned())
     }).collect();
     let texture_upload_job = {
-        let device = device.clone();
-        let queue = queue.clone();
+        let image_cache = Arc::clone(image_cache);
         let texture_data = Arc::clone(&texture_data);
         let texture_usage = texture_usage.clone();
         let private_images = private_images.clone();
         let reuse_bitmap = reuse_bitmap.clone();
         std::thread::Builder::new().name("map-texture-upload".into()).spawn(move || {
+            let device = &image_cache.device;
+            let queue = &image_cache.queue;
             let companion_bc3 = |index: usize, data: &TextureData| {
                 compress_pbr_companions
                     && !data.srgb
@@ -590,11 +599,11 @@ pub(in crate::renderer) fn build_world(
                             color_compressed += 1;
                         }
                         if private_images.contains(&index) {
-                            texture_compression::upload_encoded_texture(&device, &queue, &data.label, encoded)
-                        } else { texture_compression::upload_cached_encoded_texture(&device, &queue, &data.label, encoded) }
+                            texture_compression::upload_encoded_texture(device, queue, &data.label, encoded)
+                        } else { texture_compression::upload_cached_encoded_texture(&image_cache, &data.label, encoded) }
                     } else {
-                        if private_images.contains(&index) { upload_texture_picmip(&device, &queue, data, texture_picmip) }
-                        else { crate::renderer::textures::upload_cached_texture_picmip(&device, &queue, data, texture_picmip) }
+                        if private_images.contains(&index) { upload_texture_picmip(device, queue, data, texture_picmip) }
+                        else { crate::renderer::textures::upload_cached_texture_picmip(&image_cache, data, texture_picmip) }
                     }
                 })
                 .collect();
@@ -1391,9 +1400,9 @@ pub(in crate::renderer) fn build_world(
         .enumerate()
         .map(|(index, data)| match encoded_lightmaps.get(index) {
             Some(Some(encoded)) => {
-                texture_compression::upload_cached_encoded_texture(device, queue, &data.label, encoded)
+                texture_compression::upload_cached_encoded_texture(image_cache, &data.label, encoded)
             }
-            _ => crate::renderer::textures::upload_cached_texture(device, queue, data),
+            _ => crate::renderer::textures::upload_cached_texture(image_cache, data),
         })
         .collect()
     };
@@ -1412,11 +1421,11 @@ pub(in crate::renderer) fn build_world(
             clamp: true,
             srgb: false,
         };
-        vec![crate::renderer::textures::upload_cached_texture(device, queue, &neutral)]
+        vec![crate::renderer::textures::upload_cached_texture(image_cache, &neutral)]
     } else {
         deluxemap_data
             .iter()
-            .map(|data| crate::renderer::textures::upload_cached_texture(device, queue, data))
+            .map(|data| crate::renderer::textures::upload_cached_texture(image_cache, data))
             .collect()
     };
     upload_timings.lightmap_gpu_calls_ms = lightmap_gpu_started.elapsed().as_secs_f64() * 1000.0;
@@ -1576,9 +1585,10 @@ pub(in crate::renderer) fn build_world(
             });
             let fog_uniform = weather::fog::surface_fog_uniform(
                 source.fog,
+                source.fog_plane,
                 source.fog_is_global,
                 source.fog_color_override,
-                source.legacy2_fog_in_stage_safe,
+                source.blend_local_fog_in_stage,
                 source.global_fog_post_eligible,
                 source.legacy_additive_only,
             );
@@ -1592,9 +1602,10 @@ pub(in crate::renderer) fn build_world(
             let authored_glow_fog_buffer = (source.authored_glow || source.thermal_source_stage).then(|| {
                 let glow_fog_uniform = weather::fog::surface_fog_uniform(
                     source.fog,
+                    source.fog_plane,
                     source.fog_is_global,
                     weather::fog::FogColorOverride::GlowReplayBlack,
-                    source.legacy2_fog_in_stage_safe,
+                    source.blend_local_fog_in_stage,
                     source.global_fog_post_eligible,
                     source.legacy_additive_only,
                 );
@@ -2684,7 +2695,7 @@ pub(in crate::renderer) fn build_world(
     let static_light_grid_gpu = upload_static_light_grid(device, queue, static_light_grid.as_ref());
     let entity_light_grid = static_light_grid
         .map(scene::StaticLightGrid::into_classic_entity_grid);
-    let voxel_probe_gi = upload_voxel_probe_gi(device, queue, voxel_probe_gi_data.as_ref());
+    let voxel_probe_gi = upload_voxel_probe_gi(device, queue);
     if light_count != 0 {
         rverbose!(
             1,
@@ -2980,7 +2991,7 @@ pub(in crate::renderer) fn build_world(
         sun_bake_source.as_ref().filter(|_| !source_map).map(|source|
             crate::renderer::lighting::lightmap_sun::Geometry::new(
                 Arc::clone(&source.vertices), sun_bake_batches.clone(), Arc::clone(&texture_data), &material_debug,
-                static_sun_world_batch_count, static_sun_vertex_to_gpu)
+                static_sun_world_batch_count, static_sun_vertex_to_gpu, sun_patch_groups)
                 .with_disk_cache(Some(source.cache.clone()))
                 .with_chart_prefetch(chart_prefetch)));
     segments.lap("static sun geometry");
@@ -3025,11 +3036,11 @@ pub(in crate::renderer) fn build_world(
     let mut world = WorldGpu {
             pbr_baked_color_flags,
             rc_static_scene: None,
+            rc_hit_table_needs_upload: ray_tracing_supported && rc_textures.is_none(),
             rnm_lightmaps: Vec::new(),
             rnm_lightmaps_id: 0,
             cached_gi,
             cached_gi_neutral,
-            rnm_probe_volume_id: 0,
             weather_anchor,
             collision_mesh: None,
             native_grid_draw: None,
@@ -3349,7 +3360,10 @@ pub(in crate::renderer) fn create_world_lighting_bind_groups(
     let lighting_bind_group_lean = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("JKA clustered-light render bind group (lean baseline)"),
         layout: lighting_layout_lean,
-        entries: &common_entries(),
+        entries: &common_entries().into_iter().chain([
+            wgpu::BindGroupEntry { binding:20, resource:wgpu::BindingResource::TextureView(&cached_gi.view) },
+            wgpu::BindGroupEntry { binding:21, resource:cached_gi.layout.as_entire_binding() },
+        ]).collect::<Vec<_>>(),
     });
     (lighting_bind_group, lighting_bind_group_lean)
 }

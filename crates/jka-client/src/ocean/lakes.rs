@@ -37,11 +37,6 @@ pub struct LakeSettings {
     /// r_lakeUnderwaterMode: 4 Godot submerged fog (shared with Hybrid), 5 Fluid Ninja,
     /// 6 Source (HL2 $bottommaterial, water fog and $underwateroverlay).
     pub underwater_mode: u8,
-    /// Source water material: 0 canal (`water_canals_water2`), 1 open coast (`water_coast01`).
-    pub source_style: u8,
-    /// Source water cheap-water fade start in metres (end = 1.5x, as the canals'
-    /// 2000/3000 units); beyond it reflections fade to the sky cubemap. 0 = off.
-    pub source_cubemap_fade: f32,
     /// `r_lakeCaustics`: Fluid Ninja caustics on the lakebed seen through the water.
     pub caustics: bool,
     /// `r_lakeUnderwaterCaustics`: the same caustics on submerged geometry in the
@@ -65,8 +60,6 @@ impl Default for LakeSettings {
             source_hints: true,
             deep_color: [0.0, 0.08160421, 0.061574105],
             underwater_mode: 4,
-            source_style: 0,
-            source_cubemap_fade: 50.0,
             caustics: true,
             underwater_caustics: true,
         }
@@ -97,9 +90,6 @@ impl LakeSettings {
         self.wake_strength = finite(self.wake_strength, defaults.wake_strength, 0.0, 10.0);
         self.deep_color =
             std::array::from_fn(|i| finite(self.deep_color[i], defaults.deep_color[i], 0.0, 1.0));
-        self.source_style = self.source_style.min(1);
-        self.source_cubemap_fade =
-            finite(self.source_cubemap_fade, defaults.source_cubemap_fade, 0.0, 500.0);
 
         self.underwater_mode = match self.underwater_mode {
             super::NINJA_UNDERWATER_MODE | super::SOURCE_UNDERWATER_MODE => self.underwater_mode,
@@ -791,10 +781,9 @@ impl OceanGpu {
                 },
                 volumes.params[0] / OCEAN_UNITS_PER_METER,
                 OCEAN_UNITS_PER_METER,
-                // Source water: cheap-water (cubemap) fade start, metres.
-                settings.source_cubemap_fade,
+                0.0, // Reserved: no distance-based reflection fade.
             ];
-            uniforms.appearance[1] = f32::from(settings.source_style);
+            uniforms.appearance[1] = 1.0; // Open-water material (reserved ABI slot).
             // r_lakeCaustics: only with the caustics volume bound.
             uniforms.appearance[2] = f32::from(caustics_view.is_some());
             uniforms.frames = slot

@@ -41,9 +41,9 @@ struct Keys { world:Key, probes:Option<Key> }
 struct Payload { world:CompletedAtlas, probes:Option<CompletedAtlas> }
 
 struct Pending { buffer:wgpu::Buffer, signal:Receiver<Result<(),String>>, first:u32, count:u32 }
-struct Capture { pack:Pack,key:Key,builder:BakeTiles,next:u32,pending:Option<Pending> }
+struct Capture { pack:Pack,key:Key,builder:BakeTiles,next:u32,pending:Option<Pending>,world_covered:u64,world_lit:u64 }
 impl Capture {
-    fn new(pack:Pack,key:Key)->Result<Self,String>{Ok(Self{pack,key,builder:BakeTiles::new(key).map_err(|e|e.to_string())?,next:0,pending:None})}
+    fn new(pack:Pack,key:Key)->Result<Self,String>{Ok(Self{pack,key,builder:BakeTiles::new(key).map_err(|e|e.to_string())?,next:0,pending:None,world_covered:0,world_lit:0})}
     fn step(&mut self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,texture:&wgpu::Texture,world:bool)->Result<bool,String>{
         if let Some(pending)=self.pending.take(){
             match pending.signal.try_recv(){
@@ -64,16 +64,33 @@ impl Capture {
                             bytes[row..row+n].copy_from_slice(&mapped[offset+row..offset+row+n]);
                         }
                     }
-                    // RNM alpha is constant 1 even for exactly black RGB.
-                    // All BSP RNM consumers sample RGB only; alpha is not coverage.
-                    if world {for pixel in bytes.chunks_exact_mut(8){pixel[6]=0;pixel[7]=0;}}
+                    // RNM alpha is the coverage mask used by the BSP receiver's
+                    // normalized bilinear interpolation. Preserve it even for
+                    // black RGB; zero-alpha padding must remain zero. Count only
+                    // for the one-time world readback, never in the render path.
+                    if world {
+                        for pixel in bytes.chunks_exact(8) {
+                            if u16::from_le_bytes([pixel[6],pixel[7]]) & 0x7fff != 0 {
+                                self.world_covered+=1;
+                                if pixel[..6].chunks_exact(2).any(|v|u16::from_le_bytes([v[0],v[1]]) & 0x7fff != 0) {
+                                    self.world_lit+=1;
+                                }
+                            }
+                        }
+                    }
                     self.builder.store(id,bytes).map_err(|e|e.to_string())?;
                 }
             }
             pending.buffer.unmap();
         }
         let total=self.key.count().map_err(|e|e.to_string())?;
-        if self.next>=total {return Ok(true);}
+        if self.next>=total {
+            if world {
+                rverbose!(2, "[WorldGI] RNM readback: {} covered layer texels, {} with nonzero irradiance (all four layers)",self.world_covered,self.world_lit);
+                if self.world_covered==0 {return Err("World GI readback contains no covered RNM texels".into());}
+            }
+            return Ok(true);
+        }
         let first=self.next; let count=(total-first).min(BATCH); self.next+=count;
         let buffer=device.create_buffer(&wgpu::BufferDescriptor{label:Some("World GI tiled bake readback"),size:u64::from(count)*TILE_BYTES,usage:wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::MAP_READ,mapped_at_creation:false});
         for i in 0..count {
@@ -95,8 +112,7 @@ impl ProbeUpload {
     fn new(device:&wgpu::Device,pack:Pack,key:Key,atlas:CompletedAtlas,grid:([f32;3],[f32;3],[u32;3]))->Self{
         let [width,height,depth_or_array_layers]=pack.size;
         let texture=device.create_texture(&wgpu::TextureDescriptor{label:Some("Cached World GI entity irradiance"),size:wgpu::Extent3d{width,height,depth_or_array_layers},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D3,format:wgpu::TextureFormat::Rgba16Float,usage:wgpu::TextureUsages::COPY_DST|wgpu::TextureUsages::TEXTURE_BINDING,view_formats:&[]});
-        let info=crate::renderer::lighting::upload::irradiance_volume_uniform(grid.0,grid.1,grid.2,1.0);
-        let info=device.create_buffer_init(&wgpu::util::BufferInitDescriptor{label:Some("Cached World GI probe layout"),contents:bytemuck::bytes_of(&info),usage:wgpu::BufferUsages::UNIFORM});
+        let info=probe_info(device,grid);
         let tiles:VecDeque<_>=atlas.into_tiles().into_iter().collect();let total=tiles.len();
         Self{texture,info,pack,key,tiles,total}
     }
@@ -110,63 +126,94 @@ impl ProbeUpload {
         self.tiles.is_empty()
     }
 }
-struct Resident { id:u64, _atlas:ResidentAtlas,pages:Vec<GpuImage>,probes:Option<(wgpu::TextureView,wgpu::Buffer)> }
+fn probe_info(device:&wgpu::Device,grid:([f32;3],[f32;3],[u32;3]))->wgpu::Buffer{
+    let info=crate::renderer::lighting::upload::irradiance_volume_uniform(grid.0,grid.1,grid.2,1.0);
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor{label:Some("Cached World GI probe layout"),contents:bytemuck::bytes_of(&info),usage:wgpu::BufferUsages::UNIFORM})
+}
+fn next_resident_id()->u64{
+    static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+    (1u64<<60)|NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)
+}
+/// `_atlas` is None while the dense bake texture itself is resident; the
+/// sparse cache atlas replaces it once the background persist completes.
+struct Resident { id:u64, _atlas:Option<ResidentAtlas>,pages:Vec<GpuImage>,probes:Option<(wgpu::TextureView,wgpu::Buffer)> }
 enum State {
     Initial, Loading(Receiver<Result<Payload,String>>), NeedBake, Baking(RnmBake),
-    Capturing{bake:RnmBake,world:Capture,probes:Option<Capture>,world_done:bool},
-    Saving(Receiver<Payload>), Uploading{world:Upload,probes:Option<ProbeUpload>},
+    Uploading{world:Upload,probes:Option<ProbeUpload>},
     Ready(Resident), Failed,
+}
+/// Background work after a bake is already resident: read the HDR tiles back,
+/// save the cache generation (not for benchmark runs), then upload the sparse
+/// atlas and swap it in. Dropped if the lighting key changes.
+struct Persist { keys:Keys, stage:PersistStage }
+enum PersistStage {
+    Capturing{bake:RnmBake,world:Capture,probes:Option<Capture>,world_done:bool},
+    Saving(Receiver<CompletedAtlas>),
+    Uploading(Upload),
 }
 pub(super) struct CachedBake {
     directory:PathBuf,map_hash:u64,layout_hash:u64,geometry_hash:u64,pack:Pack,page_count:u32,
-    samples:u32,bounces:u32,probe_pack:Option<Pack>,grid:Option<([f32;3],[f32;3],[u32;3])>,
+    bench_run:u64, bench_scope:Option<crate::renderer::light_bench::Scope>,
+    samples:u32,bounces:u32,sampling_quality:[u32;3],probe_pack:Option<Pack>,grid:Option<([f32;3],[f32;3],[u32;3])>,
     chart_triangles: Vec<crate::renderer::StaticAoLightmapTriangle>,
     chart_lookup: wgpu::Buffer,
-    keys:Option<Keys>,state:State,stable_since:std::time::Instant,
+    keys:Option<Keys>,state:State,stable_since:std::time::Instant,debounce:bool,persist:Option<Persist>,
     preview:Option<(u64,GpuImage)>,
+    transport:Option<super::transport::Transport>, transport_scene:Option<u64>,
+    direct_identity:Option<(u64,Option<u64>)>, direct_input:Option<super::direct_input::DirectInput>, direct_prepared:bool,
 }
 impl CachedBake {
     pub(super) fn new(device:&wgpu::Device,source:BakeSource,world:&WorldGpu)->Result<Self,String>{
         let cache=&world.static_ao_source.as_ref().ok_or("World GI missing map cache source")?.cache;
         let page_count=u32::try_from(source.sizes.len()).map_err(|_|"World GI page count")?;
-        let texel=crate::renderer::cached_world_texel();
+        let texel=crate::renderer::world_gi_texel();
         let samples=crate::renderer::world_gi_samples(); let bounces=crate::renderer::world_gi_bounces();
         let mut charts=crate::renderer::static_ao::atlas::build_lighting_charts(source.triangles,source.sizes,texel,&device.limits())?;
+        let bench_run=crate::renderer::light_bench::gi_run();
+        let scope=if bench_run!=0 {crate::renderer::light_bench::scope()}else{None};
         let size=charts.size;
         let pack=Pack::new([size[0],size[1],4],device.limits().max_texture_dimension_2d)?;
         charts.lookup[..4].copy_from_slice(&[pack.cols,size[0],size[1],page_count]);
         let chart_lookup=device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label:Some("cached world chart lookup"), contents:bytemuck::cast_slice(&charts.lookup), usage:wgpu::BufferUsages::STORAGE,
         });
-        let grid=source.grid.filter(|(_,_,b)|!b.contains(&0)).filter(|(_,_,b)|{
+        let grid=source.grid.filter(|_|scope.is_none()).filter(|(_,_,b)|!b.contains(&0)).filter(|(_,_,b)|{
             let l=device.limits().max_texture_dimension_3d; b[0]<=l&&b[1]<=l/2&&b[2]<=l/3
         });
         let probe_pack=grid.map(|(_,_,b)|Pack::new([b[0],b[1]*2,b[2]*3],16384)).transpose()?;
         let mut hash=cached_world::hash_bytes(VERSION,bytemuck::cast_slice(&[size[0],size[1],page_count,pack.cols,texel]));
         hash=cached_world::hash_bytes(hash,bytemuck::cast_slice(source.sizes));
         hash=cached_world::hash_bytes(hash,bytemuck::cast_slice(&world.remap_texture_hashes));
-        for t in source.triangles {hash=cached_world::hash_bytes(hash,bytemuck::cast_slice(&t.positions));hash=cached_world::hash_bytes(hash,bytemuck::cast_slice(&t.normals));hash=cached_world::hash_bytes(hash,bytemuck::cast_slice(&t.uvs));hash=cached_world::hash_bytes(hash,bytemuck::cast_slice(&[t.material,t.owner]));}
+        for t in source.triangles {hash=cached_world::hash_bytes(hash,bytemuck::cast_slice(&t.positions));hash=cached_world::hash_bytes(hash,bytemuck::cast_slice(&t.normals));hash=cached_world::hash_bytes(hash,bytemuck::cast_slice(&t.uvs));hash=cached_world::hash_bytes(hash,bytemuck::cast_slice(&[t.material,t.owner,t.patch_group,t.texture as u32]));}
         if let Some((origin,cell,bounds))=grid {hash=cached_world::hash_bytes(hash,bytemuck::cast_slice(&origin));hash=cached_world::hash_bytes(hash,bytemuck::cast_slice(&cell));hash=cached_world::hash_bytes(hash,bytemuck::cast_slice(&bounds));}
         hash=cached_world::hash_bytes(hash,bytemuck::cast_slice(&charts.lookup));
         let geometry_hash=hash;
+        let sampling_quality=crate::renderer::world_gi_sampling_quality();
         let hash=cached_world::hash_bytes(hash,bytemuck::cast_slice(&[samples,bounces]));
-        Ok(Self{directory:cache.relighting_directory.clone(),map_hash:cache.map_hash,layout_hash:hash,geometry_hash,pack,page_count,samples,bounces,probe_pack,grid,chart_triangles:charts.triangles,chart_lookup,keys:None,state:State::Initial,stable_since:std::time::Instant::now(),preview:None})
+        let hash=cached_world::hash_bytes(hash,bytemuck::cast_slice(&sampling_quality));
+        let hash=cached_world::hash_bytes(hash,&crate::renderer::world_gi_surfel_stride().to_le_bytes());
+        rverbose!(1, "[WorldGI] quality: samples={samples}, bounces={bounces}, transport rays={}, requested spacing={}, lamp samples={}",sampling_quality[0],sampling_quality[1],sampling_quality[2]);
+        if let Some(scope)=scope {charts.triangles.retain(|t|scope.includes(&t.positions));}
+        Ok(Self{bench_run,bench_scope:scope,directory:cache.relighting_directory.clone(),map_hash:cache.map_hash,layout_hash:hash,geometry_hash,pack,page_count,samples,bounces,sampling_quality,probe_pack,grid,chart_triangles:charts.triangles,chart_lookup,keys:None,state:State::Initial,stable_since:std::time::Instant::now(),debounce:true,persist:None,preview:None,transport:None,transport_scene:None,direct_identity:None,direct_input:None,direct_prepared:false})
     }
     pub(super) fn chart_lookup(&self)->&wgpu::Buffer { &self.chart_lookup }
     pub(super) fn atlas_layout(&self)->[u32;4]{[self.pack.cols,self.pack.size[0],self.pack.size[1],self.page_count]}
     pub(super) fn prepare(&mut self,device:&wgpu::Device,source:Option<BakeSource>,camera:[f32;3]){
+        if let State::Baking(bake)=&mut self.state {bake.update_camera(camera);}
         if matches!(self.state,State::NeedBake){
-            let geometry=self.directory.join("world-gi").join("geometry").join(format!("{:016x}-{:016x}.geo",self.map_hash,self.geometry_hash));
+            crate::renderer::light_bench::gi_stage(self.bench_run,"WORLD GI: PREPARING");
+            let geometry=self.directory.join("world-gi").join("geometry").join(format!("v{:016x}-{:016x}-{:016x}.geo",super::rnm_bake::geometry_version(),self.map_hash,self.geometry_hash));
             self.state=match source.ok_or_else(||"missing GI bake receivers".to_owned()).and_then(|s| {
                 let sizes=[[self.pack.size[0],self.pack.size[1]]];
-                let packed_source=BakeSource { triangles:&self.chart_triangles, sizes:&sizes, visibility:s.visibility, grid:s.grid };
-                RnmBake::new_at(device,packed_source,sizes[0],self.samples,self.bounces,Some((self.pack.extent,self.pack.cols)),camera,Some(&geometry))
+                let packed_source=BakeSource { triangles:&self.chart_triangles, sizes:&sizes, visibility:s.visibility, grid:self.grid };
+                RnmBake::new_at(device,packed_source,sizes[0],self.samples,self.bounces,(self.pack.extent,self.pack.cols),camera,if self.bench_scope.is_some() {None}else{Some(&geometry)},self.bench_scope)
             }){
                 Ok(bake)=>{let(id,image)=bake.preview_image();self.preview=Some(((1u64<<59)|id,image.clone()));State::Baking(bake)},Err(e)=>{eprintln!("[WorldGI] bake setup failed: {e}");State::Failed}
             };
         }
     }
     pub(super) fn resident(&self)->bool {matches!(self.state,State::Ready(_))}
+    pub(super) fn failed(&self)->bool {matches!(self.state,State::Failed)}
     pub(super) fn receiver(&self)->Option<(u64,&wgpu::TextureView)> {
         if let State::Ready(r)=&self.state {return Some((r.id,&r.pages.first()?.view));}
         self.preview.as_ref().map(|(id,image)|(*id,&image.view))
@@ -175,15 +222,7 @@ impl CachedBake {
         match &self.state {
             State::Initial|State::Loading(_)=>Some((0,"WORLD GI: CACHE CHECK")),
             State::NeedBake=>Some((0,"WORLD GI: PREPARING")),
-            State::Baking(b)=>Some(b.progress()),
-            State::Capturing{world,probes,..}=>{
-                let done=|c:&Capture|u64::from(c.next-c.pending.as_ref().map_or(0,|p|p.count));
-                let count=|c:&Capture|u64::from(c.key.count().unwrap_or(0));
-                let total=count(world)+probes.as_ref().map_or(0,count);
-                let done=done(world)+probes.as_ref().map_or(0,done);
-                Some(((done*1000/total.max(1)).min(994) as u32,"WORLD GI: READBACK"))
-            },
-            State::Saving(_)=>Some((0,"WORLD GI: SAVING CACHE")),
+            State::Baking(b)=>self.transport.as_ref().and_then(|t|t.progress()).or_else(||Some(b.progress())), 
             State::Uploading{world,probes}=>{
                 let (done,total)=world.progress();
                 let (pd,pt)=probes.as_ref().map_or((0,0),|p|(p.total-p.tiles.len(),p.total));
@@ -211,53 +250,134 @@ impl CachedBake {
             _=>return Err("incomplete World GI probe payload".into()),
         };Ok(State::Uploading{world,probes})
     }
+    /// The converged bake's own textures as the resident receiver and probes.
+    fn bake_resident(&self,device:&wgpu::Device,bake:&RnmBake)->Result<Resident,String>{
+        let (_,image)=bake.preview_image();
+        let pages=vec![image.clone();self.page_count as usize];
+        let probes=match (self.probe_pack,self.grid,bake.probe_texture()){
+            (None,_,_)=>None,
+            (Some(_),Some(grid),Some(texture))=>Some((texture.create_view(&Default::default()),probe_info(device,grid))),
+            _=>return Err("World GI probe bake missing".into()),
+        };
+        Ok(Resident{id:next_resident_id(),_atlas:None,pages,probes})
+    }
+    /// One bounded step of the background persist; never blocks the frame.
+    fn step_persist(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,encoder:&mut wgpu::CommandEncoder){
+        let Some(Persist{keys,stage})=self.persist.take() else{return};
+        let run=self.bench_run;
+        let result=(||->Result<Option<PersistStage>,String>{Ok(Some(match stage{
+            PersistStage::Capturing{mut bake,mut world,mut probes,mut world_done}=>{
+                let stats_done=bake.poll_sampling_stats();
+                if !world_done{let before=world.next;world_done=world.step(device,encoder,bake.world_texture(),true)?;let n=u64::from(world.next-before);if n!=0{crate::renderer::light_bench::gi_work(run,"WORLD GI: READBACK",0,n,1,n*TILE_BYTES);}}
+                let probes_done=if world_done{if let Some(p)=probes.as_mut(){let before=p.next;let done=p.step(device,encoder,bake.probe_texture().ok_or("World GI probe bake missing")?,false)?;let n=u64::from(p.next-before);if n!=0{crate::renderer::light_bench::gi_work(run,"WORLD GI: READBACK",0,n,1,n*TILE_BYTES);}done}else{true}}else{false};
+                if !(world_done&&probes_done&&stats_done){return Ok(Some(PersistStage::Capturing{bake,world,probes,world_done}));}
+                crate::renderer::light_bench::gi_note(run,||format!("world_covered_layer_texels={} world_nonzero_layer_texels={}",world.world_covered,world.world_lit));
+                drop(bake);
+                let world=world.finish()?;let probes=probes.map(Capture::finish).transpose()?;
+                if run!=0 {PersistStage::Uploading(Upload::new(device,queue,world)?)}else{
+                    let directory=self.directory.clone();let(tx,rx)=mpsc::channel();
+                    // Save the world last: an interrupted write must not publish
+                    // a new generation before its companion probes are complete.
+                    std::thread::spawn(move||{let saved=(||{if let Some((p,k))=probes.as_ref().zip(keys.probes){p.save(&k.path(&directory))?;}world.save(&keys.world.path(&directory))})();if let Err(e)=saved{eprintln!("[WorldGI] cache write failed: {e}");}else{rverbose!(1,"[WorldGI] cache saved");}let _=tx.send(world);});
+                    PersistStage::Saving(rx)
+                }
+            },
+            PersistStage::Saving(rx)=>match rx.try_recv(){
+                Ok(world)=>PersistStage::Uploading(Upload::new(device,queue,world)?),
+                Err(mpsc::TryRecvError::Empty)=>PersistStage::Saving(rx),
+                Err(e)=>return Err(e.to_string()),
+            },
+            PersistStage::Uploading(mut world)=>{
+                if !world.step(queue){return Ok(Some(PersistStage::Uploading(world)));}
+                let atlas=world.finish()?;
+                if let State::Ready(r)=&mut self.state {
+                    rverbose!(1, "[WorldGI] sparse cache atlas swapped in: sparse={} {:.1} MiB",atlas.is_sparse(),atlas.resident_bytes() as f64/1048576.0);
+                    crate::renderer::light_bench::gi_note(run,||format!("resident_world_sparse={} resident_world_bytes={}",atlas.is_sparse(),atlas.resident_bytes()));
+                    r.pages=vec![GpuImage::new(atlas.texture.clone(),atlas.view.clone());self.page_count as usize];
+                    r.id=next_resident_id();r._atlas=Some(atlas);
+                }
+                return Ok(None);
+            },
+        }))})();
+        match result{
+            Ok(Some(stage))=>self.persist=Some(Persist{keys,stage}),
+            Ok(None)=>{},
+            Err(e)=>eprintln!("[WorldGI] cache persist failed: {e}; the baked texture stays resident"),
+        }
+    }
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn record(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,encoder:&mut wgpu::CommandEncoder,tracer:&Tracer,scene:&StaticScene,rt:&RayTracedShadowResources,rigid:Option<&RigidScene>,sky:&wgpu::TextureView,mut sources:Sources,lamps:&[Emitter],sky_hash:u64,ray_budget:u32,timer:&mut dyn FnMut(&mut wgpu::CommandEncoder,u8,bool))->bool{
+    pub(super) fn record(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,encoder:&mut wgpu::CommandEncoder,tracer:&Tracer,scene:&StaticScene,rt:&RayTracedShadowResources,rigid:Option<&RigidScene>,sky:&wgpu::TextureView,mut sources:Sources,lamps:&[Emitter],sky_hash:u64,ray_budget:u32,direct:Option<&crate::renderer::lighting::lightmap_sun::StaticSun>,timer:&mut dyn FnMut(&mut wgpu::CommandEncoder,u8,bool))->bool{
         sources.flags &= !(trace::LOCAL_DIRECT|trace::LOCAL_BOUNCE|trace::FEEDBACK);
         if !lamps.is_empty(){sources.flags|=trace::MAP_LAMPS;}
         let inputs=Tracer::bake_inputs(&sources,lamps,sky_hash);
+        if direct.is_some_and(|s|s.capture_pending()){return false;}
+        // A changed completed generation may replace a component without changing
+        // the light sources seen by GI. Hash the stable dependency only once.
+        let direct_hash=direct.and_then(|s|{
+            if !s.gi_direct_ready(){self.direct_identity=None;return None;}
+            if !self.direct_identity.is_some_and(|(generation,_)|generation==s.generation){
+                let key=super::direct_input::DirectInput::spec(device,s).and_then(|_|s.gi_direct_key());
+                self.direct_identity=Some((s.generation,key));
+            }
+            self.direct_identity.and_then(|(_,key)|key)
+        });
         // Lighting-only version: do not invalidate reusable receiver geometry.
-        let hash=cached_world::hash_bytes(scene.content_hash, b"area-fixture-rnm-v1");
+        if self.transport_scene!=Some(scene.content_hash) {
+            self.transport_scene=Some(scene.content_hash);
+            self.transport=match super::transport::Transport::new(device,scene,&scene.transport_vertices,&self.directory,self.map_hash,self.sampling_quality,self.bench_run) {
+                Ok(t)=>Some(t),Err(e)=>{eprintln!("[WorldGI] static transport unavailable, using explicit RNM paths: {e}");None}
+            };
+        }
+        let hash=cached_world::hash_bytes(scene.content_hash, b"surface-transport-rnm-v2");
+        let hash=cached_world::hash_bytes(hash,&self.transport.as_ref().map_or(0,|t|t.key).to_le_bytes());
         let hash=cached_world::hash_bytes(hash,bytemuck::cast_slice(&inputs));
+        let hash=cached_world::hash_bytes(hash,&direct_hash.unwrap_or(0).to_le_bytes());
         let key=Key{map_hash:self.map_hash,lighting_hash:hash,layout_hash:self.layout_hash,size:self.pack.extent};
         let keys=Keys{world:key,probes:self.probe_pack.map(|p|Key{size:p.extent,layout_hash:self.layout_hash^0x50524f424553,..key})};
-        if self.keys.is_none_or(|k|k.world!=key){self.keys=Some(keys);self.state=State::Initial;self.preview=None;self.stable_since=std::time::Instant::now();return false;}
-        if matches!(self.state,State::Ready(_)){return true;}
+        if self.keys.is_none_or(|k|k.world!=key){
+            // Settle only real lighting changes (or a direct cache still
+            // finishing); the first key of a fresh map/layout starts at once.
+            self.debounce=self.keys.is_some() || (direct.is_some() && direct_hash.is_none());
+            self.keys=Some(keys);self.state=State::Initial;self.persist=None;self.preview=None;if let Some(t)=self.transport.as_mut(){t.invalidate_lighting();}self.direct_input=None;self.direct_prepared=false;self.stable_since=std::time::Instant::now();return false;}
+        if matches!(self.state,State::Ready(_)){self.step_persist(device,queue,encoder);return true;}
+        if self.bench_run!=0 {if let Some((_,stage))=self.progress(){crate::renderer::light_bench::gi_stage(self.bench_run,stage);}}
         if matches!(self.state,State::Initial){
-            if self.stable_since.elapsed()>=std::time::Duration::from_millis(200){self.state=self.begin_load(keys);}
+            if !self.debounce || self.stable_since.elapsed()>=std::time::Duration::from_millis(200){
+                self.state=if self.bench_run!=0 {State::NeedBake}else{self.begin_load(keys)};
+                if matches!(self.state,State::NeedBake){if let Some(t)=self.transport.as_mut(){t.start_load();}}
+            }
             return false;
         }
         let state=std::mem::replace(&mut self.state,State::Failed);
         let result=(||->Result<State,String>{Ok(match state{
             State::Loading(rx)=>match rx.try_recv(){
-                Ok(Ok(payload))=>{eprintln!("[WorldGI] cache hit; restoring HDR atlas and probes");self.upload(device,queue,keys,payload)?},
-                Ok(Err(e))=>{eprintln!("[WorldGI] cache miss: {e}; baking complete world");State::NeedBake},
+                Ok(Ok(payload))=>{rverbose!(1,"[WorldGI] cache hit; restoring HDR atlas and probes");self.upload(device,queue,keys,payload)?},
+                Ok(Err(e))=>{rverbose!(1,"[WorldGI] cache miss: {e}; baking complete world");State::NeedBake},
                 Err(mpsc::TryRecvError::Empty)=>State::Loading(rx),Err(_)=>State::NeedBake,
             },
             State::Baking(mut bake)=>{
                 if ray_budget!=0 {
-                    tracer.record_bake(device,encoder,&mut bake,scene,rt,rigid,sky,sources,lamps,sky_hash,ray_budget,timer)?;
+                    if !self.direct_prepared {
+                        self.direct_input=direct.filter(|_|direct_hash.is_some()).and_then(|d|super::direct_input::DirectInput::build(device,encoder,d));
+                        self.direct_prepared=true;
+                        crate::renderer::light_bench::gi_note(self.bench_run,||format!("direct_cache_available={} direct_cache_active={} direct_cache_pages={} direct_cache_local_pages={} direct_cache_sun_pages={} direct_cache_bytes={} direct_cache_key={:?}",direct_hash.is_some(),self.direct_input.is_some(),self.direct_input.as_ref().map_or(0,|d|d.pages),self.direct_input.as_ref().map_or(0,|d|d.local_pages),self.direct_input.as_ref().map_or(0,|d|d.sun_pages),self.direct_input.as_ref().map_or(0,|d|d.bytes),direct_hash));
+                        if self.direct_input.is_some(){return Ok(State::Baking(bake));}
+                    }
+                    tracer.record_bake(device,queue,encoder,&mut bake,self.transport.as_mut(),scene,rt,rigid,sky,sources,lamps,sky_hash,ray_budget,self.direct_input.as_ref().map(|d|&d.view),timer)?;
                 }
                 if bake.converged(&inputs){
-                    eprintln!("[WorldGI] converged; reading back HDR tiles");
+                    self.direct_input=None;
+                    if self.bench_run!=0 || crate::logging::renderer_verbose_enabled(1) {bake.queue_sampling_stats(device,encoder);}
+                    rverbose!(1, "[WorldGI] converged; bake texture resident, cache readback/save in background; solve_wall_s={:.3}",self.stable_since.elapsed().as_secs_f64());
+                    crate::renderer::light_bench::gi_note(self.bench_run,||format!("solve_wall_s={:.3}",self.stable_since.elapsed().as_secs_f64()));
                     let world=Capture::new(self.pack,keys.world)?;
                     let probes=self.probe_pack.zip(keys.probes).map(|(pack,key)|Capture::new(pack,key)).transpose()?;
-                    State::Capturing{bake,world,probes,world_done:false}
+                    let resident=self.bake_resident(device,&bake)?;
+                    self.persist=Some(Persist{keys,stage:PersistStage::Capturing{bake,world,probes,world_done:false}});
+                    crate::renderer::light_bench::gi_stage(self.bench_run,"WORLD GI: RESIDENT");
+                    self.preview=None;State::Ready(resident)
                 }else{State::Baking(bake)}
             },
-            State::Capturing{bake,mut world,mut probes,mut world_done}=>{
-                if !world_done{world_done=world.step(device,encoder,bake.world_texture(),true)?;}
-                let probes_done=if world_done{if let Some(p)=probes.as_mut(){p.step(device,encoder,bake.probe_texture().ok_or("World GI probe bake missing")?,false)?}else{true}}else{false};
-                if world_done&&probes_done{
-                    let payload=Payload{world:world.finish()?,probes:probes.map(Capture::finish).transpose()?};
-                    let directory=self.directory.clone();let(tx,rx)=mpsc::channel();
-                    // Save the world last: an interrupted write must not publish
-                    // a new generation before its companion probes are complete.
-                    std::thread::spawn(move||{let saved=(||{if let Some((p,k))=payload.probes.as_ref().zip(keys.probes){p.save(&k.path(&directory))?;}payload.world.save(&keys.world.path(&directory))})();if let Err(e)=saved{eprintln!("[WorldGI] cache write failed: {e}");}else{eprintln!("[WorldGI] cache saved");}let _=tx.send(payload);});
-                    State::Saving(rx)
-                }else{State::Capturing{bake,world,probes,world_done}}
-            },
-            State::Saving(rx)=>match rx.try_recv(){Ok(payload)=>self.upload(device,queue,keys,payload)?,Err(mpsc::TryRecvError::Empty)=>State::Saving(rx),Err(e)=>return Err(e.to_string())},
             State::Uploading{mut world,mut probes}=>{
                 let ready=world.step(queue);let probe_ready=probes.as_mut().is_none_or(|p|p.step(queue));
                 if ready&&probe_ready{
@@ -265,15 +385,17 @@ impl CachedBake {
                     let image=GpuImage::new(atlas.texture.clone(),atlas.view.clone());
                     let pages=vec![image;self.page_count as usize];
                     let probes=probes.map(|p|(p.texture.create_view(&Default::default()),p.info));
-                    static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
-                    let id=(1u64<<60)|NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-                    eprintln!("[WorldGI] resident: sparse={} {:.1} MiB; tracing stopped",atlas.is_sparse(),atlas.resident_bytes() as f64/1048576.0);
-                    self.preview=None;State::Ready(Resident{id,_atlas:atlas,pages,probes})
+                    rverbose!(1, "[WorldGI] resident: sparse={} {:.1} MiB; tracing stopped",atlas.is_sparse(),atlas.resident_bytes() as f64/1048576.0);
+                    crate::renderer::light_bench::gi_note(self.bench_run,||format!("resident_world_sparse={} resident_world_bytes={}",atlas.is_sparse(),atlas.resident_bytes()));
+                    crate::renderer::light_bench::gi_stage(self.bench_run,"WORLD GI: RESIDENT");
+                    self.preview=None;State::Ready(Resident{id:next_resident_id(),_atlas:Some(atlas),pages,probes})
                 }else{State::Uploading{world,probes}}
             },
             other=>other,
         })})();
         self.state=match result{Ok(state)=>state,Err(e)=>{eprintln!("[WorldGI] cached bake failed: {e}");self.preview=None;State::Failed}};
+        // A cache miss: read the transport graph while the bake sets up.
+        if matches!(self.state,State::NeedBake){if let Some(t)=self.transport.as_mut(){t.start_load();}}
         // Bind groups are rebuilt at the beginning of the following frame.
         false
     }

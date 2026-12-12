@@ -150,8 +150,8 @@ void cs_main(uint3 gid : SV_DispatchThreadID) {
             if (point_mode == 0u && !hvol_runtime) {
                 continue;
             }
-            // Lite, and HVOL's Legacy/Vertex fallback, exclude static points.
-            if ((point_mode == 2u || point_mode == 0u) && light.shadow.w < 0.5) {
+            // HVOL's Legacy/Vertex fallback excludes static points.
+            if ((point_mode == 0u) && light.shadow.w < 0.5) {
                 continue;
             }
         }

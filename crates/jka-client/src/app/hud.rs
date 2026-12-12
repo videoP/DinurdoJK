@@ -413,6 +413,7 @@ impl App {
                             crate::renderer::SunBakeStage::Refining => "BAKE: EDGE AA",
                             crate::renderer::SunBakeStage::SkyVisibility => "BAKE: SKY VISIBILITY",
                             crate::renderer::SunBakeStage::Local => "BAKE: MAP LIGHTS",
+                            crate::renderer::SunBakeStage::Parallel => "BAKE: PARALLEL",
                             crate::renderer::SunBakeStage::Uploading => "BAKE: GPU UPLOAD",
                             _ => "BAKE: COMPOSITING",
                         },
@@ -422,7 +423,7 @@ impl App {
                         no_work: false,
                     })
             }),
-            world_gi_progress: self.world_gi_progress.map(|(completed,label)| MapLoadingBar {
+            world_gi_progress: self.world_gi_progress.filter(|(completed,_)| *completed < 1000).map(|(completed,label)| MapLoadingBar {
                 phase: crate::ui::MapLoadingPhase::Gpu,label,completed,total:1000,skipped:false,no_work:false,
             }),
             static_ao_progress: self

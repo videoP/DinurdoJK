@@ -332,6 +332,7 @@ pub(in crate::renderer) fn collect_static_ao_lightmap_triangles_with_vertices(
                 material: batch.material_debug_index,
                 texture,
                 owner,
+                patch_group: 0,
                 positions: [
                     triangle[0].position,
                     triangle[1].position,

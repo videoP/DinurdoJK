@@ -570,7 +570,8 @@ impl SurfaceSpritePipelineRecipe {
             (EFFECT, &[&[0, 1, 2, 3, 4], &[0, 1]])
         };
         let native_recipe = crate::renderer::models::native::Recipe { vertex: source, fragment: source, groups };
-        crate::renderer::models::native::render(&self.device, native_recipe, &wgpu::RenderPipelineDescriptor {
+        let pipeline_cache = crate::pipeline_cache::get();
+        let descriptor = wgpu::RenderPipelineDescriptor {
             label: Some(match (self.resident, wireframe) {
                 (false, false) => "JKA surfaceSprites effect pipeline",
                 (false, true) => "JKA surfaceSprites wireframe pipeline",
@@ -615,8 +616,16 @@ impl SurfaceSpritePipelineRecipe {
                 })],
             }),
             multiview_mask: None,
-            cache: crate::pipeline_cache::get().as_ref(),
-        })
+            cache: pipeline_cache.as_ref(),
+        };
+        // Isolate the native Slang port without changing any other renderer
+        // shader or adding a per-frame branch. Read only when a PSO is created.
+        if std::env::var_os("DJK_SURFACE_SPRITES_WGSL").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            devprintln!(1, "[JKA SPRITE PIPELINE] forcing WGSL for {:?}", descriptor.label);
+            self.device.create_render_pipeline(&descriptor)
+        } else {
+            crate::renderer::models::native::render(&self.device, native_recipe, &descriptor)
+        }
     }
 }
 
@@ -935,9 +944,10 @@ pub(in crate::renderer) fn append_jka_vegetation_surface_sprites(
         if a.iter().all(|&alpha| alpha <= 0.0) {
             continue;
         }
-        let Some((step, mut random_index, random_interval)) = crate::scene::surface_sprite_bake::vegetation_triangle_seed(v, sprite.density) else {
+        let Some((step, random_index, random_interval)) = crate::scene::surface_sprite_bake::vegetation_triangle_seed(v, sprite.density) else {
             continue;
         };
+        let mut random = crate::scene::surface_sprite_bake::VegetationRandom::new(v, sprite, random_index, random_interval);
         let mut right_index = 0usize;
         let mut sprites = 0usize;
         let mut cells = 0usize;
@@ -946,18 +956,17 @@ pub(in crate::renderer) fn append_jka_vegetation_surface_sprites(
             let mut pos_j = 0.0_f32;
             while pos_j < 1.0 - pos_i && sprites < MAX_SPRITES_PER_TRIANGLE && cells < MAX_CELLS_PER_TRIANGLE {
                 cells += 1;
-                // Advance the RNG exactly as Raven's vertical sprite distribution.
-                let fa = pos_i + surface_sprite_random(random_index) * step;
-                random_index = random_index.wrapping_add(random_interval);
-                let fb = pos_j + surface_sprite_random(random_index) * step;
-                random_index = random_index.wrapping_add(random_interval);
+                let fa = pos_i + random.next() * step;
+                let fb = pos_j + random.next() * step;
                 right_index = (right_index + 1) & 3;
                 if fa <= 1.0 && fb <= 1.0 - fa {
                     let fc = 1.0 - fa - fb;
                     let alpha_pos = a[0] * fa + a[1] * fb + a[2] * fc;
                     let fade_start = fade_range
-                        + (1.0 - fade_range) * surface_sprite_random(random_index);
-                    random_index = random_index.wrapping_add(random_interval);
+                        + (1.0 - fade_range) * random.next();
+                    // Consume attributes even for faded-out candidates, to keep
+                    // the VBO-style stream camera-independent and match the bake.
+                    let (mut width, height, skew_xy) = random.attributes(sprite);
                     let mut alpha = (1.0 - (fade_start - alpha_pos) / fade_range.max(1.0e-6))
                         .clamp(0.0, 1.0);
                     if alpha > 0.0 {
@@ -969,26 +978,10 @@ pub(in crate::renderer) fn append_jka_vegetation_surface_sprites(
                             light = (128.0 + light * 0.5) * alpha;
                             alpha = 1.0;
                         }
-                        let mut size_index = random_index;
-                        let variance = surface_sprite_random(size_index);
-                        let mut width = sprite.width * (1.0 + sprite.variance[0] * variance);
-                        let height = sprite.height * (1.0 + sprite.variance[1] * variance);
-                        size_index = size_index.wrapping_add(1);
-                        if surface_sprite_random(size_index) > 0.5 {
-                            width = -width;
-                        }
-                        size_index = size_index.wrapping_add(1);
                         if sprite.fade_scale != 0.0 && alpha_pos < 1.0 {
                             width *= 1.0 + sprite.fade_scale * (1.0 - alpha_pos);
                         }
-                        let skew = if sprite.vert_skew != 0.0 {
-                            let x = surface_sprite_random(size_index) * 2.0 - 1.0;
-                            size_index = size_index.wrapping_add(1);
-                            let y = surface_sprite_random(size_index) * 2.0 - 1.0;
-                            Vec3::new(x, y, 0.0) * (height * sprite.vert_skew)
-                        } else {
-                            Vec3::ZERO
-                        };
+                        let skew = Vec3::new(skew_xy[0], skew_xy[1], 0.0);
                         let angle = (position.x + position.y) * 0.02 + seconds * 1.5;
                         let idle = height * sprite.wind_idle * 0.075;
                         let mut tip = position + skew

@@ -136,7 +136,6 @@ impl Renderer {
         // Invalidate any on-demand collision render build for the previous BSP.
         // Never queue or construct a collision render mesh during map load.
         self.collision_world_job = None;
-        self.dynamic_model_renderer.fixture_lighting = None;
         self.dynamic_model_renderer.lightning_gpu = None;
         self.dynamic_model_renderer.lightning_gpu_attempted = false;
         self.promoted_ocean_overrides.clear();
@@ -221,7 +220,7 @@ impl Renderer {
         // parked. Such entries are rebuilt from the retained prepared source.
         let resident = resident.filter(|entry| {
             let world = &entry.world;
-            (!crate::renderer::rc_material_capture_requested() || world.rc_static_scene.is_some())
+            (!crate::renderer::rc_material_capture_requested() || world.rc_static_scene.is_some() || !self.ray_tracing_supported)
                 && world.remap_scene_format == self.scene_format()
                 && world.remap_msaa_samples == self.msaa_samples
                 && world.remap_picmip == self.picmip
@@ -273,8 +272,7 @@ impl Renderer {
         // be built (smoothing/signal, relighting, added lamps, or sun removal
         // on a map with a baked-sun encoding). Otherwise the ~0.6 s background
         // job is skipped; a later need still computes them inline.
-        let prefetch_lightmap_charts = self.lightmap_smoothing != 0
-            || self.lightmap_signal != 0
+        let prefetch_lightmap_charts = self.lightmap_signal != 0
             || self.sun_override
             || self.added_map_light_sources() != 0
             || (self.baked_sun_cache && map.baked_sun_encoding.is_some()
@@ -291,8 +289,7 @@ impl Renderer {
             };
             (entry.world, timings)
         } else { build_world(
-            &self.device,
-            &self.queue,
+            &self.image_cache,
             &self.surface_layout,
             &self.fast_surface_layout,
             world_pipeline_layout,
@@ -364,6 +361,8 @@ impl Renderer {
         self.shadow_resources.static_cascades = [None; crate::renderer::SHADOW_CASCADES];
         self.shadow_resources.rendered_generations = [0; crate::renderer::SHADOW_CASCADES];
         self.shadow_resources.last_csm_mode = None;
+        self.rc_cached_preview = None;
+        self.world_gi_status = None;
         self.world = Some(world);
         self.install_promoted_rivers(&river_plans, river_mode);
         self.write_material_enhancement_settings();
@@ -489,6 +488,18 @@ impl Renderer {
                 params,
             },
         );
+        // Entities inside a local brush fog (TaystJK R_ComputeFogNum): flagged by
+        // params.w, never by params.x, because FX/glass shaders share this
+        // uniform and read x as the global self-fog mode (a mode-3 value fogged
+        // saber blades and sprites to black).
+        // Grass keeps the unchanged `fog` above; it fogs from its own slots.
+        let (entity_fog, entity_local_fogs) = match (fog.params[0] > 0.5, self.weather.fog.legacy_entity_local_fog()) {
+            (false, Some((scale, count, volumes))) => (
+                EntityLegacyFog { color_depth: [0.0, 0.0, 0.0, 1.0], params: [0.0, scale, count as f32, 1.0] },
+                volumes,
+            ),
+            _ => (fog, [[0.0; 4]; 48]),
+        };
         let scene_format = self.scene_format();
         let samples = self.msaa_samples;
         self.dynamic_model_renderer.set_legacy_fog(
@@ -497,7 +508,8 @@ impl Renderer {
             &self.queue,
             scene_format,
             samples,
-            fog,
+            entity_fog,
+            entity_local_fogs,
         );
         let grass_local_fog_enabled = self.weather.fog.legacy_effective()
             && self
@@ -619,6 +631,8 @@ impl Renderer {
         self.shadow_resources.last_csm_mode = None;
         self.shadow_resources.sky_snapshot = None;
         self.world = None;
+        self.rc_cached_preview = None;
+        self.world_gi_status = None;
         // Drop old map-owned irradiance references even when returning to menu.
         self.dynamic_model_renderer.install_irradiance_volume(&self.device, None);
         self.dynamic_model_renderer.lightning_gpu = None;

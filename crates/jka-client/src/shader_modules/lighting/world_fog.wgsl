@@ -4,7 +4,8 @@
 // @djk-section SurfaceFogSettings
 struct SurfaceFogSettings {
     color_depth: vec4<f32>,
-    flags: vec4<f32>, // global, color override, Legacy2 in-stage safe, Legacy1 post eligible
+    flags: vec4<f32>, // global, color override, in-stage blend, global post eligible
+    plane: vec4<f32>, // inward normal and offset of this surface's BSP fog
 };
 struct LocalFogVolume {
     mins: vec4<f32>,
@@ -107,47 +108,38 @@ fn apply_jump_shade(color: vec4<f32>, world_position: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(mix(color.rgb, tint, strength), color.a);
 }
 
-fn local_fog_ray_box(origin: vec3<f32>, direction: vec3<f32>, mins: vec3<f32>, maxs: vec3<f32>) -> vec2<f32> {
-    var entry = 0.0;
-    var exit = 1.0e30;
-    for (var axis = 0u; axis < 3u; axis = axis + 1u) {
-        let d = direction[axis];
-        if (abs(d) < 1.0e-6) {
-            if (origin[axis] < mins[axis] || origin[axis] > maxs[axis]) {
-                return vec2<f32>(1.0, 0.0);
-            }
-        } else {
-            let t0 = (mins[axis] - origin[axis]) / d;
-            let t1 = (maxs[axis] - origin[axis]) / d;
-            entry = max(entry, min(t0, t1));
-            exit = min(exit, max(t0, t1));
-        }
+// TaystJK rd-vanilla/tr_shade_calc.cpp:855-933. Interpolate the fog
+// image's row coordinate across the triangle. Its two endpoints are
+// 32*(1/32)-0.5 and 32*(31/32)-0.5. S is affine in world position, so
+// the fragment can recover it from the existing position interpolant.
+fn local_fog_row(world_position: vec3<f32>) -> f32 {
+    if (!ENABLE_LEGACY_FOG || surface_fog.color_depth.w <= 0.0 || surface_fog.flags.x > 0.5) {
+        return 0.0;
     }
-    return vec2<f32>(entry, exit);
+    let plane = surface_fog.plane;
+    let eye = dot(plane.xyz, camera.camera_pos_time.xyz) + plane.w;
+    let depth = dot(plane.xyz, world_position) + plane.w;
+    if (eye < 0.0) {
+        if (depth < 1.0) { return 0.5; }
+        return 0.5 + 30.0 * depth / (depth - eye);
+    }
+    return select(0.5, 30.5, depth >= 0.0);
 }
 
-fn local_brush_fog_distance(world_position: vec3<f32>) -> f32 {
-    let delta = world_position - camera.camera_pos_time.xyz;
-    let distance_to_surface = length(delta);
-    if (legacy_fog.local_fog_count.x == 0u || distance_to_surface < 0.00001) {
-        return distance_to_surface;
-    }
-    let dir = delta / distance_to_surface;
-    let requested_color = legacy_authored_fog_color(surface_fog.color_depth.rgb);
-    var matched = false;
-    var fogged_length = 0.0;
-    for (var index = 0u; index < min(legacy_fog.local_fog_count.x, 16u); index = index + 1u) {
-        let fog = legacy_fog.local_fogs[index];
-        if (abs(fog.color_depth.w - surface_fog.color_depth.w) > 0.01
-            || any(abs(fog.color_depth.rgb - requested_color) > vec3<f32>(0.001))) {
-            continue;
-        }
-        matched = true;
-        let interval = local_fog_ray_box(camera.camera_pos_time.xyz, dir, fog.mins.xyz, fog.maxs.xyz);
-        fogged_length = max(fogged_length,
-            max(min(interval.y, distance_to_surface) - max(interval.x, 0.0), 0.0));
-    }
-    return select(distance_to_surface, fogged_length, matched);
+// @djk-endsection
+
+// @djk-section openjk_local_fog_alpha
+// R_FogFactor and R_CreateFogImage (tr_image.cpp:1207-1266). Apply
+// the row factor before table lookup and filter the four byte alphas.
+fn openjk_local_fog_alpha(forward_normalized: f32, row: f32) -> f32 {
+    let xy = clamp(vec2<f32>(forward_normalized * 32.0, row), vec2<f32>(0.0), vec2<f32>(255.0, 31.0));
+    let base = floor(xy);
+    let columns = min(vec2<f32>(base.x) + vec2<f32>(0.0, 1.0), vec2<f32>(255.0));
+    let scales = clamp((vec2<f32>(base.y) + vec2<f32>(-0.5, 0.5)) / 30.0, vec2<f32>(0.0), vec2<f32>(1.0));
+    let indices = floor(min(columns.xyxy * (1.0 / 32.0) * scales.xxyy, vec4<f32>(1.0)) * 255.0);
+    let alpha = floor(sqrt(indices / 255.0) * 255.0) / 255.0;
+    let rows = mix(alpha.xz, alpha.yw, vec2<f32>(fract(xy.x)));
+    return mix(rows.x, rows.y, fract(xy.y));
 }
 // @djk-endsection
 

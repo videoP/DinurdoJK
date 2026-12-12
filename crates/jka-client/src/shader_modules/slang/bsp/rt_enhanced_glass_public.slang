@@ -515,10 +515,6 @@ static const bool ENABLE_LEGACY_DLIGHTS = DJK_ENABLE_LEGACY_DLIGHTS;
 #endif
 static const bool ENABLE_VERTEX_DLIGHTS = DJK_ENABLE_VERTEX_DLIGHTS;
 
-#ifndef DJK_ENABLE_CLUSTERED_LITE_DLIGHTS
-#define DJK_ENABLE_CLUSTERED_LITE_DLIGHTS false
-#endif
-static const bool ENABLE_CLUSTERED_LITE_DLIGHTS = DJK_ENABLE_CLUSTERED_LITE_DLIGHTS;
 
 #ifndef DJK_ENABLE_AREA_LIGHTS
 #define DJK_ENABLE_AREA_LIGHTS false
@@ -529,6 +525,10 @@ static const bool ENABLE_AREA_LIGHTS = DJK_ENABLE_AREA_LIGHTS;
 #define DJK_ENABLE_VOXEL_GI false
 #endif
 static const bool ENABLE_VOXEL_GI = DJK_ENABLE_VOXEL_GI;
+#ifndef DJK_ENABLE_CACHED_WORLD_GI
+#define DJK_ENABLE_CACHED_WORLD_GI false
+#endif
+static const bool ENABLE_CACHED_WORLD_GI = DJK_ENABLE_CACHED_WORLD_GI;
 
 #ifndef DJK_ENABLE_IRRADIANCE_VOLUME
 #define DJK_ENABLE_IRRADIANCE_VOLUME false
@@ -1039,10 +1039,6 @@ static const float JKA_MARK_RADIUS = 6.0;
 
 [[vk::binding(4, 0)]] ConstantBuffer<VanillaWakePlanes> vanilla_wake_planes : register(b4, space0);
 
-#ifndef DJK_ENABLE_CSM_COVERAGE
-#define DJK_ENABLE_CSM_COVERAGE false
-#endif
-static const bool ENABLE_CSM_COVERAGE = DJK_ENABLE_CSM_COVERAGE;
 
 CoastalPresentation djk_coastal_record(uint k) { uint at = 16u + k*64u; CoastalPresentation r; r.previous=asfloat(coastal_surface.Load4(at)); r.current=asfloat(coastal_surface.Load4(at+16u)); r.slopes=asfloat(coastal_surface.Load4(at+32u)); r.accounting=asfloat(coastal_surface.Load4(at+48u)); return r; }
 
@@ -1254,8 +1250,6 @@ StaticPbrLighting evaluate_baked_pbr_value(StaticPbrLighting initial, PbrSurface
 
 BevyIrradianceVolumeSample bevy_irradiance_volume_light(float3 world_position, float3 N);
 
-float3 sample_voxel_gi_volume(float3 world_position, bool area);
-
 float3x3 rnm_frame(float3 n);
 
 float3 cached_world_layer(float2 uv, uint layer);
@@ -1353,6 +1347,7 @@ float3 sample_authored_baked_sun(float3 lightmap, VertexOut input);
 
 float3 remove_baked_sun(float3 lightmap, float flux, VertexOut input);
 
+float3 adaptive_local_delta(float2 uv);
 float3 light_bsp_surface(float3 lightmap, float flux, VertexOut input);
 
 float4 shade_surface(VertexOut vertex, bool front);
@@ -2226,7 +2221,7 @@ let radius = max(light.position_radius.w, 1.0);
         let ratio = distance_to_light / radius;
         return pow(max(1.0 - ratio * ratio, 0.0), -light.shadow.y);
     }
-    if ((light.shadow.w >= 0.5 && !ENABLE_CLUSTERED_LITE_DLIGHTS)) {
+    if ((light.shadow.w >= 0.5)) {
         
         
         
@@ -2277,9 +2272,6 @@ if ((light.shadow.y < 0.0)) {
     }
     if ((ENABLE_MAP_LIGHT_SIMULATION && light.shadow.y > 0.5)) {
         return 1.0;
-    }
-    if ((ENABLE_CLUSTERED_LITE_DLIGHTS && light.shadow.w >= 0.5)) {
-        return 2.20;
     }
     return 0.35;
 }
@@ -3264,9 +3256,6 @@ if (light.shape.w < -0.5) {return false;}
         }
         return true;
     }
-    if ((ENABLE_CLUSTERED_LITE_DLIGHTS)) {
-        return light.shadow.w >= 0.5;
-    }
     return false;
 }
 
@@ -3812,23 +3801,6 @@ BevyIrradianceVolumeSample result = (BevyIrradianceVolumeSample)0;
 }
 
 
-float3 sample_voxel_gi_volume(float3 world_position, bool area) {
-let grid = (world_position - voxel_gi.origin_enabled.xyz) * voxel_gi.inv_cell.xyz;
-    let bounds = voxel_gi.bounds_strength.xyz;
-    if ((any(grid < float3(-0.5)) || any(grid > bounds - float3(0.5)))) {
-        return float3(0.0);
-    }
-
-    
-    
-    
-    let uvw = (grid + float3(0.5)) / bounds;
-    if ((area)) {
-        return textureSampleLevel(voxel_gi_area, static_lightgrid_sampler, uvw, 0.0).rgb * 8.0;
-    }
-    return textureSampleLevel(voxel_gi_point, static_lightgrid_sampler, uvw, 0.0).rgb * 8.0;
-}
-
 
 float3x3 rnm_frame(float3 n) {
 let reference = djk_select(float3(0.0, 0.0, 1.0), float3(1.0, 0.0, 0.0), abs(n.z) > 0.9);
@@ -3855,15 +3827,29 @@ float3 cached_world_layer(float2 uv, uint layer) {
     let total=dot(w,float4(1.0));
     return max((a.rgb*w.x+b.rgb*w.y+c.rgb*w.z+d.rgb*w.w)/max(total,1e-6),float3(0.0));
 }
+uint cached_world_debug_mode() { return (lighting_settings.baked_sun_debug_mode.w >> 16u) & 3u; }
+float3 cached_world_debug_coverage(VertexOut input) {
+    let grid = cached_world_grid();
+    if (grid.x == 0u) return float3(1.0, 0.8, 0.0);
+    let uv = input.lightmap_uv;
+    if (!lightmapped_shadow_receiver(input) || any(uv < float2(0.0)) || any(uv > float2(1.0))) return float3(1.0, 0.0, 1.0);
+    let lm = cached_world_uv(uv);
+    if (any(lm < float2(0.0)) || any(lm > float2(1.0))) return float3(1.0, 0.0, 1.0);
+    let dims = int2(grid.yz);
+    let p = clamp(int2(lm * float2(dims)), int2(0), dims - 1);
+    let covered = textureLoad(cached_world_atlas, p, 0, 0).a > 0.0;
+    return covered ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+}
 float3 cached_world_indirect(VertexOut input, float3 albedo, float2 uv, WeatherSurfaceResponse weather, float3x3 shared_frame, PbrSurface shared_surface) {
     let original_lm = input.lightmap_uv;
-    if ((!ENABLE_VOXEL_GI || cached_world_grid().x == 0u || camera.render_flags.x != 0u
+    if ((!ENABLE_CACHED_WORLD_GI || cached_world_grid().x == 0u || camera.render_flags.x != 0u
         || any(original_lm < float2(0.0)) || any(original_lm > float2(1.0)) || !lightmapped_shadow_receiver(input))) {
         return float3(0.0);
     }
     let lm=cached_world_uv(original_lm);
     if (any(lm<float2(0.0)) || any(lm>float2(1.0))) return float3(0.0);
     var incoming = cached_world_layer(lm, 0u);
+    if (cached_world_debug_mode() == 2u) return incoming;
     var diffuse_weight = 1.0;
     var ambient_occlusion = 1.0;
     if ((ENABLE_PBR)) {
@@ -3882,7 +3868,7 @@ float3 cached_world_indirect(VertexOut input, float3 albedo, float2 uv, WeatherS
             }
         }
     }
-    return incoming * albedo * diffuse_weight * ambient_occlusion * (1.0 / 3.141592653589793);
+    return incoming * albedo * diffuse_weight * ambient_occlusion * (lighting_settings.original_sun_shadow_params.w / 3.141592653589793);
 }
 
 float3 rnm_layer(float2 uv, int layer) {
@@ -4073,13 +4059,7 @@ if ((!ENABLE_VOXEL_GI
         let incoming = max(textureLoad(voxel_gi_point, coord, 0).rgb, float3(0.0));
         return incoming * albedo * diffuse_weight * ambient_occlusion * (voxel_gi.bounds_strength.w / 3.141592653589793);
     }
-    let sample_position = input.world_position + n * voxel_gi.inv_cell.w * 0.72;
-    
-    
-    
-    let irradiance = sample_voxel_gi_volume(sample_position, false)
-        + sample_voxel_gi_volume(sample_position, true);
-    return irradiance * albedo * diffuse_weight * ambient_occlusion * voxel_gi.bounds_strength.w;
+    return float3(0.0);
 }
 
 
@@ -4669,14 +4649,6 @@ var indirect = albedo * ocean.sky_ambient.rgb * 0.68;
         }
     }
 
-    
-    
-    if ((ENABLE_VOXEL_GI && voxel_gi.origin_enabled.w > 0.5 && voxel_gi.origin_enabled.w < 1.5 && camera.render_flags.x == 0u)) {
-        let sample_position = input.world_position + n * voxel_gi.inv_cell.w * 0.72;
-        let gi = sample_voxel_gi_volume(sample_position, false)
-            + sample_voxel_gi_volume(sample_position, true);
-        indirect += gi * albedo * voxel_gi.bounds_strength.w;
-    }
     return indirect;
 }
 
@@ -5312,30 +5284,50 @@ if ((!ENABLE_BAKED_SUN_RELIGHT)) { return lightmap; }
 }
 
 
-float3 light_bsp_surface(float3 lightmap, float flux, VertexOut input) {
+float3 light_bsp_surface(float3 coarse_lightmap, float flux, VertexOut input) {
 let fully_realtime = (lighting_settings.baked_sun_debug_mode.w & (1u << 9u)) != 0u;
     let static_receiver = !fully_realtime && static_sun_lightmap_receiver(input);
+    float3 lightmap=coarse_lightmap;
+    if (!fully_realtime && (lighting_settings.baked_sun_debug_mode.w & (1u<<15u))!=0u && baked_local_receiver(input)) {
+        lightmap=max(lightmap+adaptive_local_delta(input.lightmap_uv),float3(0.0));
+    }
+    if (static_receiver
+        && (lighting_settings.baked_sun_debug_mode.w & ((1u << 10u) | (1u << 11u) | 1u)) == 0u
+        && (lighting_settings.baked_sun_debug_mode.z & 8u) == 0u
+        && (flux <= 0.0 || !ENABLE_CASCADED_SHADOWS || shadow_settings.light_direction_enabled.w < 1.5)) {
+        if (flux > 0.0 && lighting_settings.runtime_sun_radiance.w > 0.5) {
+            return max(lightmap, float3(0.0));
+        }
+        return lightmap;
+    }
+    let cached_vertex = (lighting_settings.baked_sun_debug_mode.w & (1u << 12u)) != 0u && (material_flags() & (MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_OPAQUE_STAGE)) == (MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_OPAQUE_STAGE) && (material_flags() & (MATERIAL_FLAG_IMPLICIT_LIGHTMAP | MATERIAL_FLAG_EXPLICIT_LIGHTMAP | MATERIAL_FLAG_HAS_LIGHTMAP)) == 0u && (material_flags_w() & MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION) == 0u && input.shell_kind == 0u;
     float3 unshadowed = (float3)0;
     if (fully_realtime) {
         
         
         
-        unshadowed = float3(djk_select(0.25 * lighting_settings.baked_indirect_adjust.x, 0.025 * lighting_settings.baked_indirect_adjust.x, rc_receiver_covered(input)));
+        unshadowed = lighting_settings.map_ambient.rgb;
+    } else if (cached_vertex) {
+        unshadowed = lightmap;
     } else if (static_receiver) {
         unshadowed = shade_composed_sun(lightmap, flux, input);
     } else {
-        unshadowed = djk_select(remove_baked_sun(lightmap, flux, input), lightmap, composed_lightmap_receiver(input));
+        unshadowed = lightmap;
+        if (!composed_lightmap_receiver(input)) {
+            unshadowed = remove_baked_sun(lightmap, flux, input);
+        }
     }
     if (static_receiver && (lighting_settings.baked_sun_debug_mode.w & (1u<<11u))!=0u) return unshadowed;
     var remaining = unshadowed;
-    if (!fully_realtime) { remaining = shade_baked_local(unshadowed, input); }
-    if ((static_receiver || lighting_settings.baked_sun_debug_mode.x != 0u
+    if (!fully_realtime && !cached_vertex
+        && (lighting_settings.baked_sun_debug_mode.w & 1u) != 0u) { remaining = shade_baked_local(unshadowed, input); }
+    if ((static_receiver || (cached_vertex && (lighting_settings.baked_sun_debug_mode.w & (1u << 13u)) != 0u) || lighting_settings.baked_sun_debug_mode.x != 0u
         || lighting_settings.runtime_sun_radiance.w < 0.5)) {
         return remaining;
     }
     let facing = max(dot(normalize(input.world_normal), normalize(lighting_settings.runtime_sun_direction.xyz)), 0.0);
     if ((facing <= 0.0 || all(lighting_settings.runtime_sun_radiance.rgb <= float3(0.0)))) { return remaining; }
-    let visibility = sun_shadow_transmission(input, input.world_normal);
+    float3 visibility = sun_shadow_transmission(input, input.world_normal);
     return remaining + lighting_settings.runtime_sun_radiance.rgb * facing * visibility;
 }
 
@@ -5460,7 +5452,7 @@ var input = vertex;
         && classic_flags == 0u
         && (((material_flags() & MATERIAL_FLAG_IMPLICIT_LIGHTMAP) != 0u && input.lightmap_uv.x >= 0.0) || vertex_baked_pbr);
     let reflection_pbr_path = (material_flags() & MATERIAL_FLAG_REFLECTION_PROBE) != 0u;
-    let gi_pbr_path = ENABLE_VOXEL_GI && (material_flags() & MATERIAL_FLAG_DYNAMIC_RECEIVER) != 0u;
+    let gi_pbr_path = (ENABLE_VOXEL_GI || ENABLE_CACHED_WORLD_GI) && (material_flags() & MATERIAL_FLAG_DYNAMIC_RECEIVER) != 0u;
     
     
     
@@ -5470,7 +5462,7 @@ var input = vertex;
         && (material_flags() & MATERIAL_FLAG_VERTEX_LIT) == 0u;
     let dynamic_pbr_path = has_pbr_brdf_map
         && (material_flags() & MATERIAL_FLAG_DYNAMIC_RECEIVER) != 0u
-        && (ENABLE_POINT_LIGHTS || ENABLE_CLUSTERED_LITE_DLIGHTS || ENABLE_AREA_LIGHTS);
+        && (ENABLE_POINT_LIGHTS || ENABLE_AREA_LIGHTS);
     let needs_pbr_surface = ENABLE_PBR
         && (static_pbr_path || reflection_pbr_path || gi_pbr_path || irradiance_pbr_path || dynamic_pbr_path);
 
@@ -5810,9 +5802,6 @@ var input = vertex;
         base = float4(base.rgb + reflection_probe_specular(input, albedo, surface_uv, weather, shared_frame, shared_pbr, reflection_lighting), base.a);
     }
     if (((material_flags() & MATERIAL_FLAG_DYNAMIC_RECEIVER) != 0u)) {
-        if ((ENABLE_VOXEL_GI && voxel_gi.origin_enabled.w < 1.5)) {
-            base = float4(base.rgb + voxel_probe_indirect(input, albedo, surface_uv, weather, shared_frame, shared_pbr), base.a);
-        }
         
         
         if ((lighting_settings.runtime_sun_radiance.w < 0.5 && !static_sun_lightmap_receiver(input))) {
@@ -5827,7 +5816,11 @@ var input = vertex;
         if ((ENABLE_VOXEL_GI && voxel_gi.origin_enabled.w > 1.5)) {
             base = float4(base.rgb + voxel_probe_indirect(input, albedo, surface_uv, weather, shared_frame, shared_pbr), base.a);
         }
-        if (ENABLE_VOXEL_GI && cached_world_grid().x != 0u) {
+        if (ENABLE_CACHED_WORLD_GI && cached_world_debug_mode() != 0u && camera.render_flags.x == 0u) {
+            if (cached_world_debug_mode() == 3u) return float4(cached_world_debug_coverage(input), base.a);
+            return float4(cached_world_indirect(input, albedo, surface_uv, weather, shared_frame, shared_pbr), base.a);
+        }
+        if (ENABLE_CACHED_WORLD_GI && cached_world_grid().x != 0u) {
             base = float4(base.rgb + cached_world_indirect(input, albedo, surface_uv, weather, shared_frame, shared_pbr), base.a);
         }
         
@@ -5843,9 +5836,6 @@ var input = vertex;
         }
         if (((material_flags_w() & MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP) != 0u)) {
             
-        } else if ((ENABLE_CLUSTERED_LITE_DLIGHTS)) {
-            let clustered_lite = clustered_dynamic_light_legacy(input, weather);
-            base = float4(base.rgb + albedo * clustered_lite.diffuse_factor + clustered_lite.wet_specular, base.a);
         } else if ((ENABLE_PBR && has_pbr_brdf_map)) {
             base = float4(base.rgb + clustered_dynamic_light_pbr(input, albedo, surface_uv, weather, shared_frame, shared_pbr), base.a);
         } else {
@@ -6103,6 +6093,7 @@ if (((camera.render_flags.y & (3u << 24u)) != 0u)) {
         discard;
     }
     let shaded_base = shade_surface(input, front);
+    if (ENABLE_CACHED_WORLD_GI && cached_world_debug_mode() != 0u && camera.render_flags.x == 0u) { return shaded_base; }
     if (((ENABLE_DYNAMIC_LIGHT_DEBUG && dynamic_light_debug_enabled()))) { return shaded_base; }
     let result = apply_jump_shade(classic_three_stage_rgb(input, shaded_base), input.world_position);
     if ((ENABLE_LEGACY_FOG)) { return encoded_world_output(apply_legacy_fog(result, input.world_position)); }
@@ -6430,6 +6421,7 @@ if (((camera.render_flags.y & (3u << 24u)) != 0u)) {
         return promoted_glass(input, front);
     }
     let shaded = shade_surface(input, front);
+    if (ENABLE_CACHED_WORLD_GI && cached_world_debug_mode() != 0u && camera.render_flags.x == 0u) { return shaded; }
     if (((ENABLE_DYNAMIC_LIGHT_DEBUG && dynamic_light_debug_enabled()))) {
         return shaded;
     }
@@ -6460,6 +6452,7 @@ if (((camera.render_flags.y & (3u << 24u)) != 0u)) {
         return promoted_glass(input, front);
     }
     let shaded = shade_surface(input, front);
+    if (ENABLE_CACHED_WORLD_GI && cached_world_debug_mode() != 0u && camera.render_flags.x == 0u) { return shaded; }
     if (((ENABLE_DYNAMIC_LIGHT_DEBUG && dynamic_light_debug_enabled()))) {
         return shaded;
     }
@@ -7817,7 +7810,8 @@ bool static_sun_lightmap_receiver(VertexOut input) {
 float sample_dynamic_cascade(float3 world_position, float3 normal, int cascade) {
     if (djkLayers(shadow_texture) < 9u) { return 1.0; }
     let coverage = shadow_settings.dynamic_coverage[uint(cascade)];
-    if (ENABLE_CSM_COVERAGE && all(coverage == uint4(0u))) { return 1.0; }
+    let empty_region = asfloat(coverage);
+    if (any(empty_region.xy > empty_region.zw)) { return 1.0; }
     let texel = shadow_settings.cascade_texel_sizes[uint(cascade)];
     let offset = normal * (shadow_settings.bevy_params.y * texel)
         - normalize(shadow_settings.light_direction_enabled.xyz) * shadow_settings.bevy_params.x;
@@ -7827,12 +7821,8 @@ float sample_dynamic_cascade(float3 world_position, float3 normal, int cascade) 
     let clip = mul(shadow_settings.view_proj[uint(cascade)], float4(world_position + offset, 1.0));
 #endif
     let ndc = clip.xyz / clip.w;
-    if (ENABLE_CSM_COVERAGE) {
-        if (!shadow_coverage_contains(coverage, ndc.xy)) { return 1.0; }
-    } else {
-        let region = asfloat(coverage);
-        if (any(ndc.xy < region.xy) || any(ndc.xy > region.zw)) { return 1.0; }
-    }
+    let region = asfloat(coverage);
+    if (any(ndc.xy < region.xy) || any(ndc.xy > region.zw)) { return 1.0; }
     if (ndc.z < 0.0 || ndc.z > 1.0) {
         return 1.0;
     }
@@ -7841,6 +7831,7 @@ float sample_dynamic_cascade(float3 world_position, float3 normal, int cascade) 
 }
 
 float lightmap_moving_sun_visibility(VertexOut input) {
+    if (!ENABLE_CASCADED_SHADOWS || shadow_settings.light_direction_enabled.w < 1.5 || shadow_settings.params.w < 0.5) { return 1.0; }
     let depth = max(dot(input.world_position-camera.camera_pos_time.xyz,
         normalize(shadow_settings.camera_forward.xyz)),0.0);
     var cascade = 0;
@@ -7860,79 +7851,58 @@ float lightmap_moving_sun_visibility(VertexOut input) {
     return visibility;
 }
 
-// Compact fine celestial flux residuals in the existing sun-aux mip 1.
+// Independent paged, hardware-filtered celestial shadow corrections.
 uint adaptive_sun_word(uint offset,uint width) {
     uint4 bytes=uint4(round(static_sun_detail.Load(int3(int(offset%width),int(offset/width),0))*255.0));
     return bytes.x | (bytes.y<<8u) | (bytes.z<<16u) | (bytes.w<<24u);
 }
-uint adaptive_sun_cell(uint2 cell,uint blocks_x,uint width) {
-    uint2 block=cell/8u;
-    uint table=adaptive_sun_word(4u+block.y*blocks_x+block.x,width);
-    if (table==0u) return 0u;
-    uint2 local=cell%8u;
-    return adaptive_sun_word(table+local.y*8u+local.x,width);
-}
-float adaptive_sun_value(uint tile,uint2 p,uint width) {
-    if (tile==0u) return 0.0;
-    uint2 local=p%8u;
-    uint i=local.y*8u+local.x;
-    uint byte=(adaptive_sun_word(tile+i/4u,width)>>((i%4u)*8u))&255u;
-    return (float(byte)-128.0)/127.0;
-}
-// Exact coarse reference at fine-grid coordinates, only needed where
-// the fine bilinear footprint straddles a coarse texel center.
-float adaptive_sun_coarse(uint tile,uint2 cell,float2 at,uint width) {
-    float2 q=clamp((at-float2(cell*8u)+0.5)*0.125+0.5,float2(0.0),float2(2.0));
-    uint2 lo=min(uint2(floor(q)),uint2(1u));
-    float2 f=q-float2(lo);
-    uint i=tile+16u+lo.y*3u+lo.x;
-    float a=asfloat(adaptive_sun_word(i,width));
-    float b=asfloat(adaptive_sun_word(i+1u,width));
-    float c=asfloat(adaptive_sun_word(i+3u,width));
-    float d=asfloat(adaptive_sun_word(i+4u,width));
-    return lerp(lerp(a,b,f.x),lerp(c,d,f.x),f.y);
-}
-float2 adaptive_sun_lookup(float2 uv) {
+// Hardware-filtered virtual tiles; all interpolation knots resolved at bake.
+float2 adaptive_sun_lookup_impl(float2 uv,bool diagnostic) {
     uint width,height,levels;
     static_sun_detail.GetDimensions(0u,width,height,levels);
-    if (width*height<4u || adaptive_sun_word(0u,width)!=0x34414e53u) return float2(0.0);
-    uint2 dims=uint2(adaptive_sun_word(1u,width),adaptive_sun_word(2u,width));
-    if (any(dims==uint2(0u))) return float2(0.0);
-    uint blocks_x=(dims.x+7u)/8u;
-    float2 at=clamp(uv,float2(0.0),float2(1.0))*float2(dims*8u)-0.5;
-    int2 p=int2(floor(at)); float2 f=frac(at);
-    int2 hi=int2(dims*8u)-1;
-    uint2 a=uint2(clamp(p,int2(0),hi));
-    uint2 b=uint2(clamp(p+int2(1,0),int2(0),hi));
-    uint2 c=uint2(clamp(p+int2(0,1),int2(0),hi));
-    uint2 d=uint2(clamp(p+int2(1,1),int2(0),hi));
-    uint tile=adaptive_sun_cell(a/8u,blocks_x,width);
-    uint tb=tile,tc=tile,td=tile;
-    if (any(b/8u!=a/8u)) tb=adaptive_sun_cell(b/8u,blocks_x,width);
-    if (any(c/8u!=a/8u)) tc=adaptive_sun_cell(c/8u,blocks_x,width);
-    if (all(d/8u==b/8u)) td=tb;
-    else if (all(d/8u==c/8u)) td=tc;
-    else if (any(d/8u!=a/8u)) td=adaptive_sun_cell(d/8u,blocks_x,width);
-    if ((tile|tb|tc|td)==0u) return float2(0.0);
-    float delta=lerp(lerp(adaptive_sun_value(tile,a,width),adaptive_sun_value(tb,b,width),f.x),
-        lerp(adaptive_sun_value(tc,c,width),adaptive_sun_value(td,d,width),f.x),f.y);
-    float coverage=lerp(lerp(tile!=0u?1.0:0.0,tb!=0u?1.0:0.0,f.x),lerp(tc!=0u?1.0:0.0,td!=0u?1.0:0.0,f.x),f.y);
-    if ((a.x%8u==3u && b.x==a.x+1u) || (a.y%8u==3u && c.y==a.y+1u)) {
-        uint anchor=tile; uint2 cell=a/8u;
-        if (anchor==0u) {anchor=tb; cell=b/8u;}
-        if (anchor==0u) {anchor=tc; cell=c/8u;}
-        if (anchor==0u) {anchor=td; cell=d/8u;}
-        float ca=adaptive_sun_coarse(anchor,cell,float2(a),width);
-        float cb=adaptive_sun_coarse(anchor,cell,float2(b),width);
-        float cc=adaptive_sun_coarse(anchor,cell,float2(c),width);
-        float cd=adaptive_sun_coarse(anchor,cell,float2(d),width);
-        float2 query_at=lerp(lerp(float2(a),float2(b),f.x),lerp(float2(c),float2(d),f.x),f.y);
-        float actual=adaptive_sun_coarse(anchor,cell,query_at,width);
-        delta+=coverage*(lerp(lerp(ca,cb,f.x),lerp(cc,cd,f.x),f.y)-actual);
+    if (width!=4096u || height<2u) return float2(0.0);
+    uint lw,lh,ll;
+    lightmap_texture.GetDimensions(0u,lw,lh,ll);
+    uint2 dims=uint2(lw,lh);
+    float2 at=clamp(uv*float2(dims*8u)-0.5,float2(0.0),float2(dims*8u-1u));
+    uint2 cell=uint2(at)/8u;
+    uint entry=adaptive_sun_word(4u+cell.y*dims.x+cell.x,width);
+    if (entry==0u) return float2(0.0);
+    float2 local=at-float2(cell*8u);
+    if (diagnostic) {
+        uint mask=(entry>>26u)&15u;
+        float2 f=clamp(local-7.0,float2(0.0),float2(1.0));
+        float a=float(mask&1u),b=float((mask>>1u)&1u),c=float((mask>>2u)&1u),d=float((mask>>3u)&1u);
+        return float2(0.0,lerp(lerp(a,b,f.x),lerp(c,d,f.x),f.y));
     }
-    return float2(delta,coverage);
+    float2 origin=float2(float(entry&4095u),float((entry>>12u)&4095u));
+    float2 tile_uv=(origin+float2(1.5)+local*(float(1u<<(entry>>30u))*0.5))/float2(width,height);
+    float4 channels=static_sun_detail.SampleLevel(lightmap_sampler,tile_uv,0.0);
+    float delta=(channels[(entry>>24u)&3u]*255.0-128.0)/127.0;
+    return float2(delta,0.0);
 }
-float adaptive_sun_delta(float2 uv) {return adaptive_sun_lookup(uv).x;}
+float2 adaptive_sun_lookup(float2 uv) {return adaptive_sun_lookup_impl(uv,true);}
+float adaptive_sun_delta(float2 uv) {return adaptive_sun_lookup_impl(uv,false).x;}
+
+float3 adaptive_local_delta(float2 uv) {
+    uint width,height,levels;
+    static_sun_detail.GetDimensions(0u,width,height,levels);
+    if (width!=4096u || height<2u) return float3(0.0);
+    uint base=adaptive_sun_word(3u,width);
+    if (base==0u) return float3(0.0);
+    uint lw,lh,ll;
+    lightmap_texture.GetDimensions(0u,lw,lh,ll);
+    uint2 dims=uint2(lw,lh);
+    float2 at=clamp(uv*float2(dims*8u)-0.5,float2(0.0),float2(dims*8u-1u));
+    uint2 cell=uint2(at)/8u;
+    uint entry=adaptive_sun_word(base+8u+cell.y*dims.x+cell.x,width);
+    if (entry==0u) return float3(0.0);
+    float2 local=at-float2(cell*8u);
+    float2 origin=float2(float(entry&4095u),float(((entry>>12u)&4095u)+base/width));
+    float2 tile_uv=(origin+float2(1.5)+local*(float(1u<<(entry>>30u))*0.5))/float2(width,height);
+    float3 scale=float3(asfloat(adaptive_sun_word(base+4u,width)),asfloat(adaptive_sun_word(base+5u,width)),asfloat(adaptive_sun_word(base+6u,width)));
+    return (static_sun_detail.SampleLevel(lightmap_sampler,tile_uv,0.0).rgb*255.0-128.0)/127.0*scale;
+}
 
 float4 refine_composed_sun(float3 lightmap,float flux,VertexOut input) {
     if ((lighting_settings.baked_sun_debug_mode.w & (1u<<10u))==0u || lighting_settings.runtime_sun_radiance.w<0.5) return float4(lightmap,flux);
@@ -8012,7 +7982,8 @@ bool baked_local_receiver(VertexOut input) {
     return (lighting_settings.baked_sun_debug_mode.z & 2u) != 0u && composed_lightmap_receiver(input);
 }
 bool local_light_already_baked(PointLight light, VertexOut input) {
-    return light.shape.w > 0.5 && baked_local_receiver(input) && !dynamic_light_debug_enabled();
+    let cached_vertex_lamps = (lighting_settings.baked_sun_debug_mode.w & (1u << 14u)) != 0u && (material_flags() & (MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_OPAQUE_STAGE)) == (MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_OPAQUE_STAGE) && (material_flags() & (MATERIAL_FLAG_IMPLICIT_LIGHTMAP | MATERIAL_FLAG_EXPLICIT_LIGHTMAP | MATERIAL_FLAG_HAS_LIGHTMAP)) == 0u && (material_flags_w() & MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION) == 0u && input.shell_kind == 0u;
+    return light.shape.w > 0.5 && (baked_local_receiver(input) || cached_vertex_lamps) && !dynamic_light_debug_enabled();
 }
 
 float inferred_lamp_weight(PointLight light, float3 position, float3 normal) {
@@ -8154,7 +8125,7 @@ float3 runtime_dynamic_light_debug(VertexOut input) {
 
     let cluster_sources = ENABLE_AREA_LIGHTS
         || (!ENABLE_VERTEX_DLIGHTS && !ENABLE_LEGACY_DLIGHTS
-            && (ENABLE_POINT_LIGHTS || ENABLE_CLUSTERED_LITE_DLIGHTS));
+            && (ENABLE_POINT_LIGHTS));
     if (!cluster_sources) {
         return result;
     }
@@ -8223,7 +8194,7 @@ LegacyDynamicLighting clustered_dynamic_light_legacy(VertexOut input, WeatherSur
     LegacyDynamicLighting result = (LegacyDynamicLighting)0;
     result.diffuse_factor = float3(0.0);
     result.wet_specular = float3(0.0);
-    if (!(ENABLE_POINT_LIGHTS || ENABLE_CLUSTERED_LITE_DLIGHTS || ENABLE_AREA_LIGHTS) || camera.render_flags.x != 0u || lighting_settings.values.y == 0u) {
+    if (!(ENABLE_POINT_LIGHTS || ENABLE_AREA_LIGHTS) || camera.render_flags.x != 0u || lighting_settings.values.y == 0u) {
         return result;
     }
     if (baked_local_receiver(input) && (lighting_settings.baked_sun_debug_mode.w & 2u) != 0u && !(ENABLE_WEATHER_SURFACE && (weather.wetness > 0.001 || weather.puddle > 0.001))) { return result; }
@@ -8302,7 +8273,7 @@ result.wet_specular += rt_reservoir.specular * rt_visibility;
     return result;
 }
 float3 clustered_dynamic_light_pbr(VertexOut input, float3 albedo, float2 uv, WeatherSurfaceResponse weather, float3x3 shared_frame, PbrSurface shared_surface) {
-    if (!(ENABLE_POINT_LIGHTS || ENABLE_CLUSTERED_LITE_DLIGHTS || ENABLE_AREA_LIGHTS) || camera.render_flags.x != 0u || lighting_settings.values.y == 0u) {
+    if (!(ENABLE_POINT_LIGHTS || ENABLE_AREA_LIGHTS) || camera.render_flags.x != 0u || lighting_settings.values.y == 0u) {
         return float3(0.0);
     }
     if (baked_local_receiver(input) && (lighting_settings.baked_sun_debug_mode.w & 2u) != 0u && !dynamic_light_debug_enabled()) {
@@ -8383,7 +8354,7 @@ float3 clustered_dynamic_light_pbr(VertexOut input, float3 albedo, float2 uv, We
     return illumination;
 }
 float3 ocean_dynamic_lighting(VertexOut input, float3 n, float3 view_dir, float3 albedo, float roughness) {
-    if (!(ENABLE_POINT_LIGHTS || ENABLE_CLUSTERED_LITE_DLIGHTS || ENABLE_AREA_LIGHTS) || camera.render_flags.x != 0u || lighting_settings.values.y == 0u) {
+    if (!(ENABLE_POINT_LIGHTS || ENABLE_AREA_LIGHTS) || camera.render_flags.x != 0u || lighting_settings.values.y == 0u) {
         return float3(0.0);
     }
     let cluster = cluster_for_fragment(input);

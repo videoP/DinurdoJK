@@ -542,16 +542,18 @@ impl Renderer {
     ) -> WorldShaderVariantKey {
         let legacy_dlights = self.dynamic_lights_mode == DynamicLightsMode::Legacy;
         let vertex_dlights = self.dynamic_lights_mode == DynamicLightsMode::Vertex;
-        let clustered_lite_dlights = self.dynamic_lights_mode == DynamicLightsMode::ClusteredLite;
         let point_lights = self.point_lighting_enabled_for(source_map);
         let map_light_simulation = self.map_light_simulation_active_for(source_map);
         let shadowable_local_lights = point_lights || self.any_area_lights_enabled() || self.baked_local_shadows;
         let material_map_debug = self.material_map_debug;
         let debug_maps = material_map_debug != 0;
-        // RC receivers use the voxel-GI slots; the Slang BSP templates are
-        // regenerated from bsp.wgsl (regenerate_full_sources.py) and carry them.
-        let rc_world = !debug_maps && crate::renderer::rc_world_bounce_mode() != 0
-            && self.ray_tracing_supported;
+        // RC receivers share the existing GI descriptor slots but have an
+        // independent recipe feature bit.
+        let cached_world_gi = !debug_maps && self.ray_tracing_supported
+            && crate::renderer::cached_world_gi_requested(self.sun_override, self.relighting_mode);
+        let rc_world = !debug_maps && self.ray_tracing_supported
+            && (crate::renderer::gi_source_enabled(crate::renderer::GI_DYNAMIC)
+                || (crate::renderer::gi_source_enabled(crate::renderer::GI_WORLD) && !cached_world_gi));
         WorldShaderVariantKey {
             material_map_debug,
             // The debug fragment entries are provided by the shared WGSL module.
@@ -568,16 +570,19 @@ impl Renderer {
             pbr_companion_sampler: self.pbr_enabled && PBR_PROFILE_COMPANION_SAMPLER_TRILINEAR,
             pbr_vertex_lightgrid: self.pbr_enabled && PBR_PROFILE_VERTEX_LIGHTGRID,
             point_lights,
+            // Lean already has the cluster buffers and raster lighting loop.
+            // Keep the existing full PBR, RT and source-map paths untouched.
+            lean_point_lights: point_lights
+                && self.dynamic_lights_mode == DynamicLightsMode::PerPixelForwardPlus
+                && !self.pbr_enabled && !source_map && !self.hardware_rt_requested(),
             map_light_simulation,
             source_map_world: source_map,
             legacy_dlights,
             vertex_dlights,
-            clustered_lite_dlights,
-            area_lights: self.any_area_lights_enabled(),
+            area_lights: if source_map { self.any_area_lights_enabled() } else { self.runtime_area_lights_needed() },
             irradiance_volume: self.irradiance_volume_enabled,
-            // Reuse the cold-path Enhanced GI feature bit while the old voxel
-            // layout is retained. Only WGSL mode has the RC receiver ABI.
-            voxel_gi: self.voxel_probe_gi_enabled || rc_world,
+            live_gi: rc_world,
+            cached_world_gi,
             // Inferred lamps also need cube comparisons while leaving direct
             // illumination disabled.
             local_shadows: (self.local_light_shadows_enabled
@@ -585,7 +590,6 @@ impl Renderer {
                 || self.dynamic_lights_mode == DynamicLightsMode::RayTracedHardware)
                 && shadowable_local_lights,
             cascaded_shadows: self.cascaded_shadows_enabled,
-            csm_coverage: self.cascaded_shadows_enabled && self.csm_coverage_ab,
             ray_traced_shadows: !debug_maps && self.hardware_rt_requested() && self.ray_tracing_supported,
             rt_receiver_glass: !debug_maps && self.hardware_rt_requested() && self.ray_tracing_supported
                 && crate::renderer::lighting::rt_diagnostics::config().receiver.glass,
@@ -749,11 +753,18 @@ impl Renderer {
         let classic = self.classic_world_render_flags() != 0;
         let static_ao = self.static_bsp_ao_enabled;
         let static_ao_atlas = static_ao;
+        let source_map = self.world.as_ref().is_some_and(|world| world.source_map);
         let baked_sun_relight = self.baked_lighting_shader_needed();
+        let area_lights = if source_map { self.any_area_lights_enabled() } else { self.runtime_area_lights_needed() };
         let planar_debug = self.planar_reflection_debug_mode != PlanarReflectionDebugMode::Off;
         let surface_deformation = self.surface_deformation_shader_needed();
         let dynamic_light_debug = self.dynamic_light_debug;
         let sky_debug = self.sky_debug_shader_needed();
+        let cached_world_gi = self.material_map_debug == 0 && self.ray_tracing_supported
+            && crate::renderer::cached_world_gi_requested(self.sun_override, self.relighting_mode);
+        let live_gi = self.material_map_debug == 0 && self.ray_tracing_supported
+            && (crate::renderer::gi_source_enabled(crate::renderer::GI_DYNAMIC)
+                || (crate::renderer::gi_source_enabled(crate::renderer::GI_WORLD) && !cached_world_gi));
         if self.world_variant_pending.is_some()
             || self.world.as_ref().is_some_and(|world| {
                 let key = &world.active_pipeline_variant;
@@ -763,11 +774,14 @@ impl Renderer {
                     || key.static_bsp_ao != static_ao
                     || key.static_bsp_ao_atlas != static_ao_atlas
                     || key.baked_sun_relight != baked_sun_relight
+                    || key.area_lights != area_lights
                     || key.planar_debug != planar_debug
                     || key.surface_deformation != surface_deformation
                     || key.dynamic_light_debug != dynamic_light_debug
                     || key.material_map_debug != self.material_map_debug
                     || key.sky_debug != sky_debug
+                    || key.cached_world_gi != cached_world_gi
+                    || key.live_gi != live_gi
             })
         {
             self.activate_world_pipeline_variant();

@@ -138,7 +138,6 @@ mod tests {
             MapPrepareOptions {
                 picmip: 2,
                 grass: false,
-                voxel_probe_gi: false,
                 ocean: false,
                 pbr_materials: false,
                 planar_reflections: false,

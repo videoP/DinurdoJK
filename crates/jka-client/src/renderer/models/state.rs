@@ -17,14 +17,15 @@ use wgpu::util::DeviceExt;
 
 impl DynamicModelRenderer {
     pub(in crate::renderer) fn new(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        image_cache: Arc<crate::renderer::image_cache::DeviceImages>,
         camera_layout: &wgpu::BindGroupLayout,
         glass_layout: &wgpu::BindGroupLayout,
         surface_format: wgpu::TextureFormat,
         samples: u32,
         white: &GpuImage,
     ) -> Self {
+        let device = &image_cache.device;
+        let queue = &image_cache.queue;
         let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("JKA dynamic model texture layout"),
             entries: &[
@@ -405,13 +406,11 @@ impl DynamicModelRenderer {
             celestial_shadow_sampler,
             celestial_shadow_uniform,
             entity_ambient_lighting: EntityAmbientLightingMode::default(),
-            baked_probe_volume: false,
             entity_sun_relight: None,
             entity_dlights: Vec::new(),
             studio_lights: Vec::new(),
             studio_environment:None,
             entity_dlights_rt_per_pixel: false,
-            fixture_lighting: None,
             model_brightness: 1.0,
             entity_legacy_fog: EntityLegacyFog::default(),
             entity_weather: EntityWeather::default(),
@@ -571,6 +570,7 @@ impl DynamicModelRenderer {
             cloth_gpu: Default::default(),
             rt_prepared: false,
             frame_texture_keys: HashMap::new(),
+            image_cache,
         }
     }
 
@@ -993,11 +993,11 @@ impl DynamicModelRenderer {
             let binding_id = self.next_texture_binding_id;
             self.next_texture_binding_id += 1;
             let image = if brightness.overrides_output() { upload_texture(device, queue, texture) }
-                else { crate::renderer::textures::upload_cached_texture(device, queue, texture) };
+                else { crate::renderer::textures::upload_cached_texture(&self.image_cache, texture) };
             brightness.register(&image._texture);
             // Deliberately not registered with baked brightness: a normal map is
             // data, not colour, and `register` already skips non-sRGB textures.
-            let normal_image = normal_map.map(|normal| crate::renderer::textures::upload_cached_texture(device, queue, normal));
+            let normal_image = normal_map.map(|normal| crate::renderer::textures::upload_cached_texture(&self.image_cache, normal));
             let sampler = if texture.clamp {
                 &self.clamp_sampler
             } else {
@@ -1075,31 +1075,9 @@ impl DynamicModelRenderer {
         };
         self.irradiance_volume_view = view;
         self.irradiance_volume_info_buffer = info;
-        self.baked_probe_volume = false;
         self.indirect_probe_view = self.irradiance_fallback_view.clone();
         self.indirect_probe_info = self.irradiance_fallback_info_buffer.clone();
         self.rebind_model_lighting(device);
-    }
-
-    /// Bind the RC lightmap bake's probe volume (atlas view, Bevy volume
-    /// uniform) for models, or restore the map's lightgrid volume with None.
-    pub(in crate::renderer) fn install_baked_irradiance_volume(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        volume: Option<(wgpu::TextureView, wgpu::Buffer)>,
-        world_grid: Option<&StaticLightGridGpu>,
-    ) {
-        match volume {
-            Some((view, info)) => {
-                self.irradiance_volume_view = view;
-                self.irradiance_volume_info_buffer = info;
-                self.baked_probe_volume = true;
-                self.rebind_model_lighting(device);
-            }
-            None => self.install_irradiance_volume(device, world_grid),
-        }
-        self.write_entity_lighting(queue);
     }
 
     /// Reuse the renderer's existing cascades. Texture identity changes only
@@ -1227,10 +1205,20 @@ impl DynamicModelRenderer {
         surface_format: wgpu::TextureFormat,
         samples: u32,
         fog: EntityLegacyFog,
+        local_fogs: [[f32; 4]; 48],
     ) {
         self.entity_legacy_fog = fog;
         self.write_entity_lighting(queue);
-        let enabled = fog.params[0] > 0.5;
+        // Weather and studio lights only refresh the prefix. With local fog
+        // off, the mode flag prevents reads of previously uploaded volumes.
+        if fog.params[3] > 0.5 {
+            queue.write_buffer(
+                &self.entity_lighting_buffer,
+                super::types::ENTITY_LOCAL_FOG_OFFSET,
+                bytemuck::bytes_of(&local_fogs),
+            );
+        }
+        let enabled = fog.params[0] > 0.5 || fog.params[3] > 0.5;
         if enabled != self.legacy_fog_compiled {
             self.legacy_fog_compiled = enabled;
             self.rebuild_pipelines(device, surface_format, samples);
@@ -1239,8 +1227,7 @@ impl DynamicModelRenderer {
     }
 
     pub(in crate::renderer) fn write_entity_lighting(&self, queue: &wgpu::Queue) {
-        let ambient = if self.baked_probe_volume { EntityAmbientLightingMode::BevyIrradianceVolume } else { self.entity_ambient_lighting };
-        let mut uniform=DynamicEntityLightingUniform::new(ambient,self.entity_legacy_fog,
+        let mut uniform=DynamicEntityLightingUniform::new(self.entity_ambient_lighting,self.entity_legacy_fog,
             self.model_brightness,self.cloud_shadow_sun,self.entity_weather);
         uniform.values[2]=self.studio_lights.len().min(32) as u32;
         if let Some(env)=self.studio_environment {

@@ -223,6 +223,7 @@ impl Renderer {
             return;
         }
         self.configure_surface();
+        if super::device_lost(){return;}
         self.note_surface_configured(reason);
         self.resize_hdr_output();
         self.dlss.release();
@@ -254,6 +255,7 @@ impl Renderer {
             return;
         }
         self.configure_surface();
+        if super::device_lost(){return;}
         self.note_surface_configured(reason);
     }
 

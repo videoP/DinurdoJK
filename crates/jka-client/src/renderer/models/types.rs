@@ -349,11 +349,19 @@ pub(in crate::renderer) struct DynamicEntityLightingUniform {
     // (already * 0.5), [6] rgb direct * 0.2, w strength (0 = off), [7] xyz
     // unit direction toward the light. All render space.
     pub(in crate::renderer) sky_world: [[f32;4];8],
+    // Local brush fog volumes for TaystJK's per-entity fog (RB_FogPass), three
+    // vec4 each: mins (w = visible-plane code), maxs (w = plane distance),
+    // linear rgb + depthForOpaque. Active when legacy_fog.params.w == 1.
+    pub(in crate::renderer) local_fogs: [[f32;4];48],
 }
 
-/// Byte offset of `sky_world`; CPU writes stop here so they never clobber it.
+/// Byte offset of `sky_world`; prefix uploads stop here and the fog upload starts after it.
 pub(in crate::renderer) const ENTITY_SKY_WORLD_OFFSET: u64 =
     std::mem::offset_of!(DynamicEntityLightingUniform, sky_world) as u64;
+
+/// Byte offset of `local_fogs`, written separately from the leading fields.
+pub(in crate::renderer) const ENTITY_LOCAL_FOG_OFFSET: u64 =
+    std::mem::offset_of!(DynamicEntityLightingUniform, local_fogs) as u64;
 
 /// Wet weather applied to entities. Zeroed (wetness 0) disables it.
 #[repr(C)]
@@ -374,7 +382,8 @@ pub(crate) struct EntityWeather {
 pub(crate) struct EntityLegacyFog {
     /// Linear RGB, depthForOpaque.
     pub color_depth: [f32; 4],
-    /// x: 0 off, 1 authored global EXP2, 2 manual; y: strength scale.
+    /// x: global mode (0 off, 1 EXP2, 2 manual), y: strength scale.
+    /// Models use z for volume count and w for local fog. FX read only x and y.
     pub params: [f32; 4],
 }
 
@@ -399,6 +408,7 @@ impl DynamicEntityLightingUniform {
             studio_lights: [[0.0;4];128],
             studio_ambient:[0.0;4], studio_sun:[0.0;4], studio_sun_direction:[0.0;4],
             sky_world: [[0.0;4];8],
+            local_fogs: [[0.0;4];48],
         }
     }
 }
@@ -479,6 +489,7 @@ pub(in crate::renderer) struct LegacyBlendPipelineBank {
 /// cached here and upload only final CPU-evaluated bones plus per-draw transforms.
 /// The renderer still knows nothing about demo/network provenance or JKA state.
 pub(in crate::renderer) struct DynamicModelRenderer {
+    pub(super) image_cache: Arc<crate::renderer::image_cache::DeviceImages>,
     /// Frame-latched: 4 display-space alias (swapchain or scene target), or 0
     /// when neither alias fits and the bounded FP16 encode/decode transfer runs.
     pub(in crate::renderer) legacy_blend_mode: u8,
@@ -517,9 +528,6 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     pub(in crate::renderer) celestial_fallback_view: wgpu::TextureView,
     pub(in crate::renderer) fallback_caster_bind_group: wgpu::BindGroup,
     pub(in crate::renderer) entity_ambient_lighting: EntityAmbientLightingMode,
-    /// The RC lightmap bake's probe volume is bound: models use it
-    /// (irradiance-volume mode) whatever r_entityAmbientLighting says.
-    pub(in crate::renderer) baked_probe_volume: bool,
     /// Set by the renderer each frame before `prepare`; None keeps the stock
     /// lightgrid sample untouched.
     pub(in crate::renderer) entity_sun_relight: Option<EntitySunRelight>,
@@ -531,7 +539,6 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     /// The RT model receivers light this frame's RT-prepared models per pixel,
     /// so `prepare_rt_skinned` leaves `entity_dlights` out rather than add them twice.
     pub(in crate::renderer) entity_dlights_rt_per_pixel: bool,
-    pub(in crate::renderer) fixture_lighting: Option<super::fixture_lighting::FixtureLighting>,
     pub(in crate::renderer) model_brightness: f32,
     pub(in crate::renderer) entity_legacy_fog: EntityLegacyFog,
     pub(in crate::renderer) entity_weather: EntityWeather,

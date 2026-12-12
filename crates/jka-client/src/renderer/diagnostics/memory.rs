@@ -121,7 +121,7 @@ impl Renderer {
                 totals[5] += bytes(&world.raster_glass_static) + bytes(&world.legacy_dlight_surfaces)
                     + bytes(&world.legacy_dlight_triangle_surfaces);
             }
-            let (pinned_count, pinned_bytes) = crate::renderer::image_cache::pinned_pixel_bytes(&self.device);
+            let (pinned_count, pinned_bytes) = crate::renderer::image_cache::pinned_pixel_bytes(&self.image_cache);
             println!("MEMORY CPU Studio scene worlds: inspector {:.2} MiB, static-AO vertex copies {:.2}, batches/PVS lists {:.2}, AUTO4 source indices {:.2}, base lightmaps {:.2}, glass/dlight surfaces {:.2}; GPU image cache keeps {} source pixel buffers alive, {:.2} MiB (all renderers)",
                 totals[0] as f64 / mib, totals[1] as f64 / mib, totals[2] as f64 / mib, totals[3] as f64 / mib,
                 totals[4] as f64 / mib, totals[5] as f64 / mib, pinned_count, pinned_bytes as f64 / mib);

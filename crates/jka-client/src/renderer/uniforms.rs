@@ -579,7 +579,7 @@ pub(in crate::renderer) struct LightingSettings {
     pub(in crate::renderer) baked_sun_direction_strength: [f32; 4], // xyz toward authored sun, w 0..1 extraction strength
     pub(in crate::renderer) baked_sun_radiance: [f32; 4], // normalized RGB * authored intensity / 255
     pub(in crate::renderer) original_sun_shadow_view_proj: [[f32; 4]; 4],
-    pub(in crate::renderer) original_sun_shadow_params: [f32; 4], // x requested, y shadow texel size, z cache ready
+    pub(in crate::renderer) original_sun_shadow_params: [f32; 4], // x requested, y shadow texel size, z cache ready, w cached World GI strength
     pub(in crate::renderer) baked_indirect_adjust: [f32; 4], // x exposure, y saturation, z shadow softness, w direct cap
     pub(in crate::renderer) baked_indirect_curve: [f32; 4], // x power (1 disables), y highlight retention (0..1), zw reserved
     pub(in crate::renderer) baked_sun_debug_mode: [u32; 4], // x: 0 off, 1 removal amount, 2 old-sun visibility; y: cached lightmap RGB
@@ -601,7 +601,7 @@ pub(in crate::renderer) struct PbrSettings {
 pub(in crate::renderer) struct ShadowReceiverUniform {
     pub(in crate::renderer) view_proj: [[[f32; 4]; 4]; SHADOW_CASCADES],
     pub(in crate::renderer) split_depths: [f32; 4],
-    pub(in crate::renderer) light_direction_enabled: [f32; 4],
+    pub(in crate::renderer) light_direction_enabled: [f32; 4], // xyz direction; w: 0 disabled, 1 enabled, 2 enabled + occupied live cascades
     pub(in crate::renderer) params: [f32; 4], // map size, legacy bias, shadow strength, 1 = Bevy CSM
     pub(in crate::renderer) camera_forward: [f32; 4],
     pub(in crate::renderer) cascade_texel_sizes: [f32; 4],
@@ -638,5 +638,3 @@ pub(in crate::renderer) const ENTITY_SHADOW_SMOOTHING_SECONDS: f32 = 0.2;
 /// draw entities into cascades 0 and 1 and use [0] and [1].
 pub(in crate::renderer) const ENTITY_SHADOW_CAMERAS: usize = 2;
 
-/// Authored lights farther than this from the player are ignored as shadow sources.
-pub(in crate::renderer) const ENTITY_SHADOW_LIGHT_RANGE: f32 = 1536.0;

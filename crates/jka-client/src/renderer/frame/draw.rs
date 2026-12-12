@@ -101,6 +101,7 @@ fn bounded_world_transfer_rect<'a>(
     crate::renderer::models::legacy_blend::padded_transfer_rect(rect, width, height)
 }
 
+
 /// `JKA_FIXED_SHADER_TIME=<seconds>` freezes the renderer clock so captures from
 /// different shader modes or builds compare without animation (benchmarks only).
 fn fixed_shader_time() -> Option<f32> {
@@ -245,6 +246,7 @@ impl Renderer {
             prepare_laps.lap("sun bake sync");
             self.sync_static_sun_lightmaps();
             prepare_laps.lap("static sun lightmaps sync");
+            self.sync_cached_sun_preview_shadows();
             self.sync_baked_sun_lightmap_cache();
             prepare_laps.lap("baked-sun lightmap cache sync");
             if self.grass_enabled {
@@ -297,7 +299,7 @@ impl Renderer {
         ) {
             if let Some(scene) = world.rc_static_scene.as_ref() {
                 use crate::renderer::lighting::radiance_cascades::sky_bake::SkySource;
-                let authored = world.authored_sky_light.filter(|_| crate::renderer::rc_sky_source() == 0)
+                let authored = world.authored_sky_light
                     .map(|rgb| SkySource::Uniform(world.remap_asset_hash, rgb));
                 let sky = if let Some((key, atmosphere)) = environment {
                     Some(SkySource::Atmosphere(key, atmosphere))
@@ -316,7 +318,7 @@ impl Renderer {
                     sky.filter(|_| self.sky_world_lighting_strength > 0.0),
                     // Match the existing native sky ambient conversion used in the direct compositor.
                     self.sky_world_lighting_strength * if environment.is_some() { 0.5 } else { 1.0 },
-                    false, Some(self.world_gi_bake_budget), &mut no_timer);
+                    false, Some(self.world_gi_bake_budget), Some(&world.static_sun), &mut no_timer);
             }
         }
     }
@@ -327,10 +329,8 @@ impl Renderer {
     fn tick_background_cached_world_gi(&mut self) {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
-        if self.world_gi_background_in_flight.as_ref()
-            .is_some_and(|done| !done.load(Ordering::Acquire)) {
-            return;
-        }
+        self.world_gi_background_in_flight.retain(|done| !done.load(Ordering::Acquire));
+        if !self.world_gi_background_in_flight.is_empty() { return; }
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("World GI background bake"),
         });
@@ -338,13 +338,21 @@ impl Renderer {
         self.record_cached_world_gi(&mut encoder);
         self.queue.submit(std::iter::once(encoder.finish()));
         let done = Arc::new(AtomicBool::new(false));
-        self.world_gi_background_in_flight = Some(done.clone());
+        self.world_gi_background_in_flight.push_back(done.clone());
         self.queue.on_submitted_work_done(move || done.store(true, Ordering::Release));
+    }
+
+    pub(in crate::renderer) fn world_gi_compute_stage(&self) -> Option<&'static str> {
+        if self.sun_bake_deferred || !self.background_world_gi_pending() { return None; }
+        self.rc_cached_preview.as_ref().and_then(|c| c.preview.as_ref())
+            .and_then(|p| p.cached_progress())
+            .and_then(|(_, stage)| super::world_gi_timing::compute_stage(stage))
     }
 
     /// Only raise the hidden-loop cadence while there is a real bake/cache job.
     pub(in crate::renderer) fn background_world_gi_pending(&self) -> bool {
         crate::renderer::cached_world_gi_requested(self.sun_override, self.relighting_mode)
+            && !self.world_gi_status.is_some_and(|s| s.starts_with("WORLD GI: PAUSED") || s.contains("UNAVAILABLE") || s.contains("FAILED"))
             && self.rc_cached_preview.as_ref().and_then(|c| c.preview.as_ref())
                 .and_then(|p| p.cached_progress()).is_some()
     }
@@ -551,7 +559,7 @@ impl Renderer {
             self.pipeline_jobs.cancel_slot("coast-wave-clipmap", 0);
             self.pipeline_jobs.cancel_slot("coast-adaptive", 0);
             self.pipeline_jobs.cancel_slot("coast-late-fft", 0);
-            self.ocean.as_ref().is_some_and(|ocean| !matches!(ocean.backend(), 1 | 2))
+            self.ocean.as_ref().is_some_and(|ocean| ocean.backend() != 2)
         };
         // Promote authored water only once both the setting and active compiled
         // PSO and native surface agree that ocean support is live; until then
@@ -625,7 +633,6 @@ impl Renderer {
         }
         if render_ocean {
             let prepare_godot_geometry = self.ocean_settings.backend == 0
-                || self.ocean_settings.blue_water_prepare_godot_mesh
                 || (self.ocean_settings.uses_godot_submerged_mesh()
                     && self.camera_water_surface > crate::renderer::NO_WATER_SURFACE
                     && !native_submerged_mesh_ready);
@@ -837,7 +844,17 @@ impl Renderer {
         // (loading, captures) and are not reported. The in-game menu backdrop
         // is the live world behind the menu: it keeps its GI, otherwise the
         // backdrop loses all RC light and the cache restarts on close.
-        let mut rc_block: Option<&'static str> = if rc_mode == 0 {
+        let mut cached_block = if !cached_world_gi { Some("WORLD GI: DISABLED") }
+            else if !self.ray_tracing_supported { Some("WORLD GI: HARDWARE RAY QUERIES UNAVAILABLE") }
+            else if self.world.is_none() { Some("WORLD GI: WAITING FOR MAP") }
+            else if self.world.as_ref().is_some_and(|w| w.rc_hit_table_needs_upload) { Some("WORLD GI: APPLY VIDEO SETTINGS") }
+            else if self.world.as_ref().is_none_or(|w| w.rc_static_scene.is_none()) { Some("WORLD GI: HIT TABLE UNAVAILABLE") }
+            else if collision_world_only || self.photo_capture_active || self.studio_world_viewport.is_some() || competitive_no_world || self.thermal_vision != 0 { Some("WORLD GI: PAUSED (VIEW MODE)") }
+            else { None };
+        if cached_block.is_none() && !self.ensure_ray_traced_shadow_resources() {
+            cached_block = Some("WORLD GI: RAY SCENE UNAVAILABLE");
+        }
+        let mut rc_block: Option<&'static str> = if rc_mode == 0 || (cached_world_gi && !dynamic_gi) {
             Some("")
         } else if (preparation_only && !cached_world_gi) || collision_world_only || self.photo_capture_active
             || self.studio_world_viewport.is_some() {
@@ -846,8 +863,10 @@ impl Renderer {
             Some("GI requires hardware ray queries on this GPU/backend")
         } else if self.hardware_rt_requested() != self.hardware_rt_active() {
             Some("waiting for the requested direct-lighting shader variant")
+        } else if self.world.as_ref().is_some_and(|world| world.rc_hit_table_needs_upload) {
+            Some("apply video settings or vid_restart to prepare the RC hit table")
         } else if self.world.as_ref().is_none_or(|world| world.rc_static_scene.is_none()) {
-            Some("no RC hit table for this map: reload the map now that r_rcDebug/r_rcWorldBounce is set (see the [RC] map hit table line)")
+            Some("no RC hit table available for this map (see the [RC] map hit table line)")
         // Only the raw fullscreen diagnostic writes directly to the final output.
         // Shaded GI supplies scene-linear irradiance before AA and presentation.
         } else if !rc_shaded && self.smaa_enabled {
@@ -861,15 +880,18 @@ impl Renderer {
         } else if self.thermal_vision != 0 {
             Some("thermal vision is on")
         } else if requested_rc_method >= 4 && !rc_shaded {
-            Some("surfel atlas needs r_rcDebug 0 and r_rcWorldBounce nonzero")
-        } else if rc_shaded && self.voxel_probe_gi_enabled {
-            Some("shaded mode needs r_voxelProbeGI 0")
+            Some("surfel atlas needs r_rcDebug 0 and r_worldGI or r_dynamicGI enabled")
         // GI depth/normals are single-sample attachments independent of scene MSAA.
-        // Keep the fragment-mode gate until the generated/hybrid recipes implement
-        // GI themselves. Do not silently substitute mode-1 programs for mode 5.
-        } else if rc_shaded && !active_world_variant.is_some_and(|key| key.voxel_gi
-            && key.program_mode == crate::renderer::world::programs::WorldProgramMode::Specialized && !key.minimal_entries) {
-            Some("shaded GI needs r_fragmentShaderMode 1 pending native hybrid recipe support")
+        // Wait for the actual requested receiver variant. Hybrid has its own
+        // generated live receiver; other experimental program modes are unchanged.
+        } else if rc_shaded && !active_world_variant.is_some_and(|key| key.live_gi
+            && !key.minimal_entries
+            && if self.fragment_shader_mode == 5 {
+                key.material_specialization && key.program_mode == crate::renderer::world::programs::WorldProgramMode::Hybrid
+            } else {
+                key.program_mode == crate::renderer::world::programs::WorldProgramMode::Specialized
+            }) {
+            Some("realtime shaded GI waiting for the mode 1 or Hybrid (mode 5) receiver variant")
         } else {
             None
         };
@@ -894,12 +916,15 @@ impl Renderer {
                 }
             }
         }
-        let cached_active = if cached_world_gi && rc_block.is_none() {
+        let bench_run=crate::renderer::light_bench::gi_run();
+        let cached_active = if cached_world_gi && cached_block.is_none() {
             use crate::renderer::lighting::radiance_cascades::{preview::PreviewCache, rnm_bake::BakeSource};
             // The cached key intentionally excludes screen size, live quality,
             // transient source selection and r_rcMethod. Only bake scale and
             // actual map identity affect this allocation.
-            let mut quality=[0u32;10]; quality[6]=2; quality[9]=crate::renderer::cached_world_texel(); quality[0]=crate::renderer::world_gi_samples(); quality[1]=crate::renderer::world_gi_bounces();
+            let mut quality=[0u32;10]; quality[6]=2; quality[9]=crate::renderer::world_gi_texel() | (crate::renderer::world_gi_surfel_stride()<<16); quality[0]=crate::renderer::world_gi_samples(); quality[1]=crate::renderer::world_gi_bounces();
+            quality[2..5].copy_from_slice(&crate::renderer::world_gi_sampling_quality());
+            quality[7]=bench_run as u32;quality[8]=(bench_run>>32) as u32;
             let key=([1,1],wgpu::TextureFormat::Rgba8Unorm,true,quality,1,crate::renderer::GI_WORLD);
             let atlas_map=self.world.as_ref().and_then(|w|w.rc_static_scene.as_ref()).map(|s|&s.words);
             let bake=self.world.as_ref().and_then(|w|w.static_ao_source.as_ref()).map(|s|BakeSource {
@@ -914,11 +939,31 @@ impl Renderer {
             self.rc_cached_preview.as_mut().and_then(|c|c.preview.as_mut()).is_some_and(|p|
                 p.prepare_sources(&self.device,&self.queue,&self.adapter,key,bake,self.world.as_ref(),crate::renderer::GI_WORLD,camera.position.to_array()))
         } else {
-            if !cached_world_gi || rc_block != Some("") {self.rc_cached_preview=None;}
+            // Pause without destroying the map-local cache. A changed map/key
+            // is rejected on the next enable.
             false
         };
+        let cached_shader_ready = active_world_variant.is_some_and(|key| key.cached_world_gi);
+        if cached_shader_ready {
+            let controls = [crate::renderer::world_gi_strength().to_bits(), crate::renderer::world_gi_debug()];
+            if self.world_gi_receiver_controls != controls {
+                self.world_gi_receiver_controls = controls;
+                self.update_lighting_settings();
+            }
+        }
+        self.world_gi_status = if !cached_world_gi { None } else if let Some(reason) = cached_block { Some(reason) }
+            else if !cached_active { Some("WORLD GI: SETUP FAILED (SEE CONSOLE)") }
+            else if self.rc_cached_preview.as_ref().and_then(|c|c.preview.as_ref()).is_some_and(|p|p.cached_failed()) { Some("WORLD GI: BAKE FAILED (SEE CONSOLE)") }
+            else if !cached_shader_ready { Some("WORLD GI: WAITING FOR RECEIVER SHADERS") }
+            else if self.rc_cached_preview.as_ref().and_then(|c|c.preview.as_ref()).is_some_and(|p|p.cached_resident()) { Some("WORLD GI: ACTIVE (CACHED)") }
+            else { Some("WORLD GI: WAITING FOR BAKE") };
+        if bench_run!=0 && bench_run==crate::renderer::light_bench::gi_run() {match self.world_gi_status {
+            Some("WORLD GI: ACTIVE (CACHED)")=>crate::renderer::light_bench::ready(bench_run),
+            Some(s) if s.contains("FAILED") || s.contains("UNAVAILABLE")=>crate::renderer::light_bench::fail(bench_run),
+            _=>{}
+        }}
         let cached_receiver=self.rc_cached_preview.as_ref().and_then(|c|c.preview.as_ref())
-            .filter(|_|cached_active).and_then(|p|p.cached_receiver());
+            .filter(|_|cached_active && cached_shader_ready && !self.rc_cached_preview.as_ref().and_then(|c|c.preview.as_ref()).is_some_and(|p|p.cached_failed())).and_then(|p|p.cached_receiver());
         let cached_id=cached_receiver.map_or(0,|(id,_,_)|id);
         if let Some(world)=self.world.as_mut().filter(|w|w.cached_gi.id!=cached_id) {
             world.cached_gi=crate::renderer::world::types::CachedGiReceiver::new(&self.device,&world.cached_gi_neutral,cached_receiver);
@@ -934,7 +979,7 @@ impl Renderer {
             rc_block = Some("");
         }
         let rc_quality = (rc_block.is_none() && (!cached_world_gi || dynamic_gi)).then(|| {
-            let mut q=crate::renderer::rc_quality(); q[6]=requested_rc_method; q
+            let mut q=[0u32;10]; q[6]=requested_rc_method; q
         });
         let rc_method = requested_rc_method;
         let rc_active = if let Some(rc_quality) = rc_quality {
@@ -993,25 +1038,20 @@ impl Renderer {
                 self.rebuild_world_surface_bind_groups(&mut world);
                 self.world = Some(world);
             }
-            // Models: the bake's probe volume replaces the lightgrid volume
-            // while it is bound; the lightgrid volume returns with it.
-            let volume = self.rc_cached_preview.as_ref().and_then(|cache|cache.preview.as_ref())
-                .filter(|_|cached_active).and_then(|p|p.bake_probe_volume()).or_else(||
-                    self.rc_preview.as_ref().and_then(|cache| cache.preview.as_ref())
-                    .filter(|_| rc_active && rc_shaded).and_then(|preview| preview.bake_probe_volume()))
-                .map(|(id, view, info)| (id, view.clone(), info.clone()));
-            let id = volume.as_ref().map_or(0, |(id, _, _)| *id);
-            if self.world.as_ref().is_some_and(|world| world.rnm_probe_volume_id != id) {
-                let grid = self.world.as_ref().map(|world| &world._static_light_grid);
-                self.dynamic_model_renderer.install_baked_irradiance_volume(&self.device, &self.queue,
-                    volume.map(|(_, view, info)| (view, info)), grid);
-                if let Some(world) = self.world.as_mut() { world.rnm_probe_volume_id = id; }
-            }
         }
         let entity_probes_enabled = rc_active && rc_shaded
             && (cached_ready || self.dynamic_model_renderer.entity_ambient_lighting == crate::renderer::EntityAmbientLightingMode::BevyIrradianceVolume);
+        // Models: GI is additive indirect light on top of the authored
+        // lightgrid, as the world bake is added to the BSP lightmap. The bake's
+        // probe volume holds indirect light only, so it never replaces the
+        // lightgrid volume. Live surfel probes take the slot when present.
         let entity_probes = self.rc_preview.as_ref().and_then(|cache| cache.preview.as_ref())
-            .filter(|_| entity_probes_enabled).and_then(|preview| preview.entity_probe_volume());
+            .filter(|_| entity_probes_enabled).and_then(|preview| preview.entity_probe_volume())
+            .or_else(|| self.rc_cached_preview.as_ref().and_then(|cache| cache.preview.as_ref())
+                .filter(|_| cached_active).and_then(|preview| preview.bake_probe_volume())
+                .or_else(|| self.rc_preview.as_ref().and_then(|cache| cache.preview.as_ref())
+                    .filter(|_| rc_active && rc_shaded).and_then(|preview| preview.bake_probe_volume()))
+                .map(|(_, view, info)| (view, info)));
         self.dynamic_model_renderer.install_indirect_probe_volume(&self.device, entity_probes);
         let rc_scene_active = rc_active && self.ray_traced_shadows.is_some();
         // A resident cached bake does not need per-frame dynamic caster updates.
@@ -2192,7 +2232,6 @@ impl Renderer {
         if self.world.as_ref().is_some_and(|world| world.light_pvs_cluster.get() != world.last_cluster) {
             self.upload_light_buffer();
         }
-        self.sync_entity_fixture_lighting();
         prep_shadow_ms += prep_local_shadow_started.elapsed().as_secs_f64() * 1000.0;
         info.prep_shadow_ms = prep_shadow_ms;
 
@@ -2519,6 +2558,17 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("JKA frame encoder"),
             });
+        // Timestamp only admitted foreground bake work. Keep the existing
+        // two-frame queue bound and the unrestricted hidden/unpaced path.
+        if cached_active {
+            self.world_gi_background_in_flight.retain(|done| !done.load(std::sync::atomic::Ordering::Acquire));
+        }
+        let cached_gi_recorded = cached_active && self.world_gi_background_in_flight.len() < 2;
+        let gi_timing_slot = if cached_gi_recorded && crate::renderer::world_gi_bake_fps() >= 0 {
+            let stage = self.world_gi_compute_stage();
+            stage.and_then(|stage| self.world_gi_timing.begin(&self.device, &self.queue,
+                &mut encoder, stage, self.world_gi_bake_budget))
+        } else { None };
         // Same bounded normal-atlas rasterization as Source lakes. No BSP buffer writes.
         if let Some(world) = self.world.as_mut() {
             self.vanilla_wake_gpu.encode(&self.queue, &mut encoder, &mut world.vanilla_wakes,
@@ -2573,13 +2623,16 @@ impl Renderer {
         }
         // The visible path uses the same static bake state machine as hidden
         // compute, but keeps its work in the existing frame submission.
-        let cached_gi_recorded = cached_active && !self.world_gi_background_in_flight.as_ref()
-            .is_some_and(|done| !done.load(std::sync::atomic::Ordering::Acquire));
         if cached_gi_recorded {
+            if let Some(slot) = gi_timing_slot { self.world_gi_timing.begin_bake(slot, &mut encoder); }
             self.record_cached_world_gi(&mut encoder);
+            if let Some(slot) = gi_timing_slot {
+                let stage = self.world_gi_compute_stage();
+                self.world_gi_timing.end_bake(slot, &mut encoder, stage);
+            }
         }
-        // Also bound visible bake submissions. A queued bake from a previous
-        // frame or a minimize/restore transition must finish before another.
+        // Two foreground batches can overlap CPU encoding and GPU execution.
+        // Hidden compute still admits only one, including across minimize/restore.
         let cached_gi_in_flight = cached_gi_recorded && self.background_world_gi_pending();
         // Encode the companion POV before any long-lived post-process borrows
         // (notably SMAA) are established. It shares the prepared world/model
@@ -2688,7 +2741,7 @@ impl Renderer {
                 ocean.configure_coastal(&self.device, &self.queue, self.coastal_enabled,
                     self.coastal_pool, self.coastal_atlas.as_ref(), promoted.clone(), &self.promoted_ocean_overrides);
                 ocean.set_promoted_surfaces(&self.device, &self.queue, promoted, &self.promoted_ocean_overrides);
-                if matches!(self.ocean_settings.backend,1|2) {
+                if self.ocean_settings.backend == 2 {
                     let maps=if self.ocean_settings.blue_water_coast {
                         self.upstream_shore_source.as_ref().and_then(|s|s.request(self.ocean_settings.blue_water_waves.direction.to_radians()))
                     } else {None};
@@ -2871,17 +2924,9 @@ impl Renderer {
                     let grass_in_cascade = !moving_csm && cascade == 0 && self.grass_enabled
                         && world.grass.is_some() && prepared_grass.is_some();
                     let dynamic_overlay = inline_casters || models_in_cascade || grass_in_cascade;
-                    // Use the ACTIVE shader key: a requested variant may still be compiling.
-                    let coverage_enabled = world.active_pipeline_variant.csm_coverage;
-                    live_csm_coverage[cascade] = if coverage_enabled {
-                        crate::renderer::lighting::entity_shadows::live_csm_coverage(
-                            world, &self.dynamic_model_renderer, shadow_matrices[cascade], dynamic_models,
-                            models_in_cascade, Some(&map_entities), inline_casters, grass_in_cascade, !moving_csm)
-                    } else {
-                        crate::renderer::lighting::entity_shadows::live_csm_region(
-                            world, &self.dynamic_model_renderer, shadow_matrices[cascade], dynamic_models,
-                            models_in_cascade, Some(&map_entities), inline_casters, grass_in_cascade, !moving_csm).map(f32::to_bits)
-                    };
+                    live_csm_coverage[cascade] = crate::renderer::lighting::entity_shadows::live_csm_region(
+                        world, &self.dynamic_model_renderer, shadow_matrices[cascade], dynamic_models,
+                        models_in_cascade, Some(&map_entities), inline_casters, grass_in_cascade, !moving_csm).map(f32::to_bits);
                     // Static world depth and live caster depth have separate layers.
 
                     if rebuild_static && self.sun_visibility != SunVisibilityMode::Legacy {
@@ -3086,13 +3131,11 @@ impl Renderer {
                     self.shadow_resources.rendered_generations[cascade] = cache_generation;
                 }
 
-                    // A always clears/renders like the original path. Keep state current
-                    // so A -> B -> A transitions cannot leave stale depth behind.
-                    let has_live_casters = if coverage_enabled { live_csm_coverage[cascade] != [0; 4] } else { dynamic_overlay };
+                    let has_live_casters = dynamic_overlay;
                     let render_live_layer = crate::renderer::lighting::shadow_coverage::update_live_layer(
                         &mut self.shadow_resources.live_layers_initialized,
                         &mut self.shadow_resources.live_layers_occupied, cascade, has_live_casters);
-                    if (!coverage_enabled && !moving_csm) || render_live_layer {
+                    if !moving_csm || render_live_layer {
                         if capture_api_calls { info.perf_encode_calls.render_passes = info.perf_encode_calls.render_passes.saturating_add(1); }
                         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("JKA CSM live casters"),
@@ -3177,6 +3220,15 @@ impl Renderer {
             self.queue.write_buffer(&self.shadow_resources.receiver_buffer,
                 std::mem::offset_of!(crate::renderer::ShadowReceiverUniform, dynamic_coverage) as u64,
                 bytemuck::cast_slice(&live_csm_coverage));
+            // The full receiver upload starts at enabled=1. Promote to 2 only
+            // when the already-computed live layers have a caster. Other
+            // consumers test >= 0.5; cached receivers can skip the entire
+            // cascade lookup when no moving layer is occupied.
+            if self.shadow_resources.live_layers_occupied != 0 {
+                self.queue.write_buffer(&self.shadow_resources.receiver_buffer,
+                    std::mem::offset_of!(crate::renderer::ShadowReceiverUniform, light_direction_enabled) as u64 + 12,
+                    bytemuck::bytes_of(&2.0f32));
+            }
             self.shadow_resources.last_csm_mode = Some(self.cascaded_shadow_mode);
             self.shadow_resources.cache_debug_frames += 1;
             static CSM_DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3456,10 +3508,10 @@ impl Renderer {
                         self.ray_traced_shadows.as_ref(), self.realtime_sky_normals.as_ref(),
                     ) {
                         let scene = world.rc_static_scene.as_ref().expect("filtered above");
-                        // r_rcSkySource 0: the map's compiled sky light (what its
+                        // The map's compiled sky light (what its
                         // baked lightmaps used), else its primary skybox faces.
                         use crate::renderer::lighting::radiance_cascades::sky_bake::SkySource;
-                        let authored = world.authored_sky_light.filter(|_| crate::renderer::rc_sky_source() == 0)
+                        let authored = world.authored_sky_light
                             .map(|rgb| SkySource::Uniform(world.remap_asset_hash, rgb));
                         let rc_sky = authored.or_else(|| world.primary_skybox.and_then(|indices| {
                             let [Some(rt), Some(bk), Some(lf), Some(ft), Some(up), Some(dn)] =
@@ -3484,7 +3536,7 @@ impl Renderer {
                         rc_output = preview.record(&self.device, &self.queue, &mut encoder,
                             Some((&self.targets.ao_depth_view, &normals.view)), view_proj.inverse().to_cols_array_2d(),
                             scene, rt, None, rc_mode, camera_pos_time,
-                            rc_celestial, rc_night, &self.transient_lights, &rc_lamps, self.dynamic_light_brightness, rc_sky, rc_sky_scale, entity_probes_enabled, None, &mut rc_timer);
+                            rc_celestial, rc_night, &self.transient_lights, &rc_lamps, self.dynamic_light_brightness, rc_sky, rc_sky_scale, entity_probes_enabled, None, None, &mut rc_timer);
                         if rc_shaded && rc_output.is_some() {
                             if let Some(world) = self.world.as_ref() {
                                 rc_forward_group = preview.forward_group(&self.device, &self.lighting_layout,
@@ -3759,7 +3811,7 @@ impl Renderer {
         // Ninja smoke uses the existing cluster buffers even in Legacy/Vertex
         // mode. This pass builds their transient-only list for HVOL without
         // switching the world's actual dynamic-lighting renderer.
-        if plan.use_clustered_lighting
+        if self.runtime_world_clusters_needed()
             || hvol_cluster_lights
         {
             if let Some(world) = &self.world {
@@ -4266,8 +4318,10 @@ impl Renderer {
                                 &[],
                             );
                         }
-                        if capture_api_calls { info.perf_encode_calls.world_helper_draw_indexed = info.perf_encode_calls.world_helper_draw_indexed.saturating_add(1); }
-                        draw_world_batch_secondary(&mut pass, batch, 0..1, ocean_clipmap);
+                        if !batch.source.fog_only {
+                            if capture_api_calls { info.perf_encode_calls.world_helper_draw_indexed = info.perf_encode_calls.world_helper_draw_indexed.saturating_add(1); }
+                            draw_world_batch_secondary(&mut pass, batch, 0..1, ocean_clipmap);
+                        }
 
                         let next_is_same_surface =
                             indices.get(reflection_pos + 1).is_some_and(|&next_index| {
@@ -4286,7 +4340,7 @@ impl Renderer {
                             && batch.source.legacy_fog_pass
                             && self.weather.fog.legacy_uses_separate_pass(
                                 batch.source.fog_is_global,
-                                batch.source.legacy2_fog_in_stage_safe,
+                                batch.source.blend_local_fog_in_stage,
                                 batch.source.global_fog_post_eligible,
                                 batch.source.legacy_additive_only,
                             )
@@ -5682,6 +5736,9 @@ impl Renderer {
                     ) {
                     continue;
                 }
+                if batch.source.fog_only && self.weather.fog.legacy_drawfog_value() == 0 {
+                    continue;
+                }
                 // Explicit hidden-mover visibility is handled without collapsing
                 // geometry. Filter BEFORE inline packing,
                 // transparent deferral, perf geometry and glow replay.
@@ -5964,7 +6021,7 @@ impl Renderer {
                                     && batch.source.legacy_fog_pass
                                     && self.weather.fog.legacy_uses_separate_pass(
                                         batch.source.fog_is_global,
-                                        batch.source.legacy2_fog_in_stage_safe,
+                                        batch.source.blend_local_fog_in_stage,
                                         batch.source.global_fog_post_eligible,
                                         batch.source.legacy_additive_only,
                                     )
@@ -6106,7 +6163,7 @@ impl Renderer {
                     && batch.source.legacy_fog_pass
                     && self.weather.fog.legacy_uses_separate_pass(
                         batch.source.fog_is_global,
-                        batch.source.legacy2_fog_in_stage_safe,
+                        batch.source.blend_local_fog_in_stage,
                         batch.source.global_fog_post_eligible,
                         batch.source.legacy_additive_only,
                     )
@@ -6116,7 +6173,6 @@ impl Renderer {
                         same_world_surface(batch, &active.batches[next_index])
                     });
                 if needs_fog_pass {
-                        world_encoding!(false);
                     let surface_writes_depth = active.indices[..=active_pos]
                         .iter()
                         .rev()
@@ -6169,7 +6225,6 @@ impl Renderer {
                     }
                 }
             }
-            world_encoding!(false);
             if snow_shell_pending {
                 draw_snow_shell(
                     &mut pass,
@@ -6826,7 +6881,7 @@ impl Renderer {
                         && batch.source.legacy_fog_pass
                         && self.weather.fog.legacy_uses_separate_pass(
                             batch.source.fog_is_global,
-                            batch.source.legacy2_fog_in_stage_safe,
+                            batch.source.blend_local_fog_in_stage,
                             batch.source.global_fog_post_eligible,
                             batch.source.legacy_additive_only,
                         )
@@ -7750,7 +7805,7 @@ impl Renderer {
                         let batch = &active.batches[active.indices[position]];
                         batch.source.legacy_fog_pass && self.weather.fog.legacy_uses_separate_pass(
                             batch.source.fog_is_global,
-                            batch.source.legacy2_fog_in_stage_safe,
+                            batch.source.blend_local_fog_in_stage,
                             batch.source.global_fog_post_eligible,
                             batch.source.legacy_additive_only,
                         ) && (batch.source.fog[3] > 0.001
@@ -7863,41 +7918,44 @@ impl Renderer {
                         continue;
                     }
                     world_encoding!(active_pipeline_variant.encoded_world_pipelines.contains_key(&batch.source.pipeline));
-                let (base_binding, base_pso) = active_pipeline_variant.base_pipeline(batch);
-                let base_pso = if encoded_world_active {
-                    &active_pipeline_variant.encoded_world_pipelines[&batch.source.pipeline]
-                } else { base_pso };
-                    if current_pipeline != Some(base_binding) {
-                        if capture_api_calls { info.perf_encode_calls.set_pipeline = info.perf_encode_calls.set_pipeline.saturating_add(1); }
-                        pass.set_pipeline(
-                            base_pso,
-                        );
-                        current_pipeline = Some(base_binding);
-                        count_world_program_bind(&mut info, base_binding);
-                    }
-                    if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
-                    pass.set_bind_group(1, &batch.bind_group, &[]);
-                    if enhanced_world_shader {
+                    // Stageless fog boundaries have no base pass (TaystJK FP_LE).
+                    if !batch.source.fog_only {
+                        let (base_binding, base_pso) = active_pipeline_variant.base_pipeline(batch);
+                        let base_pso = if encoded_world_active {
+                            &active_pipeline_variant.encoded_world_pipelines[&batch.source.pipeline]
+                        } else { base_pso };
+                        if current_pipeline != Some(base_binding) {
+                            if capture_api_calls { info.perf_encode_calls.set_pipeline = info.perf_encode_calls.set_pipeline.saturating_add(1); }
+                            pass.set_pipeline(
+                                base_pso,
+                            );
+                            current_pipeline = Some(base_binding);
+                            count_world_program_bind(&mut info, base_binding);
+                        }
                         if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
-                        pass.set_bind_group(
-                            6,
-                            Self::ocean_bind_group_for(
-                                batch,
-                                &self.authored_oceans,
-                                &self.ocean,
-                                &self.ocean_inert_bind_group,
-                            ),
-                            &[],
-                        );
-                    }
-                    if self.gpu_driven_enabled {
-                        let offset = u64::from(batch.cull_index)
-                            * std::mem::size_of::<DrawIndexedIndirectArgs>() as u64;
-                        if capture_api_calls { info.perf_encode_calls.draw_indexed_indirect = info.perf_encode_calls.draw_indexed_indirect.saturating_add(1); }
-                        pass.draw_indexed_indirect(&world.indirect_buffer, offset);
-                    } else {
-                        if capture_api_calls { info.perf_encode_calls.world_helper_draw_indexed = info.perf_encode_calls.world_helper_draw_indexed.saturating_add(1); }
-                        draw_world_batch(&mut pass, batch, 0..1, None);
+                        pass.set_bind_group(1, &batch.bind_group, &[]);
+                        if enhanced_world_shader {
+                            if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
+                            pass.set_bind_group(
+                                6,
+                                Self::ocean_bind_group_for(
+                                    batch,
+                                    &self.authored_oceans,
+                                    &self.ocean,
+                                    &self.ocean_inert_bind_group,
+                                ),
+                                &[],
+                            );
+                        }
+                        if self.gpu_driven_enabled {
+                            let offset = u64::from(batch.cull_index)
+                                * std::mem::size_of::<DrawIndexedIndirectArgs>() as u64;
+                            if capture_api_calls { info.perf_encode_calls.draw_indexed_indirect = info.perf_encode_calls.draw_indexed_indirect.saturating_add(1); }
+                            pass.draw_indexed_indirect(&world.indirect_buffer, offset);
+                        } else {
+                            if capture_api_calls { info.perf_encode_calls.world_helper_draw_indexed = info.perf_encode_calls.world_helper_draw_indexed.saturating_add(1); }
+                            draw_world_batch(&mut pass, batch, 0..1, None);
+                        }
                     }
 
                     // Preserve the existing OpenJK material-then-fog ordering.
@@ -7921,7 +7979,7 @@ impl Renderer {
                         && batch.source.legacy_fog_pass
                         && self.weather.fog.legacy_uses_separate_pass(
                             batch.source.fog_is_global,
-                            batch.source.legacy2_fog_in_stage_safe,
+                            batch.source.blend_local_fog_in_stage,
                             batch.source.global_fog_post_eligible,
                             batch.source.legacy_additive_only,
                         )
@@ -10142,6 +10200,7 @@ impl Renderer {
         self.gpu_profiler
             .write_encoder_timestamp(&mut encoder, GpuPass::Frame, true);
         self.gpu_profiler.resolve(&mut encoder);
+        if let Some(slot) = gi_timing_slot { self.world_gi_timing.end_frame(slot, &mut encoder); }
         // If the swapchain image is already the final target, fold the readback
         // copy into the frame command buffer instead of paying another submit.
         // SMAA and the menu backdrop both submit work after this encoder, so
@@ -10202,11 +10261,13 @@ impl Renderer {
         let perf_readback_started = perf_timing.then(Instant::now);
         let profiler_readback_copy = self.gpu_profiler.encode_readback_copy(&self.device);
         let stats_readback_copy = self.frame_time_graph.stats_copy(&self.device);
+        let gi_timing_copy = gi_timing_slot.map(|slot| self.world_gi_timing.copy(slot, &self.device));
         if let Some(started) = perf_readback_started {
             info.perf_profiler_readback_encode_ms = started.elapsed().as_secs_f64() * 1000.0;
             info.perf_primary_command_buffers = 1 + u32::from(info.perf_encoder_split_active)
                 + u32::from(profiler_readback_copy.is_some())
-                + u32::from(stats_readback_copy.is_some());
+                + u32::from(stats_readback_copy.is_some())
+                + u32::from(gi_timing_copy.is_some());
         }
         if prefix_finish_pending {
             let started = perf_timing.then(Instant::now);
@@ -10238,10 +10299,11 @@ impl Renderer {
             .chain(super::finish::ordered_buffers(None, command_buffer, profiler_readback_copy))
             // Inline stream HUD/transport after the buffer holding its copy.
             .chain(stream_capture.as_mut().map(|capture| capture.take_command_buffers()).unwrap_or_default())
-            .chain(stats_readback_copy));
+            .chain(stats_readback_copy)
+            .chain(gi_timing_copy));
         if cached_gi_in_flight {
             let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            self.world_gi_background_in_flight = Some(done.clone());
+            self.world_gi_background_in_flight.push_back(done.clone());
             self.queue.on_submitted_work_done(move || done.store(true, std::sync::atomic::Ordering::Release));
         }
         if let Some(capture) = stream_capture.take() {

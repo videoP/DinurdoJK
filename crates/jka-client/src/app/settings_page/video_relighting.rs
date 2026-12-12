@@ -9,13 +9,6 @@ use crate::ui as u;
 use crate::ui::kit::Tone;
 use crate::ui::{SunVisibilityMode, VideoSettings};
 
-const LAMP_AB_TEXT: [(&str, &str); 5] = [
-    ("A: Cubes", "Original six-face cubemap generation and sampling (reference)."),
-    ("B: Receiver", "Conservative per-octant caster test before sampling dynamic shadow cubemaps."),
-    ("C: Casters", "Pre-filter models and BSP movers against each lamp before testing the six faces."),
-    ("B+C", "Apply both experimental optimizations; shadows still update at frame rate."),
-    ("Receiver early-out", "B plus a conservative per-pixel precheck: skip all inferred-lamp weight/PCF evaluation if no selected moving caster can shadow that pixel."),
-];
 const VISIBILITY: [SunVisibilityMode; 3] = [SunVisibilityMode::Legacy, SunVisibilityMode::SkyPortals, SunVisibilityMode::Filtered];
 const VISIBILITY_LABELS: [&str; 3] = ["Legacy", "Sky portals", "Filtered / High"];
 
@@ -40,9 +33,6 @@ impl App {
                 rows.set_default(Some(Value::Number(d.$field)));
             };
         }
-        if mode == 3 {
-            baked!("Ambient level", "Flat fill light in Full realtime, which discards the lightmap. Without live GI it stands in for indirect light (1.0 = 25% grey before sky gain). Where GI lights a surface it is only a small offset on top (1.0 = 2.5% grey); 0 leaves GI alone. Shares the Original lightmap contribution setting.", baked_indirect_scale, 0.0, 2.0);
-        }
         if mode == 1 {
             baked!("Original lightmap contribution", "Residual authored lightmap brightness: 0 removes it; 1 preserves it. Generated direct and indirect lighting are independent.", baked_indirect_scale, 0.0, 2.0);
             if developer {
@@ -50,6 +40,11 @@ impl App {
                 baked!("Baked indirect power", "Night-mode darkening curve. 1.0 unchanged, 2.0 squared, 3.0 cubed; preserves RGB hue by shaping linear luminance. Try 2.5 with brightness 1.0.", baked_indirect_power, 1.0, 4.0);
                 baked!("Baked highlight preservation", "Keeps bright baked pools. 0 darkens all baked light with the power curve; 1 preserves high-intensity pools (including likely lamps). Luminance-based, not actual spotlight separation.", baked_indirect_highlight_preserve, 0.0, 1.0);
             }
+        }
+        if mode == 1 || mode == 2 {
+            rows.cvar_slider("Ambient", "Linear ambient fill with a logarithmic slider for finer dark-scene adjustments. 0 is off, 0.01 is 1%, 1 is full intensity. Click the number to enter an exact value. Locked, it uses the worldspawn's authored map ambient in Baked or Live (r_relightAmbientAuto); unlock for a manual neutral ambient. Independent of GI. Cached credits ambient retained in the original lightmap.", "r_relightAmbient", v.relight_ambient, 0.0, 1.0, 0.0001);
+            rows.logarithmic_last();
+            rows.lock_cvar_last("r_relightAmbientAuto", v.relight_ambient_auto);
         }
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_baked_field(|v| v.sky_world_lighting_strength = n) }),
             "Sky world lighting",
@@ -87,16 +82,16 @@ impl App {
         rows.cvar_switch("Cache static sunlight", "Bake supported static BSP sunlight when lighting inputs change; unsupported receivers stay live.", "r_bakedSunCache", v.baked_sun_cache);
         if v.baked_sun_cache {
             rows.subsettings(|rows| {
-                rows.cvar_choice("Static sunlight bake AA", "Static sunlight visibility sampling. Default: 4×4 adaptive, with extra refinement in Cached mode. Cached mode also retains fine edge tiles for runtime sampling.", "r_bakedSunAA", &[("0", "Single ray"), ("1", "Edge filter"), ("2", "2×2 adaptive"), ("3", "4×4 adaptive")], &v.baked_sun_aa.to_string());
+                rows.cvar_choice("Baked lighting AA", "Shared sun/moon and local-light shadow sampling. Default: adaptive 4×4 to 8×8; cached sunlight also retains fine runtime edge tiles. Local area emitters refine mixed visibility.", "r_bakedSunAA", &[("0", "Single ray"), ("1", "Edge filter"), ("2", "2×2 adaptive"), ("3", "4×4 adaptive")], &v.baked_sun_aa.to_string());
                 if developer {
-                    rows.cvar_choice("Sun bake receiver normals", "Static bake normal smoothing; does not change dynamic CSM.", "r_bakedSunNormals", &[("0", "Authored"), ("1", "Shared edge"), ("2", "Auto-smooth")], &v.sun_receiver_normals.to_string());
-                    rows.cvar_switch("Sun bake terminator correction", "Offset sun rays to the smoothed receiver surface. Rebakes.", "r_bakedSunTerminator", v.sun_terminator);
+                    rows.cvar_choice("Baked lighting receiver normals", "Static bake normal smoothing; does not change dynamic CSM.", "r_bakedSunNormals", &[("0", "Authored"), ("1", "Shared edge"), ("2", "Auto-smooth")], &v.sun_receiver_normals.to_string());
+                    rows.cvar_switch("Baked lighting terminator correction", "Offset baked direct-light rays to the smoothed receiver surface. Rebakes.", "r_bakedSunTerminator", v.sun_terminator);
                 }
             });
         }
         }
 
-        if mode == 1 || mode == 2 {
+        if mode == 1 {
             rows.note("Original sunlight removal", Tone::Dim);
         let authored = self.map_sun_editor_values();
         let detected = self.baked_sun_direction_status;
@@ -208,7 +203,7 @@ impl App {
         if developer {
         rows.note("Sky illumination", Tone::Dim);
         }
-        if developer && mode != 3 {
+        if developer && mode != 2 {
         rows.cvar_switch("Protect authored room lighting",
             "Keeps enclosed rooms lit by their own lights. Off uses the original sky multiplier everywhere (including indoors). On estimates daylight dependence from direct sky access and two diffuse bounces: rooms keep local illumination while outdoor shadows follow the sky. With Realtime room protection, static BSP surfaces use the cached sky bake; live CSM remains. An approximation, not full indirect-light separation; needs CSM and the sky bake.",
             "r_skyWorldLightIsolation", v.sky_world_light_isolation);
@@ -218,8 +213,8 @@ impl App {
                 "White-sky response diagnostic on lightmaps. Direct shows sky access; Bounced follows two diffuse reflections; Total combines them. Brighter means more sky response, not the fraction of authored daylight. Fixed 60% reflectance, no artificial lights; magenta means unavailable. Lightmap-only view hides textures.",
                 "r_lightmapSignal", &[("0", "Off"), ("9", "Direct"), ("10", "Bounced"), ("11", "Total")], &v.lightmap_signal.to_string());
             rows.disable_last(!relit);
-            if baked_mode && (!v.baked_sun_cache || v.sky_world_bake_ab == 0) {
-                rows.note("Baked mode needs B: Sky bake and the baked sun cache for room protection.", Tone::Dim);
+            if baked_mode && !v.baked_sun_cache {
+                rows.note("Baked mode needs the baked sun cache for room protection.", Tone::Dim);
             } else if !baked_mode {
                 rows.note("Realtime world sky is cached and recomposed when the sky changes (up to once a second); caster shadows stay live.", Tone::Dim);
             }
@@ -231,15 +226,6 @@ impl App {
             "r_skyWorldGainMode", &[("0", "A: Original"), ("1", "B: Daylight"), ("2", "C: Map time")], &v.sky_world_gain_mode.to_string());
         rows.disable_last(!relit);
         }
-        if baked_mode && developer {
-        rows.cvar_choice("Sky approximation in lightmaps",
-            "Baked mode only. A: original relighting, no sky gain in lightmaps. B: applies Sky world lighting to BSP lightmaps and eligible vertex-lit surfaces; needs CSM and the baked sun cache. Vanilla uses an analytic sun-elevation approximation; Blue Water uses its atmosphere.",
-            "r_skyWorldBakeAB", &[("0", "A: Original"), ("1", "B: Sky bake")], if v.sky_world_bake_ab != 0 { "1" } else { "0" });
-        }
-        if developer && baked_mode && v.sky_world_bake_ab != 0 && !v.baked_sun_cache {
-            rows.note("B needs the baked sun cache (r_bakedSunCache 1). Cascades are managed automatically while relighting.", Tone::Faint);
-        }
-
         if developer {
             rows.buttons("Restore relighting defaults (also resets added map lights, baked balance, and nearby world shadows).", &[
                 (act(|app, _| app.reset_relighting_page()).into(), "Restore relighting defaults", false),
@@ -266,22 +252,6 @@ impl App {
 
     }
 
-    pub(super) fn fixture_lighting_rows(&self, rows: &mut Rows) {
-        let v = &self.video;
-        let relit = v.sun_override;
-        rows.cvar_choice("Fixture lighting on models",
-            "Shadowed fixture accents on models. Session-only; needs Relight map and CSM. B keeps baked entity lighting and adds individually shadowed accents from authored map fixtures on players and lit models; world lightmaps stay intact. Hardware RT keeps its own model receiver. Wait for pipeline compilation before comparing.",
-            "r_entityFixtureLightingAB", &[("0", "A: Existing"), ("1", "B: Fixtures")], if v.entity_fixture_lighting_ab { "1" } else { "0" });
-        rows.disable_last(!relit);
-        if v.entity_fixture_lighting_ab && !v.effective_shadow_mode().is_csm() {
-            rows.note("Cascaded Shadow Maps are needed to activate B.", Tone::Faint);
-        }
-        if v.entity_fixture_lighting_ab && v.dynamic_lights == crate::ui::DynamicLightsMode::RayTracedHardware {
-            rows.note("Hardware ray tracing keeps its own model lighting; this experiment applies to raster lighting.", Tone::Faint);
-        }
-
-    }
-
     pub(super) fn gi_detail_rows(&self, rows: &mut Rows, developer: bool, method: u32) {
         if (3..=5).contains(&method) {
         rows.cvar_slider("Surfel rays per frame", "Maximum scheduled bounce rays; excludes validation and shadow rays. Applies to surfel methods 3–5.", "r_surfelRays", self.cv_f("r_surfelRays"), 1.0, 100000.0, 1.0);
@@ -298,7 +268,6 @@ impl App {
 
         if developer && (3..=5).contains(&method) {
             rows.cvar_slider("Surfel placement scale", "World-unit conversion; smaller means denser surfels. Resets cache.", "r_surfelScale", self.cv_f("r_surfelScale"), 0.5, 128.0, 0.1);
-            rows.cvar_switch("Force surfel refresh", "Profiling: gather every visible tile each frame instead of staggered updates.", "r_surfelForceRefresh", self.cv_on("r_surfelForceRefresh"));
         }
     }
 
@@ -347,17 +316,6 @@ impl App {
             "Shows direct local-light footprints. World surfaces become neutral dark gray and normal BSP textures, baked lightmaps/static vertex light, sun, reflections, GI, emissive shading and in-surface weather/fog are bypassed so RGB/intensity footprints are easy to inspect. Runtime FX, enabled map point lights, authored surfacelight emitters and shader-promoted emitters follow their normal source toggles. Session-only; does not alter light data.",
             "", v.dynamic_light_debug);
         rows.reset_by(on_off(d.dynamic_light_debug), vreset(u::VIDEO_ROW_DYNAMIC_LIGHT_DEBUG));
-
-    }
-
-    pub(super) fn lamp_experiment_rows(&self, rows: &mut Rows) {
-        let v = &self.video;
-        rows.cvar_dropdown("Lamp shadow A/B experiment",
-            "Session-only lamp-shadow variants. Use GPU timings or perfcapture; no update-rate cap. Octahedral shadow maps are not implemented by these variants.",
-            "r_lampShadowAB", &[("0", "A: Cubes"), ("1", "B: Receiver"), ("2", "C: Casters"), ("3", "B+C"), ("4", "Receiver early-out")],
-            &v.lamp_shadow_ab.to_string());
-        rows.append_help(&modes(&LAMP_AB_TEXT));
-
 
     }
 }

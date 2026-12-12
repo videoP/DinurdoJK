@@ -120,53 +120,20 @@ pub(in crate::renderer) fn upload_reflection_probes(
     }
 }
 
+/// Placeholder textures/uniform for the shared GI receiver bindings
+/// (group 2, bindings 10-12). The live RC/surfel GI path rebinds these; the
+/// CPU-built voxel volume that used to fill them was retired.
 pub(in crate::renderer) fn upload_voxel_probe_gi(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    grid: Option<&scene::VoxelProbeGi>,
 ) -> VoxelProbeGiGpu {
     let fallback = [[0_u8; 4]];
-    let (size, point_data, area_data, uniform) = if let Some(grid) = grid {
-        let size = wgpu::Extent3d {
-            width: grid.bounds[0].max(1),
-            height: grid.bounds[1].max(1),
-            depth_or_array_layers: grid.bounds[2].max(1),
-        };
-        (
-            size,
-            grid.point_rgba.as_slice(),
-            grid.area_rgba.as_slice(),
-            VoxelProbeGiUniform {
-                origin_enabled: [grid.origin[0], grid.origin[1], grid.origin[2], 1.0],
-                inv_cell: [
-                    1.0 / grid.cell_size.max(1e-6),
-                    1.0 / grid.cell_size.max(1e-6),
-                    1.0 / grid.cell_size.max(1e-6),
-                    grid.cell_size,
-                ],
-                bounds_strength: [
-                    grid.bounds[0] as f32,
-                    grid.bounds[1] as f32,
-                    grid.bounds[2] as f32,
-                    0.38,
-                ],
-            },
-        )
-    } else {
-        (
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            fallback.as_slice(),
-            fallback.as_slice(),
-            VoxelProbeGiUniform {
-                origin_enabled: [0.0; 4],
-                inv_cell: [1.0, 1.0, 1.0, 1.0],
-                bounds_strength: [1.0, 1.0, 1.0, 0.0],
-            },
-        )
+    let size = wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 };
+    let (point_data, area_data) = (fallback.as_slice(), fallback.as_slice());
+    let uniform = VoxelProbeGiUniform {
+        origin_enabled: [0.0; 4],
+        inv_cell: [1.0, 1.0, 1.0, 1.0],
+        bounds_strength: [1.0, 1.0, 1.0, 0.0],
     };
 
     let descriptor = |label| light_volume_descriptor(label, size);
@@ -195,7 +162,6 @@ pub(in crate::renderer) fn upload_voxel_probe_gi(
     });
 
     VoxelProbeGiGpu {
-        enabled: grid.is_some(),
         _point_texture: point_texture,
         point_view,
         _area_texture: area_texture,

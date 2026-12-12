@@ -31,24 +31,20 @@
 
 
 
-static const float SOURCE_WATER_CANAL_TILE_M = 3.2;
 static const float SOURCE_WATER_COAST_TILE_M = 19.2;
 
-bool source_water_coast() { return lake.appearance.y > 0.5; }
 
 
 
 float2 source_water_amounts() {
-    let authored = select(source_water_coast(), float2(0.5, 0.25), float2(2.1, 0.3));
-    return authored * (lake.transmission.y / 0.026);
+    return float2(0.5, 0.25) * (lake.transmission.y / 0.026);
 }
 
 
 
 float3 source_water_coast_sample(float2 uv, float2 gx, float2 gy, bool loaded) {
     if (loaded) {
-        let layer = wp_layers(source_water_frames) - 1u;
-        return wp_sample_grad(source_water_frames, jka_lake_repeat, uv, layer, gx, gy).rgb;
+        return wp_sample_grad(source_water_frames, jka_lake_repeat, uv, 0, gx, gy).rgb;
     }
     return wp_sample_grad(lake_fallback_normal, jka_lake_repeat, uv, gx, gy).rgb;
 }
@@ -65,28 +61,17 @@ float3 source_water_normal(float2 world, bool beneath, float2 ninja) {
     let t = camera.time * lake.deformation.w;
     var n: float3 = (float3)0;
     let loaded = wp_dims(source_water_frames).x > 1u;
-    if (loaded && !source_water_coast()) {
-        
-        
-        let uv = local / SOURCE_WATER_CANAL_TILE_M + float2(0.70710678, 0.70710678) * (0.05 * t);
-        let frames = max(wp_layers(source_water_frames), 2u) - 1u;
-        let frame = uint(floor(t * 30.0)) % frames;
-        n = wp_sample_grad(source_water_frames, jka_lake_repeat, uv, frame, lx / SOURCE_WATER_CANAL_TILE_M, ly / SOURCE_WATER_CANAL_TILE_M).rgb * 2.0 - 1.0;
-    } else {
-        
-        
-        let tc = local / SOURCE_WATER_COAST_TILE_M;
-        let gx = lx / SOURCE_WATER_COAST_TILE_M;
-        let gy = ly / SOURCE_WATER_COAST_TILE_M;
-        let f45 = float2(tc.x + tc.y, tc.y - tc.x);
-        let scroll = select(beneath, float2(0.70710678, 0.70710678) * 0.05, float2(0.90630779, 0.42261826) * 0.02);
-        let n0 = source_water_coast_sample(tc + scroll * t, gx, gy, loaded);
-        let n1 = source_water_coast_sample(f45 * 0.1 + float2(0.01, 0.01) * t,
-            float2(gx.x + gx.y, gx.y - gx.x) * 0.1, float2(gy.x + gy.y, gy.y - gy.x) * 0.1, loaded);
-        let n2 = source_water_coast_sample(float2(tc.y, tc.x) * 0.45 + float2(-0.025, 0.025) * t,
-            gx.yx * 0.45, gy.yx * 0.45, loaded);
-        n = 0.33 * (n0 + n1 + n2) * 2.0 - 1.0;
-    }
+    let tc = local / SOURCE_WATER_COAST_TILE_M;
+    let gx = lx / SOURCE_WATER_COAST_TILE_M;
+    let gy = ly / SOURCE_WATER_COAST_TILE_M;
+    let f45 = float2(tc.x + tc.y, tc.y - tc.x);
+    let scroll = select(beneath, float2(0.70710678, 0.70710678) * 0.05, float2(0.90630779, 0.42261826) * 0.02);
+    let n0 = source_water_coast_sample(tc + scroll * t, gx, gy, loaded);
+    let n1 = source_water_coast_sample(f45 * 0.1 + float2(0.01, 0.01) * t,
+        float2(gx.x + gx.y, gx.y - gx.x) * 0.1, float2(gy.x + gy.y, gy.y - gy.x) * 0.1, loaded);
+    let n2 = source_water_coast_sample(float2(tc.y, tc.x) * 0.45 + float2(-0.025, 0.025) * t,
+        gx.yx * 0.45, gy.yx * 0.45, loaded);
+    n = 0.33 * (n0 + n1 + n2) * 2.0 - 1.0;
     if (oriented) {
         n = float3(dir.x * n.x - dir.y * n.y, dir.y * n.x + dir.x * n.y, n.z);
     }
@@ -149,7 +134,7 @@ float4 source_water_beneath(VertexOut wp_input, float3 n) {
     let size = int2(wp_dims(scene_depth));
     let pixel = clamp(int2(wp_input.clip.xy), int2(0), size - 1);
     
-    let amount = select(source_water_coast(), 1.0, 0.5) * (lake.transmission.y / 0.026);
+    let amount = lake.transmission.y / 0.026;
     let uv = wp_input.clip.xy / float2(size);
     let shifted = clamp(int2(clamp(uv + n.xy * amount, float2(0.0), float2(1.0))
         * float2(size)), int2(0), size - 1);
@@ -260,33 +245,13 @@ float4 source_water_beneath(VertexOut wp_input, float3 n) {
         clamp(lake.appearance.x, 0.08, 1.0)) * jka_water_sky_admission(wp_input.world.xz);
     
     
-    let start = lake.underwater.w;
-    let distance = length(camera.position - wp_input.world);
-    let cheap = select(start > 0.0, saturate((distance - start) / max(start * 0.5, 1e-3)), 0.0);
-    var reflection = sky;
-    if (cheap < 1.0) {
-        reflection = source_water_reflection(wp_input.world, up,
+    let reflection = source_water_reflection(wp_input.world, up,
             float2(n.x, -n.y) * amounts.y, sky);
-    }
 
-    
-    
     let n_dot_v = saturate(dot(view, float3(n.x, n.z, n.y)));
     let grazing = pow(1.0 - n_dot_v, 5.0);
     let fresnel = grazing * saturate((fog - 0.05) * 20.0);
     var water = lerp(refraction, reflection, fresnel);
-    if (cheap > 0.0) {
-        
-        
-        
-        
-        let alpha = saturate(grazing + cheap) * saturate((fog_unwarped - 0.05) * 20.0);
-        water = lerp(water, lerp(refraction, sky, alpha), cheap);
-    }
-    
-    
-    
-    
     if (ninja.z > 0.0) {
         let sun_direction = sky_env.light_direction;
         let sun_intensity = sky_env.light_intensity;

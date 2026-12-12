@@ -75,7 +75,7 @@ app_cvars! {
     }
 
     APP_R_RELIGHTMAP {
-        runtime: CvarDef::new("r_relightMap", "", "0|1|2|3", "0 Off: authored illumination. 1 Baked: existing cached relighting and saved nearby world shadows. 2 Realtime additive: live Sky world lighting and world CSM over the authored lightmap. 3 Fully realtime: the authored lightmap is ignored; flat ambient (r_bakedIndirectScale) plus live sun/moon CSM and map lights. Sun and moon positions are on Sky; r_sunOverride is a legacy alias.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+        runtime: CvarDef::new("r_relightMap", "", "0|1|2", "0 Off: authored illumination. 1 Baked: cached relighting; sun/time slider drags preview live shadows, release rebakes. 2 Live: the authored lightmap is ignored; flat ambient (r_relightAmbient / r_relightAmbientAuto) plus live sun/moon CSM and map lights. Sun and moon positions are on Sky.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app| CvarValue::String(app.video.active_relighting_mode().to_string()),
             |app, value| App::cvar_set_r_relightmap(app, APP_R_RELIGHTMAP.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_relightmap, None),
         config: CvarBinding {
@@ -83,7 +83,7 @@ app_cvars! {
                 if let Some(mode) = crate::ui::VideoSettings::parse_relighting_mode(value) {
                     settings.relighting_mode = mode;
                     settings.sun_override = mode != 0;
-                    if mode != 0 { settings.environment_mode = (mode - 1).min(1); }
+                    if mode != 0 { settings.environment_mode = u8::from(mode == 2); }
                 }
             }),
             archive: Some((56, |state| state.video.active_relighting_mode().to_string())),
@@ -92,7 +92,7 @@ app_cvars! {
         implementations: [impl App {
             fn cvar_set_r_relightmap(&mut self, name: &str, value: &str) -> Result<(), String> {
                 let mode = crate::ui::VideoSettings::parse_relighting_mode(value)
-                    .ok_or_else(|| format!("{name}: expected 0 (Off), 1 (Baked), 2 (Realtime additive), or 3 (Fully realtime)"))?;
+                    .ok_or_else(|| format!("{name}: expected 0 (Off), 1 (Baked), or 2 (Live)"))?;
                 self.set_relighting_mode(mode);
                 Ok(())
             }
@@ -101,7 +101,7 @@ app_cvars! {
 
     APP_R_ENVIRONMENTMODE {
         runtime: CvarDef::new("r_environmentMode", "0", "0|1|baked|realtime",
-            "Shared sky and world rendering choice: 0 Baked (cached sky and relighting), 1 Realtime. Independent of r_relightMap enable/disable. Baked system time samples once per map load.",
+            "Shared sky and world rendering choice: 0 Baked (cached sky and relighting), 1 Live. Independent of r_relightMap enable/disable. Baked system time samples once per map load.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.environment_mode.to_string()),
             |app, value| App::cvar_set_environmentmode(app, APP_R_ENVIRONMENTMODE.entry.name, &value.to_string())
@@ -114,7 +114,7 @@ app_cvars! {
                 if let Some(mode) = mode {
                     settings.environment_mode = mode;
                     if settings.sun_override {
-                        settings.relighting_mode = if mode == 0 { 1 } else if settings.relighting_mode == 3 { 3 } else { 2 };
+                        settings.relighting_mode = if mode == 0 { 1 } else { 2 };
                     }
                 }
             }),
@@ -521,60 +521,6 @@ app_cvars! {
                             "RENDER BACKEND: {} (RUN VID_RESTART TO APPLY)",
                             self.video.renderer_backend.label()
                         );
-                        self.publish_ui();
-                    }
-                    Ok(())
-                }
-            }
-        ]
-    }
-
-    APP_R_CASCADEDSHADOWS {
-        runtime: CvarDef::new(
-                "r_cascadedShadows",
-                "",
-                "0..1",
-                "Legacy boolean alias for entity Cascaded Shadow Maps (static world cascades are a separate Relighting switch).",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_cascadedshadows(app)),
-                |app, value| {
-                    App::cvar_set_r_cascadedshadows(
-                        app,
-                        APP_R_CASCADEDSHADOWS.entry.name,
-                        &value.to_string(),
-                    )
-                },
-            )
-            .with_text_setter(App::cvar_set_r_cascadedshadows, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.cascaded_shadows = parse_bool(value).unwrap_or(settings.cascaded_shadows)
-                    }
-                }),
-                archive: Some((145, |state| {
-                    let settings = state.video;
-                    format!("{}", u8::from(settings.cascaded_shadows))
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_cascadedshadows(&self) -> String {
-                    bool_value(self.video.cascaded_shadows)
-                }
-                fn cvar_set_r_cascadedshadows(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    {
-                        self.video.cascaded_shadows = Self::parse_cvar_bool(name, value)?;
-                        self.video.dynamic_shadows = if self.video.cascaded_shadows {
-                            DynamicShadowsMode::Realistic
-                        } else {
-                            DynamicShadowsMode::Off
-                        };
-                        self.sync_cascaded_shadows();
-                        self.mark_config_dirty();
                         self.publish_ui();
                     }
                     Ok(())
@@ -1567,7 +1513,7 @@ app_cvars! {
         runtime: CvarDef::new(
                 "r_dynamicLights",
                 "",
-                "off|legacy|vertex|clustered_lite|forward_plus|ray_traced",
+                "off|legacy|vertex|forward_plus|ray_traced",
                 "Dynamic-lighting technique. ray_traced traces transient lights (sabers, blasters, FX); static map lights use raster lighting and optional cubemap shadows.",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
@@ -1598,7 +1544,7 @@ app_cvars! {
                 fn cvar_set_r_dynamiclights(&mut self, name: &str, value: &str) -> Result<(), String> {
                     {
                         self.video.dynamic_lights = DynamicLightsMode::from_config(value)
-                            .ok_or_else(|| format!("{name}: expected off|legacy|vertex|clustered_lite|forward_plus|ray_traced"))?;
+                            .ok_or_else(|| format!("{name}: expected off|legacy|vertex|forward_plus|ray_traced"))?;
                         self.sync_dynamic_lighting();
                         self.mark_config_dirty();
                         self.publish_ui();
@@ -1610,7 +1556,7 @@ app_cvars! {
     }
 
     APP_R_RCDEBUG {
-        runtime: CvarDef::new("r_rcDebug", "", "0..63", "Session-only experimental raw world irradiance preview. 0 off; bit 1 RC finite direct (not surfel), bit 2 local bounce, bit 4 celestial bounce, bit 8 BSP emissive, bit 16 map skybox, bit 32 multibounce (surfel / RC cache methods). Requires hardware ray queries and map reload after enabling. Requires r_rcMethod 3 for raw display; ordinary SDR output only (SMAA and CRT off). Shaded GI is independent of these diagnostic restrictions. Not a final shaded lighting mode.", CvarType::String, CvarFlags::NONE, LatchScope::None,
+        runtime: CvarDef::new("r_rcDebug", "", "0..63", "Session-only experimental raw world irradiance preview. 0 off; bit 1 RC finite direct (not surfel), bit 2 local bounce, bit 4 celestial bounce, bit 8 BSP emissive, bit 16 map skybox, bit 32 multibounce (surfel / RC cache methods). Requires hardware ray queries; the map hit table is prepared on Apply Video Settings or map load when requested. Requires r_rcMethod 3 for raw display; ordinary SDR output only (SMAA and CRT off). Shaded GI is independent of these diagnostic restrictions. Not a final shaded lighting mode.", CvarType::String, CvarFlags::NONE, LatchScope::None,
             |_app: &App| CvarValue::String(crate::renderer::rc_debug_mode().to_string()),
             |app, value| App::cvar_set_rc_debug(app, APP_R_RCDEBUG.entry.name, &value.to_string()),
         ).with_text_setter(App::cvar_set_rc_debug, None),
@@ -1620,59 +1566,15 @@ app_cvars! {
                 let mode = value.trim().parse::<u8>().ok().filter(|v| *v <= 63)
                     .ok_or_else(|| format!("{name}: expected source mask 0..63"))?;
                 crate::renderer::set_rc_debug_mode(mode);
-                self.push_console_line(format!("[RC] preview mask {mode}; hardware ray queries required, reload map if no RC hit table, use SDR with SMAA/CRT off"));
+                self.push_console_line(format!("[RC] preview mask {mode}; hardware ray queries required, use SDR with SMAA/CRT off{}",
+                    if self.rc_hit_table_restart_pending() { "; pending Apply Video Settings or vid_restart" } else { "" }));
+                self.publish_ui();
                 Ok(())
             }
         }]
     }
 
     // Compatibility action, not an additional archived master toggle.
-    APP_R_RCWORLDBOUNCE {
-        runtime: CvarDef::new("r_rcWorldBounce", "0", "0|1", "Compatibility group action: 1 enables World GI and Dynamic GI; 0 disables both. Individual source cvars are r_worldGI and r_dynamicGI.", CvarType::String, CvarFlags::NONE, LatchScope::None,
-            |_app: &App| CvarValue::String(crate::renderer::rc_world_bounce_mode().to_string()),
-            |app, value| App::cvar_set_rc_world_bounce(app, APP_R_RCWORLDBOUNCE.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_rc_world_bounce, None),
-        config: CvarBinding {
-            load_video: Some(|_settings, _name, value, _context| {
-                if let Ok(mode) = value.trim().parse::<u32>() { crate::renderer::set_rc_world_bounce_mode(u8::from(mode != 0)); }
-            }),
-            ..CvarBinding::NONE
-        },
-        implementations: [impl App {
-            fn cvar_set_rc_world_bounce(&mut self, name: &str, value: &str) -> Result<(), String> {
-                let mode = value.trim().parse::<u32>().ok()
-                    .ok_or_else(|| format!("{name}: expected 0 or 1"))?;
-                let had_hit_table_request = crate::renderer::rc_material_capture_requested();
-                crate::renderer::set_rc_world_bounce_mode(u8::from(mode != 0));
-                self.finish_gi_source_change(had_hit_table_request);
-                Ok(())
-            }
-
-            fn set_gi_source(&mut self, name: &str, value: &str, source: u8) -> Result<(), String> {
-                let on = Self::parse_cvar_bool(name, value)?;
-                let had_hit_table_request = crate::renderer::rc_material_capture_requested();
-                crate::renderer::set_gi_source_enabled(source, on);
-                self.finish_gi_source_change(had_hit_table_request);
-                Ok(())
-            }
-
-            fn finish_gi_source_change(&mut self, had_hit_table_request: bool) {
-                // Refresh the GI-capable variant without enabling legacy voxel GI.
-                self.sync_voxel_probe_gi();
-                self.mark_config_dirty();
-                let enabled = crate::renderer::gi_sources() != 0;
-                let rebuilt = enabled && !had_hit_table_request && !self.front_end
-                    && self.loading.is_none() && self.reupload_cached_map();
-                self.push_console_line(format!("[RC] World GI={} Dynamic GI={}{}",
-                    u8::from(crate::renderer::gi_source_enabled(crate::renderer::GI_WORLD)),
-                    u8::from(crate::renderer::gi_source_enabled(crate::renderer::GI_DYNAMIC)),
-                    if rebuilt { "; map re-uploaded for its hit table" }
-                    else if enabled && !had_hit_table_request && !self.front_end { "; reload the map to build its hit table" } else { "" }));
-                self.publish_ui();
-            }
-        }]
-    }
-
     APP_R_WORLDGI {
         runtime: CvarDef::new("r_worldGI", "0", "0|1", "Environmental indirect lighting from sun/moon, sky and enabled map lamps. Cached relighting uses the sparse RNM disk bake; other modes use realtime surfels. Method 4 has independent realtime history.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |_app: &App| CvarValue::String(bool_value(crate::renderer::gi_source_enabled(crate::renderer::GI_WORLD))),
@@ -1680,12 +1582,30 @@ app_cvars! {
             .with_text_setter(|app, name, value| app.set_gi_source(name, value, crate::renderer::GI_WORLD), None),
         config: CvarBinding {
             load_video: Some(|_settings, _name, value, _context| {
-                if let Some(on) = parse_bool(value) { crate::renderer::set_gi_source_enabled(crate::renderer::GI_WORLD, on); }
+                if let Some(on) = parse_bool(value) {
+                    crate::renderer::set_gi_source_enabled(crate::renderer::GI_WORLD, on);
+                }
             }),
             archive: Some((17990, |_state| bool_value(crate::renderer::gi_source_enabled(crate::renderer::GI_WORLD)))),
             ..CvarBinding::NONE
         },
-        implementations: []
+        implementations: [impl App {
+            fn set_gi_source(&mut self, name: &str, value: &str, source: u8) -> Result<(), String> {
+                let on = Self::parse_cvar_bool(name, value)?;
+                crate::renderer::set_gi_source_enabled(source, on);
+                self.finish_gi_source_change();
+                Ok(())
+            }
+
+            fn finish_gi_source_change(&mut self) {
+                self.mark_config_dirty();
+                self.push_console_line(format!("[RC] World GI={} Dynamic GI={}{}",
+                    u8::from(crate::renderer::gi_source_enabled(crate::renderer::GI_WORLD)),
+                    u8::from(crate::renderer::gi_source_enabled(crate::renderer::GI_DYNAMIC)),
+                    if self.rc_hit_table_restart_pending() { "; pending Apply Video Settings or vid_restart (map hit table)" } else { "" }));
+                self.publish_ui();
+            }
+        }]
     }
 
     APP_R_DYNAMICGI {
@@ -1694,8 +1614,11 @@ app_cvars! {
             |app, value| app.set_gi_source("r_dynamicGI", &value.to_string(), crate::renderer::GI_DYNAMIC))
             .with_text_setter(|app, name, value| app.set_gi_source(name, value, crate::renderer::GI_DYNAMIC), None),
         config: CvarBinding {
+            default: Some(|_| "0".into()),
             load_video: Some(|_settings, _name, value, _context| {
-                if let Some(on) = parse_bool(value) { crate::renderer::set_gi_source_enabled(crate::renderer::GI_DYNAMIC, on); }
+                if let Some(on) = parse_bool(value) {
+                    crate::renderer::set_gi_source_enabled(crate::renderer::GI_DYNAMIC, on);
+                }
             }),
             archive: Some((17991, |_state| bool_value(crate::renderer::gi_source_enabled(crate::renderer::GI_DYNAMIC)))),
             ..CvarBinding::NONE
@@ -1703,121 +1626,9 @@ app_cvars! {
         implementations: []
     }
 
-    APP_R_RCPROBESPACING {
-        runtime: CvarDef::new("r_rcProbeSpacing", "", "2..64", "RC base probe spacing in pixels (default 24). Lower = more probes, less shimmer, more cost and memory; the upstream DX12 demo uses 2. Applies live.", CvarType::String, CvarFlags::NONE, LatchScope::None,
-            |_app: &App| CvarValue::String(crate::renderer::rc_quality()[0].to_string()),
-            |app, value| App::cvar_set_rc_probe_spacing(app, APP_R_RCPROBESPACING.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_rc_probe_spacing, None),
-        config: CvarBinding::NONE,
-        implementations: [impl App {
-            fn cvar_set_rc_probe_spacing(&mut self, name: &str, value: &str) -> Result<(), String> {
-                let px = value.trim().parse::<u32>().ok().filter(|v| (2..=64).contains(v))
-                    .ok_or_else(|| format!("{name}: expected 2..64"))?;
-                crate::renderer::set_rc_probe_spacing(px);
-                Ok(())
-            }
-        }]
-    }
-
-    APP_R_RCRAYDIM {
-        runtime: CvarDef::new("r_rcRayDim", "", "2..8", "RC base directions per axis (default 4 = 16 rays per probe, as upstream). Each higher cascade multiplies this by 2 per axis. Applies live.", CvarType::String, CvarFlags::NONE, LatchScope::None,
-            |_app: &App| CvarValue::String(crate::renderer::rc_quality()[1].to_string()),
-            |app, value| App::cvar_set_rc_ray_dim(app, APP_R_RCRAYDIM.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_rc_ray_dim, None),
-        config: CvarBinding::NONE,
-        implementations: [impl App {
-            fn cvar_set_rc_ray_dim(&mut self, name: &str, value: &str) -> Result<(), String> {
-                let dim = value.trim().parse::<u32>().ok().filter(|v| (2..=8).contains(v))
-                    .ok_or_else(|| format!("{name}: expected 2..8"))?;
-                crate::renderer::set_rc_ray_dim(dim);
-                Ok(())
-            }
-        }]
-    }
-
-    APP_R_RCSKYSOURCE {
-        runtime: CvarDef::new("r_rcSkySource", "", "0|1", "RC sky light source (r_rcWorldBounce 1 / r_rcDebug 16). 0 map: the sky shader's q3map_surfacelight colour and strength, converted as q3map2 does (what the map's baked lightmaps used); falls back to the skybox when the map has none. 1 skybox: the map's six skybox images, as in the upstream DX12 demo. Applies live.", CvarType::String, CvarFlags::NONE, LatchScope::None,
-            |_app: &App| CvarValue::String(crate::renderer::rc_sky_source().to_string()),
-            |app, value| App::cvar_set_rc_sky_source(app, APP_R_RCSKYSOURCE.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_rc_sky_source, None),
-        config: CvarBinding::NONE,
-        implementations: [impl App {
-            fn cvar_set_rc_sky_source(&mut self, name: &str, value: &str) -> Result<(), String> {
-                let source = value.trim().parse::<u8>().ok().filter(|v| *v <= 1)
-                    .ok_or_else(|| format!("{name}: expected 0 (map sky light) or 1 (skybox images)"))?;
-                crate::renderer::set_rc_sky_source(source);
-                Ok(())
-            }
-        }]
-    }
-
-    APP_R_RCCASCADES {
-        runtime: CvarDef::new("r_rcCascades", "", "1..8", "RC cascade count (default 4). Each cascade's interval is r_rcIntervalScale times the previous one, starting at r_rcInterval0 units; more cascades reach farther light and sky. Applies live.", CvarType::String, CvarFlags::NONE, LatchScope::None,
-            |_app: &App| CvarValue::String(crate::renderer::rc_quality()[2].to_string()),
-            |app, value| App::cvar_set_rc_cascades(app, APP_R_RCCASCADES.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_rc_cascades, None),
-        config: CvarBinding::NONE,
-        implementations: [impl App {
-            fn cvar_set_rc_cascades(&mut self, name: &str, value: &str) -> Result<(), String> {
-                let levels = value.trim().parse::<u32>().ok().filter(|v| (1..=8).contains(v))
-                    .ok_or_else(|| format!("{name}: expected 1..8"))?;
-                crate::renderer::set_rc_cascades(levels);
-                Ok(())
-            }
-        }]
-    }
-
-    APP_R_RCINTERVAL0 {
-        runtime: CvarDef::new("r_rcInterval0", "", "0.25..256", "RC cascade 0 interval length in map units (default 1.97 = the upstream DX12 demo's 5 cm). Keep it short relative to the probe spacing in world units (penumbra condition). Applies live.", CvarType::String, CvarFlags::NONE, LatchScope::None,
-            |_app: &App| CvarValue::String(format!("{:.2}", crate::renderer::rc_interval0())),
-            |app, value| App::cvar_set_rc_interval0(app, APP_R_RCINTERVAL0.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_rc_interval0, None),
-        config: CvarBinding::NONE,
-        implementations: [impl App {
-            fn cvar_set_rc_interval0(&mut self, name: &str, value: &str) -> Result<(), String> {
-                let units = value.trim().parse::<f32>().ok().filter(|v| (0.25..=256.0).contains(v))
-                    .ok_or_else(|| format!("{name}: expected 0.25..256"))?;
-                crate::renderer::set_rc_interval0(units);
-                Ok(())
-            }
-        }]
-    }
-
-    APP_R_RCINTERVALSCALE {
-        runtime: CvarDef::new("r_rcIntervalScale", "", "2|4", "RC interval growth per cascade. 4 (default): upstream DX12, each interval 4x the previous. 2: rc_3d, each interval 2x, which keeps the 3D penumbra condition (2x directions per axis, 2x probe spacing) but needs more cascades or a longer r_rcInterval0 to reach as far. Applies live.", CvarType::String, CvarFlags::NONE, LatchScope::None,
-            |_app: &App| CvarValue::String(crate::renderer::rc_quality()[4].to_string()),
-            |app, value| App::cvar_set_rc_interval_scale(app, APP_R_RCINTERVALSCALE.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_rc_interval_scale, None),
-        config: CvarBinding::NONE,
-        implementations: [impl App {
-            fn cvar_set_rc_interval_scale(&mut self, name: &str, value: &str) -> Result<(), String> {
-                let scale = value.trim().parse::<u32>().ok().filter(|v| *v == 2 || *v == 4)
-                    .ok_or_else(|| format!("{name}: expected 2 or 4"))?;
-                crate::renderer::set_rc_interval_scale(scale);
-                Ok(())
-            }
-        }]
-    }
-
-    APP_R_RCDEPTHAWARE {
-        runtime: CvarDef::new("r_rcDepthAware", "", "0|1", "RC probe interpolation. 1 (default): world-position guided bilinear weights in merge and resolve (DX12 depthAwareMerging). 0: plain bilinear merge and nearest-probe resolve, the DX12 demo default. Applies live.", CvarType::String, CvarFlags::NONE, LatchScope::None,
-            |_app: &App| CvarValue::String(crate::renderer::rc_quality()[5].to_string()),
-            |app, value| App::cvar_set_rc_depth_aware(app, APP_R_RCDEPTHAWARE.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_rc_depth_aware, None),
-        config: CvarBinding::NONE,
-        implementations: [impl App {
-            fn cvar_set_rc_depth_aware(&mut self, name: &str, value: &str) -> Result<(), String> {
-                let on = value.trim().parse::<u8>().ok().filter(|v| *v <= 1)
-                    .ok_or_else(|| format!("{name}: expected 0 or 1"))?;
-                crate::renderer::set_rc_depth_aware(on == 1);
-                Ok(())
-            }
-        }]
-    }
-
     APP_R_RCMETHOD {
         runtime: CvarDef::new("r_rcMethod", "4", "3|4|5", "Realtime GI receiver: 3 screen-space surfels, 4 BSP lightmap-space surfels (default; independent world/dynamic histories), 5 experimental material-space surfels (planar charts only). Cached World GI always uses internal RNM method 2 and its live dynamic companion uses method 4. Applies live.", CvarType::String, CvarFlags::NONE, LatchScope::None,
-            |_app: &App| CvarValue::String(crate::renderer::rc_quality()[6].to_string()),
+            |_app: &App| CvarValue::String(crate::renderer::rc_method().to_string()),
             |app, value| App::cvar_set_rc_method(app, APP_R_RCMETHOD.entry.name, &value.to_string()),
         ).with_text_setter(App::cvar_set_rc_method, None),
         config: CvarBinding {
@@ -1832,7 +1643,6 @@ app_cvars! {
                 let method = value.trim().parse::<u32>().ok().filter(|v| (3..=5).contains(v))
                     .ok_or_else(|| format!("{name}: expected 3, 4 or 5; RNM (2) is automatic in Cached World GI"))?;
                 crate::renderer::set_rc_method(method);
-                self.sync_voxel_probe_gi();
                 self.mark_config_dirty();
                 Ok(())
             }
@@ -1869,17 +1679,6 @@ app_cvars! {
                 Ok(())
             }
         }]
-    }
-
-    APP_R_SURFELFORCEREFRESH {
-        runtime: CvarDef::new("r_surfelForceRefresh", "0", "0|1", "Wicked surfel profiling. 1 gathers every visible tile each frame while keeping temporal blending and shaded output active. 0 uses the normal staggered schedule. Applies live for this session.", CvarType::Bool, CvarFlags::NONE, LatchScope::None,
-            |_app| CvarValue::Bool(crate::renderer::surfel_force_refresh()),
-            |_app, value| {
-                crate::renderer::set_surfel_force_refresh(matches!(value, CvarValue::Bool(true)));
-                Ok(())
-            }),
-        config: CvarBinding::NONE,
-        implementations: []
     }
 
     APP_R_SURFELATLASTEXELS {
@@ -1931,6 +1730,54 @@ app_cvars! {
         implementations: []
     }
 
+    APP_R_WORLDGITEXEL {
+        runtime: CvarDef::new("r_worldGITexel", "24", "0..64", "Cached GI chart spacing in world units (default 24); 0 inherits r_cachedWorldTexel. Indirect light is low frequency; direct lighting resolution is unchanged. Rebakes.", CvarType::Int { min: 0, max: 64 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app| CvarValue::Int(crate::renderer::world_gi_texel_setting() as i32),
+            |app, value| { if let CvarValue::Int(v) = value { crate::renderer::set_world_gi_texel(v as u32); app.mark_config_dirty(); app.publish_ui(); } Ok(()) }),
+        config: CvarBinding {
+            load_video: Some(|_settings, _name, value, _context| { if let Ok(v) = value.parse::<u32>() { crate::renderer::set_world_gi_texel(v); } }),
+            archive: Some((18086, |_state| crate::renderer::world_gi_texel_setting().to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_R_WORLDGITRANSPORTRAYS {
+        runtime: CvarDef::new("r_worldGITransportRays", "32", "16..256", "Rays per transport patch. Larger values may reduce patch capacity under the GPU memory limit. Rebakes.", CvarType::Int { min: 16, max: 256 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app| CvarValue::Int(crate::renderer::world_gi_transport_rays() as i32),
+            |app, value| { if let CvarValue::Int(v) = value { crate::renderer::set_world_gi_transport_rays(v as u32); app.mark_config_dirty(); app.publish_ui(); } Ok(()) }),
+        config: CvarBinding {
+            load_video: Some(|_settings, _name, value, _context| { if let Ok(v) = value.parse::<u32>() { crate::renderer::set_world_gi_transport_rays(v); } }),
+            archive: Some((18081, |_state| crate::renderer::world_gi_transport_rays().to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_R_WORLDGITRANSPORTSPACING {
+        runtime: CvarDef::new("r_worldGITransportSpacing", "64", "16..256", "Requested transport patch spacing in world units. GPU capacity may increase actual spacing. Rebakes.", CvarType::Int { min: 16, max: 256 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app| CvarValue::Int(crate::renderer::world_gi_transport_spacing() as i32),
+            |app, value| { if let CvarValue::Int(v) = value { crate::renderer::set_world_gi_transport_spacing(v as u32); app.mark_config_dirty(); app.publish_ui(); } Ok(()) }),
+        config: CvarBinding {
+            load_video: Some(|_settings, _name, value, _context| { if let Ok(v) = value.parse::<u32>() { crate::renderer::set_world_gi_transport_spacing(v); } }),
+            archive: Some((18082, |_state| crate::renderer::world_gi_transport_spacing().to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_R_WORLDGILAMPSAMPLES {
+        runtime: CvarDef::new("r_worldGILampSamples", "8", "1..64", "Map lamp evaluations per transport patch. Rebakes.", CvarType::Int { min: 1, max: 64 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app| CvarValue::Int(crate::renderer::world_gi_lamp_samples() as i32),
+            |app, value| { if let CvarValue::Int(v) = value { crate::renderer::set_world_gi_lamp_samples(v as u32); app.mark_config_dirty(); app.publish_ui(); } Ok(()) }),
+        config: CvarBinding {
+            load_video: Some(|_settings, _name, value, _context| { if let Ok(v) = value.parse::<u32>() { crate::renderer::set_world_gi_lamp_samples(v); } }),
+            archive: Some((18083, |_state| crate::renderer::world_gi_lamp_samples().to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
     APP_R_WORLDGISAMPLES {
         runtime: CvarDef::new("r_worldGISamples", "1024", "64..16384", "Cached World GI paths per texel (rounded up to a multiple of 16). Invalidates disk cache.", CvarType::Int { min: 64, max: 16384 }, CvarFlags::ARCHIVE, LatchScope::None,
             |_app| CvarValue::Int(crate::renderer::world_gi_samples() as i32),
@@ -1961,6 +1808,30 @@ app_cvars! {
         implementations: []
     }
 
+    APP_R_WORLDGISTRENGTH {
+        runtime: CvarDef::new("r_worldGIStrength", "1", "0..16", "Live multiplier for cached BSP World GI diffuse contribution. 1 = physical bake, 0 = no contribution. No rebake.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app| CvarValue::String(crate::renderer::world_gi_strength().to_string()),
+            |app, value| {
+                let v = value.to_string().parse::<f32>().map_err(|_| "r_worldGIStrength: expected a finite number".to_owned())?;
+                if !v.is_finite() { return Err("r_worldGIStrength: expected a finite number".to_owned()); }
+                crate::renderer::set_world_gi_strength(v); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding {
+            load_video: Some(|_settings, _name, value, _context| { if let Ok(v) = value.parse::<f32>() { crate::renderer::set_world_gi_strength(v); } }),
+            archive: Some((17996, |_state| crate::renderer::world_gi_strength().to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_R_WORLDGIDEBUG {
+        runtime: CvarDef::new("r_worldGIDebug", "0", "0..3", "Cached BSP GI display: 0 normal, 1 diffuse GI contribution only, 2 raw flat irradiance, 3 receiver coverage (green covered, red missing samples, magenta invalid chart, yellow no atlas). Session-only. No rebake.", CvarType::Int { min: 0, max: 3 }, CvarFlags::NONE, LatchScope::None,
+            |_app| CvarValue::Int(crate::renderer::world_gi_debug() as i32),
+            |app, value| { if let CvarValue::Int(v) = value { crate::renderer::set_world_gi_debug(v as u32); app.publish_ui(); } Ok(()) }),
+        config: CvarBinding::NONE,
+        implementations: []
+    }
+
     APP_R_WORLDGIBOUNCES {
         runtime: CvarDef::new("r_worldGIBounces", "8", "1..16", "Cached World GI maximum diffuse surface bounces. Invalidates disk cache.", CvarType::Int { min: 1, max: 16 }, CvarFlags::ARCHIVE, LatchScope::None,
             |_app| CvarValue::Int(crate::renderer::world_gi_bounces() as i32),
@@ -1974,38 +1845,6 @@ app_cvars! {
             ..CvarBinding::NONE
         },
         implementations: []
-    }
-
-    APP_R_RCSPLITGRID {
-        runtime: CvarDef::new("r_rcSplitGrid", "", "0.5..256", "Split RC cascade-0 probe spacing in map units near the camera (doubles per LOD shell and per cascade). Default 3.94 = Chandra's base_grid_size 10 (cm) in inches. Smaller is sharper and uses more probes (r_rcSplitProbes). Applies live.", CvarType::String, CvarFlags::NONE, LatchScope::None,
-            |_app: &App| CvarValue::String(format!("{:.3}", crate::renderer::rc_split_grid())),
-            |app, value| App::cvar_set_rc_split_grid(app, APP_R_RCSPLITGRID.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_rc_split_grid, None),
-        config: CvarBinding::NONE,
-        implementations: [impl App {
-            fn cvar_set_rc_split_grid(&mut self, name: &str, value: &str) -> Result<(), String> {
-                let units = value.trim().parse::<f32>().ok().filter(|v| (0.5..=256.0).contains(v))
-                    .ok_or_else(|| format!("{name}: expected 0.5..256"))?;
-                crate::renderer::set_rc_split_grid(units);
-                Ok(())
-            }
-        }]
-    }
-
-    APP_R_RCSPLITPROBES {
-        runtime: CvarDef::new("r_rcSplitProbes", "", "12..20", "Split RC log2 cascade-0 probe budget (Chandra base_probes). 17 (default) = 131072 probes, about 600 MB; each step doubles memory. Raise it if large maps run out of probes. Applies live.", CvarType::String, CvarFlags::NONE, LatchScope::None,
-            |_app: &App| CvarValue::String(crate::renderer::rc_quality()[8].to_string()),
-            |app, value| App::cvar_set_rc_split_probes(app, APP_R_RCSPLITPROBES.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_rc_split_probes, None),
-        config: CvarBinding::NONE,
-        implementations: [impl App {
-            fn cvar_set_rc_split_probes(&mut self, name: &str, value: &str) -> Result<(), String> {
-                let log2 = value.trim().parse::<u32>().ok().filter(|v| (12..=20).contains(v))
-                    .ok_or_else(|| format!("{name}: expected 12..20"))?;
-                crate::renderer::set_rc_split_probes(log2);
-                Ok(())
-            }
-        }]
     }
 
     APP_R_DYNAMICLIGHTDEBUG {
@@ -2075,66 +1914,6 @@ app_cvars! {
         ]
     }
 
-    APP_R_FXPROMOTEDLIGHTCAP {
-        runtime: CvarDef::new(
-                "r_fxPromotedLightCap",
-                "",
-                "0..64",
-                "Maximum inferred EFX lights in Aggressive mode (default 24), excluding direct weapon beam projectors. 0 disables EFX inference only; authored EFX, direct weapon beams and gameplay saber lights are unaffected. Session-only, live.",
-                CvarType::String,
-                CvarFlags::NONE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_fxpromotedlightcap(app)),
-                |app, value| App::cvar_set_r_fxpromotedlightcap(app, APP_R_FXPROMOTEDLIGHTCAP.entry.name, &value.to_string()),
-            )
-            .with_text_setter(App::cvar_set_r_fxpromotedlightcap, None),
-        config: CvarBinding::NONE,
-        implementations: [
-            impl App {
-                fn cvar_get_r_fxpromotedlightcap(&self) -> String {
-                    crate::fx::light_promotion::aggressive_light_cap().to_string()
-                }
-                fn cvar_set_r_fxpromotedlightcap(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let cap = value.trim().parse::<usize>().ok()
-                        .filter(|cap| *cap <= 64)
-                        .ok_or_else(|| format!("{name}: expected an integer 0..64"))?;
-                    crate::fx::light_promotion::set_aggressive_light_cap(cap);
-                    Ok(())
-                }
-            }
-        ]
-    }
-
-    APP_R_FXPROMOTEDMINSIZE {
-        runtime: CvarDef::new(
-                "r_fxPromotedMinSize",
-                "",
-                "0..32",
-                "Minimum combined visual size of an inferred Aggressive EFX light (default 1.2 JKA units). Small nearby sparks merge before this is applied. 0 disables the threshold. Direct FX_AddLine weapon beams and authored Light{} are unchanged. Session-only, live.",
-                CvarType::String,
-                CvarFlags::NONE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_fxpromotedminsize(app)),
-                |app, value| App::cvar_set_r_fxpromotedminsize(app, APP_R_FXPROMOTEDMINSIZE.entry.name, &value.to_string()),
-            )
-            .with_text_setter(App::cvar_set_r_fxpromotedminsize, None),
-        config: CvarBinding::NONE,
-        implementations: [
-            impl App {
-                fn cvar_get_r_fxpromotedminsize(&self) -> String {
-                    crate::fx::light_promotion::promoted_min_size().to_string()
-                }
-                fn cvar_set_r_fxpromotedminsize(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let minimum = value.trim().parse::<f32>().ok()
-                        .filter(|value| value.is_finite() && (0.0..=32.0).contains(value))
-                        .ok_or_else(|| format!("{name}: expected a finite number 0..32"))?;
-                    crate::fx::light_promotion::set_promoted_min_size(minimum);
-                    Ok(())
-                }
-            }
-        ]
-    }
-
     APP_R_PROMOTEFXLIGHTS {
         runtime: CvarDef::new(
                 "r_promoteFxLights",
@@ -2183,81 +1962,6 @@ app_cvars! {
 
     // Legacy name still parses old configuration files. It is intentionally
     // neither archived nor persisted and cannot enable any lighting source.
-    APP_R_BAKEDLOCALLIGHTS {
-        runtime: CvarDef::new("r_bakedLocalLights", "", "0..1", "Deprecated no-op: choose individual Added Map Lights sources instead.", CvarType::String, CvarFlags::NONE, LatchScope::None,
-            |app| CvarValue::String(App::cvar_get_r_bakedlocallights(app)),
-            |app, value| App::cvar_set_r_bakedlocallights(app, APP_R_BAKEDLOCALLIGHTS.entry.name, &value.to_string()))
-            .with_text_setter(App::cvar_set_r_bakedlocallights, None),
-        config: CvarBinding {
-            load_video: Some(|_settings, _name, _value, _context| {}),
-            ..CvarBinding::NONE
-        },
-        implementations: [ impl App {
-            fn cvar_get_r_bakedlocallights(&self) -> String { bool_value(self.video.added_map_light_sources() != 0) }
-            fn cvar_set_r_bakedlocallights(&mut self, name: &str, value: &str) -> Result<(), String> {
-                Self::parse_cvar_bool(name, value)?;
-                self.console_status = "r_bakedLocalLights is obsolete; use the individual Added Map Lights source cvars".into();
-                self.publish_ui();
-                Ok(())
-            }
-        } ]
-    }
-
-    APP_R_CSMCOVERAGEAB {
-        runtime: CvarDef::new("r_csmCoverageAB", "", "0..1", "Session-only CSM A/B: 0 original receiver bounds and live passes (default), 1 tiled receiver coverage and empty live-pass skipping. Switch compiles/caches a shader variant; wait for it to settle before capture.", CvarType::String, CvarFlags::NONE, LatchScope::None,
-            |app| CvarValue::String(bool_value(app.video.csm_coverage_ab)),
-            |app, value| App::cvar_set_r_csmcoverageab(app, APP_R_CSMCOVERAGEAB.entry.name, &value.to_string()))
-            .with_text_setter(App::cvar_set_r_csmcoverageab, None),
-        config: CvarBinding::NONE,
-        implementations: [ impl App {
-            fn cvar_set_r_csmcoverageab(&mut self, name: &str, value: &str) -> Result<(), String> {
-                let enabled = Self::parse_cvar_bool(name, value)?;
-                self.video.csm_coverage_ab = enabled;
-                self.render_command(RenderCommand::SetCsmCoverageAB(enabled));
-                self.console_status = format!("CSM coverage A/B: {} (0=original; 1=tiles + empty-pass skipping). Wait for shader compilation before capture.", u8::from(enabled));
-                self.publish_ui();
-                Ok(())
-            }
-        } ]
-    }
-
-    APP_R_ENTITYFIXTURELIGHTINGAB {
-        runtime: CvarDef::new("r_entityFixtureLightingAB", "", "0..1", "Session-only: 0 existing entity lighting, 1 per-pixel authored fixture accents on models. Requires Relight map and CSM; independent of world accents. Raster experiment; hardware RT keeps its existing receiver.", CvarType::String, CvarFlags::NONE, LatchScope::None,
-            |app| CvarValue::String(bool_value(app.video.entity_fixture_lighting_ab)),
-            |app, value| App::cvar_set_r_entityfixturelightingab(app, APP_R_ENTITYFIXTURELIGHTINGAB.entry.name, &value.to_string()))
-            .with_text_setter(App::cvar_set_r_entityfixturelightingab, None),
-        config: CvarBinding::NONE,
-        implementations: [ impl App {
-            fn cvar_set_r_entityfixturelightingab(&mut self, name: &str, value: &str) -> Result<(), String> {
-                let enabled = Self::parse_cvar_bool(name, value)?;
-                self.video.entity_fixture_lighting_ab = enabled;
-                self.render_command(RenderCommand::SetEntityFixtureLightingAB(enabled));
-                self.console_status = format!("Entity fixture A/B: {} (0=control, 1=per-pixel fixture accents; requires Relight map + CSM).", u8::from(enabled));
-                self.publish_ui();
-                Ok(())
-            }
-        } ]
-    }
-
-    APP_R_LAMPSHADOWAB {
-        runtime: CvarDef::new("r_lampShadowAB", "", "0..4", "Session-only, no update-rate cap: 0 original cubemaps, 1 receiver octant rejection, 2 per-lamp caster prefilter, 3 combined, 4 conservative receiver early-out. Use perfcapture and r_gpuTimings to compare.", CvarType::String, CvarFlags::NONE, LatchScope::None,
-            |app| CvarValue::String(app.video.lamp_shadow_ab.to_string()),
-            |app, value| App::cvar_set_r_lampshadowab(app, APP_R_LAMPSHADOWAB.entry.name, &value.to_string()))
-            .with_text_setter(App::cvar_set_r_lampshadowab, None),
-        config: CvarBinding::NONE,
-        implementations: [ impl App {
-            fn cvar_set_r_lampshadowab(&mut self, name: &str, value: &str) -> Result<(), String> {
-                let mode = value.trim().parse::<u8>().map_err(|_| format!("{name}: expected 0..4"))?;
-                if mode > 4 { return Err(format!("{name}: expected 0..4")); }
-                self.video.lamp_shadow_ab = mode;
-                self.render_command(RenderCommand::SetLampShadowAB(mode));
-                self.console_status = format!("Lamp shadow A/B: {mode} (0=baseline; 1=receiver; 2=caster prep; 3=both; 4=receiver early-out)");
-                self.publish_ui();
-                Ok(())
-            }
-        } ]
-    }
-
     APP_R_BAKEDLOCALGLOW {
         runtime: CvarDef::new("r_bakedLocalGlow", "1", "0..1", "Use static shader glow emitters as lamp-shadow sources; does not authorize added illumination.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app| CvarValue::String(App::cvar_get_r_bakedlocalglow(app)),
@@ -2380,39 +2084,6 @@ app_cvars! {
 
     // An explicit group *action* for console compatibility; never a second
     // archived master. Component cvars are the canonical persisted state.
-    APP_R_PROMOTESHADERLIGHTS {
-        runtime: CvarDef::new("r_promoteShaderLights", "", "0..1", "Compatibility group action: sets the three shader source switches together.", CvarType::String, CvarFlags::NONE, LatchScope::None,
-            |app| CvarValue::String(App::cvar_get_r_promoteshaderlights(app)),
-            |app, value| App::cvar_set_r_promoteshaderlights(app, APP_R_PROMOTESHADERLIGHTS.entry.name, &value.to_string()))
-            .with_text_setter(App::cvar_set_r_promoteshaderlights, None),
-        config: CvarBinding {
-            load_video: Some(|settings, _name, value, _context| {
-                // The individual archived component cvars have later precedence.
-                if let Some(on) = parse_bool(value) {
-                    settings.promote_shader_glow = on;
-                    settings.promote_shader_additive = on;
-                    settings.promote_shader_emissive = on;
-                }
-            }),
-            ..CvarBinding::NONE
-        },
-        implementations: [ impl App {
-            fn cvar_get_r_promoteshaderlights(&self) -> String {
-                bool_value(self.video.promote_shader_glow || self.video.promote_shader_additive || self.video.promote_shader_emissive)
-            }
-            fn cvar_set_r_promoteshaderlights(&mut self, name: &str, value: &str) -> Result<(), String> {
-                let on = Self::parse_cvar_bool(name, value)?;
-                self.video.promote_shader_glow = on;
-                self.video.promote_shader_additive = on;
-                self.video.promote_shader_emissive = on;
-                self.sync_added_map_lights();
-                self.mark_config_dirty();
-                self.publish_ui();
-                Ok(())
-            }
-        } ]
-    }
-
     APP_R_PROMOTESHADERGLOW {
         runtime: CvarDef::new(
                 "r_promoteShaderGlow",
@@ -2516,29 +2187,28 @@ app_cvars! {
     }
 
     APP_R_DYNAMICSHADOWS {
-        runtime: CvarDef::new("r_dynamicShadows", "", "off|blob|realistic", "Off, vanilla blob, or static/rigid shadow maps with skeletal capsule shadows. Legacy entity and CSM names select Realistic. Relighting can retain internal static visibility when Off or Blob is selected.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_r_dynamicshadows(app)), |app, value| App::cvar_set_r_dynamicshadows(app, APP_R_DYNAMICSHADOWS.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_dynamicshadows, None),
+        runtime: CvarDef::new("cg_shadows", "", "0..2", "Entity shadows (OpenJK name): 0 off, 1 vanilla blob drop shadow, 2 static/rigid shadow maps with skeletal capsule shadows. Also accepts off|blob|realistic; legacy entity and CSM names select 2. Relighting can retain internal static visibility when Off or Blob is selected.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_r_dynamicshadows(app)), |app, value| App::cvar_set_r_dynamicshadows(app, APP_R_DYNAMICSHADOWS.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_dynamicshadows, None),
         config: CvarBinding {
-                load_video: Some(|settings, _name, value, context| {
+                load_video: Some(|settings, _name, value, _context| {
                     if let Some(mode) = DynamicShadowsMode::from_config(value) {
                         settings.dynamic_shadows = mode;
-                        context.dynamic_shadows_mode_seen = true;
                     }
                 }),
                 archive: Some((141, |state| {
                     let settings = state.video;
-                    format!("{}", settings.dynamic_shadows.config_value())
+                    settings.dynamic_shadows.cg_shadows_value().to_owned()
                 })),
                 ..CvarBinding::NONE
             },
         implementations: [
             impl App {
                 fn cvar_get_r_dynamicshadows(&self) -> String {
-                    self.video.dynamic_shadows.config_value().to_owned()
+                    self.video.dynamic_shadows.cg_shadows_value().to_owned()
                 }
                 fn cvar_set_r_dynamicshadows(&mut self, name: &str, value: &str) -> Result<(), String> {
                     {
                         self.video.dynamic_shadows = DynamicShadowsMode::from_config(value)
-                            .ok_or_else(|| format!("{name}: expected off|blob|realistic"))?.menu_mode();
+                            .ok_or_else(|| format!("{name}: expected 0, 1 or 2"))?.menu_mode();
                         self.video.cascaded_shadows =
                             self.video.dynamic_shadows.is_csm();
                         self.sync_cascaded_shadows();
@@ -2643,40 +2313,6 @@ app_cvars! {
         ]
     }
 
-    APP_R_ENTITYSHADOWLIGHT {
-        runtime: CvarDef::new("r_entityShadowLight", "", "lightgrid|authored", "Entity-map shadow light: baked lightgrid direction, or the strongest authored map light's real position.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_r_entityshadowlight(app)), |app, value| App::cvar_set_r_entityshadowlight(app, APP_R_ENTITYSHADOWLIGHT.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_entityshadowlight, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.entity_shadow_light =
-                            EntityShadowLight::from_config(value).unwrap_or(settings.entity_shadow_light)
-                    }
-                }),
-                archive: Some((146, |state| {
-                    let settings = state.video;
-                    format!("{}", settings.entity_shadow_light.config_value())
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_entityshadowlight(&self) -> String {
-                    self.video.entity_shadow_light.config_value().to_owned()
-                }
-                fn cvar_set_r_entityshadowlight(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    {
-                        self.video.entity_shadow_light = EntityShadowLight::from_config(value)
-                            .ok_or_else(|| format!("{name}: expected lightgrid|authored"))?;
-                        self.sync_entity_shadow_light();
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
-                    Ok(())
-                }
-            }
-        ]
-    }
-
     APP_R_BAKEDSUNREMOVAL {
         runtime: CvarDef::new("r_bakedSunRemoval", "", "0..1", "Subtract authored direct sun in BSP lightmap UVs and compiler lighting units when bake settings are known; use measured fits or conservative estimates otherwise. 0 preserves baked lighting; 1 applies the full estimate. Does not add a replacement light.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_r_bakedsunremoval(app)), |app, value| App::cvar_set_r_bakedsunremoval(app, APP_R_BAKEDSUNREMOVAL.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_bakedsunremoval, None),
         config: CvarBinding {
@@ -2750,37 +2386,6 @@ app_cvars! {
         }]
     }
 
-    APP_R_STATICWORLDCSM {
-        runtime: CvarDef::new(
-            "r_staticWorldCsm", "", "0|1",
-            "Relighting: include static BSP/map geometry in directional CSM. Requires Relight map and Cascaded Shadow Maps for entities. Off keeps baked static shadows and only redraws moving casters.",
-            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
-            |app| CvarValue::String(bool_value(app.video.static_world_csm)),
-            |app, value| App::cvar_set_r_staticworldcsm(app, APP_R_STATICWORLDCSM.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_r_staticworldcsm, None),
-        config: CvarBinding {
-            load_video: Some(|settings, _name, value, context| {
-                if let Some(enabled) = parse_bool(value) {
-                    settings.static_world_csm = enabled;
-                    context.static_world_csm_seen = true;
-                }
-            }),
-            archive: Some((26047, |state| bool_value(state.video.static_world_csm))),
-            ..CvarBinding::NONE
-        },
-        implementations: [
-            impl App {
-                fn cvar_set_r_staticworldcsm(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    self.video.static_world_csm = Self::parse_cvar_bool(name, value)?;
-                    self.sync_cascaded_shadows();
-                    self.mark_config_dirty();
-                    self.publish_ui();
-                    Ok(())
-                }
-            }
-        ]
-    }
-
     APP_R_SUNLIGHTING {
         runtime: CvarDef::new("r_sunLighting", "", "0|1", "Add live directional sunlight to BSP lightmaps after baked-sun removal. Independent of removal strength and its cache. Use CSM sun shadows for occlusion. Enabled by default; Relighting Off still preserves authored lighting.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(if app.video.sun_lighting { "1".into() } else { "0".into() }), |app, value| App::cvar_set_r_sunlighting(app, APP_R_SUNLIGHTING.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_sunlighting, None),
         config: CvarBinding {
@@ -2849,87 +2454,6 @@ app_cvars! {
         } ]
     }
 
-    APP_R_BLOBSHADOWNPCS {
-        runtime: CvarDef::new("r_blobShadowNPCs", "", "0..2", "Blob/contact shadow casters: 0 players only (default), 1 players and scaled non-vehicle NPCs, 2 also scaled vehicles. Uses cached GLM footprint and iModelScale.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
-            |app: &App| CvarValue::String(app.video.blob_shadow_npcs.to_string()),
-            |app, value| App::cvar_set_r_blobshadownpcs(app, APP_R_BLOBSHADOWNPCS.entry.name, &value.to_string()))
-            .with_text_setter(App::cvar_set_r_blobshadownpcs, None),
-        config: CvarBinding {
-            load_video: Some(|settings, _name, value, _context| {
-                if let Ok(mode) = value.trim().parse::<u8>() {
-                    if mode <= 2 { settings.blob_shadow_npcs = mode; }
-                }
-            }),
-            archive: Some((26075, |state| state.video.blob_shadow_npcs.to_string())),
-            ..CvarBinding::NONE
-        },
-        implementations: [ impl App {
-            fn cvar_set_r_blobshadownpcs(&mut self, name: &str, value: &str) -> Result<(), String> {
-                let mode = value.trim().parse::<u8>()
-                    .map_err(|_| format!("{name}: expected 0, 1 or 2"))?;
-                if mode > 2 { return Err(format!("{name}: expected 0, 1 or 2")); }
-                self.video.blob_shadow_npcs = mode;
-                self.mark_config_dirty();
-                self.publish_ui();
-                Ok(())
-            }
-        } ]
-    }
-
-    APP_R_PLAYERCONTACTSHADOWS {
-        runtime: CvarDef::new("r_playerContactShadows", "", "0..4", "Realistic player foot-contact opacity multiplier: 0 off, 1 normal, 2 double strength. Adaptive to directional shadow strength; preserves airborne fade. Classic Blob and Off are unchanged. Default 3.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
-            |app| CvarValue::String(format!("{:.3}", app.video.player_contact_shadows)),
-            |app, value| App::cvar_set_r_playercontactshadows(app, APP_R_PLAYERCONTACTSHADOWS.entry.name, &value.to_string()))
-            .with_text_setter(App::cvar_set_r_playercontactshadows, None),
-        config: CvarBinding {
-            load_video: Some(|settings, _name, value, _context| {
-                if let Ok(scale) = value.parse::<f32>() {
-                    if scale.is_finite() { settings.player_contact_shadows = scale.clamp(0.0, 4.0); }
-                } else if let Some(on) = parse_bool(value) {
-                    settings.player_contact_shadows = if on { 1.0 } else { 0.0 };
-                }
-            }),
-            archive: Some((26047, |state| format!("{:.3}", state.video.player_contact_shadows))),
-            ..CvarBinding::NONE
-        },
-        implementations: [ impl App {
-            fn cvar_set_r_playercontactshadows(&mut self, name: &str, value: &str) -> Result<(), String> {
-                self.video.player_contact_shadows = Self::parse_cvar_finite(name, value)?.clamp(0.0, 4.0);
-                self.mark_config_dirty();
-                self.publish_ui();
-                Ok(())
-            }
-        } ]
-    }
-
-    APP_R_LIGHTMAPSMOOTHING {
-        runtime: CvarDef::new("r_lightmapSmoothing", "", "0..2", "Lightmap A/B: 0 original bilinear (default), 1 precomputed clamped Catmull-Rom bicubic, 2 softer cubic B-spline. Live; only regenerates cached lightmaps when changed. No extra world fragment texture samples.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(app.video.lightmap_smoothing.to_string()), |app, value| App::cvar_set_r_lightmapsmoothing(app, APP_R_LIGHTMAPSMOOTHING.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_lightmapsmoothing, None),
-        config: CvarBinding {
-            load_video: Some(|settings, _name, value, _context| {
-                if let Ok(mode) = value.trim().parse::<u8>() {
-                    if mode <= 2 { settings.lightmap_smoothing = mode; }
-                }
-            }),
-            archive: Some((26048, |state| state.video.lightmap_smoothing.to_string())),
-            ..CvarBinding::NONE
-        },
-        implementations: [ impl App {
-            fn cvar_set_r_lightmapsmoothing(&mut self, name: &str, value: &str) -> Result<(), String> {
-                let mode = value.trim().parse::<u8>()
-                    .map_err(|_| format!("{name}: expected 0, 1 or 2"))?;
-                if mode > 2 { return Err(format!("{name}: expected 0, 1 or 2")); }
-                if self.video.lightmap_smoothing != mode {
-                    self.video.lightmap_smoothing = mode;
-                    self.sync_post_effects();
-                    self.mark_config_dirty();
-                    self.publish_ui();
-                }
-                self.console_status = format!("LIGHTMAP SMOOTHING: {mode} ({})", ["original bilinear", "bicubic", "soft bicubic"][mode as usize]);
-                Ok(())
-            }
-        } ]
-    }
-
     APP_R_BAKEDSUNANGULARDIAMETER {
         runtime: CvarDef::new("r_bakedSunAngularDiameter", "", "0..4 degrees", "Cached sun/moon full angular diameter, in degrees. 0 = hard directional source; 0.53 = realistic celestial disc. Finite-disc visibility integration; changes rebake static sunlight only. No runtime CSM changes.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(format!("{:.2}", app.video.baked_sun_angular_diameter)), |app, value| App::cvar_set_r_bakedsunangulardiameter(app, APP_R_BAKEDSUNANGULARDIAMETER.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_bakedsunangulardiameter, None),
         config: CvarBinding {
@@ -2958,7 +2482,7 @@ app_cvars! {
 
 
     APP_R_BAKEDSUNAA {
-        runtime: CvarDef::new("r_bakedSunAA", "", "0..3", "Static sunlight bake A/B: 0 original single-ray luxels, 1 chart-aware visibility edge filter, 2 adaptive 2x2 subluxel tracing, 3 adaptive 4x4 subluxel tracing (default; cached relighting additionally refines mixed cells to 8x8). Cached mode retains bounded fine edge tiles and samples them at runtime; other modes keep the original AA behavior.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(app.video.baked_sun_aa.to_string()), |app, value| App::cvar_set_r_bakedsunaa(app, APP_R_BAKEDSUNAA.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_bakedsunaa, None),
+        runtime: CvarDef::new("r_bakedSunAA", "", "0..3", "Static direct-light bake AA (sun/moon and local lights): 0 center samples, 1 chart-aware visibility edge filter, 2 adaptive 2x2 subluxel tracing, 3 adaptive 4x4 subluxel tracing (default; local lights and cached sunlight refine mixed cells to 8x8). Local rectangular emitter visibility is refined in modes 2/3. Cached sunlight retains bounded fine runtime edge tiles.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(app.video.baked_sun_aa.to_string()), |app, value| App::cvar_set_r_bakedsunaa(app, APP_R_BAKEDSUNAA.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_bakedsunaa, None),
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
                 if let Ok(mode) = value.trim().parse::<u8>() {
@@ -2979,7 +2503,7 @@ app_cvars! {
                     self.mark_config_dirty();
                     self.publish_ui();
                 }
-                self.console_status = format!("BAKED SUN AA: {mode} ({})", ["original", "edge filter", "adaptive 2x2", "adaptive 4x4"][mode as usize]);
+                self.console_status = format!("BAKED LIGHTING AA: {mode} ({})", ["original", "edge filter", "adaptive 2x2", "adaptive 4x4"][mode as usize]);
                 Ok(())
             }
         } ]
@@ -3012,7 +2536,7 @@ app_cvars! {
     }
 
     APP_R_BAKEDSUNNORMALS {
-        runtime: CvarDef::new("r_bakedSunNormals", "", "0..2", "Static sun bake receiver normals A/B: 0 authored vertex normals (flat brush facets), 1 shared-edge smoothing, same material, 45 degree crease (default), 2 vertex-position auto-smooth, 45 degree crease, any material/chart, handles T-junctions and split charts. Casters and dynamic CSM are unchanged. Rebakes. Session-only.", CvarType::String, CvarFlags::NONE, LatchScope::None, |app| CvarValue::String(app.video.sun_receiver_normals.to_string()), |app, value| App::cvar_set_r_bakedsunnormals(app, APP_R_BAKEDSUNNORMALS.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_bakedsunnormals, None),
+        runtime: CvarDef::new("r_bakedSunNormals", "", "0..2", "Static direct-light bake receiver normals A/B: 0 authored vertex normals (flat brush facets), 1 shared-edge smoothing, same material, 45 degree crease (default), 2 vertex-position auto-smooth, 45 degree crease, any material/chart, handles T-junctions and split charts. Casters and dynamic CSM are unchanged. Rebakes. Session-only.", CvarType::String, CvarFlags::NONE, LatchScope::None, |app| CvarValue::String(app.video.sun_receiver_normals.to_string()), |app, value| App::cvar_set_r_bakedsunnormals(app, APP_R_BAKEDSUNNORMALS.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_bakedsunnormals, None),
         config: CvarBinding::NONE,
         implementations: [ impl App {
             fn cvar_set_r_bakedsunnormals(&mut self, name: &str, value: &str) -> Result<(), String> {
@@ -3023,31 +2547,7 @@ app_cvars! {
                     self.video.sun_receiver_normals = mode;
                     self.sync_post_effects();
                 }
-                self.console_status = format!("BAKED SUN NORMALS: {mode} ({})", ["authored", "shared-edge smooth", "auto-smooth"][mode as usize]);
-                Ok(())
-            }
-        } ]
-    }
-
-    APP_R_SKYWORLDBAKEAB {
-        runtime: CvarDef::new("r_skyWorldBakeAB", "", "0|1", "Static sky relighting A/B (default 1; requires CSM and r_bakedSunCache 1): 0=A, authored lightmap without sky gain; 1=B, shared atmospheric sky gain in cached BSP lightmaps and eligible vertex-lit surfaces. Session-only.", CvarType::String, CvarFlags::NONE, LatchScope::None, |app| CvarValue::String(app.video.sky_world_bake_ab.to_string()), |app, value| App::cvar_set_r_skyworldbakeab(app, APP_R_SKYWORLDBAKEAB.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_skyworldbakeab, None),
-        config: CvarBinding::NONE,
-        implementations: [ impl App {
-            fn cvar_set_r_skyworldbakeab(&mut self, name: &str, value: &str) -> Result<(), String> {
-                let mode = value.trim().parse::<u8>()
-                    .ok().filter(|mode| *mode <= 1)
-                    .ok_or_else(|| format!("{name}: expected 0 or 1"))?;
-                if self.video.sky_world_bake_ab != mode {
-                    self.video.sky_world_bake_ab = mode;
-                    self.sync_post_effects();
-                }
-                self.console_status = if mode == 0 {
-                    "SKY BAKE A/B: A = original relighting (no baked sky gain). Legacy fullscreen sky lighting is disabled.".to_owned()
-                } else if !self.video.dynamic_shadows.is_csm() || !self.video.baked_sun_cache {
-                    "SKY BAKE A/B: B selected, but requires CSM and r_bakedSunCache 1.".to_owned()
-                } else {
-                    "SKY BAKE A/B: B = sky illumination baked into BSP lightmaps and eligible vertex-lit surfaces; static bake requested.".to_owned()
-                };
+                self.console_status = format!("BAKED LIGHTING NORMALS: {mode} ({})", ["authored", "shared-edge smooth", "auto-smooth"][mode as usize]);
                 Ok(())
             }
         } ]
@@ -3088,7 +2588,7 @@ app_cvars! {
     }
 
     APP_R_SKYWORLDLIGHTISOLATION {
-        runtime: CvarDef::new("r_skyWorldLightIsolation", "1", "0|1", "Protect authored room lighting using cached direct and two-bounce sky transport (0 legacy, 1 transport-weighted). Outdoor shadows follow day/night lighting; sealed rooms retain their authored illumination. Baked: use r_skyWorldBakeAB 1. Realtime: route static BSP sky into the cached composition while retaining live CSM shadows. Approximate: original BSP lightmaps do not separate sky GI from every compiled point light.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+        runtime: CvarDef::new("r_skyWorldLightIsolation", "1", "0|1", "Protect authored room lighting using cached direct and two-bounce sky transport (0 legacy, 1 transport-weighted). Outdoor shadows follow day/night lighting; sealed rooms retain their authored illumination. Realtime: route static BSP sky into the cached composition while retaining live CSM shadows. Approximate: original BSP lightmaps do not separate sky GI from every compiled point light.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app| CvarValue::String(bool_value(app.video.sky_world_light_isolation)),
             |app, value| App::cvar_set_r_skyworldlightisolation(app, APP_R_SKYWORLDLIGHTISOLATION.entry.name, &value.to_string()))
             .with_text_setter(App::cvar_set_r_skyworldlightisolation, None),
@@ -3119,7 +2619,7 @@ app_cvars! {
     }
 
     APP_R_BAKEDSUNTERMINATOR {
-        runtime: CvarDef::new("r_bakedSunTerminator", "", "0|1", "Static sun bake A/B: 1 starts each sun ray on the curved surface implied by the smoothed normals (Hanika shadow-terminator fix), so coarse curved walls do not self-shadow facet by facet at low sun angles. 0 starts on the flat polygon. Rebakes. Session-only.", CvarType::String, CvarFlags::NONE, LatchScope::None, |app| CvarValue::String(bool_value(app.video.sun_terminator)), |app, value| App::cvar_set_r_bakedsunterminator(app, APP_R_BAKEDSUNTERMINATOR.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_bakedsunterminator, None),
+        runtime: CvarDef::new("r_bakedSunTerminator", "", "0|1", "Static direct-light bake A/B: 1 starts each baked direct-light ray on the curved surface implied by the smoothed normals (Hanika shadow-terminator fix), so coarse curved walls do not self-shadow facet by facet at low sun angles. 0 starts on the flat polygon. Rebakes. Session-only.", CvarType::String, CvarFlags::NONE, LatchScope::None, |app| CvarValue::String(bool_value(app.video.sun_terminator)), |app, value| App::cvar_set_r_bakedsunterminator(app, APP_R_BAKEDSUNTERMINATOR.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_bakedsunterminator, None),
         config: CvarBinding::NONE,
         implementations: [ impl App {
             fn cvar_set_r_bakedsunterminator(&mut self, name: &str, value: &str) -> Result<(), String> {
@@ -3128,39 +2628,7 @@ app_cvars! {
                     self.video.sun_terminator = enabled;
                     self.sync_post_effects();
                 }
-                self.console_status = format!("BAKED SUN TERMINATOR: {}", if enabled { "curved origins" } else { "flat origins" });
-                Ok(())
-            }
-        } ]
-    }
-
-    APP_R_BAKETHREADS {
-        runtime: CvarDef::new("r_bakeThreads", "", "0..32", "Relighting bake Rayon workers: 0 automatic (reserves main/render/audio, active game jobs, and one spare logical CPU; no 4-worker cap); 1..32 forces that many workers for static sunlight and authored-sun calibration. Takes effect on the next bake; higher values may reduce gameplay FPS while baking.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(app.video.bake_threads.to_string()), |app, value| App::cvar_set_r_bakethreads(app, APP_R_BAKETHREADS.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_bakethreads, None),
-        config: CvarBinding {
-            load_video: Some(|settings, _name, value, _context| {
-                if let Ok(workers) = value.trim().parse::<u8>() {
-                    if workers <= 32 { settings.bake_threads = workers; }
-                }
-            }),
-            archive: Some((26050, |state| state.video.bake_threads.to_string())),
-            ..CvarBinding::NONE
-        },
-        implementations: [ impl App {
-            fn cvar_set_r_bakethreads(&mut self, name: &str, value: &str) -> Result<(), String> {
-                let workers = value.trim().parse::<u8>()
-                    .map_err(|_| format!("{name}: expected a whole number from 0 to 32"))?;
-                if workers > 32 { return Err(format!("{name}: expected a whole number from 0 to 32")); }
-                if self.video.bake_threads != workers {
-                    self.video.bake_threads = workers;
-                    self.sync_post_effects();
-                    self.mark_config_dirty();
-                    self.publish_ui();
-                }
-                self.console_status = if workers == 0 {
-                    "BAKE THREADS: automatic (applies to the next bake)".into()
-                } else {
-                    format!("BAKE THREADS: {workers} (applies to the next bake)")
-                };
+                self.console_status = format!("BAKED LIGHTING TERMINATOR: {}", if enabled { "curved origins" } else { "flat origins" });
                 Ok(())
             }
         } ]
@@ -3296,6 +2764,25 @@ app_cvars! {
         ]
     }
 
+    APP_R_RELIGHTAMBIENTAUTO {
+        runtime: CvarDef::new("r_relightAmbientAuto", "1", "0|1", "Use authored map ambient in Baked and Live relighting; 0 uses manual ambient.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app| CvarValue::String(app.video.relight_ambient_auto.to_string()), |app,value| App::cvar_set_relight_ambient_auto(app, APP_R_RELIGHTAMBIENTAUTO.entry.name, &value.to_string())).with_text_setter(App::cvar_set_relight_ambient_auto, None),
+        config: CvarBinding { load_video: Some(|settings, _name, value, _context| { settings.relight_ambient_auto = parse_bool(value).unwrap_or(settings.relight_ambient_auto); }), archive: Some((26082, |state| state.video.relight_ambient_auto.to_string())), ..CvarBinding::NONE },
+        implementations: [impl App { fn cvar_set_relight_ambient_auto(app: &mut Self, name: &str, value: &str) -> Result<(), String> {
+            app.video.relight_ambient_auto = parse_bool(value).ok_or_else(|| format!("{name} expects 0/1"))?;
+            app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+        }}]
+    }
+    APP_R_RELIGHTAMBIENT {
+        runtime: CvarDef::new("r_relightAmbient", "0.025", "0..1", "Manual neutral linear ambient in Cached and Full realtime (r_relightAmbientAuto 0); 0.01 = 1% linear intensity.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app| CvarValue::String(app.video.relight_ambient.to_string()), |app,value| App::cvar_set_relight_ambient(app, APP_R_RELIGHTAMBIENT.entry.name, &value.to_string())).with_text_setter(App::cvar_set_relight_ambient, None),
+        config: CvarBinding { load_video: Some(|settings, _name, value, _context| { if let Ok(v) = value.parse::<f32>() { if v.is_finite() { settings.relight_ambient = v.clamp(0.0, 1.0); } } }), archive: Some((26083, |state| state.video.relight_ambient.to_string())), ..CvarBinding::NONE },
+        implementations: [impl App { fn cvar_set_relight_ambient(app: &mut Self, name: &str, value: &str) -> Result<(), String> {
+            app.video.relight_ambient = Self::parse_cvar_finite(name, value)?.clamp(0.0, 1.0);
+            app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+        }}]
+    }
+
     APP_R_BAKEDINDIRECTSATURATION {
         runtime: CvarDef::new("r_bakedIndirectSaturation", "", "0..2", "Saturation multiplier for residual baked illumination only, not textures or dynamic sunlight.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_r_bakedindirectsaturation_get(app)), |app, value| App::cvar_r_bakedindirectsaturation_set(app, APP_R_BAKEDINDIRECTSATURATION.entry.name, &value.to_string())).with_text_setter(App::cvar_r_bakedindirectsaturation_set, None),
         config: CvarBinding {
@@ -3369,38 +2856,6 @@ app_cvars! {
                 }
                 fn cvar_r_bakedindirecthighlightpreserve_set(&mut self, name: &str, value: &str) -> Result<(), String> {
                     self.video.baked_indirect_highlight_preserve = Self::parse_cvar_finite(name, value)?.clamp(0.0, 1.0);
-                    self.sync_post_effects();
-                    self.mark_config_dirty();
-                    self.publish_ui();
-                    Ok(())
-                }
-            }
-        ]
-    }
-
-    APP_R_ENTITYSUNLIGHTING {
-        runtime: CvarDef::new("r_entitySunLighting", "", "0..1", "Legacy entity sun replacement preference. Relighting Baked and Realtime automatically update the selected BSP entity lightgrid and share live model sky lighting; Off preserves the authored lighting.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_r_entitysunlighting(app)), |app, value| App::cvar_set_r_entitysunlighting(app, APP_R_ENTITYSUNLIGHTING.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_entitysunlighting, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.entity_sun_lighting =
-                            parse_bool(value).unwrap_or(settings.entity_sun_lighting)
-                    }
-                }),
-                archive: Some((58, |state| {
-                    let settings = state.video;
-                    format!("{}", u8::from(settings.entity_sun_lighting))
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_entitysunlighting(&self) -> String {
-                    bool_value(self.video.entity_sun_lighting)
-                }
-                fn cvar_set_r_entitysunlighting(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let enabled = Self::parse_cvar_bool(name, value)?;
-                    self.video.entity_sun_lighting = enabled;
                     self.sync_post_effects();
                     self.mark_config_dirty();
                     self.publish_ui();
@@ -7252,42 +6707,6 @@ app_cvars! {
                     self.sync_post_effects();
                     self.mark_config_dirty();
                     self.publish_ui();
-                    Ok(())
-                }
-            }
-        ]
-    }
-
-    APP_R_VOXELPROBEGI {
-        runtime: CvarDef::new("r_voxelProbeGI", "", "0..1", "Voxel/probe indirect lighting; enabling it on a map prepared without GI requires vid_restart.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_r_voxelprobegi(app)), |app, value| App::cvar_set_r_voxelprobegi(app, APP_R_VOXELPROBEGI.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_voxelprobegi, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.voxel_probe_gi = parse_bool(value).unwrap_or(settings.voxel_probe_gi)
-                    }
-                }),
-                archive: Some((143, |state| {
-                    let settings = state.video;
-                    format!("{}", u8::from(settings.voxel_probe_gi))
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_voxelprobegi(&self) -> String {
-                    bool_value(self.video.voxel_probe_gi)
-                }
-                fn cvar_set_r_voxelprobegi(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    {
-                        self.video.voxel_probe_gi = Self::parse_cvar_bool(name, value)?;
-                        self.sync_voxel_probe_gi();
-                        self.mark_config_dirty();
-                        if self.map_prepare_restart_required() {
-                            self.console_status =
-                                "VOXEL / PROBE GI: PRESS APPLY VIDEO SETTINGS OR RUN VID_RESTART".into();
-                        }
-                        self.publish_ui();
-                    }
                     Ok(())
                 }
             }

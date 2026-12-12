@@ -1,10 +1,9 @@
-//! Setup > Video > Ocean, natively: water promotion and the Godot, Blue
-//! Water / Hybrid and Lakes controls (egui `egui_water`, `egui_blue_water`,
+//! Setup > Video > Ocean, natively: water promotion and the Godot, Hybrid and Lakes controls (egui `egui_water`, `egui_blue_water`,
 //! `egui_lakes`).
 use super::video::{act, act_n, act_text, VideoId};
 use super::{step_decimals, Rows, Value};
 use crate::app::egui_settings::{
-    OCEAN_FOAM_COLOR, OCEAN_MAP_SIZE, OCEAN_MESH_QUALITY, OCEAN_NORMAL_STRENGTH, OCEAN_ROUGHNESS, OCEAN_SEA_SPRAY,
+    OCEAN_FOAM_COLOR, OCEAN_MAP_SIZE, OCEAN_MESH_QUALITY, OCEAN_NORMAL_STRENGTH, OCEAN_SEA_SPRAY,
     OCEAN_UPDATES, OCEAN_WATER_COLOR, OCEAN_WIND_FOAM,
 };
 use crate::app::egui_theme::Reset as R;
@@ -13,7 +12,8 @@ use crate::ocean::{links, OceanSettings};
 use crate::ui::color_picker::hex;
 use crate::ui::kit::Tone;
 
-const RENDERERS: [&str; 5] = ["Off / JKA", "Godot", "Blue Water", "Hybrid", "Lakes / ponds"];
+const RENDERERS: [&str; 4] = ["Off / JKA", "Godot", "Hybrid", "Lakes / ponds"];
+const RENDERER_TYPES: [u8; 4] = [0, 1, 3, 4];
 const MAP_SIZES: [u32; 4] = [128, 256, 512, 1024];
 const CASCADE_FIELDS: [(&str, &str, f32, f32); 12] = [
     ("Tile length X", "Repeat size along X, in metres. Larger values carry broader waves and repeat less often.", 1.0, 2000.0),
@@ -117,7 +117,7 @@ impl App {
         }
     }
 
-    /// Edit the shared ocean settings (Blue Water, Hybrid, Lakes).
+    /// Edit the shared ocean settings (Hybrid, Lakes).
     pub(super) fn edit_shared_ocean(&mut self, edit: impl FnOnce(&mut OceanSettings)) {
         let mut settings = self.video.ocean_settings;
         edit(&mut settings);
@@ -140,14 +140,17 @@ impl App {
     }
 
     pub(super) fn ocean_rows(&self, rows: &mut Rows) -> (String, String) {
-        let title = ("Ocean".to_owned(), "Stock JKA, Godot, Blue Water or Hybrid promoted water.".to_owned());
+        let title = ("Ocean".to_owned(), "Stock JKA, Godot, Hybrid or lakes / ponds.".to_owned());
         rows.section("Water promotion");
         rows.dropdown(act(|app, value| if let Value::Index(k) = value {
-                if k as u8 != app.ocean_type() { app.set_ocean_type(k.min(4) as u8) }
+                if let Some(&kind) = RENDERER_TYPES.get(k) {
+                    if kind != app.ocean_type() { app.set_ocean_type(kind) }
+                }
             }),
             "Water renderer",
             "How map water is promoted. Off keeps stock JKA water. Lakes / ponds uses Half-Life 2 (Source) water over subtle noise relief, without ocean FFT or an infinite horizon. Switch live to compare; sky and clouds are independent.",
-            "r_ocean", &RENDERERS, usize::from(self.ocean_type()).min(4));
+            "r_ocean", &RENDERERS, RENDERER_TYPES.iter().position(|&kind| kind == self.ocean_type()).unwrap_or(2));
+        rows.pending_key("ocean");
         if !self.video.ocean {
             rows.note("Stock JKA water is active; promoted-ocean simulation and shading are off.", Tone::Dim);
             return title;
@@ -158,7 +161,7 @@ impl App {
         match self.video.ocean_settings.backend {
             3 => self.lake_rows(rows),
             0 => self.godot_ocean_rows(rows),
-            _ => self.blue_water_rows(rows),
+            _ => self.hybrid_rows(rows),
         }
         title
     }
@@ -166,7 +169,7 @@ impl App {
     fn lake_rows(&self, rows: &mut Rows) {
         let lake = &self.video.ocean_settings.lake;
         let d = crate::ocean::LakeSettings::default();
-        rows.section("Blue Water lakes & ponds");
+        rows.section("Lakes & ponds");
         rows.note("Half-Life 2 water: refraction and reflection blended by Fresnel, with depth fog, over gentle moving relief. Pools keep their level and outline.", Tone::Faint);
         rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.lake.source_hints = on) }),
             "Source shader hints",
@@ -183,14 +186,8 @@ impl App {
         lake!("Lake amplitude (inches)", "Movement above and below the map level. Zero draws each pool as one flat quad instead of the relief mesh; normal maps stay animated.", amplitude, 0.0, 12.0, 0.05);
         lake!("Lake movement speed", "How quickly the surface rolls. Also the normal-map animation rate (1 = HL2); zero freezes both. No FFT simulation is needed.", speed, 0.0, 3.0, 0.01);
         lake!("Lake relief direction", "Drift direction of the relief. Degrees from +X toward world +Z.", direction, -180.0, 180.0, 1.0);
-        rows.choice(act(|app, value| if let Value::Index(k) = value { app.edit_shared_ocean(|o| o.lake.source_style = k.min(1) as u8) }),
-            "Water type",
-            "HL2 water material. Canal: water_canals_water2 (animated normal, 128-unit tiles, strong refraction). Open water: water_coast01 (static normal, three scrolling layers, 768-unit tiles, gentle refraction).",
-            "r_lakeSourceStyle", &["Canal", "Open water"], usize::from(lake.source_style.min(1)));
-        rows.set_default(Some(Value::Index(usize::from(d.source_style.min(1)))));
-        lake!("Cubemap fade (m)", "Distance where reflections fade to the sky cubemap. Fully at 1.5x (HL2 canals: 50/75 m); 0 keeps real reflections everywhere.", source_cubemap_fade, 0.0, 500.0, 1.0);
         lake!("Fog distance (feet)", "One fog distance above and below the surface. From above: underwater distance where the bed reaches the fog color (Source $fogend), also the depth below which submerged geometry is culled. Underwater (Source effects): where fog reaches 95%.", opaque_depth, 0.25, 100.0, 0.25);
-        lake!("Distortion", "Scales HL2 refraction and reflection amounts. Canal 2.1/0.3, open water 0.5/0.25; the default 0.026 is exactly HL2. Fades out in shallow water.", cheap_refraction, 0.0, 0.05, 0.001);
+        lake!("Distortion", "Scales HL2 refraction and reflection amounts. Open water 0.5/0.25; the default 0.026 is exactly HL2. Fades out in shallow water.", cheap_refraction, 0.0, 0.05, 0.001);
         rows.color(act(|app, value| if let Value::Color(rgb) = value {
                 app.edit_shared_ocean(|o| o.lake.deep_color = rgb);
             }),
@@ -237,10 +234,9 @@ impl App {
         rows.buttons("Restore every lake setting.", &[(act(|app, _| app.edit_shared_ocean(|o| o.lake = crate::ocean::LakeSettings::default())).into(), "Reset lake", false)]);
     }
 
-    fn blue_water_rows(&self, rows: &mut Rows) {
+    fn hybrid_rows(&self, rows: &mut Rows) {
         let o = &self.video.ocean_settings;
         let d = OceanSettings::default();
-        let hybrid = o.backend == 2;
         macro_rules! bw {
             ($label:literal, $help:literal, $($f:ident).+ ; $lo:expr, $hi:expr, $step:expr) => {
                 rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_shared_ocean(|o| o.$($f).+ = n) }),
@@ -248,27 +244,20 @@ impl App {
                 rows.set_default(Some(Value::Number(d.$($f).+)));
             };
         }
-        rows.section(if hybrid { "Hybrid ocean" } else { "Blue Water ocean" });
-        rows.note(if hybrid { "Native Blue Water surface above; JKA/Godot optics and surface while submerged." }
-            else { "Original Blue Water ocean surface, waves and optical material." }, Tone::Faint);
-        if hybrid {
-            let count = if jka_ninja::INCLUDED { 5 } else { 4 };
-            let labels = ["Original", "Optimized", "Sky only", "Adaptive + glints", "Ninja + FFT"];
-            rows.dropdown(act(|app, value| if let Value::Index(k) = value { app.edit_shared_ocean(|o| o.hybrid_material = k.min(4) as u8) }),
-                "Ocean quality",
-                "Hybrid surface material. Adaptive (experimental) keeps native-resolution pixels and FFT geometry, restores near fine ripples and pixel-size sun sparkles, and skips fully filtered FFT reads farther away. Optimized removes those details. Sky only is optimized with SSR forced off. Original is the full Bluewater material. Changes apply live.",
-                "r_hybridMaterial", &labels[..count], usize::from(o.hybrid_material));
-            if o.hybrid_material == 4 && o.ninja_preset == 1 && jka_ninja::INCLUDED {
-                self.coast_rows(rows);
-            }
+        rows.section("Hybrid ocean");
+        rows.note("Shared FFT ocean with selectable surface and underwater materials.", Tone::Faint);
+        let count = if jka_ninja::INCLUDED { 5 } else { 4 };
+        let labels = ["Original", "Optimized", "Sky only", "Adaptive + glints", "Ninja + FFT"];
+        rows.dropdown(act(|app, value| if let Value::Index(k) = value { app.edit_shared_ocean(|o| o.hybrid_material = k.min(4) as u8) }),
+            "Ocean quality",
+            "Hybrid surface material. Adaptive (experimental) keeps native-resolution pixels and FFT geometry, restores near fine ripples and pixel-size sun sparkles, and skips fully filtered FFT reads farther away. Optimized removes those details. Sky only is optimized with SSR forced off. Original is the full Bluewater material. Changes apply live.",
+            "r_hybridMaterial", &labels[..count], usize::from(o.hybrid_material));
+        if o.hybrid_material == 4 && o.ninja_preset == 1 && jka_ninja::INCLUDED {
+            self.coast_rows(rows);
         }
 
         rows.section("Waves");
-        if hybrid {
-            bw!("Wave height", "Master wave height. Controls Blue Water FFT and proportionally scales the Hybrid Gerstner swell; zero removes both. Gerstner height still sets relative strength.", blue_water_waves.height; 0.0, 60.0, 0.1);
-        } else {
-            bw!("Wave height", "Significant wave height in metres. Four times the surface height standard deviation; zero is flat.", blue_water_waves.height; 0.0, 60.0, 0.1);
-        }
+        bw!("Wave height", "Master wave height. Controls FFT and proportionally scales the Hybrid Gerstner swell; zero removes both. Gerstner height still sets relative strength.", blue_water_waves.height; 0.0, 60.0, 0.1);
         bw!("Swell direction", "Direction waves travel. Degrees from +X toward world +Z.", blue_water_waves.direction; -180.0, 180.0, 1.0);
         bw!("Peak wavelength (m)", "Dominant crest spacing in metres. Controls wave speed through the native dispersion relation.", blue_water_waves.wavelength; 2.0, 512.0, 0.5);
         bw!("Choppiness", "Horizontal displacement strength. Zero keeps only vertical waves.", blue_water_waves.choppiness; 0.0, 4.0, 0.01);
@@ -285,31 +274,29 @@ impl App {
         rows.set_default(Some(Value::Number(d.medium_waves as f32)));
         bw!("Medium-wave detail", "Strength of the medium waves. A few metres up to about 20 m; 1 = Blue Water's own spectrum.", medium_wave_detail; 0.0, 16.0, 0.05);
         bw!("Small-wave detail", "Strength of the fine chop. Visual only: the server never adds these up. 1 = Blue Water's own spectrum.", small_wave_detail; 0.0, 16.0, 0.05);
-        if hybrid {
-            rows.choice(act(|app, value| if let Value::Index(k) = value { app.edit_shared_ocean(|o| o.hybrid_breaker = k.min(3) as u8) }),
-                "Crest breaking (A/B)",
-                "Crest behavior experiment. Original keeps the current waves. Limit is the conservative comparison. Folds keeps the previous spilling behavior. Spill uses the conservative compression budget and whitewater from the unbounded wave. Vertical height is preserved; not a physical breaking-wave simulation.",
-                "", &["Original", "Limit", "Folds", "Spill"], usize::from(o.hybrid_breaker.min(3)));
-            rows.section("Gerstner / FFT mix");
-            bw!("Cross-sea / FFT blend", "Spectral versus authored swell. 1 = pure Blue Water FFT (original), 0 = authored Gerstner swell; between, both contribute. Does not rebuild the FFT.", hybrid_fft_blend; 0.0, 1.0, 0.01);
-            if o.hybrid_fft_blend < 1.0 {
-                bw!("Gerstner height (units)", "Base swell amplitude at the default Wave height. 40 JKA units = 1 metre; displacement also follows Wave height and the blend.", hybrid_swell.amplitude; 0.0, 1024.0, 1.0);
-                let scale = crate::ocean::OCEAN_UNITS_PER_METER;
-                let metres = (o.hybrid_swell.wavelength / scale).clamp(1.6, 256.0);
-                rows.slider(act(|app, value| if let Value::Number(n) = value {
-                        app.edit_shared_ocean(|o| o.hybrid_swell.wavelength = n * crate::ocean::OCEAN_UNITS_PER_METER);
-                    }),
-                    "Gerstner wavelength (m)", "Distance between crests, in metres.", "", metres, 1.6, 256.0, 0.1);
-                rows.set_default(Some(Value::Number(d.hybrid_swell.wavelength / scale)));
-                rows.display_last(&format!("{metres:.1} m"));
-                bw!("Gerstner speed (units/s)", "Travel speed in JKA units per second. Negative reverses travel.", hybrid_swell.speed; -4096.0, 4096.0, 1.0);
-                bw!("Gerstner steepness", "Horizontal choppiness of the authored swell.", hybrid_swell.steepness; 0.0, 1.0, 0.01);
-            }
-            rows.buttons("Back to pure FFT waves.", &[(act(|app, _| app.edit_shared_ocean(|o| {
-                o.hybrid_fft_blend = 1.0;
-                o.hybrid_swell = crate::ocean::OceanAuthoring::default();
-            })).into(), "Reset Gerstner & blend", false)]);
+        rows.choice(act(|app, value| if let Value::Index(k) = value { app.edit_shared_ocean(|o| o.hybrid_breaker = k.min(3) as u8) }),
+            "Crest breaking (A/B)",
+            "Crest behavior experiment. Original keeps the current waves. Limit is the conservative comparison. Folds keeps the previous spilling behavior. Spill uses the conservative compression budget and whitewater from the unbounded wave. Vertical height is preserved; not a physical breaking-wave simulation.",
+            "", &["Original", "Limit", "Folds", "Spill"], usize::from(o.hybrid_breaker.min(3)));
+        rows.section("Gerstner / FFT mix");
+        bw!("Cross-sea / FFT blend", "Spectral versus authored swell. 1 = pure Blue Water FFT (original), 0 = authored Gerstner swell; between, both contribute. Does not rebuild the FFT.", hybrid_fft_blend; 0.0, 1.0, 0.01);
+        if o.hybrid_fft_blend < 1.0 {
+            bw!("Gerstner height (units)", "Base swell amplitude at the default Wave height. 40 JKA units = 1 metre; displacement also follows Wave height and the blend.", hybrid_swell.amplitude; 0.0, 1024.0, 1.0);
+            let scale = crate::ocean::OCEAN_UNITS_PER_METER;
+            let metres = (o.hybrid_swell.wavelength / scale).clamp(1.6, 256.0);
+            rows.slider(act(|app, value| if let Value::Number(n) = value {
+                    app.edit_shared_ocean(|o| o.hybrid_swell.wavelength = n * crate::ocean::OCEAN_UNITS_PER_METER);
+                }),
+                "Gerstner wavelength (m)", "Distance between crests, in metres.", "", metres, 1.6, 256.0, 0.1);
+            rows.set_default(Some(Value::Number(d.hybrid_swell.wavelength / scale)));
+            rows.display_last(&format!("{metres:.1} m"));
+            bw!("Gerstner speed (units/s)", "Travel speed in JKA units per second. Negative reverses travel.", hybrid_swell.speed; -4096.0, 4096.0, 1.0);
+            bw!("Gerstner steepness", "Horizontal choppiness of the authored swell.", hybrid_swell.steepness; 0.0, 1.0, 0.01);
         }
+        rows.buttons("Back to pure FFT waves.", &[(act(|app, _| app.edit_shared_ocean(|o| {
+            o.hybrid_fft_blend = 1.0;
+            o.hybrid_swell = crate::ocean::OceanAuthoring::default();
+        })).into(), "Reset Gerstner & blend", false)]);
         rows.buttons("Restore the Blue Water wave settings.", &[(act(|app, _| app.edit_shared_ocean(|o| {
             o.blue_water_waves = crate::ocean::BlueWaterWaves::default();
         })).into(), "Reset waves", false)]);
@@ -326,7 +313,7 @@ impl App {
         rows.section("Coastal waves & surf (A/B)");
         rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.blue_water_coast = on) }),
             "Blue Water coast & surf",
-            "Blue Water's original coast model. Builds per-pool shore depth and wind-fetch maps in the background: waves shrink in shallow water and behind land, and surf bands follow the bank. Native / Hybrid only; the JKA shallow-bank solver stays available through r_coastal.",
+            "Blue Water's original coast model. Builds per-pool shore depth and wind-fetch maps in the background: waves shrink in shallow water and behind land, and surf bands follow the bank. Hybrid only; the JKA shallow-bank solver stays available through r_coastal.",
             "", o.blue_water_coast);
         if o.blue_water_coast {
             rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.blue_water_coast_shelter = on) }),
@@ -340,29 +327,27 @@ impl App {
 
         rows.section("Reflections & optics");
         rows.switch(act(|app, value| if let Value::Bool(on) = value {
-                app.edit_shared_ocean(|o| if o.backend == 2 { o.hybrid_ssr = on } else { o.blue_water_ssr = on });
+                app.edit_shared_ocean(|o| o.hybrid_ssr = on);
             }),
             "Screen-space reflections", "Trace nearby scene reflections. Environment and sky remain when off.",
-            "", if hybrid { o.hybrid_ssr } else { o.blue_water_ssr });
+            "", o.hybrid_ssr);
         const HYBRID_CAUSTICS: [(u8, &str); 5] = [(3, "Godot"), (4, "Animated"), (0, "Native"), (1, "Native FFT only"), (2, "Off")];
-        const NATIVE_CAUSTICS: [(u8, &str); 3] = [(0, "Native"), (1, "Native FFT only"), (2, "Off")];
-        let caustics: &[(u8, &str)] = if hybrid { &HYBRID_CAUSTICS } else { &NATIVE_CAUSTICS };
-        let current = if hybrid { o.hybrid_caustics_mode } else { o.blue_water_caustics_mode };
+        let caustics: &[(u8, &str)] = &HYBRID_CAUSTICS;
+        let current = o.hybrid_caustics_mode;
         rows.choice(act(|app, value| if let Value::Index(k) = value {
-                app.edit_shared_ocean(|o| if o.backend == 2 {
+                app.edit_shared_ocean(|o| {
                     if let Some(&(mode, _)) = HYBRID_CAUSTICS.get(k) { o.hybrid_caustics_mode = mode }
-                } else if let Some(&(mode, _)) = NATIVE_CAUSTICS.get(k) { o.blue_water_caustics_mode = mode });
+                });
             }),
             "Caustics", "Which caustics light the seabed. Godot carries the inexpensive optics caustics into BlueWater transmission; native modes use their separate receiver pass.",
             "", &caustics.iter().map(|(_, l)| *l).collect::<Vec<_>>(), caustics.iter().position(|(m, _)| *m == current).unwrap_or(usize::MAX));
         const HYBRID_REFRACTION: [(u8, &str); 3] = [(1, "Screen offset"), (2, "Ray trace"), (0, "Off")];
-        const NATIVE_REFRACTION: [(u8, &str); 3] = [(2, "Ray trace"), (1, "Screen offset"), (0, "Off")];
-        let refraction: &[(u8, &str)] = if hybrid { &HYBRID_REFRACTION } else { &NATIVE_REFRACTION };
-        let current = if hybrid { o.hybrid_refraction_mode } else { o.blue_water_refraction_mode };
+        let refraction: &[(u8, &str)] = &HYBRID_REFRACTION;
+        let current = o.hybrid_refraction_mode;
         rows.choice(act(|app, value| if let Value::Index(k) = value {
-                app.edit_shared_ocean(|o| if o.backend == 2 {
+                app.edit_shared_ocean(|o| {
                     if let Some(&(mode, _)) = HYBRID_REFRACTION.get(k) { o.hybrid_refraction_mode = mode }
-                } else if let Some(&(mode, _)) = NATIVE_REFRACTION.get(k) { o.blue_water_refraction_mode = mode });
+                });
             }),
             "Refraction method", "How the seabed bends through the surface. Screen offset is the inexpensive Godot approach; Ray trace is the more expensive physical scene trace.",
             "", &refraction.iter().map(|(_, l)| *l).collect::<Vec<_>>(), refraction.iter().position(|(m, _)| *m == current).unwrap_or(usize::MAX));
@@ -370,12 +355,11 @@ impl App {
             "Underwater reflections",
             "Surface mirrors the submerged scene from below. Screen traced outside Snell's window, in every underwater mode. Shared with rivers; this session.",
             "r_underwaterReflections", crate::ocean::underwater_reflections());
-        let modes = self.ocean_underwater_modes(hybrid);
-        let current = if hybrid { o.hybrid_underwater_mode } else { o.blue_water_underwater_mode };
+        let modes = self.ocean_underwater_modes();
+        let current = o.hybrid_underwater_mode;
         rows.dropdown(act(|app, value| if let Value::Index(k) = value {
-                let hybrid = app.video.ocean_settings.backend == 2;
-                if let Some(&(mode, _)) = app.ocean_underwater_modes(hybrid).get(k) {
-                    app.edit_shared_ocean(|o| if hybrid { o.hybrid_underwater_mode = mode } else { o.blue_water_underwater_mode = mode });
+                if let Some(&(mode, _)) = app.ocean_underwater_modes().get(k) {
+                    app.edit_shared_ocean(|o| o.hybrid_underwater_mode = mode);
                 }
             }),
             "Underwater effects",
@@ -393,65 +377,48 @@ impl App {
             "", o.spindrift != 0);
 
         rows.section("Water appearance");
-        let transparency = if hybrid { o.hybrid_transparency } else { o.blue_water_optics.transparency };
+        let transparency = o.hybrid_transparency;
         rows.slider(act(|app, value| if let Value::Number(n) = value {
-                app.edit_shared_ocean(|o| if o.backend == 2 { o.hybrid_transparency = n } else { o.blue_water_optics.transparency = n });
+                app.edit_shared_ocean(|o| o.hybrid_transparency = n);
             }),
             "Transparency",
             "How far light travels through the water. 1x preserves native calibration; in Hybrid it controls both native surface transmission and Godot underwater fog distance.",
             "", transparency, 0.1, 10.0, 0.01);
-        rows.set_default(Some(Value::Number(if hybrid { d.hybrid_transparency } else { d.blue_water_optics.transparency })));
+        rows.set_default(Some(Value::Number(d.hybrid_transparency)));
         rows.display_last(&format!("{transparency:.2}x"));
-        // Colour channels: 0 hybrid water, 1 native water, 2 native fog, 3 foam.
-        let colors: &[(u32, &str, [f32; 3], [f32; 3])] = &if hybrid {
-            vec![(0, "Water color", o.hybrid_water_color, d.hybrid_water_color), (3, "Foam color", o.foam_color, d.foam_color)]
-        } else {
-            vec![(1, "Water color", o.blue_water_optics.water_color, d.blue_water_optics.water_color),
-                (2, "Underwater fog color", o.blue_water_optics.fog_color, d.blue_water_optics.fog_color),
-                (3, "Foam color", o.foam_color, d.foam_color)]
-        };
-        for &(target, name, value, default) in colors {
+        let colors = [(0, "Water color", o.hybrid_water_color, d.hybrid_water_color), (3, "Foam color", o.foam_color, d.foam_color)];
+        for &(target, name, value, default) in &colors {
             rows.color(act_n(|app, n, value| if let Value::Color(rgb) = value {
                     app.edit_shared_ocean(|o| match n {
                         0 => o.hybrid_water_color = rgb,
-                        1 => o.blue_water_optics.water_color = rgb,
-                        2 => o.blue_water_optics.fog_color = rgb,
                         _ => o.foam_color = rgb,
                     });
                 }, target),
                 name, "Surface and underwater tint. Applies live above and below the surface.", "", value, &[]);
             rows.set_default(Some(Value::Color(default)));
         }
-        rows.buttons("Restore transparency and water colours.", &[(act(|app, _| app.edit_shared_ocean(|o| if o.backend == 2 {
+        rows.buttons("Restore transparency and water colours.", &[(act(|app, _| app.edit_shared_ocean(|o| {
             o.hybrid_transparency = 1.0;
             o.hybrid_water_color = crate::ocean::BlueWaterOptics::default().water_color;
-        } else {
-            o.blue_water_optics = crate::ocean::BlueWaterOptics::default();
         })).into(), "Reset water appearance", false)]);
-        if hybrid && o.hybrid_caustics_mode == 4 {
+        if o.hybrid_caustics_mode == 4 {
             rows.section("Animated caustics");
             bw!("Pattern scale", "Finer light webs at larger values. Without more texture resolution or FFT cost.", hybrid_procedural_scale; 0.25, 4.0, 0.01);
             bw!("Animation speed", "Pattern evolution rate. Zero freezes the field; wave roughness also influences the animation.", hybrid_procedural_speed; 0.0, 3.0, 0.01);
         }
-        if hybrid && o.hybrid_caustics_mode == 3 {
+        if o.hybrid_caustics_mode == 3 {
             rows.section("Hybrid caustic shape");
             bw!("Pattern density", "Smaller caustic markings at higher values. Tiles the Blue Water slope texture; 3x roughly compensates for its 181 m versus Godot's 57 m tile.", hybrid_caustics_scale; 1.0, 6.0, 0.05);
             bw!("Focus gain", "Hybrid-only caustic brightness/contrast. Godot caustic strength is still the master control.", hybrid_caustics_gain; 0.0, 4.0, 0.01);
         }
         bw!("Surface refraction", "Wave distortion of the surface's scene transmission.", blue_water_refraction; 0.0, 0.15, 0.001);
         bw!("Caustic strength", "Strength of the selected Godot or native caustics.", optics.caustics; 0.0, 4.0, 0.01);
-        if hybrid {
-            bw!("Caustic view distance", "Range of Godot-style Hybrid caustics, in metres. The last 25% fades; 0 disables culling. Native caustics use their own height gate.", optics.caustic_max_distance_m; 0.0, 500.0, 1.0);
-        }
+        bw!("Caustic view distance", "Range of Godot-style Hybrid caustics, in metres. The last 25% fades; 0 disables culling. Native caustics use their own height gate.", optics.caustic_max_distance_m; 0.0, 500.0, 1.0);
         rows.note("Use render_perf_capture for ocean GPU timings; r_showtris 32 draws this backend's mesh.", Tone::Faint);
     }
 
-    fn ocean_underwater_modes(&self, hybrid: bool) -> Vec<(u8, &'static str)> {
-        let all: &[(u8, &str)] = if hybrid {
-            &[(4, "Godot submerged"), (0, "Native"), (3, "Native submerged"), (1, "No motes"), (2, "Off/test"), (5, "Fluid Ninja")]
-        } else {
-            &[(0, "Native"), (3, "Native submerged"), (1, "No motes"), (2, "Off/test"), (5, "Fluid Ninja")]
-        };
+    fn ocean_underwater_modes(&self) -> Vec<(u8, &'static str)> {
+        let all = [(4, "Godot submerged"), (0, "Native"), (3, "Native submerged"), (1, "No motes"), (2, "Off/test"), (5, "Fluid Ninja")];
         all.iter().copied().filter(|(mode, _)| *mode != crate::ocean::NINJA_UNDERWATER_MODE || jka_ninja::INCLUDED).collect()
     }
 
@@ -571,14 +538,12 @@ impl App {
             };
         }
         macro_rules! linked {
-            ($label:literal, $help:literal, $lock:literal, $field:ident, $bit:expr, $lo:expr, $hi:expr, $step:expr) => {
+            ($label:literal, $help:literal, $field:ident, $bit:expr, $lo:expr, $hi:expr, $step:expr) => {
                 wave!($label, $help, $field, $lo, $hi, $step);
-                rows.disable_last(!waves_editable || link_bits & $bit != 0);
-                rows.switch(act_n(|app, bit, value| if let Value::Bool(on) = value {
+                rows.lock_last(act_n(|app, bit, value| if let Value::Bool(on) = value {
                         app.edit_ocean(|_, links| if on { *links |= bit as u8 } else { *links &= !(bit as u8) });
                     }, u32::from($bit)),
-                    $lock, "Follows the swell amplitude while locked. Unlock to set it yourself.", "", link_bits & $bit != 0);
-                rows.disable_last(!waves_editable);
+                    link_bits & $bit != 0);
             };
         }
         let min_amplitude = if promoted.is_some() { crate::ocean::appearance::MIN_PROMOTED_AMPLITUDE } else { 0.0 };
@@ -588,14 +553,14 @@ impl App {
             "", s.authored.amplitude, min_amplitude, 5000.0, 1.0);
         rows.set_default(Some(Value::Number(da.amplitude)));
         rows.disable_last(!waves_editable);
-        linked!("Swell wavelength", "Distance between swell crests, in map units.", "Wavelength follows swell", wavelength, links::WAVELENGTH, 64.0, 32768.0, 1.0);
+        linked!("Swell wavelength", "Distance between swell crests, in map units. Locked, it follows the swell amplitude; unlock to set it yourself.", wavelength, links::WAVELENGTH, 64.0, 32768.0, 1.0);
         wave!("Swell travel direction", "Heading of the authored swell. In degrees.", direction, -180.0, 180.0, 1.0);
-        linked!("Primary wave speed", "Travel speed of the swell. Map units per second.", "Speed follows swell", speed, links::SPEED, -4096.0, 4096.0, 1.0);
-        linked!("Base choppiness", "Horizontal steepness of the swell.", "Choppiness follows swell", steepness, links::STEEPNESS, 0.0, 1.0, 0.01);
+        linked!("Primary wave speed", "Travel speed of the swell. Map units per second. Locked, it follows the swell amplitude; unlock to set it yourself.", speed, links::SPEED, -4096.0, 4096.0, 1.0);
+        linked!("Base choppiness", "Horizontal steepness of the swell. Locked, it follows the swell amplitude; unlock to set it yourself.", steepness, links::STEEPNESS, 0.0, 1.0, 0.01);
         wave!("Cross-sea / FFT blend", "How much the first two FFT cascades roughen and cross the swell.", slosh, 0.0, 1.0, 0.01);
-        linked!("Wind chop", "Scales the weather-driven fine chop cascade.", "Wind chop follows swell", wind_chop, links::WIND_CHOP, 0.0, 4.0, 0.01);
-        linked!("Foam amount", "Foam strength of the selected ocean.", "Foam follows swell", foam, links::FOAM, 0.0, 4.0, 0.01);
-        linked!("Spray amount", "Spray strength of the selected ocean.", "Spray follows swell", spray, links::SPRAY, 0.0, 4.0, 0.01);
+        linked!("Wind chop", "Scales the weather-driven fine chop cascade. Locked, it follows the swell amplitude; unlock to set it yourself.", wind_chop, links::WIND_CHOP, 0.0, 4.0, 0.01);
+        linked!("Foam amount", "Foam strength of the selected ocean. Locked, it follows the swell amplitude; unlock to set it yourself.", foam, links::FOAM, 0.0, 4.0, 0.01);
+        linked!("Spray amount", "Spray strength of the selected ocean. Locked, it follows the swell amplitude; unlock to set it yourself.", spray, links::SPRAY, 0.0, 4.0, 0.01);
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_ocean(|s, _| s.authored.foam_lifetime = n) }),
             "Foam lifetime", "How long crest foam persists before decaying.", "", s.authored.foam_lifetime, 0.1, 30.0, 0.1);
         rows.set_default(Some(Value::Number(da.foam_lifetime)));
@@ -651,12 +616,10 @@ impl App {
             "Roughness",
             "Microfacet roughness. Low is glassy and mirror-like, high a dull matte sheet. Locked, it follows the swell amplitude (calm water glossy, a full sea at the upstream 0.65).",
             "", s.roughness, 0.0, 1.0, 0.01);
-        if shared { rows.reset_by(&text_for(d.roughness, 0.01), VideoId::Reset(R::Ocean(OCEAN_ROUGHNESS))); }
-        rows.disable_last(link_bits & links::ROUGHNESS != 0);
-        rows.switch(act_n(|app, bit, value| if let Value::Bool(on) = value {
+        rows.lock_last(act_n(|app, bit, value| if let Value::Bool(on) = value {
                 app.edit_ocean(|_, links| if on { *links |= bit as u8 } else { *links &= !(bit as u8) });
             }, u32::from(links::ROUGHNESS)),
-            "Roughness follows swell", "Follows the swell amplitude while locked. Unlock to set it yourself.", "", link_bits & links::ROUGHNESS != 0);
+            link_bits & links::ROUGHNESS != 0);
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_ocean(|s, _| s.normal_strength = n) }),
             "Normal strength", "How strongly ripple normals perturb the lighting.",
             "", s.normal_strength, 0.0, 1.0, 0.01);

@@ -8,7 +8,8 @@ bool static_sun_lightmap_receiver(VertexOut input) {
 float sample_dynamic_cascade(float3 world_position, float3 normal, int cascade) {
     if (djkLayers(shadow_texture) < 9u) { return 1.0; }
     let coverage = shadow_settings.dynamic_coverage[uint(cascade)];
-    if (ENABLE_CSM_COVERAGE && all(coverage == uint4(0u))) { return 1.0; }
+    let empty_region = asfloat(coverage);
+    if (any(empty_region.xy > empty_region.zw)) { return 1.0; }
     let texel = shadow_settings.cascade_texel_sizes[uint(cascade)];
     let offset = normal * (shadow_settings.bevy_params.y * texel)
         - normalize(shadow_settings.light_direction_enabled.xyz) * shadow_settings.bevy_params.x;
@@ -18,12 +19,8 @@ float sample_dynamic_cascade(float3 world_position, float3 normal, int cascade) 
     let clip = mul(shadow_settings.view_proj[uint(cascade)], float4(world_position + offset, 1.0));
 #endif
     let ndc = clip.xyz / clip.w;
-    if (ENABLE_CSM_COVERAGE) {
-        if (!shadow_coverage_contains(coverage, ndc.xy)) { return 1.0; }
-    } else {
-        let region = asfloat(coverage);
-        if (any(ndc.xy < region.xy) || any(ndc.xy > region.zw)) { return 1.0; }
-    }
+    let region = asfloat(coverage);
+    if (any(ndc.xy < region.xy) || any(ndc.xy > region.zw)) { return 1.0; }
     if (ndc.z < 0.0 || ndc.z > 1.0) {
         return 1.0;
     }
@@ -32,6 +29,7 @@ float sample_dynamic_cascade(float3 world_position, float3 normal, int cascade) 
 }
 
 float lightmap_moving_sun_visibility(VertexOut input) {
+    if (!ENABLE_CASCADED_SHADOWS || shadow_settings.light_direction_enabled.w < 1.5 || shadow_settings.params.w < 0.5) { return 1.0; }
     let depth = max(dot(input.world_position-camera.camera_pos_time.xyz,
         normalize(shadow_settings.camera_forward.xyz)),0.0);
     var cascade = 0;

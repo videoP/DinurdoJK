@@ -10,7 +10,25 @@
 use std::{collections::{BTreeMap, BTreeSet, VecDeque}, io::{self, Read, Write}, path::{Path, PathBuf}};
 use wgpu::hal::vulkan::sparse_r8::{SparseBindTicket, SparseR8Image};
 
-const MAGIC: &[u8; 8] = b"DJKGI001";
+const MAGIC: &[u8; 8] = b"DJKGI002";
+use super::super::cache_compat;
+pub(super) fn version() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| cache_compat::fingerprint(&[
+        b"rnm-illumination-v2", include_bytes!("cached_world.rs"), include_bytes!("cached_bake.rs"), include_bytes!("direct_input.rs"), include_bytes!("direct_input.wgsl"),
+        include_bytes!("rnm_bake.rs"), include_bytes!("rnm_bake.wgsl"), include_bytes!("shared_surfels.rs"), include_bytes!("shared_fill.wgsl"), include_bytes!("transport.rs"), include_bytes!("transport.wgsl"), include_bytes!("trace.rs"),
+        include_bytes!("trace.wgsl"), include_bytes!("emitters.rs"), include_bytes!("emitters.wgsl"),
+        include_bytes!("static_scene.rs"), include_bytes!("sky_bake.rs"), include_bytes!("sky_bake.wgsl"),
+        include_bytes!("../../../rt_core.wgsl"),
+        include_bytes!("rnm_direct_cache.wgsl"),include_bytes!("transport_direct_cache.wgsl"),
+        include_bytes!("../../../shader_modules/slang/lighting/rc_trace_bake_cached_generated.slang"),
+        include_bytes!("../../static_ao/atlas.rs"), include_bytes!("../../static_ao/bvh.rs"),
+    ]))
+}
+fn legacy_name(stem: &str) -> bool {
+    let p: Vec<_> = stem.split('-').collect();
+    p.len()==4 && p[..3].iter().all(|v|cache_compat::hex16(v)) && p[3].split_once('x').is_some_and(|(w,h)|w.parse::<u32>().is_ok() && h.parse::<u32>().is_ok())
+}
 pub(super) const TILE: u32 = 128;
 const BPP: usize = 8; // little-endian RGBA16Float, linear, not tone mapped
 const MAX_DIM: u32 = 16384;
@@ -32,7 +50,7 @@ pub(in crate::renderer) struct Key {
 }
 impl Key {
     pub fn path(self, directory: &Path) -> PathBuf {
-        directory.join("world-gi").join("illumination").join(format!("{:016x}-{:016x}-{:016x}-{}x{}.gi1", self.map_hash,self.lighting_hash,self.layout_hash,self.size[0],self.size[1]))
+        directory.join("world-gi").join("illumination").join(format!("v{:016x}-{:016x}-{:016x}-{:016x}-{}x{}.gi1", version(),self.map_hash,self.lighting_hash,self.layout_hash,self.size[0],self.size[1]))
     }
     pub(super) fn count(self) -> io::Result<u32> {
         if self.size.iter().any(|&v| v == 0 || v > MAX_DIM) { return Err(invalid("GI atlas dimensions")); }
@@ -108,7 +126,10 @@ impl CompletedAtlas {
         let mut w=flate2::write::DeflateEncoder::new(output,flate2::Compression::default());
         self.key.write(&mut w)?;
         put(&mut w,self.tiles.len() as u32)?;
-        for (&id,bytes) in &self.tiles { put(&mut w,id)?; w.write_all(bytes)?; }
+        let mut checksum=0xcbf29ce484222325;
+        for (&id,bytes) in &self.tiles { put(&mut w,id)?; w.write_all(bytes)?;
+            checksum=hash_bytes(hash_bytes(checksum,&id.to_le_bytes()),bytes); }
+        w.write_all(&checksum.to_le_bytes())?;
         w.finish()?;
         Ok(())
     }
@@ -120,6 +141,7 @@ impl CompletedAtlas {
         let count=get(&mut r)?;
         if count>expected.count()? { return Err(invalid("GI tile count")); }
         let mut builder=BakeTiles::new(expected)?;
+        let mut checksum=0xcbf29ce484222325;
         for _ in 0..count {
             let id=get(&mut r)?;
             let [_,_,w,h]=expected.rect(id).ok_or_else(|| invalid("GI cache tile index"))?;
@@ -127,15 +149,22 @@ impl CompletedAtlas {
             if builder.bytes.checked_add(n).is_none_or(|v|v>MAX_BYTES) { return Err(invalid("GI cache payload budget")); }
             let mut bytes=vec![0;n]; r.read_exact(&mut bytes)?;
             if bytes.iter().all(|&v|v==0) { return Err(invalid("neutral GI tile must be omitted")); }
+            checksum=hash_bytes(hash_bytes(checksum,&id.to_le_bytes()),&bytes);
             builder.store(id,bytes)?;
         }
+        let mut sum=[0u8;8]; r.read_exact(&mut sum)?;
+        if u64::from_le_bytes(sum)!=checksum {return Err(invalid("GI cache checksum"));}
         let mut extra=[0];
         if r.read(&mut extra)?!=0 { return Err(invalid("trailing GI cache data")); }
         builder.done.fill(true); // only the complete file format may imply zero tiles
         builder.finish()
     }
     pub fn load(path: &Path, expected: Key) -> io::Result<Self> {
-        Self::read(io::BufReader::new(std::fs::File::open(path)?),expected)
+        if let Some(dir)=path.parent(){cache_compat::prune_versions(dir,"gi1",version(),legacy_name);}
+        let result=Self::read(io::BufReader::new(std::fs::File::open(path)?),expected);
+        if let Err(e)=&result {cache_compat::remove_invalid(path,e);}
+        if result.is_ok() {cache_compat::gi_illumination_access(path,version());} // GI_CACHE_POLICY_ONLY
+        result
     }
     /// Run on a cache worker, never on the render thread. Atomic publish.
     pub fn save(&self, path: &Path) -> io::Result<()> {
@@ -149,6 +178,7 @@ impl CompletedAtlas {
             std::fs::rename(&temp,path)
         })();
         if result.is_err() { let _=std::fs::remove_file(temp); }
+        if result.is_ok() {cache_compat::gi_illumination_access(path,version());} // GI_CACHE_POLICY_ONLY
         result
     }
 }

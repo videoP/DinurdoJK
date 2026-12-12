@@ -71,7 +71,7 @@ pub struct SkyUniforms {
     /// How the air under a closed deck greys (x, 0–1) and dims (y) the clear sky's haze (`overcast`); z is the dome's night sky brightness (1 authored, `Sky::set_night_sky_brightness`); w unused.
     pub haze: [f32; 4],
     /// The apparent size of the sun's (x) and the moon's (y) discs as multiples of the authored radius
-    /// (`Sky::set_disc_scales`); the light they cast is unchanged. zw unused.
+    /// (`Sky::set_disc_scales`); the light they cast is unchanged. z scales the environment lunar glow; w unused.
     pub discs: [f32; 4],
 }
 

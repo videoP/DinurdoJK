@@ -40,6 +40,34 @@ impl App {
         def.normalize_for_latch(value)
     }
 
+    /// Menu/preset writers use the same registry as console writes. Existing
+    /// typed desired-state rows already track their requested value against the
+    /// resident display/map; other latched settings must use the actual latch
+    /// queue or their pending state would disappear before Apply.
+    pub(in crate::app) fn set_settings_cvar(&mut self, name: &str, value: &str) -> Result<(), String> {
+        let key = name.to_ascii_lowercase();
+        let tracked = matches!(key.as_str(),
+            "r_backend" | "r_gpuadapter" | "r_fullscreen" | "r_mode" |
+            "r_customwidth" | "r_customheight" | "r_picmip" | "r_ext_compress_textures" |
+            "r_subdivisions" | "r_pbr" | "r_gennormalmaps" | "r_floatlightmap" |
+            "fs_allowassetoverrides");
+        if tracked {
+            // Only replace a previous console choice after validation succeeds.
+            self.set_console_cvar(name, value)?;
+            self.latched_console_cvars.remove(&key);
+        } else {
+            self.set_console_cvar_from_console(name, value)?;
+        }
+        self.egui_repaint_requested = true;
+        self.publish_ui();
+        Ok(())
+    }
+
+    pub(in crate::app) fn requested_settings_cvar_value(&self, name: &str) -> Option<String> {
+        self.latched_console_cvars.get(&name.to_ascii_lowercase()).cloned()
+            .or_else(|| self.console_cvar_value(name))
+    }
+
     pub(in crate::app) fn set_console_cvar_from_console(
         &mut self,
         name: &str,

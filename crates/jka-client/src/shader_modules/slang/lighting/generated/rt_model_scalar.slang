@@ -35,7 +35,6 @@ struct ClusterRecord {
 [[vk::binding(5,2)]] SamplerComparisonState local_shadow_sampler : register(s5, space2);
 static const bool ENABLE_LOCAL_SHADOWS =true;
 static const bool ENABLE_RAY_TRACED_SHADOWS =true;
-static const bool ENABLE_CLUSTERED_LITE_DLIGHTS =false;
 
 static const uint CLUSTER_X = 16u;
 static const uint CLUSTER_Y = 9u;
@@ -132,7 +131,7 @@ float local_light_attenuation(PointLight light, float distance_to_light) {
         let ratio = distance_to_light / radius;
         return pow(max(1.0 - ratio * ratio, 0.0), -light.shadow.y);
     }
-    if (light.shadow.w >= 0.5 && !ENABLE_CLUSTERED_LITE_DLIGHTS) {
+    if (light.shadow.w >= 0.5) {
 
         let x = distance_to_light / radius;
         if (lighting_settings.map_minlight.w > 0.5) {
@@ -171,9 +170,6 @@ float local_light_surface_scale(PointLight light) {
     }
     if (ENABLE_MAP_LIGHT_SIMULATION && light.shadow.y > 0.5) {
         return 1.0;
-    }
-    if (ENABLE_CLUSTERED_LITE_DLIGHTS && light.shadow.w >= 0.5) {
-        return 2.20;
     }
     return 0.35;
 }

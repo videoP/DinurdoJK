@@ -131,6 +131,7 @@ impl CompanionRenderThread {
             return;
         }
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let _bake_guard=super::lighting::direct_bake_submit_guard();
         self.surface.configure(device, config);
         let result = match super::block_on(scope.pop()) {
             Some(error) => Err(format!("Companion surface configuration failed: {error}")),

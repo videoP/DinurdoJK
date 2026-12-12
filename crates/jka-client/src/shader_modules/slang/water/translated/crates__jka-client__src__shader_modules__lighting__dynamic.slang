@@ -11,9 +11,6 @@ float local_light_surface_scale(PointLight light) {
     if (ENABLE_MAP_LIGHT_SIMULATION && light.shadow.y > 0.5) {
         return 1.0;
     }
-    if (ENABLE_CLUSTERED_LITE_DLIGHTS && light.shadow.w >= 0.5) {
-        return 2.20;
-    }
     return 0.35;
 }
 
@@ -86,9 +83,6 @@ bool direct_light_source_enabled(PointLight light) {
         }
         return true;
     }
-    if (ENABLE_CLUSTERED_LITE_DLIGHTS) {
-        return light.shadow.w >= 0.5;
-    }
     return false;
 }
 
@@ -118,7 +112,7 @@ float3 runtime_dynamic_light_debug(VertexOut wp_input) {
 
     let cluster_sources = ENABLE_AREA_LIGHTS
         || (!ENABLE_VERTEX_DLIGHTS && !ENABLE_LEGACY_DLIGHTS
-            && (ENABLE_POINT_LIGHTS || ENABLE_CLUSTERED_LITE_DLIGHTS));
+            && (ENABLE_POINT_LIGHTS));
     if (!cluster_sources) {
         return result;
     }
@@ -386,7 +380,7 @@ LegacyDynamicLighting clustered_dynamic_light_legacy(VertexOut wp_input, Weather
     var result: LegacyDynamicLighting = (LegacyDynamicLighting)0;
     result.diffuse_factor = float3(0.0);
     result.wet_specular = float3(0.0);
-    if (!(ENABLE_POINT_LIGHTS || ENABLE_CLUSTERED_LITE_DLIGHTS || ENABLE_AREA_LIGHTS) || camera.render_flags.x != 0u || lighting_settings.values.y == 0u) {
+    if (!(ENABLE_POINT_LIGHTS || ENABLE_AREA_LIGHTS) || camera.render_flags.x != 0u || lighting_settings.values.y == 0u) {
         return result;
     }
     if (baked_local_receiver(wp_input) && (lighting_settings.baked_sun_debug_mode.w & 2u) != 0u && !(ENABLE_WEATHER_SURFACE && (weather.wetness > 0.001 || weather.puddle > 0.001))) { return result; }
@@ -443,7 +437,7 @@ LegacyDynamicLighting clustered_dynamic_light_legacy(VertexOut wp_input, Weather
 
 
 float3 clustered_dynamic_light_pbr(VertexOut wp_input, float3 albedo, float2 uv, WeatherSurfaceResponse weather, float3x3 shared_frame, PbrSurface shared_surface) {
-    if (!(ENABLE_POINT_LIGHTS || ENABLE_CLUSTERED_LITE_DLIGHTS || ENABLE_AREA_LIGHTS) || camera.render_flags.x != 0u || lighting_settings.values.y == 0u) {
+    if (!(ENABLE_POINT_LIGHTS || ENABLE_AREA_LIGHTS) || camera.render_flags.x != 0u || lighting_settings.values.y == 0u) {
         return float3(0.0);
     }
     if (baked_local_receiver(wp_input) && (lighting_settings.baked_sun_debug_mode.w & 2u) != 0u && !dynamic_light_debug_enabled()) {

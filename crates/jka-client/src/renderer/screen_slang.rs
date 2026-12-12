@@ -23,6 +23,8 @@ fn compose(source: &str) -> String {
             slang!("post_ui/post_translation_ops"),
         )
         .replace("#include \"abi.slang\"", slang!("lighting/abi"))
+        // Keep private grass templates compatible with the RGB ambient slots.
+        .replace("float3(grass.relight.y)", "grass.relight.yzw")
 }
 
 /// `crate::foliage::camera_layout_entries`.
@@ -381,6 +383,11 @@ impl ComputeProgram {
 
     /// For a pass that relies on `layout: None`.
     pub(crate) fn pipeline(&self, device: &wgpu::Device, entry: &str) -> wgpu::ComputePipeline {
+        if self.slang.is_empty() {
+            let reflected=reflect_compute(device,&self.wgsl,entry).ok();
+            let cache=crate::pipeline_cache::get();
+            return device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some(entry),layout:reflected.as_ref().map(|(layout,_,_)|layout),module:&self.module,entry_point:Some(entry),compilation_options:Default::default(),cache:cache.as_ref()});
+        }
         auto_layout_compute(device, &self.slang, &self.wgsl, &self.module, entry)
     }
 
@@ -419,11 +426,7 @@ pub(crate) fn surfel_program(
 /// The radiance cascades compute modules.
 #[derive(Clone, Copy)]
 pub(crate) enum RcShader {
-    Core,
-    SplitKernels,
-    TraceSpwi,
-    TraceSplit,
-    TraceBake,
+    TraceBakeCached,
     Forward,
     Receivers,
 }
@@ -435,11 +438,7 @@ pub(crate) fn rc_program(
     wgsl: String,
 ) -> ComputeProgram {
     let slang = compose(match shader {
-        RcShader::Core => slang!("lighting/rc_core_generated"),
-        RcShader::SplitKernels => slang!("lighting/rc_split_kernels_generated"),
-        RcShader::TraceSpwi => slang!("lighting/rc_trace_spwi_generated"),
-        RcShader::TraceSplit => slang!("lighting/rc_trace_split_generated"),
-        RcShader::TraceBake => slang!("lighting/rc_trace_bake_generated"),
+        RcShader::TraceBakeCached => slang!("lighting/rc_trace_bake_cached_generated"),
         RcShader::Forward => slang!("lighting/rc_forward_generated"),
         RcShader::Receivers => slang!("lighting/rc_receivers_generated"),
     });

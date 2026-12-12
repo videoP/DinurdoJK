@@ -35,9 +35,8 @@ fn row_for_preset_cvar(name: &str) -> Option<theme::Reset> {
         "r_dynamicLights" => Reset::Video(ui::VIDEO_ROW_DYNAMIC_LIGHTS),
         "r_promoteFxLights" => Reset::Video(ui::VIDEO_ROW_PROMOTE_FX_LIGHTS),
         "r_emissiveAreaLights" => Reset::Video(ui::VIDEO_ROW_EMISSIVE_AREA_LIGHTS),
-        "r_voxelProbeGI" => Reset::Video(ui::VIDEO_ROW_VOXEL_PROBE_GI),
         "r_localLightShadows" => Reset::Video(ui::VIDEO_ROW_LOCAL_LIGHT_SHADOWS),
-        "r_dynamicShadows" => Reset::Video(ui::VIDEO_ROW_DYNAMIC_SHADOWS),
+        "cg_shadows" => Reset::Video(ui::VIDEO_ROW_DYNAMIC_SHADOWS),
         "r_pbr" => Reset::Video(ui::VIDEO_ROW_PBR),
         "r_cubeMapping" => Reset::Video(ui::VIDEO_ROW_PBR_CUBEMAPS),
         "r_genNormalMaps" => Reset::Video(ui::VIDEO_ROW_GEN_NORMAL_MAPS),
@@ -92,8 +91,7 @@ pub(in crate::app) fn preset_cvar_section(name: &str) -> Option<VideoSection> {
         | "r_lodScale" | "r_lodbias" => S::Geometry,
         "r_ambientOcclusion" | "r_staticBspAoSamples" | "r_staticBspAoTexel"
         | "r_entityAmbientLighting" | "r_dynamicLights" | "r_promoteFxLights"
-        | "r_voxelProbeGI"
-        | "r_contactShadows" | "r_localLightShadows" | "r_dynamicShadows" => S::Lighting,
+        | "r_contactShadows" | "r_localLightShadows" | "cg_shadows" => S::Lighting,
         "r_pbr" | "r_cubeMapping" | "r_genNormalMaps" | "r_deluxeMapping" | "r_deluxeSpecular" => S::Materials,
         "fx_physics" | "r_reflectionQuality" => S::Effects,
         "r_hdr" | "r_floatLightmap" | "r_tonemap" | "r_autoExposure"
@@ -155,7 +153,6 @@ fn preview_target_label_for_row(preset: QualityPreset, reset: theme::Reset) -> O
         | Reset::Video(ui::VIDEO_ROW_CONTACT_SHADOWS)
         | Reset::Video(ui::VIDEO_ROW_PROMOTE_FX_LIGHTS)
         | Reset::Video(ui::VIDEO_ROW_EMISSIVE_AREA_LIGHTS)
-        | Reset::Video(ui::VIDEO_ROW_VOXEL_PROBE_GI)
         | Reset::Video(ui::VIDEO_ROW_LOCAL_LIGHT_SHADOWS)
         | Reset::Video(ui::VIDEO_ROW_PBR)
         | Reset::Video(ui::VIDEO_ROW_PBR_CUBEMAPS)
@@ -178,7 +175,6 @@ fn preview_target_label_for_row(preset: QualityPreset, reset: theme::Reset) -> O
                 Reset::Video(ui::VIDEO_ROW_CONTACT_SHADOWS) => "r_contactShadows",
                 Reset::Video(ui::VIDEO_ROW_PROMOTE_FX_LIGHTS) => "r_promoteFxLights",
                 Reset::Video(ui::VIDEO_ROW_EMISSIVE_AREA_LIGHTS) => "r_emissiveAreaLights",
-                Reset::Video(ui::VIDEO_ROW_VOXEL_PROBE_GI) => "r_voxelProbeGI",
                 Reset::Video(ui::VIDEO_ROW_LOCAL_LIGHT_SHADOWS) => "r_localLightShadows",
                 Reset::Video(ui::VIDEO_ROW_PBR) => "r_pbr",
                 Reset::Video(ui::VIDEO_ROW_PBR_CUBEMAPS) => "r_cubeMapping",
@@ -232,7 +228,6 @@ fn preview_target_label_for_row(preset: QualityPreset, reset: theme::Reset) -> O
             Some("off") => "Off".to_owned(),
             Some("vertex") => "Vertex".to_owned(),
             Some("legacy") => "Legacy".to_owned(),
-            Some("clustered_lite") => "Clustered lite".to_owned(),
             Some("forward_plus") => "Forward+".to_owned(),
             Some("ray_traced") => "Ray traced".to_owned(),
             _ => return None,
@@ -250,11 +245,11 @@ fn preview_target_label_for_row(preset: QualityPreset, reset: theme::Reset) -> O
             Some("2500") => "Very far".to_owned(),
             _ => return None,
         },
-        Reset::Video(ui::VIDEO_ROW_DYNAMIC_SHADOWS) => match preset_value(preset, "r_dynamicShadows") {
-            Some("off") => "Off".to_owned(),
-            Some("blob") => "Blob".to_owned(),
+        Reset::Video(ui::VIDEO_ROW_DYNAMIC_SHADOWS) => match preset_value(preset, "cg_shadows") {
+            Some("off" | "0") => "Off".to_owned(),
+            Some("blob" | "1") => "Blob".to_owned(),
             Some("entity_map") => "Entity map".to_owned(),
-            Some("realistic" | "csm" | "csm_entities") => "Realistic".to_owned(),
+            Some("realistic" | "2" | "csm" | "csm_entities") => "Realistic".to_owned(),
             Some("ray_traced") => "Ray traced".to_owned(),
             _ => return None,
         },

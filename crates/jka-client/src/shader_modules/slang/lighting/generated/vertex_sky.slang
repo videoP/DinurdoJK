@@ -7,11 +7,14 @@ struct SkyVertex {
     uint packed;
     uint2 reserved;
     float4 authored_color;
+    float4 lamp_flux;
 };
+struct VertexRelight { float4 adjust; float4 curve; float4 ambient; float4 minlight; float4 sun; };
 struct Settings {
     float4 moon;
     uint4 flags;
     float4 gain;
+    VertexRelight relight;
 };
 [[vk::binding(0,0)]] StructuredBuffer<SkyVertex> receivers : register(t0, space0);
 [[vk::binding(1,0)]] RWStructuredBuffer<uint> world_vertex_words : register(u1, space0);
@@ -56,14 +59,57 @@ float3 vertex_sky_gain(uint packed, float2 transport) {
     return lerp(float3(1.0), full_gain,
         clamp(asfloat(settings.flags.z), 0.0, 1.0) * weight);
 }
+float3 vertex_cached_sky(uint packed) {
+let strength = asfloat(settings.flags.z);
+    if (strength <= 0.0 || (packed & 0x80000000u) == 0u) { return float3(0.0); }
+    let e = float2(float((packed >> 11u) & 1023u), float((packed >> 21u) & 1023u)) / 1023.0 * 2.0 - 1.0;
+    let n = sky_octahedral_decode(e);
+    let visibility = float(packed & 63u) / 63.0;
+    if (visibility <= 0.0) { return float3(0.0); }
+    let t = normalize(cross(n, select(abs(n.y)>0.9, float3(1.0,0.0,0.0), float3(0.0,1.0,0.0))));
+    let b = cross(n,t);
+    var sum = float3(0.0);
+    var count = 0.0;
+    for (var i=0u; i<16u; i+=1u) {
+        let u = (float(i)+0.5)/16.0;
+        let phi = float(i)*2.39996323;
+        let d = sqrt(u)*(cos(phi)*t+sin(phi)*b)+sqrt(1.0-u)*n;
+        if (d.y > 0.0) {
+            sum += max(env_radiance(sky_atlas,sky_atlas_sampler,sky_environment,d,0.0),float3(0.0));
+            count += 1.0;
+        }
+    }
+    return sum/max(count,1.0)*visibility*strength*0.5;
+}
+
+
+float3 vertex_indirect_tone(float3 rgb) {
+let lum = max(dot(rgb,float3(0.2126,0.7152,0.0722)),0.0);
+    var curve_gain = 1.0;
+    if (settings.relight.curve.x > 1.0001) {
+        curve_gain = lerp(pow(clamp(lum,0.0,1.0),settings.relight.curve.x-1.0),1.0,
+            smoothstep(0.35,0.85,lum)*settings.relight.curve.y);
+    }
+    return max(lerp(float3(lum),rgb,settings.relight.adjust.y)*(settings.relight.adjust.x*curve_gain),float3(0.0));
+}
+
+
 [shader("compute")] [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     let index = id.x + (settings.flags.w >> 2u);
     if (index >= djkCount(receivers)) { return; }
     let receiver = receivers[index];
-    let gain = vertex_sky_gain(receiver.packed, asfloat(receiver.reserved));
+    var rgb = receiver.authored_color.rgb;
+    if (settings.flags.x != 0u && settings.relight.ambient.w > 0.5 && receiver.lamp_flux.w >= 0.0) {
+        rgb = vertex_indirect_tone(rgb) + vertex_cached_sky(receiver.packed) + settings.relight.ambient.rgb;
+        if (settings.relight.sun.w > 0.5) { rgb += settings.relight.sun.rgb * receiver.lamp_flux.w; }
+        if (settings.relight.minlight.w > 0.5) { rgb += receiver.lamp_flux.rgb; }
+        rgb = max(rgb,settings.relight.minlight.rgb);
+    } else {
+        rgb *= vertex_sky_gain(receiver.packed, asfloat(receiver.reserved));
+    }
     let offset = receiver.gpu_index * 15u + 10u;
-    world_vertex_words[offset] = asuint(receiver.authored_color.x * gain.x);
-    world_vertex_words[offset + 1u] = asuint(receiver.authored_color.y * gain.y);
-    world_vertex_words[offset + 2u] = asuint(receiver.authored_color.z * gain.z);
+    world_vertex_words[offset] = asuint(rgb.x);
+    world_vertex_words[offset + 1u] = asuint(rgb.y);
+    world_vertex_words[offset + 2u] = asuint(rgb.z);
 }

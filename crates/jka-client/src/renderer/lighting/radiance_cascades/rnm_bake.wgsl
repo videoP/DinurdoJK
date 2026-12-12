@@ -16,10 +16,10 @@
 // space; any rotation of the basis about the normal spans the same lobes.
 
 struct BakeParams {
-    counts: vec4<u32>, // texel count, window start, window count, rays per texel
+    counts: vec4<u32>, // texel count, window start (packed: work range count), window count, rays per texel
     page: vec4<u32>, // width, height, pages, tick
     settings: vec4<f32>, // x normal bias, y trace distance
-    packed: vec4<u32>, // columns (zero for legacy array), padded page stride xy
+    packed: vec4<u32>, // tile columns, padded page stride xy, transport solution slot
     borders: vec4<u32>, // start, count of borders owned by this window
 };
 // position.w: page | same-surface 3x3 neighbour mask << 8 (bit (dy+1)*3+(dx+1));
@@ -30,8 +30,6 @@ struct BakeTexel { position: vec4<f32>, normal: vec4<f32> };
 // Per texel: [0] flat rgb sum with ray count in w, [1..3] basis rgb sums;
 // [1].w counts rays that hit a back face.
 @group(1) @binding(2) var<storage, read_write> bake_accum: array<vec4<f32>>;
-// Per texel resolved flat irradiance (w = 1 once sampled), read at hits.
-@group(1) @binding(3) var<storage, read_write> bake_flat: array<vec4<f32>>;
 // pages * width * height: covered texel index, or the nearest covered texel
 // for chart borders, else NONE.
 @group(1) @binding(4) var<storage, read> bake_texel_index: array<u32>;
@@ -39,6 +37,27 @@ struct BakeTexel { position: vec4<f32>, normal: vec4<f32> };
 @group(1) @binding(6) var bake_output: texture_storage_2d_array<rgba16float, write>;
 // Chart border texels: x page, y x | y << 16, z source texel.
 @group(1) @binding(7) var<storage, read> bake_dilate: array<vec4<u32>>;
+// Packed bake work: up to 2048 contiguous receiver ranges, two per vec4, each
+// (first receiver, exclusive end of the running thread count). A uniform
+// avoids another storage slot; bake.counts.y holds the range count.
+struct BakeWorkRanges { ranges: array<vec4<u32>, 1024> };
+@group(1) @binding(18) var<uniform> bake_work: BakeWorkRanges;
+fn bake_work_range(k: u32) -> vec2<u32> {
+    let v = bake_work.ranges[k / 2u];
+    return select(v.xy, v.zw, (k & 1u) != 0u);
+}
+fn bake_work_index(w: u32) -> u32 {
+    var lo = 0u;
+    var hi = bake.counts.y;
+    for (var step = 0u; step < 12u; step++) {
+        if (lo >= hi) { break; }
+        let mid = (lo + hi) / 2u;
+        if (bake_work_range(mid).y <= w) { lo = mid + 1u; } else { hi = mid; }
+    }
+    let begin = select(0u, bake_work_range(max(lo, 1u) - 1u).y, lo > 0u);
+    return bake_work_range(lo).x + (w - begin);
+}
+
 
 const RNM_BASIS = array<vec3<f32>, 3>(
     vec3<f32>(0.81649661064147949, 0.0, 0.57735025882720947),
@@ -52,30 +71,10 @@ fn rnm_frame(n: vec3<f32>) -> mat3x3<f32> {
     return mat3x3<f32>(t, cross(n, t), n);
 }
 
-// Multi-bounce: the bake's own flat irradiance at the hit's lightmap texel.
-fn secondary_irradiance(position: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
-    if (hit_triangle == NONE || hit_triangle >= arrayLength(&bake_pages)) { return vec3<f32>(0.0); }
-    let page = bake_pages[hit_triangle];
-    if (page >= bake.page.z) { return vec3<f32>(0.0); }
-    let size = vec2<f32>(bake.page.xy);
-    // q3map2 light_bounce.cpp RadSample reads the surface's own raw lightmap,
-    // clamping to it (std::clamp(int(lightmap / superSample), 0, lm->w - 1)).
-    // The BSP atlas has no gutters, so a hit near a chart edge would otherwise
-    // read the next chart's luxel (bright seam lines). Clamp to the luxels
-    // whose centres lie in the hit triangle's lightmap UV box: q3map2 blocks
-    // are rectangles containing the whole surface, so these are its own.
-    var lo = ceil(hit_lightmap_lo * size - 0.5);
-    var hi = floor(hit_lightmap_hi * size - 0.5);
-    let thin = floor(0.5 * (hit_lightmap_lo + hit_lightmap_hi) * size);
-    lo = select(lo, thin, lo > hi);
-    hi = max(hi, lo);
-    let luxel = clamp(floor(hit_lightmap_uv * size), lo, hi);
-    let xy = vec2<u32>(clamp(vec2<i32>(luxel), vec2<i32>(0), vec2<i32>(bake.page.xy) - 1));
-    let texel = bake_texel_index[(page * bake.page.y + xy.y) * bake.page.x + xy.x];
-    if (texel == NONE) { return vec3<f32>(0.0); }
-    let e = bake_flat[texel];
-    return select(vec3<f32>(0.0), max(e.rgb, vec3<f32>(0.0)), e.w > 0.0);
-}
+// trace.wgsl reflected() hook. The bake always traces explicit paths
+// (bake_explicit_path), so multi-bounce comes from the paths or the transport
+// solution, never from a cache lookup here.
+fn secondary_irradiance(position: vec3<f32>, n: vec3<f32>) -> vec3<f32> { return vec3<f32>(0.0); }
 
 fn bake_hash(v: u32) -> u32 {
     var x = v * 747796405u + 2891336453u;
@@ -102,6 +101,7 @@ fn bake_hit_backface(hit: RayIntersection, dir: vec3<f32>) -> bool {
 fn bake_cast(origin: vec3<f32>, dir: vec3<f32>, seed: u32) -> vec3<f32> {
     bake_backface = false;
     bake_explicit_path = true;
+    map_lamp_weighted = true;
     var o = origin;
     var d = dir;
     var throughput = vec3<f32>(1.0);
@@ -125,6 +125,17 @@ fn bake_cast(origin: vec3<f32>, dir: vec3<f32>, seed: u32) -> vec3<f32> {
         let local = shade(hit,o,d);
         result += throughput * local;
         if (!path_hit_valid) { break; }
+        // The graph stores incident irradiance / pi, not outgoing radiance.
+        // Retain exact primary-hit source evaluation, then add only the
+        // cached sky/secondary contribution (no double-counted direct light).
+        if (bounce==0u && bake.packed.w!=0u) {
+            let node=transport_hit_node(hit);
+            if (node!=NONE) {
+                let nodes=transport_meta[0].y;
+                let indirect=max(transport_solution[bake.packed.w*nodes+node].rgb-transport_solution[node].rgb,vec3<f32>(0.0));
+                return result+path_albedo*indirect;
+            }
+        }
         throughput *= path_albedo;
         if (all(throughput <= vec3<f32>(0.0))) { break; }
         rng = bake_hash(rng);
@@ -144,10 +155,12 @@ fn bake_cast(origin: vec3<f32>, dir: vec3<f32>, seed: u32) -> vec3<f32> {
 }
 
 @compute @workgroup_size(64)
-fn bake_trace(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+fn bake_trace_packed(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let w = id.x + id.y * nwg.x * 64u;
     if (w >= bake.counts.z) { return; }
-    let i = (bake.counts.y + w) % bake.counts.x;
+    bake_trace_receiver(bake_work_index(w));
+}
+fn bake_trace_receiver(i: u32) {
     let texel = bake_texels[i];
     let n = normalize(texel.normal.xyz);
     let frame = rnm_frame(n);
@@ -157,8 +170,8 @@ fn bake_trace(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgro
     trace_cull_mask = 0x01u;
     var flat_sum = bake_accum[i * 4u];
     var sum1 = bake_accum[i * 4u + 1u];
-    var sum2 = bake_accum[i * 4u + 2u].rgb;
-    var sum3 = bake_accum[i * 4u + 3u].rgb;
+    var sum2 = bake_accum[i * 4u + 2u];
+    var sum3 = bake_accum[i * 4u + 3u];
     // R2 sequence over this texel's sample index, offset per texel.
     // The seed belongs to the receiver, not its camera-prioritized index.
     let xy = bitcast<u32>(texel.normal.w);
@@ -176,15 +189,15 @@ fn bake_trace(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgro
         let phi = 6.283185307179586 * u.y;
         let dir = frame * vec3<f32>(s * cos(phi), s * sin(phi), z);
         let l = bake_cast(origin, dir, bake_hash(pixel ^ ((first+r+1u)*0x9e3779b9u))) / (0.5+z);
-        flat_sum += vec4<f32>(l * z, 1.0);
-        sum1 += vec4<f32>(l * max(dot(dir, basis[0]), 0.0), select(0.0, 1.0, bake_backface));
-        sum2 += l * max(dot(dir, basis[1]), 0.0);
-        sum3 += l * max(dot(dir, basis[2]), 0.0);
+        flat_sum += vec4<f32>(l*z, 1.0);
+        sum1 += vec4<f32>(l*max(dot(dir,basis[0]),0.0), select(0.0, 1.0, bake_backface));
+        sum2 += vec4<f32>(l*max(dot(dir,basis[1]),0.0), 0.0);
+        sum3 += vec4<f32>(l*max(dot(dir,basis[2]),0.0), 0.0);
     }
     bake_accum[i * 4u] = flat_sum;
     bake_accum[i * 4u + 1u] = sum1;
-    bake_accum[i * 4u + 2u] = vec4<f32>(sum2, 0.0);
-    bake_accum[i * 4u + 3u] = vec4<f32>(sum3, 0.0);
+    bake_accum[i * 4u + 2u] = sum2;
+    bake_accum[i * 4u + 3u] = sum3;
 }
 
 // Irradiance = 2 pi * mean(L * cosine / (0.5 + z)) for the mixture pdf.
@@ -237,22 +250,25 @@ fn bake_store(page: u32, xy: vec2<u32>, layers: BakeLayers) {
     for (var layer = 0u; layer < 4u; layer++) {
         let slot=page*4u+layer;
         let value=vec4<f32>(min(layers.l[layer],vec3<f32>(65504.0)),1.0);
-        if (bake.packed.x!=0u) {
-            let tile=vec2<u32>(slot%bake.packed.x,slot/bake.packed.x)*bake.packed.yz;
-            textureStore(bake_output,vec2<i32>(tile+xy),0,value);
-        } else {
-            textureStore(bake_output,vec2<i32>(xy),i32(slot),value);
-        }
+        let tile=vec2<u32>(slot%bake.packed.x,slot/bake.packed.x)*bake.packed.yz;
+        textureStore(bake_output,vec2<i32>(tile+xy),0,value);
     }
 }
 @compute @workgroup_size(64)
 fn bake_resolve(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let w = id.x + id.y * nwg.x * 64u;
     if (w >= bake.counts.z) { return; }
-    let i = (bake.counts.y + w) % bake.counts.x;
+    bake_resolve_receiver((bake.counts.y + w) % bake.counts.x);
+}
+@compute @workgroup_size(64)
+fn bake_resolve_packed(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let w = id.x + id.y * nwg.x * 64u;
+    if (w >= bake.counts.z) { return; }
+    bake_resolve_receiver(bake_work_index(w));
+}
+fn bake_resolve_receiver(i: u32) {
     let texel = bake_texels[i];
     let layers = bake_resolved(i);
-    bake_flat[i] = vec4<f32>(layers.l[0], 1.0);
     let packed = bitcast<u32>(texel.normal.w);
     bake_store(bitcast<u32>(texel.position.w) & 0xffu, vec2<u32>(packed & 0xffffu, packed >> 16u), layers);
 }
@@ -260,7 +276,16 @@ fn bake_resolve(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workg
 fn bake_fill_borders(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let w = id.x + id.y * nwg.x * 64u;
     if (w >= bake.borders.y) { return; }
-    let d = bake_dilate[bake.borders.x+w];
+    bake_fill_border(bake.borders.x+w);
+}
+@compute @workgroup_size(64)
+fn bake_fill_borders_packed(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let w = id.x + id.y * nwg.x * 64u;
+    if (w >= bake.borders.y) { return; }
+    bake_fill_border(bake_work_index(w));
+}
+fn bake_fill_border(i: u32) {
+    let d = bake_dilate[i];
     bake_store(d.x, vec2<u32>(d.y & 0xffffu, d.y >> 16u), bake_resolved(d.z));
 }
 
@@ -273,7 +298,9 @@ fn bake_fill_borders(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_
 // emit_surface lights analytically (AddEmitSurfaceLights); here BSP emitters
 // are found by the same rays (EMISSION hits). Faces are the renderer's axes
 // (+X -X +Y -Y +Z -Z), packed as the Bevy atlas: x, y + negative * by,
-// z + axis * bz.
+// z + axis * bz. Like the world bake, this is indirect light only: models add
+// it to their authored lightgrid lighting, as BSP surfaces add the world bake
+// to their lightmap (Source likewise adds direct world lights at runtime).
 @group(1) @binding(8) var<storage, read> probe_points: array<vec4<f32>>;
 @group(1) @binding(9) var<storage, read_write> probe_accum: array<vec4<f32>>;
 @group(1) @binding(10) var probe_output: texture_storage_3d<rgba16float, write>;
@@ -315,8 +342,28 @@ fn probe_trace(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgr
         for (var n = 0u; n < 2u; n++) {
             let f = a * 2u + n;
             probe_accum[i * 6u + f] = sums[f];
-            let v = select(vec3<f32>(0.0), sums[f].rgb / sums[f].w, sums[f].w > 0.0);
-            textureStore(probe_output, vec3<i32>(i32(x), i32(y + n * by), i32(zc + a * bz)), vec4<f32>(min(v, vec3<f32>(65504.0)), 0.0));
+            // Alpha = face validity: models add this as indirect light
+            // (model_indirect_probe_light divides rgb by alpha).
+            let valid = sums[f].w > 0.0;
+            let v = select(vec3<f32>(0.0), sums[f].rgb / sums[f].w, valid);
+            textureStore(probe_output, vec3<i32>(i32(x), i32(y + n * by), i32(zc + a * bz)), vec4<f32>(min(v, vec3<f32>(65504.0)), select(0.0, 1.0, valid)));
         }
     }
+}
+
+// Final statistics only: one invocation scans a compact 256-texel block.
+// x primary paths, z/w min/max paths per receiver.
+@group(1) @binding(15) var<storage, read_write> bake_statistics: array<vec4<u32>>;
+@compute @workgroup_size(64)
+fn bake_stats(@builtin(global_invocation_id) id:vec3<u32>, @builtin(num_workgroups) nwg:vec3<u32>) {
+    let block=id.x+id.y*nwg.x*64u;
+    if (block>=arrayLength(&bake_statistics)) {return;}
+    let start=block*256u;
+    let end=min(start+256u,bake.counts.x);
+    var rays=0u;var max_samples=0u;var min_samples=0xffffffffu;
+    for (var i=start;i<end;i++) {
+        let n=u32(bake_accum[4u*i].w);
+        rays+=n;max_samples=max(max_samples,n);min_samples=min(min_samples,n);
+    }
+    bake_statistics[block]=vec4<u32>(rays,0u,min_samples,max_samples);
 }

@@ -538,7 +538,7 @@ fn select_background(
 pub(crate) fn chrome_key(ui: &UiSnapshot) -> Option<(u8, i32, i32, bool)> {
     if ui.native_replaced(crate::extensions::NativeHud::Jk2Prongs)
         || !ui.jk2_mode || ui.video.hud_style != 1 || !ui.video.draw_hud
-        || ui.hud.is_some_and(|hud| hud.spectating)
+        || ui.hud.is_none_or(|hud| hud.spectating || hud.health <= 0)
     {
         return None;
     }
@@ -577,11 +577,18 @@ pub(in crate::ui) fn build_select_chrome(
         out, images: &ui.extension_images, shader_flags: &ui.extension_shader_flags,
         uvs: &ui.extension_image_uvs, screen: [w, h], origin: [0.0, 0.0], unit,
     };
+    // The authored offsets are relative to the 80x80 status frames, not
+    // the physical screen edges once HUD Edit has moved or scaled a panel.
+    let ctx = HudRectContext::from_snapshot(ui);
+    let left = hud_element_rect(HudElementId::Health, ui.hud_layout.health, &ctx, w, h);
+    let right = hud_element_rect(HudElementId::Ammo, ui.hud_layout.ammo, &ctx, w, h);
+    let left_unit = left.width / 80.0;
+    let right_unit = right.width / 80.0;
     let prongs = |painter: &mut Painter<'_>, name: &str, x_add: f32| {
-        painter.image_pixels(name, (67.0 + x_add) * unit, 400.0 * unit,
-            40.0 * unit, 80.0 * unit, [0.0, 1.0], tint);
-        painter.image_pixels(name, w as f32 - (66.0 + x_add) * unit, 400.0 * unit,
-            -40.0 * unit, 80.0 * unit, [0.0, 1.0], tint);
+        painter.image_pixels(name, left.x + (67.0 + x_add) * left_unit, left.y,
+            40.0 * left_unit, left.height, [0.0, 1.0], tint);
+        painter.image_pixels(name, right.x + (14.0 - x_add) * right_unit, right.y,
+            -40.0 * right_unit, right.height, [0.0, 1.0], tint);
     };
     if kind == 0 {
         prongs(&mut painter, SELECT_PRONG_OFF, 0.0);
@@ -737,6 +744,7 @@ mod tests {
     #[test]
     fn jk2_selector_chrome_uses_the_original_prongs_and_open_close_timing() {
         let mut ui = UiSnapshot::default();
+        ui.hud = Some(crate::ui::HudState { health: 100, ..Default::default() });
         ui.jk2_mode = true;
         ui.video.hud_style = 1;
         ui.video.draw_hud = true;
@@ -766,6 +774,7 @@ mod tests {
         ui.video.tint_hud = true;
         append_jk2_hud_images(&mut ui.extension_images, 1);
         ui.hud = Some(crate::ui::HudState {
+            health: 100,
             gametype: crate::cgame::GT_TEAM,
             team: crate::cgame::TEAM_RED,
             ..Default::default()
@@ -831,6 +840,7 @@ mod tests {
     #[test]
     fn jk2_chrome_key_tracks_visible_animation_steps_only() {
         let mut ui = UiSnapshot::default();
+        ui.hud = Some(crate::ui::HudState { health: 100, ..Default::default() });
         ui.jk2_mode = true;
         ui.video.hud_style = 1;
         ui.video.draw_hud = true;
@@ -878,6 +888,7 @@ mod tests {
     #[test]
     fn extension_can_hide_jk2_prongs_without_hiding_selection_icons() {
         let mut ui = UiSnapshot::default();
+        ui.hud = Some(crate::ui::HudState { health: 100, ..Default::default() });
         ui.video.draw_hud = true;
         ui.jk2_mode = true;
         ui.video.hud_style = 1;
@@ -925,48 +936,84 @@ mod tests {
     }
 
     #[test]
+    fn jk2_prongs_require_a_live_player_hud() {
+        let mut ui = UiSnapshot::default();
+        ui.jk2_mode = true;
+        ui.video.hud_style = 1;
+        ui.video.draw_hud = true;
+        append_jk2_hud_images(&mut ui.extension_images, 1);
+        ui.force_select = Some(crate::ui::UiForceSelect {
+            selected: 3, known_bits: 1 << 3, remaining_ms: 1400,
+        });
+        let mut out = Vec::new();
+        // Demo freecam can have no HudState, even during a selection animation.
+        assert_eq!(chrome_key(&ui), None);
+        build_select_chrome(&mut out, &ui, 1280, 720);
+        assert!(out.is_empty());
+        ui.hud = Some(crate::ui::HudState { health: 100, spectating: true, ..Default::default() });
+        assert_eq!(chrome_key(&ui), None);
+        ui.hud.as_mut().unwrap().spectating = false;
+        ui.hud.as_mut().unwrap().health = 0;
+        assert_eq!(chrome_key(&ui), None);
+        ui.hud.as_mut().unwrap().health = 100;
+        build_select_chrome(&mut out, &ui, 1280, 720);
+        assert_eq!(out.len(), 48);
+        ui.hud = None;
+        out.clear();
+        build_select_chrome(&mut out, &ui, 1280, 720);
+        assert!(out.is_empty());
+    }
+
+    #[test]
     fn jk2_hud_frames_and_selector_prongs_do_not_stretch_on_widescreen() {
-        // 4:3, 16:9, the reported 1649x928 screenshot, and ultrawide.
-        // Native HUD frames and selector prongs use the same height-based unit;
-        // only their positioning is anchored to opposite screen edges.
+        // Include the actual default layout (which already offsets the panels)
+        // and independently moved/resized panels at several aspect ratios.
         for (w, h) in [(640, 480), (1280, 720), (1649, 928), (3440, 1440)] {
             let mut ui = UiSnapshot::default();
             ui.jk2_mode = true;
             ui.video.hud_style = 1;
             ui.video.draw_hud = true;
+            ui.hud = Some(crate::ui::HudState { health: 100, ..Default::default() });
             append_jk2_hud_images(&mut ui.extension_images, 1);
-            let context = HudRectContext::from_snapshot(&ui);
-            let left = hud_element_rect(HudElementId::Health, ui.hud_layout.health, &context, w, h);
-            let right = hud_element_rect(HudElementId::Ammo, ui.hud_layout.ammo, &context, w, h);
-            let unit = super::super::layout::hud_art_scale(w, h);
-            let size = 80.0 * unit;
-            assert!((left.x).abs() < 0.01);
-            assert!((left.width - size).abs() < 0.01);
-            assert!((left.height - size).abs() < 0.01);
-            assert!((right.x - (w as f32 - size)).abs() < 0.01);
-            assert!((right.width - right.height).abs() < 0.01);
-
-            let px = |ndc: f32| (ndc + 1.0) * w as f32 * 0.5;
-            let py = |ndc: f32| (1.0 - ndc) * h as f32 * 0.5;
-            let mut out = Vec::new();
-            build_select_chrome(&mut out, &ui, w, h);
-            assert_eq!(out.len(), 12); // left and right prongs, six vertices each
-            assert!((px(out[0].position[0]) - 67.0 * unit).abs() < 0.01);
-            assert!((px(out[6].position[0]) - (w as f32 - 106.0 * unit)).abs() < 0.01);
-            assert!((px(out[2].position[0]) - px(out[0].position[0]) - 40.0 * unit).abs() < 0.01);
-            assert!((px(out[8].position[0]) - px(out[6].position[0]) - 40.0 * unit).abs() < 0.01);
-            assert!((py(out[0].position[1]) - (h as f32 - size)).abs() < 0.01);
-            assert!((py(out[2].position[1]) - py(out[0].position[1]) - size).abs() < 0.01);
-            assert!(px(out[0].position[0]) < left.x + left.width);
-            assert!(px(out[6].position[0]) < right.x);
-
-            ui.force_select = Some(crate::ui::UiForceSelect {
-                selected: 3, known_bits: 1 << 3, remaining_ms: 1400,
-            });
-            out.clear();
-            build_select_chrome(&mut out, &ui, w, h);
-            assert_eq!(out.len(), if w as f32 > 640.0 * unit { 48 } else { 24 });
-            assert!((px(out[0].position[0]) - 90.0 * unit).abs() < 0.01);
+            for edited in [false, true] {
+                if edited {
+                    ui.hud_layout.health.scale = 0.75;
+                    ui.hud_layout.health.offset = [40.0, -80.0];
+                    ui.hud_layout.ammo.scale = 1.25;
+                    ui.hud_layout.ammo.offset = [-35.0, -100.0];
+                }
+                let context = HudRectContext::from_snapshot(&ui);
+                let left = hud_element_rect(HudElementId::Health, ui.hud_layout.health, &context, w, h);
+                let right = hud_element_rect(HudElementId::Ammo, ui.hud_layout.ammo, &context, w, h);
+                let unit = super::super::layout::hud_art_scale(w, h);
+                assert!((left.width - 80.0 * unit * ui.hud_layout.health.scale).abs() < 0.01);
+                assert!((right.width - 80.0 * unit * ui.hud_layout.ammo.scale).abs() < 0.01);
+                let px = |ndc: f32| (ndc + 1.0) * w as f32 * 0.5;
+                let py = |ndc: f32| (1.0 - ndc) * h as f32 * 0.5;
+                for x_add in [0.0, 8.0] {
+                    ui.force_select = (x_add > 0.0).then_some(crate::ui::UiForceSelect {
+                        selected: 3, known_bits: 1 << 3, remaining_ms: 1400,
+                    });
+                    let mut out = Vec::new();
+                    build_select_chrome(&mut out, &ui, w, h);
+                    assert_eq!(out.len(), if x_add == 0.0 { 12 }
+                        else if w as f32 > 640.0 * unit { 48 } else { 24 });
+                    let prongs = &out[out.len() - 12..];
+                    let lu = left.width / 80.0;
+                    let ru = right.width / 80.0;
+                    assert!((px(prongs[0].position[0]) - (left.x + (67.0 + x_add) * lu)).abs() < 0.01);
+                    assert!((px(prongs[6].position[0]) - (right.x - (26.0 + x_add) * ru)).abs() < 0.01);
+                    assert!((px(prongs[2].position[0]) - px(prongs[0].position[0]) - 40.0 * lu).abs() < 0.01);
+                    assert!((px(prongs[8].position[0]) - px(prongs[6].position[0]) - 40.0 * ru).abs() < 0.01);
+                    assert!((py(prongs[0].position[1]) - left.y).abs() < 0.01);
+                    assert!((py(prongs[6].position[1]) - right.y).abs() < 0.01);
+                    assert!((py(prongs[2].position[1]) - py(prongs[0].position[1]) - left.height).abs() < 0.01);
+                    assert!((py(prongs[8].position[1]) - py(prongs[6].position[1]) - right.height).abs() < 0.01);
+                    if x_add > 0.0 {
+                        assert!((px(out[0].position[0]) - 90.0 * unit).abs() < 0.01);
+                    }
+                }
+            }
         }
     }
 

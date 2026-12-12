@@ -34,19 +34,17 @@ const AMBIENT_TEXT: [(&str, &str); 3] = [
     ("BSP lightgrid", "OpenJK-style entity lighting from the map's BSP lightgrid: trilinear ambient + directed light and direction, sampled at the entity origin."),
     ("Irradiance volume", "Default: smooth per-fragment directional ambient cubes from the map lighting, plus live bounced light when shaded surfel GI is active. No model redraw."),
 ];
-const LIGHTS: [DynamicLightsMode; 6] = [
+const LIGHTS: [DynamicLightsMode; 5] = [
     DynamicLightsMode::Off,
     DynamicLightsMode::Vertex,
     DynamicLightsMode::Legacy,
-    DynamicLightsMode::ClusteredLite,
     DynamicLightsMode::PerPixelForwardPlus,
     DynamicLightsMode::RayTracedHardware,
 ];
-const LIGHTS_TEXT: [(&str, &str); 6] = [
+const LIGHTS_TEXT: [(&str, &str); 5] = [
     ("Off", "Runtime-authored dynamic lights are disabled."),
     ("Vertex", "Cheapest authored dynamic-light path: evaluate runtime lights at BSP vertices and interpolate them. This is separate from static vertex lighting."),
     ("Legacy", "Low-cost JKA-style authored dynamic lights with a smooth radial falloff and no shadow pass."),
-    ("Clustered lite", "Transient authored lights only through GPU cluster lists, using the cheap Lambert model and no local-light shadows."),
     ("Forward+", "Full clustered per-pixel local lighting, including the modern map-light path."),
     ("Ray traced", "Ray-traced shadows for transient lights such as sabers, blasters and explosions. Static map lights use raster lighting and optional cached shadow cubemaps. Sun shadows are separate. Falls back to Forward+ when RT is unavailable."),
 ];
@@ -62,7 +60,6 @@ const SHADOWS_TEXT: [(&str, &str); 3] = [
     ("Realistic", "Static and rigid geometry uses shadow maps; supported skeletal casters use localized capsule shadows, including smooth self-shadowing."),
 ];
 const AO_SAMPLES: [u32; 5] = [8, 16, 32, 64, 128];
-const AO_STRENGTHS: [u32; 4] = [25, 50, 75, 100];
 const AO_RANGES: [u32; 4] = [50, 100, 150, 200];
 
 fn labels(options: &[(&'static str, &str)]) -> Vec<&'static str> {
@@ -101,15 +98,14 @@ impl App {
             | "Lightmap atlas extent" | "Material atlas density" | "RC probe spacing"
             | "RC base ray dimension" | "RC cascades" | "Split RC probe spacing"
             | "Split RC probe budget (log2)" | "RNM bake density" | "Surfel placement scale"
-            | "Force surfel refresh" => if crate::renderer::rc_world_bounce_mode() != 0 { "GI method" } else { "World GI" },
+                => if crate::renderer::rc_world_bounce_mode() != 0 { "GI method" } else { "World GI" },
             "RT ray budget" | "RT regional TAA" | "RT samples" | "Dynamic light falloff"
             | "Promote emissive FX to lights" | "Dynamic light debug view" => "Dynamic lights",
-            "Realtime nearby world shadows" | "Entity shadow light" | "Lamp shadow A/B experiment" | "Local light shadows"
+            "Realtime nearby world shadows" | "Local light shadows"
             | "Source: glow stages" | "Source: additive stages" | "Source: emissive maps"
             | "Source: authored surfacelight" | "Source: fixed continuous EFX" | "Source: world flares" => "Shadows",
             "Contact shadow debug view" => "Sun screen-space contact shadows",
             "Blob shadow casters" | "Map shadow strength" => "Shadows",
-            "Fixture lighting on models" => "Entity ambient lighting",
             _ if label.starts_with("Baked AO") || label == "Bake current cell only" => "Ambient occlusion",
             _ if label.starts_with("Capsule ") => "Shadows",
             _ => "World lighting mode",
@@ -134,15 +130,9 @@ impl App {
             }), "Show lighting developer settings", "UI-only, session-local. Shows tuning, diagnostics and experiments. Hidden settings keep their values; this changes no renderer setting.", "", developer);
 
         rows.section("World lighting");
-        rows.cvar_dropdown("World lighting mode",
-            "Original preserves authored illumination. Cached relighting reconstructs environmental lighting over the residual lightmap. Realtime additive retains authored lighting; Full realtime discards it and uses flat ambient plus live lighting. Full baked relighting is not implemented. Relighting also selects the shared sky update mode.",
-            "r_relightMap", &[("0", "Original JKA"), ("1", "Cached relighting"), ("2", "Realtime additive"), ("3", "Full realtime relighting")], &v.active_relighting_mode().to_string());
-        rows.note(match v.active_relighting_mode() {
-            0 => "Authored illumination retained. Sky appearance can still be customized independently.",
-            1 => "Cached environmental relighting: preserves residual authored light; refreshes caches after lighting changes.",
-            2 => "Realtime environmental lighting over authored lightmaps; world CSM is active.",
-            _ => "Authored lightmaps discarded; live direct lights, flat ambient and optional GI. Not a full baked light transport solution.",
-        }, Tone::Dim);
+        rows.cvar_choice("World lighting mode",
+            "Off keeps the authored JKA lighting. Baked caches relit sun, sky and lamp lighting over the residual lightmap; dragging a sun/time slider previews live shadows and rebakes on release. Live discards the authored lightmap and uses flat ambient plus live sun/moon shadows and lights. Also selects the shared sky update mode.",
+            "r_relightMap", &[("0", "Off"), ("1", "Baked"), ("2", "Live")], &v.active_relighting_mode().to_string());
         if relit {
             rows.subsettings(|rows| {
                 self.world_brightness_rows(rows, developer);
@@ -154,14 +144,16 @@ impl App {
             rows.cvar_slider("Cached world texel size", "Target world units per texel for generated sunlight, lamp shadows, sky and GI. Smaller is sharper; device/bake budgets may limit effective density.", "r_cachedWorldTexel", self.cv_f("r_cachedWorldTexel"), 1.0, 64.0, 1.0);
         }
         let world_gi = crate::renderer::gi_source_enabled(crate::renderer::GI_WORLD);
-        rows.cvar_switch("World GI",
-            "Environmental bounce light from sun/moon, sky and selected map lamps. Method 4 separates its live history from Dynamic GI. Cached mode uses the camera-independent sparse path-traced bake, independently of Dynamic GI.",
-            "r_worldGI", world_gi);
-        rows.section("Lamps that add light");
-        if !relit {
-            rows.note("Added map illumination requires a relit world mode. Saved source choices are retained.", Tone::Faint);
+        // World bounce and added lamps belong to the relit world; Off keeps the
+        // authored lighting, so these rows are absent. Saved choices are retained.
+        if mode != 0 {
+            rows.cvar_switch("World GI",
+                "Environmental bounce light from sun/moon, sky and selected map lamps. Method 4 separates its live history from Dynamic GI. Cached mode uses the camera-independent sparse path-traced bake, independently of Dynamic GI.",
+                "r_worldGI", world_gi);
+            rows.pending_key("world_gi");
+            rows.section("Lamps that add light");
+            rows.subsettings(|rows| self.lamp_light_rows(rows, &d, relit));
         }
-        rows.subsettings(|rows| self.lamp_light_rows(rows, &d, relit));
 
         rows.section("Dynamic lights");
         let current = position(&LIGHTS, &v.dynamic_lights, 0);
@@ -185,6 +177,7 @@ impl App {
         rows.cvar_switch("Dynamic GI",
             "Bounce light from transient gameplay lights only. Method 4 has independent history and suspends when no valid transient emitters remain. Other experimental methods still share history.",
             "r_dynamicGI", dynamic_gi);
+        rows.pending_key("dynamic_gi");
         if developer && v.dynamic_lights != DynamicLightsMode::Off {
             rows.subsettings(|rows| {
                 if matches!(v.dynamic_lights, DynamicLightsMode::PerPixelForwardPlus | DynamicLightsMode::RayTracedHardware) {
@@ -203,19 +196,33 @@ impl App {
             if world_gi && mode == 1 && dynamic_gi {
                 rows.note("Cached world bounce remains resident while transient surfel GI starts and stops.", Tone::Faint);
             }
-            if world_gi && mode != 3 {
+            if world_gi && mode != 2 {
                 rows.note("World bounce may overlap indirect light already in the authored lightmap.", Tone::Faint);
             }
-            if v.voxel_probe_gi {
-                rows.note("GI is paused: legacy voxel / probe GI is on (developer settings).", Tone::Warning);
-            }
-            rows.note("Shaded GI requires hardware ray queries and fragment mode 1 pending native hybrid GI support. MSAA, SMAA, CRT and HDR activation gates are removed (runtime validation pending). Raw preview retains separate output restrictions.", Tone::Faint);
             if world_gi && mode == 1 {
+                if self.rc_hit_table_restart_pending() {
+                    rows.note("WORLD GI: APPLY VIDEO SETTINGS to prepare this map", Tone::Warning);
+                } else if let Some((progress, status)) = self.world_gi_progress {
+                    let text = if progress < 1000 { format!("{status} — {:.1}%", progress as f32 / 10.0) } else { status.to_owned() };
+                    rows.note(&text, Tone::Faint);
+                } else { rows.note("WORLD GI: WAITING FOR PREPARATION", Tone::Faint); }
+                rows.note("Cached World GI uses an independent lightmap receiver; fragment mode 5 is supported. First enable may require Apply Video Settings; toggling with a prepared hit table is live.", Tone::Faint);
+            }
+            if dynamic_gi || (world_gi && mode != 1) {
+                rows.note("Realtime shaded GI still requires hardware ray queries and fragment mode 1. Cached World GI is independent.", Tone::Faint);
+            }
+            if world_gi && mode == 1 {
+                rows.cvar_slider("World GI strength", "Live cached BSP indirect brightness. 1 = original solve; 0 = no contribution. No rebake.", "r_worldGIStrength", self.cv_f("r_worldGIStrength"), 0.0, 16.0, 0.05);
                 rows.cvar_slider("World GI bake FPS", "0 = monitor refresh, -1 = maximum work, positive = target FPS. Below target, baking backs off. No rebake.", "r_worldGIBakeFPS", self.cv_f("r_worldGIBakeFPS"), -1.0, 1000.0, 1.0);
             }
             if developer {
                 if world_gi && mode == 1 {
+                    rows.cvar_dropdown("World GI debug", "Cached BSP receivers only. Coverage: green = valid, red = unfilled, magenta = invalid chart, yellow = no atlas.", "r_worldGIDebug", &[("0", "Off"), ("1", "GI contribution"), ("2", "Raw irradiance"), ("3", "Receiver coverage")], &crate::renderer::world_gi_debug().to_string());
+                    rows.cvar_slider("GI texel size", "Default 24; 0 inherits cached world texel size. Larger values reduce GI gathering cost, not direct shadow resolution.", "r_worldGITexel", self.cv_f("r_worldGITexel"), 0.0, 64.0, 1.0);
                     rows.cvar_slider("World GI samples", "Paths per texel. Higher reduces noise; rebakes.", "r_worldGISamples", self.cv_f("r_worldGISamples"), 64.0, 16384.0, 64.0);
+                    rows.cvar_slider("GI transport rays", "Per transport patch. Higher consumes more graph memory. Rebakes.", "r_worldGITransportRays", self.cv_f("r_worldGITransportRays"), 16.0, 256.0, 16.0);
+                    rows.cvar_slider("GI transport spacing", "Requested world units. May increase to fit GPU limits. Rebakes.", "r_worldGITransportSpacing", self.cv_f("r_worldGITransportSpacing"), 16.0, 256.0, 8.0);
+                    rows.cvar_slider("GI lamp samples", "Lamp evaluations per transport patch. Rebakes.", "r_worldGILampSamples", self.cv_f("r_worldGILampSamples"), 1.0, 64.0, 1.0);
                     rows.cvar_slider("World GI bounces", "Maximum diffuse bounces per path; rebakes.", "r_worldGIBounces", self.cv_f("r_worldGIBounces"), 1.0, 16.0, 1.0);
                     if dynamic_gi {
                         rows.note("Realtime receiver: Surfels: lightmap space (method 4).", Tone::Faint);
@@ -261,16 +268,7 @@ impl App {
         rows.reset_by(["Fullbright", "Vertex light", "BSP lightmaps"][world_lighting(&d)],
             vreset(u::VIDEO_ROW_WORLD_LIGHTING));
 
-        rows.switch(step(u::VIDEO_ROW_VOXEL_PROBE_GI, usize::from(v.voxel_probe_gi)), "Legacy voxel / probe GI",
-            "Bounced indirect light. Gathered into a voxel or probe volume, so lit surfaces spill colour onto their surroundings. Enabling it on a map prepared without GI needs Apply Video Settings, which reloads the map.",
-            "r_voxelProbeGI", v.voxel_probe_gi);
-        rows.reset_by(on_off(d.voxel_probe_gi), vreset(u::VIDEO_ROW_VOXEL_PROBE_GI));
-        rows.pending_key("voxel_probe_gi");
-
         self.sky_lighting_diagnostics(rows);
-        if relit && v.effective_shadow_mode().is_csm() {
-            self.fixture_lighting_rows(rows);
-        }
         rows.section("Source .map preview");
         rows.switch(step(u::VIDEO_ROW_MAP_LIGHT_SIMULATION, usize::from(v.map_light_simulation)), ".map light simulation",
             "Light entities of an editable .map file. When viewing a source .map, approximate authored light and lightJunior entities with clustered lighting. Never adds lamps to compiled BSP maps; independent of Relight map.",
@@ -315,16 +313,14 @@ impl App {
             "r_staticBspAoSamples", &["8", "16", "32", "64", "128"], current);
         rows.reset_by(&d.static_bsp_ao_samples.to_string(), vreset(u::VIDEO_ROW_BAKED_AO_SAMPLES));
         }
-        let current = position(&u::STATIC_BSP_AO_TEXELS, &v.static_bsp_ao_texel, 2);
-        rows.choice(step(u::VIDEO_ROW_BAKED_AO_RESOLUTION, current), "Baked AO texel size",
-            "World units per AO texel, the same on every surface regardless of the map's lightmap scale. Smaller resolves finer contact detail; each halving makes the bake about 4x longer.",
-            "r_staticBspAoTexel", &["1 unit", "2 units", "4 units", "8 units"], current);
-        rows.reset_by(&format!("{} units", d.static_bsp_ao_texel), vreset(u::VIDEO_ROW_BAKED_AO_RESOLUTION));
-        let current = position(&AO_STRENGTHS, &v.static_bsp_ao_strength, 2);
-        rows.choice(step(u::VIDEO_ROW_BAKED_AO_STRENGTH, current), "Baked AO strength",
-            "How dark baked occlusion may get.",
-            "", &["25%", "50%", "75%", "100%"], current);
-        rows.reset_by(&format!("{}%", d.static_bsp_ao_strength), vreset(u::VIDEO_ROW_BAKED_AO_STRENGTH));
+        // Two quality steps over the stored texel size (1|2|4|8 stay valid for
+        // the console and old cfgs): 1 and 2 read as High, 4 and 8 as Low.
+        rows.cvar_choice("Baked AO quality",
+            "High resolves finer contact detail but makes the bake much longer. Same on every surface regardless of the map's lightmap scale.",
+            "r_staticBspAoTexel", &[("4", "Low"), ("1", "High")],
+            if v.static_bsp_ao_texel <= 2 { "1" } else { "4" });
+        rows.cvar_slider("Baked AO strength", "How dark baked occlusion may get.",
+            "r_staticBspAoStrength", v.static_bsp_ao_strength as f32, 0.0, 100.0, 5.0);
         if !developer {
             return;
         }
@@ -346,10 +342,10 @@ impl App {
         rows.section("Shadows");
         let current = position(&SHADOWS, &v.dynamic_shadows.menu_mode(), 0);
         rows.choice(act(|app, value| if let Value::Index(k) = value {
-                if let Some(mode) = SHADOWS.get(k) { app.set_cv("r_dynamicShadows", mode.config_value()); }
+                if let Some(mode) = SHADOWS.get(k) { app.set_cv("cg_shadows", mode.config_value()); }
             }), "Shadows",
             "One setting for moving-entity shadows, independent of original or relit world lighting.",
-            "r_dynamicShadows", &labels(&SHADOWS_TEXT), current);
+            "cg_shadows", &labels(&SHADOWS_TEXT), current);
         rows.append_help(&modes(&SHADOWS_TEXT));
         rows.reset_by(SHADOWS_TEXT[position(&SHADOWS, &d.dynamic_shadows.menu_mode(), 0)].0, vreset(u::VIDEO_ROW_DYNAMIC_SHADOWS));
         if developer {
@@ -360,13 +356,7 @@ impl App {
         }
         if v.dynamic_shadows.menu_mode() == DynamicShadowsMode::Realistic {
             rows.subsettings(|rows| self.shared_shadow_strength_row(rows));
-            self.lamp_shadow_rows(rows, d, developer);
-        }
-        if v.dynamic_shadows == DynamicShadowsMode::Blob {
-            rows.subsettings(|rows| rows.cvar_choice("Blob shadow casters",
-                "Optional NPCs and vehicles use their cached GLM footprint and model scale.",
-                "r_blobShadowNPCs", &[("0", "Players only"), ("1", "Include NPCs"), ("2", "Include vehicles")],
-                match v.blob_shadow_npcs { 1 => "1", 2 => "2", _ => "0" }));
+            self.lamp_shadow_rows(rows, d);
         }
         let realistic = v.dynamic_shadows.menu_mode() == DynamicShadowsMode::Realistic;
         if realistic {
@@ -404,7 +394,7 @@ impl App {
             "r_sunShadowStrength", v.sun_shadow_strength, 0.0, 1.0, 0.01);
     }
 
-    fn lamp_shadow_rows(&self, rows: &mut Rows, d: &VideoSettings, developer: bool) {
+    fn lamp_shadow_rows(&self, rows: &mut Rows, d: &VideoSettings) {
         let v = &self.video;
         rows.section("Lamps that cast shadows");
         rows.note("Selected sources cast shadows without adding light or requiring relighting. Use at least two maximum shadow lights for independent capsule lamp shadows.", Tone::Faint);
@@ -431,9 +421,6 @@ impl App {
         rows.switch(step(u::VIDEO_ROW_BAKED_LOCAL_FLARES, usize::from(on(32))), "Source: world flares",
             "Use compiled BSP flares as shadow-only lamps. Nearby compatible authored, shader and EFX lamps share one shadow cubemap (32-unit radius). This adds no direct map lighting and does not affect flare sprites.", "", on(32));
         lamp(rows, u::VIDEO_ROW_BAKED_LOCAL_FLARES, 32);
-        if developer && v.baked_local_sources != 0 {
-            rows.subsettings(|rows| self.lamp_experiment_rows(rows));
-        }
         });
 
     }

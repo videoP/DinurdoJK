@@ -1245,7 +1245,7 @@ impl GeometryInput {
         jka_assets::bsp::Bsp::parse(&asset.bytes).map_err(|e| e.to_string())
     }
 
-    fn load(
+    pub(crate) fn load(
         self,
         cancelled: &impl Fn() -> bool,
     ) -> Result<

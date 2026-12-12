@@ -267,9 +267,7 @@ impl Renderer {
             // Area lights use the same clustered lists as entity/point lights,
             // but remain independently toggleable. The active BSP pipeline is
             // specialized for the requested source classes when settings change.
-            use_clustered_lighting: self.point_lighting_enabled()
-                || self.dynamic_lights_mode == DynamicLightsMode::ClusteredLite
-                || self.any_area_lights_enabled(),
+            use_clustered_lighting: self.runtime_world_clusters_needed(),
         };
         let plan = self.frame_plan;
         // Underwater-only DOF: compile the full post PSO up front so the first

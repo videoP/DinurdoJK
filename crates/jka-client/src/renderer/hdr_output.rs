@@ -442,7 +442,32 @@ impl Renderer {
             config.color_space = hdr.selection.color_space;
             config.view_formats.clear();
         }
-        self.surface.configure(&self.device, &config);
+        // A background direct-bake submission must not race WGPU's queue
+        // idle wait. The bake worker releases this guard after a bounded GPU
+        // batch has completed; normal rendering never takes it.
+        let _bake_guard=super::lighting::direct_bake_submit_guard();
+        if super::device_lost() {return;}
+        for attempt in 0..2 {
+            let scope=self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            self.surface.configure(&self.device,&config);
+            let Some(error)=super::block_on(scope.pop()) else {return;};
+            let message=error.to_string();
+            if !message.to_ascii_lowercase().contains("failed to wait for gpu to come idle") {
+                // Preserve the existing fatal handling of unrelated surface
+                // validation errors; do not hide an invalid configuration.
+                panic!("{message}");
+            }
+            eprintln!("[JKA PRESENT] surface idle wait failed (attempt {}): {message}",attempt+1);
+            if attempt==0 && !super::device_lost() {
+                // No further direct bake submissions can enter the queue.
+                // Wait for the already submitted work once, then retry.
+                let _=self.device.poll(wgpu::PollType::Wait{ submission_index:None, timeout:Some(std::time::Duration::from_secs(2)) });
+            } else {break;}
+        }
+        // The surface is unusable after two failed configurations. Use the
+        // existing controlled renderer-stop path, with the actual reason,
+        // rather than panicking or continuing with mismatched targets.
+        super::note_device_lost("surface reconfiguration could not drain GPU work after pausing direct bake submissions; device loss not established".into());
     }
     pub(super) fn resize_hdr_output(&mut self) {
         if let Some(old) = self.hdr_output.take() {
@@ -511,6 +536,7 @@ impl Renderer {
         output.last_status = status;
         if changed {
             self.configure_surface();
+            if super::device_lost(){return false;}
             self.note_surface_configured("hdr_display_change");
         }
         changed || status_changed

@@ -121,7 +121,6 @@ pub(crate) fn prepare_source_with_sub_bsps_and_shader_hook(
     )?);
     let mut imported_options = options;
     imported_options.grass = false;
-    imported_options.voxel_probe_gi = false;
     imported_options.ocean = false;
     imported_options.client_physics = false;
     imported_options.steam_audio = false;
@@ -436,7 +435,6 @@ mod tests {
         let options = MapPrepareOptions {
             visual_only: true,
             grass: false,
-            voxel_probe_gi: false,
             ocean: false,
             pbr_materials: false,
             planar_reflections: false,
@@ -527,7 +525,6 @@ mod tests {
         let jobs = MapJobPool::new_with_progress(|_| {}).unwrap();
         let options = MapPrepareOptions {
             grass: false,
-            voxel_probe_gi: false,
             ocean: false,
             pbr_materials: false,
             planar_reflections: false,

@@ -78,9 +78,9 @@ override ENABLE_MAP_LIGHT_SIMULATION: bool = false;
 override ENABLE_SOURCE_MAP_WORLD: bool = false;
 override ENABLE_LEGACY_DLIGHTS: bool = false;
 override ENABLE_VERTEX_DLIGHTS: bool = false;
-override ENABLE_CLUSTERED_LITE_DLIGHTS: bool = false;
 override ENABLE_AREA_LIGHTS: bool = false;
 override ENABLE_VOXEL_GI: bool = false;
+override ENABLE_CACHED_WORLD_GI: bool = false;
 override ENABLE_IRRADIANCE_VOLUME: bool = false;
 override ENABLE_LOCAL_SHADOWS: bool = false;
 override ENABLE_CASCADED_SHADOWS: bool = false;
@@ -190,6 +190,23 @@ override MATERIAL_KEY_ALPHA_FUNC: u32 = 0u;
 @group(2) @binding(16) var<storage, read> legacy_dlight_surface_masks: array<u32>;
 @group(2) @binding(18) var<storage, read> static_ao_atlas_uv: array<vec2<f32>>;
 @group(2) @binding(19) var static_ao_atlas: texture_2d<f32>;
+@group(2) @binding(20) var cached_world_atlas: texture_2d_array<f32>;
+@group(2) @binding(21) var<storage,read> cached_world_gi: array<u32>;
+fn cached_world_grid() -> vec4<u32> {
+    return vec4<u32>(cached_world_gi[0],cached_world_gi[1],cached_world_gi[2],cached_world_gi[3]);
+}
+fn cached_world_uv(uv:vec2<f32>) -> vec2<f32> {
+    let grid=cached_world_grid(); let page=material.wave_funcs.w;
+    if grid.x==0u || page==0u || page>grid.w { return vec2(-1.0); }
+    let record=page*4u;
+    let size=vec2<u32>(cached_world_gi[record],cached_world_gi[record+1u]);
+    let p=min(vec2<u32>(clamp(uv,vec2(0.0),vec2(1.0))*vec2<f32>(size)),size-1u);
+    let chart=cached_world_gi[cached_world_gi[record+2u]+p.y*size.x+p.x];
+    if chart==0u { return vec2(-1.0); }
+    let t=bitcast<vec4<f32>>(vec4<u32>(cached_world_gi[chart],cached_world_gi[chart+1u],cached_world_gi[chart+2u],cached_world_gi[chart+3u]));
+    return uv*t.xy+t.zw;
+}
+
 // Atlas coordinate of a static world vertex; negative when it has none (vertex
 // lit, moved, instanced shells, or vertices appended after the BSP set).
 fn static_ao_vertex_uv(vertex_index: u32, instance_index: u32) -> vec2<f32> {
@@ -233,7 +250,7 @@ struct VertexOut {
     @location(4) world_position: vec3<f32>,
     @location(5) world_normal: vec3<f32>,
     @location(6) @interpolate(flat) shell_kind: u32,
-    @location(7) shell_coverage: f32,
+    @location(7) shell_fog: vec2<f32>, // shell coverage, interpolated local fog row
     @location(8) pbr_lightgrid_direction: vec4<f32>,
     @location(9) pbr_lightgrid_lighting: vec4<f32>,
     @location(10) vertex_dlight: vec3<f32>,
@@ -256,7 +273,7 @@ struct AdditiveVertexOut {
     @location(4) world_position: vec3<f32>,
     @location(5) world_normal: vec3<f32>,
     @location(6) @interpolate(flat) shell_kind: u32,
-    @location(7) shell_coverage: f32,
+    @location(7) shell_fog: vec2<f32>, // shell coverage, interpolated local fog row
     @location(8) @interpolate(perspective, centroid) lightmap_uv: vec2<f32>,
 };
 
@@ -356,7 +373,7 @@ fn world_vertex(input: VertexIn, instance_index: u32, legacy_dlight_surface_id: 
     }
     output.vertex_dlight = transient_vertex_dlight(world_position, output.world_normal);
     output.shell_kind = select(0u, 1u, instance_index != 0u);
-    output.shell_coverage = deformation.w;
+    output.shell_fog = vec2<f32>(deformation.w, local_fog_row(world_position));
     let vertex_lightgrid = sample_vertex_static_lightgrid(world_position, output.world_normal);
     output.pbr_lightgrid_direction = vertex_lightgrid.direction;
     output.pbr_lightgrid_lighting = vertex_lightgrid.lighting;
@@ -713,9 +730,10 @@ fn sample_pbr_material(uv: vec2<f32>) -> PbrMaterialSample {
 
 // @djk-include lighting/dynamic.wgsl#clustered_dynamic_light_pbr
 
+// @djk-include lighting/world_fog.wgsl#openjk_local_fog_alpha
 // @djk-include lighting/world_fog.wgsl#legacy_srgb_channel_to_linear
 
-fn apply_legacy_fog(color: vec4<f32>, world_position: vec3<f32>) -> vec4<f32> {
+fn apply_legacy_fog(color: vec4<f32>, world_position: vec3<f32>, fog_row: f32) -> vec4<f32> {
     let has_map_fog = surface_fog.color_depth.a > 0.0;
     let has_override = legacy_fog.values.y > 0.001;
     let map_has_authored_fog = legacy_fog.values.z > 0.5;
@@ -723,16 +741,13 @@ fn apply_legacy_fog(color: vec4<f32>, world_position: vec3<f32>) -> vec4<f32> {
     if (legacy_fog.values.x < 0.5) {
         return color;
     }
-    // OpenJK r_drawfog 1 never folds fog into material stages: every fogged
-    // surface is redrawn by the explicit fog pass after its material stages.
+    // Authored local fog on opaque replacements is handled at color output.
+    // Multiple-stage materials still use the separate fog pass.
     if (drawfog_mode < 1.5) {
         return color;
     }
-    // Legacy 2 is emitted as one post-material EXP2 geometry pass for all
-    // authored BSP fog in DinurdoJK. Mixing an in-stage path with a fallback
-    // path produced visibly different fog strengths between materials even at
-    // the same depth. The separate pass preserves one equation/order for every
-    // fogged BSP surface while still leaving dynamic entities untouched.
+    // Global fog on depth-writing surfaces comes from the fullscreen pass.
+    // Other authored fog uses the output blend or the geometry redraw.
     if (drawfog_mode >= 1.5 && map_has_authored_fog && has_map_fog) {
         return color;
     }
@@ -763,10 +778,6 @@ fn apply_legacy_fog(color: vec4<f32>, world_position: vec3<f32>) -> vec4<f32> {
     let authored_depth = select(1024.0, surface_fog.color_depth.a, has_map_fog);
     let radial_distance = distance(camera.camera_pos_time.xyz, world_position);
     let radial_normalized = radial_distance / max(authored_depth, 0.001);
-    var local_normalized = radial_normalized;
-    if (has_map_fog && surface_fog.flags.x < 0.5) {
-        local_normalized = local_brush_fog_distance(world_position) / max(authored_depth, 0.001);
-    }
     let camera_forward = normalize(camera.camera_forward.xyz);
     let forward_distance = max(
         dot(world_position - camera.camera_pos_time.xyz, camera_forward),
@@ -779,7 +790,7 @@ fn apply_legacy_fog(color: vec4<f32>, world_position: vec3<f32>) -> vec4<f32> {
     let global_map_amount = 1.0 - exp(
         -5.5412635 * authored_scale * forward_normalized * forward_normalized
     );
-    let local_map_amount = sqrt(clamp(local_normalized * authored_scale, 0.0, 1.0));
+    let local_map_amount = openjk_local_fog_alpha(forward_distance / max(authored_depth, 1.0) * authored_scale, fog_row);
     let map_amount = select(
         local_map_amount,
         clamp(global_map_amount, 0.0, 1.0),
@@ -806,7 +817,7 @@ fn apply_legacy_fog(color: vec4<f32>, world_position: vec3<f32>) -> vec4<f32> {
 // model presentation shader uses). One scalar offset keeps neutral fog hues.
 // @djk-include lighting/world_fog.wgsl#legacy_fog_dither_alpha
 
-fn legacy_separate_fog(world_position: vec3<f32>) -> vec4<f32> {
+fn legacy_separate_fog(world_position: vec3<f32>, fog_row: f32) -> vec4<f32> {
     let has_map_fog = surface_fog.color_depth.a > 0.0;
     let has_override = legacy_fog.values.y > 0.001;
     let map_has_authored_fog = legacy_fog.values.z > 0.5;
@@ -842,10 +853,6 @@ fn legacy_separate_fog(world_position: vec3<f32>) -> vec4<f32> {
     let authored_depth = select(1024.0, surface_fog.color_depth.a, has_map_fog);
     let radial_distance = distance(camera.camera_pos_time.xyz, world_position);
     let radial_normalized = radial_distance / max(authored_depth, 0.001);
-    var local_normalized = radial_normalized;
-    if (has_map_fog && surface_fog.flags.x < 0.5) {
-        local_normalized = local_brush_fog_distance(world_position) / max(authored_depth, 0.001);
-    }
     let camera_forward = normalize(camera.camera_forward.xyz);
     let forward_distance = max(
         dot(world_position - camera.camera_pos_time.xyz, camera_forward),
@@ -869,9 +876,7 @@ fn legacy_separate_fog(world_position: vec3<f32>) -> vec4<f32> {
                 amount = openjk_global_fog_alpha(forward_normalized * authored_scale);
             }
         } else {
-            // Clip the ray to the BSP fog brush: other geometry, empty space,
-            // and camera-to-brush distance cannot add local fog opacity.
-            amount = sqrt(clamp(local_normalized * authored_scale, 0.0, 1.0));
+            amount = openjk_local_fog_alpha(forward_distance / max(authored_depth, 1.0) * authored_scale, fog_row);
         }
     } else {
         amount = clamp(
@@ -979,6 +984,82 @@ fn remove_baked_sun(lightmap: vec3<f32>, flux: f32, input: VertexOut) -> vec3<f3
 fn rc_receiver_covered(input: VertexOut) -> bool { return false; }
 // @djk-include lighting/baked.wgsl#light_bsp_surface
 
+const RNM_BASIS = array<vec3<f32>, 3>(
+    vec3<f32>(0.81649661064147949, 0.0, 0.57735025882720947),
+    vec3<f32>(-0.40824833512306213, 0.70710676908493042, 0.57735025882720947),
+    vec3<f32>(-0.40824821591377258, -0.7071068286895752, 0.57735025882720947),
+);
+fn rnm_frame(n: vec3<f32>) -> mat3x3<f32> {
+    let reference = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.z) > 0.9);
+    let t = normalize(cross(reference, n));
+    return mat3x3<f32>(t, cross(n, t), n);
+}
+// Bilinear read of one bake layer (rgba16float array, unfilterable binding).
+
+fn cached_world_layer(uv: vec2<f32>, layer: u32) -> vec3<f32> {
+    let grid = cached_world_grid();
+    if (grid.x == 0u) { return vec3<f32>(0.0); }
+    let slot = layer;
+    let dims = vec2<i32>(grid.yz);
+    let stride = (dims + 127) / 128 * 128;
+    let origin = vec2<i32>(i32(slot % grid.x), i32(slot / grid.x)) * stride;
+    let at = uv * vec2<f32>(dims) - 0.5;
+    let p = vec2<i32>(floor(at)); let f = fract(at);
+    let a = textureLoad(cached_world_atlas, origin + clamp(p, vec2(0), dims - 1), 0, 0);
+    let b = textureLoad(cached_world_atlas, origin + clamp(p + vec2(1,0), vec2(0), dims - 1), 0, 0);
+    let c = textureLoad(cached_world_atlas, origin + clamp(p + vec2(0,1), vec2(0), dims - 1), 0, 0);
+    let d = textureLoad(cached_world_atlas, origin + clamp(p + vec2(1,1), vec2(0), dims - 1), 0, 0);
+    let w=vec4<f32>((1.0-f.x)*(1.0-f.y),f.x*(1.0-f.y),(1.0-f.x)*f.y,f.x*f.y)
+        *vec4<f32>(a.a,b.a,c.a,d.a);
+    let total=dot(w,vec4<f32>(1.0));
+    return max((a.rgb*w.x+b.rgb*w.y+c.rgb*w.z+d.rgb*w.w)/max(total,1e-6),vec3<f32>(0.0));
+}
+fn cached_world_debug_mode() -> u32 { return (lighting_settings.baked_sun_debug_mode.w >> 16u) & 3u; }
+fn cached_world_debug_coverage(input: VertexOut) -> vec3<f32> {
+    let grid = cached_world_grid();
+    if grid.x == 0u { return vec3<f32>(1.0, 0.8, 0.0); }
+    let uv = input.lightmap_uv;
+    if !lightmapped_shadow_receiver(input) || any(uv < vec2(0.0)) || any(uv > vec2(1.0)) { return vec3<f32>(1.0, 0.0, 1.0); }
+    let lm = cached_world_uv(uv);
+    if any(lm < vec2(0.0)) || any(lm > vec2(1.0)) { return vec3<f32>(1.0, 0.0, 1.0); }
+    let dims = vec2<i32>(grid.yz);
+    let p = clamp(vec2<i32>(lm * vec2<f32>(dims)), vec2<i32>(0), dims - 1);
+    let covered = textureLoad(cached_world_atlas, p, 0, 0).a > 0.0;
+    return select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), covered);
+}
+fn cached_world_indirect(input: VertexOut, albedo: vec3<f32>, uv: vec2<f32>, weather: WeatherSurfaceResponse,
+    shared_frame: mat3x3<f32>, shared_surface: PbrSurface) -> vec3<f32> {
+    let original_lm = input.lightmap_uv;
+    if (!ENABLE_CACHED_WORLD_GI || cached_world_grid().x == 0u || camera.render_flags.x != 0u
+        || any(original_lm < vec2<f32>(0.0)) || any(original_lm > vec2<f32>(1.0)) || !lightmapped_shadow_receiver(input)) {
+        return vec3<f32>(0.0);
+    }
+    let lm=cached_world_uv(original_lm);
+    if any(lm<vec2(0.0)) || any(lm>vec2(1.0)) {return vec3<f32>(0.0);}
+    var incoming = cached_world_layer(lm, 0u);
+    if cached_world_debug_mode() == 2u { return incoming; }
+    var diffuse_weight = 1.0;
+    var ambient_occlusion = 1.0;
+    if (ENABLE_PBR) {
+        let surface = pbr_surface_for_path(input, albedo, uv, weather, shared_frame, shared_surface);
+        if ((material_flags() & (MATERIAL_FLAG_ROUGHNESS_MAP | MATERIAL_FLAG_METALLIC_MAP)) != 0u) {
+            diffuse_weight = 1.0 - surface.metallic; ambient_occlusion = surface.ao;
+        }
+        if ((material_flags() & MATERIAL_FLAG_NORMAL_MAP) != 0u) {
+            let frame = rnm_frame(normalize(input.world_normal));
+            var dp = vec3<f32>(saturate(dot(surface.n, frame * RNM_BASIS[0])),
+                saturate(dot(surface.n, frame * RNM_BASIS[1])), saturate(dot(surface.n, frame * RNM_BASIS[2])));
+            dp *= dp;
+            let sum = dp.x + dp.y + dp.z;
+            if (sum > 1e-5) {
+                incoming = (dp.x * cached_world_layer(lm,1u) + dp.y * cached_world_layer(lm,2u) + dp.z * cached_world_layer(lm,3u)) / sum;
+            }
+        }
+    }
+    return incoming * albedo * diffuse_weight * ambient_occlusion * (lighting_settings.original_sun_shadow_params.w / 3.141592653589793);
+}
+
+
 fn shade_surface(vertex: VertexOut) -> vec4<f32> {
     var input = vertex;
     if (ENABLE_PLANAR_REFLECTIONS && dot(camera.clip_plane.xyz, camera.clip_plane.xyz) > 0.5
@@ -1078,10 +1159,10 @@ fn shade_surface(vertex: VertexOut) -> vec4<f32> {
         && classic_flags == 0u
         && (((material_flags() & MATERIAL_FLAG_IMPLICIT_LIGHTMAP) != 0u && input.lightmap_uv.x >= 0.0) || vertex_baked_pbr);
     let reflection_pbr_path = (material_flags() & MATERIAL_FLAG_REFLECTION_PROBE) != 0u;
-    let gi_pbr_path = ENABLE_VOXEL_GI && (material_flags() & MATERIAL_FLAG_DYNAMIC_RECEIVER) != 0u;
+    let gi_pbr_path = (ENABLE_VOXEL_GI || ENABLE_CACHED_WORLD_GI) && (material_flags() & MATERIAL_FLAG_DYNAMIC_RECEIVER) != 0u;
     let dynamic_pbr_path = has_pbr_brdf_map
         && (material_flags() & MATERIAL_FLAG_DYNAMIC_RECEIVER) != 0u
-        && (ENABLE_POINT_LIGHTS || ENABLE_CLUSTERED_LITE_DLIGHTS || ENABLE_AREA_LIGHTS);
+        && (ENABLE_POINT_LIGHTS || ENABLE_AREA_LIGHTS);
     let needs_pbr_surface = ENABLE_PBR
         && (static_pbr_path || reflection_pbr_path || gi_pbr_path || dynamic_pbr_path);
 
@@ -1411,6 +1492,13 @@ fn shade_surface(vertex: VertexOut) -> vec4<f32> {
         }
     }
     if ((material_flags() & MATERIAL_FLAG_DYNAMIC_RECEIVER) != 0u) {
+        if ENABLE_CACHED_WORLD_GI && cached_world_debug_mode() != 0u && camera.render_flags.x == 0u {
+            if cached_world_debug_mode() == 3u { return vec4<f32>(cached_world_debug_coverage(input), base.a); }
+            return vec4<f32>(cached_world_indirect(input, albedo, surface_uv, weather, shared_frame, shared_pbr), base.a);
+        }
+        if (ENABLE_CACHED_WORLD_GI && cached_world_grid().x != 0u) {
+            base = vec4<f32>(base.rgb + cached_world_indirect(input, albedo, surface_uv, weather, shared_frame, shared_pbr), base.a);
+        }
         if (ENABLE_VERTEX_DLIGHTS) {
             base = vec4<f32>(base.rgb + albedo * input.vertex_dlight, base.a);
         }
@@ -1418,15 +1506,18 @@ fn shade_surface(vertex: VertexOut) -> vec4<f32> {
             let projected_lighting = legacy_dynamic_light(input);
             base = vec4<f32>(base.rgb + albedo * projected_lighting.diffuse_factor, base.a);
         }
-        if (ENABLE_CLUSTERED_LITE_DLIGHTS) {
-            let clustered_lite = clustered_dynamic_light_legacy(input, weather);
-            base = vec4<f32>(base.rgb + albedo * clustered_lite.diffuse_factor + clustered_lite.wet_specular, base.a);
+        if ((ENABLE_POINT_LIGHTS || ENABLE_AREA_LIGHTS) && (material_flags_w() & MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP) != 0u) {
+            // Match Enhanced: add clustered lighting in the explicit lightmap stage.
         } else if (ENABLE_PBR && has_pbr_brdf_map) {
             base = vec4<f32>(base.rgb + clustered_dynamic_light_pbr(input, albedo, surface_uv, weather, shared_frame, shared_pbr), base.a);
         } else if (ENABLE_POINT_LIGHTS || ENABLE_AREA_LIGHTS) {
             let legacy_lighting = clustered_dynamic_light_legacy(input, weather);
             base = vec4<f32>(base.rgb + albedo * legacy_lighting.diffuse_factor + legacy_lighting.wet_specular, base.a);
         }
+    } else if ((ENABLE_POINT_LIGHTS || ENABLE_AREA_LIGHTS) && explicit_lightmap_stage && classic_flags == 0u
+        && (material_flags_w() & MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP) != 0u) {
+        let stage_light = clustered_dynamic_light_legacy(input, weather);
+        base = vec4<f32>(base.rgb + stage_light.diffuse_factor, base.a);
     }
     if (ENABLE_MAP_LIGHT_SIMULATION
         && (material_flags() & MATERIAL_FLAG_DYNAMIC_RECEIVER) != 0u
@@ -1478,7 +1569,7 @@ fn shade_surface(vertex: VertexOut) -> vec4<f32> {
         material_flags_w(),
         material_tc_gen(),
         input.shell_kind,
-        input.shell_coverage,
+        input.shell_fog.x,
         base
     );
 }
@@ -1501,7 +1592,7 @@ fn shade_surface(vertex: VertexOut) -> vec4<f32> {
     // The old inline dlight lived underneath it, so attenuate this late additive
     // redraw by the same transmittance without re-running any material stages.
     if (ENABLE_LEGACY_FOG && !(ENABLE_DYNAMIC_LIGHT_DEBUG && dynamic_light_debug_enabled())) {
-        contribution *= 1.0 - legacy_separate_fog(input.world_position).a;
+        contribution *= 1.0 - legacy_separate_fog(input.world_position, input.shell_fog.y).a;
     }
     return vec4<f32>(contribution, 0.0);
 }
@@ -1521,6 +1612,7 @@ override JK2_LEGACY_COLOR: bool = false;
 // @djk-include materials/additive.wgsl#legacy_additive_source
 // @djk-include materials/legacy_color.wgsl#encoded_world_output
 // @djk-include materials/legacy_color.wgsl#legacy_rgb_output
+// @djk-include materials/legacy_color.wgsl#legacy_fog_output
 
 // @djk-include materials/legacy_color.wgsl#uses_legacy_constant_tint
 
@@ -1545,14 +1637,15 @@ override JK2_LEGACY_COLOR: bool = false;
         return competitive_one_stage_lit(input.uv, input.lightmap_uv, input.color);
     }
     if (ENABLE_SURFACE_DEFORMATION && surface_deformation_should_discard(input.world_position, material_flags_w(),
-        input.world_normal, input.shell_kind, input.shell_coverage, input.clip_position.xy,
+        input.world_normal, input.shell_kind, input.shell_fog.x, input.clip_position.xy,
         (!ENABLE_PLANAR_REFLECTIONS || camera.render_flags.x == 0u))) {
         discard;
     }
     let shaded_base = shade_surface(input);
+    if (ENABLE_CACHED_WORLD_GI && cached_world_debug_mode() != 0u && camera.render_flags.x == 0u) { return shaded_base; }
     if ((ENABLE_DYNAMIC_LIGHT_DEBUG && dynamic_light_debug_enabled())) { return shaded_base; }
     let result = apply_jump_shade(classic_three_stage_rgb(input, shaded_base), input.world_position);
-    if (ENABLE_LEGACY_FOG) { return encoded_world_output(apply_legacy_fog(result, input.world_position)); }
+    if (ENABLE_LEGACY_FOG) { return encoded_world_output(apply_legacy_fog(result, input.world_position, input.shell_fog.y)); }
     return encoded_world_output(result);
 }
 
@@ -1594,7 +1687,7 @@ override JK2_LEGACY_COLOR: bool = false;
         return competitive_one_stage(input.uv);
     }
     if (ENABLE_SURFACE_DEFORMATION && surface_deformation_should_discard(input.world_position, material_flags_w(),
-        input.world_normal, input.shell_kind, input.shell_coverage, input.clip_position.xy,
+        input.world_normal, input.shell_kind, input.shell_fog.x, input.clip_position.xy,
         (!ENABLE_PLANAR_REFLECTIONS || camera.render_flags.x == 0u))) { discard; }
     return additive_fused_contributions(input, 2u);
 }
@@ -1602,7 +1695,7 @@ override JK2_LEGACY_COLOR: bool = false;
     if ((camera.render_flags.y & (3u << 24u)) != 0u) {
         return competitive_one_stage(input.uv);
     }
-    if (ENABLE_SURFACE_DEFORMATION && surface_deformation_should_discard(input.world_position, material_flags_w(), input.world_normal, input.shell_kind, input.shell_coverage, input.clip_position.xy, (!ENABLE_PLANAR_REFLECTIONS || camera.render_flags.x == 0u))) { discard; }
+    if (ENABLE_SURFACE_DEFORMATION && surface_deformation_should_discard(input.world_position, material_flags_w(), input.world_normal, input.shell_kind, input.shell_fog.x, input.clip_position.xy, (!ENABLE_PLANAR_REFLECTIONS || camera.render_flags.x == 0u))) { discard; }
     return additive_fused_contributions(input, 3u);
 }
 // Competitive A/B: a deliberate short-circuit before authored material
@@ -1619,7 +1712,7 @@ override JK2_LEGACY_COLOR: bool = false;
         return competitive_one_stage_lit(input.uv, input.lightmap_uv, input.color);
     }
     if (ENABLE_SURFACE_DEFORMATION && surface_deformation_should_discard(
-        input.world_position, material_flags_w(), input.world_normal, input.shell_kind, input.shell_coverage, input.clip_position.xy,
+        input.world_position, material_flags_w(), input.world_normal, input.shell_kind, input.shell_fog.x, input.clip_position.xy,
         (!ENABLE_PLANAR_REFLECTIONS || camera.render_flags.x == 0u)
     )) {
         discard;
@@ -1632,6 +1725,7 @@ override JK2_LEGACY_COLOR: bool = false;
         return vec4<f32>(mix(vec3<f32>(0.65), material.ocean_color.rgb, 0.35), 0.08 + 0.55 * fresnel);
     }
     let shaded = shade_surface(input);
+    if (ENABLE_CACHED_WORLD_GI && cached_world_debug_mode() != 0u && camera.render_flags.x == 0u) { return shaded; }
     if ((ENABLE_DYNAMIC_LIGHT_DEBUG && dynamic_light_debug_enabled())) {
         return shaded;
     }
@@ -1646,7 +1740,7 @@ override JK2_LEGACY_COLOR: bool = false;
         return competitive_one_stage_lit(input.uv, input.lightmap_uv, input.color);
     }
     if (ENABLE_SURFACE_DEFORMATION && surface_deformation_should_discard(
-        input.world_position, material_flags_w(), input.world_normal, input.shell_kind, input.shell_coverage, input.clip_position.xy,
+        input.world_position, material_flags_w(), input.world_normal, input.shell_kind, input.shell_fog.x, input.clip_position.xy,
         (!ENABLE_PLANAR_REFLECTIONS || camera.render_flags.x == 0u)
     )) {
         discard;
@@ -1659,10 +1753,11 @@ override JK2_LEGACY_COLOR: bool = false;
         return vec4<f32>(mix(vec3<f32>(0.65), material.ocean_color.rgb, 0.35), 0.08 + 0.55 * fresnel);
     }
     let shaded = shade_surface(input);
+    if (ENABLE_CACHED_WORLD_GI && cached_world_debug_mode() != 0u && camera.render_flags.x == 0u) { return shaded; }
     if ((ENABLE_DYNAMIC_LIGHT_DEBUG && dynamic_light_debug_enabled())) {
         return shaded;
     }
-    return legacy_rgb_output(apply_legacy_fog(apply_jump_shade(shaded, input.world_position), input.world_position));
+    return legacy_fog_output(apply_jump_shade(shaded, input.world_position), input.world_position, input.clip_position.xy, input.shell_fog.y);
 }
 
 @fragment fn fs_legacy_fog_pass(input: VertexOut) -> @location(0) vec4<f32> {
@@ -1670,12 +1765,12 @@ override JK2_LEGACY_COLOR: bool = false;
         discard;
     }
     if (ENABLE_SURFACE_DEFORMATION && surface_deformation_should_discard(
-        input.world_position, material_flags_w(), input.world_normal, input.shell_kind, input.shell_coverage, input.clip_position.xy,
+        input.world_position, material_flags_w(), input.world_normal, input.shell_kind, input.shell_fog.x, input.clip_position.xy,
         (!ENABLE_PLANAR_REFLECTIONS || camera.render_flags.x == 0u)
     )) {
         discard;
     }
-    let fog = legacy_separate_fog(input.world_position);
+    let fog = legacy_separate_fog(input.world_position, input.shell_fog.y);
     // Only Legacy 2 (EXP2) bands visibly; Legacy 1 keeps its authored 8-bit table.
     if (legacy_fog.values.w >= 1.5) {
         return encoded_world_output(legacy_fog_dither_alpha(fog, input.clip_position.xy));
@@ -1853,6 +1948,7 @@ struct MinimalVertexOut {
     @location(2) color: vec4<f32>,
     // xyz: world position (legacy fog, jump shade); w: cached static BSP AO.
     @location(3) world_ao: vec4<f32>,
+    @location(5) fog_row: f32,
     // Static BSP AO atlas coordinate (valid when world_ao.w > 2).
     @location(4) static_ao_uv: vec2<f32>,
 };
@@ -1873,6 +1969,7 @@ struct MinimalVertexOut {
         output.color.a = world_specular_alpha(world_position, input.normal, camera.camera_pos_time.xyz);
     }
     output.world_ao = vec4<f32>(world_position, input.static_ao);
+    output.fog_row = local_fog_row(world_position);
     let ao_uv = static_ao_vertex_uv(vertex_index, instance_index);
     if (ao_uv.x >= 0.0) {
         output.static_ao_uv = ao_uv;
@@ -1928,9 +2025,9 @@ struct MinimalVertexOut {
         && (material_tc_gen() == 1u || (material_flags() & MATERIAL_FLAG_IMPLICIT_LIGHTMAP) != 0u || (material_flags() & MATERIAL_FLAG_VERTEX_LIT) != 0u)) {
         base = vec4<f32>(base.rgb * static_ao_visibility(input.world_ao.w, input.static_ao_uv), base.a);
     }
-    var result = apply_jump_shade(base, input.world_ao.xyz);
+    let result = apply_jump_shade(base, input.world_ao.xyz);
     if (ENABLE_LEGACY_FOG) {
-        result = apply_legacy_fog(result, input.world_ao.xyz);
+        return legacy_fog_output(result, input.world_ao.xyz, input.clip_position.xy, input.fog_row);
     }
     return legacy_rgb_output(result);
 }

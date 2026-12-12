@@ -70,9 +70,9 @@ use geometry::{
     PlanarGroupKey, WorldGeometryChunk,
 };
 #[cfg(test)]
-use lighting::{append_surface_light_triangle, voxel_gi_index, voxel_gi_propagate};
+use lighting::append_surface_light_triangle;
 use lighting::{
-    append_world_flare_shadow_sources, bsp_surface_lights, build_voxel_probe_gi, prepare_static_light_grid,
+    append_world_flare_shadow_sources, bsp_surface_lights, prepare_static_light_grid,
     smoothstep_range, STATIC_BSP_AO_CACHE_VERSION,
 };
 use lightmaps::{
@@ -149,7 +149,7 @@ use crate::{
     },
     thread_activity::Task,
     weather::fog::{
-        bsp_fog_params, bsp_global_fog_num, bsp_global_fog_params, material_legacy2_in_stage_safe,
+        bsp_fog_params, bsp_global_fog_num, bsp_global_fog_params,
         material_legacy_additive_only,
         stage_fog_color_override, FogColorOverride,
     },
@@ -174,18 +174,10 @@ use std::{
 };
 
 const LIGHTMAP_BY_VERTEX: i32 = -3;
-// Surface emitters are useful indirect-light sources, but expensive when all of
-// them are also evaluated as real-time clustered lights. Keep a small per-source
-// hot-path budget while preserving the historical authored-emitter budget for the
-// one-time voxel/probe GI bake.
+// Surface emitters are expensive when all of them are evaluated as real-time
+// clustered lights. Keep a small per-source hot-path budget.
 const MAX_REALTIME_SURFACE_LIGHTS: usize = 16;
-const MAX_VOXEL_GI_SURFACE_LIGHTS: usize = 128;
 const MAX_SURFACE_LIGHT_SUBDIVISION_DEPTH: u8 = 8;
-const VOXEL_GI_MAX_AXIS: u32 = 42;
-const VOXEL_GI_MIN_CELL_SIZE: f32 = 96.0;
-const VOXEL_GI_PROPAGATION_STEPS: usize = 12;
-const VOXEL_GI_PROPAGATION: f32 = 0.78;
-const VOXEL_GI_MAX_RADIANCE: f32 = 8.0;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -531,15 +523,18 @@ pub struct DrawBatch {
     pub authored_glow: bool,
     /// Map-authored fog color and distance-to-opaque for the surface.
     pub fog: [f32; 4],
+    /// Inward visible plane of the assigned local BSP fog (render space).
+    pub fog_plane: [f32; 4],
     /// This surface explicitly references the BSP global-fog record.
     pub fog_is_global: bool,
     /// TaystJK FinishShader: early/see-through shaders or CONTENTS_FOG only.
     pub legacy_fog_pass: bool,
+    /// Stageless CONTENTS_FOG face. Only the depth-tested fog pass draws it.
+    pub fog_only: bool,
     /// OpenJK fixed-function fog-color override for this individual shader stage.
     pub fog_color_override: FogColorOverride,
-    /// True when this complete authored material can reproduce Legacy 2 global
-    /// GL_EXP2 fog directly in each WGPU stage.
-    pub legacy2_fog_in_stage_safe: bool,
+    /// A single depth-writing color replacement can blend its local fog before output.
+    pub blend_local_fog_in_stage: bool,
     /// Every authored stage adds light without replacing the destination.
     /// Such materials are fogged per stage in both Legacy modes, not redrawn.
     pub legacy_additive_only: bool,
@@ -994,7 +989,6 @@ pub struct MapLoadTimings {
     /// Native surfaceSprites bake: wall time on the loader, summed worker CPU.
     pub surface_sprites_ms: f64,
     pub surface_sprites_cpu_ms: f64,
-    pub gi_ms: f64,
     pub ocean_ms: f64,
     pub steam_audio_ms: f64,
     pub portal_plans_ms: f64,
@@ -1104,7 +1098,6 @@ pub struct MapPrepareOptions {
     /// path without pretending the old GPU textures already changed.
     pub picmip: u32,
     pub grass: bool,
-    pub voxel_probe_gi: bool,
     pub ocean: bool,
     pub river_promotion: u8,
     /// Build Rapier's static visual-physics world on the map-prep worker.
@@ -1187,7 +1180,6 @@ impl Default for MapPrepareOptions {
             patch_stitching: true,
             picmip: 0,
             grass: true,
-            voxel_probe_gi: true,
             ocean: true,
             river_promotion: 0,
             client_physics: false,
@@ -1249,7 +1241,7 @@ pub struct DynamicLight {
     pub shadow_power: f32,
     pub falloff: DynamicLightFalloff,
     /// q3map2 lightJunior contributes to the lightgrid, but not directly to surfaces.
-    /// Keeping it in the source list still lets voxel/probe GI consume it.
+    /// Keeping it in the source list still lets the lightgrid/GI bakes consume it.
     pub surface_lighting: bool,
     /// Zero for ordinary point lights. Non-zero identifies an authored q3map
     /// surface emitter and points out of the emitting face.
@@ -1618,22 +1610,6 @@ impl ClassicEntityLightGrid {
             direction_coherence,
         })
     }
-}
-
-/// Low-frequency indirect lighting field generated once per map. World geometry
-/// is voxelized as an occlusion barrier, light/entity radiance is injected into
-/// free cells, and a few Jacobi diffusion steps produce a probe volume that can
-/// be sampled cheaply by the BSP shader. Point/entity and emissive-area energy
-/// are kept separate so the runtime area-light toggle remains authoritative.
-#[derive(Debug, Clone)]
-pub struct VoxelProbeGi {
-    /// Center of voxel/probe [0,0,0] in renderer coordinates.
-    pub origin: [f32; 3],
-    pub cell_size: f32,
-    pub bounds: [u32; 3],
-    pub point_rgba: Vec<[u8; 4]>,
-    pub area_rgba: Vec<[u8; 4]>,
-    pub occupied_voxels: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -2005,9 +1981,6 @@ pub struct PreparedMap {
     pub baked_sun_encoding: Option<BakedSunEncoding>,
     /// Static directional lighting derived from the JKA RBSP lightgrid.
     pub static_light_grid: Option<StaticLightGrid>,
-    /// Runtime voxel/probe indirect-light field generated from world geometry
-    /// and point/emissive sources during background map preparation.
-    pub voxel_probe_gi: Option<VoxelProbeGi>,
     pub reflection_probes: Vec<ReflectionProbe>,
     /// Per-blade grass generated once from BSP surfaces authored with
     /// `surfaceSprites vertical`. Runtime rendering only culls and instances it.

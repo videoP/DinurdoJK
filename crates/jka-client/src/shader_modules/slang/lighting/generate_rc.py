@@ -19,37 +19,21 @@ def rc(*names):
     return "".join(read(RC + name) for name in names)
 
 
-def trace(kind):
+def trace_bake_cached():
     """trace.rs::source."""
     out = "enable wgpu_ray_query;\n" + material_constants() + rc("core_lib.wgsl", "trace.wgsl", "emitters.wgsl")
+    out = out.replace("outgoing += reflected(position,n,albedo);", "outgoing += bake_direct_reflected(position,n,albedo);")
     donor = read("rt_core.wgsl")
     for name in ("rt_tc_stretch_wave", "rt_alpha_repeat_coord", "rt_rgba_texel", "rt_sample_rgba",
                  "rt_sample_alpha", "rt_alpha_generated_uv", "rt_alpha_candidate_blocks"):
         out += "\n" + declaration(donor, f"fn {name}(") + "\n"
-    if kind == "split":
-        # The translator takes the previous value of an atomic from a `let` only.
-        kernel = rc("split_trace.wgsl")
-        call = "atomicAdd(&split_base_ray_index[node.index], 1u)"
-        line = f"let offset_index = split_ray_offset[node.index] + {call};"
-        assert line in kernel
-        kernel = kernel.replace(line, f"let djk_slot = {call};\n    "
-                                "let offset_index = split_ray_offset[node.index] + djk_slot;")
-        return out + rc("split_cache.wgsl") + rc("split_bindings.wgsl").replace("SPLIT_GROUP", "1") + kernel
-    if kind == "bake":
-        # Columns are rows here, so M*v is mul(v, M).
-        bake = rc("rnm_bake.wgsl")
-        for vector in ("RNM_BASIS[0]", "RNM_BASIS[1]", "RNM_BASIS[2]",
-                       "vec3<f32>(s * cos(phi), s * sin(phi), z)"):
-            assert f"frame * {vector}" in bake
-            bake = bake.replace(f"frame * {vector}", f"mul({vector}, frame)")
-        return out + bake
-    return out + ("fn secondary_irradiance(position: vec3<f32>, n: vec3<f32>) -> vec3<f32> "
-                  "{ return vec3<f32>(0.0); }\n")
-
-
-def kernels():
-    """split.rs::new."""
-    return rc("split_cache.wgsl") + rc("split_bindings.wgsl").replace("SPLIT_GROUP", "0") + rc("split_kernels.wgsl")
+    # Columns are rows here, so M*v is mul(v, M).
+    bake = rc("rnm_bake.wgsl")
+    for vector in ("RNM_BASIS[0]", "RNM_BASIS[1]", "RNM_BASIS[2]",
+                   "vec3<f32>(s * cos(phi), s * sin(phi), z)"):
+        assert f"frame * {vector}" in bake
+        bake = bake.replace(f"frame * {vector}", f"mul({vector}, frame)")
+    return out + bake + rc("rnm_direct_cache.wgsl", "transport.wgsl", "transport_direct_cache.wgsl")
 
 
 def preview():
@@ -61,15 +45,7 @@ def preview():
 
 
 MODULES = {
-    "core": (lambda: rc("core_lib.wgsl", "core.wgsl"), ["resolve_diffuse"]),
-    "split_kernels": (kernels, [
-        "reset_state", "clear_entries", "build_freelists", "finish_freelists", "reset_rays", "init_probes_base",
-        "init_probes_secondary", "init_probes", "set_lifetime_base", "set_lifetime_secondary", "set_lifetime",
-        "compute_ray_count_base", "compute_ray_count", "compute_ray_offset_last", "compute_ray_offset",
-        "merge_cache", "calculate_irradiance", "shade"]),
-    "trace_spwi": (lambda: trace("spwi"), ["trace_intervals"]),
-    "trace_split": (lambda: trace("split"), ["split_compute_rays", "split_compute_secondary_rays"]),
-    "trace_bake": (lambda: trace("bake"), ["bake_trace", "bake_resolve", "bake_fill_borders", "probe_trace"]),
+    "trace_bake_cached": (trace_bake_cached, ["bake_trace_packed", "bake_resolve", "bake_resolve_packed", "bake_fill_borders", "bake_fill_borders_packed", "probe_trace", "transport_build", "transport_inject", "transport_propagate", "bake_stats"]),
     "forward": (lambda: rc("forward.wgsl"), ["pack"]),
     "receivers": (lambda: rc("receivers.wgsl"), ["reconstruct"]),
     "preview": (preview, ["vs", "fs"]),

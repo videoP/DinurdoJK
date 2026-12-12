@@ -23,6 +23,15 @@ pub(super) mod direct_bake_cache;
 #[path = "adaptive_sun.rs"]
 pub(super) mod adaptive_sun;
 
+#[path = "local_photons.rs"]
+mod local_photons;
+
+#[path = "direct_gpu.rs"]
+mod direct_gpu;
+
+#[path = "sky_visibility_gpu.rs"]
+mod sky_visibility_gpu;
+
 #[path = "sun_penumbra.rs"]
 mod sun_penumbra;
 
@@ -70,6 +79,7 @@ pub(in crate::renderer) struct Geometry {
     sun_receivers: Arc<OnceLock<Vec<crate::renderer::StaticAoLightmapTriangle>>>,
     auto_receivers: Arc<OnceLock<Vec<crate::renderer::StaticAoLightmapTriangle>>>,
     model_materials: Vec<bool>,
+    patch_groups: Vec<(std::ops::Range<u32>, u32)>,
     /// The original world prefix has complete material stage lists. Inline
     /// instances currently copy only their selected lightmap/vertex receivers.
     world_batch_count: usize,
@@ -132,6 +142,75 @@ fn charted_receivers(
     charted
 }
 
+/// Source ranges come from PreparedPatchDraw, not from material names. Brush
+/// faces and MD3 triangles cannot be mistaken for a reversed cloth patch.
+pub(in crate::renderer) fn reversed_patch_groups(vertices: &[GpuVertex], mut ranges: Vec<std::ops::Range<u32>>) -> Vec<(std::ops::Range<u32>, u32)> {
+    struct Patch { range: std::ops::Range<u32>, min: Vec3, max: Vec3, normal: Vec3 }
+    ranges.sort_by_key(|r| (r.start, r.end));
+    ranges.dedup();
+    let mut patches: Vec<_> = ranges.into_iter().filter_map(|range| {
+        let v = vertices.get(range.start as usize..range.end as usize)?;
+        if v.is_empty() { return None; }
+        let (mut min, mut max, mut normal) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY), Vec3::ZERO);
+        for vertex in v {
+            let p = Vec3::from_array(vertex.position);
+            min = min.min(p); max = max.max(p);
+            normal += Vec3::from_array(vertex.normal);
+        }
+        Some(Patch { range, min, max, normal: normal.normalize_or_zero() })
+    }).collect();
+    // Same-sheet bounds should agree even when the reversed tessellation is
+    // different. A tighter pairing tolerance than the AO ray tolerance avoids
+    // treating nearby independent curved geometry as a twin.
+    const BOUNDS_TOLERANCE: f32 = 2.0;
+    patches.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+    // Require a reciprocal, unique match. If there are multiple possible
+    // reverse sheets, leave all of them alone instead of guessing.
+    let mut count = vec![0usize; patches.len()];
+    let mut mate = vec![0usize; patches.len()];
+    for i in 0..patches.len() {
+        let a = &patches[i];
+        for j in i + 1..patches.len() {
+            let b = &patches[j];
+            if b.min.x - a.min.x > BOUNDS_TOLERANCE { break; }
+            if a.normal.dot(b.normal) >= -0.9
+                || (a.min - b.min).abs().max_element() > BOUNDS_TOLERANCE
+                || (a.max - b.max).abs().max_element() > BOUNDS_TOLERANCE { continue; }
+            count[i] += 1; count[j] += 1;
+            mate[i] = j; mate[j] = i;
+        }
+    }
+    let mut result = Vec::new();
+    for i in 0..patches.len() {
+        let j = mate[i];
+        if count[i] != 1 || j <= i || count[j] != 1 || mate[j] != i { continue; }
+        // Odd/even tags identify the individual sides; group 0 is never
+        // eligible. Even a sharply folded patch cannot ignore its own hits.
+        let side = result.len() as u32 + 1;
+        result.push((patches[i].range.clone(), side));
+        result.push((patches[j].range.clone(), side + 1));
+    }
+    result.sort_by_key(|(range, _)| range.start);
+    result
+}
+
+fn patch_group_at(groups: &[(std::ops::Range<u32>, u32)], vertex: u32) -> u32 {
+    let end = groups.partition_point(|(range, _)| range.start <= vertex);
+    if end == 0 { return 0; }
+    let (range, group) = &groups[end - 1];
+    if range.contains(&vertex) { *group } else { 0 }
+}
+
+pub(in crate::renderer) fn collect_relight_receivers(
+    vertices: &[GpuVertex], batches: &[DrawBatch], groups: &[(std::ops::Range<u32>, u32)],
+) -> Vec<crate::renderer::StaticAoLightmapTriangle> {
+    let (mut receivers, first_vertices) = crate::renderer::static_ao::bake::collect_static_ao_lightmap_triangles_with_vertices(vertices, batches);
+    for (triangle, first) in receivers.iter_mut().zip(first_vertices) {
+        triangle.patch_group = patch_group_at(groups, first);
+    }
+    receivers
+}
+
 impl Geometry {
     pub(in crate::renderer) fn new(
         vertices: Arc<Vec<GpuVertex>>,
@@ -140,11 +219,13 @@ impl Geometry {
         materials: &scene::MaterialDebugInfo,
         world_batch_count: usize,
         vertex_gpu_indices: Vec<u32>,
+        patch_groups: Vec<(std::ops::Range<u32>, u32)>,
     ) -> Self {
         debug_assert_eq!(vertices.len(), vertex_gpu_indices.len());
-        let receivers = Arc::new(crate::renderer::collect_static_ao_lightmap_triangles(
-            &vertices, &batches,
-        ));
+        let receivers = Arc::new(collect_relight_receivers(&vertices, &batches, &patch_groups));
+        if !patch_groups.is_empty() {
+            rverbose!(2, "[SUN LIGHTMAP] isolated {} reverse-patch pair(s)", patch_groups.len() / 2);
+        }
         let model_materials = batches
             .iter().enumerate()
             .map(|(index, b)| {
@@ -165,6 +246,7 @@ impl Geometry {
             sun_receivers: Arc::new(OnceLock::new()),
             auto_receivers: Arc::new(OnceLock::new()),
             model_materials,
+            patch_groups,
             world_batch_count,
             vertex_gpu_indices: Arc::new(vertex_gpu_indices),
             disk_cache: None,
@@ -220,10 +302,6 @@ impl Geometry {
         lightmap_charts_for(&self.receivers, sizes)
     }
 
-    /// Receivers with `owner` = 1-based lightmap chart (UV island).
-    fn charted_receivers(&self) -> Vec<crate::renderer::StaticAoLightmapTriangle> {
-        charted_receivers(&self.receivers)
-    }
 }
 
 /// Luxels within this UV distance of a chart are that chart's gutter: one
@@ -242,10 +320,13 @@ fn triangle_charts(triangles: &[crate::renderer::StaticAoLightmapTriangle]) -> V
         node
     }
     let mut parent: Vec<usize> = (0..triangles.len()).collect();
-    let mut first: HashMap<(usize, [i64; 2]), usize> = HashMap::new();
+    let mut first: HashMap<(usize, [i64; 2], u32), usize> = HashMap::new();
     for (ti, triangle) in triangles.iter().enumerate() {
         for uv in triangle.uvs {
-            let key = (triangle.texture, uv.map(|v| (f64::from(v) * 262144.0).round() as i64));
+            // Opposite sides of matched patches never share an ownership
+            // island, even if their UV boundaries meet. Tags are stable
+            // across smoothing, gutter rasterization and chart prefetch.
+            let key = (triangle.texture, uv.map(|v| (f64::from(v) * 262144.0).round() as i64), triangle.patch_group);
             let other = *first.entry(key).or_insert(ti);
             let a = root(&mut parent, other);
             let b = root(&mut parent, ti);
@@ -494,6 +575,7 @@ fn smooth_sun_receiver_normals(
 
 #[derive(Clone, Debug, PartialEq)]
 struct Key {
+    run: u64, // session-only cold benchmark/rebuild generation; never a disk filename
     cached_texel: u32,
     direction: [f32; 3],
     cloud_coverage_steps: u8,
@@ -513,10 +595,12 @@ struct Key {
     /// Baked sky world illumination: 0 off, 1 smoothed normals, 2 normals and
     /// sky visibility traced at the original lightmap resolution (`sky_sizes`).
     sky: u8,
+    sky_method: u8,
     sky_sizes: Vec<[u32; 2]>,
     /// Diagnostic transport is gated by authored-room protection (Blue Water).
     sky_transport: bool,
     local_sources: u32,
+    local_method: u8,
     /// Fitted rectangle/piece geometry is part of the lamp cache identity.
     lamp_shape_hash: u64,
     /// Per-light layers (moving-shadow correction) under the 64 MiB budget.
@@ -555,11 +639,14 @@ pub(in crate::renderer) struct VertexSkySample {
     pub packed: u32,
     /// Stable direct/bounced white-sky response; negative when protection is OFF.
     pub transport: [f32; 2],
+    /// RGB fixture irradiance and direct sun flux (negative W = legacy sky-only receiver).
+    pub lamp_flux: [f32; 4],
 }
 
 struct BakeOutput {
     sun: Vec<Vec<f32>>,
     adaptive_sun: Vec<Vec<u32>>,
+    adaptive_local: Vec<Vec<u32>>,
     local: Vec<Vec<f32>>,
     /// Per page: R, G, B lamp-sum layers at `Key::local_total_sizes`.
     local_totals: Vec<Vec<f32>>,
@@ -575,9 +662,20 @@ struct BakeOutput {
 #[derive(Default)]
 struct BakeProgress {
     stage: AtomicU32,
-    done: AtomicU32,
+    done: Arc<AtomicU32>,
+    parallel: AtomicBool,
+    parallel_sky_done: Arc<AtomicU32>,
+    parallel_local_done: Arc<AtomicU32>,
+    // Zero outside a lamp bake. Otherwise one plus the completed fraction in
+    // thousandths, so the HUD can report this stage independently of its weight.
+    local_work: AtomicU32,
 }
 impl BakeProgress {
+    fn combined_done(&self) -> u32 {
+        self.done.load(Ordering::Relaxed)
+            .saturating_add(self.parallel_sky_done.load(Ordering::Relaxed).saturating_sub(785).min(100))
+            .saturating_add(self.parallel_local_done.load(Ordering::Relaxed).saturating_sub(915).min(35)).min(950)
+    }
     fn set(&self, stage: u32, done: u32) {
         self.stage.store(stage, Ordering::Relaxed);
         self.done.fetch_max(done.min(980), Ordering::Relaxed);
@@ -610,6 +708,7 @@ pub(in crate::renderer) struct StaticSun {
     resident: std::collections::VecDeque<direct_bake_cache::Resident>,
     pub flux: Vec<GpuImage>,
     pub(super) adaptive_sun: Vec<Arc<[u32]>>,
+    pub(super) adaptive_local: Vec<Arc<[u32]>>,
     pub local_flux: Vec<GpuImage>,
     /// Full-resolution RGB lamp sum (3 R32F layers) read by the compositor.
     pub local_totals: Vec<GpuImage>,
@@ -781,6 +880,69 @@ fn fill_chart_border_owned(values: &mut [f32], size: [u32; 2], owners: &[u32]) {
     }
 }
 
+/// Mode 3 full RGB layers are consumed immediately, not stored as dense
+/// per-light textures. Only nonzero samples and their one-step chart gutters
+/// can affect the sum. Return all written indices for scratch restoration.
+/// Match fill_chart_border_owned's original (immutable)
+/// neighbor rule, including zero-valued valid neighbors in the denominator.
+fn local_sparse_gutters(values:&mut [f32],size:[u32;2],owners:&[u32],mut touched:Vec<usize>)->Vec<usize> {
+    touched.sort_unstable();touched.dedup();
+    let [w,h]=size.map(|v|v as usize);
+    let neighbors=|i:usize| {
+        let x=i%w;let y=i/w;
+        [if x>0 {Some(i-1)}else{None},if x+1<w {Some(i+1)}else{None},
+         if y>0 {Some(i-w)}else{None},if y+1<h {Some(i+w)}else{None}]
+    };
+    let mut gaps=Vec::new();
+    for &i in touched.iter().filter(|&&i|values[i]>0.0) {for j in neighbors(i).into_iter().flatten() {
+        if values[j]<0.0 {gaps.push(j);}
+    }}
+    gaps.sort_unstable();gaps.dedup();
+    let updates:Vec<_>=gaps.into_iter().filter_map(|i| {
+        let owner=owners.get(i).copied().unwrap_or(0);let mut sum=0.0;let mut count=0;
+        for j in neighbors(i).into_iter().flatten() {
+            if values[j]>=0.0 && (owner==0 || owners.get(j)==Some(&owner)) {sum+=values[j];count+=1;}
+        }
+        (count>0 && sum>0.0).then(||(i,sum/count as f32))
+    }).collect();
+    let original_touched=touched.len();
+    for (i,v) in updates {
+        values[i]=v;
+        if touched[..original_touched].binary_search(&i).is_err(){touched.push(i);}
+    }
+    touched
+}
+
+#[cfg(test)]
+#[test]
+fn sparse_local_gutters_match_dense_rgb_accumulation() {
+    let size=[5,3];
+    let owners=[1,1,1,2,2, 1,1,1,2,2, 1,1,1,2,0];
+    let input=[0.0,1.0,-1.0,0.0,2.0, -1.0,0.0,-1.0,-1.0,0.0, 3.0,-1.0,-1.0,4.0,-1.0];
+    let mut dense=input.to_vec();fill_chart_border_owned(&mut dense,size,&owners);
+    let mut sparse=input.to_vec();
+    let affected=local_sparse_gutters(&mut sparse,size,&owners,vec![1,4,10,13,1]);
+    let mut sum=vec![0.0;input.len()];
+    for i in affected {if sparse[i]>0.0 {sum[i]+=sparse[i];}}
+    assert_eq!(sum,dense);
+    for (a,b) in sparse.iter().zip(dense) {assert_eq!(a.max(0.0),b);}
+}
+
+#[cfg(test)]
+#[test]
+fn sparse_local_scratch_resets_centers_and_gutters() {
+    let size=[4,2];let owners=[1;8];
+    let template=[0.0,-1.0,0.0,-1.0,0.0,-1.0,0.0,-1.0];
+    let mut layer=template.to_vec();
+    for (i,value) in [(0,2.0),(2,1.0),(4,0.0)] {layer[i]=value;}
+    let written=local_sparse_gutters(&mut layer,size,&owners,vec![0,2,4,1]);
+    // A gutter can also be in the incoming touched list. No double count.
+    assert_eq!(written.iter().filter(|&&i|i==1).count(),1);
+    assert!(layer[1]>0.0);
+    for i in written {layer[i]=template[i];}
+    assert_eq!(layer,template);
+}
+
 fn fill_chart_border(values: &mut [f32], size: [u32; 2]) {
     let original = values.to_vec();
     for (i, value) in values.iter_mut().enumerate().filter(|(_, v)| **v < 0.0) {
@@ -907,7 +1069,7 @@ fn subluxel_receiver_owned(
         visited[used] = id;
         used += 1;
         let Some(t) = receivers.get(id) else { continue; };
-        if t.owner != central.owner || t.texture != central.texture { continue; }
+        if t.owner != central.owner || t.texture != central.texture || t.patch_group != central.patch_group { continue; }
         if let Some(bary) = lightmap_barycentric(t, uv) {
             if let Some(hit)=receiver_at_barycentric(t, bary, terminator) { return Some(hit); }
             continue;
@@ -948,7 +1110,7 @@ fn receiver_at_barycentric(t: &crate::renderer::StaticAoLightmapTriangle, [a,b,c
                     + Vec3::from_array(t.normals[1]) * b
                     + Vec3::from_array(t.normals[2]) * c).normalize_or_zero();
         if normal.length_squared() < 0.5 { return None; }
-        Some(StaticAoTexelSample { position: position.to_array(), normal: normal.to_array() })
+        Some(StaticAoTexelSample { patch_group: t.patch_group, position: position.to_array(), normal: normal.to_array() })
 }
 
 /// Only reconstruct discontinuities between luxels on a continuous receiving
@@ -960,7 +1122,7 @@ fn continuous_neighbors(
 ) -> bool {
     let Some(a_id) = receivers.get(ids[a]) else { return false; };
     let Some(b_id) = receivers.get(ids[b]) else { return false; };
-    if a_id.owner != b_id.owner { return false; }
+    if a_id.owner != b_id.owner || a_id.patch_group != b_id.patch_group { return false; }
     let (Some(pa), Some(pb)) = (samples[a], samples[b]) else { return false; };
     let na = Vec3::from_array(pa.normal);
     let nb = Vec3::from_array(pb.normal);
@@ -968,33 +1130,336 @@ fn continuous_neighbors(
     na.dot(nb) > 0.975 && na.dot(delta).abs() < 0.75
 }
 
-fn sun_edge_indices(
+fn direct_edge_indices(
     receivers: &[crate::renderer::StaticAoLightmapTriangle], ids: &[usize], samples: &[Option<StaticAoTexelSample>],
-    flux: &[f32], size: [u32; 2], toward: Vec3, adaptive: bool,
+    size: [u32; 2], adaptive: bool, threshold: f32, indices: impl Iterator<Item=usize>,
+    visibility: impl Fn(usize, bool) -> Option<f32>,
 ) -> Vec<usize> {
     let w = size[0] as usize; let h = size[1] as usize;
     let mut out = Vec::new();
-    for (i, sample) in samples.iter().enumerate() {
-        let Some(sample) = sample else { continue; };
-        let facing = Vec3::from_array(sample.normal).dot(toward).max(0.0);
-        if facing < 0.03 || ids[i] == usize::MAX { continue; }
-        let v = (flux[i]/facing).clamp(0.0, 1.0);
+    for i in indices {
+        if samples[i].is_none() || ids[i] == usize::MAX { continue; }
+        let Some(v) = visibility(i, false) else { continue; };
         let x = i%w; let y = i/w;
-        let mut edge = false;
         let offsets=[(-1,0),(1,0),(0,-1),(0,1),(-1,-1),(1,-1),(-1,1),(1,1)];
         for &(dx,dy) in &offsets[..if adaptive {8} else {4}] {
             let nx=x as i32+dx; let ny=y as i32+dy;
             if nx<0 || ny<0 || nx>=w as i32 || ny>=h as i32 { continue; }
             let ni=ny as usize*w+nx as usize;
             let same_owner=adaptive && samples[ni].is_some() && receivers.get(ids[i]).zip(receivers.get(ids[ni]))
-                .is_some_and(|(a,b)| a.owner==b.owner && a.texture==b.texture);
+                .is_some_and(|(a,b)| a.owner==b.owner && a.texture==b.texture && a.patch_group==b.patch_group);
             if !same_owner && !continuous_neighbors(receivers,ids,samples,i,ni) { continue; }
-            let nf=Vec3::from_array(samples[ni].unwrap().normal).dot(toward).max(0.0);
-            if nf>0.03 && (v-(flux[ni]/nf).clamp(0.0,1.0)).abs()>0.125 { edge=true; break; }
+            if visibility(ni, true).is_some_and(|other| (v-other).abs()>threshold) {
+                out.push(i); break;
+            }
         }
-        if edge { out.push(i); }
     }
     out
+}
+
+fn sun_edge_indices(
+    receivers: &[crate::renderer::StaticAoLightmapTriangle], ids: &[usize], samples: &[Option<StaticAoTexelSample>],
+    flux: &[f32], size: [u32; 2], toward: Vec3, adaptive: bool,
+) -> Vec<usize> {
+    direct_edge_indices(receivers,ids,samples,size,adaptive,0.125,0..samples.len(),|i,neighbor| {
+        let facing=Vec3::from_array(samples[i]?.normal).dot(toward).max(0.0);
+        (if neighbor {facing>0.03} else {facing>=0.03}).then(|| (flux[i]/facing).clamp(0.0,1.0))
+    })
+}
+
+/// Prepare the same smoothed receiver normals and optional curved origins as
+/// the directional baker, but keep the chart IDs required by the lamp sum.
+/// Gutter-only samples retain the rasterizer's exact nearest-chart position.
+fn local_receiver_ids(
+    receivers: &[crate::renderer::StaticAoLightmapTriangle], page: usize, size: [u32;2],
+    samples: &mut [Option<StaticAoTexelSample>], owners: &[u32], terminator: bool,
+) -> Vec<usize> {
+    let mut ids=receiver_triangles(receivers,page,size,samples);
+    let [w,h]=size;
+    for (i,sample) in samples.iter_mut().enumerate() {
+        let Some(sample)=sample else {continue;};
+        let Some(t)=receivers.get(ids[i]) else {continue;};
+        if t.owner!=owners[i] || t.patch_group!=sample.patch_group {ids[i]=usize::MAX; continue;}
+        if terminator {
+            let uv=[((i%w as usize) as f32+0.5)/w as f32,((i/w as usize) as f32+0.5)/h as f32];
+            if let Some(b)=lightmap_barycentric(t,uv) {sample.position=terminator_origin(t,b).to_array();}
+        }
+    }
+    ids
+}
+
+/// Map-space receiver buckets built once per atlas resolution. The emitter
+/// queries the buckets intersecting its exact influence envelope. Visibility
+/// still uses the reference BVH (including alpha and receiver self rejection).
+struct LocalReceiverIndex {
+    buckets: Vec<(Vec3, Vec3, Vec<usize>)>,
+    zero_layer: Vec<f32>,
+}
+impl LocalReceiverIndex {
+    fn new(samples: &[Option<StaticAoTexelSample>]) -> Self {
+        let mut cells=HashMap::<[i32;3],(Vec3,Vec3,Vec<usize>)>::new();
+        let mut zero_layer=vec![-1.0;samples.len()];
+        for (i,sample) in samples.iter().enumerate() {
+            let Some(sample)=sample else {continue;};
+            let p=Vec3::from_array(sample.position);
+            let key=(p/128.0).floor().as_ivec3().to_array();
+            let cell=cells.entry(key).or_insert_with(|| (p,p,Vec::new()));
+            cell.0=cell.0.min(p); cell.1=cell.1.max(p); cell.2.push(i);
+            zero_layer[i]=0.0;
+        }
+        Self {buckets:cells.into_values().collect(),zero_layer}
+    }
+    fn has_candidates(&self,lo:Vec3,hi:Vec3,samples:&[Option<StaticAoTexelSample>])->bool {
+        self.buckets.iter().any(|(a,b,ids)| {
+            if a.x>hi.x || a.y>hi.y || a.z>hi.z || b.x<lo.x || b.y<lo.y || b.z<lo.z {return false;}
+            ids.iter().any(|&i| {let p=Vec3::from_array(samples[i].unwrap().position);p.x>=lo.x && p.y>=lo.y && p.z>=lo.z && p.x<=hi.x && p.y<=hi.y && p.z<=hi.z})
+        })
+    }
+    fn candidates(&self,lo:Vec3,hi:Vec3,samples:&[Option<StaticAoTexelSample>])->Vec<usize> {
+        let mut indices=Vec::new();
+        for (a,b,ids) in &self.buckets {
+            if (a.x>hi.x || a.y>hi.y || a.z>hi.z) || (b.x<lo.x || b.y<lo.y || b.z<lo.z) {continue;}
+            for &i in ids {
+                let p=Vec3::from_array(samples[i].unwrap().position);
+                if p.x>=lo.x && p.y>=lo.y && p.z>=lo.z && p.x<=hi.x && p.y<=hi.y && p.z<=hi.z {indices.push(i);}
+            }
+        }
+        indices.sort_unstable();
+        indices
+    }
+}
+
+// A bounded center-pilot group. Refinement and RGB accumulation still run in
+// original fixture order, because they share a page-wide fine-detail budget.
+// Never retain several dense fixture layers or build a map-wide pair list.
+type PathPilot = (Vec<usize>, Option<Vec<(f32,f32)>>);
+fn path_pilot_group(key:&Key,gpu:&direct_gpu::GpuTrace,start:usize,index:&LocalReceiverIndex,
+    samples:&[Option<StaticAoTexelSample>],bounds:&[(Vec3,Vec3)],cancel:&AtomicBool,
+    fallback:&(impl Fn(StaticAoTexelSample,Vec3)->f32+Sync)) -> std::collections::VecDeque<PathPilot> {
+    let mut candidates=Vec::new();let mut points=Vec::new();let mut total=0;
+    for li in start..key.locals.len().min(start+direct_gpu::PATH_MAX_SOURCES) {
+        if cancel.load(Ordering::Relaxed)||gpu.failed.load(Ordering::Relaxed){break;}
+        let ids=index.candidates(bounds[li].0,bounds[li].1,samples);
+        // Large fixtures already fill batches on their own. Leave them on the
+        // streaming path rather than growing the pilot scratch allocation.
+        if total+ids.len()>direct_gpu::PATH_RECEIVER_BATCH {
+            if candidates.is_empty(){return std::collections::VecDeque::from([(ids,None)]);}
+            break;
+        }
+        total+=ids.len();
+        points.push(ids.iter().map(|&i|samples[i].unwrap()).collect::<Vec<_>>());
+        candidates.push(ids);
+    }
+    if candidates.is_empty(){return std::collections::VecDeque::new();}
+    let jobs:Vec<_>=points.iter().enumerate().map(|(i,points)| {
+        let li=start+i;
+        (&key.locals[li].1,key.local_shapes.get(li).and_then(Option::as_ref),points.as_slice())
+    }).collect();
+    let values=direct_gpu::path_fixture_group(gpu,&jobs,key.aa,cancel,fallback);
+    candidates.into_iter().zip(values.into_iter().map(Some)).collect()
+}
+
+// Dense random-access arrays are needed for chart-neighbor tests, but a
+// full-resolution mode-3 fixture only writes its candidates and guard cells.
+// Reuse them per page rather than initialize 12 bytes/luxel for every fixture.
+struct LocalPathScratch {
+    traced: Vec<(f32,f32)>,
+    layer: Vec<f32>,
+}
+impl LocalPathScratch {
+    fn new(index:&LocalReceiverIndex)->Self {
+        Self{traced:vec![(0.0,0.0);index.zero_layer.len()],layer:index.zero_layer.clone()}
+    }
+}
+
+/// Bake one fixture at one resolution. Irradiance (including emitter shape,
+/// falloff and normal response) is distinct from visibility. Only a bounded,
+/// contribution-ranked set of cells is allowed to generate retained detail.
+fn bake_local_layer(
+    receivers: &[crate::renderer::StaticAoLightmapTriangle], ids: &[usize],
+    samples: &[Option<StaticAoTexelSample>], index:&LocalReceiverIndex, size: [u32;2], aa: u8, terminator: bool,
+    cancel: &AtomicBool, retain_fine: bool, path_mode:bool, existing:&adaptive_sun::RgbFine, fine_cap:usize, new_cell_cap:usize,
+    bounds:(Vec3,Vec3), color:[f32;3], budget:&mut adaptive_sun::LocalFineBudget, fixture: impl Fn(StaticAoTexelSample) -> (f32,f32) + Sync,
+    batch: Option<&(dyn Fn(&[StaticAoTexelSample])->Vec<(f32,f32)>+Sync)>,
+    prefetched:Option<PathPilot>, mut scratch:Option<&mut LocalPathScratch>, report: impl Fn(u32) + Sync,
+) -> (Vec<f32>,Vec<(usize,[f32;64])>,Vec<usize>) {
+    let (mut candidates,prefetched_values)=prefetched.unwrap_or_else(||(index.candidates(bounds.0,bounds.1,samples),None));
+    let count=candidates.len();
+    let evaluated=if let Some(values)=prefetched_values {vec![values]} else {
+    let pilot_done=AtomicU32::new(0);
+    let evaluated:Vec<_>=candidates.par_chunks(if batch.is_some(){131072}else{256}).map(|chunk| {
+        let values:Vec<_>=if let Some(batch)=batch {let points:Vec<_>=chunk.iter().map(|&i|samples[i].unwrap()).collect();batch(&points)} else {chunk.iter().map(|&i| {
+            if cancel.load(Ordering::Relaxed) {return (0.0,0.0);}
+            samples[i].map_or((0.0,0.0),&fixture)
+        }).collect()};
+        let done=pilot_done.fetch_add(chunk.len() as u32,Ordering::Relaxed)+chunk.len() as u32;
+        report((40*u64::from(done)/count.max(1) as u64) as u32);
+        values
+    }).collect();
+    evaluated
+    };
+    let (mut traced,mut layer)=if let Some(s)=scratch.as_deref_mut() {
+        (std::mem::take(&mut s.traced),std::mem::take(&mut s.layer))
+    } else {(vec![(0.0f32,0.0f32);samples.len()],index.zero_layer.clone())};
+    for (&i,value) in candidates.iter().zip(evaluated.into_iter().flatten()) {traced[i]=value;layer[i]=value.1;}
+    report(40);
+    if aa==0 || cancel.load(Ordering::Relaxed) {
+        if let Some(s)=scratch.as_deref_mut() {
+            for &i in &candidates {traced[i]=(0.0,0.0);}
+            s.traced=traced;
+        }
+        report(100);return (layer,Vec::new(),if path_mode {candidates}else{Vec::new()});
+    }
+    let visibility=|i:usize| {
+        let (incident,lit)=traced[i];
+        (incident>1e-8).then(|| (lit/incident).clamp(0.0,1.0))
+    };
+    let edges=direct_edge_indices(receivers,ids,samples,size,aa>=2,0.0625,candidates.iter().copied(),|i,_| visibility(i));
+    let mut edge_priority=HashMap::<usize,f32>::new();
+    if path_mode && retain_fine {
+        let [w,h]=size.map(|v|v as usize);
+        let color_max=color.into_iter().fold(0.0f32,f32::max);
+        for &i in &edges {
+            let Some(v)=visibility(i) else {continue;};
+            let x=i%w;let y=i/w;let mut error=0.0f32;
+            for yy in y.saturating_sub(1)..=(y+1).min(h-1) {for xx in x.saturating_sub(1)..=(x+1).min(w-1) {
+                let j=yy*w+xx;
+                let same=receivers.get(ids[i]).zip(receivers.get(ids[j])).is_some_and(|(a,b)|a.owner==b.owner && a.texture==b.texture && a.patch_group==b.patch_group);
+                if !same && !continuous_neighbors(receivers,ids,samples,i,j) {continue;}
+                if let Some(other)=visibility(j) {error=error.max((v-other).abs()*traced[i].0.max(traced[j].0)*color_max);}
+            }}
+            // Preserve the supporting guard cells around the actual edge.
+            for yy in y.saturating_sub(1)..=(y+1).min(h-1) {for xx in x.saturating_sub(1)..=(x+1).min(w-1) {
+                let e=edge_priority.entry(yy*w+xx).or_default();*e=(*e).max(error);
+            }}
+        }
+    }
+    let mut work=if retain_fine {adaptive_sun_work(receivers,ids,size,&edges)} else {edges.into_iter().map(|i|(i,None)).collect()};
+    // Rank by possible RGB correction, including neighboring edge seeds for
+    // the guard band. Reuse existing RGB slots without consuming new budget.
+    let [w,h]=size.map(|v|v as usize);
+    let color_max=color.into_iter().fold(0.0f32,f32::max);
+    let score=|i:usize| {
+        let x=i%w;let y=i/w;
+        let mut v=0.0f32;
+        for ny in y.saturating_sub(1)..=(y+1).min(h-1) {for nx in x.saturating_sub(1)..=(x+1).min(w-1) {
+            v=v.max(traced[ny*w+nx].0);
+        }}
+        v*color_max
+    };
+    if retain_fine {
+        // Sorting cached scores rather than recalculating in every comparison.
+        let mut ranked:Vec<_>=work.into_iter().map(|(i,r)|(i,r,if path_mode {edge_priority.get(&i).copied().unwrap_or(0.0)}else{score(i)})).collect();
+        ranked.sort_unstable_by(|a,b|b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
+        // Avoid letting the first large fixture claim all RGB detail before
+        // later strip/area emitters are evaluated. Existing cells are free.
+        let mut remaining=fine_cap.saturating_sub(existing.len()).min(new_cell_cap);
+        work=ranked.into_iter().map(|(i,r,_)| {
+            if r.is_some() && !existing.contains_key(&i) {
+                if remaining==0 || !budget.admit(i) {return (i,None);}
+                remaining-=1;
+            }
+            (i,r)
+        }).collect();
+    }
+    let detailed=work.iter().filter(|(_,r)|r.is_some()).count();
+    let work_len=work.len();
+    let refine_done=AtomicU32::new(0);
+    let updates: Vec<_>=work.par_chunks(if path_mode && batch.is_some(){8192}else if batch.is_some(){2048}else{32}).map(|chunk| {
+        let mut cached=HashMap::<(usize,u32,u32),(f32,f32)>::new();
+        if let Some(batch)=batch {
+            for phase in 0..2 {
+                let mut points=Vec::new();let mut keys=Vec::new();
+                for &(i,reference) in chunk {
+                    let mut sample=|dx:f32,dy:f32,reference:usize| {
+                        let k=(i,dx.to_bits(),dy.to_bits());
+                        if let Some(&v)=cached.get(&k){return v.1;}
+                        if let Some(hit)=subluxel_receiver_owned(receivers,ids,size,i,dx,dy,terminator,reference,true) {
+                            points.push(hit);keys.push(k);
+                        }
+                        traced[i].1.max(0.0)
+                    };
+                    if let Some(reference)=reference {
+                        if phase==0 {for y in 0..4 {for x in 0..4 {sample((x as f32+0.5)*0.25-0.5,(y as f32+0.5)*0.25-0.5,reference);}}}
+                        else {crate::renderer::static_ao::adaptive_density::refine_edge((score(i)/color_max.max(1e-8)*0.015625).max(1e-8),0.015625,|[dx,dy]|[sample(dx,dy,reference)],|_,_|{});}
+                    } else if phase==0 && aa>=2 && visibility(i).is_some() {
+                        for dy in [-0.25,0.25] {for dx in [-0.25,0.25] {sample(dx,dy,ids[i]);}}
+                    }
+                }
+                for (k,v) in keys.into_iter().zip(batch(&points)){cached.insert(k,v);}
+            }
+        }
+        let eval=|i:usize,dx:f32,dy:f32,hit:StaticAoTexelSample| cached.get(&(i,dx.to_bits(),dy.to_bits())).copied().unwrap_or_else(||fixture(hit));
+        let values:Vec<_>=chunk.iter().filter_map(|&(i,reference)| {
+            if cancel.load(Ordering::Relaxed) {return None;}
+            if let Some(reference)=reference {
+                let mut fine=[0.0f32;64];
+                let fallback=traced[i].1.max(0.0);
+                // Refine the actual received energy, not just the scalar
+                // visibility; resolved RGB thus preserves color and falloff.
+                let (average,_)=crate::renderer::static_ao::adaptive_density::refine_edge(
+                    (score(i)/color_max.max(1e-8)*0.015625).max(1e-8),0.015625,
+                    |[dx,dy]| {
+                        let value=if cancel.load(Ordering::Relaxed) {fallback} else {
+                            subluxel_receiver_owned(receivers,ids,size,i,dx,dy,terminator,reference,true)
+                                .map_or(fallback,|hit|eval(i,dx,dy,hit).1.max(0.0))
+                        };
+                        [value]
+                    },|cell,[value]| {
+                        for y in cell.y0..cell.y1 {for x in cell.x0..cell.x1 {fine[(y*8+x) as usize]=value;}}
+                    });
+                return Some((i,average[0],Some(Box::new(fine))));
+            }
+            let center=visibility(i)?;
+            let incident=traced[i].0;
+            let value=if aa==1 {
+                let [w,h]=size.map(|s|s as usize);
+                let x=(i%w) as i32; let y=(i/w) as i32;
+                let mut sum=0.0; let mut weights=0.0;
+                for dy in -1i32..=1 {for dx in -1i32..=1 {
+                    let nx=x+dx; let ny=y+dy;
+                    if nx<0 || ny<0 || nx>=w as i32 || ny>=h as i32 {continue;}
+                    let j=ny as usize*w+nx as usize;
+                    if !continuous_neighbors(receivers,ids,samples,i,j) {continue;}
+                    if let Some(v)=visibility(j) {
+                        let weight=(if dx==0 {2.0} else {1.0})*(if dy==0 {2.0} else {1.0});
+                        sum+=v*weight; weights+=weight;
+                    }
+                }}
+                if weights>0.0 {sum/weights} else {center}
+            } else {
+                // Non-admitted fine cells still receive AA, but do not spend
+                // 16-80 samples on detail that cannot be kept.
+                let mut sum=0.0;
+                for dy in [-0.25,0.25] {for dx in [-0.25,0.25] {
+                    let v=if cancel.load(Ordering::Relaxed) {center} else {
+                        subluxel_receiver_owned(receivers,ids,size,i,dx,dy,terminator,ids[i],true).map_or(center,|hit| {
+                            let (inc,lit)=eval(i,dx,dy,hit);
+                            if inc>1e-8 {(lit/inc).clamp(0.0,1.0)} else {center}
+                        })
+                    };
+                    sum+=v;
+                }}
+                sum*0.25
+            };
+            Some((i,incident*value.clamp(0.0,1.0),None))
+        }).collect();
+        let done=refine_done.fetch_add(chunk.len() as u32,Ordering::Relaxed)+chunk.len() as u32;
+        report(40+(55*u64::from(done)/work_len.max(1) as u64) as u32);
+        values
+    }).collect();
+    if let Some(s)=scratch.as_deref_mut() {
+        // All reads of traced have ended; only center candidates wrote it.
+        for &i in &candidates {traced[i]=(0.0,0.0);}
+        s.traced=traced;
+    }
+    let mut fine=Vec::with_capacity(detailed);
+    for (i,value,detail) in updates.into_iter().flatten() {layer[i]=value;if path_mode {candidates.push(i);}if let Some(v)=detail {fine.push((i,*v));}}
+    if count>10000 || detailed>1000 {
+        rverbose!(2, "[WorldLighting] local receiver work: {count}/{} centers, {work_len} edge/guard cells, {detailed} admitted detail cells",samples.len());
+    }
+    report(95);
+    (layer,fine,if path_mode {candidates}else{Vec::new()})
 }
 
 /// One coarse-luxel guard band around edge seeds (including diagonal taps).
@@ -1016,7 +1481,7 @@ fn adaptive_sun_work(
     let mut work: std::collections::BTreeMap<usize,Option<usize>> = edges.iter().map(|&i|(i,None)).collect();
     for &edge in edges {
         let Some(owner)=receivers.get(ids[edge]) else { continue; };
-        let same=|id:usize| receivers.get(id).is_some_and(|t| t.owner==owner.owner && t.texture==owner.texture);
+        let same=|id:usize| receivers.get(id).is_some_and(|t| t.owner==owner.owner && t.texture==owner.texture && t.patch_group==owner.patch_group);
         for i in neighbors(edge) {
             if ids[i]!=usize::MAX && !same(ids[i]) { continue; }
             if neighbors(i).any(|j| ids[j]!=usize::MAX && !same(ids[j])) { continue; }
@@ -1039,29 +1504,33 @@ struct Reuse {
 
 /// Inputs of the local lamp pages (`BakeOutput::local`, `local_totals`).
 fn same_local_inputs(a: &Key, b: &Key) -> bool {
-    a.locals == b.locals && a.local_shapes == b.local_shapes && a.local_sizes == b.local_sizes && a.local_total_sizes == b.local_total_sizes
+    a.run == b.run && a.locals == b.locals && a.local_shapes == b.local_shapes && a.local_sizes == b.local_sizes && a.local_total_sizes == b.local_total_sizes
         && a.visibility == b.visibility && a.models == b.models && a.tinted == b.tinted
-        && a.lamp_shape_hash == b.lamp_shape_hash
+        && a.lamp_shape_hash == b.lamp_shape_hash && a.local_method == b.local_method
+        && a.aa == b.aa && a.normals == b.normals && a.terminator == b.terminator
+        && adaptive_sun::enabled(a.cached_texel,a.aa,a.debug_layers)==adaptive_sun::enabled(b.cached_texel,b.aa,b.debug_layers)
 }
 
 /// Inputs of the packed sky normal + openness pages (`BakeOutput::sky`).
 /// Their direct-visibility bits are always 0; vertex sky (which does read
 /// the sun) is not covered and is always rebuilt.
 fn same_sky_inputs(a: &Key, b: &Key) -> bool {
-    (a.cached_texel != 0) == (b.cached_texel != 0)
-        && a.sky == b.sky && a.sizes == b.sizes && a.sky_sizes == b.sky_sizes && a.normals == b.normals
+    a.run == b.run && (a.cached_texel != 0) == (b.cached_texel != 0)
+        && a.sky == b.sky && a.sky_method == b.sky_method && a.sizes == b.sizes && a.sky_sizes == b.sky_sizes && a.normals == b.normals
         && a.visibility == b.visibility && a.models == b.models && a.tinted == b.tinted
 }
 
 fn trace(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: &BakeProgress,
     cached_transport: Option<&Arc<TransportBake>>) -> Result<BakeOutput, String> {
-    trace_reusing(geometry, key, cancel, progress, cached_transport, Reuse::default())
+    trace_reusing(geometry, key, cancel, progress, cached_transport, Reuse::default(), None)
 }
 
 struct SunTraceCasters {
     triangles: Vec<StaticAoRenderTriangle>,
     filters: Vec<Option<(usize, [GpuVertex; 3], bool)>>,
     bounce_normals: Vec<Vec3>,
+    facing: Vec<[f32; 3]>,
+    patch_groups: Vec<u32>,
     sky: Vec<StaticAoRenderTriangle>,
 }
 
@@ -1069,6 +1538,8 @@ fn collect_sun_trace_casters(geometry: &Geometry, key: &Key) -> Result<SunTraceC
     let mut triangles = Vec::new();
     let mut filters = Vec::new();
     let mut bounce_normals = Vec::new();
+    let mut facing = Vec::new();
+    let mut patch_groups = Vec::new();
     let mut sky = Vec::new();
     for (index, batch) in geometry.batches.iter().enumerate() {
         if !key.models && geometry.model_materials[index] {
@@ -1103,9 +1574,9 @@ fn collect_sun_trace_casters(geometry: &Geometry, key: &Key) -> Result<SunTraceC
         {
             return Err("a glass caster requires live coloured transmission".into());
         }
-        for triangle in geometry.vertices
+        for (tri_index, triangle) in geometry.vertices
             [batch.vertices.start as usize..batch.vertices.end as usize]
-            .chunks_exact(3)
+            .chunks_exact(3).enumerate()
         {
             let v = [triangle[0], triangle[1], triangle[2]];
             let triangle = StaticAoRenderTriangle {
@@ -1115,28 +1586,34 @@ fn collect_sun_trace_casters(geometry: &Geometry, key: &Key) -> Result<SunTraceC
                 sky.push(triangle);
             } else {
                 triangles.push(triangle);
-                if key.sky_transport {
+                let patch = patch_group_at(&geometry.patch_groups, batch.vertices.start + tri_index as u32 * 3);
+                patch_groups.push(patch);
+                let mut oriented = Vec3::ZERO;
+                if key.sky_transport || patch != 0 {
                     let p = v.map(|v| Vec3::from_array(v.position));
                     let mut n = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
                     let authored = v.iter().fold(Vec3::ZERO, |n, v| n + Vec3::from_array(v.normal));
-                    if n.dot(authored) < 0.0 { n = -n; }
-                    bounce_normals.push(n);
+                    let dot = n.dot(authored);
+                    if dot < 0.0 { n = -n; }
+                    if patch != 0 && dot.abs() >= 1.0e-3 { oriented = n; }
+                    if key.sky_transport { bounce_normals.push(n); }
                 }
+                facing.push(oriented.to_array());
                 filters.push((masked || translucent).then_some((index, v, translucent)));
             }
         }
     }
-    Ok(SunTraceCasters { triangles, filters, bounce_normals, sky })
+    Ok(SunTraceCasters { triangles, filters, bounce_normals, facing, patch_groups, sky })
 }
 
 fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: &BakeProgress,
-    cached_transport: Option<&Arc<TransportBake>>, reuse: Reuse) -> Result<BakeOutput, String> {
+    cached_transport: Option<&Arc<TransportBake>>, reuse: Reuse, gpu_context: Option<(&wgpu::Device,&wgpu::Queue)>) -> Result<BakeOutput, String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }
     let mut stage_marks: Vec<(&'static str, Instant)> = vec![("", Instant::now())];
     progress.set(1, 5);
-    let cached_transport = cached_transport.filter(|c| key.sky_transport && c.matches(key));
+    let cached_transport = cached_transport.filter(|c| key.run == 0 && key.sky_transport && c.matches(key));
     let casters = collect_sun_trace_casters(geometry, key)?;
     let common_disk_key = direct_bake_cache::geometry_key(geometry, key, &casters);
     let sun_disk_key = common_disk_key.map(|hash| {
@@ -1146,14 +1623,17 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
         h.write(b"celestial-distance-profile-shared-aa-v3");
         h.write(include_bytes!("sun_penumbra.rs"));
         h.write_u16(key.angular_diameter_cdeg);
+        if key.local_method==2 {h.write(b"gpu-coarse-sun-v1");h.write(include_bytes!("direct_gpu.rs"));}
         h.finish()
     });
-    let sun_disk = direct_bake_cache::sun(geometry, sun_disk_key, key);
-    let local_disk = direct_bake_cache::lamps(geometry, common_disk_key, key);
-    let SunTraceCasters { triangles, filters, bounce_normals, sky } = casters;
+    let sun_disk = direct_bake_cache::sun(geometry, sun_disk_key, key).filter(|_|key.run&1==0);
+    let local_disk = direct_bake_cache::lamps(geometry, common_disk_key, key).filter(|_|key.run&1==0);
+    let cached_sun = sun_disk.as_ref().filter(|_|key.run==0).and_then(|disk| disk.read());
+    let cached_lamps = if reuse.local {None} else {local_disk.as_ref().filter(|_|key.run==0).and_then(|disk| disk.read())};
+    let SunTraceCasters { triangles, filters, bounce_normals, facing, patch_groups, sky } = casters;
     // Sky-openness disk-cache inputs: occluders, sky surfaces and the alpha /
     // translucent filters. Receivers and normals are hashed from the samples.
-    let openness_inputs = (key.sky == 2 && geometry.disk_cache.is_some()).then(|| {
+    let openness_inputs = (key.run&1 == 0 && key.sky == 2 && geometry.disk_cache.is_some()).then(|| {
         use std::hash::Hasher;
         let mut hash = scene::FoldHasher::default();
         hash.write_u64(common_disk_key.unwrap_or(0));
@@ -1171,20 +1651,32 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
         }
         hash.finish()
     });
+    // Build once per job, only if hardware work will actually be needed.
+    let gpu=if matches!(key.local_method,2|3|7) && !triangles.is_empty() && key.debug_layers==0 && ((key.local_method==2 && key.bake_sun && cached_sun.is_none()) || (!key.locals.is_empty() && !reuse.local && cached_lamps.is_none())) {
+        let (device,queue)=gpu_context.ok_or("GPU direct bake context unavailable")?;
+        let gpu_special:Vec<_>=filters.iter().zip(&patch_groups).map(|(f,p)|f.is_some()||*p!=0).collect();
+        Some(direct_gpu::GpuTrace::new(device,queue,&triangles,&gpu_special,key.local_method==3,key.local_method==7)?)
+    } else {None};
+    // Retain exact source vertices only for a requested GPU sky job. Build its
+    // hardware BVH lazily after the openness disk-cache lookup.
+    let sky_gpu_geometry = (key.sky == 2 && key.sky_method != 0 && !reuse.sky).then(|| (
+        triangles.clone(), filters.iter().zip(&patch_groups).map(|(f,p)|f.is_some() || *p != 0).collect::<Vec<_>>(), sky.clone()
+    ));
     let solid = (!triangles.is_empty())
-        .then(|| StaticAoBvh::build(Arc::new(triangles)))
+        .then(|| StaticAoBvh::build(Arc::new(triangles)).map(|bvh| bvh.with_facing(&facing).with_relight_patches(patch_groups)))
         .transpose()?;
     let sky = (!sky.is_empty())
         .then(|| StaticAoBvh::build(Arc::new(sky)))
         .transpose()?;
     // Preserve the existing material/alpha acceptance policy; return the
     // closest accepted blocker distance from the same traversal, not a second ray.
-    let visibility_hit = |origin: Vec3, toward: Vec3, distance: f32| {
+    let visibility_hit = |surface: Vec3, normal: Vec3, patch_group: u32, origin: Vec3, toward: Vec3, distance: f32| {
         let mut transmission = 1.0;
         let blocker = solid
             .as_ref()
             .and_then(|bvh| {
                 bvh.trace_filtered(origin, toward, (distance - 0.1).max(0.0), |index, bary| {
+                    if bvh.is_relight_twin(surface, normal, patch_group, index, bary) { return false; }
                     let Some((batch, v, translucent)) = &filters[index] else {
                         return true;
                     };
@@ -1205,7 +1697,7 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
             });
         (if blocker.is_some() { 0.0 } else { transmission }, blocker.unwrap_or(-1.0))
     };
-    let visibility = |origin: Vec3, toward: Vec3, distance: f32| visibility_hit(origin,toward,distance).0;
+    let visibility = |surface: Vec3, normal: Vec3, patch_group: u32, origin: Vec3, toward: Vec3, distance: f32| visibility_hit(surface,normal,patch_group,origin,toward,distance).0;
     stage_marks.push(("casters+bvh", Instant::now()));
     progress.set(1, 25);
     let transport_surface = |index: usize, bary| {
@@ -1218,6 +1710,10 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
             else { alpha < -batch.alpha_cutoff };
         covered.then_some(0.0)
     };
+    let scope = if key.run & 1 != 0 && key.run == crate::renderer::direct_bake_request() {crate::renderer::light_bench::scope()} else {None};
+    let mask = |pages: &mut Vec<Vec<Option<StaticAoTexelSample>>>| {
+        if let Some(scope)=scope {for page in pages {page.par_iter_mut().for_each(|sample| {if sample.as_ref().is_some_and(|s|!scope.includes(&[s.position])){*sample=None;}});}}
+    };
     let receivers = geometry.sun_receivers(key.normals);
     // Sky irradiance and sky visibility must use the same selected Phong
     // receiver normals as the sun. Reconstructing geometric face normals here
@@ -1225,6 +1721,7 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
     let mut samples = crate::renderer::static_ao::bvh::rasterize_lightmap_texels(
         receivers, &key.sizes, 1,
     );
+    mask(&mut samples);
     // Receiver triangle per covered luxel: terminator origins, edge AA and
     // the chart/normal debug layers. Owner-checked, so charts never mix.
     let page_ids: Vec<Vec<usize>> = if key.bake_sun && (key.terminator || key.aa != 0 || key.debug_layers != 0 || (key.angular_diameter_cdeg != 0 && key.cloud_coverage_steps == 0)) || key.sky != 0 {
@@ -1266,7 +1763,7 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
             })
             .collect();
         progress.set(6, 955);
-        return Ok(BakeOutput { sun: pages, adaptive_sun: Vec::new(), local: Vec::new(), local_totals: Vec::new(), local_disk_hit: false, sky: Vec::new(), vertex_sky: Vec::new(), transport: None });
+        return Ok(BakeOutput { sun: pages, adaptive_sun: Vec::new(), adaptive_local: Vec::new(), local: Vec::new(), local_totals: Vec::new(), local_disk_hit: false, sky: Vec::new(), vertex_sky: Vec::new(), transport: None });
     }
     if key.bake_sun && key.terminator {
         samples.par_iter_mut().zip(&page_ids).zip(&key.sizes)
@@ -1294,7 +1791,7 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
         let distance=if key.visibility==SunVisibilityMode::Legacy {Some(131072.0)}
             else {sky.as_ref().and_then(|s|s.trace(origin,direction,131072.0))};
         // No-sky-hit is NOT an opaque blocker with a known distance.
-        distance.map_or((0.0,-1.0),|d|visibility_hit(origin,direction,d))
+        distance.map_or((0.0,-1.0),|d|visibility_hit(Vec3::from_array(sample.position),normal,sample.patch_group,origin,direction,d))
     };
     let hard_sun=|sample:StaticAoTexelSample| -> (f32,f32) {
         let facing=Vec3::from_array(sample.normal).dot(toward).max(0.0);
@@ -1327,11 +1824,414 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
     };
     stage_marks.push(("receiver raster+ids", Instant::now()));
     progress.set(2, 40);
+    let prepare_sky = |progress: &BakeProgress| {
+        let started = Instant::now();
+        let charts = triangle_charts(receivers);
+        // Trace at key.sky_sizes, then resample within the same chart.
+        // Only diffuse sky openness belongs on this lower-resolution grid.
+        // The compositor reads direct visibility from the antialiased sun flux.
+        // Sky openness uses the same gutter band as the chart map and
+        // transport: seam luxels are traced for their own (nearest) chart.
+        let (mut base_samples, base_band_charts) = if key.sky == 2 && !reuse.sky {
+            let mut charted = receivers.to_vec();
+            for (triangle, &chart) in charted.iter_mut().zip(&charts) { triangle.owner = chart; }
+            crate::renderer::static_ao::bvh::rasterize_lightmap_band(&charted, &key.sky_sizes, LIGHTMAP_GUTTER_REACH)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        mask(&mut base_samples);
+        let rays: usize = if key.cached_texel != 0 {128} else {16};
+        // Openness never depends on the sun/moon direction; keep resolution and sample-count variants.
+        let openness_cache = openness_inputs.zip(geometry.disk_cache.as_ref()).filter(|_|key.sky_method != 2).map(|(inputs, cache)| {
+            use std::hash::Hasher;
+            let mut hash = scene::FoldHasher::default();
+            hash.write(b"sky-openness-v1");
+            hash.write_u8(key.sky_method);
+            if key.sky_method != 0 { hash.write(include_bytes!("sky_visibility_gpu.wgsl")); hash.write(include_bytes!("sky_visibility_gpu.rs")); }
+            hash.write(&cache.map_hash.to_le_bytes());
+            hash.write(&inputs.to_le_bytes());
+            hash.write(format!("{rays} {:?} {} {} {} {:?}", key.visibility, key.models, key.tinted, key.normals, key.sky_sizes).as_bytes());
+            for sample in base_samples.iter().flatten() {
+                let Some(sample) = sample else { hash.write_u8(0); continue; };
+                hash.write(bytemuck::cast_slice(&sample.position));
+                hash.write(bytemuck::cast_slice(&sample.normal));
+                hash.write_u32(sample.patch_group);
+            }
+            let disk_key = hash.finish();
+            (super::sky_openness_cache::path(cache, super::sky_openness_cache::OPENNESS, disk_key), disk_key, cache.map_name.clone())
+        });
+        let sky_ray = |sample: StaticAoTexelSample, normal: Vec3, tangent: Vec3, bitangent: Vec3, i: usize, ray_count:usize| {
+            let u = (i as f32 + 0.5) / ray_count as f32;
+            let phi = i as f32 * 2.399_963_1;
+            let radius = u.sqrt();
+            let direction = (tangent * (radius * phi.cos()) + bitangent * (radius * phi.sin())
+                + normal * (1.0-u).sqrt()).normalize();
+            let position = Vec3::from_array(sample.position);
+            let origin = position + normal * 0.5;
+            let distance = if key.visibility == SunVisibilityMode::Legacy { Some(131072.0) }
+                else { sky.as_ref().and_then(|s|s.trace(origin,direction,131072.0)) };
+            distance.map_or(0.0,|d|visibility(position,normal,sample.patch_group,origin,direction,d))
+        };
+        let sky_basis = |sample: StaticAoTexelSample| {
+            let normal = Vec3::from_array(sample.normal);
+            let tangent = normal.cross(if normal.y.abs() < 0.9 { Vec3::Y } else { Vec3::X }).normalize();
+            (normal,tangent,normal.cross(tangent))
+        };
+        let reference_ray = |sample: StaticAoTexelSample, i: usize| {
+            let (n,t,b)=sky_basis(sample);sky_ray(sample,n,t,b,i,rays)
+        };
+        let sky_span=if key.sky_transport {50}else{100};
+        let traced_visibility = |from:u32,span:u32| -> Vec<Vec<f32>> {
+            let sky_total = base_samples.iter().map(|texels| texels.len() as u32).sum::<u32>().max(1);
+            let sky_done = AtomicU32::new(0);
+            base_samples.par_iter().map(|texels| texels.par_iter().enumerate().map(|(ordinal, sample)| {
+                if ordinal % 64 == 0 {
+                    let n = sky_done.fetch_add(64, Ordering::Relaxed) + 64;
+                    progress.fraction(from, span, n, sky_total);
+                }
+                let Some(sample) = sample else { return -1.0; };
+                if cancel.load(Ordering::Relaxed) { return -1.0; }
+                let (normal,tangent,bitangent)=sky_basis(*sample);
+                let mut open=0.0;
+                for i in 0..rays {open+=sky_ray(*sample,normal,tangent,bitangent,i,rays);}
+                open / rays as f32
+            }).collect()).collect()
+        };
+        let openness_started = Instant::now();
+        let cached_visibility = openness_cache.as_ref().filter(|_|key.run==0)
+            .and_then(|(path, disk_key, _)| super::sky_openness_cache::read(path, *disk_key, &key.sky_sizes, 1));
+        let openness_hit = cached_visibility.is_some();
+        if let (true, Some((path, _, map))) = (openness_hit, openness_cache.as_ref()) {
+            super::sky_openness_cache::prune(path, map, super::sky_openness_cache::OPENNESS);
+        }
+        let mut sky_gpu_ok = key.sky_method == 0;
+        let mut sky_report = Vec::new();
+        let base_visibility: Vec<Vec<f32>> = if key.sky != 2 || reuse.sky {
+            Vec::new()
+        } else if let Some(cached) = cached_visibility {
+            cached
+        } else if key.sky_method == 0 {
+            traced_visibility(785,sky_span)
+        } else {
+            let mut report=vec![format!("[SKY BENCH] visibility={:?}, cached texel={}, sky sizes={:?}, rays={}, run={}",key.visibility,key.cached_texel,key.sky_sizes,rays,key.run)];
+            let passes=6;
+            let portion=sky_span/passes;
+            let cpu = if key.sky_method == 2 {
+                let started=Instant::now();let data=traced_visibility(785,portion);
+                sky_visibility_gpu::record(&mut report,format!("[SKY BENCH] CPU reference: {:.3}s, {} rays/receiver, {} valid receivers",started.elapsed().as_secs_f64(),rays,data.iter().flatten().filter(|v|**v>=0.0).count()));
+                Some(data)
+            } else {None};
+            let gpu_result = (|| -> Result<Vec<Vec<f32>>,String> {
+                if cancel.load(Ordering::Relaxed) {return Err("cancelled".into());}
+                let (device,queue)=gpu_context.ok_or("no GPU context")?;
+                let (solid,special,sky)=sky_gpu_geometry.as_ref().ok_or("no sky GPU geometry")?;
+                let backend=sky_visibility_gpu::Backend::new(device,queue,solid,special,sky,&mut report)?;
+                let legacy=key.visibility==SunVisibilityMode::Legacy;
+                let update=|n,total|if key.sky_method==2 {progress.fraction(785+portion,portion,n,total)} else {progress.fraction(785,sky_span,n,total)};
+                let output=backend.bake(&base_samples,rays,legacy,sky_visibility_gpu::DEFAULT_BATCH,cancel,&reference_ray,update,&mut report)?;
+                if let Some(cpu)=cpu.as_ref() {
+                    sky_visibility_gpu::compare(&format!("GPU {} vs CPU",sky_visibility_gpu::DEFAULT_BATCH),cpu,&output,rays,&mut report);
+                    for (index,batch) in [2048usize,4096,16384,32768].into_iter().enumerate() {
+                        let start=785+(2+index as u32)*portion;
+                        let other=backend.bake(&base_samples,rays,legacy,batch,cancel,&reference_ray,|n,total|progress.fraction(start,portion,n,total),&mut report)?;
+                        sky_visibility_gpu::compare(&format!("GPU {batch} vs CPU"),cpu,&other,rays,&mut report);
+                        sky_visibility_gpu::compare(&format!("GPU {batch} vs GPU {}",sky_visibility_gpu::DEFAULT_BATCH),&output,&other,rays,&mut report);
+                    }
+                }
+                Ok(output)
+            })();
+            if key.sky_method==2 {
+                if let Err(e)=&gpu_result {report.push(format!("[SKY BENCH] FAILED: {e}"));}
+                crate::renderer::light_bench::write_sky_report(key.run,&report);
+            }
+            sky_report=report;
+            match gpu_result {
+                Ok(output)=>{sky_gpu_ok=true;output},
+                Err(e)=>{
+                    if cancel.load(Ordering::Relaxed){return Err("cancelled".into());}
+                    if key.sky_method==2 {return Err(format!("sky benchmark failed: {e}"));}
+                    let message=format!("[SKY GPU] FALLBACK to CPU reference (GPU result not cached): {e}");
+                    eprintln!("{message}");sky_report.push(message);
+                    cpu.unwrap_or_else(||traced_visibility(785,sky_span))
+                }
+            }
+        };
+        if key.sky == 2 && !reuse.sky {
+            println!("[SUN LIGHTMAP] sky openness {} in {:.2}s",
+                if openness_hit { "loaded from disk cache" } else { "traced" },
+                openness_started.elapsed().as_secs_f64());
+        }
+        if key.sky == 2 && !reuse.sky && !openness_hit && sky_gpu_ok && !cancel.load(Ordering::Relaxed) {
+            if let Some((path, disk_key, map)) = openness_cache.as_ref() {
+                match super::sky_openness_cache::write(path, *disk_key, &key.sky_sizes, 1,
+                    &base_visibility.iter().map(Vec::as_slice).collect::<Vec<_>>()) {
+                    Ok(bytes) => {
+                        let pruned = super::sky_openness_cache::prune(path, map, super::sky_openness_cache::OPENNESS);
+                        println!("[SUN LIGHTMAP] sky openness cache saved: {:.2} MiB {} ({pruned} LRU entries evicted)",
+                            bytes as f64 / 1048576.0, path.display());
+                    }
+                    Err(error) => eprintln!("[SUN LIGHTMAP] sky openness cache write failed: {error}"),
+                }
+            }
+        }
+        progress.fraction(785, sky_span, 1, 1);
+        Ok::<_, String>((charts, base_band_charts, base_visibility, started.elapsed(), sky_report))
+    };
+    let gpu_lamps_work = matches!(key.local_method,3|7) && gpu.is_some() && !reuse.local && cached_lamps.is_none() && !key.locals.is_empty();
+    let photon_stats=local_photons::CpuPhotonStats::default();
+    let bake_local = |branch_progress: &BakeProgress| {
+    let started=Instant::now();
+    let lamp_disk_hit = cached_lamps.is_some();
+    let retain_local=!local_photons::is_photon(key.local_method) && adaptive_sun::enabled(key.cached_texel,key.aa,key.debug_layers);
+    let (local, local_totals, adaptive_local): (Vec<_>, Vec<_>, Vec<_>) = if reuse.local { (Vec::new(), Vec::new(), Vec::new()) }
+    else if let Some(mut pages) = cached_lamps {
+        let fine=if retain_local {pages.split_off(key.local_sizes.len()+key.local_total_sizes.len()).into_iter()
+            .map(|p|bytemuck::cast_slice::<f32,u32>(&p).to_vec()).collect()} else {Vec::new()};
+        let totals = pages.split_off(key.local_sizes.len());
+        (pages, totals,fine)
+    } else if key.locals.is_empty() || key.local_sizes.len()!=key.local_total_sizes.len() {
+        (Vec::new(),Vec::new(),Vec::new())
+    } else {
+    progress.local_work.store(1, Ordering::Relaxed);
+    // Use the selected sun receiver set for both direct-light products. Keep
+    // chart topology and the existing gutter rule; only normals/ray origins
+    // and visibility integration change. Fine detail shares the celestial binding.
+    let charted=charted_receivers(receivers);
+    use crate::renderer::static_ao::bvh::rasterize_lightmap_band;
+    let (mut full_samples,full_charts)=rasterize_lightmap_band(&charted,&key.local_total_sizes,LIGHTMAP_GUTTER_REACH);
+    let same_sizes=key.local_sizes==key.local_total_sizes;
+    let (mut low_samples,low_charts)=if same_sizes {(Vec::new(),Vec::new())} else {
+        rasterize_lightmap_band(&charted,&key.local_sizes,LIGHTMAP_GUTTER_REACH)
+    };
+    mask(&mut full_samples);mask(&mut low_samples);
+    let lights=key.locals.len();
+    let fixture=|li:usize,light:&scene::DynamicLight,sample:StaticAoTexelSample| {
+        let position=Vec3::from_array(sample.position);
+        let normal=Vec3::from_array(sample.normal);
+        let origin=position+normal*0.5;
+        let (a,b)=super::lightmap_local::fixture_irradiance(light,key.local_shapes.get(li).and_then(Option::as_ref),
+            position,normal,key.aa,|target| {
+                if cancel.load(Ordering::Relaxed) {return 0.0;}
+                let delta=target-origin;
+                visibility(position,normal,sample.patch_group,origin,delta.normalize_or_zero(),delta.length())
+            });
+        let w=if matches!(key.local_method,2|3) {super::lightmap_local::gpu_cutoff_weight(light,a)}else{1.0};(a*w,b*w)
+    };
+    // Source transport uses ordered intersections (the receiver visibility callback
+    // visits BVH candidates out of order). Preserve material alpha acceptance and
+    // attenuate through translucent layers before depositing at the opaque hit.
+    let photon_hit=|origin:Vec3, direction:Vec3, range:f32| -> Option<local_photons::Hit> {
+        let bvh=solid.as_ref()?;
+        let mut at=origin;
+        let mut left=range;
+        let mut transmission=1.0;
+        for _ in 0..16 {
+            if cancel.load(Ordering::Relaxed) || left<=0.1 {return None;}
+            let (distance,id,bary)=bvh.trace_hit_filtered(at,direction,left,|i,b|transport_surface(i,b).is_some())?;
+            let position=at+direction*distance;
+            let through=transport_surface(id,bary).unwrap_or(1.0).clamp(0.0,1.0);
+            if through<=0.001 {
+                let t=bvh.triangles[id];
+                let mut n=t.edge1.cross(t.edge2).normalize_or_zero();
+                if n.dot(direction)>0.0 {n=-n;}
+                return Some(local_photons::Hit {position, normal:n, transmission, patch:bvh.relight_patch(id)});
+            }
+            transmission*=through;
+            if transmission<=0.001 {return None;}
+            let step=distance+0.1;
+            at+=direction*step; left-=step;
+        }
+        None
+    };
+    // Count completed fixture layers rather than pages: a single large atlas
+    // with many lamps now advances progress during the local pass.
+    let local_done=AtomicU32::new(0);
+    let local_total=(key.local_sizes.len()*lights*(if same_sizes {1} else {2})).max(1) as u32;
+    let local_work_total = local_total.saturating_mul(100);
+    let advance=|prior:&AtomicU32, amount:u32| {
+        let old=prior.fetch_max(amount,Ordering::Relaxed);
+        if amount>old {
+            let done=local_done.fetch_add(amount-old,Ordering::Relaxed)+amount-old;
+            branch_progress.fraction(915, 35, done, local_work_total);
+            let fraction = (1000 * u64::from(done.min(local_work_total))
+                / u64::from(local_work_total)) as u32;
+            progress.local_work.fetch_max(1 + fraction, Ordering::Relaxed);
+        }
+    };
+    if key.local_method==3 {rverbose!(1, "[DIRECT PATH] direct-only GPU next-event estimator, source pilot samples={} (AA 2/3 mixed strata add one sample), max receiver batch={}, no indirect bounces",match key.aa {0=>4,1=>8,2=>16,_=>32},direct_gpu::PATH_RECEIVER_BATCH);}
+    let bounds:Vec<_>=key.locals.iter().enumerate().map(|(li,(_,light))| {
+        let shape=key.local_shapes.get(li).and_then(Option::as_ref);
+        if matches!(key.local_method,2|3) {super::lightmap_local::gpu_fixture_bounds(light,shape)} else {super::lightmap_local::fixture_bounds(light,shape)}
+    }).collect();
+    if matches!(key.local_method,2|3) {
+        let promoted=key.locals.iter().filter(|(_,l)|super::lightmap_local::gpu_promoted(l)).count();
+        rverbose!(1, "[DIRECT GPU] {} promoted fixtures: peak RGB cutoff {:.6}, smooth fade to twice cutoff; authored-only fixtures unchanged",promoted,super::lightmap_local::GPU_LOCAL_CUTOFF);
+    }
+    let fallback=|sample:StaticAoTexelSample,target:Vec3| {
+        let position=Vec3::from_array(sample.position);let normal=Vec3::from_array(sample.normal);let origin=position+normal*0.5;
+        let delta=target-origin;visibility(position,normal,sample.patch_group,origin,delta.normalize_or_zero(),delta.length())
+    };
+    let batch_fixture=|li:usize,light:&scene::DynamicLight, samples:&[StaticAoTexelSample]| {
+        let shape=key.local_shapes.get(li).and_then(Option::as_ref);
+        if let Some(gpu)=gpu.as_ref() {
+            if key.local_method==3 {direct_gpu::path_fixtures(gpu,light,shape,key.aa,samples,cancel,&fallback)}
+            else {direct_gpu::fixtures(gpu,light,shape,key.aa,samples,cancel,&fallback)}
+        } else {samples.iter().map(|&sample| {
+            fixture(li,light,sample)
+        }).collect()}
+    };
+    let photon_low=local_photons::is_photon(key.local_method) && !same_sizes;
+    // Photon receivers do not need terminator displacement; the same first-hit
+    // distribution can be reconstructed on both grids before dropping it.
+    let photon_low_indices:Vec<_>=if photon_low {low_samples.iter().map(|s|LocalReceiverIndex::new(s)).collect()}else{Vec::new()};
+    let results: Vec<_>=full_samples.par_iter_mut().zip(&full_charts).zip(&key.local_total_sizes).enumerate()
+        .map(|(page_index,((full,charts),&full_size))| {
+            let ids=local_receiver_ids(&charted,page_index,full_size,full,charts,key.terminator && !local_photons::is_photon(key.local_method));
+            let index=LocalReceiverIndex::new(full);
+            let low_size=key.local_sizes[page_index];
+            let n=(low_size[0] as usize)*(low_size[1] as usize);
+            let mut page=if same_sizes || photon_low {Vec::with_capacity(n*(lights+3))} else {Vec::new()};
+            let mut photon_low_rgb=if photon_low {vec![[0.0f32;3];n]}else{Vec::new()};
+            let mut full_rgb=vec![[0.0f32;3];full.len()];
+            let mut fine_rgb=adaptive_sun::RgbFine::new();
+            let fine_cap=65536/key.local_total_sizes.len().max(1);
+            let active_lights=if retain_local {bounds.iter().filter(|&&(lo,hi)|index.has_candidates(lo,hi,full)).count().max(1)}else{1};
+            let new_cell_cap=fine_cap.div_ceil(active_lights).saturating_mul(2).max(4096).min(fine_cap);
+            let mut budget=adaptive_sun::LocalFineBudget::new(full_size,key.local_total_sizes.len());
+            // Only one full-resolution fixture layer exists at a time. The
+            // final RGB sum retains the existing bounded three-layer format.
+            let mut path_pilots=std::collections::VecDeque::new();
+            let mut path_scratch=(key.local_method==3 && !same_sizes).then(||LocalPathScratch::new(&index));
+            for (li,(_,light)) in key.locals.iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) || gpu.as_ref().is_some_and(|g|g.failed.load(Ordering::Relaxed)) {break;}
+                let layer_progress=AtomicU32::new(0);
+                let started=Instant::now();
+                if key.local_method==3 && path_pilots.is_empty() {
+                    if let Some(g)=gpu.as_ref(){path_pilots=path_pilot_group(key,g,li,&index,full,&bounds,cancel,&fallback);}
+                }
+                let prefetched=path_pilots.pop_front();
+                let gpu_batch=|samples:&[StaticAoTexelSample]|batch_fixture(li,light,samples);
+                let batch:Option<&(dyn Fn(&[StaticAoTexelSample])->Vec<(f32,f32)>+Sync)> = if matches!(key.local_method,2|3) {Some(&gpu_batch)}else{None};
+                let (mut layer,fine,touched)=if local_photons::is_photon(key.local_method) {
+                    let shape=key.local_shapes.get(li).and_then(Option::as_ref);
+                    let low_progress=AtomicU32::new(0);
+                    let has_full=index.has_candidates(bounds[li].0,bounds[li].1,full);
+                    let has_low=photon_low && photon_low_indices[page_index].has_candidates(bounds[li].0,bounds[li].1,&low_samples[page_index]);
+                    let map=(has_full||has_low).then(||local_photons::build(light,shape,bounds[li],local_photons::Model::from_method(key.local_method),cancel,&photon_hit,&photon_stats,gpu.as_ref().filter(|_|key.local_method==7),|v|advance(&layer_progress,v)));
+                    let layer=map.as_ref().map_or_else(||index.zero_layer.clone(),|map|local_photons::reconstruct(map,light,shape,full,&index,bounds[li],cancel,&photon_stats,gpu.as_ref().filter(|_|key.local_method==7),|v|advance(&layer_progress,v)));
+                    if photon_low {
+                        let low_index=&photon_low_indices[page_index];
+                        let mut low=map.as_ref().map_or_else(||low_index.zero_layer.clone(),|map|local_photons::reconstruct(map,light,shape,&low_samples[page_index],low_index,bounds[li],cancel,&photon_stats,gpu.as_ref().filter(|_|key.local_method==7),|v|advance(&low_progress,v)));
+                        fill_chart_border_owned(&mut low,low_size,&low_charts[page_index]);
+                        for (sum,&v) in photon_low_rgb.iter_mut().zip(&low){for c in 0..3 {sum[c]+=v*light.color[c];}}
+                        page.extend(low);advance(&low_progress,100);
+                    }
+                    (layer,Vec::new(),Vec::new())
+                } else {bake_local_layer(&charted,&ids,full,&index,full_size,key.aa,key.terminator,cancel,retain_local,key.local_method==3,&fine_rgb,fine_cap,new_cell_cap,bounds[li],light.color,&mut budget,|sample|fixture(li,light,sample),batch,prefetched,path_scratch.as_mut(),|v|advance(&layer_progress,v))};
+                if started.elapsed().as_secs_f32()>1.0 || li==0 {
+                    rverbose!(2, "[WorldLighting] local lamp {}/{} page {}: {} retained cells, {:.2}s",li+1,lights,page_index,fine.len(),started.elapsed().as_secs_f32());
+                }
+                if key.local_method==3 && !same_sizes {
+                    let affected=local_sparse_gutters(&mut layer,full_size,charts,touched);
+                    adaptive_sun::add_local_fine(full_size,&layer,light.color,fine,&mut fine_rgb,fine_cap);
+                    for i in affected {
+                        if layer[i]>0.0 {for c in 0..3 {full_rgb[i][c]+=layer[i]*light.color[c];}}
+                        // Reset even zero/negative touched cells and all written
+                        // gutters, including invalid-texel sentinel values.
+                        layer[i]=index.zero_layer[i];
+                    }
+                    if let Some(s)=path_scratch.as_mut(){s.layer=std::mem::take(&mut layer);}
+                } else {
+                    fill_chart_border_owned(&mut layer,full_size,charts);
+                    adaptive_sun::add_local_fine(full_size,&layer,light.color,fine,&mut fine_rgb,fine_cap);
+                    for (rgb,&v) in full_rgb.iter_mut().zip(&layer) {
+                        for c in 0..3 {rgb[c]+=v*light.color[c];}
+                    }
+                }
+                if same_sizes {
+                    // Exact same receiver grid: no duplicate rays and moving
+                    // shadow correction uses the exact same per-light flux.
+                    page.extend(layer);
+                }
+                advance(&layer_progress,100);
+            }
+            let mut full_page=Vec::with_capacity(full_rgb.len()*3);
+            for c in 0..3 {full_page.extend(full_rgb.iter().map(|rgb|rgb[c]));}
+            if same_sizes {page.extend_from_slice(&full_page);} else if photon_low {for c in 0..3 {page.extend(photon_low_rgb.iter().map(|v|v[c]));}}
+            (page,(full_page,fine_rgb))
+        }).collect();
+    let (mut local,totals_and_fine):(Vec<_>,Vec<_>)=results.into_iter().unzip();
+    let (local_totals,fine):(Vec<_>,Vec<_>)=totals_and_fine.into_iter().unzip();
+    let adaptive_local=if retain_local && !cancel.load(Ordering::Relaxed) {adaptive_sun::pack_local_pages(&key.local_total_sizes,&local_totals,fine)} else {Vec::new()};
+    if !same_sizes && !photon_low && !cancel.load(Ordering::Relaxed) {
+        // The per-light textures are often much smaller than the composed
+        // RGB atlas. Bake their own receiver footprint, not another dense
+        // full-resolution array per light.
+        local=low_samples.par_iter_mut().zip(&low_charts).zip(&key.local_sizes).enumerate()
+            .map(|(page_index,((samples,charts),&size))| {
+                let ids=local_receiver_ids(&charted,page_index,size,samples,charts,key.terminator && !local_photons::is_photon(key.local_method));
+                let index=LocalReceiverIndex::new(samples);
+                let no_fine=adaptive_sun::RgbFine::new();
+                let mut budget=adaptive_sun::LocalFineBudget::new(size,key.local_sizes.len());
+                let mut page=Vec::with_capacity(samples.len()*(lights+3));
+                let mut rgb=vec![[0.0f32;3];samples.len()];
+                let mut path_pilots=std::collections::VecDeque::new();
+                for (li,(_,light)) in key.locals.iter().enumerate() {
+                    if cancel.load(Ordering::Relaxed) || gpu.as_ref().is_some_and(|g|g.failed.load(Ordering::Relaxed)) {break;}
+                    let layer_progress=AtomicU32::new(0);
+                    if key.local_method==3 && path_pilots.is_empty() {
+                        if let Some(g)=gpu.as_ref(){path_pilots=path_pilot_group(key,g,li,&index,samples,&bounds,cancel,&fallback);}
+                    }
+                    let prefetched=path_pilots.pop_front();
+                    let gpu_batch=|samples:&[StaticAoTexelSample]|batch_fixture(li,light,samples);
+                    let batch:Option<&(dyn Fn(&[StaticAoTexelSample])->Vec<(f32,f32)>+Sync)> = if matches!(key.local_method,2|3) {Some(&gpu_batch)}else{None};
+                    let (mut layer,_,_)= bake_local_layer(&charted,&ids,samples,&index,size,key.aa,key.terminator,cancel,false,key.local_method==3,&no_fine,0,0,bounds[li],light.color,&mut budget,|sample|fixture(li,light,sample),batch,prefetched,None,|v|advance(&layer_progress,v));
+                    fill_chart_border_owned(&mut layer,size,charts);
+                    for (sum,&v) in rgb.iter_mut().zip(&layer) {
+                        for c in 0..3 {sum[c]+=v*light.color[c];}
+                    }
+                    page.extend(layer);
+                    advance(&layer_progress,100);
+                }
+                for c in 0..3 {page.extend(rgb.iter().map(|sum|sum[c]));}
+                page
+            }).collect();
+    }
+    (local,local_totals,adaptive_local)
+
+    };
+    if let Some(gpu)=gpu.as_ref(){gpu.report();if gpu.failed.load(Ordering::Relaxed){return Err("hardware direct-light queries failed; select receiver mode 0 or retry".into());}}
+    let lamp_elapsed = started.elapsed();
+    let save_started = Instant::now();
+    if !reuse.local && !lamp_disk_hit {
+        if let Some(disk) = local_disk.as_ref() {
+            let mut pages = local.iter().chain(&local_totals).map(Vec::as_slice).collect::<Vec<_>>();
+            pages.extend(adaptive_local.iter().map(|p|bytemuck::cast_slice::<u32,f32>(p)));
+            disk.write(&pages, cancel);
+        }
+    }
+    let save_elapsed = save_started.elapsed();
+    branch_progress.fraction(915,35,1,1);
+    progress.local_work.store(0, Ordering::Relaxed);
+    Ok::<_,String>((local, local_totals, adaptive_local, lamp_disk_hit, lamp_elapsed, save_elapsed))
+    };
+    // The sky and lamp jobs have no dependency on the celestial result. Keep
+    // GPU sky and GPU lamps on one branch (one hardware queue); mode 2's
+    // coarse celestial GPU queries retain serial scheduling. CPU lamps share
+    // the CPU branch. Rayon joins on the existing bounded worker pool.
+    let overlap = ((key.sky == 2 && key.sky_method == 1 && !reuse.sky) || gpu_lamps_work)
+        && (key.sky == 0 || key.sky_method == 1 || reuse.sky) && key.sky_method != 2 && key.local_method != 2 && gpu_context.is_some_and(|(d,_)|d.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY))
+        && rayon::current_num_threads() > 1;
+    let sky_parallel_progress = BakeProgress { done: Arc::clone(&progress.parallel_sky_done), ..Default::default() };
+    let local_parallel_progress = BakeProgress { done: Arc::clone(&progress.parallel_local_done), ..Default::default() };
+    let (mut cpu_local, mut gpu_local, mut serial_local) = if !overlap {(None,None,Some(bake_local))}
+        else if matches!(key.local_method,3|7) {(None,Some(bake_local),None)}
+        else {(Some(bake_local),None,None)};
+    let cpu_work = || {
     let sun_total: u32 = samples.iter().map(|v| v.len() as u32).sum::<u32>().max(1);
     let sun_done = AtomicU32::new(0);
     let retain_fine = adaptive_sun::enabled(key.cached_texel,key.aa,key.debug_layers) && key.bake_sun;
     let mut adaptive_pages = if retain_fine { vec![Vec::new(); key.sizes.len()] } else { Vec::new() };
-    let cached_sun = sun_disk.as_ref().and_then(|disk| disk.read());
     let sun_disk_hit = cached_sun.is_some();
     // Keep a temporary f32 blocker distance per coarse receiver only while
     // constructing the sparse contour index; never store this in GPU/cache data.
@@ -1346,8 +2246,38 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
         .par_iter()
         .zip(&key.sizes)
         .map(|(samples, size)| {
-            let (mut flux, blockers): (Vec<f32>, Vec<f32>) = samples
-                .par_iter().enumerate()
+            let (mut flux, blockers): (Vec<f32>, Vec<f32>) = if let Some(gpu)=gpu.as_ref().filter(|_|key.local_method==2) {
+                let batches:Vec<Vec<(f32,f32)>>=samples.par_chunks(131072).map(|chunk| {
+                    let mut values=vec![(-1.0f32,-1.0f32);chunk.len()];
+                    let mut requests=Vec::new();let mut owners=Vec::new();
+                    for (i,sample) in chunk.iter().enumerate() {
+                        if cancel.load(Ordering::Relaxed){break;}
+                        let Some(sample)=sample else {continue;};
+                        let normal=Vec3::from_array(sample.normal);let origin=Vec3::from_array(sample.position)+normal*0.5;
+                        let facing=normal.dot(toward).max(0.0);values[i]=(0.0,-1.0);
+                        if facing<=0.0 {continue;}
+                        for &direction in &sun_directions {
+                            if normal.dot(direction)<=0.0 {continue;}
+                            let distance=if key.visibility==SunVisibilityMode::Legacy {Some(131072.0)} else {sky.as_ref().and_then(|s|s.trace(origin,direction,131072.0))};
+                            let Some(distance)=distance else {continue;};
+                            requests.push(direct_gpu::ray(origin,direction,distance));owners.push((i,*sample,direction,distance,facing));
+                        }
+                    }
+                    let hits=gpu.trace(&requests,cancel);
+                    for ((i,sample,direction,distance,facing),hit) in owners.into_iter().zip(hits) {
+                        let (v,d)=if hit == -2.0 {
+                            let normal=Vec3::from_array(sample.normal);let p=Vec3::from_array(sample.position);
+                            visibility_hit(p,normal,sample.patch_group,p+normal*0.5,direction,distance)
+                        } else if hit<0.0 {(1.0,-1.0)} else {(0.0,hit)};
+                        values[i].0+=facing*v.clamp(0.0,1.0)/sun_directions.len() as f32;
+                        if sun_directions.len()==1 {values[i].1=d;}
+                    }
+                    let done=sun_done.fetch_add(chunk.len() as u32,Ordering::Relaxed)+chunk.len() as u32;
+                    progress.fraction(40,560,done,sun_total);
+                    values
+                }).collect();
+                batches.into_iter().flatten().unzip()
+            } else { samples.par_iter().enumerate()
                 .map(|(i, sample)| {
                     if i % 128 == 0 {
                         let n = sun_done.fetch_add(128, Ordering::Relaxed) + 128;
@@ -1357,7 +2287,7 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
                     let Some(sample) = sample else { return (-1.0, -1.0); };
                     hard_sun(*sample)
                 })
-                .unzip();
+                .unzip()};
             let mut cosine: Vec<_> = samples.iter()
                 .map(|s| s.map_or(-1.0, |s| Vec3::from_array(s.normal).dot(toward).max(0.0)))
                 .collect();
@@ -1367,6 +2297,7 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
             (flux, if shared_contours {blockers} else {Vec::new()})
         })
         .unzip() } else { (Vec::new(), Vec::new()) };
+    if gpu.as_ref().is_some_and(|g|g.failed.load(Ordering::Relaxed)){return Err("hardware sun visibility failed; select receiver mode 0 or retry".into());}
     stage_marks.push(("sun flux", Instant::now()));
     progress.set(2, 600);
     if cancel.load(Ordering::Relaxed) { return Err("cancelled".into()); }
@@ -1383,7 +2314,7 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
     if cancel.load(Ordering::Relaxed) { return Err("cancelled".into()); }
     if shared_contours && !sun_disk_hit {
         let (edges,probes,capped)=profiles.iter().map(|p|p.stats()).fold((0,0,0),|(a,b,c),(x,y,z)|(a+x,b+y,c+z));
-        eprintln!("[WorldLighting] distance penumbra: {edges} contour segments, {probes} extra hard edge rays, {capped} width-capped segments (32 coarse luxels)");
+        rverbose!(2, "[WorldLighting] distance penumbra: {edges} contour segments, {probes} extra hard edge rays, {capped} width-capped segments (32 coarse luxels)");
     }
     // Apply before fine AA, but only AFTER detecting the original hard edges.
     // This also preserves wide penumbrae in coarse cells outside the fine band.
@@ -1573,13 +2504,13 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
             let (packed,admitted,eligible)=adaptive_sun::pack_pages(&key.sizes,&pages,&fine_cells);
             let candidates=fine_cells.iter().map(Vec::len).sum::<usize>();
             let requested=edge_pages.iter().map(|(_,work)|work.iter().filter(|(_,r)|r.is_some()).count()).sum::<usize>();
-            eprintln!("[WorldLighting] adaptive sun guard band: {candidates}/{requested} complete owned cells (including gutters; exact 8x8)");
+            rverbose!(2, "[WorldLighting] adaptive sun guard band: {candidates}/{requested} complete owned cells (including gutters; exact 8x8)");
             let bytes=packed.iter().map(|p|p.len()*4).sum::<usize>();
             adaptive_pages=packed;
-            eprintln!("[WorldLighting] adaptive sun runtime tiles: {admitted}/{eligible} error-qualified cells retained ({candidates} candidates; 8x8; {:.2} MiB independent detail)",bytes as f64/1048576.0);
+            rverbose!(2, "[WorldLighting] adaptive sun runtime tiles: {admitted}/{eligible} error-qualified cells retained ({candidates} candidates; 8x8; {:.2} MiB independent detail)",bytes as f64/1048576.0);
         }
         if key.cached_texel != 0 && key.aa == 3 && !cancel.load(Ordering::Relaxed) {
-            eprintln!("[WorldLighting] adaptive sun AA: {} edge coverage samples, {} leaves, {} refined pilot cells (4x4 to 8x8 fallback; exact runtime guard cells)",
+            rverbose!(2, "[WorldLighting] adaptive sun AA: {} edge coverage samples, {} leaves, {} refined pilot cells (4x4 to 8x8 fallback; exact runtime guard cells)",
                 adaptive_samples.load(Ordering::Relaxed), adaptive_leaves.load(Ordering::Relaxed), adaptive_cells.load(Ordering::Relaxed));
         }
         progress.set(3, 785);
@@ -1591,7 +2522,7 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
     // multiplier over an already composed lightmap. Stages share a geometry
     // range, so classify that range once before tracing any vertex.
     if key.aa==3 && shared_contours && !sun_disk_hit {
-        eprintln!("[WorldLighting] shared AA/penumbra: {} analytic cells, {} hard validation/fallback rays, {} spatial hard rays avoided (excludes contour construction and other fallback work)",
+        rverbose!(2, "[WorldLighting] shared AA/penumbra: {} analytic cells, {} hard validation/fallback rays, {} spatial hard rays avoided (excludes contour construction and other fallback work)",
             shared_cells.load(Ordering::Relaxed),shared_rays.load(Ordering::Relaxed),shared_saved.load(Ordering::Relaxed));
     }
     stage_marks.push(("sun AA/terminator", Instant::now()));
@@ -1603,13 +2534,13 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
         }
     }
     stage_marks.push(("sun cache save", Instant::now()));
-    let vertex_sky: Vec<VertexSkySample> = if key.sky == 2 {
+    let vertex_sky: Vec<VertexSkySample> = if key.sky == 2 || key.cached_texel != 0 {
         let lightmap_lit_ranges: std::collections::BTreeSet<(u32, u32)> = geometry.batches.iter()
             .flat_map(|batch| std::iter::once(batch).chain(batch.additive_companions.iter()))
             .filter(|batch| batch.modulate_lightmap || batch.texture_is_lightmap || batch.lightstyle_slot != 0)
             .map(|batch| (batch.vertices.start, batch.vertices.end))
             .collect();
-        let mut positions = std::collections::BTreeMap::<usize, Vec3>::new();
+        let mut positions = std::collections::BTreeMap::<usize, (Vec3, bool)>::new();
         for (batch_index, batch) in geometry.batches.iter().enumerate() {
             let range = (batch.vertices.start, batch.vertices.end);
             let lightmap_lit = batch.lightstyle_slot != 0 || lightmap_lit_ranges.contains(&range);
@@ -1628,6 +2559,14 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
             ) {
                 continue;
             }
+            // Physical cached RGB is limited to genuine static vertex-only opaque/masked
+            // receivers. Inline movers and legacy additive sky stages retain their old path.
+            let physical = key.cached_texel != 0 && batch_index < geometry.world_batch_count
+                && batch.vertex_lit && batch.lightmap.is_none()
+                && matches!(batch.rgb_gen, jka_assets::shader::RgbGen::Vertex | jka_assets::shader::RgbGen::ExactVertex)
+                && batch.pipeline.blend == scene::BlendMode::Opaque
+                && matches!(batch.pipeline.class, DrawClass::Opaque | DrawClass::Mask);
+            if !physical && key.sky != 2 { continue; }
             for (tri_index, triangle) in geometry.vertices
                 [batch.vertices.start as usize..batch.vertices.end as usize]
                 .chunks_exact(3).enumerate()
@@ -1637,6 +2576,7 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
                     Vec3::from_array(triangle[1].position),
                     Vec3::from_array(triangle[2].position),
                 ];
+                if scope.is_some_and(|s|!s.includes(&[p[0].to_array(),p[1].to_array(),p[2].to_array()])) {continue;}
                 let mut normal = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
                 let authored = triangle.iter().fold(Vec3::ZERO, |sum, v| sum + Vec3::from_array(v.normal));
                 if normal.dot(authored) < 0.0 { normal = -normal; }
@@ -1649,14 +2589,22 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
                     let shading = if authored.is_finite() && authored.length_squared() > 0.5 {
                         authored
                     } else { normal };
-                    positions.entry(index).or_insert(shading);
+                    positions.entry(index).and_modify(|entry| entry.1 |= physical).or_insert((shading, physical));
                 }
             }
         }
-        positions.into_par_iter().filter_map(|(source_index, normal)| {
-            let gpu_index = *geometry.vertex_gpu_indices.get(source_index)?;
-            if gpu_index == u32::MAX { return None; }
+        // The upload interns identical vertices. Trace each actual GPU receiver once.
+        let mut unique = std::collections::BTreeMap::new();
+        for (source_index, (normal, physical)) in positions {
+            let gpu_index = geometry.vertex_gpu_indices[source_index];
+            if gpu_index == u32::MAX { continue; }
+            unique.entry(gpu_index).and_modify(|entry: &mut (usize, Vec3, bool)| {
+                if physical && !entry.2 { *entry = (source_index, normal, physical); }
+            }).or_insert((source_index, normal, physical));
+        }
+        unique.into_par_iter().filter_map(|(gpu_index, (source_index, normal, physical))| {
             let vertex = &geometry.vertices[source_index];
+            let patch_group = patch_group_at(&geometry.patch_groups, source_index as u32);
             let position = Vec3::from_array(vertex.position);
             let normal = normal.normalize_or_zero();
             if normal.length_squared() < 0.5 || cancel.load(Ordering::Relaxed) {
@@ -1667,7 +2615,7 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
             let origin = position + normal * 0.5;
             let mut open = 0.0;
             let rays: usize = if key.cached_texel != 0 {128} else {16};
-            for i in 0..rays {
+            for i in 0..if key.sky == 2 { rays } else { 0 } {
                 let u = (i as f32 + 0.5) / rays as f32;
                 let phi = i as f32 * 2.399_963_1;
                 let radius = u.sqrt();
@@ -1676,129 +2624,81 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
                 let distance = if key.visibility == SunVisibilityMode::Legacy {
                     Some(131072.0)
                 } else { sky.as_ref().and_then(|s| s.trace(origin, direction, 131072.0)) };
-                if let Some(distance) = distance { open += visibility(origin, direction, distance); }
+                if let Some(distance) = distance { open += visibility(position, normal, patch_group, origin, direction, distance); }
             }
             let facing = normal.dot(toward).max(0.0);
-            let direct = if key.bake_sun && facing > 0.0 {
-                let sample=StaticAoTexelSample {position:position.to_array(),normal:normal.to_array()};
+            let direct_flux = if key.bake_sun && facing > 0.0 {
+                let sample=StaticAoTexelSample {patch_group,position:position.to_array(),normal:normal.to_array()};
                 // Vertex-lit models have no receiver chart; retain a small
                 // finite-disc quadrature rather than borrowing a BSP contour.
-                (if distance_profile {fallback_flux(sample)} else {sun_flux(sample)} / facing).clamp(0.0,1.0)
+                if distance_profile { fallback_flux(sample) } else { sun_flux(sample) }
             } else { 0.0 };
+            let direct = if facing > 0.0 { (direct_flux / facing).clamp(0.0, 1.0) } else { 0.0 };
+            let mut lamp_flux = [0.0, 0.0, 0.0, if physical { direct_flux.max(0.0) } else { -1.0 }];
+            if physical {
+                for (li, (_, light)) in key.locals.iter().enumerate() {
+                    if cancel.load(Ordering::Relaxed) { return None; }
+                    let shape=key.local_shapes.get(li).and_then(Option::as_ref);
+                    let weight=if matches!(key.local_method,2|3) {
+                        super::lightmap_local::gpu_cutoff_weight(light,super::lightmap_local::fixture_unoccluded(light,shape,position,normal))
+                    } else {1.0};
+                    if weight<=0.0 {continue;}
+                    let (_, lit) = super::lightmap_local::fixture_irradiance(
+                        light, shape, position, normal, key.aa,
+                        |target| { let delta = target - origin; visibility(position, normal, patch_group, origin, delta.normalize_or_zero(), delta.length()) });
+                    for c in 0..3 { lamp_flux[c] += lit * weight * light.color[c]; }
+                }
+            }
             let transport = if key.sky_transport {
                 cached_transport.and_then(|c| c.vertex_response(gpu_index)).unwrap_or_else(||
-                    sky_transport::sample(position, normal, gpu_index, solid.as_ref(), sky.as_ref(),
+                    sky_transport::sample(position, normal, patch_group, gpu_index, solid.as_ref(), sky.as_ref(),
                         &bounce_normals, &transport_surface, cancel))
             } else { [-1.0; 2] };
             Some(VertexSkySample { gpu_index, authored_color: vertex.color,
-                packed: pack_sky_normal(normal, open / rays as f32, direct), transport })
+                packed: pack_sky_normal(normal, open / rays as f32, direct), transport, lamp_flux })
         }).collect()
     } else { Vec::new() };
     if cancel.load(Ordering::Relaxed) { return Err("cancelled".into()); }
 
     stage_marks.push(("vertex sky", Instant::now()));
+    if overlap {progress.set(3,785);}
+    let early_local = cpu_local.take().map(|bake| bake(&local_parallel_progress));
+    Ok::<_,String>((pages, adaptive_pages, vertex_sky, early_local))
+    };
+    let (cpu_result, prepared_sky, gpu_local_result) = if overlap {
+        println!("[DIRECT BAKE] overlap: CPU celestial/vertex{} | GPU sky{}", if matches!(key.local_method,3|7) {""} else {" + lamps"}, if matches!(key.local_method,3|7) {" then GPU lamps"} else {""});
+        let start = Instant::now();
+        progress.parallel.store(true,Ordering::Relaxed);
+        let (cpu, (sky, lamps)) = rayon::join(cpu_work, || {
+            let sky=prepare_sky(&sky_parallel_progress);
+            let lamps=if sky.is_ok() && !cancel.load(Ordering::Relaxed) {gpu_local.take().map(|bake|bake(&local_parallel_progress))} else {None};
+            (sky,lamps)
+        });
+        // Preserve monotonically increasing overall progress across the join.
+        progress.done.fetch_max(progress.combined_done(),Ordering::Relaxed);
+        progress.parallel.store(false,Ordering::Relaxed);
+        println!("[DIRECT BAKE] parallel branch wall {:.3}s",start.elapsed().as_secs_f64());
+        (cpu,Some(sky),lamps)
+    } else {(cpu_work(),None,None)};
+    let (pages, adaptive_pages, vertex_sky, cpu_local_result) = cpu_result?;
+    if cancel.load(Ordering::Relaxed) {return Err("cancelled".into());}
+    let early_local=cpu_local_result.or(gpu_local_result);
+    if overlap {stage_marks.push(("parallel join (overlapping work; see individual wall times)",Instant::now()));}
     let mut transport = None;
+    let mut sky_wall = std::time::Duration::ZERO;
+    let mut sky_diagnostics = Vec::new();
     let sky_pages = if key.sky != 0 {
         // The previous 87% "EDGE AA" state hid all sky tracing time. Reserve
         // a measured interval for the sky's ambient hemisphere rays.
         // Direct visibility reuses the already completed sun/moon bake.
         progress.set(4, 785);
-        let charts = triangle_charts(receivers);
-        // Trace at key.sky_sizes, then resample within the same chart.
-        // Only diffuse sky openness belongs on this lower-resolution grid.
-        // The compositor reads direct visibility from the antialiased sun flux.
-        // Sky openness uses the same gutter band as the chart map and
-        // transport: seam luxels are traced for their own (nearest) chart.
-        let (base_samples, base_band_charts) = if key.sky == 2 && !reuse.sky {
-            let mut charted = receivers.to_vec();
-            for (triangle, &chart) in charted.iter_mut().zip(&charts) { triangle.owner = chart; }
-            crate::renderer::static_ao::bvh::rasterize_lightmap_band(&charted, &key.sky_sizes, LIGHTMAP_GUTTER_REACH)
-        } else {
-            (Vec::new(), Vec::new())
+        let (charts, base_band_charts, base_visibility, sky_elapsed, sky_report) = match prepared_sky {
+            Some(result) => result?,
+            None => prepare_sky(progress)?,
         };
-        let rays: usize = if key.cached_texel != 0 {128} else {16};
-        // Openness never depends on the sun/moon direction; keep resolution and sample-count variants.
-        let openness_cache = openness_inputs.zip(geometry.disk_cache.as_ref()).map(|(inputs, cache)| {
-            use std::hash::Hasher;
-            let mut hash = scene::FoldHasher::default();
-            hash.write(b"sky-openness-v1");
-            hash.write(&cache.map_hash.to_le_bytes());
-            hash.write(&inputs.to_le_bytes());
-            hash.write(format!("{rays} {:?} {} {} {} {:?}", key.visibility, key.models, key.tinted, key.normals, key.sky_sizes).as_bytes());
-            for sample in base_samples.iter().flatten() {
-                let Some(sample) = sample else { hash.write_u8(0); continue; };
-                hash.write(bytemuck::cast_slice(&sample.position));
-                hash.write(bytemuck::cast_slice(&sample.normal));
-            }
-            let disk_key = hash.finish();
-            (super::sky_openness_cache::path(cache, super::sky_openness_cache::OPENNESS, disk_key), disk_key, cache.map_name.clone())
-        });
-        let traced_visibility = || -> Vec<Vec<f32>> {
-            let sky_total = base_samples.iter().map(|texels| texels.len() as u32).sum::<u32>().max(1);
-            let sky_done = AtomicU32::new(0);
-            base_samples.par_iter().map(|texels| texels.par_iter().enumerate().map(|(ordinal, sample)| {
-                if ordinal % 64 == 0 {
-                    let n = sky_done.fetch_add(64, Ordering::Relaxed) + 64;
-                    progress.fraction(785, if key.sky_transport { 50 } else { 100 }, n, sky_total);
-                }
-                let Some(sample) = sample else { return -1.0; };
-                if cancel.load(Ordering::Relaxed) { return -1.0; }
-                let normal = Vec3::from_array(sample.normal);
-                let tangent = normal.cross(if normal.y.abs() < 0.9 { Vec3::Y } else { Vec3::X }).normalize();
-                let bitangent = normal.cross(tangent);
-                let origin = Vec3::from_array(sample.position) + normal * 0.5;
-                let mut open = 0.0;
-                for i in 0..rays {
-                    // Cosine-weighted golden-angle hemisphere: irradiance weighting.
-                    let u = (i as f32 + 0.5) / rays as f32;
-                    let phi = i as f32 * 2.399_963_1;
-                    let radius = u.sqrt();
-                    let direction = (tangent * (radius * phi.cos()) + bitangent * (radius * phi.sin())
-                        + normal * (1.0 - u).sqrt()).normalize();
-                    let distance = if key.visibility == SunVisibilityMode::Legacy {
-                        Some(131072.0)
-                    } else {
-                        sky.as_ref().and_then(|s| s.trace(origin, direction, 131072.0))
-                    };
-                    if let Some(distance) = distance {
-                        open += visibility(origin, direction, distance);
-                    }
-                }
-                open / rays as f32
-            }).collect()).collect()
-        };
-        let openness_started = Instant::now();
-        let cached_visibility = openness_cache.as_ref()
-            .and_then(|(path, disk_key, _)| super::sky_openness_cache::read(path, *disk_key, &key.sky_sizes, 1));
-        let openness_hit = cached_visibility.is_some();
-        if let (true, Some((path, _, map))) = (openness_hit, openness_cache.as_ref()) {
-            super::sky_openness_cache::prune(path, map, super::sky_openness_cache::OPENNESS);
-        }
-        let base_visibility: Vec<Vec<f32>> = if key.sky != 2 || reuse.sky {
-            Vec::new()
-        } else if let Some(cached) = cached_visibility {
-            cached
-        } else {
-            traced_visibility()
-        };
-        if key.sky == 2 && !reuse.sky {
-            println!("[SUN LIGHTMAP] sky openness {} in {:.2}s",
-                if openness_hit { "loaded from disk cache" } else { "traced" },
-                openness_started.elapsed().as_secs_f64());
-        }
-        if key.sky == 2 && !reuse.sky && !openness_hit && !cancel.load(Ordering::Relaxed) {
-            if let Some((path, disk_key, map)) = openness_cache.as_ref() {
-                match super::sky_openness_cache::write(path, *disk_key, &key.sky_sizes, 1,
-                    &base_visibility.iter().map(Vec::as_slice).collect::<Vec<_>>()) {
-                    Ok(bytes) => {
-                        let pruned = super::sky_openness_cache::prune(path, map, super::sky_openness_cache::OPENNESS);
-                        println!("[SUN LIGHTMAP] sky openness cache saved: {:.2} MiB {} ({pruned} LRU entries evicted)",
-                            bytes as f64 / 1048576.0, path.display());
-                    }
-                    Err(error) => eprintln!("[SUN LIGHTMAP] sky openness cache write failed: {error}"),
-                }
-            }
-        }
+        sky_wall = sky_elapsed;
+        sky_diagnostics=sky_report;
+        println!("[DIRECT BAKE] sky preparation + openness wall: {:.3}s", sky_elapsed.as_secs_f64());
         stage_marks.push(("sky band+openness", Instant::now()));
         // Sun-independent like openness: same geometry/filter inputs, keyed on
         // the receivers themselves (their gutter-band samples are derived).
@@ -1813,6 +2713,7 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
                 hash.write(&(triangle.texture as u64).to_le_bytes());
                 hash.write(bytemuck::cast_slice(&triangle.positions));
                 hash.write(bytemuck::cast_slice(&triangle.normals));
+                hash.write_u32(triangle.patch_group);
                 hash.write(bytemuck::cast_slice(&triangle.uvs));
             }
             let disk_key = hash.finish();
@@ -1885,175 +2786,36 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
     };
     stage_marks.push(("sky pack", Instant::now()));
     progress.set(5, 915);
-    let cached_lamps = if reuse.local { None } else { local_disk.as_ref().and_then(|disk| disk.read()) };
-    let lamp_disk_hit = cached_lamps.is_some();
-    let (local, local_totals): (Vec<_>, Vec<_>) = if reuse.local { (Vec::new(), Vec::new()) }
-    else if let Some(mut pages) = cached_lamps {
-        let totals = pages.split_off(key.local_sizes.len());
-        (pages, totals)
-    } else {
-    let local_samples = crate::renderer::static_ao::bvh::rasterize_lightmap_texels(
-        &geometry.receivers,
-        &key.local_sizes,
-        1,
-    );
-    // Chart ids per texel at both resolutions. Owners use the same coverage
-    // rule and triangle order as the texel rasterizer, so ids match samples.
-    let (local_charts, full_samples, full_charts) = if key.locals.is_empty() {
-        (Vec::new(), Vec::new(), Vec::new())
-    } else {
-        let charted = geometry.charted_receivers();
-        use crate::renderer::static_ao::bvh::{rasterize_lightmap_band, rasterize_lightmap_owners};
-        // Full resolution: every gutter luxel is lit by its nearest chart at
-        // the closest point on that chart (same ownership as the compositor).
-        let (full_samples, full_charts) =
-            rasterize_lightmap_band(&charted, &key.local_total_sizes, LIGHTMAP_GUTTER_REACH);
-        (
-            rasterize_lightmap_owners(&charted, &key.local_sizes, 1),
-            full_samples,
-            full_charts,
-        )
+    let (local, local_totals, adaptive_local, lamp_disk_hit, lamp_elapsed, save_elapsed) = match early_local {
+        Some(result) => result?,
+        None => {let bake=serial_local.take().ok_or("local bake did not complete")?;bake(progress)?},
     };
-    let lights = key.locals.len();
-    let fixture = |li: usize, light: &scene::DynamicLight, position: Vec3, normal: Vec3| {
-        let origin = position + normal * 0.5;
-        super::lightmap_local::fixture_irradiance(light, key.local_shapes.get(li).and_then(Option::as_ref),
-            position, normal, |target| {
-                let delta = target-origin;
-                visibility(origin,delta.normalize_or_zero(),delta.length())
-            })
-    };
-    let local_done=AtomicU32::new(0);
-    let local_total=key.local_sizes.len() as u32;
-    local_samples
-        .par_iter()
-        .zip(&key.local_sizes)
-        .zip(&local_charts)
-        .zip(full_samples.par_iter().zip(&key.local_total_sizes).zip(&full_charts))
-        .map(|(((samples, size), charts), ((full, full_size), full_charts))| {
-            let n = samples.len();
-            let mut page = Vec::with_capacity(n * (lights + 3));
-            let mut totals = vec![[0.0f32; 3]; n];
-            // Traced visibility per (light, low-res texel); -1 = not traced.
-            let mut low_visibility = vec![-1.0f32; n * lights];
-            for (li, (_, light)) in key.locals.iter().enumerate() {
-                let traced: Vec<(f32, f32)> = samples
-                    .par_iter()
-                    .map(|sample| {
-                        if cancel.load(Ordering::Relaxed) {
-                            return (-1.0, -1.0);
-                        }
-                        let Some(sample) = sample else {
-                            return (-1.0, -1.0);
-                        };
-                        let position = Vec3::from_array(sample.position);
-                        let normal = Vec3::from_array(sample.normal);
-                        let (incident, lit) = fixture(li,light,position,normal);
-                        (lit, if incident > 0.0 {lit/incident} else {-1.0})
-                    })
-                    .collect();
-                let mut layer: Vec<f32> = traced.iter().map(|t| t.0).collect();
-                for (slot, t) in low_visibility[li * n..(li + 1) * n].iter_mut().zip(&traced) {
-                    *slot = t.1;
-                }
-                fill_chart_border(&mut layer, *size);
-                for (total, value) in totals.iter_mut().zip(&layer) {
-                    for c in 0..3 { total[c] += value * light.color[c]; }
-                }
-                page.extend(layer);
-            }
-            // Low-res sum stays for the world shader's moving-shadow terms.
-            for c in 0..3 { page.extend(totals.iter().map(|total| total[c])); }
-            let done=local_done.fetch_add(1,Ordering::Relaxed)+1;
-            progress.fraction(915, 15, done, local_total);
-            // Chart-exact RGB sum at full resolution. Irradiance is analytic;
-            // visibility reuses the low-res result only when all four bilinear
-            // taps are in this texel's own chart and agree for that light.
-            // Chart borders, thin charts and shadow edges are traced exactly.
-            let [lw, lh] = *size;
-            let [fw, fh] = *full_size;
-            let scale = [lw as f32 / fw.max(1) as f32, lh as f32 / fh.max(1) as f32];
-            let full_rgb: Vec<[f32; 3]> = full
-                .par_iter()
-                .enumerate()
-                .map(|(i, sample)| {
-                    if cancel.load(Ordering::Relaxed) {
-                        return [-1.0; 3];
-                    }
-                    let Some(sample) = sample else {
-                        return [-1.0; 3];
-                    };
-                    let (x, y) = ((i % fw as usize) as f32, (i / fw as usize) as f32);
-                    let at = [(x + 0.5) * scale[0] - 0.5, (y + 0.5) * scale[1] - 0.5];
-                    let base = [at[0].floor() as i32, at[1].floor() as i32];
-                    let chart = full_charts[i];
-                    let mut taps = [0usize; 4];
-                    let mut trusted = chart != 0;
-                    for (tap, (dx, dy)) in taps.iter_mut().zip([(0, 0), (1, 0), (0, 1), (1, 1)]) {
-                        let tx = (base[0] + dx).clamp(0, lw as i32 - 1) as usize;
-                        let ty = (base[1] + dy).clamp(0, lh as i32 - 1) as usize;
-                        *tap = ty * lw as usize + tx;
-                        trusted &= samples[*tap].is_some() && charts[*tap] == chart;
-                    }
-                    let position = Vec3::from_array(sample.position);
-                    let normal = Vec3::from_array(sample.normal);
-                    let mut rgb = [0.0f32; 3];
-                    for (li, (_, light)) in key.locals.iter().enumerate() {
-                        // A finite fixture cannot reuse one centroid visibility.
-                        // Trace weighted visibility on the actual receiver chart.
-                        if key.local_shapes.get(li).and_then(Option::as_ref).is_some_and(|s|
-                            super::lightmap_local::bake_quad(light,Some(s)).is_some()
-                                || (light.falloff == scene::DynamicLightFalloff::InverseSquare && !s.pieces.is_empty())) {
-                            let (_,lit) = fixture(li,light,position,normal);
-                            for c in 0..3 { rgb[c] += lit*light.color[c]; }
-                            continue;
-                        }
-                        let incident = super::lightmap_local::irradiance(light, position, normal);
-                        if incident <= 0.0 {
-                            continue;
-                        }
-                        let known = &low_visibility[li * n..(li + 1) * n];
-                        let first = known[taps[0]];
-                        let reuse = trusted
-                            && first >= 0.0
-                            && taps[1..].iter().all(|&t| (known[t] - first).abs() < 1.0e-3);
-                        let v = if reuse { first } else { fixture(li,light,position,normal).1/incident };
-                        for c in 0..3 { rgb[c] += incident * v * light.color[c]; }
-                    }
-                    rgb
-                })
-                .collect();
-            // Gutter luxels already hold their own chart's light. Anything
-            // left (beyond every chart's gutter) is filled from same-chart
-            // neighbours only; averaging across charts let a lamp-lit island
-            // elsewhere in the map tint an unrelated wall's edge.
-            let mut full_page = Vec::with_capacity(full_rgb.len() * 3);
-            for c in 0..3 {
-                let mut layer: Vec<f32> = full_rgb.iter().map(|rgb| rgb[c]).collect();
-                fill_chart_border_owned(&mut layer, *full_size, full_charts);
-                full_page.extend(layer);
-            }
-            progress.fraction(930, 20, done, local_total);
-            (page, full_page)
-        })
-        .unzip()
-    };
-    stage_marks.push(("local lamps", Instant::now()));
-    if !reuse.local && !lamp_disk_hit {
-        if let Some(disk) = local_disk.as_ref() {
-            let pages = local.iter().chain(&local_totals).map(Vec::as_slice).collect::<Vec<_>>();
-            disk.write(&pages, cancel);
-        }
-    }
-    stage_marks.push(("lamp cache save", Instant::now()));
+    println!("[DIRECT BAKE] local lamps wall {:.3}s, lamp cache save {:.3}s",lamp_elapsed.as_secs_f64(),save_elapsed.as_secs_f64());
+    if !overlap {
+        let end=Instant::now();
+        stage_marks.push(("local lamps",end-save_elapsed));
+        stage_marks.push(("lamp cache save",end));
+    } else {stage_marks.push(("local lamps (already overlapped)",Instant::now()));}
     progress.set(6, 955);
     if cancel.load(Ordering::Relaxed) {
         Err("cancelled".into())
     } else {
-        println!("[SUN LIGHTMAP] bake stages: {}", stage_marks.windows(2)
-            .map(|w| format!("{} {:.2}s", w[1].0, (w[1].1 - w[0].1).as_secs_f64()))
-            .collect::<Vec<_>>().join(", "));
-        Ok(BakeOutput { sun: pages, adaptive_sun: adaptive_pages, local, local_totals, local_disk_hit: lamp_disk_hit, sky: sky_pages, vertex_sky, transport })
+        let stages=stage_marks.windows(2).map(|w|format!("{} {:.3}s",w[1].0,(w[1].1-w[0].1).as_secs_f64())).collect::<Vec<_>>();
+        println!("[SUN LIGHTMAP] bake stages: {}",stages.join(", "));
+        let photon_summary=photon_stats.summary(local_photons::Model::from_method(key.local_method));
+        if let Some(summary)=&photon_summary {println!("{summary}");}
+        if key.run&1!=0 {
+            let mut report=vec![format!("direct method={}, sky method={}, AA={}, overlapping={}, worker wall={:.3}s",key.local_method,key.sky_method,key.aa,overlap,stage_marks[0].1.elapsed().as_secs_f64()),
+                format!("sky preparation + openness wall: {:.3}s",sky_wall.as_secs_f64()),
+                format!("local lamps wall: {:.3}s, cache save: {:.3}s",lamp_elapsed.as_secs_f64(),save_elapsed.as_secs_f64()),
+                "Stage intervals (overlapping branches must not be summed as independent wall times):".into()];
+            report.extend(stages);
+            report.extend(photon_summary);
+            report.extend(sky_diagnostics);
+            if let Some(gpu)=gpu.as_ref(){report.push(gpu.timing_summary());}
+            crate::renderer::light_bench::write_direct_report(key.run,&report);
+        }
+        Ok(BakeOutput { sun: pages, adaptive_sun: adaptive_pages, adaptive_local, local, local_totals, local_disk_hit: lamp_disk_hit, sky: sky_pages, vertex_sky, transport })
     }
 }
 
@@ -2098,10 +2860,6 @@ impl Renderer {
         } else {
             self.authored_sun()
         };
-        // Realtime CSM already shades the replacement sun. In that mode a
-        // static directional bake adds no information and retraces the BSP on
-        // every time/yaw/pitch change. Keep Baked's directional bake intact.
-        let realtime_relight = self.sun_override && self.relighting_mode == 2;
         let fully_realtime = self.fully_realtime_world();
         let bake_sun = needs_static_replacement_sun(
             self.baked_sun_cache, self.baked_sun_debug_mode, self.cascaded_shadow_mode.is_csm(),
@@ -2113,7 +2871,11 @@ impl Renderer {
         let bake_sun = bake_sun && (cached_texel == 0 || self.baked_sun_debug_mode != 0
             || self.sun_lighting || (self.sun_override && self.blue_water_night())
             || self.sun_shadow_strength > 0.0 || (self.sky_world_bake_ab != 0 && self.sky_world_lighting_strength > 0.0));
-        let cloud_coverage_steps = if bake_sun { self.relight_cloud_coverage_steps() } else { 0 };
+        // Cloud cover no longer widens the traced sun cone: a 5-13 ray cone
+        // reproduces each caster as stacked hard edges. Overcast instead dims
+        // the direct sun (relight_direct_fraction) so shadows read brighter,
+        // and the clear-sky penumbra path is kept. No rebake on cloud edits.
+        let cloud_coverage_steps = 0u8;
         let angular_diameter_cdeg = if bake_sun && cached_texel != 0 {
             (self.baked_sun_angular_diameter.clamp(0.0,4.0)*100.0).round() as u16
         } else {0};
@@ -2128,18 +2890,29 @@ impl Renderer {
         let sky = if self.baked_sun_cache && self.baked_sun_debug_mode == 0
             && self.sun_override && self.sky_world_bake_ab != 0
             && self.sky_world_lighting_strength > 0.0
-            && (bake_sun || (realtime_relight && self.sky_world_light_isolation)) {
+            && (bake_sun || cached_texel != 0) {
             2
         } else { 0 };
         let sky_transport = sky == 2 && self.sky_world_light_isolation;
+        let sky_method = if sky == 2 {
+            if self.baked_sky_method == 1 && !self.device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {0}
+            else {self.baked_sky_method}
+        } else { 0 };
         let trace_direction = static_trace_direction(bake_sun, sun.direction);
-        let aa = if bake_sun { self.baked_sun_aa } else { 0 };
-        let terminator = bake_sun && self.sun_terminator;
+        let aa = if bake_sun || bake_local { self.baked_sun_aa } else { 0 };
+        let requested_local_method = if bake_local || (bake_sun && self.baked_local_method==2) { self.baked_local_method } else {0};
+        // Key the actual backend, not the requested GPU mode on unsupported adapters.
+        let local_method = if matches!(requested_local_method, 2 | 3 | 7)
+            && !self.device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+            0
+        } else { requested_local_method };
+        let run=crate::renderer::direct_bake_request();
+        let terminator = (bake_sun || bake_local) && self.sun_terminator;
         let Some(world) = self.world.as_mut() else {
             return;
         };
         let state = &mut world.static_sun;
-        if (!bake_sun && sky == 0 && !bake_local) || world.source_map || state.geometry.is_none() {
+        if (!bake_sun && sky == 0 && !bake_local && (cached_texel == 0 || (self.baked_indirect_scale == 1.0 && self.relight_ambient_auto))) || world.source_map || state.geometry.is_none() {
             direct_bake_cache::remember(state);
             state.transport = None;
             state.sky_transport.clear();
@@ -2149,6 +2922,7 @@ impl Renderer {
             state.flux.clear();
             state.adaptive_sun.clear();
             state.local_flux.clear();
+            state.adaptive_local.clear();
             state.local_totals.clear();
             state.sky_normals.clear();
             state.local_from = None;
@@ -2174,7 +2948,7 @@ impl Renderer {
             .or(state.failed.as_ref());
         let same_request = same_sizes
             && requested.is_some_and(|k| {
-                k.cached_texel == cached_texel && k.direction == trace_direction
+                k.run == run && k.cached_texel == cached_texel && k.direction == trace_direction
                     && k.cloud_coverage_steps == cloud_coverage_steps
                     && k.angular_diameter_cdeg == angular_diameter_cdeg
                     && k.bake_sun == bake_sun
@@ -2183,7 +2957,9 @@ impl Renderer {
                     && k.terminator == terminator
                     && k.debug_layers == debug_layers
                     && k.sky == sky
+                    && k.sky_method == sky_method
                     && k.sky_transport == sky_transport
+                    && k.local_method == local_method
                     && k.local_sources
                         == if bake_local {
                             light_sources
@@ -2256,6 +3032,7 @@ impl Renderer {
             super::cached_world_layout::direct_sizes(triangles, &base, cached_texel, &self.device.limits())
         } else { base.clone() };
         let key = Key {
+            run,
             cached_texel,
             direction: trace_direction,
             cloud_coverage_steps,
@@ -2276,9 +3053,11 @@ impl Renderer {
             terminator,
             debug_layers,
             sky,
+            sky_method,
             sky_sizes: if sky == 2 { generated.clone() } else { Vec::new() },
             sky_transport,
             lamp_shape_hash,
+            local_method,
             local_sources: if bake_local {
                 light_sources
             } else {
@@ -2318,7 +3097,7 @@ impl Renderer {
         }
         // Archive before clearing any old sun, lamp or sky pages. A mode
         // switch selects a different immutable result, not a cache flush.
-        if direct_bake_cache::restore(state, &key) {
+        if key.run==0 && direct_bake_cache::restore(state, &key) {
             state.pending = None;
             return;
         }
@@ -2351,6 +3130,11 @@ impl Renderer {
             state.pending = None;
             match outcome {
                 Ok(pages) => {
+                    // Rebuild is a one-shot request. Retain the completed pages
+                    // as ordinary cache products; a benchmark stays cold until
+                    // the user explicitly leaves it, for same-view capture.
+                    let mut key=key;
+                    if key.run!=0 && key.run&1==0 && crate::renderer::finish_direct_rebuild(key.run) {key.run=0;}
                     if let Some(transport) = pages.transport {
                         if !state.transport.as_ref().is_some_and(|old| Arc::ptr_eq(old, &transport)) {
                             use wgpu::util::DeviceExt;
@@ -2387,6 +3171,8 @@ impl Renderer {
                         .map(|(p,&size)| if adaptive_sun::valid(size,&p) { Arc::<[u32]>::from(p) } else { Arc::<[u32]>::from(Vec::new()) }).collect();
                     // Reused pages stay installed (their inputs are unchanged).
                     if !reuse.local {
+                        state.adaptive_local=pages.adaptive_local.into_iter().zip(&key.local_total_sizes)
+                            .map(|(p,&size)|if adaptive_sun::valid_local(size,&p){Arc::<[u32]>::from(p)}else{Arc::<[u32]>::from(Vec::new())}).collect();
                         state.local_flux = pages.local.iter().zip(&key.local_sizes).map(|(pixels, size)| {
                             upload_sun_flux_page(
                                 &self.device, &self.queue, "baked per-light local irradiance",
@@ -2428,8 +3214,8 @@ impl Renderer {
                     }
                     state.vertex_sky = pages.vertex_sky;
                     state.local_lights = key.locals.clone();
-                    if key.sky == 2 {
-                        println!("[SUN LIGHTMAP] B static BSP vertex-lit sky receivers: {}", state.vertex_sky.len());
+                    if !state.vertex_sky.is_empty() {
+                        rverbose!(1, "[SUN LIGHTMAP] static BSP vertex receivers: {} ({} cached relit)", state.vertex_sky.len(), state.vertex_sky.iter().filter(|v| v.lamp_flux[3] >= 0.0).count());
                     }
                     if let Some(started) = state.bake_started {
                         println!(
@@ -2446,7 +3232,7 @@ impl Renderer {
                         key.local_total_sizes
                     );
                     if key.angular_diameter_cdeg != 0 && key.cloud_coverage_steps == 0 {
-                        eprintln!("[WorldLighting] distance-aware sun/moon penumbra: {:.2} degrees, single hard ray + sparse contour profile", f32::from(key.angular_diameter_cdeg)/100.0);
+                        rverbose!(1, "[WorldLighting] distance-aware sun/moon penumbra: {:.2} degrees, single hard ray + sparse contour profile", f32::from(key.angular_diameter_cdeg)/100.0);
                     }
                     state.key = Some(key);
                     state.generation = state.generation.wrapping_add(1).max(1);
@@ -2481,7 +3267,8 @@ impl Renderer {
                 state.sky_transport.clear();
             }
             let geometry = state.geometry.clone().unwrap();
-            let transport = state.transport.as_ref().map(Arc::clone);
+            let transport = state.transport.as_ref().filter(|_|key.run==0).map(Arc::clone);
+            let gpu_device=self.device.clone();let gpu_queue=self.queue.clone();
             let reuse = Reuse {
                 local: key.debug_layers == 0 && !key.locals.is_empty() && !state.local_flux.is_empty()
                     && state.local_from.as_ref().is_some_and(|from| same_local_inputs(from, &key)),
@@ -2494,7 +3281,7 @@ impl Renderer {
             let progress = Arc::new(BakeProgress::default());
             let worker_progress = Arc::clone(&progress);
             let (tx, rx) = mpsc::channel();
-            let workers = bake_worker_count(self.bake_threads, 1);
+            let workers = bake_worker_count(0, 1);
             let started = Instant::now();
             match std::thread::Builder::new()
                 .name("static-sun-lightmap".into())
@@ -2503,14 +3290,14 @@ impl Renderer {
                         .num_threads(workers)
                         .build();
                     let result = pool.map_err(|e| e.to_string()).and_then(|pool| {
-                        pool.install(|| trace_reusing(&geometry, &worker_key, &worker_cancel, &worker_progress, transport.as_ref(), reuse))
+                        pool.install(|| trace_reusing(&geometry, &worker_key, &worker_cancel, &worker_progress, transport.as_ref(), reuse, Some((&gpu_device,&gpu_queue))))
                     });
                     let _ = tx.send(result);
                 }) {
                 Ok(_) => {
                     state.bake_started = Some(started);
                     state.bake_workers = workers;
-                    println!("[SUN LIGHTMAP] bake started: {} workers, AA {}, normals {}, terminator {}, debug layers {}, sky {}, reusing lamps {} sky normals {}", workers, key.aa, key.normals, u8::from(key.terminator), key.debug_layers, key.sky, reuse.local, reuse.sky);
+                    println!("[SUN LIGHTMAP] bake started: {} workers, AA {}, normals {}, terminator {}, debug layers {}, sky {}, local method {}, cold request {}, reusing lamps {} sky normals {}", workers, key.aa, key.normals, u8::from(key.terminator), key.debug_layers, key.sky, key.local_method, key.run, reuse.local, reuse.sky);
                     state.pending = Some(Pending { key, reuse, rx, cancel, progress });
                 }
                 Err(e) => {
@@ -2531,11 +3318,18 @@ impl Renderer {
         let Some(world) = self.world.as_mut() else { return (0, SunBakeStage::Off); };
         let state = &mut world.static_sun;
         if let Some(pending) = state.pending.as_ref() {
+            let local_work = pending.progress.local_work.load(Ordering::Relaxed);
+            if local_work != 0 {
+                return (local_work - 1, SunBakeStage::Local);
+            }
+            if pending.progress.parallel.load(Ordering::Relaxed) {
+                return (pending.progress.combined_done(), SunBakeStage::Parallel);
+            }
             let stage = match pending.progress.stage.load(Ordering::Relaxed) {
                 2 => SunBakeStage::Tracing,
                 3 => SunBakeStage::Refining,
                 4 => SunBakeStage::SkyVisibility,
-                5 => SunBakeStage::Local,
+                5 => return (0, SunBakeStage::Local),
                 6 => SunBakeStage::Uploading,
                 _ => SunBakeStage::Preparing,
             };
@@ -2544,6 +3338,7 @@ impl Renderer {
         if state.key.is_some() {
             let composed = world.baked_sun_cache.as_ref().is_some_and(|c| c.active && c.has_composition());
             if composed {
+                if let Some(key)=state.key.as_ref().filter(|k|k.run&1!=0 && k.run==crate::renderer::direct_bake_request()) {crate::renderer::light_bench::ready(key.run);}
                 if let Some(started) = state.bake_started.take() {
                     println!(
                         "[SUN LIGHTMAP] BAKE READY in {:.2}s total (AA {}, {} workers, {} sun pages, {} local pages); GPU composition submitted",
@@ -2558,7 +3353,7 @@ impl Renderer {
             }
             return (1000, SunBakeStage::Fallback);
         }
-        if state.failed.is_some() { return (0, SunBakeStage::Failed); }
+        if let Some(key)=state.failed.as_ref() { if key.run&1!=0 && key.run==crate::renderer::direct_bake_request() {crate::renderer::light_bench::fail(key.run);} return (0, SunBakeStage::Failed); }
         (0, SunBakeStage::Off)
     }
 }
@@ -2573,12 +3368,37 @@ impl StaticSun {
     pub(in crate::renderer) fn replace_geometry(&mut self, geometry: Geometry) {
         *self = Self::new(Some(geometry));
     }
+    // Stable lighting dependency, never the session generation/benchmark nonce.
+    pub(in crate::renderer) fn gi_direct_ready(&self)->bool {
+        self.pending.is_none() && self.key.as_ref().is_some_and(|k|k.debug_layers==0&&k.sky!=0) && !self.sky_normals.is_empty()
+    }
+    pub(in crate::renderer) fn gi_direct_key(&self) -> Option<u64> {
+        if !self.gi_direct_ready(){return None;}
+        let mut key=self.key.as_ref()?.clone();
+        key.run=0;
+        let mut h=scene::FoldHasher::default();
+        use std::hash::Hasher;
+        h.write_u64(direct_bake_cache::version());
+        h.write(format!("{key:?}").as_bytes());
+        Some(h.finish())
+    }
+    pub(in crate::renderer) fn gi_direct_components(&self,limits:&wgpu::Limits)->(bool,bool) {
+        let Some(key)=self.key.as_ref() else{return (false,false)};
+        // Do not substitute a capped or differently filtered lamp population.
+        let cap=super::lightmap_local::MAX_SOURCES.min(limits.max_texture_array_layers.saturating_sub(3) as usize);
+        let local=key.local_method==3 && self.local_ready() && key.locals.len()<cap
+            && key.locals.iter().all(|(_,l)|l.surface_lighting && matches!(l.falloff,scene::DynamicLightFalloff::Smooth|scene::DynamicLightFalloff::InverseSquare));
+        (local,key.bake_sun && self.ready())
+    }
     pub(in crate::renderer) fn capture_pending(&self) -> bool {
         self.pending.is_some()
     }
     pub(in crate::renderer) fn local_ready(&self) -> bool {
         self.local_from.is_some() && !self.local_flux.is_empty() && !self.local_totals.is_empty()
             && !self.local_lights.is_empty()
+    }
+    pub(in crate::renderer) fn bake_pending(&self) -> bool {
+        self.pending.is_some()
     }
     pub(in crate::renderer) fn ready(&self) -> bool {
         self.key.as_ref().is_some_and(|k| k.bake_sun) && !self.flux.is_empty()
@@ -2591,6 +3411,20 @@ impl StaticSun {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn concurrent_bake_progress_does_not_count_unstarted_stages() {
+        let p=super::BakeProgress::default();
+        use std::sync::atomic::Ordering;
+        p.done.store(40,Ordering::Relaxed);
+        assert_eq!(p.combined_done(),40);
+        p.parallel_sky_done.store(835,Ordering::Relaxed);
+        p.parallel_local_done.store(930,Ordering::Relaxed);
+        assert_eq!(p.combined_done(),105);
+        p.done.store(785,Ordering::Relaxed);
+        p.parallel_sky_done.store(885,Ordering::Relaxed);
+        p.parallel_local_done.store(950,Ordering::Relaxed);
+        assert_eq!(p.combined_done(),920);
+    }
     use super::*;
 
     #[test]
@@ -2648,12 +3482,30 @@ mod tests {
         assert!(!eligible(false, true, false, false, RgbGen::Vertex, DrawClass::Mask));
     }
     #[test]
+    fn reversed_patch_tags_require_unique_opposite_source_ranges() {
+        let mut vertices = Vec::new();
+        for (height, normal) in [(0.0, Vec3::Y), (1.0, -Vec3::Y), (1.0, -Vec3::Y)] {
+            for position in [[0.0, height, 0.0], [4.0, height, 0.0], [0.0, height, 4.0]] {
+                vertices.push(GpuVertex { position, normal: normal.to_array(), uv: [0.0; 2],
+                    lightmap_uv: [0.0; 2], color: [1.0; 4], alpha_cutoff: 0.0 });
+            }
+        }
+        let groups = reversed_patch_groups(&vertices, vec![0..3, 3..6]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(patch_group_at(&groups, 0), 1);
+        assert_eq!(patch_group_at(&groups, 3), 2);
+        assert_eq!(patch_group_at(&groups, 6), 0, "unlisted brush geometry stays solid");
+        assert!(reversed_patch_groups(&vertices, vec![0..3, 3..6, 6..9]).is_empty());
+    }
+
+    #[test]
     fn curved_bsp_receivers_smooth_only_matching_shared_edges() {
         use crate::renderer::StaticAoLightmapTriangle;
         let a = StaticAoLightmapTriangle {
             material: 7,
             texture: 0,
             owner: 1,
+            patch_group: 0,
             positions: [[0.0, 0.0, 0.0], [0.0, 0.0, 2.0], [2.0, 0.0, 0.0]],
             normals: [[0.0, 1.0, 0.0]; 3],
             uvs: [[0.1, 0.1], [0.2, 0.1], [0.1, 0.2]],
@@ -2662,6 +3514,7 @@ mod tests {
             material: 7,
             texture: 1, // Different chart is fine if geometry/material connect.
             owner: 2,
+            patch_group: 0,
             positions: [[0.0, 0.0, 2.0], [0.0, 0.0, 0.0], [-1.0, 0.0, 1.0]],
             normals: [[0.5, 0.866_025_4, 0.0]; 3],
             uvs: [[0.7, 0.7], [0.8, 0.7], [0.8, 0.8]],
@@ -2694,7 +3547,7 @@ mod tests {
             let p = positions.map(Vec3::from_array);
             let n = (p[1] - p[0]).cross(p[2] - p[0]).normalize();
             StaticAoLightmapTriangle {
-                material, texture: 0, owner: material,
+                material, texture: 0, owner: material, patch_group: 0,
                 positions, normals: [n.to_array(); 3],
                 uvs: [[uv, uv], [uv + 0.1, uv], [uv, uv + 0.1]],
             }
@@ -2799,8 +3652,10 @@ mod tests {
             &map.material_debug,
             3,
             mapping,
+            Vec::new(),
         );
         let key = Key {
+            run:0,
             cached_texel: 0,
             direction: [0.0, -1.0, 0.0],
             cloud_coverage_steps: 0,
@@ -2815,8 +3670,10 @@ mod tests {
             terminator: false,
             debug_layers: 0,
             sky: 0,
+            sky_method: 0,
             sky_sizes: Vec::new(),
             sky_transport: false,
+            local_method: 0,
             local_sources: 0,
             lamp_shape_hash: 0,
             local_sizes: Vec::new(),
@@ -2977,7 +3834,15 @@ mod tests {
                 },
             ),
         ];
-        let local = trace(&geometry, &local_key, &cancel, &progress, None).unwrap().local;
+        assert!(same_local_inputs(&local_key, &Key { direction: [1.0, 0.0, 0.0], ..local_key.clone() }));
+        assert!(!same_local_inputs(&local_key, &Key { local_method: 1, ..local_key.clone() }));
+        assert!(!same_local_inputs(&local_key, &Key { aa: (local_key.aa+1)%4, ..local_key.clone() }));
+        assert!(!same_local_inputs(&local_key, &Key { normals: (local_key.normals+1)%3, ..local_key.clone() }));
+        assert!(!same_local_inputs(&local_key, &Key { terminator: !local_key.terminator, ..local_key.clone() }));
+        let baked = trace(&geometry, &local_key, &cancel, &progress, None).unwrap();
+        assert_eq!(&baked.local[0][32*32*2..], baked.local_totals[0].as_slice(),
+            "matching-resolution moving-shadow and composed RGB use identical flux");
+        let local = baked.local;
         let receiver = 4 * 32 + 4;
         assert_eq!(local[0][receiver], 0.0, "roof blocks the upper lamp");
         assert!(

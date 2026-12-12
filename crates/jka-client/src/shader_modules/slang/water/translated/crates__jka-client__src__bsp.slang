@@ -163,10 +163,6 @@ static const bool ENABLE_LEGACY_DLIGHTS = WP_OVERRIDE_ENABLE_LEGACY_DLIGHTS;
 #define WP_OVERRIDE_ENABLE_VERTEX_DLIGHTS (false)
 #endif
 static const bool ENABLE_VERTEX_DLIGHTS = WP_OVERRIDE_ENABLE_VERTEX_DLIGHTS;
-#ifndef WP_OVERRIDE_ENABLE_CLUSTERED_LITE_DLIGHTS
-#define WP_OVERRIDE_ENABLE_CLUSTERED_LITE_DLIGHTS (false)
-#endif
-static const bool ENABLE_CLUSTERED_LITE_DLIGHTS = WP_OVERRIDE_ENABLE_CLUSTERED_LITE_DLIGHTS;
 #ifndef WP_OVERRIDE_ENABLE_AREA_LIGHTS
 #define WP_OVERRIDE_ENABLE_AREA_LIGHTS (false)
 #endif
@@ -859,7 +855,7 @@ float local_light_attenuation(PointLight light, float distance_to_light) {
         let ratio = distance_to_light / radius;
         return pow(max(1.0 - ratio * ratio, 0.0), -light.shadow.y);
     }
-    if (light.shadow.w >= 0.5 && !ENABLE_CLUSTERED_LITE_DLIGHTS) {
+    if (light.shadow.w >= 0.5) {
         
         
         
@@ -1827,7 +1823,7 @@ float3 ocean_environment(VertexOut wp_input, float3 n, float3 view_dir, float ib
 }
 
 float3 ocean_dynamic_lighting(VertexOut wp_input, float3 n, float3 view_dir, float3 albedo, float roughness) {
-    if (!(ENABLE_POINT_LIGHTS || ENABLE_CLUSTERED_LITE_DLIGHTS || ENABLE_AREA_LIGHTS) || camera.render_flags.x != 0u || lighting_settings.values.y == 0u) {
+    if (!(ENABLE_POINT_LIGHTS || ENABLE_AREA_LIGHTS) || camera.render_flags.x != 0u || lighting_settings.values.y == 0u) {
         return float3(0.0);
     }
     let cluster = cluster_for_fragment(wp_input);
@@ -2519,7 +2515,7 @@ float4 shade_surface(VertexOut vertex, bool front) {
         && (material_flags() & MATERIAL_FLAG_VERTEX_LIT) == 0u;
     let dynamic_pbr_path = has_pbr_brdf_map
         && (material_flags() & MATERIAL_FLAG_DYNAMIC_RECEIVER) != 0u
-        && (ENABLE_POINT_LIGHTS || ENABLE_CLUSTERED_LITE_DLIGHTS || ENABLE_AREA_LIGHTS);
+        && (ENABLE_POINT_LIGHTS || ENABLE_AREA_LIGHTS);
     let needs_pbr_surface = ENABLE_PBR
         && (static_pbr_path || reflection_pbr_path || gi_pbr_path || irradiance_pbr_path || dynamic_pbr_path);
 
@@ -2873,9 +2869,6 @@ float4 shade_surface(VertexOut vertex, bool front) {
         }
         if ((material_flags_w() & MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP) != 0u) {
             
-        } else if (ENABLE_CLUSTERED_LITE_DLIGHTS) {
-            let clustered_lite = clustered_dynamic_light_legacy(wp_input, weather);
-            base = float4(base.rgb + albedo * clustered_lite.diffuse_factor + clustered_lite.wet_specular, base.a);
         } else if (ENABLE_PBR && has_pbr_brdf_map) {
             base = float4(base.rgb + clustered_dynamic_light_pbr(wp_input, albedo, surface_uv, weather, shared_frame, shared_pbr), base.a);
         } else {

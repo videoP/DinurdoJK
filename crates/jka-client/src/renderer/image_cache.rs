@@ -1,6 +1,6 @@
 //! Device-local immutable uploads, shared by asset content rather than map.
-//! Both the device registry and image entries are weak: no unused GPU asset
-//! survives solely because it has appeared in this cache.
+//! Renderers sharing a device pass the same cache to their upload workers.
+//! Image entries are weak, so the cache never keeps an unused GPU asset alive.
 //!
 //! Interned pixels are keyed by their content hash, so a cached GPU image does
 //! not keep its CPU pixels alive and a later decode of the same image still
@@ -8,7 +8,7 @@
 //! to an address key, and those are pinned so the address cannot be reused.
 use super::textures::{GpuImage, GpuImageInner};
 use crate::materials::SharedPixels;
-use std::{collections::HashMap, sync::{Arc, Mutex, OnceLock, Weak}};
+use std::{collections::HashMap, sync::{Arc, Mutex, Weak}};
 
 #[derive(Clone)]
 pub(in crate::renderer) enum Pixels {
@@ -42,22 +42,26 @@ pub(in crate::renderer) struct ImageSpec {
 struct Key { spec: ImageSpec, pixels: (u8, u64, usize, usize, bool) }
 #[derive(Default)]
 struct Entries { images: HashMap<Key, Weak<GpuImageInner>>, misses: usize }
-pub(in crate::renderer) struct DeviceImages { device: wgpu::Device, entries: Mutex<Entries> }
+pub(in crate::renderer) struct DeviceImages {
+    pub(in crate::renderer) device: wgpu::Device,
+    pub(in crate::renderer) queue: wgpu::Queue,
+    entries: Mutex<Entries>,
+}
 
-fn device_images(device: &wgpu::Device) -> Arc<DeviceImages> {
-    static DEVICES: OnceLock<Mutex<Vec<Weak<DeviceImages>>>> = OnceLock::new();
-    let mut devices = DEVICES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    devices.retain(|d| d.strong_count() != 0);
-    if let Some(cache) = devices.iter().filter_map(Weak::upgrade).find(|c| c.device == *device) { return cache; }
-    let cache = Arc::new(DeviceImages { device: device.clone(), entries: Mutex::new(Entries::default()) });
-    devices.push(Arc::downgrade(&cache));
-    cache
+impl DeviceImages {
+    /// Create with the device. wgpu handle IDs can coincide across instances,
+    /// so a restart must get a fresh cache even while old uploads are alive.
+    pub(in crate::renderer) fn new(device: wgpu::Device, queue: wgpu::Queue) -> Arc<Self> {
+        Arc::new(Self { device, queue, entries: Mutex::default() })
+    }
 }
 
 pub(in crate::renderer) fn get_or_upload(
-    device: &wgpu::Device, spec: ImageSpec, pixels: Pixels, upload: impl FnOnce() -> GpuImage,
+    cache: &DeviceImages,
+    spec: ImageSpec,
+    pixels: Pixels,
+    upload: impl FnOnce(&wgpu::Device, &wgpu::Queue) -> GpuImage,
 ) -> GpuImage {
-    let cache = device_images(device);
     let key = Key { spec, pixels: pixels.identity() };
     let mut entries = cache.entries.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(image) = entries.images.get(&key).and_then(Weak::upgrade) { return GpuImage(image); }
@@ -66,22 +70,20 @@ pub(in crate::renderer) fn get_or_upload(
         entries.images.retain(|_, image| image.strong_count() != 0);
         entries.misses = 0;
     }
-    let uploaded = upload();
+    let uploaded = upload(&cache.device, &cache.queue);
     // An address key is only valid while that allocation lives, so pin it
     // for as long as the GPU image does. Content keys need no pixels.
     let pinned = (!key.pixels.4).then_some(pixels);
     let image = Arc::new(GpuImageInner::new(
         uploaded._texture.clone(), uploaded.view.clone(),
-        pinned, Some(Arc::clone(&cache)), uploaded.encoded_format,
+        pinned, true, uploaded.encoded_format,
     ));
     entries.images.insert(key, Arc::downgrade(&image));
     GpuImage(image)
 }
 
-/// Unique CPU pixel buffers kept alive by live cached GPU images on `device`
-/// (count, bytes). These are the canonical upload sources described above.
-pub(in crate::renderer) fn pinned_pixel_bytes(device: &wgpu::Device) -> (usize, usize) {
-    let cache = device_images(device);
+/// Unique CPU pixel buffers kept alive by the cache's live GPU images (count, bytes).
+pub(in crate::renderer) fn pinned_pixel_bytes(cache: &DeviceImages) -> (usize, usize) {
     let entries = cache.entries.lock().unwrap_or_else(|e| e.into_inner());
     let mut seen = std::collections::HashSet::new();
     let (mut count, mut bytes) = (0usize, 0usize);
@@ -136,19 +138,20 @@ mod tests {
             let bc = adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC;
             let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor {
                 required_features: bc, ..Default::default() }).await.unwrap();
+            let cache = DeviceImages::new(device.clone(), queue.clone());
             let a = image("maps/a/pak0.pk3/stone");
             let b = image("maps/b/custom.pk3/another-name");
             assert!(a.rgba.ptr_eq(&b.rgba));
-            let gpu_a = upload_cached_texture(&device, &queue, &a);
-            let gpu_b = upload_cached_texture(&device, &queue, &b);
+            let gpu_a = upload_cached_texture(&cache, &a);
+            let gpu_b = upload_cached_texture(&cache, &b);
             assert_eq!(gpu_a._texture, gpu_b._texture, "map/name/provider must not block identical uploads");
             let mut changed = b.clone(); changed.rgba[0] = 92;
-            let different = upload_cached_texture(&device, &queue, &changed);
+            let different = upload_cached_texture(&cache, &changed);
             assert_ne!(gpu_a._texture, different._texture);
             let mut linear = a.clone(); linear.srgb = false;
-            assert_ne!(gpu_a._texture, upload_cached_texture(&device, &queue, &linear)._texture);
+            assert_ne!(gpu_a._texture, upload_cached_texture(&cache, &linear)._texture);
             let mut dimensions = a.clone(); dimensions.width = 2; dimensions.height = 8;
-            assert_ne!(gpu_a._texture, upload_cached_texture(&device, &queue, &dimensions)._texture);
+            assert_ne!(gpu_a._texture, upload_cached_texture(&cache, &dimensions)._texture);
 
             let mutable = upload_texture(&device, &queue, &a);
             assert_ne!(gpu_a._texture, mutable._texture, "streaming/writable uploads must stay private");
@@ -159,18 +162,24 @@ mod tests {
                 wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 });
             assert_eq!(first_pixel(&device, &queue, &gpu_a), [17; 4]);
             assert_eq!(first_pixel(&device, &queue, &detached), [99; 4]);
-            assert_eq!(upload_cached_texture(&device, &queue, &a)._texture, gpu_a._texture,
+            assert_eq!(upload_cached_texture(&cache, &a)._texture, gpu_a._texture,
                 "a private edit must not poison the immutable asset cache");
 
             if !bc.is_empty() {
                 let encoded_a = crate::renderer::texture_compression::encode_texture(&a, 0).unwrap();
                 let encoded_b = crate::renderer::texture_compression::encode_texture(&b, 0).unwrap();
-                let x = crate::renderer::texture_compression::upload_cached_encoded_texture(&device, &queue, &a.label, &encoded_a);
-                let y = crate::renderer::texture_compression::upload_cached_encoded_texture(&device, &queue, &b.label, &encoded_b);
+                let x = crate::renderer::texture_compression::upload_cached_encoded_texture(&cache, &a.label, &encoded_a);
+                let y = crate::renderer::texture_compression::upload_cached_encoded_texture(&cache, &b.label, &encoded_b);
                 assert_eq!(x._texture, y._texture, "identical BC payloads must share too");
             }
-            let (other_device, other_queue) = adapter.request_device(&Default::default()).await.unwrap();
-            assert_ne!(gpu_a._texture, upload_cached_texture(&other_device, &other_queue, &a)._texture);
+            let restarted = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::VULKAN, ..wgpu::InstanceDescriptor::new_without_display_handle() });
+            let restarted_adapter = restarted.request_adapter(&Default::default()).await.unwrap();
+            let (new_device, new_queue) = restarted_adapter.request_device(&Default::default()).await.unwrap();
+            let new_cache = DeviceImages::new(new_device, new_queue);
+            let new_image = upload_cached_texture(&new_cache, &a);
+            assert!(!Arc::ptr_eq(&gpu_a.0, &new_image.0), "a restart must never retrieve the previous device's image");
+            assert_eq!(first_pixel(&new_cache.device, &new_cache.queue, &new_image), [17; 4]);
             let weak = Arc::downgrade(&gpu_a.0);
             drop((gpu_a, gpu_b));
             assert!(weak.upgrade().is_none(), "the GPU cache must not retain unused assets");

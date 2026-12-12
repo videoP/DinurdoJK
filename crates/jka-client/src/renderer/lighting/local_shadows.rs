@@ -143,7 +143,7 @@ impl Renderer {
             self.cascaded_shadow_mode, self.baked_local_shadows, self.baked_local_sources,
             world.compiled_world_flare_count, counts[0],counts[1],counts[2],counts[3],counts[4],counts[5],counts[6],
             world.runtime_light_count, world.dynamic_lights.len(),active.len(),gpu_count,shader_ids,
-            self.baked_local_moving_casters(),self.baked_local_lightmap_active());
+            self.has_active_moving_lamp_faces(),self.baked_local_lightmap_active());
         println!("[LAMP DEBUG] player render=({:.1},{:.1},{:.1}) JKA={:?}; group_radius={:.0}; cache={} slots active={:?}",
             focus.x,focus.y,focus.z,scene::jka_position(focus.to_array()),LAMP_COMBINE_DISTANCE,
             LOCAL_SHADOW_CACHE_SLOTS,active);
@@ -198,8 +198,8 @@ impl Renderer {
     }
 
     /// CPU-only diagnostics. No GPU readback, pipeline change, or extra draws.
-    /// "moving_casters=true" merely means the map has *some* depth casters;
-    /// the per-slot face mask below proves whether any intersect this flare.
+    /// "moving_casters=true" means at least one selected lamp has occupied
+    /// moving-shadow faces (the selection dump reports the last encoded masks).
     fn dump_lamp_shadow_caster_debug(&mut self, pass_gate: &str) {
         if !self.lamp_shadow_debug_post_encode_pending { return; }
         self.lamp_shadow_debug_post_encode_pending = false;
@@ -225,21 +225,6 @@ impl Renderer {
         }
     }
 
-    pub(in crate::renderer) fn set_lamp_shadow_ab(&mut self, mode: u8) {
-        let mode = mode.min(4);
-        if self.lamp_shadow_ab == mode { return; }
-        self.lamp_shadow_ab = mode;
-        if let Some(world) = &mut self.world {
-            // Explicitly reset the GPU octant payload when returning to control.
-            world.local_shadows.moving_octant_masks.fill(0);
-        }
-        self.upload_light_buffer();
-        // A/B=4 also toggles the conservative pixel receiver early-out
-        // bit carried in LightingSettings, not just per-light octant masks.
-        self.update_lighting_settings();
-        rverbose!(1, "[LAMP SHADOW A/B] mode={} (0=control, 1=receiver octants, 2=caster prefilter, 3=combined, 4=conservative early-out)", mode);
-    }
-
     pub(in crate::renderer) fn ray_traced_local_shadows_active(&self) -> bool {
         self.world.as_ref().is_some_and(|world| {
             world.active_pipeline_variant.ray_traced_shadows
@@ -262,8 +247,8 @@ impl Renderer {
         // use RT; transient lights never consume cubemap slots.
         let focus=player_position.unwrap_or(camera.position);
         let direct_local_lighting_enabled =
-            self.static_point_lighting_enabled() || self.any_area_lights_enabled() || self.baked_local_shadows || self.entity_fixture_active();
-        if !direct_local_lighting_enabled || !(self.local_light_shadows_enabled || self.baked_local_shadows || self.entity_fixture_active()) {
+            self.static_point_lighting_enabled() || self.any_area_lights_enabled() || self.baked_local_shadows;
+        if !direct_local_lighting_enabled || !(self.local_light_shadows_enabled || self.baked_local_shadows) {
             if self.lamp_shadow_debug_pending {
                 self.lamp_shadow_debug_pending=false;
                 self.dump_lamp_shadow_debug(focus,"no_shadow_mode_active");
@@ -303,11 +288,11 @@ impl Renderer {
                 self.added_map_light_sources() & super::lightmap_local::AUTHORED != 0,
                 self.added_map_light_sources() & crate::materials::SHADER_LIGHT_ALL != 0,
                 self.added_map_light_sources() & crate::materials::SHADER_LIGHT_ALL,
-                (if self.baked_local_shadows { self.baked_local_sources } else { 0 })
-                    | if self.entity_fixture_active() { super::lightmap_local::AUTHORED } else { 0 },
+                if self.baked_local_shadows { self.baked_local_sources } else { 0 },
             )
         };
 
+        let old_area_lights = self.runtime_area_lights_needed();
         let mut changed = false;
         if let Some(world) = &mut self.world {
             let previous_active = world.local_shadows.active_light_indices.clone();
@@ -401,6 +386,12 @@ impl Renderer {
             }
         }
         self.update_lighting_settings();
+        if old_area_lights != self.runtime_area_lights_needed() {
+            // The active pipeline is snapped earlier in this frame. Normal
+            // variant sync picks up the new flag next frame; do not replace
+            // its PSOs/layout halfway through frame preparation.
+            self.rebuild_frame_plan();
+        }
     }
 
     /// Idle Studio scenes release the local-light shadow cache (~96 MiB); a
@@ -429,8 +420,8 @@ impl Renderer {
 
     pub(in crate::renderer) fn ensure_local_shadow_cache(&mut self) {
         let direct_local_lighting_enabled =
-            self.static_point_lighting_enabled() || self.any_area_lights_enabled() || self.baked_local_shadows || self.entity_fixture_active();
-        if !direct_local_lighting_enabled || !(self.local_light_shadows_enabled || self.baked_local_shadows || self.entity_fixture_active()) {
+            self.static_point_lighting_enabled() || self.any_area_lights_enabled() || self.baked_local_shadows;
+        if !direct_local_lighting_enabled || !(self.local_light_shadows_enabled || self.baked_local_shadows) {
             return;
         }
         let pending_slots = self
@@ -943,6 +934,11 @@ fn create_local_shadow_cache(device: &wgpu::Device, size: u32)
 }
 
 impl LocalShadowResources {
+    pub(in crate::renderer) fn moving_faces_for_light(&self, index: usize) -> u32 {
+        self.cache_entries.iter().position(|entry| entry.light_index == Some(index))
+            .map_or(0, |slot| self.moving_face_masks[slot])
+    }
+
     pub(in crate::renderer) fn parked(&self) -> bool {
         self._texture.width() < LOCAL_SHADOW_MAP_SIZE
     }
@@ -1241,23 +1237,27 @@ pub(in crate::renderer) fn aabb_intersects_shadow_frustum(
 }
 
 impl Renderer {
-    pub(in crate::renderer) fn baked_local_moving_casters(&self) -> bool {
-        self.baked_local_shadows &&
-            (self.dynamic_model_renderer.has_depth_casters() || self.world.as_ref().is_some_and(|w|w.coarse_batches.iter().any(|b|((self.draw_inline_models && b.is_inline_entity) || super::lightmap_sun::moving_static_material(&b.source,crate::renderer::SunVisibilityMode::Filtered)) && !hidden_inline_batch(b,&w.inline_models))))
+    /// Derived from the actual per-lamp results, not a scan of the map.
+    /// Keep this aggregate bit as a cheap uniform bypass for all receivers.
+    pub(in crate::renderer) fn has_active_moving_lamp_faces(&self) -> bool {
+        self.baked_local_shadows && self.world.as_ref().is_some_and(|w| {
+            w.local_shadows.active_light_indices.iter().any(|&index| {
+                w.local_shadows.moving_faces_for_light(index) != 0
+            })
+        })
     }
     pub(in crate::renderer) fn encode_baked_local_moving_shadows(&mut self, encoder: &mut wgpu::CommandEncoder, models: &[crate::renderer::DynamicModelSurface], entities: Option<&std::collections::HashSet<u16>>) {
-        let moving=self.baked_local_moving_casters();
-        if self.baked_local_had_casters != moving { self.baked_local_had_casters=moving;self.update_lighting_settings(); }
-        // Original-lighting correction uses the moving cube independently of
-        // the renderer's optional RT path for added direct illumination.
-        if !moving {
+        // Feature / selected-lamp gates only. A map-wide "has caster" scan
+        // disagrees with the actual filtered entity list and lamp frustums.
+        if !self.baked_local_shadows || self.world.as_ref().is_none_or(|w|
+            w.local_shadows.active_light_indices.is_empty()) {
             if let Some(world) = &mut self.world {
                 world.local_shadows.ab_last_dynamic_faces = 0;
                 world.local_shadows.ab_last_entity_face_pairs = 0;
                 world.local_shadows.ab_last_bsp_face_pairs = 0;
                 world.local_shadows.ab_last_cpu_ms = 0.0;
             }
-            self.dump_lamp_shadow_caster_debug("no_global_moving_casters");
+            self.dump_lamp_shadow_caster_debug("no_enabled_moving_lamps");
             return;
         }
         let cpu_started = std::time::Instant::now();
@@ -1293,10 +1293,9 @@ impl Renderer {
         for &light_index in &world.local_shadows.active_light_indices {
             let Some(slot)=world.local_shadows.cache_entries.iter().position(|e|e.light_index==Some(light_index)) else {continue;};
             let light=world.dynamic_lights[light_index];
-            let matrices=local_shadow_face_matrices(Vec3::from_array(light.position),light.radius);
             let previous_mask=world.local_shadows.moving_face_masks[slot];
             let previous_octants=world.local_shadows.moving_octant_masks[slot];
-            let caster_prefilter = (self.lamp_shadow_ab & 2) != 0;
+            let caster_prefilter = true;
             // C variant: evaluate each model / mover's lamp sphere intersection
             // once instead of six times. No temporal caching or reduced Hz.
             let near_entities = caster_prefilter.then(|| bounds.iter().filter(|(_, (min, max))|
@@ -1305,8 +1304,19 @@ impl Renderer {
             let near_batches = caster_prefilter.then(|| moving_batches.iter().copied().filter(|batch|
                 aabb_intersects_sphere(batch.bounds_min,batch.bounds_max,light.position,light.radius)
             ).collect::<Vec<_>>());
+            // No candidates in this lamp's envelope and no stale occupied
+            // faces to clear: no matrices, six frustum walks or GPU passes.
+            // Keep old occupied faces on the normal clearing path (including
+            // slot reuse) so entity fixture sampling never sees stale depth.
+            if previous_mask == 0 && near_entities.as_ref().is_some_and(Vec::is_empty)
+                && near_batches.as_ref().is_some_and(Vec::is_empty) {
+                masks_changed |= previous_octants != 0;
+                world.local_shadows.moving_octant_masks[slot] = 0;
+                continue;
+            }
+            let matrices=local_shadow_face_matrices(Vec3::from_array(light.position),light.radius);
             let mut octants=0u32;
-            if (self.lamp_shadow_ab & 1) != 0 || self.lamp_shadow_ab == 4 {
+            {
                 if let Some(ref entities) = near_entities {
                     for &(_,min,max) in entities {octants |= moving_caster_octants(min.to_array(),max.to_array(),light.position,light.radius);}
                 } else {
@@ -1389,7 +1399,12 @@ impl Renderer {
         world.local_shadows.ab_last_dynamic_faces = rendered_faces;
         world.local_shadows.ab_last_entity_face_pairs = entity_face_pairs;
         world.local_shadows.ab_last_bsp_face_pairs = bsp_face_pairs;
-        if masks_changed { self.upload_light_buffer(); }
+        if masks_changed {
+            // The same frame must see the new face/octant masks AND compact
+            // receiver IDs, including a transition from/to zero casters.
+            self.upload_light_buffer();
+            self.update_lighting_settings();
+        }
         self.gpu_profiler.write_encoder_timestamp(encoder, GpuPass::LocalShadowMoving, true);
         // Times only the CPU encoding, not GPU execution. GPU timestamps are
         // exported separately as local_shadow_moving in perfcapture.

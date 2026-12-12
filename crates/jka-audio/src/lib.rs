@@ -33,6 +33,7 @@ pub mod eal_worker;
 pub mod steam_audio;
 
 mod echo_runtime;
+pub mod sauerract;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod vercidium;
 pub use echo_runtime::{GeometryInput as EchoGeometryInput, VercidiumSolids};

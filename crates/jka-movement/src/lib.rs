@@ -105,6 +105,12 @@ pub fn byte_to_dir(b: i32) -> [f32; 3] {
     dir
 }
 
+/// q_math DirToByte: nearest bytedirs index (dot-product argmax).
+pub fn dir_to_byte(mut dir: [f32; 3]) -> i32 {
+    // SAFETY: DirToByte only reads the 3 floats and its static table.
+    unsafe { ffi::DirToByte(dir.as_mut_ptr()) }
+}
+
 /// q_math RotateAroundDirection: axis[0] = `forward`, then an arbitrary
 /// perpendicular rotated by `yaw` degrees and their cross product.
 pub fn rotate_around_direction(forward: [f32; 3], yaw: f32) -> [[f32; 3]; 3] {

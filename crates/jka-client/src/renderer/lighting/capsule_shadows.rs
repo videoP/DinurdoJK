@@ -1516,16 +1516,14 @@ impl Gpu {
                 if !needed {continue;}
                 let ordinary=if family==0 {&models.model_vertices} else if family==1 {&models.skin_vertices} else {&models.skin_source_vertices};
                 let Some(ordinary)=ordinary[mode.index()].as_ref() else {self.receiver_pipelines[slot]=None;continue;};
-                let fixture=models.fixture_lighting.as_ref().filter(|f|(skin || !models.rt_prepared) && f.vertex(mode,skin,source).is_some());
-                let (stage,raw)=if let Some(f)=fixture {(f.vertex(mode,skin,source).unwrap().clone(),if skin{0}else{1})}
-                    else if !skin && models.rt_prepared && rt_models.is_some() {(rt_models.unwrap().vertex.clone(),2)}
+                let (stage,raw)=if !skin && models.rt_prepared && rt_models.is_some() {(rt_models.unwrap().vertex.clone(),2)}
                     else {(ordinary.clone(),0)};
                 if self.receiver_pipelines[slot].as_ref().is_some_and(|p|p.stage==stage && p.raw==raw) {continue;}
                 let layout=if skin {&models.skin_pipeline_layout}else{&models.pipeline_layout};
                 let entry=if i==0 {"fs_capsule_receiver"}else{"fs_capsule_receiver_alpha"};
                 let build=|fs:&wgpu::ShaderModule|crate::renderer::studio_entity_mask::capsule_pipeline(device,layout,&stage.module,fs,skin,self.samples,wgpu::ColorWrites::ALL,i!=0,if !stage.slang && skin{Some(stage.source_material)}else{None},raw!=0);
                 let result=if stage.slang {
-                    let recipe=native::model(skin,if fixture.is_some(){Variant::Fixture}else{Variant::Ordinary});
+                    let recipe=native::model(skin,Variant::Ordinary);
                     let receiver_source=format!("{}\n{RECEIVER_SLANG}",recipe.vertex);
                     prepare_capsule_stage(device,&receiver_source,entry,Stage::Fragment,&BTreeMap::new(),recipe.groups,(1,1,1)).and_then(|fs|native_pipeline(device,false,||build(&fs)))
                 } else {
@@ -1566,7 +1564,7 @@ impl Gpu {
                     pass.set_vertex_buffer(0,vertices.slice(..));
                     pass.set_index_buffer(indices.slice(..),wgpu::IndexFormat::Uint32);
                     if receiver.raw!=0 {
-                        let raw=if receiver.raw==1 {models.fixture_lighting.as_ref().and_then(|f|f.raw_buffer.as_ref())}else{models.rt_raw_color_buffer.as_ref()};
+                        let raw=models.rt_raw_color_buffer.as_ref();
                         let Some(raw)=raw else{continue;};pass.set_vertex_buffer(1,raw.slice(..));
                     }
                     for d in models.draws.iter().filter(|d|d.alpha_mode==mode && !d.portal_only) {

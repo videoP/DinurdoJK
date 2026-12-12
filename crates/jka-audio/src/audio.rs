@@ -118,15 +118,14 @@ pub(crate) fn write_wav_stereo(path: &std::path::Path, rate: u32, data: &[f32]) 
 }
 
 /// Resolve the archived s_khz choice before opening any game buses.
-/// 0 is DinurdoJK's dual-game extension: TaystJK defaults to 44, JK2MV to 22.
+/// 0 selects 44.1 kHz for both JKA and JK2.
 /// 48 is an explicit modern option; the physical device is independent.
-pub const fn mix_rate_for_khz(khz: u8, jk2: bool) -> u32 {
+pub const fn mix_rate_for_khz(khz: u8, _jk2: bool) -> u32 {
     match khz {
         11 => 11_025,
         22 => 22_050,
         44 => 44_100,
         48 => 48_000,
-        _ if jk2 => 22_050,
         _ => 44_100,
     }
 }
@@ -1192,6 +1191,7 @@ pub struct AudioDebugVoice {
 /// Which engine owns the positional sounds (`s_positionalAudio`, resolved for the level).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AudioDebugEngine {
+    Sauerract,
     Vercidium,
     #[default]
     Off,
@@ -1234,6 +1234,7 @@ pub struct AudioDebugSnapshot {
     pub eal: Option<Box<crate::eal_native::EalDebug>>,
     /// Echofield mode: the runtime's room profile and per-source traces.
     pub echo: Option<Arc<crate::EchoDebug>>,
+    pub sauerract: Option<Arc<crate::sauerract::DebugSnapshot>>,
 }
 
 /// `spawnspeaker` decodes up to 10 minutes at 48 kHz (mono f32, ~110 MiB).
@@ -2590,6 +2591,7 @@ pub struct AudioInfo {
     pub eal_effects_active: bool,
     pub eal_effects_error: Option<String>,
     pub vercidium_ready: bool,
+    pub sauerract_ready: bool,
     pub eal_enabled: bool,
     pub eal_debug_mode: u32,
     pub eal_queue_starves: u64,
@@ -2791,6 +2793,7 @@ pub struct AudioBackend {
     echo_eal: bool,
     steam_eal: bool,
     vercidium: bool,
+    sauerract: bool,
     vercidium_eal: bool,
     eal_hrtf_enabled: bool,
     eal_debug_mode: Arc<AtomicU32>,
@@ -3020,6 +3023,7 @@ impl AudioBackend {
             echo_eal: false,
             steam_eal: false,
             vercidium: false,
+            sauerract: false,
             vercidium_eal: false,
             eal_hrtf_enabled: false,
             eal_debug_mode: Arc::new(AtomicU32::new(0)),
@@ -3095,6 +3099,7 @@ impl AudioBackend {
                 echo_eal: self.echo_eal,
                 steam_eal: self.steam_eal,
                 vercidium: self.vercidium,
+                sauerract: self.sauerract,
                 vercidium_eal: self.vercidium_eal,
                 ..AcousticEngines::default()
             },
@@ -3167,7 +3172,9 @@ impl AudioBackend {
             eal_effects_active: self.eal_enabled.load(Ordering::Relaxed) && self.eal_worker_status.as_ref().is_some_and(|status| status.running.load(Ordering::Acquire)),
             eal_effects_error: self.eal_worker_status.as_ref().and_then(|status| {
                 status.error().or_else(|| status.vercidium_error.lock().unwrap_or_else(|err| err.into_inner()).clone())
+                    .or_else(|| status.sauerract_error.lock().unwrap_or_else(|err| err.into_inner()).clone())
             }).or_else(|| self.eal_effects_error.clone()),
+            sauerract_ready: self.sauerract && self.eal_worker_status.as_ref().is_some_and(|status| status.running.load(Ordering::Acquire) && status.sauerract_ready.load(Ordering::Acquire)),
             vercidium_ready: self.vercidium && self.eal_worker_status.as_ref().is_some_and(|status| {
                 status.running.load(Ordering::Acquire) && status.vercidium_ready.load(Ordering::Acquire)
             }),
@@ -3640,26 +3647,28 @@ impl AudioBackend {
         self.echo_eal = engines.echo_eal;
         self.steam_eal = engines.steam_eal;
         self.vercidium = engines.vercidium;
+        self.sauerract = engines.sauerract;
         self.vercidium_eal = engines.vercidium_eal;
-        let run = self.eal_reverb || self.vercidium || (self.echo_settings.enhancements && echo_bsp.is_some());
+        let run = self.eal_reverb || self.vercidium || self.sauerract || (self.echo_settings.enhancements && echo_bsp.is_some());
         self.eal_enabled.store(run, Ordering::Release);
         self.set_acoustic_map(file, map, echo_bsp);
     }
 
     /// OpenAL serves world acoustics or the optional Echofield soundscape.
     fn native_worker_wanted(&self) -> bool {
-        self.eal_reverb || self.vercidium || (self.echo_settings.enhancements && self.echo_bsp.is_some())
+        self.eal_reverb || self.vercidium || self.sauerract || (self.echo_settings.enhancements && self.echo_bsp.is_some())
     }
 
     /// Change the OpenAL route live and rebuild its worker when needed.
     pub fn set_acoustic_route(&mut self, engines: AcousticEngines) {
-        let vercidium_changed = self.vercidium != engines.vercidium;
+        let vercidium_changed = self.vercidium != engines.vercidium || self.sauerract != engines.sauerract;
         let echo_changed = (self.eal_reverb, self.eal_bsp_only, self.echo_eal) != (engines.echofield_reverb, engines.bsp_only, engines.echo_eal);
         self.eal_reverb = engines.echofield_reverb;
         self.eal_bsp_only = engines.bsp_only;
         self.echo_eal = engines.echo_eal;
         self.steam_eal = engines.steam_eal;
         self.vercidium = engines.vercidium;
+        self.sauerract = engines.sauerract;
         self.vercidium_eal = engines.vercidium_eal;
         if let Some(status) = &self.eal_worker_status {
             status.vercidium_eal.store(self.vercidium_eal, Ordering::Relaxed);
@@ -3749,7 +3758,9 @@ impl AudioBackend {
                 EalWorker::new(self.output_sample_rate, map)
             }
         });
-        let (using_echo, worker) = if !self.eal_reverb && !self.vercidium {
+        let (using_echo, worker) = if self.sauerract {
+            (false, EalWorker::new_sauerract(self.output_sample_rate, bsp, offline))
+        } else if !self.eal_reverb && !self.vercidium && !self.sauerract {
             let Some(bsp) = bsp else { return; };
             (false, EalWorker::new_soundscape(self.output_sample_rate, bsp, offline))
         } else if self.vercidium {
@@ -3764,7 +3775,7 @@ impl AudioBackend {
                 } else if let Some(worker) = authored { (false, worker) } else { return; }
             }
         };
-        let name = if self.vercidium { "Vercidium 3D" } else if using_echo { "EchoField" } else if !self.eal_reverb { "Echofield Effects" } else { "EAL" };
+        let name = if self.sauerract { "Sauerract" } else if self.vercidium { "Vercidium 3D" } else if using_echo { "EchoField" } else if !self.eal_reverb { "Echofield Effects" } else { "EAL" };
         match worker {
             Ok(worker) => {
                 self.echo_active=using_echo;
@@ -3803,7 +3814,7 @@ impl AudioBackend {
             let voice = &self.voices[i];
             if voice.wet_player.is_some() || matches!(voice.request.channel, 8 | 11 | 14) ||
                 !(matches!(voice.request.origin, SoundOrigin::Entity(_) | SoundOrigin::Fixed(_)) ||
-                    (self.vercidium && voice.gains.eal_local_wet.load(Ordering::Relaxed))) { continue; }
+                    ((self.vercidium || self.sauerract) && voice.gains.eal_local_wet.load(Ordering::Relaxed))) { continue; }
             if !self.eal_oneshot_budget_left() { break; }
             let send = self.eal_send(&voice.request.qpath, Arc::clone(&voice.sound), Arc::clone(&voice.gains), voice.loop_start.is_some(), voice.loop_start.unwrap_or(0), None);
             if let Some(send) = &send { send.set_speed(self.rate.max(0.0) * voice.doppler); }
@@ -3814,7 +3825,7 @@ impl AudioBackend {
         let mut wet_count = self.loop_voices.values().filter(|v| v.wet_player.is_some()).count();
         for name in names {
             let voice = &self.loop_voices[&name];
-            if voice.wet_player.is_some() || ((self.vercidium || self.eal_map.is_some() || self.echo_bsp.is_some()) && name == voice.qpath) { continue; }
+            if voice.wet_player.is_some() || ((self.vercidium || self.sauerract || self.eal_map.is_some() || self.echo_bsp.is_some()) && name == voice.qpath) { continue; }
             if name.starts_with(RIVER_LOOP_PREFIX) && wet_count >= crate::eal_native::MAX_SOURCES - EAL_ONESHOT_SOURCES { continue; }
             let send = self.eal_send(&voice.qpath, Arc::clone(&voice.sound), Arc::clone(&voice.gains), true, 0, None);
             wet_count += send.is_some() as usize;
@@ -3828,7 +3839,7 @@ impl AudioBackend {
         if let Some(bus) = &self.eal_bus { bus.update_listener(listener, self.eal_hrtf_enabled); }
         // This zone query is a small bounded BSP traversal, not a raycast and
         // not an audio-callback operation. Only retain a string when it changes.
-        if let Some(map) = self.eal_map.as_ref().filter(|_| !self.vercidium) {
+        if let Some(map) = self.eal_map.as_ref().filter(|_| !self.vercidium && !self.sauerract) {
             let new_env = map.environment_at_jka(listener.origin)
                 .map(|zone| (zone.id, zone.preset.name.as_str()));
             let new_id = new_env.map(|(id, _)| id);
@@ -3839,7 +3850,7 @@ impl AudioBackend {
             }
         }
         if self.eal_enabled.load(Ordering::Relaxed) && self.eal_bus.is_none()
-            && (self.vercidium || self.eal_map.is_some() || self.echo_bsp.is_some()) && self.eal_effects_error.is_none() {
+            && (self.vercidium || self.sauerract || self.eal_map.is_some() || self.echo_bsp.is_some()) && self.eal_effects_error.is_none() {
             self.start_eal_bus();
         }
         self.origins.clear();
@@ -4292,7 +4303,7 @@ impl AudioBackend {
 
     fn native_emitter_loops(&self) -> bool {
         self.eal_enabled.load(Ordering::Relaxed) && self.eal_bus.is_some()
-            && (self.vercidium || (self.eal_reverb && (self.eal_map.is_some() || self.echo_bsp.is_some())))
+            && (self.vercidium || self.sauerract || (self.eal_reverb && (self.eal_map.is_some() || self.echo_bsp.is_some())))
     }
 
     pub fn set_loops(&mut self, mut requests: Vec<(LoopRequest, Arc<RegisteredSound>)>) {
@@ -4620,7 +4631,7 @@ impl AudioBackend {
             && matches!(request.origin, SoundOrigin::Local | SoundOrigin::Entity(_) | SoundOrigin::Fixed(_));
         gains.eal_local_wet.store(own_send, Ordering::Relaxed);
         let wet_player = if !is_dry_voice
-            && ((self.vercidium && own_send) || matches!(request.origin, SoundOrigin::Entity(_) | SoundOrigin::Fixed(_)))
+            && (((self.vercidium || self.sauerract) && own_send) || matches!(request.origin, SoundOrigin::Entity(_) | SoundOrigin::Fixed(_)))
             && self.eal_oneshot_budget_left()
         {
             self.eal_send(&request.qpath, Arc::clone(&sound), Arc::clone(&gains), loop_start.is_some(), loop_start.unwrap_or(0), eal_phase)
@@ -4907,6 +4918,8 @@ impl AudioBackend {
             movers_placed: self.steam_movers.iter().filter(|mover| self.steam_mover_bounds.contains_key(&mover.model)).count(),
             engine: if self.steam_audio_enabled {
                 AudioDebugEngine::Steam
+            } else if self.sauerract {
+                AudioDebugEngine::Sauerract
             } else if self.vercidium {
                 AudioDebugEngine::Vercidium
             } else if self.eal_reverb && self.eal_enabled.load(Ordering::Relaxed) {
@@ -4916,8 +4929,10 @@ impl AudioBackend {
             },
             soundscape: self.ambience.debug_voices(),
             eal: self.eal_worker_status.as_ref()
-                .filter(|_| self.eal_reverb || self.vercidium)
+                .filter(|_| self.eal_reverb || self.vercidium || self.sauerract)
                 .and_then(|status| status.debug.try_lock().ok().and_then(|slot| slot.clone())),
+            sauerract: self.eal_worker_status.as_ref().filter(|_| self.sauerract)
+                .and_then(|status| status.sauerract_debug.try_lock().ok().and_then(|slot| slot.clone())),
             echo: self.eal_worker_status.as_ref()
                 .filter(|_| self.eal_reverb && self.echo_active)
                 .and_then(|status| status.echo_debug.try_lock().ok().and_then(|slot| slot.clone())),
@@ -4930,10 +4945,10 @@ impl AudioBackend {
     }
 
     fn eal_send(&self, name: &str, sound: Arc<RegisteredSound>, gains: Arc<Gains>, looping: bool, loop_start: usize, phase: Option<usize>) -> Option<EalVoiceHandle> {
-        if !(self.eal_reverb || self.vercidium) || !self.eal_enabled.load(Ordering::Relaxed) { return None; }
+        if !(self.eal_reverb || self.vercidium || self.sauerract) || !self.eal_enabled.load(Ordering::Relaxed) { return None; }
         let bus = self.eal_bus.as_ref()?;
         gains.eal_track_position.store(true, Ordering::Release);
-        let local_wet = self.vercidium && gains.eal_local_wet.load(Ordering::Relaxed);
+        let local_wet = (self.vercidium || self.sauerract) && gains.eal_local_wet.load(Ordering::Relaxed);
         let handle = if local_wet { bus.add_local_wet(name, sound, gains, looping, loop_start, phase)? }
             else { bus.add(name, sound, gains, looping, loop_start, phase)? };
         if self.rate == 0.0 { handle.pause(); } else { handle.set_speed(if looping { 1.0 } else { self.rate }); }
@@ -5055,9 +5070,8 @@ fn set_legacy_oneshot_gain(gains: &Gains, request: &SoundRequest, listener: List
         spatialize_detail_mode(origin, listener, request.channel, separation, jk2).stereo
             .map(|g| (g * channel_master as f32).max(0.0) as u32)
     };
-    // JK2MV has a single effects master. Preserve DinurdoJK's voice slider
-    // as an optional multiplier (1.0 is the reference behavior).
-    let master = if is_voice_channel(request.channel) { if jk2 { effects * voice } else { voice } } else { effects };
+    // Keep voice and effects sliders independent in both game modes.
+    let master = if is_voice_channel(request.channel) { voice } else { effects };
     gains.set_legacy_paint(channel, master);
 }
 
@@ -5596,6 +5610,17 @@ mod tests {
         let mut voice = request(3);
         voice.origin = SoundOrigin::Local;
         assert_eq!(sound_spatialization_mode(&voice, listener, 0.8, 0.4, 0.25, true).stereo, [0.4, 0.4]);
+        // The legacy PCM path must also keep the voice slider independent.
+        let gains = Gains::new([0.0; 2]);
+        for jk2 in [false, true] {
+            set_legacy_oneshot_gain(&gains, &voice, listener, 0.0, 0.5, 0.25, jk2, 1.0);
+            let voice_paint = gains.legacy_paint();
+            assert!(voice_paint[0] > 0);
+            set_legacy_oneshot_gain(&gains, &voice, listener, 1.0, 0.5, 0.25, jk2, 1.0);
+            assert_eq!(gains.legacy_paint(), voice_paint);
+            set_legacy_oneshot_gain(&gains, &weapon, listener, 0.0, 1.0, 0.25, jk2, 1.0);
+            assert_eq!(gains.legacy_paint(), [0; 2]);
+        }
         // JK2MV software spatializes all positional channels alike.
         for channel in [0, 2, 3, 4, 10, 12] {
             let at_80 = spatialize_detail_mode([80.0, 0.0, 0.0], listener, channel, 0.8, true);
@@ -5810,7 +5835,7 @@ mod tests {
     #[test]
     fn selected_mixer_rate_is_the_legacy_pcm_clock() {
         assert_eq!(mix_rate_for_khz(0, false), 44_100);
-        assert_eq!(mix_rate_for_khz(0, true), 22_050);
+        assert_eq!(mix_rate_for_khz(0, true), 44_100);
         for (khz, rate) in [(11, 11_025), (22, 22_050), (44, 44_100), (48, 48_000)] {
             for jk2 in [false, true] {
                 assert_eq!(mix_rate_for_khz(khz, jk2), rate);

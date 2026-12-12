@@ -270,8 +270,7 @@ fn local_cubemap_captured_entity_blocks_baked_light_on_all_faces_on_gpu() {
             },
         );
         let mut models = DynamicModelRenderer::new(
-            &device,
-            &queue,
+            crate::renderer::image_cache::DeviceImages::new(device.clone(), queue.clone()),
             &camera_layout,
             &crate::ocean::optics::layout(&device),
             wgpu::TextureFormat::Bgra8UnormSrgb,

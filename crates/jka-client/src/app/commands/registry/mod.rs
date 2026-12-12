@@ -411,9 +411,9 @@ pub(crate) const SECRET_CVARS: &[&str] = &["rconPassword", "password", "ui_passw
 /// (replaying the alias at startup would override that target).
 const SETA_UNSAVED_CVARS: &[&str] = &[
     "teamoverlay", "cg_displayCameraPosition", "cg_displayNetSettings",
-    "r_splitToning", "r_lakeWake", "r_lakePlanar", "r_oceanBackend",
-    "r_rtResolution", "r_inlineGpuTransform", "r_bakedLocalLights", "r_promoteShaderLights",
-    "r_saberCorePulse", "r_sunOverride",
+    "r_splitToning", "r_lakeWake", "r_lakePlanar",
+    "r_rtResolution", "r_inlineGpuTransform",
+    "r_saberCorePulse",
 ];
 
 /// Whether `seta` can add the archive flag to a built-in that lacks it
@@ -732,7 +732,7 @@ mod tests {
                 "{name}"
             );
         }
-        assert_eq!(cvar_registry().archived().count(), 427);
+        assert_eq!(cvar_registry().archived().count(), 416);
         assert!(cvar_registry().find("cg_remoteSmoothing").is_none());
         let smooth = cvar_registry().find("cg_smoothClients").unwrap();
         assert_eq!(smooth.entry.default, "1");

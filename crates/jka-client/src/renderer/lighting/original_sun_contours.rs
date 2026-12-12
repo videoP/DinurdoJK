@@ -309,7 +309,7 @@ mod tests {
                 rgba.extend_from_slice(&[value, value, value, 0]);
                 flux.push((f * 255.0) as u8);
                 let world_x = if far { 4096.0 + x as f32 * 8.0 } else { x as f32 * 8.0 };
-                samples.push(Some(StaticAoTexelSample { position: [world_x, 0.0, y as f32 * 8.0], normal: [0.0, 1.0, 0.0] }));
+                samples.push(Some(StaticAoTexelSample { patch_group: 0, position: [world_x, 0.0, y as f32 * 8.0], normal: [0.0, 1.0, 0.0] }));
             }
         }
         (vec![TextureData { label: "zones".into(), source: None, width: W as u32, height: H as u32,

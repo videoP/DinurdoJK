@@ -616,17 +616,17 @@ fn minimal_key() -> WorldShaderVariantKey {
         pbr_companion_sampler: false,
         pbr_vertex_lightgrid: false,
         point_lights: false,
+        lean_point_lights: false,
         map_light_simulation: false,
         source_map_world: false,
         legacy_dlights: false,
         vertex_dlights: false,
-        clustered_lite_dlights: false,
         area_lights: false,
         irradiance_volume: false,
-        voxel_gi: false,
+        live_gi: false,
+        cached_world_gi: false,
         local_shadows: false,
         cascaded_shadows: false,
-        csm_coverage: false,
         ray_traced_shadows: false,
 
         rt_receiver_glass: false,
@@ -878,7 +878,7 @@ fn legacy_light_per_pass_specialization_key() {
     // Other visual features, and in particular ray-tracing and planar
     // reflection specialization, MUST still require distinct shaders.
     let mut with_gi = legacy;
-    with_gi.voxel_gi = true;
+    with_gi.irradiance_volume = true;
     assert_ne!(with_gi.base_pass_key(), off);
     let mut with_rt = legacy;
     with_rt.ray_traced_shadows = true;
@@ -919,7 +919,7 @@ fn world_pass_pipeline_dependencies_are_exact() {
     assert_ne!(make(minimal, base, native, format, 1),
                make(minimal, base, other_key, format, 1));
     let mut gi = minimal;
-    gi.voxel_gi = true;
+    gi.irradiance_volume = true;
     assert_ne!(make(minimal, base, native, format, 1),
                make(gi, base, native, format, 1));
     let mut rt = minimal;
@@ -1109,6 +1109,11 @@ fn authored_baked_sun_removes_known_photons_on_gpu() {
         let enabled = if enabled { 1.0 } else { 0.0 };
         cases.push_str(&format!("if (id.x == {index}u) {{ input.world_normal = vec3<f32>(0.0, 1.0, 0.0); lighting_settings.baked_sun_direction_strength.w = {strength:?}; lighting_settings.runtime_sun_direction = vec4<f32>({direction}, 0.0); lighting_settings.runtime_sun_radiance = vec4<f32>({:?}, {:?}, {:?}, {enabled:?}); test_visibility = {visibility:?}; output[{index}] = vec4<f32>(light_bsp_surface(vec3<f32>(0.1, 0.15, 0.05), 0.0, input), 1.0); }}\n", radiance[0] * gain, radiance[1] * gain, radiance[2] * gain));
     }
+    // Cached vertex RGB already contains the direct term. Keep runtime sunlight
+    // enabled in this fixture to detect accidental double-counting.
+    let index = expected.len();
+    expected.push([0.1, 0.15, 0.05]);
+    cases.push_str(&format!("if (id.x == {index}u) {{ test_material_flags = MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_OPAQUE_STAGE; lighting_settings.baked_sun_debug_mode.w = (1u<<12u)|(1u<<13u); input.world_normal = vec3(0.0,1.0,0.0); lighting_settings.runtime_sun_direction = vec4(0.0,1.0,0.0,0.0); lighting_settings.runtime_sun_radiance = vec4(0.4,0.2,0.1,1.0); test_visibility = 1.0; output[{index}] = vec4(light_bsp_surface(vec3(0.1,0.15,0.05),0.0,input),1.0); }}\n"));
     // Explicit runtime sun removes its direct contribution. Legacy alpha
     // already contains user-controlled moving-shadow contrast.
     for (enabled,visibility) in [(true,0.0f32),(true,0.5),(true,1.0),(false,0.0),(false,1.0)] {
@@ -1171,11 +1176,20 @@ var<private> lighting_settings: Settings;
 var<private> test_visibility: f32;
 struct ShadowSettings { params: vec4<f32> }
 var<private> shadow_settings: ShadowSettings;
-struct VertexOut { baked_sun_fit: vec4<f32>, world_normal: vec3<f32>, lightmap_uv: vec2<f32>, color: vec4<f32> }
+struct VertexOut { baked_sun_fit: vec4<f32>, world_normal: vec3<f32>, lightmap_uv: vec2<f32>, color: vec4<f32>, shell_kind: u32 }
 const ENABLE_BAKED_SUN_RELIGHT: bool = true;
 struct Material { color: vec4<f32> }
 var<private> material: Material;
-fn material_flags() -> u32 { return 0u; }
+const MATERIAL_FLAG_RGB_VERTEX: u32 = 1u;
+const MATERIAL_FLAG_IMPLICIT_LIGHTMAP: u32 = 2u;
+const MATERIAL_FLAG_VERTEX_LIT: u32 = 0x20000u;
+const MATERIAL_FLAG_EXPLICIT_LIGHTMAP: u32 = 0x800000u;
+const MATERIAL_FLAG_HAS_LIGHTMAP: u32 = 0x1000000u;
+const MATERIAL_FLAG_OPAQUE_STAGE: u32 = 0x2000000u;
+const MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION: u32 = 0x800000u;
+var<private> test_material_flags: u32;
+fn material_flags() -> u32 { return test_material_flags; }
+fn material_flags_w() -> u32 { return 0u; }
 @group(0) @binding(0) var<storage, read_write> output: array<vec4<f32>>;
 @group(0) @binding(1) var lightmap_texture: texture_2d<f32>;
 fn baked_luminance(rgb: vec3<f32>) -> f32 { return dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)); }
@@ -1187,6 +1201,8 @@ fn lightmap_moving_sun_visibility(input: VertexOut) -> f32 { return test_visibil
 fn refine_composed_sun(lightmap: vec3<f32>, flux: f32, input: VertexOut) -> vec4<f32> { return vec4(lightmap,flux); }
 fn static_csm_composed_sun(lightmap: vec3<f32>, flux: f32, input: VertexOut, refined:vec4<f32>) -> vec4<f32> { return vec4(0.0); }
 fn composed_lightmap_receiver(input: VertexOut) -> bool { return static_sun_lightmap_receiver(input); }
+fn baked_local_receiver(input: VertexOut) -> bool { return false; }
+fn adaptive_local_delta(uv: vec2<f32>) -> vec3<f32> { return vec3(0.0); }
 fn baked_local_total(input: VertexOut) -> vec3<f32> { return vec3(0.0); }
 fn shade_baked_local(lightmap: vec3<f32>, input: VertexOut) -> vec3<f32> { return lightmap; }
 

@@ -89,6 +89,9 @@ struct OutputBlock {
 
 /// `s_positionalAudioDebug` is on: the native scene records what it does with
 /// each source. Off (the default), the worker checks this once per block.
+static SAUERRACT_DEBUG_MASK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub fn set_sauerract_debug_mask(mask: u8) { SAUERRACT_DEBUG_MASK.store(mask, Ordering::Relaxed); }
+pub(crate) fn sauerract_debug_mask() -> u8 { SAUERRACT_DEBUG_MASK.load(Ordering::Relaxed) }
 static DEBUG: AtomicBool = AtomicBool::new(false);
 static VERCIDIUM_LISTENER_PREVIEW: AtomicBool = AtomicBool::new(false);
 static VERCIDIUM_SOURCE_PREVIEW: AtomicBool = AtomicBool::new(false);
@@ -327,6 +330,9 @@ pub struct WorkerStatus {
     /// and per-source results (only while [`set_debug`] is on).
     pub(crate) echo_debug: Mutex<Option<Arc<crate::echo_runtime::EchoDebug>>>,
     pub(crate) vercidium_ready: AtomicBool,
+    pub(crate) sauerract_ready: AtomicBool,
+    pub(crate) sauerract_error: Mutex<Option<String>>,
+    pub(crate) sauerract_debug: Mutex<Option<Arc<crate::sauerract::DebugSnapshot>>>,
     pub(crate) vercidium_eal: AtomicBool,
     pub(crate) vercidium_error: Mutex<Option<String>>,
     pub(crate) benchmark: Option<benchmark::Telemetry>,
@@ -403,10 +409,20 @@ impl EalWorker {
     fn new_inner(rate:u32,map:Option<Arc<EalMap>>,bsp:Option<crate::EchoGeometryInput>,offline:bool,vercidium_mode:bool,hints:Option<Arc<EalMap>>)->Result<Self,String>{
         Self::new_inner_config(rate, map, bsp, offline, vercidium_mode, hints, None)
     }
+    pub fn new_sauerract(rate: u32, bsp: Option<crate::EchoGeometryInput>, offline: bool) -> Result<Self, String> {
+        #[cfg(windows)]
+        { Self::new_inner_routed(rate, None, bsp, offline, false, true, None, None) }
+        #[cfg(not(windows))]
+        { let _ = (rate, bsp, offline); Err("Sauerract requires the Windows OpenAL backend".into()) }
+    }
     fn new_inner_config(rate:u32,map:Option<Arc<EalMap>>,bsp:Option<crate::EchoGeometryInput>,offline:bool,vercidium_mode:bool,hints:Option<Arc<EalMap>>,config:Option<benchmark::Config>)->Result<Self,String>{
+        Self::new_inner_routed(rate,map,bsp,offline,vercidium_mode,false,hints,config)
+    }
+    fn new_inner_routed(rate:u32,map:Option<Arc<EalMap>>,bsp:Option<crate::EchoGeometryInput>,offline:bool,vercidium_mode:bool,sauerract_mode:bool,hints:Option<Arc<EalMap>>,config:Option<benchmark::Config>)->Result<Self,String>{
         Self::spawn_config(config, move |status| {
             let strict = status.benchmark.is_some();
-            let static_reverb = map.is_none() && !vercidium_mode;
+            let independent_acoustics = vercidium_mode || sauerract_mode;
+            let static_reverb = map.is_none() && !independent_acoustics;
             let mut scene = if let Some(map) = map {
                 NativeScene::new(rate, &map)?
             } else {
@@ -427,12 +443,19 @@ impl EalWorker {
             } else {
                 None
             };
-            let dry_3d = vercidium_mode.then(|| {
+            #[cfg(windows)]
+            let mut sauerract = if sauerract_mode {
+                match bsp.clone().ok_or_else(|| "no BSP acoustic geometry for this map".to_owned()).and_then(|input| crate::sauerract::Runtime::new(input, rate, Arc::clone(&status))) {
+                    Ok(runtime) => Some(runtime),
+                    Err(error) => { *status.sauerract_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error); None }
+                }
+            } else { None };
+            let dry_3d = independent_acoustics.then(|| {
                 crate::eal_native::EchoFrame::new(jka_echofield::reverb::base_slots(0.0, 1.0, 0.0))
             });
             // In Vercidium mode EchoField only provides its optional soundscape.
-            let mut pending_soundscape = if vercidium_mode { bsp.clone() } else { None };
-            let mut echo = bsp.filter(|_| !vercidium_mode).map(|bsp| {
+            let mut pending_soundscape = if independent_acoustics { bsp.clone() } else { None };
+            let mut echo = bsp.filter(|_| !independent_acoustics).map(|bsp| {
                 crate::echo_runtime::EchoRuntime::new(rate, bsp, static_reverb, offline, Arc::clone(&status), hints)
             }).transpose()?;
             let mut previous_sequence: Option<u64> = None;
@@ -477,6 +500,8 @@ impl EalWorker {
                             } else {
                                 snapshot
                             };
+                            #[cfg(windows)]
+                            let snapshot = if sauerract_mode { sauerract.as_ref().map(|runtime| runtime.latest()) } else { snapshot };
                             if let Some(snapshot) = snapshot.or(dry_3d.as_ref()) {
                                 scene.render_echo(&silent, snapshot, &mut output)?;
                             } else {
@@ -517,9 +542,9 @@ impl EalWorker {
                         let mut snapshot = None;
                         let mut geometry_failed = false;
                         if let Some(runtime) = &mut echo {
-                            let effects_needed = !vercidium_mode || status.echo_settings.try_lock().map_or(true, |s| s.enhancements);
+                            let effects_needed = !independent_acoustics || status.echo_settings.try_lock().map_or(true, |s| s.enhancements);
                             if effects_needed && job.enabled && !status.ambience_paused.load(Ordering::Relaxed) {
-                                match runtime.update(job.sequence, &frame, status.hrtf.load(Ordering::Relaxed), vercidium_mode) {
+                                match runtime.update(job.sequence, &frame, status.hrtf.load(Ordering::Relaxed), independent_acoustics) {
                                     Ok(result) => snapshot = Some(result),
                                     Err(error) if static_reverb || strict => return Err(error),
                                     Err(error) => {
@@ -546,6 +571,10 @@ impl EalWorker {
                                 }
                             }
                             snapshot = vercidium.as_ref().map(|runtime| runtime.latest());
+                        }
+                        #[cfg(windows)]
+                        if sauerract_mode {
+                            snapshot = sauerract.as_mut().map(|runtime| runtime.update(job.sequence, &frame));
                         }
                         if let Some(bench) = &status.benchmark {
                             if let Some(snapshot) = snapshot {
@@ -586,6 +615,10 @@ impl EalWorker {
                             if vercidium_mode {
                                 (stats.rooms, stats.directional_rooms) = vercidium.as_ref()
                                     .map_or((0, 0), crate::vercidium::Runtime::room_counts);
+                            }
+                            if sauerract_mode {
+                                stats.rooms = if snapshot.slot_gain[0] > 0.0 && snapshot.slots[0].gain > 0.0 { 1 } else { 0 };
+                                stats.directional_rooms = 0;
                             }
                             stats
                         } else {

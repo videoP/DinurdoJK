@@ -43,7 +43,6 @@ def static_check(path, generated):
     enhanced = '_enhanced_' in path.name
     glass = '_glass_' in path.name
     assert text.count('static const bool ENABLE_RAY_TRACED_SHADOWS = DJK_ENABLE_RAY_TRACED_SHADOWS;') == 1
-    assert text.count('static const bool ENABLE_CSM_COVERAGE = DJK_ENABLE_CSM_COVERAGE;') == 1
     assert all(re.search(r'\[shader\("fragment"\)\]\s+\w+\s+'+entry+r'\(', text) for entry in ENTRIES)
     declared = bindings(text)
     assert set(declared) <= set(layout(enhanced, True)), set(declared)-set(layout(enhanced, True))
@@ -140,11 +139,11 @@ if __name__ == '__main__':
         for path,_ in sources:
             enhanced='_enhanced_' in path.name
             primary={'ENABLE_RAY_TRACED_SHADOWS':'true','ENABLE_LOCAL_SHADOWS':'true',
-                     'ENABLE_CASCADED_SHADOWS':'true','ENABLE_CSM_COVERAGE':'true',
-                     'ENABLE_POINT_LIGHTS' if enhanced else 'ENABLE_CLUSTERED_LITE_DLIGHTS':'true',
+                     'ENABLE_CASCADED_SHADOWS':'true',
+                     'ENABLE_POINT_LIGHTS':'true',
                      'ENABLE_PBR':'true' if enhanced else 'false','ENABLE_ALPHA_TEST':'true'}
             cases=[(entry,primary,True) for entry in ENTRIES]
-            cases += [('fs_main',dict(primary,ENABLE_CSM_COVERAGE='false',ENABLE_PBR='false'),True)]
+            cases += [('fs_main',dict(primary,ENABLE_PBR='false'),True)]
             base=BSP/('full_'+('enhanced' if enhanced else 'lean')+'_'+path.stem.split('_')[-1]+'.slang')
             for shader, entry,defines,rt in [(path,*case) for case in cases]+([(base,'fs_main',{},False),(base,'fs_legacy_fog_pass',{},False)] if '_scalar_' in path.name else []):
                 try: records.append(compile_one(args,shader,entry,defines,rt,directory))

@@ -234,7 +234,7 @@ fn studio_fixed_camera_edits_render_outside_recorded_pvs() {
     let (mut source, clip, mut key) = studio_saber_fixture();
     let base = PathBuf::from(std::env::var_os("DJK_STUDIO_TEST_BASE").unwrap());
     let map_name = source.playback.map_name.clone().unwrap();
-    let options = scene::MapPrepareOptions { grass: false, voxel_probe_gi: false,
+    let options = scene::MapPrepareOptions { grass: false,
         ocean: false, planar_reflections: false, planar_environment: false,
         pbr_materials: false, ..Default::default() };
     let map = scene::prepare_with_options(&base, source.game_dir.as_deref(), &map_name, options).unwrap();

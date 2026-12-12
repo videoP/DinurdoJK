@@ -14,7 +14,7 @@ struct Crossing { position: Vec3, blocker: f32 }
 
 #[derive(Clone, Copy)]
 struct Edge {
-    a: Vec3, b: Vec3, lit: Vec3, normal: Vec3, owner: u32, radius_a: f32, radius_b: f32, blocker_a: f32, blocker_b: f32,
+    a: Vec3, b: Vec3, lit: Vec3, normal: Vec3, owner: u32, patch_group: u32, radius_a: f32, radius_b: f32, blocker_a: f32, blocker_b: f32,
 }
 
 #[derive(Default)]
@@ -107,6 +107,7 @@ impl Page {
                             if cancel.load(Ordering::Relaxed) { return None; }
                             let t=(lo+hi)*0.5;
                             let mid=StaticAoTexelSample {
+                                patch_group: if s[dark].patch_group == s[bright].patch_group { s[dark].patch_group } else { 0 },
                                 position:p[dark].lerp(p[bright],t).to_array(),
                                 normal:Vec3::from_array(s[dark].normal).lerp(Vec3::from_array(s[bright].normal),t).normalize_or_zero().to_array(),
                             };
@@ -142,7 +143,7 @@ impl Page {
                 if radius<raw_radius { out.capped+=1; }
                 let reach=(radius/min_scale).ceil() as usize+2;
                 let index=out.edges.len();
-                out.edges.push(Edge {a:a.position,b:b.position,lit:lit_dir,normal,owner,radius_a,radius_b,blocker_a:a.blocker,blocker_b:b.blocker});
+                out.edges.push(Edge {a:a.position,b:b.position,lit:lit_dir,normal,owner,patch_group:s[0].patch_group,radius_a,radius_b,blocker_a:a.blocker,blocker_b:b.blocker});
                 for by in y.saturating_sub(reach)/TILE..=(y+1+reach).min(h-1)/TILE {
                     for bx in x.saturating_sub(reach)/TILE..=(x+1+reach).min(w-1)/TILE {
                         out.bins.entry((bx,by)).or_default().push(index);
@@ -180,7 +181,7 @@ impl Page {
         let mut span=0.0f32;
         for sample in &samples[..count] {
             let p=Vec3::from_array(sample.position);
-            if n.dot(Vec3::from_array(sample.normal))<0.995 || n.dot(p-p0).abs()>0.1
+            if sample.patch_group != first.patch_group || n.dot(Vec3::from_array(sample.normal))<0.995 || n.dot(p-p0).abs()>0.1
                 || Vec3::from_array(sample.normal).dot(self.toward)<=0.03 {return None;}
             center+=p;
             span=span.max(projected(p-p0,self.toward).length());
@@ -193,7 +194,7 @@ impl Page {
             let t=(ap.dot(ab)/ab.length_squared().max(1e-12)).clamp(0.0,1.0);
             (ap-ab*t).length()
         };
-        let compatible=|e:&Edge| e.owner==owner && n.dot(e.normal)>0.995
+        let compatible=|e:&Edge| e.owner==owner && e.patch_group==first.patch_group && n.dot(e.normal)>0.995
             && e.normal.dot(center-e.a).abs()<=0.1;
         let mut nearest=None::<(&Edge,f32)>;
         for &idx in bucket {
@@ -276,7 +277,7 @@ impl Page {
         let mut second: Option<(f32,f32,Vec3,f32)>=None;
         for &idx in bucket {
             let e=&self.edges[idx];
-            if e.owner!=owner || n.dot(e.normal)<0.975 || e.normal.dot(p-e.a).abs()>0.75 { continue; }
+            if e.owner!=owner || e.patch_group!=sample.patch_group || n.dot(e.normal)<0.975 || e.normal.dot(p-e.a).abs()>0.75 { continue; }
             let ab=projected(e.b-e.a,self.toward);
             let ap=projected(p-e.a,self.toward);
             let t=(ap.dot(ab)/ab.length_squared().max(1e-12)).clamp(0.0,1.0);
@@ -306,13 +307,13 @@ mod tests {
     fn straight_page(radius:f32)->Page {
         let mut p=Page {width:8,toward:Vec3::Z,..Page::default()};
         p.edges.push(Edge {a:Vec3::new(0.0,-2.0,0.0),b:Vec3::new(0.0,2.0,0.0),
-            lit:Vec3::X,normal:Vec3::Z,owner:7,radius_a:radius,radius_b:radius,
+            lit:Vec3::X,normal:Vec3::Z,owner:7,patch_group:0,radius_a:radius,radius_b:radius,
             blocker_a:100.0,blocker_b:100.0});
         p.bins.insert((0,0),vec![0]);
         p
     }
     fn sample_at(x:usize,y:usize)->Option<StaticAoTexelSample> {
-        Some(StaticAoTexelSample {position:[(x as f32+0.5)/8.0-0.5,(y as f32+0.5)/8.0-0.5,0.0],normal:[0.0,0.0,1.0]})
+        Some(StaticAoTexelSample {patch_group:0,position:[(x as f32+0.5)/8.0-0.5,(y as f32+0.5)/8.0-0.5,0.0],normal:[0.0,0.0,1.0]})
     }
     #[test]
     fn straight_shadow_shares_aa_and_disc() {

@@ -257,8 +257,11 @@ impl ApplicationHandler<UserEvent> for App {
             },
             UserEvent::GammaPrepared(generation) => self.on_gamma_prepared(generation),
             UserEvent::HardwareGamma(status) => self.on_hardware_gamma(status),
-            UserEvent::ConsoleCommand(command) => {
+            UserEvent::ConsoleCommand(command, accepted) => {
                 self.execute_terminal_console_command(command);
+                if let Some(accepted) = accepted {
+                    let _ = accepted.send(());
+                }
             }
             UserEvent::StudioSourceReady {id,error,vram,scenes} => {
                 if self.render_studio.bsp_world.as_ref().is_some_and(|world|world.id==id) {
@@ -295,6 +298,11 @@ impl ApplicationHandler<UserEvent> for App {
                 self.publish_ui();
             }
             UserEvent::ScreenshotFinished(result) => {
+                match &result {
+                    Ok(ScreenshotOutput::Saved(path)) => self.lighting_bench_screenshot(path),
+                    Err(_) => self.lighting_bench_capture_error(),
+                    _ => {}
+                }
                 match result {
                     Ok(ScreenshotOutput::FrontendSceneSaved(path)) => {
                         if self.frontend_scene_cache_path.as_ref() == Some(&path) {
@@ -464,6 +472,13 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::RendererRestartLoadingPresented => {
                 self.retire_renderer_after_loading_screen();
+            }
+            UserEvent::VideoDisplayPresented(token) => {
+                if self.video_display_present_wait == Some(token) {
+                    self.video_display_present_wait = None;
+                    self.begin_pending_video_confirmation();
+                    self.publish_ui();
+                }
             }
             UserEvent::RendererFirstFrame => {
                 self.show_window_after_restart();
@@ -650,6 +665,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.restore_gamma_before_restart();
                 self.renderer_restart_started = None;
                 self.renderer_restart_loading = false;
+                self.video_apply_map_request = None;
+                self.pending_world_upload_compression = None;
+                self.video_display_present_wait = None;
                 self.show_window_after_restart();
                 eprintln!("Renderer: {error}");
                 self.console_status = format!("RENDERER ERROR: {error}");
@@ -1604,6 +1622,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.sync_post_effects();
                 prepared_laps.lap("UI publish + render settings");
                 let studio_world = None;
+                self.pending_world_upload_compression = Some((request_id, self.video.texture_compression));
                 self.render_command(RenderCommand::LoadMap {
                     request_id,
                     started,
@@ -1659,9 +1678,15 @@ impl ApplicationHandler<UserEvent> for App {
                     self.egui_repaint_requested = true;
                     return;
                 }
+                if self.pending_world_upload_compression.is_some_and(|(id, _)| id == request_id) {
+                    self.pending_world_upload_compression = None;
+                }
+                let failed_apply = self.video_apply_map_request == Some(request_id);
+                if failed_apply { self.video_apply_map_request = None; }
                 self.pending_frontend_map_launch = false;
                 self.preserve_game_state_on_next_map_upload = false;
                 self.renderer_restart_started = None;
+                self.renderer_restart_loading = false;
                 if self.pending_video_confirmation.is_none() && self.video_confirmation.is_none() {
                     self.resume_client_after_video_restart();
                 }
@@ -1679,7 +1704,9 @@ impl ApplicationHandler<UserEvent> for App {
                     self.push_console_line(format!(
                         "^3Frontend background {name} could not be loaded; keeping the menu usable without it."
                     ));
-                    self.publish_ui();
+                    if failed_apply && self.pending_video_confirmation.is_some() {
+                        self.revert_video_settings("FAILED");
+                    } else { self.publish_ui(); }
                     return;
                 }
 
@@ -1729,6 +1756,8 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::WorldFirstPresentedAfterBackground { request_id, name } => {
                 if request_id == self.latest_request_id {
+                    self.begin_pending_video_confirmation();
+                    self.publish_ui();
                     if let Some(timing) = self.live_join_timing.as_mut() {
                         let elapsed = timing.elapsed_ms();
                         timing.first_world_frame_ms = Some(elapsed);
@@ -1738,6 +1767,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::WorldUploaded {
                 presented,
+                rc_hit_table_needs_upload,
                 request_id,
                 name,
                 triangles,
@@ -1751,6 +1781,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if request_id != self.latest_request_id {
                     return;
                 }
+                self.rc_hit_table_needs_upload = rc_hit_table_needs_upload;
                 if self.shader_remap_upload {
                     // A resident material-stage update is not a new world. In
                     // particular do not print [MAP LOAD]/LOADED, restart demo
@@ -1789,7 +1820,15 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 // The GPU world is resident. Remote live maps may complete
                 // in the background; restart maps still require presentation.
-                self.applied_texture_compression = self.video.texture_compression;
+                if let Some((id, compression)) = self.pending_world_upload_compression {
+                    if id == request_id {
+                        self.applied_texture_compression = compression;
+                        self.pending_world_upload_compression = None;
+                    }
+                }
+                if self.video_apply_map_request == Some(request_id) {
+                    self.video_apply_map_request = None;
+                }
                 if presented { self.renderer_restart_loading = false; }
                 // The renderer clears map-relative debug geometry on every
                 // upload, including reloads whose promoted descriptors match.
@@ -1942,12 +1981,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 if crate::logging::renderer_verbose_enabled(2) {
                     self.push_console_line(format!(
-                        "^6[MAP PREP DETAIL]^7 grass wall {:.1} ms | grass worker CPU {:.1} ms | surface sprites wall {:.1} ms (worker CPU {:.1}) | gi {:.1} ms | ocean mesh {:.1} ms | acoustics {:.1} ms | PVS plans {:.1} ms",
+                        "^6[MAP PREP DETAIL]^7 grass wall {:.1} ms | grass worker CPU {:.1} ms | surface sprites wall {:.1} ms (worker CPU {:.1}) | ocean mesh {:.1} ms | acoustics {:.1} ms | PVS plans {:.1} ms",
                         timings.grass_ms,
                         timings.grass_cpu_ms,
                         timings.surface_sprites_ms,
                         timings.surface_sprites_cpu_ms,
-                        timings.gi_ms,
                         timings.ocean_ms,
                         timings.steam_audio_ms,
                         timings.portal_plans_ms,
@@ -3678,6 +3716,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.sync_companion_window(event_loop);
         self.tick_emote_gallery();
         self.tick();
+        self.tick_lighting_bench();
         self.tick_companion_ui();
         let bench_turn = BENCH_TURN_COUNTS.load(std::sync::atomic::Ordering::Relaxed);
         if bench_turn != 0 {

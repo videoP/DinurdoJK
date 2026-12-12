@@ -219,10 +219,6 @@ static const bool ENABLE_LEGACY_DLIGHTS = DJK_ENABLE_LEGACY_DLIGHTS;
 #endif
 static const bool ENABLE_VERTEX_DLIGHTS = DJK_ENABLE_VERTEX_DLIGHTS;
 
-#ifndef DJK_ENABLE_CLUSTERED_LITE_DLIGHTS
-#define DJK_ENABLE_CLUSTERED_LITE_DLIGHTS false
-#endif
-static const bool ENABLE_CLUSTERED_LITE_DLIGHTS = DJK_ENABLE_CLUSTERED_LITE_DLIGHTS;
 
 #ifndef DJK_ENABLE_VOXEL_GI
 #define DJK_ENABLE_VOXEL_GI false
@@ -1087,7 +1083,7 @@ let radius = max(light.position_radius.w, 1.0);
         let ratio = distance_to_light / radius;
         return pow(max(1.0 - ratio * ratio, 0.0), -light.shadow.y);
     }
-    if ((light.shadow.w >= 0.5 && !ENABLE_CLUSTERED_LITE_DLIGHTS)) {
+    if ((light.shadow.w >= 0.5)) {
         
         
         
@@ -1113,9 +1109,6 @@ if ((light.shadow.y < 0.0)) {
     }
     if ((ENABLE_MAP_LIGHT_SIMULATION && light.shadow.y > 0.5)) {
         return 1.0;
-    }
-    if ((ENABLE_CLUSTERED_LITE_DLIGHTS && light.shadow.w >= 0.5)) {
-        return 2.20;
     }
     return 0.35;
 }

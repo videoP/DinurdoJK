@@ -35,7 +35,9 @@ const MAX_TEXTURE_SAMPLES: usize = 4096;
 // Conservative retains the old headroom. Aggressive promotion can otherwise
 // exhaust expensive RT/Forward+ receiver budgets with dozens of tiny emitters.
 const MAX_PROMOTED_LIGHTS: usize = 64;
-const DEFAULT_AGGRESSIVE_LIGHT_CAP: usize = 24;
+/// Budget for inferred Aggressive FX lights, not authored Light{} or core
+/// gameplay saber/missile lights.
+const AGGRESSIVE_LIGHT_CAP: usize = 24;
 // Budget per *spatial neighborhood* of one EFX type, not per whole map.
 // Multiple separate instances of the same map fire may still light the map.
 const MAX_LIGHTS_PER_EFFECT_NEIGHBORHOOD: usize = 3;
@@ -44,27 +46,7 @@ const CROSS_EFFECT_POINT_MERGE_DISTANCE: f32 = 32.0;
 // Small individual visuals are pooled before this minimum is tested. This
 // rejects lone sub-unit particles while letting a cluster of sparks emit ONE
 // representative light. In JKA world units; Aggressive inferred EFX only.
-const DEFAULT_PROMOTED_MIN_SIZE: f32 = 1.2;
-static PROMOTED_MIN_SIZE_BITS: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(DEFAULT_PROMOTED_MIN_SIZE.to_bits());
-pub fn promoted_min_size() -> f32 {
-    f32::from_bits(PROMOTED_MIN_SIZE_BITS.load(std::sync::atomic::Ordering::Relaxed))
-}
-pub fn set_promoted_min_size(value: f32) {
-    PROMOTED_MIN_SIZE_BITS.store(value.clamp(0.0, 32.0).to_bits(),
-        std::sync::atomic::Ordering::Relaxed);
-}
-static AGGRESSIVE_LIGHT_CAP: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(DEFAULT_AGGRESSIVE_LIGHT_CAP);
-
-/// Runtime-tunable budget for inferred Aggressive FX lights, not authored
-/// Light{} or core gameplay saber/missile lights. 0 disables inference only.
-pub fn aggressive_light_cap() -> usize {
-    AGGRESSIVE_LIGHT_CAP.load(std::sync::atomic::Ordering::Relaxed)
-}
-pub fn set_aggressive_light_cap(value: usize) {
-    AGGRESSIVE_LIGHT_CAP.store(value.min(MAX_PROMOTED_LIGHTS), std::sync::atomic::Ordering::Relaxed);
-}
+const PROMOTED_MIN_SIZE: f32 = 1.2;
 
 /// Keep gameplay lights ahead of all inferred EFX. This matters both to the
 /// Legacy first-32 transient mask and to the Forward+/RT fixed-cap light list.
@@ -634,7 +616,7 @@ impl FxLightPromoter {
         let threshold = if level == 2 { AGGRESSIVE_PROMOTION_SCORE } else { FINAL_PROMOTION_SCORE };
         // User budget limits inferred EFX, not the direct trap_FX_AddLine
         // weapon beams. Direct beams retain their original up-to-64 headroom.
-        let budget = if level == 2 { aggressive_light_cap() } else { MAX_PROMOTED_LIGHTS };
+        let budget = if level == 2 { AGGRESSIVE_LIGHT_CAP } else { MAX_PROMOTED_LIGHTS };
         if budget == 0 { self.recent_short_lights.clear(); }
         let mut pending: Vec<Pending> = Vec::new();
         for candidate in candidates {
@@ -768,7 +750,7 @@ impl FxLightPromoter {
             // Small EFX lifetimes (e.g. 10ms) are shorter than cg_fxFPS ticks.
             // Extend LIGHT ONLY, never the primitive's authored draw/lifetime.
             if level == 2 && (candidate.class == FxClass::DirectBeam
-                || candidate.radius.abs() >= promoted_min_size())
+                || candidate.radius.abs() >= PROMOTED_MIN_SIZE)
                 && candidate.life_ms > 0 && candidate.life_ms < PROMOTED_LIGHT_MIN_LIFE_MS {
                 let until = time.saturating_add(PROMOTED_LIGHT_MIN_LIFE_MS - candidate.life_ms);
                 if let Some(held) = self.recent_short_lights.iter_mut().find(|(effect, old, _)| {
@@ -898,13 +880,13 @@ impl FxLightPromoter {
                         .count() < MAX_LIGHTS_PER_EFFECT_NEIGHBORHOOD
                 {
                     pending.push(Pending { effect: *effect, class: FxClass::General,
-                        visual_size: promoted_min_size(),
+                        visual_size: PROMOTED_MIN_SIZE,
                         light: light.clone(), line: None });
                 }
             }
         }
         if level == 2 {
-            let minimum = promoted_min_size();
+            let minimum = PROMOTED_MIN_SIZE;
             pending.retain(|pending| pending.class == FxClass::DirectBeam
                 || pending.visual_size >= minimum);
         }

@@ -2,7 +2,7 @@
 use crate::app::{
     scene, ui, App, CloudRenderResolution, CloudType, ColorLutPreset, CrtMask, CrtQuality, CrtReferenceResolution, CrtScope, CrtStyle, CullDebugMode,
     DofMode, DofQuality, DynamicLightsMode, DynamicShadowsMode,
-    EntityAmbientLightingMode, EntityShadowLight, FogMode, FootprintMode, FxGeometryMode,
+    EntityAmbientLightingMode, FogMode, FootprintMode, FxGeometryMode,
     Ghoul2BatchMode, Ghoul2SkinningMode, GlowMode, Instant, PlanarReflectionDebugMode, PostEffects,
     PuddleQuality, PvsMode, RainIntensity, ReflectionQuality, RenderCommand, VsyncMode,
 };
@@ -371,7 +371,7 @@ impl App {
         self.sync_map_light_simulation();
         self.sync_cascaded_shadows();
         self.sync_post_effects();
-        // The same master gate is used by r_relightMap / r_sunOverride and
+        // The same master gate is used by r_relightMap and
         // the menu; enable live clock tracking on either entry path.
         if enabled && self.video.relight_match_system_time && self.video.active_relighting_mode() >= 2 {
             self.sync_relighting_system_clock(false, true);
@@ -382,9 +382,10 @@ impl App {
 
     pub(in crate::app) fn set_relighting_mode(&mut self, mode: u8) {
         if mode != 0 {
-            // 2 Realtime additive and 3 Fully realtime share the Realtime sky.
-            self.video.environment_mode = mode.min(2) - 1;
-            self.video.relighting_mode = mode.min(3);
+            // 1 Baked, 2 Live; the sky follows the same choice.
+            let mode = mode.min(2);
+            self.video.environment_mode = u8::from(mode == 2);
+            self.video.relighting_mode = mode;
         }
         self.set_sun_override(mode != 0, mode != 0);
     }
@@ -400,7 +401,7 @@ impl App {
         }
         // Baked needs entity cascades for the static bake; Realtime needs full
         // world cascades. Switching modes must reselect them even if Relight
-        // world was already on before a preset changed r_dynamicShadows.
+        // world was already on before a preset changed cg_shadows.
         self.sync_cascaded_shadows();
         self.sync_post_effects();
         self.mark_config_dirty();
@@ -808,7 +809,6 @@ impl App {
             halation: self.video.halation,
             ssao: self.video.ssao,
             ao_fields: self.video.ao_fields,
-            capsule_shadows: self.video.capsule_shadows,
             capsule_shadow_geometry: self.video.capsule_shadow_geometry,
             capsule_shadow_max_lights: self.video.capsule_shadow_max_lights,
             capsule_shadow_inflate: self.video.capsule_shadow_inflate,
@@ -842,26 +842,28 @@ impl App {
             sun_lighting: effective.sun_lighting,
             sun_color: self.video.sun_color,
             sun_visibility: self.video.sun_visibility,
-            entity_sun_lighting: effective.entity_sun_lighting,
+            entity_sun_lighting: self.video.effective_entity_sun_lighting(),
             baked_sun_removal: effective.baked_sun_removal,
             baked_sun_removal_auto: effective.baked_sun_removal_auto,
             baked_sun_removal_contour: effective.baked_sun_removal_contour,
             baked_sun_cache: effective.baked_sun_cache,
-            lightmap_smoothing: self.video.lightmap_smoothing,
             baked_sun_aa: self.video.baked_sun_aa,
+            baked_local_method: self.bench_bake_methods().0,
+            baked_sky_method: self.bench_bake_methods().1,
             baked_sun_angular_diameter: self.video.baked_sun_angular_diameter,
             lightmap_signal: self.video.lightmap_signal,
             sun_receiver_normals: self.video.sun_receiver_normals,
             sun_terminator: self.video.sun_terminator,
-            sky_world_bake_ab: effective.sky_world_bake_ab,
+            sky_world_bake_ab: self.video.effective_sky_world_bake(),
             sky_world_light_isolation: effective.sky_world_light_isolation,
             sky_world_gain_mode: effective.sky_world_gain_mode,
             sky_world_lighting_strength: effective.sky_world_lighting_strength,
-            bake_threads: self.video.bake_threads,
             baked_sun_shadow_map: self.video.baked_sun_shadow_map,
             baked_sun_edge_softness: self.video.baked_sun_edge_softness,
             baked_sun_direct_limit: self.video.baked_sun_direct_limit,
             baked_indirect_scale: effective.baked_indirect_scale,
+        relight_ambient_auto: effective.relight_ambient_auto,
+        relight_ambient: effective.relight_ambient,
             baked_indirect_saturation: effective.baked_indirect_saturation,
             baked_indirect_power: effective.baked_indirect_power,
             baked_indirect_highlight_preserve: effective.baked_indirect_highlight_preserve,
@@ -1001,10 +1003,6 @@ impl App {
         self.render_command(RenderCommand::SetLampShadowSources(self.video.baked_local_sources));
     }
 
-    pub(in crate::app) fn sync_voxel_probe_gi(&self) {
-        self.render_command(RenderCommand::SetVoxelProbeGi(self.video.voxel_probe_gi));
-    }
-
     pub(in crate::app) fn sync_tinted_glass_debug(&self) {
         self.render_command(RenderCommand::SetTintedGlassDebug(self.video.tinted_glass_debug));
     }
@@ -1027,12 +1025,6 @@ impl App {
             deluxe_mapping: self.video.deluxe_mapping,
             deluxe_specular: self.video.deluxe_specular,
         });
-    }
-
-    pub(in crate::app) fn sync_entity_shadow_light(&self) {
-        self.render_command(RenderCommand::SetEntityShadowLight(
-            self.video.entity_shadow_light,
-        ));
     }
 
     pub(in crate::app) fn sync_cascaded_shadows(&self) {
@@ -1078,6 +1070,7 @@ impl App {
             ui::VIDEO_ROW_ANTI_ALIASING => self.cycle_anti_aliasing(direction),
             ui::VIDEO_ROW_TEXTURE_FILTER => self.cycle_texture_filter(direction),
             ui::VIDEO_ROW_PICMIP => {
+                self.latched_console_cvars.remove("r_picmip");
                 // Menu quality runs low -> high; r_picmip runs high -> low.
                 const VALUES: [u32; 5] = [4, 3, 2, 1, 0];
                 let current = VALUES
@@ -1142,6 +1135,7 @@ impl App {
                 );
             }
             ui::VIDEO_ROW_PBR => {
+                self.latched_console_cvars.remove("r_pbr");
                 self.video.pbr = !self.video.pbr;
                 self.mark_config_dirty();
                 self.console_status = if self.map_prepare_restart_required() {
@@ -1157,6 +1151,7 @@ impl App {
                 };
             }
             ui::VIDEO_ROW_ASSET_OVERRIDES => {
+                self.latched_console_cvars.remove("fs_allowassetoverrides");
                 let mode = (i32::from(self.video.asset_override_mode()) + direction).rem_euclid(3) as u8;
                 self.video.set_asset_override_mode(mode);
                 self.mark_config_dirty();
@@ -1175,6 +1170,7 @@ impl App {
                 );
             }
             ui::VIDEO_ROW_GEN_NORMAL_MAPS => {
+                self.latched_console_cvars.remove("r_gennormalmaps");
                 self.video.gen_normal_maps = !self.video.gen_normal_maps;
                 self.mark_config_dirty();
                 if self.map_prepare_restart_required() {
@@ -1372,15 +1368,6 @@ impl App {
                 self.sync_post_effects();
                 self.mark_config_dirty();
             }
-            ui::VIDEO_ROW_VOXEL_PROBE_GI => {
-                self.video.voxel_probe_gi = !self.video.voxel_probe_gi;
-                self.sync_voxel_probe_gi();
-                self.mark_config_dirty();
-                if self.map_prepare_restart_required() {
-                    self.console_status =
-                        "VOXEL / PROBE GI: PRESS APPLY VIDEO SETTINGS OR RUN VID_RESTART".into();
-                }
-            }
             ui::VIDEO_ROW_DYNAMIC_SHADOWS => {
                 let current = DynamicShadowsMode::ALL
                     .iter()
@@ -1400,17 +1387,6 @@ impl App {
                     self.console_status =
                         "DYNAMIC SHADOWS: ENTITY MAP - PLAYERS/NPCS CAST FROM THE BAKED LIGHTGRID DIRECTION".to_string();
                 }
-            }
-            ui::VIDEO_ROW_ENTITY_SHADOW_LIGHT => {
-                let all = EntityShadowLight::ALL;
-                let current = all
-                    .iter()
-                    .position(|source| *source == self.video.entity_shadow_light)
-                    .unwrap_or(0) as i32;
-                self.video.entity_shadow_light =
-                    all[(current + direction).rem_euclid(all.len() as i32) as usize];
-                self.sync_entity_shadow_light();
-                self.mark_config_dirty();
             }
             ui::VIDEO_ROW_LOCAL_LIGHT_SHADOWS => {
                 self.video.local_light_shadows = !self.video.local_light_shadows;
@@ -1456,6 +1432,7 @@ impl App {
                 }
             }
             ui::VIDEO_ROW_FLOAT_LIGHTMAP => {
+                self.latched_console_cvars.remove("r_floatlightmap");
                 self.video.float_lightmap = !self.video.float_lightmap;
                 self.mark_config_dirty();
                 if self.map_prepare_restart_required() {
@@ -1762,6 +1739,7 @@ impl App {
             }
             ui::VIDEO_ROW_RENDER_BACKEND => self.cycle_renderer_backend(direction),
             ui::VIDEO_ROW_GPU_ADAPTER => {
+                self.latched_console_cvars.remove("r_gpuadapter");
                 self.video.gpu_adapter = (i32::from(self.video.gpu_adapter) + direction).rem_euclid(4) as u8;
                 self.mark_config_dirty();
             },
@@ -1887,7 +1865,7 @@ impl App {
     /// one FFT for every pool, so the map's waves are the shared waves.
     pub(in crate::app) fn hybrid_sailing_sea(&self) -> Option<jka_movement::SailingSea> {
         let settings = &self.video.ocean_settings;
-        if !matches!(settings.backend, 1 | 2) {
+        if settings.backend != 2 {
             return None;
         }
         jka_movement::sailing_sea(self.authored_oceans.first()?.index)
@@ -1912,7 +1890,7 @@ impl App {
     }
 
     pub(in crate::app) fn set_ocean_type(&mut self, ocean_type: u8) {
-        let ocean_type = ocean_type.min(4);
+        let ocean_type = if ocean_type == 2 { 3 } else { ocean_type.min(4) };
         let enabled = ocean_type != 0;
         if enabled {
             self.video.ocean_settings.backend = ocean_type - 1;

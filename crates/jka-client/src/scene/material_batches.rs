@@ -1,6 +1,6 @@
 //! Materials.
 use crate::scene::{
-    bsp_fog_params, material_legacy2_in_stage_safe, material_legacy_additive_only, materials, stage_fog_color_override, AlphaGen,
+    bsp_fog_params, material_legacy_additive_only, materials, stage_fog_color_override, AlphaGen,
     AssetSearchPath, BTreeMap, BlendFactor, BlendMode, Bsp, CullMode, DrawBatch, DrawClass, MaterialDebugEntry,
     MaterialDebugInfo, MaterialStage, PipelineKey, Range, RgbGen, Shader, StageTexture,
     SurfaceMaterial, TcGen, TcMod, Textures, GpuVertex,
@@ -493,16 +493,12 @@ pub(in crate::scene) fn stage_batch(
         authored_glow: stage.glow,
         fog,
         fog_is_global,
+        fog_plane: [0.0; 4],
+        fog_only: false,
         legacy_fog_pass: !material.no_fog
             && (effective_material_sort(material) <= 5 * 1024 || material.fog_volume),
         fog_color_override: stage_fog_color_override(stage, first),
-        // A sky's stages are cloud layers drawn as extra batches; they must not
-        // change the fog eligibility the sky had when it was a single batch.
-        legacy2_fog_in_stage_safe: material_legacy2_in_stage_safe(if material.sky {
-            &[]
-        } else {
-            &material.stages
-        }),
+        blend_local_fog_in_stage: false,
         legacy_additive_only: !material.sky && material_legacy_additive_only(&material.stages),
         global_fog_post_eligible: !material.sky && !material.no_fog
             && (effective_material_sort(material) <= 5 * 1024 || material.fog_volume)
@@ -1603,12 +1599,21 @@ pub(in crate::scene) fn append_material_batches(
     // use the same eligibility test. The world fragment shader evaluates every
     // member in original order in one draw, preserving independent tcMods.
     fuse_adjacent_additive_batches(out, start);
-    // `dlight_in_lightmap_stage` is derived from the authored stages, but the
-    // `$lightmap` stage can be folded into the diffuse pass (GL_DST_COLOR pair)
-    // or replaced by vertex color. With no lightmap-stage batch left, the
-    // shader would skip the base-stage light and nothing would add it: the
-    // surface would ignore every runtime/per-pixel light.
     let emitted = &mut out[start..];
+    // Decide after lightmap folding. A surface with a separate blended stage
+    // still needs its fog redraw after that stage has composited.
+    if let [batch] = emitted {
+        let pipeline = batch.pipeline;
+        batch.blend_local_fog_in_stage = batch.legacy_fog_pass
+            && !fog_is_global && fog[3] > 0.001
+            && !material.water && !batch.glass_primary
+            && matches!(pipeline.class, DrawClass::Opaque | DrawClass::Mask)
+            && pipeline.blend == BlendMode::Opaque
+            && pipeline.depth_write && !pipeline.depth_equal
+            && !pipeline.legacy_srgb_three_stage;
+    }
+    // A folded or vertex-lit $lightmap has no separate stage to receive
+    // dynamic light. Let the base stage handle it in that case.
     if !emitted.iter().any(|batch| batch.texture_is_lightmap) {
         for batch in emitted.iter_mut() {
             batch.dlight_in_lightmap_stage = false;
@@ -1676,6 +1681,42 @@ pub(in crate::scene) fn append_material_batches_unflagged(
         return;
     }
 
+    // A fog brush may have an inward-facing polygon across an opening.
+    // TaystJK tr_shader.cpp:2690-2692 gives this an FP_LE pass even with no
+    // texture stages. Keep the compiled face, cull mode and PVS. The zero
+    // alpha leaves the destination intact in passes that replay base stages.
+    if material.fog_volume && !material.explicit && material.stages.is_empty() {
+        if material.hidden || material.no_fog || fog_is_global || fog[3] <= 0.001 {
+            return;
+        }
+        let stage = MaterialStage {
+            texture: StageTexture::White,
+            animation: None,
+            enhancements: Default::default(),
+            blend: Some(materials::BlendFunc {
+                src: BlendFactor::SrcAlpha,
+                dst: BlendFactor::OneMinusSrcAlpha,
+            }),
+            alpha_cutoff: 0.0,
+            opacity: 0.0,
+            color: [1.0; 3],
+            rgb_gen: RgbGen::Identity,
+            alpha_gen: AlphaGen::Const,
+            tc_gen: TcGen::Base,
+            tc_mods: Vec::new(),
+            depth_write: false,
+            depth_equal: false,
+            depth_test_disabled: false,
+            glow: false,
+        };
+        let mut batch = stage_batch(material, &stage, true, vertex_lit,
+            range, Some(bsp_shader_index), material_debug_index, None,
+            pvs_signature, area_signature, fog, false);
+        batch.fog_only = true;
+        batch.competitive_primary_stage = false;
+        out.push(batch);
+        return;
+    }
     let stages = prepared_stages(material, vertex_lit);
     if stages.is_empty() {
         return;

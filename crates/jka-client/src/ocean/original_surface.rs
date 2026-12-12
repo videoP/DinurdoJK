@@ -979,7 +979,7 @@ impl OceanGpu {
         sky_faces: Option<[&wgpu::TextureView; 6]>,
     ) -> bool {
         use crate::pipeline_jobs::{hash_config, PipelineJobKey};
-        if !matches!(self.settings.backend, 1 | 2) {
+        if self.settings.backend != 2 {
             jobs.cancel_slot("native-ocean-surface", 0);
             jobs.cancel_slot("native-ocean-clipmap", 0);
             jobs.cancel_slot("native-ocean-ssr", 0);
@@ -1030,13 +1030,13 @@ impl OceanGpu {
     }
 
     pub(crate) fn original_surface_ready(&self, target: (u32, u32, u32, wgpu::TextureFormat)) -> bool {
-        !matches!(self.settings.backend, 1 | 2) || self.blue_water.as_ref()
+        self.settings.backend != 2 || self.blue_water.as_ref()
             .and_then(|blue| blue.original_surface.as_ref())
             .is_some_and(|surface| surface.config.can_reuse_renderer(SurfaceConfig::new(target, self.settings)))
     }
 
     pub(crate) fn native_surface_available(&self) -> bool {
-        !matches!(self.settings.backend, 1 | 2) || self.blue_water.as_ref()
+        self.settings.backend != 2 || self.blue_water.as_ref()
             .and_then(|blue| blue.original_surface.as_ref())
             .is_some_and(|surface| surface.config.can_reuse_renderer(SurfaceConfig::new(surface.key, self.settings))
                 && (surface.config.ninja_mode == 0 || surface.slots.iter().flatten().any(|slot|slot.ready)))

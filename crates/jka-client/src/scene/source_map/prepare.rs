@@ -1,7 +1,7 @@
 //! Source map prepare.
 use crate::scene::{
     add_bounds, append_sky_batches, assign_planar_reflection_planes, authored_sun,
-    build_voxel_probe_gi, cache_reflection_decisions, can_fold_jka_lightmap_pair,
+    cache_reflection_decisions, can_fold_jka_lightmap_pair,
     canonical_map_shader, class_for, fs, is_utility_shader, load_movement, log_reflection_cache,
     map_asset_name, map_chunk_key, map_dynamic_lights, map_portal_surface_anchors,
     map_spawn_points, map_world_effect_registrations, map_world_lighting,
@@ -646,11 +646,6 @@ pub(in crate::scene) fn prepare_map_document_with_assets_options(
             source_map_lighting.minlight[2],
         );
     }
-    let voxel_probe_gi = options
-        .voxel_probe_gi
-        .then(|| build_voxel_probe_gi(&vertices, &batches, &lights, sun))
-        .flatten();
-
     let mark_surfaces = mark_surfaces_from_batches(&vertices, &batches);
     let world_effect_registrations = map_world_effect_registrations(&document.entities);
     Ok(PreparedMap {
@@ -708,7 +703,6 @@ pub(in crate::scene) fn prepare_map_document_with_assets_options(
         authored_surface_emission: Vec::new(),
         baked_sun_encoding: None,
         static_light_grid: None,
-        voxel_probe_gi,
         reflection_probes: Vec::new(),
         grass_patches: Vec::new(),
         grass_local_fogs: vec![[0.0; 4]],

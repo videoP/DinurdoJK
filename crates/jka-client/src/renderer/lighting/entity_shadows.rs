@@ -1,20 +1,12 @@
 //! Lighting entity shadows.
 use crate::renderer::{
     sample_entity_classic_light, scene, Camera, CameraUniform,
-    EntityShadowLight, Mat4, Renderer, ShadowCasterUniform, ShadowReceiverUniform, Vec3,
+    Mat4, Renderer, ShadowCasterUniform, ShadowReceiverUniform, Vec3,
     BEVY_CSM_OVERLAP_PROPORTION, BEVY_CSM_SHADOW_DEPTH_BIAS, BEVY_CSM_SHADOW_NORMAL_BIAS,
-    ENTITY_SHADOW_CAMERAS, ENTITY_SHADOW_LIGHT_RANGE, ENTITY_SHADOW_MAX_STRENGTH,
+    ENTITY_SHADOW_CAMERAS, ENTITY_SHADOW_MAX_STRENGTH,
     ENTITY_SHADOW_MIN_ELEVATION, ENTITY_SHADOW_RADIUS, ENTITY_SHADOW_SMOOTHING_SECONDS,
     SHADOW_CASCADES, SHADOW_MAP_SIZE,
 };
-
-impl Renderer {
-    pub(in crate::renderer) fn set_csm_coverage_ab(&mut self, enabled: bool) {
-        if self.csm_coverage_ab == enabled { return; }
-        self.csm_coverage_ab = enabled;
-        self.activate_world_pipeline_variant();
-    }
-}
 
 /// Conservative light-space footprint of the live caster pass. Empty regions
 /// skip all PCF reads on baked static receivers. GPU skinning uses conservative
@@ -61,50 +53,6 @@ pub(in crate::renderer) fn live_csm_region(
     if !low.is_finite() {return [1.0,1.0,-1.0,-1.0];}
     let pad=0.02;
     [low.x-pad,low.y-pad,high.x+pad,high.y+pad]
-}
-
-/// Conservative caster tiles, padded for the unchanged PCF filter.
-pub(in crate::renderer) fn live_csm_coverage(
-    world: &crate::renderer::world::types::WorldGpu,
-    renderer: &crate::renderer::DynamicModelRenderer,
-    matrix: Mat4,
-    models: &[crate::renderer::DynamicModelSurface],
-    include_models: bool,
-    entities: Option<&std::collections::HashSet<u16>>,
-    include_inline: bool,
-    include_grass: bool,
-    include_animated_static: bool,
-) -> [u32; 4] {
-    use super::shadow_coverage::{add_caster, FULL_COVERAGE};
-    if include_grass { return FULL_COVERAGE; }
-    let mut mask = [0; 4];
-    let mut add_box = |min, max| add_caster(&mut mask, matrix, min, max, 0.02);
-    if include_inline {
-        for batch in &world.coarse_batches {
-            if (batch.is_inline_entity || (include_animated_static && super::lightmap_sun::moving_static_material(&batch.source, crate::renderer::SunVisibilityMode::Filtered)))
-                && !crate::renderer::hidden_inline_batch(batch, &world.inline_models)
-                && crate::renderer::aabb_intersects_shadow_frustum(batch.bounds_min, batch.bounds_max, matrix, true) {
-                add_box(batch.bounds_min, batch.bounds_max);
-            }
-        }
-    }
-    if include_models {
-        for model in models.iter().filter(|m| m.raster_visible && entities.is_none_or(|e| e.contains(&m.entity_num)) && matches!(m.alpha_mode,
-            crate::renderer::DynamicModelAlphaMode::Opaque | crate::renderer::DynamicModelAlphaMode::Mask)) {
-            if let Some(skin) = model.ghoul2_gpu.as_ref() {
-                let Some((origin, radius)) = renderer.shadow_skin_sphere(skin) else { return FULL_COVERAGE; };
-                add_box((origin-Vec3::splat(radius)).to_array(), (origin+Vec3::splat(radius)).to_array());
-                continue;
-            }
-            if model.fx_gpu_sprites.is_some() { return FULL_COVERAGE; }
-            let (mut min, mut max) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-            for vertex in model.vertices.iter() {
-                let p = Vec3::from_array(vertex.position); min = min.min(p); max = max.max(p);
-            }
-            if min.is_finite() { add_box(min.to_array(), max.to_array()); }
-        }
-    }
-    mask
 }
 
 /// Entity shadow state: per-cascade light-camera uniforms (the entity shaders take
@@ -187,9 +135,6 @@ impl Renderer {
     /// shadows with. With entity sun lighting on, the runtime sun competes with
     /// the remaining baked light and the brighter one wins.
     ///
-    /// With `EntityShadowLight::Authored`, a non-sun dominant light is replaced by
-    /// the direction to the best authored map light (see
-    /// `authored_light_direction`), keeping the lightgrid's strength estimate.
     /// Maps with no lightgrid cast a sun shadow only if the map has a sun.
     pub(in crate::renderer) fn entity_shadow_target(
         &self,
@@ -223,7 +168,7 @@ impl Renderer {
             } else {
                 (light.direction, light.directed)
             };
-            let mut toward = Vec3::from_array(toward).try_normalize()?;
+            let toward = Vec3::from_array(toward).try_normalize()?;
             let directed_luma = luma(directed);
             let ambient = luma(light.ambient);
             // Light units are 0..255. Contrast is how much of the local light is
@@ -238,26 +183,11 @@ impl Renderer {
             };
             let strength =
                 smoothstep(0.15, 0.6, contrast) * smoothstep(2.0, 16.0, directed_luma) * coherence;
-            // A baked sun share at least half of the directed light means the
-            // direction is already the exact sun direction: nothing to refine.
-            let sun_like =
-                sun_dominant || luma(light.baked_sun) >= 0.5 * luma(light.directed).max(1.0e-3);
-            if self.entity_shadow_light == EntityShadowLight::Authored && !sun_like {
-                if let Some(authored) = self.authored_light_direction(focus, Some(toward)) {
-                    toward = authored;
-                }
-            }
             Some((toward, strength))
         });
         let from_world = || {
-            // No lightgrid sample: only a map sun gives a believable direction, and
-            // with `Authored` the best authored light can still be used.
+            // No lightgrid sample: only a map sun gives a believable direction.
             let world = self.world.as_ref()?;
-            if self.entity_shadow_light == EntityShadowLight::Authored {
-                if let Some(authored) = self.authored_light_direction(focus, None) {
-                    return Some((authored, 0.6));
-                }
-            }
             world.sun?;
             let toward = -Vec3::from_array(self.authored_sun().direction);
             Some((toward.try_normalize().unwrap_or(Vec3::Y), 0.6))
@@ -270,27 +200,6 @@ impl Renderer {
             toward_light = toward_light.normalize();
         }
         (-toward_light, strength)
-    }
-
-    /// Unit direction from `focus` toward the authored map light most likely to be
-    /// lighting it. Score is irradiance at the focus (brightness over distance
-    /// squared). The map stores no light visibility, so when a lightgrid direction
-    /// is available it stands in for one: q3map2 traced occlusion when it baked
-    /// that direction, so a lamp only qualifies if it lies within about 60 degrees
-    /// of it, which rejects lamps in other rooms.
-    pub(in crate::renderer) fn authored_light_direction(
-        &self,
-        focus: Vec3,
-        grid_toward: Option<Vec3>,
-    ) -> Option<Vec3> {
-        let world = self.world.as_ref()?;
-        best_authored_light_direction(&world.dynamic_lights, focus, grid_toward)
-    }
-
-    pub(in crate::renderer) fn set_entity_shadow_light(&mut self, source: EntityShadowLight) {
-        self.entity_shadow_light = source;
-        // Re-aim immediately instead of easing from the previous source's light.
-        self.entity_shadow.initialized = false;
     }
 
     /// Smooths the light, builds the texel-snapped orthographic light matrix
@@ -482,6 +391,8 @@ impl Renderer {
         bevy_mode: bool,
     ) {
         let light_direction = self.shadow_celestial_direction();
+        // Enabled starts at 1 (no occupied live cascades); the main frame
+        // promotes it to 2 after recording live caster coverage.
         let receiver = ShadowReceiverUniform {
             dynamic_coverage: [[0;4]; SHADOW_CASCADES],
             view_proj: std::array::from_fn(|index| matrices[index].to_cols_array_2d()),
@@ -536,34 +447,4 @@ impl Renderer {
             );
         }
     }
-}
-
-/// Picks the authored light that best explains the lighting at `focus` and returns
-/// the unit direction toward it; see `Renderer::authored_light_direction`.
-pub(in crate::renderer) fn best_authored_light_direction(
-    lights: &[scene::DynamicLight],
-    focus: Vec3,
-    grid_toward: Option<Vec3>,
-) -> Option<Vec3> {
-    let mut best: Option<(f32, Vec3)> = None;
-    for light in lights {
-        let to_light = Vec3::from_array(light.position) - focus;
-        let distance = to_light.length();
-        if !(16.0..=ENTITY_SHADOW_LIGHT_RANGE).contains(&distance) {
-            continue;
-        }
-        let direction = to_light / distance;
-        let alignment = grid_toward.map_or(1.0, |toward| direction.dot(toward).max(0.0));
-        if alignment < 0.5 {
-            continue;
-        }
-        let brightness =
-            (light.color[0] * 0.2126 + light.color[1] * 0.7152 + light.color[2] * 0.0722)
-                * light.intensity;
-        let score = brightness / (distance * distance).max(64.0 * 64.0) * alignment * alignment;
-        if best.map_or(true, |(top, _)| score > top) {
-            best = Some((score, direction));
-        }
-    }
-    best.map(|(_, direction)| direction)
 }

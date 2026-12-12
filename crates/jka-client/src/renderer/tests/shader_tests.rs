@@ -100,16 +100,16 @@ fn foliage_wind_vertex_gpu_moves_only_promoted_cards() {
 }
 
 #[test]
-fn csm_coverage_ab_variants_specialize_and_emit_spirv() {
+fn cascaded_shadow_world_variants_specialize_and_emit_spirv() {
     use wgpu::naga;
     for base in [include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl")), include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl"))] {
         let source = compose_world_shader(base);
         let module = naga::front::wgsl::parse_str(&source).unwrap();
         let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::all()).validate(&module).unwrap();
-        for enabled in [false, true] {
+        {
             let key = WorldShaderVariantKey { cascaded_shadows: true,
-                csm_coverage: enabled, baked_sun_relight: true, ..Default::default() };
+                baked_sun_relight: true, ..Default::default() };
             let constants = key.compilation_constants().into_iter()
                 .map(|(name, value)| (name.to_owned(), value)).collect();
             let (specialized, info) = naga::back::pipeline_constants::process_overrides(
@@ -1548,8 +1548,7 @@ fn entity_shadow_pass_writes_caster_depth() {
             },
         );
         let mut models = DynamicModelRenderer::new(
-            &device,
-            &queue,
+            crate::renderer::image_cache::DeviceImages::new(device.clone(), queue.clone()),
             &camera_layout,
             &crate::ocean::optics::layout(&device),
             wgpu::TextureFormat::Bgra8UnormSrgb,

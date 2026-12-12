@@ -60,6 +60,7 @@ const AUTHORED_FEATURE: [u8; 3] = [182, 145, 255];
 pub(in crate::app) fn debug_level() -> u8 { DEBUG_MASK.load(Ordering::Relaxed) }
 pub(in crate::app) fn set_debug_level(level: u8) {
     DEBUG_MASK.store(level, Ordering::Relaxed);
+    jka_audio::eal_worker::set_sauerract_debug_mask(if level == 1 { 0x7e } else { level });
     // The room worker only records probe-to-probe stretches while they are drawn.
     jka_audio::audio::steam_room::set_debug_segments(level == 1 || level & DEBUG_PATHS != 0);
     // The native EAL/Echofield scene records what it does with each sound
@@ -1205,15 +1206,15 @@ impl App {
         let cyan = egui::Color32::from_rgb(64, 224, 255);
         let soundscape_color = rgb_color(SOURCE_SEARCH);
         let rgb = |c: [u8; 3], alpha: f32| egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], (alpha.clamp(0.0, 1.0) * 255.0) as u8);
-        let reverb_engine = matches!(snapshot.engine, AudioDebugEngine::Eal | AudioDebugEngine::Echofield | AudioDebugEngine::Vercidium);
+        let reverb_engine = matches!(snapshot.engine, AudioDebugEngine::Eal | AudioDebugEngine::Echofield | AudioDebugEngine::Vercidium | AudioDebugEngine::Sauerract);
         let short = |name: &str| name.rsplit('/').take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("/");
         // The presenter retains the parsed map even when EAL is disabled. Gate
         // authored geometry on the data-source switch AND the running consumer.
-        let eal_map = (self.audio.acoustic_data_eal && reverb_engine)
+        let eal_map = (self.audio.acoustic_data_eal && reverb_engine && snapshot.engine != AudioDebugEngine::Sauerract)
             .then(|| self.game_session.as_ref().and_then(|session| session.sound_presenter.as_ref()).and_then(|sound| sound.eal_map()))
             .flatten();
         // Vercidium uses the authored listener room and its own obstruction filters.
-        let show_eal_obstructions = snapshot.engine != AudioDebugEngine::Vercidium;
+        let show_eal_obstructions = !matches!(snapshot.engine, AudioDebugEngine::Vercidium | AudioDebugEngine::Sauerract);
 
         let native = snapshot.eal.as_deref();
         let echo = snapshot.echo.as_deref().filter(|_| snapshot.engine == AudioDebugEngine::Echofield);
@@ -1250,6 +1251,35 @@ impl App {
                 }
             }
         };
+
+        // Sauerract's original voxel colors and A* passability, projected using the existing overlay.
+        if let Some(grid) = snapshot.sauerract.as_deref().filter(|_| snapshot.engine == AudioDebugEngine::Sauerract) {
+            if mask & DEBUG_PROBES != 0 {
+                let h = grid.cell_size * 0.5;
+                for cell in &grid.cells {
+                    let color = egui::Color32::from_rgba_unmultiplied(
+                        ((if cell.boundary != 0 { 255.0 } else { 80.0 }) + cell.near_wall * 80.0).clamp(0.0, 255.0) as u8,
+                        (90.0 + cell.outdoor * 150.0).clamp(0.0, 255.0) as u8,
+                        (220.0 - cell.outdoor * 130.0).clamp(0.0, 255.0) as u8, 110);
+                    let corners: [[f32;3];8] = std::array::from_fn(|i| std::array::from_fn(|a| cell.center[a] + if i & (1<<a) != 0 {h} else {-h}));
+                    for i in 0..8 { for axis in 0..3 { if i & (1<<axis) == 0 {line(corners[i], corners[i | (1<<axis)], egui::Stroke::new(1.0,color));} } }
+                }
+            }
+            if mask & DEBUG_RAYS != 0 {
+                let h=grid.astar_size*0.5;
+                for cell in &grid.astar_cells {
+                    let [x,y,z]=cell.center;
+                    let p=[[x-h,y-h,z],[x+h,y-h,z],[x+h,y+h,z],[x-h,y+h,z]];
+                    let color=if cell.boundary!=0 {egui::Color32::from_rgba_unmultiplied(255,48,48,190)} else {egui::Color32::from_rgba_unmultiplied(255,255,255,80)};
+                    for i in 0..4 {line(p[i],p[(i+1)%4],egui::Stroke::new(1.0,color));}
+                }
+            }
+            if mask & DEBUG_PATHS != 0 {
+                for path in &grid.paths {
+                    for pair in path.windows(2) {line(pair[0],pair[1],egui::Stroke::new(3.0,egui::Color32::from_rgb(48,128,255)));}
+                }
+            }
+        }
 
         // EAL zones as the .eal defines them: every cell of its tree of split
         // planes drawn as the shape it covers, near the listener. A face
@@ -1792,6 +1822,13 @@ impl App {
                 AudioDebugEngine::Eal => lines.push((format!("Positional audio: EAL, {}",
                     info.and_then(|info| info.eal_file.as_deref()).unwrap_or("authored .eal")), white)),
                 AudioDebugEngine::Echofield => lines.push((if eal_map.is_some() { "Positional audio: Echofield | BSP + authored EAL" } else { "Positional audio: Echofield | BSP" }.to_owned(), white)),
+                AudioDebugEngine::Sauerract => {
+                    lines.push(("Positional audio: Sauerract | baked voxel reverb + A*".to_owned(), white));
+                    if let Some(grid) = &snapshot.sauerract {
+                        lines.push((format!("{} voxels | {:.1} u/cell | {} | {} propagated paths",grid.total_cells,grid.cell_size,if grid.cache_hit {"disk cache"} else {"new bake"},grid.paths.len()),white));
+                        lines.push(("32: acoustic voxel boxes | 8: A* passability | 4: actual paths".to_owned(),white));
+                    } else { lines.push(("Waiting for baked grid / debug snapshot".to_owned(),yellow)); }
+                }
                 AudioDebugEngine::Vercidium => {
                     lines.push(("Positional audio: Vercidium 3D".to_owned(), white));
                     match vercidium.as_deref() {

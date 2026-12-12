@@ -58,7 +58,7 @@ impl QualityPreset {
     /// Cvar/value pairs defining the preset. Order matters where two cvars write
     /// the same field: `r_texturemode` is coarse and anisotropy refines it. Keep
     /// aliases that mutate the same state out of this table: for example,
-    /// `r_dynamicShadows` already owns the derived cascaded-shadow boolean.
+    /// `cg_shadows` already owns the derived cascaded-shadow boolean.
     pub(super) fn settings(self) -> Vec<(&'static str, &'static str)> {
         // Shitter keeps the optimized PVS Auto/portal plan active. The earlier
         // 660 FPS Off vs 550 FPS Auto measurement predated the cached-frustum
@@ -80,6 +80,7 @@ impl QualityPreset {
                     "r_texturemode" => *value = "GL_NEAREST", // pixel-sharp low-cost ShitteR grid sampling
                     "r_fragmentShaderMode" => *value = "5", // current measured compact-world family
                     "r_subdivisions" => *value = "20", // Low curve detail
+                    "r_lodCurveError" => *value = "125", // Short
                     "r_drawfog" => *value = "0", // avoid Legacy 2 FP16/post on fog maps
                     "r_fullbright" => *value = "0", // BSP baked global lightmaps, not forced unlit
                     "r_vertexLight" => *value = "0", // use baked BSP lighting, not vertex-light fallback
@@ -98,7 +99,7 @@ impl QualityPreset {
                 match *name {
                     "r_footprints" => *value = "3d",
                     "r_ambientOcclusion" => *value = "2",
-                    "r_dynamicShadows" => *value = "realistic",
+                    "cg_shadows" => *value = "2",
                     "r_grass" => *value = "1",
                     "r_reflectionQuality" => *value = "low",
                     "r_glow" => *value = "authored",
@@ -110,7 +111,7 @@ impl QualityPreset {
                     "r_deluxeMapping" => *value = "1",
                     "r_lodbias" => *value = "0",
                     "r_lodScale" => *value = "100",
-                    "r_lodCurveError" => *value = "2500",
+                    "r_lodCurveError" => *value = "1000",
                     _ => {}
                 }
             }
@@ -125,11 +126,12 @@ impl QualityPreset {
                     "r_ext_multisample" => *value = "4",
                     "fx_physics" => *value = "3",
                     "r_promoteFxLights" => *value = "2",
-                    "r_dynamicLights" => *value = "clustered_lite",
-                    "r_dynamicShadows" => *value = "realistic",
+                    "r_dynamicLights" => *value = "forward_plus",
+                    "cg_shadows" => *value = "2",
                     "r_glassPromotion" => *value = "1",
                     "r_hdr" => *value = "1",
                     "r_ocean" => *value = "1",
+                    "r_lodCurveError" => *value = "2500", // Very far
                     _ => {}
                 }
             }
@@ -144,7 +146,7 @@ impl QualityPreset {
                     "r_ext_multisample" => *value = "4",
                     "r_taa" => *value = "0",
                     "r_dynamicLights" => *value = "ray_traced",
-                    "r_dynamicShadows" => *value = "realistic",
+                    "cg_shadows" => *value = "2",
                     "r_hdr" => *value = "1",
                     _ => {}
                 }
@@ -208,8 +210,7 @@ impl QualityPreset {
                 ("r_genNormalMaps", "0"),
                 ("r_deluxeMapping", "0"),
                 ("r_deluxeSpecular", "1"),
-                ("r_dynamicShadows", "blob"),
-                ("r_voxelProbeGI", "0"),
+                ("cg_shadows", "1"),
                 ("r_localLightShadows", "0"),
                 ("r_glassPromotion", "0"),
             ],
@@ -261,8 +262,7 @@ impl QualityPreset {
                 ("r_genNormalMaps", "0"),
                 ("r_deluxeMapping", "0"),
                 ("r_deluxeSpecular", "1"),
-                ("r_dynamicShadows", "blob"),
-                ("r_voxelProbeGI", "0"),
+                ("cg_shadows", "1"),
                 ("r_localLightShadows", "0"),
                 ("r_glassPromotion", "0"),
             ],
@@ -275,8 +275,8 @@ impl QualityPreset {
         // Preserve seam compatibility at every tier. Low and above use High
         // curve detail; Medium and above also use the highest native model detail.
         let (subdivisions, curve_error, model_scale) = match self {
-            Self::Minimal => ("12", "125", "5"),
-            Self::Low => ("4", "125", "5"),
+            Self::Minimal => ("12", "250", "5"),
+            Self::Low => ("4", "1000", "5"),
             Self::Medium | Self::High | Self::Ultra | Self::Shitter => unreachable!("derived presets return above"),
         };
         settings.extend([
@@ -320,8 +320,7 @@ impl App {
     /// Include pending latched values in preset identification. The color/depth
     /// formats are not active on the GPU until video settings are applied.
     fn requested_quality_cvar_value(&self, name: &str) -> Option<String> {
-        self.latched_console_cvars.get(&name.to_ascii_lowercase()).cloned()
-            .or_else(|| self.console_cvar_value(name))
+        self.requested_settings_cvar_value(name)
     }
 
     pub(super) fn apply_quality_preset(&mut self, preset: QualityPreset) {
@@ -361,14 +360,7 @@ impl App {
         for (name, value) in &settings {
             self.render_command(RenderCommand::BatchLabel((*name).to_owned()));
             let setting_started = Instant::now();
-            // Color/depth formats are restart-latched. A preset must stage
-            // them exactly as a console cvar would, not invoke the live setter.
-            let result = if ["r_rgb565", "r_igpuMemoryAB"].contains(name) {
-                self.set_console_cvar_from_console(name, value).map(|_| ())
-            } else {
-                self.latched_console_cvars.remove(&name.to_ascii_lowercase());
-                self.set_console_cvar(name, value)
-            };
+            let result = self.set_settings_cvar(name, value);
             timings.push((name, setting_started.elapsed().as_secs_f64() * 1000.0));
             if let Err(error) = result {
                 // A preset naming a cvar the build no longer has is a bug in the
@@ -558,7 +550,7 @@ mod tests {
         app.video.lod_scale = 1.0;
         app.latched_console_cvars.insert("r_subdivisions".into(), "80".into());
         for (preset, subdivisions, curve_error) in [
-            (QualityPreset::Medium, "4", "2500"),
+            (QualityPreset::Medium, "4", "1000"),
             (QualityPreset::High, "4", "2500"),
             (QualityPreset::Ultra, "4", "2500"),
         ] {
@@ -578,38 +570,38 @@ mod tests {
     #[test]
     fn quality_presets_use_three_curve_detail_tiers_and_keep_high_model_detail() {
         let mut previous_subdivisions = f32::INFINITY;
-        let mut previous_curve_error = 0.0;
         for preset in [QualityPreset::Shitter, QualityPreset::Minimal, QualityPreset::Low, QualityPreset::Medium, QualityPreset::High, QualityPreset::Ultra] {
             let settings = preset.settings();
             let value = |key| settings.iter().find(|(name, _)| *name == key).unwrap().1;
             let subdivisions = value("r_subdivisions").parse::<f32>().unwrap();
-            let curve_error = value("r_lodCurveError").parse::<f32>().unwrap();
             assert_eq!(subdivisions, match preset {
                 QualityPreset::Shitter => 20.0,
                 QualityPreset::Minimal => 12.0,
                 QualityPreset::Low | QualityPreset::Medium | QualityPreset::High | QualityPreset::Ultra => 4.0,
             });
             assert!(subdivisions <= previous_subdivisions);
-            assert!(curve_error >= previous_curve_error);
+            assert_eq!(value("r_lodCurveError"), match preset {
+                QualityPreset::Shitter => "125",
+                QualityPreset::Minimal => "250",
+                QualityPreset::Low | QualityPreset::Medium => "1000",
+                QualityPreset::High | QualityPreset::Ultra => "2500",
+            });
             assert_eq!(value("r_patchStitching"), "1");
             assert!(settings.iter().all(|(name, _)| !["r_nocurves", "r_speeds", "r_showtris"].contains(name)));
             if matches!(preset, QualityPreset::Medium | QualityPreset::High | QualityPreset::Ultra) {
                 assert_eq!(value("r_subdivisions"), "4");
-                assert_eq!(value("r_lodCurveError"), "2500");
                 assert_eq!(value("r_lodbias"), "0");
                 assert_eq!(value("r_lodScale").parse::<f32>().unwrap(), crate::fx::LOD_SCALE_MAX);
             }
             if preset == QualityPreset::Ultra {
-                assert_eq!(value("r_dynamicShadows"), "realistic");
+                assert_eq!(value("cg_shadows"), "2");
             }
             let mut names = std::collections::BTreeSet::new();
             assert!(settings.iter().all(|(name, _)| names.insert(*name)), "duplicate preset setting");
             previous_subdivisions = subdivisions;
-            previous_curve_error = curve_error;
         }
         let medium = QualityPreset::Medium.settings();
         assert!(medium.contains(&("r_subdivisions", "4")));
-        assert!(medium.contains(&("r_lodCurveError", "2500")));
     }
 
     #[test]

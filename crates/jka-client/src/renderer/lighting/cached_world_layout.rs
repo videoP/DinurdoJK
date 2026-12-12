@@ -1,16 +1,8 @@
-//! Shared cached lighting receiver density. Keep the authored UV ABI: each
-//! page is resampled to a common extent, never resize the original lightmap.
-//! A true per-chart world-density repack would need new receiver UVs for all
-//! lighting consumers; this instead targets the largest UV metric on the map.
+//! Cached direct lighting receiver density. Keep the authored UV ABI: each
+//! BSP page is resampled from its own largest UV-to-world metric; the original
+//! lightmap is never resized. Cached GI uses its own chart packer instead.
 use crate::renderer::StaticAoLightmapTriangle;
 use glam::Vec3;
-
-pub(in crate::renderer) fn extent(triangles: &[StaticAoLightmapTriangle], base: &[[u32; 2]], texel: u32, limits: &wgpu::Limits) -> [u32; 2] {
-    let requested_pages = metrics(triangles,base,texel);
-    let desired = requested_pages.iter().fold([1u32;2], |mut total,p| { for axis in 0..2 {total[axis]=total[axis].max(p[axis]);} total });
-    // The legacy RNM experiment retains its original uniform-page ABI.
-    legacy_extent(desired,base.len(),texel,limits)
-}
 
 fn metrics(triangles: &[StaticAoLightmapTriangle], base: &[[u32;2]], texel:u32) -> Vec<[u32;2]> {
     let mut desired = vec![[1.0f32;2];base.len()];
@@ -47,31 +39,8 @@ pub(in crate::renderer) fn direct_sizes(triangles:&[StaticAoLightmapTriangle], b
         let axis=usize::from(p[1]>p[0]);
         p[axis]=p[axis].div_ceil(2);
     }
-    eprintln!("[WorldLighting] direct requested {texel} units/texel: {:?}; effective {:?} ({} luxels)",requested,sizes,pixels(&sizes));
+    rverbose!(1, "[WorldLighting] direct requested {texel} units/texel: {:?}; effective {:?} ({} luxels)",requested,sizes,pixels(&sizes));
     sizes
-}
-
-fn legacy_extent(requested:[u32;2], page_count:usize, texel:u32, limits:&wgpu::Limits)->[u32;2] {
-    // Worst case (every luxel occupied) for the existing dense RNM temporary
-    // 64-byte accumulation buffer. Also bound sunlight's two stacked planes
-    // and direct RGB lamp sum. Do not silently allocate beyond device limits.
-    let pages = page_count.max(1) as u64;
-    let buffer_limit = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
-    let pixels = (buffer_limit/64).min((128*1024*1024)/16).min((64*1024*1024)/12).max(1)/pages;
-    let dim = (limits.max_texture_dimension_2d/2).clamp(1,8192);
-    let mut size = requested.map(|x| x.min(dim));
-    while u64::from(size[0])*u64::from(size[1]) > pixels.max(1) {
-        if size[0] >= size[1] { size[0] = size[0].div_ceil(2); } else { size[1] = size[1].div_ceil(2); }
-    }
-    // The sparse receiver packs all four layers of every page with a 128
-    // texel-aligned stride into a single image. Fit that same layout here.
-    let packed_limit=limits.max_texture_dimension_2d.min(16384);
-    let slots=pages*4;
-    while u64::from(packed_limit/(size[0].div_ceil(128)*128))*u64::from(packed_limit/(size[1].div_ceil(128)*128)) < slots && size != [1,1] {
-        if size[0]>=size[1] {size[0]=size[0].div_ceil(2);} else {size[1]=size[1].div_ceil(2);}
-    }
-    if size != requested { eprintln!("[WorldLighting] requested {} units/texel: page {:?} limited to {:?} (device/temporary bake budget)",texel,requested,size); }
-    size
 }
 
 #[cfg(test)]
@@ -79,17 +48,10 @@ mod tests {
     use super::*;
     #[test]
     fn direct_density_is_independent_per_page() {
-        let a=StaticAoLightmapTriangle{material:0,texture:0,owner:1,positions:[[0.,0.,0.],[64.,0.,0.],[0.,32.,0.]],normals:[[0.,0.,1.];3],uvs:[[0.,0.],[0.5,0.],[0.,0.5]]};
+        let a=StaticAoLightmapTriangle{material:0,texture:0,owner:1,patch_group:0,positions:[[0.,0.,0.],[64.,0.,0.],[0.,32.,0.]],normals:[[0.,0.,1.];3],uvs:[[0.,0.],[0.5,0.],[0.,0.5]]};
         let mut b=a.clone(); b.texture=1;
         b.positions=[[0.,0.,0.],[16.,0.,0.],[0.,16.,0.]];
         let sizes=direct_sizes(&[a,b],&[[128,128],[128,128]],4,&wgpu::Limits::default());
         assert_eq!(sizes,vec![[32,16],[8,8]]);
-    }
-    #[test]
-    fn world_metric_not_original_page_size() {
-        let t=StaticAoLightmapTriangle{material:0,texture:0,owner:0,positions:[[0.,0.,0.],[64.,0.,0.],[0.,32.,0.]],normals:[[0.,0.,1.];3],uvs:[[0.,0.],[0.5,0.],[0.,0.5]]};
-        let lim=wgpu::Limits::default();
-        assert_eq!(extent(&[t.clone()],&[[128,128]],4,&lim),[32,16]);
-        assert_eq!(extent(&[t],&[[256,256]],8,&lim),[16,8]);
     }
 }

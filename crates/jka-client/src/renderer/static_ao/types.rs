@@ -25,6 +25,8 @@ pub(in crate::renderer) struct StaticAoLightmapTriangle {
     pub(in crate::renderer) material: u32,
     pub(in crate::renderer) texture: usize,
     pub(in crate::renderer) owner: u32,
+    /// Nonzero side tag only on matched reverse-patch candidates in cached relighting.
+    pub(in crate::renderer) patch_group: u32,
     pub(in crate::renderer) positions: [[f32; 3]; 3],
     pub(in crate::renderer) normals: [[f32; 3]; 3],
     pub(in crate::renderer) uvs: [[f32; 2]; 3],
@@ -169,6 +171,7 @@ pub(in crate::renderer) struct StaticAoPendingJob {
 
 #[derive(Clone, Copy)]
 pub(in crate::renderer) struct StaticAoTexelSample {
+    pub(in crate::renderer) patch_group: u32,
     pub(in crate::renderer) position: [f32; 3],
     pub(in crate::renderer) normal: [f32; 3],
 }

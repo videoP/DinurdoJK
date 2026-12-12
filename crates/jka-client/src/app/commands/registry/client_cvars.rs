@@ -2461,7 +2461,7 @@ app_cvars! {
                 "com_maxfpsUnfocused",
                 "30",
                 "0..10000",
-                "Render FPS cap while the window is unfocused (TaystJK). 0 uses com_maxfps.",
+                "Render FPS cap while the window is unfocused. 0 uses com_maxfps.",
                 CvarType::Int { min: 0, max: 10_000 },
                 CvarFlags::NONE,
                 LatchScope::None,

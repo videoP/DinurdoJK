@@ -1054,6 +1054,7 @@ impl Renderer {
         let fog_path = match drawfog {
             1 | 2 if source.fog[3] > 0.001 && source.legacy_additive_only =>
                 "ADDITIVE IN-STAGE ATTENUATION",
+            1 | 2 if source.blend_local_fog_in_stage => "LOCAL DISPLAY-SPACE IN-STAGE",
             1 if source.fog[3] > 0.001
                 && source.fog_is_global
                 && source.global_fog_post_eligible =>
@@ -1157,7 +1158,6 @@ impl Renderer {
             self.dynamic_lights_mode,
             DynamicLightsMode::Legacy
                 | DynamicLightsMode::Vertex
-                | DynamicLightsMode::ClusteredLite
         ) {
             let shader_key = self.world_shader_variant_key();
             let family = match shader_key.family() {
@@ -1178,10 +1178,9 @@ impl Renderer {
                 if dlight_eligible { "YES" } else { "NO" },
             ));
             lines.push(format!(
-                "DLIGHT PIPELINE FLAGS: legacy={} vertex={} clustered_lite={} classic_r_vertexLight={}",
+                "DLIGHT PIPELINE FLAGS: legacy={} vertex={} classic_r_vertexLight={}",
                 u8::from(shader_key.legacy_dlights),
                 u8::from(shader_key.vertex_dlights),
-                u8::from(shader_key.clustered_lite_dlights),
                 u8::from(self.classic_vertex_light),
             ));
             if self.dynamic_lights_mode == DynamicLightsMode::Legacy {
@@ -1301,9 +1300,6 @@ impl Renderer {
                                     predicted.length(),
                                 ));
                             }
-                        }
-                        DynamicLightsMode::ClusteredLite => {
-                            lines.push("CLUSTERED LITE: transient light transport is active; use the same hit/light line above as the source sanity check.".into());
                         }
                         _ => {}
                     }
@@ -1626,6 +1622,43 @@ impl Renderer {
         println!("=== END JKA MATERIAL DEBUG ===\n");
     }
 
+    /// App-selected cascade mode; the applied mode may be lifted for the
+    /// Cached sun-drag preview (see `sync_cached_sun_preview_shadows`).
+    pub(in crate::renderer) fn request_cascaded_shadows(&mut self, mode: DynamicShadowsMode) {
+        self.requested_cascaded_shadow_mode = mode;
+        let applied = self.cached_sun_preview_shadow_mode();
+        self.set_cascaded_shadows(applied);
+    }
+
+    /// Cached relighting normally composes baked sun visibility over entity-only
+    /// cascades. While a sun slider is held, the old bake is wrong for the new
+    /// direction, so the live sun needs world casters in the cascades. Hold
+    /// them after release until the rebake is resident, then drop back.
+    fn cached_sun_preview_shadow_mode(&mut self) -> DynamicShadowsMode {
+        let requested = self.requested_cascaded_shadow_mode;
+        let eligible = requested == DynamicShadowsMode::CascadedShadowMapsEntities
+            && self.sun_override && self.relighting_mode == 1
+            && self.baked_sun_cache && self.baked_sun_debug_mode == 0
+            && (self.sun_lighting || self.blue_water_night());
+        if !eligible {
+            self.cached_sun_preview_hold = false;
+            return requested;
+        }
+        if self.sun_bake_deferred {
+            self.cached_sun_preview_hold = true;
+        } else if self.cached_sun_preview_hold {
+            let rebaking = self.world.as_ref().is_some_and(|w| w.static_sun.bake_pending() || !w.static_sun.ready());
+            if !rebaking { self.cached_sun_preview_hold = false; }
+        }
+        if self.cached_sun_preview_hold { DynamicShadowsMode::CascadedShadowMaps } else { requested }
+    }
+
+    /// Per frame, before the lightmap composition: apply preview transitions.
+    pub(in crate::renderer) fn sync_cached_sun_preview_shadows(&mut self) {
+        let applied = self.cached_sun_preview_shadow_mode();
+        if applied != self.cascaded_shadow_mode { self.set_cascaded_shadows(applied); }
+    }
+
     pub(in crate::renderer) fn set_cascaded_shadows(&mut self, mode: DynamicShadowsMode) {
         if self.cascaded_shadow_mode != mode {
             // Entity-map mode overwrites layer zero. Recapture static depths
@@ -1635,11 +1668,6 @@ impl Renderer {
         }
         self.cascaded_shadow_mode = mode;
         self.capsule_shadow_mode = u8::from(mode == DynamicShadowsMode::Realistic && self.thermal_vision == 0);
-        // Clear immediately: switching CSM off can enter the fast frame path,
-        // which intentionally bypasses full-frame fixture synchronization.
-        if !mode.is_csm() {
-            self.dynamic_model_renderer.fixture_lighting = None;
-        }
         if mode == DynamicShadowsMode::CascadedShadowMapsEntities {
             self.shadow_resources.sky_snapshot = None;
             self.shadow_resources.dynamic_sky_layers = 0;

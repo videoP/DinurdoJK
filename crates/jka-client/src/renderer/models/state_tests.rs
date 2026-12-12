@@ -280,8 +280,7 @@ fn fx_survives_raster_rt_and_back_preparation() {
             },
         );
         let mut models = DynamicModelRenderer::new(
-            &device,
-            &queue,
+            crate::renderer::image_cache::DeviceImages::new(device.clone(), queue.clone()),
             &camera,
             &crate::ocean::optics::layout(&device),
             wgpu::TextureFormat::Bgra8UnormSrgb,

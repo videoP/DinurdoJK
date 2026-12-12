@@ -127,7 +127,7 @@ struct GrassGlobals {
     params: [f32; 4],
     /// xy=unit prevailing X/Z direction, z=full atmospheric m/s, w=grass response m/s.
     weather_wind: [f32; 4],
-    /// x: relighting mode (0 = authored), y: fully realtime flat ambient.
+    /// x: relighting mode (0 = authored), yzw: fully realtime RGB ambient.
     relight: [f32; 4],
     /// Self-applied Legacy fog (FogSystem::legacy_self_fog): linear RGB, depthForOpaque.
     /// Owned by `set_legacy_fog`; environment updates never write these fields.
@@ -687,7 +687,7 @@ impl GrassRenderer {
             },
             true,
             0,
-            0.0,
+            [0.0; 3],
         );
         let globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("GodotGrass globals"),
@@ -932,7 +932,7 @@ impl GrassRenderer {
         weather_wind: crate::ocean::AtmosphericWind,
         realtime_sun_lighting: bool,
         relight_mode: u8,
-        realtime_ambient: f32,
+        realtime_ambient: [f32; 3],
     ) {
         let globals = globals_for_environment(
             Some(sun),
@@ -2492,7 +2492,7 @@ fn globals_for_environment(
     weather_wind: crate::ocean::AtmosphericWind,
     realtime_sun_lighting: bool,
     relight_mode: u8,
-    realtime_ambient: f32,
+    realtime_ambient: [f32; 3],
 ) -> GrassGlobals {
     let sun = sun.unwrap_or(DirectionalSun {
         direction: [-0.38, -0.84, -0.39],
@@ -2535,7 +2535,7 @@ fn globals_for_environment(
             weather_wind.shift.to_radians(),
             atmospheric_speed * GRASS_WEATHER_WIND_INHERITANCE,
         ],
-        relight: [f32::from(relight_mode), realtime_ambient, 0.0, 0.0],
+        relight: [f32::from(relight_mode), realtime_ambient[0], realtime_ambient[1], realtime_ambient[2]],
         legacy_fog_color_depth: [0.0; 4],
         legacy_fog_params: [0.0; 4],
         local_fog_color_depth: [[0.0; 4]; GRASS_LOCAL_FOG_SLOTS],

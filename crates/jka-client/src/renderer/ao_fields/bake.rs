@@ -247,11 +247,11 @@ pub(super) fn load_or_bake(
     let path = dir.join(&name);
     if fs::metadata(&path).is_ok_and(|m| m.len() <= 16500) {
         if let Some(field) = fs::read(&path).ok().and_then(|bytes| decode(&bytes, key)) {
-            println!("AO FIELDS: cache hit {name}");
+            rverbose!(2, "AO FIELDS: cache hit {name}");
             return Ok(field);
         }
     }
-    println!("AO FIELDS: baking {name} ({} triangles)", tris.len());
+    rverbose!(2, "AO FIELDS: baking {name} ({} triangles)", tris.len());
     let f = generate(tris, profile)?;
     {
         let mut bytes = Vec::with_capacity(108 + f.rgba.len());
@@ -284,6 +284,6 @@ pub(super) fn load_or_bake(
             let _ = fs::remove_file(tmp);
         }
     }
-    println!("AO FIELDS: ready {name} ({} bytes)", f.rgba.len());
+    rverbose!(2, "AO FIELDS: ready {name} ({} bytes)", f.rgba.len());
     Ok(f)
 }

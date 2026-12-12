@@ -11,6 +11,10 @@ use std::{hash::Hasher, io::Cursor, path::{Path, PathBuf}};
 
 const MAGIC: &[u8; 8] = b"JKAFPC01";
 const ROW: u32 = 4096;
+fn version()->u64 {
+    static V:std::sync::OnceLock<u64>=std::sync::OnceLock::new();
+    *V.get_or_init(||super::cache_compat::fingerprint(&[include_bytes!("sky_openness_cache.rs"),include_bytes!("sky_transport.rs"),include_bytes!("lightmap_sun.rs"),include_bytes!("lightmap_sun.wgsl"),include_bytes!("../static_ao/bvh.rs")]))
+}
 
 pub(super) const OPENNESS: (&str, &str) = ("relighting", "skyopen");
 pub(super) const TRANSPORT: (&str, &str) = ("relighting", "skytransport");
@@ -28,7 +32,7 @@ pub(super) fn path(
     cache
         .relighting_directory
         .join("direct").join("sky")
-        .join(format!("{}-{:016x}-{key:016x}.{extension}", safe_map_name(&cache.map_name), cache.map_hash))
+        .join(format!("v{:016x}-{}-{:016x}-{key:016x}.{extension}", version(), safe_map_name(&cache.map_name), cache.map_hash))
 }
 
 pub(in crate::renderer) fn safe_map_name(name: &str) -> String {
@@ -68,10 +72,16 @@ pub(super) fn prune(keep: &Path, _map: &str, (_, extension): (&str, &str)) -> us
 
 /// Pages of `channels` f32 values per luxel at `sizes`.
 pub(super) fn read(path: &Path, key: u64, sizes: &[[u32; 2]], channels: usize) -> Option<Vec<Vec<f32>>> {
+    if let (Some(dir),Some(ext))=(path.parent(),path.extension().and_then(|e|e.to_str())) {super::cache_compat::prune_versions(dir,ext,version(),super::cache_compat::named_key);}
+    let file=std::fs::read(path).ok()?;
+    let result=decode(&file,key,sizes,channels);
+    if result.is_none(){super::cache_compat::discard(path);}
+    result
+}
+fn decode(file:&[u8],key:u64,sizes:&[[u32;2]],channels:usize)->Option<Vec<Vec<f32>>> {
     let counts: Vec<usize> = sizes.iter().map(|[w, h]| *w as usize * *h as usize * channels).collect();
     let floats: usize = counts.iter().sum();
     let expected = 4 + sizes.len() * 8 + 4 + floats * 4;
-    let file = std::fs::read(path).ok()?;
     if file.len() < 32 || &file[..8] != MAGIC || u64::from_le_bytes(file[8..16].try_into().ok()?) != key
         || u64::from_le_bytes(file[16..24].try_into().ok()?) != expected as u64 {
         return None;

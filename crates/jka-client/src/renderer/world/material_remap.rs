@@ -31,6 +31,7 @@ fn remapped_sun_geometry(
     let mut vertices = map.base.vertices.clone();
     let mut gpu_indices = world.static_ao_source_to_gpu.clone();
     let mut batches = map.batches.clone();
+    let mut patch_ranges: Vec<_> = map.base.patch_draws.iter().map(|patch| patch.vertices.clone()).collect();
     let mut seen_lightmaps = BTreeSet::new();
     let mut seen_vertex = BTreeSet::new();
     for (slot, model) in map.inline_models.iter().enumerate() {
@@ -52,6 +53,11 @@ fn remapped_sun_geometry(
             } else if !seen_vertex.insert((slot, start, end)) { continue; }
             let dst = vertices.len() as u32;
             vertices.extend_from_slice(source);
+            for patch in &map.base.inline_patch_draws {
+                if patch.vertices.start >= batch.vertices.start && patch.vertices.end <= batch.vertices.end {
+                    patch_ranges.push((dst + patch.vertices.start - batch.vertices.start)..(dst + patch.vertices.end - batch.vertices.start));
+                }
+            }
             gpu_indices.extend((start..end).map(|i| instance.gpu_vertex_start
                 + (i - model.vertices.start as usize) as u32));
             let mut receiver = batch.clone();
@@ -59,9 +65,10 @@ fn remapped_sun_geometry(
             batches.push(receiver);
         }
     }
+    let patch_groups = crate::renderer::lighting::lightmap_sun::reversed_patch_groups(&vertices, patch_ranges);
     crate::renderer::lighting::lightmap_sun::Geometry::new(
         Arc::new(vertices), batches, textures, &map.base.material_debug,
-        map.batches.len(), gpu_indices)
+        map.batches.len(), gpu_indices, patch_groups)
 }
 
 /// The original indexed triangles, not the number/order of shader passes, are
@@ -414,14 +421,14 @@ impl Renderer {
                         },
                     )
                 });
-                let fog = weather::fog::surface_fog_uniform(source.fog, source.fog_is_global,
-                    source.fog_color_override, source.legacy2_fog_in_stage_safe,
+                let fog = weather::fog::surface_fog_uniform(source.fog, source.fog_plane, source.fog_is_global,
+                    source.fog_color_override, source.blend_local_fog_in_stage,
                     source.global_fog_post_eligible, source.legacy_additive_only);
                 let fog_buffer = fog_arena.push(&self.device, &self.queue, bytemuck::bytes_of(&fog));
                 let glow_fog_buffer = (source.authored_glow || source.thermal_source_stage).then(|| {
-                    let glow = weather::fog::surface_fog_uniform(source.fog, source.fog_is_global,
+                    let glow = weather::fog::surface_fog_uniform(source.fog, source.fog_plane, source.fog_is_global,
                         weather::fog::FogColorOverride::GlowReplayBlack,
-                        source.legacy2_fog_in_stage_safe, source.global_fog_post_eligible,
+                        source.blend_local_fog_in_stage, source.global_fog_post_eligible,
                         source.legacy_additive_only);
                     fog_arena.push(&self.device, &self.queue, bytemuck::bytes_of(&glow))
                 });

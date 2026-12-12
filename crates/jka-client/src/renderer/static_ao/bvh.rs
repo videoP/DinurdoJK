@@ -20,8 +20,9 @@ pub(in crate::renderer) struct StaticAoBvh {
     pub(in crate::renderer) triangles: Vec<StaticAoTraceTriangle>,
     pub(in crate::renderer) indices: Vec<u32>,
     pub(in crate::renderer) nodes: Vec<StaticAoBvhNode>,
-    /// Optional per-triangle oriented normals (static AO only, see `with_facing`).
+    /// Optional per-triangle oriented normals (AO and cached relighting).
     pub(in crate::renderer) facing: Vec<Vec3>,
+    relight_patches: Vec<u32>,
 }
 
 pub(in crate::renderer) fn cross2(a: Vec2, b: Vec2) -> f32 {
@@ -105,6 +106,7 @@ pub(in crate::renderer) fn rasterize_lightmap_texels(
         }
         if texels[triangle.texture][index].is_none() {
             texels[triangle.texture][index] = Some(StaticAoTexelSample {
+                patch_group: triangle.patch_group,
                 position: position.to_array(),
                 normal: normal.to_array(),
             });
@@ -179,6 +181,7 @@ pub(in crate::renderer) fn rasterize_lightmap_band(
                 best[page][index] = distance;
                 owners[page][index] = triangle.owner;
                 band[page][index] = Some(StaticAoTexelSample {
+                    patch_group: triangle.patch_group,
                     position: position.to_array(),
                     normal: normal.to_array(),
                 });
@@ -397,6 +400,7 @@ impl StaticAoBvh {
             indices,
             nodes,
             facing: Vec::new(),
+            relight_patches: Vec::new(),
         })
     }
 
@@ -407,6 +411,34 @@ impl StaticAoBvh {
             self.facing = facing.iter().map(|n| Vec3::from_array(*n)).collect();
         }
         self
+    }
+
+    /// Only the cached relighting BVH attaches reverse-patch group tags. The
+    /// ordinary AO and all unrelated visibility callers keep their old policy.
+    pub(in crate::renderer) fn with_relight_patches(mut self, groups: Vec<u32>) -> Self {
+        if groups.len() == self.triangles.len() {
+            self.relight_patches = groups;
+        }
+        self
+    }
+
+    pub(in crate::renderer) fn relight_patch(&self, triangle: usize) -> u32 {
+        self.relight_patches.get(triangle).copied().unwrap_or(0)
+    }
+
+    /// A local reversed-sheet hit, not a general backface-culling rule. Require
+    /// both receiver and caster to belong to the same matched BSP patch pair;
+    /// the hit itself must be nearby as well as near the receiver plane.
+    pub(in crate::renderer) fn is_relight_twin(&self, surface: Vec3, normal: Vec3,
+        group: u32, triangle: usize, bary: [f32; 3]) -> bool {
+        const TWIN_DISTANCE: f32 = 8.0;
+        if group == 0 || self.relight_patch(triangle) != (((group - 1) ^ 1) + 1) { return false; }
+        let Some(&facing) = self.facing.get(triangle) else { return false; };
+        let t = &self.triangles[triangle];
+        if facing.dot(normal) >= -0.9
+            || facing.dot(surface - t.origin).abs() >= TWIN_DISTANCE { return false; }
+        let hit = t.origin + t.edge1 * bary[1] + t.edge2 * bary[2];
+        hit.distance_squared(surface) < TWIN_DISTANCE * TWIN_DISTANCE
     }
 
     /// AO ray from a surface point (`surface`, `normal`). Skips the surface's
@@ -908,11 +940,29 @@ mod lightmap_coverage_tests {
     use crate::renderer::StaticAoLightmapTriangle;
 
     #[test]
+    fn relight_reverse_patch_skips_only_its_local_twin() {
+        let triangle = |y| StaticAoRenderTriangle { positions: [[-4.0,y,-4.0], [4.0,y,-4.0], [0.0,y,4.0]] };
+        let bvh = StaticAoBvh::build(Arc::new(vec![triangle(1.0), triangle(2.0), triangle(10.0)]))
+            .unwrap().with_facing(&[[-0.0,-1.0,0.0]; 3]).with_relight_patches(vec![2, 0, 2]);
+        let surface = Vec3::ZERO;
+        let start = Vec3::Y * 0.5;
+        let bary = [0.25, 0.25, 0.5];
+        assert!(bvh.is_relight_twin(surface, Vec3::Y, 1, 0, bary));
+        assert!(!bvh.is_relight_twin(surface, Vec3::Y, 0, 0, bary));
+        assert!(!bvh.is_relight_twin(surface, Vec3::Y, 2, 0, bary));
+        assert!(!bvh.is_relight_twin(surface, Vec3::Y, 1, 1, bary));
+        assert!(!bvh.is_relight_twin(surface, Vec3::Y, 1, 2, bary));
+        let hit = bvh.trace_filtered(start, Vec3::Y, 20.0, |i, b| !bvh.is_relight_twin(surface, Vec3::Y, 1, i, b));
+        assert_eq!(hit, Some(1.5), "nearby real brush still casts a shadow");
+    }
+
+    #[test]
     fn coverage_preserves_first_owner_and_first_valid_sample() {
         let triangle = |owner, normal, z| StaticAoLightmapTriangle {
             material: 0,
             texture: 0,
             owner,
+            patch_group: 0,
             positions: [[0.0, 0.0, z], [2.0, 0.0, z], [0.0, 2.0, z]],
             normals: [normal; 3],
             uvs: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],

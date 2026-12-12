@@ -439,30 +439,53 @@ fn sample_authored_baked_sun(lightmap: vec3<f32>, input: VertexOut) -> vec3<f32>
 // @djk-endsection
 
 // @djk-section light_bsp_surface
-fn light_bsp_surface(lightmap: vec3<f32>, flux: f32, input: VertexOut) -> vec3<f32> {
+fn light_bsp_surface(coarse_lightmap: vec3<f32>, flux: f32, input: VertexOut) -> vec3<f32> {
     // ONE shade_baked_local call site: under hardware RT its lamp loop inlines
     // ray queries, and the driver compiles every call site into each world PSO.
     // Fully Realtime: the authored lightmap/vertex light is discarded. A flat
-    // ambient (Baked indirect brightness slider) stands in for indirect light;
+    // ambient (shared relighting ambient control) supplies independent fill;
     // the live sun/moon below supplies direct light with CSM shadows.
     let fully_realtime = (lighting_settings.baked_sun_debug_mode.w & (1u << 9u)) != 0u;
     let static_receiver = !fully_realtime && static_sun_lightmap_receiver(input);
+    var lightmap=coarse_lightmap;
+    if !fully_realtime && (lighting_settings.baked_sun_debug_mode.w & (1u<<15u))!=0u && baked_local_receiver(input) {
+        lightmap=max(lightmap+adaptive_local_delta(input.lightmap_uv),vec3(0.0));
+    }
+    // Composed RGB is the answer when there is no receiver correction.
+    // Do not enter the vertex/fallback paths or calculate cascade depth.
+    if static_receiver
+        && (lighting_settings.baked_sun_debug_mode.w & ((1u << 10u) | (1u << 11u) | 1u)) == 0u
+        && (lighting_settings.baked_sun_debug_mode.z & 8u) == 0u
+        && (flux <= 0.0 || !ENABLE_CASCADED_SHADOWS || shadow_settings.light_direction_enabled.w < 1.5) {
+        if flux > 0.0 && lighting_settings.runtime_sun_radiance.w > 0.5 {
+            return max(lightmap, vec3(0.0));
+        }
+        return lightmap;
+    }
+    let cached_vertex = (lighting_settings.baked_sun_debug_mode.w & (1u << 12u)) != 0u && (material_flags() & (MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_OPAQUE_STAGE)) == (MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_OPAQUE_STAGE) && (material_flags() & (MATERIAL_FLAG_IMPLICIT_LIGHTMAP | MATERIAL_FLAG_EXPLICIT_LIGHTMAP | MATERIAL_FLAG_HAS_LIGHTMAP)) == 0u && (material_flags_w() & MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION) == 0u && input.shell_kind == 0u;
     var unshadowed: vec3<f32>;
     if fully_realtime {
-        // Shaded RC owns indirect light where it reaches the receiver, so the
-        // flat ambient shrinks to a tenth there, as an offset on the bounce.
-        // Where RC cannot reach (e.g. vertex-lit models under the
-        // lightmap-space atlas) it stays whole, so those do not go black.
-        unshadowed = vec3<f32>(select(0.25 * lighting_settings.baked_indirect_adjust.x, 0.025 * lighting_settings.baked_indirect_adjust.x, rc_receiver_covered(input)));
+        // Shared linear RGB ambient, independent of live GI coverage.
+        unshadowed = lighting_settings.map_ambient.rgb;
+    } else if cached_vertex {
+        unshadowed = lightmap;
     } else if static_receiver {
         unshadowed = shade_composed_sun(lightmap, flux, input);
     } else {
-        unshadowed = select(remove_baked_sun(lightmap, flux, input), lightmap, composed_lightmap_receiver(input));
+        // WGSL select evaluates both operands. Do not reconstruct authored
+        // sunlight when the compositor has already supplied this receiver.
+        unshadowed = lightmap;
+        if !composed_lightmap_receiver(input) {
+            unshadowed = remove_baked_sun(lightmap, flux, input);
+        }
     }
     if static_receiver && (lighting_settings.baked_sun_debug_mode.w & (1u<<11u))!=0u {return unshadowed;}
     var remaining = unshadowed;
-    if !fully_realtime { remaining = shade_baked_local(unshadowed, input); }
-    if (static_receiver || lighting_settings.baked_sun_debug_mode.x != 0u
+    if !fully_realtime && !cached_vertex
+        && (lighting_settings.baked_sun_debug_mode.w & 1u) != 0u {
+        remaining = shade_baked_local(unshadowed, input);
+    }
+    if (static_receiver || (cached_vertex && (lighting_settings.baked_sun_debug_mode.w & (1u << 13u)) != 0u) || lighting_settings.baked_sun_debug_mode.x != 0u
         || lighting_settings.runtime_sun_radiance.w < 0.5) {
         return remaining;
     }

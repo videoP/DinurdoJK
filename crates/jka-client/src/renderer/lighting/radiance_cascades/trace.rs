@@ -1,6 +1,7 @@
-//! Closest-hit interval tracer using existing RT shadow TLAS and mask tables.
-//! Connected through preview.rs; see STAGE6_HANDOFF.md for limitations.
-use super::{emitters::{Emitter, MAX_EMITTERS}, Cascades, static_scene::StaticScene, rigid_scene::{RigidScene, RIGID_ID_BASE}};
+//! Cached World GI ray-query tracer: shared hit shading (trace.wgsl) plus the
+//! RNM bake, direct-cache and transport kernels, using the RT shadow TLAS and
+//! alpha tables. Connected through preview.rs and cached_bake.rs.
+use super::{emitters::{Emitter, MAX_EMITTERS}, static_scene::StaticScene, rigid_scene::{RigidScene, RIGID_ID_BASE}};
 use crate::renderer::{rt_models, lighting::ray_tracing::RayTracedShadowResources};
 use crate::renderer::screen_slang::{ComputeProgram, RcShader, rc_program};
 use bytemuck::{Pod, Zeroable};
@@ -13,9 +14,9 @@ pub(in crate::renderer) const MOON_BOUNCE: u32 = 8;
 pub(in crate::renderer) const LOCAL_DIRECT: u32 = 16;
 pub(in crate::renderer) const LOCAL_BOUNCE: u32 = 32;
 pub(in crate::renderer) const SKY_BOUNCE: u32 = 64;
-/// Previous-frame resolved irradiance at hits (multi-bounce); needs `History`.
+/// Previous-frame irradiance at hits (shader flag; never set by the bake).
 pub(in crate::renderer) const FEEDBACK: u32 = 128;
-/// Split RC world-space cache multi-bounce (Chandra sample_secondary).
+/// Lightmap hit attributes for the cached direct lookup (hit_triangle/uv).
 pub(in crate::renderer) const CACHE_SECONDARY: u32 = 256;
 pub(super) const MAP_LAMPS:u32=512;
 
@@ -27,14 +28,6 @@ struct TraceParams {
     moon_direction: [f32;4], moon_irradiance: [f32;4], settings: [f32;4],
     emitter_counts: [u32;4],
     history_vp: [[f32;4];4], history_camera: [f32;4],
-}
-/// Previous frame's packed receiver images and the camera that produced them.
-#[derive(Clone, Copy)]
-pub(in crate::renderer) struct History<'a> {
-    pub light: &'a wgpu::TextureView,
-    pub receiver: &'a wgpu::TextureView,
-    pub view_projection: [[f32;4];4],
-    pub camera: [f32;3],
 }
 #[derive(Clone, Copy)]
 pub(in crate::renderer) struct Sources {
@@ -55,18 +48,19 @@ pub(in crate::renderer) struct Sources {
     pub sky_trace_distance: f32,
 }
 
-pub(in crate::renderer) struct Tracer { pipeline: wgpu::ComputePipeline, empty_rigid: wgpu::Buffer, empty_history: wgpu::TextureView }
+pub(in crate::renderer) struct Tracer { empty_rigid: wgpu::Buffer, empty_history: wgpu::TextureView,
+    // Source-keyed GPU lamp BVH. The immutable buffer is safe across submitted frames.
+    map_lamps: std::cell::RefCell<Option<(u64,wgpu::Buffer,u32)>>,
+    empty_direct:wgpu::TextureView,
+}
 
-#[derive(Clone, Copy, PartialEq)]
-enum Kind { Spwi, Split, Bake }
-/// Split appends the Split RC cache and ray kernels (split_trace.wgsl) and
-/// Bake the lightmap bake kernels (rnm_bake.wgsl); each supplies the cache
-/// multi-bounce hook, which SPWI stubs to zero.
-fn source(kind: Kind) -> Result<String, String> {
+/// The bake module: shared hit shading, the RNM bake kernels, cached direct
+/// irradiance lookups and the transport graph (generate_rc.py `trace_bake_cached`).
+fn source() -> Result<String, String> {
     let mut out = String::from("enable wgpu_ray_query;\n");
     out.push_str(crate::material_flags::shader_constants());
     out.push_str(include_str!("core_lib.wgsl"));
-    out.push_str(include_str!("trace.wgsl"));
+    out.push_str(&include_str!("trace.wgsl").replace("outgoing += reflected(position,n,albedo);", "outgoing += bake_direct_reflected(position,n,albedo);"));
     out.push_str(include_str!("emitters.wgsl"));
     let donor = include_str!("../../../rt_core.wgsl");
     // Extract the actual alpha-tested candidate implementation rather than
@@ -77,22 +71,14 @@ fn source(kind: Kind) -> Result<String, String> {
         out.push_str(rt_models::declaration(donor, &format!("fn {name}("))?);
         out.push('\n');
     }
-    match kind {
-        Kind::Split => {
-            out.push_str(include_str!("split_cache.wgsl"));
-            out.push_str(&include_str!("split_bindings.wgsl").replace("SPLIT_GROUP", "1"));
-            out.push_str(include_str!("split_trace.wgsl"));
-        }
-        Kind::Bake => out.push_str(include_str!("rnm_bake.wgsl")),
-        Kind::Spwi => out.push_str("fn secondary_irradiance(position: vec3<f32>, n: vec3<f32>) -> vec3<f32> { return vec3<f32>(0.0); }\n"),
-    }
+    out.push_str(include_str!("rnm_bake.wgsl"));
+    out.push_str(include_str!("rnm_direct_cache.wgsl"));
+    out.push_str(include_str!("transport.wgsl"));
+    out.push_str(include_str!("transport_direct_cache.wgsl"));
     Ok(out)
 }
-pub(super) fn split_module(device: &wgpu::Device) -> Result<ComputeProgram, String> {
-    Ok(rc_program(device, "RC split ray tracer", RcShader::TraceSplit, source(Kind::Split)?))
-}
 pub(super) fn bake_module(device: &wgpu::Device) -> Result<ComputeProgram, String> {
-    Ok(rc_program(device, "RC lightmap bake tracer", RcShader::TraceBake, source(Kind::Bake)?))
+    Ok(rc_program(device,"RC lightmap bake tracer",RcShader::TraceBakeCached,source()?))
 }
 
 impl Tracer {
@@ -102,10 +88,8 @@ impl Tracer {
         }
         let limits = device.limits();
         if limits.max_storage_buffers_per_shader_stage < 13 || limits.max_bindings_per_bind_group < 20 {
-            return Err("RC interval tracer exceeds storage binding limits".into());
+            return Err("RC bake tracer exceeds storage binding limits".into());
         }
-        let shader = rc_program(device, "RC closest-hit interval tracer", RcShader::TraceSpwi, source(Kind::Spwi)?);
-        let pipeline = super::pipeline(device,&shader,"trace_intervals");
         let empty_rigid = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label:Some("RC empty rigid scene"), contents:bytemuck::cast_slice(&[0u32,4,0,0]), usage:wgpu::BufferUsages::STORAGE,
         });
@@ -114,11 +98,11 @@ impl Tracer {
             mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D3,
             format:wgpu::TextureFormat::Rgba16Float,usage:wgpu::TextureUsages::TEXTURE_BINDING,view_formats:&[],
         }).create_view(&Default::default());
-        Ok(Self { pipeline, empty_rigid, empty_history })
+        Ok(Self { empty_rigid, empty_history, map_lamps:Default::default(),empty_direct:super::direct_input::dummy(device) })
     }
 
     fn validate(&self, device: &wgpu::Device, rt: &RayTracedShadowResources, rigid: Option<&RigidScene>,
-        sources: &Sources, emitters: &[Emitter], history: bool, static_only: bool) -> Result<(), String> {
+        sources: &Sources, emitters: &[Emitter], static_only: bool) -> Result<(), String> {
         if rt.alpha_geometries.len() >= RIGID_ID_BASE as usize {
             return Err("RC reserved opaque instance IDs overlap alpha table".into());
         }
@@ -130,7 +114,7 @@ impl Tracer {
         }
         if !sources.surface_bias.is_finite() || sources.surface_bias < 0.0
             || !sources.sky_gain.is_finite() || sources.sky_gain < 0.0 || sources.flags & !1023 != 0
-            || (sources.flags & FEEDBACK != 0) != history
+            || sources.flags & FEEDBACK != 0
             || !(1..=64).contains(&sources.sky_bounce_samples)
             || !sources.sky_trace_distance.is_finite() || sources.sky_trace_distance <= 0.0
             || !(1..=64).contains(&sources.local_bounce_samples) || (sources.flags & MAP_LAMPS == 0 && emitters.len() > MAX_EMITTERS) || (emitters.len() as u64 * std::mem::size_of::<Emitter>() as u64 > u64::from(device.limits().max_storage_buffer_binding_size))
@@ -156,21 +140,46 @@ impl Tracer {
             label:Some("RC finite luminous emitters"), contents:bytemuck::cast_slice(upload), usage:wgpu::BufferUsages::STORAGE,
         }), active.len() as u32)
     }
-    fn params(sources: &Sources, active: u32, counts: [u32;3], history: Option<History>) -> TraceParams {
+    fn map_emitter_buffer(&self,device:&wgpu::Device,sources:&Sources,lamps:&[Emitter],key:u64)->(wgpu::Buffer,u32,u32){
+        if lamps.is_empty() || sources.flags & MAP_LAMPS==0 {
+            let (b,n)=Self::emitter_buffer(device,sources,lamps);return (b,n,0);
+        }
+        if let Some((k,b,n))=&*self.map_lamps.borrow(){if *k==key{return (b.clone(),lamps.len() as u32,*n);}}
+        let mut packed=lamps.to_vec();let mut ids:Vec<u32>=(0..lamps.len() as u32).collect();
+        fn build(lamps:&[Emitter],ids:&mut [u32],out:&mut Vec<Emitter>){
+            let mut lo=glam::Vec3::splat(f32::INFINITY);let mut hi=-lo;
+            let mut clo=lo;let mut chi=hi;
+            for &i in ids.iter(){let l=&lamps[i as usize];let p=glam::Vec3::from_array(l.start_radius[..3].try_into().unwrap());let r=glam::Vec3::splat(l.start_radius[3].max(0.0));lo=lo.min(p-r);hi=hi.max(p+r);clo=clo.min(p);chi=chi.max(p);}
+            let at=out.len();out.push(Emitter::zeroed());
+            let leaf=if ids.len()==1{ids[0]}else{
+                let extent=chi-clo;let axis=if extent.x>=extent.y&&extent.x>=extent.z{0}else if extent.y>=extent.z{1}else{2};
+                ids.sort_unstable_by(|a,b|lamps[*a as usize].start_radius[axis].total_cmp(&lamps[*b as usize].start_radius[axis]).then(a.cmp(b)));
+                let (a,b)=ids.split_at_mut(ids.len()/2);build(lamps,a,out);build(lamps,b,out);u32::MAX
+            };
+            let skip=out.len() as u32;
+            out[at]=Emitter{start_radius:[lo.x,lo.y,lo.z,f32::from_bits(leaf)],end_pad:[hi.x,hi.y,hi.z,f32::from_bits(skip)],radiance:[0.0;4],quad:[0.0;4]};
+        }
+        build(lamps,&mut ids,&mut packed);
+        let size=packed.len() as u64*std::mem::size_of::<Emitter>() as u64;
+        if size>u64::from(device.limits().max_storage_buffer_binding_size) {let (b,n)=Self::emitter_buffer(device,sources,lamps);return (b,n,0);}
+        let end=packed.len() as u32;
+        let buffer=device.create_buffer_init(&wgpu::util::BufferInitDescriptor{label:Some("GI spatial fixture BVH"),contents:bytemuck::cast_slice(&packed),usage:wgpu::BufferUsages::STORAGE});
+        *self.map_lamps.borrow_mut()=Some((key,buffer.clone(),end));
+        (buffer,lamps.len() as u32,end)
+    }
+    fn params(sources: &Sources, active: u32, counts: [u32;3]) -> TraceParams {
         TraceParams { counts:[counts[0],counts[1],counts[2],sources.flags], camera_pos_time:sources.camera_pos_time,
             sun_direction:sources.sun_direction,sun_irradiance:sources.sun_irradiance,
             moon_direction:sources.moon_direction,moon_irradiance:sources.moon_irradiance,
             settings:[sources.surface_bias,sources.sky_gain,sources.sky_trace_distance,0.0],
             emitter_counts:[active,sources.local_bounce_samples,sources.sky_bounce_samples,0],
-            history_vp:history.map_or([[0.0;4];4],|h| h.view_projection),
-            history_camera:history.map_or([0.0;4],|h| [h.camera[0],h.camera[1],h.camera[2],1.0]) }
+            history_vp:[[0.0;4];4], history_camera:[0.0;4] }
     }
     /// Group 0 scene bindings shared by every trace.wgsl entry point that
-    /// shades hits (camera, TLAS, scene, alpha tables, sky, emitters, rigid, history).
-    #[allow(clippy::too_many_arguments)]
+    /// shades hits (camera, TLAS, scene, alpha tables, sky, emitters, rigid;
+    /// the history textures are always the empty placeholders).
     fn scene_entries<'b>(&'b self, uniform: &'b wgpu::Buffer, emitters: &'b wgpu::Buffer, scene: &'b StaticScene,
-        rt: &'b RayTracedShadowResources, rigid: Option<&'b RigidScene>, sky: &'b wgpu::TextureView,
-        history: Option<History<'b>>) -> Vec<wgpu::BindGroupEntry<'b>> {
+        rt: &'b RayTracedShadowResources, rigid: Option<&'b RigidScene>, sky: &'b wgpu::TextureView) -> Vec<wgpu::BindGroupEntry<'b>> {
         let buffers = [(0,uniform),(4,&scene.vertices),(5,&scene.words),
             (6,&rt.alpha_vertex_buffer),(7,&rt.alpha_index_buffer),(8,&rt.alpha_geometry_buffer),
             (9,&rt.alpha_material_buffer),(10,&rt.alpha_texture_buffer),(11,&rt.alpha_texel_buffer),(13,emitters),
@@ -180,75 +189,11 @@ impl Tracer {
         }).collect();
         entries.push(wgpu::BindGroupEntry {binding:3,resource:rt._tlas.as_binding()});
         entries.push(wgpu::BindGroupEntry {binding:12,resource:wgpu::BindingResource::TextureView(sky)});
-        entries.push(wgpu::BindGroupEntry {binding:15,resource:wgpu::BindingResource::TextureView(history.map_or(&self.empty_history,|h| h.light))});
-        entries.push(wgpu::BindGroupEntry {binding:16,resource:wgpu::BindingResource::TextureView(history.map_or(&self.empty_history,|h| h.receiver))});
+        entries.push(wgpu::BindGroupEntry {binding:15,resource:wgpu::BindingResource::TextureView(&self.empty_history)});
+        entries.push(wgpu::BindGroupEntry {binding:16,resource:wgpu::BindingResource::TextureView(&self.empty_history)});
         entries
     }
 
-    /// Run stage 1 with actual interval traces. `sky` must be a linear-HDR
-    /// single-sample equirectangular float texture (or a black 1x1 dummy when
-    /// SKY is off). Caller owns current camera, scene/TLAS build order, receiver
-    /// prepass, source selection, and final material BRDF composition.
-    /// All alpha buffers are borrowed at record time so reallocation/refit is safe.
-    pub(in crate::renderer) fn record<'a>(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder,
-        cascades: &'a Cascades, receivers: &wgpu::Buffer, scene: &StaticScene,
-        rt: &RayTracedShadowResources, rigid: Option<&RigidScene>, sky: &wgpu::TextureView, sources: Sources, emitters: &[Emitter],
-        history: Option<History>,
-    ) -> Result<&'a wgpu::Buffer, String> {
-        self.validate(device, rt, rigid, &sources, emitters, history.is_some(), false)?;
-        if sources.flags & CACHE_SECONDARY != 0 { return Err("RC cache multi-bounce needs the split method".into()); }
-        let (emitter_buffer, active) = Self::emitter_buffer(device, &sources, emitters);
-        cascades.record(device,encoder,receivers, |encoder,interval| {
-            let super::Interval { params:level, far, dest, count, width, last } = interval;
-            let params = Self::params(&sources, active, [count,width,u32::from(last)], history);
-            // Immutable per-dispatch parameters: queue writes would otherwise
-            // make all cascade levels observe the last dispatch's flags.
-            let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label:Some("RC interval trace params"), contents:bytemuck::bytes_of(&params),usage:wgpu::BufferUsages::UNIFORM,
-            });
-            let mut entries = self.scene_entries(&uniform, &emitter_buffer, scene, rt, rigid, sky, history);
-            for (binding,b) in [(2,dest),(17,level),(18,receivers),(19,far)] {
-                entries.push(wgpu::BindGroupEntry {binding,resource:b.as_entire_binding()});
-            }
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label:Some("RC interval scene"),
-                layout:&self.pipeline.get_bind_group_layout(0),entries:&entries });
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {label:Some("RC closest-hit trace"),timestamp_writes:None});
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0,&group,&[]);
-            pass.dispatch_workgroups(count.min(width).div_ceil(64),count.div_ceil(width),1);
-        }).map_err(str::to_owned)
-    }
-
-    /// Split RC frame (split.rs): the cache kernels plus the two ray kernels,
-    /// which shade hits with the same sources as the SPWI tracer.
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::renderer) fn record_split<'a>(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder,
-        split: &'a mut super::split::Split, receivers: &wgpu::Buffer, scene: &StaticScene,
-        rt: &RayTracedShadowResources, rigid: Option<&RigidScene>, sky: &wgpu::TextureView, sources: Sources, emitters: &[Emitter],
-        timer: &mut dyn FnMut(&mut wgpu::CommandEncoder, u8, bool),
-    ) -> Result<&'a wgpu::Buffer, String> {
-        self.validate(device, rt, rigid, &sources, emitters, false, false)?;
-        let (emitter_buffer, active) = Self::emitter_buffer(device, &sources, emitters);
-        let params = Self::params(&sources, active, [0,0,1], None);
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label:Some("RC split trace params"), contents:bytemuck::bytes_of(&params),usage:wgpu::BufferUsages::UNIFORM,
-        });
-        let view = [sources.camera_pos_time[0],sources.camera_pos_time[1],sources.camera_pos_time[2]];
-        Ok(split.record(device, encoder, receivers, view, sources.flags & CACHE_SECONDARY != 0, |pass, t| {
-            let mut entries = self.scene_entries(&uniform, &emitter_buffer, scene, rt, rigid, sky, None);
-            if t.receivers { entries.push(wgpu::BindGroupEntry {binding:18,resource:receivers.as_entire_binding()}); }
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label:Some("RC split scene"),
-                layout:&t.pipeline.get_bind_group_layout(0),entries:&entries });
-            pass.set_pipeline(t.pipeline);
-            pass.set_bind_group(0,&group,&[]);
-            pass.set_bind_group(1,t.split_group,&[]);
-            pass.dispatch_workgroups(t.workgroups[0],t.workgroups[1],t.workgroups[2]);
-        }, timer))
-    }
-
-    /// Lightmap bake step (rnm_bake.rs). Transient emitters are excluded: a
-    /// bake accumulates over many frames, so only static sources belong in it.
-    #[allow(clippy::too_many_arguments)]
     /// The light sources a bake traces (flags already reduced to the bake's
     /// set). Unused sources (a sun that drifts while sun bounce is off) are
     /// left out so they never restart the accumulation.
@@ -267,10 +212,13 @@ impl Tracer {
         inputs
     }
 
-    pub(in crate::renderer) fn record_bake(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder,
-        bake: &mut super::rnm_bake::RnmBake, scene: &StaticScene,
+    /// Lightmap bake step (rnm_bake.rs). Transient emitters are excluded: a
+    /// bake accumulates over many frames, so only static sources belong in it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_bake(&self, device: &wgpu::Device, queue:&wgpu::Queue, encoder: &mut wgpu::CommandEncoder,
+        bake: &mut super::rnm_bake::RnmBake, mut transport:Option<&mut super::transport::Transport>, scene: &StaticScene,
         rt: &RayTracedShadowResources, rigid: Option<&RigidScene>, sky: &wgpu::TextureView, mut sources: Sources,
-        lamps:&[Emitter], sky_hash:u64, ray_budget:u32,
+        lamps:&[Emitter], sky_hash:u64, ray_budget:u32, direct:Option<&wgpu::TextureView>,
         timer: &mut dyn FnMut(&mut wgpu::CommandEncoder, u8, bool),
     ) -> Result<(), String> {
         sources.flags &= !(LOCAL_DIRECT | LOCAL_BOUNCE | FEEDBACK);
@@ -278,26 +226,44 @@ impl Tracer {
         sources.camera_pos_time=[0.0;4];
         let inputs = Self::bake_inputs(&sources,lamps,sky_hash);
         if bake.converged(&inputs) { return Ok(()); }
-        self.validate(device, rt, rigid, &sources, lamps, false, true)?;
-        let (emitter_buffer, active) = Self::emitter_buffer(device, &sources, lamps);
-        let mut params = Self::params(&sources, active, [0,0,1], None);
+        self.validate(device, rt, rigid, &sources, lamps, true)?;
+        let lamp_key=u64::from(inputs[17])|(u64::from(inputs[18])<<32);
+        let (emitter_buffer,active,tree_end)=self.map_emitter_buffer(device,&sources,lamps,lamp_key);
+        let mut params = Self::params(&sources, active, [0,0,1]);
+        params.emitter_counts[3]=tree_end;
         params.settings[3] = bake.bounces() as f32;
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label:Some("RC bake trace params"), contents:bytemuck::bytes_of(&params),usage:wgpu::BufferUsages::UNIFORM,
         });
+        // A batch can contain many tile windows, all using the same immutable
+        // scene uniform and resources. Reuse each pipeline's scene group for
+        // this recording only (the per-window bake parameters remain unique).
+        let scene_groups = std::cell::RefCell::new(Vec::<(*const wgpu::ComputePipeline, wgpu::BindGroup)>::new());
         let scene_group = |pipeline: &wgpu::ComputePipeline| {
-            let entries = self.scene_entries(&uniform, &emitter_buffer, scene, rt, rigid, sky, None);
-            device.create_bind_group(&wgpu::BindGroupDescriptor { label:Some("RC bake scene"),
-                layout:&pipeline.get_bind_group_layout(0),entries:&entries })
+            let key = std::ptr::from_ref(pipeline);
+            let mut groups = scene_groups.borrow_mut();
+            if let Some((_, group)) = groups.iter().find(|(p, _)| *p == key) { return group.clone(); }
+            let entries = self.scene_entries(&uniform, &emitter_buffer, scene, rt, rigid, sky);
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label:Some("RC bake scene"),
+                layout:&pipeline.get_bind_group_layout(0),entries:&entries });
+            groups.push((key,group.clone()));
+            group
         };
-        // Each path segment may perform a closest hit plus one shadow query
-        // for every fixture and each enabled celestial source. This is an
-        // upper bound on query calls, not a GPU timing or traversal bound.
-        let segment_cost = 1u32.saturating_add(active)
+        // Reservoir sampling limits the number of fixture visibility rays to
+        // four per reflected hit, regardless of the map's total fixture count.
+        let segment_cost = 1u32.saturating_add(active.min(4))
             .saturating_add(u32::from(sources.flags & SUN_BOUNCE != 0))
             .saturating_add(u32::from(sources.flags & MOON_BOUNCE != 0));
+        if let Some(t)=transport.as_deref_mut(){
+            let graph_scene=|pipeline:&wgpu::ComputePipeline,wanted:&[u32]|{
+                let mut entries=self.scene_entries(&uniform,&emitter_buffer,scene,rt,rigid,sky);
+                entries.retain(|e|wanted.contains(&e.binding));
+                device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("Cached GI transport scene"),layout:&pipeline.get_bind_group_layout(0),entries:&entries})
+            };
+            if !t.record(device,queue,encoder,inputs,bake.bounces(),ray_budget,segment_cost,sources.surface_bias,sources.sky_trace_distance,&graph_scene,&scene.pages,direct.unwrap_or(&self.empty_direct))?{return Ok(());}
+        }
         bake.record(device, encoder, inputs, sources.surface_bias, sources.sky_trace_distance,
-            &scene_group, &scene.pages, ray_budget, segment_cost, timer);
+            &scene_group, &scene.pages, ray_budget, segment_cost, transport.as_deref(),direct.unwrap_or(&self.empty_direct),timer);
         Ok(())
     }
 }
