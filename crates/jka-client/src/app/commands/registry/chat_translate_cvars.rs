@@ -6,13 +6,14 @@ use crate::chat_translation as ct;
 
 app_cvars! {
     APP_CG_CHATTRANSLATE {
-        runtime: CvarDef::new("cg_chatTranslate", "0", "0..2",
-            "Translate incoming chat: 0 off (nothing is sent anywhere), 1 only messages you pick in the console, 2 every message detected as another language.",
+        runtime: CvarDef::new("cg_chatTranslate", "1", "1..2 (0 legacy alias)",
+            "Translate incoming chat: 1 manual (0 legacy alias), 2 automatic. Outgoing translation is independent.",
             CvarType::Int { min: 0, max: 2 }, CvarFlags::ARCHIVE, LatchScope::None,
-            |app: &App| CvarValue::Int(app.chat_translation.settings.mode.index()),
+            |app: &App| CvarValue::Int(app.chat_translation.settings.mode.index().max(1)),
             |app, value| {
                 let CvarValue::Int(v) = value else { unreachable!("validated cvar type") };
-                if v != 0 && app.chat_translation.settings.provider == ct::ProviderKind::Local
+                let v = v.max(1);
+                if app.chat_translation.settings.provider == ct::ProviderKind::Local
                     && !app.chat_model_can_start(app.chat_llm.settings.translate_model())
                 {
                     app.request_chat_model_download(crate::app::chat_llm::ChatModelUse::Translation(ct::Mode::from_index(v)));
@@ -24,9 +25,9 @@ app_cvars! {
             }),
         config: CvarBinding {
             load_presentation: Some(|settings, _name, value| {
-                if let Ok(v) = value.trim().parse::<i32>() { settings.chat_translate.mode = ct::Mode::from_index(v); }
+                if let Ok(v) = value.trim().parse::<i32>() { settings.chat_translate.mode = ct::Mode::from_index(v.max(1)); }
             }),
-            archive: Some((28140, |state| state.presentation.chat_translate.mode.index().to_string())),
+            archive: Some((28140, |state| state.presentation.chat_translate.mode.index().max(1).to_string())),
             ..CvarBinding::NONE
         },
         implementations: []
@@ -116,6 +117,9 @@ app_cvars! {
                     app.chat_translation.settings.mode = ct::Mode::Off;
                 }
                 app.chat_translation.settings.provider = provider;
+                if provider != ct::ProviderKind::Local && app.chat_translation.settings.mode == ct::Mode::Off {
+                    app.chat_translation.settings.mode = ct::Mode::Manual;
+                }
                 app.chat_translation.key_note = None;
                 app.chat_translation_settings_changed();
                 Ok(())

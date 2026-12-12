@@ -335,3 +335,29 @@ fn gaps_merge_touching_solids_and_bound_with_infinities() {
     gaps(&mut [], &mut out);
     assert_eq!(out.len(), 1);
 }
+
+#[test]
+fn shared_world_columns_preserve_source_specific_layers() {
+    let mut g = CaptureGeometry::default();
+    slab(&mut g, [0.0, 512.0], [0.0, 512.0], [-32.0, 0.0]);
+    slab(&mut g, [128.0, 384.0], [64.0, 448.0], [96.0, 128.0]);
+    let first = region([16, 16]);
+    let shifted = Region { min: [64.0, 0.0], ..first };
+    let mut cache = SamplingCache::default();
+    let lower = classify_cached(&g, first, [80.0, 80.0, 2.0], 48.0, &mut cache, &|| Ok(())).unwrap();
+    assert_eq!(lower.stats.retained_columns, 0);
+    let seed = [240.0, 240.0, 130.0];
+    let upper = classify_cached(&g, shifted, seed, 176.0, &mut cache, &|| Ok(())).unwrap();
+    let fresh = classify(&g, shifted, seed, 176.0).unwrap();
+    assert!(upper.stats.retained_columns > 0);
+    assert!(upper.stats.sample_hits > 0);
+    assert_eq!(upper.landscape, fresh.landscape);
+    assert_eq!(upper.actors, fresh.actors);
+    for y in 0..shifted.dims[1] {
+        for x in 0..shifted.dims[0] {
+            let c = [i64::from(x), i64::from(y)];
+            assert_eq!(upper.references.get(c), fresh.references.get(c));
+        }
+    }
+    assert_eq!(upper.references.get([5, 7]), Some(129.0));
+}

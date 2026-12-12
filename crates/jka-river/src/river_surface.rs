@@ -206,6 +206,7 @@ pub struct RiverSurface {
     composite: Option<wgpu::RenderPipeline>,
     fused: bool,
     submerged: Option<wgpu::RenderPipeline>,
+    submerged_key: Option<(wgpu::TextureFormat, u32, wgpu::TextureFormat)>,
     submerged_inputs_layout: wgpu::BindGroupLayout,
     submerged_inputs: Option<wgpu::BindGroup>,
     inert_submerged_inputs: wgpu::BindGroup,
@@ -542,6 +543,7 @@ impl RiverSurface {
             composite: None,
             fused: false,
             submerged: None,
+            submerged_key: None,
             submerged_inputs_layout,
             submerged_inputs: None,
             inert_submerged_inputs,
@@ -592,6 +594,7 @@ impl RiverSurface {
         depth_compare: wgpu::CompareFunction,
         fused: bool,
     ) {
+        self.ensure_submerged_pipeline(device, format, samples, depth_format);
         if self
             .pipeline
             .as_ref()
@@ -703,28 +706,6 @@ impl RiverSurface {
             cache: None,
         });
         self.composite = Some(composite);
-        let submerged_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("river submerged optics"),
-            bind_group_layouts: &[
-                None,
-                Some(&self.body_layout),
-                None,
-                Some(&self.frame_layout),
-                Some(&self.submerged_inputs_layout),
-                None,
-                Some(&self.eye_read_layout),
-            ],
-            immediate_size: 0,
-        });
-        self.submerged = Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("river submerged optics"),
-            layout: Some(&submerged_layout),
-            vertex: wgpu::VertexState { module: &self.module, entry_point: Some("vs_submerged"), compilation_options: Default::default(), buffers: &[] },
-            fragment: Some(wgpu::FragmentState { module: &self.module, entry_point: Some("fs_submerged"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
-            primitive: Default::default(),
-            depth_stencil: Some(wgpu::DepthStencilState { format: depth_format, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }),
-            multisample: wgpu::MultisampleState { count: samples, ..Default::default() }, multiview_mask: None, cache: None,
-        }));
         // A line polygon pipeline is created only on devices that enable the
         // same wireframe feature used by the rest of r_showtris.
         let lines = device.features().contains(wgpu::Features::POLYGON_MODE_LINE);
@@ -909,6 +890,41 @@ impl RiverSurface {
     /// indirect field, live block list), for non-water material pipelines.
     pub fn body_layout(&self) -> &wgpu::BindGroupLayout {
         &self.body_layout
+    }
+
+    /// Shared depth-based medium. Thick fluids need only this pipeline,
+    /// not the water surface/composite/far/FFT presentation.
+    pub fn ensure_submerged_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat,
+        samples: u32, depth_format: wgpu::TextureFormat) {
+        let key = (format, samples, depth_format);
+        if self.submerged_key == Some(key) { return; }
+        let submerged_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("river submerged optics"),
+            bind_group_layouts: &[
+                None,
+                Some(&self.body_layout),
+                None,
+                Some(&self.frame_layout),
+                Some(&self.submerged_inputs_layout),
+                None,
+                Some(&self.eye_read_layout),
+            ],
+            immediate_size: 0,
+        });
+        self.submerged = Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("river submerged optics"),
+            layout: Some(&submerged_layout),
+            vertex: wgpu::VertexState { module: &self.module, entry_point: Some("vs_submerged"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState { module: &self.module, entry_point: Some("fs_submerged"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState { format: depth_format, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }),
+            multisample: wgpu::MultisampleState { count: samples, ..Default::default() }, multiview_mask: None, cache: None,
+        }));
+        self.submerged_key = Some(key);
+    }
+
+    pub fn submerged_ready_for(&self, format: wgpu::TextureFormat, samples: u32, depth_format: wgpu::TextureFormat) -> bool {
+        self.frame.is_some() && self.submerged_key == Some((format, samples, depth_format))
     }
 
     /// The view for block frustum culling only, when no water patch needs the
@@ -1108,8 +1124,7 @@ impl RiverSurface {
         });
         pass.set_pipeline(&self.eye_pipeline);
         pass.set_bind_group(3, frame, &[]);
-        // Standing in lava or slime is not underwater.
-        for river in rivers.iter().filter(|r| r.draw_enabled() && r.is_water()) {
+        for river in rivers.iter().filter(|r| r.draw_enabled()) {
             let (Some(body), Some(eye)) = (river.body_group(), river.eye_state()) else { continue; };
             pass.set_bind_group(0, &eye.classify, &[]);
             pass.set_bind_group(1, body, &[]);
@@ -1317,9 +1332,11 @@ impl RiverSurface {
         shadow: &wgpu::BindGroup, environment: Option<&wgpu::BindGroup>,
         rivers: &[crate::river_runtime::LiveRiver],
     ) {
-        let mut ambience = self.ambience_probe.take();
-        crate::river_ambience::Probe::update(&mut ambience, device, queue, encoder, self, rivers);
-        self.ambience_probe = ambience;
+        if crate::river_runtime::audio_rivers_present() {
+            let mut ambience = self.ambience_probe.take();
+            crate::river_ambience::Probe::update(&mut ambience, device, queue, encoder, self, rivers);
+            self.ambience_probe = ambience;
+        }
         if let Some(probe) = &mut self.audio_probe { probe.poll(device); }
         let Some(sample) = crate::river_runtime::audio_listener_probe() else { return; };
         if self.audio_probe.is_none() && self.frame.is_some() {

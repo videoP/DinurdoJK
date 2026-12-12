@@ -168,6 +168,7 @@ impl GameSession {
             extension_last_damage: None,
             player_position: None,
             ninja_fire_river_wet: None,
+            thick_fluid_contact: None,
             ocean_actors: Arc::new(Vec::new()),
             grass_actors: Arc::new(Vec::new()),
             grass_impacts: Arc::new(Vec::new()),

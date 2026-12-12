@@ -12,12 +12,10 @@ use std::{
 };
 
 pub use jka_emotes::manifest::{AudioAudience, AudioLane, AudioMode, Emote, Preview};
-static CUBIC_INTERPOLATION:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(true);
-pub fn set_cubic_interpolation(enabled:bool){CUBIC_INTERPOLATION.store(enabled,std::sync::atomic::Ordering::Relaxed);}
 static EFFECTS:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(true);
 pub fn set_effects_enabled(enabled:bool){EFFECTS.store(enabled,std::sync::atomic::Ordering::Relaxed);}
 pub fn effects_enabled()->bool{EFFECTS.load(std::sync::atomic::Ordering::Relaxed)}
-pub fn interpolation()->jka_emotes::Interpolation{if CUBIC_INTERPOLATION.load(std::sync::atomic::Ordering::Relaxed){jka_emotes::Interpolation::Cubic}else{jka_emotes::Interpolation::Linear}}
+pub fn interpolation()->jka_emotes::Interpolation{jka_emotes::Interpolation::Cubic}
 pub fn sample_body(clip:&jka_emotes::PoseClip,active:&Preview)->Vec<jka_assets::ghoul2::Matrix3x4>{
     let e=&active.emote;clip.sample_range_interpolated(active.elapsed_ms,e.fps,e.first_frame as usize,e.end_frame as usize,e.loop_start_frame.map(|n|n as usize).or(e.looping.then_some(e.first_frame as usize)),interpolation())
 }

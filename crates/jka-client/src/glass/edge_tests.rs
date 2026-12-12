@@ -120,7 +120,16 @@ fn glass_controls_gpu_preserve_pane_edges_and_exclude_foreground_halos() {
             512,
         );
         let background_view = world_background.create_view(&Default::default());
-        let mut recovery_settings = crate::glass::Settings::preset(crate::glass::Style::Bevy);
+        let mut recovery_settings = crate::glass::Settings::preset();
+        recovery_settings.blur = 0.0;
+        recovery_settings.distortion = 1.0;
+        recovery_settings.dispersion = 0.0;
+        recovery_settings.roughness = 0.12;
+        recovery_settings.thickness = 6.0;
+        recovery_settings.reflection = 1.0;
+        recovery_settings.frost = 1.0;
+        recovery_settings.edge_strength = 0.0;
+        recovery_settings.rim_strength = 0.0;
         recovery_settings.background_recovery = 1.0;
         let blur_settings = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
@@ -321,7 +330,11 @@ fn glass_controls_gpu_preserve_pane_edges_and_exclude_foreground_halos() {
             pass.draw(0..6, 1..2);
         }
         for case in 0..7 {
-            let mut settings = crate::glass::Settings::preset(crate::glass::Style::Bevy);
+            let mut settings = crate::glass::Settings::preset();
+            settings.dispersion = 0.0;
+            settings.thickness = 6.0;
+            settings.edge_strength = 0.0;
+            settings.rim_strength = 0.0;
             settings.distortion = 0.0;
             settings.reflection = 0.0;
             settings.roughness = 0.0;

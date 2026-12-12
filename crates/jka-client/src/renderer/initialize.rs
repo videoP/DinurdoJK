@@ -2920,7 +2920,7 @@ impl Renderer {
             film_grain_strength: 0.0,
             motion_blur_strength: 0.0,
             depth_of_field_strength: 0.0,
-            dof_mode: DofMode::Off,
+            dof_mode: DofMode::default(),
             crt_scope: ui::CrtScope::Off,
             crt_style: ui::CrtStyle::LottesFast,
             crt_quality: ui::CrtQuality::Fast,

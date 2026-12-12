@@ -62,16 +62,27 @@ pub fn prepare_physics_collision(
     Ok(bsp_physics_collision_mesh(&bsp, &mesh))
 }
 
-/// Riverbed collision for the developer river source: the current map's
-/// collision surfaces (`jka_assets::bsp::river::collision_surfaces`) and,
-/// with `with_capture` (`r_riverCaptureMode 1`), its full capture geometry.
-/// Re-reads the BSP; callers cache the result per map.
+/// Owned VFS inputs for a lazy fluid job. Map generation is also tracked by
+/// the render owner so same-name map reloads never reuse stale collision.
+#[derive(Clone, Debug)]
+pub struct RiverMapInput {
+    pub root: std::path::PathBuf,
+    pub game: Option<std::path::PathBuf>,
+    pub source: MapSource,
+    pub allow_asset_overrides: bool,
+}
+
+/// Lazy river collision. Build only the representation the caller requests;
+/// mode 1 needs capture geometry, not a second legacy triangle reconstruction.
+/// Called by the shared fluid worker, which caches each representation per map.
 pub fn river_collision_triangles(
     root: &Path,
     game: Option<&Path>,
     source: &MapSource,
     allow_asset_overrides: bool,
     with_capture: bool,
+    with_legacy: bool,
+    expected_map_hash: u64,
 ) -> Result<jka_assets::bsp::river::RiverCollision, String> {
     let MapSource::Bsp(name) = source else {
         return Err("river sources need a compiled BSP map".into());
@@ -83,9 +94,12 @@ pub fn river_collision_triangles(
         .read(&asset_name, MAX_FILE_BYTES)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("Map {asset_name} not found on the game/base asset search path"))?;
+    if super::map_content_hash(&asset.bytes) != expected_map_hash {
+        return Err("fluid BSP differs from the loaded map".into());
+    }
     let bsp = Bsp::parse(&asset.bytes).map_err(|error| error.to_string())?;
     Ok(jka_assets::bsp::river::RiverCollision {
-        surfaces: jka_assets::bsp::river::collision_surfaces(&bsp)?,
+        surfaces: if with_legacy { jka_assets::bsp::river::collision_surfaces(&bsp)? } else { Vec::new() },
         capture: with_capture.then(|| jka_assets::bsp::river::capture_geometry(&bsp)).transpose()?,
     })
 }

@@ -18,6 +18,8 @@ pub(crate) struct VideoLoadState {
     pub anisotropy: Option<f32>,
     pub legacy_split_toning_enabled: Option<bool>,
     pub split_toning_strength_seen: bool,
+    pub dof_mode_seen: bool,
+    pub dof_strength_seen: bool,
 }
 #[derive(Clone, Copy)]
 pub(crate) struct CvarBinding {

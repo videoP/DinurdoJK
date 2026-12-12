@@ -750,8 +750,8 @@ impl CrtReferenceResolution {
 /// Controls where the existing depth-of-field blur is actually evaluated.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DofMode {
-    #[default]
     Off,
+    #[default]
     UnderwaterOnly,
     On,
 }
@@ -1153,9 +1153,7 @@ pub const VIDEO_ROW_TEXTURE_COMPRESSION: usize = 104;
 
 pub const VIDEO_ROW_PATCH_SUBDIVISIONS: usize = 105;
 pub const VIDEO_ROW_PATCH_LOD_ERROR: usize = 106;
-pub const VIDEO_ROW_PATCH_STITCHING: usize = 107;
 pub const VIDEO_ROW_DRAW_CURVES: usize = 108;
-pub const VIDEO_ROW_PATCH_STATS: usize = 109;
 pub const VIDEO_ROW_MODEL_LOD_SCALE: usize = 110;
 
 pub const ENV_ROW_WEATHER_WIND_SPEED: usize = 8;

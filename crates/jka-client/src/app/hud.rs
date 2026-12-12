@@ -322,7 +322,7 @@ impl App {
             chat_input_selected: self.chat_input_selected,
             chat_emoji_atlas: None, // Installed by the renderer, never by app snapshots.
             chat_emoji_picker_available: self.chat_emoji_picker.can_show(self.chat_settings.emojis),
-            chat_translate_outgoing_available: self.chat_translation.settings.mode != crate::chat_translation::Mode::Off,
+            chat_translate_outgoing_available: true,
             chat_settings: self.chat_settings,
             chat_anim: self.chat_anim_ui(Instant::now()),
             chat_lines,
@@ -426,6 +426,7 @@ impl App {
             world_gi_progress: self.world_gi_progress.filter(|(completed,_)| *completed < 1000).map(|(completed,label)| MapLoadingBar {
                 phase: crate::ui::MapLoadingPhase::Gpu,label,completed,total:1000,skipped:false,no_work:false,
             }),
+            fluid_spawn_progress: None, // render-owned, like shader compile progress
             static_ao_progress: self
                 .static_ao_progress
                 .map(|(completed, total)| MapLoadingBar {

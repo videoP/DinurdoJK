@@ -158,24 +158,8 @@ const PROTRUSION_APEX_BAND: f32 = 0.75;
 pub(crate) const MAX_GPU_JIGGLE_REGIONS: usize = 5;
 const NO_GPU_JIGGLE_REGION: u32 = u32::MAX;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum JiggleSolver {
-    KawaiiPhysics,
-    JigglePhysics,
-}
-
-impl JiggleSolver {
-    pub(crate) fn from_u8(value: u8) -> Self {
-        if value == 1 { Self::JigglePhysics } else { Self::KawaiiPhysics }
-    }
-}
-
-/// Live user tuning layered on top of the per-model/auto profile. KawaiiPhysics
-/// keeps its damping/stiffness multipliers; JigglePhysics exposes the upstream
-/// one-child Motionless Root controls separately so the two solvers stay A/B-able.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct JiggleTuning {
-    pub solver: JiggleSolver,
     pub overall_strength: f32,
     pub breast_strength: f32,
     pub glute_strength: f32,
@@ -186,15 +170,6 @@ pub(crate) struct JiggleTuning {
     /// envelope. Bottom + raises the lower edge; top - lowers the upper edge.
     pub glute_jiggle_bottom_z: f32,
     pub glute_jiggle_top_z: f32,
-    /// naelstrof/JigglePhysics parameters. These follow the source's authorable
-    /// 0..1 controls for a one-child rig with Motionless Root, which is the
-    /// source's recommended setup for breasts.
-    pub jp_stiffness: f32,
-    pub jp_drag: f32,
-    pub jp_air_drag: f32,
-    pub jp_stretch: f32,
-    pub jp_soften: f32,
-    pub jp_gravity: f32,
     /// How strongly the entity's own origin acceleration (start/stop, jump,
     /// landing, direction change) kicks the tissue. Constant-velocity travel
     /// never contributes at any setting.
@@ -270,7 +245,6 @@ impl JiggleRemeshTuning {
 impl Default for JiggleTuning {
     fn default() -> Self {
         Self {
-            solver: JiggleSolver::KawaiiPhysics,
             overall_strength: 1.0,
             breast_strength: 1.0,
             glute_strength: 1.0,
@@ -279,12 +253,6 @@ impl Default for JiggleTuning {
             damping_scale: 1.0,
             glute_jiggle_bottom_z: 0.0,
             glute_jiggle_top_z: 0.0,
-            jp_stiffness: 0.4,
-            jp_drag: 0.4,
-            jp_air_drag: 0.1,
-            jp_stretch: 0.8,
-            jp_soften: 0.0,
-            jp_gravity: 0.0,
             locomotion: 1.0,
             impulse_cap: 0.5,
             swirl: 0.35,
@@ -327,10 +295,6 @@ struct RegionSpec {
     name: String,
     surfaces: Vec<String>,
     anchor_terms: Vec<AnchorTerm>,
-    /// Parent/root for the naelstrof/JigglePhysics one-child virtual rig
-    /// (thoracic/pelvis); falls back to the dominant anchor bone after mask
-    /// compilation if the skeleton lacks it.
-    solver_root_bone: Option<usize>,
     center: [f32; 3],
     radius: [f32; 3],
     response: [f32; 3],
@@ -485,7 +449,7 @@ impl JiggleProfile {
             regions: vec![RegionSpec {
                 name: "breast".into(), surfaces: vec![],
                 anchor_terms: vec![AnchorTerm { bone_index: 0, weight: 1.0, point: [1.0, 0.0, 0.0] }],
-                solver_root_bone: Some(0), center: [1.0, 0.0, 0.0], radius: [1.0; 3],
+                center: [1.0, 0.0, 0.0], radius: [1.0; 3],
                 response: [1.0; 3], stiffness: 0.2, damping: 0.1, max_offset: 4.0,
                 strength: 1.0, side: RegionSide::PositiveX,
                 motion_bottom_z: None,
@@ -629,7 +593,6 @@ impl JiggleProfile {
                         name: name.into(),
                         surfaces: chest_surfaces.clone(),
                         anchor_terms: Vec::new(),
-                        solver_root_bone: Some(thoracic),
                         center, radius,
                         response: [0.45, 0.80, 1.00],
                         stiffness: 0.10, damping: 0.18, max_offset: 1.15,
@@ -686,7 +649,6 @@ impl JiggleProfile {
                         name: name.into(),
                         surfaces: hip_surfaces.clone(),
                         anchor_terms: Vec::new(),
-                        solver_root_bone: Some(pelvis),
                         center, radius,
                         response: [0.30, 0.80, 1.00],
                         stiffness: 0.12, damping: 0.20, max_offset: 0.95,
@@ -724,7 +686,6 @@ impl JiggleProfile {
                 glm,
                 surfaces,
                 allowed_bones,
-                lower,
                 bottom,
                 top,
             ) {
@@ -890,13 +851,6 @@ impl JiggleProfile {
 
         for region in &mut regions {
             region.anchor_terms = compile_region_anchor(glm, gla, region)?;
-            if region.solver_root_bone.is_none() {
-                region.solver_root_bone = region
-                    .anchor_terms
-                    .iter()
-                    .max_by(|a, b| a.weight.total_cmp(&b.weight))
-                    .map(|term| term.bone_index);
-            }
         }
 
         Ok(Self { regions, lod_masks, gpu_compatible, source_anatomy })
@@ -1348,7 +1302,7 @@ impl JiggleProfile {
         let mut total = [0.0f32; 3];
         let mut count = 0u32;
         for region in self.regions.iter().filter(|region| region.name.contains(name)) {
-            if let Some((point, _root)) = region_anchor_root(region, pose, axis, origin) {
+            if let Some(point) = region_anchor(region, pose, axis, origin) {
                 for i in 0..3 {
                     total[i] += point[i] + origin[i];
                 }
@@ -1374,33 +1328,26 @@ struct RegionState {
     /// Particle and its previous fixed step, origin-relative.
     position: [f32; 3],
     prev_position: [f32; 3],
-    /// Origin-relative anchor/root at the last fixed step.
+    /// Origin-relative anchor at the last fixed step.
     last_anchor: [f32; 3],
-    last_root: [f32; 3],
-    /// Actual root at the last step, before reference-rate input timing.
-    last_input_root: [f32; 3],
     /// Anchor motion over the last fixed step; swirl bends only the velocity
     /// relative to it.
     last_anchor_step: [f32; 3],
-    /// Origin-relative anchor/root at the last frame that ran fixed steps.
+    /// Origin-relative anchor at the last frame that ran fixed steps.
     latch_anchor: [f32; 3],
-    latch_root: [f32; 3],
     /// Particle-minus-anchor at the latest fixed step. The async presenter
     /// interpolates completed snapshots rather than delaying the solve here.
     offset: [f32; 3],
 }
 
 impl RegionState {
-    fn at_rest(anchor: [f32; 3], root: [f32; 3]) -> Self {
+    fn at_rest(anchor: [f32; 3]) -> Self {
         Self {
             valid: true,
             position: anchor,
             prev_position: anchor,
             last_anchor: anchor,
-            last_root: root,
-            last_input_root: root,
             latch_anchor: anchor,
-            latch_root: root,
             ..Self::default()
         }
     }
@@ -1459,14 +1406,13 @@ impl JiggleSystem {
         tuning: JiggleTuning,
     ) {
         let hz = hz.clamp(30, 240);
-        if (self.enabled && !enabled) || self.tuning.solver != tuning.solver || self.hz != hz {
+        if (self.enabled && !enabled) || self.hz != hz {
             self.entities.clear();
         }
         self.enabled = enabled;
         self.hz = hz;
         self.max_substeps = tickrate::catch_up_steps(max_substeps, hz);
         self.tuning = JiggleTuning {
-            solver: tuning.solver,
             overall_strength: tuning.overall_strength.clamp(0.0, 2.0),
             breast_strength: tuning.breast_strength.clamp(0.0, 2.0),
             glute_strength: tuning.glute_strength.clamp(0.0, 2.0),
@@ -1475,12 +1421,6 @@ impl JiggleSystem {
             damping_scale: tuning.damping_scale.clamp(0.0, 3.0),
             glute_jiggle_bottom_z: tuning.glute_jiggle_bottom_z.clamp(-8.0, 8.0),
             glute_jiggle_top_z: tuning.glute_jiggle_top_z.clamp(-8.0, 8.0),
-            jp_stiffness: tuning.jp_stiffness.clamp(0.0, 1.0),
-            jp_drag: tuning.jp_drag.clamp(0.0, 1.0),
-            jp_air_drag: tuning.jp_air_drag.clamp(0.0, 1.0),
-            jp_stretch: tuning.jp_stretch.clamp(0.0, 1.0),
-            jp_soften: tuning.jp_soften.clamp(0.0, 1.0),
-            jp_gravity: tuning.jp_gravity.clamp(0.0, 2.0),
             locomotion: tuning.locomotion.clamp(0.0, 2.0),
             impulse_cap: tuning.impulse_cap.clamp(0.0, 3.0),
             swirl: tuning.swirl.clamp(0.0, 1.0),
@@ -1533,7 +1473,7 @@ impl JiggleSystem {
         let anchors = profile
             .regions
             .iter()
-            .map(|region| region_anchor_root(region, pose, axis, origin))
+            .map(|region| region_anchor(region, pose, axis, origin))
             .collect::<Vec<_>>();
 
         let raw_dt = (time_ms - state.last_time_ms) as f32 * 0.001;
@@ -1547,7 +1487,7 @@ impl JiggleSystem {
                 .iter()
                 .zip(&anchors)
                 .any(|(region_state, anchor)| {
-                    anchor.is_some_and(|(anchor, _)| {
+                    anchor.is_some_and(|anchor| {
                         region_state.valid
                             && distance(region_state.latch_anchor, anchor) > TELEPORT_DISTANCE
                     })
@@ -1564,8 +1504,8 @@ impl JiggleSystem {
             state.regions = anchors
                 .iter()
                 .map(|anchor| {
-                    anchor.map_or_else(RegionState::default, |(anchor, root)| {
-                        RegionState::at_rest(anchor, root)
+                    anchor.map_or_else(RegionState::default, |anchor| {
+                        RegionState::at_rest(anchor)
                     })
                 })
                 .collect();
@@ -1629,11 +1569,11 @@ impl JiggleSystem {
                 .iter()
                 .zip(state.regions.iter_mut().zip(&anchors))
             {
-                let Some((anchor, root)) = *anchor else {
+                let Some(anchor) = *anchor else {
                     continue;
                 };
                 if !region_state.valid {
-                    *region_state = RegionState::at_rest(anchor, root);
+                    *region_state = RegionState::at_rest(anchor);
                     continue;
                 }
                 // Mirrored per side so left/right orbit symmetrically.
@@ -1669,160 +1609,40 @@ impl JiggleSystem {
 
                 // Dinurdo rate conversion: slider inputs describe the existing
                 // 60 Hz response. Convert after region/size multipliers, leaving
-                // the two solver equations and world-unit travel limits alone.
-                let kawaii = (tuning.solver == JiggleSolver::KawaiiPhysics).then(|| {
-                    tickrate::reference_response(
-                        (region.stiffness * tuning.stiffness_scale * region_stiffness)
-                            .clamp(0.0, 0.999),
-                        (region.damping * tuning.damping_scale * region_damping).clamp(0.0, 0.999),
-                        fixed_step,
-                    )
-                });
-                let jiggle_reference = tickrate::JiggleReference {
-                    stiffness: (tuning.jp_stiffness * size_stiffness).clamp(0.0, 1.0),
-                    drag: tuning.jp_drag.clamp(0.0, 1.0),
-                    air_drag: tuning.jp_air_drag.clamp(0.0, 1.0),
-                    stretch: tuning.jp_stretch.clamp(0.0, 1.0),
-                    soften: tuning.jp_soften.clamp(0.0, 1.0),
-                    gravity: tuning.jp_gravity.clamp(0.0, 2.0),
-                };
-                let jiggle = (tuning.solver == JiggleSolver::JigglePhysics).then(|| {
-                    let mut inputs = tickrate::jiggle_inputs(
-                        jiggle_reference.stiffness,
-                        jiggle_reference.drag,
-                        jiggle_reference.air_drag,
-                        jiggle_reference.stretch,
-                        fixed_step,
-                    );
-                    inputs.soften = jiggle_reference.soften;
-                    inputs
-                });
-                let raw_gravity_step = [
-                    0.0,
-                    0.0,
-                    -800.0 * jiggle_reference.gravity * fixed_step * fixed_step,
-                ];
+                // the KawaiiPhysics equations and world-unit travel limits alone.
+                let kawaii = tickrate::reference_response(
+                    (region.stiffness * tuning.stiffness_scale * region_stiffness).clamp(0.0, 0.999),
+                    (region.damping * tuning.damping_scale * region_damping).clamp(0.0, 0.999),
+                    fixed_step,
+                );
 
                 for (&fraction, &(kick, impulse)) in fractions.iter().zip(&kicks) {
                     let input_target = lerp(region_state.latch_anchor, anchor, fraction);
-                    let input_root = lerp(region_state.latch_root, root, fraction);
                     let target = tickrate::reference_anchor(
                         input_target,
                         region_state.last_anchor,
                         fixed_step,
                     );
-                    let root_at = tickrate::reference_anchor(
-                        input_root,
-                        region_state.last_input_root,
-                        fixed_step,
-                    );
-                    let jiggle = jiggle.map(|inputs| {
-                        if inputs.soften > 0.0 {
-                            tickrate::softened_jiggle_inputs(
-                                jiggle_reference,
-                                region_state.position,
-                                region_state.prev_position,
-                                root_at,
-                                region_state.last_root,
-                                target,
-                                kick,
-                                impulse,
-                                fixed_step,
-                            )
-                        } else {
-                            inputs
-                        }
-                    });
-                    let (force_scale, impulse_scale) = match tuning.solver {
-                        JiggleSolver::KawaiiPhysics => {
-                            let inputs = kawaii.expect("selected Kawaii rate inputs");
-                            (inputs.force_scale, inputs.impulse_scale)
-                        }
-                        JiggleSolver::JigglePhysics => {
-                            let inputs = jiggle.expect("selected Jiggle rate inputs");
-                            (inputs.force_scale, inputs.impulse_scale)
-                        }
-                    };
-                    let kick = mul(kick, if impulse { impulse_scale } else { force_scale });
-                    let gravity_step =
-                        jiggle.map_or([0.0; 3], |inputs| mul(raw_gravity_step, inputs.force_scale));
+                    let kick = mul(kick, if impulse { kawaii.impulse_scale } else { kawaii.force_scale });
                     let previous = region_state.position;
-                    let next = match tuning.solver {
-                        JiggleSolver::KawaiiPhysics => {
-                            let kawaii = kawaii.expect("selected Kawaii rate inputs");
-                            let damping = kawaii.damping;
-                            let stiffness = kawaii.stiffness;
-                            // KawaiiPhysics Verlet core on one virtual soft point.
-                            // Velocity is frame-relative (Kawaii simulates in
-                            // component space), damping is raw per-step, and
-                            // stiffness keeps the source exponent form.
-                            let stiffness_pull =
-                                1.0 - (1.0 - stiffness).powf(self.hz as f32 * fixed_step);
-                            let velocity = swirl_velocity(
-                                sub(region_state.position, region_state.prev_position),
-                                region_state.last_anchor_step,
-                                swirl_axis,
-                                swirl_angle,
-                            );
-                            let mut next = add(region_state.position, mul(velocity, 1.0 - damping));
-                            next = add(next, kick);
-                            add(next, mul(sub(target, next), stiffness_pull))
-                        }
-                        JiggleSolver::JigglePhysics => {
-                            let jiggle = jiggle.expect("selected Jiggle rate inputs");
-                            // Ported from naelstrof/JigglePhysics (MIT); see
-                            // LICENSE-JigglePhysics-MIT. Motionless Root one-child
-                            // solve, run in the origin-relative frame so Air Drag
-                            // acts on root animation/turning, not steady travel.
-                            let drag = jiggle.drag;
-                            let air_drag = jiggle.air_drag;
-                            let stiffness = jiggle.stiffness;
-                            let soften = jiggle.soften;
-                            let stretch = jiggle.stretch;
-                            let angle_elasticity = stiffness * stiffness;
-                            let length_elasticity = (1.0 + (stiffness - 1.0) * stretch).powi(2);
-                            let particle_delta =
-                                sub(region_state.position, region_state.prev_position);
-                            let parent_delta = sub(root_at, region_state.last_root);
-                            // Exact JigglePhysics Verlet decomposition: parent
-                            // motion uses Air Drag; child-local motion uses Drag.
-                            let local_space_velocity = sub(particle_delta, parent_delta);
-                            let local_space_velocity = if swirl_angle != 0.0 {
-                                rotate_about(local_space_velocity, swirl_axis, swirl_angle)
-                            } else {
-                                local_space_velocity
-                            };
-                            let mut next = add(
-                                region_state.position,
-                                add(
-                                    mul(parent_delta, 1.0 - air_drag),
-                                    mul(local_space_velocity, 1.0 - drag),
-                                ),
-                            );
-                            next = add(add(next, gravity_step), kick);
-
-                            // Direct-child Motionless Root angle/rest constraint.
-                            let rest_length = distance(root_at, target).max(0.001);
-                            let normalized_error =
-                                (distance(next, target) / rest_length).clamp(0.0, 1.0);
-                            let soften_factor = normalized_error.powf(soften * 2.0);
-                            next = lerp(
-                                next,
-                                target,
-                                (angle_elasticity * soften_factor).clamp(0.0, 1.0),
-                            );
-
-                            // Preserve the authored root->child length with the
-                            // source-shaped stretch/elasticity control.
-                            let from_root = sub(next, root_at);
-                            let from_root_len = length(from_root);
-                            if from_root_len > 0.0001 {
-                                let length_target =
-                                    add(root_at, mul(from_root, rest_length / from_root_len));
-                                next = lerp(next, length_target, length_elasticity.clamp(0.0, 1.0));
-                            }
-                            next
-                        }
+                    let next = {
+                        let damping = kawaii.damping;
+                        let stiffness = kawaii.stiffness;
+                        // KawaiiPhysics Verlet core on one virtual soft point.
+                        // Velocity is frame-relative (Kawaii simulates in
+                        // component space), damping is raw per-step, and
+                        // stiffness keeps the source exponent form.
+                        let stiffness_pull =
+                            1.0 - (1.0 - stiffness).powf(self.hz as f32 * fixed_step);
+                        let velocity = swirl_velocity(
+                            sub(region_state.position, region_state.prev_position),
+                            region_state.last_anchor_step,
+                            swirl_axis,
+                            swirl_angle,
+                        );
+                        let mut next = add(region_state.position, mul(velocity, 1.0 - damping));
+                        next = add(next, kick);
+                        add(next, mul(sub(target, next), stiffness_pull))
                     };
                     region_state.prev_position = previous;
                     region_state.position = next;
@@ -1848,11 +1668,8 @@ impl JiggleSystem {
                     region_state.offset = offset;
                     region_state.last_anchor_step = sub(input_target, region_state.last_anchor);
                     region_state.last_anchor = input_target;
-                    region_state.last_input_root = input_root;
-                    region_state.last_root = root_at;
                 }
                 region_state.latch_anchor = anchor;
-                region_state.latch_root = root;
             }
         }
 
@@ -1905,7 +1722,7 @@ fn symmetrize_pair(regions: &mut [RegionSpec], left: &str, right: &str) {
     }
 }
 
-/// Dinurdo input extension, outside both solver equations. A discontinuous
+/// Dinurdo input extension, outside the KawaiiPhysics solve equations. A discontinuous
 /// step-up can create two large kicks (rise and stop); limit each full vector
 /// before the region solve so direction is preserved and steps cannot inject
 /// the old maximum response into both breasts and glutes.
@@ -1940,13 +1757,13 @@ fn locomotion_kick(
     locomotion_input(delta, previous, strength, impulse_cap, fixed_step).0
 }
 
-/// Origin-relative (world axes) anchor and solver root for one region.
-fn region_anchor_root(
+/// Origin-relative (world axes) anchor for one region.
+fn region_anchor(
     region: &RegionSpec,
     pose: &[Matrix3x4],
     axis: [[f32; 3]; 3],
     origin: [f32; 3],
-) -> Option<([f32; 3], [f32; 3])> {
+) -> Option<[f32; 3]> {
     let mut anchor_model = [0.0f32; 3];
     for term in &region.anchor_terms {
         let point = transform_point(pose.get(term.bone_index)?, term.point);
@@ -1955,12 +1772,7 @@ fn region_anchor_root(
         anchor_model[2] += point[2] * term.weight;
     }
     let anchor = sub(model_to_jka_world(anchor_model, axis, origin), origin);
-    let root = region
-        .solver_root_bone
-        .and_then(|bone_index| pose.get(bone_index))
-        .map(|matrix| sub(model_to_jka_world(transform_point(matrix, [0.0; 3]), axis, origin), origin))
-        .unwrap_or(anchor);
-    Some((anchor, root))
+    Some(anchor)
 }
 
 /// Bend only the anchor-relative part of a Verlet velocity around the model
@@ -2294,7 +2106,6 @@ fn fit_stomach_region(
     glm: &GlmModel,
     surfaces: Vec<String>,
     allowed_bones: Vec<usize>,
-    root: usize,
     bottom: f32,
     top: f32,
 ) -> Option<RegionSpec> {
@@ -2393,7 +2204,6 @@ fn fit_stomach_region(
         name: "stomach".into(),
         surfaces,
         anchor_terms: Vec::new(),
-        solver_root_bone: Some(root),
         center: [0.0, -depth, (bottom + top) * 0.5],
         radius: [width, 1.0, height * 0.5],
         response: [0.25, 0.85, 1.0],
@@ -2958,7 +2768,7 @@ mod tests {
     }
 
     #[test]
-    fn stomach_both_solvers_respond_to_acceleration_and_pack_cpu_gpu_equally() {
+    fn stomach_kawaii_respond_to_acceleration_and_pack_cpu_gpu_equally() {
         let gla = synthetic_source_gla();
         let mut glm = synthetic_source_glm();
         let start = add_test_abdomen(&mut glm, 3.0, 0.0);
@@ -2972,9 +2782,8 @@ mod tests {
         ];
         let pose = vec![identity; gla.skeleton.len()];
         let axis = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-        for solver in [JiggleSolver::KawaiiPhysics, JiggleSolver::JigglePhysics] {
+        {
             let tuning = JiggleTuning {
-                solver,
                 stomach_strength: 1.25,
                 breast_strength: 0.0,
                 glute_strength: 0.0,
@@ -2987,7 +2796,7 @@ mod tests {
             }
             let snapshot =
                 system.simulate_snapshot(1, "belly", &profile, &pose, axis, [3.0, 0.0, 0.0], 51);
-            assert!(length(snapshot.offsets[4]) > 0.001, "{solver:?}");
+            assert!(length(snapshot.offsets[4]) > 0.001);
             assert!(snapshot.offsets.iter().flatten().all(|v| v.is_finite()));
             let surface = &glm.lods[0].surfaces[0];
             let mut skinned = jka_assets::ghoul2::skin_glm_surface(surface, &pose).unwrap();
@@ -3025,7 +2834,6 @@ mod tests {
             assert_eq!(source_region.damping, stock.damping);
             assert_eq!(source_region.max_offset, stock.max_offset);
             assert_eq!(source_region.strength, stock.strength);
-            assert_eq!(source_region.solver_root_bone, stock.solver_root_bone);
         }
     }
 

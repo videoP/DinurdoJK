@@ -267,7 +267,6 @@ impl LavaTrailField {
     pub fn cell_cm(&self) -> f32 { match self.0 {} }
     pub fn shift(&mut self, _cells: [i32; 2]) { match self.0 {} }
     pub fn pending_shift(&self) -> [i32; 2] { match self.0 {} }
-    pub fn set_field_noise(&mut self, _enabled: bool) { match self.0 {} }
     pub fn encode(&mut self, _queue: &wgpu::Queue, _encoder: &mut wgpu::CommandEncoder,
         _frame: &crate::LavaTrailFrame<'_>) -> Result<bool, String> { match self.0 {} }
     pub fn velocity_density(&self) -> Option<&wgpu::TextureView> { match self.0 {} }

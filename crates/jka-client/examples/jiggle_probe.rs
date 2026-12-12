@@ -4,7 +4,7 @@
 #[path = "../src/cgame/jiggle.rs"]
 mod jiggle;
 
-use jiggle::{JiggleProfile, JiggleSolver, JiggleSystem, JiggleTuning};
+use jiggle::{JiggleProfile, JiggleSystem, JiggleTuning};
 use jka_assets::{
     body_shape::{anny, BodyShapeParams},
     ghoul2::*,
@@ -151,14 +151,13 @@ fn probe(
             ];
             let pose = vec![identity; gla.num_bones()];
             let axis = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-            for solver in [JiggleSolver::KawaiiPhysics, JiggleSolver::JigglePhysics] {
+            {
                 let mut system = JiggleSystem::default();
                 system.set_config(
                     true,
                     60,
                     4,
                     JiggleTuning {
-                        solver,
                         stomach_strength: 1.0,
                         ..Default::default()
                     },
@@ -180,7 +179,7 @@ fn probe(
                 assert!(motion.iter().all(|v| v.is_finite()));
                 assert!(
                     motion.iter().map(|v| v * v).sum::<f32>().sqrt() > 0.01,
-                    "{model}: {solver:?} did not move stomach"
+                    "{model}: KawaiiPhysics did not move stomach"
                 );
             }
         }

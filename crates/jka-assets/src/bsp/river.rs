@@ -501,8 +501,8 @@ pub struct CaptureGeometry {
     pub meshes: Vec<CaptureMesh>,
 }
 
-/// One map's river collision, read once per map: the legacy surfaces and,
-/// once a river was placed with `r_riverCaptureMode 1`, the capture geometry.
+/// One map's lazily prepared river collision representations. Legacy surfaces
+/// and capture geometry are built only when the selected mode needs them.
 #[derive(Clone, Debug, Default)]
 pub struct RiverCollision {
     pub surfaces: Vec<CollisionSurface>,

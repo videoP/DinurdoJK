@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 // audio publishes the current ear (JKA coordinates); the renderer publishes
 // completed readbacks only, with a position/time so stale or distant results
 // cannot muffle audio after teleports, map changes or spectator transitions.
+static CONTACT_RIVERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static AUDIO_RIVERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static AUDIO_EYE: [std::sync::atomic::AtomicU32; 3] = [
     std::sync::atomic::AtomicU32::new(0),
@@ -41,6 +42,7 @@ static AUDIO_RESULT_FOOT: [std::sync::atomic::AtomicU32; 3] = [
     std::sync::atomic::AtomicU32::new(0),
     std::sync::atomic::AtomicU32::new(0),
 ];
+static AUDIO_RESULT_THICK_FOOT: AtomicU8 = AtomicU8::new(0);
 static AUDIO_RESULT_FOOT_WET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static AUDIO_RESULT_CAMERA_WET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static AUDIO_RESULT_TIME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -52,21 +54,24 @@ fn audio_clock_ms() -> u64 {
 }
 
 /// Render-thread river lifecycle. Invalidates all results on map unload.
-pub fn set_audio_rivers_present(present: bool) {
-    let previous = AUDIO_RIVERS.swap(present, Ordering::AcqRel);
-    if previous && !present { crate::river_ambience::invalidate(); }
-    if !present {
+pub fn set_river_probe_presence(water: bool, contacts: bool) {
+    let previous = AUDIO_RIVERS.swap(water, Ordering::AcqRel);
+    if previous && !water { crate::river_ambience::invalidate(); }
+    let contacts = water || contacts;
+    let previous_contact = CONTACT_RIVERS.swap(contacts, Ordering::AcqRel);
+    if previous_contact && !contacts {
         AUDIO_EYE_TIME.store(0, Ordering::Release);
         AUDIO_RESULT_SEQ.fetch_add(1, Ordering::AcqRel);
         AUDIO_RESULT_TIME.store(0, Ordering::Relaxed);
         AUDIO_RESULT_WET.store(false, Ordering::Relaxed);
         AUDIO_RESULT_FOOT_WET.store(false, Ordering::Relaxed);
+        AUDIO_RESULT_THICK_FOOT.store(0, Ordering::Relaxed);
         AUDIO_RESULT_CAMERA_WET.store(false, Ordering::Relaxed);
         AUDIO_RESULT_SEQ.fetch_add(1, Ordering::Release);
     }
 }
 
-/// The probe tracks the listener's eye (audio filtering) and foot (JKA
+/// The probe tracks the listener's eye (water audio filtering) and foot (JKA
 /// water-touch transition) independently, against the same displaced surface.
 #[derive(Clone, Copy, Debug)]
 pub struct AudioListenerProbe {
@@ -79,15 +84,33 @@ pub struct RiverAudioContact {
     pub eye: bool,
     pub foot: bool,
     pub camera: bool,
+    /// Packed kind + depth from the same async 1-pixel contact probe.
+    pub thick_foot: u8,
+    pub sampled_foot: [f32; 3],
+}
+
+impl RiverAudioContact {
+    /// 1..127 = slime, 128..254 = lava; remainder is depth in map units.
+    pub fn thick_splash(self) -> Option<(FluidKind, [f32; 3])> {
+        let (kind, depth) = match self.thick_foot {
+            1..=127 => (FluidKind::Slime, self.thick_foot - 1),
+            128..=254 => (FluidKind::Lava, self.thick_foot - 128),
+            _ => return None,
+        };
+        let mut at = self.sampled_foot;
+        at[2] += f32::from(depth);
+        Some((kind, at))
+    }
 }
 
 pub fn audio_rivers_present() -> bool { AUDIO_RIVERS.load(Ordering::Acquire) }
+pub fn contact_rivers_present() -> bool { CONTACT_RIVERS.load(Ordering::Acquire) }
 
 /// Session thread: publish one listener probe and consume the newest fresh
 /// asynchronous result. Unavailable/outdated samples return None, not dry;
 /// callers must not synthesize water-leave sounds from missing GPU results.
 pub fn listener_water_contact(eye: [f32; 3], foot: [f32; 3]) -> Option<RiverAudioContact> {
-    if !audio_rivers_present() || !eye.iter().chain(foot.iter()).all(|v| v.is_finite()) {
+    if !contact_rivers_present() || !eye.iter().chain(foot.iter()).all(|v| v.is_finite()) {
         return None;
     }
     AUDIO_EYE_SEQ.fetch_add(1, Ordering::AcqRel);
@@ -101,6 +124,7 @@ pub fn listener_water_contact(eye: [f32; 3], foot: [f32; 3]) -> Option<RiverAudi
     let time = AUDIO_RESULT_TIME.load(Ordering::Relaxed);
     let eye_wet = AUDIO_RESULT_WET.load(Ordering::Relaxed);
     let foot_wet = AUDIO_RESULT_FOOT_WET.load(Ordering::Relaxed);
+    let thick_foot = AUDIO_RESULT_THICK_FOOT.load(Ordering::Relaxed);
     let camera_wet = AUDIO_RESULT_CAMERA_WET.load(Ordering::Relaxed);
     let sampled_eye = AUDIO_RESULT_EYE.each_ref().map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
     let sampled_foot = AUDIO_RESULT_FOOT.each_ref().map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
@@ -113,9 +137,11 @@ pub fn listener_water_contact(eye: [f32; 3], foot: [f32; 3]) -> Option<RiverAudi
         a.iter().zip(b).map(|(x,y)| (x-y)*(x-y)).sum::<f32>() < 48.0*48.0
     };
     (nearby(sampled_eye, eye) && nearby(sampled_foot, foot)).then_some(RiverAudioContact {
-        eye: eye_wet,
-        foot: foot_wet,
-        camera: camera_wet,
+        eye: eye_wet && audio_rivers_present(),
+        foot: foot_wet && audio_rivers_present(),
+        camera: camera_wet && audio_rivers_present(),
+        thick_foot,
+        sampled_foot,
     })
 }
 
@@ -126,7 +152,7 @@ pub fn listener_in_river(eye: [f32; 3]) -> bool {
 
 /// Render thread: returns None when audio isn't querying river water.
 pub fn audio_listener_probe() -> Option<AudioListenerProbe> {
-    if !audio_rivers_present() { return None; }
+    if !contact_rivers_present() { return None; }
     let now = audio_clock_ms();
     let start = AUDIO_EYE_SEQ.load(Ordering::Acquire);
     if start & 1 != 0 { return None; }
@@ -138,12 +164,13 @@ pub fn audio_listener_probe() -> Option<AudioListenerProbe> {
 }
 
 pub fn publish_audio_result(sample: AudioListenerProbe, water: RiverAudioContact) {
-    if !audio_rivers_present() { return; }
+    if !contact_rivers_present() { return; }
     AUDIO_RESULT_SEQ.fetch_add(1, Ordering::AcqRel);
     for (slot, value) in AUDIO_RESULT_EYE.iter().zip(sample.eye) { slot.store(value.to_bits(), Ordering::Relaxed); }
     for (slot, value) in AUDIO_RESULT_FOOT.iter().zip(sample.foot) { slot.store(value.to_bits(), Ordering::Relaxed); }
     AUDIO_RESULT_WET.store(water.eye, Ordering::Relaxed);
     AUDIO_RESULT_FOOT_WET.store(water.foot, Ordering::Relaxed);
+    AUDIO_RESULT_THICK_FOOT.store(water.thick_foot, Ordering::Relaxed);
     AUDIO_RESULT_CAMERA_WET.store(water.camera, Ordering::Relaxed);
     AUDIO_RESULT_TIME.store(audio_clock_ms(), Ordering::Relaxed);
     AUDIO_RESULT_SEQ.fetch_add(1, Ordering::Release);
@@ -369,6 +396,14 @@ impl FluidKind {
     pub const fn command(self) -> &'static str {
         match self { Self::Water => "spawnriver", Self::Slime => "spawnslime", Self::Lava => "spawnlava" }
     }
+    /// Linear medium colour, using the material's bright molten/acid colour.
+    pub const fn thick_medium_color(self) -> Option<[f32; 3]> {
+        match self {
+            Self::Water => None,
+            Self::Slime => Some([0.34, 0.66, 0.03]),
+            Self::Lava => Some([1.0, 0.064195, 0.0]),
+        }
+    }
     pub const fn hydraulics(self) -> Hydraulics {
         match self {
             Self::Water => Hydraulics::WATER,
@@ -402,6 +437,59 @@ pub struct LocalSource {
     /// Explicit volume per simulated second. None keeps the native held-level
     /// source in WaterLevel mode.
     pub discharge_cfs: Option<f32>,
+}
+
+/// Spawn-time cvars are captured before dispatch; changing a setting while a
+/// worker runs cannot mix capture or lattice settings inside a single job.
+#[derive(Clone, Copy)]
+pub struct SpawnOptions {
+    pub capture_mode: u8,
+    pub sparse: bool,
+    pub debug: u8,
+    tile: u32,
+    guard: u32,
+    window: u32,
+    transport: Transport,
+    storage: crate::river_tiles::Storage,
+}
+impl SpawnOptions {
+    pub fn current() -> Self {
+        Self {
+            capture_mode: crate::river_reach::capture_mode(),
+            sparse: crate::river_tiles::sparse_enabled(),
+            debug: debug_mode(),
+            tile: crate::river_tiles::tile_size(),
+            guard: crate::river_tiles::guard_tiles(),
+            window: crate::river_tiles::window_cells(),
+            transport: crate::river_tiles::spawn_transport(),
+            storage: crate::river_tiles::Storage::selected(),
+        }
+    }
+}
+
+/// The map owner must reset this on map changes. One most recently used bed
+/// is retained; active solvers share its immutable arrays through Arc.
+/// Geometry-only column samples and device pipelines are also retained.
+/// Do not reuse this cache with a different map or GPU device.
+#[derive(Default)]
+pub struct SpawnCache {
+    sparse: Option<(BedKey, Bins)>,
+    sampling: crate::river_reach::SamplingCache,
+    pipelines: crate::river_tiles::PipelineCache,
+}
+impl SpawnCache {
+    /// Discard pipelines if the worker's GPU error scope reports an error.
+    pub fn invalidate_pipelines(&mut self) {
+        self.pipelines = crate::river_tiles::PipelineCache::default();
+    }
+}
+#[derive(PartialEq, Eq)]
+struct BedKey {
+    center: [u32; 3],
+    level: u32,
+    cell: u32,
+    tile: u32,
+    capture_mode: u8,
 }
 
 /// A developer drain (spawndrain / River menu), JKA map units. Not Unreal:
@@ -547,6 +635,7 @@ pub struct LiveRiver {
     pub authored: wgpu::Buffer,
     foam_minimum_depth: std::cell::Cell<f32>,
     underwater_optics: std::cell::Cell<u8>,
+    thick_tint: std::cell::Cell<Option<[f32; 3]>>,
     pub source: LocalSource,
     /// Native actor origin (XY centre, minimum Z), centimetres.
     pub origin_cm: [f64; 3],
@@ -613,9 +702,15 @@ impl LiveRiver {
     }
 
     /// Water-only presentation (foam, whitewater, Ninja river inputs,
-    /// underwater optics, audio) applies to water patches only.
+    /// and water audio) applies to water patches only.
     pub fn is_water(&self) -> bool {
         self.source.kind == FluidKind::Water
+    }
+
+    /// The occupancy probe is also useful for local splash FX in thick fluids.
+    /// Only actual water participates in the existing water audio/ambience.
+    pub fn contact_probe_enabled(&self) -> bool {
+        self.draw_enabled() && (self.audio_enabled() || !self.is_water())
     }
 
     pub fn audio_enabled(&self) -> bool {
@@ -845,16 +940,35 @@ impl LiveRiver {
         light: impl FnMut([f32; 3]) -> Option<jka_render_core::light::ClassicEntityLight>,
         map_toward_sun: Option<[f32; 3]>,
     ) -> Result<Self, String> {
+        Self::spawn_cached(device, queue, collision, capture_geometry, source, light,
+            map_toward_sun, SpawnOptions::current(), &mut SpawnCache::default(), |_| Ok(()))
+    }
+
+    /// Worker entry point. Stage notifications describe work, not estimated time.
+    pub fn spawn_cached(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        collision: &[jka_assets::bsp::river::CollisionSurface],
+        capture_geometry: Option<&jka_assets::bsp::river::CaptureGeometry>,
+        source: LocalSource,
+        light: impl FnMut([f32; 3]) -> Option<jka_render_core::light::ClassicEntityLight>,
+        map_toward_sun: Option<[f32; 3]>,
+        options: SpawnOptions,
+        cache: &mut SpawnCache,
+        progress: impl Fn(u8) -> Result<(), String>,
+    ) -> Result<Self, String> {
         source.validate()?;
-        let capture_geometry = match (crate::river_reach::capture_mode(), capture_geometry) {
+        progress(2)?;
+        let capture_geometry = match (options.capture_mode, capture_geometry) {
             (0, _) => None,
             (_, Some(geometry)) => Some(geometry),
             (_, None) => return Err("r_riverCaptureMode 1 has no capture geometry for this map; place the river again".into()),
         };
-        if crate::river_tiles::sparse_enabled() {
-            return Self::spawn_sparse(device, queue, collision, capture_geometry, source, light, map_toward_sun);
+        if options.sparse {
+            return Self::spawn_sparse(device, queue, collision, capture_geometry, source, light,
+                map_toward_sun, options, cache, &progress);
         }
-        let debug = debug_mode();
+        let debug = options.debug;
         let started = (debug >= 2).then(Instant::now);
         let cm = f64::from(CENTIMETRES_PER_MAP_UNIT);
         let [cx, cy, cz] = source.center.map(f64::from);
@@ -875,7 +989,7 @@ impl LiveRiver {
                     dims: xy.grid.dimensions,
                 };
                 let seed = [source.center[0], source.center[1], source.center[2] + 2.0];
-                let classified = crate::river_reach::classify(geometry, region, seed, source.water_level)?;
+                let classified = crate::river_reach::classify_interruptible(geometry, region, seed, source.water_level, &|| progress(2))?;
                 if debug > 0 {
                     let s = classified.stats;
                     eprintln!("[RIVER DBG CAPTURE MODE 1] dense items={} columns={} reached={} void={} stacked={} actors={} opened={} landscape_tris={} actor_tris={} classify_cpu={:.2}ms",
@@ -1000,6 +1114,7 @@ impl LiveRiver {
             ..Controls::default()
         };
         let frame = Frame::new(grid, controls, 1.0 / 60.0)?;
+        progress(3)?;
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("local river spawn"),
         });
@@ -1054,7 +1169,7 @@ impl LiveRiver {
             device,
             bed,
             frame.parameters(),
-            crate::river_tiles::spawn_transport(),
+            options.transport,
             Presentation::default(),
             BoundaryInput {
                 water_info: &info,
@@ -1104,7 +1219,7 @@ impl LiveRiver {
         use wgpu::util::DeviceExt;
         let authored = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("river independent material"),
-            contents: bytemuck::cast_slice(&crate::river_settings::Settings::default().uniform()),
+            contents: bytemuck::cast_slice(&crate::river_settings::Settings::default().fluid_uniform(source.kind, None)),
             usage: wgpu::BufferUsages::UNIFORM
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
@@ -1120,6 +1235,7 @@ impl LiveRiver {
             authored,
             foam_minimum_depth: std::cell::Cell::new(60.0),
             underwater_optics: std::cell::Cell::new(crate::river_settings::Settings::default().underwater_optics),
+            thick_tint: std::cell::Cell::new(None),
             source,
             origin_cm: domain.origin,
             grid,
@@ -1348,6 +1464,7 @@ impl LiveRiver {
             authored,
             foam_minimum_depth: std::cell::Cell::new(4.0),
             underwater_optics: std::cell::Cell::new(crate::river_settings::Settings::default().underwater_optics),
+            thick_tint: std::cell::Cell::new(None),
             source,
             origin_cm: center.map(|v| f64::from(v) * f64::from(cm)),
             grid,
@@ -1397,28 +1514,64 @@ impl LiveRiver {
         source: LocalSource,
         light: impl FnMut([f32; 3]) -> Option<jka_render_core::light::ClassicEntityLight>,
         map_toward_sun: Option<[f32; 3]>,
+        options: SpawnOptions,
+        cache: &mut SpawnCache,
+        progress: &impl Fn(u8) -> Result<(), String>,
     ) -> Result<Self, String> {
-        let debug = debug_mode();
+        let debug = options.debug;
         let started = (debug >= 1).then(Instant::now);
+        let bed_started = Instant::now();
         let cm = f64::from(CENTIMETRES_PER_MAP_UNIT);
         let [cx, cy, _] = source.center.map(f64::from);
         // ResolutionMaxAxis across the authored square: the dense cell size.
         let side = (2.0 * f64::from(source.radius) * cm) as f32;
         let dx_cm = Grid::max_axis([side, side], source.resolution)?.cell_size[0];
-        let tile = crate::river_tiles::tile_size();
-        let guard = crate::river_tiles::guard_tiles();
-        let bins = match capture_geometry {
-            None => Bins::new(collision, source.water_level, f64::from(dx_cm) / cm, tile, [cx, cy])?,
-            Some(geometry) => {
-                let seed = [source.center[0], source.center[1], source.center[2] + 2.0];
-                let (bins, s) = Bins::new_classified(geometry, seed, source.water_level, f64::from(dx_cm) / cm, tile, [cx, cy])?;
-                if debug > 0 {
-                    eprintln!("[RIVER DBG CAPTURE MODE 1] sparse items={} columns={} reached={} void={} stacked={} actors={} opened={} landscape_tris={} actor_tris={} classify_cpu={:.2}ms",
-                        s.items, s.columns, s.reached, s.voids, s.stacked, s.actor_items, s.opened, s.landscape_triangles, s.actor_triangles, s.millis);
-                }
-                bins
-            }
+        let tile = options.tile;
+        let guard = options.guard;
+        let key = BedKey {
+            center: source.center.map(f32::to_bits),
+            level: source.water_level.to_bits(),
+            cell: dx_cm.to_bits(),
+            tile,
+            capture_mode: options.capture_mode,
         };
+        let bins = if let Some((_, bins)) = cache.sparse.as_ref().filter(|(old, _)| *old == key) {
+            if debug > 0 { eprintln!("[RIVER DBG] shared sparse bed cache hit"); }
+            bins.clone()
+        } else {
+            let bins = match capture_geometry {
+                None => Bins::new(collision, source.water_level, f64::from(dx_cm) / cm, tile, [cx, cy])?,
+                Some(geometry) => {
+                    let seed = [source.center[0], source.center[1], source.center[2] + 2.0];
+                    let cell_map = f64::from(dx_cm) / cm;
+                    // Anchor cell corners on the map's common lattice, not at
+                    // arbitrary crosshair coordinates. The source box itself
+                    // remains at its exact authored position.
+                    let anchor = [cx, cy].map(|v| (v / cell_map).floor() * cell_map);
+                    let (bins, s) = match Bins::new_classified_cached(geometry, seed, source.water_level, cell_map, tile, anchor, &mut cache.sampling, &|| progress(2)) {
+                        // A very narrow ledge may miss the common cell centre.
+                        // Retain the old source-aligned placement as a fallback,
+                        // but never retry a cancelled job or an unrelated error.
+                        Err(error) if anchor != [cx, cy] && (error.starts_with("no floor under the river source") || error.starts_with("no reachable river bed")) => {
+                            Bins::new_classified_cached(geometry, seed, source.water_level, cell_map, tile, [cx, cy], &mut cache.sampling, &|| progress(2))?
+                        }
+                        other => other?,
+                    };
+                    eprintln!("[RIVER] classify {:.2}ms (index {:.2}, reach {:.2}, vote {:.2}, overhang {:.2}); column samples retained={} hit={} miss={}",
+                        s.millis, s.index_ms, s.reach_ms, s.vote_ms, s.overhang_ms, s.retained_columns, s.sample_hits, s.sample_misses);
+                    if debug > 0 {
+                        eprintln!("[RIVER DBG CAPTURE MODE 1] sparse items={} columns={} reached={} void={} stacked={} actors={} opened={} landscape_tris={} actor_tris={} classify_cpu={:.2}ms",
+                        s.items, s.columns, s.reached, s.voids, s.stacked, s.actor_items, s.opened, s.landscape_triangles, s.actor_triangles, s.millis);
+                    }
+                    bins
+                }
+            };
+            cache.sparse = Some((key, bins.clone()));
+            bins
+        };
+        eprintln!("[RIVER] sparse bed ready {:.2}ms", bed_started.elapsed().as_secs_f64()*1000.0);
+        progress(3)?;
+        let solver_started = Instant::now();
         let [zmin, zmax] = bins.z_range();
         let native_bottom_cm = (f64::from(zmin.min(source.water_level)) - 8.0) * cm;
         let origin_z = river_renderable_origin_z(native_bottom_cm, f64::from(source.water_level) * cm);
@@ -1467,7 +1620,7 @@ impl LiveRiver {
                 source_rise_per_step_cm(cfs, frame.hydraulic_duration(), cells, f64::from(dx_cm) * f64::from(dx_cm))?;
         }
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("sparse river spawn") });
-        let mut simulation = SparseSimulation::new(
+        let mut simulation = SparseSimulation::new_cached(
             device,
             &mut encoder,
             Spawn {
@@ -1476,14 +1629,15 @@ impl LiveRiver {
                 origin_z_cm: origin_z,
                 parameters: frame.parameters(),
                 substeps: frame.substeps(),
-                transport: crate::river_tiles::spawn_transport(),
+                transport: options.transport,
                 presentation: Presentation::default(),
                 boxes: std::slice::from_ref(&source_box),
                 controls: boundary_controls,
                 source_cells,
                 guard,
-                storage: crate::river_tiles::Storage::selected(),
+                storage: options.storage,
             },
+            &mut cache.pipelines,
         )?;
         simulation.set_height_source(source.mode == SourceMode::WaterLevel, boundary_controls.source_rise_limit_cm);
         let level_cm = (f64::from(source.water_level) * cm - origin_z) as f32;
@@ -1492,8 +1646,8 @@ impl LiveRiver {
             let rect = simulation.inlet_rect(centre_cm, width as f32);
             simulation.enable_inlet(device, rect, level_cm, cfs);
         }
-        let cells = (crate::river_tiles::window_cells() / tile).max(4) * tile;
-        let mut window = Window::new(device, cells, simulation.storage());
+        let cells = (options.window / tile).max(4) * tile;
+        let mut window = Window::new_cached(device, cells, simulation.storage(), &mut cache.pipelines);
         window.follow(&simulation, centre_cell);
         let grid = window.grid(dx_cm);
         let mesh = crate::river_grid_mesh::encode(device, &mut encoder, GridMesh::new(grid.dimensions, grid.world_size)?)?;
@@ -1512,6 +1666,7 @@ impl LiveRiver {
         let origin_cm = sparse.window_origin_cm();
         let (ambient, texels) = window_ambient(device, queue, origin_cm, grid, source.water_level, light, map_toward_sun, None)?;
         sparse.ambient_texels = Some((texels, [origin_cm[0], origin_cm[1]]));
+        eprintln!("[RIVER] sparse solver + initial tiles + presentation {:.2}ms", solver_started.elapsed().as_secs_f64()*1000.0);
         if debug > 0 {
             let tiles = lattice.tiles();
             eprintln!("[RIVER DBG SPARSE] at=({:.1},{:.1},{:.1}) level={:.1} cell={:.2}u tile={} cells guard={} lattice={}x{} tiles ({}x{} cells) resident={} window={}x{} cells bed_z=[{:.1},{:.1}] origin_z={:.1}u spawn_cpu={:.2}ms",
@@ -1523,7 +1678,7 @@ impl LiveRiver {
         use wgpu::util::DeviceExt;
         let authored = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("river independent material"),
-            contents: bytemuck::cast_slice(&crate::river_settings::Settings::default().uniform()),
+            contents: bytemuck::cast_slice(&crate::river_settings::Settings::default().fluid_uniform(source.kind, None)),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
         });
         Ok(Self {
@@ -1537,6 +1692,7 @@ impl LiveRiver {
             authored,
             foam_minimum_depth: std::cell::Cell::new(60.0),
             underwater_optics: std::cell::Cell::new(crate::river_settings::Settings::default().underwater_optics),
+            thick_tint: std::cell::Cell::new(None),
             source,
             origin_cm,
             grid,
@@ -2146,7 +2302,17 @@ impl LiveRiver {
     pub fn set_settings(&self, queue: &wgpu::Queue, settings: crate::river_settings::Settings) {
         self.foam_minimum_depth.set(settings.foam_minimum_depth);
         self.underwater_optics.set(settings.underwater_optics);
-        queue.write_buffer(&self.authored, 0, bytemuck::cast_slice(&settings.uniform()));
+        queue.write_buffer(&self.authored, 0, bytemuck::cast_slice(
+            &settings.fluid_uniform(self.kind(), self.thick_tint.get())));
+    }
+
+    /// Slime's colour may be edited live. Only upload the three RGB floats if
+    /// they actually changed; underwater distance and all other material values stay intact.
+    pub fn set_thick_medium_tint(&self, queue: &wgpu::Queue, color: [f32; 3]) {
+        if self.is_water() || self.thick_tint.get() == Some(color) { return; }
+        self.thick_tint.set(Some(color));
+        // RiverAuthored.underwater is vec4 #16 (16-byte aligned).
+        queue.write_buffer(&self.authored, 16 * 16, bytemuck::cast_slice(&color));
     }
 
     pub fn uses_ninja_underwater(&self) -> bool {
@@ -2339,3 +2505,17 @@ mod source_cfs_tests {
 #[cfg(test)]
 #[path = "river_sparse_gpu_tests.rs"]
 mod sparse_gpu_tests;
+
+#[cfg(test)]
+mod thick_contact_tests {
+    use super::*;
+    #[test]
+    fn contact_alpha_decodes_kind_and_surface_height() {
+        let c = RiverAudioContact { eye: false, foot: false, camera: false,
+            thick_foot: 21, sampled_foot: [1.0, 2.0, 3.0] };
+        assert_eq!(c.thick_splash(), Some((FluidKind::Slime, [1.0, 2.0, 23.0])));
+        assert_eq!(RiverAudioContact { thick_foot: 148, ..c }.thick_splash(),
+            Some((FluidKind::Lava, [1.0, 2.0, 23.0])));
+        assert_eq!(RiverAudioContact { thick_foot: 0, ..c }.thick_splash(), None);
+    }
+}

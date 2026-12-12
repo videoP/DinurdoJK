@@ -485,7 +485,7 @@ pub(in crate::scene) fn prepare_static_light_grid(
             ],
             external_hdr: external_values.is_some(),
             identity_light: if output_overbright_bits > 0 { 0.5 } else { 1.0 },
-            cells: classic_cells,
+            cells: classic_cells.into(),
             map_toward_sun: None,
             relit: None,
         },

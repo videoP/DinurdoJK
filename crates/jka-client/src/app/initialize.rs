@@ -121,8 +121,8 @@ impl App {
         crate::startup_timeline::mark(crate::startup_timeline::Milestone::ConfigReady);
         let fps_cap_input = video.fps_cap.to_string();
         let default_video = VideoSettings::default();
-        crate::emotes::set_cubic_interpolation(video.emote_cubic);
         crate::emotes::set_effects_enabled(video.emote_effects);
+        crate::renderer::set_lava_enhanced_wake(video.water_wake == 2);
         let sun_custom_initialized = video.sun_override
             || (video.sun_yaw - default_video.sun_yaw).abs() > 0.0001
             || (video.sun_pitch - default_video.sun_pitch).abs() > 0.0001
@@ -541,7 +541,6 @@ impl App {
             render_view_latch: ViewLatchMode::Disabled,
             local_server: None,
             map_collision: None,
-            river_collision: None,
             river_editor: crate::river_authoring::Editor::default(),
             map_mark_surfaces: None,
             map_static_models: Arc::default(),

@@ -501,12 +501,41 @@ impl GameSession {
         // OpenJK PM_WaterEvents samples the bottom hull for EV_WATER_TOUCH.
         // Probe just above the sole and share river occupancy with player fire.
         let foot = [sample.native_origin[0], sample.native_origin[1], sample.native_origin[2] - 22.0];
-        let river_contact = if sound.is_some() || fire_id.is_some() {
+        let river_contact = if sound.is_some() || fire_id.is_some() || crate::river_runtime::contact_rivers_present() {
             crate::river_runtime::listener_water_contact(audio_eye, foot)
         } else {
             None
         };
         let river_present = crate::river_runtime::audio_rivers_present();
+        // A client-only spawned fluid cannot issue the server's G_PlayEffect
+        // event. Use the existing nonblocking foot readback and emit the same
+        // named EFX locally, once on entry. Missing samples are not exits.
+        let local_thick_fx = sample_owns_camera
+            && !sample.following && !sample.teleported && !self.seeking_demo
+            && !self.suppress_audio;
+        if !local_thick_fx {
+            self.thick_fluid_contact = None;
+        } else if !crate::river_runtime::contact_rivers_present() {
+            // Outside any candidate fluid domain, arm the next entry.
+            self.thick_fluid_contact = Some((sample.client_num, None));
+        } else if let Some(contact) = river_contact {
+            let splash = contact.thick_splash();
+            let kind = splash.map(|(kind, _)| kind);
+            let previous = self.thick_fluid_contact.replace((sample.client_num, kind));
+            if let Some((kind, mut origin)) = splash {
+                if previous.is_some_and(|(client, old)| client == sample.client_num && old != Some(kind)) {
+                    origin[2] += 1.0;
+                    let name = match kind {
+                        crate::river_runtime::FluidKind::Slime => "env/acid_splash",
+                        crate::river_runtime::FluidKind::Lava => "env/lava_splash",
+                        crate::river_runtime::FluidKind::Water => unreachable!("thick contact only"),
+                    };
+                    self.weapon_fx.player_fx(&crate::cgame::player_presenter::PlayerFxRequest::EffectDir {
+                        name: name.to_owned(), origin, dir: [0.0, 0.0, 1.0],
+                    });
+                }
+            }
+        }
         self.ninja_fire_river_wet = fire_id.and_then(|id| {
             if !river_present || sample.teleported || self.seeking_demo {
                 return None;

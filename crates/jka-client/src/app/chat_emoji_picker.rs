@@ -164,8 +164,7 @@ impl App {
 
     pub(in crate::app) fn chat_composer_actions_visible(&self) -> bool {
         self.overlay == OverlayMode::Chat
-            && (self.chat_emoji_picker.can_show(self.chat_settings.emojis)
-                || self.chat_translation.settings.mode != crate::chat_translation::Mode::Off)
+            && (!self.chat_settings.docked() || self.video.draw_2d)
             && self.video_confirmation.is_none() && self.loading.is_none()
             && self.window.is_some() && self.render.is_some() && !self.video.skip_ui
     }
@@ -202,24 +201,21 @@ impl App {
 
     /// In physical pixels so the button occupies the native composer reserve,
     /// then converted to egui points using the active egui zoom/HiDPI factor.
-    fn picker_button_position(&self, ctx: &egui::Context) -> Option<egui::Pos2> {
+    fn picker_button_geometry(&self, ctx: &egui::Context) -> Option<(egui::Pos2, f32)> {
         let size = self.window.as_ref()?.inner_size();
-        let (w, h) = (size.width as f32, size.height as f32);
+        let (w, h) = (size.width, size.height);
+        if w <= 1 || h <= 1 { return None; }
         let ppp = ctx.pixels_per_point().max(0.01);
         if self.chat_settings.docked() {
-            let s = (h / 1080.0).clamp(0.6, 2.0);
-            let max_width = w * 0.62;
-            let min_width = (280.0 * s).min(max_width);
-            let width = ((550.0 * self.hud_layout.chat.extent[0]) * h / 480.0 * 0.92)
-                .clamp(min_width, max_width);
-            let x0 = 24.0 * s;
-            let input_h = 38.0 * s;
-            let x = x0 - 4.0 * s + width - 32.0 * s;
-            let y = (425.0 / 480.0) * h - input_h + 4.0 * s;
-            Some(egui::pos2(x / ppp, y / ppp))
+            let open = self.chat_anim_ui(std::time::Instant::now()).open.max(0.01);
+            let (field, s) = crate::ui::dock_chat_composer_field(self.hud_layout.chat.extent[0], open, w, h);
+            let layout = self.hud_layout.chat;
+            let [x, y] = crate::ui::chat_hud_point(
+                [field[0] + field[2] - 40.0 * s, field[1] + 4.0 * s], layout, w, h);
+            Some((egui::pos2(x / ppp, y / ppp), s * layout.scale.clamp(0.5, 2.0) / ppp))
         } else {
-            let s = (h / 480.0).max(0.5);
-            Some(egui::pos2((w - 42.0 * s) / ppp, 11.0 * s / ppp))
+            let s = (h as f32 / 480.0).max(0.5);
+            Some((egui::pos2((w as f32 - 42.0 * s) / ppp, 11.0 * s / ppp), s / ppp))
         }
     }
 
@@ -228,19 +224,26 @@ impl App {
         use crate::chat_translation::lang;
         let state = &self.chat_translation;
         let pending = state.outgoing_target();
-        let label = if pending.is_some() { "…" } else if state.outgoing_error.is_some() { "Aa!" } else { "Aa" };
+        let locked = state.outgoing_locked_target;
+        let label = if pending.is_some() { "…" } else if state.outgoing_error.is_some() { "Aa!" }
+            else if locked.is_some() { "Aa*" } else { "Aa" };
         let provider = state.settings.provider.label();
         let tooltip = if let Some(target) = pending {
             format!("Translating to {} using {provider}; click to cancel", lang::name(target))
         } else if let Some(error) = &state.outgoing_error {
             error.clone()
+        } else if let Some(code) = locked {
+            format!("Locked: translate to {} on Enter using {provider}. Click to change or unlock.", lang::name(code))
         } else {
             format!("Translate your unsent message using {provider}")
         };
         let mut toggle = false;
         egui::Area::new("chat_outgoing_translate_button".into()).order(egui::Order::Foreground)
             .fixed_pos(button_pos).show(ctx, |ui| {
-                toggle = ui.add_sized(button_size, egui::Button::new(label))
+                let unit = button_size.y / 26.0;
+                ui.spacing_mut().button_padding = egui::vec2(2.0 * unit, unit);
+                ui.spacing_mut().interact_size = button_size;
+                toggle = ui.add_sized(button_size, egui::Button::new(egui::RichText::new(label).size(14.0 * unit)).selected(locked.is_some()))
                     .on_hover_text(tooltip).clicked();
             });
         if toggle {
@@ -255,6 +258,8 @@ impl App {
         let y = if self.chat_settings.docked() { (button_pos.y - height - 6.0).max(6.0) }
             else { (button_pos.y + button_size.y + 6.0).min((viewport.height() - height - 6.0).max(6.0)) };
         let mut target = None;
+        let mut lock_target = None;
+        let mut unlock = false;
         let mut cancel = false;
         let mut close = false;
         egui::Area::new("chat_outgoing_translate_menu".into()).order(egui::Order::Foreground)
@@ -266,16 +271,20 @@ impl App {
                         if ui.small_button("×").clicked() { close = true; }
                     });
                     ui.label(egui::RichText::new(provider).weak().small());
+                    if let Some(code) = locked {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("Locked: {}", lang::name(code)));
+                            if ui.small_button("Unlock").clicked() { unlock = true; }
+                        });
+                    }
                     if let Some(error) = &self.chat_translation.outgoing_error {
                         ui.label(egui::RichText::new(error).color(ui.visuals().error_fg_color));
                     }
                     if let Some(code) = pending {
                         ui.label(format!("Translating to {}…", lang::name(code)));
                         if ui.button("Cancel translation").clicked() { cancel = true; }
-                    } else if self.chat_input.trim().is_empty() {
-                        ui.label("Type a message first.");
                     } else {
-                        ui.label("Choose destination language:");
+                        ui.label("Choose a language to translate now, or Lock to translate on Enter.");
                         let mut languages = egui::ScrollArea::vertical().id_salt("chat_outgoing_languages")
                             .max_height((height - 100.0).max(40.0));
                         // Reopening always starts at Recent, even after picking
@@ -286,49 +295,53 @@ impl App {
                                 if !recent.is_empty() {
                                     ui.label(egui::RichText::new("Recent").strong().small());
                                     for &code in recent {
-                                        if ui.selectable_label(false, lang::name(code)).clicked() {
-                                            target = Some(code);
-                                        }
+                                        ui.horizontal(|ui| {
+                                            if ui.add_enabled(!self.chat_input.trim().is_empty(), egui::Button::new(lang::name(code))).clicked() {
+                                                target = Some(code);
+                                            }
+                                            if ui.small_button("Lock").clicked() { lock_target = Some(code); }
+                                        });
                                     }
                                     ui.separator();
                                     ui.label(egui::RichText::new("Other languages").weak().small());
                                 }
                                 for language in lang::targets().filter(|language| !recent.contains(&language.code)) {
-                                    if ui.selectable_label(false, language.name).clicked() {
-                                        target = Some(language.code);
-                                    }
+                                    ui.horizontal(|ui| {
+                                        if ui.add_enabled(!self.chat_input.trim().is_empty(), egui::Button::new(language.name)).clicked() {
+                                            target = Some(language.code);
+                                        }
+                                        if ui.small_button("Lock").clicked() { lock_target = Some(language.code); }
+                                    });
                                 }
                             });
                     }
                 });
             });
-        if close || cancel { self.chat_translation.outgoing_menu = false; }
-        if cancel { self.cancel_outgoing_chat_translation(); }
+        if close || cancel || unlock || lock_target.is_some() { self.chat_translation.outgoing_menu = false; }
+        if cancel || unlock || lock_target.is_some() { self.cancel_outgoing_chat_translation(); }
+        if unlock { self.chat_translation.outgoing_locked_target = None; }
+        if let Some(code) = lock_target {
+            self.chat_translation.outgoing_locked_target = Some(code);
+            if self.chat_translation.settings.remember_outgoing_target(code) { self.config_dirty = true; }
+        }
         if let Some(target) = target {
             if self.chat_translation.settings.remember_outgoing_target(target) {
                 self.config_dirty = true;
             }
-            self.request_outgoing_chat_translation(target);
+            self.request_outgoing_chat_translation(target, false);
         }
     }
 
     pub(in crate::app) fn egui_chat_emoji_picker(&mut self, ctx: &egui::Context) {
         if !self.chat_composer_actions_visible() { return; }
-        let Some(button_pos) = self.picker_button_position(ctx) else { return; };
-        let Some(window) = self.window.as_ref() else { return; };
-        let h = window.inner_size().height as f32;
-        let scale = if self.chat_settings.docked() { (h / 1080.0).clamp(0.6, 2.0) }
-            else { (h / 480.0).max(0.5) };
-        let unit = scale / ctx.pixels_per_point().max(0.01);
+        let Some((button_pos, unit)) = self.picker_button_geometry(ctx) else { return; };
         let button_size = egui::vec2(30.0 * unit, 26.0 * unit);
         let emoji_available = self.chat_emoji_picker.can_show(self.chat_settings.emojis);
-        if self.chat_translation.settings.mode != crate::chat_translation::Mode::Off {
-            let mut translate_pos = button_pos;
-            if emoji_available {
-                translate_pos.x -= if self.chat_settings.docked() { 40.0 * unit } else { 43.0 * unit };
-            }
-            self.egui_outgoing_chat_translation(ctx, translate_pos, button_size);
+        let mut translate_pos = button_pos;
+        if emoji_available {
+            translate_pos.x -= if self.chat_settings.docked() { 40.0 * unit } else { 43.0 * unit };
         }
+        self.egui_outgoing_chat_translation(ctx, translate_pos, button_size);
         if !emoji_available { return; }
         self.poll_picker_icon_textures(ctx);
         let have_legacy = self.chat_emoji_picker.has_legacy(self.chat_settings.emojis);
@@ -341,7 +354,9 @@ impl App {
         let mut toggled = false;
         egui::Area::new("chat_emoji_button".into()).order(egui::Order::Foreground)
             .fixed_pos(button_pos).show(ctx, |ui| {
-                if ui.add_sized(button_size, egui::Button::new("☺"))
+                ui.spacing_mut().button_padding = egui::vec2(2.0 * unit, unit);
+                ui.spacing_mut().interact_size = button_size;
+                if ui.add_sized(button_size, egui::Button::new(egui::RichText::new("☺").size(14.0 * unit)))
                     .on_hover_text("Insert emoji").clicked() { toggled = true; }
             });
         if toggled {

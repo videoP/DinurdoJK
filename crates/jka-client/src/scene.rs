@@ -49,7 +49,7 @@ use cache::{map_content_hash, static_bsp_ao_cache_info, StageFingerprint};
 pub(crate) use cache::sun_caster_texture_mask;
 pub use cache::{PrepStageKeys, StaticBspAoCacheInfo};
 use collision::bsp_physics_collision_mesh;
-pub use collision::{prepare_collision_render_mesh, prepare_physics_collision, river_collision_triangles};
+pub use collision::{prepare_collision_render_mesh, prepare_physics_collision, river_collision_triangles, RiverMapInput};
 pub(crate) use collision::ninja_fire_world_brushes;
 pub use jka_render_core::coordinates::{jka_position, render_position};
 pub use entities::SkyPortal;
@@ -1365,7 +1365,7 @@ pub struct ClassicEntityLightGrid {
     /// tr.identityLight: 1 / (1 << overbrightBits). Scales the minimum ambient
     /// add and the ambient clamp exactly as R_SetupEntityLighting does.
     identity_light: f32,
-    cells: Vec<ClassicLightGridCell>,
+    cells: Arc<Vec<ClassicLightGridCell>>,
     /// Unit direction toward the map's baked sun once `estimate_sun_weights`
     /// has run; `None` means no sun share is known for this grid.
     map_toward_sun: Option<[f32; 3]>,
@@ -1377,7 +1377,7 @@ pub struct ClassicEntityLightGrid {
 struct RelitEntityLightGrid {
     key: [u32; 9],
     toward_sun: [f32; 3],
-    cells: Vec<ClassicEntityLight>,
+    cells: Arc<Vec<ClassicEntityLight>>,
 }
 
 impl StaticLightGrid {
@@ -1424,7 +1424,7 @@ impl ClassicEntityLightGrid {
         };
         let key = std::array::from_fn(|i| [map_toward, toward, gain][i / 3][i % 3].to_bits());
         if self.relit.as_ref().is_some_and(|cache| cache.key == key) { return; }
-        let mut cells = self.relit.take().map_or_else(Vec::new, |cache| cache.cells);
+        let mut cells = self.relit.take().map_or_else(Vec::new, |cache| Arc::try_unwrap(cache.cells).unwrap_or_else(|_| Vec::new()));
         cells.clear();
         cells.extend(self.cells.iter().map(|cell| {
             let mut light = ClassicEntityLight {
@@ -1435,7 +1435,7 @@ impl ClassicEntityLightGrid {
             light.relight_sun(map_toward, toward, gain);
             light
         }));
-        self.relit = Some(RelitEntityLightGrid { key, toward_sun: toward, cells });
+        self.relit = Some(RelitEntityLightGrid { key, toward_sun: toward, cells: Arc::new(cells) });
     }
 
     /// Direction toward the baked map sun, if `estimate_sun_weights` found one.
@@ -1471,7 +1471,7 @@ impl ClassicEntityLightGrid {
             .sqrt()
             .max(1e-6);
         let sun_chroma = sun_color.map(|v| v.max(0.0) / sun_chroma_len);
-        for cell in &mut self.cells {
+        for cell in Arc::make_mut(&mut self.cells) {
             cell.sun_weight = 0.0;
             if !cell.valid {
                 continue;

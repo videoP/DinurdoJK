@@ -117,6 +117,8 @@ pub(in crate::app) struct GameSession {
     /// Dedupes snapshot/prediction damage transitions.
     pub(in crate::app) extension_last_damage: Option<(i32, i32, i32)>,
     pub(in crate::app) player_position: Option<glam::Vec3>,
+    /// Client-only spawned thick fluid contact; never synthesize server events.
+    pub(super) thick_fluid_contact: Option<(i32, Option<crate::river_runtime::FluidKind>)>,
     pub(super) ninja_fire_river_wet: Option<(u64, i32, crate::river_runtime::RiverAudioContact)>,
     pub(in crate::app) ocean_actors: Arc<Vec<crate::ocean::interaction::ActorSample>>,
     pub(in crate::app) grass_actors: Arc<Vec<crate::ocean::interaction::ActorSample>>,

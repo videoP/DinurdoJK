@@ -41,6 +41,21 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    /// Reuse the native water medium for opaque/viscous fluids. Distances
+    /// remain editable through the shared river settings, scaled for density.
+    /// A reserved uniform component identifies the actual fluid to the probe.
+    pub fn fluid_uniform(self, kind: crate::river_runtime::FluidKind, tint: Option<[f32; 3]>) -> [[f32; 4]; 27] {
+        let mut values = self.uniform();
+        if let Some(color) = kind.thick_medium_color() {
+            values[16][..3].copy_from_slice(&tint.unwrap_or(color));
+            values[16][3] *= 0.125;
+            values[17][0] *= 0.125;
+            values[17][1] = 1.0; // shared spectral medium, not water-specific Ninja caustics
+            values[17][2] = kind.index() as f32;
+        }
+        values
+    }
+
     /// RiverAuthored: SLW, foam, surface detail and submerged optics.
     pub fn uniform(self) -> [[f32; 4]; 27] {
         let p = self.water;
@@ -166,5 +181,25 @@ mod underwater_optics_tests {
         assert_eq!(a[17][0], b[17][0]);
         assert_eq!(a[17][2..], b[17][2..]);
         assert_eq!(&a[18..], &b[18..]);
+    }
+}
+
+#[cfg(test)]
+mod thick_medium_tests {
+    use super::*;
+    use crate::river_runtime::FluidKind;
+    #[test]
+    fn thick_medium_preserves_water_abi_and_overrides_only_medium() {
+        let settings = Settings::default();
+        let water = settings.uniform();
+        assert_eq!(settings.fluid_uniform(FluidKind::Water, None), water);
+        for kind in [FluidKind::Slime, FluidKind::Lava] {
+            let thick = settings.fluid_uniform(kind, None);
+            assert_eq!(&thick[..16], &water[..16]);
+            assert_eq!(&thick[18..], &water[18..]);
+            assert_eq!(&thick[16][..3], &kind.thick_medium_color().unwrap());
+            assert_eq!(thick[17][2], kind.index() as f32);
+            assert_eq!(thick[17][1], 1.0);
+        }
     }
 }

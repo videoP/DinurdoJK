@@ -394,58 +394,13 @@ pub struct DepthCaptures {
     captured: bool,
 }
 
-impl DepthCaptures {
-    pub fn new(
-        device: &wgpu::Device,
-        resolution: u32,
-        width: f32,
-        cameras: [Camera; CHANNELS],
-    ) -> Result<Self, String> {
-        let limits = device.limits();
-        Settings {
-            dimensions: [1, 1],
-            world_size: [width; 2],
-            capture_width: width,
-            dx: width,
-            bottom_depth: 0.0,
-            dilation: 0.0,
-            cameras,
-        }
-        .validate()?;
-        if resolution == 0
-            || resolution > limits.max_texture_dimension_2d
-            || limits.max_texture_array_layers < CHANNELS as u32
-        {
-            return Err("river capture resolution exceeds the GPU limits".into());
-        }
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("UE river five reusable depth captures"),
-            size: wgpu::Extent3d {
-                width: resolution,
-                height: resolution,
-                depth_or_array_layers: CHANNELS as u32,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let depth = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("UE river shared capture depth attachment"),
-            size: wgpu::Extent3d {
-                width: resolution,
-                height: resolution,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
+pub(crate) struct DepthPipelines {
+    layout: wgpu::BindGroupLayout,
+    pipelines: Vec<wgpu::RenderPipeline>,
+}
+
+impl DepthPipelines {
+    fn new(device: &wgpu::Device) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("UE river capture camera"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -512,6 +467,80 @@ impl DepthCaptures {
                 })
             })
             .collect();
+        Self { layout, pipelines }
+    }
+}
+
+impl DepthCaptures {
+    pub fn new(
+        device: &wgpu::Device,
+        resolution: u32,
+        width: f32,
+        cameras: [Camera; CHANNELS],
+    ) -> Result<Self, String> {
+        Self::new_cached(device, resolution, width, cameras, &mut None)
+    }
+
+    pub(crate) fn new_cached(
+        device: &wgpu::Device,
+        resolution: u32,
+        width: f32,
+        cameras: [Camera; CHANNELS],
+        cache: &mut Option<DepthPipelines>,
+    ) -> Result<Self, String> {
+        let limits = device.limits();
+        Settings {
+            dimensions: [1, 1],
+            world_size: [width; 2],
+            capture_width: width,
+            dx: width,
+            bottom_depth: 0.0,
+            dilation: 0.0,
+            cameras,
+        }
+        .validate()?;
+        if resolution == 0
+            || resolution > limits.max_texture_dimension_2d
+            || limits.max_texture_array_layers < CHANNELS as u32
+        {
+            return Err("river capture resolution exceeds the GPU limits".into());
+        }
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("UE river five reusable depth captures"),
+            size: wgpu::Extent3d {
+                width: resolution,
+                height: resolution,
+                depth_or_array_layers: CHANNELS as u32,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let depth = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("UE river shared capture depth attachment"),
+            size: wgpu::Extent3d {
+                width: resolution,
+                height: resolution,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let (layout, pipelines) = if let Some(shared) = cache.as_ref() {
+            (shared.layout.clone(), shared.pipelines.clone())
+        } else {
+            let shared = DepthPipelines::new(device);
+            let result = (shared.layout.clone(), shared.pipelines.clone());
+            *cache = Some(shared);
+            result
+        };
         Ok(Self {
             texture,
             resolution,

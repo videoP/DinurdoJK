@@ -397,8 +397,11 @@ app_cvars! {
                 |app, value| App::cvar_set_r_dofmode(app, APP_R_DOFMODE.entry.name, &value.to_string()),
             ).with_text_setter(App::cvar_set_r_dofmode, None),
         config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    settings.dof_mode = DofMode::from_config(value).unwrap_or(settings.dof_mode);
+                load_video: Some(|settings, _name, value, context| {
+                    if let Some(mode) = DofMode::from_config(value) {
+                        settings.dof_mode = mode;
+                        context.dof_mode_seen = true;
+                    }
                 }),
                 archive: Some((115, |state| state.video.dof_mode.config_value().to_owned())),
                 ..CvarBinding::NONE

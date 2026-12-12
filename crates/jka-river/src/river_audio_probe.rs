@@ -131,12 +131,12 @@ impl AudioProbe {
                 label: Some("River audio one-pixel test"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &self.view, depth_slice: None, resolve_target: None,
-                    ops: wgpu::Operations {load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store},
+                    ops: wgpu::Operations {load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store},
                 })],
                 depth_stencil_attachment: None, ..Default::default()
             });
             pass.set_pipeline(&self.pipeline);
-            for river in rivers.iter().filter(|r| r.audio_enabled()) {
+            for river in rivers.iter().filter(|r| r.contact_probe_enabled()) {
                 let Some(body) = river.body_group() else { continue; };
                 pass.set_bind_group(0, camera, &[]);
                 pass.set_bind_group(1, body, &[]);
@@ -178,6 +178,7 @@ impl AudioProbe {
             let view = self.staging.slice(..).get_mapped_range();
             let contact = view.ok().map(|v| river_runtime::RiverAudioContact {
                 eye: v[0] > 127, foot: v[1] > 127, camera: v[2] > 127,
+                thick_foot: v[3], sampled_foot: sampled.foot,
             });
             self.staging.unmap();
             contact

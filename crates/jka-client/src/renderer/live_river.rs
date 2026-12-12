@@ -537,90 +537,69 @@ impl super::Renderer {
         }
     }
 
-    pub(in crate::renderer) fn spawn_live_river(
+    pub(in crate::renderer) fn install_live_river(
         &mut self,
         definition: crate::river_authoring::Definition,
-        collision: &jka_assets::bsp::river::RiverCollision,
-    ) -> Result<(), String> {
-        let source = definition.source;
-        let spawn_started = (crate::river_runtime::debug_mode() > 0).then(std::time::Instant::now);
-        if spawn_started.is_some() { eprintln!("[RIVER DBG] preparing source center={:?} collision_triangles={} (render-thread spawn)", source.center, collision.surfaces.len()); }
-        self.ensure_river_surface(spawn_started)?;
-        let grid = self
-            .world
-            .as_ref()
-            .and_then(|world| world.entity_light_grid.as_ref());
-        let light = |point: [f32; 3]| grid.and_then(|grid| grid.sample_classic_entity_light(point));
-        let map_toward_sun = grid.and_then(|grid| grid.map_toward_sun());
-        match LiveRiver::spawn(
-            &self.device,
-            &self.queue,
-            &collision.surfaces,
-            collision.capture.as_ref(),
-            source,
-            light,
-            map_toward_sun,
-        ) {
-            Ok(mut river) => {
-                if let Some(started) = spawn_started { eprintln!("[RIVER DBG] source ready; spawn_cpu={:.2}ms; GPU initialization submitted (not waited)", started.elapsed().as_secs_f64() * 1000.0); }
-                river.id = definition.id;
-                river.set_settings(&self.queue, definition.appearance);
-                river.set_drains(&self.queue, &self.river_drains);
-                eprintln!(
-                    "[RIVER] source at {:?}: {}x{} cells, {:.1} units/cell",
-                    source.center,
-                    river.grid.dimensions[0],
-                    river.grid.dimensions[1],
-                    river.grid.cell_size[0] / jka_water::river::CENTIMETRES_PER_MAP_UNIT
-                );
-                // Lava and slime have no water audio or ambience.
-                if river.audio_enabled() {
-                    crate::river_runtime::set_audio_rivers_present(true);
-                }
-                if let Some(existing) = self.live_rivers.iter_mut().find(|r| r.id == definition.id)
-                {
-                    *existing = river;
-                } else {
-                    self.live_rivers.push(river);
-                }
-                Ok(())
-            }
-            Err(error) => {
-                if let Some(started) = spawn_started { eprintln!("[RIVER DBG] source creation failed after {:.2}ms", started.elapsed().as_secs_f64() * 1000.0); }
-                Err(error)
-            }
+        mut river: LiveRiver,
+        surface: Option<RiverSurface>,
+    ) {
+        if self.river_surface.is_none() {
+            self.river_surface = surface;
         }
+        self.refresh_river_map_sky();
+        let source = definition.source;
+        river.id = definition.id;
+        river.set_settings(&self.queue, definition.appearance);
+        river.set_drains(&self.queue, &self.river_drains);
+        eprintln!("[RIVER] source at {:?}: {}x{} cells, {:.1} units/cell",
+            source.center, river.grid.dimensions[0], river.grid.dimensions[1],
+            river.grid.cell_size[0] / jka_water::river::CENTIMETRES_PER_MAP_UNIT);
+        if let Some(existing) = self.live_rivers.iter_mut().find(|r| r.id == definition.id) {
+            *existing = river;
+        } else {
+            self.live_rivers.push(river);
+        }
+        crate::river_runtime::set_river_probe_presence(
+            self.live_rivers.iter().any(LiveRiver::audio_enabled),
+            self.live_rivers.iter().any(LiveRiver::contact_probe_enabled),
+        );
     }
 
-    fn ensure_river_surface(&mut self, spawn_started: Option<std::time::Instant>) -> Result<(), String> {
-        if self.river_surface.is_none() {
-            let mut surface = match RiverSurface::new(&self.device, &self.queue) {
-                Ok(surface) => surface,
-                Err(error) => {
-                    if let Some(started) = spawn_started { eprintln!("[RIVER DBG] first-use resources failed after {:.2}ms", started.elapsed().as_secs_f64() * 1000.0); }
-                    eprintln!("[RIVER] water resources failed: {error}");
-                    return Err(error);
-                }
-            };
-            // M_SimpleSpray's linear noise and normal map for the whitewater.
-            let spray = [
-                crate::river_surface::SPRAY_NOISE_TEXTURE,
-                crate::river_surface::SPRAY_NORMALS_TEXTURE,
-            ]
-            .map(|name| {
-                super::textures::try_load_texture_asset(&self.base, self.detail_texture_game.as_deref(), name, false, true, false, "River whitewater")
-                    .map(|data| super::textures::upload_texture_picmip(&self.device, &self.queue, &data, self.picmip).view.clone())
-            });
-            match spray {
-                [Some(noise), Some(normals)] => surface.set_spray_textures(noise, normals),
-                _ => eprintln!(
-                    "[RIVER] {} / {} not found; whitewater draws without its noise and normal map",
-                    crate::river_surface::SPRAY_NOISE_TEXTURE,
-                    crate::river_surface::SPRAY_NORMALS_TEXTURE
-                ),
-            }
-            self.river_surface = Some(surface);
+    /// Shared presentation resources. Developer sources call this on the
+    /// fluid worker. Authored map promotion retains its map-upload path.
+    pub(in crate::renderer) fn create_river_surface(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        base: &std::path::Path,
+        game: Option<&std::path::Path>,
+        picmip: u32,
+    ) -> Result<RiverSurface, String> {
+        let mut surface = RiverSurface::new(device, queue)?;
+        // Open the VFS once for both whitewater textures, rather than twice.
+        let mut assets = super::AssetSearchPath::open_game(base, game).map_err(|e| e.to_string());
+        let spray = [crate::river_surface::SPRAY_NOISE_TEXTURE, crate::river_surface::SPRAY_NORMALS_TEXTURE]
+            .map(|name| assets.as_mut().ok().and_then(|assets| {
+                super::textures::try_load_texture_asset_from_search_path(assets, name, false, true, false, "River whitewater")
+                    .map(|data| super::textures::upload_texture_picmip(device, queue, &data, picmip).view.clone())
+            }));
+        match spray {
+            [Some(noise), Some(normals)] => surface.set_spray_textures(noise, normals),
+            _ => eprintln!("[RIVER] whitewater textures unavailable; using neutral textures"),
         }
+        Ok(surface)
+    }
+
+    fn ensure_river_surface(&mut self, _spawn_started: Option<std::time::Instant>) -> Result<(), String> {
+        if self.river_surface.is_none() {
+            self.river_surface = Some(Self::create_river_surface(
+                &self.device, &self.queue, &self.base, self.detail_texture_game.as_deref(), self.picmip,
+            )?);
+        }
+        self.refresh_river_map_sky();
+        Ok(())
+    }
+
+    fn refresh_river_map_sky(&mut self) {
         if let Some(surface) = &mut self.river_surface {
             let faces = self.world.as_ref().and_then(|world| {
                 world.primary_skybox.and_then(|indices| {
@@ -634,7 +613,6 @@ impl super::Renderer {
             });
             surface.set_map_sky(&self.device, faces);
         }
-        Ok(())
     }
 
     pub(in crate::renderer) fn install_promoted_rivers(
@@ -791,8 +769,9 @@ impl super::Renderer {
         self.river_promotion_claims.clear();
         self.live_rivers
             .retain(|r| !jka_river::river_promotion::is_promoted(r.id));
-        crate::river_runtime::set_audio_rivers_present(
+        crate::river_runtime::set_river_probe_presence(
             self.live_rivers.iter().any(LiveRiver::audio_enabled),
+            self.live_rivers.iter().any(LiveRiver::contact_probe_enabled),
         );
     }
 
@@ -817,7 +796,7 @@ impl super::Renderer {
             surface.clear_ninja_underwater_inputs();
             surface.reset_audio_probe();
         }
-        crate::river_runtime::set_audio_rivers_present(false);
+        crate::river_runtime::set_river_probe_presence(false, false);
     }
 
     /// Native frame for each patch and the shared FFT detail, before any scene
@@ -904,6 +883,8 @@ impl super::Renderer {
         // patch is presented as water (including a thick-fluid fallback preview).
         let water_count = self.live_rivers.iter()
             .filter(|river| self.fluid_drawn_as_water(river.kind())).count();
+        let thick_medium = copyable && self.live_rivers.iter().any(|river|
+            !river.is_water() && river.draw_enabled() && river.contains_eye_xy(camera));
         let water = self.river_surface.as_mut().expect("checked above");
         if water_count > 0 {
             if let Err(error) = water.encode_ocean(&self.device, encoder, clock as f32) {
@@ -915,7 +896,7 @@ impl super::Renderer {
                 let mut keep = keep.into_iter();
                 self.live_rivers.retain(|_| keep.next().unwrap_or(false));
                 if let Some(surface) = &mut self.river_surface { surface.reset_audio_probe(); }
-                crate::river_runtime::set_audio_rivers_present(false);
+                crate::river_runtime::set_river_probe_presence(false, false);
                 if self.live_rivers.is_empty() { return; }
             } else {
                 water.ensure_pipeline(
@@ -929,6 +910,10 @@ impl super::Renderer {
                     water_count == 1 && crate::river_runtime::fused_material(),
                 );
             }
+        }
+        if thick_medium {
+            self.river_surface.as_mut().expect("checked above").ensure_submerged_pipeline(
+                &self.device, scene_format, self.msaa_samples, super::depth_format());
         }
         let size = [
             self.targets._scene_texture.width(),
@@ -963,7 +948,7 @@ impl super::Renderer {
                 view.ninja_debug[0] = jka_river::river_ninja::material_debug();
             }
             let water = self.river_surface.as_mut().expect("checked above");
-            if water_count > 0 {
+            if water_count > 0 || thick_medium {
                 water.prepare(&self.device, &self.queue, size, self.msaa_samples, &view);
             } else {
                 // Thick fluids only: the window block culling still needs this view.
@@ -981,7 +966,11 @@ impl super::Renderer {
             let eye = jka_render_core::coordinates::jka_position(camera.position.to_array());
             let grid = self.world.as_ref().and_then(|world| world.entity_light_grid.as_ref());
             let map_toward_sun = grid.and_then(|grid| grid.map_toward_sun());
+            let slime_color = super::ninja_lava::slime_color();
             for river in &mut self.live_rivers {
+                if river.kind() == crate::river_runtime::FluidKind::Slime {
+                    river.set_thick_medium_tint(&self.queue, slime_color);
+                }
                 river.update_view(
                     &self.device,
                     &self.queue,
@@ -1064,10 +1053,11 @@ impl super::Renderer {
             .is_some_and(|s| s.ready_for(scene_format, self.msaa_samples));
         self.refresh_river_ownership(ready, area_mask);
         let audible = self.live_rivers.iter().any(LiveRiver::audio_enabled);
-        crate::river_runtime::set_audio_rivers_present(audible);
+        let probe_needed = audible || (thick_medium && self.live_rivers.iter().any(|r| !r.is_water() && r.draw_enabled()));
+        crate::river_runtime::set_river_probe_presence(audible, probe_needed);
         // Sample listener submersion from the solved and displaced river
         // height in one 1x1 GPU pass, no synchronous map or render stall.
-        if let Some(water) = self.river_surface.as_mut().filter(|_| audible) {
+        if let Some(water) = self.river_surface.as_mut().filter(|_| probe_needed) {
             let environment = self.blue_water_sky.as_ref().filter(|_| self.sun_override || self.sky_backend == 1)
                 .map(|atmosphere| &atmosphere.sky.environment().bind_group);
             water.encode_audio_probe(

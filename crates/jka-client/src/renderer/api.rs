@@ -1578,11 +1578,11 @@ pub enum RenderCommand {
     SetSailingSea(Option<std::sync::Arc<jka_movement::SailingSea>>),
     /// Blue Water ship wake input (hulls, strikes, demo ships); ignored unless `r_oceanWake` is on.
     OceanWake(crate::ocean::WakeCommand),
-    /// Developer river patch: source spec plus the map's collision triangles.
+    /// Developer river patch: source spec plus lazy map collision inputs.
     RiverMaterial(crate::river_authoring::Id, crate::river_settings::Settings),
     RiverSource(crate::river_authoring::Id, crate::river_authoring::LiveControls),
     RiverRemove(crate::river_authoring::Id),
-    RiverSpawn(crate::river_authoring::Definition, std::sync::Arc<jka_assets::bsp::river::RiverCollision>),
+    RiverSpawn(crate::river_authoring::Definition, crate::scene::RiverMapInput),
     RiverClear,
     /// Every developer drain (spawndrain / River menu); applies to all rivers.
     RiverDrains(Vec<crate::river_runtime::LocalDrain>),

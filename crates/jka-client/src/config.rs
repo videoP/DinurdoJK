@@ -548,7 +548,10 @@ pub fn load_client_presentation_settings(
             || assignment.name.eq_ignore_ascii_case("r_shitterTexture")
             || ["r_lakeSourceStyle", "r_lakeSourceCubemapFade",
                 "r_blueWaterCausticsMode", "r_blueWaterUnderwaterMode", "r_blueWaterSSR", "r_blueWaterRefractionMode",
-                "r_blueWaterTransparency", "r_blueWaterWaterColor", "r_blueWaterFogColor", "r_blueWaterPrepareGodotMesh", "r_oceanBackend"]
+                "r_blueWaterTransparency", "r_blueWaterWaterColor", "r_blueWaterFogColor", "r_blueWaterPrepareGodotMesh", "r_oceanBackend",
+                "cg_emoteCubic", "r_jiggleSolver", "r_jiggleJPStiffness", "r_jiggleJPDrag", "r_jiggleJPAirDrag",
+                "r_jiggleJPStretch", "r_jiggleJPSoften", "r_jiggleJPGravity", "r_lavaWake", "r_lavaWakeNoise",
+                "r_lavaClipmap", "r_lavaDynamicUpdates", "r_glassStyle", "r_glassWaviness", "r_glassAnimationSpeed"]
                 .iter().any(|name| assignment.name.eq_ignore_ascii_case(name))
         {
             continue;
@@ -602,6 +605,13 @@ pub fn load_video_settings(primary: &Path) -> VideoSettings {
             settings.split_toning.strength = 0.5;
         }
         _ => {}
+    }
+    // Preserve pre-mode configs that explicitly enabled DOF via strength alone.
+    // An explicit mode always wins, regardless of the order of config lines.
+    if !context.dof_mode_seen && context.dof_strength_seen
+        && settings.depth_of_field_strength > 0.001
+    {
+        settings.dof_mode = crate::ui::DofMode::On;
     }
     // Linked brightness sliders always mirror the master, whatever order the
     // config lines were read in.
@@ -1072,6 +1082,27 @@ fn split_cfg_words(line: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dof_mode_defaults_underwater_and_preserves_explicit_and_legacy_modes() {
+        use crate::ui::DofMode;
+        let path = std::env::temp_dir().join(format!(
+            "djk-dof-default-{}-{:?}.cfg", std::process::id(), std::thread::current().id()
+        ));
+        assert_eq!(VideoSettings::default().dof_mode, DofMode::UnderwaterOnly);
+        for (cfg, mode) in [
+            ("", DofMode::UnderwaterOnly),
+            ("seta r_depthOfField \"0\"\n", DofMode::UnderwaterOnly),
+            ("seta r_depthOfField \"0.45\"\n", DofMode::On),
+            ("seta r_dofMode \"off\"\nseta r_depthOfField \"0.45\"\n", DofMode::Off),
+            ("seta r_depthOfField \"0.45\"\nseta r_dofMode \"off\"\n", DofMode::Off),
+            ("seta r_depthOfField \"0.45\"\nseta r_dofMode \"underwater\"\n", DofMode::UnderwaterOnly),
+        ] {
+            fs::write(&path, cfg).unwrap();
+            assert_eq!(load_video_settings(&path).dof_mode, mode, "{cfg}");
+        }
+        let _ = fs::remove_file(&path);
+    }
 
     #[test]
     fn shitter_ab_values_archive_independently_without_preset_selector() {
@@ -1734,7 +1765,6 @@ mod tests {
         settings.ghoul2_lod_bias = 2;
         settings.ghoul2_batch_draws = Ghoul2BatchMode::Force;
         settings.ghoul2_anim_smooth = 0.3;
-        settings.emote_cubic = false;
 
         let dir = std::env::temp_dir().join(format!(
             "jka-ghoul2-cfg-{}-{:?}",
@@ -1760,13 +1790,11 @@ mod tests {
         assert_eq!(loaded.ghoul2_lod_bias, 2);
         assert_eq!(loaded.ghoul2_batch_draws, Ghoul2BatchMode::Force);
         assert_eq!(loaded.ghoul2_anim_smooth, 0.3);
-        assert!(!loaded.emote_cubic);
         assert!(text.contains("seta r_ghoul2Skinning \"workers\""));
         assert!(text.contains("seta r_ghoul2EarlyCull \"0\""));
         assert!(text.contains("seta r_lodbias \"2\""));
         assert!(text.contains("seta r_ghoul2BatchDraws \"2\""));
         assert!(text.contains("seta r_ghoul2AnimSmooth \"0.3\""));
-        assert!(text.contains("seta cg_emoteCubic \"0\""));
     }
 
     #[test]

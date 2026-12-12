@@ -1,8 +1,7 @@
 //! Dinurdo input conversion for a 60 Hz reference response.
-//! The KawaiiPhysics and JigglePhysics solve equations remain source-shaped.
+//! The KawaiiPhysics solve equations remain source-shaped.
 //! Convert the authored per-step inputs, not the saved slider values.
 
-use super::{add, distance, mul, sub};
 
 pub(super) const REFERENCE_HZ: f32 = 60.0;
 
@@ -88,154 +87,6 @@ pub(super) fn reference_response(stiffness: f32, damping: f32, dt: f32) -> Respo
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct JiggleInputs {
-    pub stiffness: f32,
-    pub drag: f32,
-    pub air_drag: f32,
-    pub stretch: f32,
-    pub soften: f32,
-    pub force_scale: f32,
-    pub impulse_scale: f32,
-}
-
-pub(super) fn jiggle_inputs(
-    stiffness: f32,
-    drag: f32,
-    air_drag: f32,
-    stretch: f32,
-    dt: f32,
-) -> JiggleInputs {
-    let h = REFERENCE_HZ * dt;
-    if (h - 1.0).abs() < 0.000001 {
-        return JiggleInputs {
-            stiffness,
-            drag,
-            air_drag,
-            stretch,
-            soften: 0.0,
-            force_scale: 1.0,
-            impulse_scale: 1.0,
-        };
-    }
-    let angle = stiffness * stiffness;
-    let length = (1.0 + (stiffness - 1.0) * stretch).powi(2);
-    constraint_inputs(angle, length, drag, air_drag, stretch, dt)
-}
-
-fn constraint_inputs(
-    angle: f32,
-    length: f32,
-    drag: f32,
-    air_drag: f32,
-    stretch: f32,
-    dt: f32,
-) -> JiggleInputs {
-    let h = REFERENCE_HZ * dt;
-    let angular = reference_response(angle, drag, dt);
-    let radial = reference_response(1.0 - (1.0 - angle) * (1.0 - length), drag, dt);
-    let step_stiffness = angular.stiffness.sqrt();
-    let step_length = if angular.stiffness < 0.999999 {
-        ((radial.stiffness - angular.stiffness) / (1.0 - angular.stiffness)).clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
-    let step_stretch = if step_stiffness < 0.999999 {
-        ((1.0 - step_length.sqrt()) / (1.0 - step_stiffness)).clamp(0.0, 1.0)
-    } else {
-        stretch
-    };
-    // Parent motion enters as (Drag - AirDrag) * parent_delta. Delta already
-    // scales with dt; scale that difference once more for a consistent force.
-    let step_air_drag = angular.damping - (drag - air_drag) * h * angular.force_scale;
-    JiggleInputs {
-        stiffness: step_stiffness,
-        drag: angular.damping,
-        air_drag: step_air_drag,
-        stretch: step_stretch,
-        soften: 0.0,
-        force_scale: angular.force_scale,
-        impulse_scale: angular.impulse_scale,
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) struct JiggleReference {
-    pub stiffness: f32,
-    pub drag: f32,
-    pub air_drag: f32,
-    pub stretch: f32,
-    pub soften: f32,
-    pub gravity: f32,
-}
-
-/// Soften changes the spring according to its predicted error. Convert that
-/// effective reference spring, rather than a fully stiff spring followed by
-/// an unconverted error multiplier; otherwise low-drag/high-Soften controls
-/// pick up artificial damping as the tickrate rises.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn softened_jiggle_inputs(
-    reference: JiggleReference,
-    position: [f32; 3],
-    previous: [f32; 3],
-    root: [f32; 3],
-    previous_root: [f32; 3],
-    target: [f32; 3],
-    kick: [f32; 3],
-    impulse: bool,
-    dt: f32,
-) -> JiggleInputs {
-    let h = REFERENCE_HZ * dt;
-    if reference.soften <= 0.0 || (h - 1.0).abs() < 0.000001 {
-        let mut inputs = jiggle_inputs(
-            reference.stiffness,
-            reference.drag,
-            reference.air_drag,
-            reference.stretch,
-            dt,
-        );
-        inputs.soften = reference.soften;
-        return inputs;
-    }
-    let particle_delta = sub(position, previous);
-    let parent_delta = sub(root, previous_root);
-    let parent_reference = mul(parent_delta, 1.0 / h);
-    let local_reference = mul(sub(particle_delta, parent_delta), 1.0 / h);
-    let reference_dt = 1.0 / REFERENCE_HZ;
-    let gravity = [
-        0.0,
-        0.0,
-        -800.0 * reference.gravity * reference_dt * reference_dt,
-    ];
-    let reference_kick = mul(kick, 1.0 / if impulse { h } else { h * h });
-    let prediction = add(
-        add(
-            position,
-            add(
-                mul(parent_reference, 1.0 - reference.air_drag),
-                mul(local_reference, 1.0 - reference.drag),
-            ),
-        ),
-        add(gravity, reference_kick),
-    );
-    let error = (distance(prediction, target) / distance(root, target).max(0.001)).clamp(0.0, 1.0);
-    let effective_angle =
-        reference.stiffness * reference.stiffness * error.powf(reference.soften * 2.0);
-    // Length still uses the user's full stiffness/stretch controls, matching
-    // the source; only the angle constraint is softened.
-    let length = (1.0 + (reference.stiffness - 1.0) * reference.stretch).powi(2);
-    // Soften is encoded in the converted stiffness input. The source solve
-    // receives a zero exponent here, retaining the same constraint equations.
-    constraint_inputs(
-        effective_angle,
-        length,
-        reference.drag,
-        reference.air_drag,
-        reference.stretch,
-        dt,
-    )
-}
-
 /// Match the reference recurrence's anchor-input phase. Higher rates would
 /// otherwise remove part of the reference's one-tick feed-forward and change
 /// walking/animated bounce despite matching the free spring response.
@@ -269,12 +120,6 @@ mod tests {
             (r.stiffness, r.damping, r.force_scale, r.impulse_scale),
             (0.1, 0.18, 1.0, 1.0)
         );
-        let j = jiggle_inputs(0.4, 0.4, 0.1, 0.8, 1.0 / 60.0);
-        assert_eq!(
-            (j.stiffness, j.drag, j.air_drag, j.stretch),
-            (0.4, 0.4, 0.1, 0.8)
-        );
-        assert_eq!((j.force_scale, j.impulse_scale), (1.0, 1.0));
     }
 
     #[test]
@@ -309,51 +154,6 @@ mod tests {
             reference_anchor([1.0, 2.0, 3.0], [0.0; 3], 1.0 / 120.0),
             [2.0, 4.0, 6.0]
         );
-    }
-
-    #[test]
-    fn softened_zero_drag_uses_the_effective_reference_spring() {
-        let reference = JiggleReference {
-            stiffness: 0.4,
-            drag: 0.0,
-            air_drag: 0.1,
-            stretch: 0.8,
-            soften: 1.0,
-            gravity: 0.0,
-        };
-        let at_reference = softened_jiggle_inputs(
-            reference,
-            [0.0, -5.0, 0.0],
-            [-0.05, -5.0, 0.0],
-            [0.0; 3],
-            [0.0; 3],
-            [0.0, -5.0, 0.0],
-            [0.0; 3],
-            false,
-            1.0 / 60.0,
-        );
-        assert_eq!(
-            (
-                at_reference.stiffness,
-                at_reference.drag,
-                at_reference.soften
-            ),
-            (0.4, 0.0, 1.0)
-        );
-        let finer = softened_jiggle_inputs(
-            reference,
-            [0.0, -5.0, 0.0],
-            [-0.025, -5.0, 0.0],
-            [0.0; 3],
-            [0.0; 3],
-            [0.0, -5.0, 0.0],
-            [0.0; 3],
-            false,
-            1.0 / 120.0,
-        );
-        assert_eq!(finer.soften, 0.0);
-        assert!(finer.drag.abs() < 0.001);
-        assert!(finer.stiffness < 0.01);
     }
 
     #[test]

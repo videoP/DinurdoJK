@@ -312,14 +312,7 @@ r_jigglebreaststrength
 r_jiggledamping
 r_jiggleglutelift
 r_jiggleglutestrength
-r_jigglejpairdrag
-r_jigglejpdrag
-r_jigglejpgravity
-r_jigglejpsoften
-r_jigglejpstiffness
-r_jigglejpstretch
 r_jigglephysics
-r_jigglesolver
 r_jigglestiffness
 r_jigglestrength
 r_jumpheightshade

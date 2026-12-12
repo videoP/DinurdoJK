@@ -8,7 +8,7 @@ use crate::app::chat_llm::ChatModelUse;
 use crate::app::egui_menu::SetupSection;
 use crate::app::{App, OverlayMode};
 use crate::chat_llm::{self as cl, engine, ModelState};
-use crate::chat_translation::{lang, Codepage, Mode, ProviderKind};
+use crate::chat_translation::{lang, Codepage, ProviderKind};
 use crate::ui::color_picker;
 use crate::ui::kit::Tone;
 use crate::ui::{movement_components as components, HudElementId};
@@ -558,15 +558,8 @@ impl App {
             "Where chat is translated. MyMemory is free without a key; DeepL needs an API key; LibreTranslate is a server you choose; Local runs a model on this computer (about 1.1 GB, confirmed before download).",
             "cg_chatTranslateProvider", &providers, settings.provider.name());
         rows.cvar_choice("Translate chat",
-            "When to translate incoming chat. Off sends nothing; Manual only messages you pick in the console; Automatic every message in another language.",
-            "cg_chatTranslate", &[("0", "Off"), ("1", "Manual"), ("2", "Automatic")], &settings.mode.index().to_string());
-        if settings.mode == Mode::Off {
-            if settings.provider == ProviderKind::Local {
-                self.chat_model_rows(rows, true);
-                self.prompt_rows(rows, PromptKind::Translate, "Translation prompt", "{target}, {source} and {text} are filled in.");
-            }
-            return;
-        }
+            "When to translate incoming chat. Manual only messages you pick in the console; Automatic every message in another language. Outgoing translation is independent.",
+            "cg_chatTranslate", &[("1", "Manual"), ("2", "Automatic")], &settings.mode.index().max(1).to_string());
         rows.note(&match settings.provider {
             ProviderKind::Local => "Translated on this computer. Nothing is sent anywhere.".to_owned(),
             ProviderKind::Libre => "Message text (never names or server details) goes to your LibreTranslate server.".to_owned(),

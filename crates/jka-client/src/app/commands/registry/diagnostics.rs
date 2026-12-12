@@ -1130,7 +1130,7 @@ commands! {
         self.spawn_fluid(command, crate::river_runtime::FluidKind::Water)
     }
 
-    cmd_spawnslime ["spawnslime", ] ("spawnslime [height above ground] [patch radius] [source width] [cells] [simulation speed] [CFS|level|discharge:<CFS>]", "Developer test: pour slime in at the crosshair. The shared river solver with the slime resistance preset (Video > Fluids), drawn with the Fluid Ninja slime material (Video > Slime); without Fluid Ninja it draws as the water preview. Same source arguments as spawnriver.", CommandScope::Always) |self, command| {
+    cmd_spawnslime ["spawnslime", ] ("spawnslime [height above ground] [patch radius] [source width] [cells] [simulation speed] [CFS|level|discharge:<CFS>]", "Developer test: pour slime in at the crosshair. The shared river solver with the slime resistance preset (Video > Fluids), drawn with the Fluid Ninja slime material (Video > Surface); without Fluid Ninja it draws as the water preview. Same source arguments as spawnriver.", CommandScope::Always) |self, command| {
         self.spawn_fluid(command, crate::river_runtime::FluidKind::Slime)
     }
 
@@ -1622,13 +1622,6 @@ impl App {
                 if trace.normal[2] < 0.6 { "WARNING: steep/vertical face, not a floor" } else { "floor-like face" }
             ));
         }
-        let collision = match self.river_collision() {
-            Ok(collision) => collision,
-            Err(error) => {
-                self.push_console_line(format!("^1{verb}: {error}"));
-                return CommandResult::Handled;
-            }
-        };
         let source = params.at(trace.end);
         if let Err(error) = source.validate() {
             self.push_console_line(format!("^1{verb}: {error}"));
@@ -1646,7 +1639,7 @@ impl App {
         if kind != crate::river_runtime::FluidKind::Water {
             self.push_console_line(format!("{verb}: friction {:.5}, velocity retention {:.5} per substep", source.hydraulics.friction, source.hydraulics.velocity_dissipation));
         }
-        self.render_command(RenderCommand::RiverSpawn(definition, collision));
+        self.queue_river_spawn(definition);
         CommandResult::Handled
     }
 

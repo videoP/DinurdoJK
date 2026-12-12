@@ -201,7 +201,7 @@ fn lava_vertex(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>,
     var wpo = vec3<f32>(0.0);
     if FLUID_ACID {
         wpo = normal_ws * (clamp(tile_density, 0.0, 1.0) - 0.5) * 24.0;
-        // r_lavaWake trail (idle texel B = 1): wading and impacts carve a shallow
+        // Enhanced water wake trail (idle texel B = 1): wading and impacts carve a shallow
         // furrow that closes as the trail field relaxes.
         wpo += normal_ws * (clamp(sim.b, 0.0, 1.0) - 1.0) * 28.0;
     } else {

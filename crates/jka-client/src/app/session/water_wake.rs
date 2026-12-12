@@ -51,7 +51,9 @@ impl WaterWakeTracker {
         if mode != self.mode { self.clear(); self.mode = mode; }
         Arc::make_mut(&mut self.normal_contacts).clear();
         if mode == 0 { return; }
-        let mask = if mode == 2 { WATER } else { LIQUID };
+        // The stock water wake quad is not a lava/acid splash. Thick fluids
+        // own their surface wakes and use their own authored EFX on entry.
+        let mask = WATER;
         let Some(world) = collision.as_deref_mut() else { return; };
         for actor in actors.iter().take(64) {
             // Simulation actors have render-space coordinates; liquid traces

@@ -53,7 +53,7 @@ impl Renderer {
             return;
         }
         println!(
-            "Glass transmission: shared BSP/model optics; live styles bevy, frosted, liquid, ocean"
+            "Liquid glass transmission: shared BSP/model optics"
         );
         let shader = self
             .device

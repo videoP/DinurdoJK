@@ -1444,6 +1444,7 @@ pub(in crate::renderer) fn render_thread_main(
     let mut hdr_capabilities_last_checked = Instant::now();
     let mut studio_scene_loads: Vec<StudioSceneLoad> = Vec::new();
     let mut photo_worker: Option<JoinHandle<()>> = None;
+    let mut fluid_jobs = super::fluid_spawn::FluidJobs::default();
 
     loop {
         // Shader/pipeline initialization must not stop presentation of an
@@ -2045,9 +2046,11 @@ pub(in crate::renderer) fn render_thread_main(
                         }
                     }
                     Ok(RenderCommand::RiverMaterial(id,settings)) => {
+                        fluid_jobs.material(id, settings);
                         if let Some(river)=renderer.live_rivers.iter().find(|r|r.id==id) {river.set_settings(&renderer.queue,settings);}
                     }
                     Ok(RenderCommand::RiverRemove(id)) => {
+                        fluid_jobs.remove(id);
                         if jka_river::river_promotion::is_promoted(id) {
                             renderer.refresh_river_ownership(false, None);
                             renderer.river_promotion_claims.retain(|claim| claim.id != id);
@@ -2057,7 +2060,9 @@ pub(in crate::renderer) fn render_thread_main(
                         if renderer.live_rivers.is_empty() {
                             if let Some(surface) = &mut renderer.river_surface { surface.reset_audio_probe(); }
                         }
-                        crate::river_runtime::set_audio_rivers_present(renderer.live_rivers.iter().any(|r| r.audio_enabled()));
+                        crate::river_runtime::set_river_probe_presence(
+                            renderer.live_rivers.iter().any(|r| r.audio_enabled()),
+                            renderer.live_rivers.iter().any(|r| r.contact_probe_enabled()));
                     }
                     Ok(RenderCommand::RiverSource(id, controls)) => {
                         if let Some(river) = renderer.live_rivers.iter_mut().find(|r| r.id == id) {
@@ -2065,11 +2070,15 @@ pub(in crate::renderer) fn render_thread_main(
                             let _ = proxy.send_event(UserEvent::RiverSourceUpdated { id, controls, source: river.source, error });
                         }
                     }
-                    Ok(RenderCommand::RiverSpawn(definition, collision)) => {
-                        let result=renderer.spawn_live_river(definition,&collision).map(|()|definition.source);
-                        let _=proxy.send_event(UserEvent::RiverUpdated {id:definition.id,result});
+                    Ok(RenderCommand::RiverSpawn(definition, map)) => {
+                        if renderer.world.is_some() {
+                            fluid_jobs.enqueue(definition, map);
+                        } else {
+                            let _ = proxy.send_event(UserEvent::RiverUpdated { id: definition.id, result: Err("no map loaded".into()) });
+                        }
                     }
                     Ok(RenderCommand::RiverClear) => {
+                        fluid_jobs.clear(false);
                         renderer.clear_live_rivers();
                     }
                     Ok(RenderCommand::RiverDrains(drains)) => {
@@ -2609,6 +2618,7 @@ pub(in crate::renderer) fn render_thread_main(
                         map_hash, root, game, source, allow_asset_overrides,
                     ),
                     Ok(RenderCommand::UnloadMap) => {
+                        fluid_jobs.clear(true);
                         renderer.unload_map();
                         world_request_id = None;
                         pending_world_uploaded = None;
@@ -2662,6 +2672,8 @@ pub(in crate::renderer) fn render_thread_main(
                         // present the latest loading state ("uploading") first; the
                         // upload itself runs at the top of the next iteration.
                         load_map_received_at = Some(Instant::now());
+                        fluid_jobs.clear(true);
+                        fluid_jobs.map_hash = map.map_hash;
                         renderer.clear_live_rivers();
                         deferred_load_map = Some((request_id, started, name, map, studio_world));
                         break;
@@ -2671,6 +2683,7 @@ pub(in crate::renderer) fn render_thread_main(
                         break;
                     }
                     Ok(RenderCommand::Shutdown) => {
+                        fluid_jobs.clear(true);
                         let teardown_started = Instant::now();
                         rverbose!(1, "[RENDER SHUTDOWN] command received; dropping renderer");
                         // Swapchain/device teardown can wedge or fault inside the
@@ -2732,6 +2745,10 @@ pub(in crate::renderer) fn render_thread_main(
                 .map(|started| started.elapsed().as_secs_f64() * 1000.0)
                 .unwrap_or(0.0);
             loop_sections.drain_ms = lap(&mut loop_mark);
+            // Do not install a completed old-map result while a deferred map upload is pending.
+            if deferred_load_map.is_none() {
+                fluid_jobs.poll(&mut renderer, &proxy);
+            }
             if let Some((completed, total)) = renderer.poll_static_ao_progress() {
                 static_ao_progress_shown = completed < total;
                 let _ = proxy.send_event(UserEvent::StaticAoProgress { completed, total });
@@ -3196,7 +3213,7 @@ pub(in crate::renderer) fn render_thread_main(
                         gpu_pass(GpuPass::RtBuild), gpu_pass(GpuPass::Cluster));
                     last_fx_diag_gpu = Instant::now();
                 }
-                if renderer.patch_speeds > 0 && renderer.patch_speeds != 8
+                if renderer.patch_speeds > 0
                     && last_r_speeds.elapsed() >= Duration::from_secs(1)
                 {
                     print_r_speeds(&renderer, &frame_camera, &snapshot, &info);

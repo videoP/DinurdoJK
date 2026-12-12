@@ -52,24 +52,7 @@ impl App {
             &v.lod_curve_error.to_string());
         rows.preset_key(R::Video(u::VIDEO_ROW_PATCH_LOD_ERROR));
 
-        rows.cvar_switch("Stitch patch edges",
-            "Closes gaps between neighbouring curves. Repairs compatible mismatched edges between neighbouring curved surfaces. Recommended on at every quality level. Applies with Apply Video Settings or the next map load.",
-            "r_patchStitching", v.patch_stitching);
-        rows.preset_key(R::Video(u::VIDEO_ROW_PATCH_STITCHING));
-        rows.pending_key("patch_stitching");
-
-        rows.switch(act(|app, value| if let Value::Bool(on) = value {
-                app.set_cv("r_speeds", if on { "8" } else { "0" });
-            }),
-            "Patch statistics",
-            "Prints patch counts once per second. Patch triangle counts, index uploads and CPU LOD time go to the console. Diagnostic only; presets leave this preference unchanged.",
-            "r_speeds", v.speeds == 8);
-        rows.reset_to(R::Video(u::VIDEO_ROW_PATCH_STATS), &[]);
-
         rows.section("Models");
-        rows.cvar_switch("Smooth emotes",
-            "Cubic interpolation for emotes. Four-frame cubic interpolation for emote body, props and grounding at render rate (including 60 FPS and above). Keeps authored timing and audio; off uses linear interpolation.",
-            "cg_emoteCubic", v.emote_cubic);
         rows.cvar_switch("Emote effects",
             "Niagara effects baked into emotes. Particles, smoke, sparkles, mesh debris and lights compiled offline from each emote's Niagara systems and played back with the animation clock.",
             "cg_emoteEffects", v.emote_effects);

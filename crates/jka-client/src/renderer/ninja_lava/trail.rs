@@ -1,4 +1,4 @@
-//! r_lavaWake: the Fluid Ninja `NinjaLive_PawnTrail` interaction (private
+//! Enhanced water wake: the Fluid Ninja `NinjaLive_PawnTrail` interaction (private
 //! `jka_ninja::LavaTrailField`). A 60 m window that follows the followed player
 //! (the view in free camera), painted by
 //! players' calf joints (UE OverlapFilterInclusiveBoneNameExact calf_l/calf_r =
@@ -8,26 +8,17 @@
 //! Host deviations (UE paints whenever the pawn moves; its lava planes are at the
 //! pawn's feet): a calf paints only over drawn lava (sheet below it, cell not
 //! solid) and within `WADE_BELOW_CM`..`WADE_ABOVE_CM` of the sheet. The field
-//! runs only while the window overlaps a lava sheet. Mode 1 runs 800 cells with
-//! the solver's scale-invariant step; mode 2 the authored 1600.
-//! Joints come from the shared wake (`cg_waterwake` on).
-use std::sync::atomic::{AtomicU8, Ordering};
+//! runs only while the window overlaps a lava sheet, at the authored 1600 cells.
+//! Joints come from the shared wake (`cg_waterwake` = 2).
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static ENHANCED: AtomicBool = AtomicBool::new(false);
+pub(crate) fn set_enhanced(enabled: bool) { ENHANCED.store(enabled, Ordering::Relaxed); }
 use jka_ninja::{LavaTrailDesc, LavaTrailField, LavaTrailFrame, WakeTrack,
-    LAVA_TRAIL_EXTENT_CM, LAVA_TRAIL_IMAGES, LAVA_TRAIL_REFERENCE_CELLS};
+    LAVA_TRAIL_EXTENT_CM, LAVA_TRAIL_IMAGES};
 use jka_river::river_ninja::{timeline_epoch, wake_owner_velocity_cm_s, wake_points,
     ActorHistory, ActorKind, ActorSample, WakePoint};
 
-static MODE: AtomicU8 = AtomicU8::new(1);
-/// r_lavaWakeNoise: authored PawnTrail field-wide density/direction noise on lava
-/// (1, default). 0 leaves only the wade/impact disturbance. Acid never uses it.
-static NOISE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-pub(crate) fn noise() -> bool { NOISE.load(Ordering::Relaxed) }
-pub(crate) fn set_noise(value: bool) { NOISE.store(value, Ordering::Relaxed); }
-/// r_lavaWake: 0 off, 1 reduced window (800 cells), 2 authored (1600 cells).
-pub(crate) fn mode() -> u8 { MODE.load(Ordering::Relaxed) }
-pub(crate) fn set_mode(value: u8) { MODE.store(value.min(2), Ordering::Relaxed); }
-
-const REDUCED_CELLS: u32 = 800;
 /// Shared wake slots of calf_l/ltibia and calf_r/rtibia (`river_ninja_pose` order + 1).
 const CALF_SLOTS: [u8; 2] = [3, 4];
 const MAX_TRACKS: usize = 2 * 64 + jka_river::river_ninja::IMPACT_TRACKS;
@@ -39,7 +30,6 @@ const CM: f32 = crate::ninja_fire_debug::CM_PER_MAP_UNIT;
 #[derive(Default)]
 pub(in crate::renderer) struct LavaTrail {
     field: Option<LavaTrailField>,
-    resolution: u32,
     unavailable: bool,
     history: ActorHistory,
     epoch: u64,
@@ -49,8 +39,6 @@ pub(in crate::renderer) struct LavaTrail {
     points: Vec<WakePoint>,
     /// Lava bind group with the trail texture at binding 5 (built by the host once live).
     pub(in crate::renderer) bind_group: Option<wgpu::BindGroup>,
-    /// Acid trail: never the field-wide noise (`LavaTrailField::set_field_noise`), set by the host.
-    pub(in crate::renderer) acid: bool,
 }
 
 impl LavaTrail {
@@ -74,17 +62,14 @@ impl LavaTrail {
         delta: f64, eye_cm: [f32; 2], near_lava: bool, actors: &[ActorSample],
         images: [&wgpu::TextureView; LAVA_TRAIL_IMAGES], lava_height: impl Fn([f32; 3]) -> Option<f32>,
     ) -> Option<[f32; 2]> {
-        let resolution = match mode() { 0 => 0, 1 => REDUCED_CELLS, _ => LAVA_TRAIL_REFERENCE_CELLS };
-        if resolution == 0 || !near_lava || self.unavailable {
+        if !ENHANCED.load(Ordering::Relaxed) || !near_lava || self.unavailable {
             if self.field.is_some() { self.idle(); }
             return None;
         }
         let epoch = timeline_epoch();
-        let reset = self.epoch != epoch || !delta.is_finite() || !(0.0..=0.5).contains(&delta)
-            || self.resolution != resolution;
+        let reset = self.epoch != epoch || !delta.is_finite() || !(0.0..=0.5).contains(&delta);
         self.epoch = epoch;
         if reset { self.idle(); }
-        self.resolution = resolution;
         self.history.update(actors.iter().copied());
         // UE attaches the sim to the pawn's capsule: centre on the followed player,
         // not the camera (a third-person orbit must not move the window). Free
@@ -94,7 +79,7 @@ impl LavaTrail {
             .find(|t| Some(t.current.id) == owner && t.current.kind == ActorKind::Player)
             .map_or(eye_cm, |t| [t.current.origin_map[0] * CM, t.current.origin_map[1] * CM]);
         if self.field.is_none() {
-            let desc = LavaTrailDesc { resolution, extent_cm: LAVA_TRAIL_EXTENT_CM, max_tracks: MAX_TRACKS as u32 };
+            let desc = LavaTrailDesc { max_tracks: MAX_TRACKS as u32 };
             match LavaTrailField::new(device, &desc, images) {
                 Ok(field) => {
                     let cell = field.cell_cm();
@@ -109,7 +94,6 @@ impl LavaTrail {
             }
         }
         let field = self.field.as_mut().expect("created above");
-        field.set_field_noise(!self.acid && noise());
         let cell = field.cell_cm();
         let target = eye_cm.map(|v| (v / cell).round() as i32);
         let shift = [target[0] - self.origin_cells[0], target[1] - self.origin_cells[1]];
