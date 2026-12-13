@@ -346,6 +346,7 @@ fn shared_world_columns_preserve_source_specific_layers() {
     let mut cache = SamplingCache::default();
     let lower = classify_cached(&g, first, [80.0, 80.0, 2.0], 48.0, &mut cache, &|| Ok(())).unwrap();
     assert_eq!(lower.stats.retained_columns, 0);
+    assert!(lower.stats.cached_columns > 0);
     let seed = [240.0, 240.0, 130.0];
     let upper = classify_cached(&g, shifted, seed, 176.0, &mut cache, &|| Ok(())).unwrap();
     let fresh = classify(&g, shifted, seed, 176.0).unwrap();
@@ -360,4 +361,46 @@ fn shared_world_columns_preserve_source_specific_layers() {
         }
     }
     assert_eq!(upper.references.get([5, 7]), Some(129.0));
+}
+
+#[test]
+fn hot_columns_survive_capacity_and_nearby_spawn() {
+    let mut g = CaptureGeometry::default();
+    slab(&mut g, [0.0, 32000.0], [0.0, 32.0], [-32.0, 0.0]);
+    let r = region([1000, 1]);
+    let mut cache = SamplingCache::default();
+    cache.prepare(&g, r, [16.0, 16.0, 2.0]).unwrap();
+    let mut scratch = Vec::new();
+    {
+        let ctx = Context::new(&g, &cache, r, 0..cache.all.len());
+        assert!(matches!(ctx.collect_uncounted([0, 0], &mut scratch), SampleResult::Miss));
+        let near = scratch.clone();
+        assert!(matches!(ctx.collect_uncounted([0, 0], &mut scratch), SampleResult::Hit));
+        assert_eq!(scratch, near);
+        assert!(matches!(ctx.collect_uncounted([999, 0], &mut scratch), SampleResult::Bypass));
+        assert_eq!(scratch, near);
+    }
+    // Simulate the interval budget being saturated: do not throw away
+    // already useful samples on the next nearby spawn.
+    cache.samples.get_mut().unwrap().intervals = MAX_CACHED_INTERVALS;
+    cache.prepare(&g, r, [48.0, 16.0, 130.0]).unwrap();
+    assert_eq!(cache.retained, 1);
+    let ctx = Context::new(&g, &cache, r, 0..cache.all.len());
+    assert!(matches!(ctx.collect_uncounted([0, 0], &mut scratch), SampleResult::Hit));
+    assert!(matches!(ctx.collect_uncounted([1, 0], &mut scratch), SampleResult::Bypass));
+}
+
+#[test]
+fn paged_overhang_candidates_distinguish_absent_pending_and_claimed() {
+    let mut cells = OverhangCells::new(region([129, 129]));
+    assert_eq!(cells.get([64, 64]), None);
+    cells.add([64, 64]);
+    cells.add([64, 64]);
+    cells.add([128, 128]);
+    assert_eq!(cells.keys.len(), 2);
+    assert_eq!(cells.get([64, 64]), Some(None));
+    cells.claim([64, 64], 42);
+    assert_eq!(cells.get([64, 64]), Some(Some(42)));
+    assert_eq!(cells.get([128, 128]), Some(None));
+    assert_eq!(cells.get([63, 64]), None);
 }

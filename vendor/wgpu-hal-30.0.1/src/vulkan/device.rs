@@ -2631,6 +2631,7 @@ impl crate::Device for super::Device {
             Ok(alloc::vec![raw])
         } else {
             profiling::scope!("vkCreateGraphicsPipelines");
+            let _profile = super::pipeline_cache_progress::ShaderProfile::new("vk.ordinary_driver_create");
             super::graphics_libraries::create(&self.shared.raw, pipeline_cache, &vk_infos[0])
                 .map(|raw| alloc::vec![raw]).map_err(super::map_pipeline_err)
         };
@@ -2783,6 +2784,7 @@ impl crate::Device for super::Device {
             let started = trace.then(std::time::Instant::now);
             let created = {
                 profiling::scope!("vkCreateComputePipelines");
+                let _profile = super::pipeline_cache_progress::ShaderProfile::new("vk.compute_legacy_driver_create");
                 match unsafe {
                     self.shared.raw.create_compute_pipelines(
                         pipeline_cache, core::slice::from_ref(&fallback_info), None)

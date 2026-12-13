@@ -886,6 +886,10 @@ pub struct SurfaceBoundary {
     /// Sky-extended pools: the bed just inside the sky contacts, estimated at
     /// map load. Linear RGB and depth below the plane in metres (w; 0 = none).
     pub shelf: [f32; 4],
+    /// Fluid Ninja whirlpools (Ninja ocean modes): native centre x, z (m), sea cut
+    /// radius (m, 0.85 x the funnel's; 0 = none), rotation sign. The funnel draws
+    /// over the cut and blends out over the sea to its full radius.
+    pub vortex: [[f32; 4]; 2],
 }
 
 impl SurfaceBoundary {

@@ -269,6 +269,11 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
         range: "0|1", description: "Experimental live A/B for the Coast deep-water pass. 1 samples baked FFT slope, roughness and crest coverage from a camera-centred clipmap. 0 samples the FFT cascades directly.",
         kind: CvarType::Bool, field: ocean_settings.ninja_coast_wave_clipmap, archive: 37143
     }
+    APP_R_NINJAVORTEX {
+        name: "r_ninjaVortex", default: "1",
+        range: "0|1", description: "Fluid Ninja whirlpools (r_hybridMaterial 4): 1 draws each misc_sailing_current vortex as the Water_Sparse_DoubleSim_Vortex funnel (twisted mesh scaled to the marker's radius, its own twister sim and material) in place of the sea inside it. 0 = flat sea. Applies live.",
+        kind: CvarType::Bool, field: ocean_settings.ninja_vortex, archive: 37157
+    }
     APP_R_NINJACOASTSHORECLIPMAP {
         name: "r_ninjaCoastShoreClipmap", default: "0",
         range: "0|1", description: "Extend r_ninjaCoastWaveClipmap to the Coast shore band's FFT normals. Applies live when the wave clipmap and deep-water split are enabled.",

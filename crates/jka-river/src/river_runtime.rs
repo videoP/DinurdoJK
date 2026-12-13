@@ -1557,8 +1557,9 @@ impl LiveRiver {
                         }
                         other => other?,
                     };
-                    eprintln!("[RIVER] classify {:.2}ms (index {:.2}, reach {:.2}, vote {:.2}, overhang {:.2}); column samples retained={} hit={} miss={}",
-                        s.millis, s.index_ms, s.reach_ms, s.vote_ms, s.overhang_ms, s.retained_columns, s.sample_hits, s.sample_misses);
+                    eprintln!("[RIVER] classify {:.2}ms (index {:.2}, reach {:.2}, vote {:.2}, overhang {:.2}); lattice={}x{} reached={} overhang_actors={} overhang_cells={}; column samples retained={} stored={} hit={} miss={} bypass={}",
+                        s.millis, s.index_ms, s.reach_ms, s.vote_ms, s.overhang_ms, s.region_dims[0], s.region_dims[1], s.reached,
+                        s.overhang_candidates, s.overhang_cells, s.retained_columns, s.cached_columns, s.sample_hits, s.sample_misses, s.sample_bypasses);
                     if debug > 0 {
                         eprintln!("[RIVER DBG CAPTURE MODE 1] sparse items={} columns={} reached={} void={} stacked={} actors={} opened={} landscape_tris={} actor_tris={} classify_cpu={:.2}ms",
                         s.items, s.columns, s.reached, s.voids, s.stacked, s.actor_items, s.opened, s.landscape_triangles, s.actor_triangles, s.millis);

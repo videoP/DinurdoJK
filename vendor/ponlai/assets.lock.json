@@ -1,0 +1,79 @@
+{
+	"repo": "HuberyLL/ponlai",
+	"release": "assets-2026.11.16",
+	"archive": {
+		"name": "ponlai-assets-2026.11.16.tar.gz",
+		"size": 13010926,
+		"sha256": "3edfa8c6f32cd0527d4c3e4810e0e7c7f3e47b06b688faa5b1007a344e72eb6c"
+	},
+	"files": {
+		"characters/hanming/Hanming.bin": {
+			"size": 7162896,
+			"sha256": "3bbdf5ed8e584a33ddfe9d77a307226a1594c875726692894b2fa492eb164130"
+		},
+		"characters/hanming/Hanming.gltf": {
+			"size": 1369996,
+			"sha256": "f2f40ef016ab4e3079d01bd4160d47de9a52b60ad84f1bc644f9f2b768dd519c"
+		},
+		"characters/hanming/textures/feather-atlas.png": {
+			"size": 1502081,
+			"sha256": "dc8ff6cbaffee46754155b6d1a1549f4db075ad6eaae97e6327e0027d92887f7"
+		},
+		"characters/hanming/textures/wicker-color.jpg": {
+			"size": 47635,
+			"sha256": "931ecf32051ddb0468be17b966106e9d9cc1299d7528101a783b045a51054471"
+		},
+		"characters/hanming/textures/wicker-normalgl.jpg": {
+			"size": 83369,
+			"sha256": "f891515ad697a6199ee616b2d27a03724110993ff129047e34cc62051c6596cb"
+		},
+		"characters/hanming/textures/wicker-roughness.png": {
+			"size": 297624,
+			"sha256": "910ee2028c6a914c74aa569b4ba7f37c84d06ef613400fe5062124bb34c27321"
+		},
+		"clouds/baseShape64.bin": {
+			"size": 908287,
+			"sha256": "1e11118d70768aaeb0050ff3dd19d0c9f4321e5dc02eda8c6805e838f89c35c4"
+		},
+		"fonts/PonlaiBrush.woff2": {
+			"size": 13096,
+			"sha256": "345d7ca8165c048cb783f9469404cf819c1c636bbf8dfbe5e12cc8bfa17c1126"
+		},
+		"fonts/PonlaiBrushDisplay.woff2": {
+			"size": 12824,
+			"sha256": "012bf5b314dd9a0c066554640c3a29e27c8b79bac36e9c83080a68668a46310b"
+		},
+		"sky/milkyway.png": {
+			"size": 174545,
+			"sha256": "de25a08e9b21c93ffccf23049dad43a090a2eda2b6aa0db19373e6bb68776e6a"
+		},
+		"sky/moon/moon_color.jpg": {
+			"size": 151810,
+			"sha256": "5d367d90af7cba394a34776893152e62e81e30d0588389189af0e0485aa92acd"
+		},
+		"sky/moon/moon_height.png": {
+			"size": 251858,
+			"sha256": "55f542e30c4c3280175648c90f5af165b8cb51c160367723c76e2464a3a83d72"
+		},
+		"sky/stars.bin": {
+			"size": 72776,
+			"sha256": "098c1697276cb8bf0fdadbe3257206c9e1d282f34b428bfcf5a883e9202428b1"
+		},
+		"textures/ground/meadow_albedo.jpg": {
+			"size": 1206953,
+			"sha256": "c598c555f13cd5328409fd5e2a45496a26e319e52299e3959042f1449c2f1b06"
+		},
+		"textures/ground/meadow_detail.png": {
+			"size": 2414321,
+			"sha256": "e168c48a21eb35790fab88ce7328d44487c042f014ba15635f1a928da40d4c88"
+		},
+		"textures/rock/rock_albedo.jpg": {
+			"size": 927082,
+			"sha256": "ea48e0e47ad42c8bd312476178b1248ec66f0eb19156a26a1c222f2a40caaf2d"
+		},
+		"textures/rock/rock_detail.png": {
+			"size": 2237777,
+			"sha256": "874d043d64008a94840c19b239300b24d55f0c0627200d7021d81a5160d2138f"
+		}
+	}
+}

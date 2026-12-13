@@ -225,6 +225,7 @@ impl LibraryCache {
     }
 
     fn slot_with_policy(&self, key: Key, use_lru: bool) -> Entry {
+        let _profile = super::pipeline_cache_progress::ShaderProfile::new("vk.gpl_resident_lookup");
         let mut resident = self.resident.lock();
         if let Some(entry) = resident.entries.get(&key).cloned() {
             if use_lru {
@@ -427,6 +428,9 @@ fn library(
     } else {
         0
     };
+    if request != 0 {
+        eprintln!("[VK GPL REQUEST] request={request} part={name} key={trace_key:016x} thread={:?}", std::thread::current().id());
+    }
     let intermediate = key.stage.as_ref().is_some_and(|stage| {
         matches!(stage.module, ModuleKey::Intermediate(_))
     });
@@ -466,6 +470,7 @@ fn library(
     };
     let raw = &device.shared.raw;
     let mut created = false;
+    let slot_wait = super::pipeline_cache_progress::ShaderProfile::new("vk.gpl_slot_wait_or_build");
     let result = slot.get_or_init(|| {
         created = true;
         progress.end(memory_lookup, Operation::Lookup);
@@ -592,7 +597,9 @@ fn library(
                 "Building without disk cache"
             });
             let start = Instant::now();
+            let driver_profile = super::pipeline_cache_progress::ShaderProfile::new("vk.gpl_legacy_driver_create");
             let result = create(raw, pipeline_cache, &info);
+            drop(driver_profile);
             if result.is_ok() {
                 progress.driver_result(driver, seeded, disk.is_some(), feedback);
             }
@@ -649,6 +656,7 @@ fn library(
         }
         result
     });
+    drop(slot_wait);
     // An emitted-code hit can race or reuse an already resident library.
     if let Some(module) = prepared.and_then(|shader| shader.temp_raw_module) {
         unsafe { raw.destroy_shader_module(module, None) };
@@ -664,6 +672,44 @@ fn library(
         eprintln!("[VK FAST LINK] request={request} {name} key={trace_key:016x} failed=true cached_failure={}", !created);
     }
     result.clone()
+}
+
+// Keep native main on complete pipelines outside the controlled trial.
+// Intermediate stages retain their existing legacy entry combinations.
+opt_in!(bench_native_main, "DINURDOJK_GPL_BENCH_NATIVE_MAIN");
+
+fn stage_rejection(
+    vertex: &Stage<'_>,
+    fragment: &Stage<'_>,
+    lean: bool,
+) -> Option<&'static str> {
+    let pair = (vertex.entry_point, fragment.entry_point);
+    let specialized = matches!(pair,
+        ("vs_generated", "fs_generated") | ("vs_world_minimal", "fs_world_minimal"));
+    let ordinary = matches!(pair,
+        ("vs_main" | "vs_main_legacy", "fs_main" | "fs_main_legacy_fog"));
+    if !specialized && !ordinary {
+        return Some("entry-pair");
+    }
+    match (vertex.module, fragment.module) {
+        (ShaderModule::Intermediate { .. }, ShaderModule::Intermediate { .. }) => return None,
+        (ShaderModule::Raw(_, _, _, Some(_)), ShaderModule::Raw(_, _, _, Some(_))) => {}
+        (ShaderModule::Raw(..), ShaderModule::Raw(..)) => return Some("missing-words"),
+        _ => return Some("mixed-modules"),
+    }
+    if !lean {
+        return Some("layout");
+    }
+    if !vertex.constants.is_empty() || !fragment.constants.is_empty() {
+        return Some("overrides");
+    }
+    if specialized {
+        return None;
+    }
+    if pair != ("vs_main", "fs_main") {
+        return Some("native-legacy");
+    }
+    (!bench_native_main()).then_some("native-main-control")
 }
 
 pub(super) fn try_link(
@@ -719,11 +765,12 @@ pub(super) fn try_link(
             eprintln!("[VK GPL RESIDENT] layout_reuse={} intermediate_reuse={} lru={}",
                 layout_reuse(), intermediate_reuse(), lru());
         }
-        eprintln!("[VK FAST LINK] request={request} thread={:?} vs={} fs={} modules={}/{} vs_spv={:?} fs_spv={:?} layout={} layout_digest={:016x} lean={} primitive={:?} depth={:?} samples={:?} colors={:?}",
+        eprintln!("[VK FAST LINK] request={request} thread={:?} vs={} fs={} modules={}/{} vs_spv={:?} fs_spv={:?} layout={} layout_digest={:016x} lean={} vs_overrides={} fs_overrides={} primitive={:?} depth={:?} samples={:?} colors={:?}",
             std::thread::current().id(), vertex_stage.entry_point, fragment.entry_point,
             origin(vertex_stage.module), origin(fragment.module),
             raw_hash(vertex_stage.module), raw_hash(fragment.module), desc.layout.graphics_id, desc.layout.graphics_disk_key,
-            desc.layout.graphics_lean_world, desc.primitive, desc.depth_stencil,
+            desc.layout.graphics_lean_world, vertex_stage.constants.len(), fragment.constants.len(),
+            desc.primitive, desc.depth_stencil,
             desc.multisample, desc.color_targets);
     }
     if desc.cache.is_some() {
@@ -736,30 +783,8 @@ pub(super) fn try_link(
     {
         return reject("unsupported-render-state");
     }
-    let specialized = matches!(
-        (vertex_stage.entry_point, fragment.entry_point),
-        ("vs_generated", "fs_generated") | ("vs_world_minimal", "fs_world_minimal")
-    );
-    // Baked-sun relighting and legacy projected lights use the ordinary BSP
-    // interface with an additional surface-ID vertex stream.
-    let ordinary = matches!(
-        (vertex_stage.entry_point, fragment.entry_point),
-        (
-            "vs_main" | "vs_main_legacy",
-            "fs_main" | "fs_main_legacy_fog"
-        )
-    );
-    if !specialized && !ordinary {
-        return reject("entry-pair");
-    }
-    match (vertex_stage.module, fragment.module) {
-        (ShaderModule::Intermediate { .. }, ShaderModule::Intermediate { .. }) => {}
-        (ShaderModule::Raw(_, _, _, Some(_)), ShaderModule::Raw(_, _, _, Some(_)))
-            if specialized
-                && desc.layout.graphics_lean_world
-                && vertex_stage.constants.is_empty()
-                && fragment.constants.is_empty() => {}
-        _ => return reject("module-or-layout"),
+    if let Some(reason) = stage_rejection(vertex_stage, fragment, desc.layout.graphics_lean_world) {
+        return reject(reason);
     }
     // make_render_pass constructs a single subpass with these attachment formats
     // and samples. Attachment layouts are ignored by render-pass compatibility.
@@ -880,7 +905,9 @@ pub(super) fn try_link(
         // final link uses the existing null-cache creation path.
         let link = progress.begin("Linking pipeline");
         let start = Instant::now();
+        let link_profile = super::pipeline_cache_progress::ShaderProfile::new("vk.gpl_final_link");
         let result = create(&device.shared.raw, vk::PipelineCache::null(), &info);
+        drop(link_profile);
         if result.is_ok() {
             progress.end(link, Operation::Link);
         }

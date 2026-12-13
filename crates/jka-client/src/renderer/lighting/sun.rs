@@ -212,18 +212,22 @@ impl Renderer {
     /// report the selected solar light even after sunset.
     pub(in crate::renderer) fn blue_water_moon_toward(&self) -> Option<Vec3> {
         if !self.blue_water_night() { return None; }
+        let (elevation, azimuth) = self.blue_water_moon_angles();
+        if elevation <= 0.0 { return None; }
+        Some(moon_vector(elevation, azimuth))
+    }
+
+    /// The Moon editor's position (degrees), without night or horizon gating.
+    pub(in crate::renderer) fn blue_water_moon_angles(&self) -> (f64, f64) {
         let s = self.blue_water_environment.sanitize();
-        let (elevation, azimuth) = if s.moon_custom {
+        if s.moon_custom {
             (f64::from(s.moon_elevation), f64::from(s.moon_azimuth))
         } else {
             let [yaw, pitch] = self.active_sun().q3_angles();
             let mut celestial = ::blue_water_sky::state::CelestialModel::default();
             celestial.set(f64::from(pitch), f64::from((yaw + 90.0).rem_euclid(360.0)), f64::from(s.moon_phase));
             ::blue_water_sky::state::angles_of(celestial.moon)
-        };
-        if elevation <= 0.0 { return None; }
-        let (e, a) = ((elevation as f32).to_radians(), (azimuth as f32).to_radians());
-        Some(Vec3::new(e.cos() * a.sin(), e.sin(), e.cos() * a.cos()))
+        }
     }
 
     /// One existing cascade set: at night it follows the moon if moonlight is
@@ -329,4 +333,10 @@ mod vanilla_sky_night_tests {
         assert_eq!(vanilla_sky_night_fraction(0.18), 1.0);
         assert_eq!(vanilla_sky_night_fraction(0.6), 1.0);
     }
+}
+
+/// Renderer-space direction toward the moon from the Moon editor's angles.
+pub(in crate::renderer) fn moon_vector(elevation: f64, azimuth: f64) -> Vec3 {
+    let (e, a) = ((elevation as f32).to_radians(), (azimuth as f32).to_radians());
+    Vec3::new(e.cos() * a.sin(), e.sin(), e.cos() * a.cos())
 }

@@ -689,6 +689,11 @@ pub(super) struct SurfaceRenderer {
     pub(super) ninja: Option<super::ninja_ocean::Surface>,
     /// r_ninjaOceanUnderwater pass, built on first submerged use.
     ninja_underwater: Option<super::ninja_underwater::NinjaUnderwater>,
+    /// Fluid Ninja whirlpool funnels (`r_ninjaVortex`): pipeline compiled off-thread once the
+    /// map has a vortex over a Ninja sea, then its assets, twister sim and per-pool draws.
+    vortex_pipeline: Option<Result<super::ninja_vortex::Pipeline, String>>,
+    vortex: super::ninja_vortex::State,
+    vortex_wanted: bool,
 }
 
 impl SurfaceRenderer {
@@ -825,6 +830,26 @@ impl SurfaceRenderer {
         }
     }
 
+    fn ensure_vortex(&mut self, jobs: &mut crate::pipeline_jobs::PipelineJobManager,
+        device: &wgpu::Device, waves: &wgpu::BindGroupLayout,
+    ) {
+        use crate::pipeline_jobs::{hash_config, PipelineJobKey};
+        let (host, coast) = match &self.ninja {
+            Some(super::ninja_ocean::Surface::Ocean2(r)) => (r.draw_layout.clone(), false),
+            Some(super::ninja_ocean::Surface::Coast(r)) => (r.draw_layout.clone(), true),
+            None => return,
+        };
+        let key = PipelineJobKey::new("ninja-vortex", 0, hash_config(&(&host, waves)));
+        let target = self.key;
+        let (steps, ssr) = (self.config.reflection_steps, self.config.ninja_ssr);
+        let layouts = [self.pipeline.camera_layout.clone(), self.pipeline.surface_layout.clone(),
+            waves.clone(), self.pipeline.environment_layout.clone(), host];
+        Self::ensure_coast_shader(jobs, key, "Ninja whirlpool funnel", &mut self.vortex_pipeline, || {
+            let device = device.clone();
+            move || super::ninja_vortex::Pipeline::new(&device, &layouts, coast, (target.3, target.2, steps, ssr))
+        });
+    }
+
     fn ensure_coast_shader<T, F>(jobs: &mut crate::pipeline_jobs::PipelineJobManager,
         key: crate::pipeline_jobs::PipelineJobKey, label: &'static str, shader: &mut Option<Result<T, String>>,
         prepare: impl FnOnce() -> F,
@@ -879,6 +904,7 @@ impl SurfaceRenderer {
             scene, reflection_tiles, foam, reduced,
             underwater_slot: None, rain_heights: None, spindrift: None, eye: [0.0; 2],
             aerial: false, map_environment, sky_faces, external_sky: None, ninja, ninja_underwater: None,
+            vortex_pipeline: None, vortex: Default::default(), vortex_wanted: false,
             slots: std::array::from_fn(|_| None) }
     }
 }
@@ -986,6 +1012,7 @@ impl OceanGpu {
             jobs.cancel_slot("coast-wave-clipmap", 0);
             jobs.cancel_slot("coast-adaptive", 0);
             jobs.cancel_slot("coast-late-fft", 0);
+            jobs.cancel_slot("ninja-vortex", 0);
             return true;
         }
         let config = SurfaceConfig::new(target, self.settings);
@@ -998,6 +1025,9 @@ impl OceanGpu {
             {
                 surface.ensure_coast_variants(jobs, device, blue.surface_waves.layout(), self.settings);
             }
+            if surface.vortex_wanted {
+                surface.ensure_vortex(jobs, device, blue.surface_waves.layout());
+            }
             return true;
         }
         if blue.original_surface.take().is_some() {
@@ -1006,6 +1036,7 @@ impl OceanGpu {
             jobs.cancel_slot("coast-wave-clipmap", 0);
             jobs.cancel_slot("coast-adaptive", 0);
             jobs.cancel_slot("coast-late-fft", 0);
+            jobs.cancel_slot("ninja-vortex", 0);
         }
         // The layout handle also identifies the wave resource generation. A
         // late result from a recreated ocean cannot replace the new surface.
@@ -1085,6 +1116,8 @@ impl OceanGpu {
         player_interaction: Option<&super::interaction::RenderResources>,
         ninja_actors: &[jka_river::river_ninja::ActorSample],
         ninja_load: impl FnOnce(bool) -> Result<super::NinjaOceanAssets,String>,
+        vortices: &[jka_movement::SailingVortex],
+        vortex_load: impl FnOnce() -> Result<super::NinjaVortexAssets, String>,
     ) {
         if self.settings.backend == 3 {
             self.prepare_lakes(device, queue, encoder, camera, key, jitter, dt, frame, pvs, sky_pvs_mask,
@@ -1138,6 +1171,26 @@ impl OceanGpu {
         }
         renderer.underwater_slot = None;
         let mut underwater_score = f32::INFINITY;
+        // Fluid Ninja whirlpools (r_ninjaVortex): each vortex belongs to one pool; that pool's
+        // sea is cut around it and its funnel drawn after it.
+        renderer.vortex_wanted = self.settings.ninja_vortex && renderer.ninja.is_some() && !vortices.is_empty();
+        renderer.vortex.clear_pools();
+        let vortex_live = renderer.vortex_wanted
+            && matches!(renderer.vortex_pipeline, Some(Ok(_)))
+            && renderer.vortex.ready(device, queue, vortex_load);
+        let vortex_owners = if vortex_live {
+            let pools: Vec<super::ninja_vortex::PoolFootprint> = self.promoted_surfaces.iter()
+                .filter(|promoted| promoted.descriptor.index < OCEAN_MAX_SURFACES)
+                .map(|promoted| {
+                    let surface = promoted.descriptor.surface;
+                    (promoted.descriptor.index, surface.plane_height, surface.minimum, surface.maximum)
+                })
+                .collect();
+            super::ninja_vortex::owners(vortices, &pools, &self.masks)
+        } else {
+            Vec::new()
+        };
+        let mut vortex_drawn = false;
         // Blue Water's ship wake (`r_oceanWake 1`): created on demand, dropped again when switched off.
         if self.settings.blue_wake == 0 {
             if blue.wake.take().is_some() {
@@ -1425,6 +1478,13 @@ impl OceanGpu {
                     target.copy_from_slice(values);
                 }
             }
+            let vortex_items = if vortex_live {
+                super::ninja_vortex::pool_items(vortices, &vortex_owners, index,
+                    [camera.position.x / OCEAN_UNITS_PER_METER, camera.position.z / OCEAN_UNITS_PER_METER])
+            } else {
+                [[0.0; 4]; super::ninja_vortex::MAX_PER_POOL]
+            };
+            boundary.vortex = super::ninja_vortex::holes(&vortex_items);
             slot.bindings.write_boundary(queue, &boundary);
             let surface_view = surface_camera(
                 camera,
@@ -1961,6 +2021,11 @@ impl OceanGpu {
                     centre.map(|v| v as f32), source.plane_height,
                     [surface_view.position_time[0],surface_view.position_time[1],surface_view.position_time[2]],
                     self.elapsed, renderer.clipmap.clipmap().cell(slot.first) as f32, &self.masks);
+                if let (true, Some(Ok(pipeline))) = (vortex_items[0][2] > 0.0, renderer.vortex_pipeline.as_ref()) {
+                    renderer.vortex.prepare_pool(device, queue, pipeline, index, &vortex_items,
+                        renderer.clipmap.clipmap().cell(slot.first) as f32);
+                    vortex_drawn = true;
+                }
                 let clipmap_enabled = self.settings.ninja_coast_wave_clipmap
                     && self.settings.ninja_coast_deep_water > 0.0
                     && self.settings.ninja_coast_debug == 0
@@ -1990,6 +2055,12 @@ impl OceanGpu {
                 underwater_score = score;
                 renderer.underwater_slot = Some(index);
             }
+        }
+        // The twister sim runs only while a funnel is drawn.
+        if !vortex_drawn {
+            renderer.vortex.idle();
+        } else if !renderer.vortex.step(queue, encoder, self.elapsed) {
+            renderer.vortex.clear_pools();
         }
         if let Some(reduced) = renderer.reduced.as_ref().filter(|reduced| reduced.adaptive.is_some()) {
             let contrast = self.settings.pixel_detail_contrast.clamp(0.001, 0.5);
@@ -2743,6 +2814,11 @@ impl OceanGpu {
             if let Some(shore) = ninja_split.filter(|_| self.settings.ninja_coast_cost_probe & 32768 == 0) {
                 pass.set_pipeline(shore);
                 Self::draw_native_slot(renderer, pass, slot);
+            }
+            // Whirlpool funnels in this pool's cut (same groups 0-4).
+            if let (Some(Ok(pipeline)), Some(host)) = (renderer.vortex_pipeline.as_ref(),
+                renderer.ninja.as_ref().filter(|_| renderer.config.ninja_mode != 0).and_then(|ninja| ninja.group(index))) {
+                renderer.vortex.draw(pass, pipeline, host, index);
             }
             // Coast whitewater sprites over this pool's surface (same groups 0-3).
             if let Some((pipeline, group, args)) = renderer.ninja.as_ref().filter(|_| renderer.config.ninja_mode != 0)

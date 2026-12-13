@@ -99,6 +99,30 @@ struct Output { @builtin(frag_depth) depth: f32 }
     return Output(min(depth, 1.0));
 }
 ";
+// The cloud overlay stores premultiplied linear radiance and coverage in
+// FP16. For an SDR scene, use the same Reinhard mapping as sky_clouds in
+// blue_water_sky_panorama.wgsl, on straight color before premultiplication.
+// Never map a copy of the already-rendered scene or change destination alpha.
+const SCENE_BLIT: &str = r"
+@group(0) @binding(0) var image: texture_2d<f32>;
+@vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let p = array<vec2<f32>, 3>(vec2<f32>(-1., -1.), vec2<f32>(3., -1.), vec2<f32>(-1., 3.));
+    return vec4<f32>(p[i], 0., 1.);
+}
+@fragment fn fragment(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(image, vec2<i32>(p.xy), 0);
+}
+@fragment fn cloud_sdr(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let cloud = textureLoad(image, vec2<i32>(p.xy), 0);
+    let a = clamp(cloud.a, 0.0, 1.0);
+    if a <= 0.0 { return vec4<f32>(0.0); }
+    let rgb = max(cloud.rgb, vec3<f32>(0.0));
+    // Equivalent to (rgb/a) / (1 + rgb/a) * a, avoiding large
+    // intermediate straight radiance at very small coverage.
+    return vec4<f32>(a * (rgb / (vec3<f32>(a) + rgb)), a);
+}
+";
+
 // Fixed-point color attachments clamp fragment outputs to [0,1] before
 // blending. Src*Dst + Dst*Src gives a factor in [0,2] per draw. For SDR
 // MSAA only, split the FP16 gain into factors of at most two; the later
@@ -259,7 +283,10 @@ impl Scene {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let blit=device.create_shader_module(wgpu::ShaderModuleDescriptor {label:Some("native scene copy"),source:wgpu::ShaderSource::Wgsl("@group(0) @binding(0) var image:texture_2d<f32>; @vertex fn vertex(@builtin(vertex_index) i:u32)->@builtin(position) vec4<f32> {let p=array<vec2<f32>,3>(vec2<f32>(-1.,-1.),vec2<f32>(3.,-1.),vec2<f32>(-1.,3.));return vec4<f32>(p[i],0.,1.);} @fragment fn fragment(@builtin(position) p:vec4<f32>)->@location(0) vec4<f32>{return textureLoad(image,vec2<i32>(p.xy),0);}".into())});
+        let blit = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("native scene copy and cloud composite"),
+            source: wgpu::ShaderSource::Wgsl(SCENE_BLIT.into()),
+        });
         let pipeline = |shader: &wgpu::ShaderModule,
                         entry: &str,
                         layouts: &[&wgpu::BindGroupLayout],
@@ -311,7 +338,14 @@ impl Scene {
                 operation: wgpu::BlendOperation::Add,
             },
         };
-        let over = pipeline(&blit, "fragment", &[&image_layout], Some(cloud_over), key.3, key.2);
+        // Compile only the composite matching this scene target. The raw
+        // replacement path (native weather) and FP16 over path stay unchanged.
+        let cloud_entry = if key.3 == wgpu::TextureFormat::Rgba16Float {
+            "fragment"
+        } else {
+            "cloud_sdr"
+        };
+        let over = pipeline(&blit, cloud_entry, &[&image_layout], Some(cloud_over), key.3, key.2);
         let module = blue_water_clouds::shaders::compose(
             include_str!("blue_water_scene.wgsl"),
             "JKA native world light",

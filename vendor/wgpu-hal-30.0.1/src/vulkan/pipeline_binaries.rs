@@ -634,7 +634,14 @@ impl BinaryCache {
             rest = &rest[1..];
             let key = Key::from_bytes(rest.get(..len)?)?;
             rest = rest.get(len..)?;
-            let data = pipeline_disk_cache::read_binary_bounded(&self.part_name(owner, &key)?, MAX_BYTES - total)?;
+            // Old caches put every part under its fragment. Large parts may
+            // now be shared across owners within the same driver namespace.
+            let read = |scope| pipeline_disk_cache::read_binary_bounded(
+                &self.part_name(scope, &key)?, MAX_BYTES - total);
+            let data = read(owner).or_else(|| {
+                owner?;
+                read(None).filter(|bytes| pipeline_disk_cache::should_chunk(bytes.len()))
+            })?;
             total = total.checked_add(data.len())?;
             if data.is_empty() || total > MAX_BYTES {
                 return None;
@@ -674,13 +681,16 @@ impl BinaryCache {
             pipeline: vk::Pipeline::null(),
             pipeline_info: ptr::null(),
         };
+        let reconstruct = super::pipeline_cache_progress::ShaderProfile::new("vk.restore_handles");
         let handles = self.handles(raw.handle(), &create_info, Some(keys.len())).ok_or(None)?;
+        drop(reconstruct);
         let binaries = BinaryInfo {
             s_type: vk::StructureType::from_raw(BASE + 2),
             p_next: info.next(),
             count: handles.handles.len() as u32,
             binaries: handles.handles.as_ptr(),
         };
+        let _profile = super::pipeline_cache_progress::ShaderProfile::new("vk.restore_driver_create");
         match info.create(raw, ptr::from_ref(&binaries).cast()) {
             Ok(pipeline) => Ok(pipeline),
             Err(error) => {
@@ -704,6 +714,7 @@ impl BinaryCache {
             pipeline,
             pipeline_info: ptr::null(),
         };
+        let extraction = super::pipeline_cache_progress::ShaderProfile::new("vk.binary_extract");
         let handles = self.handles(raw.handle(), &info, None)?;
         let mut parts = Vec::with_capacity(handles.handles.len());
         let mut total = 0usize;
@@ -751,6 +762,8 @@ impl BinaryCache {
             total += size;
             parts.push((key, bytes));
         }
+        drop(extraction);
+        let _profile = super::pipeline_cache_progress::ShaderProfile::new("vk.binary_persist_parts");
         // Publish all components before their manifest. If normal LRU
         // eviction removes a component independently, restoration is a miss.
         let mut manifest = vec![parts.len() as u8];
@@ -758,7 +771,11 @@ impl BinaryCache {
             let key_bytes = key.data()?;
             manifest.push(key_bytes.len() as u8);
             manifest.extend_from_slice(key_bytes);
-            pipeline_disk_cache::write_binary(&self.part_name(owner, key)?, data).ok()?;
+            // The driver binary key identifies the part independently of the
+            // pipeline. Keep small parts local for prompt fragment retirement.
+            // Shared keys are subject to normal age/budget eviction.
+            let part_owner = owner.filter(|_| !pipeline_disk_cache::should_chunk(data.len()));
+            pipeline_disk_cache::write_binary(&self.part_name(part_owner, key)?, data).ok()?;
         }
         pipeline_disk_cache::write_binary(manifest_name, &manifest).ok()?;
         Some((parts.len(), total))
@@ -832,7 +849,10 @@ impl BinaryCache {
             s_type: vk::StructureType::from_raw(BASE + 7),
             p_next: info.ptr(),
         };
-        if unsafe { (self.get_key)(raw.handle(), &query, &mut key) } != vk::Result::SUCCESS {
+        let key_profile = super::pipeline_cache_progress::ShaderProfile::new("vk.native_driver_key");
+        let key_result = unsafe { (self.get_key)(raw.handle(), &query, &mut key) };
+        drop(key_profile);
+        if key_result != vk::Result::SUCCESS {
             progress.end(lookup, Operation::Lookup);
             return ineligible("driver-key-failed");
         }
@@ -852,6 +872,7 @@ impl BinaryCache {
                 return guard;
             }
             let waiting = Instant::now();
+            let _profile = super::pipeline_cache_progress::ShaderProfile::new("vk.native_single_flight_wait");
             let guard = slot.lock();
             if log {
                 eprintln!("[VK BINARY SINGLE FLIGHT] request={request} key={key_hex} waited_ms={:.3}",
@@ -864,11 +885,13 @@ impl BinaryCache {
             if log { eprintln!("[{tag}] request={request} key={key_hex} action=rejected-bypass"); }
             return Outcome { restore: RestoreStatus::Rejected, result: NativeResult::RejectedFallback };
         }
+        let reads = super::pipeline_cache_progress::ShaderProfile::new("vk.native_manifest_and_parts");
         let stored = pipeline_disk_cache::read_binary_bounded(&name, MAX_MANIFEST_BYTES)
             .and_then(|manifest| {
                 let (keys, payloads) = self.read_parts(owner, &manifest)?;
                 Some((manifest, keys, payloads))
             });
+        drop(reads);
         // Markers are ordinary bounded, checksummed, evictable cache entries.
         // Do not quarantine a missing/corrupt part, a fault injection, or a
         // transient error. Key the record by representation + driver keys;
@@ -932,6 +955,7 @@ impl BinaryCache {
             eprintln!("[VK BINARY PROBE FAULT] request={request} key={key_hex} action=capture");
             Err(vk::Result::ERROR_UNKNOWN)
         } else {
+            let _profile = super::pipeline_cache_progress::ShaderProfile::new("vk.capture_driver_create");
             info.create(raw, capture.head())
         };
         if log {
@@ -958,7 +982,9 @@ impl BinaryCache {
         };
         // Never throw away a usable VkPipeline because capture persistence or
         // release reporting failed. Temporary binary handles were already dropped.
+        let release_profile = super::pipeline_cache_progress::ShaderProfile::new("vk.release_captured");
         let released = unsafe { (self.release)(raw.handle(), &release, ptr::null()) };
+        drop(release_profile);
         if log || saved.is_none() || released != vk::Result::SUCCESS {
             eprintln!("[{tag}] request={request} spv={spv:?} key={key_hex} action=save result={saved:?} release={released:?} ms={:.3}", start.elapsed().as_secs_f64() * 1000.0);
         }

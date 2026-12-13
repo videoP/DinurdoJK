@@ -1,6 +1,6 @@
 //! Slang SPIR-V input for BSP world and sky stages (native Vulkan or validated DX12 bridge).
 use super::{
-    CACHE_ROOT, cache_write_lock, hex_id, module, persist_cache, read_words,
+    CACHE_ROOT, cache_write_lock, hex_id, module,
     validate_khronos, dx12_slang_bridge_enabled, dx12_bridge_module, logical_binding_map,
 };
 use super::super::programs::{GeneratedInterface, braced_body};
@@ -17,6 +17,8 @@ use std::{
 
 #[path = "slang_entry_cache.rs"]
 mod entry_cache;
+#[path = "slang_spirv_store.rs"]
+mod spirv_store;
 
 const COMPAT: &str = include_str!("../../shader_modules/slang/bsp/full_compat.slang");
 const PROFILE: &str = "spirv_1_3";
@@ -436,6 +438,7 @@ fn definitions(source: &Source, constants: &[(&str, f64)]) -> Result<BTreeMap<St
 // Remap the actual active descriptors in the emitted entry. The HAL packs
 // sparse logical bindings into consecutive physical Vulkan descriptor slots.
 pub(super) fn remap_bindings(words: &mut [u32], map: &BindingMap) -> Result<(), String> {
+    let _profile = crate::slang_runtime::ShaderProfile::new("spv.remap");
     let mut descriptors = BTreeMap::<u32, (Option<usize>, Option<usize>)>::new();
     let mut offset = 5;
     while offset < words.len() {
@@ -467,8 +470,30 @@ pub(super) fn remap_bindings(words: &mut [u32], map: &BindingMap) -> Result<(), 
 }
 
 fn validate_fragment(words: &[u32], route: FragmentSource) -> Result<(), String> {
+    let _profile = crate::slang_runtime::ShaderProfile::new("spv.validate_world");
     if !route.is_rt() {
-        return validate_khronos(words);
+        // Multiple PSOs validate the same large relit shader while holding
+        // its slot lock. Only reuse successful Vulkan 1.1 checks on identical
+        // remapped words. Leave small shaders and RT on the ordinary path.
+        use std::{collections::VecDeque, sync::Mutex};
+        static VALIDATED: Mutex<VecDeque<Box<[u32]>>> = Mutex::new(VecDeque::new());
+        if !(16_384..=131_072).contains(&words.len()) {
+            return validate_khronos(words);
+        }
+        {
+            let cache = VALIDATED.lock().unwrap_or_else(|p| p.into_inner());
+            if cache.iter().rev().any(|code| code.as_ref() == words) {
+                let _hit = crate::slang_runtime::ShaderProfile::new("spv.validation_reuse");
+                return Ok(());
+            }
+        }
+        validate_khronos(words)?;
+        let code = Box::<[u32]>::from(words);
+        let mut cache = VALIDATED.lock().unwrap_or_else(|p| p.into_inner());
+        // FIFO, at most 16 * 512 KiB per process.
+        if cache.len() == 16 { cache.pop_front(); }
+        cache.push_back(code);
+        return Ok(());
     }
     use spirv_tools::{val::Validator, TargetEnv};
     spirv_tools::val::create(Some(TargetEnv::Vulkan_1_2)).validate(words, None)
@@ -498,6 +523,7 @@ fn prepare_stage(
     let logical_map;
     let map = if bridge { logical_map = logical_binding_map(map); &logical_map } else { map };
     let vertex = matches!(stage, Stage::Vertex);
+    let compose = crate::slang_runtime::ShaderProfile::new("world.source_and_key");
     let source = source(route);
     if !vertex
         && (entry == "fs_main_legacy_fog"
@@ -546,7 +572,9 @@ fn prepare_stage(
         None => (full_source_digest, &defines, false),
     };
     let digest = compiler_digest(route, vertex, entry, &source_digest, key_defines, dependency_key);
-    let slot = slot_digest(route, entry, key_defines);
+    let linked_digest = crate::slang_runtime::module_digest(digest, &defines);
+    let mut actual_digest = digest;
+    let slot = slot_digest(route, entry, key_defines, false);
     let id = hex_id(&slot);
     let root = CACHE_ROOT.get().map(|root| root.join("slang"));
     let path = root.as_ref().map(|root| root.join(format!("{id}.spv")));
@@ -554,20 +582,35 @@ fn prepare_stage(
     // all original defines still match. Never infer an old dependency hash.
     let legacy_digest = dependency_key.then(|| compiler_digest(route, vertex, entry,
         &full_source_digest, &defines, false));
-    let legacy_path = root.as_ref().filter(|_| dependency_key).map(|root| {
-        root.join(format!("{}.spv", hex_id(&slot_digest(route, entry, &defines))))
-    });
+    drop(compose);
     let (words, hit) = {
         let _lock = cache_write_lock(&slot);
-        let existing = path.as_ref().and_then(|path| read_words(path, &digest))
-            .and_then(|mut words| {
+        let existing = root.as_ref().zip(path.as_ref())
+            .and_then(|(root, path)| spirv_store::read(root, path, &digest, linked_digest.as_ref(), true))
+            .and_then(|(mut words, linked)| {
                 remap_bindings(&mut words, map).ok()?;
-                validate_fragment(&words, route).is_ok().then_some(words)
+                validate_fragment(&words, route).ok()?;
+                if linked { actual_digest = linked_digest?; }
+                Some(words)
             });
         if let Some(words) = existing {
             (words, true)
-        } else if let Some((unmapped, words)) = legacy_path.as_ref().zip(legacy_digest.as_ref())
-            .and_then(|(path, digest)| read_words(path, digest))
+        } else if let Some((unmapped, words)) = root.as_ref().and_then(|root| {
+            // Only pay for the old Debug-based keys on a miss. Accept an old
+            // slot only if its *compiler* identity still authenticates the code.
+            let old_words = |defs, identity| {
+                let old = slot_digest(route, entry, defs, true);
+                // Never written again: converting it would pin its blob forever.
+                spirv_store::read(root, &root.join(format!("{}.spv", hex_id(&old))), identity, None, false)
+                    .map(|(words, _)| words)
+            };
+            if matches!(route, FragmentSource::Generated(..)) {
+                if let Some(words) = old_words(key_defines, &digest) {
+                    return Some(words);
+                }
+            }
+            old_words(&defines, legacy_digest.as_ref()?)
+        })
             .and_then(|unmapped| {
                 let mut words = unmapped.clone();
                 remap_bindings(&mut words, map).ok()?;
@@ -575,31 +618,41 @@ fn prepare_stage(
                 Some((unmapped, words))
             }) {
             if let (Some(root), Some(path)) = (&root, &path) {
-                let bytes = unmapped.iter().flat_map(|word| word.to_le_bytes()).collect();
-                if persist_cache(path, &digest, bytes) {
+                let bytes: Vec<u8> = unmapped.iter().flat_map(|word| word.to_le_bytes()).collect();
+                let written = spirv_store::write(root, path, &digest, &bytes);
+                if !vertex && !bridge {
+                    retire_replaced(written.orphaned.as_deref(), map);
+                }
+                if written.saved {
                     let record = miss_record(route, entry, &source_digest, key_defines, dependency_key);
                     let _ = std::fs::write(root.join(format!("{id}.key")), record.join("\n"));
                 }
             }
             (words, true)
         } else {
-            let binary = crate::slang_runtime::compile_stage(&text, entry, stage, &defines, FLAGS, route.profile(), VERSION)?;
-            if binary.len() < 20 || binary.len() % 4 != 0 {
-                return Err("unaligned or truncated Slang SPIR-V".into());
-            }
-            let mut words: Vec<u32> = binary.chunks_exact(4)
-                .map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect();
-            if vertex {
-                decorate_invariant_position(&mut words)?;
-            }
-            let unmapped: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-            remap_bindings(&mut words, map)?;
-            validate_fragment(&words, route)?;
-            if let (Some(root), Some(path)) = (&root, &path) {
-                if !vertex && !bridge {
-                    retire_replaced(path, &unmapped, map);
+            let prepare = |binary: Vec<u8>| -> Result<_, String> {
+                if binary.len() < 20 || binary.len() % 4 != 0 {
+                    return Err("unaligned or truncated Slang SPIR-V".into());
                 }
-                if persist_cache(path, &digest, unmapped) {
+                let mut words: Vec<u32> = binary.chunks_exact(4)
+                    .map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect();
+                if vertex {
+                    decorate_invariant_position(&mut words)?;
+                }
+                let unmapped: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                remap_bindings(&mut words, map)?;
+                validate_fragment(&words, route)?;
+                Ok((unmapped, words))
+            };
+            let ((unmapped, words), linked) = crate::slang_runtime::compile_validated(
+                &text, entry, stage, &defines, FLAGS, route.profile(), VERSION, linked_digest.is_some(), prepare)?;
+            actual_digest = if linked { linked_digest.unwrap() } else { digest };
+            if let (Some(root), Some(path)) = (&root, &path) {
+                let written = spirv_store::write(root, path, &actual_digest, &unmapped);
+                if !vertex && !bridge {
+                    retire_replaced(written.orphaned.as_deref(), map);
+                }
+                if written.saved {
                     report_miss(root, &id, &miss_record(route, entry, &source_digest, key_defines, dependency_key));
                 } else {
                     eprintln!("[SLANG CACHE MISS] route={} entry={entry}: cache write failed", route.name());
@@ -608,6 +661,13 @@ fn prepare_stage(
             (words, false)
         }
     };
+    if crate::slang_runtime::ShaderProfile::enabled() {
+        let mut hash = Sha256::new();
+        for word in &words { hash.update(word.to_le_bytes()); }
+        let output: [u8; 32] = hash.finalize().into();
+        eprintln!("[WORLD SHADER ID] route={} entry={entry} slot={} compiler={} physical={} hit={hit} bytes={}",
+            route.name(), hex_id(&slot), hex_id(&actual_digest), hex_id(&output), words.len()*4);
+    }
     let module = if bridge { dx12_bridge_module(device, words, entry)? }
         else { module(device, words, entry, 3)? };
     if crate::pipeline_jobs::pipeline_trace_enabled() {
@@ -651,7 +711,7 @@ fn compiler_digest(route: FragmentSource, vertex: bool, entry: &str,
 
 /// Everything that selects a shader variant, excluding anything an edit to the
 /// shader or compiler setup changes.
-fn slot_digest(route: FragmentSource, entry: &str, defines: &BTreeMap<String, String>) -> [u8; 32] {
+fn slot_digest(route: FragmentSource, entry: &str, defines: &BTreeMap<String, String>, legacy: bool) -> [u8; 32] {
     let mut sha = Sha256::new();
     sha.update(b"dinurdojk/slang-slot-v1\0");
     for part in [route.name(), route.profile(), entry] {
@@ -659,8 +719,28 @@ fn slot_digest(route: FragmentSource, entry: &str, defines: &BTreeMap<String, St
         sha.update([0]);
     }
     if let FragmentSource::Generated(variant, material) = route {
-        sha.update(format!("{variant:?}{material:?}").as_bytes());
-        sha.update([0]);
+        if legacy {
+            sha.update(format!("{variant:?}{material:?}").as_bytes());
+            sha.update([0]);
+        } else {
+            // The two generators consume this interface and these source
+            // switches. Other material values only matter via live defines.
+            // The compiler digest still checks the actual generated source.
+            let iface = GeneratedInterface::new(variant, material);
+            sha.update(b"interface-v1\0");
+            for flag in [iface.enhanced, iface.baked, iface.has_wave, iface.needs_lm,
+                         iface.needs_color, iface.needs_position, variant.legacy_fog,
+                         variant.static_bsp_ao, variant.live_gi] {
+                sha.update([u8::from(flag)]);
+            }
+            for (name, ty) in iface.fields {
+                sha.update(name.as_bytes());
+                sha.update([0]);
+                sha.update(ty.as_bytes());
+                sha.update([0]);
+            }
+            sha.update([0]);
+        }
     }
     for (name, value) in defines {
         sha.update(name.as_bytes());
@@ -671,14 +751,13 @@ fn slot_digest(route: FragmentSource, entry: &str, defines: &BTreeMap<String, St
     sha.finalize().into()
 }
 
-/// A recompile is about to overwrite `path`. If the output changed, the driver
-/// pipelines built from the old output are dead, so drop them. An edit that
-/// compiles to the same words keeps them.
-fn retire_replaced(path: &std::path::Path, unmapped: &[u8], map: &BindingMap) {
-    // The trailing 32 bytes are the old identity's checksum.
-    let Ok(old) = std::fs::read(path) else { return };
-    let Some(old) = old.len().checked_sub(32).map(|len| &old[..len]) else { return };
-    if old == unmapped || old.len() < 20 || old.len() % 4 != 0 {
+/// A slot moved to different code and no other converted slot uses the old
+/// code, so the driver pipelines built from it are dead: drop them. An edit
+/// that compiles to the same words, or old code a duplicate variant still
+/// references, keeps them.
+fn retire_replaced(old: Option<&[u8]>, map: &BindingMap) {
+    let Some(old) = old else { return };
+    if old.len() < 20 || old.len() % 4 != 0 {
         return;
     }
     let mut words: Vec<u32> = old.chunks_exact(4)

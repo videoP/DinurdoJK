@@ -57,6 +57,11 @@ impl App {
     }
 
     fn finish_shader_mode_wait(&mut self, stats: &RenderStats) {
+        let bench_map = crate::slang_runtime::gpl_bench_map();
+        let benchmark_map_ready = bench_map.map_or(true, |map| {
+            !self.front_end && self.loading.is_none() && self.local_server.is_some()
+                && Self::normalized_bsp_name(&self.map_name) == Self::normalized_bsp_name(map)
+        });
         let Some(sample) = self.perf_sample.as_mut() else { return; };
         let Some(mode) = sample.ready_mode else { return; };
         // The first stats window can predate the cvar reaching the renderer.
@@ -65,13 +70,27 @@ impl App {
             return;
         }
         let programs = stats.world_shader_programs;
-        let ready = programs.requested == mode && programs.active == mode && !programs.pending;
+        let ready = programs.requested == mode && programs.active == mode && !programs.pending
+            && benchmark_map_ready;
         let elapsed = sample.started.elapsed();
         if !ready && elapsed < sample.duration {
             return;
         }
-        crate::pipeline_jobs::trace_readiness(format_args!("phase=wait-finish mode={mode} ready={ready}"));
+        crate::pipeline_jobs::trace_readiness(format_args!("phase=wait-finish mode={mode} ready={ready} waited_ms={:.3}", elapsed.as_secs_f64() * 1000.0));
+        if std::env::var_os("DINURDOJK_VK_CACHE_TEST_ROOT").is_some() && !crate::pipeline_jobs::pipeline_trace_enabled() {
+            eprintln!("[WORLD READINESS] phase=wait-finish mode={mode} ready={ready} waited_ms={:.3}", elapsed.as_secs_f64() * 1000.0);
+        }
         self.perf_sample = None;
+        if bench_map.is_some() {
+            eprintln!("[GPL BENCH] event=ready unix_us={} mode={mode} ready={ready} map_ok={benchmark_map_ready} requested={} active={} pending={} waited_ms={:.3}",
+                crate::slang_runtime::gpl_bench_stamp(), programs.requested, programs.active, programs.pending,
+                elapsed.as_secs_f64() * 1000.0);
+            if !ready {
+                // The script must not continue after a timed-out or wrong-map wait.
+                self.request_quit();
+                return;
+            }
+        }
         self.push_console_line(format!(
             "[JKA SHADER MODE {}] mode={mode} requested={} active={} pending={} waited_ms={:.0} binds[general={} specialized={} minimal={} shared={} generated={}]",
             if ready { "READY" } else { "TIMEOUT" },

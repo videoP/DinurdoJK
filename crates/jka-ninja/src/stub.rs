@@ -294,3 +294,21 @@ impl LavaField {
     pub fn tile_view(&self) -> &wgpu::TextureView { match self.0 {} }
     pub fn tile_texture(&self) -> &wgpu::Texture { match self.0 {} }
 }
+
+pub fn vortex_images() -> Option<crate::vortex_api::VortexImages> { None }
+pub fn vortex_material_wgsl() -> Option<&'static str> { None }
+
+pub struct VortexField(std::convert::Infallible);
+impl VortexField {
+    pub fn new(
+        _device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        _images: [&wgpu::TextureView; crate::vortex_api::VORTEX_SIM_IMAGES],
+    ) -> Result<Self, String> {
+        Err(NOT_INCLUDED.into())
+    }
+    pub fn encode(&mut self, _queue: &wgpu::Queue, _encoder: &mut wgpu::CommandEncoder, _game_delta: f64) -> Result<bool, String> {
+        match self.0 {}
+    }
+    pub fn tile_view(&self) -> &wgpu::TextureView { match self.0 {} }
+}

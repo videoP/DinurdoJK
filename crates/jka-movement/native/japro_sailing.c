@@ -180,8 +180,6 @@ static int Sail_misc_sailing_current( void ) {
 		&current.eyeRadius );
 	Sail_SpawnFloat( "spinSpeed", "480", &current.spinSpeed );
 	Sail_SpawnFloat( "pullSpeed", "120", &current.pullSpeed );
-	Sail_SpawnFloat( "sinkDepth", "-1", &current.sinkDepth );
-	Sail_SpawnFloat( "waveScale", "0.25", &current.waveScale );
 	Sail_SpawnFloat( "direction", "1", &current.direction );
 
 	return BG_SailingAddCurrent( &current );

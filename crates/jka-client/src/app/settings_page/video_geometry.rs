@@ -52,6 +52,41 @@ impl App {
             &v.lod_curve_error.to_string());
         rows.preset_key(R::Video(u::VIDEO_ROW_PATCH_LOD_ERROR));
 
+        rows.section("Heightmap meshing");
+        let hmm_mode = self.cv("r_hmm");
+        let hmm_off = hmm_mode == "0";
+        rows.cvar_dropdown("Heightmap meshing (HMM)",
+            "Tesseract-style real displaced geometry, streamed near the camera on eligible opaque BSP surfaces. Authored uses existing height maps; Automatic also generates height from diffuse textures. Independent of PBR and does not change gameplay collision. Applies with Apply Video Settings or the next map load.",
+            "r_hmm", &[("0", "Off"), ("1", "Authored"), ("2", "Automatic")], &hmm_mode);
+        rows.pending_key("hmm");
+        rows.subsettings(|rows| {
+            rows.cvar_dropdown("HMM algorithm",
+                "Mesh construction method. Original Tesseract is the default; other methods simplify or reconstruct structural features. Applies with Apply Video Settings or the next map load.",
+                "r_hmmAlgorithm", &[("0", "Original Tesseract"), ("1", "Simplify"), ("2", "Ribs and bevels"),
+                    ("3", "Feature-aligned"), ("4", "Regularized shapes"), ("5", "Primitive prior")],
+                &self.cv("r_hmmAlgorithm"));
+            rows.disable_last(hmm_off);
+            rows.cvar_choice("HMM quality",
+                "Source mesh quality: quarter, half or full triangle budget, with corresponding error thresholds. Applies with Apply Video Settings or the next map load.",
+                "r_hmmQuality", &[("0", "Low"), ("1", "Medium"), ("2", "High")], &self.cv("r_hmmQuality"));
+            rows.disable_last(hmm_off);
+            rows.cvar_slider("HMM strength",
+                "Global displacement scale. 1 is the original material relief, 0 is flat. Applies with Apply Video Settings or the next map load.",
+                "r_hmmGlobalScale", self.cv_f("r_hmmGlobalScale"), 0.0, 8.0, 0.01);
+            rows.defer_last();
+            rows.disable_last(hmm_off);
+            rows.cvar_slider("HMM distance",
+                "Maximum relief draw distance in world units. 0 draws no relief. Changes immediately; click the value to enter an exact distance.",
+                "r_hmmDistance", self.cv_f("r_hmmDistance"), 0.0, 1_000_000.0, 1.0);
+            rows.logarithmic_last();
+            rows.disable_last(hmm_off);
+            rows.cvar_slider("HMM fade distance",
+                "Distance in world units over which relief fades to zero before the maximum draw distance. 0 cuts off sharply. Changes immediately; click the value to enter an exact distance.",
+                "r_hmmFadeDistance", self.cv_f("r_hmmFadeDistance"), 0.0, 1_000_000.0, 1.0);
+            rows.logarithmic_last();
+            rows.disable_last(hmm_off);
+        });
+
         rows.section("Models");
         rows.cvar_switch("Emote effects",
             "Niagara effects baked into emotes. Particles, smoke, sparkles, mesh debris and lights compiled offline from each emote's Niagara systems and played back with the animation clock.",
@@ -81,6 +116,6 @@ impl App {
             "Builds LODs models lack. Generates missing MD3 LODs and eligible compiled BSP-model LODs (default off; independent of graphics presets). Authored _1/_2.md3 variants are always used. Off performs no BSP simplification work at map load; enabling it for a loaded map takes effect on the next map load.",
             "r_md3AutoLod", v.md3_auto_lod);
 
-        ("Geometry".to_owned(), "World visibility, curved surfaces and model rendering.".to_owned())
+        ("Geometry".to_owned(), "World visibility, curved surfaces, heightmap meshing and model rendering.".to_owned())
     }
 }

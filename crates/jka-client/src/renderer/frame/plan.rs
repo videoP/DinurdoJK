@@ -152,7 +152,6 @@ impl Renderer {
         // full-post bucket so forced Unified/Advanced + r_hdr 1 pays only the
         // unavoidable 16F bandwidth and one tiny fullscreen resolve.
         let hdr_resolve = self.hdr_enabled
-            || (self.clouds_enabled)
             || self.blue_water_environment.weather_backend == 1;
         let rain_spatial_post = self.weather.rain.enabled && !self.weather.rain.fast_post;
         let rain_lens_copy = self.weather.rain.enabled

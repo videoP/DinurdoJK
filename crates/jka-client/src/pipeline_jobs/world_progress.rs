@@ -55,6 +55,8 @@ struct JobSegments {
     slang_requested: bool,
     outer: HudSegment,
     nested: Vec<HudSegment>,
+    /// Known logical work in later passes, not yet assigned concrete slots.
+    reserved: usize,
 }
 
 /// Cumulative nested PSO work for a single manager's current compile burst.
@@ -87,11 +89,25 @@ impl WorldPipelineStageSnapshot {
         }
     }
 
+    /// Transfer known work into real pass slots without counting it twice.
+    /// A later, unplanned pass contributes only its newly discovered items.
+    fn append_pass(&mut self, id: u64, total: usize) -> Option<usize> {
+        let job = self.jobs.get_mut(&id)?;
+        let first = job.nested.len();
+        let covered = total.min(job.reserved);
+        job.reserved -= covered;
+        job.nested.resize(first + total, HudSegment::default());
+        self.total += (total - covered) as u32;
+        Some(first)
+    }
+
     pub(super) fn segments(&self) -> Vec<HudSegment> {
         // Queue order, then discovery order within each job. Never sort by
         // hit/miss/fallback: those are properties of the same segment.
         self.jobs.values().flat_map(|job| {
-            job.nested.iter().copied().chain(std::iter::once(job.outer))
+            job.nested.iter().copied()
+                .chain(std::iter::repeat(HudSegment::default()).take(job.reserved))
+                .chain(std::iter::once(job.outer))
         }).collect()
     }
 }
@@ -121,6 +137,24 @@ thread_local! {
     static LOCAL_JOB: RefCell<Option<JobProgress>> = const { RefCell::new(None) };
 }
 
+/// Announce an exact prefix of already-known logical pass counts. No new
+/// pipeline enumeration, allocation of PSO slots, or compiler work here.
+/// Only call before the first pass of a tracked job; later pass registration
+/// consumes the reservation in order.
+pub(crate) fn reserve_world_pipeline_work(total: usize) {
+    if total == 0 { return; }
+    LOCAL_JOB.with(|local| {
+        if let Some(job) = local.borrow().as_ref() {
+            let mut burst = job.burst.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(segments) = burst.jobs.get_mut(&job.id) {
+                debug_assert!(segments.nested.is_empty() && segments.reserved == 0);
+                segments.reserved += total;
+                burst.total += total as u32;
+            }
+        }
+    });
+}
+
 /// Attach the worker to its manager's burst for the duration of one outer job.
 /// On cancellation or panic remove only this job's unvisited nested work.
 pub(super) struct WorldJobProgressGuard;
@@ -145,9 +179,11 @@ impl Drop for WorldJobProgressGuard {
             if let Some(job) = local.borrow_mut().take() {
                 let mut burst = job.burst.lock().unwrap_or_else(|e| e.into_inner());
                 burst.total -= job.pending;
-                if let Some(segments) = burst.jobs.get_mut(&job.id) {
+                let reserved = if let Some(segments) = burst.jobs.get_mut(&job.id) {
                     segments.nested.truncate(segments.nested.len().saturating_sub(job.pending as usize));
-                }
+                    std::mem::take(&mut segments.reserved)
+                } else { 0 };
+                burst.total -= reserved as u32;
             }
         });
     }
@@ -295,10 +331,7 @@ impl ParallelWorldPipelinePass {
             let local = local.borrow();
             let job = local.as_ref()?;
             let mut burst = job.burst.lock().unwrap_or_else(|e| e.into_inner());
-            let segments = burst.jobs.get_mut(&job.id)?;
-            let first = segments.nested.len();
-            segments.nested.resize(first + total, HudSegment::default());
-            burst.total += total as u32;
+            let first = burst.append_pass(job.id, total)?;
             Some(Self { burst: Arc::clone(&job.burst), id: job.id, first, total })
         })
     }
@@ -363,10 +396,7 @@ impl WorldPipelineStageGuard {
                 if pipeline == 1 {
                     debug_assert_eq!(job.pending, 0);
                     job.pending += total;
-                    burst.total += total;
-                    if let Some(segments) = burst.jobs.get_mut(&job.id) {
-                        segments.nested.resize(segments.nested.len() + total as usize, HudSegment::default());
-                    }
+                    burst.append_pass(job.id, total as usize);
                 }
                 if let Some(segments) = burst.jobs.get_mut(&job.id) {
                     let index = segments.nested.len() - job.pending as usize;
@@ -536,6 +566,48 @@ mod tests {
         state.finish_job(2);
         assert!(!state.segments()[0].naga_fallback);
         assert!(state.segments()[1].naga_fallback);
+    }
+
+    #[test]
+    fn announced_work_is_counted_once_and_unused_reservations_are_removed() {
+        let burst = BurstWorldProgress::default();
+        burst.lock().unwrap().queue_job(1, true);
+        {
+            let _job = WorldJobProgressGuard::begin(Arc::clone(&burst), 1);
+            reserve_world_pipeline_work(5);
+            assert_eq!(burst.lock().unwrap().total, 5);
+            assert_eq!(burst.lock().unwrap().segments().len(), 6);
+            WorldPipelineStageGuard::begin(1, 2).finish("serial", &1, true);
+            WorldPipelineStageGuard::begin(2, 2).finish("serial", &2, true);
+            {
+                let pass = ParallelWorldPipelinePass::begin(2).unwrap();
+                assert_eq!(burst.lock().unwrap().total, 5);
+                pass.observe(0, "parallel", &1, true, || ());
+                // Cancel one in this pass and one in a not-yet-started pass.
+            }
+            assert_eq!(burst.lock().unwrap().total, 4);
+        }
+        let snapshot = burst.lock().unwrap();
+        assert_eq!(snapshot.total, 3);
+        assert_eq!(snapshot.finished(), 3);
+        assert_eq!(snapshot.segments().len(), 4);
+    }
+
+    #[test]
+    fn later_discovery_adds_only_new_work() {
+        let burst = BurstWorldProgress::default();
+        burst.lock().unwrap().queue_job(1, false);
+        let _job = WorldJobProgressGuard::begin(Arc::clone(&burst), 1);
+        reserve_world_pipeline_work(2);
+        let pass = ParallelWorldPipelinePass::begin(2).unwrap();
+        pass.observe(0, "known", &1, true, || ());
+        pass.observe(1, "known", &2, true, || ());
+        drop(pass);
+        assert_eq!(burst.lock().unwrap().total, 2);
+        let later = ParallelWorldPipelinePass::begin(1).unwrap();
+        assert_eq!(burst.lock().unwrap().total, 3);
+        later.observe(0, "discovered", &3, true, || ());
+        assert_eq!(burst.lock().unwrap().finished(), 3);
     }
 
     #[test]

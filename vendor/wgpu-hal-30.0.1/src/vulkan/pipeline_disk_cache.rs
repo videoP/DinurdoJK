@@ -74,7 +74,10 @@ fn chunks(data: &[u8]) -> impl Iterator<Item = &[u8]> {
         let limit = rest.len().min(CHUNK_MAX);
         let mut end = limit;
         let mut hash = 0u64;
-        for (i, &byte) in rest[..limit].iter().enumerate() {
+        // Only the last 14 bytes contribute to the low 14 bits at the
+        // earliest legal cut. Preserve the exact existing boundaries.
+        let start = CHUNK_MIN.min(limit).saturating_sub(CHUNK_MASK.count_ones() as usize);
+        for (i, &byte) in rest[..limit].iter().enumerate().skip(start) {
             hash = (hash << 1).wrapping_add(GEAR[byte as usize]);
             if i + 1 >= CHUNK_MIN && hash & CHUNK_MASK == 0 {
                 end = i + 1;
@@ -312,6 +315,7 @@ fn lock_payloads(dir: &Path) -> io::Result<File> {
         .create(true)
         .truncate(false)
         .open(dir.join(".lock"))?;
+    let _profile = super::pipeline_cache_progress::ShaderProfile::new("vk.payload_lock_wait");
     lock.lock()?;
     Ok(lock)
 }
@@ -319,6 +323,7 @@ fn lock_payloads(dir: &Path) -> io::Result<File> {
 /// Count shared storage once and remove it only after its last key is gone.
 /// The caller holds the payload lock.
 fn evict_oldest(dir: &Path, payloads: &Path) -> io::Result<()> {
+    let _profile = super::pipeline_cache_progress::ShaderProfile::new("vk.gc");
     evict_to_budget(dir, payloads, MAX_BYTES)
 }
 
@@ -416,6 +421,8 @@ fn evict_to_budget(dir: &Path, payloads: &Path, budget: u64) -> io::Result<()> {
 }
 
 fn directory() -> Option<&'static PathBuf> {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    if *DISABLED.get_or_init(|| std::env::var_os("DINURDOJK_VK_DISK_PERSIST").is_some_and(|v| v == "0")) { return None; }
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     if let Some(dir) = DIR.get() {
         return Some(dir);
@@ -440,16 +447,19 @@ pub(super) fn binary_directory_available() -> bool {
 }
 
 pub(super) fn read_binary_bounded(name: &str, max: usize) -> Option<Vec<u8>> {
+    let _profile = super::pipeline_cache_progress::ShaderProfile::new("vk.binary_read_reconstruct");
     let dir = directory()?;
     read_entry_bounded(&dir.join(name), &dir.join(PAYLOADS), max).map(|(data, _, _)| data)
 }
 
 pub(super) fn write_binary(name: &str, data: &[u8]) -> io::Result<()> {
+    let _profile = super::pipeline_cache_progress::ShaderProfile::new("vk.binary_write_total");
     let dir = directory().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Vulkan cache directory"))?;
     let path = dir.join(name);
     if data.is_empty() || data.len() > MAX_ENTRY_BYTES {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid Vulkan cache payload size"));
     }
+    let compare = super::pipeline_cache_progress::ShaderProfile::new("vk.binary_compare_existing");
     let migrate = match read_entry_bounded(&path, &dir.join(PAYLOADS), data.len()) {
         Some((old, _, kind)) if old == data => {
             if !should_chunk(data.len()) || kind == EntryKind::Chunked {
@@ -459,10 +469,11 @@ pub(super) fn write_binary(name: &str, data: &[u8]) -> io::Result<()> {
         }
         _ => false,
     };
+    drop(compare);
+    let hash = super::pipeline_cache_progress::ShaderProfile::new("vk.binary_hash");
     let id = PayloadId::new(data);
-    let mut bytes = data.to_vec();
-    bytes.extend_from_slice(&id.checksum.to_le_bytes());
-    if store(&path, &bytes, id, migrate)?
+    drop(hash);
+    if store(&path, data, id, migrate)?
         || read_entry_bounded(&path, &dir.join(PAYLOADS), data.len()).is_some_and(|(old, _, _)| old == data) {
         Ok(())
     } else {
@@ -594,12 +605,19 @@ pub(super) fn close_reported(
 }
 
 fn write_atomic(path: &Path, bytes: &[u8], durable: bool) -> io::Result<()> {
+    write_atomic_parts(path, bytes, &[], durable)
+}
+
+fn write_atomic_parts(path: &Path, bytes: &[u8], trailer: &[u8], durable: bool) -> io::Result<()> {
+    let _profile = super::pipeline_cache_progress::ShaderProfile::new("vk.file_publish");
     let thread = format!("{:?}", std::thread::current().id()).replace(['(', ')'], "");
     let temp = path.with_extension(format!("{}-{thread}.tmp", std::process::id()));
     let result = (|| {
         let mut file = File::create(&temp)?;
         file.write_all(bytes)?;
+        file.write_all(trailer)?;
         if durable {
+            let _sync = super::pipeline_cache_progress::ShaderProfile::new("vk.file_sync");
             file.sync_all()?;
         }
         drop(file); // Windows rename must not depend on an open temporary handle.
@@ -611,18 +629,19 @@ fn write_atomic(path: &Path, bytes: &[u8], durable: bool) -> io::Result<()> {
     result
 }
 
-fn should_chunk(len: usize) -> bool {
+pub(super) fn should_chunk(len: usize) -> bool {
     len >= CHUNK_THRESHOLD && len <= MAX_ENTRY_BYTES
 }
 
 // Caller holds the cross-process lock. Every reused chunk must compare equal
 // byte-for-byte, not merely have the same checksum and length. A collision or
 // unavailable chunk aborts this representation; the legacy path still works.
-fn publish_chunks(path: &Path, payloads: &Path, data: &[u8], id: PayloadId,
+fn publish_chunks(path: &Path, payloads: &Path, mut data: &[u8], manifest: &ChunkManifest,
                   written: &mut u64) -> io::Result<()> {
-    let mut parts = Vec::new();
-    for chunk in chunks(data) {
-        let part = PayloadId::new(chunk);
+    let _profile = super::pipeline_cache_progress::ShaderProfile::new("vk.chunk_publish_total");
+    for &part in &manifest.parts {
+        let (chunk, rest) = data.split_at(part.len as usize);
+        data = rest;
         let blob = payloads.join(part.name());
         match read_bounded(&blob, chunk.len() + 8) {
             Ok(existing) if existing.len() == chunk.len() + 8
@@ -630,14 +649,11 @@ fn publish_chunks(path: &Path, payloads: &Path, data: &[u8], id: PayloadId,
                 && existing[chunk.len()..] == part.checksum.to_le_bytes() => {}
             Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "Vulkan chunk collision or corruption")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let mut bytes = chunk.to_vec();
-                bytes.extend_from_slice(&part.checksum.to_le_bytes());
-                write_atomic(&blob, &bytes, true)?;
-                *written += bytes.len() as u64;
+                write_atomic_parts(&blob, chunk, &part.checksum.to_le_bytes(), true)?;
+                *written += part.len + 8;
             }
             Err(error) => return Err(error),
         }
-        parts.push(part);
     }
     // Persist the new directory entries before publishing the reference on
     // Unix. Windows has no portable std directory fsync; a power-loss gap is
@@ -646,7 +662,7 @@ fn publish_chunks(path: &Path, payloads: &Path, data: &[u8], id: PayloadId,
     if *written != 0 {
         File::open(payloads)?.sync_all()?;
     }
-    let manifest = ChunkManifest { full: id, parts }.encode();
+    let manifest = manifest.encode();
     write_atomic(path, &manifest, true)?;
     *written += manifest.len() as u64;
     Ok(())
@@ -658,16 +674,22 @@ fn store(path: &Path, bytes: &[u8], id: PayloadId, migrate: bool) -> io::Result<
     store_with_policy(path, bytes, id, migrate, should_chunk(id.len as usize))
 }
 
-fn store_with_policy(path: &Path, bytes: &[u8], id: PayloadId, migrate: bool,
+fn store_with_policy(path: &Path, data: &[u8], id: PayloadId, migrate: bool,
                      chunked: bool) -> io::Result<bool> {
-    if id.len == 0 || id.len > MAX_ENTRY_BYTES as u64 || bytes.len() != id.len as usize + 8 {
+    if id.len == 0 || id.len > MAX_ENTRY_BYTES as u64 || data.len() != id.len as usize {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid Vulkan cache payload size"));
     }
+    // Compute boundaries and hashes over the caller's immutable data before
+    // serializing publication. Append trailers without cloning the payload.
+    let manifest = chunked.then(|| {
+        let _profile = super::pipeline_cache_progress::ShaderProfile::new("vk.chunk_prepare");
+        ChunkManifest { full: id, parts: chunks(data).map(PayloadId::new).collect() }
+    });
     let dir = root_of(path);
     let payloads = dir.join(PAYLOADS);
     let _lock = lock_payloads(&payloads)?;
+    let _profile = super::pipeline_cache_progress::ShaderProfile::new("vk.store_under_lock");
     fs::create_dir_all(path.parent().unwrap())?;
-    let data = &bytes[..id.len as usize];
     let mut old_kind = None;
     if migrate {
         // Another process may have replaced the key while Vulkan was using it.
@@ -681,8 +703,8 @@ fn store_with_policy(path: &Path, bytes: &[u8], id: PayloadId, migrate: bool,
     let mut written = 0;
     let mut result = Ok(true);
     let mut published = false;
-    if chunked {
-        published = publish_chunks(path, &payloads, data, id, &mut written).is_ok();
+    if let Some(manifest) = manifest {
+        published = publish_chunks(path, &payloads, data, &manifest, &mut written).is_ok();
     }
     if !published {
         // If a migration to chunks failed, keep an already-valid old key.
@@ -690,15 +712,16 @@ fn store_with_policy(path: &Path, bytes: &[u8], id: PayloadId, migrate: bool,
         if migrate && chunked {
             result = Ok(false);
         } else {
+            let trailer = id.checksum.to_le_bytes();
             let blob = payloads.join(id.name());
-            let share = match read_bounded(&blob, bytes.len()) {
-                Ok(existing) => existing == bytes,
+            let share = match read_bounded(&blob, data.len() + 8) {
+                Ok(existing) => existing.strip_suffix(&trailer[..]) == Some(data),
                 Err(error) if error.kind() == io::ErrorKind::NotFound
                     && old_kind == Some(EntryKind::Inline)
                     && fs::hard_link(path, &blob).is_ok() => true,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    if write_atomic(&blob, bytes, false).is_ok() {
-                        written += bytes.len() as u64;
+                    if write_atomic_parts(&blob, data, &trailer, false).is_ok() {
+                        written += id.len + 8;
                         true
                     } else {
                         false
@@ -714,8 +737,8 @@ fn store_with_policy(path: &Path, bytes: &[u8], id: PayloadId, migrate: bool,
             } else if migrate {
                 result = Ok(false);
             } else {
-                result = write_atomic(path, bytes, false).map(|()| {
-                    written += bytes.len() as u64;
+                result = write_atomic_parts(path, data, &trailer, false).map(|()| {
+                    written += id.len + 8;
                     true
                 });
             }
@@ -736,7 +759,7 @@ fn persist(raw: &ash::Device, slot: Slot, pipeline_created: bool) -> Option<Oper
     let Some(data) = data else {
         return None;
     };
-    let Ok(mut data) = data else {
+    let Ok(data) = data else {
         return Some(Operation::SaveFailed);
     };
     if data.is_empty() {
@@ -748,7 +771,6 @@ fn persist(raw: &ash::Device, slot: Slot, pipeline_created: bool) -> Option<Oper
         && !(slot.kind == Some(EntryKind::Whole) && should_chunk(data.len())) {
         return None;
     }
-    data.extend_from_slice(&id.checksum.to_le_bytes());
     match store(&slot.path, &data, id, unchanged) {
         Ok(true) => Some(Operation::Saved),
         Ok(false) => None,
@@ -806,8 +828,7 @@ mod tests {
         (id, bytes)
     }
     fn save(fixture: &Fixture, name: &str, data: &[u8], chunked: bool, migrate: bool) -> bool {
-        let (id, bytes) = encoded(data);
-        store_with_policy(&fixture.key(name), &bytes, id, migrate, chunked).unwrap()
+        store_with_policy(&fixture.key(name), data, PayloadId::new(data), migrate, chunked).unwrap()
     }
     fn read(fixture: &Fixture, name: &str) -> Option<Vec<u8>> {
         read_entry(&fixture.key(name), &fixture.payloads()).map(|(data, _, _)| data)

@@ -46,6 +46,7 @@ mod ninja_coast_wave_clipmap;
 mod ninja_coast_whitewater;
 mod ninja_coast_dump;
 mod ninja_underwater;
+mod ninja_vortex;
 pub(crate) mod source_underwater;
 pub(crate) use ninja_underwater::{Textures as NinjaUnderwaterTextures, View as NinjaUnderwaterView};
 /// r_hybridUnderwaterMode 5: the Fluid Ninja
@@ -54,6 +55,7 @@ pub(crate) const NINJA_UNDERWATER_MODE: u8 = 5;
 /// r_lakeUnderwaterMode 6: HL2's underwater view for Source lake water.
 pub(crate) const SOURCE_UNDERWATER_MODE: u8 = 6;
 pub(crate) use ninja_ocean::{Assets as NinjaOceanAssets, Authority as NinjaOceanAuthority};
+pub(crate) use ninja_vortex::Assets as NinjaVortexAssets;
 pub mod coastal;
 pub mod upstream_coast;
 mod lake_noise;
@@ -1712,6 +1714,8 @@ pub struct OceanSettings {
     pub ninja_coast_deep_foam: f32,
     pub ninja_coast_wave_clipmap: bool,
     pub ninja_coast_shore_clipmap: bool,
+    /// `r_ninjaVortex`: draw the map's jaPRO whirlpools as Fluid Ninja funnels on the Ninja oceans.
+    pub ninja_vortex: bool,
     pub ninja_coast_adaptive: bool,
     pub ninja_coast_shore_blend: f32,
     pub ninja_coast_fft_detail: f32,
@@ -1875,6 +1879,7 @@ impl Default for OceanSettings {
             ninja_coast_deep_foam: 1.0,
             ninja_coast_wave_clipmap: false,
             ninja_coast_shore_clipmap: false,
+            ninja_vortex: true,
             ninja_coast_adaptive: false,
             ninja_coast_shore_blend: 1.5,
             ninja_coast_fft_detail: 1.0,

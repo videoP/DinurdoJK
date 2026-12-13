@@ -1,0 +1,356 @@
+wgsl-build tools/render/wgsl-build/native-ponlai.mjs, three r187, features: float32-filterable
+
+== atmosphere-transmittance
+  vertex 68 lines, tex 0 sampled + 0 storage, samplers 0, buffers 0 storage + 2 uniform, uniforms 8 (6 unnamed), varyings 1  -> atmosphere-transmittance.vert.wgsl
+    @group(0) @binding(0 ) uniform buffer  render : renderStruct  [128 B]
+      cameraProjectionMatrix mat4x4<f32>, cameraViewMatrix mat4x4<f32>
+    @group(1) @binding(0 ) uniform buffer  object : objectStruct  [96 B]
+      nodeUniform0 f32, nodeUniform1 f32, nodeUniform2 f32, nodeUniform3 vec3<f32>, nodeUniform4 f32, nodeUniform7 mat4x4<f32>
+  fragment 168 lines, tex 0 sampled + 0 storage, samplers 0, buffers 0 storage + 1 uniform, uniforms 6 (6 unnamed), outputs 1  -> atmosphere-transmittance.frag.wgsl
+    @group(1) @binding(0 ) uniform buffer  object : objectStruct  [96 B]
+      nodeUniform0 f32, nodeUniform1 f32, nodeUniform2 f32, nodeUniform3 vec3<f32>, nodeUniform4 f32, nodeUniform7 mat4x4<f32>
+
+== atmosphere-multiscat
+  vertex 69 lines, tex 0 sampled + 0 storage, samplers 0, buffers 0 storage + 2 uniform, uniforms 9 (7 unnamed), varyings 1  -> atmosphere-multiscat.vert.wgsl
+    @group(0) @binding(0 ) uniform buffer  render : renderStruct  [128 B]
+      cameraProjectionMatrix mat4x4<f32>, cameraViewMatrix mat4x4<f32>
+    @group(1) @binding(0 ) uniform buffer  object : objectStruct  [112 B]
+      nodeUniform0 f32, nodeUniform1 f32, nodeUniform2 f32, nodeUniform3 vec3<f32>, nodeUniform4 f32, nodeUniform6 vec3<f32>, nodeUniform9 mat4x4<f32>
+  fragment 278 lines, tex 1 sampled + 0 storage, samplers 1, buffers 0 storage + 1 uniform, uniforms 7 (7 unnamed), outputs 1  -> atmosphere-multiscat.frag.wgsl
+    @group(1) @binding(0 ) uniform buffer  object : objectStruct  [112 B]
+      nodeUniform0 f32, nodeUniform1 f32, nodeUniform2 f32, nodeUniform3 vec3<f32>, nodeUniform4 f32, nodeUniform6 vec3<f32>, nodeUniform9 mat4x4<f32>
+    @group(1) @binding(1 ) sampler         nodeUniform5_sampler : sampler  [atmoTransmittance]
+    @group(1) @binding(2 ) sampled texture nodeUniform5 : texture_2d<f32>  [atmoTransmittance]
+
+== atmosphere-table
+  vertex 68 lines, tex 0 sampled + 0 storage, samplers 0, buffers 0 storage + 2 uniform, uniforms 8 (6 unnamed), varyings 1  -> atmosphere-table.vert.wgsl
+    @group(0) @binding(0 ) uniform buffer  render : renderStruct  [128 B]
+      cameraProjectionMatrix mat4x4<f32>, cameraViewMatrix mat4x4<f32>
+    @group(1) @binding(0 ) uniform buffer  object : objectStruct  [96 B]
+      nodeUniform0 f32, nodeUniform1 f32, nodeUniform2 f32, nodeUniform3 vec3<f32>, nodeUniform4 f32, nodeUniform9 mat4x4<f32>
+  fragment 294 lines, tex 2 sampled + 0 storage, samplers 2, buffers 0 storage + 1 uniform, uniforms 6 (6 unnamed), outputs 1  -> atmosphere-table.frag.wgsl
+    @group(1) @binding(0 ) uniform buffer  object : objectStruct  [96 B]
+      nodeUniform0 f32, nodeUniform1 f32, nodeUniform2 f32, nodeUniform3 vec3<f32>, nodeUniform4 f32, nodeUniform9 mat4x4<f32>
+    @group(1) @binding(1 ) sampler         nodeUniform5_sampler : sampler  [atmoTransmittance]
+    @group(1) @binding(2 ) sampled texture nodeUniform5 : texture_2d<f32>  [atmoTransmittance]
+    @group(1) @binding(3 ) sampler         nodeUniform6_sampler : sampler  [atmoMultiScat]
+    @group(1) @binding(4 ) sampled texture nodeUniform6 : texture_2d<f32>  [atmoMultiScat]
+
+== atmosphere-table-mie
+  vertex 68 lines, tex 0 sampled + 0 storage, samplers 0, buffers 0 storage + 2 uniform, uniforms 8 (6 unnamed), varyings 1  -> atmosphere-table-mie.vert.wgsl
+    @group(0) @binding(0 ) uniform buffer  render : renderStruct  [128 B]
+      cameraProjectionMatrix mat4x4<f32>, cameraViewMatrix mat4x4<f32>
+    @group(1) @binding(0 ) uniform buffer  object : objectStruct  [96 B]
+      nodeUniform0 f32, nodeUniform1 f32, nodeUniform2 f32, nodeUniform3 vec3<f32>, nodeUniform4 f32, nodeUniform9 mat4x4<f32>
+  fragment 294 lines, tex 2 sampled + 0 storage, samplers 2, buffers 0 storage + 1 uniform, uniforms 6 (6 unnamed), outputs 1  -> atmosphere-table-mie.frag.wgsl
+    @group(1) @binding(0 ) uniform buffer  object : objectStruct  [96 B]
+      nodeUniform0 f32, nodeUniform1 f32, nodeUniform2 f32, nodeUniform3 vec3<f32>, nodeUniform4 f32, nodeUniform9 mat4x4<f32>
+    @group(1) @binding(1 ) sampler         nodeUniform5_sampler : sampler  [atmoTransmittance]
+    @group(1) @binding(2 ) sampled texture nodeUniform5 : texture_2d<f32>  [atmoTransmittance]
+    @group(1) @binding(3 ) sampler         nodeUniform6_sampler : sampler  [atmoMultiScat]
+    @group(1) @binding(4 ) sampled texture nodeUniform6 : texture_2d<f32>  [atmoMultiScat]
+
+== atmosphere-sky-row
+  vertex 66 lines, tex 0 sampled + 0 storage, samplers 0, buffers 0 storage + 2 uniform, uniforms 6 (4 unnamed), varyings 1  -> atmosphere-sky-row.vert.wgsl
+    @group(0) @binding(0 ) uniform buffer  render : renderStruct  [128 B]
+      cameraProjectionMatrix mat4x4<f32>, cameraViewMatrix mat4x4<f32>
+    @group(1) @binding(0 ) uniform buffer  object : objectStruct  [96 B]
+      nodeUniform0 vec3<f32>, nodeUniform1 vec3<f32>, nodeUniform2 f32, nodeUniform6 mat4x4<f32>
+  fragment 266 lines, tex 1 sampled + 0 storage, samplers 1, buffers 0 storage + 1 uniform, uniforms 4 (4 unnamed), outputs 1  -> atmosphere-sky-row.frag.wgsl
+    @group(1) @binding(0 ) uniform buffer  object : objectStruct  [96 B]
+      nodeUniform0 vec3<f32>, nodeUniform1 vec3<f32>, nodeUniform2 f32, nodeUniform6 mat4x4<f32>
+    @group(1) @binding(1 ) sampler         nodeUniform3_sampler : sampler  [atmoInScatter]
+    @group(1) @binding(2 ) sampled texture nodeUniform3 : texture_2d<f32>  [atmoInScatter]
+
+== atmosphere-sky-row-mie
+  vertex 66 lines, tex 0 sampled + 0 storage, samplers 0, buffers 0 storage + 2 uniform, uniforms 6 (4 unnamed), varyings 1  -> atmosphere-sky-row-mie.vert.wgsl
+    @group(0) @binding(0 ) uniform buffer  render : renderStruct  [128 B]
+      cameraProjectionMatrix mat4x4<f32>, cameraViewMatrix mat4x4<f32>
+    @group(1) @binding(0 ) uniform buffer  object : objectStruct  [96 B]
+      nodeUniform0 vec3<f32>, nodeUniform1 vec3<f32>, nodeUniform2 f32, nodeUniform6 mat4x4<f32>
+  fragment 266 lines, tex 1 sampled + 0 storage, samplers 1, buffers 0 storage + 1 uniform, uniforms 4 (4 unnamed), outputs 1  -> atmosphere-sky-row-mie.frag.wgsl
+    @group(1) @binding(0 ) uniform buffer  object : objectStruct  [96 B]
+      nodeUniform0 vec3<f32>, nodeUniform1 vec3<f32>, nodeUniform2 f32, nodeUniform6 mat4x4<f32>
+    @group(1) @binding(1 ) sampler         nodeUniform3_sampler : sampler  [atmoInScatterMie]
+    @group(1) @binding(2 ) sampled texture nodeUniform3 : texture_2d<f32>  [atmoInScatterMie]
+
+== atmosphere-fog-table
+  vertex 66 lines, tex 0 sampled + 0 storage, samplers 0, buffers 0 storage + 2 uniform, uniforms 6 (4 unnamed), varyings 1  -> atmosphere-fog-table.vert.wgsl
+    @group(0) @binding(0 ) uniform buffer  render : renderStruct  [128 B]
+      cameraProjectionMatrix mat4x4<f32>, cameraViewMatrix mat4x4<f32>
+    @group(1) @binding(0 ) uniform buffer  object : objectStruct  [112 B]
+      nodeUniform0 f32, nodeUniform1 vec3<f32>, nodeUniform2 vec3<f32>, nodeUniform6 mat4x4<f32>
+  fragment 271 lines, tex 1 sampled + 0 storage, samplers 1, buffers 0 storage + 1 uniform, uniforms 4 (4 unnamed), outputs 1  -> atmosphere-fog-table.frag.wgsl
+    @group(1) @binding(0 ) uniform buffer  object : objectStruct  [112 B]
+      nodeUniform0 f32, nodeUniform1 vec3<f32>, nodeUniform2 vec3<f32>, nodeUniform6 mat4x4<f32>
+    @group(1) @binding(1 ) sampler         nodeUniform3_sampler : sampler  [atmoInScatter]
+    @group(1) @binding(2 ) sampled texture nodeUniform3 : texture_2d<f32>  [atmoInScatter]
+
+== atmosphere-fog-table-mie
+  vertex 66 lines, tex 0 sampled + 0 storage, samplers 0, buffers 0 storage + 2 uniform, uniforms 6 (4 unnamed), varyings 1  -> atmosphere-fog-table-mie.vert.wgsl
+    @group(0) @binding(0 ) uniform buffer  render : renderStruct  [128 B]
+      cameraProjectionMatrix mat4x4<f32>, cameraViewMatrix mat4x4<f32>
+    @group(1) @binding(0 ) uniform buffer  object : objectStruct  [112 B]
+      nodeUniform0 f32, nodeUniform1 vec3<f32>, nodeUniform2 vec3<f32>, nodeUniform6 mat4x4<f32>
+  fragment 271 lines, tex 1 sampled + 0 storage, samplers 1, buffers 0 storage + 1 uniform, uniforms 4 (4 unnamed), outputs 1  -> atmosphere-fog-table-mie.frag.wgsl
+    @group(1) @binding(0 ) uniform buffer  object : objectStruct  [112 B]
+      nodeUniform0 f32, nodeUniform1 vec3<f32>, nodeUniform2 vec3<f32>, nodeUniform6 mat4x4<f32>
+    @group(1) @binding(1 ) sampler         nodeUniform3_sampler : sampler  [atmoInScatterMie]
+    @group(1) @binding(2 ) sampled texture nodeUniform3 : texture_2d<f32>  [atmoInScatterMie]
+
+== atmosphere-shadow-mean
+  vertex 66 lines, tex 0 sampled + 0 storage, samplers 0, buffers 0 storage + 2 uniform, uniforms 6 (4 unnamed), varyings 1  -> atmosphere-shadow-mean.vert.wgsl
+    @group(0) @binding(0 ) uniform buffer  render : renderStruct  [128 B]
+      cameraProjectionMatrix mat4x4<f32>, cameraViewMatrix mat4x4<f32>
+    @group(1) @binding(0 ) uniform buffer  object : objectStruct  [112 B]
+      nodeUniform0 f32, nodeUniform1 vec3<f32>, nodeUniform2 vec3<f32>, nodeUniform5 mat4x4<f32>
+  fragment 191 lines, tex 0 sampled + 0 storage, samplers 0, buffers 0 storage + 1 uniform, uniforms 4 (4 unnamed), outputs 1  -> atmosphere-shadow-mean.frag.wgsl
+    @group(1) @binding(0 ) uniform buffer  object : objectStruct  [112 B]
+      nodeUniform0 f32, nodeUniform1 vec3<f32>, nodeUniform2 vec3<f32>, nodeUniform5 mat4x4<f32>
+
+== atmosphere-equirect
+  vertex 75 lines, tex 0 sampled + 0 storage, samplers 0, buffers 0 storage + 2 uniform, uniforms 15 (13 unnamed), varyings 1  -> atmosphere-equirect.vert.wgsl
+    @group(0) @binding(0 ) uniform buffer  render : renderStruct  [128 B]
+      cameraProjectionMatrix mat4x4<f32>, cameraViewMatrix mat4x4<f32>
+    @group(1) @binding(2 ) uniform buffer  object : objectStruct  [160 B]
+      nodeUniform1 f32, nodeUniform2 vec3<f32>, nodeUniform3 f32, nodeUniform4 f32, nodeUniform6 f32, nodeUniform7 f32, nodeUniform8 f32, nodeUniform9 vec3<f32>, nodeUniform10 f32, nodeUniform11 vec3<f32>, nodeUniform12 f32, nodeUniform13 vec3<f32>, nodeUniform16 mat4x4<f32>
+  fragment 239 lines, tex 2 sampled + 0 storage, samplers 2, buffers 0 storage + 1 uniform, uniforms 13 (13 unnamed), outputs 1  -> atmosphere-equirect.frag.wgsl
+    @group(1) @binding(0 ) sampler         nodeUniform0_sampler : sampler  [atmoSkyRow]
+    @group(1) @binding(1 ) sampled texture nodeUniform0 : texture_2d<f32>  [atmoSkyRow]
+    @group(1) @binding(2 ) uniform buffer  object : objectStruct  [160 B]
+      nodeUniform1 f32, nodeUniform2 vec3<f32>, nodeUniform3 f32, nodeUniform4 f32, nodeUniform6 f32, nodeUniform7 f32, nodeUniform8 f32, nodeUniform9 vec3<f32>, nodeUniform10 f32, nodeUniform11 vec3<f32>, nodeUniform12 f32, nodeUniform13 vec3<f32>, nodeUniform16 mat4x4<f32>
+    @group(1) @binding(3 ) sampler         nodeUniform5_sampler : sampler  [atmoSkyRowMie]
+    @group(1) @binding(4 ) sampled texture nodeUniform5 : texture_2d<f32>  [atmoSkyRowMie]
+
+== cloud-fibre-lic
+  vertex 63 lines, tex 0 sampled + 0 storage, samplers 0, buffers 0 storage + 2 uniform, uniforms 3 (1 unnamed), varyings 1  -> cloud-fibre-lic.vert.wgsl
+    @group(0) @binding(0 ) uniform buffer  render : renderStruct  [128 B]
+      cameraProjectionMatrix mat4x4<f32>, cameraViewMatrix mat4x4<f32>
+    @group(1) @binding(2 ) uniform buffer  object : objectStruct  [64 B]
+      nodeUniform3 mat4x4<f32>
+  fragment 93 lines, tex 1 sampled + 0 storage, samplers 1, buffers 0 storage + 0 uniform, uniforms 0, outputs 1  -> cloud-fibre-lic.frag.wgsl
+    @group(1) @binding(0 ) sampler         nodeUniform0_sampler : sampler  [(unnamed texture)]
+    @group(1) @binding(1 ) sampled texture nodeUniform0 : texture_2d<f32>  [(unnamed texture)]
+
+== cloud-init-0-Clouds.SynopticMap
+  compute 64x1x1 125 lines, tex 0 sampled + 1 storage, samplers 0, buffers 0 storage + 1 uniform, uniforms 1 (1 unnamed)  -> cloud-init-0-Clouds.SynopticMap.wgsl
+    @group(0) @binding(0 ) storage texture nodeUniform0 : texture_storage_2d<rgba8unorm, write>  [ponlai-synoptic]
+    @group(0) @binding(1 ) uniform buffer  object : objectStruct  [4 B]
+      nodeUniform1 u32
+
+== cloud-init-1-Clouds.FibreFlow
+  compute 64x1x1 662 lines, tex 0 sampled + 1 storage, samplers 0, buffers 0 storage + 1 uniform, uniforms 1 (1 unnamed)  -> cloud-init-1-Clouds.FibreFlow.wgsl
+    @group(0) @binding(0 ) storage texture nodeUniform0 : texture_storage_2d<rgba16float, write>  [(unnamed texture)]
+    @group(0) @binding(1 ) uniform buffer  object : objectStruct  [4 B]
+      nodeUniform1 u32
+
+== cloud-init-2-Clouds.Weather
+  compute 64x1x1 12047 lines, tex 0 sampled + 1 storage, samplers 0, buffers 0 storage + 1 uniform, uniforms 1 (1 unnamed)  -> cloud-init-2-Clouds.Weather.wgsl
+    @group(0) @binding(0 ) storage texture nodeUniform0 : texture_storage_2d<rgba8unorm, write>  [ponlai-weather]
+    @group(0) @binding(1 ) uniform buffer  object : objectStruct  [4 B]
+      nodeUniform1 u32
+
+== cloud-init-3-Clouds.WeatherBounds
+  compute 64x1x1 75 lines, tex 1 sampled + 1 storage, samplers 1, buffers 0 storage + 1 uniform, uniforms 2 (2 unnamed)  -> cloud-init-3-Clouds.WeatherBounds.wgsl
+    @group(0) @binding(0 ) sampler         nodeUniform0_sampler : sampler  [ponlai-weather]
+    @group(0) @binding(1 ) sampled texture nodeUniform0 : texture_2d<f32>  [ponlai-weather]
+    @group(0) @binding(2 ) uniform buffer  object : objectStruct  [64 B]
+      nodeUniform1 mat3x3<f32>, nodeUniform3 u32
+    @group(0) @binding(3 ) storage texture nodeUniform2 : texture_storage_2d<rgba8unorm, write>  [ponlai-bounds]
+
+== cloud-column-top
+  compute 1x1x1 1174 lines, tex 4 sampled + 0 storage, samplers 4, buffers 1 storage + 1 uniform, uniforms 21 (21 unnamed)  -> cloud-column-top.wgsl
+    @group(0) @binding(0 ) uniform buffer  object : objectStruct  [160 B]
+      nodeUniform0 vec3<f32>, nodeUniform1 f32, nodeUniform4 vec3<f32>, nodeUniform5 f32, nodeUniform6 f32, nodeUniform7 f32, nodeUniform8 f32, nodeUniform9 vec3<f32>, nodeUniform10 f32, nodeUniform11 f32, nodeUniform12 f32, nodeUniform13 vec3<f32>, nodeUniform14 f32, nodeUniform15 vec3<f32>, nodeUniform16 vec3<f32>, nodeUniform17 f32, nodeUniform18 f32, nodeUniform19 f32, nodeUniform20 f32, nodeUniform24 f32, nodeUniform25 u32
+    @group(0) @binding(1 ) sampler         nodeUniform2_sampler : sampler  [atmoSkyRow]
+    @group(0) @binding(2 ) sampled texture nodeUniform2 : texture_2d<f32>  [atmoSkyRow]
+    @group(0) @binding(3 ) sampler         nodeUniform3_sampler : sampler  [atmoSkyRowMie]
+    @group(0) @binding(4 ) sampled texture nodeUniform3 : texture_2d<f32>  [atmoSkyRowMie]
+    @group(0) @binding(5 ) sampler         nodeUniform21_sampler : sampler  [atmoInScatter]
+    @group(0) @binding(6 ) sampled texture nodeUniform21 : texture_2d<f32>  [atmoInScatter]
+    @group(0) @binding(7 ) sampler         nodeUniform22_sampler : sampler  [atmoInScatterMie]
+    @group(0) @binding(8 ) sampled texture nodeUniform22 : texture_2d<f32>  [atmoInScatterMie]
+    @group(0) @binding(9 ) storage buffer  cloudColumnTop : array< vec4<f32> >  [read_write, 4 x 4]
+
+== cloud-panorama
+  compute 64x1x1 2398 lines, tex 12 sampled + 1 storage, samplers 11, buffers 1 storage + 1 uniform, uniforms 79 (79 unnamed)  -> cloud-panorama.wgsl
+    @group(0) @binding(0 ) uniform buffer  object : objectStruct  [688 B]
+      nodeUniform0 vec2<f32>, nodeUniform1 f32, nodeUniform2 f32, nodeUniform3 f32, nodeUniform4 f32, nodeUniform5 f32, nodeUniform6 vec3<f32>, nodeUniform7 f32, nodeUniform8 f32, nodeUniform9 f32, nodeUniform10 vec2<f32>, nodeUniform11 vec2<f32>, nodeUniform13 mat3x3<f32>, nodeUniform15 vec2<f32>, nodeUniform16 f32, nodeUniform18 vec4<f32>, nodeUniform19 vec2<f32>, nodeUniform20 vec4<f32>, nodeUniform21 vec2<f32>, nodeUniform22 vec4<f32>, nodeUniform23 vec2<f32>, nodeUniform24 vec4<f32>, nodeUniform25 vec2<f32>, nodeUniform26 vec4<f32>, nodeUniform27 vec2<f32>, nodeUniform28 vec4<f32>, nodeUniform29 vec2<f32>, nodeUniform30 f32, nodeUniform31 f32, nodeUniform32 vec3<f32>, nodeUniform33 f32, nodeUniform35 vec3<f32>, nodeUniform36 f32, nodeUniform37 f32, nodeUniform38 f32, nodeUniform39 f32, nodeUniform40 f32, nodeUniform42 f32, nodeUniform43 f32, nodeUniform46 vec3<f32>, nodeUniform47 vec3<f32>, nodeUniform48 f32, nodeUniform49 f32, nodeUniform50 f32, nodeUniform51 f32, nodeUniform52 vec3<f32>, nodeUniform53 f32, nodeUniform54 f32, nodeUniform55 vec3<f32>, nodeUniform56 f32, nodeUniform57 f32, nodeUniform58 f32, nodeUniform59 vec2<f32>, nodeUniform60 vec2<f32>, nodeUniform62 vec2<f32>, nodeUniform63 f32, nodeUniform64 f32, nodeUniform65 f32, nodeUniform67 vec2<f32>, nodeUniform68 f32, nodeUniform69 f32, nodeUniform70 f32, nodeUniform71 f32, nodeUniform72 f32, nodeUniform75 f32, nodeUniform76 f32, nodeUniform78 vec3<f32>, nodeUniform79 f32, nodeUniform80 f32, nodeUniform81 f32, nodeUniform82 vec3<f32>, nodeUniform83 f32, nodeUniform84 f32, nodeUniform86 f32, nodeUniform87 f32, nodeUniform88 vec3<f32>, nodeUniform90 f32, nodeUniform91 f32, nodeUniform92 u32
+    @group(0) @binding(1 ) sampled texture nodeUniform12 : texture_2d<f32>  [ponlai-bounds]
+    @group(0) @binding(2 ) sampler         nodeUniform14_sampler : sampler  [ponlai-weather]
+    @group(0) @binding(3 ) sampled texture nodeUniform14 : texture_2d<f32>  [ponlai-weather]
+    @group(0) @binding(4 ) sampler         nodeUniform17_sampler : sampler  [ponlaiBaseShape64]
+    @group(0) @binding(5 ) sampled texture nodeUniform17 : texture_3d<f32>  [ponlaiBaseShape64]
+    @group(0) @binding(6 ) storage buffer  cloudColumnTopRead : array< vec4<f32> >  [read, 4 x 4]
+    @group(0) @binding(7 ) sampler         nodeUniform41_sampler : sampler  [rainbowTable]
+    @group(0) @binding(8 ) sampled texture nodeUniform41 : texture_2d<f32>  [rainbowTable]
+    @group(0) @binding(9 ) sampler         nodeUniform44_sampler : sampler  [atmoSkyRow]
+    @group(0) @binding(10) sampled texture nodeUniform44 : texture_2d<f32>  [atmoSkyRow]
+    @group(0) @binding(11) sampler         nodeUniform45_sampler : sampler  [atmoSkyRowMie]
+    @group(0) @binding(12) sampled texture nodeUniform45 : texture_2d<f32>  [atmoSkyRowMie]
+    @group(0) @binding(13) sampler         nodeUniform61_sampler : sampler  [streakFibres]
+    @group(0) @binding(14) sampled texture nodeUniform61 : texture_2d<f32>  [streakFibres]
+    @group(0) @binding(15) sampler         nodeUniform66_sampler : sampler  [ponlai-synoptic]
+    @group(0) @binding(16) sampled texture nodeUniform66 : texture_2d<f32>  [ponlai-synoptic]
+    @group(0) @binding(17) sampler         nodeUniform73_sampler : sampler  [atmoInScatter]
+    @group(0) @binding(18) sampled texture nodeUniform73 : texture_2d<f32>  [atmoInScatter]
+    @group(0) @binding(19) sampler         nodeUniform74_sampler : sampler  [atmoInScatterMie]
+    @group(0) @binding(20) sampled texture nodeUniform74 : texture_2d<f32>  [atmoInScatterMie]
+    @group(0) @binding(21) sampler         nodeUniform77_sampler : sampler  [atmoTransmittance]
+    @group(0) @binding(22) sampled texture nodeUniform77 : texture_2d<f32>  [atmoTransmittance]
+    @group(0) @binding(23) sampler         nodeUniform85_sampler : sampler  [atmoShadowMean]
+    @group(0) @binding(24) sampled texture nodeUniform85 : texture_2d<f32>  [atmoShadowMean]
+    @group(0) @binding(25) storage texture nodeUniform89 : texture_storage_2d<rgba16float, write>  [cloudDome]
+
+== cloud-rescale-a
+  compute 64x1x1 65 lines, tex 1 sampled + 1 storage, samplers 1, buffers 0 storage + 1 uniform, uniforms 3 (3 unnamed)  -> cloud-rescale-a.wgsl
+    @group(0) @binding(0 ) sampler         nodeUniform0_sampler : sampler  [cloudDome]
+    @group(0) @binding(1 ) sampled texture nodeUniform0 : texture_2d<f32>  [cloudDome]
+    @group(0) @binding(2 ) uniform buffer  object : objectStruct  [64 B]
+      nodeUniform1 mat3x3<f32>, nodeUniform3 f32, nodeUniform4 u32
+    @group(0) @binding(3 ) storage texture nodeUniform2 : texture_storage_2d<rgba16float, write>  [cloudDomeRescale]
+
+== cloud-rescale-b
+  compute 64x1x1 62 lines, tex 1 sampled + 1 storage, samplers 1, buffers 0 storage + 1 uniform, uniforms 2 (2 unnamed)  -> cloud-rescale-b.wgsl
+    @group(0) @binding(0 ) storage texture nodeUniform0 : texture_storage_2d<rgba16float, write>  [cloudDome]
+    @group(0) @binding(1 ) sampler         nodeUniform1_sampler : sampler  [cloudDomeRescale]
+    @group(0) @binding(2 ) sampled texture nodeUniform1 : texture_2d<f32>  [cloudDomeRescale]
+    @group(0) @binding(3 ) uniform buffer  object : objectStruct  [64 B]
+      nodeUniform2 mat3x3<f32>, nodeUniform3 u32
+
+== cloud-shadow
+  compute 64x1x1 280 lines, tex 2 sampled + 1 storage, samplers 2, buffers 1 storage + 1 uniform, uniforms 19 (19 unnamed)  -> cloud-shadow.wgsl
+    @group(0) @binding(0 ) uniform buffer  object : objectStruct  [96 B]
+      nodeUniform0 vec3<f32>, nodeUniform1 f32, nodeUniform2 f32, nodeUniform3 f32, nodeUniform5 vec2<f32>, nodeUniform6 vec2<f32>, nodeUniform7 f32, nodeUniform8 f32, nodeUniform9 vec2<f32>, nodeUniform10 f32, nodeUniform12 f32, nodeUniform13 f32, nodeUniform14 f32, nodeUniform15 f32, nodeUniform16 i32, nodeUniform17 f32, nodeUniform18 f32, nodeUniform19 f32, nodeUniform22 u32
+    @group(0) @binding(1 ) sampler         nodeUniform4_sampler : sampler  [ponlai-weather]
+    @group(0) @binding(2 ) sampled texture nodeUniform4 : texture_2d<f32>  [ponlai-weather]
+    @group(0) @binding(3 ) sampler         nodeUniform11_sampler : sampler  [ponlaiBaseShape64]
+    @group(0) @binding(4 ) sampled texture nodeUniform11 : texture_3d<f32>  [ponlaiBaseShape64]
+    @group(0) @binding(5 ) storage buffer  cloudDeckMeanRead : array< vec2<f32> >  [read, 65 x 2]
+    @group(0) @binding(6 ) storage texture nodeUniform21 : texture_storage_2d<rgba8unorm, write>  [cloudShadow]
+
+== cloud-deck-mean
+  compute 64x1x1 211 lines, tex 2 sampled + 0 storage, samplers 2, buffers 1 storage + 1 uniform, uniforms 13 (13 unnamed)  -> cloud-deck-mean.wgsl
+    @group(0) @binding(0 ) uniform buffer  object : objectStruct  [80 B]
+      nodeUniform0 vec3<f32>, nodeUniform1 f32, nodeUniform2 f32, nodeUniform3 f32, nodeUniform5 vec2<f32>, nodeUniform6 vec2<f32>, nodeUniform7 f32, nodeUniform8 f32, nodeUniform9 vec2<f32>, nodeUniform10 f32, nodeUniform12 f32, nodeUniform13 f32, nodeUniform15 u32
+    @group(0) @binding(1 ) sampler         nodeUniform4_sampler : sampler  [ponlai-weather]
+    @group(0) @binding(2 ) sampled texture nodeUniform4 : texture_2d<f32>  [ponlai-weather]
+    @group(0) @binding(3 ) sampler         nodeUniform11_sampler : sampler  [ponlaiBaseShape64]
+    @group(0) @binding(4 ) sampled texture nodeUniform11 : texture_3d<f32>  [ponlaiBaseShape64]
+    @group(0) @binding(5 ) storage buffer  cloudDeckMean : array< vec2<f32> >  [read_write, 65 x 2]
+
+== cloud-deck-mean-sum
+  compute 1x1x1 69 lines, tex 0 sampled + 0 storage, samplers 0, buffers 1 storage + 1 uniform, uniforms 1 (1 unnamed)  -> cloud-deck-mean-sum.wgsl
+    @group(0) @binding(0 ) storage buffer  cloudDeckMean : array< vec2<f32> >  [read_write, 65 x 2]
+    @group(0) @binding(1 ) uniform buffer  object : objectStruct  [4 B]
+      nodeUniform1 u32
+
+== cloud-view-trace
+  compute 64x1x1 1932 lines, tex 6 sampled + 3 storage, samplers 5, buffers 1 storage + 1 uniform, uniforms 74 (74 unnamed)  -> cloud-view-trace.wgsl
+    @group(0) @binding(0 ) uniform buffer  object : objectStruct  [800 B]
+      nodeUniform0 u32, nodeUniform1 vec3<f32>, nodeUniform2 vec3<f32>, nodeUniform3 vec2<f32>, nodeUniform4 vec2<f32>, nodeUniform5 vec2<f32>, nodeUniform6 vec2<f32>, nodeUniform7 vec3<f32>, nodeUniform8 f32, nodeUniform9 f32, nodeUniform10 f32, nodeUniform11 f32, nodeUniform12 vec3<f32>, nodeUniform13 vec3<f32>, nodeUniform14 f32, nodeUniform15 f32, nodeUniform16 f32, nodeUniform17 vec3<f32>, nodeUniform18 f32, nodeUniform19 f32, nodeUniform20 f32, nodeUniform21 f32, nodeUniform22 vec2<f32>, nodeUniform23 vec2<f32>, nodeUniform25 mat3x3<f32>, nodeUniform26 f32, nodeUniform28 vec2<f32>, nodeUniform29 f32, nodeUniform31 vec4<f32>, nodeUniform32 vec2<f32>, nodeUniform33 vec4<f32>, nodeUniform34 vec2<f32>, nodeUniform35 vec4<f32>, nodeUniform36 vec2<f32>, nodeUniform37 vec4<f32>, nodeUniform38 vec2<f32>, nodeUniform39 vec4<f32>, nodeUniform40 vec2<f32>, nodeUniform41 vec4<f32>, nodeUniform42 vec2<f32>, nodeUniform43 f32, nodeUniform44 f32, nodeUniform45 f32, nodeUniform46 vec3<f32>, nodeUniform47 vec4<f32>, nodeUniform48 vec3<f32>, nodeUniform49 vec4<f32>, nodeUniform50 vec3<f32>, nodeUniform51 vec4<f32>, nodeUniform52 vec3<f32>, nodeUniform53 vec4<f32>, nodeUniform54 vec3<f32>, nodeUniform55 f32, nodeUniform57 vec3<f32>, nodeUniform58 f32, nodeUniform59 f32, nodeUniform60 f32, nodeUniform61 f32, nodeUniform62 f32, nodeUniform64 f32, nodeUniform65 f32, nodeUniform68 vec3<f32>, nodeUniform69 vec3<f32>, nodeUniform70 f32, nodeUniform71 f32, nodeUniform72 f32, nodeUniform73 f32, nodeUniform74 vec3<f32>, nodeUniform75 f32, nodeUniform76 f32, nodeUniform77 vec3<f32>, nodeUniform78 f32, nodeUniform80 f32, nodeUniform83 u32
+    @group(0) @binding(1 ) sampled texture nodeUniform24 : texture_2d<f32>  [ponlai-bounds]
+    @group(0) @binding(2 ) sampler         nodeUniform27_sampler : sampler  [ponlai-weather]
+    @group(0) @binding(3 ) sampled texture nodeUniform27 : texture_2d<f32>  [ponlai-weather]
+    @group(0) @binding(4 ) sampler         nodeUniform30_sampler : sampler  [ponlaiBaseShape64]
+    @group(0) @binding(5 ) sampled texture nodeUniform30 : texture_3d<f32>  [ponlaiBaseShape64]
+    @group(0) @binding(6 ) storage buffer  cloudColumnTopRead : array< vec4<f32> >  [read, 4 x 4]
+    @group(0) @binding(7 ) sampler         nodeUniform63_sampler : sampler  [rainbowTable]
+    @group(0) @binding(8 ) sampled texture nodeUniform63 : texture_2d<f32>  [rainbowTable]
+    @group(0) @binding(9 ) sampler         nodeUniform66_sampler : sampler  [atmoSkyRow]
+    @group(0) @binding(10) sampled texture nodeUniform66 : texture_2d<f32>  [atmoSkyRow]
+    @group(0) @binding(11) sampler         nodeUniform67_sampler : sampler  [atmoSkyRowMie]
+    @group(0) @binding(12) sampled texture nodeUniform67 : texture_2d<f32>  [atmoSkyRowMie]
+    @group(0) @binding(13) storage texture nodeUniform79 : texture_storage_2d<rgba16float, write>  [cloudTrace]
+    @group(0) @binding(14) storage texture nodeUniform81 : texture_storage_2d<rgba16float, write>  [cloudFlashTrace]
+    @group(0) @binding(15) storage texture nodeUniform82 : texture_storage_2d<rgba16float, write>  [cloudTraceDepth]
+
+== cloud-view-high
+  compute 64x1x1 1060 lines, tex 7 sampled + 2 storage, samplers 7, buffers 0 storage + 1 uniform, uniforms 49 (49 unnamed)  -> cloud-view-high.wgsl
+    @group(0) @binding(0 ) uniform buffer  object : objectStruct  [448 B]
+      nodeUniform0 u32, nodeUniform1 vec3<f32>, nodeUniform2 vec3<f32>, nodeUniform3 vec2<f32>, nodeUniform4 vec2<f32>, nodeUniform5 vec2<f32>, nodeUniform6 vec2<f32>, nodeUniform7 vec3<f32>, nodeUniform8 f32, nodeUniform9 f32, nodeUniform10 f32, nodeUniform11 vec2<f32>, nodeUniform12 vec2<f32>, nodeUniform13 vec2<f32>, nodeUniform15 vec2<f32>, nodeUniform16 f32, nodeUniform17 f32, nodeUniform18 f32, nodeUniform20 vec2<f32>, nodeUniform21 f32, nodeUniform22 f32, nodeUniform23 f32, nodeUniform24 f32, nodeUniform25 f32, nodeUniform26 vec3<f32>, nodeUniform29 vec3<f32>, nodeUniform30 f32, nodeUniform31 f32, nodeUniform33 vec3<f32>, nodeUniform34 f32, nodeUniform35 f32, nodeUniform36 f32, nodeUniform37 f32, nodeUniform38 vec3<f32>, nodeUniform39 f32, nodeUniform40 f32, nodeUniform41 f32, nodeUniform43 f32, nodeUniform44 vec3<f32>, nodeUniform45 f32, nodeUniform46 vec3<f32>, nodeUniform47 vec3<f32>, nodeUniform48 f32, nodeUniform49 f32, nodeUniform50 vec3<f32>, nodeUniform52 f32, nodeUniform54 mat3x3<f32>, nodeUniform55 vec2<f32>, nodeUniform57 u32
+    @group(0) @binding(1 ) sampler         nodeUniform14_sampler : sampler  [streakFibres]
+    @group(0) @binding(2 ) sampled texture nodeUniform14 : texture_2d<f32>  [streakFibres]
+    @group(0) @binding(3 ) sampler         nodeUniform19_sampler : sampler  [ponlai-synoptic]
+    @group(0) @binding(4 ) sampled texture nodeUniform19 : texture_2d<f32>  [ponlai-synoptic]
+    @group(0) @binding(5 ) sampler         nodeUniform27_sampler : sampler  [atmoInScatter]
+    @group(0) @binding(6 ) sampled texture nodeUniform27 : texture_2d<f32>  [atmoInScatter]
+    @group(0) @binding(7 ) sampler         nodeUniform28_sampler : sampler  [atmoInScatterMie]
+    @group(0) @binding(8 ) sampled texture nodeUniform28 : texture_2d<f32>  [atmoInScatterMie]
+    @group(0) @binding(9 ) sampler         nodeUniform32_sampler : sampler  [atmoTransmittance]
+    @group(0) @binding(10) sampled texture nodeUniform32 : texture_2d<f32>  [atmoTransmittance]
+    @group(0) @binding(11) sampler         nodeUniform42_sampler : sampler  [atmoShadowMean]
+    @group(0) @binding(12) sampled texture nodeUniform42 : texture_2d<f32>  [atmoShadowMean]
+    @group(0) @binding(13) storage texture nodeUniform51 : texture_storage_2d<rgba16float, write>  [cloudHighTrace]
+    @group(0) @binding(14) sampler         nodeUniform53_sampler : sampler  [cloudTraceDepth]
+    @group(0) @binding(15) sampled texture nodeUniform53 : texture_2d<f32>  [cloudTraceDepth]
+    @group(0) @binding(16) storage texture nodeUniform56 : texture_storage_2d<rgba16float, write>  [cloudMotion]
+
+== cloud-view-box
+  compute 64x1x1 356 lines, tex 4 sampled + 2 storage, samplers 4, buffers 0 storage + 1 uniform, uniforms 25 (25 unnamed)  -> cloud-view-box.wgsl
+    @group(0) @binding(0 ) uniform buffer  object : objectStruct  [320 B]
+      nodeUniform0 u32, nodeUniform1 vec3<f32>, nodeUniform2 vec3<f32>, nodeUniform3 vec2<f32>, nodeUniform4 vec2<f32>, nodeUniform5 vec2<f32>, nodeUniform6 vec2<f32>, nodeUniform7 vec3<f32>, nodeUniform8 f32, nodeUniform11 vec3<f32>, nodeUniform12 vec3<f32>, nodeUniform13 f32, nodeUniform14 f32, nodeUniform15 f32, nodeUniform16 f32, nodeUniform17 f32, nodeUniform18 vec3<f32>, nodeUniform19 f32, nodeUniform20 f32, nodeUniform21 vec3<f32>, nodeUniform22 f32, nodeUniform24 mat3x3<f32>, nodeUniform25 vec2<f32>, nodeUniform27 mat3x3<f32>, nodeUniform30 u32
+    @group(0) @binding(1 ) sampler         nodeUniform9_sampler : sampler  [atmoSkyRow]
+    @group(0) @binding(2 ) sampled texture nodeUniform9 : texture_2d<f32>  [atmoSkyRow]
+    @group(0) @binding(3 ) sampler         nodeUniform10_sampler : sampler  [atmoSkyRowMie]
+    @group(0) @binding(4 ) sampled texture nodeUniform10 : texture_2d<f32>  [atmoSkyRowMie]
+    @group(0) @binding(5 ) sampler         nodeUniform23_sampler : sampler  [cloudTrace]
+    @group(0) @binding(6 ) sampled texture nodeUniform23 : texture_2d<f32>  [cloudTrace]
+    @group(0) @binding(7 ) sampler         nodeUniform26_sampler : sampler  [cloudHighTrace]
+    @group(0) @binding(8 ) sampled texture nodeUniform26 : texture_2d<f32>  [cloudHighTrace]
+    @group(0) @binding(9 ) storage texture nodeUniform28 : texture_storage_2d<rgba16float, write>  [cloudBoxMin]
+    @group(0) @binding(10) storage texture nodeUniform29 : texture_storage_2d<rgba16float, write>  [cloudBoxMax]
+
+== cloud-view-resolve-a
+  compute 64x1x1 531 lines, tex 10 sampled + 2 storage, samplers 10, buffers 0 storage + 1 uniform, uniforms 41 (41 unnamed)  -> cloud-view-resolve-a.wgsl
+    @group(0) @binding(0 ) uniform buffer  object : objectStruct  [640 B]
+      nodeUniform0 u32, nodeUniform1 vec2<f32>, nodeUniform2 vec3<f32>, nodeUniform3 vec3<f32>, nodeUniform4 vec2<f32>, nodeUniform5 vec3<f32>, nodeUniform7 mat3x3<f32>, nodeUniform8 f32, nodeUniform9 f32, nodeUniform10 f32, nodeUniform11 vec3<f32>, nodeUniform12 vec3<f32>, nodeUniform13 vec3<f32>, nodeUniform14 vec2<f32>, nodeUniform15 vec3<f32>, nodeUniform16 f32, nodeUniform17 vec2<f32>, nodeUniform18 vec2<f32>, nodeUniform23 f32, nodeUniform24 f32, nodeUniform27 vec3<f32>, nodeUniform28 vec3<f32>, nodeUniform29 f32, nodeUniform30 f32, nodeUniform31 f32, nodeUniform32 f32, nodeUniform33 f32, nodeUniform34 vec3<f32>, nodeUniform35 f32, nodeUniform36 f32, nodeUniform37 vec3<f32>, nodeUniform38 f32, nodeUniform40 mat3x3<f32>, nodeUniform42 mat3x3<f32>, nodeUniform43 f32, nodeUniform44 f32, nodeUniform46 mat3x3<f32>, nodeUniform47 mat3x3<f32>, nodeUniform48 f32, nodeUniform49 mat3x3<f32>, nodeUniform52 u32
+    @group(0) @binding(1 ) sampler         nodeUniform6_sampler : sampler  [cloudMotion]
+    @group(0) @binding(2 ) sampled texture nodeUniform6 : texture_2d<f32>  [cloudMotion]
+    @group(0) @binding(3 ) sampler         nodeUniform19_sampler : sampler  [cloudTrace]
+    @group(0) @binding(4 ) sampled texture nodeUniform19 : texture_2d<f32>  [cloudTrace]
+    @group(0) @binding(5 ) sampler         nodeUniform20_sampler : sampler  [cloudHighTrace]
+    @group(0) @binding(6 ) sampled texture nodeUniform20 : texture_2d<f32>  [cloudHighTrace]
+    @group(0) @binding(7 ) sampler         nodeUniform21_sampler : sampler  [cloudTraceDepth]
+    @group(0) @binding(8 ) sampled texture nodeUniform21 : texture_2d<f32>  [cloudTraceDepth]
+    @group(0) @binding(9 ) sampler         nodeUniform22_sampler : sampler  [cloudViewB]
+    @group(0) @binding(10) sampled texture nodeUniform22 : texture_2d<f32>  [cloudViewB]
+    @group(0) @binding(11) sampler         nodeUniform25_sampler : sampler  [atmoSkyRow]
+    @group(0) @binding(12) sampled texture nodeUniform25 : texture_2d<f32>  [atmoSkyRow]
+    @group(0) @binding(13) sampler         nodeUniform26_sampler : sampler  [atmoSkyRowMie]
+    @group(0) @binding(14) sampled texture nodeUniform26 : texture_2d<f32>  [atmoSkyRowMie]
+    @group(0) @binding(15) sampler         nodeUniform39_sampler : sampler  [cloudBoxMin]
+    @group(0) @binding(16) sampled texture nodeUniform39 : texture_2d<f32>  [cloudBoxMin]
+    @group(0) @binding(17) sampler         nodeUniform41_sampler : sampler  [cloudBoxMax]
+    @group(0) @binding(18) sampled texture nodeUniform41 : texture_2d<f32>  [cloudBoxMax]
+    @group(0) @binding(19) sampler         nodeUniform45_sampler : sampler  [cloudViewDepthB]
+    @group(0) @binding(20) sampled texture nodeUniform45 : texture_2d<f32>  [cloudViewDepthB]
+    @group(0) @binding(21) storage texture nodeUniform50 : texture_storage_2d<rgba16float, write>  [cloudViewA]
+    @group(0) @binding(22) storage texture nodeUniform51 : texture_storage_2d<rgba16float, write>  [cloudViewDepthA]
+
+== cloud-view-resolve-b
+  compute 64x1x1 531 lines, tex 10 sampled + 2 storage, samplers 10, buffers 0 storage + 1 uniform, uniforms 41 (41 unnamed)  -> cloud-view-resolve-b.wgsl
+    @group(0) @binding(0 ) uniform buffer  object : objectStruct  [640 B]
+      nodeUniform0 u32, nodeUniform1 vec2<f32>, nodeUniform2 vec3<f32>, nodeUniform3 vec3<f32>, nodeUniform4 vec2<f32>, nodeUniform5 vec3<f32>, nodeUniform7 mat3x3<f32>, nodeUniform8 f32, nodeUniform9 f32, nodeUniform10 f32, nodeUniform11 vec3<f32>, nodeUniform12 vec3<f32>, nodeUniform13 vec3<f32>, nodeUniform14 vec2<f32>, nodeUniform15 vec3<f32>, nodeUniform16 f32, nodeUniform17 vec2<f32>, nodeUniform18 vec2<f32>, nodeUniform23 f32, nodeUniform24 f32, nodeUniform27 vec3<f32>, nodeUniform28 vec3<f32>, nodeUniform29 f32, nodeUniform30 f32, nodeUniform31 f32, nodeUniform32 f32, nodeUniform33 f32, nodeUniform34 vec3<f32>, nodeUniform35 f32, nodeUniform36 f32, nodeUniform37 vec3<f32>, nodeUniform38 f32, nodeUniform40 mat3x3<f32>, nodeUniform42 mat3x3<f32>, nodeUniform43 f32, nodeUniform44 f32, nodeUniform46 mat3x3<f32>, nodeUniform47 mat3x3<f32>, nodeUniform48 f32, nodeUniform49 mat3x3<f32>, nodeUniform52 u32
+    @group(0) @binding(1 ) sampler         nodeUniform6_sampler : sampler  [cloudMotion]
+    @group(0) @binding(2 ) sampled texture nodeUniform6 : texture_2d<f32>  [cloudMotion]
+    @group(0) @binding(3 ) sampler         nodeUniform19_sampler : sampler  [cloudTrace]
+    @group(0) @binding(4 ) sampled texture nodeUniform19 : texture_2d<f32>  [cloudTrace]
+    @group(0) @binding(5 ) sampler         nodeUniform20_sampler : sampler  [cloudHighTrace]
+    @group(0) @binding(6 ) sampled texture nodeUniform20 : texture_2d<f32>  [cloudHighTrace]
+    @group(0) @binding(7 ) sampler         nodeUniform21_sampler : sampler  [cloudTraceDepth]
+    @group(0) @binding(8 ) sampled texture nodeUniform21 : texture_2d<f32>  [cloudTraceDepth]
+    @group(0) @binding(9 ) sampler         nodeUniform22_sampler : sampler  [cloudViewA]
+    @group(0) @binding(10) sampled texture nodeUniform22 : texture_2d<f32>  [cloudViewA]
+    @group(0) @binding(11) sampler         nodeUniform25_sampler : sampler  [atmoSkyRow]
+    @group(0) @binding(12) sampled texture nodeUniform25 : texture_2d<f32>  [atmoSkyRow]
+    @group(0) @binding(13) sampler         nodeUniform26_sampler : sampler  [atmoSkyRowMie]
+    @group(0) @binding(14) sampled texture nodeUniform26 : texture_2d<f32>  [atmoSkyRowMie]
+    @group(0) @binding(15) sampler         nodeUniform39_sampler : sampler  [cloudBoxMin]
+    @group(0) @binding(16) sampled texture nodeUniform39 : texture_2d<f32>  [cloudBoxMin]
+    @group(0) @binding(17) sampler         nodeUniform41_sampler : sampler  [cloudBoxMax]
+    @group(0) @binding(18) sampled texture nodeUniform41 : texture_2d<f32>  [cloudBoxMax]
+    @group(0) @binding(19) sampler         nodeUniform45_sampler : sampler  [cloudViewDepthA]
+    @group(0) @binding(20) sampled texture nodeUniform45 : texture_2d<f32>  [cloudViewDepthA]
+    @group(0) @binding(21) storage texture nodeUniform50 : texture_storage_2d<rgba16float, write>  [cloudViewB]
+    @group(0) @binding(22) storage texture nodeUniform51 : texture_storage_2d<rgba16float, write>  [cloudViewDepthB]

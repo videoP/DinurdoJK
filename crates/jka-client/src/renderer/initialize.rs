@@ -376,7 +376,7 @@ impl Renderer {
             device_started.elapsed().as_secs_f64() * 1000.0
         );
         if !offscreen { crate::pipeline_cache::install(&device, &info, base)?; }
-        super::world::shader_input::install_cache_root(base);
+        super::world::shader_input::install_cache_root(base)?;
         init_mark!("adapter+device");
 
         // A lost device (TDR, driver reset, removed adapter) otherwise shows up
@@ -2601,6 +2601,7 @@ impl Renderer {
             ocean_settings: crate::ocean::OceanSettings::default(),
             sailing_sea: None,
             promoted_ocean_overrides: Vec::new(),
+            ocean_vortices: Vec::new(),
             world_pipeline_layout,
             world_pipeline_layout_lean,
             fast_world_pipeline_layout,
@@ -2867,13 +2868,21 @@ impl Renderer {
             baked_indirect_highlight_preserve: 1.0,
             sky_fractal_override: false,
             sky_backend: 0,
+            ponlai_hour: 15.0,
+            ponlai_cache_root: jka_assets::pk3::dinurdojk_cache_directory(base).join("sky").join("ponlai"),
+            ponlai_selection: Default::default(),
             blue_sky_diag: 0,
         blue_water_environment: crate::blue_water_environment::Settings::default(),
             cloud_portal_depth: 0,
             portal_depth,
             blue_water_sky: None,
+            ponlai_cached_sky: None,
+            ponlai_host: None,
+            ponlai_shadow_pipelines: None,
+            ponlai_shadow_pending: None,
             // Match the startup targets until the video settings are applied.
             clouds_enabled: false,
+            ponlai_clouds_enabled: false,
             cloud_type: CloudType::Storm,
             cloud_quality: 1.0,
             cloud_coverage: 0.3,

@@ -113,3 +113,31 @@ impl Progress {
         self.end(start, operation);
     }
 }
+
+// Diagnostic-only host timings. Nested spans are inclusive; do not sum them
+// across levels or interpret worker totals as elapsed wall time.
+#[must_use]
+pub(crate) struct ShaderProfile {
+    phase: &'static str,
+    start: Option<std::time::Instant>,
+}
+impl ShaderProfile {
+    pub(crate) fn enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var_os("DINURDOJK_SHADER_PROFILE")
+            .is_some_and(|v| v == "1"))
+    }
+    pub(crate) fn new(phase: &'static str) -> Self {
+        Self { phase, start: Self::enabled().then(std::time::Instant::now) }
+    }
+}
+impl Drop for ShaderProfile {
+    fn drop(&mut self) {
+        if let Some(start) = self.start {
+            let elapsed = start.elapsed();
+            let end_us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros();
+            eprintln!("[SHADER PROFILE] phase={} thread={:?} ms={:.3} end_us={end_us}",
+                self.phase, std::thread::current().id(), elapsed.as_secs_f64() * 1000.0);
+        }
+    }
+}

@@ -11,3 +11,7 @@ pub(in crate::renderer) mod weather;
 pub(super) mod blue_water_air;
 
 pub(in crate::renderer) mod blue_water_scene;
+
+// Native Ponlai port foundation; not selected by the runtime until integration is complete.
+pub(in crate::renderer) mod ponlai;
+pub(in crate::renderer) mod ponlai_host;

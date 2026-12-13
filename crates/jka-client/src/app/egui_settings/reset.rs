@@ -758,7 +758,7 @@ impl App {
                 self.set_sun_color(color);
             }
             ui::ENV_ROW_CLOUDS => {
-                self.video.clouds = defaults.clouds;
+                self.video.set_cloud_model(defaults.cloud_model());
                 self.sync_post_effects();
                 self.mark_config_dirty();
             }

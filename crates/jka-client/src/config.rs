@@ -2351,10 +2351,10 @@ mod sky_cloud_archive_regression {
     fn selected_sky_and_cloud_modes_survive_config_roundtrip() {
         let file = std::env::temp_dir().join(format!("djk-sky-cloud-{}-{:?}.cfg", std::process::id(), std::thread::current().id()));
         let mut settings = VideoSettings::default();
-        settings.sky_backend = 1;
+        settings.sky_backend = 2;
         settings.blue_water_environment.cloud_impostors = true;
         settings.cloud_portal_depth = 2;
-        settings.clouds = true;
+        settings.set_cloud_model(2);
         settings.relight_time = 22.25;
         settings.relight_match_system_time = true;
         save_video_settings(&file, settings, &crate::keybinds::Bindings::default(),
@@ -2364,10 +2364,10 @@ mod sky_cloud_archive_regression {
             assert!(text.contains(&format!("seta {name} ")), "missing archived {name}");
         }
         let loaded = load_video_settings(&file);
-        assert_eq!(loaded.sky_backend, 1);
+        assert_eq!(loaded.sky_backend, 2);
         assert!(loaded.blue_water_environment.cloud_impostors);
         assert_eq!(loaded.cloud_portal_depth, 2);
-        assert!(loaded.clouds);
+        assert_eq!(loaded.cloud_model(), 2);
         assert_eq!(loaded.relight_time, 22.25);
         assert!(loaded.relight_match_system_time);
         let _ = fs::remove_file(file);

@@ -9,6 +9,7 @@ mod sailing;
 pub use jump_trace::JumpTraceEvent;
 pub use sailing::{
     sailing_apply_ocean_state, sailing_apply_weather_state, sailing_load, sailing_reset, sailing_sea,
+    sailing_vortices, SailingVortex,
     sailing_wave_height, SailingSea, SailingSeaWave, SailingSpawn, SAILING_SEA_MAX_WAVES,
 };
 pub use collision::{collision_merge_enabled, set_collision_merge_enabled, CollisionWorld, EntityClip, PlacedInlineCollision, SolidTriangle, SourceCollisionBrush, SourceCollisionPlane};

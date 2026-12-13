@@ -1,0 +1,498 @@
+{
+  "keys": {
+    "day": {
+      "deck": 0,
+      "overcastDeck": 0,
+      "amount": 0.659,
+      "sigmaRed": 0.361,
+      "sigmaGreen": 0.53,
+      "sigmaBlue": 1.02,
+      "desaturate": 1,
+      "gain": 1,
+      "mist": 0,
+      "sunRayleigh": 0,
+      "rayleighWeight": 0.575,
+      "mieWeight": 0.79,
+      "groundLight": 1,
+      "top": 14,
+      "width": 9.431,
+      "aerosolShare": 0.06,
+      "aerosolHeight": 761,
+      "aerosolTop": 1000000000,
+      "skyDepth": 0,
+      "fogLayer": 1,
+      "neutral": 1,
+      "scatter": 0.3,
+      "fogTop": 12,
+      "fogWidth": 2,
+      "visibility": 0.22,
+      "droplet": 0,
+      "fogCoverHigh": 0
+    },
+    "golden": {
+      "deck": 0,
+      "overcastDeck": 0,
+      "amount": 0.606,
+      "sigmaRed": 0.412,
+      "sigmaGreen": 0.53,
+      "sigmaBlue": 0.826,
+      "desaturate": 0.331,
+      "gain": 1,
+      "mist": 0,
+      "sunRayleigh": 1,
+      "rayleighWeight": 0.58,
+      "mieWeight": 3.8,
+      "groundLight": 1,
+      "top": 14,
+      "width": 11.242,
+      "aerosolShare": 0.127,
+      "aerosolHeight": 1010,
+      "aerosolTop": 1000000000,
+      "skyDepth": 0,
+      "fogLayer": 1,
+      "neutral": 1,
+      "scatter": 0.2,
+      "fogTop": 12,
+      "fogWidth": 2,
+      "visibility": 0.29,
+      "droplet": 0,
+      "fogCoverHigh": 0
+    },
+    "night": {
+      "deck": 0,
+      "overcastDeck": 0,
+      "amount": 0.659,
+      "sigmaRed": 0.463,
+      "sigmaGreen": 0.53,
+      "sigmaBlue": 0.694,
+      "desaturate": 0.55,
+      "gain": 1,
+      "mist": 0,
+      "sunRayleigh": 1,
+      "rayleighWeight": 0.575,
+      "mieWeight": 2,
+      "groundLight": 0,
+      "top": 14,
+      "width": 10.162,
+      "aerosolShare": 0.003,
+      "aerosolHeight": 1400,
+      "aerosolTop": 1000000000,
+      "skyDepth": 0,
+      "fogLayer": 0,
+      "neutral": 0,
+      "scatter": 0,
+      "fogTop": 12,
+      "fogWidth": 2,
+      "visibility": 2,
+      "droplet": 0,
+      "fogCoverHigh": 0
+    },
+    "mist": {
+      "deck": 0,
+      "overcastDeck": 0,
+      "amount": 0.6,
+      "sigmaRed": 0.412,
+      "sigmaGreen": 0.53,
+      "sigmaBlue": 0.826,
+      "desaturate": 0.64,
+      "gain": 1,
+      "mist": 0,
+      "sunRayleigh": 1,
+      "rayleighWeight": 0.72,
+      "mieWeight": 0.83,
+      "groundLight": 1,
+      "top": 14,
+      "width": 11.242,
+      "aerosolShare": 0.127,
+      "aerosolHeight": 1010,
+      "aerosolTop": 1000000000,
+      "skyDepth": 0,
+      "fogLayer": 1,
+      "neutral": 1,
+      "scatter": 0.2,
+      "fogTop": 12,
+      "fogWidth": 2,
+      "visibility": 0.22,
+      "droplet": 0,
+      "fogCoverHigh": 0
+    },
+    "morning": {
+      "deck": 0,
+      "overcastDeck": 0,
+      "amount": 0.96,
+      "sigmaRed": 0.361,
+      "sigmaGreen": 0.53,
+      "sigmaBlue": 1.02,
+      "desaturate": 0.5,
+      "gain": 1,
+      "mist": 0,
+      "sunRayleigh": 1,
+      "rayleighWeight": 0.33,
+      "mieWeight": 0.83,
+      "groundLight": 1,
+      "top": 10,
+      "width": 50,
+      "aerosolShare": 0.035,
+      "aerosolHeight": 1400,
+      "aerosolTop": 1000000000,
+      "skyDepth": 0,
+      "fogLayer": 0,
+      "neutral": 0,
+      "scatter": 0,
+      "fogTop": 12,
+      "fogWidth": 2,
+      "visibility": 2,
+      "droplet": 0,
+      "fogCoverHigh": 0
+    },
+    "earlyDawn": {
+      "deck": 0,
+      "overcastDeck": 0,
+      "amount": 0.6,
+      "sigmaRed": 0.4320357142857143,
+      "sigmaGreen": 0.53,
+      "sigmaBlue": 0.7741428571428571,
+      "desaturate": 0.33,
+      "gain": 1,
+      "mist": 0,
+      "sunRayleigh": 1,
+      "rayleighWeight": 0.965,
+      "mieWeight": 4.1,
+      "groundLight": 1,
+      "top": 10,
+      "width": 50,
+      "aerosolShare": 0.035,
+      "aerosolHeight": 1400,
+      "aerosolTop": 1000000000,
+      "skyDepth": 0,
+      "fogLayer": 0,
+      "neutral": 0,
+      "scatter": 0,
+      "fogTop": 12,
+      "fogWidth": 2,
+      "visibility": 2,
+      "droplet": 0,
+      "fogCoverHigh": 0
+    },
+    "beforeDawn": {
+      "deck": 0,
+      "overcastDeck": 0,
+      "amount": 0.6,
+      "sigmaRed": 0.4320357142857143,
+      "sigmaGreen": 0.53,
+      "sigmaBlue": 0.7741428571428571,
+      "desaturate": 0.33,
+      "gain": 1,
+      "mist": 0,
+      "sunRayleigh": 1,
+      "rayleighWeight": 1.9,
+      "mieWeight": 4.1,
+      "groundLight": 1,
+      "top": 10,
+      "width": 50,
+      "aerosolShare": 0.035,
+      "aerosolHeight": 1400,
+      "aerosolTop": 1000000000,
+      "skyDepth": 0,
+      "fogLayer": 0,
+      "neutral": 0,
+      "scatter": 0,
+      "fogTop": 12,
+      "fogWidth": 2,
+      "visibility": 2,
+      "droplet": 0,
+      "fogCoverHigh": 0
+    },
+    "afterSunset": {
+      "deck": 0,
+      "overcastDeck": 0,
+      "amount": 0.45,
+      "sigmaRed": 0.42839285714285713,
+      "sigmaGreen": 0.53,
+      "sigmaBlue": 0.7835714285714286,
+      "desaturate": 0.75,
+      "gain": 1,
+      "mist": 0,
+      "sunRayleigh": 1,
+      "rayleighWeight": 0.32,
+      "mieWeight": 4.7,
+      "groundLight": 1,
+      "top": 10,
+      "width": 50,
+      "aerosolShare": 0.035,
+      "aerosolHeight": 1400,
+      "aerosolTop": 1000000000,
+      "skyDepth": 0,
+      "fogLayer": 0,
+      "neutral": 0,
+      "scatter": 0,
+      "fogTop": 12,
+      "fogWidth": 2,
+      "visibility": 2,
+      "droplet": 0,
+      "fogCoverHigh": 0
+    },
+    "afterSunsetDeep": {
+      "deck": 0,
+      "overcastDeck": 0,
+      "amount": 0.45,
+      "sigmaRed": 0.42839285714285713,
+      "sigmaGreen": 0.53,
+      "sigmaBlue": 0.7835714285714286,
+      "desaturate": 0,
+      "gain": 1,
+      "mist": 0,
+      "sunRayleigh": 1,
+      "rayleighWeight": 0.32,
+      "mieWeight": 4.7,
+      "groundLight": 1,
+      "top": 10,
+      "width": 50,
+      "aerosolShare": 0.035,
+      "aerosolHeight": 1400,
+      "aerosolTop": 1000000000,
+      "skyDepth": 0,
+      "fogLayer": 0,
+      "neutral": 0,
+      "scatter": 0,
+      "fogTop": 12,
+      "fogWidth": 2,
+      "visibility": 2,
+      "droplet": 0,
+      "fogCoverHigh": 0
+    },
+    "afterSunsetClouded": {
+      "deck": 0,
+      "overcastDeck": 0,
+      "amount": 0.45,
+      "sigmaRed": 0.42839285714285713,
+      "sigmaGreen": 0.53,
+      "sigmaBlue": 0.7835714285714286,
+      "desaturate": 0.4,
+      "gain": 1,
+      "mist": 0,
+      "sunRayleigh": 1,
+      "rayleighWeight": 0.58,
+      "mieWeight": 4.7,
+      "groundLight": 1,
+      "top": 10,
+      "width": 50,
+      "aerosolShare": 0.035,
+      "aerosolHeight": 1400,
+      "aerosolTop": 1000000000,
+      "skyDepth": 0,
+      "fogLayer": 0,
+      "neutral": 0,
+      "scatter": 0,
+      "fogTop": 12,
+      "fogWidth": 2,
+      "visibility": 2,
+      "droplet": 0,
+      "fogCoverHigh": 0
+    }
+  },
+  "rising": [
+    [
+      -12,
+      "night"
+    ],
+    [
+      -6,
+      "earlyDawn"
+    ],
+    [
+      -1,
+      "beforeDawn"
+    ],
+    [
+      1,
+      "mist"
+    ],
+    [
+      3,
+      "mist"
+    ],
+    [
+      7,
+      "morning"
+    ],
+    [
+      14,
+      "morning"
+    ],
+    [
+      22,
+      "day"
+    ]
+  ],
+  "setting": [
+    [
+      -11,
+      "night"
+    ],
+    [
+      -7,
+      "afterSunsetDeep"
+    ],
+    [
+      -1,
+      "afterSunset"
+    ],
+    [
+      2,
+      "golden"
+    ],
+    [
+      4,
+      "golden"
+    ],
+    [
+      8,
+      "day"
+    ]
+  ],
+  "settingClouded": [
+    [
+      -12,
+      "night"
+    ],
+    [
+      -4,
+      "afterSunsetClouded"
+    ],
+    [
+      -1,
+      "afterSunsetClouded"
+    ],
+    [
+      2,
+      "golden"
+    ],
+    [
+      4,
+      "golden"
+    ],
+    [
+      8,
+      "day"
+    ]
+  ],
+  "shaped": [
+    "day",
+    "golden",
+    "night",
+    "mist"
+  ],
+  "fogOf": {
+    "day": "day",
+    "golden": "golden",
+    "night": "night",
+    "mist": "mist",
+    "morning": "mist",
+    "earlyDawn": "night",
+    "beforeDawn": "night",
+    "afterSunset": "night",
+    "afterSunsetDeep": "night",
+    "afterSunsetClouded": "night"
+  },
+  "noFog": {
+    "fogLayer": 0,
+    "neutral": 0,
+    "scatter": 0,
+    "fogTop": 12,
+    "fogWidth": 2,
+    "visibility": 2
+  },
+  "seaFog": {
+    "neutral": 1,
+    "scatter": 0.5,
+    "fogTop": 35,
+    "fogWidth": 25,
+    "visibility": 0.5,
+    "coverHigh": 1.2
+  },
+  "keep": [
+    1,
+    1,
+    0.53,
+    0.53
+  ],
+  "gain": [
+    1,
+    1,
+    2,
+    2
+  ],
+  "decked": [
+    false,
+    false,
+    true,
+    true
+  ],
+  "skyScale": [
+    {
+      "sigmaRed": 1,
+      "sigmaGreen": 1,
+      "sigmaBlue": 1,
+      "aerosolScale": 1,
+      "aerosolHeight": 1,
+      "topScale": 1,
+      "widthScale": 1,
+      "haze": 0.003
+    },
+    {
+      "sigmaRed": 1,
+      "sigmaGreen": 1,
+      "sigmaBlue": 1,
+      "aerosolScale": 1,
+      "aerosolHeight": 1,
+      "topScale": 1,
+      "widthScale": 1,
+      "haze": 0.003
+    },
+    {
+      "sigmaRed": 1.42,
+      "sigmaGreen": 1,
+      "sigmaBlue": 0.555,
+      "aerosolScale": 4.6,
+      "aerosolHeight": 3.09,
+      "topScale": 0.79,
+      "widthScale": 0.62,
+      "haze": 0.0021
+    },
+    {
+      "sigmaRed": 1.42,
+      "sigmaGreen": 1,
+      "sigmaBlue": 0.555,
+      "aerosolScale": 0.82,
+      "aerosolHeight": 3.09,
+      "topScale": 0.66,
+      "widthScale": 1.21,
+      "haze": 0.00974
+    }
+  ],
+  "sunRayleigh": [
+    0,
+    0,
+    1,
+    1
+  ],
+  "cloudBase": [
+    4000,
+    4000,
+    1500,
+    600
+  ],
+  "presetHaze": [
+    0.003,
+    0.003,
+    0.0021,
+    0.00974
+  ],
+  "ease": 3,
+  "depth": 6.75,
+  "moonKey": [
+    -4.5,
+    -2.5
+  ]
+}

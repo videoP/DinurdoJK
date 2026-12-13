@@ -1,0 +1,152 @@
+//! Frozen Cloud.update/settle port. Split upstream's ordered dispatches across
+//! frames; do not change the number of samples or substitute a different march.
+//! Haze medium is explicit: its upstream producer must supply the three fields.
+use super::{Atmosphere, cloud_runtime::{CloudGpu, Uniforms, VIEW_ORDER, SHADOW_ORDER, dome_order, view_jitter}, sky_track::FrameState, raster::Snapshot, capture::FaceCamera};
+
+const ID3: [f64; 9] = [1.,0.,0.,0.,1.,0.,0.,0.,1.];
+/// Full capture: the 16-slot rebuild then 11 accumulating cycles. A drag preview runs none:
+/// with no valid view history (clouds.viewValid 0) upstream's dome draws the cloud-dome
+/// panorama, as it does before the view has settled.
+pub const SETTLE_CYCLES: u32 = 12;
+const VIEW_HEADROOM: f64 = 128.;
+pub const SETTLE_SLOTS: u32 = 16 * SETTLE_CYCLES;
+
+/// Values set by VolumetricHaze.prepareMedium, not constructor defaults.
+#[derive(Clone, Copy)]
+pub struct HazeMedium { pub layer: [f64;3], pub ground: [f64;3], pub sigma: f64 }
+#[derive(Clone, Copy)]
+pub struct Flash { pub source: [f64;4], pub color: [f64;3] }
+impl Flash {
+    /// Exact Clouds.restart no-flash state, for static weather capture only.
+    pub const INACTIVE: Self = Self { source: [0.,-1e6,0.,1.], color: [0.;3] };
+}
+#[derive(Clone, Copy)]
+pub struct FrozenView {
+    pub haze: HazeMedium, pub flashes: [Flash;4], pub flash_on: f64,
+    pub pre_exposure: f64,
+}
+fn scalar(s: &FrameState, key: &str) -> Result<f64,String> {
+    s.get(key).and_then(|v| v.first()).copied().filter(|v|v.is_finite()).ok_or_else(||format!("missing Ponlai state {key}"))
+}
+fn set_if(u: &mut Uniforms, name: &str, value: &[f64]) -> Result<(),String> {
+    let present = u.fields().any(|(n,s)| n == name || s == name);
+    if present { u.set(name,value)?; } Ok(())
+}
+fn base(name: &str, state: &FrameState) -> Result<Uniforms,String> {
+    let mut u=Uniforms::new(name)?;state.apply_compute(&mut u)?;
+    // Generated Three texture UV transforms. Explicit identity only for these
+    // uploaded, untransformed textures (verified against upstream reflection).
+    let ids: &[&str] = match name {
+        "cloud-panorama"=>&["nodeUniform13"],
+        "cloud-view-trace"=>&["nodeUniform25"],
+        "cloud-view-high"=>&["nodeUniform54"],
+        "cloud-view-box"=>&["nodeUniform24","nodeUniform27"],
+        "cloud-view-resolve-a"|"cloud-view-resolve-b"=>&["nodeUniform7","nodeUniform40","nodeUniform42","nodeUniform46","nodeUniform47","nodeUniform49"],
+        _=>&[],
+    };
+    for id in ids { u.set(id,&ID3)?; }
+    // Atmosphere.ts SHADOW_FLOOR (production default; no debug retune).
+    set_if(&mut u,"atmosphere.shadowFloor",&[0.15])?;
+    Ok(u)
+}
+/// One full cloud map update, split into original column/deck, panorama and
+/// shadow passes. It is owned by a frozen scene, not a moving time slider.
+pub struct MapUpdate { next: u32, deck: bool, store: f64 }
+impl MapUpdate {
+    pub fn new(state:&FrameState)->Result<Self,String>{
+        let store=2f64.powf(scalar(state,"clouds.storeStops")?);
+        if !store.is_finite()||store<=0. {return Err("invalid dome store".into());}
+        Ok(Self{next:0,deck:scalar(state,"clouds.deckShadowShare")?>0. && scalar(state,"clouds.shadowShare")?<1.,store})
+    }
+    pub fn total(&self)->u32 { 41+if self.deck{2}else{0} }
+    pub fn progress(&self)->(u32,u32){(self.next,self.total())}
+    pub fn done(&self)->bool{self.next==self.total()}
+    pub fn dome_read(&self)->f64{1./self.store}
+    /// Record one dispatch and advance only after it has been successfully encoded.
+    /// Caller MUST submit the encoder in order; after an error discard the update.
+    pub fn encode_next(&mut self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,atmo:&Atmosphere,cloud:&CloudGpu,state:&FrameState)->Result<bool,String>{
+        if self.done(){return Ok(false);}
+        let prefix=if self.deck{3}else{1};
+        let mut u=if self.next==0 {base("cloud-column-top",state)?}
+        else if self.deck&&self.next==1 {base("cloud-deck-mean",state)?}
+        else if self.deck&&self.next==2 {base("cloud-deck-mean-sum",state)?}
+        else if self.next<prefix+32 {
+            let mut u=base("cloud-panorama",state)?;
+            let phase=dome_order()[(self.next-prefix)as usize].map(f64::from);
+            u.set("clouds.phase",&phase)?;u.set("clouds.domeStore",&[self.store])?;
+            // Upstream production storePress.store = 1 (debug stops = 0).
+            u.set("nodeUniform91",&[1.])?;u
+        }else{
+            let mut u=base("cloud-shadow",state)?;
+            u.set("clouds.shadowRow",&[SHADOW_ORDER[(self.next-prefix-32)as usize] as f64])?;u
+        };
+        cloud.encode(device,encoder,atmo,&mut u)?;self.next+=1;Ok(true)
+    }
+}
+/// The settled-view path of Clouds.settle. Each step is one trace/high/box/resolve
+/// slot, not one frame. History is invalid at slot zero, even if GPU textures
+/// contain data from the preceding cube face. No motion or exposure change.
+pub struct Settle { next:u32, total:u32, size:[u32;2], display_height:u32, basis:[[f64;3];3], tan:[f64;2], input:FrozenView }
+impl Settle {
+    pub fn new(camera:FaceCamera,view_size:[u32;2],input:FrozenView,cycles:u32)->Result<Self,String>{
+        if cycles>SETTLE_CYCLES||view_size.iter().any(|&n|n<8)||!input.pre_exposure.is_finite()||input.pre_exposure<=0.||!(input.pre_exposure*VIEW_HEADROOM).is_finite(){return Err("invalid Ponlai settle inputs".into());}
+        let inverse=camera.view.inverse();
+        // Cube capture mirrors clip X relative to Three's ordinary camera.
+        // Mirror the cloud trace camera's right axis as well, so its view UVs
+        // sample the same physical rays as the mirrored dome raster pass.
+        let right=-inverse.x_axis.truncate().normalize();
+        let up=inverse.y_axis.truncate().normalize();let fwd=-inverse.z_axis.truncate().normalize();
+        let basis=[right,up,fwd].map(|v|v.to_array().map(f64::from));
+        Ok(Self{next:0,total:16*cycles,size:view_size,display_height:camera.size,basis,tan:[1.,1.],input})
+    }
+    pub fn progress(&self)->(u32,u32){(self.next,self.total)}
+    pub fn done(&self)->bool{self.next==self.total}
+    pub fn scale(&self)->f64{self.input.pre_exposure*VIEW_HEADROOM}
+    fn ping(&self)->usize{((self.next.saturating_sub(1))%2)as usize}
+    pub fn output<'a>(&self,cloud:&'a CloudGpu)->Result<(&'a wgpu::TextureView,&'a wgpu::TextureView,&'a wgpu::TextureView),String>{
+        if !self.done(){return Err("Ponlai view not settled".into());}
+        let suffix=if self.ping()==0{"A"}else{"B"};
+        let get=|name:&str|cloud.view.textures.get(name).map(|t|&t.view).ok_or_else(||format!("missing {name}"));
+        Ok((get(&format!("cloudView{suffix}"))?,get(&format!("cloudViewDepth{suffix}"))?,get("cloudFlashTrace")?))
+    }
+    fn slot_values(&self,k:u32)->Vec<(&'static str,Vec<f64>)>{
+        let order=VIEW_ORDER[(k%16)as usize];let(jitter,noise)=view_jitter(k as u64);
+        let scale=self.scale();let trace=self.size.map(|n|n.div_ceil(4)as f64);
+        let mut v=vec![
+            ("clouds.cam.right",self.basis[0].to_vec()),("clouds.cam.up",self.basis[1].to_vec()),("clouds.cam.fwd",self.basis[2].to_vec()),("clouds.cam.tan",self.tan.to_vec()),
+            ("clouds.prev.right",self.basis[0].to_vec()),("clouds.prev.up",self.basis[1].to_vec()),("clouds.prev.fwd",self.basis[2].to_vec()),("clouds.prev.tan",self.tan.to_vec()),
+            ("clouds.slot",vec![(order%4)as f64,(order/4)as f64]),("clouds.subPixel",jitter.map(f64::from).to_vec()),("clouds.frameNoise",vec![noise as f64]),
+            ("clouds.viewSize",self.size.map(f64::from).to_vec()),("clouds.traceSize",trace.to_vec()),("clouds.displayHeight",vec![self.display_height.max(4)as f64]),
+            ("clouds.camDelta",vec![0.;3]),("clouds.historyValid",vec![if k==0{0.}else{1.}]),("clouds.historyGain",vec![if k==0{scale}else{1.}]),("clouds.writeScale",vec![scale]),
+            ("clouds.rebuildK",vec![if k<16{k as f64}else{-1.}]),("clouds.clampHistory",vec![0.]),("clouds.minAlpha",vec![if k<16{0.12}else{1./((k/16+1)as f64)}]),
+            ("clouds.haze.layer",self.input.haze.layer.to_vec()),("clouds.haze.ground",self.input.haze.ground.to_vec()),("clouds.haze.sigma",vec![self.input.haze.sigma]),("clouds.flashOn",vec![self.input.flash_on]),
+        ];
+        const COLORS:[&str;4]=["clouds.flash.0.color","clouds.flash.1.color","clouds.flash.2.color","clouds.flash.3.color"];
+        const SOURCES:[&str;4]=["clouds.flash.0.source","clouds.flash.1.source","clouds.flash.2.source","clouds.flash.3.source"];
+        for i in 0..4{v.push((COLORS[i],self.input.flashes[i].color.to_vec()));v.push((SOURCES[i],self.input.flashes[i].source.to_vec()));}v
+    }
+    pub fn encode_next(&mut self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,atmo:&Atmosphere,cloud:&CloudGpu,state:&FrameState)->Result<bool,String>{
+        if self.done(){return Ok(false);}
+        if self.size!=[cloud.view.width,cloud.view.height]{return Err("Ponlai settle target resized during transaction".into());}
+        let values=self.slot_values(self.next);
+        let resolve=if self.next%2==0{"cloud-view-resolve-a"}else{"cloud-view-resolve-b"};
+        for name in ["cloud-view-trace","cloud-view-high","cloud-view-box",resolve]{
+            let mut u=base(name,state)?;for (key,value) in &values {set_if(&mut u,key,value)?;}
+            cloud.encode(device,encoder,atmo,&mut u)?;
+        }
+        self.next+=1;Ok(true)
+    }
+    /// Finish only the cloud/scale fields of the dome. Haze grid, band and other
+    /// raster state remain explicit; do not fill them with zero/identity guesses.
+    pub fn apply_dome(&self,snapshot:&mut Snapshot,dome_read:f64)->Result<(),String>{
+        if !self.done()||!dome_read.is_finite()||dome_read<=0.{return Err("Ponlai dome needs completed cloud view and map".into());}
+        for (name,value) in [("clouds.viewCam.right",self.basis[0].to_vec()),("clouds.viewCam.up",self.basis[1].to_vec()),("clouds.viewCam.fwd",self.basis[2].to_vec()),("clouds.viewCam.tan",self.tan.to_vec()),("clouds.viewValid",vec![if self.total>0{1.}else{0.}]),("clouds.viewUnscale",vec![1./self.scale()]),("clouds.domeTexel",vec![0.5/1024.,0.5/256.]),("clouds.domeRead",vec![dome_read]),("storePress.read",vec![1.]),("preExposure.inverse",vec![1./self.input.pre_exposure]),("preExposure.scale",vec![self.input.pre_exposure])]{snapshot.set(1,0,name,&value)?;}
+        let values=self.slot_values(self.total.max(1)-1);
+        for (name,value) in values {if snapshot.fields().any(|(g,b,_,s,_)|g==1&&b==0&&s==name){snapshot.set(1,0,name,&value)?;}}
+        Ok(())
+    }
+}
+#[cfg(test)]mod tests{
+    use super::*;
+    #[test]fn settle_cycle_count_and_order(){let mut counts=[0u32;16];for k in 0..SETTLE_SLOTS{counts[VIEW_ORDER[(k%16)as usize]as usize]+=1;}assert_eq!(counts,[12;16]);assert_eq!(SETTLE_SLOTS,192);}
+}

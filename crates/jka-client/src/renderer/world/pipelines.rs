@@ -44,12 +44,11 @@ impl Renderer {
         // it explicitly. This is deliberately narrower than r_hdr: it changes
         // precision/order only, not tone mapping or any HDR lighting semantics.
         let legacy2_precision = self.weather.fog.legacy2_precision_active();
-        // A clear Blue Water sky uses the BSP shader's SDR display mapping
-        // when r_hdr is off; selecting that sky must not turn every world
-        // attachment into FP16. Native volumetric clouds and weather still
-        // need the float scene for their HDR scene/flash composites.
+        // The clear sky and clouds map radiance to SDR when the scene is SDR.
+        // Clouds keep their own FP16 overlay; enabling them must not change
+        // the world attachment or invalidate its pipelines. Native weather
+        // still requires a float scene for its rain/lightning composites.
         if self.hdr_enabled
-            || (self.clouds_enabled)
             || self.blue_water_environment.weather_backend == 1
             || self.glow_mode.enabled()
             || self.halation_enabled
@@ -1669,7 +1668,32 @@ fn compile_cached_world_pass<K: Sync + std::fmt::Debug>(
             }
         }
         let new_count = missing.len();
-        let compiled = compile_pipeline_jobs_until(label, missing, Some(cancelled), |&(index, job)| {
+        // A generated pair can require two full compiles. Start these before
+        // cheap fixed-interface jobs and defer repeats of the same material
+        // so workers don't all block on one shader. Only change dispatch,
+        // never the logical slots, representative or published output order.
+        let mut dispatch = Vec::new();
+        if on_world_worker && new_count > 1 && missing_slots.keys().any(|key|
+            key.material.is_some() && key.variant.shader_input_mode == 5)
+        {
+            use super::programs::StageProgram;
+            let mut materials = vec![None; new_count];
+            for (key, &slot) in &missing_slots {
+                materials[slot] = key.material;
+            }
+            let mut seen = std::collections::HashSet::new();
+            let mut priority = Vec::with_capacity(new_count);
+            for material in materials {
+                priority.push(match material {
+                    Some(m) if !seen.insert(m) => 2,
+                    Some(m) if matches!(m.program, StageProgram::GeneratedBasic | StageProgram::GeneratedEnhanced) => 0,
+                    _ => 1,
+                });
+            }
+            dispatch.extend(0..new_count);
+            dispatch.sort_by_key(|&i| priority[i]);
+        }
+        let compiled = compile_pipeline_jobs_until(label, missing, &dispatch, Some(cancelled), |&(index, job)| {
             if let Some(progress) = &progress {
                 progress.observe(index, label, job, false, || create(job))
             } else {
@@ -1768,6 +1792,23 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
     if shader_variant.ocean {
         base_jobs.retain(|&(key, _)| key != ocean_pipeline_key());
         base_jobs.push((ocean_pipeline_key(), false));
+    }
+    // The first seven pass groups already have exact logical job counts.
+    // Publish them together on the runtime worker, without extra scans or
+    // moving specialization/dedup work ahead of cancellation checkpoints.
+    // The remaining groups discover their counts in their existing order.
+    if !parallel_load && thread::current().name() == Some("pipeline-compile-world") {
+        let reflect = plan.has_planar_reflectors && shader_variant.planar_reflections;
+        let portal = plan.has_camera_portals && shader_variant.planar_reflections;
+        let fog = shader_variant.legacy_fog;
+        let known = base_jobs.len()
+            + usize::from(shader_variant.legacy_dlights) * plan.legacy_dlight_keys.len()
+            + usize::from(fog) * plan.fog_jobs.len()
+            + usize::from(reflect) * plan.base_keys.len()
+            + usize::from(reflect && fog) * plan.fog_jobs.len()
+            + usize::from(portal) * plan.base_keys.len()
+            + usize::from(portal && fog) * plan.fog_jobs.len();
+        crate::pipeline_jobs::reserve_world_pipeline_work(known);
     }
     // The variant's enabled features, so a slow-compile line says what it built.
     let base_label = format!("world-runtime [{}]", shader_variant.short_label());
@@ -2101,12 +2142,13 @@ where
     K: Sync + std::fmt::Debug,
     T: Send,
 {
-    compile_pipeline_jobs_until(label, jobs, None, create).expect("uncancellable pipeline batch")
+    compile_pipeline_jobs_until(label, jobs, &[], None, create).expect("uncancellable pipeline batch")
 }
 
 fn compile_pipeline_jobs_until<K, T>(
     label: &str,
     jobs: Vec<K>,
+    dispatch: &[usize],
     cancelled: Option<&std::sync::atomic::AtomicBool>,
     create: impl Fn(&K) -> T + Sync,
 ) -> Option<Vec<T>>
@@ -2140,7 +2182,8 @@ where
     let run_worker = || {
         let mut done = Vec::new();
         while !is_cancelled() {
-            let index = next.fetch_add(1, Ordering::Relaxed);
+            let position = next.fetch_add(1, Ordering::Relaxed);
+            let index = dispatch.get(position).copied().unwrap_or(position);
             let Some(job) = jobs.get(index) else {
                 break;
             };
@@ -2235,7 +2278,7 @@ where
     T: Send,
 {
     let progress = crate::pipeline_jobs::ParallelWorldPipelinePass::begin(jobs.len());
-    compile_pipeline_jobs_until(label, jobs.iter().enumerate().collect(), Some(cancelled), |&(i, job)| {
+    compile_pipeline_jobs_until(label, jobs.iter().enumerate().collect(), &[], Some(cancelled), |&(i, job)| {
         if let Some(progress) = &progress {
             progress.observe(i, label, job, false, || create(job))
         } else {

@@ -2,6 +2,9 @@
 //! Never consult PATH, the game/mod search paths, or launch an executable.
 use std::collections::BTreeMap;
 
+mod modules;
+pub(crate) use modules::{module_digest, compile_validated};
+
 // SlangStage values from the same pinned slang.h as the fragment route.
 #[derive(Clone, Copy)]
 pub(crate) enum Stage { Vertex = 1, Fragment = 5, Compute = 6 }
@@ -37,7 +40,8 @@ mod windows {
         os::windows::ffi::OsStrExt,
         path::Path,
         ptr::{null, null_mut},
-        sync::{Condvar, Mutex, MutexGuard},
+        sync::{Condvar, Mutex, MutexGuard, OnceLock},
+        time::{Duration, Instant},
     };
     use windows_sys::Win32::{
         Foundation::{FreeLibrary, HMODULE},
@@ -107,6 +111,8 @@ mod windows {
         compile: unsafe extern "C" fn(Handle) -> ResultCode,
         diagnostics: unsafe extern "C" fn(Handle) -> *const c_char,
         code: unsafe extern "C" fn(Handle, i32, *mut usize) -> *const c_void,
+        container: unsafe extern "C" fn(Handle, *mut usize) -> *const c_void,
+        add_library: unsafe extern "C" fn(Handle, *const c_char, *const c_void, usize) -> ResultCode,
     }
     impl Api {
         fn load(dll: &Dll) -> Result<Self, String> {
@@ -137,9 +143,13 @@ mod windows {
                 compile: symbol!("spCompile"),
                 diagnostics: symbol!("spGetDiagnosticOutput"),
                 code: symbol!("spGetEntryPointCode"),
+                container: symbol!("spGetCompileRequestCode"),
+                add_library: symbol!("spAddLibraryReference"),
             })
         }
     }
+
+    pub(super) enum Input<'a> { Direct, Serialize, Link(&'a [u8]) }
 
     struct Session {
         api: Api,
@@ -209,6 +219,7 @@ mod windows {
             flags: &[&str],
             profile: &str,
             target_format: i32,
+            input: Input<'_>,
         ) -> Result<Vec<u8>, String> {
             let source = CString::new(source).map_err(|_| "NUL in Slang source")?;
             let entry = CString::new(entry).map_err(|_| "NUL in Slang entry")?;
@@ -239,6 +250,12 @@ mod windows {
                 // both exact client-owned libraries before Slang opens DXC.
                 Some((Dll::load(&validator)?, Dll::load(&compiler)?))
             } else { None };
+            if matches!(input, Input::Serialize) {
+                // In API mode -o selects container format. Slang returns the bytes
+                // via spGetCompileRequestCode without writing the nominal file.
+                args.push(c"-o".to_owned());
+                args.push(c"djk.slang-module".to_owned());
+            }
             for (name, value) in defines {
                 args.push(c"-D".to_owned());
                 args.push(
@@ -258,12 +275,12 @@ mod windows {
             // Use the API to register the target and profile before parsing
             // options. A CLI-style request without a positional source can
             // otherwise compile successfully without emitting target code.
-            let target = unsafe { (self.api.add_target)(handle, target_format) };
-            if target < 0 {
-                return Err("could not register Slang target".into());
-            }
-            unsafe {
-                (self.api.set_target_profile)(handle, target, profile);
+            if !matches!(input, Input::Serialize) {
+                let target = unsafe { (self.api.add_target)(handle, target_format) };
+                if target < 0 {
+                    return Err("could not register Slang target".into());
+                }
+                unsafe { (self.api.set_target_profile)(handle, target, profile); }
             }
             let status = unsafe { (request.api.options)(handle, argv.as_ptr(), argc) };
             request.check(status, "configure Slang request")?;
@@ -273,24 +290,42 @@ mod windows {
                     return Err(format!("Slang SPIR-V optimizer unavailable ({status:#x})"));
                 }
             }
-            let unit = unsafe { (request.api.add_unit)(handle, SOURCE_SLANG, null()) };
+            let name = match input {
+                Input::Direct => null(),
+                Input::Serialize => c"djk".as_ptr(),
+                Input::Link(bytes) => {
+                    // Serialized bytes are immutable and live through request destruction.
+                    let status = unsafe { (request.api.add_library)(handle, c"djk.slang-module".as_ptr(),
+                        bytes.as_ptr().cast(), bytes.len()) };
+                    request.check(status, "load Slang module")?;
+                    c"djkValues".as_ptr()
+                }
+            };
+            let unit = unsafe { (request.api.add_unit)(handle, SOURCE_SLANG, name) };
             if unit < 0 {
                 return Err("could not register Slang translation unit".into());
             }
             unsafe {
                 (request.api.add_source)(handle, unit, c"world.slang".as_ptr(), source.as_ptr());
             }
-            let entry_index =
-                unsafe { (request.api.add_entry)(handle, unit, entry.as_ptr(), stage as u32) };
+            // The library already contains exactly one registered entry.
+            let entry_index = if matches!(input, Input::Link(_)) { 0 } else {
+                unsafe { (request.api.add_entry)(handle, unit, entry.as_ptr(), stage as u32) }
+            };
             if entry_index < 0 {
                 return Err("could not register Slang shader entry".into());
             }
+            let compile = super::ShaderProfile::new("slang.compile_api");
             let status = unsafe { (request.api.compile)(handle) };
+            drop(compile);
             request.check(status, "compile Slang shader")?;
+            let _extract = super::ShaderProfile::new("slang.extract_code");
             let mut len = 0usize;
-            let bytes = unsafe { (request.api.code)(handle, entry_index, &mut len) };
+            let bytes = if matches!(input, Input::Serialize) {
+                unsafe { (request.api.container)(handle, &mut len) }
+            } else { unsafe { (request.api.code)(handle, entry_index, &mut len) } };
             if bytes.is_null() || len == 0 || len > isize::MAX as usize
-                || (target_format == TARGET_SPIRV && (len < 20 || len % 4 != 0)) {
+                || (!matches!(input, Input::Serialize) && target_format == TARGET_SPIRV && (len < 20 || len % 4 != 0)) {
                 return Err("Slang returned missing or malformed target code".into());
             }
             // Slang owns the output; copy before the request is destroyed.
@@ -335,10 +370,25 @@ mod windows {
         profile: &str,
         version: &str,
     ) -> Result<Vec<u8>, String> {
+        compile_input(source, entry, stage, defines, flags, profile, version, Input::Direct)
+    }
+
+    pub(super) fn compile_input(
+        source: &str, entry: &str, stage: Stage, defines: &BTreeMap<String, String>,
+        flags: &[&str], profile: &str, version: &str, input: Input<'_>,
+    ) -> Result<Vec<u8>, String> {
         // One global session serves one compile at a time; independent
         // sessions compile concurrently. No request survives a call.
+        let checkout = super::ShaderProfile::new("slang.session_checkout");
         let mut lease = Lease::checkout(version)?;
-        lease.session().compile_stage(source, entry, stage, defines, flags, profile, TARGET_SPIRV)
+        drop(checkout);
+        let compile = super::ShaderProfile::new("slang.request_total");
+        let result = lease.session().compile_stage(source, entry, stage, defines, flags, profile, TARGET_SPIRV, input);
+        drop(compile);
+        let teardown = super::ShaderProfile::new("slang.session_return");
+        drop(lease);
+        drop(teardown);
+        result
     }
 
     /// Slang owns downstream DXC compilation; no application HLSL emission.
@@ -346,37 +396,111 @@ mod windows {
         defines: &BTreeMap<String, String>, flags: &[&str], profile: &str,
         version: &str) -> Result<Vec<u8>, String> {
         let mut lease = Lease::checkout(version)?;
-        lease.session().compile_stage(source, entry, stage, defines, flags, profile, TARGET_DXIL)
+        lease.session().compile_stage(source, entry, stage, defines, flags, profile, TARGET_DXIL, Input::Direct)
     }
 
-    /// Concurrent Slang sessions during a burst of cache misses; pipeline
-    /// workers beyond this wait for a returned session. Measured with Slang
-    /// 2026.8 on the lean world shader: ~100 ms and ~180-200 MiB private per
-    /// session (creation plus first compile), ~380 ms per compile, and the
-    /// memory returns on destroy. All sessions are freed when the burst ends.
+    /// Concurrent Slang sessions; pipeline workers beyond this wait for a
+    /// returned session. Measured with Slang 2026.8: ~180-200 MiB private per
+    /// session after first compile. Keep the existing peak bound; reuse the
+    /// already-paid-for sessions across adjacent compilation batches only.
     const MAX_SESSIONS: usize = 6;
-    /// Before creating another session, wait this long (about one session's
-    /// creation cost) for a busy one to come back. Short compiles then share
-    /// sessions; only long ones (~380 ms) spread across new sessions.
-    const SPAWN_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+    /// Preserve the existing adaptive expansion policy for this A/B.
+    const SPAWN_DELAY: Duration = Duration::from_millis(100);
+    /// A process with no new misses for this long returns to zero sessions.
+    /// No renderer frame polling, eager loads, or permanent idle memory.
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
     struct PoolState {
         idle: Vec<Session>,
-        live: usize,
+        live: usize, // loading, leased, or idle
+        retiring: usize, // destruction in progress, still counts toward limit
         waiting: usize,
+        idle_since: Option<Instant>,
         failed: Option<String>,
     }
-    static POOL: Mutex<PoolState> =
-        Mutex::new(PoolState { idle: Vec::new(), live: 0, waiting: 0, failed: None });
+    static POOL: Mutex<PoolState> = Mutex::new(PoolState {
+        idle: Vec::new(), live: 0, retiring: 0, waiting: 0,
+        idle_since: None, failed: None,
+    });
     static RETURNED: Condvar = Condvar::new();
+    // Separate from worker notifications: the reaper must not steal a
+    // session-return wakeup from a blocked compilation worker.
+    static IDLE_CHANGED: Condvar = Condvar::new();
 
     fn pool() -> MutexGuard<'static, PoolState> {
         POOL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn reuse_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            let requested = !std::env::var_os("DINURDOJK_SLANG_SESSION_REUSE")
+                .is_some_and(|v| v == "0");
+            let enabled = requested && std::thread::Builder::new()
+                .name("slang-session-reaper".into())
+                .spawn(reap_idle_sessions).is_ok();
+            if super::ShaderProfile::enabled() {
+                eprintln!("[SLANG SESSION POOL] reuse={enabled} max={MAX_SESSIONS} idle_timeout_ms={}",
+                    if enabled { IDLE_TIMEOUT.as_millis() } else { 0 });
+            }
+            enabled
+        })
+    }
+
+    // Called under POOL. Only wholly idle pools are detached. The retired
+    // sessions remain counted until their DLL/session destruction completes.
+    fn detach_idle(state: &mut PoolState) -> Vec<Session> {
+        debug_assert_eq!(state.idle.len(), state.live);
+        let freed = std::mem::take(&mut state.idle);
+        state.live = 0;
+        state.retiring += freed.len();
+        state.idle_since = None;
+        freed
+    }
+
+    fn destroy_idle(freed: Vec<Session>, phase: &'static str) {
+        let count = freed.len();
+        if count == 0 { return; }
+        // Destruction may be expensive; do not hold the pool mutex.
+        let profile = super::ShaderProfile::new(phase);
+        drop(freed);
+        drop(profile);
+        let mut state = pool();
+        state.retiring -= count;
+        drop(state);
+        RETURNED.notify_all();
+    }
+
+    fn reap_idle_sessions() {
+        let mut state = pool();
+        loop {
+            if let Some(since) = state.idle_since {
+                let remaining = IDLE_TIMEOUT.saturating_sub(since.elapsed());
+                if remaining.is_zero() && state.idle.len() == state.live
+                    && state.waiting == 0 {
+                    let freed = detach_idle(&mut state);
+                    drop(state);
+                    destroy_idle(freed, "slang.session_destroy_idle");
+                    state = pool();
+                    continue;
+                }
+                if !remaining.is_zero() {
+                    let (guard, _) = IDLE_CHANGED.wait_timeout(state, remaining)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state = guard;
+                    continue;
+                }
+            }
+            state = IDLE_CHANGED.wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
     struct Lease(Option<Session>);
     impl Lease {
         fn checkout(version: &str) -> Result<Self, String> {
+            // Start the idle reaper lazily, only when a compile is needed.
+            let _ = reuse_enabled();
             let limit = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, MAX_SESSIONS);
             let mut state = pool();
             let mut waited = false;
@@ -385,12 +509,19 @@ mod windows {
                     return Err(error.clone());
                 }
                 if let Some(session) = state.idle.pop() {
+                    if state.idle_since.take().is_some() {
+                        IDLE_CHANGED.notify_one();
+                    }
+                    drop(state);
+                    let _reuse = super::ShaderProfile::new("slang.session_reuse");
                     return Ok(Self(Some(session)));
                 }
-                if state.live < limit && (state.live == 0 || waited) {
+                if state.live + state.retiring < limit && (state.live == 0 || waited) {
                     state.live += 1;
                     drop(state);
+                    let load = super::ShaderProfile::new("slang.session_load");
                     let loaded = Session::load(version);
+                    drop(load);
                     state = pool();
                     match loaded {
                         Ok(session) => return Ok(Self(Some(session))),
@@ -408,7 +539,7 @@ mod windows {
                     continue;
                 }
                 state.waiting += 1;
-                if state.live < limit {
+                if state.live + state.retiring < limit {
                     let (guard, timeout) = RETURNED.wait_timeout(state, SPAWN_DELAY)
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     state = guard;
@@ -429,18 +560,62 @@ mod windows {
             let Some(session) = self.0.take() else { return };
             let mut state = pool();
             state.idle.push(session);
-            // Burst over (nothing leased, nobody waiting): free every session,
-            // outside the lock. A warm cache never needs one, and the next
-            // miss pays ~100 ms to create it again.
-            let freed = if state.idle.len() == state.live && state.waiting == 0 {
-                state.live = 0;
-                std::mem::take(&mut state.idle)
+            let quiescent = state.idle.len() == state.live && state.waiting == 0;
+            let freed = if quiescent && !reuse_enabled() {
+                // A/B control: original destroy-at-end-of-burst policy.
+                detach_idle(&mut state)
             } else {
+                if quiescent {
+                    state.idle_since = Some(Instant::now());
+                    IDLE_CHANGED.notify_one();
+                }
                 Vec::new()
             };
             drop(state);
             RETURNED.notify_one();
-            drop(freed);
+            destroy_idle(freed, "slang.session_destroy_burst");
+        }
+    }
+}
+
+// Opt-in benchmark harness. No production rendering or persistence policy changes.
+pub(crate) fn gpl_bench_map() -> Option<&'static str> {
+    static MAP: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        if std::env::var_os("DINURDOJK_VK_CACHE_TEST_ROOT").is_none() { return None; }
+        std::env::var("DINURDOJK_GPL_BENCH_MAP").ok().filter(|s| !s.is_empty())
+    }).as_deref()
+}
+
+pub(crate) fn gpl_bench_stamp() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_micros()
+}
+
+// Diagnostic-only host timings. Nested spans are inclusive; do not sum them
+// across levels or interpret worker totals as elapsed wall time.
+#[must_use]
+pub(crate) struct ShaderProfile {
+    phase: &'static str,
+    start: Option<std::time::Instant>,
+}
+impl ShaderProfile {
+    pub(crate) fn enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var_os("DINURDOJK_SHADER_PROFILE")
+            .is_some_and(|v| v == "1"))
+    }
+    pub(crate) fn new(phase: &'static str) -> Self {
+        Self { phase, start: Self::enabled().then(std::time::Instant::now) }
+    }
+}
+impl Drop for ShaderProfile {
+    fn drop(&mut self) {
+        if let Some(start) = self.start {
+            let elapsed = start.elapsed();
+            let end_us = gpl_bench_stamp();
+            eprintln!("[SHADER PROFILE] phase={} thread={:?} ms={:.3} end_us={end_us}",
+                self.phase, std::thread::current().id(), elapsed.as_secs_f64() * 1000.0);
         }
     }
 }

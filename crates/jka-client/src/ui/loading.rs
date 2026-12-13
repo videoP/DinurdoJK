@@ -183,7 +183,12 @@ pub(in crate::ui) fn build_progress_hud(
         backend: if progress.total == 0 { BakeBackend::Waiting } else if progress.completed < 2 { BakeBackend::Cpu } else { BakeBackend::Mixed },
         progress, stage_fraction: false, indeterminate: progress.total == 0, step_count: true,
     });
-    let rows = [ao, direct, gi, fluid];
+    let sky = ui.ponlai_sky_progress.as_ref().map(|progress| BakeHudRow {
+        title: "Ponlai sky", stage: progress.label,
+        backend: if progress.total == 0 { BakeBackend::Waiting } else { BakeBackend::Gpu },
+        progress, stage_fraction: true, indeterminate: progress.total == 0, step_count: false,
+    });
+    let rows = [ao, direct, gi, fluid, sky];
     let shader = ui.shader_compile_hud.as_ref();
     let bake_count = rows.iter().flatten().count();
     if (shader.is_none() && bake_count == 0) || w == 0 || h == 0 { return; }
@@ -686,7 +691,9 @@ fn draw_shader_progress_row(
     let px = 16.0 * scale;
     let baseline = txt.baseline_in(row, px);
     txt.draw(out, "Preparing shaders", left, baseline, px, HUD_VALUE());
-    txt.draw_right(out, &format!("{finished}/{total}"), right, baseline, px, LOAD_LABEL());
+    // Runtime jobs may still discover more passes or newly requested variants.
+    // This denominator is known work, not a promise of the final burst size.
+    txt.draw_right(out, &format!("{finished}/{total} known"), right, baseline, px, LOAD_LABEL());
 
     let bar_y = top + 24.0 * scale;
     let bar_h = 8.0 * scale;

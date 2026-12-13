@@ -137,7 +137,7 @@ pub(crate) fn pending_jobs() -> usize {
 }
 
 pub(crate) fn pipeline_trace_enabled() -> bool {
-    PIPELINE_TRACE.load(Ordering::Relaxed)
+    PIPELINE_TRACE.load(Ordering::Relaxed) || crate::slang_runtime::ShaderProfile::enabled()
 }
 
 pub(crate) fn trace_readiness(message: std::fmt::Arguments<'_>) {
@@ -157,7 +157,7 @@ pub(crate) fn set_pipeline_trace(enabled: bool) {
 mod world_progress;
 pub(crate) use world_progress::{
     ParallelWorldPipelinePass, WorldPipelineStageGuard, HudSegment, HudSegmentState, record_naga_input, record_spirv_build,
-    record_spirv_lookup, record_spirv_save,
+    record_spirv_lookup, record_spirv_save, reserve_world_pipeline_work,
 };
 use world_progress::{BurstWorldProgress, WorldJobProgressGuard, record_shader_inputs};
 

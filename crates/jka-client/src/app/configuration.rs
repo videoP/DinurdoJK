@@ -23,6 +23,10 @@ impl App {
         if !self.config_dirty {
             return;
         }
+        if crate::slang_runtime::gpl_bench_map().is_some() {
+            self.config_dirty = false;
+            return;
+        }
 
         // Restart-sensitive settings are latched. Never persist a merely selected
         // resolution/fullscreen/backend, and never persist an unconfirmed mode.

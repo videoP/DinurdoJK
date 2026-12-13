@@ -42,9 +42,6 @@ Shared sailing-ocean definitions used by game and cgame.
  * wavelength, sqrt( g * wavelength / 2pi ). Any other negative speed still
  * runs the waves backwards. */
 #define SAILING_OCEAN_SPEED_AUTO -1.0f
-/* A negative authored sinkDepth asks for the physical Rankine depth implied by
- * spinSpeed instead of a hand-tuned constant. */
-#define SAILING_CURRENT_DERIVE_SINK -1.0f
 /*
  * Default solid-body core as a fraction of the brush radius. This sets how much
  * of the footprint is broad spinning apron rather than narrow throat: the
@@ -54,22 +51,16 @@ Shared sailing-ocean definitions used by game and cgame.
  */
 #define SAILING_CURRENT_CORE_FRACTION 0.35f
 /*
- * Ceiling on the derived depth, as a fraction of the brush radius. Generous,
- * because the depth is concentrated in a narrow throat rather than spread over
- * a wide cone - a deep figure here reads as a plunging air core, not a pit.
+ * The vortex surface is the clients' rendered funnel: Fluid Ninja's
+ * SM_plane_200x200_Twisted (Water_Sparse_DoubleSim_Vortex) scaled to the brush
+ * radius. Its depression is the mesh's radial mean height, sampled in
+ * SAILING_CURRENT_FUNNEL_BINS equal bands of r / radius; the waves hand over
+ * from none to full between the two fractions below, as the rendered funnel's
+ * rim hands its geometry to the sea.
  */
-#define SAILING_CURRENT_MAX_SINK_FRACTION 0.5f
-/*
- * The surface throat, as a fraction of coreRadius. Deliberately decoupled from
- * the flow core: the flow wants a wide core so the middle and outer footprint
- * still spin hard, but the depression wants a narrow one so the profile is a
- * plunging throat inside a broad gentle dish rather than a single wide bowl.
- */
-#define SAILING_CURRENT_THROAT_FRACTION 0.20f
-/* Fraction of the outer radius at which the vortex depression begins tapering
- * out. The 1/r^2 skirt is still meaningfully deep at the rim, so it needs a
- * zero-slope landing to avoid creasing against open water. */
-#define SAILING_CURRENT_RIM_TAPER 0.75f
+#define SAILING_CURRENT_FUNNEL_BINS 32
+#define SAILING_CURRENT_WAVE_START 0.70f
+#define SAILING_CURRENT_WAVE_FULL 0.85f
 /* Azimuthal shear rate, in reciprocal seconds, at which vortex foam saturates.
  * A vortex peaks at 2 * spinSpeed / coreRadius, so the stock whirlpool reaches
  * roughly half foam at its core edge and a lazier one stays lacy. */
@@ -290,8 +281,6 @@ typedef struct sailingCurrent_s {
 	float eyeRadius;
 	float spinSpeed;
 	float pullSpeed;
-	float sinkDepth;
-	float waveScale;
 	float direction;
 } sailingCurrent_t;
 

@@ -1227,9 +1227,12 @@ pub struct PostEffects {
     pub baked_indirect_highlight_preserve: f32,
     pub sky_fractal_override: bool,
     pub sky_backend: u8,
+    /// Existing effective day clock, also used by cached Ponlai.
+    pub ponlai_hour: f32,
     pub blue_water_environment: crate::blue_water_environment::Settings,
     pub cloud_portal_depth: u8,
     pub clouds: bool,
+    pub ponlai_clouds: bool,
     pub cloud_type: CloudType,
     pub cloud_quality: f32,
     pub cloud_coverage: f32,
@@ -1591,6 +1594,8 @@ pub enum RenderCommand {
     RiverDump { eye: [f32; 3], directory: std::path::PathBuf },
     SetPromotedOceanSettings(Vec<(usize, crate::ocean::OceanSettings)>),
     SetAuthoredOceans(Vec<crate::ocean::authoring::AuthoredOcean>),
+    /// The map's jaPRO whirlpools (empty on disconnect).
+    SetOceanVortices(Vec<jka_movement::SailingVortex>),
     SetOceanTime(f32),
     SetPerfTrace(bool),
     SetFoliageWind(bool),
