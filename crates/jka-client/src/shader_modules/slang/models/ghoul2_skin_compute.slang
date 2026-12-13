@@ -5,34 +5,7 @@ struct BoneMatrix {
     float4 row1;
     float4 row2;
 };
-
-struct SkinDraw {
-    float4 axis0;
-    float4 axis1;
-    float4 axis2;
-    float4 origin;
-    float4 color;
-    uint4 params;
-    float4 classic_ambient;
-    float4 classic_directed;
-    float4 classic_direction;
-    float4 classic_sun_directed;
-    float4 classic_sun_direction;
-    float4 uv_xform;
-    float4 uv_cross;
-    float4 spec_light;
-    float4 spec_viewer;
-    float4 jiggle0;
-    float4 jiggle1;
-    float4 jiggle2;
-    float4 jiggle3;
-    float4 jiggle4;
-    float4 source_phong;
-    float4 source_fresnel;
-    float4 water_bands0;
-    float4 water_bands1;
-    float4 water_base;
-};
+#include "djk_shared/skin_draw_layout.slang"
 
 struct InputVertex {
     float4 position_uv_x;
@@ -51,32 +24,8 @@ struct InputVertex {
 
 uint djk_length_draw_indices() { uint count, stride; draw_indices.GetDimensions(count, stride); return count; }
 uint djk_length_input_vertices() { uint count, stride; input_vertices.GetDimensions(count, stride); return count; }
-
-float specular_alpha(SkinDraw draw, float3 world, float3 world_normal) {
-    if (draw.spec_light.w == 0.0) {
-        return 1.0;
-    }
-    let normal = normalize(world_normal);
-    let light_dir = normalize(draw.spec_light.xyz - world);
-    let reflected = normal * (2.0 * dot(normal, light_dir)) - light_dir;
-    let viewer = normalize(draw.spec_viewer.xyz - world);
-    let l = dot(reflected, viewer);
-    if (l < 0.0) {
-        return 0.0;
-    }
-    let l2 = l * l;
-    return min(l2 * l2, 1.0);
-}
-
-float3 transform_point(BoneMatrix bone, float3 point_) {
-    let p = float4(point_, 1.0);
-    return float3(dot(bone.row0, p), dot(bone.row1, p), dot(bone.row2, p));
-}
-
-float3 transform_vector(BoneMatrix bone, float3 vector_) {
-    let v = float4(vector_, 0.0);
-    return float3(dot(bone.row0, v), dot(bone.row1, v), dot(bone.row2, v));
-}
+#include "djk_shared/skin_specular_alpha.slang"
+#include "djk_shared/bone_transform.slang"
 
 float3 skin_position(float3 position, uint4 bone_indices, float4 weights, uint weight_count, uint bone_base) {
     let p0 = transform_point(bones[bone_base + bone_indices.x], position);
@@ -103,53 +52,12 @@ float3 skin_position(float3 position, uint4 bone_indices, float4 weights, uint w
         + weights.z * p2
         + residual * p3;
 }
-
-float3 jiggle_offset(SkinDraw draw, uint region) {
-    switch (region) {
-        case 0u: { return draw.jiggle0.xyz; }
-        case 1u: { return draw.jiggle1.xyz; }
-        case 2u: { return draw.jiggle2.xyz; }
-        case 3u: { return draw.jiggle3.xyz; }
-        case 4u: { return draw.jiggle4.xyz; }
-        default: { return float3(0.0); }
-    }
-}
-
-float jiggle_effective_weight(SkinDraw draw, float weight, float coord) {
-    if (abs(coord) < 2.0) {
-        let bottom = draw.jiggle0.w;
-        let top = draw.jiggle1.w;
-        let lower = smoothstep(-0.70 + bottom, -0.15 + bottom, coord);
-        var upper = 1.0;
-        if (top < 0.0) {
-            upper = 1.0 - smoothstep(0.65 + top, 1.0 + top, coord);
-        }
-        return weight * lower * upper;
-    }
-    return weight;
-}
-
-float3 model_to_world(SkinDraw draw, float3 model_position) {
-    return float3(
-        draw.origin.x + draw.axis0.x * model_position.x + draw.axis1.x * model_position.y + draw.axis2.x * model_position.z,
-        draw.origin.y + draw.axis0.y * model_position.x + draw.axis1.y * model_position.y + draw.axis2.y * model_position.z,
-        draw.origin.z + draw.axis0.z * model_position.x + draw.axis1.z * model_position.y + draw.axis2.z * model_position.z
-    );
-}
+#include "djk_shared/skin_jiggle_offset.slang"
 
 float3 jka_to_render(float3 world) {
     return float3(world.x, world.z, -world.y);
 }
-
-float heat_source_alpha(SkinDraw draw, float3 model_position) {
-    let index = uint(draw.origin.w);
-    if (index == 0u) {
-        return -1.0;
-    }
-    let sources = bones[draw.params.x + index];
-    let nearest = min(distance(model_position, sources.row0.xyz), distance(model_position, sources.row1.xyz));
-    return min(nearest * length(draw.axis0.xyz) / 36.0, 1.0);
-}
+#include "djk_shared/skin_heat_alpha.slang"
 
 void write_f32(uint word, float value) {
     output_words[word] = asuint(value);

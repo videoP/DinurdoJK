@@ -89,8 +89,8 @@ fn sky_gain_calibrated(full:vec3<f32>,neutral:vec3<f32>,now_y:f32,params:vec4<f3
  let ref_t=clamp((params.y+0.10)/0.30,0.,1.);
  let ref_day=ref_t*ref_t*(3.-2.*ref_t);
  let ratio=clamp(mix(0.10,1.,day)/mix(0.10,1.,ref_day),0.15,2.);
- let tint=full/max(dot(full,vec3<f32>(0.2126,0.7152,0.0722)),1e-4);
- return neutral*ratio*mix(tint,vec3<f32>(1.),day);
+ let tint = full / select(max(dot(full,vec3<f32>(0.2126,0.7152,0.0722)),1e-4), 0.03, params.w > 0.5);
+ return min(neutral * ratio * mix(tint, vec3<f32>(1.0), day), vec3<f32>(4.0));
 }
 @vertex fn vertex(@builtin(vertex_index) i:u32)->@builtin(position) vec4<f32> {
  let p=array<vec2<f32>,3>(vec2<f32>(-1.,-1.),vec2<f32>(3.,-1.),vec2<f32>(-1.,3.));return vec4<f32>(p[i],0.,1.);
@@ -188,7 +188,7 @@ fn lighting_gain(p:vec4<f32>)->vec4<f32> {
   let direct=light_color*light_intensity*sky_incidence*shade*moon_visibility;
   // r_skyWorldGainMode (see sky_gain_calibrated): A original, B daylight fades to
   // the cloud-only gain, C ratio to the map's authored time of day.
-  let sky_gain=sky_gain_calibrated(clamp(ambient*0.5+direct*0.2,vec3<f32>(0.03),vec3<f32>(4.)),gain,
+  let sky_gain=sky_gain_calibrated(clamp(ambient*0.5+direct*0.2,vec3<f32>(select(0.03, 0.0, frame.gain.w > 0.5)),vec3<f32>(4.)),gain,
    select(light_direction.y,-1.,moon_active),frame.gain);
   gain=mix(gain,sky_gain,frame.options.x);
  }

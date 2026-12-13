@@ -1033,6 +1033,8 @@ pub struct VisibilityDebugPolicy {
 
 #[derive(Clone)]
 pub struct RenderSnapshot {
+    pub scene_at: Instant,
+    pub hitch_record: bool,
     pub visibility_debug: VisibilityDebugPolicy,
     pub window_focused: bool,
     pub window_hidden: bool,
@@ -1323,11 +1325,9 @@ pub const PBR_PROFILE_POM_ADAPTIVE_STEPS: bool = false;
 
 pub const PBR_PROFILE_COMPANION_SAMPLER_TRILINEAR: bool = false;
 // MATCH BASE
-// Generic BC3 RGB encoding couples the normal's X/Y channels and damages
-// highlights along diagonal trim. Rend2 packs normals before compression;
-// keep our authored companion data uncompressed until a matching encoder is
-// available, including when r_ext_compress_textures is disabled.
-pub const PBR_PROFILE_COMPANION_COMPRESSION: bool = false;
+// PBR companion compression follows rend2: r_ext_compress_textures >= 1 sends
+// normals to two-channel BC5 (LATC2) and other companions to BC1/BC3. See
+// texture_compression::CompanionEncoding and Renderer::compress_pbr_companions.
 
 pub const PBR_PROFILE_VERTEX_LIGHTGRID: bool = true;
 // FRAGMENT
@@ -1513,6 +1513,8 @@ pub enum RenderCommand {
     /// the app thread every tick (small vertex counts; see `DebugVolumeRenderer::entities`).
     /// `None` clears the overlay (cvar off or no map entity graph loaded).
     SetEntityMarkers(Option<jka_assets::bsp::DebugVolumeMesh>),
+    /// Lazy static collision debug; reject stale worker output by loaded BSP hash.
+    SetCollisionDebugMesh { map_hash: u64, xray: bool, mesh: Option<jka_assets::bsp::DebugVolumeMesh> },
     /// `r_coastalDebug`: static Phase 2.5 classification/boundary/cell overlay.
     SetCoastalDebugMesh(Option<jka_assets::bsp::DebugVolumeMesh>),
     SetCoastalWater {
@@ -1822,6 +1824,8 @@ pub enum RenderCommand {
     /// Open a settings batch (quality preset): world pipeline-variant
     /// activation is deferred and per-setting render-thread cost is recorded.
     BatchBegin(String),
+    SettingsBatch(Vec<RenderCommand>),
+    FinishSettingsUpdate(u64),
     /// Attribute the render-thread cost of the following commands to this cvar.
     BatchLabel(String),
     /// Close the batch: activate the final pipeline variant once and print the

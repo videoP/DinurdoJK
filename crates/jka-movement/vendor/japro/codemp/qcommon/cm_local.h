@@ -41,6 +41,13 @@ typedef struct cNode_s {
 	int			children[2];		// negative numbers are leafs
 } cNode_t;
 
+// DinurdoJK point-ray broad phase. References stay in native leaf order.
+enum { CM_BRUSH_BLOCK = 32 };
+struct cmBrushBlock {
+    vec3_t mins, maxs;
+    bool axial;
+};
+
 typedef struct cLeaf_s {
 	int			cluster;
 	int			area;
@@ -146,6 +153,7 @@ typedef struct clipMap_s {
 
 	int			floodvalid;
 	int			checkcount;					// incremented on each trace
+    const cmBrushBlock *const *pointTraceBlocks; // optional, indexed by world leaf
 } clipMap_t;
 
 

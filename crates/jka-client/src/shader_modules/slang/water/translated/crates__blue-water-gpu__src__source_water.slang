@@ -221,7 +221,15 @@ float4 source_water_beneath(VertexOut wp_input, float3 n) {
         fog = saturate(shelf_path);
         fog_color_mix = source_water_fog_mix(shelf_path);
     }
-    var refraction = lerp(wp_load(scene_color, refract_pixel, 0).rgb, jka_boundary.shelf.rgb, shelf);
+    // The synthetic shelf and deep-water scattering tint are material colors,
+    // not already-lit scene pixels. Light them from the same environment as foam.
+    float3 water_body_light = float3(1.0);
+    if (lake.underwater.w > 0.5) {
+        float3 sky_diffuse = env_irradiance(sky_atlas, sky_sampler, sky_env, float3(0.0, 1.0, 0.0));
+        float3 incident = sky_diffuse + sky_env.light_color * sky_env.light_intensity * max(sky_env.light_direction.y, 0.0);
+        water_body_light = lerp(float3(1.0), min(incident / PI, float3(1.0)), jka_water_sky_admission(wp_input.world.xz));
+    }
+    var refraction = lerp(wp_load(scene_color, refract_pixel, 0).rgb, jka_boundary.shelf.rgb * water_body_light, shelf);
     
     
     if (lake.appearance.z > 0.5 && !behind.open) {
@@ -236,7 +244,7 @@ float4 source_water_beneath(VertexOut wp_input, float3 n) {
             }
         }
     }
-    refraction = lerp(refraction, lake.deep_color.rgb, fog_color_mix);
+    refraction = lerp(refraction, lake.deep_color.rgb * water_body_light, fog_color_mix);
 
     let sky_dir = reflect(-view, up);
     let sky = env_radiance(sky_atlas, sky_sampler, sky_env,

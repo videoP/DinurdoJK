@@ -312,7 +312,7 @@ float3 sky_world_gain(int2 at) {
     let incidence=max(dot(n,direction),0.0);
     let direct=color*intensity*incidence*direct_visibility;
     let now_y=select(moon_active, -1.0, direction.y);
-    let full_gain=sky_gain_calibrated(clamp(ambient*0.5+direct*0.2,float3(0.03),float3(4.0)),float3(1.0),now_y,parameters.gain);
+    let full_gain=sky_gain_calibrated(clamp(ambient*0.5+direct*0.2,float3(parameters.gain.w > 0.5 ? 0.0 : 0.03),float3(4.0)),float3(1.0),now_y,parameters.gain);
     var weight=1.0;
     if (parameters.smoothing.w>0.5) {
 

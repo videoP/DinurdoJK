@@ -4,9 +4,9 @@
 // Matrices: transposed Slang representation, row_major ABI; WGSL M*v = mul(v,M).
 uint2 djk_dimensions(Texture2D<float4> tex, uint lod = 0) { uint w,h, levels; tex.GetDimensions(lod,w,h,levels); return uint2(w,h); }
 float4 djk_load(Texture2D<float4> tex, int2 coord, int lod) { return tex.Load(int3(coord,lod)); }
-uint2 djk_dimensions(Texture2D<float> tex, uint lod = 0) { uint w,h, levels; tex.GetDimensions(lod,w,h,levels); return uint2(w,h); }
+#include "djk_shared/helpers__djk_dimensions_c1f8fde7c756.slang"
 float djk_load(Texture2D<float> tex, int2 coord, int lod) { return tex.Load(int3(coord,lod)); }
-uint3 djk_dimensions(Texture3D<float4> tex, uint lod = 0) { uint w,h,d, levels; tex.GetDimensions(lod,w,h,d,levels); return uint3(w,h,d); }
+#include "djk_shared/helpers__djk_dimensions_227fbbb808fd.slang"
 float4 djk_load(Texture3D<float4> tex, int3 coord, int lod) { return tex.Load(int4(coord,lod)); }
 
 [[vk::binding(1, 0)]] Texture2D<float4> scene_color;

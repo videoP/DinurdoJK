@@ -102,6 +102,5 @@ void ocean_normals(uint3 id : SV_DispatchThreadID) {
     if (!(magnitude<1e-10)) {normal=cross_product/magnitude;}
     wp_store(detail_output, id.xy, float4(normal,height));
 }
-
-func wp_array_070a0c395f(a0: float2, a1: float2, a2: float2, a3: float2) -> float2[4] { var a: float2[4] = {a0, a1, a2, a3}; return a; }
+#include "djk_shared/helpers__wp_array_070a0c395f_5334b3a64a99.slang"
 func wp_array_dda910f978(a0: float2, a1: float2) -> float2[2] { var a: float2[2] = {a0, a1}; return a; }

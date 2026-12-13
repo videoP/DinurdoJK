@@ -649,6 +649,7 @@ fn minimal_key() -> WorldShaderVariantKey {
         material_specialization: false,
         minimal_entries: false,
         program_mode: super::world::programs::WorldProgramMode::Specialized,
+        material_reduction: false,
         sky_debug: false,
     }
 }

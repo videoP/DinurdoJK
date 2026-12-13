@@ -670,13 +670,16 @@ commands! {
         }
     }
 
-    cmd_benchturn ["benchturn", ] ("benchturn [counts] [period]", "Benchmarks: inject a synthetic raw mouse-motion event of <counts> along X every event-loop turn (through the real mouse path); with <period>, reverse direction every <period> turns (a wiggle). 0 or no argument stops.", CommandScope::Always) |self, command| {
+    cmd_benchturn ["benchturn", ] ("benchturn [counts] [period] [samples]", "Inject X counts per event-loop turn through the mouse handler. Reverse every period turns and split motion over 1-32 samples. Zero counts stops.", CommandScope::Always) |self, command| {
         let mut words = command.split_whitespace().skip(1).map(|v| v.parse::<i32>().ok());
         let counts = words.next().flatten().unwrap_or(0);
         let period = words.next().flatten().unwrap_or(0).max(0);
+        let samples = words.next().flatten().unwrap_or(1).clamp(1, 32);
+        crate::app::lifecycle::BENCH_TURN_SAMPLES.store(samples, std::sync::atomic::Ordering::Relaxed);
+        crate::app::lifecycle::BENCH_TURN_STEP.store(0, std::sync::atomic::Ordering::Relaxed);
         crate::app::lifecycle::BENCH_TURN_COUNTS.store(counts, std::sync::atomic::Ordering::Relaxed);
         crate::app::lifecycle::BENCH_TURN_PERIOD.store(period, std::sync::atomic::Ordering::Relaxed);
-        self.push_console_line(format!("benchturn {counts} {period}"));
+        self.push_console_line(format!("benchturn {counts} {period} {samples}"));
         CommandResult::Handled
     }
 

@@ -19,14 +19,7 @@ struct NinjaOceanHost {
 [[vk::binding(7, 4)]] SamplerState ninja_clamp : register(s7, space4);
 [[vk::binding(8, 4)]] SamplerState ninja_repeat : register(s8, space4);
 [[vk::binding(9, 4)]] Texture2D<float4> ninja_gf : register(t9, space4);
-float2 ninja_uv(float2 xz) {
-    let uv = (xz - ninja_host.domain.xy) / ninja_host.domain.z;
-    return float2(uv.x, -uv.y) + 0.5;
-}
-float ninja_domain_share(float2 uv) {
-    
-    return 1.0 - smoothstep(0.45, 0.5, max(abs(uv.x - 0.5), abs(uv.y - 0.5)));
-}
+#include "djk_shared/materials__ninja_uv_1ee64c19625d.slang"
 float3 ninja_cm(float3 p) {
     return float3(p.x, -p.z, p.y + ninja_host.domain.w) * 100.0;
 }

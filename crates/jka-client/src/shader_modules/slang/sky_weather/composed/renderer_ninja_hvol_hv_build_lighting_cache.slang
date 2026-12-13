@@ -6,7 +6,7 @@ typedef float4 DjkArray_float4_4[4];
 typedef uint DjkArray_uint_32[32];
 uint3 djk_dimensions(RWTexture3D<float4> tex) { uint w,h,d; tex.GetDimensions(w,h,d); return uint3(w,h,d); }
 void djk_store(RWTexture3D<float4> tex, int3 coord, float4 val) { tex[coord] = val; }
-uint2 djk_dimensions(Texture2D<float4> tex, uint lod = 0) { uint w,h, levels; tex.GetDimensions(lod,w,h,levels); return uint2(w,h); }
+#include "djk_shared/helpers__djk_dimensions_65d0cf2daef2.slang"
 float4 djk_load(Texture2D<float4> tex, int2 coord, int lod) { return tex.Load(int3(coord,lod)); }
 uint2 djk_dimensions(Texture2DArray<float> tex, uint lod = 0) { uint w,h,layers, levels; tex.GetDimensions(lod,w,h,layers,levels); return uint2(w,h); }
 uint djk_layers(Texture2DArray<float> tex) { uint w,h,layers,levels; tex.GetDimensions(0,w,h,layers,levels); return layers; }
@@ -214,14 +214,7 @@ ClusterRecord cluster_for_froxel(uint3 gid, float camera_depth) {
     let index = slice * CLUSTER_X * CLUSTER_Y + tile_y * CLUSTER_X + tile_x;
     return light_clusters[index];
 }
-
-struct PointLight {
-    float4 position_radius;
-    float4 color_intensity;
-    float4 emitter;
-    float4 shape;
-    float4 shadow;
-};
+#include "djk_shared/lighting__PointLight_1a824a60202a.slang"
 
 [[vk::binding(3, 0)]] StructuredBuffer<PointLight> dynamic_lights;
 uint djk_count_dynamic_lights() { uint count,stride; dynamic_lights.GetDimensions(count,stride); return count; }
@@ -245,27 +238,7 @@ float local_light_attenuation(PointLight light, float distance_to_light) {
     }
     return edge * edge;
 }
-
-float emitter_visibility(PointLight light, float3 direction_to_light) {
-
-    if (light.shadow.w >= 0.5 && light.emitter.w > 2.5) {
-        let cone_cos = dot(normalize(light.emitter.xyz), -direction_to_light);
-        let inner = clamp(light.shape.x, -1.0, 1.0);
-        let outer = clamp(light.shape.y, -1.0, inner);
-        if (inner - outer <= 1.0e-5) {
-            return select(cone_cos >= inner, 1.0, 0.0);
-        }
-        return smoothstep(outer, inner, cone_cos);
-    }
-    if (light.emitter.w < 0.5) {
-        return 1.0;
-    }
-    let facing = dot(normalize(light.emitter.xyz), -direction_to_light);
-    if (light.emitter.w > 1.5) {
-        return abs(facing);
-    }
-    return max(facing, 0.0);
-}
+#include "djk_shared/helpers__emitter_visibility_a7b4ee65aba7.slang"
 
 static const float LOCAL_SHADOW_NEAR = 4.0;
 

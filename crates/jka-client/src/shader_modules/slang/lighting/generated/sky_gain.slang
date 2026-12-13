@@ -22,6 +22,6 @@ float3 sky_gain_calibrated(float3 full, float3 neutral, float now_y, float4 para
     let ref_day = ref_t * ref_t * (3.0 - 2.0 * ref_t);
     let ratio = clamp(lerp(0.10, 1.0, day) / lerp(0.10, 1.0, ref_day), 0.15, 2.0);
     
-    let tint = full / max(dot(full, float3(0.2126, 0.7152, 0.0722)), 1e-4);
-    return neutral * ratio * lerp(tint, float3(1.0), day);
+    let tint = full / (params.w > 0.5 ? 0.03 : max(dot(full, float3(0.2126, 0.7152, 0.0722)), 1e-4));
+    return min(neutral * ratio * lerp(tint, float3(1.0), day), float3(4.0));
 }

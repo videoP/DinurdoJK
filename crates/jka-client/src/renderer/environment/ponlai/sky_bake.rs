@@ -1,9 +1,13 @@
-//! Visible panorama and irradiance dependencies, from upstream SkyBake.ts.
-//! This is the explicit, frozen-state bake (no reflection PMREM or time blending).
+//! Visible panorama, environment source and irradiance dependencies, from upstream SkyBake.ts.
+//! This is the explicit, frozen-state bake (no time blending). The environment's PMREM is
+//! filtered from the source by its consumer (`ponlai_relight`).
 //! The caller must have dispatched the atmosphere and all cloud panorama phases.
 use super::{Atmosphere,cloud_runtime::{CloudGpu,ShaderLanguage},raster::{RasterPass,Snapshot},sky_track::FrameState,haze_state::HazeState,haze_gpu::CloudShadowState};
 use wgpu::BindingResource as B;
 const ID3:[f64;9]=[1.,0.,0.,0.,1.,0.,0.,0.,1.];
+/// The environment's PMREM source (Sky.ts `reflectionSource`): an equirect at the top tier's
+/// `environmentSource` width (Quality.ts: 1024), half as tall, half float.
+pub const ENVIRONMENT_SOURCE:[u32;2]=[1024,512];
 struct Target { _texture:wgpu::Texture, view:wgpu::TextureView }
 impl Target {
     fn new(device:&wgpu::Device,label:&str,w:u32,h:u32,format:wgpu::TextureFormat)->Self{
@@ -11,8 +15,8 @@ impl Target {
     }
 }
 pub struct SkyBake{
-    upper:RasterPass,deck:RasterPass,panorama:RasterPass,probe:RasterPass,integral:RasterPass,clear:RasterPass,
-    layer:Target,deck_light:Target,seen:Target,small:Target,irradiance:Target,clear_light:Target,
+    upper:RasterPass,deck:RasterPass,panorama:RasterPass,land:RasterPass,probe:RasterPass,integral:RasterPass,clear:RasterPass,
+    layer:Target,deck_light:Target,seen:Target,source:Target,small:Target,irradiance:Target,clear_light:Target,
     repeat:wgpu::Sampler,clamp:wgpu::Sampler,
 }
 /// Completed bake's GPU textures. `panorama` is upstream's lighting panorama
@@ -25,9 +29,11 @@ impl SkyBake{
     pub fn new(device:&wgpu::Device,language:ShaderLanguage)->Result<Self,String>{
         use wgpu::TextureFormat as F;let pass=|name,format|RasterPass::new(device,name,language,&[format]);
         let sampler=|label,u|device.create_sampler(&wgpu::SamplerDescriptor{label:Some(label),address_mode_u:u,min_filter:wgpu::FilterMode::Linear,mag_filter:wgpu::FilterMode::Linear,..Default::default()});
-        Ok(Self{upper:pass("sky-upper-layer",F::Rgba16Float)?,deck:pass("sky-deck-irradiance",F::Rgba32Float)?,panorama:pass("sky-haze-panorama",F::Rgba16Float)?,probe:pass("sky-haze-panorama",F::Rgba32Float)?,integral:pass("sky-probe-irradiance",F::Rgba32Float)?,clear:pass("sky-clear-irradiance",F::Rgba32Float)?,layer:Target::new(device,"Ponlai upper layer",512,128,F::Rgba16Float),deck_light:Target::new(device,"Ponlai deck irradiance",1,1,F::Rgba32Float),seen:Target::new(device,"Ponlai visible panorama dependency",512,256,F::Rgba16Float),small:Target::new(device,"Ponlai meter probe",64,32,F::Rgba32Float),irradiance:Target::new(device,"Ponlai sky irradiance and meter",1,1,F::Rgba32Float),clear_light:Target::new(device,"Ponlai clear irradiance",1,1,F::Rgba32Float),repeat:sampler("Ponlai panorama repeat",wgpu::AddressMode::Repeat),clamp:sampler("Ponlai LUT clamp",wgpu::AddressMode::ClampToEdge)})
+        Ok(Self{upper:pass("sky-upper-layer",F::Rgba16Float)?,deck:pass("sky-deck-irradiance",F::Rgba32Float)?,panorama:pass("sky-haze-panorama",F::Rgba16Float)?,land:pass("sky-haze-land-panorama",F::Rgba16Float)?,probe:pass("sky-haze-panorama",F::Rgba32Float)?,integral:pass("sky-probe-irradiance",F::Rgba32Float)?,clear:pass("sky-clear-irradiance",F::Rgba32Float)?,layer:Target::new(device,"Ponlai upper layer",512,128,F::Rgba16Float),deck_light:Target::new(device,"Ponlai deck irradiance",1,1,F::Rgba32Float),seen:Target::new(device,"Ponlai visible panorama dependency",512,256,F::Rgba16Float),source:Target::new(device,"Ponlai environment source",ENVIRONMENT_SOURCE[0],ENVIRONMENT_SOURCE[1],F::Rgba16Float),small:Target::new(device,"Ponlai meter probe",64,32,F::Rgba32Float),irradiance:Target::new(device,"Ponlai sky irradiance and meter",1,1,F::Rgba32Float),clear_light:Target::new(device,"Ponlai clear irradiance",1,1,F::Rgba32Float),repeat:sampler("Ponlai panorama repeat",wgpu::AddressMode::Repeat),clamp:sampler("Ponlai LUT clamp",wgpu::AddressMode::ClampToEdge)})
     }
     pub(super) fn irradiance_texture(&self)->&wgpu::Texture{&self.irradiance._texture}
+    /// The environment's source as the last `encode` stored it (radiance x 2^panoramaStops).
+    pub(super) fn environment_texture(&self)->&wgpu::Texture{&self.source._texture}
     /// Borrow completed outputs without dispatching the bake again.
     pub fn products(&self,state:&FrameState)->Result<Products<'_>,String>{
         let store=2f64.powf(scalar(state,"sky.panoramaStops")?);
@@ -59,6 +65,16 @@ impl SkyBake{
         let resources=[(1,0,B::Sampler(&self.repeat)),(1,1,B::TextureView(&self.layer.view)),(1,3,B::Sampler(&self.clamp)),(1,4,B::TextureView(row)),(1,5,B::Sampler(&self.clamp)),(1,6,B::TextureView(mie)),(1,7,B::TextureView(&self.deck_light.view)),(1,8,cloud.column_buffer().as_entire_binding()),(1,9,B::Sampler(&self.clamp)),(1,10,B::TextureView(&cloud.shadow.view)),(1,11,B::Sampler(&self.clamp)),(1,12,B::TextureView(atmo.lut_view(6).ok_or("missing fog table")?)),(1,13,B::Sampler(&self.clamp)),(1,14,B::TextureView(atmo.lut_view(7).ok_or("missing fog Mie table")?))];
         panorama.set(1,2,"sky.bakeStore",&[panorama_store])?;panorama.set(1,2,"sky.irradiancePass",&[0.])?;panorama.set(1,2,"sky.bakeGlow",&[1.])?;panorama.set(1,2,"sky.bakeHaze",&[0.])?;panorama.set(1,2,"sky.bakeKeyFloor",&[1.])?;
         self.panorama.encode(device,encoder,&panorama,&resources,&[&self.seen.view])?;
+        // The environment's source (SkyBake.ts panoramaUniforms, `lends`): the land quad, the island's
+        // light after sunset (`sky.landTint`, `sky.landGain`), haze in, no glow, no key floor.
+        let mut land=snapshot(state,"sky-haze-land-panorama")?;haze.apply_raster(&mut land)?;shadow.apply_raster(&mut land)?;land.set(1,2,"band.bandPush",&[band_push])?;
+        land.set(1,2,"sky.layerRead",&[1./layer_store])?;land.set(1,2,"nodeUniform19",&ID3)?;land.set(1,2,"sky.ambientGain",&[ambient])?;
+        // JKA has its own authored material colors; the island-specific land grade
+        // must not be baked into the shared reflection/irradiance source.
+        land.set(1,2,"sky.bakeLandTint",&[1.,1.,1.,0.])?;land.set(1,2,"sky.bakeLandGain",&[1.])?;
+        land.set(1,2,"sky.seaBody",&sea_body)?;land.set(1,2,"sky.seaNight",&sea_night)?;land.set(1,2,"sky.seaSun",&[sea_sun])?;land.set(1,2,"sky.seaKnee",&[0.24*illum*ambient])?;
+        land.set(1,2,"sky.bakeStore",&[panorama_store])?;land.set(1,2,"sky.irradiancePass",&[0.])?;land.set(1,2,"sky.bakeGlow",&[0.])?;land.set(1,2,"sky.bakeHaze",&[1.])?;land.set(1,2,"sky.bakeKeyFloor",&[0.])?;
+        self.land.encode(device,encoder,&land,&resources,&[&self.source.view])?;
         // The probe uses the same source shader, but a FloatType target and different uniforms.
         panorama.set(1,2,"sky.bakeStore",&[1.])?;panorama.set(1,2,"sky.irradiancePass",&[1.])?;panorama.set(1,2,"sky.bakeGlow",&[0.])?;panorama.set(1,2,"sky.bakeHaze",&[1.])?;panorama.set(1,2,"sky.bakeKeyFloor",&[0.])?;
         self.probe.encode(device,encoder,&panorama,&resources,&[&self.small.view])?;

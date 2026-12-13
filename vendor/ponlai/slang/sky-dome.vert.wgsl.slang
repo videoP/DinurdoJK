@@ -174,6 +174,7 @@ struct objectStruct {
     float nodeUniform106;
     float4x4 nodeUniform108;
     float3x3 nodeUniform112;
+    float4 engineSkyControls;
 };
 
 struct renderStruct {

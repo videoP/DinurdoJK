@@ -1,7 +1,7 @@
 //! Diagnostics profiling.
 use crate::renderer::{mpsc, Receiver, TryRecvError};
 
-pub(in crate::renderer) const GPU_PASS_COUNT: usize = 68;
+pub(in crate::renderer) const GPU_PASS_COUNT: usize = 72;
 
 pub(in crate::renderer) const GPU_QUERY_COUNT: u32 = (GPU_PASS_COUNT * 2) as u32;
 
@@ -135,6 +135,11 @@ pub(in crate::renderer) enum GpuPass {
     BlueWaterCloudCapture = 65,
     BlueWaterCloudBillboards = 66,
     BlueWaterCloudShadows = 67,
+    // Nested in CapsuleShadows, excluded from the frame total.
+    CapsuleReceivers = 68,
+    CapsuleEvaluate = 69,
+    CapsuleComposite = 70,
+    CapsuleBuild = 71,
 }
 
 impl GpuPass {
@@ -213,6 +218,10 @@ impl GpuPass {
         Self::BlueWaterCloudCapture,
         Self::BlueWaterCloudBillboards,
         Self::BlueWaterCloudShadows,
+        Self::CapsuleReceivers,
+        Self::CapsuleEvaluate,
+        Self::CapsuleComposite,
+        Self::CapsuleBuild,
     ];
 
     pub(in crate::renderer) fn label(self) -> &'static str {
@@ -284,6 +293,10 @@ impl GpuPass {
             Self::BlueWaterCloudCapture => "blue_water_cloud_capture",
             Self::BlueWaterCloudBillboards => "blue_water_cloud_billboards",
             Self::BlueWaterCloudShadows => "blue_water_cloud_shadows",
+            Self::CapsuleReceivers => "capsule_receivers",
+            Self::CapsuleEvaluate => "capsule_evaluate",
+            Self::CapsuleComposite => "capsule_composite",
+            Self::CapsuleBuild => "capsule_build",
             Self::RcSplitSecondary => "rc_split_secondary",
         }
     }

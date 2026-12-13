@@ -17,6 +17,8 @@ use crate::performance::overlay as bits;
 
 #[derive(Default, Clone, Copy)]
 pub(crate) struct FrameGraphSummary {
+    pub app: [f32; 5],
+    pub scene_age_ms: f32,
     pub history: crate::performance::HudHistory,
     pub frozen: bool,
     pub cpu: Option<[f64; 5]>,
@@ -153,6 +155,13 @@ fn graph_strip(
             ("ENC", fmt_ms(raw[2] as f32)), ("SUB", fmt_ms(raw[3] as f32)), ("PRES", fmt_ms(raw[4] as f32)),
         ], size::MICRO, true);
     }
+    y += row[3];
+    let [tick, active, p95, p99, max] = sm.app;
+    pairs(p, [g[0], y, g[2], row[3]], &[
+        ("APP MS", fmt_ms(tick)), ("ACTIVE", fmt_ms(active)),
+        ("SCENE AGE", fmt_ms(sm.scene_age_ms)), ("APP P95", fmt_ms(p95)),
+        ("P99", fmt_ms(p99)), ("MAX", fmt_ms(max)),
+    ], size::MICRO, true);
     y += row[3] + 4.0 * s;
 
     let bottom = g[1] + g[3] - SMALL_LINE * s;

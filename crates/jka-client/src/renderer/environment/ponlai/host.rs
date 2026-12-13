@@ -72,8 +72,8 @@ impl Host {
             Progress::Atmosphere=>Some(("Atmosphere LUTs",0,0)),
             Progress::Maps(n,t)=>Some(("Cloud maps / submitted",n,t)),
             Progress::SkyBake=>Some(("Sky irradiance",0,0)),
-            Progress::Settle(face,n,t)=>Some(("Cloud faces / submitted",face*(t+18)+n,6*(t+18))),
-            Progress::HazeAndDome(face,n,t)=>{let cloud=super::cloud_schedule::SETTLE_SLOTS;let slots=cloud+t+1;Some(("Haze + dome / submitted",face*slots+cloud+n,6*slots))},
+            Progress::Settle(face,n,t)=>Some(("Cloud faces / submitted",face*(t+18)+n,5*(t+18))),
+            Progress::HazeAndDome(face,n,t,cloud)=>{let slots=cloud+t+1;Some(("Haze + dome / submitted",face*slots+cloud+n,5*slots))},
             Progress::GpuCompletion=>Some(("Waiting for GPU completion",0,0)),
             Progress::Complete=>None,
         };}

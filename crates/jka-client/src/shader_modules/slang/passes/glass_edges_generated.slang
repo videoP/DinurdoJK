@@ -12,10 +12,7 @@ void textureStore(RWTexture3D<float> tex, int3 p, float4 v) { tex[p] = v.x; }
 void textureStore(RWTexture3D<float2> tex, int3 p, float4 v) { tex[p] = v.xy; }
 void textureStore(RWTexture3D<uint> tex, int3 p, uint4 v) { tex[p] = v.x; }
 void textureStore(RWTexture3D<uint4> tex, int3 p, uint4 v) { tex[p] = v; }
-void textureStore(RWTexture2DArray<float4> tex, int2 p, int layer, float4 v) { tex[int3(p, layer)] = v; }
-void textureStore(RWTexture2DArray<float> tex, int2 p, int layer, float4 v) { tex[int3(p, layer)] = v.x; }
-void textureStore(RWTexture2DArray<uint> tex, int2 p, int layer, uint4 v) { tex[int3(p, layer)] = v.x; }
-void textureStore(RWTexture2DArray<uint4> tex, int2 p, int layer, uint4 v) { tex[int3(p, layer)] = v; }
+#include "djk_shared/materials__textureStore_876cfb7bae40.slang"
 
 struct DjkBlock_bounds {
     uint4 items[4];

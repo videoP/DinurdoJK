@@ -39,6 +39,10 @@ pub(in crate::renderer) struct DebugVolumeRenderer {
     pub(in crate::renderer) clips_enabled: bool,
     pub(in crate::renderer) triggers: Option<DebugVolumeMeshGpu>,
     pub(in crate::renderer) clips: Option<DebugVolumeMeshGpu>,
+    pub(in crate::renderer) collision: Option<DebugVolumeMeshGpu>,
+    pub(in crate::renderer) collision_allowed: bool,
+    pub(in crate::renderer) collision_xray: bool,
+    pub(in crate::renderer) collision_xray_pipeline: Option<wgpu::RenderPipeline>,
     /// `r_drawEntities` boxes + link lines. Unlike `triggers`/`clips` this is
     /// replaced wholesale every time a new mesh arrives (built fresh on the
     /// app thread each tick) rather than uploaded once and left alone.
@@ -141,6 +145,7 @@ impl DebugVolumeRenderer {
     pub(in crate::renderer) fn any_enabled(&self) -> bool {
         self.triggers_enabled
             || self.clips_enabled
+            || (self.collision_allowed && self.collision.is_some())
             || self.entities_enabled
             || self.coastal_enabled
             || self.sun_ray_enabled
@@ -180,6 +185,7 @@ impl DebugVolumeRenderer {
         self.cpu = volumes;
         self.triggers = None;
         self.clips = None;
+        self.collision = None;
         self.coastal = None;
         self.coastal_enabled = false;
     }
@@ -204,7 +210,13 @@ impl DebugVolumeRenderer {
         self.coastal = mesh.and_then(|mesh| Self::upload(device, mesh, "coastal"));
     }
 
+    pub(in crate::renderer) fn set_collision_mesh(&mut self, device: &wgpu::Device, mesh: Option<&jka_assets::bsp::DebugVolumeMesh>, xray: bool) {
+        self.collision = mesh.and_then(|mesh| Self::upload(device, mesh, "collision"));
+        self.collision_xray = xray;
+    }
+
     pub(in crate::renderer) fn clear_pipelines(&mut self) {
+        self.collision_xray_pipeline = None;
         self.fill_pipeline = None;
         self.line_pipeline = None;
         self.sun_ray_pipeline = None;
@@ -302,10 +314,24 @@ impl DebugVolumeRenderer {
                 }
             }
         }
+        if self.collision_allowed && self.collision.is_some() && self.collision_xray && self.collision_xray_pipeline.is_none() {
+            let key = PipelineJobKey::new("debug-volumes", 2, config);
+            if let Some(pipeline) = jobs.take_ready(key) {
+                self.collision_xray_pipeline = Some(pipeline);
+            } else {
+                let device = device.clone();
+                let layout = layout.clone();
+                let shader = shader.clone();
+                jobs.request(key, "collision debug xray", move || {
+                    create_debug_volume_pipeline(&device, &layout, &shader, surface_format, msaa_samples, true, true)
+                });
+            }
+        }
         if !(self.triggers_enabled
             || self.clips_enabled
             || self.entities_enabled
-            || self.coastal_enabled)
+            || self.coastal_enabled
+            || (self.collision_allowed && self.collision.is_some() && !self.collision_xray))
         {
             return;
         }
@@ -316,6 +342,7 @@ impl DebugVolumeRenderer {
             self.clips = Self::upload(device, &self.cpu.clips, "clips");
         }
         for (slot, lines) in [(0_u32, false), (1, true)] {
+            if !lines && !(self.triggers_enabled || self.clips_enabled || self.entities_enabled || self.coastal_enabled) { continue; }
             let target = if lines {
                 &mut self.line_pipeline
             } else {
@@ -344,6 +371,7 @@ impl DebugVolumeRenderer {
                                 surface_format,
                                 msaa_samples,
                                 lines,
+                                false,
                             )
                         },
                     );
@@ -386,6 +414,19 @@ impl DebugVolumeRenderer {
             }
         }
         }
+        if self.collision_allowed {
+            let pipeline = if self.collision_xray { &self.collision_xray_pipeline } else { &self.line_pipeline };
+            if let (Some(mesh), Some(pipeline)) = (&self.collision, pipeline) {
+                if mesh.line_count != 0 {
+                    pass.set_bind_group(0, camera_bind_group, &[]);
+                    pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                    pass.set_pipeline(pipeline);
+                    pass.set_index_buffer(mesh.lines.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..mesh.line_count, 0, 0..1);
+                    drew = true;
+                }
+            }
+        }
         if let (true, Some(buffer), Some(solid), Some(ghost)) = (
             self.sun_ray_enabled,
             &self.sun_ray_buffer,
@@ -414,6 +455,7 @@ pub(in crate::renderer) fn create_debug_volume_pipeline(
     surface_format: wgpu::TextureFormat,
     msaa_samples: u32,
     outline: bool,
+    xray: bool,
 ) -> wgpu::RenderPipeline {
     crate::renderer::screen_slang::render(device, crate::renderer::screen_slang::ScreenShader::VolumeDebug, &wgpu::RenderPipelineDescriptor {
         label: Some(if outline {
@@ -449,7 +491,7 @@ pub(in crate::renderer) fn create_debug_volume_pipeline(
         depth_stencil: Some(wgpu::DepthStencilState {
             format: depth_format(),
             depth_write_enabled: Some(false),
-            depth_compare: Some(camera_depth_compare()),
+            depth_compare: Some(if xray { wgpu::CompareFunction::Always } else { camera_depth_compare() }),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),

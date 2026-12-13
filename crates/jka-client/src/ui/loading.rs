@@ -519,7 +519,8 @@ pub(in crate::ui) fn build_loading_screen(
     let (top, bottom) = (surface(pal::CONSOLE_BODY_TOP(), 0.94), surface(pal::CONSOLE_BODY_BOTTOM(), 0.96));
     rect_gradient(out,x,y,pw,ph,top,top,bottom,bottom,w,h);
     neon_edge(out,x,y,pw,2.0,-1.0,w,h);
-    title(&txt,out,if loading.joining_server {"JOINING SERVER"} else {"LOADING MAP"},
+    title(&txt,out,if ui.settings_update_active || ui.video_restart_loading {"UPDATING RENDERER"}
+        else if loading.joining_server {"JOINING SERVER"} else {"LOADING MAP"},
         g.kicker,14.0*s,LOAD_CYAN(),w,h);
     let heading = loading.map_name.to_ascii_uppercase();
     title(&txt,out,&heading,g.heading,25.0*s,pal::CONSOLE_BRIGHT(),w,h);
@@ -534,11 +535,14 @@ pub(in crate::ui) fn build_loading_screen(
             loading.download_overall_fraction.unwrap_or_else(|| loading_fraction(b))
         } else { loading_fraction(b) }).sum::<f32>() / total as f32
     };
-    let count = format!("{completed}/{total} TASKS");
+    let count = if ui.settings_update_active { "PREPARING".to_owned() }
+        else { format!("{completed}/{total} TASKS") };
     txt.draw_right(out, &count, g.percentage[0] + g.percentage[2],
         txt.baseline_in(g.percentage, 14.0*s), 14.0*s, LOAD_AMBER());
-    progress_track(out, g.overall_track[0],g.overall_track[1],g.overall_track[2],
-        g.overall_track[3],overall,LOAD_CYAN(),LOAD_MAGENTA(),w,h);
+    if !ui.settings_update_active {
+        progress_track(out, g.overall_track[0],g.overall_track[1],g.overall_track[2],
+            g.overall_track[3],overall,LOAD_CYAN(),LOAD_MAGENTA(),w,h);
+    }
     if let (Some(status), Some(bounds)) = (loading.status_line.as_deref(), g.operation_status) {
         let px = 12.0*s;
         let mut x = bounds[0];

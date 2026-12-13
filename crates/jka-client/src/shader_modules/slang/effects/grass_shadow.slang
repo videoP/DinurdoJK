@@ -14,12 +14,7 @@ static const uint PREPARED_WORDS = 11u;
 static const float FULL_SHADOW_METERS = 4.0;
 static const float MAX_SHADOW_METERS = 6.0;
 static const float WORLD_SCALE = 1.0 / 64.0;
-
-struct VertexInput {
-    [[vk::location(0)]] float3 position : TEXCOORD0;
-    [[vk::location(1)]] float2 uv : TEXCOORD1;
-    uint instance_index : SV_InstanceID;
-};
+#include "djk_shared/interface__VertexInput_613fb5137b50.slang"
 [shader("vertex")]
 float4 vs_main(VertexInput input) : SV_Position {
     let base = input.instance_index * PREPARED_WORDS;

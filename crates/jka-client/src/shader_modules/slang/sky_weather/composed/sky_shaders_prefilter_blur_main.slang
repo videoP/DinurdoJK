@@ -21,83 +21,18 @@ struct Blur {
 };
 
 [[vk::binding(2, 0)]] ConstantBuffer<Blur> blur;
-
-float3 cube_uv_direction(float2 uv_in, float face) {
-    let uv = uv_in * 2.0 - 1.0;
-    if (face == 0.0) {
-        return float3(1.0, uv.y, uv.x);
-    } else if (face == 1.0) {
-        return float3(-uv.x, 1.0, -uv.y);
-    } else if (face == 2.0) {
-        return float3(-uv.x, uv.y, 1.0);
-    } else if (face == 3.0) {
-        return float3(-1.0, uv.y, -uv.x);
-    } else if (face == 4.0) {
-        return float3(-uv.x, -1.0, uv.y);
-    }
-    return float3(uv.x, uv.y, -1.0);
-}
+#include "djk_shared/materials__cube_uv_direction_d7afb7253abb.slang"
 
 float weight(uint i) {
     return blur.weights[i / 4u][i % 4u];
 }
-
-float cube_uv_face(float3 direction) {
-    let a = abs(direction);
-    if (a.x > a.z) {
-        if (a.x > a.y) {
-            return select(direction.x > 0.0, 0.0, 3.0);
-        }
-        return select(direction.y > 0.0, 1.0, 4.0);
-    }
-    if (a.z > a.y) {
-        return select(direction.z > 0.0, 2.0, 5.0);
-    }
-    return select(direction.y > 0.0, 1.0, 4.0);
-}
+#include "djk_shared/materials__cube_uv_face_70aa88027d7c.slang"
 
 static const float CUBEUV_MIN_MIP_LEVEL = 4.0;
-
-float2 cube_uv_face_uv(float3 direction, float face) {
-    float2 uv = {};
-    if (face == 0.0) {
-        uv = float2(direction.z, direction.y) / abs(direction.x);
-    } else if (face == 1.0) {
-        uv = float2(-direction.x, -direction.z) / abs(direction.y);
-    } else if (face == 2.0) {
-        uv = float2(-direction.x, direction.y) / abs(direction.z);
-    } else if (face == 3.0) {
-        uv = float2(-direction.z, direction.y) / abs(direction.x);
-    } else if (face == 4.0) {
-        uv = float2(-direction.x, direction.z) / abs(direction.y);
-    } else {
-        uv = float2(direction.x, direction.y) / abs(direction.z);
-    }
-    return 0.5 * (uv + 1.0);
-}
+#include "djk_shared/materials__cube_uv_face_uv_be678cf44818.slang"
 
 static const float CUBEUV_MIN_TILE_SIZE = 16.0;
-
-float2 cube_uv_texel(float3 direction, float mip_int_in, float max_mip) {
-    var face = cube_uv_face(direction);
-    let filter_int = max(CUBEUV_MIN_MIP_LEVEL - mip_int_in, 0.0);
-    let mip_int = max(mip_int_in, CUBEUV_MIN_MIP_LEVEL);
-    let face_size = exp2(mip_int);
-    var uv = cube_uv_face_uv(direction, face) * (face_size - 2.0) + 1.0;
-    if (face > 2.0) {
-        uv.y += face_size;
-        face -= 3.0;
-    }
-    uv.x += face * face_size;
-    uv.x += filter_int * 3.0 * CUBEUV_MIN_TILE_SIZE;
-    uv.y += 4.0 * (exp2(max_mip) - face_size);
-    return uv;
-}
-
-float4 cube_uv_bilinear_rgba(Texture2D<float4> atlas, SamplerState atlas_sampler, float2 texel_size, float max_mip, float3 direction, float mip_int) {
-    let uv = cube_uv_texel(direction, mip_int, max_mip) * texel_size;
-    return atlas.SampleLevel(atlas_sampler, uv, 0.0);
-}
+#include "djk_shared/materials__cube_uv_texel_6638ad65243a.slang"
 
 [[vk::binding(0, 0)]] Texture2D<float4> source;
 

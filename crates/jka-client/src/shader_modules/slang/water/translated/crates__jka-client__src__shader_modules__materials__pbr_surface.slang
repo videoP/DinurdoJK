@@ -136,11 +136,11 @@ float3 cotangent_normal(VertexOut wp_input, float2 uv, float3x3 shared_frame) {
         return geometric;
     }
     var map_normal = companion_sample_normal(uv).xyz * 2.0 - float3(1.0);
-    map_normal = normalize(float3(
-        map_normal.x * material.pbr_params0.x,
-        map_normal.y * material.pbr_params0.y,
-        map_normal.z
-    ));
+    // rend2 CalcNormal (lightall.glsl): scale XY, then rebuild Z, so two-
+    // channel BC5 normals (rend2 LATC2) decode like uncompressed ones.
+    map_normal.x = map_normal.x * material.pbr_params0.x;
+    map_normal.y = map_normal.y * material.pbr_params0.y;
+    map_normal.z = sqrt(clamp(1.0 - map_normal.x * map_normal.x - map_normal.y * map_normal.y, 0.0, 1.0));
     var frame = shared_frame;
     if (!PBR_SHARED_TANGENT_FRAME) {
         frame = cotangent_frame(wp_input);

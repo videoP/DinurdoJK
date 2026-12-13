@@ -48,7 +48,7 @@ float3 vertex_sky_gain(uint packed, float2 transport) {
     let color = select(moon_active, float3(0.70, 0.82, 1.0), sky_environment.light_color);
     let intensity = select(moon_active, settings.moon.w, sky_environment.light_intensity);
     let direct = color * intensity * max(dot(n, direction), 0.0) * direct_visibility;
-    let full_gain = sky_gain_calibrated(clamp(ambient * 0.5 + direct * 0.2, float3(0.03), float3(4.0)),
+    let full_gain = sky_gain_calibrated(clamp(ambient * 0.5 + direct * 0.2, float3(settings.gain.w > 0.5 ? 0.0 : 0.03), float3(4.0)),
         float3(1.0), select(moon_active, -1.0, direction.y), settings.gain);
     let isolation = (settings.flags.w & 2u) != 0u;
     var weight = 1.0;
@@ -101,7 +101,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     let receiver = receivers[index];
     var rgb = receiver.authored_color.rgb;
     if (settings.flags.x != 0u && settings.relight.ambient.w > 0.5 && receiver.lamp_flux.w >= 0.0) {
-        rgb = vertex_indirect_tone(rgb) + vertex_cached_sky(receiver.packed) + settings.relight.ambient.rgb;
+        rgb = vertex_indirect_tone(rgb) * vertex_sky_gain(receiver.packed, asfloat(receiver.reserved)) + vertex_cached_sky(receiver.packed) + settings.relight.ambient.rgb;
         if (settings.relight.sun.w > 0.5) { rgb += settings.relight.sun.rgb * receiver.lamp_flux.w; }
         if (settings.relight.minlight.w > 0.5) { rgb += receiver.lamp_flux.rgb; }
         rgb = max(rgb,settings.relight.minlight.rgb);

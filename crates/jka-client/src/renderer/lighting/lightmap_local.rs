@@ -655,6 +655,36 @@ impl crate::renderer::Renderer {
             .then_some(quad)
     }
 
+    // After composition the appended fixtures can only supply selected
+    // shadow metadata. Keep the original light-buffer order, including any
+    // selected point light already in the runtime prefix. All consumers
+    // (counts, uploads and packed receiver IDs) must use this same order.
+    pub(super) fn static_gpu_lights<'a>(
+        &'a self,
+        world: &'a crate::renderer::WorldGpu,
+    ) -> impl Iterator<Item = (usize, &'a scene::DynamicLight)> + 'a {
+        let active = &world.local_shadows.active_light_indices;
+        let mut tail = [usize::MAX; crate::renderer::MAX_LOCAL_SHADOW_LIGHTS];
+        let len = world.dynamic_lights.len();
+        let compact = (!self.any_area_lights_enabled() || self.baked_local_lightmap_active())
+            && active.len() <= tail.len();
+        let prefix = if compact { world.runtime_light_count.min(len) } else { len };
+        if compact && self.baked_local_shadows {
+            tail[..active.len()].copy_from_slice(active);
+            tail.sort_unstable();
+        }
+        let mut next = prefix;
+        let selected = tail.into_iter().filter(move |&index| {
+            if index < next || index >= len { return false; }
+            next = index + 1;
+            true
+        });
+        (0..prefix).chain(selected).filter_map(move |index| {
+            let light = &world.dynamic_lights[index];
+            self.static_gpu_light_enabled(world, index, light).then_some((index, light))
+        })
+    }
+
     pub(in crate::renderer) fn static_gpu_light_enabled(
         &self,
         world: &crate::renderer::WorldGpu,
@@ -678,14 +708,9 @@ impl crate::renderer::Renderer {
         };
         let mut ids = [0u32; 4];
         let mut count = 0;
-        let mut gpu_index = 0;
         let mut all_baked = self.active_transient_light_count() == 0;
         let static_budget = self.active_static_light_count();
-        for (index, light) in world.dynamic_lights.iter().enumerate() {
-            if gpu_index >= static_budget { break; }
-            if !self.static_gpu_light_enabled(world, index, light) {
-                continue;
-            }
+        for (gpu_index, (index, _)) in self.static_gpu_lights(world).take(static_budget).enumerate() {
             let baked = world
                 .static_sun
                 .local_lights
@@ -695,16 +720,14 @@ impl crate::renderer::Renderer {
             // Compact only the moving-shadow correction IDs, not the GPU
             // light buffer or the baked illumination. Empty lamps must not
             // enter a per-fragment correction loop at all.
-            if self.inferred_shadow_source_enabled(world, index)
+            if count < ids.len() && gpu_index < 255
                 && world.local_shadows.active_light_indices.contains(&index)
                 && world.local_shadows.moving_faces_for_light(index) != 0
-                && count < 4
-                && gpu_index < 255
+                && self.inferred_shadow_source_enabled(world, index)
             {
                 ids[count] = (gpu_index + 1) as u32;
                 count += 1;
             }
-            gpu_index += 1;
         }
         (
             [(ids[0] | ids[1] << 8) as f32, (ids[2] | ids[3] << 8) as f32],

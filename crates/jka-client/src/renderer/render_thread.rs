@@ -251,6 +251,7 @@ fn enforce_visibility_debug_policy(
     policy: super::VisibilityDebugPolicy,
     previous: &mut Option<super::VisibilityDebugPolicy>,
 ) {
+    renderer.debug_volumes.collision_allowed = policy.world_allowed;
     let restore_world = previous.is_some_and(|p| !p.world_allowed) && policy.world_allowed;
     let restore_wire = previous.is_some_and(|p| !p.wireframe_allowed) && policy.wireframe_allowed;
     if !policy.wireframe_allowed || restore_wire {
@@ -396,6 +397,8 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::StartSkyPerfSweep { .. } => "StartSkyPerfSweep",
         RenderCommand::TileCost(..) => "TileCost",
         RenderCommand::BatchBegin(..) => "BatchBegin",
+        RenderCommand::SettingsBatch(..) => "SettingsBatch",
+        RenderCommand::FinishSettingsUpdate(..) => "FinishSettingsUpdate",
         RenderCommand::BatchLabel(..) => "BatchLabel",
         RenderCommand::BatchEnd => "BatchEnd",
         RenderCommand::Resize(..) => "Resize",
@@ -422,6 +425,7 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::SetShaderComplexity(..) => "SetShaderComplexity",
         RenderCommand::SetDebugVolumes { .. } => "SetDebugVolumes",
         RenderCommand::SetEntityMarkers(..) => "SetEntityMarkers",
+        RenderCommand::SetCollisionDebugMesh { .. } => "SetCollisionDebugMesh",
         RenderCommand::SetCoastalDebugMesh(..) => "SetCoastalDebugMesh",
         RenderCommand::SetCoastalWater { .. } => "SetCoastalWater",
         RenderCommand::SetRelightBakeDeferred(..) => "SetRelightBakeDeferred",
@@ -1427,6 +1431,9 @@ pub(in crate::renderer) fn render_thread_main(
     let mut neon_compositor_ready_notified = false;
     let mut last_stage_token: Option<u64> = None;
     let mut batch_timing: Option<RenderBatchTiming> = None;
+    let mut settings_commands = std::collections::VecDeque::<RenderCommand>::new();
+    let mut last_settings_update_presented = None;
+    let mut settings_update_finished = None;
 
     let mut deferred_load_map = None;
     // Separate queue/deferred-upload/first-render intervals. The old
@@ -1650,7 +1657,7 @@ pub(in crate::renderer) fn render_thread_main(
                     stop_for_device_loss(&proxy, renderer, companion_renderers);
                     return;
                 }
-                let received = command_rx.try_recv();
+                let received = settings_commands.pop_front().map(Ok).unwrap_or_else(|| command_rx.try_recv());
                 if received.is_ok() && !matches!(received.as_ref(), Ok(RenderCommand::SetCombatUi { .. })) {
                     // Some commands mutate state owned by the render-snapshot
                     // mailbox. A combat HUD update only touches UI fields and
@@ -1754,6 +1761,13 @@ pub(in crate::renderer) fn render_thread_main(
                         eprintln!("[SKY SWEEP] starting six-phase Unified sky experiment -> {}", stem.display());
                         sky_sweep = Some(SkyPerfSweep::new(stem, frames, &mut renderer));
                     }
+                    Ok(RenderCommand::SettingsBatch(commands)) => {
+                        debug_assert!(settings_commands.is_empty());
+                        settings_commands.extend(commands);
+                    }
+                    Ok(RenderCommand::FinishSettingsUpdate(serial)) => {
+                        settings_update_finished = Some(serial);
+                    }
                     Ok(RenderCommand::BatchBegin(title)) => {
                         renderer.begin_settings_batch();
                         batch_timing = Some(RenderBatchTiming::new(title));
@@ -1765,6 +1779,9 @@ pub(in crate::renderer) fn render_thread_main(
                     }
                     Ok(RenderCommand::BatchEnd) => {
                         let finish_started = Instant::now();
+                        // Recreate the final scene targets before activating a
+                        // deferred variant, not a variant for the old targets.
+                        renderer.apply_pending_scene_rebuild();
                         renderer.end_settings_batch();
                         if let Some(mut batch) = batch_timing.take() {
                             batch.current = "(deferred world pipeline variant)".to_owned();
@@ -1868,6 +1885,11 @@ pub(in crate::renderer) fn render_thread_main(
                     }
                     Ok(RenderCommand::SetEntityMarkers(mesh)) => {
                         renderer.set_entity_markers(mesh);
+                    }
+                    Ok(RenderCommand::SetCollisionDebugMesh { map_hash, xray, mesh }) => {
+                        if mesh.is_none() || renderer.world.as_ref().is_some_and(|world| world.remap_asset_hash == map_hash) {
+                            renderer.debug_volumes.set_collision_mesh(&renderer.device, mesh.as_ref(), xray);
+                        }
                     }
                     Ok(RenderCommand::SetCoastalDebugMesh(mesh)) => {
                         renderer.set_coastal_debug_mesh(mesh);
@@ -2826,6 +2848,14 @@ pub(in crate::renderer) fn render_thread_main(
             }
             loop_sections.mailbox_ms = lap(&mut loop_mark);
         }
+        if renderer.ui_state.settings_update_present.is_some()
+            && renderer.ui_state.settings_update_present == last_settings_update_presented {
+            // The displayed levelshot remains on screen until the app has
+            // assembled the final settings batch. Do not draw a world frame
+            // against half-written runtime atomics in the interim.
+            thread::sleep(Duration::from_millis(1));
+            continue;
+        }
         let zero_surface = renderer.size.width == 0 || renderer.size.height == 0;
         // A visible companion/stream and explicit Studio/export work must keep
         // their existing rendering behavior. The main surface itself may still
@@ -2907,7 +2937,7 @@ pub(in crate::renderer) fn render_thread_main(
         }else{fps_cap};
         renderer.world_gi_bake_budget=world_gi_pacer.step(frame_loop_started,&mut renderer,bake_cap,previous_graph_frame_complete,preparation_only);
         if !preparation_only { renderer.frame_time_graph.sample(
-            frame_loop_started,
+            frame_loop_started, snapshot.scene_at,
             previous_graph_frame_complete.then_some(&last_info),
             renderer.gpu_profiler.latest,
             renderer.gpu_profiler.latest_generation,
@@ -3140,6 +3170,21 @@ pub(in crate::renderer) fn render_thread_main(
         };
         match render_result {
             Ok(info) => {
+                if snapshot.hitch_record && !preparation_only {
+                    let rendered = info.late_latch.map_or([frame_camera.yaw, frame_camera.pitch], |v| v.angles);
+                    let cluster = renderer.world.as_ref().and_then(|w| w.visibility.as_ref())
+                        .and_then(|vis| vis.cluster_at(crate::scene::jka_position(snapshot.camera.position.to_array())));
+                    if let Ok(mut latest) = crate::performance::HITCH_SCENE.try_lock() {
+                        *latest = Some(crate::performance::SceneSample {
+                            generation: applied_snapshot_generation,
+                            scene_at: snapshot.scene_at,
+                            render_at: frame_loop_started,
+                            published: [snapshot.camera.yaw, snapshot.camera.pitch],
+                            rendered,
+                            cluster,
+                        });
+                    }
+                }
                 surface_retry_at = None;
                 if let Some(token) = pending_video_display_present.take() {
                     let _ = proxy.send_event(UserEvent::VideoDisplayPresented(token));
@@ -3316,6 +3361,20 @@ pub(in crate::renderer) fn render_thread_main(
                 for scene_frame in renderer.take_companion_scene_ready() {
                     if let Some(worker) = companion_renderers.get(&scene_frame.id) {
                         worker.publish_scene(scene_frame);
+                    }
+                }
+                if let Some(serial) = renderer.ui_state.settings_update_present
+                    .filter(|_| !renderer.egui_active && renderer.ui_state.loading.is_some()) {
+                    if last_settings_update_presented != Some(serial) {
+                        last_settings_update_presented = Some(serial);
+                        let _ = proxy.send_event(UserEvent::SettingsUpdatePresented(serial));
+                    }
+                }
+                if settings_update_finished.is_some()
+                    && renderer.pipeline_jobs.progress().is_none_or(|p| p.finished >= p.total)
+                    && renderer.world_variant_pending.is_none() {
+                    if let Some(serial) = settings_update_finished.take() {
+                        let _ = proxy.send_event(UserEvent::SettingsUpdateFinished(serial));
                     }
                 }
                 if renderer.ui_state.video_restart_loading && !restart_loading_notified {
@@ -3576,6 +3635,11 @@ pub(in crate::renderer) fn render_thread_main(
             }
         }
 
+        if preparation_only || !snapshot.window_focused {
+            if let Some(serial) = settings_update_finished.take() {
+                let _ = proxy.send_event(UserEvent::SettingsUpdateFinished(serial));
+            }
+        }
         // A map must finish loading while the game is Alt+Tabbed. A hidden
         // window prepares frames without presenting; an unfocused one can also
         // keep timing out or reporting Occluded. Either way, report the

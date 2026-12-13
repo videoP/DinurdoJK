@@ -737,7 +737,10 @@ fn combine_lamp_shadow_candidates(
 ) -> Vec<usize> {
     // (representative index, representative score, priority, strongest score
     // among every enabled contributor). The latter controls fixture ranking.
-    let mut combined: Vec<Option<(usize, f32, u8, f32)>> = vec![None; lights.len()];
+    // Keyed by group: sized by the candidates, not the whole light catalog
+    // (called per character per frame). The final sort is a total order.
+    let mut combined: std::collections::HashMap<usize, Option<(usize, f32, u8, f32)>> =
+        std::collections::HashMap::with_capacity(candidates.len());
     for &(index, score) in candidates {
         let group = group_by_light[index];
         let light = lights[index];
@@ -746,7 +749,7 @@ fn combine_lamp_shadow_candidates(
             && super::lightmap_local::source_enabled(&light, super::lightmap_local::AUTHORED);
         let flare_only = light.shader_promotion_mask == super::lightmap_local::FLARES;
         let preference = if authored { 3 } else if flare_only { 1 } else { 2 };
-        let previous = &mut combined[group];
+        let previous = combined.entry(group).or_insert(None);
         match previous {
             Some((old_index, old_score, old_pref, group_score)) => {
                 *group_score = (*group_score).max(score);
@@ -760,13 +763,28 @@ fn combine_lamp_shadow_candidates(
             None => { *previous=Some((index,score,preference,score)); }
         }
     }
-    let mut representatives: Vec<_> = combined.into_iter().flatten()
+    let mut representatives: Vec<_> = combined.into_values().flatten()
         .map(|(index,_,_,group_score)|(index,group_score)).collect();
     representatives.sort_by(|(a_index, a_score), (b_index, b_score)| {
         b_score.total_cmp(a_score).then_with(|| a_index.cmp(b_index))
     });
     representatives.truncate(MAX_LOCAL_SHADOW_LIGHTS);
     representatives.into_iter().map(|(index, _)| index).collect()
+}
+
+/// Focus-independent lamp facts reused across selections and frames (capsule
+/// shadows select per character, every frame). `world.dynamic_lights` is fixed
+/// at world upload, so the per-light flag and camera-PVS filters depend only
+/// on the key: world, camera cluster (`world.last_cluster`), selection flags
+/// and `baked_sources`. Any change rebuilds the memo.
+#[derive(Default)]
+pub(in crate::renderer) struct LampSelectMemo {
+    key: Option<(usize, u64, Option<Option<usize>>, u32, u32, u8, usize)>,
+    baked: Vec<bool>,
+    /// Lights passing every focus-independent filter, ascending index.
+    eligible: Vec<usize>,
+    /// BSP cluster of each eligible baked lamp (None = outside the PVS tree).
+    lamp_cluster: Vec<Option<usize>>,
 }
 
 pub(in crate::renderer) fn select_relevant_shadow_lights(
@@ -778,25 +796,49 @@ pub(in crate::renderer) fn select_relevant_shadow_lights(
     shader_promotion_mask: u32,
     baked_sources: u32,
 ) -> Vec<usize> {
-    // Compute enabled provenance once rather than searching the bake catalog
-    // for each candidate. Flare sources are shadow-only and are not baked.
-    let mut baked_indices = vec![false; world.dynamic_lights.len()];
-    for (index, light) in &world.static_bake_sources {
-        if let Some(enabled) = baked_indices.get_mut(*index) {
-            *enabled |= super::lightmap_local::shadow_source_enabled(light, baked_sources);
+    select_relevant_shadow_lights_memo(
+        world, focus, include_point_lights, include_authored_area_lights,
+        shader_promotion_enabled, shader_promotion_mask, baked_sources,
+        &mut LampSelectMemo::default(),
+    )
+}
+
+/// Same selection as [`select_relevant_shadow_lights`]. Its filters are pure
+/// conjunctions, so the focus-independent ones are evaluated once per memo key
+/// and only the focus-dependent score and player-PVS test run per call.
+pub(in crate::renderer) fn select_relevant_shadow_lights_memo(
+    world: &WorldGpu,
+    focus: Vec3,
+    include_point_lights: bool,
+    include_authored_area_lights: bool,
+    shader_promotion_enabled: bool,
+    shader_promotion_mask: u32,
+    baked_sources: u32,
+    memo: &mut LampSelectMemo,
+) -> Vec<usize> {
+    let count = world.dynamic_lights.len();
+    let flags = u8::from(include_point_lights)
+        | u8::from(include_authored_area_lights) << 1
+        | u8::from(shader_promotion_enabled) << 2;
+    let key = (world as *const WorldGpu as usize, world.remap_asset_hash, world.last_cluster,
+        baked_sources, shader_promotion_mask, flags, count);
+    if memo.key != Some(key) {
+        // Compute enabled provenance once rather than searching the bake
+        // catalog per candidate. Flare sources are shadow-only, not baked.
+        let mut baked = vec![false; count];
+        for (index, light) in &world.static_bake_sources {
+            if let Some(enabled) = baked.get_mut(*index) {
+                *enabled |= super::lightmap_local::shadow_source_enabled(light, baked_sources);
+            }
         }
-    }
-    let candidates = world
-        .dynamic_lights
-        .iter()
-        .copied()
-        .enumerate()
-        .filter_map(|(index, light)| {
-            let baked = baked_indices[index];
-            if baked && !inferred_lamp_in_player_pvs(world.visibility.as_ref(),light,focus) {return None;}
-            if index >= world.runtime_light_count && !baked { return None; }
+        let visibility = world.visibility.as_ref();
+        let mut eligible = Vec::new();
+        let mut lamp_cluster = Vec::new();
+        for (index, light) in world.dynamic_lights.iter().copied().enumerate() {
+            let is_baked = baked[index];
+            if index >= world.runtime_light_count && !is_baked { continue; }
             if !light.surface_lighting {
-                return None;
+                continue;
             }
             let is_area = light.emitter_normal.iter().any(|value| value.abs() > 1e-6);
             if is_area {
@@ -810,29 +852,50 @@ pub(in crate::renderer) fn select_relevant_shadow_lights(
                 } else {
                     include_authored_area_lights
                 };
-                if !enabled && !baked {
-                    return None;
+                if !enabled && !is_baked {
+                    continue;
                 }
             }
-            if !is_area && !include_point_lights && !baked {
-                return None;
+            if !is_area && !include_point_lights && !is_baked {
+                continue;
             }
             // Cubemaps cover both hemispheres, including two-sided glow.
             if !local_light_is_pvs_relevant(world, light) {
-                return None;
+                continue;
             }
-            let score = local_shadow_importance(
-                light,
-                focus,
-                world.local_shadows.active_light_indices.contains(&index),
-            );
-            (score > 0.0).then_some((index, score))
-        })
-        .collect::<Vec<_>>();
+            eligible.push(index);
+            lamp_cluster.push(if is_baked {
+                visibility.and_then(|vis| vis.cluster_at(scene::jka_position(light.position)))
+            } else { None });
+        }
+        *memo = LampSelectMemo { key: Some(key), baked, eligible, lamp_cluster };
+    }
+    // inferred_lamp_in_player_pvs, with the lamp cluster memoized and the
+    // focus cluster looked up at most once per call.
+    let visibility = world.visibility.as_ref();
+    let mut focus_cluster: Option<Option<usize>> = None;
+    let mut candidates = Vec::new();
+    for (slot, &index) in memo.eligible.iter().enumerate() {
+        let light = world.dynamic_lights[index];
+        let score = local_shadow_importance(
+            light,
+            focus,
+            world.local_shadows.active_light_indices.contains(&index),
+        );
+        if !(score > 0.0) { continue; }
+        if memo.baked[index] {
+            if let (Some(vis), Some(lamp)) = (visibility, memo.lamp_cluster[slot]) {
+                let from = *focus_cluster
+                    .get_or_insert_with(|| vis.cluster_at(scene::jka_position(focus.to_array())));
+                if !vis.visible(from, &[lamp]) { continue; }
+            }
+        }
+        candidates.push((index, score));
+    }
     combine_lamp_shadow_candidates(
         &world.dynamic_lights,
         &world.lamp_shadow_group_by_light,
-        &baked_indices,
+        &memo.baked,
         baked_sources,
         &candidates,
     )

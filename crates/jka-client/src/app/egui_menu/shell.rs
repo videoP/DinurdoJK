@@ -1,6 +1,6 @@
 //! Shell.
 use crate::app::egui_menu::{
-    confirmation_dialog, theme, App, ApplyVideoPath, Duration,
+    confirmation_dialog, theme, App, Duration,
     EguiRenderData, ElementState, FrontendPage, Instant, KeyCode, KeyEvent, MapEditor, MouseButton,
     OverlayMode, PhysicalKey, RenderCommand, VideoSection, Window, WindowEvent, GUTTER, SETUP_TABS, SETUP_TAB_MOD, SETUP_TAB_PK3, SETUP_TAB_STREAMER, SETUP_TAB_MOVEMENT, SETUP_TAB_VIDEO, TOP_CONTROLS,
     TOP_ITEMS, TOP_PROFILE, TOP_RESUME, TOP_SETUP, TOP_VOTE, TOP_SCREENSHOT, TOP_DOWNLOADS,
@@ -422,6 +422,9 @@ impl App {
     }
 
     pub(in crate::app) fn tick_egui_menu(&mut self) {
+        if self.settings_update.is_some() {
+            return;
+        }
         if self.relight_bake_deferred && !self.egui_menu_active() {
             self.relight_bake_deferred = false;
             self.render_command(RenderCommand::SetRelightBakeDeferred(false));
@@ -494,7 +497,7 @@ impl App {
         let present_token = self.frontend_stage_token();
         let egui::FullOutput {
             platform_output,
-            mut textures_delta,
+            textures_delta,
             shapes,
             pixels_per_point,
             ..
@@ -511,29 +514,6 @@ impl App {
         // leave the egui arrow visible on top of the crosshair.
         window.set_cursor_visible(!self.captured);
         self.egui_state = Some(state);
-
-        // Applying display/backend changes recreates both the wgpu renderer and
-        // egui state. Defer that until Context::run has fully returned so this
-        // frame cannot overwrite the freshly-reset egui integration.
-        let mut after_paint = None;
-        if std::mem::take(&mut self.egui_apply_video_requested) {
-            match self.begin_apply_video_settings() {
-                Some(ApplyVideoPath::RestartRenderer) => {
-                    // The current egui context/renderer are about to be discarded, so
-                    // these deltas intentionally have no target. Clear them explicitly
-                    // before dropping to satisfy egui's integration contract.
-                    textures_delta.clear();
-                    self.restart_renderer_internal(true);
-                    return;
-                }
-                // Live display and map-data changes keep the renderer and egui
-                // alive, so this frame must still be delivered; apply after it.
-                path @ (Some(ApplyVideoPath::LiveDisplay) | Some(ApplyVideoPath::LiveDisplayAndMap) | Some(ApplyVideoPath::ReprepareMap)) => {
-                    after_paint = path;
-                }
-                None => {}
-            }
-        }
 
         let paint_jobs = {
             let _activity = crate::thread_activity::activity(
@@ -554,11 +534,12 @@ impl App {
         self.egui_renderer_active = true;
         self.egui_repaint_requested = false;
         self.egui_last_frame = Instant::now();
-        match after_paint {
-            Some(ApplyVideoPath::LiveDisplay) => self.apply_display_live(true),
-            Some(ApplyVideoPath::LiveDisplayAndMap) => self.apply_display_and_map(),
-            Some(ApplyVideoPath::ReprepareMap) => self.apply_map_settings(),
-            _ => {}
+        if std::mem::take(&mut self.egui_apply_video_requested) {
+            self.apply_video_settings();
+        }
+        if self.settings_update.is_some() && self.egui_renderer_active {
+            self.render_command(RenderCommand::SetEgui(None));
+            self.egui_renderer_active = false;
         }
     }
 
@@ -745,9 +726,6 @@ impl App {
     }
 
     pub(in crate::app) fn select_top_menu(&mut self, index: usize) {
-        if index != TOP_SETUP && self.hold_setup_exit(crate::app::settings_page::SetupExit::TopMenu(index)) {
-            return;
-        }
         self.controls_waiting_for_key = false;
         if index != TOP_SETUP {
             super::settings_search::clear_query(&self.egui_ctx);

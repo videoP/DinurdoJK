@@ -201,12 +201,12 @@ impl App {
             }
             if world_gi && mode == 1 {
                 if self.rc_hit_table_restart_pending() {
-                    rows.note("WORLD GI: APPLY VIDEO SETTINGS to prepare this map", Tone::Warning);
+                    rows.note("WORLD GI: RELOAD MAP to prepare this map", Tone::Warning);
                 } else if let Some((progress, status)) = self.world_gi_progress {
                     let text = if progress < 1000 { format!("{status} — {:.1}%", progress as f32 / 10.0) } else { status.to_owned() };
                     rows.note(&text, Tone::Faint);
                 } else { rows.note("WORLD GI: WAITING FOR PREPARATION", Tone::Faint); }
-                rows.note("Cached World GI uses an independent lightmap receiver; fragment mode 5 is supported. First enable may require Apply Video Settings; toggling with a prepared hit table is live.", Tone::Faint);
+                rows.note("Cached World GI uses an independent lightmap receiver; fragment mode 5 is supported. First enable may require the pending renderer update; toggling with a prepared hit table is live.", Tone::Faint);
             }
             if dynamic_gi || (world_gi && mode != 1) {
                 rows.note("Realtime shaded GI still requires hardware ray queries and fragment mode 1. Cached World GI is independent.", Tone::Faint);

@@ -84,7 +84,7 @@ float3 shoulder(float3 exposed) {
 float3 night_floor(float y) {
     let below = 1.0 - abs(y);
     let squared = below * below;
-    return GRADE_FLOOR * (squared * squared * GRADE_FLOOR_HORIZON + 1.0);
+    return GRADE_FLOOR * (squared * squared * GRADE_FLOOR_HORIZON + 1.0) * sky.haze.z;
 }
 
 
@@ -139,7 +139,7 @@ SunSky sun_sky_scalar_irradiance(float3 point_km) {
     let s = get_sun_and_sky_scalar_irradiance(
         air, transmittance_table, irradiance_table, linear_clamp, point_km, sky.sun_direction,
     );
-    return SunSky(s.sun * sky.direct_scale, s.skylight * sky.diffuse_scale + GRADE_FLOOR * (2.0 * PI));
+    return SunSky(s.sun * sky.direct_scale, s.skylight * sky.diffuse_scale + GRADE_FLOOR * sky.haze.z * (2.0 * PI));
 }
 
 
@@ -148,7 +148,7 @@ SunSky sun_sky_irradiance(float3 point_km, float3 normal) {
         air, transmittance_table, irradiance_table, linear_clamp, point_km, normal, sky.sun_direction,
     );
     let up = dot(normal, normalize(point_km)) * 0.5 + 0.5;
-    return SunSky(s.sun * sky.direct_scale, s.skylight * sky.diffuse_scale + GRADE_FLOOR * (PI * up));
+    return SunSky(s.sun * sky.direct_scale, s.skylight * sky.diffuse_scale + GRADE_FLOOR * sky.haze.z * (PI * up));
 }
 
 
@@ -205,8 +205,7 @@ float3 dome_sky(float3 direction, bool from_sea, float shadow_length) {
     let along = held(direction, origin.y);
     
     
-    let night = select(from_sea, 1.0, sky.haze.z);
-    return shoulder(scattered_along(origin, along, direction, shadow_length)) + night_floor(direction.y) * night;
+    return shoulder(scattered_along(origin, along, direction, shadow_length)) + night_floor(direction.y);
 }
 
 
@@ -285,8 +284,8 @@ struct Ambient {
     }
     let down = get_transmittance_to_top_atmosphere_boundary(air, transmittance_table, r, 0.0);
     return Ambient(
-        above / PI + GRADE_FLOOR,
-        sea * (SEA_ALBEDO / PI) * lerp(float3(1.0), down, 0.5) + GRADE_FLOOR * 0.5,
+        above / PI + GRADE_FLOOR * sky.haze.z,
+        sea * (SEA_ALBEDO / PI) * lerp(float3(1.0), down, 0.5) + GRADE_FLOOR * sky.haze.z * 0.5,
     );
 }
 

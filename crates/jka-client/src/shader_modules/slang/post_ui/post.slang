@@ -341,16 +341,7 @@ float depth_at_pixel(int2 pixel) {
     let max_pixel = int2(int(dims.x) - 1, int(dims.y) - 1);
     return djk_load(linear_depth_texture, clamp(pixel, int2(0), max_pixel), 0).x;
 }
-
-float depth_at_uv(float2 uv) {
-    let dims = djk_dimensions(linear_depth_texture);
-    let dims_f = float2(float(dims.x), float(dims.y));
-    let pixel = int2(
-        int(clamp(uv.x, 0.0, 0.999999) * dims_f.x),
-        int(clamp(uv.y, 0.0, 0.999999) * dims_f.y)
-    );
-    return depth_at_pixel(pixel);
-}
+#include "djk_shared/screen__depth_at_uv_3981d348f1e8.slang"
 bool valid_depth(float depth) {
     return depth > 0.0 && depth < 999999.0;
 }
@@ -3196,324 +3187,28 @@ float3 thermal_post_color(float2 uv, float2 position) {
     rgb *= 1.0 - 0.5 * smoothstep(0.55, 1.05, length(from_centre));
     return pow(thermal_srgb_decode(rgb), float3(1.0 / gamma));
 }
-
-struct WeatherSurfaceSettings {
-    float4 amount_distance;
-    float4 puddle;
-    float4 occlusion_uv;
-    uint4 occlusion_size;
-    float4 look;
-    float4 film_fade;
-    float4 sun_direction;
-    float4 sun_radiance;
-    float4 wind;
-    float4 wake_info;
-    float4 wake_a[24];
-    float4 wake_b[24];
-};
+#include "djk_shared/simulation__WeatherSurfaceSettings_93295944df02.slang"
 
 static const float WEATHER_NO_COVER = -1.0e19;
 static const float WEATHER_PI = 3.14159265359;
-
-float weather_hash12(float2 p) {
-    let p3 = frac(float3(p.x, p.y, p.x) * 0.1031);
-    let q = p3 + float3(dot(p3, p3.yzx + float3(33.33)));
-    return frac((q.x + q.y) * q.z);
-}
-
-float2 weather_hash22(float2 p) {
-    return float2(
-        weather_hash12(p + float2(17.17, 3.11)),
-        weather_hash12(p + float2(5.73, 41.91))
-    );
-}
-
-float weather_value_noise(float2 p) {
-    let cell = floor(p);
-    let f = frac(p);
-    let u = f * f * f * (f * (f * 6.0 - float2(15.0)) + float2(10.0));
-    let n00 = weather_hash12(cell);
-    let n10 = weather_hash12(cell + float2(1.0, 0.0));
-    let n01 = weather_hash12(cell + float2(0.0, 1.0));
-    let n11 = weather_hash12(cell + float2(1.0, 1.0));
-    return lerp(lerp(n00, n10, u.x), lerp(n01, n11, u.x), u.y);
-}
-
-float weather_relief(float2 world_xz) {
-    let rotation = float2x2(0.8, 0.6, -0.6, 0.8);
-    var p = world_xz / 210.0;
-    let n0 = weather_value_noise(p);
-    p = mul(p, rotation) * 2.37 + float2(17.3, 5.1);
-    let n1 = weather_value_noise(p);
-    p = mul(p, rotation) * 2.41 + float2(3.7, 11.9);
-    let n2 = weather_value_noise(p);
-    return 0.62 * n0 + 0.26 * n1 + 0.12 * n2;
-}
-
-float weather_puddle_cluster(float2 world_xz) {
-    return weather_value_noise(world_xz / 900.0 + float2(31.7, 7.3));
-}
+#include "djk_shared/simulation__weather_hash12_cde838ef3e67.slang"
 
 struct WeatherField {
     float exposure;
     float flat_area;
     float basin;
 };
-
-WeatherField weather_default_field() {
-    var field : WeatherField = {};
-    field.exposure = 1.0;
-    field.flat_area = 0.0;
-    field.basin = 0.0;
-    return field;
-}
-
-float weather_exposure_from_cover(float cover_y, float surface_y) {
-    if (cover_y <= WEATHER_NO_COVER) {
-        return 1.0;
-    }
-    return 1.0 - smoothstep(6.0, 24.0, cover_y - surface_y);
-}
-
-float4 weather_field_load(Texture2D<float4> field, int2 texel) {
-    let dims = djk_dimensions(field);
-    let last = int2(int(dims.x) - 1, int(dims.y) - 1);
-    return djk_load(field, clamp(texel, int2(0), last), 0);
-}
-
-float weather_slope_slack(float normal_y, float texel_units) {
-    let ny = clamp(normal_y, 0.0, 1.0);
-    if (ny < 0.25) {
-        return 0.0;
-    }
-    let tangent = sqrt(max(1.0 - ny * ny, 0.0)) / ny;
-    return min(tangent * texel_units * 1.5, 40.0);
-}
+#include "djk_shared/simulation__weather_default_field_a2e146fa32ff.slang"
 
 static const float WEATHER_SHELTER_GAIN = 2.0;
-
-float4 weather_shelter_load(Texture2D<float4> field, int2 texel) {
-    let dims = djk_dimensions(field, 1);
-    let last = int2(int(dims.x) - 1, int(dims.y) - 1);
-    return djk_load(field, clamp(texel, int2(0), last), 1);
-}
-
-float weather_shelter_window(float4 stats, float cover_y) {
-    let beneath_all = smoothstep(6.0, 24.0, stats.y - cover_y);
-    let beneath_some = smoothstep(6.0, 24.0, stats.x - cover_y);
-    return lerp(stats.z, 1.0, beneath_all) * beneath_some;
-}
-
-WeatherField weather_sample_field(Texture2D<float4> field, float3 world, float2 min_xz, float2 inverse_extent, float normal_y) {
-    var result = weather_default_field();
-    let uv = (world.xz - min_xz) * inverse_extent;
-    if (any(uv <= float2(0.0)) || any(uv >= float2(1.0))) {
-        return result;
-    }
-    let dims = float2(djk_dimensions(field));
-    let position = uv * dims - float2(0.5);
-    let base = int2(floor(position));
-    let blend = frac(position);
-
-    let s00 = weather_field_load(field, base);
-    let s10 = weather_field_load(field, base + int2(1, 0));
-    let s01 = weather_field_load(field, base + int2(0, 1));
-    let s11 = weather_field_load(field, base + int2(1, 1));
-
-    let cover_y = world.y + weather_slope_slack(normal_y, 1.0 / max(inverse_extent.x * dims.x, 1.0e-6));
-    let e00 = weather_exposure_from_cover(s00.x, cover_y);
-    let e10 = weather_exposure_from_cover(s10.x, cover_y);
-    let e01 = weather_exposure_from_cover(s01.x, cover_y);
-    let e11 = weather_exposure_from_cover(s11.x, cover_y);
-    result.exposure = lerp(lerp(e00, e10, blend.x), lerp(e01, e11, blend.x), blend.y);
-
-    if (djk_num_levels(field) > 1u) {
-
-        let soft_cover_y = world.y + weather_slope_slack(normal_y, 32.0);
-        let shelter_position = uv * float2(djk_dimensions(field, 1)) - float2(0.5);
-        let shelter_base = int2(floor(shelter_position));
-        let shelter_blend = frac(shelter_position);
-        let w00 = weather_shelter_window(weather_shelter_load(field, shelter_base), soft_cover_y);
-        let w10 = weather_shelter_window(weather_shelter_load(field, shelter_base + int2(1, 0)), soft_cover_y);
-        let w01 = weather_shelter_window(weather_shelter_load(field, shelter_base + int2(0, 1)), soft_cover_y);
-        let w11 = weather_shelter_window(weather_shelter_load(field, shelter_base + int2(1, 1)), soft_cover_y);
-        let shelter = lerp(lerp(w00, w10, shelter_blend.x), lerp(w01, w11, shelter_blend.x), shelter_blend.y);
-        result.exposure = min(result.exposure, 1.0 - clamp(shelter * WEATHER_SHELTER_GAIN, 0.0, 1.0));
-    }
-
-    let m00 = 1.0 - smoothstep(6.0, 20.0, abs(s00.y - world.y));
-    let m10 = 1.0 - smoothstep(6.0, 20.0, abs(s10.y - world.y));
-    let m01 = 1.0 - smoothstep(6.0, 20.0, abs(s01.y - world.y));
-    let m11 = 1.0 - smoothstep(6.0, 20.0, abs(s11.y - world.y));
-    result.flat_area = lerp(
-        lerp(s00.z * m00, s10.z * m10, blend.x),
-        lerp(s01.z * m01, s11.z * m11, blend.x),
-        blend.y
-    );
-    result.basin = lerp(
-        lerp(s00.w * m00, s10.w * m10, blend.x),
-        lerp(s01.w * m01, s11.w * m11, blend.x),
-        blend.y
-    );
-    return result;
-}
+#include "djk_shared/simulation__weather_shelter_load_994cc392bf57.slang"
 
 struct WeatherPuddle {
     float coverage;
     float depth;
     float damp;
 };
-
-WeatherPuddle weather_puddle_shape(WeatherField field, float2 world_xz, float accumulation, float scatter_amount) {
-    var puddle : WeatherPuddle = {};
-    puddle.coverage = 0.0;
-    puddle.depth = 0.0;
-    puddle.damp = 0.0;
-
-    var level = 0.0;
-    if (field.basin > 0.001) {
-        level = field.basin * (0.14 + 1.6 * accumulation);
-    }
-    if (field.flat_area > 0.02 && scatter_amount > 0.01) {
-        let eligibility = smoothstep(0.05, 0.6, field.flat_area);
-        let amount = sqrt(smoothstep(0.0, 1.0, scatter_amount));
-        let cluster = weather_puddle_cluster(world_xz);
-        let scatter_level = amount * (0.235 + 0.15 * accumulation + (cluster - 0.5) * 0.14);
-        level = max(level, scatter_level * eligibility);
-    }
-    if (level <= 0.001) {
-        return puddle;
-    }
-
-    let submerged = level - weather_relief(world_xz);
-
-    puddle.coverage = smoothstep(0.0, 0.055, submerged);
-    puddle.depth = clamp(submerged / 0.10, 0.0, 1.0);
-
-    puddle.damp = smoothstep(-0.18, 0.0, submerged);
-    return puddle;
-}
-
-float2 weather_ripple_ring(float2 world_xz, float time_seconds, float2 uv_offset, float phase_offset, float cell_size) {
-    let uv = world_xz / cell_size + uv_offset;
-    let cell = floor(uv);
-    let local = frac(uv);
-    let random = weather_hash22(cell + uv_offset * 19.0);
-
-    let centre = float2(0.30) + random * 0.40;
-    let delta = local - centre;
-    let dist = max(length(delta), 0.001);
-
-    let age = frac(time_seconds * (0.52 * 96.0 / cell_size) + phase_offset
-        + weather_hash12(cell + uv_offset * 31.0));
-    let radius = lerp(0.03, 0.27, age);
-    let behind = radius - dist;
-    let packet = smoothstep(-0.03, 0.02, behind) * (1.0 - smoothstep(0.10, 0.30, behind));
-    let birth = smoothstep(0.0, 0.06, age);
-    let fade = 1.0 - smoothstep(0.55, 1.0, age);
-    return (delta / dist) * (cos(behind * 46.0) * packet * birth * fade);
-}
-
-float2 weather_capillary_gradient(float2 world_xz, float time_seconds, float2 wind, float rain_strength) {
-    let shimmer = float2(
-        sin(world_xz.x * 0.092 + world_xz.y * 0.037 + time_seconds * 2.7)
-            + 0.55 * sin(world_xz.y * 0.121 - time_seconds * 3.2),
-        cos(world_xz.y * 0.086 - world_xz.x * 0.031 - time_seconds * 2.9)
-            + 0.50 * cos(world_xz.x * 0.115 + time_seconds * 3.5)
-    ) * (0.07 * rain_strength);
-
-    let speed = length(wind);
-    let drive = clamp(speed / 500.0, 0.0, 1.0);
-    if (drive <= 0.001) {
-        return shimmer;
-    }
-    let direction = wind / speed;
-    let along = dot(world_xz, direction);
-    let across = dot(world_xz, float2(-direction.y, direction.x));
-    let phase = along * 0.16 - time_seconds * (2.0 + 5.0 * drive)
-        + sin(across * 0.05 + time_seconds * 0.3) * 1.5;
-    let chop = 0.6 * cos(phase)
-        + 0.4 * cos(along * 0.23 - time_seconds * (3.2 + 7.0 * drive) + across * 0.11);
-    return shimmer + direction * (chop * (0.03 + 0.20 * drive));
-}
-
-float2 weather_water_gradient(float2 world_xz, float time_seconds, float rain_strength, float2 wind, float detail) {
-    let weights = clamp(
-        (float4(rain_strength) - float4(0.0, 0.25, 0.50, 0.75)) * 4.0,
-        float4(0.0),
-        float4(1.0)
-    );
-    var rings = float2(0.0);
-    if (weights.x > 0.0) {
-        rings += weather_ripple_ring(world_xz, time_seconds, float2( 0.25,  0.00), 0.00, 30.0) * weights.x;
-    }
-    if (weights.y > 0.0) {
-        rings += weather_ripple_ring(world_xz, time_seconds, float2(-0.55,  0.30), 0.31, 26.0) * weights.y;
-    }
-    if (weights.z > 0.0) {
-        rings += weather_ripple_ring(world_xz, time_seconds, float2( 0.60,  0.85), 0.57, 34.0) * weights.z;
-    }
-    if (weights.w > 0.0) {
-        rings += weather_ripple_ring(world_xz, time_seconds, float2( 0.50, -0.75), 0.79, 22.0) * weights.w;
-    }
-
-    let fine = clamp((rain_strength - 0.06) * 2.4, 0.0, 1.0) * clamp(detail, 0.0, 1.0);
-    if (fine > 0.001) {
-        rings += weather_ripple_ring(world_xz, time_seconds, float2( 0.13,  0.41), 0.17, 16.0) * (fine * 0.55);
-        rings += weather_ripple_ring(world_xz, time_seconds, float2(-0.37, -0.22), 0.63, 13.0) * (fine * 0.45);
-    }
-    return rings + weather_capillary_gradient(world_xz, time_seconds, wind, rain_strength);
-}
-
-float3 weather_water_normal(float2 gradient, float gain) {
-    return normalize(float3(-gradient.x * gain, 1.0, -gradient.y * gain));
-}
-
-float weather_wake_kind_scale(float kind) {
-    if (kind > 1.5) {
-        return 1.7;
-    }
-    if (kind > 0.5) {
-        return 0.55;
-    }
-    return 1.0;
-}
-
-float water_fresnel(float cos_theta, float roughness) {
-    let curve = pow(1.0 - clamp(cos_theta, 0.0, 1.0), 5.0 * exp(-2.69 * roughness))
-        / (1.0 + 22.7 * pow(roughness, 1.5));
-    return lerp(curve, 1.0, 0.02);
-}
-
-float water_ggx_distribution(float n_dot_h, float alpha) {
-    let a2 = alpha * alpha;
-    let d = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
-    return a2 / max(WEATHER_PI * d * d, 1.0e-6);
-}
-
-float water_smith_visibility(float n_dot_l, float n_dot_v, float alpha) {
-    let a2 = alpha * alpha;
-    let gv = n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2);
-    let gl = n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2);
-    return 0.5 / max(gv + gl, 1.0e-5);
-}
-
-float water_specular(float3 normal, float3 view_direction, float3 light_direction, float roughness) {
-    let n_dot_l = max(dot(normal, light_direction), 0.0);
-    if (n_dot_l <= 0.0) {
-        return 0.0;
-    }
-    let n_dot_v = max(dot(normal, view_direction), 1.0e-3);
-    let half_vector = normalize(light_direction + view_direction);
-    let alpha = max(roughness * roughness, 0.002);
-
-    let grazing = 1.0 - max(dot(half_vector, view_direction), 0.0);
-    let grazing2 = grazing * grazing;
-    let fresnel = 0.02 + 0.98 * grazing2 * grazing2 * grazing;
-    return water_ggx_distribution(max(dot(normal, half_vector), 0.0), alpha)
-        * water_smith_visibility(n_dot_l, n_dot_v, alpha)
-        * fresnel * n_dot_l;
-}
+#include "djk_shared/simulation__weather_puddle_shape_d31b39d91dd3.slang"
 
 #if DJK_RT_REGIONAL
 #include "rt_taa_regional.slang"

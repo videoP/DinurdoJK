@@ -3,11 +3,7 @@
 #include "../translated/wp04_compat.slang"
 [[vk::binding(0, 0)]] Texture2D<float4> color_in : register(t0, space0);
 [[vk::binding(1, 0)]] Texture2D<float> depth_in : register(t1, space0);
-struct Output {
-    [[vk::location(0)]] float4 color : SV_Target0;
-    float depth : SV_Depth;
-};[shader("vertex")]
-float4 vertex(uint i : SV_VertexID) : SV_Position {let p=wp_array_e1a1b28256(float2(-1.0,-1.0),float2(3.0,-1.0),float2(-1.0,3.0));return float4(p[i],0.0,1.0);}
+#include "djk_shared/interface__Output_b7896ebd18bc.slang"
  [shader("fragment")]
 Output fragment(float4 position : SV_Position) {let p=int2(position.xy);return Output(wp_load(color_in, p, 0),wp_load(depth_in, p, 0));}
  [shader("fragment")]

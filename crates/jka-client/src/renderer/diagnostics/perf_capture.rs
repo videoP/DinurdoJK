@@ -106,6 +106,12 @@ const FIELDS: &[&str] = &[
     "model_phase_set_vertex_buffer_calls",
     "model_phase_set_index_buffer_calls",
     "dynamic_model_prepare_ms",
+    "capsule_prepare_ms",
+    "blob_shadow_marks_ms",
+    "capsule_casters",
+    "capsule_fit_misses",
+    "capsule_fit_ms",
+    "capsule_light_ms",
     "dynamic_vertex_stream_upload_bytes",
     "dynamic_index_stream_upload_bytes",
     "gpu_fx_instance_upload_bytes",
@@ -281,7 +287,7 @@ const FIELDS: &[&str] = &[
     "camera_z",
     "camera_yaw",
     "camera_pitch",
-    // APPEND ONLY: audit_summary uses stable legacy numeric indices.
+    // Append new fields at the end to preserve existing CSV column order.
     "encode_scene_before_world_ms",
     "encode_scene_world_branch_ms",
     "encode_scene_after_world_ms",
@@ -301,6 +307,11 @@ const FIELDS: &[&str] = &[
     "shitter_native_enabled",
     "shitter_precompute_requested",
     "shitter_precompute_static_draws",
+    "capsule_geometry",
+    "capsule_mesh_triangles",
+    "capsule_mesh_builds",
+    "capsule_mesh_ms",
+    "capsule_query_casters",
 ];
 
 /// Render-thread loop sections around `Renderer::render()`, measured only
@@ -351,7 +362,7 @@ struct PerfRow {
 }
 
 impl PerfRow {
-    fn from_frame(info: &FrameInfo, renderer: &Renderer, camera: &Camera, client: &crate::renderer::ClientFramePerf, sections: LoopSections) -> Self {
+    fn from_frame(info: &FrameInfo, renderer: &Renderer, camera: &Camera, client: &crate::renderer::ClientFramePerf, sections: LoopSections, frame_interval_ms: f64) -> Self {
         let models = &renderer.dynamic_model_renderer;
         let model_calls = models.perf_phase_calls.get();
         let prepare = &models.perf_prepare;
@@ -445,6 +456,12 @@ impl PerfRow {
                 f64::from(model_calls.set_vertex_buffer),
                 f64::from(model_calls.set_index_buffer),
                 info.dynamic_model_prepare_ms,
+                prepare.capsule_prepare_ms,
+                prepare.blob_marks_ms,
+                f64::from(prepare.capsule.casters),
+                f64::from(prepare.capsule.fit_misses),
+                prepare.capsule.fit_ms,
+                prepare.capsule.light_ms,
                 prepare.vertex_upload_bytes as f64,
                 prepare.index_upload_bytes as f64,
                 bytes(models.scratch_fx_sprite_instances.as_slice(), has_input),
@@ -606,7 +623,7 @@ impl PerfRow {
                 f64::from(renderer.frame_plan.linear_depth_reasons),
                 sections.render_call_ms,
                 sections.post_render_prev_ms,
-                f64::NAN,
+                frame_interval_ms,
                 u8::from(info.perf_effective_post) as f64,
                 u8::from(info.perf_forced_post) as f64,
                 u8::from(info.perf_forced_post_glass) as f64,
@@ -647,6 +664,11 @@ impl PerfRow {
                         world.native_grid_draw.as_ref().map_or(0, |d| d.count) as f64
                             + world.native_grid_draw_gray.as_ref().map_or(0, |d| d.count) as f64
                     }),
+                f64::from(prepare.capsule.geometry),
+                f64::from(prepare.capsule.mesh_triangles),
+                f64::from(prepare.capsule.mesh_builds),
+                prepare.capsule.mesh_ms,
+                f64::from(prepare.capsule.query_casters),
             ],
             gpu_passes: std::array::from_fn(|pass| {
                 gpu_timing.and_then(|timing| timing.milliseconds[pass]).unwrap_or(f64::NAN)
@@ -895,10 +917,9 @@ impl PerfCapture {
         }
         let now = Instant::now();
         let started = *self.recording_started.get_or_insert(now);
-        let mut row = PerfRow::from_frame(info, renderer, camera, client, sections);
-        if let Some(previous) = self.last_record.replace(now) {
-            row.numbers[226] = now.duration_since(previous).as_secs_f64() * 1000.0;
-        }
+        let interval = self.last_record.replace(now)
+            .map_or(f64::NAN, |previous| now.duration_since(previous).as_secs_f64() * 1000.0);
+        let mut row = PerfRow::from_frame(info, renderer, camera, client, sections, interval);
         if let Some(audit) = &mut self.audit {
             row.audit_case = Some(audit.case_index as u8);
             let generation = renderer.gpu_profiler.latest_generation();
@@ -1062,6 +1083,12 @@ impl PerfCapture {
 
     fn audit_summary(&self) -> serde_json::Value {
         if self.audit.is_none() { return serde_json::Value::Null; }
+        let column = |name: &str| FIELDS.iter().position(|field| *field == name)
+            .expect("missing render audit field");
+        let interval = column("frame_interval_ms");
+        let position = ["camera_x", "camera_y", "camera_z"].map(column);
+        let yaw = column("camera_yaw");
+        let pitch = column("camera_pitch");
         let mut rows = Vec::new();
         for (case_index, case) in AUDIT_CASES.iter().enumerate() {
             let subset: Vec<_> = self.frames.iter()
@@ -1086,7 +1113,7 @@ impl PerfCapture {
             for pass in GpuPass::ALL {
                 gpu.insert(pass.label().to_owned(), summarize(subset.iter().map(|row| row.gpu_passes[pass.index()]).collect()));
             }
-            let frame_interval: Vec<f64> = subset.iter().map(|row| row.numbers[226])
+            let frame_interval: Vec<f64> = subset.iter().map(|row| row.numbers[interval])
                 .filter(|v| v.is_finite() && *v > 0.0).collect();
             let observed_fps = if frame_interval.is_empty() { None } else {
                 Some(1000.0 * frame_interval.len() as f64 / frame_interval.iter().sum::<f64>())
@@ -1094,12 +1121,12 @@ impl PerfCapture {
             let camera_drift = if let Some(first) = subset.first() {
                 let start = &first.numbers;
                 let max_translation = subset.iter().map(|row| {
-                    (0..3).map(|axis| (row.numbers[235 + axis] - start[235 + axis]).powi(2))
+                    position.iter().map(|&i| (row.numbers[i] - start[i]).powi(2))
                         .sum::<f64>().sqrt()
                 }).fold(0.0f64, f64::max);
                 let max_rotation = subset.iter().map(|row| {
-                    (row.numbers[238] - start[238]).abs()
-                        .max((row.numbers[239] - start[239]).abs())
+                    (row.numbers[yaw] - start[yaw]).abs()
+                        .max((row.numbers[pitch] - start[pitch]).abs())
                 }).fold(0.0f64, f64::max);
                 serde_json::json!({"max_translation_units": max_translation,
                     "max_rotation_radians": max_rotation,

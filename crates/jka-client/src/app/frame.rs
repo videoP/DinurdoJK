@@ -287,6 +287,8 @@ impl App {
         let world_allowed = self.world_visibility_debug_allowed();
         crate::renderer::set_world_visibility_debug_allowed(world_allowed);
         RenderSnapshot {
+            scene_at: Instant::now(),
+            hitch_record: self.network.hitch_record,
             visibility_debug: crate::renderer::VisibilityDebugPolicy {
                 world_allowed,
                 wireframe_allowed: !self.nwh_visibility_restricted(),
@@ -576,13 +578,22 @@ impl App {
     }
 
     pub(in crate::app) fn publish_snapshot(&self) {
+        self.publish_snapshot_timed(false);
+    }
+
+    pub(in crate::app) fn publish_snapshot_timed(&self, trace: bool) -> f32 {
         // Loading (16) and menus (8) can spare more cores than live play (4).
         crate::pipeline_jobs::set_runtime_compile_mode(
             self.loading.is_some() || self.shader_cache.running(), self.front_end || self.egui_menu_active());
         crate::renderer::set_world_visibility_debug_allowed(self.world_visibility_debug_allowed());
         if let Some(render) = &self.render {
-            render.publish(self.render_snapshot());
+            let start = trace.then(Instant::now);
+            let scene = self.render_snapshot();
+            let build_ms = start.map_or(0.0, |at| at.elapsed().as_secs_f32() * 1000.0);
+            render.publish(scene);
+            return build_ms;
         }
+        0.0
     }
 
     pub(in crate::app) fn refresh_ninja_fog_surface(&mut self) {
@@ -594,6 +605,11 @@ impl App {
         if let Some(world) = self.map_collision.as_mut() {
             crate::ninja_fog_debug::refresh_mist_surface(map, origin, eye_height, world);
         }
+    }
+
+    fn subframe_crosshair(&self, angles: [f32; 3]) -> Option<[f32; 3]> {
+        if !self.crosshair_target.dynamic { return None; }
+        self.crosshair_latch.map(|latch| latch.project(angles)).or(self.crosshair_hit_world)
     }
 
     /// Feed the render-only latest-view mailbox directly from live mouse input.
@@ -611,10 +627,7 @@ impl App {
             render.publish_subframe_view_rotation(
                 view_angles[1].to_radians(),
                 -view_angles[0].to_radians(),
-                self.crosshair_target
-                    .dynamic
-                    .then_some(self.crosshair_hit_world)
-                    .flatten(),
+                self.subframe_crosshair(view_angles),
                 input,
             );
         }
@@ -643,10 +656,7 @@ impl App {
             render.publish_subframe_view_rotation(
                 view_angles[1].to_radians(),
                 -view_angles[0].to_radians(),
-                self.crosshair_target
-                    .dynamic
-                    .then_some(self.crosshair_hit_world)
-                    .flatten(),
+                self.subframe_crosshair(view_angles),
                 input,
             );
             return true;
@@ -666,17 +676,33 @@ impl App {
     /// Start a batch of settings changes. The renderer defers pipeline-variant
     /// activation and this side coalesces UI snapshots until `end_settings_batch`.
     pub(in crate::app) fn begin_settings_batch(&mut self, title: &str) {
+        debug_assert!(!self.settings_batch_open);
         self.settings_batch_open = true;
         self.render_command(RenderCommand::BatchBegin(title.to_owned()));
     }
 
     pub(in crate::app) fn end_settings_batch(&mut self) {
         self.settings_batch_open = false;
+        let mut commands = std::mem::take(self.settings_batch_commands.get_mut());
+        commands.push(RenderCommand::BatchEnd);
+        // These are complete desired-state snapshots, not incremental edits.
+        // Keep the last of each type at its original position in the batch.
+        let mut post = false;
+        let mut ocean = false;
+        let mut promoted = false;
+        commands.reverse();
+        commands.retain(|command| match command {
+            RenderCommand::SetPostEffects(_) => !std::mem::replace(&mut post, true),
+            RenderCommand::SetOceanSettings(_) => !std::mem::replace(&mut ocean, true),
+            RenderCommand::SetPromotedOceanSettings(_) => !std::mem::replace(&mut promoted, true),
+            _ => true,
+        });
+        commands.reverse();
+        self.render_command(RenderCommand::SettingsBatch(commands));
         if self.ui_publish_pending.take() {
             self.publish_ui();
         }
-        self.render_command(RenderCommand::BatchEnd);
-        self.reprepare_for_shitter_world();
+        // Map preparation is pending until the footer or the next map load.
     }
 
     /// Both invnext/invprev and TaystJK's force->inventory cycling use this
@@ -894,6 +920,10 @@ impl App {
     }
 
     pub(in crate::app) fn render_command(&self, command: RenderCommand) {
+        if self.settings_batch_open {
+            self.settings_batch_commands.borrow_mut().push(command);
+            return;
+        }
         if let Some(render) = &self.render {
             render.command(command);
         }

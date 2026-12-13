@@ -36,7 +36,7 @@ pub struct Request {pub key:CaptureKey,pub state:FrameState,pub look:std::sync::
     /// False for drag previews: no disk lookup or save.
     pub cached:bool}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Advance{Waiting,Submitted,Complete}
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Progress{Atmosphere,Maps(u32,u32),SkyBake,Settle(u32,u32,u32),HazeAndDome(u32,u32,u32),GpuCompletion,Complete}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Progress{Atmosphere,Maps(u32,u32),SkyBake,Settle(u32,u32,u32),HazeAndDome(u32,u32,u32,u32),GpuCompletion,Complete}
 pub struct Generation {p:Prepared,request:Request,maps:MapUpdate,settle:Option<Settle>,haze_rest:Option<FaceRest>,atmo_ready:bool,bake_ready:bool,complete:bool,started:std::time::Instant,submissions:u32}
 /// Ordered steps recorded into one submission. Queue order is unchanged; this only
 /// removes a completion round trip (2-3 frames) between consecutive dispatches.
@@ -58,7 +58,7 @@ impl Generation {
         if !self.atmo_ready{return Progress::Atmosphere;}
         if !self.maps.done(){let(n,total)=self.maps.progress();return Progress::Maps(n,total);}
         if !self.bake_ready{return Progress::SkyBake;}
-        if let Some((face,_))=self.p.capture.next_camera(){let n=self.settle.as_ref().map(|s|s.progress().0).unwrap_or(0);if self.settle.as_ref().is_some_and(Settle::done){let (i,total)=self.haze_rest.as_ref().map(FaceRest::progress).unwrap_or((0,17));Progress::HazeAndDome(face,i,total)}else{Progress::Settle(face,n,16*self.request.settle_cycles)}}else{Progress::GpuCompletion}
+        if let Some((face,_))=self.p.capture.next_camera(){let n=self.settle.as_ref().map(|s|s.progress().0).unwrap_or(0);if self.settle.as_ref().is_some_and(Settle::done){let (i,total)=self.haze_rest.as_ref().map(FaceRest::progress).unwrap_or((0,17));Progress::HazeAndDome(if face>3{face-1}else{face},i,total,16*self.request.settle_cycles)}else{Progress::Settle(if face>3{face-1}else{face},n,16*self.request.settle_cycles)}}else{Progress::GpuCompletion}
     }
     /// At most one outstanding submission; normal renderer polling drives
     /// completion. No CPU wait. A single dispatch or LUT batch still costs GPU time.
@@ -71,7 +71,7 @@ impl Generation {
         loop{
         if !self.atmo_ready{self.p.atmo.update(device,&mut encoder,self.request.medium,self.request.state.view);self.atmo_ready=true;}
         else if !self.maps.done(){self.maps.encode_next(device,&mut encoder,&self.p.atmo,&self.p.cloud,&self.request.state)?;}
-        else if !self.bake_ready{self.p.bake.encode(device,&mut encoder,&self.request.state,&self.p.atmo,&self.p.cloud,self.maps.dome_read(),&self.request.haze,&self.request.cloud_shadow,self.request.band_push)?;self.p.capture.freeze_irradiance(&mut encoder,self.p.bake.irradiance_texture())?;self.bake_ready=true;}
+        else if !self.bake_ready{self.p.bake.encode(device,&mut encoder,&self.request.state,&self.p.atmo,&self.p.cloud,self.maps.dome_read(),&self.request.haze,&self.request.cloud_shadow,self.request.band_push)?;self.p.capture.freeze_irradiance(&mut encoder,self.p.bake.irradiance_texture())?;let read=self.p.bake.products(&self.request.state)?.panorama_read;self.p.capture.freeze_environment(&mut encoder,self.p.bake.environment_texture(),read)?;self.p.capture.freeze_background(&mut encoder,&self.request.state)?;self.bake_ready=true;}
         else if let Some((face,camera))=self.p.capture.next_camera(){
             if self.settle.is_none(){self.settle=Some(Settle::new(camera,self.request.view_size,self.request.view,self.request.settle_cycles)?);}
             let s=self.settle.as_mut().ok_or("missing settle")?;

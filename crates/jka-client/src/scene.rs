@@ -50,7 +50,7 @@ pub(crate) use cache::sun_caster_texture_mask;
 pub use cache::{PrepStageKeys, StaticBspAoCacheInfo};
 use collision::bsp_physics_collision_mesh;
 pub use collision::{prepare_collision_render_mesh, prepare_physics_collision, river_collision_triangles, RiverMapInput};
-pub(crate) use collision::ninja_fire_world_brushes;
+pub(crate) use collision::{ninja_fire_world_brushes, prepare_collision_debug};
 pub use jka_render_core::coordinates::{jka_position, render_position};
 pub use entities::SkyPortal;
 pub(crate) use entities::{append_authored_ocean_planes, bsp_brush_entities};

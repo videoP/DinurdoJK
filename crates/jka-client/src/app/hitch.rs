@@ -96,7 +96,10 @@ base_msg,base_time,base_cmdtime,base_gravity,base_speed,base_clientnum,base_efla
 disp_cmdtime,disp_gravity,disp_speed,disp_pm_time,disp_pitch,disp_yaw,disp_roll,comm_cmdtime,comm_pm_time,\
 snap_gravity,snap_speed,snap_pm_flags,snap_pm_time,snap_pm_type,snap_clientnum,snap_eflags,snap_pitch,snap_yaw,snap_roll,\
 tx_packets,tx_empty_packets,tx_cmd_transmissions,tx_last_seq,tx_last_realtime,tx_last_cmd_count,tx_first_cmdtime,tx_last_cmdtime,udp_sent,udp_send_errors,rx_msg,rx_dropped,server_id,\
-miss_cmdtime,miss_dx,miss_dy,miss_dz,miss_pred_pm_flags,miss_replay_pm_flags,miss_pred_pm_time,miss_replay_pm_time,miss_pred_vx,miss_pred_vy,miss_pred_vz,miss_replay_vx,miss_replay_vy,miss_replay_vz,miss_pred_yaw,miss_replay_yaw\n";
+miss_cmdtime,miss_dx,miss_dy,miss_dz,miss_pred_pm_flags,miss_replay_pm_flags,miss_pred_pm_time,miss_replay_pm_time,miss_pred_vx,miss_pred_vy,miss_pred_vz,miss_replay_vx,miss_replay_vy,miss_replay_vz,miss_pred_yaw,miss_replay_yaw,\
+app_active_ms,event_gap_ms,mouse_ms,mouse_events,mouse_dx,mouse_dy,pre_tick_ms,network_ms,server_ms,local_snapshot_ms,playback_ms,post_playback_ms,camera_ms,crosshair_ms,visibility_ms,scene_build_ms,scene_publish_ms,ui_tail_ms,app_other_ms,scene_age_ms,\
+client_snapshot_ms,events_ms,audio_ms,entity_ms,player_ms,followed_ms,fx_ms,fx_wait_ms,fx_update_ms,fx_tess_ms,fx_clone_ms,ghoul2_pose_ms,ghoul2_skin_ms,fx_draws,entities,aim_traces,aim_ms,aim_max_ms,aim_solids,aim_candidates,\
+scene_seq,scene_created_ms,render_start_ms,render_scene_age_ms,scene_yaw,scene_pitch,render_yaw,render_pitch,scene_cluster\n";
 
 #[derive(Debug, Clone, Copy)]
 struct HitchMiss {
@@ -129,6 +132,7 @@ struct HitchSettings {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct HitchFrame {
+    timing: TickTiming,
     t_ms: f64,
     dt_ms: f32,
     flags: u16,
@@ -217,7 +221,71 @@ pub(super) struct SnapSample {
     pub state: crate::net::PredictionStateDebug,
 }
 
+#[derive(Default, Debug, Clone, Copy)]
+pub(super) struct TickTiming {
+    pub active: f32,
+    pub gap: f32,
+    pub mouse_ms: f32,
+    pub mouse_events: u32,
+    pub mouse_delta: [f64; 2],
+    pub pre_tick: f32,
+    pub network: f32,
+    pub server: f32,
+    pub local_snapshot: f32,
+    pub playback: f32,
+    pub post_playback: f32,
+    pub camera: f32,
+    pub crosshair: f32,
+    pub visibility: f32,
+    pub scene_build: f32,
+    pub scene_publish: f32,
+    pub ui_tail: f32,
+    pub scene_at: Option<Instant>,
+    scene_age: f32,
+    pub client_ms: [f32; 13],
+    render: Option<(crate::performance::SceneSample, Instant)>,
+    pub fx_draws: u32,
+    pub entities: usize,
+    pub aim_traces: usize,
+    pub aim_ms: f32,
+    pub aim_max_ms: f32,
+    pub aim_solids: usize,
+    pub aim_candidates: usize,
+}
+
+impl TickTiming {
+    fn write_csv(self, out: &mut String) {
+        let other = self.active - (self.pre_tick + self.network + self.server + self.local_snapshot
+            + self.playback + self.post_playback + self.camera + self.crosshair + self.visibility
+            + self.scene_build + self.scene_publish + self.ui_tail);
+        let _ = write!(out, ",{:.3},{:.3},{:.3},{},{},{}", self.active, self.gap,
+            self.mouse_ms, self.mouse_events, self.mouse_delta[0], self.mouse_delta[1]);
+        for ms in [self.pre_tick, self.network, self.server, self.local_snapshot, self.playback,
+            self.post_playback, self.camera, self.crosshair, self.visibility, self.scene_build,
+            self.scene_publish, self.ui_tail, other.max(0.0), self.scene_age].into_iter().chain(self.client_ms)
+        {
+            let _ = write!(out, ",{ms:.3}");
+        }
+        let _ = write!(out, ",{},{}", self.fx_draws, self.entities);
+        let _ = write!(out, ",{},{:.3},{:.3},{},{}", self.aim_traces, self.aim_ms,
+            self.aim_max_ms, self.aim_solids, self.aim_candidates);
+        if let Some((sample, epoch)) = self.render {
+            let ms = |at: Instant| at.saturating_duration_since(epoch).as_secs_f64() * 1000.0;
+            let _ = writeln!(out, ",{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{}",
+                sample.generation, ms(sample.scene_at), ms(sample.render_at),
+                ms(sample.render_at) - ms(sample.scene_at),
+                sample.published[0].to_degrees(), -sample.published[1].to_degrees(),
+                sample.rendered[0].to_degrees(), -sample.rendered[1].to_degrees(),
+                sample.cluster.map_or(-1, |c| c as i64));
+        } else {
+            out.push_str(",,,,,,,,,\n");
+        }
+    }
+}
+
 pub(super) struct HitchRecorder {
+    pub pending: TickTiming,
+    completed: TickTiming,
     started: Instant,
     connection_key: Option<(Instant, i32)>,
     recording_connection: Option<serde_json::Value>,
@@ -235,6 +303,8 @@ pub(super) struct HitchRecorder {
 impl Default for HitchRecorder {
     fn default() -> Self {
         Self {
+            pending: TickTiming::default(),
+            completed: TickTiming::default(),
             started: Instant::now(),
             connection_key: None,
             recording_connection: None,
@@ -263,6 +333,24 @@ fn median(values: &[f32]) -> f32 {
 }
 
 impl HitchRecorder {
+    // dt is measured between simulation boundaries, after command processing.
+    // Attribute the previous body, intervening events and this preamble to the
+    // SAME interval, even though the current player state is sampled later.
+    pub(super) fn finish_interval(&mut self, now: Instant, dt: Duration, entered: Instant, trace: bool) -> f32 {
+        let mut t = std::mem::take(&mut self.pending);
+        t.pre_tick = now.duration_since(entered).as_secs_f32() * 1000.0;
+        t.active += t.pre_tick;
+        t.gap = (dt.as_secs_f32() * 1000.0 - t.active).max(0.0);
+        t.scene_age = t.scene_at.map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f32() * 1000.0);
+        if trace {
+            t.render = crate::performance::HITCH_SCENE.try_lock().ok().and_then(|s| *s)
+                .filter(|s| s.render_at >= self.started && s.render_at <= now)
+                .map(|s| (s, self.started));
+        }
+        self.completed = t;
+        t.active
+    }
+
     pub(super) fn clear(&mut self) {
         self.frames.clear();
         self.connection_key = None;
@@ -292,6 +380,7 @@ impl HitchRecorder {
         let t_ms = sample.now.saturating_duration_since(self.started).as_secs_f64() * 1000.0;
         let dt_ms = sample.dt.as_secs_f32() * 1000.0;
         let mut frame = HitchFrame {
+            timing: self.completed,
             t_ms,
             dt_ms,
             server_time: sample.server_time,
@@ -699,7 +788,7 @@ impl HitchSnapshot {
                 tx.last_realtime, tx.last_command_count, tx.first_command_time, tx.last_command_time,
                 f.transport.sent_datagrams, f.transport.send_errors, f.rx_message, f.rx_dropped, f.server_id);
             if let Some(m) = f.correction {
-                let _ = writeln!(out, "{},{:.3},{:.3},{:.3},{:#x},{:#x},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}",
+                let _ = write!(out, "{},{:.3},{:.3},{:.3},{:#x},{:#x},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}",
                     m.command_time, m.delta[0], m.delta[1], m.delta[2],
                     m.predicted.pm_flags, m.replayed.pm_flags, m.predicted.pm_time, m.replayed.pm_time,
                     m.predicted.velocity[0], m.predicted.velocity[1], m.predicted.velocity[2],
@@ -707,8 +796,8 @@ impl HitchSnapshot {
                     m.predicted.view_angles[1], m.replayed.view_angles[1]);
             } else {
                 for _ in 0..15 { out.push(','); }
-                out.push('\n');
             }
+            f.timing.write_csv(&mut out);
         }
         out
     }
@@ -914,12 +1003,14 @@ impl App {
         let snapshot = self.hitch.snapshot();
         let frames = snapshot.len();
         let metadata = serde_json::json!({
-            "schema_version": 3,
+            "schema_version": 4,
             "sample_source": "app_tick",
             "client_version": env!("CARGO_PKG_VERSION"),
             "connection_at_recording": self.hitch.recording_connection.clone(),
             "rows": frames,
             "columns": {
+                "render": "Latest completed frame at tick boundary. scene_created_ms and render_start_ms use the t_ms clock. scene_cluster is for the published camera (-1 unavailable). Camera angles are JKA degrees, before and after view latching.",
+                "timing": "dt_ms = app_active_ms (previous tick body plus current pre_tick_ms) + event_gap_ms (includes mouse_ms, other callbacks and scheduling). scene_age_ms is time since previous tick scene publication. client_snapshot_ms through entities detail prior playback, overlap and may include asynchronous work.",
                 "eye_resid": "Display-origin path residual in JKA units; does not measure the camera.",
                 "cmd_pitch_yaw_roll": "Raw usercmd angle shorts; 65536 units per revolution.",
                 "pred_valid": "1 when prediction debug state exists; pred_time identifies its tick. Blank prediction fields mean unavailable.",

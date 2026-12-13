@@ -18,13 +18,7 @@ struct VertexInput {
     [[vk::location(2)]] float4 color : TEXCOORD2;
     [[vk::location(3)]] float alpha_cutoff : TEXCOORD3;
 };
-
-struct VertexOutput {
-    float4 position : SV_Position;
-    [[vk::location(0)]] float2 uv : TEXCOORD0;
-    [[vk::location(1)]] float4 color : TEXCOORD1;
-    [[vk::location(2)]] float alpha_cutoff : TEXCOORD2;
-};
+#include "djk_shared/interface__VertexOutput_88a3db3c9b57.slang"
 
 [shader("vertex")]
 VertexOutput vs_main(VertexInput input) {
@@ -35,19 +29,7 @@ VertexOutput vs_main(VertexInput input) {
     output.alpha_cutoff = input.alpha_cutoff;
     return output;
 }
-
-[shader("fragment")]
-float4 fs_main(VertexOutput input) : SV_Target0 {
-    let texel = sprite_texture.Sample(sprite_sampler, input.uv);
-
-    if (input.alpha_cutoff > 0.0 && texel.a * input.color.a < input.alpha_cutoff) {
-        discard;
-    }
-    if (input.alpha_cutoff < 0.0 && texel.a * input.color.a >= -input.alpha_cutoff) {
-        discard;
-    }
-    return texel * input.color;
-}
+#include "djk_shared/interface__fs_main_2b3f6ef6d931.slang"
 
 [shader("fragment")]
 float4 fs_wireframe() : SV_Target0 {

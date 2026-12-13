@@ -2171,9 +2171,13 @@
           {
             "name": "nodeUniform112",
             "type": "mat3x3<f32>"
+          },
+          {
+            "name": "engineSkyControls",
+            "type": "vec4<f32>"
           }
         ],
-        "size": 1152,
+        "size": 1168,
         "stages": [
           "vertex",
           "fragment"
@@ -3567,6 +3571,17 @@
         "offset": 1104,
         "columns": 3,
         "rows": 3,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "engineSkyControls",
+        "source": "engine.skyControls",
+        "offset": 1152,
+        "columns": 1,
+        "rows": 4,
         "stride": 16,
         "scalar": "f32"
       }

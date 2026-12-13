@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -227,8 +228,59 @@ static std::unique_ptr<CollisionUnion> build_collision_union(const clipMap_t &or
     return opt;
 }
 
+// The normal BSP tree already handles sparse leaves well. Dense leaves
+// can contain thousands of tiny brushes in authored order. One bound per
+// contiguous block keeps both lookup cost and extra storage proportional
+// to the BSP references, without reordering equal-fraction hits.
+struct PointTraceIndex {
+    std::vector<cmBrushBlock> blocks;
+    std::vector<const cmBrushBlock *> leaves;
+
+    void build(const clipMap_t &map) {
+        const int threshold = 4 * CM_BRUSH_BLOCK;
+        size_t count = 0;
+        for (int i = 0; i < map.numLeafs; ++i) {
+            const auto &leaf = map.leafs[i];
+            if (leaf.numLeafBrushes < threshold) continue;
+            if (leaf.firstLeafBrush < 0 || leaf.firstLeafBrush > map.numLeafBrushes - leaf.numLeafBrushes)
+                return;
+            count += (size_t(leaf.numLeafBrushes) + CM_BRUSH_BLOCK - 1) / CM_BRUSH_BLOCK;
+        }
+        if (!count || count > size_t(map.numLeafBrushes) * 2 / CM_BRUSH_BLOCK) return;
+        blocks.resize(count);
+        leaves.resize(map.numLeafs, nullptr);
+        size_t next = 0;
+        for (int i = 0; i < map.numLeafs; ++i) {
+            const auto &leaf = map.leafs[i];
+            if (leaf.numLeafBrushes < threshold) continue;
+            leaves[i] = &blocks[next];
+            for (int j = 0; j < leaf.numLeafBrushes; ++j) {
+                if (j % CM_BRUSH_BLOCK == 0) blocks[next++].axial = true;
+                auto &block = blocks[next - 1];
+                const int index = map.leafbrushes[leaf.firstLeafBrush + j];
+                if (index < 0 || index >= map.numBrushes) { block.axial = false; continue; }
+                const auto &brush = map.brushes[index];
+                if (brush.numsides < 6) { block.axial = false; continue; }
+                for (int axis = 0; axis < 3; ++axis) {
+                    const float lo = brush.bounds[0][axis], hi = brush.bounds[1][axis];
+                    if (!(lo <= hi) || !std::isfinite(lo) || !std::isfinite(hi)) block.axial = false;
+                    // Bounds are only a proof for real +/- axial half-spaces.
+                    for (int sign = 0; sign < 2; ++sign) {
+                        const auto &p = *brush.sides[2 * axis + sign].plane;
+                        for (int k = 0; k < 3; ++k)
+                            if (p.normal[k] != (k == axis ? (sign ? 1.f : -1.f) : 0.f)) block.axial = false;
+                    }
+                    if (j % CM_BRUSH_BLOCK == 0 || lo < block.mins[axis]) block.mins[axis] = lo;
+                    if (j % CM_BRUSH_BLOCK == 0 || hi > block.maxs[axis]) block.maxs[axis] = hi;
+                }
+            }
+        }
+    }
+};
+
 struct World {
     clipMap_t map{};
+    PointTraceIndex point_index;
     std::unique_ptr<CollisionUnion> optimized;
     std::vector<clipMap_t> submaps;
     int total_models = 0;
@@ -375,6 +427,7 @@ extern "C" int jka_world_prepare_merge(void *handle) {
     World *world = static_cast<World *>(handle);
     if (!world) return -1;
     try {
+        world->point_index.build(world->map);
         world->optimized = build_collision_union(world->map);
         return world->optimized->removed_brushes;
     } catch (const std::exception &e) {
@@ -405,7 +458,29 @@ extern "C" int jka_world_trace(void *handle, jka_trace *out, const float *start,
     try {
         trace_t t{};
         if (model) CM_TransformedBoxTrace(&t, start, end, mins, maxs, model, mask, origin, angles, 0);
-        else CM_BoxTrace(&t, start, end, mins, maxs, 0, mask, 0);
+        else {
+            // Only the original world uses these leaf offsets. The optional
+            // merged map, submodels, position tests and Pmove stay untouched.
+            const auto &leaves = world->point_index.leaves;
+            const bool indexed = !merged && !leaves.empty() && VectorCompare(mins, vec3_origin)
+                && VectorCompare(maxs, vec3_origin) && !VectorCompare(start, end);
+            if (indexed) cmg.pointTraceBlocks = leaves.data();
+            CM_BoxTrace(&t, start, end, mins, maxs, 0, mask, 0);
+            cmg.pointTraceBlocks = nullptr;
+            static const bool verify = [] {
+                const char *v = std::getenv("DJK_VERIFY_CROSSHAIR");
+                return v && !std::strcmp(v, "1");
+            }();
+            if (indexed && verify) {
+                trace_t original{};
+                CM_BoxTrace(&original, start, end, mins, maxs, 0, mask, 0);
+                jka_trace a{}, b{};
+                export_trace(t, &a);
+                export_trace(original, &b);
+                if (std::memcmp(&a, &b, sizeof(a)) != 0)
+                    throw std::runtime_error("point trace disagrees with original CM_BoxTrace");
+            }
+        }
         t.entityNum = (t.fraction < 1 || t.startsolid) ? ENTITYNUM_WORLD : ENTITYNUM_NONE;
         export_trace(t, out);
         capture_world(world, merged);

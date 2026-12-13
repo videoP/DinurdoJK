@@ -38,7 +38,7 @@ impl App {
         rows.set_default(Some(Value::Index(usize::from(d.cloud_model()))));
         if v.cloud_model() == 2 {
             rows.note(if v.sky_backend == 2 && v.fast_sky == 0 && !v.sky_fractal_override {
-                "Ponlai: upstream clouds and cirrus, cached with the sky. Weather controls are below."
+                "Ponlai: upstream clouds and cirrus, cached with the sky. Weather and haze controls are on the Sky page."
             } else { "Ponlai clouds with Vanilla/Blue Water sky are not implemented yet; no substitute clouds are drawn." }, Tone::Dim);
         }
         rows.choice(act(|app, value| if let Value::Index(k) = value {
@@ -84,12 +84,6 @@ impl App {
     /// Upstream Ponlai GUI 'Sky & clouds' and 'Weather' controls; each change recaptures the cached sky.
     fn ponlai_cloud_rows(&self, rows: &mut Rows) {
         let s = &self.video.blue_water_environment;
-        let e = Sky::default();
-        rows.section("Ponlai weather");
-        rows.choice(act(|app, value| if let Value::Index(k) = value { app.edit_sky_environment(|s| s.ponlai_weather = k.min(3) as u8) }),
-            "Weather", "Upstream weather preset: cloud cover, density, light and haze. Fair is the upstream default.",
-            "r_ponlaiWeather", &["Clear", "Fair", "Cloudy", "Overcast"], usize::from(s.ponlai_weather.min(3)));
-        rows.set_default(Some(Value::Index(usize::from(e.ponlai_weather))));
         rows.note("Wind follows the Weather page wind (speed and direction); each capture freezes it.", Tone::Faint);
         let custom = s.ponlai_cloud_cover >= 0.0;
         rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_sky_environment(|s| s.ponlai_cloud_cover = if on { 0.5 } else { -1.0 }) }),
@@ -126,15 +120,8 @@ impl App {
         tune!("Far fade", "Fade of distant clouds toward the horizon (sky.clouds.farFade).", "r_ponlaiCloudFarFade", far_fade, 0.0, 1.0, 0.01, false);
         if crate::blue_water_environment::PONLAI_DECKED.contains(&w) {
             tune!("Shadow density", "Density of the clouds' shadow (sky.weather.shadowDensity).", "r_ponlaiShadowDensity", shadow_density, 0.02, 1.0, 0.01, true);
-            tune!("Haze amount", "The weather's haze (sky.weather.haze).", "r_ponlaiHaze", haze, 0.0002, 0.02, 0.0001, true);
-            tune!("Haze red scale", "Red extinction of the haze (sky.weather.sigmaRed).", "r_ponlaiHazeSigmaRed", sigma_red, 0.2, 5.0, 0.01, true);
-            tune!("Haze blue scale", "Blue extinction of the haze (sky.weather.sigmaBlue).", "r_ponlaiHazeSigmaBlue", sigma_blue, 0.2, 5.0, 0.01, true);
-            tune!("Aerosol scale", "Aerosol share of the haze (sky.weather.aerosolScale).", "r_ponlaiAerosolScale", aerosol_scale, 0.1, 30.0, 0.01, true);
-            tune!("Aerosol height", "Aerosol scale height (sky.weather.aerosolHeight).", "r_ponlaiAerosolHeight", aerosol_height, 0.2, 10.0, 0.01, true);
-            tune!("Haze top scale", "Top of the haze's ground layer (sky.weather.topScale).", "r_ponlaiHazeTopScale", top_scale, 0.1, 5.0, 0.01, true);
-            tune!("Haze width scale", "Width of the haze's ground layer (sky.weather.widthScale).", "r_ponlaiHazeWidthScale", width_scale, 0.2, 5.0, 0.01, true);
         } else {
-            rows.note("Upstream tunes shadow density and haze for Cloudy and Overcast only.", Tone::Faint);
+            rows.note("Upstream tunes shadow density for Cloudy and Overcast only.", Tone::Faint);
         }
     }
 

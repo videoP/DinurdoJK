@@ -1058,8 +1058,9 @@ impl super::Renderer {
         // Sample listener submersion from the solved and displaced river
         // height in one 1x1 GPU pass, no synchronous map or render stall.
         if let Some(water) = self.river_surface.as_mut().filter(|_| probe_needed) {
-            let environment = self.blue_water_sky.as_ref().filter(|_| self.sun_override || self.sky_backend == 1)
-                .map(|atmosphere| &atmosphere.sky.environment().bind_group);
+            let environment = if self.sky_backend == 2 { self.ponlai_relight.environment().map(|e| &e.bind_group) }
+                else { self.blue_water_sky.as_ref().filter(|_| self.sun_override || self.sky_backend == 1)
+                    .map(|atmosphere| &atmosphere.sky.environment().bind_group) };
             water.encode_audio_probe(
                 &self.device, &self.queue, encoder,
                 &self.camera_layout, &self.shadow_receiver_layout,

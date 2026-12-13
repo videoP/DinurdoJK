@@ -15,3 +15,4 @@ pub(in crate::renderer) mod blue_water_scene;
 // Native Ponlai port foundation; not selected by the runtime until integration is complete.
 pub(in crate::renderer) mod ponlai;
 pub(in crate::renderer) mod ponlai_host;
+pub(in crate::renderer) mod ponlai_relight;

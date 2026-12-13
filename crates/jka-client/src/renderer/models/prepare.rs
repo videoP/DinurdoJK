@@ -199,6 +199,11 @@ pub(in crate::renderer) struct GeometryCounts {
 #[derive(Clone, Copy, Default)]
 pub(in crate::renderer) struct PreparePerf {
     pub cpu_sources: [GeometryCounts; 5],
+    /// Set by the frame after `prepare` (which resets this struct): the
+    /// capsule-shadow prepare and blob/contact-mark build that run before it.
+    pub capsule_prepare_ms: f64,
+    pub blob_marks_ms: f64,
+    pub capsule: crate::renderer::lighting::capsule_shadows::CapsulePrepareStats,
     pub gather_ms: f64,
     pub cpu_pack_ms: f64,
     pub ghoul2_group_ms: f64,

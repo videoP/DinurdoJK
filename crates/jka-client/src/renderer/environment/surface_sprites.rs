@@ -562,8 +562,8 @@ impl SurfaceSpritePipelineRecipe {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &SURFACE_SPRITE_EFFECT_ATTRIBUTES,
         })];
-        const EFFECT: &str = include_str!("../../shader_modules/slang/effects/surface_sprite_effect.slang");
-        const RESIDENT: &str = include_str!("../../shader_modules/slang/effects/surface_sprite_resident.slang");
+        const EFFECT: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/effects/surface_sprite_effect.slang"));
+        const RESIDENT: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/effects/surface_sprite_resident.slang"));
         let (source, groups): (&str, &[&[u32]]) = if self.resident {
             (RESIDENT, &[&[0, 1, 2, 3, 4], &[0, 1], &[0, 1, 2]])
         } else {

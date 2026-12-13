@@ -12,23 +12,7 @@ struct Camera {
     float4 foliage_wind;
 
 };
-struct LightingSettings {
-    uint4 values; // enabled, light count, viewport width, viewport height
-    uint4 local_shadows; // enabled, shadowed count, cubemap size, reserved
-    uint4 feature_flags; // emissive area lights, voxel/probe GI, point/entity lights, reflection quality
-    float4 map_ambient; // xyz q3map2 ambient RGB; w RT sample count
-    float4 map_minlight; // source-.map q3map2 minlight RGB; unused by compute/fog consumers
-    float4 baked_sun_direction_strength; // xyz toward old sun, w removal strength
-    float4 baked_sun_radiance; // RGB old sun intensity / 255
-    column_major float4x4 original_sun_shadow_view_proj;
-    float4 original_sun_shadow_params; // x requested, y shadow texel size, z cache ready
-    float4 baked_indirect_adjust; // x residual exposure, y residual saturation, z shadow PCF softness, w removal budget
-    float4 baked_indirect_curve; // x gamma-like power in linear light, y highlight retention, zw reserved
-    uint4 baked_sun_debug_mode; // x: 0 off, 1 removal amount, 2 old-sun visibility
-    float4 runtime_sun_direction; // xyz toward sun; w 0..1 vanilla sky night blend
-    float4 runtime_sun_radiance; // xyz radiance, w live BSP sunlight enabled
-
-};
+#include "djk_shared/lighting__LightingSettings_bd9a9ff923e0.slang"
 [[vk::binding(0, 0)]] ConstantBuffer<Camera> camera;
 [[vk::binding(5, 1)]] Texture2D<float4> sky_rt;
 [[vk::binding(6, 1)]] Texture2D<float4> sky_bk;
@@ -38,58 +22,14 @@ struct LightingSettings {
 [[vk::binding(10, 1)]] Texture2D<float4> sky_dn;
 [[vk::binding(11, 1)]] SamplerState sky_sampler;
 [[vk::binding(2, 2)]] ConstantBuffer<LightingSettings> lighting_settings;
-float3 jk2_fast_encode(float3 linear) {
-    let x = clamp(linear, float3(0.0), float3(1.0));
-    let root = sqrt(x);
-    let fourth = sqrt(root);
-    let eighth = sqrt(fourth);
-    let high = 0.662002687 * root + 0.684122060 * fourth
-        - 0.323583601 * eighth - 0.022541147 * x;
-    return select(x <= float3(0.0031308), 12.92 * x, high);
-}
-float3 jk2_fast_decode(float3 encoded) {
-    let x = clamp(encoded, float3(0.0), float3(1.0));
-    let high = 0.000945259493 + x * (0.032443209706 + x * (
-        0.516486173775 + x * (0.700847650651 + x * (
-        -0.409055501740 + x * (0.207285015737 - x * 0.048960661348)))));
-    return select(x <= float3(0.04045), x / 12.92, high);
-}
-float4 vanilla_sky_night_tone(float4 color) {
-    let night = clamp(lighting_settings.runtime_sun_direction.w, 0.0, 1.0);
-    if (night <= 0.0) { return color; }
-    let luminance = dot(color.rgb, float3(0.2126, 0.7152, 0.0722));
-    let muted = lerp(color.rgb, float3(luminance), night * 0.35);
-    let night_gain = lerp(float3(1.0), float3(0.0125, 0.01875, 0.03), float3(night));
-    return float4(muted * night_gain, color.a);
-}
+#include "djk_shared/helpers__jk2_fast_encode_a40d604e003e.slang"
 
 struct SkyBoxOut {
     float4 clip_position : SV_Position;
     [[vk::location(0)]] float2 uv : TEXCOORD0;
 
 };
-
-// JKA-space view direction of face point (p, q) in [-1, 1]^2: the inverse of
-// sample_outer_sky, so (p, q) are that face's sky_uv inputs.
-float3 sky_box_direction(uint face, float p, float q) {
-    switch (face) {
-        case 0u: { return float3(1.0, -p, q); }   // rt: +X, sky_uv(-d.y, d.z)
-        case 1u: { return float3(p, 1.0, q); }    // bk: +Y, sky_uv(d.x, d.z)
-        case 2u: { return float3(-1.0, p, q); }   // lf: -X, sky_uv(d.y, d.z)
-        case 3u: { return float3(-p, -1.0, q); }  // ft: -Y, sky_uv(-d.x, d.z)
-        case 4u: { return float3(-q, -p, 1.0); }  // up: +Z, sky_uv(-d.y, -d.x)
-        default: { return float3(q, -p, -1.0); }  // dn: -Z, sky_uv(-d.y, d.x)
-    }
-}
-
-// Renderer space is JKA [x, z, -y]. Any box size works: depth is forced to the
-// far value exactly as sky_vertex does for the BSP sky polygons.
-float4 sky_box_clip(float3 d) {
-    let position = camera.camera_pos_time.xyz + float3(d.x, d.z, -d.y) * 1024.0;
-    var clip = mul(camera.view_proj, float4(position, 1.0));
-    clip.z = 0.0;
-    return clip;
-}
+#include "djk_shared/helpers__sky_box_direction_726bb0c75a69.slang"
 
 
 SkyBoxOut sky_box_vertex(uint face, uint vertex_index) {
@@ -103,19 +43,7 @@ SkyBoxOut sky_box_vertex(uint face, uint vertex_index) {
     result_out.uv = float2((pq.x + 1.0) * 0.5, (1.0 - pq.y) * 0.5);
     return result_out;
 }
-
-[shader("vertex")]
-SkyBoxOut vs_sky_box_rt(uint i : SV_VertexID) { return sky_box_vertex(0u, i); }
-[shader("vertex")]
-SkyBoxOut vs_sky_box_bk(uint i : SV_VertexID) { return sky_box_vertex(1u, i); }
-[shader("vertex")]
-SkyBoxOut vs_sky_box_lf(uint i : SV_VertexID) { return sky_box_vertex(2u, i); }
-[shader("vertex")]
-SkyBoxOut vs_sky_box_ft(uint i : SV_VertexID) { return sky_box_vertex(3u, i); }
-[shader("vertex")]
-SkyBoxOut vs_sky_box_up(uint i : SV_VertexID) { return sky_box_vertex(4u, i); }
-[shader("vertex")]
-SkyBoxOut vs_sky_box_dn(uint i : SV_VertexID) { return sky_box_vertex(5u, i); }
+#include "djk_shared/helpers__vs_sky_box_rt_530c12ab11a5.slang"
 
 // sky_uv's edge inset, kept per pixel so the result matches sample_outer_sky.
 // tr_sky.cpp draws the outer box with glColor3f(identityLight); pre-compensate the output

@@ -8,32 +8,8 @@ struct ShadowCaster {
     float4x4 view_proj;
     float4 camera_pos_time;
 };
-
-struct GrassGlobals {
-    float4 sun_direction_strength;
-    float4 sun_color;
-    float4 base_color;
-    float4 tip_color;
-    float4 sss_color;
-    float4 params;
-    float4 weather_wind;
-    float4 relight;
-    float4 legacy_fog_color_depth;
-    float4 legacy_fog_params;
-    float4 local_fog_color_depth[256];
-    float4 interaction_info;
-    float4 impulse_positions[64];
-    float4 impulse_directions[64];
-    float4 impulse_params[64];
-    uint4 impulse_cells[512];
-    float4 burn_params;
-};
-
-struct VertexInput {
-    [[vk::location(0)]] float3 position : TEXCOORD0;
-    [[vk::location(1)]] float2 uv : TEXCOORD1;
-    uint instance_index : SV_VulkanInstanceID;
-};
+#include "djk_shared/simulation__GrassGlobals_bab9237b97aa.slang"
+#include "djk_shared/interface__VertexInput_3af7cc88c298.slang"
 
 struct ShadowOut {
     float4 position : SV_Position;

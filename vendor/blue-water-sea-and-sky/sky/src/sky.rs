@@ -197,13 +197,7 @@ struct EnvironmentPasses {
     bake_group: wgpu::BindGroup,
     bake_buffer: wgpu::Buffer,
     blur: wgpu::ComputePipeline,
-    read_atlas: wgpu::BindGroup,
-    read_ping: wgpu::BindGroup,
-    write_atlas: wgpu::BindGroup,
-    write_ping: wgpu::BindGroup,
-    blurs: Vec<BlurPass>,
-    _ping: wgpu::Texture,
-    _blur_buffer: wgpu::Buffer,
+    targets: BlurTargets,
 }
 
 #[repr(C)]
@@ -943,11 +937,14 @@ impl Sky {
         self.uniforms.haze[1] = shade;
     }
 
-    /// The dome's night glow and night floor as a share of the authored level (1 is the authored sky, 0 a black
-    /// moonless night). The environment bake keeps the full glow, so the world's night light does not change; the
-    /// stars and the Milky Way are not dimmed. Rides in `SkyUniforms.haze.z`.
+    /// Shared night glow and floor (1 authored, 0 removes the artificial floor).
+    /// Stars, Milky Way and direct moonlight are not scaled.
     pub fn set_night_sky_brightness(&mut self, scale: f32) {
-        self.uniforms.haze[2] = if scale.is_finite() { scale.clamp(0.0, 1.0) } else { 1.0 };
+        let scale = if scale.is_finite() { scale.clamp(0.0, 1.0) } else { 1.0 };
+        if self.uniforms.haze[2] != scale {
+            self.uniforms.haze[2] = scale;
+            self.refresh_environment();
+        }
     }
 
     /// The apparent size of the sun's and the moon's discs on the dome, as multiples of the authored radius (the
@@ -1722,28 +1719,6 @@ impl EnvironmentPasses {
             ],
         );
 
-        let ping = gpu::texture_2d(
-            device,
-            "sky environment ping-pong",
-            layout.width,
-            layout.height,
-            1,
-            ENVIRONMENT_FORMAT,
-            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-        );
-        let ping_view = ping.create_view(&Default::default());
-        let chain = blur_chain(&layout);
-        let mut blur_bytes = vec![0u8; BLUR_STRIDE as usize * chain.len()];
-        for (index, (blur, _)) in chain.iter().enumerate() {
-            let start = index * BLUR_STRIDE as usize;
-            blur_bytes[start..start + std::mem::size_of::<Blur>()]
-                .copy_from_slice(bytemuck::bytes_of(blur));
-        }
-        let blur_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("sky environment blurs"),
-            contents: &blur_bytes,
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
         let blur_module = make.module(|| {
             shaders::shader_module(
                 device,
@@ -1751,20 +1726,7 @@ impl EnvironmentPasses {
                 "naval-sky/shaders/prefilter.wgsl",
             )
         });
-        let read_layout = gpu::layout(
-            device,
-            "sky environment blur read",
-            &[
-                gpu::texture_entry(0, true),
-                gpu::sampler_entry(1),
-                gpu::uniform_entry(2, true),
-            ],
-        );
-        let write_layout = gpu::layout(
-            device,
-            "sky environment blur write",
-            &[gpu::storage_entry(0, ENVIRONMENT_FORMAT)],
-        );
+        let (read_layout, write_layout) = blur_layouts(device);
         let blur = make.compute(|| {
             gpu::compute_pipeline(
                 device,
@@ -1774,50 +1736,15 @@ impl EnvironmentPasses {
                 &[Some(&read_layout), Some(&write_layout)],
             )
         });
-        let blur_binding = wgpu::BufferBinding {
-            buffer: &blur_buffer,
-            offset: 0,
-            size: wgpu::BufferSize::new(std::mem::size_of::<Blur>() as u64),
-        };
-        let read = |view: &wgpu::TextureView, label: &str| {
-            gpu::bind_group(
-                device,
-                label,
-                &read_layout,
-                &[
-                    (0, R::TextureView(view)),
-                    (1, R::Sampler(&map.sampler)),
-                    (2, R::Buffer(blur_binding.clone())),
-                ],
-            )
-        };
-        let write = |view: &wgpu::TextureView, label: &str| {
-            gpu::bind_group(device, label, &write_layout, &[(0, R::TextureView(view))])
-        };
-        let blurs = chain
-            .iter()
-            .enumerate()
-            .map(|(index, (blur, from_atlas))| BlurPass {
-                offset: (index as u64 * BLUR_STRIDE) as u32,
-                from_atlas: *from_atlas,
-                out_size: blur.out_size,
-            })
-            .collect();
         Self {
+            targets: BlurTargets::new(device, map, &read_layout, &write_layout),
             bake_layout,
-            read_layout: read_layout.clone(),
-            write_layout: write_layout.clone(),
+            read_layout,
+            write_layout,
             bake,
             bake_group,
             bake_buffer,
             blur,
-            read_atlas: read(&map.view, "sky environment blur read atlas"),
-            read_ping: read(&ping_view, "sky environment blur read ping-pong"),
-            write_atlas: write(&atlas_storage, "sky environment blur write atlas"),
-            write_ping: write(&ping_view, "sky environment blur write ping-pong"),
-            blurs,
-            _ping: ping,
-            _blur_buffer: blur_buffer,
         }
     }
 
@@ -1841,7 +1768,115 @@ impl EnvironmentPasses {
 
     /// The Gaussian chain over every level below level 0.
     fn encode_prefilter(&self, pass: &mut wgpu::ComputePass<'_>) {
-        pass.set_pipeline(&self.blur);
+        self.targets.encode(pass, &self.blur);
+    }
+}
+
+/// The prefilter's targets over one atlas: the ping-pong texture, the chain's uniforms and the
+/// read and write groups each half blur takes.
+struct BlurTargets {
+    read_atlas: wgpu::BindGroup,
+    read_ping: wgpu::BindGroup,
+    write_atlas: wgpu::BindGroup,
+    write_ping: wgpu::BindGroup,
+    blurs: Vec<BlurPass>,
+    _ping: wgpu::Texture,
+    _blur_buffer: wgpu::Buffer,
+}
+
+/// The half blur's read (source, sampler, the chain's uniforms) and write (storage) layouts.
+fn blur_layouts(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::BindGroupLayout) {
+    let read_layout = gpu::layout(
+        device,
+        "sky environment blur read",
+        &[
+            gpu::texture_entry(0, true),
+            gpu::sampler_entry(1),
+            gpu::uniform_entry(2, true),
+        ],
+    );
+    let write_layout = gpu::layout(
+        device,
+        "sky environment blur write",
+        &[gpu::storage_entry(0, ENVIRONMENT_FORMAT)],
+    );
+    (read_layout, write_layout)
+}
+
+impl BlurTargets {
+    fn new(
+        device: &wgpu::Device,
+        map: &EnvironmentMap,
+        read_layout: &wgpu::BindGroupLayout,
+        write_layout: &wgpu::BindGroupLayout,
+    ) -> Self {
+        use wgpu::BindingResource as R;
+        let layout = map.layout;
+        let atlas_storage = map.texture.create_view(&Default::default());
+        let ping = gpu::texture_2d(
+            device,
+            "sky environment ping-pong",
+            layout.width,
+            layout.height,
+            1,
+            ENVIRONMENT_FORMAT,
+            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let ping_view = ping.create_view(&Default::default());
+        let chain = blur_chain(&layout);
+        let mut blur_bytes = vec![0u8; BLUR_STRIDE as usize * chain.len()];
+        for (index, (blur, _)) in chain.iter().enumerate() {
+            let start = index * BLUR_STRIDE as usize;
+            blur_bytes[start..start + std::mem::size_of::<Blur>()]
+                .copy_from_slice(bytemuck::bytes_of(blur));
+        }
+        let blur_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("sky environment blurs"),
+            contents: &blur_bytes,
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let blur_binding = wgpu::BufferBinding {
+            buffer: &blur_buffer,
+            offset: 0,
+            size: wgpu::BufferSize::new(std::mem::size_of::<Blur>() as u64),
+        };
+        let read = |view: &wgpu::TextureView, label: &str| {
+            gpu::bind_group(
+                device,
+                label,
+                read_layout,
+                &[
+                    (0, R::TextureView(view)),
+                    (1, R::Sampler(&map.sampler)),
+                    (2, R::Buffer(blur_binding.clone())),
+                ],
+            )
+        };
+        let write = |view: &wgpu::TextureView, label: &str| {
+            gpu::bind_group(device, label, write_layout, &[(0, R::TextureView(view))])
+        };
+        let blurs = chain
+            .iter()
+            .enumerate()
+            .map(|(index, (blur, from_atlas))| BlurPass {
+                offset: (index as u64 * BLUR_STRIDE) as u32,
+                from_atlas: *from_atlas,
+                out_size: blur.out_size,
+            })
+            .collect();
+        Self {
+            read_atlas: read(&map.view, "sky environment blur read atlas"),
+            read_ping: read(&ping_view, "sky environment blur read ping-pong"),
+            write_atlas: write(&atlas_storage, "sky environment blur write atlas"),
+            write_ping: write(&ping_view, "sky environment blur write ping-pong"),
+            blurs,
+            _ping: ping,
+            _blur_buffer: blur_buffer,
+        }
+    }
+
+    fn encode(&self, pass: &mut wgpu::ComputePass<'_>, pipeline: &wgpu::ComputePipeline) {
+        pass.set_pipeline(pipeline);
         for blur in &self.blurs {
             let (read, write) = if blur.from_atlas {
                 (&self.read_atlas, &self.write_ping)
@@ -1856,6 +1891,41 @@ impl EnvironmentPasses {
                 1,
             );
         }
+    }
+}
+
+/// The prefilter alone, for an atlas whose level 0 the caller fills from a sky of its own: the
+/// Gaussian chain [`Sky`] runs after its bake, over the same layout, so every environment reader
+/// samples the result as it samples the sky's.
+pub struct EnvironmentPrefilter {
+    blur: wgpu::ComputePipeline,
+    targets: BlurTargets,
+}
+
+impl EnvironmentPrefilter {
+    pub fn new(device: &wgpu::Device, map: &EnvironmentMap) -> Self {
+        let (read_layout, write_layout) = blur_layouts(device);
+        let module = shaders::shader_module(
+            device,
+            shaders::PREFILTER_WGSL,
+            "naval-sky/shaders/prefilter.wgsl",
+        );
+        let blur = gpu::compute_pipeline(
+            device,
+            "sky environment blur",
+            &module,
+            "blur_main",
+            &[Some(&read_layout), Some(&write_layout)],
+        );
+        Self {
+            targets: BlurTargets::new(device, map, &read_layout, &write_layout),
+            blur,
+        }
+    }
+
+    /// Every level below level 0, filtered from level 0 as it stands.
+    pub fn encode(&self, pass: &mut wgpu::ComputePass<'_>) {
+        self.targets.encode(pass, &self.blur);
     }
 }
 

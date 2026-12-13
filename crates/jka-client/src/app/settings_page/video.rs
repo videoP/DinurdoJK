@@ -5,11 +5,10 @@
 use super::video_display::DisplayId;
 use super::{Id, Rows, Value};
 use crate::app::egui_menu::{VideoSection, SETUP_TAB_VIDEO};
-use crate::app::egui_settings::preset_cvar_section;
 use crate::app::quality::QualityPreset;
 use crate::app::egui_theme::Reset;
 use crate::app::App;
-use crate::ui::settings_page::{ButtonView, Control, DialogView, Hit, ItemKind, PresetBar};
+use crate::ui::settings_page::{Control, DialogView, Hit, ItemKind, PresetBar};
 
 /// Video sections drawn by the native page.
 const NATIVE_SECTIONS: &[VideoSection] = &[
@@ -136,10 +135,6 @@ const PRESETS: [(QualityPreset, &str); 6] = [
     (QualityPreset::High, "High"),
     (QualityPreset::Ultra, "Ultra"),
 ];
-
-fn preset_has_page_settings(preset: QualityPreset, section: VideoSection) -> bool {
-    preset.settings().iter().any(|(name, _)| preset_cvar_section(name) == Some(section))
-}
 
 /// Sky, relighting and cloud sliders re-run static ray tracing per step;
 /// the bake waits while one is held (the egui page does the same).
@@ -269,7 +264,7 @@ impl App {
             Some(Hit::Preset(k)) => Some(k),
             _ => None,
         };
-        let preview = ui.preset_dialog.or(hovered).filter(|&k| k < PRESETS.len());
+        let preview = hovered.filter(|&k| k < PRESETS.len());
         if let Some(preset) = preview.map(|k| PRESETS[k].0) {
             let targets = self.preset_row_preview(preset);
             for (item, key) in rows.items.iter_mut().zip(&rows.preset_keys) {
@@ -295,39 +290,14 @@ impl App {
             selected: active.and_then(|preset| PRESETS.iter().position(|(p, _)| *p == preset)),
             preview,
         };
-        let dialog = ui.preset_dialog.and_then(|k| PRESETS.get(k)).map(|&(preset, label)| {
-            let section = self.video_section;
-            let has_page = preset_has_page_settings(preset, section);
-            let page = rail().find(|(entry, _)| *entry == section).map_or("", |(_, name)| name);
-            let mut lines = vec![format!("Current page: {page}")];
-            if !has_page {
-                lines.push("This preset has no settings on this page.".to_owned());
-            }
-            DialogView {
-                title: "Apply quality preset".to_owned(),
-                subtitle: label.to_owned(),
-                lines,
-                buttons: vec![
-                    ButtonView { label: "Apply to this page".to_owned(), primary: true, enabled: has_page },
-                    ButtonView { label: "Apply to all pages".to_owned(), primary: true, enabled: true },
-                    ButtonView { label: "Cancel".to_owned(), primary: false, enabled: true },
-                ],
-            }
-        });
-        (Some(bar), dialog)
+        (Some(bar), None)
     }
 
-    /// Scope dialog button `k`: this page, all pages, or cancel.
-    pub(super) fn video_preset_dialog_choice(&mut self, k: usize) {
-        let Some(level) = self.settings_page.preset_dialog.take() else { return };
-        let Some(&(preset, _)) = PRESETS.get(level) else { return };
-        let section = self.video_section;
-        match k {
-            0 if preset_has_page_settings(preset, section) => self.apply_quality_preset_to_page(preset, section),
-            1 => self.apply_quality_preset(preset),
-            _ => {}
+    /// The preset bar is global. One click selects the whole quality preset.
+    pub(super) fn video_select_preset(&mut self, level: usize) {
+        if let Some(&(preset, _)) = PRESETS.get(level) {
+            self.queue_settings_update(super::super::display::SettingsUpdateAction::Preset(preset));
         }
-        self.egui_repaint_requested = true;
     }
 
     /// Defer relight bakes while a native slider is held on a section that

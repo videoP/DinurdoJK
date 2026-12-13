@@ -1919,6 +1919,8 @@ pub struct UiSnapshot {
     pub frontend_main_scene: bool,
     /// A native loading frame requested by vid_restart, acknowledged after present.
     pub video_restart_loading: bool,
+    pub settings_update_present: Option<u64>,
+    pub settings_update_active: bool,
     pub setup_selected: usize,
     pub mode: OverlayMode,
     pub console_input: String,
@@ -2107,6 +2109,8 @@ impl Default for UiSnapshot {
             falling_death_active: false,
             frontend_main_scene: false,
             video_restart_loading: false,
+            settings_update_present: None,
+            settings_update_active: false,
             setup_selected: 1,
             mode: OverlayMode::None,
             console_input: String::new(),

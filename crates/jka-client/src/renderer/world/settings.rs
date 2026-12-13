@@ -616,6 +616,7 @@ impl Renderer {
             material_specialization: !debug_maps && self.fragment_shader_mode >= 1,
             minimal_entries: !debug_maps && self.fragment_shader_mode == 2,
             program_mode: super::programs::WorldProgramMode::from_console(self.fragment_shader_mode),
+            material_reduction: !debug_maps && self.fragment_shader_mode == 5,
             sky_debug: self.sky_debug_shader_needed(),
         }
     }
@@ -799,7 +800,7 @@ impl Renderer {
     /// r_fragmentShaderMode. The specialized programs are compiled in the
     /// background like any other variant; the switch happens once they are ready.
     pub(in crate::renderer) fn set_fragment_shader_mode(&mut self, mode: u8) {
-        let mode = mode.min(5);
+        let mode = mode.min(6);
         if self.fragment_shader_mode == mode {
             return;
         }

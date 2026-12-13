@@ -412,9 +412,9 @@ impl App {
     pub(in crate::app) fn automatic_relighting_sun(&self, hour: f32) -> (f32, f32, f32) {
         let authored = self.map_sun_editor_values();
         let defaults = crate::ui::VideoSettings::default();
+        let noon_intensity = authored.map_or(defaults.sun_intensity, |sun| sun.2);
         let noon_yaw = authored.map_or(defaults.sun_yaw, |sun| sun.0);
         let arc = relighting_celestial_arc(hour, noon_yaw);
-        let noon_intensity = authored.map_or(defaults.sun_intensity, |sun| sun.2);
         let daylight = (arc.sun_elevation.to_radians().sin() / 60_f32.to_radians().sin()).clamp(0.0, 1.0);
         (arc.sun_yaw, arc.sun_elevation, noon_intensity * daylight)
     }
@@ -432,6 +432,14 @@ impl App {
         self.sync_post_effects();
         self.mark_config_dirty();
         self.publish_ui();
+    }
+
+    /// The relit sun follows the sky that draws it (Ponlai's DayCycle sun, else the artistic arc):
+    /// a sky backend change reapplies the current hour.
+    pub(in crate::app) fn reapply_relighting_sun_for_sky(&mut self) {
+        if self.video.sky_sun_custom {
+            self.apply_relighting_celestial_time(self.relight_clock_effective.unwrap_or(self.video.relight_time));
+        }
     }
 
     /// Apply one point on the existing artistic sun/moon arc. The caller chooses

@@ -6,6 +6,9 @@ Output is a candidate.
 """
 import argparse, re
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from shared_sources import read_source
 G=Path(__file__).resolve().parent/'generated'
 def load(name):
     return re.sub(r'^#include "([^"]+)"\s*$',lambda m:load(m[1]),(G/name).read_text(),flags=re.M)
@@ -95,4 +98,4 @@ def compose(base,family,glass,rt=True,map_lights=False,csm=False,runtime_overrid
         s+='\n'+block
     return s+'\n'+load('rt_bindings_g3.slang')+'\n'+load(f'rt_core_{suffix}.slang')+'\n'+load('rt_receiver_shared.slang')
 if __name__=='__main__':
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--base',type=Path,required=True);p.add_argument('--family',choices=['full','lean','model'],required=True);p.add_argument('--glass',type=int,choices=[0,1],required=True);p.add_argument('--rt',type=int,choices=[0,1],default=1);p.add_argument('--map-lights',type=int,choices=[0,1],default=0);p.add_argument('--csm-coverage',type=int,choices=[0,1],default=0);p.add_argument('--out',type=Path,required=True);a=p.parse_args();a.out.write_text(compose(a.base.read_text(),a.family,a.glass,a.rt,a.map_lights,a.csm_coverage))
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--base',type=Path,required=True);p.add_argument('--family',choices=['full','lean','model'],required=True);p.add_argument('--glass',type=int,choices=[0,1],required=True);p.add_argument('--rt',type=int,choices=[0,1],default=1);p.add_argument('--map-lights',type=int,choices=[0,1],default=0);p.add_argument('--csm-coverage',type=int,choices=[0,1],default=0);p.add_argument('--out',type=Path,required=True);a=p.parse_args();a.out.write_text(compose(read_source(a.base),a.family,a.glass,a.rt,a.map_lights,a.csm_coverage))

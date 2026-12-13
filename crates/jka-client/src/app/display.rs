@@ -72,6 +72,20 @@ pub(in crate::app) enum ApplyVideoPath {
     ReprepareMap,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) enum SettingsUpdateAction {
+    Preset(super::quality::QualityPreset),
+    ApplyPending,
+    RevertPending,
+    Restart,
+}
+
+pub(super) struct SettingsUpdate {
+    pub(super) serial: u64,
+    pub(super) action: Option<SettingsUpdateAction>,
+    pub(super) started: Instant,
+}
+
 impl ApplyVideoPath {
     fn select(cold: bool, display: bool, live_display: bool, map: bool) -> Self {
         if cold || (display && !live_display) { Self::RestartRenderer }
@@ -1103,9 +1117,11 @@ impl App {
     /// back to what the running renderer and loaded map actually use. Settings
     /// that already applied live are left alone.
     pub(in crate::app) fn discard_video_changes(&mut self) {
-        if self.video_apply_busy() {
-            return;
-        }
+        self.queue_settings_update(SettingsUpdateAction::RevertPending);
+    }
+
+    fn discard_video_changes_now(&mut self) {
+        self.begin_settings_batch("Revert pending video settings");
         self.latched_console_cvars.clear();
         self.video.fullscreen = self.applied_fullscreen;
         self.video.renderer_backend = self.applied_renderer_backend;
@@ -1173,7 +1189,8 @@ impl App {
                 self.video.asset_overrides_pbr_only = prepared.asset_overrides_pbr_only;
             }
             if requested.shitter_world != prepared.shitter_world {
-                self.video.collision_world = prepared.shitter_world;
+                let value = if prepared.shitter_world { "1" } else { "0" };
+                let _ = self.set_console_cvar("r_collisionWorld", value);
             }
             if requested.glass_promotion != prepared.glass_promotion {
                 let value = if prepared.glass_promotion { "1" } else { "0" };
@@ -1209,8 +1226,9 @@ impl App {
         self.sync_post_effects();
         self.normalize_video_selection();
         self.mark_config_dirty();
-        self.console_status = "UNAPPLIED VIDEO CHANGES DISCARDED".into();
+        self.console_status = "PENDING VIDEO CHANGES REVERTED".into();
         self.egui_repaint_requested = true;
+        self.end_settings_batch();
         self.publish_ui();
     }
 
@@ -1346,21 +1364,114 @@ impl App {
     }
 
     pub(in crate::app) fn restart_renderer(&mut self) {
-        if self.video_restart_in_flight() || self.renderer_restart_started.is_some()
-            || self.video_apply_map_request == Some(self.latest_request_id) {
-            self.console_status =
-                "VIDEO SETTINGS ARE STILL APPLYING OR AWAITING CONFIRMATION".into();
-            self.publish_ui();
+        self.queue_settings_update(SettingsUpdateAction::Restart);
+    }
+
+    pub(super) fn video_update_action_label(&self) -> &'static str {
+        let cold = self.framebuffer_format_restart_pending()
+            || self.latched_console_cvars.keys().any(|name| matches!(name.as_str(),
+                "r_encodedworldspecialization" | "r_bspdiffuselighting"
+                | "r_detailtextures" | "r_glasspromotion"));
+        if cold || (self.display_restart_required() && !self.live_display_change_possible()) {
+            "Restart Renderer"
+        } else if self.display_restart_required() && (self.map_reprep_wanted() || !self.latched_console_cvars.is_empty()) {
+            "Update Display & Map"
+        } else if self.display_restart_required() {
+            "Update Display"
+        } else if self.map_reprep_wanted() || !self.latched_console_cvars.is_empty() {
+            "Reload Map"
+        } else {
+            "Update Renderer"
+        }
+    }
+
+    /// Publish the native levelshot before any setters or GPU work. The render
+    /// thread acknowledges an actual present; minimized/headless operation
+    /// falls back without waiting for a compositor that cannot present.
+    pub(super) fn queue_settings_update(&mut self, action: SettingsUpdateAction) {
+        if self.video_apply_busy() { return; }
+        if matches!(action, SettingsUpdateAction::ApplyPending | SettingsUpdateAction::RevertPending)
+            && !self.video_restart_required() { return; }
+        if let SettingsUpdateAction::Preset(preset) = action {
+            if self.active_quality_preset() == Some(preset) { return; }
+        }
+        self.settings_update_serial = self.settings_update_serial.wrapping_add(1);
+        self.settings_update = Some(SettingsUpdate { serial: self.settings_update_serial,
+            action: Some(action), started: Instant::now() });
+        self.render_command(RenderCommand::SetEgui(None));
+        self.egui_renderer_active = false;
+        self.render_command(RenderCommand::SetNeonChrome(None));
+        self.neon_chrome_sent = None;
+        self.publish_ui();
+        if self.render.is_none() || self.video.skip_ui || super::lifecycle::headless() {
+            self.on_settings_update_presented(self.settings_update_serial);
+        }
+    }
+
+    pub(super) fn tick_settings_update(&mut self) {
+        let Some(update) = self.settings_update.as_ref() else { return; };
+        if self.render.is_none() {
+            let serial = update.serial;
+            if update.action.is_some() { self.on_settings_update_presented(serial); }
+            else { self.on_settings_update_finished(serial); }
             return;
         }
-        self.apply_latched_console_cvars(ApplyLatchedScope::VidRestart);
-        self.restart_renderer_internal(true);
+        if update.action.is_some() && update.started.elapsed() >= Duration::from_secs(1)
+            && (!self.window_focused || self.window_occluded || self.video.skip_ui) {
+            self.on_settings_update_presented(update.serial);
+        }
+    }
+
+    pub(super) fn on_settings_update_presented(&mut self, serial: u64) {
+        let Some(update) = self.settings_update.as_mut().filter(|u| u.serial == serial) else { return; };
+        let Some(action) = update.action.take() else { return; };
+        match action {
+            SettingsUpdateAction::Preset(preset) => {
+                self.apply_quality_preset(preset);
+                if self.render.is_some() {
+                    self.render_command(RenderCommand::FinishSettingsUpdate(serial));
+                } else {
+                    self.on_settings_update_finished(serial);
+                }
+            }
+            SettingsUpdateAction::RevertPending => {
+                self.discard_video_changes_now();
+                if self.render.is_some() {
+                    self.render_command(RenderCommand::FinishSettingsUpdate(serial));
+                } else {
+                    self.on_settings_update_finished(serial);
+                }
+            }
+            SettingsUpdateAction::ApplyPending | SettingsUpdateAction::Restart => {
+                // Keep the initial loading UI until the existing map/display/
+                // restart state has taken ownership of the update.
+                if matches!(action, SettingsUpdateAction::Restart) {
+                    self.begin_settings_batch("Restart latches");
+                    self.apply_latched_console_cvars(ApplyLatchedScope::VidRestart);
+                    self.end_settings_batch();
+                    self.restart_renderer_internal(true);
+                } else {
+                    self.apply_video_settings_now();
+                }
+                self.settings_update = None;
+                self.egui_repaint_requested = true;
+                self.publish_ui();
+            }
+        }
+    }
+
+    pub(super) fn on_settings_update_finished(&mut self, serial: u64) {
+        if self.settings_update.as_ref().is_some_and(|u| u.serial == serial && u.action.is_none()) {
+            self.settings_update = None;
+            self.egui_repaint_requested = true;
+            self.publish_ui();
+        }
     }
 
     /// First half of Apply Video Settings: settle any console latches, then say
     /// how much has to be rebuilt. `None` means an earlier apply is still running.
-    pub(in crate::app) fn begin_apply_video_settings(&mut self) -> Option<ApplyVideoPath> {
-        if self.video_apply_busy() {
+    fn begin_apply_video_settings(&mut self) -> Option<ApplyVideoPath> {
+        if self.video_apply_busy_excluding_update() {
             self.console_status =
                 "VIDEO SETTINGS ARE STILL APPLYING OR AWAITING CONFIRMATION".into();
             self.publish_ui();
@@ -1378,7 +1489,9 @@ impl App {
             || self.latched_console_cvars.keys().any(|name| matches!(name.as_str(),
                 "r_encodedworldspecialization" | "r_bspdiffuselighting"
                 | "r_detailtextures" | "r_glasspromotion"));
+        self.begin_settings_batch("Pending video settings");
         self.apply_latched_console_cvars(ApplyLatchedScope::VidRestart);
+        self.end_settings_batch();
         self.refresh_desktop_resolution();
         // Switching between a custom size and an indexed mode with the same
         // dimensions changes only cvar identity; no swapchain work is needed.
@@ -1396,6 +1509,10 @@ impl App {
     /// Apply Video Settings reuses the device where supported, combining
     /// display and map work. Cold-only settings retain a full restart fallback.
     pub(in crate::app) fn apply_video_settings(&mut self) {
+        self.queue_settings_update(SettingsUpdateAction::ApplyPending);
+    }
+
+    fn apply_video_settings_now(&mut self) {
         match self.begin_apply_video_settings() {
             Some(ApplyVideoPath::RestartRenderer) => self.restart_renderer_internal(true),
             Some(ApplyVideoPath::LiveDisplay) => self.apply_display_live(true),
@@ -1433,6 +1550,10 @@ impl App {
     /// Apply-specific guard; do not reuse this in render snapshot readiness
     /// checks (the renderer must be allowed to finish its background upload).
     pub(in crate::app) fn video_apply_busy(&self) -> bool {
+        self.settings_update.is_some() || self.video_apply_busy_excluding_update()
+    }
+
+    fn video_apply_busy_excluding_update(&self) -> bool {
         self.video_restart_in_flight() || self.renderer_restart_started.is_some()
             || self.video_apply_map_request == Some(self.latest_request_id)
             || self.frontend_background_request_id == Some(self.latest_request_id)
@@ -1591,20 +1712,6 @@ impl App {
         } else {
             self.preserve_game_state_on_next_map_upload = true;
             self.request_map(source);
-        }
-    }
-
-    /// Shitter groups the world during map prep, so `r_collisionWorld` changes
-    /// re-prepare the loaded map. A preset applies it once its batch ends.
-    pub(in crate::app) fn reprepare_for_shitter_world(&mut self) {
-        if self.settings_batch_open {
-            return;
-        }
-        let Some(prepared) = self.loaded_map_prepare_options() else {
-            return;
-        };
-        if prepared.shitter_world != self.active_map_prepare_options().shitter_world {
-            self.reprepare_map_in_place();
         }
     }
 

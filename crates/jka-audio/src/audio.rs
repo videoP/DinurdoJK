@@ -382,6 +382,8 @@ pub struct SoundAssets {
     mixer_rate: u32,
     sample_rate_counts: HashMap<u32, usize>,
     emote_usage: HashMap<String, u64>,
+    /// Last registration of every cached sound, for least-recently-used eviction.
+    last_used: HashMap<String, u64>,
     cache_clock: u64,
 }
 
@@ -434,6 +436,7 @@ impl SoundAssets {
             self.predecoded.remove(&key);
             self.predecode_errors.remove(&key);
             self.failed.remove(&key);
+            self.touch(&key);
             self.cache.insert(key, sound);
         }
         true
@@ -450,6 +453,7 @@ impl SoundAssets {
             mixer_rate: 44_100,
             sample_rate_counts: HashMap::new(),
             emote_usage: HashMap::new(),
+            last_used: HashMap::new(),
             cache_clock: 0,
         }
     }
@@ -488,7 +492,9 @@ impl SoundAssets {
         }
         if let Some(sound) = self.cache.get(&key) {
             self.prepare_registered(sound);
-            return Ok(Arc::clone(sound));
+            let sound = Arc::clone(sound);
+            self.touch(&key);
+            return Ok(sound);
         }
         if !self.predecode_errors.is_empty() {
             if let Some(error) = self.predecode_errors.remove(&key) {
@@ -504,6 +510,7 @@ impl SoundAssets {
                 let sound = Arc::new(sound);
                 self.cached_samples += sound.cache_cost();
                 *self.sample_rate_counts.entry(sound.sample_rate.get()).or_insert(0) += 1;
+                self.touch(&key);
                 self.cache.insert(key, Arc::clone(&sound));
                 Ok(sound)
             }
@@ -673,16 +680,16 @@ impl SoundAssets {
         match result.decoded {
             Ok(sound) => {
                 self.reserve_sound_cache(sound.cache_cost())?;
+                // Every idle sound is already evicted; everything left is playing.
+                // Do not mark the sound failed: it can load once a voice ends.
                 if self.cached_samples.saturating_add(sound.cache_cost()) > MAX_CACHE_SAMPLES {
-                    if self.failed.len() < 4096 {
-                        self.failed.insert(result.key);
-                    }
                     return Err("SFX cache limit reached (128 MiB)".into());
                 }
                 self.prepare_registered(&sound);
                 let sound = Arc::new(sound);
                 self.cached_samples += sound.cache_cost();
                 *self.sample_rate_counts.entry(sound.sample_rate.get()).or_insert(0) += 1;
+                self.touch(&result.key);
                 self.cache.insert(result.key, sound);
                 Ok(())
             }
@@ -753,18 +760,46 @@ impl SoundAssets {
         candidates.sort_unstable(); // Ordinary emotes age out before favorites.
         for (_, _, key) in candidates {
             if excess == 0 { break; }
-            if let Some(sound) = self.cache.remove(&key) {
-                self.cached_samples -= sound.cache_cost();
-                excess = excess.saturating_sub(sound.cache_cost());
-                if let Some(count) = self.sample_rate_counts.get_mut(&sound.sample_rate.get()) {
-                    *count -= 1;
-                    if *count == 0 { self.sample_rate_counts.remove(&sound.sample_rate.get()); }
-                }
-            }
+            excess = excess.saturating_sub(self.evict_cached(&key));
             self.emote_usage.remove(&key);
+        }
+        // OpenJK SND_FreeOldestSound: when the pool is full, free the least
+        // recently used sounds that no channel is playing (cache holds the only Arc).
+        let mut excess = self.cached_samples.saturating_add(incoming).saturating_sub(MAX_CACHE_SAMPLES);
+        if excess > 0 {
+            let mut idle: Vec<_> = self.cache.iter()
+                .filter(|(key, sound)| Arc::strong_count(sound) == 1 && !self.emote_usage.contains_key(*key))
+                .map(|(key, _)| (self.last_used.get(key).copied().unwrap_or(0), key.clone()))
+                .collect();
+            idle.sort_unstable();
+            for (_, key) in idle {
+                if excess == 0 { break; }
+                excess = excess.saturating_sub(self.evict_cached(&key));
+            }
         }
         if self.cached_samples.saturating_add(incoming) > MAX_CACHE_SAMPLES { return Err("SFX cache limit reached (128 MiB)".into()); }
         Ok(())
+    }
+
+    fn touch(&mut self, key: &str) {
+        self.cache_clock = self.cache_clock.wrapping_add(1);
+        match self.last_used.get_mut(key) {
+            Some(stamp) => *stamp = self.cache_clock,
+            None => { self.last_used.insert(key.to_owned(), self.cache_clock); }
+        }
+    }
+
+    /// Removes one cached sound; returns its cache cost (0 if absent).
+    fn evict_cached(&mut self, key: &str) -> usize {
+        self.last_used.remove(key);
+        let Some(sound) = self.cache.remove(key) else { return 0 };
+        let cost = sound.cache_cost();
+        self.cached_samples -= cost;
+        if let Some(count) = self.sample_rate_counts.get_mut(&sound.sample_rate.get()) {
+            *count -= 1;
+            if *count == 0 { self.sample_rate_counts.remove(&sound.sample_rate.get()); }
+        }
+        cost
     }
 }
 

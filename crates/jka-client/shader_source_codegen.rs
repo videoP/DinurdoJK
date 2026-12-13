@@ -1,5 +1,8 @@
 //! Expand shared WGSL source sections at build time, retaining their original
 //! declaration positions. No runtime file access, parsing or composition cost.
+#[path = "bsp_surface_codegen.rs"]
+mod bsp_surface_codegen;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -137,4 +140,127 @@ pub fn generate(crate_root: &Path, output: &Path) -> io::Result<()> {
         return Err(invalid("empty shader source manifest"));
     }
     Ok(())
+}
+
+
+/// Expand only the shared Slang storage includes before runtime source splices,
+/// fingerprints and compilation. Real compiler includes stay at template level.
+fn expand_slang(
+    source: &str,
+    template: &Path,
+    directory: &Path,
+    nested: bool,
+    fragments: &mut BTreeMap<String, String>,
+    active: &mut BTreeSet<String>,
+) -> io::Result<String> {
+    let mut result = String::with_capacity(source.len());
+    for (index, line) in source.split_inclusive('\n').enumerate() {
+        let directive = line.trim_end_matches(['\r', '\n']);
+        let bad = |message: &str| invalid(format!("{}:{}: {message}", template.display(), index + 1));
+        let prefix = if nested { "#include \"" } else { "#include \"djk_shared/" };
+        if let Some(reference) = directive.strip_prefix(prefix) {
+            let name = reference.strip_suffix('"').ok_or_else(|| bad("invalid shared Slang include"))?;
+            let stem = name.strip_suffix(".slang").ok_or_else(|| bad("expected .slang fragment"))?;
+            if !section_name(stem) || !line.ends_with('\n') {
+                return Err(bad("invalid shared Slang fragment name or newline"));
+            }
+            if !fragments.contains_key(name) {
+                if !active.insert(name.to_owned()) {
+                    return Err(bad("cyclic shared Slang include"));
+                }
+                let path = directory.join(name);
+                let body = fs::read_to_string(&path)?.replace("\r\n", "\n");
+                if body.contains('\r') || !body.ends_with('\n') {
+                    return Err(bad(&format!("invalid shared Slang fragment: {}", path.display())));
+                }
+                let expanded = expand_slang(&body, &path, directory, true, fragments, active)?;
+                active.remove(name);
+                fragments.insert(name.to_owned(), expanded);
+            }
+            let body = &fragments[name];
+            if line.ends_with("\r\n") {
+                result.push_str(&body.replace('\n', "\r\n"));
+            } else {
+                result.push_str(body);
+            }
+        } else if line.contains("#include \"djk_shared/") || (nested && line.contains("#include")) {
+            return Err(bad("malformed shared Slang include"));
+        } else {
+            result.push_str(line);
+        }
+    }
+    Ok(result)
+}
+
+/// Private templates may reuse named public helpers, or their own local
+/// helpers. Both use the same validated recursive expansion as public shaders.
+pub fn expand_ninja_helpers(source: &str, template: &Path, public: &Path, private: &Path) -> io::Result<String> {
+    let mut out = String::with_capacity(source.len());
+    let mut public_cache = BTreeMap::new();
+    let mut private_cache = BTreeMap::new();
+    for line in source.split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix("#include \"djk_public/") {
+            let include = format!("#include \"djk_shared/{rest}");
+            out.push_str(&expand_slang(&include, template, public, false, &mut public_cache, &mut BTreeSet::new())?);
+        } else if line.contains("djk_public/") {
+            return Err(invalid("malformed public BSP helper reference"));
+        } else {
+            out.push_str(&expand_slang(line, template, private, false, &mut private_cache, &mut BTreeSet::new())?);
+        }
+    }
+    Ok(out)
+}
+
+/// Emit only runtime-facing families; composed offline water/sky candidates
+/// do not enter the game binary or normal build. No compiler is invoked here.
+pub fn generate_slang(crate_root: &Path, output: &Path) -> io::Result<()> {
+    const FAMILIES: &[&str] = &["bsp", "models", "effects", "lighting", "passes", "post_ui", "sky_weather"];
+    for family in FAMILIES {
+        let library = crate_root.join("src/shader_modules/slang").join(family);
+        let directory = library.join("djk_shared");
+        let destination = output.join(family);
+        fs::create_dir_all(&destination)?;
+        let mut fragments = BTreeMap::new();
+        for entry in fs::read_dir(&library)? {
+            let template = entry?.path();
+            if template.extension().and_then(|ext| ext.to_str()) != Some("slang") || !template.is_file() {
+                continue;
+            }
+            let source = fs::read_to_string(&template)?;
+            let source = bsp_surface_codegen::expand(&source, &template, &directory.join("bsp_surface_family.slang"), None)?;
+            let expanded = expand_slang(&source, &template, &directory, false, &mut fragments, &mut BTreeSet::new())?;
+            let path = destination.join(template.file_name().expect("shader filename"));
+            if fs::read(&path).ok().as_deref() != Some(expanded.as_bytes()) {
+                fs::write(path, expanded.as_bytes())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod slang_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn nested_storage_expansion_preserves_external_include_and_crlf() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("djk-slang-test-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&dir)?;
+        let result = (|| -> io::Result<()> {
+            fs::write(dir.join("leaf.slang"), "float leaf;\n")?;
+            fs::write(dir.join("module.slang"), "float head;\n#include \"leaf.slang\"\n")?;
+            let source = "#include \"real_compat.slang\"\r\n#include \"djk_shared/module.slang\"\r\nfloat tail;\r\n";
+            let mut cache = BTreeMap::new();
+            let actual = expand_slang(source, Path::new("shader.slang"), &dir, false, &mut cache, &mut BTreeSet::new())?;
+            assert_eq!(actual, "#include \"real_compat.slang\"\r\nfloat head;\r\nfloat leaf;\r\nfloat tail;\r\n");
+            fs::write(dir.join("a.slang"), "#include \"b.slang\"\n")?;
+            fs::write(dir.join("b.slang"), "#include \"a.slang\"\n")?;
+            assert!(expand_slang("#include \"djk_shared/a.slang\"\n", Path::new("shader.slang"), &dir, false, &mut cache, &mut BTreeSet::new()).is_err());
+            assert!(expand_slang("#include \"djk_shared/../outside.slang\"\n", Path::new("shader.slang"), &dir, false, &mut cache, &mut BTreeSet::new()).is_err());
+            Ok(())
+        })();
+        let cleanup = fs::remove_dir_all(dir);
+        result.and(cleanup)
+    }
 }

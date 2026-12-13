@@ -5,6 +5,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from shared_sources import read_source
 import subprocess
 import struct
 import time
@@ -97,10 +100,16 @@ for e in entries:
             recipe = json.loads(a.recipe_file.read_text())
             expected = 'GeneratedBasic' if '.generated_basic.' in e['id'] else 'GeneratedEnhanced'
             if recipe['material']['program'] != expected: p.error('recipe program does not match entry')
-            data, meta = generate(slang(f'full_lean_{a.composition}.slang').read_text(), recipe)
+            data, meta = generate(read_source(slang(f'full_lean_{a.composition}.slang')), recipe)
             source_path = out/(e['id']+'.generated.slang')
             source_path.write_text(data)
             (out/(e['id']+'.recipe.json')).write_text(json.dumps(meta, indent=2)+'\n')
+        else:
+            # Live templates are authoring sources; stage the same expanded
+            # text as the host before handing a path to native slangc.
+            expanded_path = out/(e['id']+'.'+target+'.expanded.slang')
+            expanded_path.write_text(read_source(source_path), encoding='utf-8')
+            source_path = expanded_path
         template = list(e['targets'][target]['arguments'])
         if actual_defines is not None:
             # Remove smoke definitions; use only exact captured constants. Defaults

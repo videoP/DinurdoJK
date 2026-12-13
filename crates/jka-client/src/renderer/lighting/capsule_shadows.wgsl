@@ -203,21 +203,19 @@ fn receiver_sun(p:vec3<f32>,n:vec3<f32>)->f32 {
 }
 // Threaded BVH over actual posed model triangles. The existing shape binding
 // stores nodes and leaf records; the lazy mesh shader variant selects this path.
-fn mesh_box(p:vec3<f32>,d:vec3<f32>,lo:vec3<f32>,hi:vec3<f32>,reach:f32)->bool {
-    var near=0.0; var far=reach;
-    for(var a=0u;a<3u;a++) {
-        if abs(d[a])<1e-7 {
-            if p[a]<lo[a]-0.0001 || p[a]>hi[a]+0.0001 {return false;}
-        } else {
-            let x=(lo[a]-0.0001-p[a])/d[a]; let y=(hi[a]+0.0001-p[a])/d[a];
-            near=max(near,min(x,y)); far=min(far,max(x,y));
-            if near>far {return false;}
-        }
-    }
-    return true;
+// All 13 taps have the same direction. A zero reciprocal denotes a
+// parallel slab: it either accepts the entire segment or rejects it.
+fn mesh_box(p:vec3<f32>,inv_d:vec3<f32>,lo:vec3<f32>,hi:vec3<f32>,reach:f32)->bool {
+    let a=lo-vec3<f32>(0.0001)-p;
+    let b=hi+vec3<f32>(0.0001)-p;
+    let x=a*inv_d; let y=b*inv_d;
+    let entry=min(x,y);
+    let parallel_exit=select(vec3<f32>(-1.0),vec3<f32>(reach),max(a,-b)<=vec3<f32>(0.0));
+    let exit_t=select(max(x,y),parallel_exit,inv_d==vec3<f32>(0.0));
+    return max(max(0.0,entry.x),max(entry.y,entry.z))<=min(min(reach,exit_t.x),min(exit_t.y,exit_t.z));
 }
-fn mesh_triangle(p:vec3<f32>,d:vec3<f32>,a:vec3<f32>,b:vec3<f32>,c:vec3<f32>,reach:f32)->f32 {
-    let e1=b-a; let e2=c-a; let h=cross(d,e2); let det=dot(e1,h);
+fn mesh_triangle(p:vec3<f32>,d:vec3<f32>,a:vec3<f32>,e1:vec3<f32>,e2:vec3<f32>,reach:f32)->f32 {
+    let h=cross(d,e2); let det=dot(e1,h);
     if abs(det)<1e-7 {return reach;}
     let inv=1.0/det; let s=p-a; let u=dot(s,h)*inv;
     if u<0.0 || u>1.0 {return reach;}
@@ -226,15 +224,21 @@ fn mesh_triangle(p:vec3<f32>,d:vec3<f32>,a:vec3<f32>,b:vec3<f32>,c:vec3<f32>,rea
     let t=dot(e2,q)*inv;
     return select(reach,t,t>0.015 && t<reach);
 }
-fn mesh_trace(g:Group,p:vec3<f32>,d:vec3<f32>,reach:f32)->f32 {
+fn mesh_trace(g:Group,p:vec3<f32>,d:vec3<f32>,inv_d:vec3<f32>,reach:f32,opaque_end:f32)->f32 {
+    // DJK_MESH_QUERY_CALL
     var cursor=g.span.x; let end=cursor+g.span.y; var hit=reach;
     while cursor<end {
-        let node=capsules[cursor]; let escape=u32(node.a.w); let count=u32(node.b.w);
-        if !mesh_box(p,d,node.a.xyz,node.b.xyz,hit) {cursor=escape;continue;}
-        if count==0u {cursor+=1u;continue;}
+        let node=capsules[cursor]; let escape=u32(node.a.w); let leaf=u32(node.b.w);
+        if !mesh_box(p,inv_d,node.a.xyz,node.b.xyz,hit) {cursor=escape;continue;}
+        if (leaf==0u) {cursor+=1u;continue;}
+        // Contiguous node headers precede the triangle origins and edges.
+        let first=leaf>>2u;
+        let count=(leaf&3u)+1u;
         for(var k=0u;k<count;k++) {
-            let v=capsules[cursor+1u+2u*k]; let w=capsules[cursor+2u+2u*k];
+            let v=capsules[first+2u*k]; let w=capsules[first+1u+2u*k];
             hit=mesh_triangle(p,d,v.a.xyz,v.b.xyz,w.a.xyz,hit);
+            // All closer hits give the same saturated smoothstep weight.
+            if (hit<reach && hit<=opaque_end) {return hit;}
         }
         cursor=escape;
     }
@@ -249,6 +253,10 @@ fn mesh_direct(g:Group,p:vec3<f32>,n:vec3<f32>,d:vec3<f32>,reach:f32,soft:vec2<f
     // The cone footprint is estimated at the caster's projected center.
     let along=clamp(dot((g.low.xyz+g.high.xyz)*0.5-p,d),0.0,reach);
     let radius=max(soft.x,along*soft.y);
+    let flat_axis=abs(d)<vec3<f32>(1e-7);
+    let inv_d=select(vec3<f32>(1.0)/select(d,vec3<f32>(1.0),flat_axis),vec3<f32>(0.0),flat_axis);
+    let pad=vec3<f32>(radius);
+    if !mesh_box(p,inv_d,g.low.xyz-pad,g.high.xyz+pad,reach) {return 0.0;}
     let u=mesh_tangent(d); let v=cross(d,u);
     var sum=0.0;
     for(var i=0u;i<13u;i++) {
@@ -260,7 +268,7 @@ fn mesh_direct(g:Group,p:vec3<f32>,n:vec3<f32>,d:vec3<f32>,reach:f32,soft:vec2<f
         }
         // Do not move model sample origins below the receiver tangent plane.
         if model {offset-=n*min(dot(offset,n),0.0);}
-        let hit=mesh_trace(g,p+offset,d,reach);
+        let hit=mesh_trace(g,p+offset,d,inv_d,reach,reach*fade_start);
         sum+=1.0-smoothstep(reach*fade_start,reach,hit);
     }
     return sum/13.0;

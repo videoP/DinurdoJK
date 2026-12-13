@@ -18,7 +18,7 @@ impl App {
         rows.reset_by(on_off(d.pbr), vreset(u::VIDEO_ROW_PBR));
         rows.pending_key("pbr");
         rows.switch(step(u::VIDEO_ROW_GEN_NORMAL_MAPS, usize::from(v.gen_normal_maps)), "Generate normal maps",
-            "Rend2 fallback for assets without normals. Synthesizes a normal map from diffuse luminance only when no authored normal map exists; with a map loaded, Apply Video Settings reloads it. Useful for old assets, but authored normals are better.",
+            "Rend2 fallback for assets without normals. Synthesizes a normal map from diffuse luminance only when no authored normal map exists; with a map loaded, the pending renderer update reloads it. Useful for old assets, but authored normals are better.",
             "r_genNormalMaps", v.gen_normal_maps);
         rows.reset_by(on_off(d.gen_normal_maps), vreset(u::VIDEO_ROW_GEN_NORMAL_MAPS));
         rows.pending_key("gen_normal_maps");
@@ -55,7 +55,7 @@ impl App {
         let labels = ["Off", "Only for PBR", "On"];
         let current = usize::from(v.asset_override_mode());
         rows.choice(step(u::VIDEO_ROW_ASSET_OVERRIDES, current), "Allow asset overrides",
-            "Lets addons replace retail assets. JKA/OpenJK VFS policy: higher-priority addon PK3s and loose files may replace assets from retail assets0-3.pk3. When protected, ordinary lookups keep those retail paths; active PBR .mtr materials may still load their referenced textures from the material's own package. With a map loaded, Apply Video Settings reloads it.",
+            "Lets addons replace retail assets. JKA/OpenJK VFS policy: higher-priority addon PK3s and loose files may replace assets from retail assets0-3.pk3. When protected, ordinary lookups keep those retail paths; active PBR .mtr materials may still load their referenced textures from the material's own package. With a map loaded, the pending renderer update reloads it.",
             "fs_allowAssetOverrides", &labels, current);
         rows.append_help(&modes(&[
             ("Off", "Retail assets are never replaced."),

@@ -3,7 +3,7 @@ use crate::{materials::VideoSourceData, renderer::{
     build_auto_detail_by_base_texture, build_world,
     Arc, DrawClass, EntityLegacyFog, GrassMapGpu, Instant,
     Mat4, PreparedMap, MATERIAL_SNOW, Renderer, WorldShaderFamily, WorldUploadTimings, WorldVideoPlayer,
-    PBR_PROFILE_COMPANION_COMPRESSION, VideoDecoder, Mp4Video, RoqWorker,
+    VideoDecoder, Mp4Video, RoqWorker,
 }};
 
 pub(in crate::renderer) struct StudioCachedWorld {
@@ -103,8 +103,53 @@ impl Renderer {
         }
     }
 
+    /// rend2 compresses normal/specular companions only with
+    /// r_ext_compress_textures >= 1 (tr_extensions.cpp TCR_LATC, TC_S3TC).
+    fn compress_pbr_companions(&self) -> bool {
+        self.pbr_enabled && self.bc_compression_supported && self.texture_compression >= 1
+    }
+
+    // These bindings and transfer targets can outlive WorldGpu. Release them
+    // before a replacement upload, including when returning to the menus.
+    fn release_world_bindings(&mut self) {
+        self.dynamic_model_renderer.install_irradiance_volume(&self.device, None);
+        self.dynamic_model_renderer.legacy_blend = None;
+        self.world_encoded_blend = None;
+        self.rc_cached_preview = None;
+        self.world_gi_status = None;
+        self.world_videos.clear();
+    }
+
+    fn release_replaced_world(&mut self, map: &PreparedMap) -> Vec<crate::renderer::GpuImage> {
+        let Some(mut old) = self.world.take() else { return Vec::new() };
+        let same_upload_policy = old.remap_picmip == self.picmip
+            && old.remap_compression == if self.bc_compression_supported { self.texture_compression } else { 0 }
+            && old.remap_pbr_compression == self.compress_pbr_companions();
+        // Only bridge the weak cache for immutable images that may recur.
+        // Source hashes are a retention hint. DeviceImages still checks the
+        // actual pixels and full upload spec before returning a cached image.
+        let kept = if same_upload_policy {
+            let incoming: std::collections::HashSet<_> = map.texture_hashes.iter().copied()
+                .filter(|&hash| hash != 0).collect();
+            std::mem::take(&mut old.textures).into_iter().zip(&old.remap_texture_hashes)
+                .filter_map(|(image, hash)| (image.is_shared() && incoming.contains(hash)).then_some(image))
+                .collect()
+        } else { Vec::new() };
+        self.release_world_bindings();
+        drop(old);
+        // Polling alone cannot retire unsubmitted queue writes.
+        let submission = self.queue.submit([]);
+        if let Err(error) = self.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission), timeout: None,
+        }) {
+            log::warn!("Could not retire previous world uploads: {error:?}");
+        }
+        kept
+    }
+
     fn load_map_internal(&mut self, mut map: PreparedMap, reuse: Option<usize>, resident: Option<StudioCachedWorld>, shared: Option<&crate::renderer::WorldGpu>) -> WorldUploadTimings {
         self.reset_ponlai_cached_world();
+        self.capsule_shadows.reset_world();
         self.grass_renderer.clear_interactions();
         let load_map_started = Instant::now();
         // Every upload path funnels here. The app restores released restart-
@@ -226,7 +271,7 @@ impl Renderer {
                 && world.remap_msaa_samples == self.msaa_samples
                 && world.remap_picmip == self.picmip
                 && world.remap_compression == if self.bc_compression_supported { self.texture_compression } else { 0 }
-                && world.remap_pbr_compression == (self.pbr_enabled && PBR_PROFILE_COMPANION_COMPRESSION && self.bc_compression_supported)
+                && world.remap_pbr_compression == self.compress_pbr_companions()
         });
         let restored = resident.is_some();
         let mut retained_videos = None;
@@ -265,6 +310,11 @@ impl Renderer {
         if self.sky_backend == 0 && !self.clouds_enabled && self.fast_sky == 0 {
             self.prewarm_sky_box_pipelines(initial_shader_variant.family() == WorldShaderFamily::Enhanced);
         }
+        // Not reusing the outgoing world: free it before uploading so peak
+        // VRAM is one world, not two (large-map loads OOMed with both resident).
+        let kept_images = if resident.is_none() && reuse.is_none() && shared.is_none() {
+            self.release_replaced_world(&map)
+        } else { Vec::new() };
         let (world_pipeline_layout, world_shader) = match initial_shader_variant.family() {
             WorldShaderFamily::Enhanced => (&self.world_pipeline_layout, &self.world_shader),
             WorldShaderFamily::Lean => (&self.world_pipeline_layout_lean, &self.world_shader_lean),
@@ -289,7 +339,8 @@ impl Renderer {
                 ..Default::default()
             };
             (entry.world, timings)
-        } else { build_world(
+        } else {
+            build_world(
             &self.image_cache,
             &self.surface_layout,
             &self.fast_surface_layout,
@@ -325,7 +376,7 @@ impl Renderer {
             &self.grass_renderer,
             &self.surface_sprite_effect_renderer,
             self.ocean_enabled,
-            self.pbr_enabled && PBR_PROFILE_COMPANION_COMPRESSION && self.bc_compression_supported,
+            self.compress_pbr_companions(),
             self.picmip,
             if self.bc_compression_supported { self.texture_compression } else { 0 },
             &mutable_images,
@@ -336,6 +387,7 @@ impl Renderer {
             reuse.unwrap_or(if shared.is_some() { shared_texture_count } else { 0 }),
             prefetch_lightmap_charts,
         ) };
+        drop(kept_images);
         if restored {
             self.rebuild_world_surface_bind_groups(&mut world);
         }
@@ -633,17 +685,14 @@ impl Renderer {
         self.shadow_resources.last_csm_mode = None;
         self.shadow_resources.sky_snapshot = None;
         self.world = None;
-        self.rc_cached_preview = None;
-        self.world_gi_status = None;
-        // Drop old map-owned irradiance references even when returning to menu.
-        self.dynamic_model_renderer.install_irradiance_volume(&self.device, None);
+        self.release_world_bindings();
+        self.capsule_shadows.unload();
         self.dynamic_model_renderer.lightning_gpu = None;
         self.dynamic_model_renderer.lightning_gpu_attempted = false;
         self.coastal_atlas = None;
         self.world_flares.load(&[]);
         self.world_flares_sky.load(&[]);
         for flare_view in &mut self.world_flares_planar { flare_view.load(&[]); }
-        self.world_videos.clear();
         self.sync_baked_brightness_assets();
         self.inspector_vertex_range = None;
         self.inspector_entity_num = None;

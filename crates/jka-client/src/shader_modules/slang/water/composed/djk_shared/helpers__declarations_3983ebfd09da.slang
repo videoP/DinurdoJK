@@ -1,0 +1,24 @@
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[[vk::binding(15, 1)]] StructuredBuffer<uint> wp_naval_ocean_screen_reflection_reflection_tiles : register(t15, space1);

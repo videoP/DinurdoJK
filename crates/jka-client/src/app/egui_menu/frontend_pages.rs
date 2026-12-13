@@ -307,7 +307,7 @@ impl App {
             self.pending_video_changes()
         } else { Vec::new() };
         let action = (!pending_video_changes.is_empty())
-            .then(|| format!("APPLY ({})",pending_video_changes.len()));
+            .then(|| format!("{} ({})",self.video_update_action_label().to_uppercase(),pending_video_changes.len()));
         let Some(footer) = footer::compute_with_action(w,h,back,action.as_deref()) else { return; };
         let rect = |r: [f32;4]| egui::Rect::from_min_max(
             area.min + egui::vec2(r[0]*w,r[1]*h),

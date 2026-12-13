@@ -13,55 +13,9 @@ struct CameraUniform {
     uint4 render_flags;
     float4 camera_forward;
 };
-
-struct GrassGlobals {
-    float4 sun_direction_strength;
-    float4 sun_color;
-    float4 base_color;
-    float4 tip_color;
-    float4 sss_color;
-    float4 params;
-    float4 weather_wind;
-    float4 relight;
-    float4 legacy_fog_color_depth;
-    float4 legacy_fog_params;
-    float4 local_fog_color_depth[256];
-    float4 interaction_info;
-    float4 impulse_positions[64];
-    float4 impulse_directions[64];
-    float4 impulse_params[64];
-    uint4 impulse_cells[512];
-    float4 burn_params;
-};
-
-struct ShadowSettings {
-    float4x4 view_proj[4];
-    float4 split_depths;
-    float4 light_direction_enabled;
-    float4 params;
-    float4 camera_forward;
-    float4 cascade_texel_sizes;
-    float4 bevy_params;
-};
-
-struct VertexInput {
-    [[vk::location(0)]] float3 position : TEXCOORD0;
-    [[vk::location(1)]] float2 uv : TEXCOORD1;
-    [[vk::location(2)]] uint blade_index : TEXCOORD2;
-};
-
-struct VertexOutput {
-    float4 position : SV_Position;
-    [[vk::location(0)]] float2 uv : TEXCOORD0;
-    [[vk::location(1)]] float3 world_position : TEXCOORD1;
-    [[vk::location(2)]] float3 normal : TEXCOORD2;
-    [[vk::location(3)]] float camera_distance_m : TEXCOORD3;
-    [[vk::location(4)]] float blade_random : TEXCOORD4;
-    [[vk::location(5)]] float3 baked_light : TEXCOORD5;
-    [[vk::location(6)]] float4 ground_tint : TEXCOORD6;
-    [[vk::location(7)]] nointerpolation uint fog_slot : TEXCOORD7;
-    [[vk::location(10)]] nointerpolation float2 burn : TEXCOORD10;
-};
+#include "djk_shared/simulation__GrassGlobals_bab9237b97aa.slang"
+#include "djk_shared/shadows__ShadowSettings_eae0e0d85d92.slang"
+#include "djk_shared/interface__VertexInput_0534c9d5803d.slang"
 
 struct LoadedGrassInstance {
     float3 position;
@@ -91,18 +45,7 @@ static const bool ENABLE_GRASS_BURN = DJK_ENABLE_GRASS_BURN;
 [[vk::binding(3, 1)]] ConstantBuffer<GrassGlobals> grass : register(b3, space1);
 
 [[vk::binding(4, 1)]] Texture2D<float4> blade_detail : register(t4, space1);
-
-[[vk::binding(11, 1)]] ConstantBuffer<float4> tuft_params : register(b11, space1);
-
-[[vk::binding(12, 1)]] Texture2D<uint4> grass_burn_field : register(t12, space1);
-
-[[vk::binding(0, 2)]] Texture2DArray<float> shadow_texture : register(t0, space2);
-
-[[vk::binding(1, 2)]] SamplerComparisonState shadow_sampler : register(s1, space2);
-
-[[vk::binding(2, 2)]] ConstantBuffer<ShadowSettings> shadow_settings : register(b2, space2);
-
-[[vk::binding(7, 2)]] Texture2DArray<float> sky_admission_texture : register(t7, space2);
+#include "djk_shared/helpers__declarations_dec9f93d1729.slang"
 
 [[vk::binding(0, 3)]] StructuredBuffer<uint> grass_instances : register(t0, space3);
 
@@ -135,22 +78,12 @@ float3 grass_char_albedo(float3 albedo, float2 burn);
 float3 grass_burn_emission(float2 burn, float height, float random);
 
 float ease_in_quartic(float x);
-
-float2 grassAfterImpulseWind(float envelope, float edgefade, float intensity, float phase, float random);
-
-float grassImpulseSpring(float age, float risetime, float holdtime, float recoverytime, float variation);
+#include "djk_shared/simulation__grassAfterImpulseWind_723b2bfac0cf.slang"
 
 float3 grass_contact(float3 root, float random);
 
 float2 tuft_wind(float3 root, float random, float time, float world_angle, float weather_speed);
-
-float sample_shadow_map_bevy_hardware(float2 light_local, float depth, int cascade);
-
-float sample_shadow_map_bevy_castano(float2 light_local, float depth, int cascade);
-
-float sample_cascade_shadow_legacy(float3 world_position, float3 normal, int cascade);
-
-float sample_cascade_shadow_bevy(float3 world_position, float3 normal, int cascade);
+#include "djk_shared/shadows__sample_shadow_map_bevy_hardware_9e42243b3d59.slang"
 
 float shader_sun_sky_admission(float3 world_position, int cascade);
 
@@ -163,15 +96,7 @@ float grass_legacy_srgb_channel_to_linear(float value);
 float3 grass_legacy_authored_fog_color(float3 color);
 
 float3 apply_grass_legacy_fog(float3 rgb, float3 world_position, uint fog_slot);
-
-
-float hash12(float2 x) {
-var p = asuint(x);
-    p = uint2(1103515245u) * ((p >> uint2(1u)) ^ p.yx);
-    let h32 = 1103515245u * (p.x ^ (p.y >> 3u));
-    let n = h32 ^ (h32 >> 16u);
-    return float(n) * (1.0 / 4294967295.0);
-}
+#include "djk_shared/helpers__hash12_219aacdfc2ec.slang"
 
 
 float3 rotate_y(float3 v, float angle) {
@@ -179,417 +104,16 @@ let s = sin(angle);
     let c = cos(angle);
     return float3(c * v.x + s * v.z, v.y, -s * v.x + c * v.z);
 }
-
-
-float2 tuft_sprite_uv(float2 uv, uint2 size) {
-let half_texel = 0.5 / float(max(size.y, 1u));
-    return float2(uv.x, clamp(uv.y, half_texel, 1.0 - half_texel));
-}
-
-
-float3 tuft_offset(float3 card, float height, float width_ratio, float random, float yaw_random, float camera_distance_m, float2 impulse_bend, float2 wind) {
-let scale = lerp(0.8, 1.2, random);
-    let distance_source = camera_distance_m / ((36.0 / 7.0) * grass.params.x);
-    let taper = clamp((768.0 - distance_source) / (768.0 * 0.3), 0.0, 1.0);
-    let bladeheight = height * scale * taper;
-    let yaw = yaw_random * 6.283185307;
-    let sn = sin(yaw);
-    let cs = cos(yaw);
-    let lateral = float3(cs*card.x - sn*card.z, 0.0, sn*card.x + cs*card.z) * height * width_ratio * scale * 0.5;
-    let wind_offset = wind * bladeheight * card.y * card.y;
-    var result = lateral + float3(wind_offset.x, bladeheight * card.y - 0.197 * height, wind_offset.y);
-    let bendangle = min(length(impulse_bend), 1.483529864);
-    if ((bendangle > 0.0001 && card.y > 0.0)) {
-        let benddir = impulse_bend / bendangle;
-        let arcangle = bendangle * card.y;
-        let arcradius = bladeheight / bendangle;
-        let horizontaloffset = benddir * (arcradius * (1.0 - cos(arcangle)));
-        let bentheight = arcradius * sin(arcangle);
-        result += float3(horizontaloffset.x, bentheight - bladeheight * card.y, horizontaloffset.y);
-    }
-    return result;
-}
-
-
-float grass_burn_delta(uint now, uint start_tick) {
-let dt = (now + 65536u - start_tick) & 65535u;
-    return float(int(dt) - djk_select(0, 65536, dt >= 32768u)) * 16.0;
-}
-
-
-float2 grass_burn_sample(int2 cell, uint now) {
-let state = textureLoad(grass_burn_field, cell, 0).xy;
-    if ((state.y == 0u)) { return float2(0.0); }
-    let age = grass_burn_delta(now, state.x & 65535u);
-    let recovery_age = grass_burn_delta(now, state.x >> 16u);
-    if ((age < 0.0 || recovery_age > 15016.0)) { return float2(0.0); }
-    let ignition = clamp(age / 150.0, 0.0, 1.0);
-    let glowphase = clamp(age / 500.0, 0.0, 1.0);
-    let recovery = clamp(recovery_age / 15000.0, 0.0, 1.0);
-    let strength = (1.0 - recovery) * ignition * (float(state.y) / 65535.0);
-    return float2(strength, strength * (1.0 - abs(2.0 * glowphase - 1.0)));
-}
-
-
-float2 grass_burn_state(float3 root) {
-if ((!ENABLE_GRASS_BURN || grass.interaction_info.w < 0.5)) { return float2(0.0); }
-    let fieldcoord = (root.xz - grass.burn_params.xy) / grass.burn_params.z - float2(0.5);
-    let size = int2(textureDimensions(grass_burn_field));
-    if ((any(fieldcoord < float2(-0.5)) || any(fieldcoord >= float2(size) - float2(0.5)))) { return float2(0.0); }
-    let base = int2(floor(fieldcoord));
-    let blend = frac(fieldcoord);
-    let lo = int2(0);
-    let hi = size - int2(1);
-    let now = uint(grass.burn_params.w);
-    let a = grass_burn_sample(clamp(base, lo, hi), now);
-    let b = grass_burn_sample(clamp(base + int2(1,0), lo, hi), now);
-    let c = grass_burn_sample(clamp(base + int2(0,1), lo, hi), now);
-    let d = grass_burn_sample(clamp(base + int2(1), lo, hi), now);
-    return lerp(lerp(a,b,blend.x), lerp(c,d,blend.x), blend.y);
-}
-
-
-float3 grass_char_albedo(float3 albedo, float2 burn) {
-if ((!ENABLE_GRASS_BURN)) { return albedo; }
-    
-    return albedo * lerp(float3(1.0), float3(0.0685, 0.03955, 0.03955), burn.x);
-}
-
-
-float3 grass_burn_emission(float2 burn, float height, float random) {
-if ((!ENABLE_GRASS_BURN)) { return float3(0.0); }
-    
-    return float3(1.0, 0.0242, 0.0) * (burn.y * 6.0) * lerp(0.4, 1.0, random) * height;
-}
+#include "djk_shared/materials__tuft_sprite_uv_903a566b9942.slang"
+#include "djk_shared/simulation__grass_burn_delta_a952bd554031.slang"
 
 
 float ease_in_quartic(float x) {
 let a = x * x;
     return a * a;
 }
-
-
-float2 grassAfterImpulseWind(float envelope, float edgefade, float intensity, float phase, float random) {
-if ((envelope <= 0.0 || grassImpulseControl.w <= 0.0)) { return float2(0.0); }
-    var chaosdir = float2(sin(phase*1.13 + random*11.7),
-    sin(phase*0.79 + random*19.3 + 2.4));
-    var forcevariation = 0.68 + 0.32*sin(phase*0.61 + random*13.7 + 4.1);
-    return chaosdir/max(length(chaosdir), 0.001)*
-    (grassImpulseControl.x*grassImpulseControl.w*intensity*0.436332313*edgefade*envelope*forcevariation);
-}
-
-
-float grassImpulseSpring(float age, float risetime, float holdtime, float recoverytime, float variation) {
-if ((age <= 0.0)) { return 0.0; }
-    var attack = smoothstep(0.0, risetime, age);
-    if ((age <= risetime + holdtime)) { return attack; }
-    var progress = clamp((age - risetime - holdtime)/max(recoverytime, 0.001), 0.0, 1.0);
-    var decay = (1.0 - progress)*(1.0 - progress);
-    var spring = sin(progress*3.141592654*lerp(2.2, 3.8, variation))*(1.0 - progress)*0.24;
-    return decay + spring;
-}
-
-
-float3 grass_contact(float3 root, float random) {
-let count = uint(grass.interaction_info.y);
-    if ((count == 0u)) { return float3(0.0, 0.0, 1.0); }
-    var bend = float2(0.0);
-    let cell = asuint(int2(floor(root.xz / 256.0)));
-    var slot = ((cell.x * 0x9e3779b1u) ^ (cell.y * 0x85ebca6bu)) & 511u;
-    var masks = uint2(0u);
-    for (var probe = 0u; probe < 512u; probe++) {
-        let entry = grass.impulse_cells[slot];
-        if (((entry.z | entry.w) == 0u)) { break; }
-        if ((all(entry.xy == cell))) { masks = entry.zw; break; }
-        slot = (slot + 1u) & 511u;
-    }
-    for (var word = 0u; word < 2u; word++) {
-        var mask = masks[word];
-        while (mask != 0u) {
-            let i = word * 32u + firstbitlow(mask);
-            mask = mask & (mask - 1u);
-            let impulse = grass.impulse_positions[i];
-            let d = grass.impulse_directions[i];
-            let params = grass.impulse_params[i];
-            var offset = (root - impulse.xyz) / (36.0 / 7.0);
-            var distancefromimpulse = length(offset.xz);
-            var radius_source = impulse.w / (36.0 / 7.0);
-            var vertical = djk_select(impulse.w, 30.0, params.x > 1.5);
-            if ((abs(root.y - impulse.y) >= vertical)) { continue; }
-            if ((distancefromimpulse >= radius_source)) { continue; }
-
-            var radialdir = offset.xz/max(length(offset.xz), 0.001);
-            var radius = radius_source;
-            var intensity = clamp(d.w, 0.0, 1.0);
-            float response = 0.0;
-            var normalizeddistance = clamp(distancefromimpulse/radius, 0.0, 1.0);
-            var spatialphase = random*17.0 + distancefromimpulse*0.37 +
-            dot((impulse.xz / (36.0 / 7.0)), float2(0.071, 0.113));
-            var wobblephase = params.y*grassImpulseControl.z + spatialphase;
-            var wobble = sin(wobblephase);
-            var wobbleamount = grassImpulseControl.y;
-            if ((params.x < 0.5)) {
-                var corelifetime = max(params.w - grassImpulseAfterWindParams.x, 0.001);
-                var variation = frac(random*7.31 + spatialphase*0.17);
-                var variation2 = frac(random*13.17 + spatialphase*0.11);
-                var risetime = lerp(0.035, 0.075, variation);
-                var holdtime = lerp(0.05, 0.12, variation2);
-                var primarytime = corelifetime + min(grassImpulseAfterWindParams.x*0.18, 0.25);
-                var recoverytime = max(primarytime - risetime - holdtime, 0.12)*lerp(0.76, 1.0, variation2);
-                response = grassImpulseSpring(params.y, risetime, holdtime, recoverytime, variation);
-                var edgefade = 1.0 - smoothstep(0.0, 1.0, normalizeddistance);
-                var recoveryprogress = clamp((params.y - risetime - holdtime)/max(recoverytime, 0.001), 0.0, 1.0);
-                var wobblefade = edgefade*smoothstep(0.0, risetime, params.y)*(1.0 - recoveryprogress);
-                var afterage = params.y;
-                var afterduration = max(grassImpulseAfterWindParams.x, 0.001);
-                var afterwind = smoothstep(0.0, min(0.10, afterduration*0.15), afterage)*
-                (1.0 - smoothstep(afterduration*0.40, afterduration, afterage));
-                var shotdir = d.xy/max(length(d.xy), 0.001);
-                var rejectdir = radialdir - shotdir*params.z;
-                var bladevariation = random*2.0 - 1.0;
-                rejectdir += float2(-rejectdir.y, rejectdir.x)*(0.18*bladevariation + 0.55*wobbleamount*wobble*wobblefade);
-                var bendresponse = response + 0.16*wobbleamount*wobble*wobblefade;
-                bend += rejectdir/max(length(rejectdir), 0.001)*
-                (grassImpulseControl.x*intensity*1.396263402*edgefade*bendresponse);
-                var afterphase = afterage*grassImpulseAfterWindParams.y + spatialphase;
-                bend += grassAfterImpulseWind(afterwind, edgefade, intensity, afterphase, random);
-            }
-            else if ((params.x < 1.5)) {
-                var speed = max(params.z, 0.001);
-                var arrivaltime = distancefromimpulse/speed;
-                var timesinceimpact = params.y - arrivaltime;
-                var corelifetime = max(params.w - grassImpulseAfterWindParams.x, 0.001);
-                var remainingtime = max(corelifetime - arrivaltime, 0.001);
-                var variation = frac(random*7.31 + spatialphase*0.17);
-                var variation2 = frac(random*13.17 + spatialphase*0.11);
-                var risetime = lerp(0.05, 0.13, variation);
-                var holdtime = min(lerp(0.12, 0.28, intensity)*lerp(0.75, 1.25, variation2), remainingtime*0.30);
-                var primarytime = remainingtime + min(grassImpulseAfterWindParams.x*0.35, 0.55);
-                var recoverytime = max(primarytime - risetime - holdtime, 0.16)*lerp(0.78, 1.0, variation2);
-                var recoveryprogress = clamp((timesinceimpact - risetime - holdtime)/max(recoverytime, 0.001), 0.0, 1.0);
-                var returnphase = max(timesinceimpact - risetime - holdtime, 0.0)*grassImpulseAfterWindParams.y + spatialphase;
-                var returnwobble = sin(returnphase) + 0.35*sin(returnphase*1.73 + random*8.3);
-                if ((timesinceimpact < 0.0)) { response = 0.0; }
-                else { response = grassImpulseSpring(timesinceimpact, risetime, holdtime, recoverytime, variation); }
-                var afterwindedgefade = max(1.0 - normalizeddistance, 0.0);
-                var impulseedgefade = afterwindedgefade*(1.0 + 1.25*normalizeddistance);
-                var recoverychaos = (1.0 - recoveryprogress)*step(risetime + holdtime, timesinceimpact);
-                var wakewobble = afterwindedgefade*step(0.0, timesinceimpact)*response*wobbleamount*
-                lerp(0.30*wobble, returnwobble, recoverychaos);
-                var afterage = max(timesinceimpact, 0.0);
-                var afterduration = max(grassImpulseAfterWindParams.x, 0.001);
-                var afterwind = smoothstep(0.0, min(0.10, afterduration*0.15), afterage)*
-                (1.0 - smoothstep(afterduration*0.40, afterduration, afterage));
-                var explosiondir = radialdir + float2(-radialdir.y, radialdir.x)*(0.70*wakewobble);
-                var bendresponse = response*(1.0 + 0.18*wobbleamount*returnwobble*recoverychaos);
-                bend += explosiondir/max(length(explosiondir), 0.001)*
-                (grassImpulseControl.x*intensity*1.483529864*impulseedgefade*bendresponse);
-                var afterphase = afterage*grassImpulseAfterWindParams.y + spatialphase;
-                bend += grassAfterImpulseWind(afterwind, afterwindedgefade, intensity, afterphase, random);
-            }
-            else
-            {
-                var variation = frac(random*11.73 + spatialphase*0.19);
-                var contactage = params.y;
-                var releaseage = d.z;
-                var recoverytime = max(params.w, 0.001);
-                var recoveryprogress = clamp(releaseage/recoverytime, 0.0, 1.0);
-                var recovery = (1.0 - recoveryprogress)*(1.0 - recoveryprogress) +
-                sin(recoveryprogress*3.141592654*lerp(2.0, 3.0, variation))*(1.0 - recoveryprogress)*0.10;
-                response = smoothstep(0.0, lerp(0.045, 0.085, variation), contactage)*recovery;
-                var edgefade = 1.0 - smoothstep(0.45, 1.0, normalizeddistance);
-                var fallbackdir = float2(cos(spatialphase), sin(spatialphase));
-                var playerdir = d.xy;
-                var flatteningdir = djk_select(fallbackdir, radialdir, distancefromimpulse > 0.05);
-                if ((length(playerdir) > 0.001)) {
-                    flatteningdir = normalize(flatteningdir + normalize(playerdir)*lerp(0.12, 0.28, normalizeddistance));
-                }
-                bend += flatteningdir*(grassImpulseControl.x*intensity*1.483529864*edgefade*response);
-            }
-        }
-    }
-    let magnitude = length(bend);
-    
-    
-    return float3(bend, 1.0 - clamp(magnitude / 1.483529864, 0.0, 1.0));
-}
-
-
-float2 tuft_wind(float3 root, float random, float time, float world_angle, float weather_speed) {
-let source_xy = root.xz / (36.0 / 7.0);
-    let winddir = float2(cos(world_angle), sin(world_angle));
-    let scroll = -winddir * (time * 0.1);
-    let gustnoise = textureSampleLevel(wind_noise, noise_sampler, source_xy * 0.05 + scroll, 0.0).r * 2.0 - 1.0;
-    let detailnoise = textureSampleLevel(wind_noise, noise_sampler, source_xy * 0.25 + scroll * 1.371 + float2(0.413, 0.719), 0.0).r * 2.0 - 1.0;
-    let localstrength = max(0.0, 1.0 + gustnoise * 0.55 + detailnoise * 0.2);
-    let localdir = normalize(winddir + float2(-winddir.y, winddir.x) * (detailnoise * 0.2));
-    let phase = 6.283185307 * (frac(time / 3.0) + random + dot(source_xy, float2(0.015, 0.015 * 1.371)));
-    return localdir * (sin(phase) * (0.2 * weather_speed / 0.375) * localstrength);
-}
-
-
-float sample_shadow_map_bevy_hardware(float2 light_local, float depth, int cascade) {
-return textureSampleCompareLevel(
-        shadow_texture,
-        shadow_sampler,
-        light_local,
-        cascade,
-        depth
-    );
-}
-
-
-float sample_shadow_map_bevy_castano(float2 light_local, float depth, int cascade) {
-let shadow_map_size = float2(textureDimensions(shadow_texture));
-    let inv_shadow_map_size = 1.0 / shadow_map_size;
-    let uv = light_local * shadow_map_size;
-    var base_uv = floor(uv + 0.5);
-    let ss = uv.x + 0.5 - base_uv.x;
-    let tt = uv.y + 0.5 - base_uv.y;
-    base_uv = (base_uv - 0.5) * inv_shadow_map_size;
-
-    let uw0 = 4.0 - 3.0 * ss;
-    let uw1 = 7.0;
-    let uw2 = 1.0 + 3.0 * ss;
-    let u0 = (3.0 - 2.0 * ss) / uw0 - 2.0;
-    let u1 = (3.0 + ss) / uw1;
-    let u2 = ss / uw2 + 2.0;
-
-    let vw0 = 4.0 - 3.0 * tt;
-    let vw1 = 7.0;
-    let vw2 = 1.0 + 3.0 * tt;
-    let v0 = (3.0 - 2.0 * tt) / vw0 - 2.0;
-    let v1 = (3.0 + tt) / vw1;
-    let v2 = tt / vw2 + 2.0;
-
-    var sum = 0.0;
-    sum += uw0 * vw0 * sample_shadow_map_bevy_hardware(base_uv + float2(u0, v0) * inv_shadow_map_size, depth, cascade);
-    sum += uw1 * vw0 * sample_shadow_map_bevy_hardware(base_uv + float2(u1, v0) * inv_shadow_map_size, depth, cascade);
-    sum += uw2 * vw0 * sample_shadow_map_bevy_hardware(base_uv + float2(u2, v0) * inv_shadow_map_size, depth, cascade);
-    sum += uw0 * vw1 * sample_shadow_map_bevy_hardware(base_uv + float2(u0, v1) * inv_shadow_map_size, depth, cascade);
-    sum += uw1 * vw1 * sample_shadow_map_bevy_hardware(base_uv + float2(u1, v1) * inv_shadow_map_size, depth, cascade);
-    sum += uw2 * vw1 * sample_shadow_map_bevy_hardware(base_uv + float2(u2, v1) * inv_shadow_map_size, depth, cascade);
-    sum += uw0 * vw2 * sample_shadow_map_bevy_hardware(base_uv + float2(u0, v2) * inv_shadow_map_size, depth, cascade);
-    sum += uw1 * vw2 * sample_shadow_map_bevy_hardware(base_uv + float2(u1, v2) * inv_shadow_map_size, depth, cascade);
-    sum += uw2 * vw2 * sample_shadow_map_bevy_hardware(base_uv + float2(u2, v2) * inv_shadow_map_size, depth, cascade);
-    return sum * (1.0 / 144.0);
-}
-
-
-float sample_cascade_shadow_legacy(float3 world_position, float3 normal, int cascade) {
-let clip = mul(float4(world_position, 1.0), shadow_settings.view_proj[uint(cascade)]);
-    if ((clip.w <= 0.0)) { return 1.0; }
-    let ndc = clip.xyz / clip.w;
-    let uv = float2(ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5);
-    if ((uv.x <= 0.0 || uv.x >= 1.0 || uv.y <= 0.0 || uv.y >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0)) {
-        return 1.0;
-    }
-    let light_direction = normalize(shadow_settings.light_direction_enabled.xyz);
-    let receiver_normal = normalize(normal);
-    let slope = 1.0 - max(dot(receiver_normal, -light_direction), 0.0);
-    let bias = shadow_settings.params.y * (1.0 + slope * 4.0);
-    let texel = 1.0 / max(shadow_settings.params.x, 1.0);
-    var visibility = 0.0;
-    for (int y = -1; y <= 1; y += 1) {
-        for (int x = -1; x <= 1; x += 1) {
-            let offset = float2(float(x), float(y)) * texel;
-            visibility += textureSampleCompare(shadow_texture, shadow_sampler, uv + offset, cascade, ndc.z - bias);
-        }
-    }
-    return visibility / 9.0;
-}
-
-
-float sample_cascade_shadow_bevy(float3 world_position, float3 normal, int cascade) {
-let light_direction = normalize(shadow_settings.light_direction_enabled.xyz);
-    let texel_size = shadow_settings.cascade_texel_sizes[uint(cascade)];
-    let normal_offset = shadow_settings.bevy_params.y * texel_size * normal;
-    let depth_offset = shadow_settings.bevy_params.x * -light_direction;
-    let clip = mul(float4(world_position + normal_offset + depth_offset, 1.0), shadow_settings.view_proj[uint(cascade)]);
-    if ((clip.w <= 0.0)) { return 1.0; }
-    let ndc = clip.xyz / clip.w;
-    if ((any(ndc.xy < float2(-1.0)) || ndc.z < 0.0 || any(ndc > float3(1.0)))) { return 1.0; }
-    let uv = ndc.xy * float2(0.5, -0.5) + float2(0.5, 0.5);
-    if (shadow_settings.params.w > 1.5) {
-        return sample_shadow_map_bevy_castano(uv, ndc.z, cascade+5);
-    }
-    return min(sample_shadow_map_bevy_castano(uv, ndc.z, cascade), sample_shadow_map_bevy_castano(uv, ndc.z, cascade+5));
-}
-
-
-float shader_sun_sky_admission(float3 world_position, int cascade) {
-if (shadow_settings.params.w > 1.5) { return 1.0; }
-    let mode = shadow_settings.camera_forward.w;
-    if ((mode < 0.5)) {
-        return 1.0;
-    }
-    let clip = mul(float4(world_position, 1.0), shadow_settings.view_proj[uint(cascade)]);
-    if ((clip.w <= 0.0)) {
-        return 0.0;
-    }
-    let ndc = clip.xyz / clip.w;
-    
-    if ((any(abs(ndc.xy) > float2(1.0)))) {
-        return 1.0;
-    }
-    let uv = ndc.xy * float2(0.5, -0.5) + float2(0.5, 0.5);
-    let dims = int2(textureDimensions(sky_admission_texture));
-    let pixel = clamp(int2(uv * float2(dims)), int2(0), dims - int2(1));
-    let sky_depth = textureLoad(sky_admission_texture, pixel, cascade, 0);
-    let bevy_mode = shadow_settings.params.w > 0.5;
-    let clear_depth = djk_select(1.0, 0.0, bevy_mode);
-    if ((abs(sky_depth - clear_depth) < 0.000001)) {
-        return 0.0;
-    }
-    let receiver_depth = 0.5 + atan(ndc.z) / 3.14159265358979323846;
-    let epsilon = 0.0005;
-    return djk_select(
-        djk_select(0.0, 1.0, sky_depth <= receiver_depth + epsilon),
-        djk_select(0.0, 1.0, sky_depth >= receiver_depth - epsilon),
-        bevy_mode
-    );
-}
-
-
-float cascaded_shadow_visibility(float3 world_position, float3 normal) {
-if ((camera.render_flags.x != 0u || shadow_settings.light_direction_enabled.w < 0.5)) {
-        return 1.0;
-    }
-    let camera_depth = max(dot(world_position - camera.camera_pos_time.xyz, normalize(shadow_settings.camera_forward.xyz)), 0.0);
-    let bevy_mode = shadow_settings.params.w > 0.5;
-    let cascade_count = int(shadow_settings.bevy_params.w + 0.5);
-    var cascade = 0;
-    if ((camera_depth > shadow_settings.split_depths.x)) { cascade = 1; }
-    if ((camera_depth > shadow_settings.split_depths.y)) { cascade = 2; }
-    if ((camera_depth > shadow_settings.split_depths.z)) { cascade = 3; }
-    if ((cascade >= cascade_count || camera_depth > shadow_settings.split_depths[uint(cascade)])) { return 1.0; }
-
-    if ((bevy_mode)) {
-        var visibility = sample_cascade_shadow_bevy(world_position, normal, cascade);
-        let next_cascade = cascade + 1;
-        if ((next_cascade < cascade_count)) {
-            let this_far_bound = shadow_settings.split_depths[uint(cascade)];
-            let next_near_bound = (1.0 - shadow_settings.bevy_params.z) * this_far_bound;
-            if ((camera_depth >= next_near_bound)) {
-                let next_visibility = sample_cascade_shadow_bevy(world_position, normal, next_cascade);
-                visibility = lerp(visibility, next_visibility, (camera_depth - next_near_bound) / (this_far_bound - next_near_bound));
-            }
-        }
-        return visibility * shader_sun_sky_admission(world_position, cascade);
-    }
-
-    var visibility = sample_cascade_shadow_legacy(world_position, normal, cascade);
-    if ((cascade < 2 && cascade + 1 < cascade_count)) {
-        let split = shadow_settings.split_depths[uint(cascade)];
-        let blend_width = max(split * 0.08, 64.0);
-        let blend = smoothstep(split - blend_width, split, camera_depth);
-        if ((blend > 0.0)) {
-            let next_visibility = sample_cascade_shadow_legacy(world_position, normal, cascade + 1);
-            visibility = lerp(visibility, next_visibility, blend);
-        }
-    }
-    return visibility * shader_sun_sky_admission(world_position, cascade);
-}
+#include "djk_shared/simulation__grassAfterImpulseWind_4169f66247e4.slang"
+#include "djk_shared/shadows__sample_shadow_map_bevy_hardware_7da4486b5ef6.slang"
 
 
 LoadedGrassInstance load_grass_instance(uint index) {
@@ -791,56 +315,7 @@ let instance = load_grass_instance(input.blade_index);
     
     return djk_out;
 }
-
-
-float grass_legacy_srgb_channel_to_linear(float value) {
-let c = clamp(value, 0.0, 1.0);
-    return djk_select(c / 12.92, pow((c + 0.055) / 1.055, 2.4), c > 0.04045);
-}
-
-
-float3 grass_legacy_authored_fog_color(float3 color) {
-return float3(
-        grass_legacy_srgb_channel_to_linear(color.r),
-        grass_legacy_srgb_channel_to_linear(color.g),
-        grass_legacy_srgb_channel_to_linear(color.b)
-    );
-}
-
-
-float3 apply_grass_legacy_fog(float3 rgb, float3 world_position, uint fog_slot) {
-if ((!ENABLE_LEGACY_FOG)) {
-        return rgb;
-    }
-    if ((fog_slot != 0u)) {
-        let local_fog = grass.local_fog_color_depth[min(fog_slot, 255u)];
-        if ((local_fog.a > 0.0)) {
-            let radial = distance(world_position, camera.camera_pos_time.xyz)
-                / max(local_fog.a, 0.001);
-            let amount = clamp(radial * grass.legacy_fog_params.z, 0.0, 1.0);
-            return lerp(rgb, grass_legacy_authored_fog_color(local_fog.rgb), amount);
-        }
-    }
-    let mode = grass.legacy_fog_params.x;
-    if ((mode < 0.5)) {
-        return rgb;
-    }
-    let authored_depth = max(grass.legacy_fog_color_depth.a, 0.001);
-    let scale = grass.legacy_fog_params.y;
-    var amount = 0.0;
-    if ((mode < 1.5)) {
-        let forward_distance = max(
-            dot(world_position - camera.camera_pos_time.xyz, normalize(camera.camera_forward.xyz)),
-            0.0
-        );
-        let scaled = forward_distance / authored_depth * scale;
-        amount = 1.0 - exp(-5.5412635 * scaled * scaled);
-    } else {
-        let radial = distance(world_position, camera.camera_pos_time.xyz) / authored_depth;
-        amount = 1.0 - exp(-radial * scale * 0.26);
-    }
-    return lerp(rgb, grass.legacy_fog_color_depth.rgb, clamp(amount, 0.0, 1.0));
-}
+#include "djk_shared/simulation__grass_legacy_srgb_channel_to_linear_8b90b94d4fce.slang"
 
 
 [shader("fragment")]

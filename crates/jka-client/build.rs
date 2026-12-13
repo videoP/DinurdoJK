@@ -17,10 +17,15 @@ fn main() {
     println!("cargo:rerun-if-changed=src");
 
     println!("cargo:rerun-if-changed=shader_source_codegen.rs");
+    println!("cargo:rerun-if-changed=bsp_surface_codegen.rs");
     shader_source_codegen::generate(
         Path::new(env!("CARGO_MANIFEST_DIR")),
         &PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR")).join("djk_shaders"),
     ).expect("expand shared WGSL source modules");
+    shader_source_codegen::generate_slang(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        &PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR")).join("djk_slang"),
+    ).expect("expand shared Slang source modules");
     build_slang_bsp_fragment();
     // Optional local-only NWH module. Its absence must not break public builds.
     let nwh_private = Path::new("src/net/nwh_private.rs");

@@ -39,7 +39,21 @@ impl App {
             differs(s.night_sky, e.night_sky),
             differs(s.sun_size, e.sun_size),
             differs(s.moon_size, e.moon_size),
+            s.ponlai_weather != e.ponlai_weather,
+            s.ponlai_day_fog != e.ponlai_day_fog,
+            s.ponlai_sea_fog != e.ponlai_sea_fog,
         ];
+        for w in crate::blue_water_environment::PONLAI_DECKED {
+            flags.extend([
+                differs(s.ponlai_tune.haze[w], e.ponlai_tune.haze[w]),
+                differs(s.ponlai_tune.sigma_red[w], e.ponlai_tune.sigma_red[w]),
+                differs(s.ponlai_tune.sigma_blue[w], e.ponlai_tune.sigma_blue[w]),
+                differs(s.ponlai_tune.aerosol_scale[w], e.ponlai_tune.aerosol_scale[w]),
+                differs(s.ponlai_tune.aerosol_height[w], e.ponlai_tune.aerosol_height[w]),
+                differs(s.ponlai_tune.top_scale[w], e.ponlai_tune.top_scale[w]),
+                differs(s.ponlai_tune.width_scale[w], e.ponlai_tune.width_scale[w]),
+            ]);
+        }
         if v.sun_override || v.sky_sun_custom {
             flags.extend([
                 differs(v.sun_yaw, d.sun_yaw),
@@ -91,6 +105,17 @@ impl App {
         s.night_sky = e.night_sky;
         s.sun_size = e.sun_size;
         s.moon_size = e.moon_size;
+        s.ponlai_weather = e.ponlai_weather;
+        s.ponlai_day_fog = e.ponlai_day_fog;
+        s.ponlai_sea_fog = e.ponlai_sea_fog;
+        s.ponlai_tune.haze = e.ponlai_tune.haze;
+        s.ponlai_tune.sigma_red = e.ponlai_tune.sigma_red;
+        s.ponlai_tune.sigma_blue = e.ponlai_tune.sigma_blue;
+        s.ponlai_tune.aerosol_scale = e.ponlai_tune.aerosol_scale;
+        s.ponlai_tune.aerosol_height = e.ponlai_tune.aerosol_height;
+        s.ponlai_tune.top_scale = e.ponlai_tune.top_scale;
+        s.ponlai_tune.width_scale = e.ponlai_tune.width_scale;
+
         // Reset appearance without changing the Relight map master switch.
         if reset_fastsky { let _ = self.set_console_cvar("r_fastsky", "0"); }
         self.relight_clock_effective = None;

@@ -485,6 +485,15 @@ impl App {
             ui.status_line = Some("RESTARTING VIDEO...".to_owned());
             return Some(ui);
         }
+        if let Some(update) = self.settings_update.as_ref() {
+            let label = if self.map_name.is_empty() { self.initial_source.label() } else { self.map_name.clone() };
+            let mut ui = MapLoadingState::new(0, label, self.game.as_deref()).ui();
+            ui.bars.clear();
+            ui.started_at = Some(update.started);
+            ui.status_line = Some(if update.action.is_some() { "PREPARING RENDERER UPDATE..." }
+                else { "UPDATING RENDERER / PREPARING SHADERS..." }.to_owned());
+            return Some(ui);
+        }
         use jka_protocol::session::ConnectionState;
         let joining = self.server_password_prompt.is_some()
             || self.missing_map_prompt.is_some()

@@ -3,7 +3,7 @@
 //! Blue Water approximations. Upstream: Sky.followClock, Clouds.update,
 //! RenderStages.prepareHaze, Clouds.shadowFade defaults and PreExposure.ts.
 use super::{Medium,View,capture::CaptureKey,cloud_schedule::{Flash,FrozenView},
-    day_cycle::{DayCycle,sun_rising},generation::Request,haze_gpu::CloudShadowState,
+    day_cycle::DayCycle,generation::Request,haze_gpu::CloudShadowState,
     haze_state::{self,HazeState},sky_track::FrameState,weather::{Sky,Weather}};
 
 /// Upstream PreExposure.ts: Math.round(ev)-3, clamped to [-8,22]. A
@@ -40,6 +40,8 @@ pub struct Inputs {
     pub moon:[f64;2],
     /// Upstream render.cloudOverride: replaces the weather's coverage everywhere.
     pub cloud_cover:Option<f64>,
+    pub engine:Option<super::day_cycle::EngineLighting>,
+    pub clouds_enabled:bool,
     /// The engine's wind speed in m/s, replacing the Ponlai wind level (heading goes in the Weather).
     pub wind_speed:Option<f64>,
     pub settle_cycles:u32,pub cached:bool,
@@ -58,8 +60,14 @@ impl Inputs {
         }
         let mut clock=DayCycle::default();clock.set_engine_hour(self.hour).map_err(str::to_owned)?;
         clock.set_phase(self.lunar_phase).map_err(str::to_owned)?;
-        clock.set_moon(self.moon[0],self.moon[1]).map_err(str::to_owned)?;
-        let day=clock.snapshot();let mut w=weather.state();
+        let day=if let Some(engine)=self.engine {
+            clock.set_engine_moon(self.moon[0],self.moon[1]).map_err(str::to_owned)?;
+            clock.snapshot_engine(Some(engine))
+        } else {
+            clock.set_moon(self.moon[0],self.moon[1]).map_err(str::to_owned)?;
+            clock.snapshot()
+        };let mut w=weather.state();
+        if !self.clouds_enabled {w.coverage=0.;w.streaks=0.;}
         // RenderStages.ts prepareSkyState: the override replaces state.coverage before track and haze.
         if let Some(c)=self.cloud_cover{if !(0. ..=1.).contains(&c){return Err("invalid Ponlai cloud cover".into());}w.coverage=c;}
         if let Some(s)=self.wind_speed{if !s.is_finite()||s<0.{return Err("invalid Ponlai wind speed".into());}w.wind_speed=s;}let shares=weather.sky_mix();
@@ -69,7 +77,7 @@ impl Inputs {
         let tune=self.tune.sanitized();
         let mut state=FrameState::evaluate(&day,w,shares,self.medium,self.atmosphere,0.002,&tune)?;
         state.follow_clock(self.scene_time,self.wind_axis,self.displacement,eye,self.light_taps)?;
-        let key=haze_state::key_at(day.elevation,sun_rising(day.sun_dir),shares,w.wind_speed,w.rain,
+        let key=haze_state::key_at(day.elevation,day.rising(),shares,w.wind_speed,w.rain,
             if self.day_fog{1.}else{0.},if self.sea_fog{1.}else{0.},fog_weather_share(weather),&tune)?;
         let haze=HazeState::prepare(&key,w,&state)?;
         let scale=2_f32.powi(pre_exposure_stops(self.measured_ev));
@@ -96,7 +104,7 @@ impl Inputs {
     #[test] fn request_uses_one_clock_eye_and_haze(){
         let input=Inputs{hour:18.,lunar_phase:0.5,scene_time:1.,wind_axis:[1.,0.],displacement:[2.,0.],gust_time:0.1,
             eye:glam::Vec3::new(2.,15.,4.),medium:Medium::default(),atmosphere:View::default(),measured_ev:Some(5.),
-            sky_fill:1.,exposure_offset:0.,cube_size:512,cloud_view_size:[512;2],haze_subsamples:1,light_taps:6,band_push:0.,day_fog:false,sea_fog:false,moon:[20.,0.],cloud_cover:None,wind_speed:None,settle_cycles:super::cloud_schedule::SETTLE_CYCLES,cached:true,tune:super::tune::Tune::upstream()};
+            sky_fill:1.,exposure_offset:0.,cube_size:512,cloud_view_size:[512;2],haze_subsamples:1,light_taps:6,band_push:0.,day_fog:false,sea_fog:false,moon:[20.,0.],cloud_cover:None,engine:None,clouds_enabled:true,wind_speed:None,settle_cycles:super::cloud_schedule::SETTLE_CYCLES,cached:true,tune:super::tune::Tune::upstream()};
         let r=input.assemble(&Weather::default(),true).unwrap();
         assert_eq!(r.key.eye_bits.map(f32::from_bits),[2.,15.,4.]);assert_eq!(r.cloud_shadow.origin,[2.,15.,4.]);
         assert_eq!(r.view.haze.layer,r.haze.cloud_medium.layer);assert_eq!(r.view.haze.ground,r.haze.cloud_medium.ground);

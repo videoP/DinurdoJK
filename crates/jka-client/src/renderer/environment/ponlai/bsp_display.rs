@@ -30,14 +30,15 @@ impl Display {
         let visibility=wgpu::ShaderStages::VERTEX_FRAGMENT;
         let layout=device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor{label:Some("Ponlai cached sky layout"),entries:&[
             wgpu::BindGroupLayoutEntry{binding:0,visibility,ty:wgpu::BindingType::Buffer{ty:wgpu::BufferBindingType::Uniform,has_dynamic_offset:false,min_binding_size:None},count:None},
-            wgpu::BindGroupLayoutEntry{binding:1,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::Cube,multisampled:false},count:None},
+            wgpu::BindGroupLayoutEntry{binding:1,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2Array,multisampled:false},count:None},
             wgpu::BindGroupLayoutEntry{binding:2,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),count:None},
             wgpu::BindGroupLayoutEntry{binding:3,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:false},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None},
+            wgpu::BindGroupLayoutEntry{binding:4,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None},
         ]});
         let pl=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("Ponlai cached sky"),bind_group_layouts:&[Some(&layout)],immediate_size:0});
         let module=|stage,entry|match language{
             ShaderLanguage::Wgsl=>Ok(device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Ponlai BSP display"),source:wgpu::ShaderSource::Wgsl(WGSL.into())})),
-            ShaderLanguage::SlangExperimental=>crate::renderer::world::shader_input::prepare_capsule_stage(device,SLANG,entry,stage,&Default::default(),&[&[0,1,2,3]],(1,1,1)),
+            ShaderLanguage::SlangExperimental=>crate::renderer::world::shader_input::prepare_capsule_stage(device,SLANG,entry,stage,&Default::default(),&[&[0,1,2,3,4]],(1,1,1)),
         };
         let vs=module(crate::slang_runtime::Stage::Vertex,"sky_mask")?;
         let fs=module(crate::slang_runtime::Stage::Fragment,"sky_color")?;
@@ -61,26 +62,31 @@ impl Display {
         // Read the frozen EV back once (PreExposure.ts takes P from the EV read back).
         let readback=device.create_buffer(&wgpu::BufferDescriptor{label:Some("Ponlai EV readback"),size:256,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
         encoder.copy_texture_to_buffer(grade.exposure_texture().ok_or("Ponlai exposure missing")?.as_image_copy(),wgpu::TexelCopyBufferInfo{buffer:&readback,layout:wgpu::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(256),rows_per_image:Some(1)}},wgpu::Extent3d{width:1,height:1,depth_or_array_layers:1});
-        let view=if self.target.sdr{
-            let size=wgpu::Extent3d{width:cube.key.size,height:cube.key.size,depth_or_array_layers:6};
+        let (view,down)=if self.target.sdr{
+            let size=wgpu::Extent3d{width:cube.key.size,height:cube.key.size,depth_or_array_layers:5};
             let codes=device.create_texture(&wgpu::TextureDescriptor{label:Some("Ponlai globally graded SDR cube"),size,mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::Rgba16Float,usage:wgpu::TextureUsages::RENDER_ATTACHMENT|wgpu::TextureUsages::TEXTURE_BINDING,view_formats:&[]});
-            for face in 0..6{
+            for face in 0..5{
                 let target=codes.create_view(&wgpu::TextureViewDescriptor{dimension:Some(wgpu::TextureViewDimension::D2),base_array_layer:face as u32,array_layer_count:Some(1),..Default::default()});
                 grade.encode_cached_grade(device,&mut encoder,&look.grade,&cube.faces[face],f64::from(f32::from_bits(cube.key.pre_exposure_bits)),&target)?;
             }
-            codes.create_view(&wgpu::TextureViewDescriptor{dimension:Some(wgpu::TextureViewDimension::Cube),..Default::default()})
-        }else{cube.view.clone()};
-        // Queue ordering makes the six graded faces visible atomically to the next submitted draw.
+            let down_codes=device.create_texture(&wgpu::TextureDescriptor{label:Some("Ponlai graded SDR background"),size:cube.down_texture.size(),mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::Rgba16Float,usage:wgpu::TextureUsages::RENDER_ATTACHMENT|wgpu::TextureUsages::TEXTURE_BINDING,view_formats:&[]});
+            let down=down_codes.create_view(&Default::default());
+            grade.encode_cached_grade(device,&mut encoder,&look.grade,&cube.down,f64::from(f32::from_bits(cube.key.pre_exposure_bits)),&down)?;
+            (codes.create_view(&wgpu::TextureViewDescriptor{dimension:Some(wgpu::TextureViewDimension::D2Array),..Default::default()}),down)
+        }else{(cube.view.clone(),cube.down.clone())};
+        // Queue ordering makes the five graded faces and background visible atomically to the next submitted draw.
         queue.submit([encoder.finish()]);
         let state=Arc::new(AtomicU8::new(0));let flag=state.clone();
         readback.slice(..).map_async(wgpu::MapMode::Read,move|r|flag.store(if r.is_ok(){1}else{2},Ordering::Release));
         self.readback=Some((readback,state,cube.pre_exposure_stops()));self.measured=None;
-        let make=|camera:&wgpu::Buffer|device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("Ponlai cached cube camera"),layout:&self.layout,entries:&[wgpu::BindGroupEntry{binding:0,resource:camera.as_entire_binding()},wgpu::BindGroupEntry{binding:1,resource:wgpu::BindingResource::TextureView(&view)},wgpu::BindGroupEntry{binding:2,resource:wgpu::BindingResource::Sampler(&self.sampler)},wgpu::BindGroupEntry{binding:3,resource:wgpu::BindingResource::TextureView(&self.noise)}]});
+        let make=|camera:&wgpu::Buffer|device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("Ponlai cached cube camera"),layout:&self.layout,entries:&[wgpu::BindGroupEntry{binding:0,resource:camera.as_entire_binding()},wgpu::BindGroupEntry{binding:1,resource:wgpu::BindingResource::TextureView(&view)},wgpu::BindGroupEntry{binding:2,resource:wgpu::BindingResource::Sampler(&self.sampler)},wgpu::BindGroupEntry{binding:3,resource:wgpu::BindingResource::TextureView(&self.noise)},wgpu::BindGroupEntry{binding:4,resource:wgpu::BindingResource::TextureView(&down)}]});
         self.groups=Some([make(&self.screen),make(&self.portal)]);self.cube=Some(cube);self.has_clouds=look.has_clouds;self.hdr_grade=look.grade.hdr_grade();Ok(())
     }
     pub fn key(&self)->Option<&super::capture::CaptureKey>{self.cube.as_ref().map(|c|&c.key)}
     /// Meter and sky always come from the same displayed cube, even during replacement.
     pub fn irradiance(&self)->Option<&wgpu::TextureView>{self.cube.as_ref().map(|c|&c.irradiance)}
+    /// The installed cube (its environment source feeds map relighting).
+    pub fn cube(&self)->Option<&Cube>{self.cube.as_ref()}
     pub fn ready(&self,target:Target,blue_water_clouds:bool)->bool{self.groups.is_some()&&self.target==target&&!(blue_water_clouds&&self.has_clouds)&&(self.target.sdr||self.hdr_exposure.is_some())}
     /// Drive the EV readback. Returns a new reading once: (EV, P the cube was stored at).
     pub fn poll_exposure(&mut self,device:&wgpu::Device)->Option<(f64,i32)>{

@@ -165,7 +165,8 @@ struct objectStruct {
 	nodeUniform105 : f32,
 	nodeUniform106 : f32,
 	nodeUniform108 : mat4x4<f32>,
-	nodeUniform112 : mat3x3<f32>
+	nodeUniform112 : mat3x3<f32>,
+	engineSkyControls : vec4<f32>
 };
 @binding( 0 ) @group( 1 )
 var<uniform> object : objectStruct;
@@ -843,7 +844,7 @@ fn ponlaiNightMoonGlow ( direction : vec3<f32>, sunDir : vec3<f32>, moonDir : ve
 
 	nodeVar0 = acos( clamp( dot( direction, moonDir ), -1.0, 1.0 ) );
 
-	return ( ( ( moonColor * vec3<f32>( ( ( exp( ( nodeVar0 / -0.035 ) ) * 0.12 ) + ( exp( ( nodeVar0 / -0.3 ) ) * 0.015 ) ) ) ) * vec3<f32>( ( ( 1.0 - dot( sunDir, moonDir ) ) * 0.5 ) ) ) * vec3<f32>( smoothstep( -0.05, 0.05, moonDir.y ) ) );
+	return ( ( ( moonColor * vec3<f32>( ( ( exp( ( nodeVar0 / (-0.035 * object.engineSkyControls.z) ) ) * 0.12 ) + ( exp( ( nodeVar0 / (-0.3 * object.engineSkyControls.z) ) ) * 0.015 ) ) ) ) * vec3<f32>( ( ( 1.0 - dot( sunDir, moonDir ) ) * 0.5 ) ) ) * vec3<f32>( smoothstep( -0.05, 0.05, moonDir.y ) ) );
 
 }
 
@@ -860,7 +861,7 @@ fn main( @location( 0 ) v_positionWorld : vec3<f32>,
 
 	nodeVar0 = normalize( ( v_positionWorld - render.cameraPosition ) );
 	nodeVar1 = dot( nodeVar0, object.nodeUniform2 );
-	nodeVar2 = ( asin( clamp( ( length( ( nodeVar0 - object.nodeUniform2 ) ) * 0.5 ), 0.0, 1.0 ) ) * 104.17414456924057 );
+	nodeVar2 = ( asin( clamp( ( length( ( nodeVar0 - object.nodeUniform2 ) ) * 0.5 ), 0.0, 1.0 ) ) * (104.17414456924057 / object.engineSkyControls.y) );
 	nodeVar3 = ( 1.0 - sqrt( max( ( 1.0 - ( nodeVar2 * nodeVar2 ) ), 0.0 ) ) );
 	nodeVar4 = ( object.nodeUniform3 - 6360.0 );
 	let nodeConst0 = dirToEquirect( nodeVar0 );
@@ -1720,10 +1721,10 @@ fn main( @location( 0 ) v_positionWorld : vec3<f32>,
 
 	nodeVar251 = normalize( cross( object.nodeUniform97, nodeVar250 ) );
 	nodeVar252 = cross( nodeVar251, object.nodeUniform97 );
-	nodeVar253 = ponlaiMoonNormal( nodeVar0, object.nodeUniform97, 0.0225 );
+	nodeVar253 = ponlaiMoonNormal( nodeVar0, object.nodeUniform97, 0.0225 * object.engineSkyControls.z );
 	nodeVar254 = vec3<f32>( ( - dot( nodeVar253, object.nodeUniform97 ) ), dot( nodeVar253, nodeVar251 ), dot( nodeVar253, nodeVar252 ) );
 	nodeVar255 = vec2<f32>( ( ( atan2( nodeVar254.y, nodeVar254.x ) * 0.15915494309189535 ) + 0.5 ), ( ( asin( clamp( nodeVar254.z, -1.0, 1.0 ) ) * 0.3183098861837907 ) + 0.5 ) );
-	nodeVar256 = ( length( fwidth( nodeVar0 ) ) * 42.44131815783876 );
+	nodeVar256 = ( length( fwidth( nodeVar0 ) ) * (42.44131815783876 / object.engineSkyControls.z) );
 	let nodeConst56 = dpdx( nodeVar255 );
 	nodeVar257 = ( nodeConst56 * vec2<f32>( min( 1.0, ( nodeVar256 / max( length( nodeConst56 ), 1e-9 ) ) ) ) );
 	let nodeConst57 = - dpdy( nodeVar255 );
@@ -1732,7 +1733,7 @@ fn main( @location( 0 ) v_positionWorld : vec3<f32>,
 	nodeVar260 = - dpdy( nodeVar254 );
 	nodeVar261 = vec3<f32>( 0.0, 0.0, 0.0 );
 
-	if ( ( nodeVar248 < 0.0005062286429384777 ) ) {
+	if ( ( nodeVar248 < (0.0005062286429384777 * object.engineSkyControls.z * object.engineSkyControls.z) ) ) {
 
 		nodeVar262 = cross( nodeVar260, nodeVar254 );
 		nodeVar263 = cross( nodeVar254, nodeVar259 );
@@ -1764,7 +1765,7 @@ fn main( @location( 0 ) v_positionWorld : vec3<f32>,
 
 		}
 
-		nodeVar261 = ( ( ( ( ( object.nodeUniform102 * nodeVar274 ) * vec3<f32>( mix( 1.0, 0.65, smoothstep( 0.0, 0.9, nodeVar275 ) ) ) ) * ( vec3<f32>( ( ( ponlaiMoonOrenNayar( object.nodeUniform101, ( - nodeVar0 ), nodeVar271 ) * ( ( 1.0 / mix( 1.0, max( nodeVar277, 0.05 ), 0.7 ) ) * 4.056271133230326 ) ) * smoothstep( 0.0, 0.0002, ( ( 1.0 - dot( object.nodeUniform101, object.nodeUniform97 ) ) * 0.5 ) ) ) ) + ( vec3<f32>( 0.18, 0.3, 0.55 ) * vec3<f32>( ( ( ( ( ponlaiEarthPhaseLaw( nodeVar276 ) * ( 1.0 - smoothstep( 0.0, 0.1, dot( nodeVar271, object.nodeUniform101 ) ) ) ) * smoothstep( 0.1, 0.35, nodeVar276 ) ) * object.nodeUniform103 ) * 0.0475 ) ) ) ) ) * vec3<f32>( ( 1.0 - smoothstep( ( 0.0005062286429384777 - nodeVar249 ), 0.0005062286429384777, nodeVar248 ) ) ) ) * vec3<f32>( smoothstep( -0.0225, 0.015, nodeVar0.y ) ) );
+		nodeVar261 = ( ( ( ( ( object.nodeUniform102 * nodeVar274 ) * vec3<f32>( mix( 1.0, 0.65, smoothstep( 0.0, 0.9, nodeVar275 ) ) ) ) * ( vec3<f32>( ( ( ponlaiMoonOrenNayar( object.nodeUniform101, ( - nodeVar0 ), nodeVar271 ) * ( ( 1.0 / mix( 1.0, max( nodeVar277, 0.05 ), 0.7 ) ) * 4.056271133230326 ) ) * smoothstep( 0.0, 0.0002, ( ( 1.0 - dot( object.nodeUniform101, object.nodeUniform97 ) ) * 0.5 ) ) ) ) + ( vec3<f32>( 0.18, 0.3, 0.55 ) * vec3<f32>( ( ( ( ( ponlaiEarthPhaseLaw( nodeVar276 ) * ( 1.0 - smoothstep( 0.0, 0.1, dot( nodeVar271, object.nodeUniform101 ) ) ) ) * smoothstep( 0.1, 0.35, nodeVar276 ) ) * object.nodeUniform103 ) * 0.0475 ) ) ) ) ) * vec3<f32>( ( 1.0 - smoothstep( ( (0.0005062286429384777 * object.engineSkyControls.z * object.engineSkyControls.z) - nodeVar249 ), (0.0005062286429384777 * object.engineSkyControls.z * object.engineSkyControls.z), nodeVar248 ) ) ) ) * vec3<f32>( smoothstep( -0.0225 * object.engineSkyControls.z, 0.015 * object.engineSkyControls.z, nodeVar0.y ) ) );
 		
 
 	}
@@ -1773,7 +1774,7 @@ fn main( @location( 0 ) v_positionWorld : vec3<f32>,
 
 	if ( ( nodeConst62 > 0.0 ) ) {
 
-		nodeVar278 = smoothstep( 0.98, 1.06, ( length( ( nodeVar0 - ( object.nodeUniform97 * vec3<f32>( nodeConst62 ) ) ) ) / 0.0225 ) );
+		nodeVar278 = smoothstep( 0.98, 1.06, ( length( ( nodeVar0 - ( object.nodeUniform97 * vec3<f32>( nodeConst62 ) ) ) ) / (0.0225 * object.engineSkyControls.z) ) );
 
 	} else {
 
@@ -1805,8 +1806,8 @@ fn main( @location( 0 ) v_positionWorld : vec3<f32>,
 
 	nodeVar283 = select( vec3<f32>( 1.0, 1.0, 1.0 ), ( vec3<f32>( 1.0, 1.0, 1.0 ) - nodeVar241 ), vec3<bool>( nodeConst63 ) );
 
-	nodeVar284 = ( ( ( nodeVar242 + ( nodeVar245 * ( nodeVar246 + ( ( ( ( ( ( ( ( bandToDisplay( exp( ( - ( ( ( ( vec3<f32>( 0.005802, 0.013558, 0.0331 ) * vec3<f32>( object.nodeUniform93 ) ) * vec3<f32>( 8.0 ) ) * vec3<f32>( atmoChapman( 795.0, ( nodeVar4 / 8.0 ), nodeVar0.y ) ) ) + vec3<f32>( ( ( ( object.nodeUniform94 * object.nodeUniform95 ) * 0.005328 ) * atmoChapman( 5300.0, ( nodeVar4 / 1.2 ), nodeVar0.y ) ) ) ) ) ), object.nodeUniform77 ) * object.nodeUniform96 ) * vec3<f32>( clamp( ( ( nodeVar1 - 0.9998157121216442 ) / max( fwidth( nodeVar1 ), 1e-7 ) ), 0.0, 1.0 ) ) ) * vec3<f32>( ( ( 1.0 - ( nodeVar3 * 0.47 ) ) - ( ( nodeVar3 * nodeVar3 ) * 0.23 ) ) ) ) / vec3<f32>( 0.011135585329767198 ) ) * vec3<f32>( smoothstep( 0.0, 0.001, nodeVar0.y ) ) ) + ( nodeVar261 + ( ponlaiNightMoonGlow( nodeVar0, object.nodeUniform101, object.nodeUniform97, object.nodeUniform102 ) * vec3<f32>( object.nodeUniform104 ) ) ) ) + ( nodeVar37 * vec3<f32>( nodeVar278 ) ) ) * vec3<f32>( nodeVar279 ) ) ) ) ) * vec3<f32>( nodeVar155 ) ) + ( ( nodeVar280 * vec3<f32>( ( 1.0 - nodeVar155 ) ) ) + ( nodeVar283 * nodeVar160 ) ) );
-	DiffuseColor = vec4<f32>( nodeVar284, 1.0 );
+	nodeVar284 = ( ( ( nodeVar242 + ( nodeVar245 * ( nodeVar246 + ( ( ( ( ( ( ( ( bandToDisplay( exp( ( - ( ( ( ( vec3<f32>( 0.005802, 0.013558, 0.0331 ) * vec3<f32>( object.nodeUniform93 ) ) * vec3<f32>( 8.0 ) ) * vec3<f32>( atmoChapman( 795.0, ( nodeVar4 / 8.0 ), nodeVar0.y ) ) ) + vec3<f32>( ( ( ( object.nodeUniform94 * object.nodeUniform95 ) * 0.005328 ) * atmoChapman( 5300.0, ( nodeVar4 / 1.2 ), nodeVar0.y ) ) ) ) ) ), object.nodeUniform77 ) * object.nodeUniform96 ) * vec3<f32>( clamp( ( ( nodeVar1 - cos(acos(0.9998157121216442) * object.engineSkyControls.y) ) / max( fwidth( nodeVar1 ), 1e-7 ) ), 0.0, 1.0 ) ) ) * vec3<f32>( ( ( 1.0 - ( nodeVar3 * 0.47 ) ) - ( ( nodeVar3 * nodeVar3 ) * 0.23 ) ) ) ) / vec3<f32>( 0.011135585329767198 ) ) * vec3<f32>( smoothstep( 0.0, 0.001, nodeVar0.y ) ) ) + ( nodeVar261 + ( ponlaiNightMoonGlow( nodeVar0, object.nodeUniform101, object.nodeUniform97, object.nodeUniform102 ) * vec3<f32>( object.nodeUniform104 ) ) ) ) + ( nodeVar37 * vec3<f32>( nodeVar278 ) ) ) * vec3<f32>( nodeVar279 ) ) ) ) ) * vec3<f32>( nodeVar155 ) ) + ( ( nodeVar280 * vec3<f32>( ( 1.0 - nodeVar155 ) ) ) + ( nodeVar283 * nodeVar160 ) ) );
+	DiffuseColor = vec4<f32>( nodeVar284 + vec3<f32>(0.006, 0.0105, 0.02) * object.engineSkyControls.x, 1.0 );
 	DiffuseColor.w = ( DiffuseColor.w * object.nodeUniform105 );
 	DiffuseColor.w = 1.0;
 	Output = max( vec4<f32>( DiffuseColor.xyz, DiffuseColor.w ), vec4<f32>( 0.0 ) );

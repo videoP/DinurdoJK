@@ -1,6 +1,9 @@
 """Regenerate the eight checked-in runtime RT BSP sources. No compiler/game build."""
 import argparse
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from shared_sources import read_source
 from compose_receivers import compose
 
 HERE = Path(__file__).resolve().parent
@@ -13,7 +16,7 @@ def outputs():
     for family, donor in [('enhanced', 'full'), ('lean', 'lean')]:
         for snow in ['public', 'private']:
             folder = PRIVATE_BSP if snow == 'private' else BSP
-            base = (folder / f'full_{family}_{snow}.slang').read_text()
+            base = read_source(folder / f'full_{family}_{snow}.slang')
             assert base.count('#include "full_compat.slang"') == 1
             base = base.replace('#include "full_compat.slang"', compat)
             for glass in [False, True]:
@@ -28,7 +31,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
     for path, text in outputs():
         if args.check:
-            assert path.read_text() == text, path
+            assert read_source(path) == text, path
         else:
             path.write_text(text)
         print(path.name)

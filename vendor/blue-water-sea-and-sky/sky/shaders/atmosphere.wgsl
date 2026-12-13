@@ -99,7 +99,7 @@ fn shoulder(exposed: vec3<f32>) -> vec3<f32> {
 fn night_floor(y: f32) -> vec3<f32> {
     let below = 1.0 - abs(y);
     let squared = below * below;
-    return GRADE_FLOOR * (squared * squared * GRADE_FLOOR_HORIZON + 1.0);
+    return GRADE_FLOOR * (squared * squared * GRADE_FLOOR_HORIZON + 1.0) * sky.haze.z;
 }
 
 // The dome's grade over scattered light, and the night floor.
@@ -159,7 +159,7 @@ fn sun_sky_scalar_irradiance(point_km: vec3<f32>) -> SunSky {
     let s = get_sun_and_sky_scalar_irradiance(
         air, transmittance_table, irradiance_table, linear_clamp, point_km, sky.sun_direction,
     );
-    return SunSky(s.sun * sky.direct_scale, s.skylight * sky.diffuse_scale + GRADE_FLOOR * (2.0 * PI));
+    return SunSky(s.sun * sky.direct_scale, s.skylight * sky.diffuse_scale + GRADE_FLOOR * sky.haze.z * (2.0 * PI));
 }
 
 // takram's GetSunAndSkyIrradiance on a surface facing `normal`, game units.
@@ -168,7 +168,7 @@ fn sun_sky_irradiance(point_km: vec3<f32>, normal: vec3<f32>) -> SunSky {
         air, transmittance_table, irradiance_table, linear_clamp, point_km, normal, sky.sun_direction,
     );
     let up = dot(normal, normalize(point_km)) * 0.5 + 0.5;
-    return SunSky(s.sun * sky.direct_scale, s.skylight * sky.diffuse_scale + GRADE_FLOOR * (PI * up));
+    return SunSky(s.sun * sky.direct_scale, s.skylight * sky.diffuse_scale + GRADE_FLOOR * sky.haze.z * (PI * up));
 }
 
 // GetSkyRadianceToPoint with `shadow_length_km` of light shafts: the light the air between the two points scatters
@@ -227,10 +227,8 @@ fn sky_radiance_along(camera: vec3<f32>, direction: vec3<f32>, shadow_length_km:
 fn dome_sky(direction: vec3<f32>, from_sea: bool, shadow_length: f32) -> vec3<f32> {
     let origin = select(camera_km(), sea_km(), from_sea);
     let along = held(direction, origin.y);
-    // The host's night sky brightness (`sky.haze.z`) dims the dome's own night floor; the environment bake (from the
-    // sea) keeps the full floor so the world's night light is unchanged.
-    let night = select(sky.haze.z, 1.0, from_sea);
-    return shoulder(scattered_along(origin, along, direction, shadow_length)) + night_floor(direction.y) * night;
+    // The same night floor feeds the visible dome and the lighting environment.
+    return shoulder(scattered_along(origin, along, direction, shadow_length)) + night_floor(direction.y);
 }
 
 // Sky radiance along a world direction, sun and moon discs excluded; below the horizon, the horizon's colour.
@@ -316,7 +314,7 @@ fn ambient(altitude: f32) -> Ambient {
     }
     let down = get_transmittance_to_top_atmosphere_boundary(air, transmittance_table, r, 0.0);
     return Ambient(
-        above / PI + GRADE_FLOOR,
-        sea * (SEA_ALBEDO / PI) * mix(vec3<f32>(1.0), down, 0.5) + GRADE_FLOOR * 0.5,
+        above / PI + GRADE_FLOOR * sky.haze.z,
+        sea * (SEA_ALBEDO / PI) * mix(vec3<f32>(1.0), down, 0.5) + GRADE_FLOOR * sky.haze.z * 0.5,
     );
 }

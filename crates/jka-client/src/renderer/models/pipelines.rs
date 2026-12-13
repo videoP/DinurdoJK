@@ -1285,9 +1285,9 @@ pub(in crate::renderer) enum FxShader {
 
 impl FxShader {
     fn recipe(self) -> Recipe<'static> {
-        const SPRITE: &str = include_str!("../../shader_modules/slang/effects/fx_sprite.slang");
-        const ROPE: &str = include_str!("../../shader_modules/slang/effects/fx_rope.slang");
-        const RESIDENT: &str = include_str!("../../shader_modules/slang/effects/fx_resident_sprite.slang");
+        const SPRITE: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/effects/fx_sprite.slang"));
+        const ROPE: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/effects/fx_rope.slang"));
+        const RESIDENT: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/effects/fx_resident_sprite.slang"));
         const CAMERA: &[u32] = &[0, 1, 2, 3, 4];
         const MATERIAL: &[u32] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
         let (source, groups): (&'static str, &'static [&'static [u32]]) = match self {
@@ -1901,7 +1901,7 @@ pub(in crate::renderer) fn create_world_pipeline(
     complexity_fragment: Option<&wgpu::ShaderModule>,
 ) -> wgpu::RenderPipeline {
     create_world_pipeline_specialized(device, layout, shader, surface_format, key, msaa_samples,
-        legacy_fog, fog_pass, shader_variant, legacy_dlight_pass, complexity_fragment, None, false, false, false, None, None)
+        legacy_fog, fog_pass, shader_variant, legacy_dlight_pass, complexity_fragment, None, false, false, false, None, None, None)
 }
 
 /// The planar capture shares the ordinary world shader and authored RGB blends,
@@ -1916,7 +1916,7 @@ pub(in crate::renderer) fn create_reflection_world_pipeline(
     shader_variant: WorldShaderVariantKey,
 ) -> wgpu::RenderPipeline {
     create_world_pipeline_specialized(device, layout, shader, PLANAR_COLOR_FORMAT, key, 1,
-        legacy_fog, false, Some(shader_variant), false, None, None, false, true, false, None, None)
+        legacy_fog, false, Some(shader_variant), false, None, None, false, true, false, None, None, None)
 }
 
 /// In a reflected lake view the unrendered sky has alpha=-1. The lake later
@@ -1969,30 +1969,26 @@ pub(in crate::renderer) fn world_base_fragment_entry(
     }
 }
 
-/// `create_world_pipeline` plus an optional per-material key (r_fragmentShaderMode 1),
-/// whose header bits become override constants of this PSO.
-pub(in crate::renderer) fn create_world_pipeline_specialized(
-    device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
-    surface_format: wgpu::TextureFormat,
-    key: PipelineKey,
-    msaa_samples: u32,
-    legacy_fog: bool,
-    fog_pass: bool,
-    shader_variant: Option<WorldShaderVariantKey>,
-    legacy_dlight_pass: bool,
-    complexity_fragment: Option<&wgpu::ShaderModule>,
-    material_key: Option<MaterialFragmentKey>,
-    // r_fragmentShaderMode 2: vs_world_minimal / fs_world_minimal (see
-    // material_minimal_entry); only for a plain base-pass stage.
-    minimal_entry: bool,
-    reflection_capture: bool,
-    encoded_blend: bool,
-    encoded_bsp_fragment: Option<&std::sync::OnceLock<wgpu::ShaderModule>>,
-    final_cache: Option<&crate::renderer::world::shader_input::FinalIdentityCache>,
-) -> wgpu::RenderPipeline {
-    let shader_complexity = complexity_fragment.is_some();
+pub(in crate::renderer) struct WorldStageInputs {
+    pub vertex_entry_point: &'static str,
+    pub fragment_entry_point: &'static str,
+    pub vertex_shader_constants: Option<Vec<(&'static str, f64)>>,
+    pub shader_constants: Option<Vec<(&'static str, f64)>>,
+    legacy_dlight_vertex_stream: bool,
+    is_rt: bool,
+    debug_material: bool,
+    debug_skip: bool,
+}
+
+// Both the map-load dependency pass and PSO creation must select exactly
+// the same entries, interfaces and compile-time overrides.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::renderer) fn world_stage_inputs(
+    key: PipelineKey, legacy_fog: bool, fog_pass: bool,
+    shader_variant: Option<WorldShaderVariantKey>, legacy_dlight_pass: bool,
+    shader_complexity: bool, material_key: Option<MaterialFragmentKey>,
+    minimal_entry: bool, reflection_capture: bool, encoded_blend: bool,
+) -> WorldStageInputs {
     let material_map_debug = shader_variant.map_or(0, |variant| variant.material_map_debug);
     let debug_material = material_map_debug != 0
         && !shader_complexity
@@ -2000,76 +1996,6 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
         && key.class != DrawClass::Sky
         && key != PipelineKey::authored_ocean();
     let debug_skip = debug_material && (fog_pass || legacy_dlight_pass || key.additive_fusion_count >= 2);
-    let blend = if shader_complexity {
-        // Additive floating-point per-fragment accumulation, NOT alpha blending.
-        Some(wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        })
-    } else if debug_material {
-        None
-    } else if key.additive_fusion_count >= 2 && !legacy_dlight_pass {
-        Some(wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        })
-    } else if legacy_dlight_pass {
-        Some(wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            // The projected-light redraw contributes RGB only. Preserve the
-            // alpha produced by the authored material/fog passes.
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Zero,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        })
-    } else {
-        match key.blend {
-            BlendMode::Opaque => None,
-            BlendMode::Custom(src, dst) => {
-                let component = wgpu::BlendComponent {
-                    src_factor: gpu_blend_factor(src),
-                    dst_factor: gpu_blend_factor(dst),
-                    operation: wgpu::BlendOperation::Add,
-                };
-                // TaystJK rd-vanilla uses glBlendFunc(src, dst), so the same
-                // factors apply to RGB and destination alpha. Keep exact factors
-                // for e.g. GL_SRC_ALPHA GL_ONE additive BSP materials; do not
-                // "improve" them to separate alpha factors or override BSP
-                // vertex alpha. Modern linear/sRGB compositing is a separate
-                // display-compatibility investigation, not a blend-state hack.
-                Some(wgpu::BlendState {
-                    color: component,
-                    alpha: component,
-                })
-            }
-        }
-    };
-    let blend = reflection_capture_blend(
-        key.blend, key.additive_fusion_count, blend, reflection_capture,
-    );
-    let color_write = if debug_skip { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL };
     // ENABLE_ALPHA_TEST is per pipeline rather than per variant: an Opaque stage
     // never has an alpha cutoff, and leaving the discard out keeps early depth
     // rejection for ordinary walls and floors.
@@ -2170,6 +2096,112 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
         }
         constants
     });
+    WorldStageInputs {
+        vertex_entry_point, fragment_entry_point, vertex_shader_constants, shader_constants,
+        legacy_dlight_vertex_stream, is_rt, debug_material, debug_skip,
+    }
+}
+
+/// `create_world_pipeline` plus an optional per-material key (r_fragmentShaderMode 1),
+/// whose header bits become override constants of this PSO.
+pub(in crate::renderer) fn create_world_pipeline_specialized(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    surface_format: wgpu::TextureFormat,
+    key: PipelineKey,
+    msaa_samples: u32,
+    legacy_fog: bool,
+    fog_pass: bool,
+    shader_variant: Option<WorldShaderVariantKey>,
+    legacy_dlight_pass: bool,
+    complexity_fragment: Option<&wgpu::ShaderModule>,
+    material_key: Option<MaterialFragmentKey>,
+    // r_fragmentShaderMode 2: vs_world_minimal / fs_world_minimal (see
+    // material_minimal_entry); only for a plain base-pass stage.
+    minimal_entry: bool,
+    reflection_capture: bool,
+    encoded_blend: bool,
+    encoded_bsp_fragment: Option<&std::sync::OnceLock<wgpu::ShaderModule>>,
+    final_cache: Option<&crate::renderer::world::shader_input::FinalIdentityCache>,
+    prepared: Option<&crate::renderer::world::shader_input::StageModules>,
+) -> wgpu::RenderPipeline {
+    let shader_complexity = complexity_fragment.is_some();
+    let WorldStageInputs {
+        vertex_entry_point, fragment_entry_point, vertex_shader_constants, shader_constants,
+        legacy_dlight_vertex_stream, is_rt, debug_material, debug_skip,
+    } = world_stage_inputs(key, legacy_fog, fog_pass, shader_variant, legacy_dlight_pass,
+        shader_complexity, material_key, minimal_entry, reflection_capture, encoded_blend);
+    let blend = if shader_complexity {
+        // Additive floating-point per-fragment accumulation, NOT alpha blending.
+        Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        })
+    } else if debug_material {
+        None
+    } else if key.additive_fusion_count >= 2 && !legacy_dlight_pass {
+        Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        })
+    } else if legacy_dlight_pass {
+        Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            // The projected-light redraw contributes RGB only. Preserve the
+            // alpha produced by the authored material/fog passes.
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        })
+    } else {
+        match key.blend {
+            BlendMode::Opaque => None,
+            BlendMode::Custom(src, dst) => {
+                let component = wgpu::BlendComponent {
+                    src_factor: gpu_blend_factor(src),
+                    dst_factor: gpu_blend_factor(dst),
+                    operation: wgpu::BlendOperation::Add,
+                };
+                // TaystJK rd-vanilla uses glBlendFunc(src, dst), so the same
+                // factors apply to RGB and destination alpha. Keep exact factors
+                // for e.g. GL_SRC_ALPHA GL_ONE additive BSP materials; do not
+                // "improve" them to separate alpha factors or override BSP
+                // vertex alpha. Modern linear/sRGB compositing is a separate
+                // display-compatibility investigation, not a blend-state hack.
+                Some(wgpu::BlendState {
+                    color: component,
+                    alpha: component,
+                })
+            }
+        }
+    };
+    let blend = reflection_capture_blend(
+        key.blend, key.additive_fusion_count, blend, reflection_capture,
+    );
+    let color_write = if debug_skip { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL };
     let vertex_compilation_options = match vertex_shader_constants.as_ref() {
         Some(constants) => wgpu::PipelineCompilationOptions {
             constants,
@@ -2225,7 +2257,9 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
     // World-stage SPIR-V A/B: bake the *same* vertex/fragment overrides before
     // importing SPIR-V. All of this executes on the existing pipeline compiler,
     // never on the draw hot path. Other passes deliberately remain unchanged.
-    let input_modules = if !shader_complexity {
+    let input_modules = if let Some(modules) = prepared {
+        Some(modules.clone())
+    } else if !shader_complexity {
         shader_variant.and_then(|variant| {
             crate::renderer::world::shader_input::prepare(
                 device, layout, shader, variant, material_key,
@@ -2380,7 +2414,7 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
                 device, layout, shader, surface_format, key, msaa_samples,
                 legacy_fog, fog_pass, Some(fallback_variant), legacy_dlight_pass,
                 complexity_fragment, material_key, minimal_entry, reflection_capture,
-                encoded_blend, encoded_bsp_fragment, final_cache,
+                encoded_blend, encoded_bsp_fragment, final_cache, None,
             );
             if shader_variant.is_some_and(|variant| variant.shader_input_mode == 5) {
                 crate::renderer::world::shader_input::record_compiler(

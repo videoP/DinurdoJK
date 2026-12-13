@@ -62,10 +62,14 @@ impl crate::renderer::Renderer {
         if !self.sun_override || self.relighting_mode != 1 || self.sky_world_lighting_strength <= 0.0 {
             return None;
         }
+        // Ponlai's environment is its displayed cube's (ponlai_relight): its key, 0 until filtered.
+        if self.sky_backend == 2 {
+            return Some(self.ponlai_relight_key());
+        }
         let s = self.blue_water_environment.sanitize();
         let sun = self.active_sun();
         let q = |v: f32, scale: f32| (v * scale).round() as i32;
-        let mut h = 0x534b595f47495f32u64;
+        let mut h = 0x534b595f47495f33u64;
         let values = [
             q(sun.direction[0], 200.0), q(sun.direction[1], 200.0), q(sun.direction[2], 200.0),
             sun.intensity.to_bits() as i32, s.quality as i32,
@@ -496,6 +500,9 @@ impl AtmosphereRenderer {
             self.panorama_environment_tick = None;
             self.baked.panorama_pipeline = None;
         }
+        if self.settings.night_sky != settings.night_sky {
+            self.panorama_environment_tick = None;
+        }
         self.settings = settings;
         self.clouds.set_render_scale(cloud_render_scale);
         self.clouds.set_panorama(panorama_mode);
@@ -822,8 +829,11 @@ impl AtmosphereRenderer {
         model_sky: Option<(&wgpu::Buffer, u64, f32, bool)>,
         // r_skyWorldGainMode calibration shared by the fullscreen pass and models.
         gain: [f32; 4],
+        // The relight environment when another sky owns it (Ponlai); else this sky's.
+        lighting: Option<&blue_water_sky::EnvironmentMap>,
         _profiler: Option<&mut GpuProfiler>,
     ) -> bool {
+        let lighting = lighting.unwrap_or(self.sky.environment());
         let flash = if self.settings.weather_backend == 1 {
             self.weather.light().flash
         } else {
@@ -831,7 +841,7 @@ impl AtmosphereRenderer {
         };
         let world_strength = self.settings.world_lighting;
         let models_lit = if let Some((buffer, offset, strength, isolation)) = model_sky {
-            self.scene.model_sky_light(queue, encoder, &self.sky, strength, isolation, moon_light, (buffer, offset), gain);
+            self.scene.model_sky_light(queue, encoder, lighting, strength, isolation, moon_light, (buffer, offset), gain);
             true
         } else { false };
         let native_clouds = self.clouds_active && !self.clouds.panorama_serving();
@@ -853,7 +863,7 @@ impl AtmosphereRenderer {
                     queue,
                     encoder,
                     camera,
-                    &self.sky,
+                    lighting,
                     &self.clouds,
                     color,
                     resolve,
@@ -1313,7 +1323,7 @@ impl BakedSkyCube {
             multisample: wgpu::MultisampleState { count: key.2, ..Default::default() },
             multiview_mask: None, cache: pipeline_cache.as_ref(),
         };
-        let slang = include_str!("../../shader_modules/slang/sky_weather/blue_water_sky_panorama.slang");
+        let slang = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/sky_weather/blue_water_sky_panorama.slang"));
         self.panorama_pipeline = Some(crate::renderer::models::native::render(device,
             crate::renderer::models::native::Recipe { vertex: slang, fragment: slang, groups: &[&[0,1,2,3], &[0,1,2,3]] }, &desc));
     }
@@ -1680,6 +1690,7 @@ mod native_tests {
                         None,
                         [0.0; 4],
                         None,
+                        None,
                     );
                     atmosphere.apply_opaque_air(
                         &device,
@@ -1720,7 +1731,7 @@ mod native_tests {
                         assert_eq!(atmosphere.clouds.layers().0[0].altitude, 0.0);
                         assert_eq!(Some(atmosphere.last_time), atmosphere.frozen_time);
                         atmosphere.render_image(&device, &queue, &mut encoder, None);
-                        atmosphere.apply_scene(&device, &queue, &mut encoder, &color, resolve, &depth, true, None, None, None, (&roof.0, &motion, false, None), None, [0.0; 4], None);
+                        atmosphere.apply_scene(&device, &queue, &mut encoder, &color, resolve, &depth, true, None, None, None, (&roof.0, &motion, false, None), None, [0.0; 4], None, None);
                         queue.submit(Some(encoder.finish()));
                         device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
                     }

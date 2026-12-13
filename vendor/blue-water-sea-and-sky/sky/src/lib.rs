@@ -30,7 +30,7 @@ pub use environment::{
 };
 pub use layer::SkyLayer;
 pub use shaders::add_sky_modules;
-pub use sky::{CloudHooks, SeaLevel, Sky, SkyPipelines, SkyQuality, SkyTargets, SkyView};
+pub use sky::{CloudHooks, EnvironmentPrefilter, SeaLevel, Sky, SkyPipelines, SkyQuality, SkyTargets, SkyView};
 pub use sky_mean::SkyMeanLayer;
 pub use state::{
     CloudGenus, CloudScene, DEFAULT_SKY_SCENE, HighCloudGenus, HighClouds, SkyScene, WeatherScene,

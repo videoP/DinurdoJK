@@ -129,6 +129,9 @@ impl RasterPass {
     /// Original shader draw, with immutable uniform data and explicit binding identities.
     /// No queue.write_buffer aliasing between two recorded panorama faces.
     pub fn encode(&self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,snapshot:&Snapshot,resources:&[(u32,u32,wgpu::BindingResource<'_>)],targets:&[&wgpu::TextureView])->Result<(),String>{
+        self.encode_scissored(device,encoder,snapshot,resources,targets,None)
+    }
+    pub(super) fn encode_scissored(&self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,snapshot:&Snapshot,resources:&[(u32,u32,wgpu::BindingResource<'_>)],targets:&[&wgpu::TextureView],scissor:Option<[u32;4]>)->Result<(),String>{
         if snapshot.spec.name!=self.spec.name||targets.len()!=self.spec.outputs{return Err("Ponlai raster pass mismatch".into());}
         let missing=snapshot.missing();if !missing.is_empty(){return Err(format!("{} incomplete snapshot: {missing:?}",self.spec.name));}
         let expected:Vec<_>=self.resources().map(|(g,b,_,_,_)|(g,b)).collect();let mut actual:Vec<_>=resources.iter().map(|(g,b,_)|(*g,*b)).collect();actual.sort_unstable();if actual!=expected{return Err(format!("{} raster bindings mismatch",self.spec.name));}
@@ -139,7 +142,7 @@ impl RasterPass {
             device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some(self.spec.name),layout:&self.layouts[g as usize],entries:&entries})
         }).collect();
         let attachments:Vec<_>=targets.iter().map(|view|Some(wgpu::RenderPassColorAttachment{view,depth_slice:None,resolve_target:None,ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),store:wgpu::StoreOp::Store}})).collect();
-        let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some(self.spec.name),color_attachments:&attachments,..Default::default()});pass.set_pipeline(&self.pipeline);for (g,bg) in groups.iter().enumerate(){pass.set_bind_group(g as u32,bg,&[]);}pass.set_vertex_buffer(0,self.vertices.slice(..));if let Some(indices)=&self.indices{pass.set_index_buffer(indices.slice(..),wgpu::IndexFormat::Uint32);pass.draw_indexed(0..self.count,0,0..1);}else{pass.draw(0..self.count,0..1);}Ok(())
+        let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some(self.spec.name),color_attachments:&attachments,..Default::default()});pass.set_pipeline(&self.pipeline);if let Some([x,y,w,h])=scissor{pass.set_scissor_rect(x,y,w,h);}for (g,bg) in groups.iter().enumerate(){pass.set_bind_group(g as u32,bg,&[]);}pass.set_vertex_buffer(0,self.vertices.slice(..));if let Some(indices)=&self.indices{pass.set_index_buffer(indices.slice(..),wgpu::IndexFormat::Uint32);pass.draw_indexed(0..self.count,0,0..1);}else{pass.draw(0..self.count,0..1);}Ok(())
     }
 }
 

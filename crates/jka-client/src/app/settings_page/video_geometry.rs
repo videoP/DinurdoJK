@@ -41,7 +41,7 @@ impl App {
                 }
             }),
             "Curve detail",
-            "Smoothness of curved walls and surfaces. Higher quality generates more geometry when the map loads. Applies with Apply Video Settings or the next map load; lower console values give more detail.",
+            "Smoothness of curved walls and surfaces. Higher quality generates more geometry when the map loads. Applies with the pending renderer update or the next map load; lower console values give more detail.",
             "r_subdivisions", &labels, selected);
         rows.reset_to(R::Video(u::VIDEO_ROW_PATCH_SUBDIVISIONS), &["20", "12", "4"]);
         rows.pending_key("patch_subdivisions");
@@ -56,22 +56,22 @@ impl App {
         let hmm_mode = self.cv("r_hmm");
         let hmm_off = hmm_mode == "0";
         rows.cvar_dropdown("Heightmap meshing (HMM)",
-            "Tesseract-style real displaced geometry, streamed near the camera on eligible opaque BSP surfaces. Authored uses existing height maps; Automatic also generates height from diffuse textures. Independent of PBR and does not change gameplay collision. Applies with Apply Video Settings or the next map load.",
+            "Tesseract-style real displaced geometry, streamed near the camera on eligible opaque BSP surfaces. Authored uses existing height maps; Automatic also generates height from diffuse textures. Independent of PBR and does not change gameplay collision. Applies with the pending renderer update or the next map load.",
             "r_hmm", &[("0", "Off"), ("1", "Authored"), ("2", "Automatic")], &hmm_mode);
         rows.pending_key("hmm");
         rows.subsettings(|rows| {
             rows.cvar_dropdown("HMM algorithm",
-                "Mesh construction method. Original Tesseract is the default; other methods simplify or reconstruct structural features. Applies with Apply Video Settings or the next map load.",
+                "Mesh construction method. Original Tesseract is the default; other methods simplify or reconstruct structural features. Applies with the pending renderer update or the next map load.",
                 "r_hmmAlgorithm", &[("0", "Original Tesseract"), ("1", "Simplify"), ("2", "Ribs and bevels"),
                     ("3", "Feature-aligned"), ("4", "Regularized shapes"), ("5", "Primitive prior")],
                 &self.cv("r_hmmAlgorithm"));
             rows.disable_last(hmm_off);
             rows.cvar_choice("HMM quality",
-                "Source mesh quality: quarter, half or full triangle budget, with corresponding error thresholds. Applies with Apply Video Settings or the next map load.",
+                "Source mesh quality: quarter, half or full triangle budget, with corresponding error thresholds. Applies with the pending renderer update or the next map load.",
                 "r_hmmQuality", &[("0", "Low"), ("1", "Medium"), ("2", "High")], &self.cv("r_hmmQuality"));
             rows.disable_last(hmm_off);
             rows.cvar_slider("HMM strength",
-                "Global displacement scale. 1 is the original material relief, 0 is flat. Applies with Apply Video Settings or the next map load.",
+                "Global displacement scale. 1 is the original material relief, 0 is flat. Applies with the pending renderer update or the next map load.",
                 "r_hmmGlobalScale", self.cv_f("r_hmmGlobalScale"), 0.0, 8.0, 0.01);
             rows.defer_last();
             rows.disable_last(hmm_off);

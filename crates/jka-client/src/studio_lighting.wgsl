@@ -88,7 +88,7 @@ fn sky_world_model_gain_with_share(normal: vec3<f32>, world_position: vec3<f32>,
     if incidence > 0.0 && any(direct.rgb > vec3<f32>(0.0)) {
         visibility = model_celestial_visibility(world_position, n);
     }
-    let full_gain = clamp(ambient + direct.rgb * incidence * visibility, vec3<f32>(0.03), vec3<f32>(4.0));
+    let full_gain = clamp(ambient + direct.rgb * incidence * visibility, vec3<f32>(0.0), vec3<f32>(4.0));
     var share = 1.0;
     if entity_lighting.sky_world[7].w > 0.5 {
         share = authored_share;

@@ -76,7 +76,8 @@ impl Renderer {
         let reference = reference.filter(|_| direction_known);
         const ASSUMED_DAY_TOWARD_SUN_Y: f32 = 0.866;
         [f32::from(self.sky_world_gain_mode.min(2)),
-            reference.unwrap_or(ASSUMED_DAY_TOWARD_SUN_Y), 1.0, 0.0]
+            reference.unwrap_or(ASSUMED_DAY_TOWARD_SUN_Y), 1.0,
+            1.0]
     }
 
     /// Only relit BSPs inherit volumetric cloud coverage. Ordinary JKA
@@ -184,7 +185,7 @@ impl Renderer {
 
     pub(in crate::renderer) fn blue_water_night(&self) -> bool {
         // Relighting owns the celestial key, independently of the sky display.
-        (self.sun_override || self.sky_backend == 1) && self.active_sun().direction[1] >= 0.0
+        (self.sun_override || self.sky_backend != 0) && self.active_sun().direction[1] >= 0.0
     }
 
     /// The direct light used by BSP Relighting, static-sun composition, and
@@ -220,14 +221,15 @@ impl Renderer {
     /// The Moon editor's position (degrees), without night or horizon gating.
     pub(in crate::renderer) fn blue_water_moon_angles(&self) -> (f64, f64) {
         let s = self.blue_water_environment.sanitize();
-        if s.moon_custom {
+        let (elevation, azimuth) = if s.moon_custom {
             (f64::from(s.moon_elevation), f64::from(s.moon_azimuth))
         } else {
             let [yaw, pitch] = self.active_sun().q3_angles();
             let mut celestial = ::blue_water_sky::state::CelestialModel::default();
             celestial.set(f64::from(pitch), f64::from((yaw + 90.0).rem_euclid(360.0)), f64::from(s.moon_phase));
             ::blue_water_sky::state::angles_of(celestial.moon)
-        }
+        };
+        (elevation, azimuth)
     }
 
     /// One existing cascade set: at night it follows the moon if moonlight is
@@ -249,7 +251,12 @@ impl Renderer {
     /// Relit water shares the physical environment even when its dome is hidden.
     /// Without relighting, preserve the selected sky's original water lighting.
     pub(in crate::renderer) fn river_scene_sun(&self) -> Option<crate::river_slw::SceneSun> {
-        if self.sun_override || self.sky_backend == 1 {
+        if self.sky_backend == 2 {
+            if let Some(light) = self.ponlai_relight.light() {
+                return crate::river_slw::SceneSun::blue_water(
+                    light.direction.to_array(), light.color.to_array(), light.intensity);
+            }
+        } else if self.sun_override || self.sky_backend == 1 {
             if let Some(atmosphere) = &self.blue_water_sky {
                 let light = atmosphere.sky.light();
                 return crate::river_slw::SceneSun::blue_water(

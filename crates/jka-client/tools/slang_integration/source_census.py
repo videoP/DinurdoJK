@@ -9,6 +9,9 @@ import re
 from pathlib import Path
 from collections import Counter
 from inventory import ENTRY
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src/shader_modules/slang"))
+from shared_sources import expand as expand_slang, INCLUDE as SLANG_INCLUDE, NESTED as SLANG_NESTED
 
 ROOTS = ('crates', 'vendor/blue-water-sea-and-sky', 'vendor/smaa-0.21.0', 'vendor/dlss_wgpu-6.0.0', 'vendor/bevy-solari-ris')
 MARKERS = re.compile(r'create_shader_module(?:_\w+)?\s*\(|ShaderSource\s*::\s*(?:Wgsl|SpirV|Naga)|naga_oil|make_naga_module\s*\(|process_overrides\s*\(|stage_words\s*\(|include_str!\s*\(|#import\s+|@djk-include\s+')
@@ -65,7 +68,14 @@ def main():
         raw=path.read_bytes(); text=raw.decode('utf-8',errors='replace')
         if path.suffix in ('.wgsl','.slang'):
             data, refs=expand(path,library) if path in templates else (raw,[])
-            status='existing-slang-candidate' if path.suffix=='.slang' else ('expanded-template-input' if refs else 'authored-input-or-composer-fragment')
+            if path.suffix == '.slang':
+                pattern = SLANG_NESTED if path.parent.name == 'djk_shared' else SLANG_INCLUDE
+                refs = [m[1].decode('ascii') for line in raw.splitlines(keepends=True) if (m := pattern.fullmatch(line))]
+                if refs or path.parent.name == 'djk_shared': data = expand_slang(path)
+                status = ('shared-slang-fragment' if path.parent.name == 'djk_shared' else
+                          'expanded-slang-candidate' if refs else 'existing-slang-candidate')
+            else:
+                status = 'expanded-template-input' if refs else 'authored-input-or-composer-fragment'
             sources.append(dict(source=rel.as_posix(),kind=status,original_sha256=digest(raw),input_sha256=digest(data),bytes=len(data),includes=refs,imports=re.findall(r'(?m)^\s*#import\s+([^\n]+)',data.decode('utf-8',errors='replace')),entries=[dict(stage=m['stage'],entry=m['entry']) for m in ENTRY.finditer(data.decode('utf-8',errors='replace'))],corpus_path=write(rel,data)))
         else:
             for m in RAW.finditer(text):
@@ -94,7 +104,7 @@ def main():
             sl=e.get('slang_source'); sp=library/'slang'/family/sl if isinstance(sl,str) else None
             exists=bool(sp and sp.is_file()); status=e.get('status','unknown')
             if status=='ported' and not exists: missing_sources.append(e.get('id'))
-            n={'id':e.get('id'),'family':family,'original_source':old,'original_entry':old_entry,'stage':e.get('stage'),'call_sites':e.get('call_sites',e.get('rust_call_site',e.get('call_site'))),'conditions':e.get('conditions'),'defines':e.get('defines',{}),'family_source_status':status,'slang_source':str(sp.relative_to(root).as_posix()) if exists else None,'source_sha256':digest(sp.read_bytes()) if exists else None,'spirv_accepted':False,'dxil_accepted':False,'source_exists':exists,'reason':e.get('reason',e.get('status_detail',e.get('source_status')))}
+            n={'id':e.get('id'),'family':family,'original_source':old,'original_entry':old_entry,'stage':e.get('stage'),'call_sites':e.get('call_sites',e.get('rust_call_site',e.get('call_site'))),'conditions':e.get('conditions'),'defines':e.get('defines',{}),'family_source_status':status,'slang_source':str(sp.relative_to(root).as_posix()) if exists else None,'source_sha256':digest(expand_slang(sp)) if exists else None,'spirv_accepted':False,'dxil_accepted':False,'source_exists':exists,'reason':e.get('reason',e.get('status_detail',e.get('source_status')))}
             normalized.append(n)
             if isinstance(old,str) and isinstance(old_entry,str): lookup.setdefault((Path(old).name,old_entry,e.get('stage')),[]).append(n)
     for row in inventory['candidates']:

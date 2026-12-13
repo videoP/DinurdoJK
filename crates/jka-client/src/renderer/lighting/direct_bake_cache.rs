@@ -12,10 +12,13 @@ pub(super) fn version() -> u64 {
         include_bytes!("../static_ao/bvh.rs"), include_bytes!("../static_ao/adaptive_density.rs"),
     ]))
 }
-const MAX_PAYLOAD: usize = 256 * 1024 * 1024;
 const RESIDENT_BYTES: u64 = 256 * 1024 * 1024;
 const RESIDENT_COUNT: usize = 4;
 const DISK_BYTES_PER_KIND: u64 = 512 * 1024 * 1024;
+// Direct bakes can contain one full float layer per static lamp. Budget
+// compressed disk storage, not the uncompressed solver output. Keep the
+// existing smaller budget for other cache types sharing prune().
+const DIRECT_DISK_BYTES_PER_KIND: u64 = 4 * 1024 * 1024 * 1024;
 const DISK_COUNT_PER_KIND: usize = 64;
 
 // Cache only completed immutable GPU pages. The active state remains the
@@ -153,8 +156,16 @@ fn file_key(geometry: &Geometry, common: Option<u64>, kind: &str, inputs: &str, 
     let mut h = scene::FoldHasher::default(); h.write_u64(common?); h.write(kind.as_bytes()); h.write(inputs.as_bytes());
     for &n in &counts { h.write_usize(n); }
     let key = h.finish();
-    let bytes = counts.iter().try_fold(0usize, |n, &c| n.checked_add(c.checked_mul(4)?))?;
-    if bytes == 0 || bytes > MAX_PAYLOAD { return None; }
+    // Dimensions come from the current bake, not from the cache file. The
+    // payload is streamed through DEFLATE; there is no 256 MiB format limit.
+    let Some(bytes) = counts.iter().try_fold(0usize, |n, &c| n.checked_add(c.checked_mul(std::mem::size_of::<f32>())?)) else {
+        eprintln!("[DIRECT LIGHTMAP CACHE] skip {kind}: payload size overflow");
+        return None;
+    };
+    if bytes == 0 {
+        eprintln!("[DIRECT LIGHTMAP CACHE] skip {kind}: empty payload");
+        return None;
+    }
     let map = crate::renderer::lighting::sky_openness_cache::safe_map_name(&cache.map_name);
     let path = cache.relighting_directory.join("direct").join(kind).join(format!("v{:016x}-{map}-{:016x}-{key:016x}.direct", version(), cache.map_hash));
     Some(FileKey { path, key, counts, variable_pages: 0 })
@@ -184,12 +195,30 @@ impl FileKey {
         if let Some(parent) = self.path.parent() {
             super::super::cache_compat::prune_versions(parent, "direct", version(), super::super::cache_compat::named_key);
         }
-        let file = std::fs::File::open(&self.path).ok()?;
+        let file = match std::fs::File::open(&self.path) {
+            Ok(file) => file,
+            Err(e) => {
+                eprintln!("[DIRECT LIGHTMAP CACHE] disk miss {}: {e}", self.path.display());
+                return None;
+            }
+        };
         let result = self.decode(io::BufReader::new(file));
         match result {
             Ok(pages) => { prune(&self.path, "direct"); println!("[DIRECT LIGHTMAP CACHE] disk hit {} in {:.2}s", self.path.display(), started.elapsed().as_secs_f64()); Some(pages) }
-            Err(e) => { super::super::cache_compat::remove_invalid(&self.path, &e); None }
+            Err(e) => {
+                eprintln!("[DIRECT LIGHTMAP CACHE] read failed {}: {e}", self.path.display());
+                super::super::cache_compat::remove_invalid(&self.path, &e);
+                None
+            }
         }
+    }
+    // Avoid an abort on allocation failure when restoring a large valid bake.
+    // The caller must not discard the file for a transient memory failure.
+    fn allocate_page(n: usize) -> io::Result<Vec<f32>> {
+        let mut page = Vec::new();
+        page.try_reserve_exact(n).map_err(|e| io::Error::new(io::ErrorKind::Other, format!("direct cache page allocation ({n} floats): {e}")))?;
+        page.resize(n, 0.0);
+        Ok(page)
     }
     fn decode(&self, mut file: impl Read) -> io::Result<Vec<Vec<f32>>> {
         let bad = || io::Error::new(io::ErrorKind::InvalidData,"direct cache payload");
@@ -198,7 +227,7 @@ impl FileKey {
         let mut r = flate2::read::DeflateDecoder::new(file);
         let mut hash = scene::FoldHasher::default(); let mut pages = Vec::with_capacity(self.counts.len()+self.variable_pages);
         for &n in &self.counts {
-            let mut page = vec![0.0f32; n]; let bytes = bytemuck::cast_slice_mut(&mut page);
+            let mut page = Self::allocate_page(n)?; let bytes = bytemuck::cast_slice_mut(&mut page);
             r.read_exact(bytes)?; hash.write(bytes); pages.push(page);
         }
         let mut total=0usize;
@@ -208,7 +237,7 @@ impl FileKey {
             if n>super::adaptive_sun::MAX_PAGE_WORDS { return Err(bad()); }
             total=total.checked_add(super::adaptive_sun::physical_words(n)).ok_or_else(bad)?;
             if total>super::adaptive_sun::MAX_TOTAL_WORDS { return Err(bad()); }
-            let mut page=vec![0.0f32;n]; let bytes=bytemuck::cast_slice_mut(&mut page);
+            let mut page=Self::allocate_page(n)?; let bytes=bytemuck::cast_slice_mut(&mut page);
             r.read_exact(bytes)?; hash.write(bytes); pages.push(page);
         }
         let mut sum = [0;8]; r.read_exact(&mut sum)?;
@@ -216,10 +245,20 @@ impl FileKey {
         Ok(pages)
     }
     pub(super) fn write(&self, pages: &[&[f32]], cancel: &AtomicBool) {
-        if cancel.load(Ordering::Relaxed) || pages.len() != self.counts.len()+self.variable_pages || pages.iter().zip(&self.counts).any(|(p,n)| p.len()!=*n) { return; }
+        if cancel.load(Ordering::Relaxed) {
+            println!("[DIRECT LIGHTMAP CACHE] save skipped (cancelled) {}", self.path.display());
+            return;
+        }
+        if pages.len() != self.counts.len()+self.variable_pages || pages.iter().zip(&self.counts).any(|(p,n)| p.len()!=*n) {
+            eprintln!("[DIRECT LIGHTMAP CACHE] save skipped (page layout mismatch: expected {:?} plus {} adaptive pages, got {:?}) {}", self.counts, self.variable_pages, pages.iter().map(|p| p.len()).collect::<Vec<_>>(), self.path.display());
+            return;
+        }
         let variable=&pages[self.counts.len()..];
         if variable.iter().any(|p|p.len()>super::adaptive_sun::MAX_PAGE_WORDS)
-            || variable.iter().map(|p|super::adaptive_sun::physical_words(p.len())).sum::<usize>()>super::adaptive_sun::MAX_TOTAL_WORDS {return;}
+            || variable.iter().try_fold(0usize, |total,p| total.checked_add(super::adaptive_sun::physical_words(p.len()))).map_or(true, |total| total>super::adaptive_sun::MAX_TOTAL_WORDS) {
+            eprintln!("[DIRECT LIGHTMAP CACHE] save skipped (adaptive atlas limits) {}", self.path.display());
+            return;
+        }
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let tmp = self.path.with_extension(format!("direct.{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         let result = (|| -> io::Result<()> {
@@ -246,8 +285,15 @@ impl FileKey {
             }
             Ok(())
         })();
-        if let Err(e) = result { let _ = std::fs::remove_file(&tmp); if e.kind()!=io::ErrorKind::Interrupted { eprintln!("[DIRECT LIGHTMAP CACHE] save failed: {e}"); } }
-        else { println!("[DIRECT LIGHTMAP CACHE] saved {}", self.path.display()); prune(&self.path, "direct"); }
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(&tmp);
+            eprintln!("[DIRECT LIGHTMAP CACHE] save failed {}: {e}", self.path.display());
+        } else {
+            let raw_bytes = pages.iter().map(|p| p.len() as u64 * 4).sum::<u64>();
+            let disk_bytes = std::fs::metadata(&self.path).map(|m| m.len()).ok();
+            println!("[DIRECT LIGHTMAP CACHE] saved {} raw_bytes={raw_bytes} disk_bytes={disk_bytes:?}", self.path.display());
+            prune(&self.path, "direct");
+        }
     }
 }
 fn touch(path: &Path) {
@@ -266,9 +312,19 @@ pub(in crate::renderer::lighting) fn prune(keep: &Path, extension: &str) -> usiz
     }).collect();
     entries.sort_by_key(|e| e.2);
     let mut bytes = entries.iter().map(|e| e.1).sum::<u64>(); let mut count=entries.len(); let mut removed=0;
+    let budget = if extension == "direct" { DIRECT_DISK_BYTES_PER_KIND } else { DISK_BYTES_PER_KIND };
     for (path,size,_) in entries {
-        if bytes <= DISK_BYTES_PER_KIND && count <= DISK_COUNT_PER_KIND { break; }
-        if path != keep && std::fs::remove_file(path).is_ok() { bytes=bytes.saturating_sub(size); count-=1; removed+=1; }
+        if bytes <= budget && count <= DISK_COUNT_PER_KIND { break; }
+        if path == keep { continue; }
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                bytes=bytes.saturating_sub(size); count-=1; removed+=1;
+                if extension == "direct" { println!("[DIRECT LIGHTMAP CACHE] evicted {} disk_bytes={size}", path.display()); }
+            }
+            Err(e) => {
+                if extension == "direct" { eprintln!("[DIRECT LIGHTMAP CACHE] eviction failed {}: {e}", path.display()); }
+            }
+        }
     }
     removed
 }

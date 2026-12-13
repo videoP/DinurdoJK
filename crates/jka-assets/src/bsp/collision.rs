@@ -12,6 +12,9 @@ pub struct CollisionNode {
 pub struct CollisionLeaf {
     pub cluster: i32,
     pub area: i32,
+    /// Authored dleaf bounds (diagnostic AABB, not the exact convex leaf).
+    pub mins: [i32; 3],
+    pub maxs: [i32; 3],
     pub brushes: Range<usize>,
     pub surfaces: Range<usize>,
 }
@@ -67,6 +70,8 @@ impl CollisionTree {
             parsed_leaves.push(CollisionLeaf {
                 cluster,
                 area,
+                mins: std::array::from_fn(|axis| int(row, 8 + axis * 4)),
+                maxs: std::array::from_fn(|axis| int(row, 20 + axis * 4)),
                 brushes: range(
                     int(row, 40),
                     int(row, 44),

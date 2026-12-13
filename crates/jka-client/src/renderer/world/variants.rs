@@ -85,6 +85,11 @@ pub(in crate::renderer) struct WorldShaderVariantKey {
     /// minimal entry points (`vs_world_minimal` / `fs_world_minimal`).
     pub(in crate::renderer) minimal_entries: bool,
     pub(in crate::renderer) program_mode: WorldProgramMode,
+    /// r_fragmentShaderMode 5: specialized fallback stages drop global
+    /// features their material cannot reach (planar, snow deformation,
+    /// relight, PBR, detail, cached GI). Removes code only; makes those
+    /// stages independent of map content so maps share Slang/driver caches.
+    pub(in crate::renderer) material_reduction: bool,
 }
 
 // MaterialUniform header.z bits that are never read by the world WGSL (CPU,
@@ -368,6 +373,7 @@ impl WorldShaderVariantKey {
         self.material_specialization = false;
         self.minimal_entries = false;
         self.program_mode = super::programs::WorldProgramMode::Specialized;
+        self.material_reduction = false;
         self
     }
 
@@ -621,7 +627,8 @@ impl WorldShaderVariantKey {
             enabled.push(match self.program_mode {
                 WorldProgramMode::Shared => "shared-families",
                 WorldProgramMode::Generated => "generated-stages",
-                WorldProgramMode::Hybrid => "hybrid-material",
+                WorldProgramMode::Hybrid if self.material_reduction => "hybrid-reduced",
+                WorldProgramMode::Hybrid => "hybrid-unreduced",
                 WorldProgramMode::Specialized if self.minimal_entries => "mat-spec+minimal",
                 WorldProgramMode::Specialized => "mat-spec",
             });

@@ -54,7 +54,7 @@ impl Pipelines {
         let module=|entry,stage|match language{
             ShaderLanguage::Wgsl=>Ok(device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Ponlai BSP caster"),source:wgpu::ShaderSource::Wgsl(crate::material_flags::shadow_shader().into())})),
             ShaderLanguage::SlangExperimental=>{
-                let source=include_str!("../../../shader_modules/slang/lighting/shadow.slang").replace("#include \"abi.slang\"",include_str!("../../../shader_modules/slang/lighting/abi.slang"));
+                let source=include_str!(concat!(env!("OUT_DIR"), "/djk_slang/lighting/shadow.slang")).replace("#include \"abi.slang\"",include_str!(concat!(env!("OUT_DIR"), "/djk_slang/lighting/abi.slang")));
                 let bindings:Vec<u32>=(0..37).collect();
                 let groups:&[&[u32]]=if entry=="vs_main"{&[&[0]]}else{&[&[0],&bindings]};
                 crate::renderer::world::shader_input::prepare_capsule_stage(device,&source,entry,stage,&Default::default(),groups,(1,1,1))

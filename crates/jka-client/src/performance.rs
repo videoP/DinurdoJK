@@ -2,6 +2,39 @@
 //! timestamps and ETW are independent sources, not inferred from each other.
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
+// One sample per application interval, independent of the number of renders.
+// Never block the input thread on graph drawing. Only pending points cross
+// the lock. The render thread owns the window and sorts outside the lock.
+use std::{collections::VecDeque, sync::Mutex, time::Instant};
+pub(crate) type AppTick = (Instant, f32, f32);
+static APP_TICKS: Mutex<VecDeque<AppTick>> = Mutex::new(VecDeque::new());
+
+pub(crate) fn record_app_tick(at: Instant, interval: f32, active: f32) {
+    if let Ok(mut ticks) = APP_TICKS.try_lock() {
+        if ticks.len() == 2048 { ticks.pop_front(); }
+        ticks.push_back((at, interval, active));
+    }
+}
+
+pub(crate) fn drain_app_ticks(history: &mut VecDeque<AppTick>) {
+    if let Ok(mut ticks) = APP_TICKS.try_lock() {
+        history.extend(ticks.drain(..));
+    }
+}
+
+/// Latest successful render, sampled at the next application boundary.
+/// Diagnostics must never make either thread wait for the other.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SceneSample {
+    pub generation: u64,
+    pub scene_at: Instant,
+    pub render_at: Instant,
+    pub published: [f32; 2],
+    pub rendered: [f32; 2],
+    pub cluster: Option<usize>,
+}
+pub(crate) static HITCH_SCENE: Mutex<Option<SceneSample>> = Mutex::new(None);
+
 pub const SPARK_BINS: usize = 96;
 pub const TOP_GPU_PASSES: usize = 6;
 static WINDOW_SECONDS: AtomicU8 = AtomicU8::new(2);

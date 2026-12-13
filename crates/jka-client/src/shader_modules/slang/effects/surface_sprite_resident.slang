@@ -35,13 +35,7 @@ struct Emitter {
 [[vk::binding(0, 2)]] ConstantBuffer<Frame> frame : register(b0, space2);
 [[vk::binding(1, 2)]] StructuredBuffer<Instance> instances : register(t1, space2);
 [[vk::binding(2, 2)]] StructuredBuffer<Emitter> emitters : register(t2, space2);
-
-struct VertexOutput {
-    float4 position : SV_Position;
-    [[vk::location(0)]] float2 uv : TEXCOORD0;
-    [[vk::location(1)]] float4 color : TEXCOORD1;
-    [[vk::location(2)]] float alpha_cutoff : TEXCOORD2;
-};
+#include "djk_shared/interface__VertexOutput_88a3db3c9b57.slang"
 
 [shader("vertex")]
 VertexOutput vs_main(uint vertex_index : SV_VulkanVertexID, uint instance_index : SV_VulkanInstanceID) {
@@ -114,19 +108,7 @@ VertexOutput vs_main(uint vertex_index : SV_VulkanVertexID, uint instance_index 
     output.alpha_cutoff = emitter.wind.z;
     return output;
 }
-
-[shader("fragment")]
-float4 fs_main(VertexOutput input) : SV_Target0 {
-    let texel = sprite_texture.Sample(sprite_sampler, input.uv);
-
-    if (input.alpha_cutoff > 0.0 && texel.a * input.color.a < input.alpha_cutoff) {
-        discard;
-    }
-    if (input.alpha_cutoff < 0.0 && texel.a * input.color.a >= -input.alpha_cutoff) {
-        discard;
-    }
-    return texel * input.color;
-}
+#include "djk_shared/interface__fs_main_2b3f6ef6d931.slang"
 
 [shader("fragment")]
 float4 fs_wireframe() : SV_Target0 {
