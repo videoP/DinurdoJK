@@ -39,7 +39,8 @@ fn sky_gain_calibrated(full: vec3<f32>, neutral: vec3<f32>, now_y: f32, params: 
     let ref_t = clamp((params.y + 0.10) / 0.30, 0.0, 1.0);
     let ref_day = ref_t * ref_t * (3.0 - 2.0 * ref_t);
     let ratio = clamp(mix(0.10, 1.0, day) / mix(0.10, 1.0, ref_day), 0.15, 2.0);
-    // Blue Water supplies only the twilight/moon hue (luminance-normalised).
-    let tint = full / max(dot(full, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4);
-    return neutral * ratio * mix(tint, vec3<f32>(1.0), day);
+    // Blue Water keeps absolute night radiance relative to the former 3% floor.
+    // Ponlai keeps its existing hue-only calibration (params.w = 0).
+    let tint = full / select(max(dot(full, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4), 0.03, params.w > 0.5);
+    return min(neutral * ratio * mix(tint, vec3<f32>(1.0), day), vec3<f32>(4.0));
 }

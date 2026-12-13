@@ -9,6 +9,9 @@ import struct
 import subprocess
 import tempfile
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from shared_sources import read_source
 from generate_runtime_rt import outputs, BSP
 
 ENTRIES = ('fs_main', 'fs_main_legacy_fog', 'fs_additive_fused2',
@@ -37,7 +40,7 @@ def bindings(text):
     return result
 
 def static_check(path, generated):
-    text = path.read_text()
+    text = read_source(path)
     assert text == generated, f'{path}: regenerate first'
     assert not re.search(r'^\s*(#include|import\s)', text, re.M), path
     enhanced = '_enhanced_' in path.name
@@ -47,7 +50,7 @@ def static_check(path, generated):
     declared = bindings(text)
     assert set(declared) <= set(layout(enhanced, True)), set(declared)-set(layout(enhanced, True))
     base = BSP / ('full_' + ('enhanced' if enhanced else 'lean') + '_' + path.stem.split('_')[-1] + '.slang')
-    ordinary = bindings(base.read_text())
+    ordinary = bindings(read_source(base))
     expected = set(ordinary) | {(3, b) for b in [*range(8, 16), 17]}
     if not glass:
         expected.remove((2, 17))
@@ -91,7 +94,7 @@ def run(args):
 
 def compile_one(args, path, entry, defines, rt, directory):
     enhanced = '_enhanced_' in path.name
-    source = path.read_text()
+    source = read_source(path)
     # Non-RT files use one ordinary include, exactly as runtime flattening does.
     source = source.replace('#include "full_compat.slang"', (BSP/'full_compat.slang').read_text())
     stem = path.stem + '-' + entry + '-' + str(len(list(directory.glob('*.spv'))))

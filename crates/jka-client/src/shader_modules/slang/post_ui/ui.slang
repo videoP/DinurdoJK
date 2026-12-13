@@ -1,20 +1,6 @@
 // Live on Vulkan (renderer/ui_slang.rs). Keep in step with ui.wgsl, the other-backend path.
 #include "fullscreen.slang"
-struct VertexIn {
-    [[vk::location(0)]] float2 position : POSITION;
-    [[vk::location(1)]] float2 uv : TEXCOORD0;
-    [[vk::location(2)]] float4 color : COLOR0;
-    [[vk::location(3)]] float textured : TEXCOORD1;
-};
-struct VertexOut {
-    float4 position : SV_Position;
-    [[vk::location(0)]] float2 uv : TEXCOORD0;
-    [[vk::location(1)]] float4 color : COLOR0;
-    [[vk::location(2)]] float textured : TEXCOORD1;
-};
-[shader("vertex")] VertexOut vs_main(VertexIn input) {
-    VertexOut o; o.position=float4(input.position,0,1);o.uv=input.uv;o.color=input.color;o.textured=input.textured;return o;
-}
+#include "djk_shared/interface__VertexIn_bbef94f5a030.slang"
 [[vk::binding(0, 0)]] Texture2D<float4> ui_font : register(t0, space0);
 [[vk::binding(1, 0)]] SamplerState ui_font_sampler : register(s1, space0);
 [[vk::binding(2, 0)]] Texture2D<float4> ui_small_font : register(t2, space0);
@@ -25,9 +11,7 @@ struct VertexOut {
 [[vk::binding(7, 0)]] Texture2D<float4> ui_ext_images : register(t7, space0);
 [[vk::binding(8, 0)]] Texture2D<float4> ui_clean_font : register(t8, space0);
 [[vk::binding(9, 0)]] Texture2D<float4> ui_avatars : register(t9, space0);
-[[vk::binding(10, 0)]] Texture2D<float4> ui_remap_thumbs : register(t10, space0);
-[[vk::binding(11, 0)]] Texture2D<float4> ui_jura_fallback : register(t11, space0);
-[[vk::binding(12, 0)]] Texture2D<float4> ui_chat_emojis : register(t12, space0);
+#include "djk_shared/helpers__declarations_d4d675f2c7d6.slang"
 [shader("fragment")] float4 fs_main(VertexOut input) : SV_Target0 {
     // Gradients in uniform control flow, for the mipped clean font below.
     float2 uv_dx = ddx(input.uv);

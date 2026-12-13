@@ -18,22 +18,7 @@ static const uint MATERIAL_FLAG_WATER_PRIMARY = 0x00010000u;
 static const uint MATERIAL_FLAG_WORLD_SPECULAR_ALPHA = 0x20000000u;
 static const uint MATERIAL_SURFACE_KIND_MASK = 0x00001f00u;
 static const uint MATERIAL_SURFACE_KIND_SHIFT = 8u;
-// TaystJK RB_CalcStretchTexCoords: reciprocal waveform scaled about (0.5, 0.5).
-// Only evaluated for kind 6 (tcMod stretch).
-float tc_stretch_wave(uint kind, float phase) {
-    let x = frac(phase);
-    if (kind == 0u) { return sin(x * 6.28318530718); }
-    if (kind == 1u) { return select(x < 0.25, 4.0*x, select(x >= 0.75, 4.0*x - 4.0, 2.0 - 4.0*x)); }
-    if (kind == 2u) { return select(x < 0.5, 1.0, -1.0); }
-    if (kind == 3u) { return x; }
-    if (kind == 4u) { return 1.0 - x; }
-    // Stable noise approximation for GF_NOISE, where the reference uses a LUT.
-    let n0 = floor(phase);
-    let t = frac(phase);
-    let a = frac(sin(n0 * 127.1) * 43758.5453) * 2.0 - 1.0;
-    let b = frac(sin((n0 + 1.0) * 127.1) * 43758.5453) * 2.0 - 1.0;
-    return lerp(a, b, t*t*(3.0 - 2.0*t));
-}
+#include "djk_shared/water__tc_stretch_wave_279235a29a31.slang"
 
 
 struct Camera {
@@ -114,21 +99,7 @@ struct SkyMaskVertexOut {
     [[vk::location(2)]] float3 world_position : TEXCOORD2;
     [[vk::location(3)]] float3 sky_normal : TEXCOORD3;
 };
-
-// TaystJK rd-vanilla RB_CalcSpecularAlpha: the legacy BSP light position
-// (-960, 1980, 96) is converted from JKA XYZ to render-space [x,z,-y].
-// Generate the byte-normalized fourth-power alpha at each vertex, then interpolate.
-float world_specular_alpha(float3 position, float3 normal, float3 viewer) {
-    let light_delta = float3(-960.0, 96.0, -1980.0) - position;
-    let view_delta = viewer - position;
-    let light = light_delta * rsqrt(max(dot(light_delta, light_delta), 1e-12));
-    let view = view_delta * rsqrt(max(dot(view_delta, view_delta), 1e-12));
-    let n = normal * rsqrt(max(dot(normal, normal), 1e-12));
-    let reflected = 2.0 * dot(n, light) * n - light;
-    let l = clamp(dot(reflected, view), 0.0, 1.0);
-    let l2 = l * l;
-    return floor(l2 * l2 * 255.0) / 255.0;
-}
+#include "djk_shared/lighting__world_specular_alpha_1a752fc796e3.slang"
 
 // JaPro: subtract the remap offset, then apply a positive clampTime.
 // vector_t.w is reserved for the limit; zero leaves the clock unbounded.

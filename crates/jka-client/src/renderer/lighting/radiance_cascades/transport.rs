@@ -18,7 +18,7 @@ fn version()->u64 {
     *V.get_or_init(||cache_compat::fingerprint(&[
         b"triangle-patch-transfer-v1",include_bytes!("transport.rs"),include_bytes!("transport.wgsl"),
         include_bytes!("static_scene.rs"),include_bytes!("trace.wgsl"),include_bytes!("core_lib.wgsl"),
-        include_bytes!("../../../rt_core.wgsl"),include_bytes!("../../../shader_modules/slang/lighting/rc_trace_bake_cached_generated.slang"),
+        include_bytes!("../../../rt_core.wgsl"),include_bytes!(concat!(env!("OUT_DIR"), "/djk_slang/lighting/rc_trace_bake_cached_generated.slang")),
     ]))
 }
 fn invalid(s:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,s)}

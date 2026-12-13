@@ -1,9 +1,11 @@
 //! Independent UE-style capsule shadows: model-space cached fits, half-resolution
 //! tiled visibility and a depth-tested receiver mask. Optional indexed mesh BVH. No shadow-map rendering.
+mod mesh_query;
+use mesh_query::MeshQueries;
 use crate::renderer::world::types::WorldGpu;
 use crate::renderer::{
     DynamicModelAlphaMode, DynamicModelRenderer, DynamicModelSurface, EntityDlight, EntitySunRelight,
-    Ghoul2GpuSkinning, Mat4, ModelGeometrySource, Vec3, sample_entity_classic_light, scene,
+    Ghoul2GpuSkinning, GpuPass, GpuProfiler, Mat4, ModelGeometrySource, Vec3, sample_entity_classic_light, scene,
 };
 use jka_movement::{TraceQuery, TraceWorld};
 use crate::renderer::models::native::{self, Variant, VertexStage};
@@ -61,8 +63,8 @@ struct DirectLight {
 struct Group {
     rect: [f32; 4],    // NDC lower left / upper right
     light: [f32; 4],   // toward the sun (grid light without one), unused
-    params: [f32; 4],  // any direct, unused, sun range, unused
-    span: [u32; 4],    // first record, record count; z = V4 direct reference, w = independent direct-light count
+    params: [f32; 4],  // any direct, unused, sun range, mesh instance mask
+    span: [u32; 4],    // first record, capsule/node/RT vertex count; z = V4 direct reference, w = independent direct-light count
     low: [f32; 4],     // xyz caster bounds, w minimum direct softness radius
     high: [f32; 4],    // xyz caster bounds, w local-light weight without a visibility map
     grid: [f32; 4],    // toward the lightgrid + lamp light, its range
@@ -129,18 +131,36 @@ struct Gpu {
     // packed tiles the evaluate pass found shadowed; the composite draws
     // only those tiles.
     active: wgpu::Buffer,
-    _receiver: wgpu::Texture,
-    receiver: wgpu::TextureView,
-    _half: wgpu::Texture,
-    half: wgpu::TextureView,
+    targets: Option<ReceiverTargets>,
+    query_layout: Option<wgpu::BindGroupLayout>,
+    queries: Option<MeshQueries>,
     receiver_pipelines: [Option<ReceiverPipeline>; 6],
 }
 pub(in crate::renderer) struct CapsuleShadows {
     directory: PathBuf,
     assets: HashMap<(Vec<Arc<str>>, u64), Asset>,
+    mesh_orders: Vec<MeshOrder>,
+    shape_scratch: Vec<Capsule>,
+    mesh_queries: bool,
     gpu: Option<Gpu>,
     // Contact opacity only: no temporal filtering of the actual sun shadow.
     contact_history: HashMap<u16, ContactHistory>,
+    // Lamp PVS facts reused across frames; self-validating (see the type).
+    lamp_memo: super::local_shadows::LampSelectMemo,
+    /// Last `prepare` breakdown, for render_perf_capture.
+    pub(in crate::renderer) stats: CapsulePrepareStats,
+}
+#[derive(Clone, Copy, Default)]
+pub(in crate::renderer) struct CapsulePrepareStats {
+    pub casters: u32,
+    pub geometry: u8,
+    pub mesh_triangles: u32,
+    pub mesh_builds: u32,
+    pub query_casters: u32,
+    pub mesh_ms: f64,
+    pub fit_misses: u32,
+    pub fit_ms: f64,
+    pub light_ms: f64,
 }
 struct ContactHistory {
     map: u64,
@@ -396,59 +416,313 @@ fn mesh_vertex(s: &Ghoul2GpuSkinning, v: &crate::renderer::Ghoul2GpuVertex) -> O
 }
 #[derive(Clone, Copy)]
 struct MeshTriangle { a: Vec3, b: Vec3, c: Vec3 }
-impl MeshTriangle {
-    fn center(self) -> Vec3 { (self.a+self.b+self.c)/3.0 }
+// A pose changes positions, never the index connectivity. Keep just the
+// spatial partition, shared by casters using the same ordered
+// surfaces. Weak indices prevent address reuse without retaining any mesh.
+struct MeshSource<'a> {
+    skin: &'a Ghoul2GpuSkinning,
+    vertices: &'a [crate::renderer::Ghoul2GpuVertex],
+    indices: &'a Arc<Vec<u32>>,
 }
-fn append_mesh_triangles(s: &Ghoul2GpuSkinning, vertices: &[crate::renderer::Ghoul2GpuVertex], indices: &[u32], out: &mut Vec<MeshTriangle>) {
-    let points: Vec<_> = vertices.iter().map(|v| mesh_vertex(s,v)).collect();
-    // Two-sided authored surfaces can contain reverse-winding duplicates.
-    let mut seen = std::collections::HashSet::new();
-    for t in indices.chunks_exact(3) {
-        let mut key = [t[0],t[1],t[2]]; key.sort_unstable();
-        if !seen.insert(key) { continue; }
-        let get = |i:u32| points.get(i as usize).copied().flatten();
-        let (Some(a),Some(b),Some(c)) = (get(t[0]),get(t[1]),get(t[2])) else { continue; };
-        if (b-a).cross(c-a).length_squared() > 1e-10 { out.push(MeshTriangle{a,b,c}); }
+
+struct MeshOrder {
+    sources: Vec<(Weak<Vec<u32>>, usize)>,
+    triangles: Vec<[usize; 3]>,
+    nodes: Vec<MeshNode>,
+}
+
+// Preorder layout. Even temporarily collapsed faces keep their original
+// leaf slots, so removing one never shifts every subsequent spatial split.
+#[derive(Clone, Copy)]
+enum MeshNode {
+    Branch { escape: usize },
+    Leaf { first: usize, count: usize },
+}
+
+#[derive(Clone, Copy)]
+struct MeshBounds { lo: Vec3, hi: Vec3 }
+
+impl MeshBounds {
+    const EMPTY: Self = Self { lo: Vec3::splat(f32::INFINITY), hi: Vec3::splat(f32::NEG_INFINITY) };
+
+    fn include(&mut self, p: Vec3) {
+        self.lo = self.lo.min(p);
+        self.hi = self.hi.max(p);
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.lo = self.lo.min(other.lo);
+        self.hi = self.hi.max(other.hi);
+    }
+
+    fn area(self) -> f32 {
+        let d = (self.hi - self.lo).max(Vec3::ZERO);
+        d.x * d.y + d.x * d.z + d.y * d.z
     }
 }
-fn mesh_bounds(tris: &[MeshTriangle]) -> (Vec3, Vec3) {
-    tris.iter().fold((Vec3::splat(f32::INFINITY),Vec3::splat(f32::NEG_INFINITY)), |(lo,hi),t| {
-        (lo.min(t.a).min(t.b).min(t.c),hi.max(t.a).max(t.b).max(t.c))
-    })
-}
-// Preorder threaded BVH. Node: min.xyz / escape index, max.xyz / leaf count.
-// Leaf triangles: two records, a.xyz, b.xyz, then c.xyz. Internal children
-// immediately follow their parent. Misses jump to escape; no GPU stack needed.
-fn append_mesh_bvh(tris: &mut [MeshTriangle], out: &mut Vec<Capsule>) {
-    let node = out.len();
-    let (lo,hi) = mesh_bounds(tris);
-    out.push(Capsule::zeroed());
-    let count = if tris.len() <= 4 {
-        for t in tris.iter() {
-            out.push(Capsule{a:t.a.extend(0.0).to_array(),b:t.b.extend(0.0).to_array()});
-            out.push(Capsule{a:t.c.extend(0.0).to_array(),b:[0.0;4]});
+
+impl MeshOrder {
+    fn matches(&self, sources: &[MeshSource<'_>]) -> bool {
+        self.sources.len() == sources.len() && self.sources.iter().zip(sources).all(
+            |((indices, count), src)| {
+                indices.as_ptr() == Arc::as_ptr(src.indices) && *count == src.vertices.len()
+            },
+        )
+    }
+
+    fn gather(&self, points: &[Vec3], mut emit: impl FnMut(MeshTriangle)) -> (MeshBounds, usize) {
+        let mut bounds = MeshBounds::EMPTY;
+        let mut valid = 0;
+        for &[i, j, k] in &self.triangles {
+            let (a, b, c) = (points[i], points[j], points[k]);
+            if (b - a).cross(c - a).length_squared() > 1e-10 {
+                bounds.include(a);
+                bounds.include(b);
+                bounds.include(c);
+                valid += 1;
+                emit(MeshTriangle { a, b, c });
+            } else {
+                emit(MeshTriangle { a: Vec3::NAN, b, c });
+            }
         }
-        tris.len()
-    } else {
-        let extent = hi-lo;
-        let axis = if extent.x >= extent.y && extent.x >= extent.z {0} else if extent.y >= extent.z {1} else {2};
-        let mid = tris.len()/2;
-        tris.select_nth_unstable_by(mid, |a,b| a.center()[axis].total_cmp(&b.center()[axis]));
-        let (a,b) = tris.split_at_mut(mid);
-        append_mesh_bvh(a,out); append_mesh_bvh(b,out);
-        0
-    };
-    out[node] = Capsule{a:lo.extend(out.len() as f32).to_array(),b:hi.extend(count as f32).to_array()};
+        (bounds, valid)
+    }
+
+    fn build(sources: &[MeshSource<'_>], points: &[Vec3], software_tree: bool) -> Self {
+        let mut triangles = Vec::new();
+        let mut seen = HashSet::new();
+        let mut base = 0;
+        for src in sources {
+            seen.clear();
+            for t in src.indices.chunks_exact(3) {
+                let local = [t[0] as usize, t[1] as usize, t[2] as usize];
+                if local.iter().any(|&i| i >= src.vertices.len()) { continue; }
+                // Ignore reverse-winding duplicates within this surface only.
+                let mut key = local;
+                key.sort_unstable();
+                if seen.insert(key) {
+                    triangles.push(local.map(|i| base + i));
+                }
+            }
+            base += src.vertices.len();
+        }
+        // Pay the binned surface-area heuristic once, when a topology is
+        // first seen. Median splits alone can produce heavily overlapping
+        // boxes on a dense model with a few widely separated extremities.
+        let mut nodes = Vec::new();
+        fn partition(tris: &mut [[usize; 3]], points: &[Vec3], first: usize,
+                     nodes: &mut Vec<MeshNode>, depth: u32) {
+            if tris.len() <= 4 {
+                nodes.push(MeshNode::Leaf { first, count: tris.len() });
+                return;
+            }
+            const BINS: usize = 8;
+            let center = |t: &[usize; 3]| {
+                let p = (points[t[0]] + points[t[1]] + points[t[2]]) / 3.0;
+                if p.is_finite() { p } else { Vec3::ZERO }
+            };
+            let mut centers = MeshBounds::EMPTY;
+            for t in tris.iter() { centers.include(center(t)); }
+            let extent = centers.hi - centers.lo;
+            let axis = if extent.x >= extent.y && extent.x >= extent.z { 0 }
+                else if extent.y >= extent.z { 1 } else { 2 };
+            let mut mid = 0;
+            if depth < 24 && extent[axis] > 1e-6 {
+                let scale = BINS as f32 / extent[axis];
+                let bin = |t: &[usize; 3]| {
+                    (((center(t)[axis] - centers.lo[axis]) * scale) as usize).min(BINS - 1)
+                };
+                let mut boxes = [MeshBounds::EMPTY; BINS];
+                let mut counts = [0usize; BINS];
+                for t in tris.iter() {
+                    let i = bin(t);
+                    counts[i] += 1;
+                    for &v in t {
+                        if points[v].is_finite() { boxes[i].include(points[v]); }
+                    }
+                }
+                let mut right_area = [0.0; BINS];
+                let mut right = MeshBounds::EMPTY;
+                for i in (1..BINS).rev() {
+                    right.merge(boxes[i]);
+                    right_area[i] = right.area();
+                }
+                let mut left = MeshBounds::EMPTY;
+                let (mut n, mut cut, mut best) = (0, 0, f32::INFINITY);
+                for i in 0..BINS - 1 {
+                    n += counts[i];
+                    left.merge(boxes[i]);
+                    let cost = left.area() * n as f32 + right_area[i + 1] * (tris.len() - n) as f32;
+                    if n != 0 && n != tris.len() && cost < best {
+                        best = cost;
+                        cut = i + 1;
+                    }
+                }
+                for i in 0..tris.len() {
+                    if bin(&tris[i]) < cut {
+                        tris.swap(mid, i);
+                        mid += 1;
+                    }
+                }
+            }
+            if mid == 0 || mid == tris.len() {
+                mid = tris.len() / 2;
+                tris.select_nth_unstable_by(mid, |a, b| center(a)[axis].total_cmp(&center(b)[axis]));
+            }
+            let node = nodes.len();
+            nodes.push(MeshNode::Branch { escape: 0 });
+            let (a, b) = tris.split_at_mut(mid);
+            partition(a, points, first, nodes, depth + 1);
+            partition(b, points, first + mid, nodes, depth + 1);
+            nodes[node] = MeshNode::Branch { escape: nodes.len() };
+        }
+        if software_tree && !triangles.is_empty() {
+            partition(&mut triangles, points, 0, &mut nodes, 0);
+        }
+        Self {
+            sources: sources.iter().map(|s| (Arc::downgrade(s.indices), s.vertices.len())).collect(),
+            triangles,
+            nodes,
+        }
+    }
+}
+
+// Store nodes together, followed by leaf data. Misses no longer stride across
+// two triangle records per face. Escape and packed leaf addresses are exact
+// f32 integers under MAX_SHAPE_RECORDS. The two low bits hold count minus one.
+fn append_mesh_bvh(nodes: &[MeshNode], tris: &[MeshTriangle], out: &mut Vec<Capsule>) {
+    let start = out.len();
+    out.resize(start + nodes.len(), Capsule::zeroed());
+    // Reverse preorder refits both children before their parent.
+    for (i, &node) in nodes.iter().enumerate().rev() {
+        let mut bounds = MeshBounds::EMPTY;
+        let (escape, leaf) = match node {
+            MeshNode::Branch { escape } => {
+                let left = out[start + i + 1];
+                let right = out[left.a[3] as usize];
+                for child in [left, right] {
+                    bounds.merge(MeshBounds {
+                        lo: Vec3::new(child.a[0], child.a[1], child.a[2]),
+                        hi: Vec3::new(child.b[0], child.b[1], child.b[2]),
+                    });
+                }
+                (start + escape, 0)
+            }
+            MeshNode::Leaf { first, count } => {
+                let address = out.len();
+                let mut valid = 0;
+                for t in &tris[first..first + count] {
+                    if t.a.x.is_nan() { continue; }
+                    bounds.include(t.a);
+                    bounds.include(t.b);
+                    bounds.include(t.c);
+                    out.push(Capsule { a: t.a.extend(0.0).to_array(), b: (t.b - t.a).extend(0.0).to_array() });
+                    out.push(Capsule { a: (t.c - t.a).extend(0.0).to_array(), b: [0.0; 4] });
+                    valid += 1;
+                }
+                (start + i + 1, if valid == 0 { 0 } else { address * 4 + valid - 1 })
+            }
+        };
+        // Empty leaves advance to the next header with no payload. Keep
+        // their inverted bounds finite on GPU, neutral in their parent.
+        if bounds.lo.x > bounds.hi.x {
+            bounds = MeshBounds { lo: Vec3::splat(1e20), hi: Vec3::splat(-1e20) };
+        }
+        out[start + i] = Capsule {
+            a: bounds.lo.extend(escape as f32).to_array(),
+            b: bounds.hi.extend(leaf as f32).to_array(),
+        };
+    }
 }
 impl CapsuleShadows {
-    pub(in crate::renderer) fn new(base: &Path) -> Self {
+    pub(in crate::renderer) fn new(base: &Path, device: &wgpu::Device) -> Self {
         Self {
             directory: jka_assets::pk3::dinurdojk_cache_directory(base).join("capsule_ao"),
             assets: HashMap::new(),
+            mesh_orders: Vec::new(),
+            shape_scratch: Vec::new(),
+            mesh_queries: mesh_query::supported(device),
             gpu: None,
             contact_history: HashMap::new(),
+            lamp_memo: Default::default(),
+            stats: CapsulePrepareStats::default(),
         }
     }
+    pub(in crate::renderer) fn reset_world(&mut self) {
+        self.mesh_orders.clear();
+        self.shape_scratch = Vec::new();
+        if let Some(gpu) = &mut self.gpu { gpu.queries = None; }
+        self.lamp_memo = Default::default();
+        self.contact_history.clear();
+        self.stats = Default::default();
+    }
+
+    // A non-Realistic mode never samples these attachments. Keep pipelines
+    // and cached topology warm for a subsequent switch back.
+    pub(in crate::renderer) fn release_targets(&mut self) {
+        self.shape_scratch = Vec::new();
+        if let Some(gpu) = &mut self.gpu {
+            gpu.targets = None;
+            gpu.queries = None;
+        }
+    }
+
+    // Called only after the last frame consumer and queue.write_buffer's
+    // staging copy. Do not pin a crowd-sized upload for a whole map.
+    pub(in crate::renderer) fn recycle(&mut self, mut frame: CapsuleFrame) {
+        if frame.capsules.capacity() <= 4 * 1024 * 1024 / std::mem::size_of::<Capsule>() {
+            frame.capsules.clear();
+            self.shape_scratch = frame.capsules;
+        }
+    }
+
+    pub(in crate::renderer) fn unload(&mut self) {
+        self.reset_world();
+        self.gpu = None;
+        self.assets.clear();
+    }
+
+    fn mesh_order<'a>(
+        orders: &'a mut Vec<MeshOrder>, uncached: &'a mut Option<MeshOrder>,
+        sources: &[MeshSource<'_>], points: &mut Vec<Vec3>, stats: &mut CapsulePrepareStats,
+        software_tree: bool,
+    ) -> &'a MeshOrder {
+        points.clear();
+        for src in sources {
+            points.extend(src.vertices.iter().map(|v| mesh_vertex(src.skin, v).unwrap_or(Vec3::NAN)));
+        }
+        if let Some(i) = orders.iter().position(|o| o.matches(sources)) {
+            if !software_tree || !orders[i].nodes.is_empty() || orders[i].triangles.is_empty() {
+                return &orders[i];
+            }
+            // This topology first appeared in a hardware slot. A crowd now
+            // needs a software tree, which both paths can reuse from here on.
+            orders.swap_remove(i);
+        }
+        stats.mesh_builds += 1;
+        let order = MeshOrder::build(sources, points, software_tree);
+        // A full binary tree has fewer than two nodes per face. Bound both
+        // arrays by their actual retained capacity, including vector slack.
+        const MAX_BYTES: usize = 16 * 1024 * 1024;
+        let bytes = |o: &MeshOrder| {
+            o.triangles.capacity() * std::mem::size_of::<[usize; 3]>()
+                + o.nodes.capacity() * std::mem::size_of::<MeshNode>()
+                + o.sources.capacity() * std::mem::size_of::<(Weak<Vec<u32>>, usize)>()
+        };
+        let mut total = bytes(&order);
+        if total > MAX_BYTES { return uncached.insert(order); }
+        orders.retain(|o| {
+            if o.sources.iter().any(|(i, _)| i.strong_count() == 0) { return false; }
+            total += bytes(o);
+            true
+        });
+        while total > MAX_BYTES || orders.len() >= MAX_ASSETS {
+            total -= bytes(&orders.remove(0));
+        }
+        orders.push(order);
+        orders.last().unwrap()
+    }
+
     fn asset(&mut self, skins: &[FitSource<'_>], bone_count: usize) -> &[Fit] {
         let jk = 0;
         let key = (skins.iter().map(|s| Arc::clone(s.key)).collect(), jk);
@@ -459,6 +733,7 @@ impl CapsuleShadows {
                 .all(|(w, s)| w.as_ptr() == Arc::as_ptr(s.vertices))
         });
         if !current {
+            self.stats.fit_misses += 1;
             if self.assets.len() >= MAX_ASSETS {
                 self.assets.clear();
             }
@@ -542,17 +817,27 @@ impl CapsuleShadows {
         }
         let mut frame = CapsuleFrame {
             groups: Vec::new(),
-            capsules: Vec::new(),
+            capsules: std::mem::take(&mut self.shape_scratch),
             direct_caster_entities: HashSet::new(),
             contact_lights: HashMap::new(),
             mode,
             debug,
             mesh: geometry != 0,
         };
+        // Per-light BSP/PVS facts shared by every character and frame.
+        let mut lamp_memo = std::mem::take(&mut self.lamp_memo);
+        self.stats = CapsulePrepareStats { geometry, ..Default::default() };
+        if !frame.mesh {
+            if let Some(gpu) = &mut self.gpu { gpu.queries = None; }
+        }
+        let mut points = Vec::new();
+        let mut triangles = Vec::new();
+        let (mut casters, mut fit_ms, mut light_ms) = (0u32, 0.0f64, 0.0f64);
         for ((entity_num, _, _), mut skins) in poses {
             if frame.groups.len() >= MAX_GROUPS {
                 break;
             }
+            casters += 1;
             skins.sort_unstable_by(|a, b| a.mesh_key.cmp(&b.mesh_key));
             skins.dedup_by(|a, b| a.mesh_key == b.mesh_key);
             // Use authored LOD 0 independent of camera distance. Unsupported
@@ -589,28 +874,59 @@ impl CapsuleShadows {
                 .iter()
                 .map(|a| Vec3::from_array(*a).length())
                 .fold(0.0f32, f32::max);
-            let mut triangles = Vec::new();
+            let mut uncached = None;
+            let nodes: &[MeshNode];
+            let mut mesh_records = 0;
+            let mut query_vertices = 0;
             if frame.mesh {
-                if let Some(proxy) = (geometry == 1).then(|| skins.iter().find_map(|s| s.capsule_proxy.as_ref().filter(|p| p.lowest && !p.meshes.is_empty()))).flatten() {
-                    for m in &proxy.meshes {
-                        append_mesh_triangles(s, &m.vertices, &m.indices, &mut triangles);
-                    }
+                let started = std::time::Instant::now();
+                let proxy = if geometry == 1 {
+                    skins.iter().find_map(|s| {
+                        s.capsule_proxy.as_ref().filter(|p| p.lowest && !p.meshes.is_empty())
+                    })
+                } else { None };
+                let sources: Vec<_> = if let Some(proxy) = proxy {
+                    proxy.meshes.iter().map(|m| MeshSource {
+                        skin: s, vertices: &m.vertices, indices: &m.indices,
+                    }).collect()
                 } else {
-                    // Presenters without independent authored LOD data retain
-                    // their real current mesh, never a fitted capsule.
-                    for skin in &skins {
-                        append_mesh_triangles(skin, &skin.vertices, &skin.indices, &mut triangles);
-                    }
-                }
-                if triangles.is_empty() { continue; }
-                (low, high) = mesh_bounds(&triangles);
+                    skins.iter().map(|skin| MeshSource {
+                        skin, vertices: &skin.vertices, indices: &skin.indices,
+                    }).collect()
+                };
+                let use_query = self.mesh_queries && frame.groups.len() < mesh_query::MAX_INSTANCES;
+                let order = Self::mesh_order(
+                    &mut self.mesh_orders, &mut uncached, &sources, &mut points, &mut self.stats, !use_query,
+                );
+                let (bounds, valid) = if use_query {
+                    mesh_query::gather(order, &points, &mut frame.capsules)
+                } else {
+                    triangles.clear();
+                    triangles.reserve(order.triangles.len());
+                    order.gather(&points, |t| triangles.push(t))
+                };
+                nodes = &order.nodes;
+                self.stats.mesh_ms += started.elapsed().as_secs_f64() * 1000.0;
+                self.stats.mesh_triangles += valid as u32;
+                if valid == 0 { continue; }
+                (low, high) = (bounds.lo, bounds.hi);
                 base_low = low;
                 base_high = high;
-                // At most one node per triangle plus two triangle records;
-                // this deliberately conservative bound avoids partial trees.
-                if triangles.len().saturating_mul(4) > MAX_SHAPE_RECORDS.saturating_sub(start) { continue; }
+                // The first eight visible casters can each address a separate
+                // instance via a ray mask. Further casters keep the software BVH.
+                if use_query {
+                    query_vertices = 3 * valid;
+                    mesh_records = query_vertices.div_ceil(2);
+                } else {
+                    mesh_records = nodes.len() + 2 * valid;
+                }
+                if mesh_records > MAX_SHAPE_RECORDS.saturating_sub(start) { continue; }
             } else {
-                for f in self.asset(&fit_sources, s.bones.len()) {
+                nodes = &[];
+                let fit_started = std::time::Instant::now();
+                let fits = self.asset(&fit_sources, s.bones.len());
+                fit_ms += fit_started.elapsed().as_secs_f64() * 1000.0;
+                for f in fits {
                     let (Some(a), Some(b)) = (transform(s, f.bone, f.a), transform(s, f.bone, f.b))
                     else {
                         continue;
@@ -671,6 +987,7 @@ impl CapsuleShadows {
             let v4_direct = CAPSULE_DIRECT_REFERENCE_V4 && !frame.mesh && mode != 0;
             let mut lights = [DirectLight::zeroed(); MAX_DIRECT_LIGHTS];
             let mut light_count = 0usize;
+            let light_started = std::time::Instant::now();
             if base > 0.0 {
                 let (sun_dir, sun_l, grid_dir, grid_l, ambient_l, coherence) = classic_light.map_or(
                     (sun.unwrap_or(Vec3::Y), if sun.is_some() { 0.65 } else { 0.0 }, Vec3::Y, 0.0, 0.35, 0.0),
@@ -702,7 +1019,7 @@ impl CapsuleShadows {
                 let mut lamp_scores = Vec::new();
                 if lamp_sources != 0 {
                     if let Some(w) = world {
-                        for index in super::local_shadows::select_relevant_shadow_lights(w, center, false, false, false, 0, lamp_sources) {
+                        for index in super::local_shadows::select_relevant_shadow_lights_memo(w, center, false, false, false, 0, lamp_sources, &mut lamp_memo) {
                             let Some(&lamp) = w.dynamic_lights.get(index) else { continue; };
                             let pos = Vec3::from_array(lamp.position);
                             let distance = pos.distance(center);
@@ -764,6 +1081,7 @@ impl CapsuleShadows {
                         lights[..light_count].iter().map(|l| (l.source, l.params)).collect::<Vec<_>>());
                 }
             }
+            light_ms += light_started.elapsed().as_secs_f64() * 1000.0;
             if mode & 1 != 0 {
                 frame.contact_lights.insert(entity_num, (lights, light_count));
             }
@@ -824,14 +1142,31 @@ impl CapsuleShadows {
                 frame.capsules.truncate(start);
                 continue;
             }
-            // The independent list is the sole direct-light source. Legacy
-            // uniform fields remain zero for the shared receiver ABI.
-            if frame.mesh { append_mesh_bvh(&mut triangles, &mut frame.capsules); }
+            // The independent list is the sole direct-light source.
+            // params.w is a one-hot instance mask only for hardware queries.
+            let span_count = if frame.mesh {
+                let started = std::time::Instant::now();
+                let count = if query_vertices != 0 {
+                    debug_assert_eq!(frame.capsules.len() - start, mesh_records);
+                    self.stats.query_casters += 1;
+                    query_vertices
+                } else {
+                    frame.capsules.reserve(mesh_records);
+                    append_mesh_bvh(nodes, &triangles, &mut frame.capsules);
+                    nodes.len()
+                };
+                self.stats.mesh_ms += started.elapsed().as_secs_f64() * 1000.0;
+                count
+            } else {
+                frame.capsules.len() - start
+            };
             frame.groups.push(Group {
                 rect,
                 light: [0.0; 4],
-                params: [direct, 0.0, 0.0, 0.0],
-                span: [start as u32, (frame.capsules.len() - start) as u32, u32::from(v4_direct), light_count as u32],
+                params: [direct, 0.0, 0.0, if query_vertices != 0 {
+                    (1u32 << frame.groups.len()) as f32
+                } else { 0.0 }],
+                span: [start as u32, span_count as u32, u32::from(v4_direct), light_count as u32],
                 low: low.extend(min_softness).to_array(),
                 high: high.extend(0.0).to_array(),
                 grid: [0.0; 4],
@@ -839,7 +1174,16 @@ impl CapsuleShadows {
                 lights,
             });
         }
-        (!frame.groups.is_empty() || !frame.direct_caster_entities.is_empty()).then_some(frame)
+        self.lamp_memo = lamp_memo;
+        self.stats.casters = casters;
+        self.stats.fit_ms = fit_ms;
+        self.stats.light_ms = light_ms;
+        if frame.groups.is_empty() && frame.direct_caster_entities.is_empty() {
+            self.recycle(frame);
+            None
+        } else {
+            Some(frame)
+        }
     }
     /// Scale the existing projected contact mark using the actual selected
     /// lights. A few collision rays estimate exposure for the fallback only;
@@ -922,6 +1266,7 @@ impl CapsuleShadows {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
+        profiler: &mut GpuProfiler,
         color: &wgpu::TextureView,
         depth: &wgpu::TextureView,
         format: wgpu::TextureFormat,
@@ -945,7 +1290,7 @@ impl CapsuleShadows {
         if self.gpu.as_ref().is_none_or(|g| {
             g.format != format || g.samples != samples || g.width != width || g.height != height
         }) {
-            self.gpu = Some(Gpu::new(device, format, samples, width, height));
+            self.gpu = Some(Gpu::new(device, format, samples, width, height, self.mesh_queries));
         }
         let g = self.gpu.as_mut().unwrap();
         // Compiler changes invalidate only the lazily built PSOs. Keep the
@@ -984,15 +1329,27 @@ impl CapsuleShadows {
             g.capsules = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("skeletal shadow shape stream"),
                 size: (g.shape_capacity * std::mem::size_of::<Capsule>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                usage: g.capsules.usage(),
                 mapped_at_creation: false,
             });
         }
         queue.write_buffer(&g.capsules, 0, bytemuck::cast_slice(&frame.capsules));
         if let Some(b) = tiles.bounds.filter(|_| frame.mode != 0) {
             let slot = usize::from(frame.mesh);
+            let use_queries = frame.mesh && self.mesh_queries;
+            if use_queries {
+                let layout = g.query_layout.get_or_insert_with(|| mesh_query::layout(device));
+                let queries = g.queries.get_or_insert_with(|| MeshQueries::new(device, layout));
+                profiler.write_encoder_timestamp(encoder, GpuPass::CapsuleBuild, false);
+                queries.build(device, encoder, &g.capsules, &frame.groups);
+                profiler.write_encoder_timestamp(encoder, GpuPass::CapsuleBuild, true);
+            }
             g.ensure_mode(device, frame.mesh);
             g.ensure_mask(device, models, rt_models);
+            if g.targets.is_none() {
+                g.targets = Some(ReceiverTargets::new(device, samples, width, height));
+            }
+            let targets = g.targets.as_ref().unwrap();
             queue.write_buffer(&g.groups, 0, bytemuck::cast_slice(&frame.groups));
             queue.write_buffer(&g.tiles, 0, bytemuck::cast_slice(&tiles.masks));
             queue.write_buffer(&g.active, 0, bytemuck::cast_slice(&[6u32, 0, 0, 0]));
@@ -1004,11 +1361,12 @@ impl CapsuleShadows {
             let y1 = (b[3] * TILE * 2).min(height);
             let end_x = (b[2] + 1).min(tiles.cols);
             let end_y = (b[3] + 1).min(tiles.rows);
+            profiler.write_encoder_timestamp(encoder, GpuPass::CapsuleReceivers, false);
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("Capsule receiver normals"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &g.receiver,
+                        view: &targets.receiver,
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
@@ -1034,6 +1392,7 @@ impl CapsuleShadows {
                 pass.set_scissor_rect(mx, my, ex - mx, ey - my);
                 g.draw_mask(&mut pass, models, camera_bind);
             }
+            profiler.write_encoder_timestamp(encoder, GpuPass::CapsuleReceivers, true);
             let mut entries = vec![
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -1053,7 +1412,7 @@ impl CapsuleShadows {
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&g.receiver),
+                    resource: wgpu::BindingResource::TextureView(&targets.receiver),
                 },
                 wgpu::BindGroupEntry {
                     binding: 5,
@@ -1074,13 +1433,14 @@ impl CapsuleShadows {
             });
             entries.push(wgpu::BindGroupEntry {
                 binding: 6,
-                resource: wgpu::BindingResource::TextureView(&g.half),
+                resource: wgpu::BindingResource::TextureView(&targets.half),
             });
             let evaluate = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Capsule half resolution input/output"),
                 layout: &g.evaluate_layout,
                 entries: &entries,
             });
+            profiler.write_encoder_timestamp(encoder, GpuPass::CapsuleEvaluate, false);
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("Capsule tiled visibility"),
@@ -1088,8 +1448,10 @@ impl CapsuleShadows {
                 });
                 pass.set_pipeline(g.evaluate[slot].as_ref().unwrap());
                 pass.set_bind_group(0, &evaluate, &[]);
+                if let Some(queries) = &g.queries { pass.set_bind_group(1, &queries.bind, &[]); }
                 pass.dispatch_workgroups(end_x - origin[0], end_y - origin[1], 1);
             }
+            profiler.write_encoder_timestamp(encoder, GpuPass::CapsuleEvaluate, true);
             entries.pop();
             entries.pop();
             entries.push(wgpu::BindGroupEntry {
@@ -1098,13 +1460,14 @@ impl CapsuleShadows {
             });
             entries.push(wgpu::BindGroupEntry {
                 binding: 7,
-                resource: wgpu::BindingResource::TextureView(&g.half),
+                resource: wgpu::BindingResource::TextureView(&targets.half),
             });
             let composite = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Capsule bilateral composite"),
                 layout: &g.composite_layout,
                 entries: &entries,
             });
+            profiler.write_encoder_timestamp(encoder, GpuPass::CapsuleComposite, false);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Capsule depth-aware composite"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1121,7 +1484,10 @@ impl CapsuleShadows {
             pass.set_scissor_rect(x, y, x1 - x, y1 - y);
             pass.set_pipeline(g.composite[slot].as_ref().unwrap());
             pass.set_bind_group(0, &composite, &[]);
+            if let Some(queries) = &g.queries { pass.set_bind_group(1, &queries.bind, &[]); }
             pass.draw_indirect(&g.active, 0);
+            drop(pass);
+            profiler.write_encoder_timestamp(encoder, GpuPass::CapsuleComposite, true);
         }
         if frame.debug && !frame.mesh {
             if g.debug_pipeline.is_none() {
@@ -1270,9 +1636,9 @@ impl TileList {
 use crate::slang_runtime::Stage;
 use crate::renderer::world::shader_input::{prepare_capsule_stage, log_slang_fallback, SlangFallback, record_compiler};
 
-const RECEIVER_SLANG: &str = include_str!("../../shader_modules/slang/lighting/capsule_receiver.slang");
-const CAPSULE_SLANG: &str = include_str!("../../shader_modules/slang/lighting/capsule_shadows.slang");
-const DEBUG_SLANG: &str = include_str!("../../shader_modules/slang/lighting/capsule_shadows_debug.slang");
+const RECEIVER_SLANG: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/lighting/capsule_receiver.slang"));
+const CAPSULE_SLANG: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/lighting/capsule_shadows.slang"));
+const DEBUG_SLANG: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/lighting/capsule_shadows_debug.slang"));
 // Actual Gpu::new layouts. The last binding is different in each pass,
 // and the debug layout deliberately omits binding 1.
 const EVALUATE_BINDINGS: &[&[u32]] = &[&[0,1,2,3,4,5,6,8,9,10]];
@@ -1315,47 +1681,15 @@ fn select_pipeline<T>(mode:u8, label:&str, entries:&[(&str,&str)],
     pipeline
 }
 
-impl Gpu {
-    fn new(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-        samples: u32,
-        width: u32,
-        height: u32,
-    ) -> Self {
-        let buffer = |label, size, usage| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size,
-                usage: usage | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        };
-        let camera = buffer(
-            "capsule camera",
-            std::mem::size_of::<CameraData>() as u64,
-            wgpu::BufferUsages::UNIFORM,
-        );
-        let capsules = buffer(
-            "capsule shapes",
-            (MAX_GROUPS * MAX_CAPSULES * std::mem::size_of::<Capsule>()) as u64,
-            wgpu::BufferUsages::STORAGE,
-        );
-        let groups = buffer(
-            "capsule groups",
-            (MAX_GROUPS * std::mem::size_of::<Group>()) as u64,
-            wgpu::BufferUsages::STORAGE,
-        );
-        let tiles = buffer(
-            "capsule tile masks",
-            u64::from(width.div_ceil(TILE * 2)) * u64::from(height.div_ceil(TILE * 2)) * 8,
-            wgpu::BufferUsages::STORAGE,
-        );
-        let active = buffer(
-            "capsule shadowed tiles",
-            (4 + u64::from(width.div_ceil(TILE * 2)) * u64::from(height.div_ceil(TILE * 2))) * 4,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
-        );
+struct ReceiverTargets {
+    _receiver: wgpu::Texture,
+    receiver: wgpu::TextureView,
+    _half: wgpu::Texture,
+    half: wgpu::TextureView,
+}
+
+impl ReceiverTargets {
+    fn new(device: &wgpu::Device, samples: u32, width: u32, height: u32) -> Self {
         let receiver_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("capsule model receiver normals"),
             size: wgpu::Extent3d {
@@ -1386,6 +1720,54 @@ impl Gpu {
             view_formats: &[],
         });
         let half = half_tex.create_view(&Default::default());
+        Self { _receiver: receiver_tex, receiver, _half: half_tex, half }
+    }
+}
+
+impl Gpu {
+    fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        samples: u32,
+        width: u32,
+        height: u32,
+        mesh_queries: bool,
+    ) -> Self {
+        let buffer = |label, size, usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: usage | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let camera = buffer(
+            "capsule camera",
+            std::mem::size_of::<CameraData>() as u64,
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let capsules = buffer(
+            "capsule shapes",
+            (MAX_GROUPS * MAX_CAPSULES * std::mem::size_of::<Capsule>()) as u64,
+            wgpu::BufferUsages::STORAGE | if mesh_queries {
+                wgpu::BufferUsages::BLAS_INPUT
+            } else { wgpu::BufferUsages::empty() },
+        );
+        let groups = buffer(
+            "capsule groups",
+            (MAX_GROUPS * std::mem::size_of::<Group>()) as u64,
+            wgpu::BufferUsages::STORAGE,
+        );
+        let tiles = buffer(
+            "capsule tile masks",
+            u64::from(width.div_ceil(TILE * 2)) * u64::from(height.div_ceil(TILE * 2)) * 8,
+            wgpu::BufferUsages::STORAGE,
+        );
+        let active = buffer(
+            "capsule shadowed tiles",
+            (4 + u64::from(width.div_ceil(TILE * 2)) * u64::from(height.div_ceil(TILE * 2))) * 4,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
+        );
         let entry = |binding, visibility, ty| wgpu::BindGroupLayoutEntry {
             binding,
             visibility,
@@ -1496,10 +1878,9 @@ impl Gpu {
             groups,
             tiles,
             active,
-            _receiver: receiver_tex,
-            receiver,
-            _half: half_tex,
-            half,
+            targets: None,
+            query_layout: None,
+            queries: None,
             receiver_pipelines: Default::default(),
         }
     }
@@ -1585,6 +1966,18 @@ impl Gpu {
     }
     fn ensure_mode(&mut self,device:&wgpu::Device,mesh:bool) {
         let slot=usize::from(mesh);if self.evaluate[slot].is_some(){return;}
+        let query_layout = self.query_layout.as_ref().filter(|_| mesh);
+        let queries = query_layout.is_some();
+        let group_count = if queries { 2 } else { 1 };
+        let evaluate_bindings: &[&[u32]] = &[EVALUATE_BINDINGS[0], &[0]];
+        let composite_bindings: &[&[u32]] = &[COMPOSITE_BINDINGS[0], &[0]];
+        let slang_query;
+        let slang = if queries {
+            // Select the existing SPIR-V 1.4 ray-query compiler path only
+            // for mesh variants using the additional acceleration structure.
+            slang_query = format!("// DJK_RAY_QUERY\n#define DJK_MESH_QUERY 1\n{CAPSULE_SLANG}");
+            slang_query.as_str()
+        } else { CAPSULE_SLANG };
         let defines=BTreeMap::from([
             ("DJK_SAMPLE_COUNT".into(), self.samples.to_string()),
             ("DJK_MESH_ENABLED".into(), mesh.to_string()),
@@ -1596,20 +1989,25 @@ impl Gpu {
         let wgsl=||fallback.get_or_init(||{
             let mut src=include_str!("capsule_shadows.wgsl").to_string();
             if mesh { src=src.replace("const MESH_ENABLED:bool = false;", "const MESH_ENABLED:bool = true;"); }
+            if queries {
+                src.insert_str(0, include_str!("capsule_shadows/mesh_query.wgsl"));
+                src = src.replace("// DJK_MESH_QUERY_CALL",
+                    "if g.params.w>0.0 {return mesh_query_hit(p,d,reach,u32(g.params.w));}");
+            }
             if CAPSULE_DIRECT_REFERENCE_V4 && !mesh { src=src.replace("const V4_REFERENCE:bool = false;", "const V4_REFERENCE:bool = true;"); }
             if self.samples>1 {
                 src=src.replace("var depth_tex:texture_depth_2d;","var depth_tex:texture_depth_multisampled_2d;").replace("var receiver_tex: texture_2d<f32>","var receiver_tex: texture_multisampled_2d<f32>").replace("const SAMPLE_COUNT:u32 = 1u;",&format!("const SAMPLE_COUNT:u32 = {}u;",self.samples)).replace("textureLoad(depth_tex,q,0)","textureLoad(depth_tex,q,i32(i))").replace("textureLoad(receiver_tex,q,0)","textureLoad(receiver_tex,q,i32(i))");
             }
             device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("capsule tiled visibility WGSL fallback"),source:wgpu::ShaderSource::Wgsl(src.into())})
         });
-        let evaluate_layout=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("capsule evaluate pipeline layout"),bind_group_layouts:&[Some(&self.evaluate_layout)],immediate_size:0});
-        let composite_layout=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("capsule composite pipeline layout"),bind_group_layouts:&[Some(&self.composite_layout)],immediate_size:0});
+        let evaluate_layout=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("capsule evaluate pipeline layout"),bind_group_layouts:&[Some(&self.evaluate_layout),query_layout][..group_count],immediate_size:0});
+        let composite_layout=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("capsule composite pipeline layout"),bind_group_layouts:&[Some(&self.composite_layout),query_layout][..group_count],immediate_size:0});
         let build_evaluate=|shader:&wgpu::ShaderModule|{
             let layout=&evaluate_layout;
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some("capsule half-res visibility"),layout:Some(layout),module:shader,entry_point:Some("cs_evaluate"),compilation_options:Default::default(),cache:crate::pipeline_cache::get().as_ref()})
         };
         let evaluate=select_pipeline(self.shader_input_mode,"half-res evaluate",&[("(compute)","cs_evaluate")],||{
-            let cs=prepare_capsule_stage(device,CAPSULE_SLANG,"cs_evaluate",Stage::Compute,&defines,EVALUATE_BINDINGS,(8,8,1))?;
+            let cs=prepare_capsule_stage(device,slang,"cs_evaluate",Stage::Compute,&defines,&evaluate_bindings[..group_count],(8,8,1))?;
             native_pipeline(device,true,||build_evaluate(&cs))
         },||build_evaluate(wgsl()));
         let build_composite=|vs:&wgpu::ShaderModule,fs:&wgpu::ShaderModule|{
@@ -1619,7 +2017,7 @@ impl Gpu {
         let composite=select_pipeline(self.shader_input_mode,"bilateral composite",&[("vs_tiles","fs_composite")],||{
             // The tile-quad vertex has no mode specialization.
             let vs=prepare_capsule_stage(device,CAPSULE_SLANG,"vs_tiles",Stage::Vertex,&BTreeMap::new(),COMPOSITE_BINDINGS,(1,1,1))?;
-            let fs=prepare_capsule_stage(device,CAPSULE_SLANG,"fs_composite",Stage::Fragment,&defines,COMPOSITE_BINDINGS,(1,1,1))?;
+            let fs=prepare_capsule_stage(device,slang,"fs_composite",Stage::Fragment,&defines,&composite_bindings[..group_count],(1,1,1))?;
             native_pipeline(device,false,||build_composite(&vs,&fs))
         },||build_composite(wgsl(),wgsl()));
         self.evaluate[slot]=Some(evaluate);self.composite[slot]=Some(composite);

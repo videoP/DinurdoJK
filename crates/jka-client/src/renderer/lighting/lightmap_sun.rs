@@ -2887,10 +2887,10 @@ impl Renderer {
         // Protected rooms still need a one-shot *direction-independent* sky
         // openness/transport bake in Realtime. The dynamic sun itself remains
         // live CSM. Do not couple sky receiver preparation to sun tracing.
-        let sky = if self.baked_sun_cache && self.baked_sun_debug_mode == 0
+        let sky = if (self.baked_sun_cache || self.relighting_mode == 1) && self.baked_sun_debug_mode == 0
             && self.sun_override && self.sky_world_bake_ab != 0
             && self.sky_world_lighting_strength > 0.0
-            && (bake_sun || cached_texel != 0) {
+            && (bake_sun || self.relighting_mode == 1) {
             2
         } else { 0 };
         let sky_transport = sky == 2 && self.sky_world_light_isolation;

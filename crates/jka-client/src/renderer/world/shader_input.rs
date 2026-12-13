@@ -25,6 +25,9 @@ mod slang_bsp_fragment;
 #[path = "slang_world.rs"]
 mod slang_world;
 
+#[path = "slang_stage_ram.rs"]
+mod slang_stage_ram;
+
 #[cfg(windows)]
 #[path = "slang_dx12.rs"]
 mod slang_dx12;
@@ -151,6 +154,9 @@ pub(in crate::renderer) fn record_compiler(slang: bool, vs: &str, fs: &str, reas
     if count <= 4 || count.is_power_of_two() || crate::pipeline_jobs::pipeline_trace_enabled() {
         eprintln!("[SHADER COMPILER] fragment={} vs={vs} fs={fs} count={count} reason={reason}",
             if slang { "slang" } else { "naga" });
+        if slang {
+            eprintln!("[SLANG STAGE CACHE] capsule {}", slang_stage_ram::report());
+        }
     }
 }
 // A rejected variant never gets submitted to wgpu again during this session.
@@ -867,28 +873,47 @@ pub(in crate::renderer) fn prepare_capsule_stage(
         validate_capsule_entry(&words, entry, stage, workgroup)?;
         Ok(words)
     };
-    let (words, hit) = {
+    let ram_key = slang_stage_ram::Key {
+        digest, groups: groups.iter().map(|bindings| bindings.to_vec()).collect(),
+        bridge, workgroup,
+    };
+    let (words, hit, tier) = {
+        // Keep the existing single-flight order. Reuse only post-validation
+        // bytes for this exact layout/backend/workgroup, never a GPU module.
         let _lock = cache_write_lock(&digest);
-        if let Some(words) = path.as_ref().and_then(|p| read_stage_words(p, &digest, linked_digest.as_ref()))
-            .and_then(|(words, _)| validate(words).ok()) {
-            (words, true)
+        if let Some(words) = slang_stage_ram::get(&ram_key) {
+            (words, true, "ram")
         } else {
-            let ((bytes, words), linked) = crate::slang_runtime::compile_validated(
-                source, entry, stage, defines, flags, profile, VERSION, linked_digest.is_some(), |bytes| {
-                    if bytes.len() < 20 || bytes.len() % 4 != 0 {
-                        return Err("unaligned capsule Slang SPIR-V".into());
-                    }
-                    let words = validate(bytes.chunks_exact(4)
-                        .map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect())?;
-                    Ok((bytes, words))
-                })?;
-            let key = if linked { linked_digest.unwrap() } else { digest };
-            if let Some(path) = path.as_ref() { persist_cache(path, &key, bytes); }
-            (words, false)
+            let (words, hit) = if let Some(words) = path.as_ref()
+                .and_then(|p| read_stage_words(p, &digest, linked_digest.as_ref()))
+                .and_then(|(words, _)| validate(words).ok()) {
+                slang_stage_ram::record_disk_hit();
+                (words, true)
+            } else {
+                slang_stage_ram::record_compile();
+                let ((bytes, words), linked) = crate::slang_runtime::compile_validated(
+                    source, entry, stage, defines, flags, profile, VERSION, linked_digest.is_some(), |bytes| {
+                        if bytes.len() < 20 || bytes.len() % 4 != 0 {
+                            return Err("unaligned capsule Slang SPIR-V".into());
+                        }
+                        let words = validate(bytes.chunks_exact(4)
+                            .map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect())?;
+                        Ok((bytes, words))
+                    })?;
+                let key = if linked { linked_digest.unwrap() } else { digest };
+                if let Some(path) = path.as_ref() { persist_cache(path, &key, bytes); }
+                (words, false)
+            };
+            slang_stage_ram::insert(ram_key, &words);
+            (words, hit, if hit { "disk" } else { "compile" })
         }
     };
     if bridge {
-        return dx12_bridge_module(device, words, entry);
+        let module = dx12_bridge_module(device, words, entry)?;
+        if crate::pipeline_jobs::pipeline_trace_enabled() {
+            eprintln!("[CAPSULE SLANG] entry={entry} stage={} shader_cache_hit={hit} tier={tier} backend=dx12-bridge", stage as u32);
+        }
+        return Ok(module);
     }
     let _profile = crate::slang_runtime::ShaderProfile::new("spv.capsule_module");
     let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
@@ -906,7 +931,7 @@ pub(in crate::renderer) fn prepare_capsule_stage(
         return Err(format!("capsule native module {entry}: {error}"));
     }
     if crate::pipeline_jobs::pipeline_trace_enabled() {
-        eprintln!("[CAPSULE SLANG] entry={entry} stage={} shader_cache_hit={hit}", stage as u32);
+        eprintln!("[CAPSULE SLANG] entry={entry} stage={} shader_cache_hit={hit} tier={tier} backend=vulkan", stage as u32);
     }
     Ok(module)
 }
@@ -1089,6 +1114,7 @@ impl FinalIdentityCache {
     }
 }
 
+#[derive(Clone)]
 pub(in crate::renderer) struct StageModules {
     pub vertex: wgpu::ShaderModule,
     pub fragment: wgpu::ShaderModule,
@@ -1099,21 +1125,124 @@ pub(in crate::renderer) struct StageModules {
     pub slang_vertex: bool,
 }
 
+pub(super) use slang_world::map_stage_scope;
+
+struct BaseStage {
+    stage: crate::slang_runtime::Stage,
+    route: slang_world::FragmentSource,
+    entry: &'static str,
+    constants: Vec<(&'static str, f64)>,
+    claimed: std::sync::atomic::AtomicBool,
+    module: OnceLock<Result<wgpu::ShaderModule, String>>,
+}
+
+pub(super) struct BaseStages {
+    stages: Vec<BaseStage>,
+    pairs: std::collections::BTreeMap<(crate::renderer::PipelineKey, bool), (usize, usize)>,
+    map: Arc<naga::back::spv::BindingMap>,
+}
+
+impl BaseStages {
+    // PSO workers claim their own stages first. If another worker owns both,
+    // use the wait to start an unclaimed dependency of a later pipeline.
+    // Never wait inside an initializer, including on compiler failure.
+    pub(super) fn resolve(&self, device: &wgpu::Device, job: (crate::renderer::PipelineKey, bool),
+        cancelled: &std::sync::atomic::AtomicBool) -> Option<StageModules>
+    {
+        let &(vs, fs) = self.pairs.get(&job)?;
+        let compile = |r: &BaseStage| slang_world::prepare_stage(device, r.stage, r.route,
+            r.entry, &r.constants, &self.map, None);
+        let vertex = &self.stages[vs];
+        let fragment = &self.stages[fs];
+        for r in [fragment, vertex].into_iter().chain(&self.stages) {
+            if cancelled.load(Ordering::Acquire) { return None; }
+            if fragment.module.get().is_some() && vertex.module.get().is_some() { break; }
+            if !r.claimed.swap(true, Ordering::Relaxed) {
+                r.module.get_or_init(|| compile(r));
+            }
+        }
+        let _wait = (vertex.module.get().is_none() || fragment.module.get().is_none())
+            .then(|| crate::slang_runtime::ShaderProfile::new("spv.base_pair_wait"));
+        // OnceLock also handles a race between claiming and initializing.
+        // Failed pairs take the regular preparation and fallback path.
+        let fragment = fragment.module.get_or_init(|| compile(fragment)).as_ref().ok()?;
+        let vertex = vertex.module.get_or_init(|| compile(vertex)).as_ref().ok()?;
+        Some(StageModules {
+            vertex: vertex.clone(), fragment: fragment.clone(), vertex_id: None, fragment_id: None,
+            vertex_baked: true, slang: true, slang_vertex: true,
+        })
+    }
+}
+
+pub(super) fn plan_base_stages(
+    device: &wgpu::Device, layout: &wgpu::PipelineLayout, variant: WorldShaderVariantKey,
+    jobs: &[(crate::renderer::PipelineKey, bool)], cancelled: &std::sync::atomic::AtomicBool,
+) -> Option<BaseStages> {
+    use crate::slang_runtime::Stage;
+    use crate::renderer::models::pipelines::world_stage_inputs;
+    if jobs.len() < 2 || variant.shader_input_mode != 5 || variant.ray_traced_shadows
+        || device.adapter_info().backend != wgpu::Backend::Vulkan
+        || !device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS)
+    {
+        return None;
+    }
+    let map = raster_map(layout)?;
+    let mut stages = Vec::<BaseStage>::new();
+    let mut pairs = std::collections::BTreeMap::new();
+    for &(key, fog) in jobs {
+        if cancelled.load(Ordering::Acquire) { return None; }
+        let inputs = world_stage_inputs(key, fog, false, Some(variant), false,
+            false, None, false, false, false);
+        let Some(route) = raster_slang_route(variant, None, inputs.fragment_entry_point, false)
+            else { continue; };
+        if inputs.vertex_entry_point.starts_with("vs_ocean") { continue; }
+        // Only a handful of unique entries in a general pass. Compare full
+        // overrides, including the per-fragment alpha-test bit.
+        let mut intern = |stage: Stage, entry: &'static str, constants: Vec<(&'static str, f64)>| {
+            if let Some(index) = stages.iter().position(|r| r.stage as u32 == stage as u32
+                && r.route == route && r.entry == entry && r.constants == constants)
+            {
+                return index;
+            }
+            stages.push(BaseStage { stage, route, entry, constants,
+                claimed: false.into(), module: OnceLock::new() });
+            stages.len() - 1
+        };
+        let fs = intern(Stage::Fragment, inputs.fragment_entry_point, inputs.shader_constants.unwrap_or_default());
+        let vs = intern(Stage::Vertex, inputs.vertex_entry_point, inputs.vertex_shader_constants.unwrap_or_default());
+        pairs.insert((key, fog), (vs, fs));
+    }
+    (stages.len() < pairs.len() * 2).then_some(BaseStages { stages, pairs, map })
+}
+
 /// Pair a Slang fragment with the Slang vertex from the same template. wgpu
 /// cannot check a WGSL fragment against a passthrough vertex, so this only ever
 /// upgrades pipelines whose fragment is already native.
-fn with_slang_vertex(
-    device: &wgpu::Device, mut modules: StageModules, route: slang_world::FragmentSource,
+fn prepare_slang_pair(
+    device: &wgpu::Device, original_vertex: &wgpu::ShaderModule,
+    fragment_route: slang_world::FragmentSource, fragment_entry: &str, fragment_constants: &[(&str, f64)],
+    route: slang_world::FragmentSource,
     entry: &str, constants: &[(&str, f64)], map: &naga::back::spv::BindingMap,
-) -> StageModules {
+) -> Result<StageModules, String> {
+    let ocean = entry.starts_with("vs_ocean");
+    let prepare_vertex = || slang_world::prepare_vertex(device, route, entry, constants, map);
+    let mut early = None;
+    let fragment = slang_world::prepare_stage(device, crate::slang_runtime::Stage::Fragment,
+        fragment_route, fragment_entry, fragment_constants, map, Some(&mut || {
+            if !ocean { early = Some(prepare_vertex()); }
+        }))?;
+    let mut modules = StageModules {
+        vertex: original_vertex.clone(), fragment, vertex_id: None, fragment_id: None,
+        vertex_baked: false, slang: true, slang_vertex: false,
+    };
     // Ocean vertex entries are not part of the Slang templates.
-    if entry.starts_with("vs_ocean") {
+    if ocean {
         if dx12_slang_bridge_enabled(device) {
             log_slang_fallback(SlangFallback::Unported, &format!("DX12 BSP vertex {entry} has no Slang source"));
         }
-        return modules;
+        return Ok(modules);
     }
-    match slang_world::prepare_vertex(device, route, entry, constants, map) {
+    match early.unwrap_or_else(prepare_vertex) {
         Ok(vertex) => {
             modules.vertex = vertex;
             modules.vertex_baked = true;
@@ -1121,7 +1250,7 @@ fn with_slang_vertex(
         }
         Err(error) => log_slang_fallback(SlangFallback::Failed, &format!("BSP {} {entry}: {error}", route.name())),
     }
-    modules
+    Ok(modules)
 }
 
 fn raster_slang_route(variant: WorldShaderVariantKey, material: Option<MaterialFragmentKey>,
@@ -1206,12 +1335,9 @@ pub(in crate::renderer) fn prepare(
             };
             let map = rt_registered_map(layout)
                 .ok_or_else(|| (SlangFallback::Failed, format!("{} Vulkan layout not registered", route.name())))?;
-            let fragment = slang_world::prepare(device, route, fragment_entry, fragment_constants, &map)
-                .map_err(|error| (SlangFallback::Failed, format!("{} {fragment_entry}: {error}", route.name())))?;
-            Ok(with_slang_vertex(device, StageModules {
-                vertex: original_vertex.clone(), fragment,
-                vertex_id: None, fragment_id: None, vertex_baked: false, slang: true, slang_vertex: false,
-            }, route, vertex_entry, vertex_constants, &map))
+            prepare_slang_pair(device, original_vertex, route, fragment_entry, fragment_constants,
+                route, vertex_entry, vertex_constants, &map)
+                .map_err(|error| (SlangFallback::Failed, format!("{} {fragment_entry}: {error}", route.name())))
         })();
         return match result {
             Ok(modules) => Some(modules),
@@ -1231,9 +1357,6 @@ pub(in crate::renderer) fn prepare(
     };
     let attempted_slang_route = slang_route.is_some();
     if let Some(route) = slang_route {
-        let result = raster_map(layout).ok_or_else(|| "BSP logical layout unavailable".to_owned())
-            .and_then(|map| slang_world::prepare(device, route, fragment_entry, fragment_constants, &map)
-                .map(|fragment| (fragment, map)));
         // The stripped encoded template has no vertex entries; its vertex is the
         // one the full raster template provides.
         let vertex_route = match route {
@@ -1241,16 +1364,11 @@ pub(in crate::renderer) fn prepare(
             FragmentSource::Encoded => FragmentSource::Lean,
             route => route,
         };
+        let result = raster_map(layout).ok_or_else(|| "BSP logical layout unavailable".to_owned())
+            .and_then(|map| prepare_slang_pair(device, original_vertex, route, fragment_entry,
+                fragment_constants, vertex_route, vertex_entry, vertex_constants, &map));
         match result {
-            Ok((fragment, map)) => return Some(with_slang_vertex(device, StageModules {
-                vertex: original_vertex.clone(),
-                fragment,
-                vertex_id: None,
-                fragment_id: None,
-                vertex_baked: false,
-                slang: true,
-                slang_vertex: false,
-            }, vertex_route, vertex_entry, vertex_constants, &map)),
+            Ok(modules) => return Some(modules),
             Err(error) => log_slang_fallback(SlangFallback::Failed, &format!("BSP {} {fragment_entry}: {error}", route.name())),
         }
     }

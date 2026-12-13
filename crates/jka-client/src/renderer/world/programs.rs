@@ -21,7 +21,9 @@ impl WorldProgramMode {
         match mode {
             3 => Self::Shared,
             4 => Self::Generated,
-            5 => Self::Hybrid,
+            // 5 is Hybrid plus WorldShaderVariantKey::material_reduction; 6 is the
+            // previous Hybrid without it.
+            5 | 6 => Self::Hybrid,
             _ => Self::Specialized,
         }
     }
@@ -76,14 +78,17 @@ pub(in crate::renderer) fn supported_variant(v: WorldShaderVariantKey) -> bool {
     let recipe_family = if v.program_mode == WorldProgramMode::Hybrid {
         WorldShaderVariantKey { live_gi: false, ..v }.family()
     } else { v.family() };
+    // Hybrid lit receivers use GeneratedEnhanced, which wraps the Lean fs_main
+    // (clustered point/area lights, local shadows, cascaded sun shadow); see
+    // `dynamic_lighting_live`. Shared/Generated modes keep the old restriction.
+    let lit_recipes = v.program_mode == WorldProgramMode::Hybrid;
     recipe_family == WorldShaderFamily::Lean
-        // Compact/generated recipes do not evaluate clustered point lights.
-        && !v.point_lights
+        && (lit_recipes || !v.point_lights)
         && !v.source_map_world
         && !v.map_light_simulation
         && !v.vertex_dlights
-        && !v.local_shadows
-        && !v.cascaded_shadows
+        && (lit_recipes || !v.local_shadows)
+        && (lit_recipes || !v.cascaded_shadows)
         && !v.ray_traced_shadows
         && !v.weather_surface
         && !v.classic_render_flags
@@ -101,7 +106,12 @@ pub(in crate::renderer) fn supported_variant(v: WorldShaderVariantKey) -> bool {
 /// 0-9/16/17), so those programs are built against the Enhanced layout and draw
 /// with the frame's existing bind groups. RT variants keep their own modules.
 pub(in crate::renderer) fn dry_variant(v: WorldShaderVariantKey) -> Option<WorldShaderVariantKey> {
-    if !v.ocean || v.ray_traced_shadows || v.point_lights {
+    // Point-light buffers (group 2 entries 0/1) and local shadows (4/5) are in
+    // the shared Lean subset. Hybrid uses that; other modes keep the Enhanced
+    // module for lit ocean variants.
+    if !v.ocean || v.ray_traced_shadows
+        || (v.point_lights && v.program_mode != WorldProgramMode::Hybrid)
+    {
         return None;
     }
     let dry = WorldShaderVariantKey { ocean: false, ..v };
@@ -114,6 +124,16 @@ pub(in crate::renderer) fn dry_variant(v: WorldShaderVariantKey) -> Option<World
 fn baked_relight_live(m: MaterialFragmentKey) -> bool {
     m.flags & (MATERIAL_FLAG_IMPLICIT_LIGHTMAP | MATERIAL_FLAG_EXPLICIT_LIGHTMAP) != 0 || (m.flags & MATERIAL_FLAG_VERTEX_LIT != 0 && m.flags & MATERIAL_FLAG_RGB_VERTEX != 0)
         || (m.flags_w & (MATERIAL_FLAG_SKY_OVERLAY | MATERIAL_FLAG_VERTEX_OVERLAY)) != 0
+}
+
+/// The Lean surface adds clustered point/area light, local shadows and the
+/// cascaded sun shadow only for dynamic receivers and explicit lightmap
+/// stages marked DLIGHT_IN_LIGHTMAP. fs_world_minimal has none of these, so
+/// such stages need the fs_main-based GeneratedEnhanced recipe.
+fn dynamic_lighting_live(v: WorldShaderVariantKey, m: MaterialFragmentKey) -> bool {
+    (v.point_lights || v.area_lights || v.local_shadows || v.cascaded_shadows)
+        && (m.flags & MATERIAL_FLAG_DYNAMIC_RECEIVER != 0
+            || m.flags_w & MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP != 0)
 }
 
 fn live_receiver(m: MaterialFragmentKey) -> bool {
@@ -225,7 +245,9 @@ fn ordinary_specialized_features(
         || p.auto_sprite || p.auto_sprite2 || p.deform_move || p.legacy_srgb_three_stage
         || m.tc_gen > 3
         || m.flags_w & (MATERIAL_FLAG_GLASS | MATERIAL_FLAG_BAKED_ADDITIVE | MATERIAL_FLAG_VANILLA_WATER_WAKE) != 0
-        || v.ray_traced_shadows || v.ocean
+        // Ocean is not excluded: only the reserved ocean pipeline draws ocean
+        // vertices (see `dry_variant`), so its fs_main branch is dead here.
+        || v.ray_traced_shadows
     {
         return None;
     }
@@ -259,15 +281,6 @@ fn ordinary_specialized_features(
         features &= !SPECIALIZED_RELIGHT;
     }
     Some(features)
-}
-
-fn specialized_reductions_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // Smaller individual shaders can split formerly shared pipelines. Keep the
-    // policy opt-in until both rendering and driver work have been compared.
-    *ENABLED.get_or_init(|| {
-        std::env::var_os("DINURDOJK_WORLD_MATERIAL_REDUCTION").is_some_and(|value| value == "1")
-    })
 }
 
 fn specialized_fallback_key(
@@ -330,7 +343,7 @@ fn hybrid_program(
     let structural = m.tc_gen == 2 || m.tc_gen == 3
         || m.vertex_recipe.tc_mods.iter().any(|&op| op != 0)
         || m.flags & (MATERIAL_FLAG_RGB_WAVE | MATERIAL_FLAG_ALPHA_WAVE) != 0;
-    let enhanced = !basic(effective_stage_variant(v, m));
+    let enhanced = !basic(effective_stage_variant(v, m)) || dynamic_lighting_live(v, m);
     if structural || enhanced {
         if enhanced {
             StageProgram::GeneratedEnhanced
@@ -375,7 +388,7 @@ pub(in crate::renderer) fn program_key(
     p: PipelineKey,
     m: MaterialFragmentKey,
 ) -> MaterialFragmentKey {
-    let key = program_key_with_reduction(v, p, m, specialized_reductions_enabled());
+    let key = program_key_with_reduction(v, p, m, v.material_reduction);
     fragment_sharing::apply_configured(v, p, m, key)
 }
 
@@ -553,12 +566,14 @@ pub(in crate::renderer) fn stage_rejection_reasons(
         }; }
         // Must stay in sync with supported_variant(), not a broader list of
         // theoretically expensive features. PBR itself is allowed in 3/4.
-        exclude!(point_lights, "clustered point lighting requires full material entry");
+        if mode < 5 {
+            exclude!(point_lights, "clustered point lighting requires full material entry");
+            exclude!(local_shadows, "local shadows enabled");
+            exclude!(cascaded_shadows, "cascaded shadows enabled");
+        }
         exclude!(source_map_world, "Source-style map world enabled");
         exclude!(map_light_simulation, "map light simulation enabled");
         exclude!(vertex_dlights, "vertex dynamic lighting enabled");
-        exclude!(local_shadows, "local shadows enabled");
-        exclude!(cascaded_shadows, "cascaded shadows enabled");
         exclude!(ray_traced_shadows, "ray-traced shadows enabled");
         exclude!(weather_surface, "weather surface shading enabled");
         exclude!(classic_render_flags, "classic render flags enabled");
@@ -1132,7 +1147,7 @@ impl ProgramModules {
             false,
             false,
             None,
-            Some(&self.final_identity),
+            Some(&self.final_identity), None,
         );
         if traced {
             println!("[WORLD SPECIALIZED REQUEST END] thread={thread_id:?}");

@@ -17,11 +17,7 @@ struct SplashVertex {
 static const float RING_OPACITY = 0.5;
 
 static const float CROWN_LIFE = 0.25;
-
-float ramp(float e0, float e1, float x) {
-    let t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
-    return t * t * (3.0 - 2.0 * t);
-}
+#include "djk_shared/helpers__ramp_4f9a4e1fd0da.slang"
 
 static const float CROWN_OPACITY = 0.9;
 

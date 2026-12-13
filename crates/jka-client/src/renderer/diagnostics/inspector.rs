@@ -1625,6 +1625,9 @@ impl Renderer {
     /// App-selected cascade mode; the applied mode may be lifted for the
     /// Cached sun-drag preview (see `sync_cached_sun_preview_shadows`).
     pub(in crate::renderer) fn request_cascaded_shadows(&mut self, mode: DynamicShadowsMode) {
+        if mode != DynamicShadowsMode::Realistic {
+            self.capsule_shadows.release_targets();
+        }
         self.requested_cascaded_shadow_mode = mode;
         let applied = self.cached_sun_preview_shadow_mode();
         self.set_cascaded_shadows(applied);

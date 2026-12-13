@@ -9,12 +9,7 @@ struct ShadowCaster {
     float4 camera_pos_time;
 };
 #include "grass_globals.slang"
-
-struct VertexInput {
-    [[vk::location(0)]] float3 position : TEXCOORD0;
-    [[vk::location(1)]] float2 uv : TEXCOORD1;
-    uint instance_index : SV_InstanceID;
-};
+#include "djk_shared/interface__VertexInput_613fb5137b50.slang"
 
 #include "grass_tuft_transform.slang"
 [[vk::binding(0, 0)]] ConstantBuffer<ShadowCaster> shadow : register(b0, space0);

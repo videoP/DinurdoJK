@@ -100,7 +100,8 @@ def main():
     p.add_argument('--root',required=True,type=Path,help='absolute test directory outside installation and game data')
     p.add_argument('--map',default='mp/ffa3')
     p.add_argument('--no-ocean',action='store_true',help='Set r_ocean 0 for this launch to allow the lean BSP layout')
-    p.add_argument('--no-relight',action='store_true',help='Disable map relighting for this launch')
+    p.add_argument('--relight',action=argparse.BooleanOptionalAction,default=None,
+                   help='Override map relighting for this launch only')
     p.add_argument('--case',choices=['all',*CASES],default='D')
     p.add_argument('--native-main',action='store_true',
                    help='Include eligible native vs_main/fs_main in GPL (B or D only)')
@@ -147,7 +148,7 @@ def main():
               *(['+set','com_maxfps','0','+set','r_swapInterval','0','+set','cg_draw2D','0',
                  '+set','r_gpuTimings','0'] if a.gameplay else []),
               *(['+set','r_ocean','0'] if a.no_ocean else []),
-              *(['+set','r_relightMap','0'] if a.no_relight else []),
+              *(['+set','r_relightMap',str(int(a.relight))] if a.relight is not None else []),
               '+set','r_fragmentShaderMode','0','+devmap',a.map,'+waitshadermode','0',str(a.wait_timeout),
               *hold,*sample(0),'+r_fragmentShaderMode','5','+waitshadermode','5',str(a.wait_timeout),
               *sample(5),'+quit']

@@ -720,7 +720,7 @@ impl App {
         }
         if self.front_end {
             self.frontend_back();
-        } else if !self.hold_setup_exit(crate::app::settings_page::SetupExit::Close) {
+        } else {
             // Setup is an overlay on the live game, just like the other in-game
             // menu pages. ESC should leave the menu completely. Switching back
             // to OverlayMode::Game while menu_selected is TOP_SETUP leaves the

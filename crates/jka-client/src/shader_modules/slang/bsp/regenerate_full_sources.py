@@ -55,6 +55,14 @@ def layout_inventory(items,bindings):
     return cache
 
 def regenerate(R,N,out,port,compositions):
+    # This is a historical WGSL translation tool, not the authority for the
+    # hand-maintained BSP surface family. Export into a scratch directory.
+    destinations = [out] if 'public' in compositions else []
+    if 'private' in compositions and N is not None:
+        destinations.append(N / 'slang' / 'bsp')
+    for directory in destinations:
+        if any(b'djk_surface/bsp_surface_family.slang' in p.read_bytes() for p in directory.glob('*_*.slang')):
+            raise ValueError(f"refusing to overwrite shared BSP surface templates in {directory}; use a scratch export")
     out.mkdir(exist_ok=True,parents=True);(out/'full_compat.slang').write_text(helper_library());modules={}
     for family in ('enhanced','lean','fast','encoded'):
         entries=[e['original_entry'] for e in port['entries'] if e['id'].split('.')[1]==('enhanced' if family=='encoded' else family)]

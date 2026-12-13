@@ -325,8 +325,8 @@
     {
       "source": "ghoul2_skin.slang",
       "entry_count": 24,
-      "sha256": "b56bf6d34140122a3e39ca882b133a5a8d9970aeed811e666611dd60e1614fad",
-      "source_bytes": 54310
+      "sha256": "e9532dce6afdc55a8dfdf07a5042b764ca9a10d2d0147991a115f3c9038fda2e",
+      "source_bytes": 68183
     },
     {
       "source": "ghoul2_skin_compute.slang",
@@ -337,32 +337,32 @@
     {
       "source": "ghoul2_skin_encoded.slang",
       "entry_count": 3,
-      "sha256": "365e910db7537c7517d73d4d42d517f34e57f2a78f6e1b68522068e51226e934",
-      "source_bytes": 27741
+      "sha256": "0efe8ffe15986d0cb18fce548fba2226f524cffafd9fe433da9e633b8e5f23c1",
+      "source_bytes": 68183
     },
     {
       "source": "ghoul2_skin_glass.slang",
       "entry_count": 1,
-      "sha256": "dfc813e42f88c9074a193788b249184492e3b84915b6661601cd8d1a7a18fccc",
-      "source_bytes": 31497
+      "sha256": "b968051b42d0f2c8594d95d611dc77337dd043403dcfca5b4c2d083a276b1618",
+      "source_bytes": 35922
     },
     {
       "source": "md3.slang",
       "entry_count": 22,
-      "sha256": "2de927e91c75229991bedc9ad3a6f4c3ed97fa7e2541a038024870489db704aa",
-      "source_bytes": 30880
+      "sha256": "894470903284ef4214ac79379c1bb939a429ca0a0bda6d9fb06eaaed59cc5ed0",
+      "source_bytes": 68183
     },
     {
       "source": "md3_encoded.slang",
       "entry_count": 3,
-      "sha256": "2ffddb25a8ba0dae7ff2a9d567decca3c61da5f59c254eaaa65a6cc8ac67b7a5",
-      "source_bytes": 21831
+      "sha256": "694ca25e812280063454682cc06aaca9ec5f6f122eedfa76e793c3bd6c0e8c12",
+      "source_bytes": 68183
     },
     {
       "source": "md3_glass.slang",
       "entry_count": 1,
-      "sha256": "8a6d21855c0aedc1718ec21c651f5fade3e73b28faa786be33adf2714bd947a8",
-      "source_bytes": 29870
+      "sha256": "1d44cbc55f6e258ee1696ab69752b691f658eff2a33a20b57372e0812e646598",
+      "source_bytes": 35922
     },
     {
       "source": "scene_resolve.slang",

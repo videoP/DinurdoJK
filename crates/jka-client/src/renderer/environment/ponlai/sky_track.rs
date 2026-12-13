@@ -3,7 +3,7 @@
 //! The original CPU extinction twin is in radiometry.rs. No GPU readback or frame work here.
 use std::{collections::BTreeMap, sync::OnceLock};
 use serde_json::Value;
-use super::{day_cycle::{DaySnapshot, sun_rising}, weather::{self, State}, radiometry::{Extinction, SUN_SETTING_RADIUS, SUN_ANGULAR_RADIUS}, Medium, View};
+use super::{day_cycle::DaySnapshot, weather::{self, State}, radiometry::{Extinction, SUN_SETTING_RADIUS, SUN_ANGULAR_RADIUS}, Medium, View};
 type Rgb = [f64;3];
 pub(super) fn tables()->&'static Value {
     static DATA:OnceLock<Value>=OnceLock::new();
@@ -108,8 +108,8 @@ impl FrameState {
         let t=tables();let mut values=BTreeMap::new();
         macro_rules! s {($k:literal,$v:expr)=>{values.insert($k,vec![$v]);};}
         macro_rules! a {($k:literal,$v:expr)=>{values.insert($k,($v).to_vec());};}
-        let e=day.elevation;let rising=sun_rising(day.sun_dir);let cloud=weather::clouded_share(shares);let overcast_share=shares[3];let n=day.weights(cloud);let illum=11./16.;let tint=[1.,0.97,0.9];let extinction=Extinction::from(medium);
-        let solar=scale(tint,illum);let moon_above=illum*10_f64.powf(-0.4*14.);let moon_gain=day.moon_key_gain;let moon_e=day.moon_elevation;let moon_key_level=moon_above*luma(extinction.sun_transmittance(day.moon_dir[1],view_height_km));
+        let e=day.elevation;let rising=day.rising();let cloud=weather::clouded_share(shares);let overcast_share=shares[3];let n=day.weights(cloud);let illum=11./16.;let tint=day.engine.map_or([1.,0.97,0.9],|v|scale(v.sun_color,1./v.sun_color.iter().copied().fold(0.,f64::max).max(1e-6)));let extinction=Extinction::from(medium);
+        let solar=scale(tint,illum);let moon_above=illum*10_f64.powf(-0.4*14.)*day.engine.map_or(1.,|v|v.moon_intensity/f64::from(crate::blue_water_environment::Settings::FULL_MOON_WORLD_INTENSITY));let moon_gain=day.moon_key_gain;let moon_e=day.moon_elevation;let moon_key_level=moon_above*luma(extinction.sun_transmittance(day.moon_dir[1],view_height_km));
         let moon_key=rgb(&t["moonKey"]["colour"]);let key_luma=num(&t["moonKeyLuminance"]);let moon_key_color=scale(moon_key,moon_key_level*moon_gain/key_luma);
         let r=num(&t["moonHue"]["red"])/num(&t["moonKey"]["red"]);let b=num(&t["moonHue"]["blue"])/num(&t["moonKey"]["blue"]);let moon_hue=scale([r,1.,b],key_luma/luma(mul(moon_key,[r,1.,b])));
         let day_sky_moon=weather::day_sky_at(w.moon_sky,w.moon_sky_exponent,moon_e);let day_sky=weather::day_sky_at(w.day_sky,w.day_sky_exponent,e);
@@ -118,7 +118,10 @@ impl FrameState {
         let sun_beam=scale(mul(solar,sky_gain(t,e,rising,cloud,1.)),mix(1.,sun_visible,overcast_share));let sun_color=if sun_visible>0.{scale(key_hue(t,extinction.sun_transmittance(day.sun_dir[1],view_height_km),tint,rising),sun_visible*illum)}else{[0.;3]};
         let gap_sun=clear_sky(t,e,rising,0.)/clear_sky(t,e,rising,cloud);let gap_moon=clear_sky(t,moon_e,false,0.)/clear_sky(t,moon_e,false,cloud);
         let moon_key_above=mul(moon_key_color,moon_hue);let key_above=add(scale(sun_color,by_elevation(&t["lowKey"],e,"gain")),moon_key_above);
-        let floor=moon_key_level*moon_e.to_radians().sin()*num(&t["nightAmbientShare"])/std::f64::consts::PI*n.ambient;let night_ambient=scale(rgb(&t["nightAmbientHue"]),floor);
+        let floor=moon_key_level*moon_e.to_radians().sin().max(0.)*num(&t["nightAmbientShare"])/std::f64::consts::PI*n.ambient;let night_ambient=scale(rgb(&t["nightAmbientHue"]),floor);
+        // Host airglow is a visible radiance floor, not an exposure-meter input.
+        let controls=day.engine.map_or([0.,1.,1.,0.],|v|[v.night_sky*day.night_visibility/day.exposure.max(1.),v.sun_size.clamp(0.1,30.),v.moon_size.clamp(0.1,30.),0.]);
+        a!("engine.skyControls",controls);
         let mut land=land_sky(t,e,rising,cloud);let clouded=weather::clouded_high_sun(e,shares,12.);if clouded>0.{let row=&t["cloudLightTint"];for i in 0..3{land[i]=num(&row[i]);}land[3]=num(&row[3])*clouded;}
         let overcast=smooth(0.65,0.98,w.coverage);let base_exposure=day.exposure*(1.+3.7*overcast*day.daylight*(1.-0.7*w.rain))*(1.+overcast*day.overcast_adaptation);let night_level=day.night_sky_level.min(1.);
         let moon_color=scale([0.04,0.041,0.043],0.32*day.moon_visibility*night_level*w.direct_visibility);let star_visibility=day.night_visibility*n.stars*(1.-0.22*day.moon_visibility)*night_level*w.ambient_gain;

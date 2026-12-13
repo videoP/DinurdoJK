@@ -284,9 +284,12 @@ impl Renderer {
         let environment_key = self.cached_relight_environment_key();
         let environment = match environment_key {
             Some(key) => {
-                let Some(atmosphere) = self.blue_water_sky.as_ref().filter(|a|
-                    a.cached_relight_environment_key == Some(key) && a.sky.environment().generation != 0) else { return; };
-                Some((key, atmosphere.sky.environment()))
+                if !self.relight_environment_current(key) { return; }
+                // Field borrows only: the preview below is borrowed mutably.
+                let map = if self.sky_backend == 2 { self.ponlai_relight.environment() }
+                    else { self.blue_water_sky.as_ref().map(|a| a.sky.environment()) };
+                let Some(map) = map else { return; };
+                Some((key, map))
             }
             None => None,
         };
@@ -765,6 +768,8 @@ impl Renderer {
         let frame_time = fixed_shader_time().unwrap_or_else(|| self.scene_time.unwrap_or_else(||self.started.elapsed().as_secs_f32()));
         if !preparation_only && (self.sky_backend == 2 || self.ponlai_selection.active()) {
             self.tick_ponlai_selection(camera.position, frame_time);
+            // Last frame's displayed cube: its environment and key for the relight readers.
+            self.tick_ponlai_relight();
         }
         let frame_delta = if self.previous_frame_time > 0.0 {
             (frame_time - self.previous_frame_time).clamp(0.0, 0.25)
@@ -892,7 +897,7 @@ impl Renderer {
         // generated live receiver; other experimental program modes are unchanged.
         } else if rc_shaded && !active_world_variant.is_some_and(|key| key.live_gi
             && !key.minimal_entries
-            && if self.fragment_shader_mode == 5 {
+            && if matches!(self.fragment_shader_mode, 5 | 6) {
                 key.material_specialization && key.program_mode == crate::renderer::world::programs::WorldProgramMode::Hybrid
             } else {
                 key.program_mode == crate::renderer::world::programs::WorldProgramMode::Specialized
@@ -2279,9 +2284,10 @@ impl Renderer {
             .filter(|w| self.baked_sun_shadow_map && !w.source_map)
             .and_then(|w| w.sun_bake.baked_direction())
             .map(|sun| -Vec3::from_array(sun.direction).normalize_or_zero());
-        let capsule_frame = if local_occlusion_visible && (self.capsule_shadow_mode != 0 || self.capsule_shadow_debug)
-            && competitive_mask & probe::SHADOW_PASSES == 0
-        {
+        let capsule_started = Instant::now();
+        let prepare_capsules = local_occlusion_visible && (self.capsule_shadow_mode != 0 || self.capsule_shadow_debug)
+            && competitive_mask & probe::SHADOW_PASSES == 0;
+        let capsule_frame = if prepare_capsules {
             let relight = self.entity_sun_relight();
             let sun = (self.sun_override || self.world.as_ref().is_some_and(|world| world.sun.is_some()))
                 .then(|| -Vec3::from_array(self.active_sun().direction));
@@ -2300,7 +2306,10 @@ impl Renderer {
         } else {
             None
         };
+        let capsule_prepare_ms = capsule_started.elapsed().as_secs_f64() * 1000.0;
+        let blob_started = Instant::now();
         self.build_blob_shadow_marks(dynamic_models, capsule_frame.as_ref());
+        let blob_marks_ms = blob_started.elapsed().as_secs_f64() * 1000.0;
         let entity_light_grid = self
             .world
             .as_ref()
@@ -2320,6 +2329,11 @@ impl Renderer {
             ray_traced_shadows && self.dynamic_lights_mode == DynamicLightsMode::RayTracedHardware,
             self.glow_mode.authored(),
         );
+        self.dynamic_model_renderer.perf_prepare.capsule_prepare_ms = capsule_prepare_ms;
+        self.dynamic_model_renderer.perf_prepare.blob_marks_ms = blob_marks_ms;
+        self.dynamic_model_renderer.perf_prepare.capsule = if prepare_capsules {
+            self.capsule_shadows.stats
+        } else { Default::default() };
         if self.planar_reflection.active {
             let planar_format = crate::renderer::reflections::planar::PLANAR_COLOR_FORMAT;
             self.dynamic_model_renderer.ensure_planar_model_pipelines(
@@ -3998,14 +4012,13 @@ impl Renderer {
                     .source
                     .vertices
                     .clone();
-                // Blue Water's dome is composited over the main view only, so this
-                // view would mirror the map's authored sky. A lake's view leaves its
-                // sky empty instead (alpha -1 on the float capture target) and the lake
-                // fills it from its own Blue Water sky. Authored sky is still drawn;
-                // only texels it never reaches fall back (clear colour below).
+                // Procedural skies are not authored BSP stages. Leave the lake's
+                // sky texels empty (alpha -1) so its selected environment fills
+                // them, retaining actual reflected geometry and the existing mask.
                 let lake_sky = reflection_view.kind == PlanarReflectorKind::Ocean
-                    && self.ocean_settings.backend == 3
-                    && self.sky_backend == 1 && self.fast_sky == 0 && self.blue_water_sky.is_some();
+                    && self.ocean_settings.backend == 3 && self.fast_sky == 0
+                    && ((self.sky_backend == 1 && self.blue_water_sky.is_some())
+                        || (self.sky_backend == 2 && self.ponlai_relight.environment().is_some()));
                 let reflection_visible = |batch: &WorldBatch| {
                     let sky = batch.source.pipeline.class == DrawClass::Sky;
                     !(batch.source.force_sight_only && !force_sight_on || hidden_bsp_model_surface(self.draw_bsp_model_surfaces, batch, &world.material_debug))
@@ -4603,7 +4616,6 @@ impl Renderer {
         // Compute once before SMAA holds a mutable borrow of self.smaa_target.
         // The moon-shadow state is stable for this frame and is used by both
         // Blue Water lighting paths below.
-        let blue_water_moon_direction = self.blue_water_moon_toward();
         // Moving models share one live sky gain in Baked and Realtime. The
         // fullscreen sky pass skips those pixels to avoid a second application.
         let sky_world_baked = false;
@@ -4615,14 +4627,7 @@ impl Renderer {
                 || self.blue_water_moon_shadow_direction().is_some());
         // At night explicitly override the direct solar light even when there
         // is no visible moon (new moon, moon below horizon, or intensity zero).
-        let blue_water_moon_light = if self.blue_water_night() {
-            Some((
-                blue_water_moon_direction.unwrap_or(Vec3::Y).to_array(),
-                if blue_water_moon_direction.is_some() {
-                    self.blue_water_environment.effective_moon_intensity()
-                } else { 0.0 },
-            ))
-        } else { None };
+        let blue_water_moon_light = self.relight_moon_light();
         // Inline Spout: record the filtered stream HUD + transport now, while
         // `&mut self` is still available (the SMAA borrow below forbids it).
         // Only the scene copy is encoded later, before the local HUD.
@@ -4838,8 +4843,9 @@ impl Renderer {
                 // Authored JKA sky polygons also receive the cached cloud panorama (clouds only).
                 atmosphere.set_vanilla_sky_surfaces((self.sky_backend == 0 || self.sky_backend == 2) && self.fast_sky == 0
                     && !(crate::renderer::collision_world_only() && self.world.is_some()));
+                // Ponlai's key names its own environment; the atmosphere's is not relit by it.
                 if atmosphere.cached_relight_environment_key != cached_relight_environment_key
-                    && cached_relight_environment_key.is_some() {
+                    && cached_relight_environment_key.is_some() && self.sky_backend != 2 {
                     atmosphere.sky.refresh_environment();
                     atmosphere.force_relight_environment_update();
                 }
@@ -4864,8 +4870,7 @@ impl Renderer {
                 // would borrow all of self while SMAA holds smaa_target mutably.
                 // The sky's selected key light may be the moon instead.
                 let ocean_sky_gains = crate::ocean::night_sky_reflection_gains(
-                    ocean_sun.direction[1], self.sun_override || self.sky_backend == 1,
-                    self.blue_water_environment.night_sky);
+                    ocean_sun.direction[1], self.sky_backend != 2 && (self.sun_override || self.sky_backend == 1));
                 if let Some(ocean) = self.ocean.as_mut().filter(|gpu| gpu.backend() != 0) {
                     // Share Godot's *exact* PVS tile admission with the native
                     // Blue Water mesh. An absent cluster means outside the BSP,
@@ -4905,8 +4910,10 @@ impl Renderer {
                         &pvs, self.ocean_extension_mask, sky_faces,
                         &self.ocean_optics.water_distance, self.camera_water_surface,
                         match self.camera_water { crate::renderer::CameraWater::Air { slot } => Some(slot), _ => None },
-                        self.blue_water_sky.as_ref().filter(|_| self.sun_override || self.sky_backend == 1).map(|sky| sky.sky.environment()),
-                        self.blue_water_sky.as_ref().filter(|_| self.sun_override || self.sky_backend == 1).map(|sky| sky.sky.light()),
+                        if self.sky_backend == 2 { self.ponlai_relight.environment() }
+                            else { self.blue_water_sky.as_ref().filter(|_| self.sun_override || self.sky_backend == 1).map(|sky| sky.sky.environment()) },
+                        if self.sky_backend == 2 { self.ponlai_relight.light() }
+                            else { self.blue_water_sky.as_ref().filter(|_| self.sun_override || self.sky_backend == 1).map(|sky| sky.sky.light()) },
                         ocean_sky_gains,
                         self.blue_water_sky.as_ref().filter(|_| self.sky_backend == 1).map(|sky| &sky.aerial),
                         self.blue_water_sky.as_ref().filter(|_| self.clouds_enabled && self.cloud_shadows_enabled).map(|sky| sky.clouds.shadow()), optical_volumes.as_ref().expect("active water volumes"),
@@ -7036,7 +7043,8 @@ impl Renderer {
                             model_sky_world.then_some((&self.dynamic_model_renderer.entity_lighting_buffer,
                                 crate::renderer::models::types::ENTITY_SKY_WORLD_OFFSET,
                                 self.sky_world_lighting_strength, self.sky_world_light_isolation)),
-                            sky_gain, Some(&mut self.gpu_profiler));
+                            sky_gain, if self.sky_backend == 2 { self.ponlai_relight.environment() } else { None },
+                            Some(&mut self.gpu_profiler));
                         self.dynamic_model_renderer.sky_world_refreshed = model_sky_lit;
                         self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::BlueWaterClouds, true);
                     }
@@ -7732,7 +7740,8 @@ impl Renderer {
                             model_sky_world.then_some((&self.dynamic_model_renderer.entity_lighting_buffer,
                                 crate::renderer::models::types::ENTITY_SKY_WORLD_OFFSET,
                                 self.sky_world_lighting_strength, self.sky_world_light_isolation)),
-                            sky_gain, Some(&mut self.gpu_profiler));
+                            sky_gain, if self.sky_backend == 2 { self.ponlai_relight.environment() } else { None },
+                            Some(&mut self.gpu_profiler));
                         self.dynamic_model_renderer.sky_world_refreshed = model_sky_lit;
                         self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::BlueWaterClouds, true);
                     }
@@ -8141,8 +8150,9 @@ impl Renderer {
                     depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment {view:&self.targets.depth_view,depth_ops:Some(wgpu::Operations {load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store}),stencil_ops:None}),..Default::default()
                 });
                 tile_cost::scissor(&mut pass, self.targets._scene_texture.width(), self.targets._scene_texture.height());
-                let environment = self.blue_water_sky.as_ref().filter(|_| self.sun_override || self.sky_backend == 1)
-                    .map(|atmosphere| &atmosphere.sky.environment().bind_group);
+                let environment = if self.sky_backend == 2 { self.ponlai_relight.environment().map(|e| &e.bind_group) }
+                    else { self.blue_water_sky.as_ref().filter(|_| self.sun_override || self.sky_backend == 1)
+                        .map(|atmosphere| &atmosphere.sky.environment().bind_group) };
                 if copyable && draw_water {
                     for river in self.live_rivers.iter().filter(|r| r.draw_enabled() && fluid_drawn_as_water(&self.ninja_lava, &self.ninja_slime, r.kind())) {
                         water.draw(&mut pass, &self.camera_bind_group, &self.shadow_resources.receiver_bind_group, environment, river);
@@ -9445,7 +9455,7 @@ impl Renderer {
         if let Some(frame) = capsule_frame.as_ref().filter(|frame| frame.has_draws()) {
             self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::CapsuleShadows, false);
             self.capsule_shadows.draw(
-                &self.device, &self.queue, &mut encoder, scene_output,
+                &self.device, &self.queue, &mut encoder, &mut self.gpu_profiler, scene_output,
                 &self.targets.depth_view, flare_scene_format, self.msaa_samples,
                 render_width, render_height, view_proj, camera.position, frame,
                 &self.dynamic_model_renderer, &self.camera_bind_group, self.shader_input_mode,
@@ -9455,6 +9465,10 @@ impl Renderer {
                 &self.shadow_resources.sky_array_view,
             );
             self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::CapsuleShadows, true);
+        }
+
+        if let Some(frame) = capsule_frame {
+            self.capsule_shadows.recycle(frame);
         }
 
         // NVIDIA DLSS runs once the world color is final and before every
@@ -10108,6 +10122,7 @@ impl Renderer {
                     && matches!(readback.destination, crate::renderer::ScreenshotDestination::VideoFrame { .. }))
         });
         let competitive_hide_hud = frame_probe.hide_hud
+            && self.ui_state.loading.is_none()
             && !self.egui_active && self.ui_state.mode != ui::OverlayMode::Console;
         let native_ui_in_main = !competitive_hide_hud && !stream_deferred
             && !self.smaa_enabled

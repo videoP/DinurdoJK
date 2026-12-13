@@ -107,6 +107,9 @@ impl QualityPreset {
                     "r_promoteFxLights" => *value = "1",
                     "r_autoDetailTextures" => *value = "1",
                     "r_pbr" => *value = "1",
+                    // rend2 r_ext_compress_textures: BC5 normals + BC1/BC3
+                    // companions keep PBR packs inside VRAM.
+                    "r_ext_compress_textures" => *value = "1",
                     "r_genNormalMaps" => *value = "1",
                     "r_deluxeMapping" => *value = "1",
                     "r_lodbias" => *value = "0",
@@ -166,6 +169,7 @@ impl QualityPreset {
                 ("r_ext_multisample", "0"),
                 ("r_maxFrameLatency", "2"),
                 ("r_picmip", "3"),
+                ("r_ext_compress_textures", "0"),
                 ("fx_physics", "0"),
                 ("r_promoteFxLights", "0"),
                 // Anisotropy's 0 setter selects trilinear. Apply it before the
@@ -219,6 +223,7 @@ impl QualityPreset {
                 ("r_ext_multisample", "2"),
                 ("r_maxFrameLatency", "2"),
                 ("r_picmip", "0"),
+                ("r_ext_compress_textures", "0"),
                 ("fx_physics", "0"),
                 ("r_promoteFxLights", "0"),
                 ("r_ext_texture_filter_anisotropic", "16"),
@@ -357,6 +362,10 @@ impl App {
         let mut timings: Vec<(&str, f64)> = Vec::with_capacity(settings.len());
         self.begin_settings_batch(&title);
         for (name, value) in &settings {
+            if self.requested_quality_cvar_value(name)
+                .is_some_and(|current| cvar_values_match(&current, value)) {
+                continue;
+            }
             self.render_command(RenderCommand::BatchLabel((*name).to_owned()));
             let setting_started = Instant::now();
             let result = self.set_settings_cvar(name, value);

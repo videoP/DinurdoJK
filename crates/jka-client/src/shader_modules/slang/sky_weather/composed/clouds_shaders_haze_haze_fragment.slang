@@ -4,7 +4,7 @@
 // Matrices: transposed Slang representation, row_major ABI; WGSL M*v = mul(v,M).
 uint2 djk_dimensions(Texture2D<float4> tex, uint lod = 0) { uint w,h, levels; tex.GetDimensions(lod,w,h,levels); return uint2(w,h); }
 float4 djk_load(Texture2D<float4> tex, int2 coord, int lod) { return tex.Load(int3(coord,lod)); }
-uint2 djk_dimensions(Texture2D<float> tex, uint lod = 0) { uint w,h, levels; tex.GetDimensions(lod,w,h,levels); return uint2(w,h); }
+#include "djk_shared/helpers__djk_dimensions_c1f8fde7c756.slang"
 float djk_load(Texture2D<float> tex, int2 coord, int lod) { return tex.Load(int3(coord,lod)); }
 
 struct HazeVertex {

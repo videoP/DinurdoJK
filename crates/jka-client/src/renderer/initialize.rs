@@ -2472,6 +2472,7 @@ impl Renderer {
         } else {
             rverbose!(1, "[RENDER INIT] phases: {}", phases());
         }
+        let capsule_shadows = super::lighting::capsule_shadows::CapsuleShadows::new(base, &device);
         let mut renderer = Self {
             model_frame_log: crate::model_frame_log::ModelFrameLog::new(
                 jka_assets::pk3::game_write_directory(base, game).join("hitch"),
@@ -2808,7 +2809,7 @@ impl Renderer {
             capsule_shadow_min_softness: 0.75,
             capsule_shadow_direct_strength: 1.25,
             capsule_shadow_debug: false,
-            capsule_shadows: super::lighting::capsule_shadows::CapsuleShadows::new(base),
+            capsule_shadows,
             static_bsp_ao_enabled: false,
             static_bsp_ao_texel: 4,
             static_bsp_ao_samples: 32,
@@ -2878,6 +2879,7 @@ impl Renderer {
             blue_water_sky: None,
             ponlai_cached_sky: None,
             ponlai_host: None,
+            ponlai_relight: Default::default(),
             ponlai_shadow_pipelines: None,
             ponlai_shadow_pending: None,
             // Match the startup targets until the video settings are applied.

@@ -3,7 +3,7 @@
 // Original upstream licenses apply (vendor/blue-water-sea-and-sky/LICENSE and shader notices).
 // Matrices: transposed Slang representation, row_major ABI; WGSL M*v = mul(v,M).
 typedef float DjkArray_float_256[256];
-uint2 djk_dimensions(Texture2D<float4> tex, uint lod = 0) { uint w,h, levels; tex.GetDimensions(lod,w,h,levels); return uint2(w,h); }
+#include "djk_shared/helpers__djk_dimensions_65d0cf2daef2.slang"
 float4 djk_load(Texture2D<float4> tex, int2 coord, int lod) { return tex.Load(int3(coord,lod)); }
 
 [[vk::binding(0, 0)]] Texture2D<float4> scene_texture;

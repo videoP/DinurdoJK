@@ -1,0 +1,50 @@
+
+struct PostSettings {
+    float4 color;
+    float4 aa;
+    float4 taa_params;
+    float4 scene;
+    float4 film;
+    float4 grain;
+    float4 exposure_controls;
+    float4 camera_fx;
+    float4 legacy_fog;
+    float4 clouds;
+    float4 cloud_layer;
+    float4 cloud_sun_direction;
+    float4 cloud_sun_color;
+    float4 cloud_shadow;
+    float4 cloud_shaping;
+    float4 cloud_sky_ambient;
+    float4 cloud_temporal_tuning;
+    float4 cloud_variation;
+    float4 cloud_temporal;
+    float4 cloud_wind_dir;
+    float4 cloud_wind_offset;
+    float4 cloud_wind_delta;
+    float4 cloud_detail_slip;
+    float4 cloud_detail_billow;
+    float4 rain;
+    float4 rain_occlusion;
+    float4 weather_look;
+    float4 legacy_weather;
+    float4 snow_haze;
+    float4 underwater;
+    float4 cloud_foreground;
+    float4 cloud_blades[16];
+    float4 camera_pos_time;
+    float4 prev_camera_pos_time;
+    float4x4 view_proj;
+    float4x4 inv_view_proj;
+    float4x4 cloud_inv_view_proj;
+    float4x4 cloud_prev_view_proj;
+    float4x4 prev_view_proj;
+    float4x4 motion_prev_view_proj;
+};
+
+struct AutoExposureState {
+    float exposure_ev;
+    float average_luminance;
+    float target_ev;
+    float reserved;
+};

@@ -87,6 +87,8 @@ pub(in crate::renderer) struct FrameTimeGraph {
     last_upload: Option<Instant>,
     samples: VecDeque<(Instant, FrameSample)>,
     sorted_window: Vec<f32>,
+    app_ticks: VecDeque<performance::AppTick>,
+    app_stats: [f32; 5],
     history_active: bool,
     window_s: u8,
     last_summary: Option<Instant>,
@@ -127,6 +129,8 @@ impl Default for FrameTimeGraph {
             last_upload: None,
             samples: VecDeque::new(),
             sorted_window: Vec::new(),
+            app_ticks: VecDeque::new(),
+            app_stats: [0.0; 5],
             history_active: false,
             window_s: 2,
             last_summary: None,
@@ -443,7 +447,7 @@ impl FrameTimeGraph {
     /// have an independent clock (readback receipt, not execution timestamp).
     #[allow(clippy::too_many_arguments)]
     pub fn sample(
-        &mut self, now: Instant, previous_info: Option<&FrameInfo>,
+        &mut self, now: Instant, scene_at: Instant, previous_info: Option<&FrameInfo>,
         gpu_timing: Option<GpuTiming>, gpu_generation: u64, ui_state: &ui::UiSnapshot,
         device: &wgpu::Device, queue: &wgpu::Queue,
         width: u32, height: u32, world: Option<&WorldGpu>, ocean_samples_passed: u64,
@@ -500,6 +504,20 @@ impl FrameTimeGraph {
             now.saturating_duration_since(at) <= GPU_STALE));
         if window_changed || gpu_availability_changed || self.last_summary.is_none_or(|at| now.saturating_duration_since(at) >= SUMMARY_REFRESH) {
             self.refresh_summary(now, gpu_timing);
+            if self.graph() {
+                performance::drain_app_ticks(&mut self.app_ticks);
+                while self.app_ticks.len() > HISTORY || self.app_ticks.front()
+                    .is_some_and(|t| now.saturating_duration_since(t.0) > window)
+                {
+                    self.app_ticks.pop_front();
+                }
+                self.sorted_window.clear();
+                self.sorted_window.extend(self.app_ticks.iter().map(|t| t.1));
+                self.sorted_window.sort_unstable_by(f32::total_cmp);
+                let latest = self.app_ticks.back().copied().unwrap_or((now, 0.0, 0.0));
+                let d = performance::distribution(&self.sorted_window, latest.1);
+                self.app_stats = [latest.1, latest.2, d.p95_ms, d.p99_ms, d.worst_ms];
+            }
         }
         if !self.enabled() { return; }
         let dimensions_changed = self.size != (width, height);
@@ -563,6 +581,8 @@ impl FrameTimeGraph {
                 .map(|counts| (crate::renderer::world::programs::active_mode(variant), counts))
         });
         let summary = ui::FrameGraphSummary {
+            app: self.app_stats,
+            scene_age_ms: now.saturating_duration_since(scene_at).as_secs_f32() * 1000.0,
             history: self.history,
             frozen: self.frozen,
             cpu: previous_info.map(|info| [info.cpu_prepare_ms, info.cpu_acquire_ms,

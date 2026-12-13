@@ -197,7 +197,7 @@ fn build_pipelines(device: &wgpu::Device) -> ClothGpuPipelines {
         });
         let mut bindings: Vec<&[u32]> = vec![pass.bindings(), &[0]];
         if pass == Pass::Output { bindings.push(&[1]); }
-        pipelines.push(super::native::compute(device,include_str!("../../shader_modules/slang/models/cloth_gpu.slang"),&bindings,(if pass == Pass::Tick {256} else {64},1,1),&wgpu::ComputePipelineDescriptor {
+        pipelines.push(super::native::compute(device,include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/cloth_gpu.slang")),&bindings,(if pass == Pass::Tick {256} else {64},1,1),&wgpu::ComputePipelineDescriptor {
             label: Some(pass.entry()),
             layout: Some(&pipeline_layout),
             module: &shader,

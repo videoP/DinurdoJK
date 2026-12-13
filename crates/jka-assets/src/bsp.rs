@@ -1267,6 +1267,84 @@ fn clip_color(contents: u32) -> [u8; 4] {
 }
 
 impl Bsp {
+    /// Debug only: reconstruct static brush face outlines from collision planes,
+    /// not render triangles or PVS. Mode 2/3 captures the BSP leaf at `eye`.
+    /// Leaf references are counted before filtering/deduplication, as stored on disk.
+    pub fn collision_debug_wireframe(&self, mode: u8, eye: [f32; 3]) -> Result<(DebugVolumeMesh, String)> {
+        let world = self.models.first().ok_or_else(|| invalid("RBSP has no world model"))?;
+        let extent = world.mins.iter().chain(world.maxs.iter())
+            .map(|value| value.abs()).fold(1024.0_f32, f32::max) * 2.0;
+        let mut mesh = DebugVolumeMesh::default();
+        let mut leaf_info = None;
+        let mut references: Vec<usize> = if mode == 1 {
+            world.brushes.clone().collect()
+        } else {
+            let tree = self.collision.as_ref().ok_or_else(|| invalid("no BSP collision tree"))?;
+            if !eye.iter().all(|v| v.is_finite()) || tree.nodes.is_empty() {
+                return Err(invalid("invalid collision debug eye/tree"));
+            }
+            let mut node = 0_i32;
+            while node >= 0 {
+                let record = &tree.nodes[node as usize];
+                let plane = self.planes[record.plane];
+                let distance = (0..3).map(|i| eye[i] * plane.normal[i]).sum::<f32>() - plane.distance;
+                node = record.children[usize::from(distance < 0.0)];
+            }
+            let index = (-(node + 1)) as usize;
+            let leaf = &tree.leaves[index];
+            let mins = leaf.mins.map(|v| v as f32);
+            let maxs = leaf.maxs.map(|v| v as f32);
+            if (0..3).all(|axis| mins[axis] <= maxs[axis]) {
+                let corner = |i: usize| std::array::from_fn(|axis| if i & (1 << axis) == 0 { mins[axis] } else { maxs[axis] });
+                for i in 0..8 {
+                    for axis in 0..3 {
+                        if i & (1 << axis) == 0 {
+                            mesh.push_line(corner(i), corner(i | (1 << axis)), [255, 80, 80, 255]);
+                        }
+                    }
+                }
+            }
+            leaf_info = Some((index, leaf.cluster, leaf.area, leaf.brushes.len(), leaf.surfaces.len()));
+            tree.leaf_brushes[leaf.brushes.clone()].to_vec()
+        };
+        references.sort_unstable();
+        references.dedup();
+        let mut solid_count = 0;
+        let mut clip_count = 0;
+        let mut terrain_count = 0;
+        let unique_count = references.len();
+        for index in references {
+            // Leaf references describe static world brushes, not transformed movers.
+            if !world.brushes.contains(&index) { continue; }
+            let brush = &self.brushes[index];
+            let Some(shader) = self.shaders.get(brush.shader) else { continue };
+            let contents = shader.contents;
+            if contents & CONTENTS_SOLID != 0 { solid_count += 1; }
+            if contents & CONTENTS_CLIP_MASK != 0 { clip_count += 1; }
+            if contents & CONTENTS_TERRAIN != 0 { terrain_count += 1; }
+            let color = if contents & CONTENTS_SOLID != 0 { [64, 255, 96, 255] }
+                else if contents & CONTENTS_CLIP_MASK != 0 { clip_color(contents) }
+                else if contents & CONTENTS_TERRAIN != 0 { [64, 180, 255, 255] }
+                else { continue };
+            if mode == 3 { continue; }
+            for side in brush.sides.clone() {
+                let polygon = brush_side_polygon(self, brush, side, extent)?;
+                if polygon.len() < 3 { continue; }
+                let base = mesh.positions.len() as u32;
+                let count = polygon.len() as u32;
+                mesh.positions.extend_from_slice(&polygon);
+                mesh.colors.extend(std::iter::repeat(color).take(polygon.len()));
+                for i in 0..count {
+                    mesh.line_indices.extend_from_slice(&[base + i, base + (i + 1) % count]);
+                }
+            }
+        }
+        let info = if let Some((leaf, cluster, area, raw, surfaces)) = leaf_info {
+            format!("leaf {leaf}, cluster {cluster}, area {area}: {raw} brush refs, {unique_count} unique, {surfaces} surface refs")
+        } else { format!("world: {unique_count} brush records") };
+        Ok((mesh, format!("{info}; {solid_count} solid, {clip_count} clip, {terrain_count} terrain (contents may overlap)")))
+    }
+
     /// Builds the trigger-volume and clip-brush overlay meshes once per map.
     ///
     /// Triggers are the brush models of entities whose classname starts with

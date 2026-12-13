@@ -31,16 +31,20 @@ fn base_exposure(e:f64)->f64 {
 /// Shortest-arc quaternion rotation as Three's setFromUnitVectors + slerpQuaternions.
 fn turn_key(sun:Vec3,moon:Vec3,t:f64)->Vec3 {
     if t==0.{return sun;}if t==1.{return moon;}
-    let axis=cross(sun,moon);let r=1.+dot(sun,moon);let len=(dot(axis,axis)+r*r).sqrt();let q=scale(axis,1./len);let w=r/len;
+    let axis=cross(sun,moon);let r=1.+dot(sun,moon);let len=(dot(axis,axis)+r*r).sqrt();if len<1e-10{let axis=norm(cross(sun,if sun[1].abs()>0.9{[1.,0.,0.]}else{[0.,1.,0.]}));return add(scale(sun,(PI*t).cos()),scale(cross(axis,sun),(PI*t).sin()));}let q=scale(axis,1./len);let w=r/len;
     let (q,w)=if w>=1.-f64::EPSILON {let v=scale(q,t);let a=1.+t*(w-1.);let l=(dot(v,v)+a*a).sqrt();(scale(v,1./l),a/l)}else{let half=w.acos();let sine=(1.-w*w).sqrt();(scale(q,(t*half).sin()/sine),((1.-t)*half).sin()/sine+w*(t*half).sin()/sine)};
     let uv=scale(cross(q,sun),2.);add(add(sun,scale(uv,w)),cross(q,uv))
 }
+/// Host bridge only: the upstream standalone clock retains its authored defaults.
 #[derive(Clone,Copy,Debug)]
-pub struct DaySnapshot {pub hour:f64,pub day:u64,pub sun_dir:Vec3,pub moon_dir:Vec3,pub moon_sun_dir:Vec3,pub key_dir:Vec3,pub handoff:f64,pub elevation:f64,pub azimuth:f64,pub moon_elevation:f64,pub moon_azimuth:f64,pub moon_phase:f64,pub moon_illumination:f64,pub moon_visibility:f64,pub moon_key_gain:f64,pub star_frame:[f64;9],pub daylight:f64,pub night_visibility:f64,pub exposure:f64,pub overcast_adaptation:f64,pub night_sky_level:f64}
+pub struct EngineLighting {pub sun:Vec3,pub sun_color:Vec3,pub sun_intensity:f64,pub moon_intensity:f64,pub night_sky:f64,pub sun_size:f64,pub moon_size:f64}
+#[derive(Clone,Copy,Debug)]
+pub struct DaySnapshot {pub engine:Option<EngineLighting>,pub hour:f64,pub day:u64,pub sun_dir:Vec3,pub moon_dir:Vec3,pub moon_sun_dir:Vec3,pub key_dir:Vec3,pub handoff:f64,pub elevation:f64,pub azimuth:f64,pub moon_elevation:f64,pub moon_azimuth:f64,pub moon_phase:f64,pub moon_illumination:f64,pub moon_visibility:f64,pub moon_key_gain:f64,pub star_frame:[f64;9],pub daylight:f64,pub night_visibility:f64,pub exposure:f64,pub overcast_adaptation:f64,pub night_sky_level:f64}
 #[derive(Clone,Copy,Debug)]
 pub struct NightWeights {pub display:f64,pub exposure:f64,pub stars:f64,pub sky:f64,pub ambient:f64,pub glow:f64,pub cloud_moon:f64}
 impl DaySnapshot {
-    pub fn weights(&self,cloud:f64)->NightWeights {let e=self.elevation;let rising=sun_rising(self.sun_dir);let night=1.-smoothstep(0.2,0.45,self.daylight);let clear=ramp(e,if rising{[-12.,-7.]}else{[-11.,-7.]});let display=mix(clear,night,cloud);let ambient=share(e,rising,cloud,[-12.,-7.],[-5.,1.],8.);NightWeights{display,exposure:mix(clear,ramp(e,[-5.,0.]),cloud),stars:if rising{display}else{mix(dusk(e,7.25),night,cloud)},sky:share(e,rising,cloud,[-13.,-3.],[-6.,2.],6.25),ambient,glow:ambient,cloud_moon:if rising{ramp(e,[-7.,-3.])}else{mix(dusk(e,9.),ramp(e,[-7.,-3.]),cloud)}}}
+    pub fn rising(&self)->bool {if self.engine.is_some(){self.hour<12.}else{sun_rising(self.sun_dir)}}
+    pub fn weights(&self,cloud:f64)->NightWeights {let e=self.elevation;let rising=self.rising();let night=1.-smoothstep(0.2,0.45,self.daylight);let clear=ramp(e,if rising{[-12.,-7.]}else{[-11.,-7.]});let display=mix(clear,night,cloud);let ambient=share(e,rising,cloud,[-12.,-7.],[-5.,1.],8.);NightWeights{display,exposure:mix(clear,ramp(e,[-5.,0.]),cloud),stars:if rising{display}else{mix(dusk(e,7.25),night,cloud)},sky:share(e,rising,cloud,[-13.,-3.],[-6.,2.],6.25),ambient,glow:ambient,cloud_moon:if rising{ramp(e,[-7.,-3.])}else{mix(dusk(e,9.),ramp(e,[-7.,-3.]),cloud)}}}
 }
 #[derive(Clone,Copy,Debug)]
 pub struct DayCycle {hour:f64,day:u64,phase:f64,moon:[f64;2],seconds_per_day:f64,lunar_days:f64,pub paused:bool,pub advance_moon_phase:bool}
@@ -53,13 +57,16 @@ impl DayCycle {
     pub fn set_phase(&mut self,phase:f64)->Result<(), &'static str>{if !phase.is_finite(){return Err("nonfinite phase");}self.phase=wrap(phase,1.);Ok(())}
     /// Upstream MOON tunable (DayCycle.ts): elevation 15..40 degrees, turn -180..180 degrees from the noon meridian.
     pub fn set_moon(&mut self,elevation:f64,turn:f64)->Result<(), &'static str>{if !elevation.is_finite()||!turn.is_finite(){return Err("nonfinite moon");}self.moon=[elevation.clamp(15.,40.),turn.clamp(-180.,180.)];Ok(())}
+    pub fn set_engine_moon(&mut self,elevation:f64,turn:f64)->Result<(), &'static str>{if !elevation.is_finite()||!turn.is_finite(){return Err("nonfinite moon");}self.moon=[elevation.clamp(-90.,90.),turn.clamp(-180.,180.)];Ok(())}
     pub fn set_day_length(&mut self,seconds:f64)->Result<(), &'static str>{if !seconds.is_finite()||seconds<=0.{return Err("invalid day length");}self.seconds_per_day=seconds;Ok(())}
     pub fn set_lunar_period(&mut self,days:f64)->Result<(), &'static str>{if !days.is_finite()||days<=0.{return Err("invalid lunar period");}self.lunar_days=days;Ok(())}
     pub fn advance(&mut self,dt:f64)->Result<(), &'static str>{if !dt.is_finite()||dt<0.{return Err("invalid day dt");}if self.paused||dt==0.{return Ok(());}let days=dt/self.seconds_per_day;let hours=self.hour+days*24.;let step=if self.advance_moon_phase{days/self.lunar_days}else{0.};if !hours.is_finite()||!step.is_finite(){return Err("clock overflow");}self.day=self.day.checked_add((hours/24.).floor() as u64).ok_or("day overflow")?;self.hour=wrap(hours,24.);self.phase=wrap(self.phase+step,1.);Ok(())}
-    pub fn snapshot(&self)->DaySnapshot {
+    pub fn snapshot(&self)->DaySnapshot {self.snapshot_engine(None)}
+    pub fn snapshot_engine(&self,engine:Option<EngineLighting>)->DaySnapshot {
         let angle=(self.hour-12.)/24.*TAU;let c=angle.cos();let s=angle.sin();let sun=norm([INCLINATION.cos()*c*NOON_AZIMUTH.cos()+s*NOON_AZIMUTH.sin(),INCLINATION.sin()*c,INCLINATION.cos()*c*NOON_AZIMUTH.sin()-s*NOON_AZIMUTH.cos()]);
-        let e=self.moon[0]/DEG;let azimuth=NOON_AZIMUTH-self.moon[1]/DEG;let moon=[e.cos()*azimuth.cos(),e.sin(),e.cos()*azimuth.sin()];let mw=norm(add(west(),scale(moon,-dot(west(),moon))));let phase=self.phase*TAU;let moon_sun=add(scale(moon,phase.cos()),scale(mw,phase.sin()));
-        let elevation=sun[1].clamp(-1.,1.).asin()*DEG;let daylight=smoothstep(-7.,8.,elevation);let adaptation=1.+0.6*smoothstep(-14.,-5.,elevation)*(1.-smoothstep(4.,18.,elevation));let exposure=base_exposure(elevation);let visibility=smoothstep(0.,5.,-elevation);let handoff=ramp(elevation,[-2.5,-0.7]);
-        DaySnapshot{hour:self.hour,day:self.day,sun_dir:sun,moon_dir:moon,moon_sun_dir:moon_sun,key_dir:turn_key(sun,moon,handoff),handoff,elevation,azimuth:sun[2].atan2(sun[0])*DEG,moon_elevation:self.moon[0],moon_azimuth:moon[2].atan2(moon[0])*DEG,moon_phase:self.phase,moon_illumination:(1.-phase.cos())*0.5,moon_visibility:visibility,moon_key_gain:ramp(elevation,[-4.5,-2.5])*visibility,star_frame:star_frame(),daylight,night_visibility:1.-smoothstep(-15.,-3.,elevation),exposure,overcast_adaptation:5.*smoothstep(-6.,-1.,elevation)*(1.-daylight),night_sky_level:(4.4*1.25*adaptation/exposure).min(1.)}
+        let sun=engine.map_or(sun,|v|norm(v.sun));
+        let e=self.moon[0]/DEG;let azimuth=NOON_AZIMUTH-self.moon[1]/DEG;let moon=[e.cos()*azimuth.cos(),e.sin(),e.cos()*azimuth.sin()];let tangent=add(west(),scale(moon,-dot(west(),moon)));let mw=if dot(tangent,tangent)<1e-12{norm(cross(moon,[0.,1.,0.]))}else{norm(tangent)};let phase=self.phase*TAU;let moon_sun=add(scale(moon,phase.cos()),scale(mw,phase.sin()));
+        let elevation=sun[1].clamp(-1.,1.).asin()*DEG;let daylight=smoothstep(-7.,8.,elevation);let adaptation=1.+0.6*smoothstep(-14.,-5.,elevation)*(1.-smoothstep(4.,18.,elevation));let exposure=base_exposure(elevation);let visibility=smoothstep(0.,5.,-elevation)*if engine.is_some(){smoothstep(0.,0.5,self.moon[0])}else{1.};let handoff=ramp(elevation,[-2.5,-0.7]);
+        DaySnapshot{engine,hour:self.hour,day:self.day,sun_dir:sun,moon_dir:moon,moon_sun_dir:moon_sun,key_dir:turn_key(sun,moon,handoff),handoff,elevation,azimuth:sun[2].atan2(sun[0])*DEG,moon_elevation:self.moon[0],moon_azimuth:moon[2].atan2(moon[0])*DEG,moon_phase:self.phase,moon_illumination:(1.-phase.cos())*0.5,moon_visibility:visibility,moon_key_gain:ramp(elevation,[-4.5,-2.5])*visibility,star_frame:star_frame(),daylight,night_visibility:1.-smoothstep(-15.,-3.,elevation),exposure,overcast_adaptation:5.*smoothstep(-6.,-1.,elevation)*(1.-daylight),night_sky_level:(4.4*1.25*adaptation/exposure).min(1.)}
     }
 }

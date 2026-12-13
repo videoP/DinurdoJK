@@ -105,7 +105,7 @@ impl App {
             ui::VIDEO_ROW_MAX_FRAME_LATENCY => {
                 self.set_max_frame_latency(defaults.max_frame_latency);
             }
-            ui::VIDEO_ROW_QUALITY_PRESET => self.apply_quality_preset(QualityPreset::Low),
+            ui::VIDEO_ROW_QUALITY_PRESET => self.queue_settings_update(crate::app::display::SettingsUpdateAction::Preset(QualityPreset::Low)),
             ui::VIDEO_ROW_FPS_CAP => self.set_fps_cap(defaults.fps_cap),
             ui::VIDEO_ROW_BRIGHTNESS => self.set_gamma(defaults.gamma),
             ui::VIDEO_ROW_MODEL_BRIGHTNESS => {

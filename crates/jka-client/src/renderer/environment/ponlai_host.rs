@@ -73,7 +73,7 @@ impl crate::renderer::Renderer {
         if self.ponlai_host.is_none(){self.ponlai_host=Some(Host::new(cache_root));}
         self.ponlai_host.as_mut().unwrap().desire(request,sun,language)
     }
-    pub(in crate::renderer) fn clear_ponlai_cached_request(&mut self){self.ponlai_shadow_pending=None;if let Some(host)=self.ponlai_host.as_mut(){host.clear();}self.ponlai_cached_sky=None;}
+    pub(in crate::renderer) fn clear_ponlai_cached_request(&mut self){self.ponlai_shadow_pending=None;if let Some(host)=self.ponlai_host.as_mut(){host.clear();}self.ponlai_cached_sky=None;self.ponlai_relight.clear_installed();}
     /// Do not carry a prior map's frozen depth texture or old panorama into a new map.
     pub(in crate::renderer) fn reset_ponlai_cached_world(&mut self){
         self.ponlai_selection=Selection::default();
@@ -83,7 +83,7 @@ impl crate::renderer::Renderer {
             self.pipeline_jobs.cancel_slot("ponlai-native",0);
             self.pipeline_jobs.cancel_slot("ponlai-bsp-display",0);
         }
-        self.ponlai_cached_sky=None;
+        self.ponlai_cached_sky=None;self.ponlai_relight.clear_installed();
     }
 }
 
@@ -97,7 +97,8 @@ struct SelectionKey { hour: u32, moon: u32, slang: bool, clouds: bool, stops: i3
     /// MOON elevation/turn (centidegrees), full face size.
     weather: u8, wind: [u32;2], cover: u32, fog: u8, moon_at: [i32;2], size: u32,
     /// Upstream debug tunables (clouds, decked-sky haze).
-    tune: u64 }
+    tune: u64,
+    sun: [u32;3], sun_color: [u32;3], sun_intensity: u32, moon_intensity: u32, night_sky: u32, sun_size: u32, moon_size: u32 }
 #[derive(Default)]
 pub(in crate::renderer) struct Selection {
     observed: Option<(SelectionKey, std::time::Instant)>,
@@ -134,13 +135,16 @@ impl crate::renderer::Renderer {
         let (moon_elevation,moon_azimuth)=self.blue_water_moon_angles();
         let (moon_up,moon_turn)=super::ponlai::day_cycle::moon_placement(crate::renderer::lighting::sun::moon_vector(moon_elevation,moon_azimuth).to_array().map(f64::from));
         let wind=self.weather_wind.sanitize();
+        let sun=self.active_sun();
         let key=SelectionKey {hour:self.ponlai_hour.to_bits(),moon:env.moon_phase.to_bits(),slang:self.shader_input_mode==5,clouds:self.ponlai_clouds_enabled,
             stops:super::ponlai::frozen_request::pre_exposure_stops(self.ponlai_selection.last_ev),
             weather:env.ponlai_weather,wind:[wind.speed.to_bits(),wind.direction.to_bits()],cover:env.ponlai_cloud_cover.to_bits(),
             fog:u8::from(env.ponlai_day_fog)|u8::from(env.ponlai_sea_fog)<<1,
             moon_at:[(moon_up*100.).round() as i32,(moon_turn*100.).round() as i32],
             size:super::blue_water_sky::baked_sky_face_size(self.picmip),
-            tune:ponlai_tune(&env.ponlai_tune).digest()};
+            tune:ponlai_tune(&env.ponlai_tune).digest(),
+            sun:sun.direction.map(|v|(-v).to_bits()), sun_color:sun.color.map(f32::to_bits),
+            sun_intensity:sun.intensity.to_bits(),moon_intensity:env.effective_moon_intensity().to_bits(),night_sky:env.night_sky.to_bits(),sun_size:env.sun_size.to_bits(),moon_size:env.moon_size.to_bits()};
         let now=std::time::Instant::now();
         if self.ponlai_selection.observed.map(|(k,_)|k)!=Some(key) {
             // A new P from the meter is not a settings edit: full capture, no quiet period or preview.
@@ -201,7 +205,7 @@ impl crate::renderer::Renderer {
         let [wind_speed,wind_direction]=key.wind.map(f32::from_bits);
         let heading=f64::from((180.0-wind_direction).rem_euclid(360.0));
         let sky=[Sky::Clear,Sky::Fair,Sky::Cloudy,Sky::Overcast][usize::from(key.weather.min(3))];
-        let weather=if key.clouds{match Weather::new(sky,None,Some(heading)){Ok(w)=>w,Err(e)=>{eprintln!("[PONLAI] weather: {e}");return;}}}else{Weather::cloudless()};
+        let weather=match Weather::new(sky,None,Some(heading)){Ok(w)=>w,Err(e)=>{eprintln!("[PONLAI] weather: {e}");return;}};
         let h=weather.state().wind_direction.to_radians();
         let cover=f32::from_bits(key.cover);
         let size=key.size;
@@ -213,7 +217,15 @@ impl crate::renderer::Renderer {
             sky_fill:1.,exposure_offset:0.,cube_size:size,cloud_view_size:[view;2],haze_subsamples:if preview{1}else{4},
             light_taps:6,band_push:0.,day_fog:key.fog&1!=0,sea_fog:key.fog&2!=0,
             moon:[f64::from(key.moon_at[0])/100.,f64::from(key.moon_at[1])/100.],
-            cloud_cover:(key.clouds&&cover>=0.).then_some(f64::from(cover)),
+            cloud_cover:if !key.clouds {Some(0.)} else {(cover>=0.).then_some(f64::from(cover))},
+            engine:Some(super::ponlai::day_cycle::EngineLighting{
+                sun:key.sun.map(|v|f64::from(f32::from_bits(v))),
+                sun_color:key.sun_color.map(|v|f64::from(f32::from_bits(v))),
+                sun_intensity:f64::from(f32::from_bits(key.sun_intensity)),
+                moon_intensity:f64::from(f32::from_bits(key.moon_intensity)),
+                night_sky:f64::from(f32::from_bits(key.night_sky)),
+                sun_size:f64::from(f32::from_bits(key.sun_size)),moon_size:f64::from(f32::from_bits(key.moon_size)),
+            }), clouds_enabled:key.clouds,
             wind_speed:Some(f64::from(wind_speed/crate::ocean::OCEAN_UNITS_PER_METER)),
             settle_cycles:if preview{0}else{super::ponlai::cloud_schedule::SETTLE_CYCLES},cached:!preview,
             tune:ponlai_tune(&self.blue_water_environment.ponlai_tune)};

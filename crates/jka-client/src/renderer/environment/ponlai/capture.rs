@@ -38,16 +38,28 @@ pub struct Cube {
     pub(super) irradiance_texture:wgpu::Texture,
     /// Original sky-probe RGBA32F (RGB irradiance, alpha log2 meter luminance).
     pub irradiance:wgpu::TextureView,
-    pub(super) faces:[wgpu::TextureView;6],
+    pub(super) faces:[wgpu::TextureView;5],
+    pub(super) down_texture:wgpu::Texture,
+    pub(super) down:wgpu::TextureView,
+    /// The environment's source baked with this cube (sky_bake ENVIRONMENT_SOURCE equirect,
+    /// radiance x 2^panoramaStops); `environment_read` undoes that store.
+    pub(super) environment_texture:wgpu::Texture,
+    pub environment:wgpu::TextureView,
+    pub environment_read:f32,
 }
 impl Cube {
     pub(super) fn new(device:&wgpu::Device,key:CaptureKey)->Self{
-        let texture=device.create_texture(&wgpu::TextureDescriptor{label:Some("Ponlai visible dome cube"),size:wgpu::Extent3d{width:key.size,height:key.size,depth_or_array_layers:6},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::Rgba16Float,usage:wgpu::TextureUsages::RENDER_ATTACHMENT|wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_SRC|wgpu::TextureUsages::COPY_DST,view_formats:&[]});
-        let view=texture.create_view(&wgpu::TextureViewDescriptor{dimension:Some(wgpu::TextureViewDimension::Cube),..Default::default()});
+        let texture=device.create_texture(&wgpu::TextureDescriptor{label:Some("Ponlai visible dome cube"),size:wgpu::Extent3d{width:key.size,height:key.size,depth_or_array_layers:5},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::Rgba16Float,usage:wgpu::TextureUsages::RENDER_ATTACHMENT|wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_SRC|wgpu::TextureUsages::COPY_DST,view_formats:&[]});
+        let view=texture.create_view(&wgpu::TextureViewDescriptor{dimension:Some(wgpu::TextureViewDimension::D2Array),..Default::default()});
         let faces=std::array::from_fn(|i|texture.create_view(&wgpu::TextureViewDescriptor{dimension:Some(wgpu::TextureViewDimension::D2),base_array_layer:i as u32,array_layer_count:Some(1),..Default::default()}));
+        let down_texture=device.create_texture(&wgpu::TextureDescriptor{label:Some("Ponlai visible background 2x2"),size:wgpu::Extent3d{width:2,height:2,depth_or_array_layers:1},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::Rgba16Float,usage:wgpu::TextureUsages::RENDER_ATTACHMENT|wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_SRC|wgpu::TextureUsages::COPY_DST,view_formats:&[]});
+        let down=down_texture.create_view(&Default::default());
         let irradiance_texture=device.create_texture(&wgpu::TextureDescriptor{label:Some("Ponlai frozen incident irradiance"),size:wgpu::Extent3d{width:1,height:1,depth_or_array_layers:1},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::Rgba32Float,usage:wgpu::TextureUsages::COPY_SRC|wgpu::TextureUsages::COPY_DST|wgpu::TextureUsages::TEXTURE_BINDING,view_formats:&[]});
         let irradiance=irradiance_texture.create_view(&Default::default());
-        Self{key,texture,view,faces,irradiance_texture,irradiance}
+        let [w,h]=super::sky_bake::ENVIRONMENT_SOURCE;
+        let environment_texture=device.create_texture(&wgpu::TextureDescriptor{label:Some("Ponlai frozen environment source"),size:wgpu::Extent3d{width:w,height:h,depth_or_array_layers:1},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::Rgba16Float,usage:wgpu::TextureUsages::COPY_SRC|wgpu::TextureUsages::COPY_DST|wgpu::TextureUsages::TEXTURE_BINDING,view_formats:&[]});
+        let environment=environment_texture.create_view(&Default::default());
+        Self{key,texture,view,faces,down_texture,down,irradiance_texture,irradiance,environment_texture,environment,environment_read:0.}
     }
     /// Undo the original dome's pre-exposure when consuming this linear capture.
     /// This is NOT the final display exposure or tone curve.
@@ -56,29 +68,22 @@ impl Cube {
     pub fn pre_exposure_stops(&self)->i32{f32::from_bits(self.key.pre_exposure_bits).log2().round() as i32}
 }
 struct Pending {cube:Cube,irradiance_encoded:bool,next:u32,eye:glam::Vec3,velocity:wgpu::TextureView,meter:wgpu::TextureView,done:Option<Arc<AtomicBool>>}
-/// Blue Water's rule for the downward face (blue_water_sky.rs BAKED_SKY_DOWN_SIZE): the
-/// unimportant -Y face is a real 2x2 render of the sky, bilinearly expanded to the face.
-const DOWN_SIZE:u32=2;
-struct Down {color:wgpu::TextureView,velocity:wgpu::TextureView,meter:wgpu::TextureView,expand:super::cloud_runtime::Raster,sampler:wgpu::Sampler}
-pub struct Capture {dome:RasterPass,active:Option<Cube>,pending:Option<Pending>,down:Down}
+/// Five high-resolution faces, in cube order with -Y omitted.
+const VISIBLE_FACES:[u32;5]=[0,1,2,4,5];
+pub struct Capture {dome:RasterPass,active:Option<Cube>,pending:Option<Pending>}
 impl Capture {
     /// Compile once on the pipeline worker. Capture size and time changes do not
     /// rebuild the pipeline. Use the upstream scene MRT formats, including R16 meter.
     pub fn new(device:&wgpu::Device,language:ShaderLanguage)->Result<Self,String>{
         let dome=RasterPass::new_mirrored_dome(device,language,&[wgpu::TextureFormat::Rgba16Float,wgpu::TextureFormat::Rgba16Float,wgpu::TextureFormat::R16Float])?;
-        let small=|label,format|device.create_texture(&wgpu::TextureDescriptor{label:Some(label),size:wgpu::Extent3d{width:DOWN_SIZE,height:DOWN_SIZE,depth_or_array_layers:1},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format,usage:wgpu::TextureUsages::RENDER_ATTACHMENT|wgpu::TextureUsages::TEXTURE_BINDING,view_formats:&[]}).create_view(&Default::default());
-        use super::cloud_runtime::{Raster,MIP,MIP_SLANG};
-        let expand=Raster::build(device,"Ponlai down face expand",MIP,wgpu::TextureFormat::Rgba16Float,match language{ShaderLanguage::Wgsl=>None,ShaderLanguage::SlangExperimental=>Some(MIP_SLANG)})?;
-        let sampler=device.create_sampler(&wgpu::SamplerDescriptor{label:Some("Ponlai down face bilinear"),mag_filter:wgpu::FilterMode::Linear,min_filter:wgpu::FilterMode::Linear,..Default::default()});
-        let down=Down{color:small("Ponlai down face 2x2",wgpu::TextureFormat::Rgba16Float),velocity:small("Ponlai down face velocity",wgpu::TextureFormat::Rgba16Float),meter:small("Ponlai down face meter",wgpu::TextureFormat::R16Float),expand,sampler};
-        Ok(Self{dome,active:None,pending:None,down})
+        Ok(Self{dome,active:None,pending:None})
     }
     pub fn resources(&self)->impl Iterator<Item=(u32,u32,&'static str,&'static str,&'static str)>+'_ {self.dome.resources()}
     pub fn active(&self)->Option<&Cube>{self.active.as_ref()}
     /// Transfer the published result to the gameplay display owner.
     pub fn take_active(&mut self)->Option<Cube>{self.active.take()}
     pub fn cancel_pending(&mut self){self.pending=None;}
-    /// Retain the old active cube until all six new draws have finished on the GPU.
+    /// Retain the old active cube until all five new draws have finished on the GPU.
     /// Coalescing slider changes is the host's responsibility; replacing pending
     /// drops its handles, not the previous published sky or already submitted work.
     pub fn request(&mut self,device:&wgpu::Device,key:CaptureKey,eye:glam::Vec3)->Result<bool,String>{
@@ -96,32 +101,56 @@ impl Capture {
         if p.irradiance_encoded||p.next!=0||source.format()!=wgpu::TextureFormat::Rgba32Float||source.size()!= (wgpu::Extent3d{width:1,height:1,depth_or_array_layers:1}){return Err("invalid frozen Ponlai irradiance source".into());}
         encoder.copy_texture_to_texture(source.as_image_copy(),p.cube.irradiance_texture.as_image_copy(),source.size());p.irradiance_encoded=true;Ok(())
     }
-    pub fn next_camera(&self)->Option<(u32,FaceCamera)>{let p=self.pending.as_ref()?;if p.next>=6{return None;}Some((p.next,FaceCamera::new(p.next,p.cube.key.size,p.eye).ok()?))}
+    /// Freeze the environment's source with the irradiance, in the same submission.
+    pub(super) fn freeze_environment(&mut self,encoder:&mut wgpu::CommandEncoder,source:&wgpu::Texture,read:f64)->Result<(),String>{
+        let p=self.pending.as_mut().ok_or("no pending Ponlai capture")?;
+        if p.next!=0||source.format()!=wgpu::TextureFormat::Rgba16Float||source.size()!=p.cube.environment_texture.size()||!read.is_finite()||read<=0.{return Err("invalid frozen Ponlai environment source".into());}
+        encoder.copy_texture_to_texture(source.as_image_copy(),p.cube.environment_texture.as_image_copy(),source.size());p.cube.environment_read=read as f32;Ok(())
+    }
+    /// Clear the independent lower background in pre-exposed linear radiance.
+    /// Uses the same diffuse sea-body and night-ambient inputs as SkyBake, without
+    /// directional sea-sun, celestial discs, clouds or haze. No new environment bake.
+    pub(super) fn freeze_background(&self,encoder:&mut wgpu::CommandEncoder,state:&super::sky_track::FrameState)->Result<(),String>{
+        let p=self.pending.as_ref().ok_or("no pending Ponlai capture")?;
+        if !p.irradiance_encoded||p.next!=0{return Err("invalid Ponlai background freeze".into());}
+        let scalar=|name|state.get(name).and_then(|v|v.first()).copied().filter(|v|v.is_finite()).ok_or_else(||format!("invalid Ponlai background {name}"));
+        let night:[f64;3]=state.get("sky.displayNightAmbient").ok_or("missing Ponlai night ambient")?.try_into().map_err(|_|"invalid Ponlai night ambient")?;
+        let ambient=scalar("sky.displayAmbientGain")?;
+        let day=scalar("sky.daySky")?.max(0.)*scalar("sky.grade.daylight")?.clamp(0.,1.);
+        let illum=scalar("sky.sunIlluminance")?/16.;
+        let pre=f64::from(f32::from_bits(p.cube.key.pre_exposure_bits));
+        if night.iter().any(|v|!v.is_finite()){return Err("nonfinite Ponlai night ambient".into());}
+        let engine_floor=scalar("engine.skyControls")?;
+        let rgb=background_rgb(night,ambient,day,illum,pre);
+        let rgb:[f64;3]=std::array::from_fn(|i|(rgb[i]+[0.006,0.0105,0.02][i]*engine_floor*pre).clamp(0.,65504.));
+        if rgb.iter().any(|v|!v.is_finite()){return Err("nonfinite Ponlai background".into());}
+        let attachments=[Some(wgpu::RenderPassColorAttachment{view:&p.cube.down,depth_slice:None,resolve_target:None,ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color{r:rgb[0],g:rgb[1],b:rgb[2],a:1.}),store:wgpu::StoreOp::Store}})];
+        let _pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("Ponlai diffuse lower background"),color_attachments:&attachments,..Default::default()});
+        Ok(())
+    }
+    pub fn next_camera(&self)->Option<(u32,FaceCamera)>{let p=self.pending.as_ref()?;let face=*VISIBLE_FACES.get(p.next as usize)?;Some((face,FaceCamera::new(face,p.cube.key.size,p.eye).ok()?))}
     /// Install only a validated completed disk capture for the current desired key.
     pub fn install_cached(&mut self, cube:Cube, desired:&CaptureKey)->bool {
         if &cube.key!=desired{return false;}
         self.pending=None;self.active=Some(cube);true
     }
-    pub fn progress(&self)->Option<(u32,u32)>{self.pending.as_ref().map(|p|(p.next,6))}
+    pub fn progress(&self)->Option<(u32,u32)>{self.pending.as_ref().map(|p|(p.next,5))}
     /// One face per call: caller has already encoded its cloud/view/haze work and
     /// frozen the matching lighting state. We submit the encoder together with the
     /// dome draw, so the completion callback never races an unsubmitted command.
     /// Missing uniforms/bindings cause an error, never a substitute sky.
     pub fn submit_face(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,mut encoder:wgpu::CommandEncoder,key:&CaptureKey,face:u32,mut snapshot:Snapshot,resources:&[(u32,u32,wgpu::BindingResource<'_>)])->Result<(),String>{
         let p=self.pending.as_mut().ok_or("no pending Ponlai capture")?;
-        if !p.irradiance_encoded||&p.cube.key!=key||face!=p.next||face>=6{return Err("stale or out-of-order Ponlai face".into());}
-        let down=face==3;
-        let cam=FaceCamera::new(face,if down{DOWN_SIZE}else{key.size},p.eye)?;
+        if !p.irradiance_encoded||&p.cube.key!=key||VISIBLE_FACES.get(p.next as usize)!=Some(&face){return Err("stale or out-of-order Ponlai face".into());}
+        let cam=FaceCamera::new(face,key.size,p.eye)?;
         snapshot.dome_camera(cam.projection,cam.view,cam.eye,cam.projection*cam.view,cam.eye,[cam.size;2],[0.,0.])?;
         snapshot.set(1,0,"preExposure.scale",&[f32::from_bits(key.pre_exposure_bits) as f64])?;
-        if down{
-            self.dome.encode(device,&mut encoder,&snapshot,resources,&[&self.down.color,&self.down.velocity,&self.down.meter])?;
-            self.down.expand.encode(device,&mut encoder,&self.down.sampler,&self.down.color,&p.cube.faces[3]);
-        }else{
-            self.dome.encode(device,&mut encoder,&snapshot,resources,&[&p.cube.faces[face as usize],&p.velocity,&p.meter])?;
-        }
+        // Side faces only need the upper hemisphere. The display clamps horizon
+        // samples to the last valid row and fades into the independent background.
+        let scissor=if face==2{None}else{Some([0,0,key.size,key.size.div_ceil(2)])};
+        self.dome.encode_scissored(device,&mut encoder,&snapshot,resources,&[&p.cube.faces[p.next as usize],&p.velocity,&p.meter],scissor)?;
         queue.submit([encoder.finish()]);p.next+=1;
-        if p.next==6{let done=Arc::new(AtomicBool::new(false));let flag=done.clone();queue.on_submitted_work_done(move||flag.store(true,Ordering::Release));p.done=Some(done);}
+        if p.next==5{let done=Arc::new(AtomicBool::new(false));let flag=done.clone();queue.on_submitted_work_done(move||flag.store(true,Ordering::Release));p.done=Some(done);}
         Ok(())
     }
     /// Poll from the normal frame loop after device polling, without a CPU wait.
@@ -132,8 +161,18 @@ impl Capture {
     }
 }
 
+fn background_rgb(night:[f64;3],ambient:f64,day:f64,illum:f64,pre:f64)->[f64;3]{
+    let body=[0.0045,0.0125,0.0140];
+    std::array::from_fn(|i|((body[i]*illum*day+night[i].max(0.))*ambient*pre).clamp(0.,65504.))
+}
+
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn background_is_diffuse_and_preexposed(){
+        assert_eq!(VISIBLE_FACES,[0,1,2,4,5]);
+        assert_eq!(background_rgb([0.01,0.02,0.03],0.5,0.,1.,2.),[0.01,0.02,0.03]);
+        assert_eq!(background_rgb([0.;3],1.,1.,1.,1.),[0.0045,0.0125,0.014]);
+    }
     #[test]fn cube_uvs_match_wgpu(){
         use glam::{Vec3 as V,Vec4};
         let frames=[(V::X,V::NEG_Z,V::NEG_Y),(V::NEG_X,V::Z,V::NEG_Y),(V::Y,V::X,V::Z),(V::NEG_Y,V::X,V::NEG_Z),(V::Z,V::X,V::NEG_Y),(V::NEG_Z,V::NEG_X,V::NEG_Y)];

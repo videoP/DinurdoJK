@@ -131,7 +131,7 @@ impl App {
         rows.display_last(&if v.hdr_peak == 0.0 { "Auto".to_owned() } else { format!("{:.0} nits", v.hdr_peak) });
         rows.disable_last(!native);
         rows.switch(step(u::VIDEO_ROW_FLOAT_LIGHTMAP, usize::from(v.float_lightmap)), "Float lightmaps",
-            "Rend2-compatible HDR baked lighting. While HDR is on, loads maps/<map>/lm_XXXX.hdr companions into FP16 when they exist; ordinary JKA lightmaps are promoted to FP16 otherwise. With a map loaded, Apply Video Settings reloads it.",
+            "Rend2-compatible HDR baked lighting. While HDR is on, loads maps/<map>/lm_XXXX.hdr companions into FP16 when they exist; ordinary JKA lightmaps are promoted to FP16 otherwise. With a map loaded, the pending renderer update reloads it.",
             "r_floatLightmap", v.float_lightmap);
         rows.reset_by(on_off(d.float_lightmap), vreset(u::VIDEO_ROW_FLOAT_LIGHTMAP));
         rows.pending_key("float_lightmap");

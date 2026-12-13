@@ -294,8 +294,7 @@ fn celestial_radiance(direction: vec3<f32>) -> vec3<f32> {
     if sky.night > 0.0 && direction.y > sky.star_horizon {
         let galactic = to_galactic(direction);
         let s = stars(galactic, direction, pixel);
-        // `sky.haze.z` is the host's night sky brightness: it dims the dome's flat glow only, not the Milky Way, the
-        // stars, or the environment bake's glow (`celestial_diffuse_radiance`).
+        // Scale the same flat glow in the dome and environment bake, not the stars or Milky Way.
         result += (s + (milky_way(galactic, 0.0) + NIGHT_GLOW * sky.haze.z) * sky.milky_way) * (1.0 - moon_cover(direction, sky.moon_direction, pixel));
     }
     return result;
@@ -305,7 +304,7 @@ fn celestial_radiance(direction: vec3<f32>) -> vec3<f32> {
 fn celestial_diffuse_radiance(direction: vec3<f32>) -> vec3<f32> {
     var result = moon_glow(direction, sky.bake_spread) * sky.discs.z;
     if sky.milky_way > 0.0 {
-        result += (milky_way(to_galactic(direction), sky.bake_level) + NIGHT_GLOW) * sky.milky_way;
+        result += (milky_way(to_galactic(direction), sky.bake_level) + NIGHT_GLOW * sky.haze.z) * sky.milky_way;
     }
     return result * smoothstep(-0.02, 0.02, direction.y);
 }

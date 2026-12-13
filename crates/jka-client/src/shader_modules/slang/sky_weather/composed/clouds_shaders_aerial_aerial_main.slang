@@ -9,9 +9,9 @@ uint2 djk_dimensions(RWTexture2D<float4> tex) { uint w,h; tex.GetDimensions(w,h)
 void djk_store(RWTexture2D<float4> tex, int2 coord, float4 val) { tex[coord] = val; }
 uint3 djk_dimensions(RWTexture3D<float4> tex) { uint w,h,d; tex.GetDimensions(w,h,d); return uint3(w,h,d); }
 void djk_store(RWTexture3D<float4> tex, int3 coord, float4 val) { tex[coord] = val; }
-uint2 djk_dimensions(Texture2D<float4> tex, uint lod = 0) { uint w,h, levels; tex.GetDimensions(lod,w,h,levels); return uint2(w,h); }
+#include "djk_shared/helpers__djk_dimensions_65d0cf2daef2.slang"
 float4 djk_load(Texture2D<float4> tex, int2 coord, int lod) { return tex.Load(int3(coord,lod)); }
-uint3 djk_dimensions(Texture3D<float4> tex, uint lod = 0) { uint w,h,d, levels; tex.GetDimensions(lod,w,h,d,levels); return uint3(w,h,d); }
+#include "djk_shared/helpers__djk_dimensions_227fbbb808fd.slang"
 float4 djk_load(Texture3D<float4> tex, int3 coord, int lod) { return tex.Load(int4(coord,lod)); }
 
 static const uint SLICES = 32u;
@@ -40,20 +40,7 @@ float lobe_share(float g, float mu) {
     }
     return (1.0 - g * g) / (2.0 * g) * (1.0 / (1.0 - g) - rsqrt(1.0 + g * g - 2.0 * g * mu));
 }
-
-struct SkyEnvironment {
-    float2 texel_size;
-    float max_mip;
-    float generation;
-    float3 light_direction;
-    float light_intensity;
-    float3 light_color;
-    float night;
-    float3 sun_direction;
-    float moon_phase;
-    float3 moon_direction;
-    float moon_illumination;
-};
+#include "djk_shared/interface__SkyEnvironment_66e9ff1fee45.slang"
 
 static const float CUBEUV_R1 = 0.8;
 
@@ -74,92 +61,16 @@ static const float CUBEUV_M5 = 3.0;
 static const float CUBEUV_R6 = 0.21;
 
 static const float CUBEUV_M6 = 4.0;
-
-float cube_uv_roughness_to_mip(float roughness) {
-    if (roughness >= CUBEUV_R1) {
-        return (CUBEUV_R0 - roughness) * (CUBEUV_M1 - CUBEUV_M0) / (CUBEUV_R0 - CUBEUV_R1) + CUBEUV_M0;
-    } else if (roughness >= CUBEUV_R4) {
-        return (CUBEUV_R1 - roughness) * (CUBEUV_M4 - CUBEUV_M1) / (CUBEUV_R1 - CUBEUV_R4) + CUBEUV_M1;
-    } else if (roughness >= CUBEUV_R5) {
-        return (CUBEUV_R4 - roughness) * (CUBEUV_M5 - CUBEUV_M4) / (CUBEUV_R4 - CUBEUV_R5) + CUBEUV_M4;
-    } else if (roughness >= CUBEUV_R6) {
-        return (CUBEUV_R5 - roughness) * (CUBEUV_M6 - CUBEUV_M5) / (CUBEUV_R5 - CUBEUV_R6) + CUBEUV_M5;
-    }
-    return -2.0 * log2(1.16 * roughness);
-}
-
-float cube_uv_face(float3 direction) {
-    let a = abs(direction);
-    if (a.x > a.z) {
-        if (a.x > a.y) {
-            return select(direction.x > 0.0, 0.0, 3.0);
-        }
-        return select(direction.y > 0.0, 1.0, 4.0);
-    }
-    if (a.z > a.y) {
-        return select(direction.z > 0.0, 2.0, 5.0);
-    }
-    return select(direction.y > 0.0, 1.0, 4.0);
-}
+#include "djk_shared/materials__cube_uv_roughness_to_mip_eb4bab556597.slang"
+#include "djk_shared/materials__cube_uv_face_70aa88027d7c.slang"
 
 static const float CUBEUV_MIN_MIP_LEVEL = 4.0;
-
-float2 cube_uv_face_uv(float3 direction, float face) {
-    float2 uv = {};
-    if (face == 0.0) {
-        uv = float2(direction.z, direction.y) / abs(direction.x);
-    } else if (face == 1.0) {
-        uv = float2(-direction.x, -direction.z) / abs(direction.y);
-    } else if (face == 2.0) {
-        uv = float2(-direction.x, direction.y) / abs(direction.z);
-    } else if (face == 3.0) {
-        uv = float2(-direction.z, direction.y) / abs(direction.x);
-    } else if (face == 4.0) {
-        uv = float2(-direction.x, direction.z) / abs(direction.y);
-    } else {
-        uv = float2(direction.x, direction.y) / abs(direction.z);
-    }
-    return 0.5 * (uv + 1.0);
-}
+#include "djk_shared/materials__cube_uv_face_uv_be678cf44818.slang"
 
 static const float CUBEUV_MIN_TILE_SIZE = 16.0;
-
-float2 cube_uv_texel(float3 direction, float mip_int_in, float max_mip) {
-    var face = cube_uv_face(direction);
-    let filter_int = max(CUBEUV_MIN_MIP_LEVEL - mip_int_in, 0.0);
-    let mip_int = max(mip_int_in, CUBEUV_MIN_MIP_LEVEL);
-    let face_size = exp2(mip_int);
-    var uv = cube_uv_face_uv(direction, face) * (face_size - 2.0) + 1.0;
-    if (face > 2.0) {
-        uv.y += face_size;
-        face -= 3.0;
-    }
-    uv.x += face * face_size;
-    uv.x += filter_int * 3.0 * CUBEUV_MIN_TILE_SIZE;
-    uv.y += 4.0 * (exp2(max_mip) - face_size);
-    return uv;
-}
-
-float4 cube_uv_bilinear_rgba(Texture2D<float4> atlas, SamplerState atlas_sampler, float2 texel_size, float max_mip, float3 direction, float mip_int) {
-    let uv = cube_uv_texel(direction, mip_int, max_mip) * texel_size;
-    return atlas.SampleLevel(atlas_sampler, uv, 0.0);
-}
-
-float4 env_radiance_and_clear(Texture2D<float4> atlas, SamplerState atlas_sampler, SkyEnvironment env, float3 direction, float roughness) {
-    let mip = clamp(cube_uv_roughness_to_mip(roughness), CUBEUV_M0, env.max_mip);
-    let mip_f = frac(mip);
-    let mip_int = floor(mip);
-    let color0 = cube_uv_bilinear_rgba(atlas, atlas_sampler, env.texel_size, env.max_mip, direction, mip_int);
-    if (mip_f == 0.0) {
-        return color0;
-    }
-    let color1 = cube_uv_bilinear_rgba(atlas, atlas_sampler, env.texel_size, env.max_mip, direction, mip_int + 1.0);
-    return lerp(color0, color1, mip_f);
-}
-
-float3 env_radiance(Texture2D<float4> atlas, SamplerState atlas_sampler, SkyEnvironment env, float3 direction, float roughness) {
-    return env_radiance_and_clear(atlas, atlas_sampler, env, direction, roughness).rgb;
-}
+#include "djk_shared/materials__cube_uv_texel_6638ad65243a.slang"
+#include "djk_shared/lighting__env_radiance_and_clear_15efaca32cbb.slang"
+#include "djk_shared/lighting__env_radiance_b2c6753c03dd.slang"
 
 [[vk::binding(0, 2)]] Texture2D<float4> env_atlas;
 
@@ -200,44 +111,7 @@ static const float AERIAL_SLICES = 32.0;
 float aerial_slice_distance(float k) {
     return AERIAL_NEAR * pow(AERIAL_FAR / AERIAL_NEAR, k / (AERIAL_SLICES - 1.0));
 }
-
-struct DensityProfileLayer {
-    float width;
-    float exp_term;
-    float exp_scale;
-    float linear_term;
-    float constant_term;
-    float padding_a;
-    float padding_b;
-    float padding_c;
-};
-
-struct DensityProfile {
-    DensityProfileLayer lower;
-    DensityProfileLayer upper;
-};
-
-struct AtmosphereParameters {
-    float3 solar_irradiance;
-    float sun_angular_radius;
-    float bottom_radius;
-    float top_radius;
-    float mie_phase_function_g;
-    float mu_s_min;
-    float3 rayleigh_scattering;
-    float padding_a;
-    float3 mie_scattering;
-    float padding_b;
-    float3 mie_extinction;
-    float padding_c;
-    float3 absorption_extinction;
-    float padding_d;
-    float3 ground_albedo;
-    float padding_e;
-    DensityProfile rayleigh_density;
-    DensityProfile mie_density;
-    DensityProfile absorption_density;
-};
+#include "djk_shared/interface__DensityProfileLayer_d7b1c3602195.slang"
 
 [[vk::binding(11, 1)]] ConstantBuffer<AtmosphereParameters> air;
 
@@ -278,62 +152,7 @@ Stretch empty_stretch() {
 }
 
 static const uint STEPS = 4u;
-
-struct SkyUniforms {
-    float3 sun_scale;
-    float saturation;
-    float3 moon_scale;
-    float multiple;
-    float3 phase_lobe;
-    float sun_lift;
-    float3 phase_core;
-    float camera_height;
-    float3 direct_scale;
-    float camera_horizon_cosine;
-    float3 diffuse_scale;
-    float game_scale;
-    float3 sun_direction;
-    float sun_active;
-    float3 sun_irradiance;
-    float moon_active;
-    float3 moon_direction;
-    float moon_phase;
-    float3 moon_irradiance;
-    float time;
-    float3 camera_position;
-    float sun_elevation;
-    float3 galactic_x;
-    float night;
-    float3 galactic_y;
-    float star_horizon;
-    float3 galactic_z;
-    float star_limit;
-    float3 moon_right;
-    float star_gain;
-    float3 moon_up;
-    float milky_way;
-    float3 moon_sun;
-    float moon_lit;
-    float3 moon_surface;
-    float moon_opposition;
-    float3 earthshine;
-    float moon_glow;
-    float3 forward;
-    float pixel_angle;
-    float3 light_direction;
-    float bake_spread;
-    float3 light_color;
-    float bake_level;
-    row_major float4x4 inverse_projection;
-    row_major float4x4 view_to_world;
-    float4 viewport;
-    float3 wind_offset;
-    float flash;
-    float3 lightning_position;
-    float lightning_intensity;
-    float4 haze;
-    float4 discs;
-};
+#include "djk_shared/interface__SkyUniforms_b50fcbce01fb.slang"
 
 [[vk::binding(0, 1)]] ConstantBuffer<SkyUniforms> sky;
 
@@ -428,68 +247,13 @@ float safe_sqrt(float a) {
 float clamp_distance(float d) {
     return max(d, 0.0);
 }
-
-float distance_to_top_atmosphere_boundary(AtmosphereParameters atmosphere, float r, float mu) {
-    let discriminant = r * r * (mu * mu - 1.0) + atmosphere.top_radius * atmosphere.top_radius;
-    return clamp_distance(-r * mu + safe_sqrt(discriminant));
-}
-
-float get_texture_coord_from_unit_range(float x, int texture_size) {
-    return 0.5 / float(texture_size) + x * (1.0 - 1.0 / float(texture_size));
-}
+#include "djk_shared/atmosphere__distance_to_top_atmosphere_boundary_0505d8530bcd.slang"
 
 static const int TRANSMITTANCE_TEXTURE_WIDTH = 256;
 
 static const int TRANSMITTANCE_TEXTURE_HEIGHT = 64;
-
-float2 get_transmittance_texture_uv_from_r_mu(AtmosphereParameters atmosphere, float r, float mu) {
-
-    let h = sqrt(atmosphere.top_radius * atmosphere.top_radius - atmosphere.bottom_radius * atmosphere.bottom_radius);
-
-    let rho = safe_sqrt(r * r - atmosphere.bottom_radius * atmosphere.bottom_radius);
-
-    let d = distance_to_top_atmosphere_boundary(atmosphere, r, mu);
-    let d_min = atmosphere.top_radius - r;
-    let d_max = rho + h;
-    let x_mu = (d - d_min) / (d_max - d_min);
-    let x_r = rho / h;
-    return float2(
-        get_texture_coord_from_unit_range(x_mu, TRANSMITTANCE_TEXTURE_WIDTH),
-        get_texture_coord_from_unit_range(x_r, TRANSMITTANCE_TEXTURE_HEIGHT));
-}
-
-float3 transmittance_texel(Texture2D<float4> transmittance_texture, int2 coord) {
-    let top = int2(TRANSMITTANCE_TEXTURE_WIDTH - 1, TRANSMITTANCE_TEXTURE_HEIGHT - 1);
-    return djk_load(transmittance_texture, clamp(coord, int2(0), top), 0).rgb;
-}
-
-float3 get_optical_depth_to_top_atmosphere_boundary(AtmosphereParameters atmosphere, Texture2D<float4> transmittance_texture, float r, float mu) {
-    let uv = get_transmittance_texture_uv_from_r_mu(atmosphere, r, mu);
-    let size = float2(float(TRANSMITTANCE_TEXTURE_WIDTH), float(TRANSMITTANCE_TEXTURE_HEIGHT));
-    let coord = uv * size - 0.5;
-    let base = floor(coord);
-    let f = coord - base;
-    let i = int2(base);
-    let t_a = transmittance_texel(transmittance_texture, i);
-    let t_b = transmittance_texel(transmittance_texture, i + int2(1, 0));
-    let t_c = transmittance_texel(transmittance_texture, i + int2(0, 1));
-    let t_d = transmittance_texel(transmittance_texture, i + int2(1, 1));
-    return lerp(lerp(t_a, t_b, f.x), lerp(t_c, t_d, f.x), f.y);
-}
-
-float3 get_transmittance_to_top_atmosphere_boundary(AtmosphereParameters atmosphere, Texture2D<float4> transmittance_texture, float r, float mu) {
-    return exp(-get_optical_depth_to_top_atmosphere_boundary(atmosphere, transmittance_texture, r, mu));
-}
-
-float3 get_transmittance_to_sun(AtmosphereParameters atmosphere, Texture2D<float4> transmittance_texture, float r, float mu_s) {
-    let sin_theta_h = atmosphere.bottom_radius / r;
-    let cos_theta_h = -sqrt(max(1.0 - sin_theta_h * sin_theta_h, 0.0));
-    return get_transmittance_to_top_atmosphere_boundary(atmosphere, transmittance_texture, r, mu_s)
-        * smoothstep(
-            -sin_theta_h * atmosphere.sun_angular_radius,
-            sin_theta_h * atmosphere.sun_angular_radius,
-            mu_s - cos_theta_h);
-}
+#include "djk_shared/atmosphere__get_transmittance_texture_uv_from_r_mu_537d495c4e34.slang"
+#include "djk_shared/atmosphere__get_transmittance_to_sun_b7cbd7245988.slang"
 
 [[vk::binding(1, 1)]] Texture2D<float4> transmittance_table;
 
@@ -604,22 +368,10 @@ Stretch join(Stretch earlier, Stretch later) {
 }
 
 [[vk::binding(1, 0)]] [vk::image_format("rgba16f")] RWTexture3D<float4> volume_out;
-
-float horizon_cosine(float r) {
-    let ratio = air.bottom_radius / r;
-    return -sqrt(max(1.0 - ratio * ratio, 0.0));
-}
+#include "djk_shared/helpers__horizon_cosine_0debd69ca110.slang"
 
 static const float HORIZON_HOLD = 0.002;
-
-float3 held(float3 direction, float r) {
-    let lowest = horizon_cosine(r) + HORIZON_HOLD;
-    if (direction.y >= lowest) {
-        return direction;
-    }
-    let across = direction.xz * rsqrt(max(dot(direction.xz, direction.xz), 1e-12));
-    return float3(across.x * sqrt(1.0 - lowest * lowest), lowest, across.y * sqrt(1.0 - lowest * lowest));
-}
+#include "djk_shared/helpers__held_2b374d017538.slang"
 
 static const float SEA_HEIGHT = 0.002;
 
@@ -641,14 +393,7 @@ struct SkyLight {
     float3 transmittance;
 };
 SkyLight make_SkyLight(float3 a0, float3 a1) { SkyLight result; result.radiance = a0; result.transmittance = a1; return result; }
-
-struct Scattered {
-    float3 rayleigh;
-    float3 multiple;
-    float3 mie;
-    float3 transmittance;
-};
-Scattered make_Scattered(float3 a0, float3 a1, float3 a2, float3 a3) { Scattered result; result.rayleigh = a0; result.multiple = a1; result.mie = a2; result.transmittance = a3; return result; }
+#include "djk_shared/interface__Scattered_7868513c00b3.slang"
 
 float3 closest_point_on_ray(float3 camera, float3 djk_point) {
     let ray = djk_point - camera;
@@ -682,10 +427,7 @@ Clipped clip_at_bottom_atmosphere(AtmosphereParameters atmosphere, float3 view_r
         select(point_below, intersection, djk_point),
         camera_below && point_below);
 }
-
-bool ray_intersects_ground(AtmosphereParameters atmosphere, float r, float mu) {
-    return mu < 0.0 && r * r * (mu * mu - 1.0) + atmosphere.bottom_radius * atmosphere.bottom_radius >= 0.0;
-}
+#include "djk_shared/helpers__ray_intersects_ground_58b66f3a5065.slang"
 
 float clamp_radius(AtmosphereParameters atmosphere, float r) {
     return clamp(r, atmosphere.bottom_radius, atmosphere.top_radius);
@@ -722,44 +464,7 @@ static const int SCATTERING_TEXTURE_R_SIZE = 32;
 static const int SCATTERING_TEXTURE_MU_SIZE = 128;
 
 static const int SCATTERING_TEXTURE_MU_S_SIZE = 32;
-
-float4 get_scattering_texture_uvwz_from_r_mu_mu_s_nu(AtmosphereParameters atmosphere, float r, float mu, float mu_s, float nu, bool ray_r_mu_intersects_ground) {
-
-    let h = sqrt(atmosphere.top_radius * atmosphere.top_radius - atmosphere.bottom_radius * atmosphere.bottom_radius);
-
-    let rho = safe_sqrt(r * r - atmosphere.bottom_radius * atmosphere.bottom_radius);
-    let u_r = get_texture_coord_from_unit_range(rho / h, SCATTERING_TEXTURE_R_SIZE);
-
-    let r_mu = r * mu;
-    let discriminant = r_mu * r_mu - r * r + atmosphere.bottom_radius * atmosphere.bottom_radius;
-    float u_mu = {};
-    if (ray_r_mu_intersects_ground) {
-
-        let d = -r_mu - safe_sqrt(discriminant);
-        let d_min = r - atmosphere.bottom_radius;
-        let d_max = rho;
-        let x = select(d_max == d_min, 0.0, (d - d_min) / (d_max - d_min));
-        u_mu = 0.5 - 0.5 * get_texture_coord_from_unit_range(x, SCATTERING_TEXTURE_MU_SIZE / 2);
-    } else {
-
-        let d = -r_mu + safe_sqrt(discriminant + h * h);
-        let d_min = atmosphere.top_radius - r;
-        let d_max = rho + h;
-        u_mu = 0.5 + 0.5 * get_texture_coord_from_unit_range((d - d_min) / (d_max - d_min), SCATTERING_TEXTURE_MU_SIZE / 2);
-    }
-
-    let d = distance_to_top_atmosphere_boundary(atmosphere, atmosphere.bottom_radius, mu_s);
-    let d_min = atmosphere.top_radius - atmosphere.bottom_radius;
-    let d_max = h;
-    let a = (d - d_min) / (d_max - d_min);
-    let big_d = distance_to_top_atmosphere_boundary(atmosphere, atmosphere.bottom_radius, atmosphere.mu_s_min);
-    let big_a = (big_d - d_min) / (d_max - d_min);
-
-    let u_mu_s = get_texture_coord_from_unit_range(max(1.0 - a / big_a, 0.0) / (1.0 + a), SCATTERING_TEXTURE_MU_S_SIZE);
-
-    let u_nu = (nu + 1.0) / 2.0;
-    return float4(u_nu, u_mu_s, u_mu, u_r);
-}
+#include "djk_shared/materials__get_scattering_texture_uvwz_from_r_mu_mu_s_nu_baf05f0f368e.slang"
 
 static const int SCATTERING_TEXTURE_NU_SIZE = 8;
 
@@ -853,24 +558,8 @@ Scattered get_sky_radiance_to_point(AtmosphereParameters atmosphere, Texture2D<f
 [[vk::binding(6, 1)]] SamplerState linear_clamp;
 
 static const float3 SUN_TINT = float3(0.8544714731, 0.9810456685, 1.0178296435);
-
-float rayleigh_phase_function(float nu) {
-    let k = 3.0 / (16.0 * naval_sky_bruneton_PI);
-    return k * (1.0 + nu * nu);
-}
-
-float aerosol_phase(float nu) {
-    let lobe = sky.phase_lobe;
-    let core = sky.phase_core;
-    let x = rsqrt(max(lobe.y - lobe.z * nu, 1e-4));
-    let y = rsqrt(max(core.y - core.z * nu, 1e-4));
-    return lobe.x * (nu * nu + 1.0) * (x * x * x) + core.x * (y * y * y);
-}
-
-float3 lit(Scattered s, float nu) {
-    return (s.rayleigh + s.multiple * (sky.multiple * SUN_TINT)) * rayleigh_phase_function(nu)
-        + s.mie * aerosol_phase(nu) * SUN_TINT;
-}
+#include "djk_shared/helpers__rayleigh_phase_function_ec571d7ee847.slang"
+#include "djk_shared/helpers__aerosol_phase_8f3e206e85c6.slang"
 
 float luminance(float3 c) {
     return dot(c, float3(0.2126, 0.7152, 0.0722));
@@ -879,50 +568,13 @@ float luminance(float3 c) {
 static const float GRADE_KNEE = 0.45;
 
 static const float GRADE_CEILING = 0.95;
-
-float3 shoulder(float3 exposed) {
-    let brightness = max(luminance(exposed), 1e-6);
-    let over = max(brightness - GRADE_KNEE, 0.0);
-    let rolled = select(brightness > GRADE_KNEE, over / (over / (GRADE_CEILING - GRADE_KNEE) + 1.0) + GRADE_KNEE, brightness);
-    return max(lerp(float3(brightness), exposed, sky.saturation), float3(0.0)) * (rolled / brightness);
-}
+#include "djk_shared/helpers__shoulder_99624d4dddaf.slang"
 
 static const float3 GRADE_FLOOR = float3(0.006, 0.0105, 0.02);
 
 static const float GRADE_FLOOR_HORIZON = 0.5;
-
-float3 night_floor(float y) {
-    let below = 1.0 - abs(y);
-    let squared = below * below;
-    return GRADE_FLOOR * (squared * squared * GRADE_FLOOR_HORIZON + 1.0);
-}
-
-SkyLight sky_radiance_to_point(float3 camera, float3 djk_point, float shadow_length_km) {
-    let direction = normalize(djk_point - camera);
-    var light = float3(0.0);
-    var transmittance = float3(1.0);
-    if (sky.sun_active > 0.5) {
-        let s = get_sky_radiance_to_point(
-            air, transmittance_table, scattering_table, single_mie_table, higher_order_table, linear_clamp,
-            camera, djk_point, shadow_length_km, sky.sun_direction);
-        light += lit(s, dot(direction, sky.sun_direction)) * sky.sun_scale;
-        transmittance = s.transmittance;
-    }
-    if (sky.moon_active > 0.5) {
-        let s = get_sky_radiance_to_point(
-            air, transmittance_table, scattering_table, single_mie_table, higher_order_table, linear_clamp,
-            camera, djk_point, 0.0, sky.moon_direction);
-        light += lit(s, dot(direction, sky.moon_direction)) * sky.moon_scale;
-        transmittance = s.transmittance;
-    }
-    if (sky.sun_active <= 0.5 && sky.moon_active <= 0.5) {
-        transmittance = get_sky_radiance_to_point(
-            air, transmittance_table, scattering_table, single_mie_table, higher_order_table, linear_clamp,
-            camera, djk_point, 0.0, sky.sun_direction).transmittance;
-    }
-    let opacity = 1.0 - clamp(luminance(transmittance), 0.0, 1.0);
-    return make_SkyLight(shoulder(light) + night_floor(direction.y) * opacity, transmittance);
-}
+#include "djk_shared/helpers__night_floor_091a3e0e1c96.slang"
+#include "djk_shared/lighting__sky_radiance_to_point_56d1a2e1ec44.slang"
 
 float3 thinned(float3 transmittance) {
     let k = params.view.x;

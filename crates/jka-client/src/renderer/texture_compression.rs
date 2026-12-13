@@ -93,14 +93,68 @@ pub(in crate::renderer) fn encode_textures(
         .collect()
 }
 
-fn encode_companion_texture(data: &TextureData, picmip: u32) -> Option<EncodedTexture> {
+/// rend2 RawImage_GetFormat (r_ext_compress_textures >= 1) by companion role.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::renderer) enum CompanionEncoding {
+    /// Tangent normal whose alpha is unused: rend2 LATC2, here BC5 (X, Y).
+    /// The world shaders rebuild Z from X and Y as rend2 CalcNormal does.
+    Normal,
+    /// Normal map whose alpha is a parallax height: rend2 DXT5, here BC3.
+    NormalHeight,
+    /// RMO, roughness, metallic, specular and height maps: rend2 DXT1, or
+    /// DXT5 when the image has alpha; here BC1/BC3.
+    Data,
+}
+
+/// BC5: two BC4 channels. BC4 is the BC3 alpha block layout.
+fn encode_bc5_mip_chain(data: &TextureData, picmip: u32) -> Vec<u8> {
+    let mut encoded = Vec::new();
+    let (mut width, mut height, mip_level_count, mut offset) = mip_upload_window(data, picmip, 4);
+    for _ in 0..mip_level_count {
+        let len = width as usize * height as usize * 4;
+        let source = &data.rgba[offset..offset + len];
+        for block_y in 0..height.div_ceil(4) {
+            for block_x in 0..width.div_ceil(4) {
+                let mut red = [[0u8; 4]; 16];
+                let mut green = [[0u8; 4]; 16];
+                for py in 0..4u32 {
+                    for px in 0..4u32 {
+                        let x = (block_x * 4 + px).min(width - 1);
+                        let y = (block_y * 4 + py).min(height - 1);
+                        let src = ((y * width + x) * 4) as usize;
+                        red[(py * 4 + px) as usize][3] = source[src];
+                        green[(py * 4 + px) as usize][3] = source[src + 1];
+                    }
+                }
+                encode_bc3_alpha_block(&red, &mut encoded);
+                encode_bc3_alpha_block(&green, &mut encoded);
+            }
+        }
+        offset += len;
+        width = (width / 2).max(1);
+        height = (height / 2).max(1);
+    }
+    encoded
+}
+
+fn encode_companion_texture(data: &TextureData, picmip: u32, kind: CompanionEncoding) -> Option<EncodedTexture> {
     if data.rgba16f.is_some() {
         return None;
     }
     let (width, height, mip_level_count, mut offset) = mip_upload_window(data, picmip, 4);
     let (aligned_width, aligned_height) = (width.div_ceil(4) * 4, height.div_ceil(4) * 4);
-    let bytes = if (width, height) == (aligned_width, aligned_height) {
-        super::textures::encode_bc3_mip_chain(data, picmip)
+    let encode = |source: &TextureData, picmip: u32| -> Option<(wgpu::TextureFormat, crate::materials::SharedPixels<u8>)> {
+        Some(match kind {
+            CompanionEncoding::Normal => (wgpu::TextureFormat::Bc5RgUnorm, encode_bc5_mip_chain(source, picmip).into()),
+            CompanionEncoding::NormalHeight => (wgpu::TextureFormat::Bc3RgbaUnorm, super::textures::encode_bc3_mip_chain(source, picmip).into()),
+            CompanionEncoding::Data => {
+                let encoded = encode_texture(source, picmip)?;
+                (encoded.format, encoded.bytes)
+            }
+        })
+    };
+    let (format, bytes) = if (width, height) == (aligned_width, aligned_height) {
+        encode(data, picmip)?
     } else {
         // BC requires an aligned base extent. Resample the whole UV domain,
         // rather than adding a border which would move features and repeat seams.
@@ -137,19 +191,23 @@ fn encode_companion_texture(data: &TextureData, picmip: u32) -> Option<EncodedTe
             target_width = (target_width / 2).max(1);
             target_height = (target_height / 2).max(1);
         }
-        super::textures::encode_bc3_mip_chain(&resized, 0)
+        encode(&resized, 0)?
     };
     Some(EncodedTexture {
-        format: wgpu::TextureFormat::Bc3RgbaUnorm,
+        format,
         width: aligned_width,
         height: aligned_height,
         mip_level_count,
-        bytes: bytes.into(),
+        bytes,
     })
 }
 
+/// Video players stream RGBA frames with Queue::write_texture.
+pub(in crate::renderer) const TEX_VIDEO: u8 = 32;
+
 /// CPU-only encoders for map colour and optional PBR companion images. The
-/// caller supplies per-map usage bits: companion=1, colour=2, no-picmip=4.
+/// caller supplies per-map usage bits: companion=1, colour=2, no-picmip=4,
+/// normal=8, height=16, video=32.
 /// Called on a worker while the render thread builds indexed world geometry.
 pub(in crate::renderer) fn encode_world_textures(
     textures: &[TextureData],
@@ -176,6 +234,11 @@ pub(in crate::renderer) fn encode_world_textures_skipping(
         }
 
         let use_bits = usage.get(index).copied().unwrap_or_default();
+        // A mixed image cannot use the companion channel packing or the
+        // colour encoder without degrading the other interpretation.
+        if use_bits & TEX_VIDEO != 0 || use_bits & 3 == 3 {
+            return None;
+        }
         let selected_picmip = if use_bits & 4 == 0 && data.label
             .get(..9)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("textures/"))
@@ -184,9 +247,8 @@ pub(in crate::renderer) fn encode_world_textures_skipping(
         } else {
             0
         };
-        // Keep the original companion decision and byte-for-byte BC3 encoder.
-        if compress_companions && !data.srgb && use_bits == 1 {
-            return encode_companion_texture(data, selected_picmip);
+        if let Some(kind) = companion_encoding(use_bits).filter(|_| compress_companions && !data.srgb) {
+            return encode_companion_texture(data, selected_picmip, kind);
         }
         if compress_color && use_bits & 2 != 0 {
             encode_texture(data, selected_picmip)
@@ -194,6 +256,18 @@ pub(in crate::renderer) fn encode_world_textures_skipping(
             None
         }
     }).collect()
+}
+
+/// Role of an image used only as a PBR companion (never as colour data).
+pub(in crate::renderer) fn companion_encoding(use_bits: u8) -> Option<CompanionEncoding> {
+    if use_bits & 1 == 0 || use_bits & 2 != 0 {
+        return None;
+    }
+    Some(match (use_bits & 8 != 0, use_bits & 16 != 0) {
+        (true, true) => CompanionEncoding::NormalHeight,
+        (true, false) => CompanionEncoding::Normal,
+        (false, _) => CompanionEncoding::Data,
+    })
 }
 
 pub(in crate::renderer) fn upload_cached_encoded_texture(
@@ -524,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn world_companion_encoder_uses_identical_legacy_bc3_blocks() {
+    fn world_normal_height_companion_uses_identical_legacy_bc3_blocks() {
         let image = TextureData {
             label: "textures/world/normal".into(),
             source: None,
@@ -536,12 +610,41 @@ mod tests {
             clamp: false,
             srgb: false,
         };
-        let encoded = encode_world_textures(&[image.clone()], &[1], 0, false, true);
+        let encoded = encode_world_textures(&[image.clone()], &[1 | 8 | 16], 0, false, true);
         let actual = encoded[0].as_ref().unwrap();
         assert_eq!(actual.format, wgpu::TextureFormat::Bc3RgbaUnorm);
         assert_eq!(actual.bytes, crate::renderer::textures::encode_bc3_mip_chain(&image, 0));
-        let mixed = encode_world_textures(&[image], &[1 | 2], 0, false, true);
+        let video = encode_world_textures(std::slice::from_ref(&image), &[2 | TEX_VIDEO], 0, true, true);
+        assert!(video[0].is_none());
+        let mixed = encode_world_textures(&[image], &[1 | 8 | 2], 0, true, true);
         assert!(mixed[0].is_none());
+    }
+
+    #[test]
+    fn world_normal_companion_is_two_channel_bc5_like_rend2_latc2() {
+        let image = TextureData {
+            label: "textures/world/wall_n".into(),
+            source: None,
+            width: 4,
+            height: 4,
+            rgba: ([40, 127, 200, 77].repeat(16)).into(),
+            rgba16f: None,
+            mip_level_count: 1,
+            clamp: false,
+            srgb: false,
+        };
+        let encoded = encode_world_textures(&[image.clone()], &[1 | 8], 0, false, true);
+        let actual = encoded[0].as_ref().unwrap();
+        assert_eq!(actual.format, wgpu::TextureFormat::Bc5RgUnorm);
+        // One 16-byte block: BC4 red then BC4 green; flat blocks keep X and Y exactly.
+        assert_eq!(actual.bytes.len(), 16);
+        assert_eq!(&actual.bytes[..2], &[40, 40]);
+        assert_eq!(&actual.bytes[8..10], &[127, 127]);
+        // RMO and other data companions follow rend2 DXT1/DXT5 by alpha.
+        let data = encode_world_textures(&[image], &[1], 0, false, true);
+        assert_eq!(data[0].as_ref().unwrap().format, wgpu::TextureFormat::Bc3RgbaUnorm);
+        assert_eq!(companion_encoding(1 | 2), None);
+        assert_eq!(companion_encoding(1 | 16), Some(CompanionEncoding::Data));
     }
 
     #[test]
@@ -571,10 +674,10 @@ mod tests {
                 clamp: false,
                 srgb: false,
             };
-            let encoded = encode_world_textures(&[image], &[1], picmip, true, true);
+            let encoded = encode_world_textures(&[image], &[1 | 8], picmip, true, true);
             let actual = encoded[0].as_ref().expect("unaligned companions still compress");
             assert_eq!((actual.width, actual.height), expected_size);
-            assert_eq!(actual.format, wgpu::TextureFormat::Bc3RgbaUnorm);
+            assert_eq!(actual.format, wgpu::TextureFormat::Bc5RgUnorm);
             assert_eq!(actual.mip_level_count, 3 - picmip);
             let (mut w, mut h) = expected_size;
             let mut expected_bytes = 0;
@@ -600,12 +703,12 @@ mod tests {
             clamp: false,
             srgb: false,
         };
-        let encoded = encode_world_textures(&[image.clone()], &[1], 2, false, true);
+        let encoded = encode_world_textures(&[image.clone()], &[1 | 8 | 16], 2, false, true);
         let actual = encoded[0].as_ref().expect("selected 4x4 mip is BC3-eligible");
         assert_eq!((actual.width, actual.height), (4, 4));
         assert_eq!(actual.bytes, crate::renderer::textures::encode_bc3_mip_chain(&image, 2));
         image.rgba16f = Some(vec![0; image.rgba.len()].into());
-        assert!(encode_world_textures(&[image], &[1], 2, false, true)[0].is_none());
+        assert!(encode_world_textures(&[image], &[1 | 8 | 16], 2, false, true)[0].is_none());
     }
 
     #[test]
@@ -622,7 +725,7 @@ mod tests {
             clamp: false,
             srgb: false,
         };
-        let encoded = encode_companion_texture(&image, 0).unwrap();
+        let encoded = encode_companion_texture(&image, 0, CompanionEncoding::NormalHeight).unwrap();
         assert_eq!((encoded.width, encoded.height), (8, 8));
         // Resizing must retain the supplied mips (6x5, 3x2, 1x1), including
         // their height channel, instead of regenerating them from level zero.

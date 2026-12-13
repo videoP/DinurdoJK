@@ -18,39 +18,12 @@ struct NinjaVolumeParams {
 };
 
 [[vk::binding(0, 0)]] ConstantBuffer<NinjaVolumeParams> nv;
-// r.VolumetricFog.GridPixelSize at runtime in the demo (Fog_Mist sets 5).
-static const float NINJA_VOLUME_GRID_PIXEL_SIZE = 5.0;
-
-float3 nv_world_ray(float2 uv) {
-    // Reversed-Z: unproject on the far plane, as froxel_fog.wgsl world_ray.
-    let ndc = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
-    var far = mul(nv.unjittered_inv_view_proj, ndc);
-    far = far / max(abs(far.w), 1.0e-6);
-    return normalize(far.xyz - nv.view.xyz);
-}
+#include "djk_shared/screen__NINJA_VOLUME_GRID_PIXEL_SIZE_66ac3bde4c05.slang"
 
 float3 nv_forward() {
     return nv_world_ray(float2(0.5, 0.5));
 }
-
-// Common.ush ComputeDepthFromZSlice.
-float nv_depth_from_zslice(float zslice) {
-    return (exp2(zslice / nv.grid_z.z) - nv.grid_z.y) / nv.grid_z.x;
-}
-
-// HeightFogCommon.ush ComputeNormalizedZSliceFromDepth.
-float nv_normalized_zslice(float scene_depth) {
-    return log2(scene_depth * nv.grid_z.x + nv.grid_z.y) * nv.grid_z.z / float(nv.grid.z);
-}
-
-// VolumetricFog.usf ComputeCellTranslatedWorldPosition. SceneDepth is view
-// depth; the position lies on the unjittered ray through the cell's NDC.
-float3 nv_cell_world(float3 grid_coordinate, float3 cell_offset) {
-    let volume_uv = (grid_coordinate.xy + cell_offset.xy) / float2(nv.grid.xy);
-    let scene_depth = nv_depth_from_zslice(max(grid_coordinate.z + cell_offset.z, 0.0));
-    let ray = nv_world_ray(volume_uv);
-    return nv.view.xyz + ray * (scene_depth / dot(ray, nv_forward()));
-}
+#include "djk_shared/screen__nv_depth_from_zslice_4f2c81ebbbea.slang"
 
 // FinalIntegrationCS (UE 5.6 VolumetricFog.usf) and the CombineVolumetricFog
 // lookup (HeightFogCommon.ush / HeightFogPixelShader.usf) for the Ninja fog volume.

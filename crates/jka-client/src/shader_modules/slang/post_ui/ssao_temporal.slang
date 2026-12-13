@@ -13,14 +13,7 @@ struct SsaoTemporalSettings {
 [[vk::binding(1, 0)]] Texture2D<float4> history_texture : register(t1, space0);
 [[vk::binding(2, 0)]] SamplerState history_sampler : register(s2, space0);
 [[vk::binding(3, 0)]] ConstantBuffer<SsaoTemporalSettings> settings : register(b3, space0);
-
-float4 transform(float4 columns[4], float4 v) {
-    return columns[0] * v.x + columns[1] * v.y + columns[2] * v.z + columns[3] * v.w;
-}
-struct VertexOut {
-    float4 position : SV_Position;
-    [[vk::location(0)]] float2 uv : TEXCOORD0;
-};
+#include "djk_shared/helpers__transform_f7bf658f85bc.slang"
 static const float AO_RADIUS_WORLD = 96.0;
 static const float AO_STRENGTH = 0.88;
 static const float AO_MAX_PIXEL_RADIUS = 96.0;
@@ -28,18 +21,7 @@ static const uint SLICE_COUNT = 2u;
 static const uint SAMPLES_PER_SIDE = 2u;
 static const uint SECTOR_COUNT = 32u;
 static const float PI = 3.14159265358979323846;
-
-[shader("vertex")]
-VertexOut vs_main(uint vertex_index : SV_VulkanVertexID) {
-    var positions : float2[3] = {float2(-1.0, -3.0),
-        float2(-1.0, 1.0),
-        float2(3.0, 1.0)};
-    let p = positions[vertex_index];
-    var djk_out : VertexOut = {};
-    djk_out.position = float4(p, 0.0, 1.0);
-    djk_out.uv = float2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
-    return djk_out;
-}
+#include "djk_shared/interface__vs_main_e284e91dda9c.slang"
 bool valid_depth(float depth) {
     return depth > 0.0 && depth < 999999.0;
 }

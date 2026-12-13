@@ -3,13 +3,17 @@
 import argparse, hashlib, json, re
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent
+import sys
+sys.path.insert(0, str(ROOT.parent))
+from shared_sources import expand as expand_slang
+from model_variant_source import read_source
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('--source-root',type=Path,default=ROOT.parents[2],help='jka-client/src')
 p.add_argument('--skip-reference-hashes',action='store_true',help='Permit changed reference files, but still check entry and host binding coverage')
 a=p.parse_args(); R=a.source_root; J=json.loads((ROOT/'port.json').read_text()); E={e['id']:e for e in J['entries']}; recipes={r['id']:r for r in J['stage_recipes']}; routes={r['id']:r for r in J['pipeline_routes']}
 def check(condition,message):
     if not condition: raise SystemExit('FAIL: '+message)
-def sha(path):return hashlib.sha256(path.read_bytes().replace(b'\r\n', b'\n')).hexdigest()
+def sha(path):return hashlib.sha256((expand_slang(path) if path.suffix == '.slang' else path.read_bytes()).replace(b'\r\n', b'\n')).hexdigest()
 def read(n):return (R/n).read_text(encoding='utf-8')
 def uncomment(s):return re.sub(r'//[^\n]*|/\*.*?\*/','',s,flags=re.S)
 def expand(n):
@@ -22,22 +26,22 @@ if not a.skip_reference_hashes:
     for name,digest in J['reference_inputs'].items():check(sha(R/name)==digest,'changed reference '+name)
 for src in J['sources']:
     path=ROOT/src['source'];check(sha(path)==src['sha256'],'changed Slang source '+path.name)
-    s=path.read_text(); actual=set(re.findall(r'\[shader\("(vertex|fragment|compute)"\)\]\s*(?:\[numthreads\([^)]*\)\]\s*)?\w+\s+(\w+)\(',s))
+    s=read_source(path); actual=set(re.findall(r'\[shader\("(vertex|fragment|compute)"\)\]\s*(?:\[numthreads\([^)]*\)\]\s*)?\w+\s+(\w+)\(',s))
     check(actual==port_entries(path.stem),'source inventory mismatch '+path.name)
     check(len(actual)==src['entry_count'],'entry count '+path.name)
     bindings=re.findall(r'\[\[vk::binding\((\d+),\s*(\d+)\)\]\]',s);check(len(bindings)==len(set(bindings)),'duplicate resource binding '+path.name)
 for stem in ('md3','ghoul2_skin'):
     actual=wg_entries(expand(stem+'.wgsl'))
     # V6 appends these two fragments to the selected model module at runtime.
-    receiver=(ROOT.parent/'lighting'/'capsule_receiver.slang').read_text()
+    receiver=read_source(ROOT.parent/'lighting'/'capsule_receiver.slang')
     receiver_entries=set(re.findall(r'\[shader\("(fragment)"\)\]\s*\w+\s+(\w+)\(',receiver))
     check(receiver_entries=={('fragment','fs_capsule_receiver'),('fragment','fs_capsule_receiver_alpha')},'capsule receiver composition mismatch')
     expected=port_entries(stem)|port_entries(stem+'_glass')|receiver_entries
     check(actual==expected,stem+' expanded base entry mismatch: '+str(actual^expected))
     # Rust generates legacy encoded by changing one constant; only the eligible modes are live.
     check(port_entries(stem+'_encoded')=={('fragment',x) for x in ('fs_unlit','fs_unlit_fog_black','fs_stage_mask_blend')},stem+' encoded coverage')
-    check('static const bool LEGACY_ENCODED_BLEND = true;' in (ROOT/(stem+'_encoded.slang')).read_text(),stem+' encoded constant')
-    check('static const bool LEGACY_ENCODED_BLEND = false;' in (ROOT/(stem+'.slang')).read_text(),stem+' ordinary constant')
+    check('static const bool LEGACY_ENCODED_BLEND = true;' in read_source(ROOT/(stem+'_encoded.slang')),stem+' encoded constant')
+    check('static const bool LEGACY_ENCODED_BLEND = false;' in read_source(ROOT/(stem+'.slang')),stem+' ordinary constant')
 for stem in ('ghoul2_skin_compute','cloth_gpu','cloth_unified'):
     s=expand(stem+'.wgsl') if stem!='cloth_unified' else read(stem+'.wgsl');check(wg_entries(s)==port_entries(stem),stem+' compute entry mismatch')
 # Compare the exact Rust dispatch enums and per-kernel storage group layouts.
@@ -121,11 +125,22 @@ for stem in ('transfer','transfer_msaa','scene_resolve'):
     literal=re.search(r'const '+stem.upper()+r': &str = r#"(.*?)"#;',legacy,re.S)[1]
     composed[stem]=(read('legacy_model_blend.wgsl')+'\n' if stem!='scene_resolve' else '')+literal
 for stem,wgsl in composed.items():
-    fs=function_bodies(wgsl,True);sl=function_bodies((ROOT/(stem+'.slang')).read_text(),False)
+    fs=function_bodies(wgsl,True);sl=function_bodies(read_source(ROOT/(stem+'.slang')),False)
     for stage,name in port_entries(stem):
         required=closure(fs,name)
         # HLSL/Slang syntax conversion expands WGSL built-ins and rewrites intrinsics, not named helper algorithms.
-        missing=required-sl.keys();check(not missing,stem+'.'+name+' missing named helpers '+str(sorted(missing)))
-print('Reconstructed 14 normalized source compositions; all recorded translated entry closures have every named reference helper.')
+        missing=required-sl.keys()
+        # Existing Slang local fog uses three scalar channel calls in place of
+        # the WGSL vector encode/decode helpers. Recognize only that named
+        # correspondence, and only when the scalar functions are reachable.
+        # This is coverage accounting, not arithmetic/visual equivalence.
+        aliases={'entity_fog_encode':'entity_fog_encode_channel',
+                 'entity_fog_decode':'entity_fog_decode_channel'}
+        if missing & aliases.keys():
+            reachable=closure(sl,name)
+            if 'apply_entity_local_fog' in reachable:
+                missing={helper for helper in missing if aliases.get(helper) not in reachable}
+        check(not missing,stem+'.'+name+' missing named helpers '+str(sorted(missing)))
+print('Reconstructed 14 normalized source compositions; all recorded translated entry closures have named reference helpers or the explicitly documented scalar fog correspondence.')
 print(f"PASS: {len(J['sources'])} modules; {sum(e['status']=='ported' for e in E.values())} translated entry records; {sum(e.get('live',False) for e in E.values())} live; {len(routes)} route records; {len(recipes)} distinct live stage recipes.")
 print('Static coverage/host contracts only; no compiler, reflection, GPU or numerical parity asserted.')

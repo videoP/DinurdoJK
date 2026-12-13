@@ -222,7 +222,7 @@ impl App {
         }
         if developer {
         rows.cvar_choice("Sky gain calibration",
-            "Day/night calibration of map illumination. A: absolute gain. B: daylight approaches authored exposure. C: compares the time of day to the map's authored sunlight (or an assumed daytime reference). Shared by Vanilla and Blue Water.",
+            "Day/night calibration of map illumination. A: absolute gain. B: daylight approaches authored exposure. C: compares the time of day to the map's authored sunlight (or an assumed daytime reference). Shared by all sky models. In Cached mode, gain calibrates retained original lightmap illumination, not generated direct or local lights; with no retained lightmap contribution, gain has little effect.",
             "r_skyWorldGainMode", &[("0", "A: Original"), ("1", "B: Daylight"), ("2", "C: Map time")], &v.sky_world_gain_mode.to_string());
         rows.disable_last(!relit);
         }

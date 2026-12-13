@@ -285,6 +285,8 @@ impl App {
                 | crate::app::FrontendPage::DeveloperTools),
             mode: self.overlay,
             video_restart_loading: self.renderer_restart_loading,
+            settings_update_present: self.settings_update.as_ref().filter(|u| u.action.is_some()).map(|u| u.serial),
+            settings_update_active: self.settings_update.is_some(),
             setup_selected: self.setup_selected,
             console_input: self.console_input.clone(),
             console_cursor: self.console_cursor,

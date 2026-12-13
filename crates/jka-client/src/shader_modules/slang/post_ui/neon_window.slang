@@ -25,15 +25,7 @@ struct Out {
     float4 position : SV_Position;
     [[vk::location(0)]] float2 uv : TEXCOORD0;
 };
-[shader("vertex")]
-Out vs_main(uint index : SV_VulkanVertexID) {
-    let positions : float2[3] = {float2(-1.0, -3.0), float2(-1.0, 1.0), float2(3.0, 1.0)};
-    let p = positions[index];
-    var djk_out : Out = {};
-    djk_out.position = float4(p, 0.0, 1.0);
-    djk_out.uv = p * float2(0.5, -0.5) + 0.5;
-    return djk_out;
-}
+#include "djk_shared/interface__vs_main_5eac893ff746.slang"
 
 [shader("fragment")]
 float4 fs_passthrough(Out djk_in) : SV_Target0 {

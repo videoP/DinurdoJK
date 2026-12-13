@@ -64,7 +64,7 @@ impl App {
                 app.set_glass_menu_cvar("r_glassPromotion", if on { "1" } else { "0" });
             }),
             "Glass promotion",
-            "Promote surfaces the map marks as glass to Liquid glass. Off restores their original shaders. Apply Video Settings or reload the map after changing it.",
+            "Promote surfaces the map marks as glass to Liquid glass. Off restores their original shaders. the pending renderer update or reload the map after changing it.",
             "r_glassPromotion", promotion);
         rows.reset_by("Off", VideoId::Reset(R::Glass("r_glassPromotion")));
         rows.pending_key("glass_promotion");
@@ -121,7 +121,7 @@ impl App {
             "r_glassBackgroundRecovery", g.background_recovery > 0.5);
         rows.reset_by(if preset.background_recovery > 0.5 { "On" } else { "Off" }, VideoId::Reset(R::Glass("r_glassBackgroundRecovery")));
         if self.latched_console_cvars.contains_key("r_glasspromotion") {
-            rows.note("Glass promotion needs Apply Video Settings or a map reload.", Tone::Warning);
+            rows.note("Glass promotion needs the pending renderer update or a map reload.", Tone::Warning);
         }
         ("Glass".to_owned(), "Liquid glass promotion, transmission and refractive edges.".to_owned())
     }

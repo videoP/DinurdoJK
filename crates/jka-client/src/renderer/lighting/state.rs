@@ -87,8 +87,7 @@ impl Renderer {
         // of merged area fixtures follow every primary (upload_light_buffer),
         // so primaries keep the GPU indices baked_local_shader_inputs packs.
         let budget = MAX_DYNAMIC_LIGHTS - priority_transients;
-        let (primaries, extras) = world.dynamic_lights.iter().enumerate()
-            .filter(|(index,light)| self.static_gpu_light_enabled(world,*index,light))
+        let (primaries, extras) = self.static_gpu_lights(world)
             .take(budget)
             .fold((0, 0), |(primaries, extras), (index, light)| (primaries + 1,
                 extras + self.runtime_lamp_pieces(world, index, light).map_or(0, |p| p.len().saturating_sub(1))));
@@ -317,23 +316,6 @@ impl Renderer {
             return;
         };
 
-        let mut shadow_slot_by_light = vec![0_u32; world.dynamic_lights.len()];
-        if self.local_light_shadows_enabled || self.baked_local_shadows {
-            for (slot, entry) in world.local_shadows.cache_entries.iter().enumerate() {
-                let Some(light_index) = entry.light_index else {
-                    continue;
-                };
-                if world
-                    .local_shadows
-                    .active_light_indices
-                    .contains(&light_index)
-                    && light_index < shadow_slot_by_light.len()
-                {
-                    shadow_slot_by_light[light_index] = u32::try_from(slot + 1).unwrap_or(0);
-                }
-            }
-        }
-
         // Keep only the static source classes required by the selected mode.
         // Legacy/Vertex intentionally exclude map point lights; they are
         // for runtime-authored RE_AddLightToScene/FX sources. Area lights remain independently gated.
@@ -348,13 +330,19 @@ impl Renderer {
         let pvs_hidden = |index: usize| world.visibility.as_ref()
             .zip(world.light_clusters.get(index).and_then(Option::as_ref))
             .is_some_and(|(vis, clusters)| !clusters.is_empty() && !vis.visible(view_cluster, clusters));
-        for (index, light) in world.dynamic_lights.iter().enumerate() {
-            if gpu_lights.len() >= static_budget { break; }
-            let baked_layer = if self.baked_local_lightmap_active() { world.static_sun.local_lights.iter().position(|(source,_)|*source==index) } else { None };
-            if !self.static_gpu_light_enabled(world,index,light) {continue;}
-            let shadow_only = baked_layer.is_none() && self.inferred_shadow_source_enabled(world,index)
-                && !self.static_runtime_light_enabled(world,index,light);
-            let shadow_only = shadow_only || (baked_layer.is_none() && pvs_hidden(index));
+        let baked = self.baked_local_lightmap_active();
+        for (index, light) in self.static_gpu_lights(world).take(static_budget) {
+            let baked_layer = if baked { world.static_sun.local_lights.iter().position(|(source,_)|*source==index) } else { None };
+            // The shadow cache has eight slots. Resolve only uploaded lights
+            // instead of allocating and clearing a map-sized reverse table.
+            let shadows = &world.local_shadows;
+            let slot = shadows.cache_entries.iter().position(|entry| entry.light_index == Some(index));
+            let active_slot = slot.filter(|_| (self.local_light_shadows_enabled || self.baked_local_shadows)
+                && shadows.active_light_indices.contains(&index));
+            // Every non-runtime light in this iterator already passed the
+            // selected shadow-source test.
+            let shadow_only = baked_layer.is_none()
+                && (!self.static_runtime_light_enabled(world, index, light) || pvs_hidden(index));
             // Merged area fixtures are lit as their pieces: the first takes
             // the fixture's slot, the rest follow all primaries.
             let pieces = self.runtime_lamp_pieces(world, index, light).unwrap_or(&[]);
@@ -397,15 +385,14 @@ impl Renderer {
                 ],
                 emitter: super::local_shadows::gpu_light_emitter(light),
                 shape: [
-                    -1.0 - world.local_shadows.cache_entries.iter().position(|entry| entry.light_index == Some(index))
-                        .map_or(0,|slot| world.local_shadows.moving_face_masks[slot]
-                            | (world.local_shadows.moving_octant_masks[slot] << 6)) as f32,
+                    -1.0 - slot.map_or(0, |slot| shadows.moving_face_masks[slot]
+                        | (shadows.moving_octant_masks[slot] << 6)) as f32,
                     if light.shadow_power > 0.0 { light.shadow_power } else { light.intensity * light.radius.powi(2) * 0.35 },
                     (light.shader_promotion_mask & crate::materials::SHADER_LIGHT_ALL) as f32,
                     baked_layer.map_or(if shadow_only { -1.0 } else { 0.0 },|i| (i+1) as f32),
                 ],
                 shadow: [
-                    shadow_slot_by_light.get(index).copied().unwrap_or(0) as f32,
+                    active_slot.map_or(0, |slot| slot + 1) as f32,
                     gpu_falloff,
                     light.extra_distance,
                     0.0,

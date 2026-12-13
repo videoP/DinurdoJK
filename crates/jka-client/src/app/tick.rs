@@ -124,6 +124,7 @@ impl App {
         self.poll_race_ghost_loads();
         self.poll_race_ghost_web();
         self.sync_coastal_debug();
+        self.tick_collision_debug();
         self.sync_coastal_live();
         self.sync_shader_promotion();
         let trail_lines = self.strafe_trails.poll();
@@ -142,6 +143,7 @@ impl App {
     }
 
     pub(in crate::app) fn tick(&mut self) {
+        let entered = Instant::now();
         self.studio_cfg_check_exit();
         self.restore_frontend_world_after_studio();
         self.poll_extension_hud();
@@ -184,6 +186,19 @@ impl App {
         let now = Instant::now();
         let dt = now.duration_since(self.previous_tick);
         self.previous_tick = now;
+        let trace = self.network.hitch_record;
+        let graph = self.video.draw_fps & crate::performance::overlay::GRAPH != 0;
+        let active = self.hitch.finish_interval(now, dt, entered, trace);
+        if graph {
+            crate::performance::record_app_tick(now, dt.as_secs_f32() * 1000.0, active);
+        }
+        let mut last = now;
+        let mut lap = || {
+            let end = Instant::now();
+            let ms = end.duration_since(last).as_secs_f32() * 1000.0;
+            last = end;
+            ms
+        };
         // An extremely cheap rolling CPU-frame interval for vote-prewarm
         // admission control. Capture the baseline *before* the vote passes.
         let sample_us = dt.as_micros().min(u32::MAX as u128) as u32;
@@ -239,6 +254,7 @@ impl App {
         }
         self.tick_render_studio_audio();
         self.tick_menu_ambience();
+        if trace { self.hitch.pending.network = lap(); }
 
         // `/map`/`/devmap` now runs a tiny authoritative one-client server.
         // Advance that authority first, publish a decoded snapshot, then let
@@ -288,10 +304,12 @@ impl App {
                     Err(error) => local_movement_error = Some(error),
                 }
             }
+            if trace { self.hitch.pending.server = lap(); }
             if local_movement_error.is_none() {
                 self.push_local_snapshot(false);
             }
         }
+        if trace { self.hitch.pending.local_snapshot = lap(); }
         if let Some(error) = local_movement_error {
             self.console_status = format!("MOVEMENT ERROR: {error}");
             self.set_overlay(OverlayMode::Game);
@@ -350,6 +368,19 @@ impl App {
                     self.clear_session_chatbox();
                     self.set_overlay(OverlayMode::Game);
                     self.publish_ui();
+                }
+            }
+            if trace {
+                let t = &mut self.hitch.pending;
+                t.playback = lap();
+                if let Some(session) = &self.game_session {
+                    let p = &session.client_perf;
+                    t.client_ms = [p.snapshot_ms, p.events_ms, p.audio_ms, p.entity_present_ms,
+                        p.player_present_ms, p.followed_player_ms, p.fx_ms, p.fx_worker_wait_ms,
+                        p.fx_worker_update_ms, p.fx_tessellate_ms, p.fx_snapshot_clone_ms,
+                        p.ghoul2_pose_ms, p.ghoul2_skin_ms].map(|v| v as f32);
+                    t.fx_draws = p.fx_draws;
+                    t.entities = session.presented_entities.len();
                 }
             }
             if self.tick_spectator_broadcast(now) {
@@ -441,6 +472,7 @@ impl App {
             self.publish_transient_ui();
         }
 
+        if trace { self.hitch.pending.post_playback = lap(); }
         self.tick_water_wetness(now);
         self.refresh_authored_oceans();
         self.update_sailing_debug();
@@ -449,11 +481,11 @@ impl App {
             self.update_solo_player_view_and_presentation();
         }
 
-        // Spectators have no local mouse-motion event to run the event-rate
-        // crosshair trace. Trace from this frame's freshly presented follow
-        // sample *before* publishing RenderSnapshot; doing it afterward leaves
-        // dynamic_crosshair_world one main tick behind only while spectating.
+        // Like CG_ScanForCrosshairEntity, trace once with the presented
+        // entities and latest angles. Mouse events only reproject the reticle.
+        if trace { self.hitch.pending.camera = lap(); }
         self.update_crosshair_target(now);
+        if trace { self.hitch.pending.crosshair = lap(); }
         self.update_model_placement();
         if self.video.depth_of_field_strength > 0.001
             && self.video.dof_mode == ui::DofMode::On && self.video.dof_autofocus {
@@ -543,7 +575,15 @@ impl App {
         let snapshot_started = Instant::now();
         self.refresh_ninja_fog_surface();
         self.dispatch_photo_capture();
-        self.publish_snapshot();
+        if trace { self.hitch.pending.visibility = lap(); }
+        let built = self.publish_snapshot_timed(trace);
+        if trace {
+            let t = &mut self.hitch.pending;
+            let total = lap();
+            t.scene_build = built;
+            t.scene_publish = (total - built).max(0.0);
+            t.scene_at = Some(Instant::now());
+        }
         if let Some(export) = self.render_studio.export.as_mut() {
             export.app_cost(super::render_studio_profile::StudioAppCost::Snapshot,
                 snapshot_started.elapsed().as_secs_f64() * 1000.0);
@@ -692,11 +732,14 @@ impl App {
         } else if self.entity_marker_cache.take().is_some() {
             self.render_command(RenderCommand::SetEntityMarkers(None));
         }
+        self.tick_settings_update();
         self.tick_egui_menu();
 
         if self.config_dirty && self.last_config_write.elapsed() >= Duration::from_millis(250) {
             self.queue_config_save();
         }
+        if trace { self.hitch.pending.ui_tail = lap(); }
+        if trace || graph { self.hitch.pending.active = now.elapsed().as_secs_f32() * 1000.0; }
     }
 
     fn sync_coastal_debug(&mut self) {

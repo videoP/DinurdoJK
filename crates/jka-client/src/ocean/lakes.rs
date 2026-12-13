@@ -781,7 +781,7 @@ impl OceanGpu {
                 },
                 volumes.params[0] / OCEAN_UNITS_PER_METER,
                 OCEAN_UNITS_PER_METER,
-                0.0, // Reserved: no distance-based reflection fade.
+                f32::from(sky.is_some()), // Native sky irradiance available for synthetic water colors.
             ];
             uniforms.appearance[1] = 1.0; // Open-water material (reserved ABI slot).
             // r_lakeCaustics: only with the caustics volume bound.

@@ -3,82 +3,20 @@
 // Original upstream licenses apply (vendor/blue-water-sea-and-sky/LICENSE and shader notices).
 // Matrices: transposed Slang representation, row_major ABI; WGSL M*v = mul(v,M).
 typedef float4 DjkArray_float4_4[4];
-uint2 djk_dimensions(Texture2D<float4> tex, uint lod = 0) { uint w,h, levels; tex.GetDimensions(lod,w,h,levels); return uint2(w,h); }
+#include "djk_shared/helpers__djk_dimensions_65d0cf2daef2.slang"
 float4 djk_load(Texture2D<float4> tex, int2 coord, int lod) { return tex.Load(int3(coord,lod)); }
-uint2 djk_dimensions(Texture2D<float> tex, uint lod = 0) { uint w,h, levels; tex.GetDimensions(lod,w,h,levels); return uint2(w,h); }
+#include "djk_shared/helpers__djk_dimensions_c1f8fde7c756.slang"
 float djk_load(Texture2D<float> tex, int2 coord, int lod) { return tex.Load(int3(coord,lod)); }
 
 struct CompositeVertex {
     float4 position : SV_Position;
 };
-
-struct CloudUniforms {
-    row_major float4x4 view;
-    row_major float4x4 previous_view_projection;
-    float4 camera;
-    float4 forward;
-    float4 screen;
-    float4 viewport;
-    float4 frame;
-    float4 planes;
-    float4 sun;
-    float4 drift;
-    float4 medium;
-    float4 repeats;
-    float4 min_layer_heights;
-    float4 max_layer_heights;
-    float4 min_interval_heights;
-    float4 max_interval_heights;
-    float4 density_scales;
-    float4 shape_amounts;
-    float4 shape_detail_amounts;
-    float4 weather_exponents;
-    float4 shape_altering_biases;
-    float4 coverage_filter_widths;
-    float4 heights;
-    float4 shadow_layer_mask;
-    float4 density_exp_terms;
-    float4 density_exponents;
-    float4 density_linear_terms;
-    float4 density_constant_terms;
-    row_major float4x4 channels;
-    float4 scattering;
-    float4 phase;
-    float4 march;
-    float4 march_limits;
-    float4 secondary;
-    float4 shafts;
-    float4 haze;
-    float4 switches;
-    float4 state;
-    float4 shadow_map;
-    float4 shadow_march;
-    float4 shadow_limits;
-    float4 shadow_intervals[4];
-    row_major float4x4 shadow_matrices[4];
-    row_major float4x4 inverse_shadow_matrices[4];
-    row_major float4x4 shadow_reprojection[4];
-    float4 ground;
-    float4 bake;
-    float4 cascades;
-    float4 ground_light;
-    float4 layer_coverages;
-    float4 layer_slabs;
-    float4 drift_step;
-    float4 key_light;
-    float4 flash;
-    float4 experiments;
-};
+#include "djk_shared/simulation__CloudUniforms_1d9b6cdf12b9.slang"
 
 [[vk::binding(0, 2)]] ConstantBuffer<CloudUniforms> clouds;
 
 [[vk::binding(0, 3)]] Texture2D<float> opaque_depth;
-
-float view_depth(float depth) {
-    let near = clouds.planes.x;
-    let far = clouds.planes.y;
-    return far * near / (depth * (far - near) + near);
-}
+#include "djk_shared/screen__view_depth_3d3625eeb5bb.slang"
 
 [[vk::binding(8, 2)]] SamplerState clamp_sampler;
 
@@ -101,13 +39,7 @@ float3 pixel_ray(float2 position) {
 float3 camera_planet() {
     return float3(0.0, clouds.sun.w + clouds.camera.w, 0.0);
 }
-
-float ray_sphere_second(float3 origin, float3 direction, float radius) {
-    let b = 2.0 * dot(direction, origin);
-    let c = dot(origin, origin) - radius * radius;
-    let discriminant = b * b - 4.0 * c;
-    return select(discriminant < 0.0, -1.0, (-b + sqrt(max(discriminant, 0.0))) * 0.5);
-}
+#include "djk_shared/helpers__ray_sphere_second_47f01b24ef6a.slang"
 
 float cloud_entry(float3 origin, float3 direction) {
     if (clouds.camera.w >= clouds.heights.x) {

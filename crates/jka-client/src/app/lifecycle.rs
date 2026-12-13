@@ -470,6 +470,8 @@ impl ApplicationHandler<UserEvent> for App {
                     if let Some(sound)=self.game_session.as_mut().and_then(|s|s.sound_presenter.as_mut()) {sound.play_weather_thunder(volume, sample);}
                 }
             }
+            UserEvent::SettingsUpdatePresented(serial) => self.on_settings_update_presented(serial),
+            UserEvent::SettingsUpdateFinished(serial) => self.on_settings_update_finished(serial),
             UserEvent::RendererRestartLoadingPresented => {
                 self.retire_renderer_after_loading_screen();
             }
@@ -659,6 +661,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.egui_repaint_requested=true;
             }
             UserEvent::RendererError(error) => {
+                self.settings_update = None;
                 // A failed renderer must reveal diagnostics even without a frame.
                 crate::startup_console::reveal();
                 crate::logging::activate_console_output();
@@ -1150,6 +1153,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // cache keeps only the ones CPU work still reads.
                 let mut cached = map.as_ref().clone();
                 let released = cached.release_reloadable_pixels();
+                    self.collision_debug.invalidate();
                     self.prepared_map_cache = Some(PreparedMapCache {
                         label: name.clone(),
                         prepare_options: self.latest_prepare_options,
@@ -3440,7 +3444,71 @@ impl ApplicationHandler<UserEvent> for App {
         device_id: winit::event::DeviceId,
         event: DeviceEvent,
     ) {
-        if headless() || self.demo_video_export.is_some() || self.renderer_restart_suspended {
+        if !headless() {
+            self.handle_device_input(device_id, event);
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(windows)]
+        self.dispatch_windows_alt_codes();
+        // Fullscreen/backend restarts are deliberately staged across event-loop
+        // turns so Windows can finish changing the HWND/display mode before the
+        // next WGPU surface is created.
+        self.continue_pending_renderer_restart(event_loop);
+        self.sync_companion_window(event_loop);
+        self.tick_emote_gallery();
+        self.tick();
+        self.tick_lighting_bench();
+        self.tick_companion_ui();
+        let bench_turn = BENCH_TURN_COUNTS.load(std::sync::atomic::Ordering::Relaxed);
+        if bench_turn != 0 {
+            let period = BENCH_TURN_PERIOD.load(std::sync::atomic::Ordering::Relaxed) as u32;
+            let step = BENCH_TURN_STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let bench_turn = if period != 0 && (step / period) % 2 == 1 { -bench_turn } else { bench_turn };
+            let captured = std::mem::replace(&mut self.captured, true);
+            // Dummy ids are only compared/hashed by the handler.
+            let device = winit::event::DeviceId::dummy();
+            let samples = BENCH_TURN_SAMPLES.load(std::sync::atomic::Ordering::Relaxed);
+            for _ in 0..samples {
+                let delta = (f64::from(bench_turn) / f64::from(samples), 0.0);
+                self.handle_device_input(device, DeviceEvent::MouseMotion { delta });
+            }
+            self.captured = captured;
+        }
+        if self.quit_requested {
+            self.flush_config();
+            if !self.background_jobs.flush_io(Duration::from_millis(500)) {
+                eprintln!("Config/background I/O did not finish before quit");
+            }
+            event_loop.exit();
+            return;
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(
+            Instant::now() + Duration::from_millis(1),
+        ));
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.exit_process();
+    }
+}
+
+/// `benchturn` synthetic mouse counts per event-loop turn (0 = off).
+pub(in crate::app) static BENCH_TURN_COUNTS: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(0);
+/// `benchturn` reversal period in event-loop turns (0 = keep turning).
+pub(in crate::app) static BENCH_TURN_PERIOD: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(0);
+pub(in crate::app) static BENCH_TURN_SAMPLES: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(1);
+pub(in crate::app) static BENCH_TURN_STEP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+impl App {
+    // Scripted benchmark input shares the captured gameplay path even in
+    // offline runs. Real device callbacks remain suppressed when headless.
+    fn handle_device_input(&mut self, device_id: winit::event::DeviceId, event: DeviceEvent) {
+        if self.demo_video_export.is_some() || self.renderer_restart_suspended {
             return;
         }
         // Mouse look while captured arrives here, not as a window event.
@@ -3620,13 +3688,7 @@ impl ApplicationHandler<UserEvent> for App {
                     simulation_at,
                 };
                 self.last_simulated_mouse_input = Some(sample);
-                // Keep the crosshair endpoint coherent with this exact raw-input
-                // view sample before publishing the pair to the render seqlock.
-                if self.crosshair.effective_dynamic_mode() != 0
-                    || (self.video.depth_of_field_strength > 0.001 && self.video.dof_mode == ui::DofMode::On && self.video.dof_autofocus)
-                {
-                    self.update_crosshair_target(event_at);
-                }
+                // Keep the raw input path independent of map collision cost.
                 self.publish_live_subframe_view(sample);
                 if let Some(render) = &self.render {
                     render.finish_input_diagnostic_mouse(
@@ -3659,14 +3721,6 @@ impl ApplicationHandler<UserEvent> for App {
                     applied = true;
                 }
                 if applied {
-                    // Trace first, then publish rotation + endpoint together. This
-                    // prevents the renderer from late-latching a new angle while
-                    // still drawing the previous mouse sample's dynamic crosshair.
-                    if self.crosshair.effective_dynamic_mode() != 0
-                        || (self.video.depth_of_field_strength > 0.001 && self.video.dof_mode == ui::DofMode::On && self.video.dof_autofocus)
-                    {
-                        self.update_crosshair_target(event_at);
-                    }
                     // OpenJK-forced views still accumulate mouse into future usercmds,
                     // but they do no render-only subframe camera work.
                     let subframe_event_handled = self
@@ -3675,19 +3729,15 @@ impl ApplicationHandler<UserEvent> for App {
                         .is_some_and(|server| server.view().view_forced != 0)
                         || applied_sample
                             .is_some_and(|sample| self.publish_local_subframe_view(sample));
-                    if !subframe_event_handled {
+                    // Snapshot-based Solo gets its authoritative camera from
+                    // CGame next tick. The direct presenter immediately returns
+                    // for that path and would only republish the stale scene.
+                    if !subframe_event_handled && !self.game_session.as_ref().is_some_and(|s| s.local) {
                         // The no-trace third-person latch is unavailable
                         // (for example camera collision/damping). Preserve the
                         // old local fallback and rerun the authoritative CGame
                         // camera rather than approximating through geometry.
                         self.update_solo_player_view_and_presentation();
-                        if self.crosshair.effective_dynamic_mode() != 0
-                            || (self.video.depth_of_field_strength > 0.001
-                                && self.video.dof_mode == ui::DofMode::On
-                                && self.video.dof_autofocus)
-                        {
-                            self.update_crosshair_target(event_at);
-                        }
                         self.publish_snapshot();
                     }
                 }
@@ -3706,59 +3756,16 @@ impl ApplicationHandler<UserEvent> for App {
                     );
                 }
             }
-        }
-    }
-
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        #[cfg(windows)]
-        self.dispatch_windows_alt_codes();
-        // Fullscreen/backend restarts are deliberately staged across event-loop
-        // turns so Windows can finish changing the HWND/display mode before the
-        // next WGPU surface is created.
-        self.continue_pending_renderer_restart(event_loop);
-        self.sync_companion_window(event_loop);
-        self.tick_emote_gallery();
-        self.tick();
-        self.tick_lighting_bench();
-        self.tick_companion_ui();
-        let bench_turn = BENCH_TURN_COUNTS.load(std::sync::atomic::Ordering::Relaxed);
-        if bench_turn != 0 {
-            let period = BENCH_TURN_PERIOD.load(std::sync::atomic::Ordering::Relaxed) as u32;
-            let step = BENCH_TURN_STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let bench_turn = if period != 0 && (step / period) % 2 == 1 { -bench_turn } else { bench_turn };
-            let captured = std::mem::replace(&mut self.captured, true);
-            // Dummy ids are only compared/hashed by the handler.
-            let device = winit::event::DeviceId::dummy();
-            self.device_event(event_loop, device, DeviceEvent::MouseMotion { delta: (bench_turn as f64, 0.0) });
-            self.captured = captured;
-        }
-        if self.quit_requested {
-            self.flush_config();
-            if !self.background_jobs.flush_io(Duration::from_millis(500)) {
-                eprintln!("Config/background I/O did not finish before quit");
+            if self.network.hitch_record {
+                let t = &mut self.hitch.pending;
+                t.mouse_events += 1;
+                t.mouse_delta[0] += delta.0;
+                t.mouse_delta[1] += delta.1;
+                t.mouse_ms += event_at.elapsed().as_secs_f32() * 1000.0;
             }
-            event_loop.exit();
-            return;
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(
-            Instant::now() + Duration::from_millis(1),
-        ));
     }
 
-    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        self.exit_process();
-    }
-}
-
-/// `benchturn` synthetic mouse counts per event-loop turn (0 = off).
-pub(in crate::app) static BENCH_TURN_COUNTS: std::sync::atomic::AtomicI32 =
-    std::sync::atomic::AtomicI32::new(0);
-/// `benchturn` reversal period in event-loop turns (0 = keep turning).
-pub(in crate::app) static BENCH_TURN_PERIOD: std::sync::atomic::AtomicI32 =
-    std::sync::atomic::AtomicI32::new(0);
-static BENCH_TURN_STEP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-impl App {
     /// Startup work that waits for the first frame: launch commands, the
     /// startup map/demo and the update check. Runs at the first present, or
     /// without one when the game was Alt+Tabbed away before it ever showed.

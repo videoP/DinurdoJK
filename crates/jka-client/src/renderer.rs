@@ -394,6 +394,13 @@ mod context;
 mod collision_world;
 mod diagnostics;
 mod environment;
+
+/// Toward the sun Ponlai's sky draws at an engine hour (upstream DayCycle.ts), renderer frame.
+pub(crate) fn ponlai_sun_toward(hour: f32) -> [f64; 3] {
+    let mut clock = environment::ponlai::day_cycle::DayCycle::default();
+    if clock.set_engine_hour(hour).is_err() { return [0.0, 1.0, 0.0]; }
+    clock.snapshot().sun_dir
+}
 mod ninja_blood;
 mod ninja_fire;
 mod ninja_fog;
@@ -482,7 +489,7 @@ pub use api::{
     BakedSunAutoStatus, BakedSunDirectionStatus,
     RenderSnapshot, VisibilityDebugPolicy, FrontendSceneToken, TileCostCommand, ScreenshotFormat, SourceMaterialParams, SpectatorHighlight,
     StudioSourceFrame, StudioSceneFrame, StudioSceneLighting,
-    SpectatorHighlightTeam, TransientLight, PBR_PROFILE_COMPANION_COMPRESSION,
+    SpectatorHighlightTeam, TransientLight,
     PBR_PROFILE_COMPANION_SAMPLER_TRILINEAR, PBR_PROFILE_MATERIALS, PBR_PROFILE_PARALLAX_OCCLUSION,
     PBR_PROFILE_POM_ADAPTIVE_STEPS, PBR_PROFILE_POM_MIP_AWARE, PBR_PROFILE_SHARED_MATERIAL_EVAL,
     PBR_PROFILE_SHARED_TANGENT_FRAME, PBR_PROFILE_VERTEX_LIGHTGRID,
@@ -1613,6 +1620,8 @@ struct Renderer {
     // Only a completed Ponlai cube may be installed here. No menu option until generation is wired.
     ponlai_cached_sky: Option<environment::ponlai::bsp_display::Display>,
     ponlai_host: Option<environment::ponlai::host::Host>,
+    /// Ponlai's environment and key for the relight readers, from the displayed cube.
+    ponlai_relight: environment::ponlai_relight::Slot,
     ponlai_shadow_pipelines: Option<(environment::ponlai::cloud_runtime::ShaderLanguage,environment::ponlai::bsp_shadow::Pipelines)>,
     ponlai_shadow_pending: Option<environment::ponlai_host::ShadowPending>,
     clouds_enabled: bool,

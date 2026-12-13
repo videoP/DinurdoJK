@@ -3,7 +3,7 @@
 // DJK_ROW_MAJOR
 // DJK_RAY_QUERY
 #include "full_compat.slang"
-struct RayIntersection { uint kind; uint instance_custom_data; uint geometry_index; uint primitive_index; float2 barycentrics; float4x3 object_to_world; float t; };
+#include "djk_shared/shadows__RayIntersection_9c0064aa7745.slang"
 uint4 textureLoad(Texture2DArray<uint4> tex, int2 p, int layer, int mip) { return tex.Load(int4(p, layer, mip)); }
 uint2 textureDimensions(Texture2DArray<uint4> tex) { uint w, h, n; tex.GetDimensions(w, h, n); return uint2(w, h); }
 uint2 textureDimensions(RWTexture2DArray<uint4> tex) { uint w, h, d; tex.GetDimensions(w, h, d); return uint2(w, h); }
@@ -21,10 +21,7 @@ void textureStore(RWTexture3D<float> tex, int3 p, float4 v) { tex[p] = v.x; }
 void textureStore(RWTexture3D<float2> tex, int3 p, float4 v) { tex[p] = v.xy; }
 void textureStore(RWTexture3D<uint> tex, int3 p, uint4 v) { tex[p] = v.x; }
 void textureStore(RWTexture3D<uint4> tex, int3 p, uint4 v) { tex[p] = v; }
-void textureStore(RWTexture2DArray<float4> tex, int2 p, int layer, float4 v) { tex[int3(p, layer)] = v; }
-void textureStore(RWTexture2DArray<float> tex, int2 p, int layer, float4 v) { tex[int3(p, layer)] = v.x; }
-void textureStore(RWTexture2DArray<uint> tex, int2 p, int layer, uint4 v) { tex[int3(p, layer)] = v.x; }
-void textureStore(RWTexture2DArray<uint4> tex, int2 p, int layer, uint4 v) { tex[int3(p, layer)] = v; }
+#include "djk_shared/materials__textureStore_876cfb7bae40.slang"
 
 struct Camera {
     float4x4 view_proj;
@@ -82,16 +79,7 @@ struct RtAlphaVertex {
 struct RtAlphaGeometry {
     uint4 values;
 };
-
-struct RtAlphaMaterial {
-    uint4 header;
-    float4 vector_s;
-    float4 vector_t;
-    float4 mods[8];
-    float4 color;
-    float4 params;
-    uint4 djk_texture;
-};
+#include "djk_shared/materials__RtAlphaMaterial_eb59f30512a9.slang"
 
 struct RtAlphaTexture {
     uint4 values;
@@ -189,8 +177,7 @@ float4 rt_sample_rgba(uint texture_index, float2 uv);
 float rt_sample_alpha(uint texture_index, float2 uv);
 
 float rt_tc_stretch_wave(uint kind, float phase);
-
-float2 rt_alpha_generated_uv(RtAlphaMaterial material, float2 base_uv, float2 lightmap_uv, float3 world_position, float3 world_normal);
+#include "djk_shared/materials__rt_alpha_generated_uv_61f7baeb84b4.slang"
 
 bool rt_alpha_candidate_blocks(RayIntersection candidate);
 
@@ -229,291 +216,8 @@ void rt_local_store(int2 pixel, uint4 masks, uint4 metadata);
 float3 rt_local_point(int2 pixel);
 
 uint rt_light_hash(uint hash, PointLight light, uint index);
-
-
-float rt_rand_f(inout uint state) {
-state = state * 747796405u + 2891336453u;
-    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return float((word >> 22u) ^ word) * asfloat(0x2f800004u);
-}
-
-
-uint rt_sample_count() {
-return uint(clamp(lighting_settings.map_ambient.w, 1.0, 4.0));
-}
-
-
-uint rt_local_sample_count(PointLight light) {
-let finite_transient = light.shadow.w >= 0.5
-        && (light.emitter.w < -0.5 || light.shadow.z > 1.0e-4);
-    return djk_select(1u, rt_sample_count(), finite_transient);
-}
-
-
-uint rt_emitter_seed(VertexOut input) {
-let pixel = uint2(max(input.clip_position.xy, float2(0.0)));
-    return (pixel.x + pixel.y * max(lighting_settings.values.z, 1u)) ^ (camera.render_flags.w * 3266489917u);
-}
-
-
-PointLight rt_sample_local_emitter_seed(PointLight light, VertexOut input, uint light_index, uint sample_index, uint sample_count, uint seed) {
-let is_transient = light.shadow.w >= 0.5;
-    let is_segment = is_transient && light.emitter.w < -0.5;
-    let is_spot = is_transient && light.emitter.w > 2.5;
-    let source_radius = djk_select(0.0, max(light.shadow.z, 0.0), is_transient);
-    if ((!is_segment && source_radius <= 1.0e-4)) {
-        return light;
-    }
-
-    
-    
-    
-    
-    var rng = seed ^ (light_index * 2246822519u);
-    rng ^= sample_index * 668265263u;
-
-    var sampled = light;
-    if ((is_segment)) {
-        
-        let sample_t = (float(sample_index) + rt_rand_f(rng)) / float(sample_count);
-        sampled.position_radius = float4(
-            light.position_radius.xyz + light.emitter.xyz * (2.0 * sample_t - 1.0),
-            light.position_radius.w
-        );
-    }
-
-    if ((source_radius > 1.0e-4)) {
-        
-        
-        
-        let to_center = sampled.position_radius.xyz - input.world_position;
-        let distance_squared = dot(to_center, to_center);
-        if ((distance_squared > 1.0e-8)) {
-            
-            
-            
-            let disk_normal = djk_select(
-                to_center * rsqrt(distance_squared),
-                normalize(light.emitter.xyz),
-                is_spot
-            );
-            let helper = djk_select(float3(0.0, 0.0, 1.0), float3(0.0, 1.0, 0.0), abs(disk_normal.z) > 0.95);
-            let tangent = normalize(cross(helper, disk_normal));
-            let bitangent = cross(disk_normal, tangent);
-            let u = rt_rand_f(rng);
-            let v = rt_rand_f(rng);
-            let disk_radius = source_radius * sqrt(u);
-            let phi = v * 6.28318530717958647692;
-            sampled.position_radius = float4(
-                sampled.position_radius.xyz
-                    + tangent * (disk_radius * cos(phi))
-                    + bitangent * (disk_radius * sin(phi)),
-                sampled.position_radius.w
-            );
-        }
-    }
-
-    if ((!is_spot)) {
-        sampled.emitter = float4(0.0);
-        sampled.shape = float4(0.0);
-    }
-    
-    
-    sampled.shadow.z = 0.0;
-    sampled.color_intensity = float4(light.color_intensity.rgb / float(sample_count), light.color_intensity.a);
-    return sampled;
-}
-
-
-int rt_alpha_repeat_coord(int value, int size) {
-let remainder = value % size;
-    return djk_select(remainder + size, remainder, remainder >= 0);
-}
-
-
-float4 rt_rgba_texel(RtAlphaTexture djk_texture, int x, int y) {
-let width = max(int(djk_texture.values.y), 1);
-    let height = max(int(djk_texture.values.z), 1);
-    var sx = x;
-    var sy = y;
-    if (((djk_texture.values.w & 1u) != 0u)) {
-        sx = clamp(sx, 0, width - 1);
-        sy = clamp(sy, 0, height - 1);
-    } else {
-        sx = rt_alpha_repeat_coord(sx, width);
-        sy = rt_alpha_repeat_coord(sy, height);
-    }
-    let index = uint(sy * width + sx);
-    if (((djk_texture.values.w & 2u) == 0u)) {
-        let packed_alpha = rt_alpha_texels[djk_texture.values.x + index / 4u];
-        let alpha = float((packed_alpha >> ((index & 3u) * 8u)) & 0xffu) / 255.0;
-        return float4(1.0, 1.0, 1.0, alpha);
-    }
-    let packed = rt_alpha_texels[djk_texture.values.x + index];
-    return float4(
-        float(packed & 0xffu), float((packed >> 8u) & 0xffu),
-        float((packed >> 16u) & 0xffu), float(packed >> 24u)
-    ) / 255.0;
-}
-
-
-float4 rt_sample_rgba(uint texture_index, float2 uv) {
-let djk_texture = rt_alpha_textures[texture_index];
-    let size = float2(float(max(djk_texture.values.y, 1u)), float(max(djk_texture.values.z, 1u)));
-    let sample_position = uv * size - float2(0.5);
-    let base = int2(floor(sample_position));
-    let fraction = frac(sample_position);
-    let a00 = rt_rgba_texel(djk_texture, base.x, base.y);
-    let a10 = rt_rgba_texel(djk_texture, base.x + 1, base.y);
-    let a01 = rt_rgba_texel(djk_texture, base.x, base.y + 1);
-    let a11 = rt_rgba_texel(djk_texture, base.x + 1, base.y + 1);
-    return lerp(lerp(a00, a10, fraction.x), lerp(a01, a11, fraction.x), fraction.y);
-}
-
-
-float rt_sample_alpha(uint texture_index, float2 uv) {
-return rt_sample_rgba(texture_index, uv).a;
-}
-
-
-float rt_tc_stretch_wave(uint kind, float phase) {
-let x = frac(phase);
-    if ((kind == 0u)) { return sin(x * 6.28318530718); }
-    if ((kind == 1u)) { return djk_select(djk_select(2.0 - 4.0*x, 4.0*x - 4.0, x >= 0.75), 4.0*x, x < 0.25); }
-    if ((kind == 2u)) { return djk_select(-1.0, 1.0, x < 0.5); }
-    if ((kind == 3u)) { return x; }
-    if ((kind == 4u)) { return 1.0 - x; }
-    
-    let n0 = floor(phase);
-    let t = frac(phase);
-    let a = frac(sin(n0 * 127.1) * 43758.5453) * 2.0 - 1.0;
-    let b = frac(sin((n0 + 1.0) * 127.1) * 43758.5453) * 2.0 - 1.0;
-    return lerp(a, b, t*t*(3.0 - 2.0*t));
-}
-
-
-float2 rt_alpha_generated_uv(RtAlphaMaterial material, float2 base_uv, float2 lightmap_uv, float3 world_position, float3 world_normal) {
-var uv = base_uv;
-    if ((material.header.x == 1u)) {
-        uv = lightmap_uv;
-    }
-    if ((material.header.x == 2u)) {
-        uv = float2(
-            dot(world_position, material.vector_s.xyz),
-            dot(world_position, material.vector_t.xyz)
-        );
-    }
-    if ((material.header.x == 3u)) {
-        let n = normalize(world_normal);
-        let view = normalize(camera.camera_pos_time.xyz - world_position);
-        let reflected = reflect(-view, n);
-        uv = float2(0.5 - reflected.z * 0.5, 0.5 - reflected.y * 0.5);
-    }
-
-    let time = min(camera.camera_pos_time.w - material.params.w, djk_select(3.402823e38, material.vector_t.w, material.vector_t.w > 0.0));
-    for (var i = 0u; i < 4u; i = i + 1u) {
-        if ((i >= material.header.y)) {
-            break;
-        }
-        let a = material.mods[i * 2u];
-        let b = material.mods[i * 2u + 1u];
-        let kind = uint(a.x + 0.5);
-        if ((kind == 1u)) {
-            
-            
-            
-            let scroll = a.yz * time;
-            uv = uv + scroll - floor(scroll);
-        }
-        if ((kind == 2u)) {
-            uv = uv * a.yz;
-        }
-        if ((kind == 3u)) {
-            
-            let radians = -a.y * time * 0.017453292519943295;
-            let c = cos(radians);
-            let sn = sin(radians);
-            let p = uv - float2(0.5);
-            uv = float2(p.x * c - p.y * sn, p.x * sn + p.y * c) + float2(0.5);
-        }
-        if ((kind == 4u)) {
-            uv = float2(
-                uv.x * a.y + uv.y * a.z + a.w,
-                uv.x * b.x + uv.y * b.y + b.z
-            );
-        }
-        if ((kind == 6u)) {
-            let value = a.y + a.z * rt_tc_stretch_wave(uint(b.y + 0.5), djk_select(a.w + time*b.x, (time+a.w)*b.x, uint(b.y + 0.5) == 5u));
-            if ((abs(value) > 1.0e-6)) {
-                uv = (uv - float2(0.5)) / value + float2(0.5);
-            }
-        }
-        if ((kind == 5u)) {
-            
-            
-            
-            let now = a.w + time * b.x;
-            let wave = float2(
-                sin((now + (world_position.x + world_position.y) * 0.0009765625) * 6.28318530718) * a.z,
-                sin((now - world_position.z * 0.0009765625) * 6.28318530718) * a.z
-            );
-            uv = uv + wave;
-        }
-    }
-    return uv;
-}
-
-
-bool rt_alpha_candidate_blocks(RayIntersection candidate) {
-let geometry_index = candidate.instance_custom_data + candidate.geometry_index;
-    let geometry = rt_alpha_geometries[geometry_index];
-    let material = rt_alpha_materials[geometry.values.z];
-    
-    
-    if ((material.djk_texture.y != 0u)) { return material.djk_texture.z != 0u; }
-    let first_index = geometry.values.y + candidate.primitive_index * 3u;
-    let first_vertex = geometry.values.x;
-    let i0 = first_vertex + rt_alpha_indices[first_index];
-    let i1 = first_vertex + rt_alpha_indices[first_index + 1u];
-    let i2 = first_vertex + rt_alpha_indices[first_index + 2u];
-    let v0 = rt_alpha_vertices[i0];
-    let v1 = rt_alpha_vertices[i1];
-    let v2 = rt_alpha_vertices[i2];
-    let bary = float3(
-        1.0 - candidate.barycentrics.x - candidate.barycentrics.y,
-        candidate.barycentrics.x,
-        candidate.barycentrics.y
-    );
-    let object_position = v0.position_u.xyz * bary.x
-        + v1.position_u.xyz * bary.y
-        + v2.position_u.xyz * bary.z;
-    let object_normal = v0.normal_v.xyz * bary.x
-        + v1.normal_v.xyz * bary.y
-        + v2.normal_v.xyz * bary.z;
-    let base_uv = float2(
-        v0.position_u.w * bary.x + v1.position_u.w * bary.y + v2.position_u.w * bary.z,
-        v0.normal_v.w * bary.x + v1.normal_v.w * bary.y + v2.normal_v.w * bary.z
-    );
-    let lightmap_uv = v0.lightmap_alpha.xy * bary.x
-        + v1.lightmap_alpha.xy * bary.y
-        + v2.lightmap_alpha.xy * bary.z;
-    let vertex_alpha = v0.lightmap_alpha.z * bary.x
-        + v1.lightmap_alpha.z * bary.y
-        + v2.lightmap_alpha.z * bary.z;
-    let world_position = mul(float4(object_position, 1.0), candidate.object_to_world);
-    let world_normal = mul(float4(object_normal, 0.0), candidate.object_to_world);
-    let uv = rt_alpha_generated_uv(material, base_uv, lightmap_uv, world_position, world_normal);
-    var alpha_multiplier = material.color.a;
-    
-    
-    if (((material.header.z & MATERIAL_FLAG_ALPHA_VERTEX) != 0u)) {
-        alpha_multiplier *= vertex_alpha;
-    } else if (((material.header.z & MATERIAL_FLAG_ALPHA_ONE_MINUS_VERTEX) != 0u)) {
-        alpha_multiplier *= (1.0 - vertex_alpha);
-    }
-    let alpha = rt_sample_alpha(material.djk_texture.x, uv) * alpha_multiplier;
-    return djk_select(alpha >= material.params.x, alpha < -material.params.x, material.params.x < 0.0);
-}
+#include "djk_shared/helpers__rt_rand_f_e8d86fbe700d.slang"
+#include "djk_shared/materials__rt_alpha_repeat_coord_fbe5fe8928ba.slang"
 
 
 float3 rt_candidate_glass_throughput(RayIntersection candidate) {

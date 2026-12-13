@@ -215,7 +215,7 @@ impl App {
         rows.reset_by(label_of_static(&FILTERS, d.texture_filter), reset(VIDEO_ROW_TEXTURE_FILTER));
 
         rows.choice(DisplayId::Picmip, "Texture quality",
-            "Resolution of map textures. Omits the highest map-texture mip levels at upload: Full keeps full resolution, 1/2 halves each dimension, 1/4 quarters it, and so on. The cached Blue Water sky uses this setting too (2K base; down face remains 2x2). Apply Video Settings reloads the map to apply the latched setting.",
+            "Resolution of map textures. Omits the highest map-texture mip levels at upload: Full keeps full resolution, 1/2 halves each dimension, 1/4 quarters it, and so on. The cached Blue Water sky uses this setting too (2K base; down face remains 2x2). the pending renderer update reloads the map to apply the latched setting.",
             "r_picmip", &labels(&PICMIP), index_of(&PICMIP, v.picmip.min(4), PICMIP.len() - 1));
         rows.reset_by(label_of_static(&PICMIP, d.picmip.min(4)), reset(VIDEO_ROW_PICMIP));
         rows.pending_key("picmip");

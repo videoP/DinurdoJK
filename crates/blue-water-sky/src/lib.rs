@@ -31,7 +31,7 @@ mod uniforms;
 pub use cover::{CloudCover, CloudCoverFrame};
 pub use environment::*;
 pub use shaders::add_sky_modules;
-pub use sky::{CloudHooks, SeaLevel, Sky, SkyPipelines, SkyQuality, SkyTargets, SkyView};
+pub use sky::{CloudHooks, EnvironmentPrefilter, SeaLevel, Sky, SkyPipelines, SkyQuality, SkyTargets, SkyView};
 pub use state::{
     CloudGenus, CloudScene, SkyAngles, DEFAULT_SKY_SCENE, HighCloudGenus, HighClouds, SkyScene, WeatherScene,
 };

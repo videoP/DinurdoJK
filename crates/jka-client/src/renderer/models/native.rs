@@ -5,8 +5,8 @@ use crate::slang_runtime::Stage;
 use std::collections::BTreeMap;
 use wgpu::hal::djk_shader_progress::{self as progress, Origin};
 
-pub(in crate::renderer) const MD3: &str = include_str!("../../shader_modules/slang/models/md3.slang");
-pub(in crate::renderer) const SKIN: &str = include_str!("../../shader_modules/slang/models/ghoul2_skin.slang");
+pub(in crate::renderer) const MD3: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/md3.slang"));
+pub(in crate::renderer) const SKIN: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/ghoul2_skin.slang"));
 const CAMERA: &[u32] = &[0,1,2,3,4];
 const MATERIAL: &[u32] = &[0,1,2,3,4,5,6,7,8,9,10,11];
 const BONES: &[u32] = &[0,1];
@@ -30,10 +30,10 @@ pub(in crate::renderer) fn model(skin: bool, variant: Variant) -> Recipe<'static
     match (skin, variant) {
         (false, Ordinary | Motion) => Recipe { vertex: MD3, fragment: MD3, groups: &[CAMERA,MATERIAL] },
         (true, Ordinary) => Recipe { vertex: SKIN, fragment: SKIN, groups: &[CAMERA,MATERIAL,BONES] },
-        (false, Glass) => Recipe { vertex: MD3, fragment: include_str!("../../shader_modules/slang/models/md3_glass.slang"), groups: &[CAMERA,MATERIAL,GLASS] },
-        (true, Glass) => Recipe { vertex: SKIN, fragment: include_str!("../../shader_modules/slang/models/ghoul2_skin_glass.slang"), groups: &[CAMERA,MATERIAL,BONES,GLASS] },
-        (false, Encoded) => Recipe { vertex: MD3, fragment: include_str!("../../shader_modules/slang/models/md3_encoded.slang"), groups: &[CAMERA,MATERIAL] },
-        (true, Encoded) => Recipe { vertex: SKIN, fragment: include_str!("../../shader_modules/slang/models/ghoul2_skin_encoded.slang"), groups: &[CAMERA,MATERIAL,BONES] },
+        (false, Glass) => Recipe { vertex: MD3, fragment: include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/md3_glass.slang")), groups: &[CAMERA,MATERIAL,GLASS] },
+        (true, Glass) => Recipe { vertex: SKIN, fragment: include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/ghoul2_skin_glass.slang")), groups: &[CAMERA,MATERIAL,BONES,GLASS] },
+        (false, Encoded) => Recipe { vertex: MD3, fragment: include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/md3_encoded.slang")), groups: &[CAMERA,MATERIAL] },
+        (true, Encoded) => Recipe { vertex: SKIN, fragment: include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/ghoul2_skin_encoded.slang")), groups: &[CAMERA,MATERIAL,BONES] },
         (true, Gore) => Recipe { vertex:SKIN, fragment:SKIN, groups:&[CAMERA,MATERIAL,BONES,GORE] },
         (true, Motion) => Recipe { vertex:SKIN, fragment:SKIN, groups:&[CAMERA,MATERIAL,BONES,MOTION] },
         (false, Gore) => unreachable!("SkinGore only uses Ghoul2"),

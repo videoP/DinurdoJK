@@ -1089,14 +1089,14 @@ app_cvars! {
     }
 
     APP_R_FRAGMENTSHADERMODE {
-        runtime: CvarDef::new("r_fragmentShaderMode", "", "0..5", "BSP fragment program: 0 general; 1 material specialization; 2 material + minimal; 3 shared families; 4 generated recipes; 5 hybrid. Vulkan compiles supported BSP fragments with Slang, others with Naga. Switches after background compilation.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+        runtime: CvarDef::new("r_fragmentShaderMode", "", "0..6", "BSP fragment program: 0 general; 1 material specialization; 2 material + minimal; 3 shared families; 4 generated recipes; 5 hybrid (per-material feature stripping, shares shaders across maps); 6 previous hybrid without stripping. Vulkan compiles supported BSP fragments with Slang, others with Naga. Switches after background compilation.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.fragment_shader_mode.to_string()),
             |app, value| App::cvar_set_r_fragmentshadermode(app, APP_R_FRAGMENTSHADERMODE.entry.name, &value.to_string()),
         ).with_text_setter(App::cvar_set_r_fragmentshadermode, None),
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
                 if let Ok(mode) = value.trim().parse::<u8>() {
-                    settings.fragment_shader_mode = mode.min(5);
+                    settings.fragment_shader_mode = mode.min(6);
                 }
             }),
             archive: Some((428, |state| format!("{}", state.video.fragment_shader_mode))),
@@ -1109,8 +1109,8 @@ app_cvars! {
                         .trim()
                         .parse::<u8>()
                         .ok()
-                        .filter(|mode| *mode <= 5)
-                        .ok_or_else(|| format!("{name}: expected 0..5"))?;
+                        .filter(|mode| *mode <= 6)
+                        .ok_or_else(|| format!("{name}: expected 0..6"))?;
                     if self.video.fragment_shader_mode != mode {
                         if mode == 5 && self.startup_first_frame_seen && crate::slang_runtime::gpl_bench_map().is_some() {
                             eprintln!("[GPL BENCH] event=mode-switch unix_us={} from={} to=5", crate::slang_runtime::gpl_bench_stamp(), self.video.fragment_shader_mode);
@@ -1126,6 +1126,7 @@ app_cvars! {
                         3 => "SHARED FAMILIES",
                         4 => "GENERATED STAGE PROGRAMS",
                         5 => "HYBRID MATERIAL PROGRAMS",
+                        6 => "HYBRID, NO PER-MATERIAL STRIPPING",
                         _ => "GENERAL",
                     });
                     Ok(())
@@ -1339,7 +1340,7 @@ app_cvars! {
                 self.console_status = format!("NATIVE BSP WORLD: {}", if enabled { "ON" } else { "OFF" });
                 self.push_console_line(format!("[NATIVE BSP WORLD] {} (original BSP geometry/PVS/multidraw, jaPRO grid images)", if enabled { "ON" } else { "OFF" }));
                 // The gray/orange stand-in grouping is built by map prep.
-                self.reprepare_for_shitter_world();
+                // Prepared grouping is handled by the normal pending-map update.
                 Ok(())
             }
         }]

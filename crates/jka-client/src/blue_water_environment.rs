@@ -61,10 +61,8 @@ pub struct Settings {
     /// Independent Blue Water aerial perspective/haze over opaque geometry.
     /// Does not affect the sky dome, clouds, weather or relighting.
     pub aerial_perspective: bool,
-    /// The dome's night glow and floor as a share of the authored level (1 upstream, 0 black).
-    /// Native ocean sky-atlas reflections follow this control at night; direct
-    /// moonlight, stars, the environment bake for world objects, and world night
-    /// lighting remain unchanged.
+    /// Blue Water night glow and floor (1 upstream, 0 removes the floor), shared by
+    /// the dome and environment lighting. Direct moonlight and stars are unchanged.
     pub night_sky: f32,
     /// Apparent size of the sun's and the moon's discs on the dome (1 upstream). Appearance only.
     pub sun_size: f32,

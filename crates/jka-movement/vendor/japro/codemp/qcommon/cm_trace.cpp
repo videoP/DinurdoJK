@@ -648,7 +648,31 @@ bool CM_GenericBoxCollide(const vec3pair_t abounds, const vec3pair_t bbounds)
 CM_TraceThroughLeaf
 ================
 */
-void CM_TraceThroughLeaf( traceWork_t *tw, trace_t &trace, clipMap_t *local, cLeaf_t *leaf ) {
+// Skip a contiguous block only when the complete point segment misses
+// its expanded axial slabs. Keep native plane tests and tie order for all
+// survivors. Nonstandard brushes and box/capsule sweeps never use this test.
+static bool CM_PointMissesBlock(const traceWork_t *tw, const cmBrushBlock &block) {
+    if (!block.axial) return false;
+    double enter = 0.0, leave = 1.0;
+    for (int i = 0; i < 3; ++i) {
+        const double start = tw->start[i], delta = double(tw->end[i]) - start;
+        // Exceed SURFACE_CLIP_EPSILON and allow for single-precision plane math.
+        const double lo = double(block.mins[i]) - 1.0, hi = double(block.maxs[i]) + 1.0;
+        if (delta == 0.0) {
+            if (start < lo || start > hi) return true;
+            continue;
+        }
+        const double a = ((delta > 0.0 ? lo : hi) - start) / delta;
+        const double b = ((delta > 0.0 ? hi : lo) - start) / delta;
+        if (a > enter) enter = a;
+        if (b < leave) leave = b;
+        if (enter > leave) return true;
+    }
+    return false;
+}
+
+void CM_TraceThroughLeaf( traceWork_t *tw, trace_t &trace, clipMap_t *local, cLeaf_t *leaf,
+                          const cmBrushBlock *blocks = nullptr ) {
 	int			k;
 	int			brushnum;
 	cbrush_t	*b;
@@ -656,6 +680,10 @@ void CM_TraceThroughLeaf( traceWork_t *tw, trace_t &trace, clipMap_t *local, cLe
 
 	// trace line against all brushes in the leaf
 	for ( k = 0 ; k < leaf->numLeafBrushes ; k++ ) {
+        if (blocks && k % CM_BRUSH_BLOCK == 0 && CM_PointMissesBlock(tw, blocks[k / CM_BRUSH_BLOCK])) {
+            k += CM_BRUSH_BLOCK - 1;
+            continue;
+        }
 		brushnum = local->leafbrushes[leaf->firstLeafBrush+k];
 
 		b = &local->brushes[brushnum];
@@ -1088,7 +1116,9 @@ void CM_TraceThroughTree( traceWork_t *tw, trace_t &trace, clipMap_t *local, int
 
 	// if < 0, we are in a leaf node
 	if (num < 0) {
-		CM_TraceThroughLeaf( tw, trace, local, &local->leafs[-1-num] );
+		CM_TraceThroughLeaf( tw, trace, local, &local->leafs[-1-num],
+            local->pointTraceBlocks && tw->isPoint && !tw->sphere.use
+                ? local->pointTraceBlocks[-1-num] : nullptr );
 		return;
 	}
 

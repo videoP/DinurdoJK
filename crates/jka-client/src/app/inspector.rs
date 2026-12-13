@@ -92,6 +92,11 @@ pub(in crate::app) fn ray_aabb_distance(
     mins: [f32; 3],
     maxs: [f32; 3],
 ) -> Option<f32> {
+    // Room-sized triggers containing the viewer must not hijack inspection.
+    ray_box_entry(origin, dir, mins, maxs).filter(|&t| t > 0.0)
+}
+
+fn ray_box_entry(origin: [f32; 3], dir: [f32; 3], mins: [f32; 3], maxs: [f32; 3]) -> Option<f32> {
     let mut tmin = 0.0f32;
     let mut tmax = f32::MAX;
     for axis in 0..3 {
@@ -115,11 +120,56 @@ pub(in crate::app) fn ray_aabb_distance(
             return None;
         }
     }
-    // `tmin` sticks at its 0.0 initial value exactly when the origin is
-    // already inside the box on every axis (it never found a positive entry
-    // time). Standing inside a room-sized trigger volume is normal; that
-    // should not hijack every trace until the player walks back out of it.
-    (tmin > 0.0).then_some(tmin)
+    Some(tmin)
+}
+
+// HUD point traces only. Keep the native query and order for every possible
+// hit, including start-solid. Never use camera PVS to clip a collision ray.
+fn crosshair_bounds(clip: jka_movement::EntityClip, fx: &crate::cgame::weapon_fx::WeaponFx)
+    -> Option<([f32; 3], [f32; 3])>
+{
+    use jka_movement::EntityClip;
+    let (origin, mins, maxs) = match clip {
+        EntityClip::Box { origin, mins, maxs } => (origin, mins, maxs),
+        EntityClip::InlineModel { index, origin, angles } if index > 0 && angles == [0.0; 3] => {
+            let (lo, hi) = fx.inline_model_bounds(index as usize)?;
+            (origin, lo, hi)
+        }
+        // Rotated movers and unavailable model metadata stay on the exact path.
+        _ => return None,
+    };
+    if !(0..3).all(|i| mins[i].is_finite() && maxs[i].is_finite() && mins[i] < maxs[i]) {
+        return None;
+    }
+    // Match the local server's link padding, including the trace epsilon.
+    Some((std::array::from_fn(|i| origin[i] + mins[i] - 3.0),
+          std::array::from_fn(|i| origin[i] + maxs[i] + 3.0)))
+}
+
+/// Only the reticle uses this subframe projection. Target identity, name,
+/// colour and autofocus always come from the last exact CGame trace.
+#[derive(Clone, Copy)]
+pub(super) struct CrosshairLatch {
+    start: [f32; 3],
+    depth: f32,
+    // First-person muzzle offsets rotate with the input. In third person
+    // the offset is based on the displayed entity and stays fixed.
+    offset: [f32; 2],
+    clamp_pitch: bool,
+}
+
+impl CrosshairLatch {
+    pub(super) fn project(self, mut angles: [f32; 3]) -> [f32; 3] {
+        if self.clamp_pitch { angles[0] = angles[0].min(40.0); }
+        let (forward, right, _) = crate::camera::angle_vectors(angles);
+        scene::render_position(std::array::from_fn(|axis| self.start[axis]
+            + forward[axis] * (self.depth + self.offset[0]) + right[axis] * self.offset[1]))
+    }
+}
+
+fn verify_crosshair_trace() -> bool {
+    static VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VERIFY.get_or_init(|| std::env::var("DJK_VERIFY_CROSSHAIR").as_deref() == Ok("1"))
 }
 
 /// Normalize an EFX resource for matching BSP `fxFile` against CS_EFFECTS.
@@ -468,6 +518,7 @@ impl App {
             && session_supports_crosshair;
         if !active {
             self.crosshair_seen = None;
+            self.crosshair_latch = None;
             self.crosshair_hit_world = None;
             if self.crosshair_target != ui::UiCrosshairTarget::default() {
                 self.crosshair_target = ui::UiCrosshairTarget::default();
@@ -681,6 +732,7 @@ impl App {
 
         let mut hit = None;
         self.crosshair_hit_world = None;
+        self.crosshair_latch = None;
         if let Some(world) = self.map_collision.as_mut() {
             let camera_start = scene::jka_position(self.camera.position.to_array());
             // Static crosshair scans/autofocus still refer to the current refdef
@@ -774,42 +826,80 @@ impl App {
                         muzzle[2] += offset[2];
                     }
                 }
+                if newest_input_angles.is_some() {
+                    let rotate = !third_person && !emplaced;
+                    let mut start = muzzle;
+                    if rotate {
+                        for i in 0..3 {
+                            start[i] -= offset_forward[i] * offset[0] + offset_right[i] * offset[1];
+                        }
+                    }
+                    self.crosshair_latch = Some(CrosshairLatch {
+                        start, depth: 0.0, clamp_pitch: emplaced,
+                        offset: if rotate { [offset[0], offset[1]] } else { [0.0; 2] },
+                    });
+                }
                 (muzzle, aim_forward, self.map_distance_cull.max(1.0))
             } else {
                 (camera_start, refdef_forward, 131_072.0)
             };
             let end = std::array::from_fn(|axis| start[axis] + dir[axis] * distance);
-            let mut solids = crate::net::solid_entities(entities, snapshot.server_time);
+            let ray = std::array::from_fn(|i| end[i] - start[i]);
             // Port CG_ClipMoveToEntities' crosshairTrace=true duel passthrough
             // BEFORE tracing; suppressing the label afterwards leaves invisible
             // bodies blocking both the real target and dynamic aim placement.
-            solids.retain(|solid| {
+            let eligible = |solid: &crate::net::SolidEntity| {
+                if ridden_vehicle != 0 && (solid.number == ridden_vehicle || solid.number == viewer.client) {
+                    return false;
+                }
                 let state = if solid.identity.entity_type == jka_protocol::entity_type::ET_PLAYER {
                     find(solid.number).map(|entity| &entity.state)
                 } else { None };
                 !crosshair::trace_skips(&style, viewer.client, solid.number, solid.identity.entity_type, state)
+            };
+            let solids = &mut self.crosshair_solids;
+            crate::net::solid_entities_into(entities, snapshot.server_time, solids);
+            let solid_count = solids.len();
+            solids.retain(|s| {
+                crosshair_bounds(s.clip, &session.weapon_fx)
+                    .is_none_or(|(lo, hi)| ray_box_entry(start, ray, lo, hi).is_some_and(|t| t <= 1.0))
+                    && eligible(s)
             });
-            // CG_ScanForCrosshairEntity skips the enclosed vehicle. Explicitly
-            // remove the ridden hull and the viewer here as well: the static
-            // path and incomplete snapshot clip identities must not self-hit.
-            if ridden_vehicle != 0 {
-                solids.retain(|solid| solid.number != ridden_vehicle && solid.number != viewer.client);
-            }
-            let result = crate::net::PredictionWorld {
-                world,
-                solids: &solids,
-                client_num: viewer.client,
-            }
-            .trace(jka_movement::TraceQuery {
+            let query = jka_movement::TraceQuery {
                 start,
                 mins: [0.0; 3],
                 maxs: [0.0; 3],
                 end,
                 pass_entity: if enclosed_vehicle.is_some() && dynamic { ridden_vehicle } else { viewer.client },
                 mask: 0x1 | 0x100,
-            });
+            };
+            let started = self.network.hitch_record.then(Instant::now);
+            let mut trace = |solids: &[crate::net::SolidEntity]| crate::net::PredictionWorld {
+                world: &mut *world, solids, client_num: viewer.client,
+            }.trace(query);
+            let result = trace(solids);
+            if let Some(started) = started {
+                let t = &mut self.hitch.pending;
+                let ms = started.elapsed().as_secs_f32() * 1000.0;
+                t.aim_traces += 1;
+                t.aim_ms += ms;
+                t.aim_max_ms = t.aim_max_ms.max(ms);
+                t.aim_solids += solid_count;
+                t.aim_candidates += solids.len();
+            }
+            if verify_crosshair_trace() {
+                let mut reference = crate::net::solid_entities(entities, snapshot.server_time);
+                reference.retain(eligible);
+                let original = trace(&reference);
+                if original != result {
+                    eprintln!("[CROSSHAIR MISMATCH] query={query:?} reference={original:?} filtered={result:?}");
+                }
+            }
             let render_end = scene::render_position(result.end);
             self.crosshair_hit_world = Some(render_end);
+            if let Some(latch) = &mut self.crosshair_latch {
+                latch.depth = distance * result.fraction;
+            }
             if result.fraction < 1.0 && result.entity >= 0 {
                 hit = Some(result.entity);
             }

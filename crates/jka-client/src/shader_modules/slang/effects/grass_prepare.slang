@@ -47,14 +47,7 @@ groupshared float2 shared_wind_advection_offset;
 static const float PI = 3.14159265358979323846;
 static const float TAU = 6.28318530717958647692;
 static const uint PREPARED_WORDS = 11u;
-
-float hash12(float2 x) {
-    var p = asuint(x);
-    p = uint2(1103515245u) * ((p >> uint2(1u)) ^ p.yx);
-    let h32 = 1103515245u * (p.x ^ (p.y >> 3u));
-    let n = h32 ^ (h32 >> 16u);
-    return float(n) * (1.0 / 4294967295.0);
-}
+#include "djk_shared/helpers__hash12_56149dc07546.slang"
 float ease_in_quartic(float x) {
     let a = x * x;
     return a * a;

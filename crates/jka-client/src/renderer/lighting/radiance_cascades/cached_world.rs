@@ -21,7 +21,7 @@ pub(super) fn version() -> u64 {
         include_bytes!("static_scene.rs"), include_bytes!("sky_bake.rs"), include_bytes!("sky_bake.wgsl"),
         include_bytes!("../../../rt_core.wgsl"),
         include_bytes!("rnm_direct_cache.wgsl"),include_bytes!("transport_direct_cache.wgsl"),
-        include_bytes!("../../../shader_modules/slang/lighting/rc_trace_bake_cached_generated.slang"),
+        include_bytes!(concat!(env!("OUT_DIR"), "/djk_slang/lighting/rc_trace_bake_cached_generated.slang")),
         include_bytes!("../../static_ao/atlas.rs"), include_bytes!("../../static_ao/bvh.rs"),
     ]))
 }

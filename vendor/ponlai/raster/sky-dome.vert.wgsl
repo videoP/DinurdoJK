@@ -101,7 +101,8 @@ struct objectStruct {
 	nodeUniform105 : f32,
 	nodeUniform106 : f32,
 	nodeUniform108 : mat4x4<f32>,
-	nodeUniform112 : mat3x3<f32>
+	nodeUniform112 : mat3x3<f32>,
+	engineSkyControls : vec4<f32>
 };
 @binding( 0 ) @group( 1 )
 var<uniform> object : objectStruct;

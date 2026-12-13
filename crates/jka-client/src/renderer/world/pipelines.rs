@@ -212,7 +212,7 @@ impl Renderer {
 
     /// Queue the scene rebuild instead of running it inline.
     ///
-    /// Several independent settings request target-resource rebuilds — bloom,
+    /// Several independent settings request target-resource rebuilds â€” bloom,
     /// SSAO, SSR, depth of field, cloud resolution and MSAA. Collapse bursts of
     /// changes into one target refresh. World PSOs are invalidated only for
     /// actual format/MSAA changes; slow RT variants remain asynchronous.
@@ -878,6 +878,7 @@ impl WorldPassPipelineIdentity {
         variant.material_specialization = false;
         variant.minimal_entries = false;
         variant.program_mode = super::programs::WorldProgramMode::Specialized;
+        variant.material_reduction = false;
         Self { layout_enhanced: variant.family() == super::variants::WorldShaderFamily::Enhanced,
             variant, pass, native_key, target_format, samples, material: None, minimal: false }
     }
@@ -1783,6 +1784,11 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
     parallel_load: bool,
 ) -> Option<WorldPipelineVariant> {
     let parallel_passes = parallel_load || thread::current().name() == Some("pipeline-compile-world");
+    // Runtime settings changes also compile a whole set of passes. Keep
+    // completed Slang modules alive until this variant finishes or cancels,
+    // including reuse across serial groups and non-adjacent material jobs.
+    let _stage_scope = (parallel_passes && shader_variant.shader_input_mode == 5)
+        .then(|| super::shader_input::map_stage_scope(device));
     // Every eligible material has a specialized PSO in this complete variant.
     // The general base PSO is never selected for such a key; retain general
     // pipelines for sky, fused stages and the authored ocean path only.
@@ -1815,15 +1821,28 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
     // Each pass group below is an independent closure. Map loads run them
     // concurrently (the join then waits for the slowest group, not the sum);
     // runtime variant jobs keep the serial order their progress HUD tracks.
-    let base_group = || -> Option<_> { Some(compile_cached_world_pass(&base_label, &base_jobs, reusable, cancelled,
-        |&(key, fog)| WorldPassPipelineIdentity::new(
+    let base_group = || -> Option<_> {
+        let identity = |&(key, fog): &(PipelineKey, bool)| WorldPassPipelineIdentity::new(
             shader_variant, WorldPipelinePass::Base { authored_fog: fog },
-            key, surface_format, msaa_samples),
-        |&(key, fog)| create_world_pipeline(
-            device, layout, shader, surface_format, key, msaa_samples,
-            fog, false, Some(shader_variant.base_pass_key()), false, None), parallel_load)?
-        .into_iter().zip(base_jobs.iter().copied()).map(|(pipeline,(key,_))| (key,pipeline))
-        .collect::<BTreeMap<_, _>>()) };
+            key, surface_format, msaa_samples);
+        let variant = shader_variant.base_pass_key();
+        let prepared = if parallel_load && variant.shader_input_mode == 5 {
+            let missing = base_jobs.iter().copied()
+                .filter(|job| !reusable.pipelines.contains_key(&identity(job)))
+                .collect::<Vec<_>>();
+            super::shader_input::plan_base_stages(device, layout, variant, &missing, cancelled)
+        } else {
+            None
+        };
+        let pipelines = compile_cached_world_pass(&base_label, &base_jobs, reusable, cancelled,
+            identity, |&(key, fog)| crate::renderer::create_world_pipeline_specialized(
+                device, layout, shader, surface_format, key, msaa_samples,
+                fog, false, Some(variant), false, None, None, false, false, false, None, None,
+                prepared.as_ref().and_then(|batch| batch.resolve(device, (key, fog), cancelled))
+                    .as_ref()), parallel_load)?;
+        Some(pipelines.into_iter().zip(base_jobs.iter().copied())
+            .map(|(pipeline, (key, _))| (key, pipeline)).collect::<BTreeMap<_, _>>())
+    };
 
     let legacy_dlight_group = || -> Option<_> { Some(if shader_variant.legacy_dlights {
         let originals = &plan.legacy_dlight_keys;

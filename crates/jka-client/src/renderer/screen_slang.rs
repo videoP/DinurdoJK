@@ -6,7 +6,7 @@ use super::world::shader_input::{log_slang_fallback, SlangFallback};
 
 macro_rules! slang {
     ($path:literal) => {
-        include_str!(concat!("../shader_modules/slang/", $path, ".slang"))
+        include_str!(concat!(env!("OUT_DIR"), "/djk_slang/", $path, ".slang"))
     };
 }
 

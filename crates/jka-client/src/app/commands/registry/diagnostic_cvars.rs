@@ -6,6 +6,11 @@ use crate::{
     },
 };
 pub(super) const CVARS: &[CvarDef<App>] = &[
+CvarDef::new("r_drawCollision", "0", "0..3", "Static BSP collision brush wireframe (not render triangles). 0 off, 1 world solid/clip/terrain brush outlines, 2 snapshot current camera leaf brushes + bounds (x-ray), 3 snapshot leaf bounds only (x-ray). Reissue 2/3 to capture another leaf. Session only, local/cheats only.", CvarType::Int { min: 0, max: 3 }, CvarFlags::NONE, LatchScope::None, |app| CvarValue::Int(i32::from(app.collision_debug.mode)), |app, value| {
+    let CvarValue::Int(mode) = value else { unreachable!() };
+    app.set_collision_debug_mode(mode as u8);
+    Ok(())
+}),
 CvarDef::new("r_ninjaFog", "0", "0|1", "Fluid Ninja ground fog. Enable, then use ninjafog in a loaded map. 0 clears the volume. Session only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::ninja_fog_debug::enabled()), |app, value| {
     let CvarValue::Bool(enabled) = value else { unreachable!() };
     if enabled && !jka_ninja::INCLUDED {

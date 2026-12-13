@@ -631,7 +631,7 @@ impl Scene {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         camera: &CameraUniforms,
-        sky: &Sky,
+        environment: &blue_water_sky::EnvironmentMap,
         clouds: &CloudLayer,
         color: &wgpu::TextureView,
         resolve: Option<&wgpu::TextureView>,
@@ -731,7 +731,7 @@ impl Scene {
         pass.set_pipeline(&self.light);
         pass.set_bind_group(0, &group, &[]);
         pass.set_bind_group(1, &clouds.shadow().bind_group, &[]);
-        pass.set_bind_group(2, &sky.environment().bind_group, &[]);
+        pass.set_bind_group(2, &environment.bind_group, &[]);
         pass.set_bind_group(3, csm_group.as_ref().unwrap_or(&self.csm_fallback), &[]);
         pass.draw(0..3, 0..1);
         drop(pass);
@@ -775,7 +775,7 @@ impl Scene {
         &self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        sky: &Sky,
+        environment: &blue_water_sky::EnvironmentMap,
         strength: f32,
         isolation: bool,
         moon_light: Option<([f32; 3], f32)>,
@@ -799,7 +799,7 @@ impl Scene {
             });
             pass.set_pipeline(&self.model_sky);
             pass.set_bind_group(0, &self.model_sky_group, &[]);
-            pass.set_bind_group(1, &sky.environment().bind_group, &[]);
+            pass.set_bind_group(1, &environment.bind_group, &[]);
             pass.dispatch_workgroups(1, 1, 1);
         }
         encoder.copy_buffer_to_buffer(&self.model_sky_buffer, 0, target.0, target.1, 128);

@@ -457,9 +457,6 @@ impl App {
             return;
         }
         if self.overlay == OverlayMode::Video {
-            if self.hold_setup_exit(super::settings_page::SetupExit::FrontendBack) {
-                return;
-            }
             self.frontend_page = FrontendPage::Main;
             self.set_overlay(OverlayMode::Game);
             return;

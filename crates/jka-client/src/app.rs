@@ -38,6 +38,7 @@ mod hud_edit_history;
 mod initialize;
 mod input;
 mod inspector;
+mod collision_debug;
 mod lifecycle;
 mod process_memory;
 mod update_runtime;
@@ -793,6 +794,8 @@ pub struct App {
     /// World-space endpoint of the current crosshair trace (render coordinates).
     /// Shared by dynamic-crosshair projection and DOF autofocus.
     crosshair_hit_world: Option<[f32; 3]>,
+    crosshair_latch: Option<inspector::CrosshairLatch>,
+    crosshair_solids: Vec<crate::net::SolidEntity>,
     crosshair_seen: Option<CrosshairSeen>,
     /// cg.crosshairVehNum / cg.crosshairVehTime (CG_CheckTargetVehicle).
     crosshair_vehicle: Option<(i32, Instant)>,
@@ -1215,6 +1218,7 @@ pub struct App {
     solo_initial_spawn_pending: bool,
     /// A quality preset is mid-apply: `publish_ui` is coalesced into one send.
     settings_batch_open: bool,
+    settings_batch_commands: std::cell::RefCell<Vec<RenderCommand>>,
     ui_publish_pending: std::cell::Cell<bool>,
     strafe_ground: std::cell::Cell<crate::strafehelper::GroundTracker>,
     /// jaPRO `cg_speedometer` state machine, its latest draw list and the last one published.
@@ -1232,6 +1236,7 @@ pub struct App {
     /// Entity blueprint of the loaded map, for the `entities` overlay.
     entity_graph: Option<std::sync::Arc<crate::entity_graph::EntityGraph>>,
     entity_marker_cache: Option<(usize, Vec<Option<[f32; 3]>>)>,
+    collision_debug: collision_debug::State,
     /// Signature of the staged model/effect placements drawn in the markers.
     entity_marker_placement_sig: u64,
     entity_graph_ui: EntityGraphUi,
@@ -1343,6 +1348,8 @@ pub struct App {
     egui_repaint_requested: bool,
     egui_renderer_active: bool,
     egui_apply_video_requested: bool,
+    settings_update: Option<display::SettingsUpdate>,
+    settings_update_serial: u64,
     /// Optional native auxiliary workspace. Its WGPU surface lives on a separate
     /// sleeping render worker so desktop/compositor waits never enter the primary loop.
     companion: Option<companion::CompanionWindowState>,

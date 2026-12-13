@@ -24,13 +24,7 @@ static const bool FORCE_FOG_BLACK = DJK_FORCE_FOG_BLACK != 0;
 [[vk::binding(0, 1)]] Texture2D<float4> base_texture : register(t0, space1);
 [[vk::binding(1, 1)]] SamplerState base_sampler : register(s1, space1);
 [[vk::binding(2, 1)]] ConstantBuffer<EntityLightingSettings> entity_lighting : register(b2, space1);
-
-struct InstanceIn {
-    [[vk::location(0)]] float4 origin : TEXCOORD0;
-    [[vk::location(1)]] float4 left : TEXCOORD1;
-    [[vk::location(2)]] float4 up : TEXCOORD2;
-    [[vk::location(3)]] float4 color : TEXCOORD3;
-};
+#include "djk_shared/interface__InstanceIn_e855cf8278d6.slang"
 struct VertexOut {
     float4 clip_position : SV_Position;
     [[vk::location(0)]] float2 uv : TEXCOORD0;

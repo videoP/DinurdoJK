@@ -183,3 +183,21 @@ pub(in crate::scene) fn bsp_physics_collision_mesh(
         }
     }
 }
+
+/// Independent debug request; never read the BSP or build geometry on normal frames.
+pub(crate) fn prepare_collision_debug(
+    root: &Path, game: Option<&Path>, source: &MapSource,
+    allow_asset_overrides: bool, expected_map_hash: u64, mode: u8, eye: [f32; 3],
+) -> Result<(jka_assets::bsp::DebugVolumeMesh, String), String> {
+    let MapSource::Bsp(name) = source else { return Err("collision debug needs a compiled JKA BSP".into()); };
+    let asset_name = map_asset_name(name, "bsp")?;
+    let mut assets = AssetSearchPath::open_game(root, game).map_err(|e| e.to_string())?;
+    assets.set_allow_asset_overrides(allow_asset_overrides);
+    let asset = assets.read(&asset_name, MAX_FILE_BYTES).map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Map {asset_name} not found"))?;
+    if super::map_content_hash(&asset.bytes) != expected_map_hash {
+        return Err("collision debug BSP differs from the loaded map".into());
+    }
+    let bsp = Bsp::parse(&asset.bytes).map_err(|e| e.to_string())?;
+    bsp.collision_debug_wireframe(mode, eye).map_err(|e| e.to_string())
+}

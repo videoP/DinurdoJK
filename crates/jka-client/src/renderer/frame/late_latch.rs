@@ -54,6 +54,7 @@ pub(in crate::renderer) struct LatestViewSample {
 pub(in crate::renderer) struct ViewSampleMeasurement {
     pub(in crate::renderer) input: InputLatencySample,
     pub(in crate::renderer) sampled_at: Instant,
+    pub(in crate::renderer) angles: [f32; 2],
     /// Dynamic-crosshair endpoint paired with exactly this input sample.
     pub(in crate::renderer) crosshair_world: Option<[f32; 3]>,
 }
@@ -197,6 +198,7 @@ pub(in crate::renderer) fn sample_view_rotation(
     sample.input.map(|input| ViewSampleMeasurement {
         input,
         sampled_at,
+        angles: [camera.yaw, camera.pitch],
         crosshair_world: sample.crosshair_world,
     })
 }

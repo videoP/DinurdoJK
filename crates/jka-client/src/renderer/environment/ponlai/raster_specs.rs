@@ -140,7 +140,7 @@ Field {group:1,binding:0,name:"nodeUniform16",source:"",offset:112,columns:4,row
 ]},
 RasterSpec {name:"sky-dome", vertex:include_str!("../../../../../../vendor/ponlai/raster/sky-dome.vert.wgsl"), fragment:include_str!("../../../../../../vendor/ponlai/raster/sky-dome.frag.wgsl"), vertex_slang:include_str!("../../../../../../vendor/ponlai/slang/sky-dome.vert.wgsl.slang"), fragment_slang:include_str!("../../../../../../vendor/ponlai/slang/sky-dome.frag.wgsl.slang"), outputs:3, bindings:&[
 Binding {group:0,binding:0,name:"render",source:"",resource:"",visibility:3,kind:Kind::Uniform(240)},
-Binding {group:1,binding:0,name:"object",source:"",resource:"",visibility:3,kind:Kind::Uniform(1152)},
+Binding {group:1,binding:0,name:"object",source:"",resource:"",visibility:3,kind:Kind::Uniform(1168)},
 Binding {group:1,binding:1,name:"nodeUniform4_sampler",source:"sky.panoramaA",resource:"skyEquirect",visibility:2,kind:Kind::Sampler},
 Binding {group:1,binding:2,name:"nodeUniform4",source:"sky.panoramaA",resource:"skyEquirect",visibility:2,kind:Kind::Texture(D::D2)},
 Binding {group:1,binding:3,name:"nodeUniform5_sampler",source:"sky.panoramaB",resource:"skyEquirect",visibility:2,kind:Kind::Sampler},
@@ -268,5 +268,6 @@ Field {group:1,binding:0,name:"nodeUniform105",source:"",offset:1028,columns:1,r
 Field {group:1,binding:0,name:"nodeUniform106",source:"preExposure.scale",offset:1032,columns:1,rows:1,stride:4,scalar:"f32"},
 Field {group:1,binding:0,name:"nodeUniform108",source:"",offset:1040,columns:4,rows:4,stride:16,scalar:"f32"},
 Field {group:1,binding:0,name:"nodeUniform112",source:"",offset:1104,columns:3,rows:3,stride:16,scalar:"f32"},
+Field {group:1,binding:0,name:"engineSkyControls",source:"engine.skyControls",offset:1152,columns:1,rows:4,stride:16,scalar:"f32"},
 ]},
 ];

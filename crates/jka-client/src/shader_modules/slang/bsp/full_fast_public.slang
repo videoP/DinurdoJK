@@ -2,49 +2,9 @@
 // WGSL column vectors represented as Slang rows. Compile with -matrix-layout-row-major.
 // Only requested BSP entry points emitted; shared helpers retain original code.
 #include "full_compat.slang"
-
-struct Camera {
-    float4x4 view_proj;
-    float4 camera_pos_time;
-    float4 clip_plane;
-    uint4 render_flags;
-    float4 camera_forward;
-    float4x4 unjittered_view_proj;
-    float4x4 previous_unjittered_view_proj;
-    float4 jump_shade;
-    float4 foliage_wind;
-};
-
-struct Material {
-    uint4 header;
-    float4 vector_s;
-    float4 vector_t;
-    float4 mods[8];
-    float4 color;
-    float4 params;
-    float4 pbr_params0;
-    float4 pbr_params1;
-    float4 reflection_probe;
-    float4 planar_plane;
-    float4 wave_rgb;
-    float4 wave_alpha;
-    uint4 wave_funcs;
-    float4 ocean_color;
-    float4 ocean_material;
-    float4 ocean_waves;
-    float4 ocean_blend_color;
-    float4 deform_move_vector;
-    float4 deform_move_wave;
-};
-
-struct VertexIn {
-    [[vk::location(0)]] float3 position : TEXCOORD0;
-    [[vk::location(1)]] float2 uv : TEXCOORD1;
-    [[vk::location(2)]] float2 lightmap_uv : TEXCOORD2;
-    [[vk::location(5)]] float3 normal : TEXCOORD5;
-    [[vk::location(3)]] float4 color : TEXCOORD3;
-    [[vk::location(4)]] float static_ao : TEXCOORD4;
-};
+#include "djk_shared/interface__Camera_b89b434d6011.slang"
+#include "djk_shared/materials__Material_620f86f64d48.slang"
+#include "djk_shared/interface__VertexIn_fb8c6b4c3b4d.slang"
 
 struct VertexOut {
     float4 clip_position : SV_Position;
@@ -69,22 +29,7 @@ struct AdditiveVertexOut {
     [[vk::location(6)]] nointerpolation uint shell_kind : TEXCOORD6;
     [[vk::location(7)]] float shell_coverage : TEXCOORD7;
 };
-
-struct LegacyStampGpu {
-    float4 position_half_width;
-    float4 forward_half_length;
-    float4 normal_depth;
-    uint4 foot_kind;
-};
-
-struct SurfaceDeformationUniform {
-    uint4 header;
-    uint4 snowflow_header;
-    float4 snowflow_params;
-    float4 snowflow_params2;
-    float4 legacy_bounds;
-    LegacyStampGpu stamps[32];
-};
+#include "djk_shared/interface__LegacyStampGpu_f977b4c43425.slang"
 
 struct NinjaSnowShading {
     float3 color_scale;
@@ -96,8 +41,7 @@ struct VanillaWakePlanes {
     float4 info;
     float4 planes[8];
 };
-
-NinjaSnowShading djk_make_NinjaSnowShading(float3 v_color_scale, float3 v_normal, float v_roughness) { NinjaSnowShading r = (NinjaSnowShading)0; r.color_scale = v_color_scale; r.normal = v_normal; r.roughness = v_roughness; return r; }
+#include "djk_shared/simulation__djk_make_NinjaSnowShading_3a78ea083eff.slang"
 
 [[vk::binding(0, 0)]] ConstantBuffer<Camera> camera : register(b0, space0);
 
@@ -116,12 +60,7 @@ NinjaSnowShading djk_make_NinjaSnowShading(float3 v_color_scale, float3 v_normal
 [[vk::binding(6, 1)]] Texture2D<float4> sky_bk : register(t6, space1);
 
 [[vk::binding(11, 1)]] SamplerState sky_sampler : register(s11, space1);
-
-[[vk::binding(32, 1)]] ConstantBuffer<Material> additive_stage1 : register(b32, space1);
-
-[[vk::binding(33, 1)]] ConstantBuffer<Material> additive_stage2 : register(b33, space1);
-
-[[vk::binding(24, 1)]] SamplerState additive_clamp_sampler : register(s24, space1);
+#include "djk_shared/helpers__declarations_5d9000469ba1.slang"
 
 [[vk::binding(31, 1)]] SamplerState additive_repeat_sampler : register(s31, space1);
 
@@ -190,10 +129,7 @@ static const uint MATERIAL_FLAG_ENCODED_MODULATION = 0x10000000u;
 static const uint MATERIAL_FLAG_WORLD_SPECULAR_ALPHA = 0x20000000u;
 
 static const uint MATERIAL_SURFACE_KIND_SHIFT = 8u;
-
-[[vk::binding(1, 0)]] Texture2D<float4> foliage_wind_noise : register(t1, space0);
-
-[[vk::binding(2, 0)]] SamplerState foliage_wind_sampler : register(s2, space0);
+#include "djk_shared/helpers__declarations_cf6d62214218.slang"
 
 static const uint MAX_SURFACE_DEFORMATION_STAMPS = 32u;
 
@@ -210,28 +146,13 @@ static const uint MATERIAL_SNOW_WORD = 14u;
 static const float JKA_MARK_RADIUS = 6.0;
 
 [[vk::binding(21, 1)]] ConstantBuffer<SurfaceDeformationUniform> surface_deformation : register(b21, space1);
-
-[[vk::binding(22, 1)]] Texture2D<float4> stock_footstep_l : register(t22, space1);
-
-[[vk::binding(23, 1)]] Texture2D<float4> stock_footstep_r : register(t23, space1);
+#include "djk_shared/helpers__declarations_a0521a005c06.slang"
 
 #define stock_footstep_sampler additive_clamp_sampler
-
-[[vk::binding(25, 1)]] Texture2D<float4> snowflow_field_0 : register(t25, space1);
-
-[[vk::binding(26, 1)]] Texture2D<float4> snowflow_field_1 : register(t26, space1);
-
-[[vk::binding(27, 1)]] SamplerState snowflow_field_sampler : register(s27, space1);
-
-[[vk::binding(3, 0)]] Texture2DArray<float4> vanilla_wake_atlas : register(t3, space0);
-
-[[vk::binding(4, 0)]] ConstantBuffer<VanillaWakePlanes> vanilla_wake_planes : register(b4, space0);
-
-Material djk_value_material() { Material m; m.header = material.header; m.vector_s = material.vector_s; m.vector_t = material.vector_t; m.mods[0] = material.mods[0]; m.mods[1] = material.mods[1]; m.mods[2] = material.mods[2]; m.mods[3] = material.mods[3]; m.mods[4] = material.mods[4]; m.mods[5] = material.mods[5]; m.mods[6] = material.mods[6]; m.mods[7] = material.mods[7]; m.color = material.color; m.params = material.params; m.pbr_params0 = material.pbr_params0; m.pbr_params1 = material.pbr_params1; m.reflection_probe = material.reflection_probe; m.planar_plane = material.planar_plane; m.wave_rgb = material.wave_rgb; m.wave_alpha = material.wave_alpha; m.wave_funcs = material.wave_funcs; m.ocean_color = material.ocean_color; m.ocean_material = material.ocean_material; m.ocean_waves = material.ocean_waves; m.ocean_blend_color = material.ocean_blend_color; m.deform_move_vector = material.deform_move_vector; m.deform_move_wave = material.deform_move_wave; return m; }
-
-Material djk_value_additive_stage1() { Material m; m.header = additive_stage1.header; m.vector_s = additive_stage1.vector_s; m.vector_t = additive_stage1.vector_t; m.mods[0] = additive_stage1.mods[0]; m.mods[1] = additive_stage1.mods[1]; m.mods[2] = additive_stage1.mods[2]; m.mods[3] = additive_stage1.mods[3]; m.mods[4] = additive_stage1.mods[4]; m.mods[5] = additive_stage1.mods[5]; m.mods[6] = additive_stage1.mods[6]; m.mods[7] = additive_stage1.mods[7]; m.color = additive_stage1.color; m.params = additive_stage1.params; m.pbr_params0 = additive_stage1.pbr_params0; m.pbr_params1 = additive_stage1.pbr_params1; m.reflection_probe = additive_stage1.reflection_probe; m.planar_plane = additive_stage1.planar_plane; m.wave_rgb = additive_stage1.wave_rgb; m.wave_alpha = additive_stage1.wave_alpha; m.wave_funcs = additive_stage1.wave_funcs; m.ocean_color = additive_stage1.ocean_color; m.ocean_material = additive_stage1.ocean_material; m.ocean_waves = additive_stage1.ocean_waves; m.ocean_blend_color = additive_stage1.ocean_blend_color; m.deform_move_vector = additive_stage1.deform_move_vector; m.deform_move_wave = additive_stage1.deform_move_wave; return m; }
-
-Material djk_value_additive_stage2() { Material m; m.header = additive_stage2.header; m.vector_s = additive_stage2.vector_s; m.vector_t = additive_stage2.vector_t; m.mods[0] = additive_stage2.mods[0]; m.mods[1] = additive_stage2.mods[1]; m.mods[2] = additive_stage2.mods[2]; m.mods[3] = additive_stage2.mods[3]; m.mods[4] = additive_stage2.mods[4]; m.mods[5] = additive_stage2.mods[5]; m.mods[6] = additive_stage2.mods[6]; m.mods[7] = additive_stage2.mods[7]; m.color = additive_stage2.color; m.params = additive_stage2.params; m.pbr_params0 = additive_stage2.pbr_params0; m.pbr_params1 = additive_stage2.pbr_params1; m.reflection_probe = additive_stage2.reflection_probe; m.planar_plane = additive_stage2.planar_plane; m.wave_rgb = additive_stage2.wave_rgb; m.wave_alpha = additive_stage2.wave_alpha; m.wave_funcs = additive_stage2.wave_funcs; m.ocean_color = additive_stage2.ocean_color; m.ocean_material = additive_stage2.ocean_material; m.ocean_waves = additive_stage2.ocean_waves; m.ocean_blend_color = additive_stage2.ocean_blend_color; m.deform_move_vector = additive_stage2.deform_move_vector; m.deform_move_wave = additive_stage2.deform_move_wave; return m; }
+#include "djk_shared/helpers__declarations_f084fec00d18.slang"
+#include "djk_shared/helpers__declarations_cf7f9476d6b6.slang"
+#include "djk_shared/bsp_material_value.slang"
+#include "djk_shared/materials__djk_value_additive_stage1_5475d538b17e.slang"
 
 float tc_stretch_wave(uint kind, float phase);
 
@@ -324,10 +245,7 @@ bool ninja_snow_composite_mode();
 float ninja_snow_weight(float3 position);
 
 float3 ninja_snow_vertex_offset(float3 position, float3 normal);
-
-NinjaSnowShading ninja_snow_material(float3 position, float3 normal, float3 eye, float3 direction);
-
-bool ninja_snow_receiver_active(uint shell_kind, uint material_word, uint tc_gen, uint flags);
+#include "djk_shared/simulation__ninja_snow_material_bf84f2072180.slang"
 
 float4 ninja_snow_apply_albedo(float4 base, NinjaSnowShading snow);
 
@@ -356,18 +274,11 @@ float snowflow_noise2(float2 p);
 float snowflow_filtered_height(float2 world_xz);
 
 float3 snowflow_deformed_normal(float3 world_position, float3 base_normal);
-
-float4 deform_surface_deformation_vertex(float3 position, float3 normal, uint material_word, uint instance_index, bool allow_shell);
-
-float3 surface_deformation_vertex_normal(float3 position, float3 normal, uint material_word, uint instance_index, bool allow_shell);
-
-bool surface_deformation_should_discard(float3 world_position, uint material_word, float3 world_normal, uint shell_kind, float shell_coverage, float2 pixel_position, bool allow_shell);
+#include "djk_shared/simulation__deform_surface_deformation_vertex_568254be9a83.slang"
+#include "djk_shared/simulation__surface_deformation_should_discard_d12a8dfd41c7.slang"
 
 float4 shade_snowflow_state(float3 world_position, float4 color);
-
-float4 shade_surface_deformation(float3 world_position, float3 world_normal, uint material_word, uint tc_gen, uint shell_kind, float shell_darkness, float4 color);
-
-float2 vanilla_wake_slope(float3 position, uint flags_w, uint flags_z, uint tcgen);
+#include "djk_shared/simulation__shade_surface_deformation_223cde7efa03.slang"
 
 float2 vanilla_wake_uv(float2 uv, float2 slope);
 
@@ -399,65 +310,13 @@ let light_delta = float3(-960.0, 96.0, -1980.0) - position;
     let l2 = l * l;
     return floor(l2 * l2 * 255.0) / 255.0;
 }
-
-
-float wave_noise(float t) {
-let i = floor(t);
-    let u = frac(t);
-    let s = u * u * (3.0 - 2.0 * u);
-    let a = frac(sin(i * 127.1) * 43758.5453) * 2.0 - 1.0;
-    let b = frac(sin((i + 1.0) * 127.1) * 43758.5453) * 2.0 - 1.0;
-    return lerp(a, b, s);
-}
-
-
-float wave_value(uint func, float4 p, float time) {
-let x = frac(p.z + time * p.w);
-    var v = 0.0;
-    if ((func == 0u)) {
-        v = sin(x * 6.28318530718);
-    } else if ((func == 1u)) {
-        v = djk_select(djk_select(2.0 - 4.0 * x, 4.0 * x - 4.0, x >= 0.75), 4.0 * x, x < 0.25);
-    } else if ((func == 2u)) {
-        v = djk_select(-1.0, 1.0, x < 0.5);
-    } else if ((func == 3u)) {
-        v = x;
-    } else if ((func == 4u)) {
-        v = 1.0 - x;
-    } else {
-        v = wave_noise((time + p.z) * p.w);
-    }
-    return p.x + v * p.y;
-}
-
-
-float rgb_wave_glow(uint func, float4 p, float time) {
-var v = wave_value(func, p, time);
-    if ((func < 5u && (camera.render_flags.y & (131072u | 262144u)) != 0u)) {
-        v = v * 0.5;
-    }
-    return clamp(v, 0.0, 1.0);
-}
+#include "djk_shared/water__wave_noise_5e083e0f1151.slang"
 
 
 bool jk2_encoded_wave() {
 return (camera.render_flags.y & 524288u) != 0u;
 }
-
-
-float rgb_wave_color(uint func, float4 p, float time) {
-let g = rgb_wave_glow(func, p, time);
-    if ((jk2_encoded_wave())) {
-        return djk_select(pow((g + 0.055) / 1.055, 2.4), g / 12.92, g <= 0.04045);
-    }
-    return g;
-}
-
-
-float shader_stage_time() {
-let elapsed = camera.camera_pos_time.w - material.params.w;
-    return djk_select(elapsed, min(elapsed, material.vector_t.w), material.vector_t.w > 0.0);
-}
+#include "djk_shared/water__rgb_wave_color_322b25ebbbdb.slang"
 
 
 float4 apply_wave_gens(float4 color) {
@@ -472,99 +331,11 @@ var djk_out = color;
     }
     return djk_out;
 }
+#include "djk_shared/bsp_tcmods.slang"
 
-
-float2 apply_tc_mods(float2 base_uv, float3 world_pos) {
-var uv = base_uv;
-    let time = shader_stage_time();
-    for (var i = 0u; i < 4u; i = i + 1u) {
-        if ((i >= material.header.y)) {
-            break;
-        }
-        let a = material.mods[i * 2u];
-        let b = material.mods[i * 2u + 1u];
-        let kind = uint(a.x + 0.5);
-        if ((kind == 1u)) {
-            
-            
-            
-            let scroll = a.yz * time;
-            uv = uv + scroll - floor(scroll);
-        }
-        if ((kind == 2u)) {
-            uv = uv * a.yz;
-        }
-        if ((kind == 3u)) {
-            
-            let radians = -a.y * time * 0.017453292519943295;
-            let c = cos(radians);
-            let sn = sin(radians);
-            let p = uv - float2(0.5);
-            uv = float2(p.x * c - p.y * sn, p.x * sn + p.y * c) + float2(0.5);
-        }
-        if ((kind == 4u)) {
-            uv = float2(
-                uv.x * a.y + uv.y * a.z + a.w,
-                uv.x * b.x + uv.y * b.y + b.z
-            );
-        }
-        if ((kind == 6u)) {
-            let value = a.y + a.z * tc_stretch_wave(uint(b.y + 0.5), djk_select(a.w + time*b.x, (time+a.w)*b.x, uint(b.y + 0.5) == 5u));
-            if ((abs(value) > 1.0e-6)) {
-                uv = (uv - float2(0.5)) / value + float2(0.5);
-            }
-        }
-        if ((kind == 5u)) {
-            let now = a.w + time * b.x;
-            let wave = float2(
-                sin((now + (world_pos.x + world_pos.y) * 0.0009765625) * 6.28318530718) * a.z,
-                sin((now - world_pos.z * 0.0009765625) * 6.28318530718) * a.z
-            );
-            uv = uv + wave;
-        }
-    }
-    return uv;
-}
-
-
-float2 generated_uv(VertexIn input) {
-var uv = input.uv;
-    if ((material.header.x == 1u)) {
-        uv = input.lightmap_uv;
-    }
-    if ((material.header.x == 2u)) {
-        uv = float2(
-            dot(input.position, material.vector_s.xyz),
-            dot(input.position, material.vector_t.xyz)
-        );
-    }
-    if ((material.header.x == 3u)) {
-        
-        
-        
-        let n = normalize(input.normal);
-        let view = normalize(camera.camera_pos_time.xyz - input.position);
-        let reflected = reflect(-view, n);
-        
-        
-        uv = float2(0.5 - reflected.z * 0.5, 0.5 - reflected.y * 0.5);
-    }
-
-    return apply_tc_mods(uv, input.position);
-}
-
-
-float4 baked_additive_vertex_gain(float4 color, float packed_rgb) {
-let packed = uint(round(packed_rgb));
-    let authored = float3(float((packed >> 16u) & 255u),
-        float((packed >> 8u) & 255u), float(packed & 255u)) / 255.0;
-    
-    
-    
-    
-    let gain = color.rgb / max(authored, float3(1.0 / 255.0));
-    return float4(clamp(gain, float3(0.0), float3(1.0)), color.a);
-}
+uint material_tc_gen() { return material.header.x; }
+#include "djk_shared/bsp_tcgen.slang"
+#include "djk_shared/interface__baked_additive_vertex_gain_ef6f2f5b2dc5.slang"
 
 
 VertexOut fast_world_vertex(VertexIn input, uint instance_index) {
@@ -605,60 +376,7 @@ VertexOut output = (VertexOut)0;
     output.shell_coverage = deformation.w;
     return output;
 }
-
-
-VertexIn autosprite_input(VertexIn original) {
-var input = original;
-    if ((original.normal.z == -1337.0)) {
-        let right = normalize(float3(
-            camera.unjittered_view_proj[0].x,
-            camera.unjittered_view_proj[1].x,
-            camera.unjittered_view_proj[2].x));
-        let up = normalize(float3(
-            camera.unjittered_view_proj[0].y,
-            camera.unjittered_view_proj[1].y,
-            camera.unjittered_view_proj[2].y));
-        input.position = original.position + right * original.normal.x + up * original.normal.y;
-        input.normal = -normalize(camera.camera_forward.xyz);
-    }
-    return input;
-}
-
-
-float3 billboard_oct_decode(float2 e) {
-var n = float3(e, 1.0 - abs(e.x) - abs(e.y));
-    if ((n.z < 0.0)) {
-        n.x = (1.0 - abs(e.y)) * djk_select(-1.0, 1.0, e.x >= 0.0);
-        n.y = (1.0 - abs(e.x)) * djk_select(-1.0, 1.0, e.y >= 0.0);
-    }
-    return normalize(n);
-}
-
-
-VertexIn autosprite2_input(VertexIn original) {
-var input = original;
-    var major = original.normal;
-    var half_width = original.lightmap_uv.x;
-    var prepared = original.lightmap_uv.y == -1337.0;
-    
-    
-    if ((!prepared && original.normal.z > 2048.0)) {
-        major = billboard_oct_decode(original.normal.xy);
-        half_width = original.normal.z - 8192.0;
-        prepared = true;
-    }
-    if ((prepared)) {
-        let minor = cross(major, camera.camera_forward.xyz);
-        let length_sq = dot(minor, minor);
-        if ((length_sq > 0.000001)) {
-            input.position = original.position + minor * (half_width * rsqrt(length_sq));
-            input.normal = normalize(cross(major, minor));
-        } else {
-            input.normal = normalize(major);
-        }
-    }
-    return input;
-}
+#include "djk_shared/helpers__autosprite_input_6c4409120281.slang"
 
 
 [shader("vertex")]
@@ -671,14 +389,7 @@ return fast_world_vertex(autosprite_input(input), instance_index);
 VertexOut vs_autosprite2(VertexIn input, uint instance_index : SV_InstanceID) {
 return fast_world_vertex(autosprite2_input(input), instance_index);
 }
-
-
-VertexIn moved_shader_input(VertexIn original) {
-var input = original;
-    let scale = wave_value(material.wave_funcs.z, material.deform_move_wave, shader_stage_time());
-    input.position += material.deform_move_vector.xyz * scale;
-    return input;
-}
+#include "djk_shared/helpers__moved_shader_input_e63747f82aa1.slang"
 
 
 [shader("vertex")]
@@ -697,30 +408,7 @@ return fast_world_vertex(moved_shader_input(input), instance_index);
 VertexOut vs_main(VertexIn input, uint instance_index : SV_InstanceID) {
 return fast_world_vertex(input, instance_index);
 }
-
-
-float4 legacy_additive_source(float4 source, float waveform, bool has_wave) {
-if ((!has_wave)) {
-        return source;
-    }
-    if ((waveform <= 0.0)) {
-        return float4(float3(0.0), source.a);
-    }
-    
-    
-    
-    let texel_linear = max(source.rgb / waveform, float3(0.0));
-    let vertex_wave_byte = round(clamp(waveform, 0.0, 1.0) * 255.0) / 255.0;
-    return float4(legacy_rgb_decode(legacy_rgb_encode(texel_linear) * vertex_wave_byte), source.a);
-}
-
-
-float4 encoded_world_output(float4 color) {
-if ((LEGACY_WORLD_ENCODED_BLEND)) {
-        return float4(legacy_rgb_encode(color.rgb), color.a);
-    }
-    return color;
-}
+#include "djk_shared/helpers__legacy_additive_source_594129e1c150.slang"
 
 
 float4 legacy_rgb_output(float4 color) {
@@ -738,82 +426,16 @@ if (((material.header.z & MATERIAL_FLAG_LEGACY_SRGB) != 0u && !encoded_modulatio
     }
     return encoded_world_output(color);
 }
-
-
-bool uses_legacy_constant_tint(uint flags_w) {
-return LEGACY_WORLD_ENCODED_BLEND && !JK2_LEGACY_COLOR
-        && (flags_w & MATERIAL_FLAG_LEGACY_CONSTANT_TINT) != 0u;
-}
-
-
-float4 legacy_constant_sample(float4 texel, float3 rgb, bool encoded_tint) {
-if ((encoded_tint)) {
-        let tint = floor(clamp(rgb, float3(0.0), float3(1.0)) * 255.0) / 255.0;
-        return float4(legacy_rgb_decode(legacy_rgb_encode(texel.rgb) * tint), texel.a);
-    }
-    return texel;
-}
+#include "djk_shared/helpers__uses_legacy_constant_tint_1d311260b692.slang"
+#include "djk_shared/bsp_legacy_constant_sample.slang"
 
 
 bool encoded_modulation_stage() {
 return (material.header.w & MATERIAL_FLAG_ENCODED_MODULATION) != 0u;
 }
-
-
-float4 legacy_encoded_modulate(float4 encoded_texel, float4 stage) {
-let rgb = encoded_texel.rgb * clamp(stage.rgb, float3(0.0), float3(1.0));
-    return float4(legacy_rgb_decode(rgb), encoded_texel.a * stage.a);
-}
-
-
-float4 base_texel_linear(float4 texel) {
-if ((encoded_modulation_stage())) {
-        return float4(legacy_rgb_decode(texel.rgb), texel.a);
-    }
-    return texel;
-}
-
-
-float3 legacy_rgb_encode(float3 value) {
-let v = max(value, float3(0.0));
-    return djk_select(1.055 * pow(v, float3(1.0 / 2.4)) - float3(0.055),
-                  12.92 * v, v <= float3(0.0031308));
-}
-
-
-float3 legacy_rgb_decode(float3 value) {
-let v = max(value, float3(0.0));
-    return djk_select(pow((v + float3(0.055)) / 1.055, float3(2.4)),
-                  v / 12.92, v <= float3(0.04045));
-}
-
-
-float3 jk2_fast_encode(float3 djk_linear) {
-let x = clamp(djk_linear, float3(0.0), float3(1.0));
-    let root = sqrt(x);
-    let fourth = sqrt(root);
-    let eighth = sqrt(fourth);
-    let high = 0.662002687 * root + 0.684122060 * fourth
-        - 0.323583601 * eighth - 0.022541147 * x;
-    return djk_select(high, 12.92 * x, x <= float3(0.0031308));
-}
-
-
-float3 jk2_fast_decode(float3 encoded) {
-let x = clamp(encoded, float3(0.0), float3(1.0));
-    let high = 0.000945259493 + x * (0.032443209706 + x * (
-        0.516486173775 + x * (0.700847650651 + x * (
-        -0.409055501740 + x * (0.207285015737 - x * 0.048960661348)))));
-    return djk_select(high, x / 12.92, x <= float3(0.04045));
-}
-
-
-float3 implicit_lightmap_rgb(float3 diffuse, float3 lightmap) {
-if ((JK2_LEGACY_COLOR)) {
-        return jk2_fast_decode(jk2_fast_encode(diffuse) * jk2_fast_encode(lightmap));
-    }
-    return diffuse * lightmap;
-}
+#include "djk_shared/helpers__legacy_encoded_modulate_354f9b03c5fa.slang"
+#include "djk_shared/helpers__jk2_fast_encode_2b0052f16a96.slang"
+#include "djk_shared/lighting__implicit_lightmap_rgb_75c089c77bab.slang"
 
 
 float4 classic_three_stage_rgb(VertexOut input) {
@@ -848,71 +470,8 @@ if (((camera.render_flags.y & (1u << 23u)) != 0u)) {
     }
     return encoded_world_output(classic_three_stage_rgb(input));
 }
-
-
-float additive_time(Material m) {
-let elapsed = camera.camera_pos_time.w - m.params.w;
-    return djk_select(elapsed, min(elapsed, m.vector_t.w), m.vector_t.w > 0.0);
-}
-
-
-float2 additive_transform_uv(float2 raw, Material m) {
-var uv = raw;
-    let time = additive_time(m);
-    for (var i = 0u; i < 4u; i = i + 1u) {
-        if ((i >= m.header.y)) { break; }
-        let a = m.mods[i * 2u];
-        let b = m.mods[i * 2u + 1u];
-        let kind = uint(a.x + 0.5);
-        if ((kind == 1u)) {
-            let scroll = a.yz * time;
-            uv += scroll - floor(scroll);
-        } else if ((kind == 2u)) {
-            uv *= a.yz;
-        } else if ((kind == 3u)) {
-            let radians = -a.y * time * 0.017453292519943295;
-            let c = cos(radians);
-            let sn = sin(radians);
-            let p = uv - float2(0.5);
-            uv = float2(p.x * c - p.y * sn, p.x * sn + p.y * c) + float2(0.5);
-        } else if ((kind == 4u)) {
-            uv = float2(uv.x * a.y + uv.y * a.z + a.w,
-                           uv.x * b.x + uv.y * b.y + b.z);
-        }
-    }
-    return uv;
-}
-
-
-float2 additive_untransform_uv(float2 modified, Material m) {
-var uv = modified;
-    let time = additive_time(m);
-    for (var j = 0u; j < 4u; j = j + 1u) {
-        if ((j >= m.header.y)) { break; }
-        let i = m.header.y - 1u - j;
-        let a = m.mods[i * 2u];
-        let b = m.mods[i * 2u + 1u];
-        let kind = uint(a.x + 0.5);
-        if ((kind == 1u)) {
-            let scroll = a.yz * time;
-            uv -= scroll - floor(scroll);
-        } else if ((kind == 2u)) {
-            uv /= a.yz;
-        } else if ((kind == 3u)) {
-            let radians = a.y * time * 0.017453292519943295;
-            let c = cos(radians);
-            let sn = sin(radians);
-            let p = uv - float2(0.5);
-            uv = float2(p.x * c - p.y * sn, p.x * sn + p.y * c) + float2(0.5);
-        } else if ((kind == 4u)) {
-            let determinant = a.y * b.y - a.z * b.x;
-            let p = uv - float2(a.w, b.z);
-            uv = float2((p.x * b.y - p.y * a.z) / determinant,
-                           (p.y * a.y - p.x * b.x) / determinant);
-        }
-    }
-    return uv;
-}
+#include "djk_shared/helpers__additive_time_4f8d97db18c6.slang"
+#include "djk_shared/materials__additive_transform_uv_b349fd900803.slang"
 
 
 AdditiveVertexOut additive_vertex_output(VertexOut base, uint count) {
@@ -944,30 +503,7 @@ return additive_vertex_output(fast_world_vertex(input, instance_index), 2u);
 AdditiveVertexOut vs_additive_fused3(VertexIn input, uint instance_index : SV_InstanceID) {
 return additive_vertex_output(fast_world_vertex(input, instance_index), 3u);
 }
-
-
-float4 additive_stage_tint(Material m, float4 vertex_color, bool encoded_tint) {
-var color = float4(djk_select(m.color.rgb, float3(1.0), encoded_tint), m.color.a);
-    if (((m.header.z & MATERIAL_FLAG_RGB_VERTEX) != 0u)) {
-        color = float4(color.rgb * vertex_color.rgb, color.a);
-    } else if (((m.header.z & MATERIAL_FLAG_RGB_ONE_MINUS_VERTEX) != 0u)) {
-        color = float4(color.rgb * (float3(1.0) - vertex_color.rgb), color.a);
-    }
-    if (((m.header.z & MATERIAL_FLAG_ALPHA_VERTEX) != 0u)) {
-        color.a *= vertex_color.a;
-    } else if (((m.header.z & MATERIAL_FLAG_ALPHA_ONE_MINUS_VERTEX) != 0u)) {
-        color.a *= (1.0 - vertex_color.a);
-    }
-    if (((m.header.z & MATERIAL_FLAG_RGB_WAVE) != 0u)) {
-        let wave = rgb_wave_color(m.wave_funcs.x, m.wave_rgb, additive_time(m));
-        color = float4(float3(wave), color.a);
-    }
-    if (((m.header.z & MATERIAL_FLAG_ALPHA_WAVE) != 0u)) {
-        color.a = clamp(wave_value(m.wave_funcs.y, m.wave_alpha, additive_time(m)), 0.0, 1.0);
-    }
-    if (((m.header.w & MATERIAL_FLAG_BAKED_ADDITIVE) != 0u)) { color = float4(color.rgb * vertex_color.rgb, color.a); }
-    return color;
-}
+#include "djk_shared/materials__additive_stage_tint_bab6cc05a53b.slang"
 
 
 float4 additive_weighted_sample(float4 texel, Material m, float4 vertex_color, bool texel_encoded) {
@@ -1200,376 +736,20 @@ let shell_kind = input.shell_kind & 1u;
 float4 fs_wireframe() : SV_Target0 {
 return float4(0.0, 1.0, 0.0, 1.0);
 }
-
-
-float3 foliage_noise_position(float3 position, float4 wind, float variation) {
-let speed = length(wind.xy);
-    if ((speed <= 0.00001)) { return position; }
-    let direction = wind.xy / speed;
-    let root_m = position.xz / 64.0;
-    let advected = root_m - wind.zw;
-    
-    
-    let broad = textureSampleLevel(foliage_wind_noise, foliage_wind_sampler,
-        advected * 0.025, 0.0).r * 2.0 - 1.0;
-    let detail_uv = advected * 0.075
-        + float2(variation * 19.17, variation * 7.31)
-        + position.y * float2(0.00017, 0.00011);
-    let detail = textureSampleLevel(foliage_wind_noise, foliage_wind_sampler,
-        detail_uv, 0.0).r * 2.0 - 1.0;
-    
-    
-    
-    let response = min(speed * 0.85, 1.4);
-    let along = (0.5 + 1.8 * broad + 1.9 * detail) * response;
-    let across = 0.75 * detail * response;
-    let horizontal = direction * along + float2(-direction.y, direction.x) * across;
-    return position + float3(horizontal.x, 0.25 * detail * response, horizontal.y);
-}
-
-
-float3 foliage_wind_position(float3 position, uint material_word, float4 wind) {
-if (((material_word & MATERIAL_FLAG_FOLIAGE_WIND) == 0u)) { return position; }
-    return foliage_noise_position(position, wind, 0.0);
-}
-
-
-uint surface_material_id(uint material_word) {
-return (material_word & MATERIAL_SURFACE_KIND_MASK) >> MATERIAL_SURFACE_KIND_SHIFT;
-}
-
-
-bool is_authored_snow(uint material_word) {
-return surface_material_id(material_word) == MATERIAL_SNOW_WORD;
-}
-
-
-bool ninja_snow_composite_mode() {
-return surface_deformation.header.y == FOOTPRINT_MODE_NINJA_COMPOSITE;
-}
-
-
-float ninja_snow_weight(float3 position) {
-let radius = surface_deformation.snowflow_params2.z;
-    let distance_to_focus = distance(position.xz, surface_deformation.legacy_bounds.xy);
-    return 1.0 - smoothstep(radius * 0.8, radius, distance_to_focus);
-}
+#include "djk_shared/simulation__foliage_noise_position_24eeabd9dec9.slang"
+#include "djk_shared/materials__surface_material_id_240cf84f3f14.slang"
 
 
 float3 ninja_snow_vertex_offset(float3 position, float3 normal) {
 return float3(0.0);
 }
-
-
-NinjaSnowShading ninja_snow_material(float3 position, float3 normal, float3 eye, float3 direction) {
-return djk_make_NinjaSnowShading(float3(1.0), normal, 1.0);
-}
-
-
-bool ninja_snow_receiver_active(uint shell_kind, uint material_word, uint tc_gen, uint flags) {
-if ((!is_authored_snow(material_word) || tc_gen == 1u)) { return false; }
-    if ((ninja_snow_composite_mode())) {
-        return shell_kind == 0u && surface_deformation.snowflow_header.z != 0u && ((flags & MATERIAL_FLAG_OPAQUE_STAGE) != 0u || (material_word & MATERIAL_FLAG_REVERSE_LIGHTMAP_DIFFUSE) != 0u) && (flags & MATERIAL_FLAG_EXPLICIT_LIGHTMAP) == 0u;
-    }
-    return shell_kind == 1u && surface_deformation.header.y == FOOTPRINT_MODE_NINJA
-        && surface_deformation.snowflow_header.y != 0u;
-}
-
-
-float4 ninja_snow_apply_albedo(float4 base, NinjaSnowShading snow) {
-return float4(base.rgb * snow.color_scale, base.a);
-}
-
-
-bool xz_inside_bounds(float2 position, float4 bounds) {
-return position.x >= bounds.x && position.y >= bounds.y && position.x <= bounds.z && position.y <= bounds.w;
-}
-
-
-float3x3 footprint_basis(LegacyStampGpu stamp) {
-let n = normalize(stamp.normal_depth.xyz);
-    var forward = stamp.forward_half_length.xyz - n * dot(stamp.forward_half_length.xyz, n);
-    if ((dot(forward, forward) < 1e-5)) {
-        let helper = djk_select(float3(1.0,0.0,0.0), float3(0.0,0.0,1.0), abs(n.x) > 0.8);
-        forward = cross(n, helper);
-    }
-    forward = normalize(forward);
-    return float3x3(normalize(cross(n, forward)), forward, n);
-}
-
-
-float4 sample_stock_footprint(uint kind, float2 uv) {
-if ((kind == 0u)) { return textureSampleLevel(stock_footstep_l, stock_footstep_sampler, uv, 0.0); }
-    return textureSampleLevel(stock_footstep_r, stock_footstep_sampler, uv, 0.0);
-}
-
-
-float4 shade_stock_2d_footprints(float3 world_position, float4 color) {
-if ((surface_deformation.header.x == 0u || !xz_inside_bounds(world_position.xz, surface_deformation.legacy_bounds))) {
-        return color;
-    }
-    var out_color = color;
-    let count = min(surface_deformation.header.x, MAX_SURFACE_DEFORMATION_STAMPS);
-    let available = surface_deformation.header.z;
-    for (var i = 0u; i < count; i = i + 1u) {
-        let stamp = surface_deformation.stamps[i];
-        let coarse = world_position.xz - stamp.position_half_width.xz;
-        if ((abs(coarse.x) > 8.5 || abs(coarse.y) > 12.5 || abs(world_position.y - stamp.position_half_width.y) > 5.0)) { continue; }
-        let kind = min(stamp.foot_kind.x, 1u);
-        if (((available & (1u << kind)) == 0u)) { continue; }
-        let basis = footprint_basis(stamp);
-        let delta = world_position - stamp.position_half_width.xyz;
-        if ((abs(dot(delta, basis[2])) > 3.0)) { continue; }
-        let local = float2(dot(delta,basis[0]), dot(delta,basis[1])) / JKA_MARK_RADIUS;
-        if ((abs(local.x) > 1.0 || abs(local.y) > 1.0)) { continue; }
-        let mark = sample_stock_footprint(kind, float2(0.5 + local.x*0.5, 0.5 - local.y*0.5));
-        let blend_mode = (surface_deformation.header.w >> (kind * 4u)) & 0x0fu;
-        if ((blend_mode == 1u)) { out_color = float4(out_color.rgb * mark.rgb, out_color.a); }
-        else if ((blend_mode == 2u)) { out_color = float4(out_color.rgb * (float3(1.0)-mark.rgb), out_color.a); }
-        else if ((blend_mode == 3u)) { out_color = float4(out_color.rgb + mark.rgb, out_color.a); }
-        else { out_color = float4(lerp(out_color.rgb, mark.rgb, clamp(mark.a,0.0,1.0)), out_color.a); }
-    }
-    return out_color;
-}
-
-
-float2 snowflow_uv(float2 world_xz) {
-return frac(world_xz / surface_deformation.snowflow_params.z);
-}
-
-
-float snowflow_falloff(float2 world_xz) {
-if ((surface_deformation.snowflow_header.y == 0u)) { return 0.0; }
-    let centre = surface_deformation.snowflow_params.xy;
-    let size = surface_deformation.snowflow_params.z;
-    let d = abs(world_xz - centre) / (size * 0.5);
-    return 1.0 - smoothstep(0.80, 0.96, max(d.x, d.y));
-}
-
-
-float4 snowflow_sample_uv(float2 uv) {
-if ((surface_deformation.snowflow_header.x == 0u)) {
-        return textureSampleLevel(snowflow_field_0, snowflow_field_sampler, uv, 0.0);
-    }
-    return textureSampleLevel(snowflow_field_1, snowflow_field_sampler, uv, 0.0);
-}
+#include "djk_shared/simulation__ninja_snow_material_ffdfaa6a4b91.slang"
+#include "djk_shared/simulation__snowflow_uv_f22a6b55e35d.slang"
 
 
 float4 snowflow_sample(float2 world_xz) {
 return snowflow_sample_uv(snowflow_uv(world_xz));
 }
-
-
-float snowflow_hash21(float2 p) {
-var p3 = frac(float3(p.x, p.y, p.x) * 0.1031);
-    p3 += dot(p3, p3.yzx + 33.33);
-    return frac((p3.x + p3.y) * p3.z);
-}
-
-
-float2 snowflow_grad2(float2 i) {
-let a = snowflow_hash21(i) * 6.28318530718;
-    return float2(cos(a), sin(a));
-}
-
-
-float snowflow_noise2(float2 p) {
-let i = floor(p);
-    let f = p - i;
-    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    let ga = snowflow_grad2(i + float2(0.0, 0.0));
-    let gb = snowflow_grad2(i + float2(1.0, 0.0));
-    let gc = snowflow_grad2(i + float2(0.0, 1.0));
-    let gd = snowflow_grad2(i + float2(1.0, 1.0));
-    let va = dot(ga, f - float2(0.0, 0.0));
-    let vb = dot(gb, f - float2(1.0, 0.0));
-    let vc = dot(gc, f - float2(0.0, 1.0));
-    let vd = dot(gd, f - float2(1.0, 1.0));
-    return va + (vb - va) * u.x + (vc - va) * u.y
-        + (va - vb - vc + vd) * u.x * u.y;
-}
-
-
-float snowflow_filtered_height(float2 world_xz) {
-let w = snowflow_falloff(world_xz);
-    if ((w <= 0.0)) { return 0.0; }
-    let size = surface_deformation.snowflow_params.z;
-    let spacing = surface_deformation.snowflow_params2.y;
-    let base = snowflow_uv(world_xz);
-    let r = spacing / size;
-    var acc = 0.0;
-    for (var j = -1; j <= 1; j++) {
-        for (var i = -1; i <= 1; i++) {
-            let wt = float((2 - abs(i)) * (2 - abs(j))) * (1.0 / 16.0);
-            let s = snowflow_sample_uv(base + float2(float(i), float(j)) * r);
-            acc += (s.g - s.r) * wt;
-        }
-    }
-    return acc * w;
-}
-
-
-float3 snowflow_deformed_normal(float3 world_position, float3 base_normal) {
-let w = snowflow_falloff(world_position.xz);
-    if ((w <= 0.0)) { return normalize(base_normal); }
-    let step = surface_deformation.snowflow_params.w * 2.0;
-    let a = snowflow_sample(world_position.xz + float2(step,0.0));
-    let b = snowflow_sample(world_position.xz - float2(step,0.0));
-    let c = snowflow_sample(world_position.xz + float2(0.0,step));
-    let d = snowflow_sample(world_position.xz - float2(0.0,step));
-    let gx = ((a.g-a.r) - (b.g-b.r)) / (2.0*step) * w;
-    let gz = ((c.g-c.r) - (d.g-d.r)) / (2.0*step) * w;
-    
-    
-    return normalize(base_normal + float3(-gx, 0.0, -gz));
-}
-
-
-float4 deform_surface_deformation_vertex(float3 position, float3 normal, uint material_word, uint instance_index, bool allow_shell) {
-if ((ninja_snow_composite_mode())) {
-        return float4(position, 0.0);
-    }
-    if ((!allow_shell || instance_index == 0u ||
-        !is_authored_snow(material_word) || normalize(normal).y <= 0.35)) {
-        return float4(position, 0.0);
-    }
-    if ((surface_deformation.header.y == FOOTPRINT_MODE_NINJA && surface_deformation.snowflow_header.y != 0u)) {
-        let n = normalize(normal);
-        return float4(position + ninja_snow_vertex_offset(position, n) * ninja_snow_weight(position) + n * 0.025, 1.0);
-    }
-    if ((surface_deformation.header.y != FOOTPRINT_MODE_3D)) { return float4(position, 0.0); }
-    let height = max(snowflow_filtered_height(position.xz), 0.0);
-    return float4(position + normalize(normal) * (height + 0.025), 1.0);
-}
-
-
-float3 surface_deformation_vertex_normal(float3 position, float3 normal, uint material_word, uint instance_index, bool allow_shell) {
-if ((!allow_shell || instance_index == 0u || surface_deformation.header.y != FOOTPRINT_MODE_3D ||
-        !is_authored_snow(material_word) || normalize(normal).y <= 0.35)) {
-        return normalize(normal);
-    }
-    return snowflow_deformed_normal(position, normal);
-}
-
-
-bool surface_deformation_should_discard(float3 world_position, uint material_word, float3 world_normal, uint shell_kind, float shell_coverage, float2 pixel_position, bool allow_shell) {
-if ((shell_kind == 0u)) { return false; }
-    if ((ninja_snow_composite_mode())) { return true; }
-    if ((surface_deformation.header.y == FOOTPRINT_MODE_NINJA)) {
-        return !allow_shell || surface_deformation.snowflow_header.y == 0u ||
-            !is_authored_snow(material_word) || normalize(world_normal).y <= 0.25 ||
-            ninja_snow_weight(world_position) <= 0.0;
-    }
-    if ((!allow_shell || surface_deformation.header.y != FOOTPRINT_MODE_3D ||
-        !is_authored_snow(material_word) || normalize(world_normal).y <= 0.25 ||
-        snowflow_falloff(world_position.xz) <= 0.0)) { return true; }
-    
-    
-    
-    
-    
-    return false;
-}
-
-
-float4 shade_snowflow_state(float3 world_position, float4 color) {
-let weight = snowflow_falloff(world_position.xz);
-    if ((weight <= 0.001)) { return color; }
-
-    
-    
-    
-    let d_uv = snowflow_uv(world_position.xz);
-    let center = snowflow_sample_uv(d_uv);
-    if ((max(max(center.r, center.g), center.b) < 0.00001)) { return color; }
-    let ddx_w = ddx(world_position);
-    let ddy_w = ddy(world_position);
-    let footprint_min = max(min(length(ddx_w.xz), length(ddy_w.xz)), 1e-4);
-    let deform_texel = surface_deformation.snowflow_params.w;
-    let step = max(deform_texel * 2.0, footprint_min * 1.4);
-    let e_uv = step / surface_deformation.snowflow_params.z;
-    let dx_a = snowflow_sample_uv(d_uv + float2(e_uv, 0.0));
-    let dx_b = snowflow_sample_uv(d_uv - float2(e_uv, 0.0));
-    let dz_a = snowflow_sample_uv(d_uv + float2(0.0, e_uv));
-    let dz_b = snowflow_sample_uv(d_uv - float2(0.0, e_uv));
-    let wide = clamp(footprint_min / (deform_texel * 4.0), 0.0, 1.0) * 0.8;
-    let state = lerp(center, (center + dx_a + dx_b + dz_a + dz_b) * 0.2, wide);
-
-    let metres_per_unit = surface_deformation.snowflow_params2.x;
-    let deform_depth = state.r * metres_per_unit * weight;
-    let deform_berm = state.g * metres_per_unit * weight;
-    let compression = clamp(state.b, 0.0, 1.0) * weight;
-
-    
-    
-    var rgb = color.rgb;
-    
-    
-    
-    let trough_dark = clamp(deform_depth * 1.15 + compression * 0.20, 0.0, 1.0);
-    rgb *= lerp(float3(1.0), float3(0.84, 0.87, 0.92), trough_dark * 0.40);
-    if ((deform_berm > 0.002)) {
-        let loose = clamp(deform_berm * 5.0, 0.0, 1.0);
-        rgb *= lerp(float3(1.0), float3(1.047, 1.040, 1.021), loose * 0.55);
-        
-        
-        
-        
-        
-        let slope_x = ((dx_a.g - dx_a.r) - (dx_b.g - dx_b.r)) / max(2.0 * step, 1e-4);
-        let slope_z = ((dz_a.g - dz_a.r) - (dz_b.g - dz_b.r)) / max(2.0 * step, 1e-4);
-        let berm_slope = smoothstep(0.06, 0.62, length(float2(slope_x, slope_z))) * weight;
-        rgb *= lerp(float3(1.0), float3(0.72, 0.77, 0.86), berm_slope * 0.68);
-
-        
-        let inner_berm = clamp(loose * (deform_depth * 2.2 + compression * 0.9), 0.0, 1.0);
-        rgb *= lerp(float3(1.0), float3(0.86, 0.89, 0.94), inner_berm * 0.34);
-        let world_m = world_position.xz * metres_per_unit;
-        let chunk = snowflow_noise2(world_m * 34.0) * 0.5 + 0.5;
-        rgb *= 1.0 - loose * 0.10 * chunk;
-    }
-    
-    rgb *= lerp(float3(1.0), float3(0.725, 0.751, 0.799), compression * 0.85);
-    let ao = 1.0 - clamp(deform_depth * 1.9, 0.0, 1.0) * 0.38;
-    let cave_tint = lerp(float3(1.0), float3(0.55,0.72,1.0), (1.0-ao)*0.95);
-    rgb *= ao * cave_tint;
-    return float4(rgb, color.a);
-}
-
-
-float4 shade_surface_deformation(float3 world_position, float3 world_normal, uint material_word, uint tc_gen, uint shell_kind, float shell_darkness, float4 color) {
-if ((tc_gen == 1u)) { return color; }
-    if ((surface_deformation.header.y == FOOTPRINT_MODE_2D)) {
-        if ((!is_authored_snow(material_word))) { return color; }
-        return shade_stock_2d_footprints(world_position, color);
-    }
-    if ((surface_deformation.header.y == FOOTPRINT_MODE_3D && is_authored_snow(material_word))) {
-        
-        
-        
-        
-        return shade_stock_2d_footprints(world_position, shade_snowflow_state(world_position, color));
-    }
-    return color;
-}
-
-
-float2 vanilla_wake_slope(float3 position, uint flags_w, uint flags_z, uint tcgen) {
-if ((flags_w & MATERIAL_FLAG_VANILLA_WATER_WAKE) == 0u ||
-       (flags_z & MATERIAL_FLAG_EXPLICIT_LIGHTMAP) != 0u || tcgen == 1u ||
-       vanilla_wake_planes.info.w <= 0.0) { return float2(0.0); }
-    let uv = (position.xz - vanilla_wake_planes.info.xy) * vanilla_wake_planes.info.z;
-    if (any(uv <= float2(0.0)) || any(uv >= float2(1.0))) { return float2(0.0); }
-    let edge = min(min(uv.x, 1.0-uv.x), min(uv.y, 1.0-uv.y));
-    for (var layer = 0u; layer < uint(vanilla_wake_planes.info.w); layer++) {
-        if (abs(position.y - vanilla_wake_planes.planes[layer].x) <= 2.0) {
-            return textureSampleLevel(vanilla_wake_atlas, base_sampler, uv, int(layer), 0.0).rg * smoothstep(0.0, 0.08, edge);
-        }
-    }
-    return float2(0.0);
-}
-
-
-float2 vanilla_wake_uv(float2 uv, float2 slope) {
-return uv + slope * 0.12;
-}
+#include "djk_shared/simulation__snowflow_hash21_07f41a2353a9.slang"
+#include "djk_shared/simulation__snowflow_filtered_height_03ebb2f51aee.slang"
+#include "djk_shared/simulation__surface_deformation_should_discard_539f2af35a6e.slang"

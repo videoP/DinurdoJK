@@ -18,7 +18,7 @@ SunSky key_scalar_irradiance(float3 point_km) {
         return sun_sky_scalar_irradiance(point_km);
     }
     let moon = get_sun_and_sky_scalar_irradiance(air, transmittance_table, irradiance_table, linear_clamp, point_km, sky.moon_direction);
-    var skylight = moon.skylight * sky.moon_scale + GRADE_FLOOR * PI2;
+    var skylight = moon.skylight * sky.moon_scale + GRADE_FLOOR * sky.haze.z * PI2;
     if (sky.sun_active > 0.5) {
         skylight += get_sun_and_sky_scalar_irradiance(air, transmittance_table, irradiance_table, linear_clamp, point_km, sky.sun_direction).skylight * sky.diffuse_scale;
     }
@@ -32,7 +32,7 @@ SunSky key_irradiance(float3 point_km, float3 normal) {
     }
     let moon = get_sun_and_sky_irradiance(air, transmittance_table, irradiance_table, linear_clamp, point_km, normal, sky.moon_direction);
     let up = dot(normal, normalize(point_km)) * 0.5 + 0.5;
-    var skylight = moon.skylight * sky.moon_scale + GRADE_FLOOR * (PI * up);
+    var skylight = moon.skylight * sky.moon_scale + GRADE_FLOOR * sky.haze.z * (PI * up);
     if (sky.sun_active > 0.5) {
         skylight += get_sun_and_sky_irradiance(air, transmittance_table, irradiance_table, linear_clamp, point_km, normal, sky.sun_direction).skylight * sky.diffuse_scale;
     }

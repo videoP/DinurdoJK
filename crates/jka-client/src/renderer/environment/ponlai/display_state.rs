@@ -50,16 +50,24 @@ pub struct FrozenLook {
     pub grade:State,pub keys:super::exposure_keys::Keys,pub key_color:[f64;3],
     pub lifted_key_y:f64,pub sky_fill:f64,pub offset:f64,
     pub has_clouds:bool,
+    /// three's directional light (RenderStages.ts `publishLighting`): toward the key
+    /// (`sky.keyDir`, the sun handing off to the moon), colour `sky.keyColor` at intensity 1.
+    pub key_dir:[f64;3],pub key_is_moon:bool,
+    pub sun_dir:[f64;3],pub moon_dir:[f64;3],pub moon_phase:f64,
+    pub engine:Option<super::day_cycle::EngineLighting>,pub night_visibility:f64,
 }
 impl FrozenLook {
     pub fn new(day:&super::day_cycle::DaySnapshot,shares:[f64;4],state:&super::sky_track::FrameState,key_lift:bool,sky_fill:f64,offset:f64)->Result<Self,String>{
         if !shares.iter().all(|v|v.is_finite()&&(0. ..=1.).contains(v))||(shares.iter().sum::<f64>()-1.).abs()>1e-8||!sky_fill.is_finite()||sky_fill<0.||!offset.is_finite(){return Err("invalid Ponlai frozen display inputs".into());}
-        let cloud=super::weather::clouded_share(shares);let night=day.weights(cloud);let rising=super::day_cycle::sun_rising(day.sun_dir);
+        let cloud=super::weather::clouded_share(shares);let night=day.weights(cloud);let rising=day.rising();
         let grade=State::new(day.elevation,night.display,cloud,shares[3],rising)?;
         let keys=super::exposure_keys::keys_at(day.elevation,night.exposure,shares,rising);
         let key_color=state.get("sky.keyColor").ok_or("missing Ponlai display key colour")?.try_into().map_err(|_|"invalid Ponlai display key colour")?;
         let (_,lifted_key_y)=state.lifted_key(key_lift)?;
-        Ok(Self{grade,keys,key_color,lifted_key_y,sky_fill,offset,has_clouds:["clouds.coverage","clouds.streaks"].iter().any(|n|state.get(n).is_some_and(|v|v[0]>0.))})
+        let key_dir:[f64;3]=state.get("sky.keyDir").ok_or("missing Ponlai key direction")?.try_into().map_err(|_|"invalid Ponlai key direction")?;
+        let key_is_moon=state.get("sky.keyIsMoon").and_then(|v|v.first()).copied().ok_or("missing Ponlai moon-key flag")?>0.;
+        Ok(Self{grade,keys,key_color,lifted_key_y,sky_fill,offset,has_clouds:["clouds.coverage","clouds.streaks"].iter().any(|n|state.get(n).is_some_and(|v|v[0]>0.)),
+            key_dir,key_is_moon,sun_dir:day.sun_dir,moon_dir:day.moon_dir,moon_phase:day.moon_phase,engine:day.engine,night_visibility:day.night_visibility})
     }
     /// A frozen/cached sky uses the upstream paused/cut meter branch (snap).
     /// The caller must obtain irradiance from the same displayed cube.

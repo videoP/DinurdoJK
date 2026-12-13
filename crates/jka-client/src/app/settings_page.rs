@@ -690,17 +690,6 @@ struct NumberEditing {
     edit: FieldEdit,
 }
 
-/// A user's way out of Setup, held while it asks about staged video changes.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(in crate::app) enum SetupExit {
-    /// Escape: close the in-game menu.
-    Close,
-    /// Escape or BACK from the main menu's Settings.
-    FrontendBack,
-    /// Another entry of the in-game menu bar.
-    TopMenu(usize),
-}
-
 #[derive(Clone, Copy)]
 enum SettingsScroll {
     Rows,
@@ -749,12 +738,6 @@ pub(in crate::app) struct SettingsPageUi {
     picker: Option<PickerState>,
     /// A slider value being typed.
     number: Option<NumberEditing>,
-    /// Quality preset level whose scope dialog is open (Video).
-    preset_dialog: Option<usize>,
-    /// The way out of Setup held by the unapplied-changes dialog.
-    exit_prompt: Option<SetupExit>,
-    /// The dialog was answered: let that exit through.
-    exit_confirmed: bool,
     /// First visible row of the Disabled, Enabled and Contents lists.
     pk3_first: [usize; 3],
     /// What the Extensions page showed last (worker updates).
@@ -925,7 +908,6 @@ impl App {
         } else {
             (None, None)
         };
-        let dialog = if ui.exit_prompt.is_some() { Some(self.video_exit_dialog()) } else { dialog };
         let count = rows.items.len();
         let flash = ui.flash.as_ref().and_then(|(label, _)| rows.items.iter().position(|item| {
             matches!(&item.kind, ItemKind::Row { label: row, .. } if row == label)
@@ -1000,7 +982,7 @@ impl App {
                 else { self.settings_footer() }),
             preset_bar,
             dialog,
-            pending_note: if video { "Takes effect when you press Apply Video Settings." }
+            pending_note: if video { "Takes effect after the pending renderer update." }
                 else { "Staged: takes effect when you press Apply." }.to_owned(),
             packages: (tab == SETUP_TAB_PK3 && query.is_empty()).then(|| self.packages_view()),
             downloads: downloads.then(|| self.downloads_view()),
@@ -1012,14 +994,11 @@ impl App {
         let busy = self.video_apply_busy();
         let restart = self.video_restart_required() && !busy;
         let changes = if restart { self.pending_video_changes() } else { Vec::new() };
-        let map_only = restart && !self.display_restart_required()
-            && !self.framebuffer_format_restart_pending() && self.map_reprep_wanted();
+        let action = self.video_update_action_label();
         let hint = if busy {
-            "Applying video settings or awaiting confirmation..."
-        } else if map_only {
-            "Map changes are staged. Apply Video Settings to reload the map."
+            "Updating renderer or awaiting display confirmation..."
         } else if restart {
-            "Renderer changes are staged. Apply Video Settings to rebuild required resources."
+            "Some settings need a renderer update. They remain pending until you use the footer."
         } else {
             "Settings apply immediately.  ESC closes Setup."
         };
@@ -1027,7 +1006,7 @@ impl App {
             hint: hint.to_owned(),
             warn: restart,
             apply: restart.then(|| (
-                format!("APPLY VIDEO SETTINGS ({})", changes.len()),
+                format!("{} ({})", action.to_uppercase(), changes.len()),
                 changes.iter().map(|change| format!("{} - {}", change.label, change.detail)).collect(),
             )),
         }
@@ -1039,82 +1018,6 @@ impl App {
     }
 
     // ------------------------------------------------- unapplied changes --
-
-    /// Ask before leaving Setup with staged video changes. True means `exit`
-    /// is held until the dialog is answered. Only user-driven exits ask;
-    /// map loads, connects and restarts close the menu as before.
-    pub(in crate::app) fn hold_setup_exit(&mut self, exit: SetupExit) -> bool {
-        if self.settings_page.exit_confirmed
-            || self.overlay != OverlayMode::Video
-            || self.loading.is_some()
-            || self.video_apply_busy()
-            || self.video.skip_ui
-            || !self.video_restart_required()
-            || self.pending_video_changes().is_empty()
-        {
-            return false;
-        }
-        // The dialog is drawn by the Video page, whose rows mark what is staged.
-        self.setup_selected = SETUP_TAB_VIDEO;
-        super::egui_menu::settings_search::clear_query(&self.egui_ctx);
-        let ui = &mut self.settings_page;
-        ui.exit_prompt = Some(exit);
-        ui.preset_dialog = None;
-        ui.open = None;
-        ui.picker = None;
-        ui.number = None;
-        ui.drag = None;
-        ui.focus = false;
-        ui.text = None;
-        ui.search.clear();
-        ui.reveal = 1.0;
-        self.egui_repaint_requested = true;
-        self.publish_ui();
-        true
-    }
-
-    fn video_exit_dialog(&self) -> page::DialogView {
-        const SHOWN: usize = 6;
-        let changes = self.pending_video_changes();
-        let mut lines: Vec<String> = changes.iter().take(SHOWN).map(|change| change.label.clone()).collect();
-        if changes.len() > SHOWN {
-            lines.push(format!("and {} more", changes.len() - SHOWN));
-        }
-        let button = |label: &str, primary| ButtonView { label: label.to_owned(), primary, enabled: true };
-        page::DialogView {
-            title: "Unapplied video changes".to_owned(),
-            subtitle: format!("{} change{} not applied", changes.len(), if changes.len() == 1 { "" } else { "s" }),
-            lines,
-            buttons: vec![button("Apply", true), button("Discard", false), button("Keep editing", false)],
-        }
-    }
-
-    /// Exit dialog button `k`: apply and leave, discard and leave, or stay.
-    fn video_exit_choice(&mut self, k: usize) {
-        let Some(exit) = self.settings_page.exit_prompt.take() else { return };
-        match k {
-            // Leave first: applying may rebuild the renderer or reload the map.
-            0 => {
-                self.finish_setup_exit(exit);
-                self.apply_video_settings();
-            }
-            1 => {
-                self.discard_video_changes();
-                self.finish_setup_exit(exit);
-            }
-            _ => self.publish_ui(),
-        }
-    }
-
-    fn finish_setup_exit(&mut self, exit: SetupExit) {
-        self.settings_page.exit_confirmed = true;
-        match exit {
-            SetupExit::Close => self.set_overlay(OverlayMode::None),
-            SetupExit::FrontendBack => self.frontend_back(),
-            SetupExit::TopMenu(index) => self.select_top_menu(index),
-        }
-        self.settings_page.exit_confirmed = false;
-    }
 
     fn settings_search_rows(&self, rows: &mut Rows, query: &str) -> (String, String) {
         let hits = self.settings_search_hits(query);
@@ -1156,7 +1059,6 @@ impl App {
                 ui.hover = None;
                 ui.text = None;
                 ui.search.clear();
-                ui.exit_prompt = None;
             }
             return;
         }
@@ -1247,7 +1149,6 @@ impl App {
         if ui.page_key != Some(key) {
             ui.page_key = Some(key);
             ui.label_click = None;
-            ui.preset_dialog = None;
             ui.detail = None;
             ui.text = None;
             ui.scroll = 0.0;
@@ -1261,7 +1162,6 @@ impl App {
         let dt = ui.last_tick.map_or(0.0, |at| now.duration_since(at).as_secs_f32()).min(0.1);
         ui.last_tick = Some(now);
         let hold = ui.inside || ui.drag.is_some() || ui.scroll_drag.is_some() || ui.open.is_some() || ui.focus || ui.number.is_some()
-            || ui.exit_prompt.is_some()
             || ui.left_at.is_some_and(|at| now.duration_since(at) < LEAVE_GRACE);
         let before = ui.reveal;
         ui.reveal = if join {
@@ -1287,6 +1187,10 @@ impl App {
     /// (header and footer chrome are still egui), everything else the page
     /// uses is consumed.
     pub(in crate::app) fn native_settings_event(&mut self, event: &WindowEvent) -> bool {
+        if self.settings_update.is_some() && matches!(event,
+            WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }) {
+            return true;
+        }
         let controls = self.native_controls_visible();
         if (self.overlay != OverlayMode::Video && !self.studio_graphics_native() && !self.native_screenshot_visible()
             && !self.native_join_visible() && !self.native_vote_visible() && !self.native_downloads_visible() && !controls)
@@ -1608,12 +1512,8 @@ impl App {
                     self.settings_reset_row(&rows, i);
                 }
             }
-            Hit::Preset(k) => self.settings_page.preset_dialog = Some(k),
-            Hit::Dialog(k) if self.settings_page.exit_prompt.is_some() => {
-                self.video_exit_choice(k);
-                return true;
-            }
-            Hit::Dialog(k) => self.video_preset_dialog_choice(k),
+            Hit::Preset(k) => self.video_select_preset(k),
+            Hit::Dialog(_) => {},
             Hit::Apply => {
                 self.egui_apply_video_requested = true;
                 self.egui_repaint_requested = true;
@@ -1928,18 +1828,6 @@ impl App {
             ui.focus = true;
             ui.edit = FieldEdit::at_end(&ui.search);
             ui.edit.all_selected = !ui.search.is_empty();
-            self.publish_ui();
-            return true;
-        }
-        if code == KeyCode::Escape && self.settings_page.exit_prompt.is_some() {
-            // Escape again keeps editing; a held key must not flip it.
-            if !key.repeat {
-                self.settings_page.exit_prompt = None;
-                self.publish_ui();
-            }
-            return true;
-        }
-        if code == KeyCode::Escape && self.settings_page.preset_dialog.take().is_some() {
             self.publish_ui();
             return true;
         }

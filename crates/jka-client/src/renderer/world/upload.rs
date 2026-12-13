@@ -284,12 +284,14 @@ pub(in crate::renderer) fn build_world(
     // state, so workers can encode while the renderer builds indexed geometry.
     let texture_classify_started = Instant::now();
     // Companion maps are only safe to BC-compress when that image is not also
-    // referenced as authored color/emissive/sky data. The optional benchmark
-    // path uses BC3 because it preserves all RGB channels plus alpha (required
-    // by normalHeightMap and rmosMap) without changing shader decoding.
+    // referenced as authored color/emissive/sky data. Role bits choose rend2's
+    // format: normal -> BC5 (LATC2), normal whose alpha is height -> BC3,
+    // other companions -> BC1/BC3 (texture_compression::companion_encoding).
     const TEX_USE_COMPANION: u8 = 1;
     const TEX_USE_COLOR: u8 = 2;
     const TEX_NO_PICMIP: u8 = 4;
+    const TEX_USE_NORMAL: u8 = 8;
+    const TEX_USE_HEIGHT: u8 = 16;
     let mut texture_usage = vec![0u8; texture_data.len()];
     let mut mark = |index: Option<usize>, usage: u8| {
         if let Some(index) = index {
@@ -308,6 +310,9 @@ pub(in crate::renderer) fn build_world(
         .find_map(|source| source.skybox);
     for source in coarse_sources.iter().chain(full_sources.iter()).chain(inline_batch_sources.iter()) {
         mark(source.texture, TEX_USE_COLOR);
+        if let Some(animation) = &source.animation {
+            for &index in &animation.frames { mark(Some(index), TEX_USE_COLOR); }
+        }
         if source.no_picmip {
             mark(source.texture, TEX_NO_PICMIP);
             if let Some(animation) = &source.animation {
@@ -318,9 +323,9 @@ pub(in crate::renderer) fn build_world(
             }
         }
         mark(source.emissive_texture, TEX_USE_COLOR);
-        mark(source.normal_texture, TEX_USE_COMPANION);
+        mark(source.normal_texture, TEX_USE_COMPANION | TEX_USE_NORMAL);
         mark(source.roughness_texture, TEX_USE_COMPANION);
-        mark(source.height_texture, TEX_USE_COMPANION);
+        mark(source.height_texture, TEX_USE_COMPANION | TEX_USE_HEIGHT);
         mark(source.metallic_texture, TEX_USE_COMPANION);
         mark(source.specular_texture, TEX_USE_COMPANION);
         if let Some(skybox) = source.skybox {
@@ -334,6 +339,9 @@ pub(in crate::renderer) fn build_world(
     }
     for effect in &surface_sprite_effect_sources {
         mark(Some(effect.texture), TEX_USE_COLOR);
+    }
+    for &index in mutable_images {
+        mark(Some(index), texture_compression::TEX_VIDEO | TEX_NO_PICMIP);
     }
     let texture_classify_ms = texture_classify_started.elapsed().as_secs_f64() * 1000.0;
     segments.lap("texture classify");
@@ -497,22 +505,6 @@ pub(in crate::renderer) fn build_world(
     if reusable_lightmaps.is_some() {
         rverbose!(1, "[SHADER REMAP] reused {} resident lightmaps", lightmap_data.len());
     }
-    let color_encode_rx = if texture_compression >= 1 || compress_pbr_companions {
-        let data = Arc::clone(&texture_data);
-        let usage = texture_usage.clone();
-        let skip = reuse_bitmap.clone();
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        rayon::spawn(move || {
-            let started = Instant::now();
-            let encoded = texture_compression::encode_world_textures_skipping(
-                &data, &usage, picmip, texture_compression >= 1, compress_pbr_companions, &skip,
-            );
-            let _ = tx.send((encoded, started.elapsed().as_secs_f64() * 1000.0));
-        });
-        Some(rx)
-    } else {
-        None
-    };
     // Inverse exposure needs the original bytes and sun-flux alpha. Lossy BC
     // quantization can turn a small byte error into a large photon error.
     let lightmap_encode_rx = if texture_compression >= 2 && !may_project_authored_sun && reusable_lightmaps.is_none() {
@@ -532,23 +524,22 @@ pub(in crate::renderer) fn build_world(
     // Device/Queue and the device image cache are thread-safe, so run it on a
     // helper thread while this thread builds geometry and buffers; it is
     // joined right before the first texture consumer below.
-    let reused_textures: Vec<Option<GpuImage>> = reusable_textures.iter().map(|candidate| {
+    let mut reused_textures: Vec<Option<GpuImage>> = reusable_textures.iter().map(|candidate| {
         reusable_world.zip(*candidate)
             .and_then(|(world, old_index)| world.textures.get(old_index).cloned())
     }).collect();
     let texture_upload_job = {
         let image_cache = Arc::clone(image_cache);
         let texture_data = Arc::clone(&texture_data);
-        let texture_usage = texture_usage.clone();
-        let private_images = private_images.clone();
-        let reuse_bitmap = reuse_bitmap.clone();
+        let texture_usage = Arc::new(texture_usage.clone());
+        let reuse_bitmap = Arc::new(reuse_bitmap);
         std::thread::Builder::new().name("map-texture-upload".into()).spawn(move || {
             let device = &image_cache.device;
             let queue = &image_cache.queue;
-            let companion_bc3 = |index: usize, data: &TextureData| {
+            let companion_bc = |index: usize, data: &TextureData| {
                 compress_pbr_companions
                     && !data.srgb
-                    && texture_usage.get(index).copied().unwrap_or_default() == TEX_USE_COMPANION
+                    && texture_compression::companion_encoding(texture_usage.get(index).copied().unwrap_or_default()).is_some()
             };
             // TaystJK r_smartpicmip defaults on and disables picmip for any
             // image whose qpath is not under textures/. Keep that compatibility
@@ -565,35 +556,78 @@ pub(in crate::renderer) fn build_world(
                     0
                 }
             };
-            // Encoding began before geometry preparation. Only block here if
-            // workers still have outstanding compression.
-            let wait_started = Instant::now();
-            let (encoded, encode_ms) = match color_encode_rx {
-                Some(rx) => rx.recv().unwrap_or_else(|_| {
-                    eprintln!("World BC encoder worker failed; retrying on texture upload thread");
+            // Keep one BC batch ahead of the uploader. A whole-map result
+            // otherwise keeps every compressed mip alive alongside the source
+            // pixels and wgpu staging buffers. Never block a Rayon worker on
+            // the consumer, including with a single worker in the pool.
+            let schedule = |start: usize| {
+                if start >= texture_data.len() { return None; }
+                if texture_compression == 0 && !compress_pbr_companions {
+                    return Some((start..texture_data.len(), None));
+                }
+                const SOURCE_BATCH_BYTES: usize = 256 * 1024 * 1024;
+                let mut end = start;
+                let mut bytes = 0;
+                while end < texture_data.len() && bytes < SOURCE_BATCH_BYTES {
+                    if !reuse_bitmap[end] {
+                        bytes += texture_data[end].rgba.len();
+                    }
+                    end += 1;
+                }
+                let data = Arc::clone(&texture_data);
+                let usage = Arc::clone(&texture_usage);
+                let skip = Arc::clone(&reuse_bitmap);
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                rayon::spawn(move || {
                     let started = Instant::now();
                     let result = texture_compression::encode_world_textures_skipping(
-                        &texture_data, &texture_usage, picmip,
-                        texture_compression >= 1, compress_pbr_companions, &reuse_bitmap,
+                        &data[start..end], &usage[start..end], picmip, texture_compression >= 1,
+                        compress_pbr_companions, &skip[start..end],
                     );
-                    (result, started.elapsed().as_secs_f64() * 1000.0)
-                }),
-                None => (Vec::new(), 0.0),
+                    let _ = tx.send((result, started.elapsed().as_secs_f64() * 1000.0));
+                });
+                Some((start..end, Some(rx)))
             };
-            let wait_ms = wait_started.elapsed().as_secs_f64() * 1000.0;
+            let mut next = schedule(0);
+            let mut textures = Vec::with_capacity(texture_data.len());
+            let mut encode_ms = 0.0;
+            let mut gpu_ms = 0.0;
             let mut compressed_count = 0usize;
             let mut color_compressed = 0usize;
-            let gpu_started = Instant::now();
-            let textures: Vec<GpuImage> = texture_data
-                .iter()
-                .enumerate()
-                .map(|(index, data)| {
-                    if let Some(previous) = reused_textures[index].clone() {
-                        return previous;
+            // Queue writes hold staging buffers until their submission
+            // completes. Stream large worlds in batches, overlapping the last
+            // transfer with staging the next. Logical payload excludes row
+            // padding and is a batching heuristic, not a hard memory limit.
+            const BATCH_BYTES: u64 = 128 * 1024 * 1024;
+            let mut pending_bytes = 0;
+            let mut in_flight = None;
+            while let Some((range, rx)) = next {
+                let (encoded, elapsed) = match rx {
+                    Some(rx) => rx.recv().unwrap_or_else(|_| {
+                        eprintln!("World BC encoder failed; retrying batch on texture upload thread");
+                        let started = Instant::now();
+                        let result = texture_compression::encode_world_textures_skipping(
+                            &texture_data[range.clone()], &texture_usage[range.clone()], picmip,
+                            texture_compression >= 1, compress_pbr_companions, &reuse_bitmap[range.clone()],
+                        );
+                        (result, started.elapsed().as_secs_f64() * 1000.0)
+                    }),
+                    None => (Vec::new(), 0.0),
+                };
+                encode_ms += elapsed;
+                next = schedule(range.end);
+                let gpu_started = Instant::now();
+                let mut encoded = encoded.into_iter();
+                for index in range {
+                    let data = &texture_data[index];
+                    let encoded = encoded.next().flatten();
+                    if let Some(previous) = reused_textures[index].take() {
+                        textures.push(previous);
+                        continue;
                     }
                     let texture_picmip = texture_picmip(index, data);
-                    if let Some(Some(encoded)) = encoded.get(index) {
-                        if companion_bc3(index, data) {
+                    let image = if let Some(encoded) = encoded.as_ref() {
+                        if companion_bc(index, data) {
                             compressed_count += 1;
                         } else {
                             color_compressed += 1;
@@ -604,11 +638,27 @@ pub(in crate::renderer) fn build_world(
                     } else {
                         if private_images.contains(&index) { upload_texture_picmip(device, queue, data, texture_picmip) }
                         else { crate::renderer::textures::upload_cached_texture_picmip(&image_cache, data, texture_picmip) }
+                    };
+                    // A shared handle already owned elsewhere was a cache hit.
+                    if Arc::strong_count(&image.0) == 1 {
+                        pending_bytes += crate::renderer::diagnostics::memory::texture_bytes(&image._texture);
                     }
-                })
-                .collect();
-            let gpu_ms = gpu_started.elapsed().as_secs_f64() * 1000.0;
-            (textures, encode_ms, wait_ms, gpu_ms, compressed_count, color_compressed)
+                    if pending_bytes >= BATCH_BYTES {
+                        if let Some(submission) = in_flight.take() {
+                            if let Err(error) = device.poll(wgpu::PollType::Wait {
+                                submission_index: Some(submission), timeout: None,
+                            }) {
+                                log::warn!("World texture upload wait failed: {error:?}");
+                            }
+                        }
+                        in_flight = Some(queue.submit([]));
+                        pending_bytes = 0;
+                    }
+                    textures.push(image);
+                }
+                gpu_ms += gpu_started.elapsed().as_secs_f64() * 1000.0;
+            }
+            (textures, encode_ms, gpu_ms, compressed_count, color_compressed)
         }).expect("spawn map texture upload thread")
     };
     segments.lap("texture reuse + BC dispatch");
@@ -1325,7 +1375,7 @@ pub(in crate::renderer) fn build_world(
     // texture_encode_wait_ms is now this thread's residual join wait, and
     // texture_gpu_calls_ms the helper's own (overlapped) WGPU time.
     let color_wait_started = Instant::now();
-    let (textures, encode_ms, _helper_encode_wait_ms, helper_gpu_ms, compressed_count, color_compressed) =
+    let (textures, encode_ms, helper_gpu_ms, compressed_count, color_compressed) =
         texture_upload_job.join().expect("map texture upload thread panicked");
     upload_timings.texture_encode_wait_ms = color_wait_started.elapsed().as_secs_f64() * 1000.0;
     upload_timings.texture_encode_cpu_ms = encode_ms;
@@ -1339,8 +1389,8 @@ pub(in crate::renderer) fn build_world(
     }
     if compress_pbr_companions {
         rverbose!(
-            2,
-            "PBR companion BC: compressed {compressed_count}/{} uploaded map textures",
+            1,
+            "PBR companion BC (rend2 LATC2/DXT): compressed {compressed_count}/{} uploaded map textures",
             texture_data.len()
         );
     }
@@ -1406,6 +1456,7 @@ pub(in crate::renderer) fn build_world(
         })
         .collect()
     };
+    drop(encoded_lightmaps);
     let deluxemaps: Vec<_> = if reusable_lightmaps.is_some_and(|previous|
         previous.deluxemaps.len() == deluxemap_data.len().max(1)) {
         reusable_lightmaps.unwrap().deluxemaps.clone()

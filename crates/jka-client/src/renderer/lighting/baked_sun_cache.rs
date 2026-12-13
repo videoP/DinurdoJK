@@ -1035,7 +1035,7 @@ impl Renderer {
     pub(in crate::renderer) fn reapply_baked_vertex_sky(&self) {
         let Some(world) = self.world.as_ref() else { return; };
         let Some(cache) = world.baked_sun_cache.as_ref() else { return; };
-        let environment = self.blue_water_sky.as_ref().map(|s| s.sky.environment());
+        let environment = self.relight_environment();
         cache.reapply_vertex_sky(&self.device, &self.queue, &world.vertex_buffer, environment);
     }
     /// CPU-posed BMODEL RGB is reuploaded from authored data. Reapply only
@@ -1043,7 +1043,7 @@ impl Renderer {
     pub(in crate::renderer) fn reapply_baked_inline_vertex_sky(&self) {
         let Some(world) = self.world.as_ref() else { return; };
         let Some(cache) = world.baked_sun_cache.as_ref() else { return; };
-        let environment = self.blue_water_sky.as_ref().map(|s| s.sky.environment());
+        let environment = self.relight_environment();
         cache.reapply_inline_vertex_sky(&self.device, &self.queue, &world.vertex_buffer, environment);
     }
     /// All callers meet here: sun changes, removal controls, AO uploads and
@@ -1062,15 +1062,7 @@ impl Renderer {
         if self.sun_bake_deferred && !live_preview
             && !(self.sun_override && self.relighting_mode >= 2) { return; }
         let sun = self.relit_celestial();
-        let moon_light = if self.blue_water_night() {
-            let direction = self.blue_water_moon_toward();
-            Some((
-                direction.unwrap_or(crate::renderer::Vec3::Y).to_array(),
-                if direction.is_some() {
-                    self.blue_water_environment.effective_moon_intensity()
-                } else { 0.0 },
-            ))
-        } else { None };
+        let moon_light = self.relight_moon_light();
         let overcast_direct = self.relight_direct_fraction();
         let requested_removal = self.effective_baked_sun_removal();
         let Some(world) = self.world.as_ref() else {
@@ -1101,21 +1093,19 @@ impl Renderer {
         let compose_sun = sun_ready && !live_preview;
         // A Realtime protected sky needs cached receivers, not a cached sun.
         // Its sky openness/transport is independent of time and sun direction.
-        let sky_ready = self.baked_sun_cache && world.static_sun.sky_ready();
+        let sky_ready = (self.baked_sun_cache || cached_relight) && world.static_sun.sky_ready();
         let local_ready = (self.added_map_light_sources() != 0) && !self.fully_realtime_world()
             && world.static_sun.local_ready();
         let explicit_sun = self.sun_lighting || (self.sun_override && self.blue_water_night());
         // All sky displays share the relighting environment and celestial key.
         let environment_key = self.cached_relight_environment_key();
-        if environment_key.is_some() && !self.blue_water_sky.as_ref().is_some_and(|a|
-            a.cached_relight_environment_key == environment_key && a.sky.environment().generation != 0) {
+        if environment_key.is_some_and(|key| !self.relight_environment_current(key)) {
             return;
         }
         let sky_light = if sky_ready && self.sun_override && self.sky_world_bake_ab != 0
             && self.sky_world_lighting_strength > 0.0 {
             let q = |v: f32, scale: f32| (v * scale).round() as i32;
-            self.blue_water_sky.as_ref().map(|atmosphere| {
-                let light = atmosphere.sky.light();
+            self.relight_sky_light().map(|light| {
                 let (direction, intensity, color_delta, moon) = if let Some((direction, intensity)) = moon_light {
                     (direction, intensity, 0.70 - 1.0, 1)
                 } else {
@@ -1268,14 +1258,13 @@ impl Renderer {
                     transport: if self.sky_world_light_isolation {
                         &world.static_sun.sky_transport
                     } else { &[] },
-                    environment: self.blue_water_sky.as_ref()
-                        .map(|atmosphere| atmosphere.sky.environment()),
+                    environment: self.relight_environment(),
                     moon: moon_light,
                     vanilla_toward_sun: None,
                 }),
             );
             laps.lap("compose");
-            let environment = self.blue_water_sky.as_ref().map(|atmosphere| atmosphere.sky.environment());
+            let environment = self.relight_environment();
             c.compose_vertex_sky(
                 &self.device, &self.queue, &world.vertex_buffer,
                 &world.static_ao_gpu_vertices,
@@ -1295,6 +1284,7 @@ impl Renderer {
                 }),
             );
             c.sky_composed_at = sky_light.map(|_| std::time::Instant::now());
+            if sky_light.is_some() { rverbose!(1, "[CACHED SKY] composed environment={:?} night_brightness={:.3} sky_only={}", environment_key, self.blue_water_environment.night_sky, sky_only); }
             laps.lap("vertex sky");
             if sky_only {
                 self.world = Some(world);
@@ -1313,7 +1303,7 @@ impl Renderer {
             world.lightmaps = c.original.clone();
             c.active = false;
             c.composition = None;
-            let environment = self.blue_water_sky.as_ref().map(|a| a.sky.environment());
+            let environment = self.relight_environment();
             c.compose_vertex_sky(
                 &self.device, &self.queue, &world.vertex_buffer,
                 &world.static_ao_gpu_vertices,

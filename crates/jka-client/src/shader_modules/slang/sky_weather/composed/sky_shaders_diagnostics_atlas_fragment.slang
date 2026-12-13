@@ -7,19 +7,7 @@
 struct VertexOut {
     float4 position : SV_Position;
 };
-
-struct Diagnostics {
-    float2 origin;
-    float2 tile;
-    float centre_azimuth;
-    float low;
-    float high;
-    float from_sea;
-    float roughness;
-    float padding_a;
-    float padding_b;
-    float padding_c;
-};
+#include "djk_shared/interface__Diagnostics_7aab123b0292.slang"
 
 [[vk::binding(0, 2)]] ConstantBuffer<Diagnostics> diagnostics;
 

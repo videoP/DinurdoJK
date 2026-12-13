@@ -54,20 +54,7 @@ static const float RAIN_WEATHER_WIND_INHERITANCE = 1.00;
 // leaves almost nothing near the camera (volume grows with r^3); 1.25 gives about
 // 2.4x average density at the centre falling to 0.83x at the rim.
 static const float RAIN_RADIAL_BIAS = 1.25;
-
-uint hash_u32(uint x0) {
-    var x = x0;
-    x = x ^ (x >> 16u);
-    x = x * 0x7feb352du;
-    x = x ^ (x >> 15u);
-    x = x * 0x846ca68bu;
-    x = x ^ (x >> 16u);
-    return x;
-}
-
-float hash01(uint seed) {
-    return float(hash_u32(seed) & 0x00ffffffu) / 16777215.0;
-}
+#include "djk_shared/helpers__hash_u32_0124b01ad4ef.slang"
 
 
 uint rain_group_count() {

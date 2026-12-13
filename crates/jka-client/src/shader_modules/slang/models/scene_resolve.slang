@@ -1,14 +1,7 @@
-// WP02 standalone source candidate; derived from live WGSL and composed helpers.
-// See RESULTS.md for origin, ABI and unverified backend status.
-[[vk::binding(0, 0)]] Texture2DMS<float4> image : register(t0, space0);
+#include "djk_shared/scene_transfer_interface.slang"
 
 uint djk_samples_image() { uint w,h,count; image.GetDimensions(w,h,count); return count; }
-
-[shader("vertex")]
-float4 vertex(uint i : SV_VulkanVertexID) : SV_Position {
-    float2 p[3] = {float2(-1.0,-1.0), float2(3.0,-1.0), float2(-1.0,3.0)};
-    return float4(p[i],0.0,1.0);
-}
+#include "djk_shared/fullscreen_vertex.slang"
 
 [shader("fragment")]
 float4 resolve(float4 p : SV_Position) : SV_Target0 {

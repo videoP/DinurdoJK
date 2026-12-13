@@ -2,9 +2,8 @@
 // DJK_ROW_MAJOR
 #include "full_compat.slang"
 typealias PackedSH = uint[6];
-PackedSH djk_make_PackedSH(uint a, uint b, uint c, uint d, uint e, uint f) { PackedSH r = { a, b, c, d, e, f }; return r; }
-PackedSH djk_zero_PackedSH() { return djk_make_PackedSH(0u, 0u, 0u, 0u, 0u, 0u); }
-uint3 textureDimensions(RWTexture3D<float4> tex) { uint w, h, d; tex.GetDimensions(w, h, d); return uint3(w, h, d); }
+#include "djk_shared/helpers__djk_make_PackedSH_0a8b5c489305.slang"
+#include "djk_shared/materials__textureDimensions_be64088606c5.slang"
 float2 djk_unpack2x16float(uint v) { return unpackHalf2x16ToFloat(v); }
 void textureStore(RWTexture2D<float4> tex, int2 p, float4 v) { tex[p] = v; }
 void textureStore(RWTexture2D<float> tex, int2 p, float4 v) { tex[p] = v.x; }
@@ -16,23 +15,8 @@ void textureStore(RWTexture3D<float> tex, int3 p, float4 v) { tex[p] = v.x; }
 void textureStore(RWTexture3D<float2> tex, int3 p, float4 v) { tex[p] = v.xy; }
 void textureStore(RWTexture3D<uint> tex, int3 p, uint4 v) { tex[p] = v.x; }
 void textureStore(RWTexture3D<uint4> tex, int3 p, uint4 v) { tex[p] = v; }
-void textureStore(RWTexture2DArray<float4> tex, int2 p, int layer, float4 v) { tex[int3(p, layer)] = v; }
-void textureStore(RWTexture2DArray<float> tex, int2 p, int layer, float4 v) { tex[int3(p, layer)] = v.x; }
-void textureStore(RWTexture2DArray<uint> tex, int2 p, int layer, uint4 v) { tex[int3(p, layer)] = v.x; }
-void textureStore(RWTexture2DArray<uint4> tex, int2 p, int layer, uint4 v) { tex[int3(p, layer)] = v; }
-
-struct Frame {
-    float4 camera_scale;
-    float4 projection;
-    uint4 counts;
-    uint4 screen;
-};
-
-struct StateStorage {
-    uint ray_data;
-    uint properties;
-    float max_inconsistency;
-};
+#include "djk_shared/materials__textureStore_876cfb7bae40.slang"
+#include "djk_shared/interface__Frame_0eb12c4340d5.slang"
 
 struct SH {
     float4 c0;
@@ -69,10 +53,8 @@ struct AtlasUpdate {
     uint total;
     uint _pad;
 };
-
-SH djk_make_SH(float4 v_c0, float4 v_c1, float4 v_c2, float4 v_c3) { SH r = (SH)0; r.c0 = v_c0; r.c1 = v_c1; r.c2 = v_c2; r.c3 = v_c3; return r; }
-
-Gathered djk_make_Gathered(float4 v_irradiance_weight, float4 v_coverage_nearest) { Gathered r = (Gathered)0; r.irradiance_weight = v_irradiance_weight; r.coverage_nearest = v_coverage_nearest; return r; }
+#include "djk_shared/helpers__djk_make_SH_ada027c4accb.slang"
+#include "djk_shared/helpers__djk_make_Gathered_0d6db645f7e3.slang"
 
 static const float PI = 3.141592654;
 
@@ -105,12 +87,7 @@ uint djk_length_states() { uint n, stride; states.GetDimensions(n,stride); retur
 [[vk::binding(9, 0)]] RWStructuredBuffer<uint> moments_buffer : register(u9, space0);
 
 uint djk_length_moments_buffer() { uint n, stride; moments_buffer.GetDimensions(n,stride); return n; }
-
-[[vk::binding(19, 0)]] StructuredBuffer<AtlasLuxel> atlas_luxels : register(t19, space0);
-
-uint djk_length_atlas_luxels() { uint n, stride; atlas_luxels.GetDimensions(n,stride); return n; }
-
-[[vk::binding(20, 0)]] ConstantBuffer<AtlasUpdate> atlas_update : register(b20, space0);
+#include "djk_shared/helpers__djk_length_atlas_luxels_ec39c64c1550.slang"
 
 [[vk::binding(21, 0)]] [[vk::image_format("rgba16f")]] RWTexture3D<float4> atlas_out : register(u21, space0);
 
@@ -167,196 +144,23 @@ return clamp(x, 0.0, 1.0);
 float sq(float x) {
 return x*x;
 }
-
-
-float cell_size(uint level) {
-return 3.0 * frame.camera_scale.w * float(1u << level);
-}
-
-
-int3 cell_of(float3 p, uint level) {
-return int3(floor(p/cell_size(level)));
-}
-
-
-float continuous_level(float3 p) {
-let dist = distance(p, frame.camera_scale.xyz);
-    let world_per_pixel = 2.0 * dist / (frame.projection.x * frame.projection.y);
-    let growth = 1.0 + dist / (50.0 * frame.camera_scale.w);
-    return log2(max(32.0 * world_per_pixel * growth / cell_size(0u), 1.0));
-}
+#include "djk_shared/helpers__cell_size_7d13c9c0f56b.slang"
 
 
 uint level_at(float3 p) {
 return uint(clamp(floor(continuous_level(p)), 0.0, 7.0));
 }
-
-
-uint cell_index(int3 c, uint level) {
-let u = asuint(c);
-    let h = (u.x * 73856093u) ^ (u.y * 19349663u) ^ (u.z * 83492791u);
-    return level * TABLE_SIZE + h % TABLE_SIZE;
-}
-
-
-float radial_weight(float dist2, float radius) {
-return sq(sat(1.0-dist2/sq(radius)));
-}
-
-
-float geometry_weight(float3 delta, float3 n, float radius, float dist2, float dot_n) {
-return radial_weight(dist2,radius)*pow(sat(dot_n),2.0)*sat(1.0-abs(dot(delta,n))/(radius*0.7));
-}
-
-
-float moment_weight(float2 m, float dist) {
-if (dist > m.x) {
-        let v = abs(sq(m.x)-m.y);
-        return max(0.0,pow(v/(v+sq(max(0.0,dist-m.x))),3.0));
-    }
-    return 1.0;
-}
-
-
-float3x3 tangent_basis(float3 n) {
-let helper = djk_select(float3(1,0,0),float3(0,0,1),abs(n.x)>0.99);
-    let tangent = normalize(cross(n,helper));
-    return float3x3(tangent,normalize(cross(n,tangent)),n);
-}
-
-
-float2 hemi_encode(float3 v) {
-let p = v.xy/(abs(v.x)+abs(v.y)+v.z);
-    return float2(p.x+p.y,p.x-p.y);
-}
-
-
-float3 sh_irradiance(SH sh, float3 n) {
-return sh.c0.xyz*(PI*BASIS_L0) + (2.0*PI/3.0*BASIS_L1)*(sh.c1.xyz*n.y+sh.c2.xyz*n.z+sh.c3.xyz*n.x);
-}
-
-
-float moment_distance(float distance_map_units) {
-return distance_map_units / (2.0 * frame.camera_scale.w);
-}
-
-
-float2 moment_sample(uint id, float3 n, float3 direction) {
-var hemi_local=normalize(mul(direction, transpose(tangent_basis(n))));
-    hemi_local.z=sat(hemi_local.z);
-    
-    if (dot(hemi_local,hemi_local)==0.0) { hemi_local=float3(0,0,1); }
-    let pixel=clamp((hemi_encode(hemi_local)*0.5+0.5)*4.0,float2(0.5),float2(3.5));
-    return filter_moment(id,pixel);
-}
-
-
-float visibility_weight(uint id, float3 n, float3 delta, float dist) {
-if (dist==0.0) { return 1.0; }
-    return moment_weight(moment_sample(id,n,delta/dist),moment_distance(dist));
-}
-
-
-Gathered sample_cache_impl(float3 p, float3 n, bool feedback, bool mark_seen) {
-let level=level_at(p);
-    var sum=float3(0);
-    var weight_sum=0.0;
-    var coverage=0.0;
-    var nearest=1e30;
-    for(var l=level-min(level,1u); l<=min(level+1u,7u); l++) {
-        let ci=cell_index(cell_of(p,l),l);
-        let count=grid[ci].count;
-        
-        let iterations=count;
-        for(var i=0u;i<iterations;i++) {
-            let id=cell_ids[grid[ci].offset+i];
-            let delta=p-surfels[id].position;
-            let dist2=dot(delta,delta);
-            let radius=unpack_radius(surfels[id].radius);
-            if (dist2>=sq(radius)) { continue; }
-            let gn=normalize(unpack_normal(surfels[id].normal));
-            let dot_n=dot(n,gn);
-            if (dot_n<=0.0) { continue; }
-            let loose=sat(dot_n)*radial_weight(dist2,radius);
-            var w=loose;
-            if (!feedback) {
-                let props=states[id].properties;
-                if (mark_seen && (props&(1u<<17u))==0u) { InterlockedOr(states[id].properties,1u<<17u); }
-                coverage+=loose;
-                if (dot_n>0.5) { nearest=min(nearest,dist2); }
-                w=geometry_weight(delta,gn,radius,dist2,dot_n)*sat(float(props&255u)/64.0);
-            }
-            if (w<=0.0) { continue; }
-            w*=visibility_weight(id,gn,delta,sqrt(dist2));
-            sum+=max(float3(0),sh_irradiance(unpack_sh(surfels[id].radiance),n))*w;
-            weight_sum+=w;
-        }
-    }
-    if (weight_sum>0.0) { sum*=djk_select(1.0,0.95,feedback)/(PI*weight_sum); }
-    return djk_make_Gathered(float4(sum,weight_sum),float4(coverage,nearest,0,0));
-}
-
-
-SH unpack_sh(PackedSH sh) {
-let zw = djk_unpack2x16float(sh[1]);
-    let uv = djk_unpack2x16float(sh[4]);
-    return djk_make_SH(float4(djk_unpack2x16float(sh[0]), zw.x, 0),
-        float4(zw.y, djk_unpack2x16float(sh[2]), 0),
-        float4(djk_unpack2x16float(sh[3]), uv.x, 0),
-        float4(uv.y, djk_unpack2x16float(sh[5]), 0));
-}
-
-
-float3 unpack_normal(uint2 n) {
-return float3(djk_unpack2x16float(n.x), djk_unpack2x16float(n.y).x);
-}
-
-
-float unpack_radius(uint radius) {
-return djk_unpack2x16float(radius).x * frame.camera_scale.w;
-}
+#include "djk_shared/helpers__cell_index_970fca24ce71.slang"
+#include "djk_shared/helpers__moment_weight_19aac4a13b99.slang"
+#include "djk_shared/helpers__tangent_basis_9698202cf3cb.slang"
+#include "djk_shared/helpers__hemi_encode_237a4165cd14.slang"
+#include "djk_shared/helpers__moment_distance_a0daec0c13b4.slang"
+#include "djk_shared/screen__moment_sample_cba1a56458d4.slang"
+#include "djk_shared/helpers__unpack_sh_3bb6b36097ef.slang"
 
 
 float2 load_moment(uint id, uint lane) {
 return djk_unpack2x16float(moments_buffer[id * 16u + lane]);
 }
-
-
-float2 filter_moment(uint id, float2 pixel) {
-let texel = pixel - 0.5;
-    let lo = uint2(floor(texel));
-    let hi = min(lo + uint2(1), uint2(MOMENT_RES - 1u));
-    let f = frac(texel);
-    let a = lerp(load_moment(id, lo.y * MOMENT_RES + lo.x), load_moment(id, lo.y * MOMENT_RES + hi.x), f.x);
-    let b = lerp(load_moment(id, hi.y * MOMENT_RES + lo.x), load_moment(id, hi.y * MOMENT_RES + hi.x), f.x);
-    return lerp(a, b, f.y);
-}
-
-
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void atlas_reconstruct(uint3 gid : SV_DispatchThreadID) {
-if (gid.x>=atlas_update.count) { return; }
-    let index=atlas_update.start+gid.x;
-    if (index>=atlas_update.total) { return; }
-    let luxel=atlas_luxels[index];
-    let page=asuint(luxel.position_page.w);
-    let xy=asuint(luxel.normal_xy.w);
-    
-    
-    
-    let g=sample_cache_impl(luxel.position_page.xyz,luxel.normal_xy.xyz,false,false).irradiance_weight;
-    
-    
-    var rgb=float3(0.0);
-    if (g.w>0.0) { rgb=min(max(g.xyz*PI,float3(0.0)),float3(65504.0)); }
-    textureStore(atlas_out,int3(int(xy&65535u),int(xy>>16u),int(page)),float4(rgb,djk_select(0.0,1.0,g.w>0.0)));
-}
-
-
-[shader("compute")]
-[numthreads(8, 8, 1)]
-void atlas_clear(uint3 gid : SV_DispatchThreadID) {
-if (any(gid>=textureDimensions(atlas_out))) { return; }
-    textureStore(atlas_out,int3(gid),float4(0.0));
-}
+#include "djk_shared/screen__filter_moment_24b1e686e6a2.slang"
+#include "djk_shared/helpers__atlas_reconstruct_6d31adc83f82.slang"

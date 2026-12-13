@@ -1120,6 +1120,28 @@ fn hybrid_mode_five_selects_work_not_material_names() {
 }
 
 #[test]
+fn hybrid_lean_lighting_uses_generated_enhanced_receivers() {
+    let mut pipeline = super::super::pipelines::ocean_pipeline_key();
+    pipeline.class = crate::renderer::DrawClass::Opaque;
+    let lit = WorldShaderVariantKey {
+        point_lights: true, lean_point_lights: true, cascaded_shadows: true, local_shadows: true,
+        material_specialization: true, program_mode: WorldProgramMode::Hybrid, ..Default::default()
+    };
+    assert!(supported_variant(lit));
+    // Other compact modes keep the old restriction.
+    assert!(!supported_variant(WorldShaderVariantKey { program_mode: WorldProgramMode::Generated, ..lit }));
+    let receiver = MaterialFragmentKey::from_material([0, 0, MATERIAL_FLAG_IMPLICIT_LIGHTMAP | MATERIAL_FLAG_DYNAMIC_RECEIVER, 0], 0.0);
+    assert_eq!(program_key(lit, pipeline, receiver).program, StageProgram::GeneratedEnhanced);
+    // Lit stages never reach the unlit minimal entry.
+    let plain = MaterialFragmentKey::from_material([0, 0, MATERIAL_FLAG_IMPLICIT_LIGHTMAP, 0], 0.0);
+    assert_ne!(program_key(lit, pipeline, plain).program, StageProgram::Minimal);
+    // Lean point lights no longer block the dry ocean delegation in Hybrid.
+    let ocean = WorldShaderVariantKey { ocean: true, ..lit };
+    assert_eq!(dry_variant(ocean), Some(lit));
+    assert_eq!(program_key(ocean, pipeline, receiver).program, StageProgram::GeneratedEnhanced);
+}
+
+#[test]
 fn hybrid_generated_wgsl_source_is_shared_without_merging_pipeline_constants() {
     let mut pipeline = super::super::pipelines::ocean_pipeline_key();
     pipeline.class = crate::renderer::DrawClass::Opaque;
@@ -1269,7 +1291,7 @@ fn specialized_reduction_keeps_special_entries_and_dry_ocean_layout() {
     {
         assert_eq!(program_key_with_reduction(v, p, special, true), program_key_with_reduction(v, p, special, false));
     }
-    for blocked in [WorldShaderVariantKey { ray_traced_shadows: true, ..v }, WorldShaderVariantKey { ocean: true, ..v }] {
+    for blocked in [WorldShaderVariantKey { ray_traced_shadows: true, ..v }] {
         assert_eq!(program_key_with_reduction(blocked, p, m, true), program_key_with_reduction(blocked, p, m, false));
     }
     let dry = WorldShaderVariantKey { point_lights: false, program_mode: WorldProgramMode::Specialized, ..v };

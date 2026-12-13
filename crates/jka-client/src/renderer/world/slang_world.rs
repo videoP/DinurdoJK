@@ -12,7 +12,7 @@ use std::{
     borrow::Cow,
     collections::BTreeMap,
     fmt::Write,
-    sync::OnceLock,
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 
 #[path = "slang_entry_cache.rs"]
@@ -20,7 +20,7 @@ mod entry_cache;
 #[path = "slang_spirv_store.rs"]
 mod spirv_store;
 
-const COMPAT: &str = include_str!("../../shader_modules/slang/bsp/full_compat.slang");
+const COMPAT: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/full_compat.slang"));
 const PROFILE: &str = "spirv_1_3";
 const FLAGS: &[&str] = &[
     "-emit-spirv-directly", "-fvk-use-entrypoint-name", "-fvk-use-gl-layout",
@@ -28,7 +28,7 @@ const FLAGS: &[&str] = &[
 ];
 const VERSION: &str = "2026.8";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FragmentSource {
     Encoded,
     Enhanced,
@@ -116,7 +116,7 @@ float4 legacy_fog_output(float4 color, float3 world_position, float2 pixel_posit
     let mut text = if text.contains('\r') { text.replace("\r\n", "\n") } else { text };
     let Some(start) = text.find(&format!("{BOX} {{")) else { return text; };
     let Some(end) = text[start..].find("float4 apply_legacy_fog(") else { return text; };
-    text.replace_range(start..start + end, include_str!("../../shader_modules/slang/bsp/legacy_local_fog.slang"));
+    text.replace_range(start..start + end, include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/legacy_local_fog.slang")));
     let mut text = text
         .replace(&format!("{BOX};"), "float local_fog_row(float3 world_position);")
         .replace(DISTANCE, "float openjk_local_fog_alpha(float forward_normalized, float row);")
@@ -149,7 +149,23 @@ float4 legacy_fog_output(float4 color, float3 world_position, float2 pixel_posit
     text
 }
 
-fn make_source(template: &'static str) -> Source {
+// A ClusterRecord contains 64 light indices. Returning it by value made
+// Slang materialize whole arrays in fragment-local storage for dynamic
+// indexing. Apply this to both public and private templates before deriving
+// dependency hashes. The buffer layout, light order and RT seeds stay intact.
+fn compose_cluster_reads(text: String) -> String {
+    if !text.contains("ClusterRecord cluster_for_fragment(VertexOut input) {")
+        || !text.contains("return light_clusters[cluster_index];")
+    {
+        return text;
+    }
+    text.replace("ClusterRecord cluster_for_fragment(VertexOut input)", "uint cluster_for_fragment(VertexOut input)")
+        .replace("return light_clusters[cluster_index];", "return cluster_index;")
+        .replace("cluster.count", "light_clusters[cluster].count")
+        .replace("cluster.indices[i]", "light_clusters[cluster].indices[i]")
+}
+
+fn make_source(template: &'static str, indexed_lights: bool) -> Source {
     let override_types = template.lines().filter_map(|line| {
         let (declaration, initializer) = line.strip_prefix("static const ")?.split_once(" = DJK_")?;
         let (ty, name) = declaration.split_once(' ')?;
@@ -160,6 +176,7 @@ fn make_source(template: &'static str) -> Source {
         .replace("float3(djk_select(0.25 * lighting_settings.baked_indirect_adjust.x, 0.025 * lighting_settings.baked_indirect_adjust.x, rc_receiver_covered(input)))", "lighting_settings.map_ambient.rgb")
         .replace("float3(0.25 * lighting_settings.baked_indirect_adjust.x)", "lighting_settings.map_ambient.rgb");
     let text = compose_legacy_fog_output(text);
+    let text = if indexed_lights { compose_cluster_reads(text) } else { text };
     Source { digest: Sha256::digest(text.as_bytes()).into(), text, override_types,
         fragment_index: OnceLock::new(), vertex_index: OnceLock::new() }
 }
@@ -184,11 +201,11 @@ fn rt_source(route: FragmentSource, glass: bool) -> &'static Source {
     };
     use jka_ninja::SnowWorldSlang as Snow;
     slot.get_or_init(|| make_source(match (enhanced, glass) {
-        (true, false) => snow_template(Snow::RtEnhancedScalar, include_str!("../../shader_modules/slang/bsp/rt_enhanced_scalar_public.slang")),
-        (true, true) => snow_template(Snow::RtEnhancedGlass, include_str!("../../shader_modules/slang/bsp/rt_enhanced_glass_public.slang")),
-        (false, false) => snow_template(Snow::RtLeanScalar, include_str!("../../shader_modules/slang/bsp/rt_lean_scalar_public.slang")),
-        (false, true) => snow_template(Snow::RtLeanGlass, include_str!("../../shader_modules/slang/bsp/rt_lean_glass_public.slang")),
-    }))
+        (true, false) => snow_template(Snow::RtEnhancedScalar, include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/rt_enhanced_scalar_public.slang"))),
+        (true, true) => snow_template(Snow::RtEnhancedGlass, include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/rt_enhanced_glass_public.slang"))),
+        (false, false) => snow_template(Snow::RtLeanScalar, include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/rt_lean_scalar_public.slang"))),
+        (false, true) => snow_template(Snow::RtLeanGlass, include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/rt_lean_glass_public.slang"))),
+    }, true))
 }
 
 /// Sky entries reach no Ninja code, so public and private builds share them.
@@ -197,32 +214,35 @@ fn sky_source(enhanced: bool) -> &'static Source {
     static ENHANCED: OnceLock<Source> = OnceLock::new();
     static LEAN: OnceLock<Source> = OnceLock::new();
     if enhanced {
-        ENHANCED.get_or_init(|| make_source(include_str!("../../shader_modules/slang/bsp/sky_enhanced.slang")))
+        ENHANCED.get_or_init(|| make_source(include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/sky_enhanced.slang")), false))
     } else {
-        LEAN.get_or_init(|| make_source(include_str!("../../shader_modules/slang/bsp/sky_lean.slang")))
+        LEAN.get_or_init(|| make_source(include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/sky_lean.slang")), false))
     }
 }
 
-fn source(route: FragmentSource) -> &'static Source {
-    static ENCODED: OnceLock<Source> = OnceLock::new();
-    static ENHANCED: OnceLock<Source> = OnceLock::new();
-    static LEAN: OnceLock<Source> = OnceLock::new();
+fn source(route: FragmentSource, indexed_lights: bool) -> &'static Source {
+    // Keep the original source and disk identities for unlit variants and
+    // vertex stages. Each template is composed only on first use.
+    static ENCODED: [OnceLock<Source>; 2] = [const { OnceLock::new() }; 2];
+    static ENHANCED: [OnceLock<Source>; 2] = [const { OnceLock::new() }; 2];
+    static LEAN: [OnceLock<Source>; 2] = [const { OnceLock::new() }; 2];
+    let index = usize::from(indexed_lights);
     let slot = match route {
-        FragmentSource::Encoded => &ENCODED,
-        FragmentSource::Enhanced => &ENHANCED,
-        FragmentSource::Lean | FragmentSource::Generated(..) => &LEAN,
+        FragmentSource::Encoded => &ENCODED[index],
+        FragmentSource::Enhanced => &ENHANCED[index],
+        FragmentSource::Lean | FragmentSource::Generated(..) => &LEAN[index],
         FragmentSource::Sky(enhanced) => return sky_source(enhanced),
         FragmentSource::RtEnhanced(glass) | FragmentSource::RtLean(glass) => return rt_source(route, glass),
     };
     use jka_ninja::SnowWorldSlang as Snow;
     slot.get_or_init(|| {
         let template = match route {
-            FragmentSource::Encoded => snow_template(Snow::Encoded, include_str!("../../shader_modules/slang/bsp/full_encoded_public.slang")),
-            FragmentSource::Enhanced => snow_template(Snow::Enhanced, include_str!("../../shader_modules/slang/bsp/full_enhanced_public.slang")),
-            FragmentSource::Lean | FragmentSource::Generated(..) => snow_template(Snow::Lean, include_str!("../../shader_modules/slang/bsp/full_lean_public.slang")),
+            FragmentSource::Encoded => snow_template(Snow::Encoded, include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/full_encoded_public.slang"))),
+            FragmentSource::Enhanced => snow_template(Snow::Enhanced, include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/full_enhanced_public.slang"))),
+            FragmentSource::Lean | FragmentSource::Generated(..) => snow_template(Snow::Lean, include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/full_lean_public.slang"))),
             _ => unreachable!("sky and RT sources have separate caches"),
         };
-        make_source(template)
+        make_source(template, indexed_lights)
     })
 }
 
@@ -475,9 +495,9 @@ fn validate_fragment(words: &[u32], route: FragmentSource) -> Result<(), String>
         // Multiple PSOs validate the same large relit shader while holding
         // its slot lock. Only reuse successful Vulkan 1.1 checks on identical
         // remapped words. Leave small shaders and RT on the ordinary path.
-        use std::{collections::VecDeque, sync::Mutex};
+        use std::collections::VecDeque;
         static VALIDATED: Mutex<VecDeque<Box<[u32]>>> = Mutex::new(VecDeque::new());
-        if !(16_384..=131_072).contains(&words.len()) {
+        if !(16_384..=262_144).contains(&words.len()) {
             return validate_khronos(words);
         }
         {
@@ -490,8 +510,11 @@ fn validate_fragment(words: &[u32], route: FragmentSource) -> Result<(), String>
         validate_khronos(words)?;
         let code = Box::<[u32]>::from(words);
         let mut cache = VALIDATED.lock().unwrap_or_else(|p| p.into_inner());
-        // FIFO, at most 16 * 512 KiB per process.
-        if cache.len() == 16 { cache.pop_front(); }
+        // FIFO, including the >512 KiB enhanced fragments, still at most 8 MiB.
+        let mut total = words.len() + cache.iter().map(|item| item.len()).sum::<usize>();
+        while cache.len() >= 16 || total > 2 * 1024 * 1024 {
+            total -= cache.pop_front().unwrap().len();
+        }
         cache.push_back(code);
         return Ok(());
     }
@@ -504,7 +527,7 @@ pub(super) fn prepare(
     device: &wgpu::Device, route: FragmentSource, entry: &str,
     constants: &[(&str, f64)], map: &BindingMap,
 ) -> Result<wgpu::ShaderModule, String> {
-    prepare_stage(device, Stage::Fragment, route, entry, constants, map)
+    prepare_stage(device, Stage::Fragment, route, entry, constants, map, None)
 }
 
 /// A vertex entry from the same templates as the fragment route.
@@ -512,19 +535,77 @@ pub(super) fn prepare_vertex(
     device: &wgpu::Device, route: FragmentSource, entry: &str,
     constants: &[(&str, f64)], map: &BindingMap,
 ) -> Result<wgpu::ShaderModule, String> {
-    prepare_stage(device, Stage::Vertex, route, entry, constants, map)
+    prepare_stage(device, Stage::Vertex, route, entry, constants, map, None)
 }
 
-fn prepare_stage(
+// Keep successful modules available across the concurrently compiled passes
+// of a map upload. The registry owns no devices or modules between uploads.
+struct MapStages {
+    device: wgpu::Device,
+    retained: Mutex<Vec<Arc<PendingStage>>>,
+}
+
+static MAP_SCOPES: Mutex<Vec<Weak<MapStages>>> = Mutex::new(Vec::new());
+
+pub(in crate::renderer::world) fn map_stage_scope(device: &wgpu::Device) -> impl Drop {
+    struct Scope(Arc<MapStages>);
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            MAP_SCOPES.lock().unwrap_or_else(|p| p.into_inner())
+                .retain(|weak| weak.as_ptr() != Arc::as_ptr(&self.0));
+        }
+    }
+    let scope = Arc::new(MapStages { device: device.clone(), retained: Mutex::new(Vec::new()) });
+    MAP_SCOPES.lock().unwrap_or_else(|p| p.into_inner()).push(Arc::downgrade(&scope));
+    Scope(scope)
+}
+
+// The disk slot alone cannot identify a physical module. Include compiler
+// and binding identity even when sharing during a single upload.
+struct PendingStage {
+    device: wgpu::Device,
+    key: [u8; 32],
+    result: OnceLock<Result<wgpu::ShaderModule, String>>,
+}
+
+fn pending_stage(device: &wgpu::Device, slot: &[u8; 32], digest: &[u8; 32],
+    map: &BindingMap, bridge: bool) -> (Arc<PendingStage>, bool)
+{
+    static ACTIVE: Mutex<Vec<Weak<PendingStage>>> = Mutex::new(Vec::new());
+    let mut hash = Sha256::new();
+    hash.update(slot);
+    hash.update(digest);
+    hash.update([bridge as u8]);
+    for (logical, physical) in map {
+        for value in [logical.group, logical.binding, physical.descriptor_set, physical.binding] {
+            hash.update(value.to_le_bytes());
+        }
+    }
+    let key = hash.finalize().into();
+    let mut active = ACTIVE.lock().unwrap_or_else(|p| p.into_inner());
+    active.retain(|stage| stage.strong_count() != 0);
+    if let Some(stage) = active.iter().filter_map(Weak::upgrade)
+        .find(|stage| stage.key == key && &stage.device == device) {
+        return (stage, true);
+    }
+    let stage = Arc::new(PendingStage { device: device.clone(), key, result: OnceLock::new() });
+    active.push(Arc::downgrade(&stage));
+    (stage, false)
+}
+
+pub(super) fn prepare_stage(
     device: &wgpu::Device, stage: Stage, route: FragmentSource, entry: &str,
     constants: &[(&str, f64)], map: &BindingMap,
+    on_pending: Option<&mut dyn FnMut()>,
 ) -> Result<wgpu::ShaderModule, String> {
     let bridge = dx12_slang_bridge_enabled(device);
     let logical_map;
     let map = if bridge { logical_map = logical_binding_map(map); &logical_map } else { map };
     let vertex = matches!(stage, Stage::Vertex);
     let compose = crate::slang_runtime::ShaderProfile::new("world.source_and_key");
-    let source = source(route);
+    let indexed_lights = !vertex && constants.iter().any(|&(name, value)|
+        matches!(name, "ENABLE_POINT_LIGHTS" | "ENABLE_AREA_LIGHTS") && value != 0.0);
+    let source = source(route, indexed_lights);
     if !vertex
         && (entry == "fs_main_legacy_fog"
             || (matches!(entry, "fs_world_minimal" | "fs_generated")
@@ -583,99 +664,126 @@ fn prepare_stage(
     let legacy_digest = dependency_key.then(|| compiler_digest(route, vertex, entry,
         &full_source_digest, &defines, false));
     drop(compose);
-    let (words, hit) = {
-        let _lock = cache_write_lock(&slot);
-        let existing = root.as_ref().zip(path.as_ref())
-            .and_then(|(root, path)| spirv_store::read(root, path, &digest, linked_digest.as_ref(), true))
-            .and_then(|(mut words, linked)| {
-                remap_bindings(&mut words, map).ok()?;
-                validate_fragment(&words, route).ok()?;
-                if linked { actual_digest = linked_digest?; }
-                Some(words)
-            });
-        if let Some(words) = existing {
-            (words, true)
-        } else if let Some((unmapped, words)) = root.as_ref().and_then(|root| {
-            // Only pay for the old Debug-based keys on a miss. Accept an old
-            // slot only if its *compiler* identity still authenticates the code.
-            let old_words = |defs, identity| {
-                let old = slot_digest(route, entry, defs, true);
-                // Never written again: converting it would pin its blob forever.
-                spirv_store::read(root, &root.join(format!("{}.spv", hex_id(&old))), identity, None, false)
-                    .map(|(words, _)| words)
-            };
-            if matches!(route, FragmentSource::Generated(..)) {
-                if let Some(words) = old_words(key_defines, &digest) {
-                    return Some(words);
-                }
-            }
-            old_words(&defines, legacy_digest.as_ref()?)
-        })
-            .and_then(|unmapped| {
-                let mut words = unmapped.clone();
-                remap_bindings(&mut words, map).ok()?;
-                validate_fragment(&words, route).ok()?;
-                Some((unmapped, words))
-            }) {
-            if let (Some(root), Some(path)) = (&root, &path) {
-                let bytes: Vec<u8> = unmapped.iter().flat_map(|word| word.to_le_bytes()).collect();
-                let written = spirv_store::write(root, path, &digest, &bytes);
-                if !vertex && !bridge {
-                    retire_replaced(written.orphaned.as_deref(), map);
-                }
-                if written.saved {
-                    let record = miss_record(route, entry, &source_digest, key_defines, dependency_key);
-                    let _ = std::fs::write(root.join(format!("{id}.key")), record.join("\n"));
-                }
-            }
-            (words, true)
-        } else {
-            let prepare = |binary: Vec<u8>| -> Result<_, String> {
-                if binary.len() < 20 || binary.len() % 4 != 0 {
-                    return Err("unaligned or truncated Slang SPIR-V".into());
-                }
-                let mut words: Vec<u32> = binary.chunks_exact(4)
-                    .map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect();
-                if vertex {
-                    decorate_invariant_position(&mut words)?;
-                }
-                let unmapped: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-                remap_bindings(&mut words, map)?;
-                validate_fragment(&words, route)?;
-                Ok((unmapped, words))
-            };
-            let ((unmapped, words), linked) = crate::slang_runtime::compile_validated(
-                &text, entry, stage, &defines, FLAGS, route.profile(), VERSION, linked_digest.is_some(), prepare)?;
-            actual_digest = if linked { linked_digest.unwrap() } else { digest };
-            if let (Some(root), Some(path)) = (&root, &path) {
-                let written = spirv_store::write(root, path, &actual_digest, &unmapped);
-                if !vertex && !bridge {
-                    retire_replaced(written.orphaned.as_deref(), map);
-                }
-                if written.saved {
-                    report_miss(root, &id, &miss_record(route, entry, &source_digest, key_defines, dependency_key));
-                } else {
-                    eprintln!("[SLANG CACHE MISS] route={} entry={entry}: cache write failed", route.name());
-                }
-            }
-            (words, false)
+    let (pending, shared) = pending_stage(device, &slot, &digest, map, bridge);
+    if shared && pending.result.get().is_none() {
+        // No stripe, registry mutex or compiler lease is held here. Only
+        // fragment callers can prepare a vertex, so there is no wait cycle.
+        if let Some(work) = on_pending {
+            let _timer = crate::slang_runtime::ShaderProfile::new("spv.overlap_vertex");
+            work();
         }
-    };
-    if crate::slang_runtime::ShaderProfile::enabled() {
-        let mut hash = Sha256::new();
-        for word in &words { hash.update(word.to_le_bytes()); }
-        let output: [u8; 32] = hash.finalize().into();
-        eprintln!("[WORLD SHADER ID] route={} entry={entry} slot={} compiler={} physical={} hit={hit} bytes={}",
-            route.name(), hex_id(&slot), hex_id(&actual_digest), hex_id(&output), words.len()*4);
     }
-    let module = if bridge { dx12_bridge_module(device, words, entry)? }
-        else { module(device, words, entry, 3)? };
-    if crate::pipeline_jobs::pipeline_trace_enabled() {
-        eprintln!("[WORLD SLANG {}] route={} entry={entry} shader_cache_hit={hit} key={} defines={}/{}",
-            if vertex { "VERTEX" } else { "FRAGMENT" }, route.name(),
-            if dependency_key { "entry-deps" } else { "full-source" }, key_defines.len(), defines.len());
+    if let Some(result) = pending.result.get() {
+        let _reuse = crate::slang_runtime::ShaderProfile::new("spv.stage_ready");
+        return result.clone();
     }
-    Ok(module)
+    let mut wait = shared.then(|| crate::slang_runtime::ShaderProfile::new("spv.stage_wait"));
+    let result = pending.result.get_or_init(|| {
+        drop(wait.take());
+        let (words, hit) = {
+            let _lock = cache_write_lock(&slot);
+            let existing = root.as_ref().zip(path.as_ref())
+                .and_then(|(root, path)| spirv_store::read(root, path, &digest, linked_digest.as_ref(), true))
+                .and_then(|(mut words, linked)| {
+                    remap_bindings(&mut words, map).ok()?;
+                    validate_fragment(&words, route).ok()?;
+                    if linked { actual_digest = linked_digest?; }
+                    Some(words)
+                });
+            if let Some(words) = existing {
+                (words, true)
+            } else if let Some((unmapped, words)) = root.as_ref().and_then(|root| {
+                // Only pay for the old Debug-based keys on a miss. Accept an old
+                // slot only if its *compiler* identity still authenticates the code.
+                let old_words = |defs, identity| {
+                    let old = slot_digest(route, entry, defs, true);
+                    // Never written again: converting it would pin its blob forever.
+                    spirv_store::read(root, &root.join(format!("{}.spv", hex_id(&old))), identity, None, false)
+                        .map(|(words, _)| words)
+                };
+                if matches!(route, FragmentSource::Generated(..)) {
+                    if let Some(words) = old_words(key_defines, &digest) {
+                        return Some(words);
+                    }
+                }
+                old_words(&defines, legacy_digest.as_ref()?)
+            })
+                .and_then(|unmapped| {
+                    let mut words = unmapped.clone();
+                    remap_bindings(&mut words, map).ok()?;
+                    validate_fragment(&words, route).ok()?;
+                    Some((unmapped, words))
+                }) {
+                if let (Some(root), Some(path)) = (&root, &path) {
+                    let bytes: Vec<u8> = unmapped.iter().flat_map(|word| word.to_le_bytes()).collect();
+                    let written = spirv_store::write(root, path, &digest, &bytes);
+                    if !vertex && !bridge {
+                        retire_replaced(written.orphaned.as_deref(), map);
+                    }
+                    if written.saved {
+                        let record = miss_record(route, entry, &source_digest, key_defines, dependency_key);
+                        let _ = std::fs::write(root.join(format!("{id}.key")), record.join("\n"));
+                    }
+                }
+                (words, true)
+            } else {
+                let prepare = |binary: Vec<u8>| -> Result<_, String> {
+                    if binary.len() < 20 || binary.len() % 4 != 0 {
+                        return Err("unaligned or truncated Slang SPIR-V".into());
+                    }
+                    let mut words: Vec<u32> = binary.chunks_exact(4)
+                        .map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect();
+                    if vertex {
+                        decorate_invariant_position(&mut words)?;
+                    }
+                    let unmapped: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                    remap_bindings(&mut words, map)?;
+                    validate_fragment(&words, route)?;
+                    Ok((unmapped, words))
+                };
+                let ((unmapped, words), linked) = crate::slang_runtime::compile_validated(
+                    &text, entry, stage, &defines, FLAGS, route.profile(), VERSION, linked_digest.is_some(), prepare)?;
+                actual_digest = if linked { linked_digest.unwrap() } else { digest };
+                if let (Some(root), Some(path)) = (&root, &path) {
+                    let written = spirv_store::write(root, path, &actual_digest, &unmapped);
+                    if !vertex && !bridge {
+                        retire_replaced(written.orphaned.as_deref(), map);
+                    }
+                    if written.saved {
+                        report_miss(root, &id, &miss_record(route, entry, &source_digest, key_defines, dependency_key));
+                    } else {
+                        eprintln!("[SLANG CACHE MISS] route={} entry={entry}: cache write failed", route.name());
+                    }
+                }
+                (words, false)
+            }
+        };
+        if crate::slang_runtime::ShaderProfile::enabled() {
+            let mut hash = Sha256::new();
+            for word in &words { hash.update(word.to_le_bytes()); }
+            let output: [u8; 32] = hash.finalize().into();
+            eprintln!("[WORLD SHADER ID] route={} entry={entry} slot={} compiler={} physical={} hit={hit} bytes={}",
+                route.name(), hex_id(&slot), hex_id(&actual_digest), hex_id(&output), words.len()*4);
+        }
+        let module = if bridge { dx12_bridge_module(device, words, entry)? }
+            else { module(device, words, entry, 3)? };
+        if crate::pipeline_jobs::pipeline_trace_enabled() {
+            eprintln!("[WORLD SLANG {}] route={} entry={entry} shader_cache_hit={hit} key={} defines={}/{}",
+                if vertex { "VERTEX" } else { "FRAGMENT" }, route.name(),
+                if dependency_key { "entry-deps" } else { "full-source" }, key_defines.len(), defines.len());
+        }
+        // Only the initializer pins a module. Never retain failures or
+        // grow without bound on maps with many generated materials.
+        for scope in MAP_SCOPES.lock().unwrap_or_else(|p| p.into_inner())
+            .iter().filter_map(Weak::upgrade).filter(|s| &s.device == device)
+        {
+            let mut retained = scope.retained.lock().unwrap_or_else(|p| p.into_inner());
+            if retained.len() < 128 { retained.push(pending.clone()); }
+        }
+        Ok(module)
+    });
+    drop(wait);
+    result.clone()
 }
 
 /// The legacy identity is deliberately byte-for-byte compatible, so a valid
@@ -827,7 +935,7 @@ mod live_gi_tests {
     use crate::renderer::world::programs::{StageProgram, WorldProgramMode};
     #[test]
     fn hybrid_live_gi_splices_only_the_enabled_template() {
-        let template = include_str!("../../shader_modules/slang/bsp/full_lean_public.slang");
+        let template = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/full_lean_public.slang"));
         let off = WorldShaderVariantKey { program_mode: WorldProgramMode::Hybrid, ..Default::default() };
         let material = MaterialFragmentKey { program: StageProgram::GeneratedEnhanced, ..Default::default() };
         let before = generated_fragment(template, off, material).unwrap();

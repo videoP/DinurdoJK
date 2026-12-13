@@ -48,7 +48,7 @@ impl App {
         rows.disable_last(!v.gpu_driven);
         rows.cvar_choice("BSP fragment program",
             "Controls how world materials share fragment programs. Changes apply after background compilation.",
-            "r_fragmentShaderMode", &[("0", "General"), ("1", "Material"), ("2", "Material + minimal"), ("3", "Shared families"), ("4", "Generated pairs"), ("5", "Hybrid")], &self.cv("r_fragmentShaderMode"));
+            "r_fragmentShaderMode", &[("0", "General"), ("1", "Material"), ("2", "Material + minimal"), ("3", "Shared families"), ("4", "Generated pairs"), ("5", "Hybrid"), ("6", "Hybrid (unreduced)")], &self.cv("r_fragmentShaderMode"));
         rows.cvar_choice("World colour clear",
             "0 always clears; 1 skips under authored sky when safe; 2 never clears the main world color attachment, even with fast sky. Mode 2 permits HOM/undefined pixels and may not reproduce old OpenGL framebuffer persistence on every WGPU backend. Depth and offscreen-effect clears are unchanged.",
             "r_colorClearMode", &[("0", "Always"), ("1", "Auto"), ("2", "Never (HOM)")], &self.cv("r_colorClearMode"));

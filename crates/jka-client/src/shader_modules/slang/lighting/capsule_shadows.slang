@@ -10,6 +10,9 @@
 #ifndef DJK_V4_REFERENCE
 #define DJK_V4_REFERENCE false
 #endif
+#ifdef DJK_MESH_QUERY
+[[vk::binding(0,1)]] RaytracingAccelerationStructure mesh_scene;
+#endif
 static const bool V4_REFERENCE = DJK_V4_REFERENCE;
 static const bool MESH_ENABLED = DJK_MESH_ENABLED;
 static const uint SAMPLE_COUNT = DJK_SAMPLE_COUNT;
@@ -257,21 +260,18 @@ float3 sun_debug_terms(float3 p, float3 toward) {
     return float3(1.0,sky_ok ? 1.0 : 0.3,caster_ok ? 1.0 : 0.3);
 }
 // Threaded BVH over actual posed model triangles; same packed shape stream.
-bool mesh_box(float3 p,float3 d,float3 lo,float3 hi,float reach) {
-    float near=0.0; float far=reach;
-    for(uint a=0u;a<3u;a++) {
-        if(abs(d[a])<1e-7) {
-            if(p[a]<lo[a]-0.0001 || p[a]>hi[a]+0.0001) return false;
-        } else {
-            let x=(lo[a]-0.0001-p[a])/d[a]; let y=(hi[a]+0.0001-p[a])/d[a];
-            near=max(near,min(x,y)); far=min(far,max(x,y));
-            if(near>far) return false;
-        }
-    }
-    return true;
+// Same parallel-slab rule as the WGSL fallback.
+bool mesh_box(float3 p,float3 inv_d,float3 lo,float3 hi,float reach) {
+    let a=lo-0.0001-p;
+    let b=hi+0.0001-p;
+    let x=a*inv_d; let y=b*inv_d;
+    let entry=min(x,y);
+    let parallel_exit=select(max(a,-b)<=float3(0.0),float3(reach),float3(-1.0));
+    let exit_t=select(inv_d==float3(0.0),parallel_exit,max(x,y));
+    return max(max(0.0,entry.x),max(entry.y,entry.z))<=min(min(reach,exit_t.x),min(exit_t.y,exit_t.z));
 }
-float mesh_triangle(float3 p,float3 d,float3 a,float3 b,float3 c,float reach) {
-    let e1=b-a; let e2=c-a; let h=cross(d,e2); let det=dot(e1,h);
+float mesh_triangle(float3 p,float3 d,float3 a,float3 e1,float3 e2,float reach) {
+    let h=cross(d,e2); let det=dot(e1,h);
     if(abs(det)<1e-7) return reach;
     let inv=1.0/det; let s=p-a; let u=dot(s,h)*inv;
     if(u<0.0 || u>1.0) return reach;
@@ -280,15 +280,33 @@ float mesh_triangle(float3 p,float3 d,float3 a,float3 b,float3 c,float reach) {
     let t=dot(e2,q)*inv;
     return t>0.015 && t<reach ? t : reach;
 }
-float mesh_trace(Group g,float3 p,float3 d,float reach) {
+float mesh_trace(Group g,float3 p,float3 d,float3 inv_d,float reach,float opaque_end) {
+#ifdef DJK_MESH_QUERY
+    if(g.params.w>0.0) {
+        if(reach<=0.015) return reach;
+        RayDesc ray;
+        ray.Origin=p; ray.Direction=d; ray.TMin=0.015; ray.TMax=reach;
+        RayQuery<RAY_FLAG_NONE> query;
+        query.TraceRayInline(mesh_scene, 0u, uint(g.params.w), ray);
+        // All geometry is opaque. Keep the closest hit for the range fade.
+        while(query.Proceed()) {}
+        if(query.CommittedStatus()==COMMITTED_TRIANGLE_HIT) return query.CommittedRayT();
+        return reach;
+    }
+#endif
     uint cursor=g.span.x; let end=cursor+g.span.y; float hit=reach;
     while(cursor<end) {
-        let node=capsules[cursor]; let escape=uint(node.a.w); let count=uint(node.b.w);
-        if(!mesh_box(p,d,node.a.xyz,node.b.xyz,hit)) {cursor=escape;continue;}
-        if(count==0u) {cursor+=1u;continue;}
+        let node=capsules[cursor]; let escape=uint(node.a.w); let leaf=uint(node.b.w);
+        if(!mesh_box(p,inv_d,node.a.xyz,node.b.xyz,hit)) {cursor=escape;continue;}
+        if (leaf==0u) {cursor+=1u;continue;}
+        // Contiguous node headers precede the triangle origins and edges.
+        let first=leaf>>2u;
+        let count=(leaf&3u)+1u;
         for(uint k=0u;k<count;k++) {
-            let v=capsules[cursor+1u+2u*k]; let w=capsules[cursor+2u+2u*k];
+            let v=capsules[first+2u*k]; let w=capsules[first+1u+2u*k];
             hit=mesh_triangle(p,d,v.a.xyz,v.b.xyz,w.a.xyz,hit);
+            // All closer hits give the same saturated smoothstep weight.
+            if (hit<reach && hit<=opaque_end) {return hit;}
         }
         cursor=escape;
     }
@@ -300,6 +318,9 @@ float3 mesh_tangent(float3 d) {
 float mesh_direct(Group g,float3 p,float3 n,float3 d,float reach,float2 soft,float fade_start,bool model) {
     let along=clamp(dot((g.low.xyz+g.high.xyz)*0.5-p,d),0.0,reach);
     let radius=max(soft.x,along*soft.y);
+    let flat_axis=abs(d)<float3(1e-7);
+    let inv_d=select(flat_axis,float3(0.0),1.0/select(flat_axis,float3(1.0),d));
+    if(!mesh_box(p,inv_d,g.low.xyz-radius,g.high.xyz+radius,reach)) return 0.0;
     let u=mesh_tangent(d); let v=cross(d,u);
     float sum=0.0;
     for(uint i=0u;i<13u;i++) {
@@ -310,7 +331,7 @@ float mesh_direct(Group g,float3 p,float3 n,float3 d,float reach,float2 soft,flo
             offset=(u*cos(angle)+v*sin(angle))*radius*(outer ? 0.95 : 0.5);
         }
         if(model) offset-=n*min(dot(offset,n),0.0);
-        let hit=mesh_trace(g,p+offset,d,reach);
+        let hit=mesh_trace(g,p+offset,d,inv_d,reach,reach*fade_start);
         sum+=1.0-smoothstep(reach*fade_start,reach,hit);
     }
     return sum/13.0;

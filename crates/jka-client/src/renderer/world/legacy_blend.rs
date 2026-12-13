@@ -89,7 +89,7 @@ pub(super) fn create_pipeline(
 ) -> wgpu::RenderPipeline {
     crate::renderer::create_world_pipeline_specialized(
         device, layout, shader, format, key, samples, variant.legacy_fog,
-        false, Some(variant), false, None, None, false, false, true, fragment_shader, None,
+        false, Some(variant), false, None, None, false, false, true, fragment_shader, None, None,
     )
 }
 
@@ -161,7 +161,7 @@ pub(in crate::renderer) fn fog_pipelines(
         let compiled = super::pipelines::compile_world_pipeline_jobs("encoded-fog", &unique, cancelled, |&key|
             crate::renderer::create_world_pipeline_specialized(
                 device, layout, shader, encoded_format, key, samples,
-                true, true, Some(variant), false, None, None, false, false, true, None, None,
+                true, true, Some(variant), false, None, None, false, false, true, None, None, None,
             ))?;
         let by_key = unique.into_iter().zip(compiled).collect::<BTreeMap<_, _>>();
         return Some(jobs.into_iter().map(|(original, depth)| {
@@ -181,7 +181,7 @@ pub(in crate::renderer) fn fog_pipelines(
             let mut create = || compiled.entry(key).or_insert_with(||
                 crate::renderer::create_world_pipeline_specialized(
                     device, layout, shader, encoded_format, key, samples,
-                    true, true, Some(variant), false, None, None, false, false, true, None, None,
+                    true, true, Some(variant), false, None, None, false, false, true, None, None, None,
                 )).clone();
             let pipeline = if let Some(stage) = stage {
                 let pipeline = stage.build(create);

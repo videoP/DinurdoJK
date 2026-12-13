@@ -3,7 +3,7 @@
 // Original upstream licenses apply (vendor/blue-water-sea-and-sky/LICENSE and shader notices).
 // Matrices: transposed Slang representation, row_major ABI; WGSL M*v = mul(v,M).
 typedef float2 DjkArray_float2_3[3];
-DjkArray_float2_3 make_DjkArray_float2_3(float2 a0, float2 a1, float2 a2) { DjkArray_float2_3 result = {a0, a1, a2}; return result; }
+#include "djk_shared/helpers__make_DjkArray_float2_3_290ce3aba676.slang"
 
 [shader("vertex")]
 float4 vertex(uint i : SV_VertexID) : SV_Position {

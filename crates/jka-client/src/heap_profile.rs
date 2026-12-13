@@ -1,4 +1,5 @@
 //! Opt-in sampling heap profiler for memory attribution.
+//! (Edited 2026-12-13 to force incremental regeneration after a stale-CGU link error.)
 //!
 //! Off unless `DINURDOJK_HEAP_PROFILE=<report file>` is set at launch; then
 //! the only cost of every allocation is one relaxed atomic load. When on, an

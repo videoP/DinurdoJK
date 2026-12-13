@@ -206,7 +206,15 @@ fn jka_source_water_fragment(input: VertexOut) -> @location(0) vec4<f32> {
         fog = saturate(shelf_path);
         fog_color_mix = source_water_fog_mix(shelf_path);
     }
-    var refraction = mix(textureLoad(scene_color, refract_pixel, 0).rgb, jka_boundary.shelf.rgb, shelf);
+    // The synthetic shelf and deep-water scattering tint are material colors,
+    // not already-lit scene pixels. Light them from the same environment as foam.
+    var water_body_light = vec3<f32>(1.0);
+    if lake.underwater.w > 0.5 {
+        let sky_diffuse = env_irradiance(sky_atlas, sky_sampler, sky_env, vec3<f32>(0.0, 1.0, 0.0));
+        let incident = sky_diffuse + sky_env.light_color * sky_env.light_intensity * max(sky_env.light_direction.y, 0.0);
+        water_body_light = mix(vec3<f32>(1.0), min(incident / PI, vec3<f32>(1.0)), jka_water_sky_admission(input.world.xz));
+    }
+    var refraction = mix(textureLoad(scene_color, refract_pixel, 0).rgb, jka_boundary.shelf.rgb * water_body_light, shelf);
     // r_lakeCaustics: Fluid Ninja caustics on the bed under the water, before
     // the depth fade so deeper water dims them.
     if lake.appearance.z > 0.5 && !behind.open {
@@ -221,7 +229,7 @@ fn jka_source_water_fragment(input: VertexOut) -> @location(0) vec4<f32> {
             }
         }
     }
-    refraction = mix(refraction, lake.deep_color.rgb, fog_color_mix);
+    refraction = mix(refraction, lake.deep_color.rgb * water_body_light, fog_color_mix);
 
     let sky_dir = reflect(-view, up);
     let sky = env_radiance(sky_atlas, sky_sampler, sky_env,

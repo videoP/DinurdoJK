@@ -305,6 +305,8 @@ pub enum UserEvent {
     /// The outgoing renderer has presented the restart loading screen, so its
     /// swapchain can now be retired without exposing a stale gameplay frame.
     RendererRestartLoadingPresented,
+    SettingsUpdatePresented(u64),
+    SettingsUpdateFinished(u64),
     /// Emitted only after a frame with egui has successfully presented.
     RendererFirstMenuFrame,
     /// The renderer presented a frame whose egui paint data carried this token.
