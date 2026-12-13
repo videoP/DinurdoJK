@@ -1,0 +1,90 @@
+[
+  {
+    "group": "native-haze",
+    "input": "haze-visibility-a.wgsl",
+    "source": "haze-visibility-a.wgsl.slang",
+    "stage": "compute",
+    "entry": "main",
+    "wgsl_sha256": "6e17d7675d0507d2357a2712e57bda26a2a939aaef541bad0977e5870c766343",
+    "validated": false,
+    "status": "source-generated-not-compiled",
+    "sha256": "caa94ca1e79c744d3605a51e73603dd838d212a35c942c11db6f301e81fd72b2"
+  },
+  {
+    "group": "native-haze",
+    "input": "haze-visibility-b.wgsl",
+    "source": "haze-visibility-b.wgsl.slang",
+    "stage": "compute",
+    "entry": "main",
+    "wgsl_sha256": "c01ac9e9d810acf1be6017d3bd928766cf923399eadfa7599ab8c821cd9512b8",
+    "validated": false,
+    "status": "source-generated-not-compiled",
+    "sha256": "caa94ca1e79c744d3605a51e73603dd838d212a35c942c11db6f301e81fd72b2"
+  },
+  {
+    "group": "native-haze",
+    "input": "haze-light-a.wgsl",
+    "source": "haze-light-a.wgsl.slang",
+    "stage": "compute",
+    "entry": "main",
+    "wgsl_sha256": "9d07300b75ce38706cdf63bf1234661c1e3810588c93baa471591787d23d9de3",
+    "validated": false,
+    "status": "source-generated-not-compiled",
+    "sha256": "c1e721f5c289255a4ae29eb1ce3a46b4655084314a1eefd1ba417d2c7dbdc4f5"
+  },
+  {
+    "group": "native-haze",
+    "input": "haze-light-b.wgsl",
+    "source": "haze-light-b.wgsl.slang",
+    "stage": "compute",
+    "entry": "main",
+    "wgsl_sha256": "dd3c9c82e6257518018151caae23616177306d0d759fc23fe808334a70305b10",
+    "validated": false,
+    "status": "source-generated-not-compiled",
+    "sha256": "add69f95b6f79cd38f35f0c9770882d10190dced1db7707b67c27ab9906336d8"
+  },
+  {
+    "group": "native-haze",
+    "input": "sky-haze-panorama.vert.wgsl",
+    "source": "sky-haze-panorama.vert.wgsl.slang",
+    "stage": "vertex",
+    "entry": "main",
+    "wgsl_sha256": "30eb4f6d21a030f8d51eb6a98cbc080c03de2cd7e80427c6db2c59e8d00f185b",
+    "validated": false,
+    "status": "source-generated-not-compiled",
+    "sha256": "d00e772580164e495856ec19497597684a993ddede6f034c01519a035925f426"
+  },
+  {
+    "group": "native-haze",
+    "input": "sky-haze-panorama.frag.wgsl",
+    "source": "sky-haze-panorama.frag.wgsl.slang",
+    "stage": "fragment",
+    "entry": "main",
+    "wgsl_sha256": "71aceae68f29c2dc1924986a0187a743182031b6407e89326782a3ef76f83e42",
+    "validated": false,
+    "status": "source-generated-not-compiled",
+    "sha256": "61a774575f635883ad66a0906244c60da32cc72304b15bc401a2d652ff3b4416"
+  },
+  {
+    "group": "native-haze",
+    "input": "sky-haze-land-panorama.vert.wgsl",
+    "source": "sky-haze-land-panorama.vert.wgsl.slang",
+    "stage": "vertex",
+    "entry": "main",
+    "wgsl_sha256": "65e6135f0422d086f39f34dd562d7bdd6ce2ce568885c9e066cff764b8fa853a",
+    "validated": false,
+    "status": "source-generated-not-compiled",
+    "sha256": "1e30182c1a81348f2f56696693ead55a7742e595db212efde0f435b9ba141efd"
+  },
+  {
+    "group": "native-haze",
+    "input": "sky-haze-land-panorama.frag.wgsl",
+    "source": "sky-haze-land-panorama.frag.wgsl.slang",
+    "stage": "fragment",
+    "entry": "main",
+    "wgsl_sha256": "e55bdedbfbff4086adc9a312c76c91ba7d07d2a3ac482be9d9c1a1e96fe1ecf9",
+    "validated": false,
+    "status": "source-generated-not-compiled",
+    "sha256": "125076bf76b1a113b525eb4e3a2b02cdf3969b7dce122c4f49c27e4c8f16f187"
+  }
+]

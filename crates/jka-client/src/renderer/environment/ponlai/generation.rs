@@ -1,0 +1,116 @@
+//! Cached-sky transaction owner with native haze. Real frozen map shadow inputs are required.
+//! No substitute haze, SDR tone curve or production settings are introduced.
+use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+use super::{Atmosphere,Medium,cloud_runtime::{CloudGpu,ShaderLanguage},cloud_schedule::{MapUpdate,Settle,FrozenView},capture::{Capture,CaptureKey,Cube,FaceCamera},night_assets::NightAssets,sky_bake::{SkyBake,Products},sky_track::FrameState,dome_inputs::DomeInputs,haze_state::HazeState,haze_gpu::{HazeGpu,FaceRest,SunMaps,CloudShadowState}};
+fn completion(queue:&wgpu::Queue)->Arc<AtomicBool>{let flag=Arc::new(AtomicBool::new(false));let copy=flag.clone();queue.on_submitted_work_done(move||copy.store(true,Ordering::Release));flag}
+pub struct Prepared {atmo:Atmosphere,cloud:CloudGpu,night:NightAssets,bake:SkyBake,capture:Capture,haze:HazeGpu,flight:Option<Arc<AtomicBool>>}
+impl Prepared {
+    /// Call on pipeline worker, on cache miss only. Reuse after finish/abandon.
+    pub fn new(device:&wgpu::Device,queue:&wgpu::Queue,language:ShaderLanguage)->Result<Self,String>{
+        let atmo=Atmosphere::new_with_language(device,language)?;
+        let cloud=CloudGpu::new(device,queue,8,8,language)?;
+        let bake=SkyBake::new(device,language)?;let capture=Capture::new(device,language)?;let haze=HazeGpu::new(device,language)?;
+        let mut encoder=device.create_command_encoder(&wgpu::CommandEncoderDescriptor{label:Some("Ponlai static maps and moon")});
+        cloud.maps.encode_maps(device,&mut encoder)?;let night=NightAssets::new(device,queue,&mut encoder)?;
+        queue.submit([encoder.finish()]);Ok(Self{atmo,cloud,night,bake,capture,haze,flight:Some(completion(queue))})
+    }
+}
+/// Use DinurdoJK's existing compiler queue and progress HUD. This request's
+/// identity is a shader route, not time/weather/cube resolution, so slider
+/// changes do not compile a second set of Ponlai PSOs.
+pub(crate) fn request_prepared(manager:&mut crate::pipeline_jobs::PipelineJobManager,device:&wgpu::Device,queue:&wgpu::Queue,language:ShaderLanguage)->crate::pipeline_jobs::PipelineJobKey{
+    let key=crate::pipeline_jobs::PipelineJobKey::new("ponlai-native",0,match language{ShaderLanguage::Wgsl=>0,ShaderLanguage::SlangExperimental=>1});
+    let device=device.clone();let queue=queue.clone();
+    manager.request(key,"Ponlai sky and clouds",move||Prepared::new(&device,&queue,language));key
+}
+pub(crate) fn take_prepared(manager:&mut crate::pipeline_jobs::PipelineJobManager,key:crate::pipeline_jobs::PipelineJobKey)->Option<Result<Prepared,String>>{
+    if manager.is_failed(key){return Some(Err("Ponlai pipeline worker failed".into()));}
+    manager.take_ready::<Result<Prepared,String>>(key)
+}
+/// Caller supplies a canonical digest of all frozen inputs (including haze,
+/// grading, asset and shader identities). Do not hash just the hour.
+#[derive(Clone)]
+pub struct Request {pub key:CaptureKey,pub state:FrameState,pub look:std::sync::Arc<super::display_state::FrozenLook>,pub medium:Medium,pub view:FrozenView,pub view_size:[u32;2],pub band_push:f64,pub haze:HazeState,pub cloud_shadow:CloudShadowState,pub haze_subsamples:u32,
+    /// 16-slot settle cycles (SETTLE_CYCLES full, 1 for a drag preview).
+    pub settle_cycles:u32,
+    /// False for drag previews: no disk lookup or save.
+    pub cached:bool}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Advance{Waiting,Submitted,Complete}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Progress{Atmosphere,Maps(u32,u32),SkyBake,Settle(u32,u32,u32),HazeAndDome(u32,u32,u32),GpuCompletion,Complete}
+pub struct Generation {p:Prepared,request:Request,maps:MapUpdate,settle:Option<Settle>,haze_rest:Option<FaceRest>,atmo_ready:bool,bake_ready:bool,complete:bool,started:std::time::Instant,submissions:u32}
+/// Ordered steps recorded into one submission. Queue order is unchanged; this only
+/// removes a completion round trip (2-3 frames) between consecutive dispatches.
+const STEPS_PER_SUBMIT:u32=16;
+/// These are real per-face haze resources from the native upstream producer.
+/// The spectral haze sigma differs from the scalar used by the cloud march.
+pub struct FaceHaze<'a>{pub light:&'a wgpu::TextureView,pub sampler:&'a wgpu::Sampler,pub fields:&'a [(&'a str,&'a [f64])]}
+impl Generation {
+    pub fn new(device:&wgpu::Device,mut p:Prepared,request:Request)->Result<Self,String>{
+        if f64::from(f32::from_bits(request.key.pre_exposure_bits))!=request.view.pre_exposure||!request.band_push.is_finite(){return Err("frozen exposure/key mismatch".into());}
+        let h=request.haze.cloud_medium;let v=request.view.haze;if h.layer!=v.layer||h.ground!=v.ground||h.sigma!=v.sigma{return Err("cloud/haze medium mismatch".into());}
+        let eye=glam::Vec3::from_array(request.key.eye_bits.map(f32::from_bits));
+        p.cloud.resize(device,request.view_size[0],request.view_size[1])?;p.capture.request(device,request.key.clone(),eye)?;
+        let maps=MapUpdate::new(&request.state)?;Ok(Self{p,request,maps,settle:None,haze_rest:None,atmo_ready:false,bake_ready:false,complete:false,started:std::time::Instant::now(),submissions:0})
+    }
+    pub fn key(&self)->&CaptureKey{&self.request.key}
+    pub fn progress(&self)->Progress{
+        if self.complete{return Progress::Complete;}
+        if !self.atmo_ready{return Progress::Atmosphere;}
+        if !self.maps.done(){let(n,total)=self.maps.progress();return Progress::Maps(n,total);}
+        if !self.bake_ready{return Progress::SkyBake;}
+        if let Some((face,_))=self.p.capture.next_camera(){let n=self.settle.as_ref().map(|s|s.progress().0).unwrap_or(0);if self.settle.as_ref().is_some_and(Settle::done){let (i,total)=self.haze_rest.as_ref().map(FaceRest::progress).unwrap_or((0,17));Progress::HazeAndDome(face,i,total)}else{Progress::Settle(face,n,16*self.request.settle_cycles)}}else{Progress::GpuCompletion}
+    }
+    /// At most one outstanding submission; normal renderer polling drives
+    /// completion. No CPU wait. A single dispatch or LUT batch still costs GPU time.
+    pub fn advance(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,sun:&SunMaps<'_>)->Result<Advance,String>{
+        if self.complete{return Ok(Advance::Complete);}
+        if self.p.flight.as_ref().is_some_and(|f|!f.load(Ordering::Acquire)){return Ok(Advance::Waiting);}self.p.flight=None;
+        if self.p.capture.publish_ready(){self.complete=true;eprintln!("[PONLAI] {} capture generated in {:.2} s, {} submissions",if self.request.cached{"full"}else{"preview"},self.started.elapsed().as_secs_f64(),self.submissions);return Ok(Advance::Complete);}
+        let mut encoder=device.create_command_encoder(&wgpu::CommandEncoderDescriptor{label:Some("Ponlai generation step")});
+        let mut steps=0u32;
+        loop{
+        if !self.atmo_ready{self.p.atmo.update(device,&mut encoder,self.request.medium,self.request.state.view);self.atmo_ready=true;}
+        else if !self.maps.done(){self.maps.encode_next(device,&mut encoder,&self.p.atmo,&self.p.cloud,&self.request.state)?;}
+        else if !self.bake_ready{self.p.bake.encode(device,&mut encoder,&self.request.state,&self.p.atmo,&self.p.cloud,self.maps.dome_read(),&self.request.haze,&self.request.cloud_shadow,self.request.band_push)?;self.p.capture.freeze_irradiance(&mut encoder,self.p.bake.irradiance_texture())?;self.bake_ready=true;}
+        else if let Some((face,camera))=self.p.capture.next_camera(){
+            if self.settle.is_none(){self.settle=Some(Settle::new(camera,self.request.view_size,self.request.view,self.request.settle_cycles)?);}
+            let s=self.settle.as_mut().ok_or("missing settle")?;
+            if s.done(){
+                if self.haze_rest.is_none(){self.haze_rest=Some(self.p.haze.begin_face(camera));}
+                let rest=self.haze_rest.as_mut().ok_or("missing haze rest")?;
+                if rest.done(){
+                    let values=rest.dome_fields(&self.request.haze)?;let fields=values.fields();
+                    let (light,sampler)=self.p.haze.output();let light:wgpu::TextureView=light.clone();let sampler:wgpu::Sampler=sampler.clone();
+                    // The dome submits this encoder, including the steps recorded before it.
+                    self.submit_haze_and_dome(device,queue,encoder,face,FaceHaze{light:&light,sampler:&sampler,fields:&fields})?;
+                    self.haze_rest=None;self.submissions+=1;return Ok(Advance::Submitted);
+                }
+                let products=self.p.bake.products(&self.request.state)?;
+                rest.encode_next(&self.p.haze,device,&mut encoder,&self.request.state,&self.request.haze,&self.p.atmo,&self.p.cloud,&products,sun,&self.request.cloud_shadow,self.request.view.pre_exposure,self.request.band_push,self.request.haze_subsamples)?;
+            }else{s.encode_next(device,&mut encoder,&self.p.atmo,&self.p.cloud,&self.request.state)?;}
+        }else if steps==0{return Ok(Advance::Waiting);}else{break;}
+        steps+=1;if steps>=STEPS_PER_SUBMIT{break;}
+        }
+        queue.submit([encoder.finish()]);self.p.flight=Some(completion(queue));self.submissions+=1;Ok(Advance::Submitted)
+    }
+    pub fn haze_context(&self)->Result<(u32,FaceCamera,&FrameState,&Atmosphere,&CloudGpu,Products<'_>),String>{
+        if self.p.flight.is_some()||!self.bake_ready||!self.settle.as_ref().is_some_and(Settle::done){return Err("face not ready for haze".into());}
+        let(face,camera)=self.p.capture.next_camera().ok_or("missing capture face")?;
+        Ok((face,camera,&self.request.state,&self.p.atmo,&self.p.cloud,self.p.bake.products(&self.request.state)?))
+    }
+    /// Draw dome after the matching native haze light pass has completed.
+    fn submit_haze_and_dome(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,encoder:wgpu::CommandEncoder,face:u32,haze:FaceHaze<'_>)->Result<(),String>{
+        if self.p.flight.is_some()||!self.bake_ready||self.p.capture.next_camera().map(|x|x.0)!=Some(face){return Err("stale Ponlai haze face".into());}
+        let s=self.settle.as_ref().ok_or("missing settled view")?;let(view,depth,flash)=s.output(&self.p.cloud)?;
+        let inputs=DomeInputs{bake:self.p.bake.products(&self.request.state)?,atmo:&self.p.atmo,cloud:&self.p.cloud,night:&self.p.night,view,depth,flash,haze:haze.light,haze_sampler:haze.sampler};
+        let mut snapshot=inputs.snapshot(&self.request.state)?;s.apply_dome(&mut snapshot,self.maps.dome_read())?;
+        const HAZE:[&str;10]=["haze.cameraInverse","haze.gridProjection","haze.origin","haze.far","haze.slices","haze.gridSize","haze.switches","haze.sigma","haze.layer","haze.ground"];
+        let mut seen=[false;10];for &(name,values) in haze.fields{let i=HAZE.iter().position(|n|*n==name).ok_or_else(||format!("unexpected haze uniform {name}"))?;if seen[i]{return Err(format!("duplicate haze uniform {name}"));}snapshot.set(1,0,name,values)?;seen[i]=true;}
+        if !seen.iter().all(|v|*v){return Err("missing native haze uniforms".into());}snapshot.set(1,0,"band.bandPush",&[self.request.band_push])?;
+        let bindings=inputs.bindings()?;self.p.capture.submit_face(device,queue,encoder,&self.request.key,face,snapshot,&bindings)?;
+        self.settle=None;self.p.flight=Some(completion(queue));Ok(())
+    }
+    pub fn finish(mut self)->Result<(Prepared,Cube),String>{if !self.complete{return Err("capture incomplete".into());}let cube=self.p.capture.take_active().ok_or("missing cube")?;Ok((self.p,cube))}
+    /// Preserve the outstanding GPU ticket, discard only the incomplete cube.
+    pub fn abandon(mut self)->Prepared{self.p.capture.cancel_pending();self.p}
+}

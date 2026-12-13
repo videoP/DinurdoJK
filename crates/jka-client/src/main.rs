@@ -361,6 +361,7 @@ fn is_demo_path(path: &std::path::Path) -> bool {
 }
 
 fn main() -> std::process::ExitCode {
+    let bench_start = crate::slang_runtime::gpl_bench_map().map(|map| (map, crate::slang_runtime::gpl_bench_stamp()));
     heap_profile::init();
     // Crates split out of the client print through the client logger, exactly
     // as their println!/eprintln! did in-crate; install before anything runs.
@@ -392,6 +393,10 @@ fn main() -> std::process::ExitCode {
     // to launch the game updater too.
     if let Some(code) = display_gamma::helper_entry() {
         return std::process::ExitCode::from(code as u8);
+    }
+    // Private helper subprocesses inherit the environment but are not benchmark runs.
+    if let Some((map, unix_us)) = bench_start {
+        std::eprintln!("[GPL BENCH] event=start unix_us={unix_us} map={map}");
     }
     match updater::apply_pending_on_launch() {
         Ok(true) => return std::process::ExitCode::SUCCESS,

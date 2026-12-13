@@ -1362,6 +1362,9 @@ impl ApplicationHandler<UserEvent> for App {
                 // jaPRO sailing prediction: this map's markers, then (in
                 // refresh_authored_oceans) the server's CS_SAILING_OCEANS state.
                 jka_movement::sailing_load(&map.sailing_spawns);
+                self.map_vortices = jka_movement::sailing_vortices(&map.sailing_spawns);
+                self.local_vortices.clear();
+                self.send_ocean_vortices();
                 self.sailing_ocean_states = Default::default();
                 self.sailing_weather_states = Default::default();
                 self.refresh_authored_oceans();

@@ -17,6 +17,18 @@ struct JkaWaterBoundary {
     sky_plane: vec4<f32>,
     // Sky-extended pools: bed colour (linear) and depth below the plane (m, w).
     shelf: vec4<f32>,
+    // Fluid Ninja whirlpools over this pool (Ninja ocean modes): centre native x, z (m),
+    // sea cut radius (m, 0.85 x the funnel's; 0 = none), rotation sign. The funnel draws there.
+    vortex: array<vec4<f32>, 2>,
+}
+
+// Undisplaced native xz inside a whirlpool's funnel (`jka_boundary.vortex`).
+fn jka_vortex_hole(grid: vec2<f32>) -> bool {
+    for (var i = 0u; i < 2u; i += 1u) {
+        let v = jka_boundary.vortex[i];
+        if v.z > 0.0 && distance(grid, v.xy) < v.z { return true; }
+    }
+    return false;
 }
 @group(1) @binding(16) var<uniform> jka_boundary: JkaWaterBoundary;
 @group(1) @binding(22) var jka_sky_roof: texture_2d<f32>;

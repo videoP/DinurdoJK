@@ -1107,6 +1107,44 @@ impl super::Renderer {
 /// color-space default: the metadata file is exported from the source UE project.
 /// `coast` selects the Fluid Ninja Coast inventory, whose color spaces are all
 /// established; its optional authority file only carries the host resolution.
+/// Fluid Ninja whirlpool inputs (`jka_ninja::vortex_images`): twister sim images,
+/// the material's world textures (mipped where UE samples them through mips) and the funnel mesh.
+pub(in crate::renderer) fn load_ninja_vortex_assets(
+    device: &wgpu::Device, queue: &wgpu::Queue, base: &std::path::Path, game: Option<&std::path::Path>,
+) -> Result<crate::ocean::NinjaVortexAssets, String> {
+    let specs = jka_ninja::vortex_images().ok_or("Fluid Ninja private provider not included")?;
+    let mut assets = super::AssetSearchPath::open_game(base, game).map_err(|e| e.to_string())?;
+    let mut decode = |spec: &jka_ninja::LavaImage| {
+        let asset = assets.read(spec.qpath, 16 * 1024 * 1024).map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("required texture missing: {}", spec.qpath))?;
+        let data = crate::materials::decode_texture_data_with_color_space(
+            spec.qpath, &asset.bytes, false, spec.mipmaps, spec.srgb)?;
+        if [data.width, data.height] != spec.size {
+            return Err(format!("texture {} is {}x{}, expected {}x{}",
+                spec.qpath, data.width, data.height, spec.size[0], spec.size[1]));
+        }
+        Ok::<_, String>(data)
+    };
+    let simulation = specs.simulation.iter().map(&mut decode).collect::<Result<Vec<_>, _>>()?;
+    let material = specs.material.iter().map(&mut decode).collect::<Result<Vec<_>, _>>()?;
+    let mesh = assets.read(specs.mesh, 16 * 1024 * 1024).map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("required mesh missing: {}", specs.mesh))?.bytes.to_vec();
+    let mem = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let val = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let upload = |data: &crate::materials::TextureData| super::textures::upload_texture(device, queue, data).view.clone();
+    let simulation: Vec<_> = simulation.iter().map(upload).collect();
+    let material: Vec<_> = material.iter().map(upload).collect();
+    let a = jka_river::river_ninja::checked_scope(val);
+    let m = jka_river::river_ninja::checked_scope(mem);
+    a?;
+    m?;
+    Ok(crate::ocean::NinjaVortexAssets {
+        simulation: simulation.try_into().map_err(|_| "vortex sim texture inventory".to_string())?,
+        material: material.try_into().map_err(|_| "vortex material texture inventory".to_string())?,
+        mesh,
+    })
+}
+
 pub(in crate::renderer) fn load_ninja_ocean_assets(
     device: &wgpu::Device, queue: &wgpu::Queue, base: &std::path::Path, game: Option<&std::path::Path>, coast: bool,
 ) -> Result<crate::ocean::NinjaOceanAssets, String> {

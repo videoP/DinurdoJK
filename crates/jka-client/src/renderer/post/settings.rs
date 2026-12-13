@@ -244,10 +244,11 @@ impl Renderer {
         // settings are installed. Otherwise the first slider change writes the
         // previous moon intensity, and moon-only changes may never upload it.
         self.sky_fractal_override = effects.sky_fractal_override;
-        if self.sky_backend != effects.sky_backend.min(1) {
+        if self.sky_backend != effects.sky_backend.min(2) {
             self.cloud_history_valid = false;
         }
-        self.sky_backend = effects.sky_backend.min(1);
+        self.sky_backend = effects.sky_backend.min(2);
+        self.ponlai_hour = if effects.ponlai_hour.is_finite() { effects.ponlai_hour } else { 15.0 };
         self.blue_water_environment = effects.blue_water_environment.sanitize();
         // effective_relighting routes the saved sky strength to the live pass
         // in Realtime; Baked consumes it in composition, and Off disables it.
@@ -265,6 +266,10 @@ impl Renderer {
         }
         self.cloud_portal_depth = cloud_portal_depth;
         self.clouds_enabled = effects.clouds;
+        if effects.ponlai_clouds && self.sky_backend != 2 && (!self.ponlai_clouds_enabled || previous_sky_backend != self.sky_backend) {
+            eprintln!("[PONLAI] mixed clouds-only capture is not implemented; Ponlai clouds require Ponlai sky.");
+        }
+        self.ponlai_clouds_enabled = effects.ponlai_clouds;
         let auto_exposure_effective =
             self.effective_auto_exposure_strength() > 0.0;
         if old_auto_exposure_effective != auto_exposure_effective || !auto_exposure_effective {

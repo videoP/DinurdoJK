@@ -1,0 +1,3114 @@
+[
+  {
+    "name": "haze-visibility-a",
+    "fields": [
+      {
+        "name": "nodeUniform0",
+        "source": "haze.sequence",
+        "offset": 0,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0.5,
+          0.5,
+          0.5
+        ]
+      },
+      {
+        "name": "nodeUniform1",
+        "source": "haze.subSamples",
+        "offset": 12,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "i32",
+        "default": [
+          4
+        ]
+      },
+      {
+        "name": "nodeUniform2",
+        "source": "haze.gridInverse",
+        "offset": 16,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform3",
+        "source": "haze.cameraWorld",
+        "offset": 80,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform4",
+        "source": "haze.origin",
+        "offset": 144,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform5",
+        "source": "haze.slices",
+        "offset": 160,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          10,
+          0.6,
+          1.15,
+          0.2016338611696504
+        ]
+      },
+      {
+        "name": "nodeUniform6",
+        "source": "sunShadow.coordinate",
+        "offset": 176,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform7",
+        "source": "sunShadow.toPrevious",
+        "offset": 240,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform8",
+        "source": "sunShadow.weight",
+        "offset": 304,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform9",
+        "source": "sunShadow.mapSize",
+        "offset": 312,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "scalar": "f32",
+        "default": [
+          1,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform11",
+        "source": "sunShadow.ready",
+        "offset": 320,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform12",
+        "source": "clouds.lightDir",
+        "offset": 336,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0.8097822302530893,
+          0.5722461093788498,
+          -0.1295651568404943
+        ]
+      },
+      {
+        "name": "nodeUniform13",
+        "source": "clouds.origin",
+        "offset": 352,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          15,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform15",
+        "source": "clouds.shadowCentre",
+        "offset": 368,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "scalar": "f32",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform16",
+        "source": "clouds.shadowFade",
+        "offset": 384,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          2.7777777777777776e-07,
+          -10,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform17",
+        "source": "clouds.shadowFadeDirection",
+        "offset": 400,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          -1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform18",
+        "source": "haze.cloudShafts",
+        "offset": 416,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          10,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform19",
+        "source": "clouds.shellBottom",
+        "offset": 428,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          4000
+        ]
+      },
+      {
+        "name": "nodeUniform20",
+        "source": "clouds.shellThickness",
+        "offset": 432,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          5200
+        ]
+      },
+      {
+        "name": "nodeUniform21",
+        "source": "haze.keyDir",
+        "offset": 448,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform22",
+        "source": "haze.keyFloor",
+        "offset": 460,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform23",
+        "source": null,
+        "offset": 464,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform24",
+        "source": "haze.ambientSettings",
+        "offset": 472,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "scalar": "f32",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform25",
+        "source": "haze.restIndex",
+        "offset": 480,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          -1
+        ]
+      },
+      {
+        "name": "nodeUniform27",
+        "source": "haze.blend",
+        "offset": 484,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform28",
+        "source": "haze.previousViewProjection",
+        "offset": 496,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform30",
+        "source": null,
+        "offset": 560,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "u32",
+        "default": [
+          921600
+        ]
+      }
+    ],
+    "uniform_size": 576,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform0",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform1",
+            "type": "i32"
+          },
+          {
+            "name": "nodeUniform2",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "nodeUniform3",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "nodeUniform4",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform5",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform6",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "nodeUniform7",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "nodeUniform8",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform9",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform11",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform12",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform13",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform15",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform16",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform17",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform18",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform19",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform20",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform21",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform22",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform23",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform24",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform25",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform27",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform28",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "nodeUniform30",
+            "type": "u32"
+          }
+        ],
+        "size": 576
+      },
+      {
+        "group": 0,
+        "binding": 1,
+        "name": "nodeUniform10_sampler",
+        "type": "sampler_comparison",
+        "kind": "sampler",
+        "resource": "sunShadowSteps"
+      },
+      {
+        "group": 0,
+        "binding": 2,
+        "name": "nodeUniform10",
+        "type": "texture_depth_2d_array",
+        "kind": "sampled texture",
+        "resource": "sunShadowSteps"
+      },
+      {
+        "group": 0,
+        "binding": 3,
+        "name": "nodeUniform14_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "cloudShadow"
+      },
+      {
+        "group": 0,
+        "binding": 4,
+        "name": "nodeUniform14",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "cloudShadow"
+      },
+      {
+        "group": 0,
+        "binding": 5,
+        "name": "nodeUniform26_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "haze.visibility1"
+      },
+      {
+        "group": 0,
+        "binding": 6,
+        "name": "nodeUniform26",
+        "type": "texture_3d<f32>",
+        "kind": "sampled texture",
+        "resource": "haze.visibility1"
+      },
+      {
+        "group": 0,
+        "binding": 7,
+        "name": "nodeUniform29",
+        "type": "texture_storage_3d<rgba16float, write>",
+        "kind": "storage texture",
+        "resource": "haze.visibility0"
+      }
+    ],
+    "dispatch_count": 921600
+  },
+  {
+    "name": "haze-visibility-b",
+    "fields": [
+      {
+        "name": "nodeUniform0",
+        "source": "haze.sequence",
+        "offset": 0,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0.5,
+          0.5,
+          0.5
+        ]
+      },
+      {
+        "name": "nodeUniform1",
+        "source": "haze.subSamples",
+        "offset": 12,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "i32",
+        "default": [
+          4
+        ]
+      },
+      {
+        "name": "nodeUniform2",
+        "source": "haze.gridInverse",
+        "offset": 16,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform3",
+        "source": "haze.cameraWorld",
+        "offset": 80,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform4",
+        "source": "haze.origin",
+        "offset": 144,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform5",
+        "source": "haze.slices",
+        "offset": 160,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          10,
+          0.6,
+          1.15,
+          0.2016338611696504
+        ]
+      },
+      {
+        "name": "nodeUniform6",
+        "source": "sunShadow.coordinate",
+        "offset": 176,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform7",
+        "source": "sunShadow.toPrevious",
+        "offset": 240,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform8",
+        "source": "sunShadow.weight",
+        "offset": 304,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform9",
+        "source": "sunShadow.mapSize",
+        "offset": 312,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "scalar": "f32",
+        "default": [
+          1,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform11",
+        "source": "sunShadow.ready",
+        "offset": 320,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform12",
+        "source": "clouds.lightDir",
+        "offset": 336,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0.8097822302530893,
+          0.5722461093788498,
+          -0.1295651568404943
+        ]
+      },
+      {
+        "name": "nodeUniform13",
+        "source": "clouds.origin",
+        "offset": 352,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          15,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform15",
+        "source": "clouds.shadowCentre",
+        "offset": 368,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "scalar": "f32",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform16",
+        "source": "clouds.shadowFade",
+        "offset": 384,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          2.7777777777777776e-07,
+          -10,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform17",
+        "source": "clouds.shadowFadeDirection",
+        "offset": 400,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          -1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform18",
+        "source": "haze.cloudShafts",
+        "offset": 416,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          10,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform19",
+        "source": "clouds.shellBottom",
+        "offset": 428,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          4000
+        ]
+      },
+      {
+        "name": "nodeUniform20",
+        "source": "clouds.shellThickness",
+        "offset": 432,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          5200
+        ]
+      },
+      {
+        "name": "nodeUniform21",
+        "source": "haze.keyDir",
+        "offset": 448,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform22",
+        "source": "haze.keyFloor",
+        "offset": 460,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform23",
+        "source": null,
+        "offset": 464,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform24",
+        "source": "haze.ambientSettings",
+        "offset": 472,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "scalar": "f32",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform25",
+        "source": "haze.restIndex",
+        "offset": 480,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          -1
+        ]
+      },
+      {
+        "name": "nodeUniform27",
+        "source": "haze.blend",
+        "offset": 484,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform28",
+        "source": "haze.previousViewProjection",
+        "offset": 496,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform30",
+        "source": null,
+        "offset": 560,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "u32",
+        "default": [
+          921600
+        ]
+      }
+    ],
+    "uniform_size": 576,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform0",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform1",
+            "type": "i32"
+          },
+          {
+            "name": "nodeUniform2",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "nodeUniform3",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "nodeUniform4",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform5",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform6",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "nodeUniform7",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "nodeUniform8",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform9",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform11",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform12",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform13",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform15",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform16",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform17",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform18",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform19",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform20",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform21",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform22",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform23",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform24",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform25",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform27",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform28",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "nodeUniform30",
+            "type": "u32"
+          }
+        ],
+        "size": 576
+      },
+      {
+        "group": 0,
+        "binding": 1,
+        "name": "nodeUniform10_sampler",
+        "type": "sampler_comparison",
+        "kind": "sampler",
+        "resource": "sunShadowSteps"
+      },
+      {
+        "group": 0,
+        "binding": 2,
+        "name": "nodeUniform10",
+        "type": "texture_depth_2d_array",
+        "kind": "sampled texture",
+        "resource": "sunShadowSteps"
+      },
+      {
+        "group": 0,
+        "binding": 3,
+        "name": "nodeUniform14_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "cloudShadow"
+      },
+      {
+        "group": 0,
+        "binding": 4,
+        "name": "nodeUniform14",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "cloudShadow"
+      },
+      {
+        "group": 0,
+        "binding": 5,
+        "name": "nodeUniform26_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "haze.visibility0"
+      },
+      {
+        "group": 0,
+        "binding": 6,
+        "name": "nodeUniform26",
+        "type": "texture_3d<f32>",
+        "kind": "sampled texture",
+        "resource": "haze.visibility0"
+      },
+      {
+        "group": 0,
+        "binding": 7,
+        "name": "nodeUniform29",
+        "type": "texture_storage_3d<rgba16float, write>",
+        "kind": "storage texture",
+        "resource": "haze.visibility1"
+      }
+    ],
+    "dispatch_count": 921600
+  },
+  {
+    "name": "haze-light-a",
+    "fields": [
+      {
+        "name": "nodeUniform0",
+        "source": "haze.gridInverse",
+        "offset": 0,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform1",
+        "source": "haze.cameraWorld",
+        "offset": 64,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform2",
+        "source": "haze.slices",
+        "offset": 128,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          10,
+          0.6,
+          1.15,
+          0.2016338611696504
+        ]
+      },
+      {
+        "name": "nodeUniform3",
+        "source": "clouds.lightDir",
+        "offset": 144,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0.8097822302530893,
+          0.5722461093788498,
+          -0.1295651568404943
+        ]
+      },
+      {
+        "name": "nodeUniform5",
+        "source": "haze.lightSettings",
+        "offset": 160,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          1,
+          0.76,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform6",
+        "source": "clouds.lobe",
+        "offset": 172,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0.8
+        ]
+      },
+      {
+        "name": "nodeUniform7",
+        "source": "haze.deckShare",
+        "offset": 176,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform8",
+        "source": "haze.sigma",
+        "offset": 192,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          1,
+          1,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform9",
+        "source": "haze.origin",
+        "offset": 208,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform10",
+        "source": "haze.layer",
+        "offset": 224,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          1400,
+          1000000000
+        ]
+      },
+      {
+        "name": "nodeUniform11",
+        "source": "haze.ground",
+        "offset": 240,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          14,
+          9.431
+        ]
+      },
+      {
+        "name": "nodeUniform12",
+        "source": "haze.overcastShare",
+        "offset": 252,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform13",
+        "source": "atmosphere.sunDir",
+        "offset": 256,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0.30942637387763805,
+          0.6188527477552761,
+          -0.7219948723811555
+        ]
+      },
+      {
+        "name": "nodeUniform14",
+        "source": "atmosphere.shadowDepth",
+        "offset": 268,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0.55
+        ]
+      },
+      {
+        "name": "nodeUniform15",
+        "source": "atmosphere.shadowSoftness",
+        "offset": 272,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          3.2
+        ]
+      },
+      {
+        "name": "nodeUniform16",
+        "source": "atmosphere.rayleighForward",
+        "offset": 276,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0.32
+        ]
+      },
+      {
+        "name": "nodeUniform17",
+        "source": "atmosphere.moonDir",
+        "offset": 288,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          -1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform18",
+        "source": "haze.moonAnisotropy",
+        "offset": 300,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0.797
+        ]
+      },
+      {
+        "name": "nodeUniform20",
+        "source": null,
+        "offset": 304,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform21",
+        "source": "haze.fogNoise",
+        "offset": 352,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          100,
+          0,
+          1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform22",
+        "source": "haze.fogCover",
+        "offset": 368,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          0,
+          0,
+          1,
+          0.5
+        ]
+      },
+      {
+        "name": "nodeUniform23",
+        "source": "shared.wind.displacement",
+        "offset": 384,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "scalar": "f32",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform24",
+        "source": "shared.wind.gustTime",
+        "offset": 392,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform25",
+        "source": "haze.fogShape",
+        "offset": 400,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          0.6,
+          0.3,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform27",
+        "source": null,
+        "offset": 416,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform28",
+        "source": "atmosphere.fogReach",
+        "offset": 420,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          30
+        ]
+      },
+      {
+        "name": "nodeUniform31",
+        "source": "haze.desaturate",
+        "offset": 424,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0.26
+        ]
+      },
+      {
+        "name": "nodeUniform32",
+        "source": "haze.ambientColour.0",
+        "offset": 432,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform33",
+        "source": "haze.sunRayleighColour.0",
+        "offset": 448,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform34",
+        "source": "haze.weights",
+        "offset": 464,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "scalar": "f32",
+        "default": [
+          1,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform35",
+        "source": "haze.mieColour.0",
+        "offset": 480,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform36",
+        "source": "atmosphere.moonRayleigh",
+        "offset": 492,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0.5492088685277254
+        ]
+      },
+      {
+        "name": "nodeUniform37",
+        "source": "haze.ambientColour.1",
+        "offset": 496,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform38",
+        "source": "haze.moonColourSeen",
+        "offset": 512,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform39",
+        "source": "haze.sunRayleighColour.1",
+        "offset": 528,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform40",
+        "source": "atmosphere.moonMie",
+        "offset": 540,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          4.0798373090631035
+        ]
+      },
+      {
+        "name": "nodeUniform41",
+        "source": "haze.mieColour.1",
+        "offset": 544,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform42",
+        "source": "haze.deckShareSeen",
+        "offset": 556,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform43",
+        "source": "haze.deckAirGrey",
+        "offset": 560,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0.93
+        ]
+      },
+      {
+        "name": "nodeUniform44",
+        "source": "haze.dropletLobes",
+        "offset": 576,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0.8,
+          -0.3,
+          0.3
+        ]
+      },
+      {
+        "name": "nodeUniform45",
+        "source": "haze.dropletOctaves",
+        "offset": 592,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0.3,
+          0.5,
+          0.5
+        ]
+      },
+      {
+        "name": "nodeUniform46",
+        "source": "haze.dropletShare",
+        "offset": 604,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform47",
+        "source": "band.bandPush",
+        "offset": 608,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform49",
+        "source": "haze.switches",
+        "offset": 624,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          1,
+          1,
+          1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform50",
+        "source": "haze.keyColor",
+        "offset": 640,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform51",
+        "source": "storePress.store",
+        "offset": 652,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform52",
+        "source": "preExposure.scale",
+        "offset": 656,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform53",
+        "source": null,
+        "offset": 660,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "u32",
+        "default": [
+          14400
+        ]
+      }
+    ],
+    "uniform_size": 672,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform0",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "nodeUniform1",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "nodeUniform2",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform3",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform5",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform6",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform7",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform8",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform9",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform10",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform11",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform12",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform13",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform14",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform15",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform16",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform17",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform18",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform20",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform21",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform22",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform23",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform24",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform25",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform27",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform28",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform31",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform32",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform33",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform34",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform35",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform36",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform37",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform38",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform39",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform40",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform41",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform42",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform43",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform44",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform45",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform46",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform47",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform49",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform50",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform51",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform52",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform53",
+            "type": "u32"
+          }
+        ],
+        "size": 672
+      },
+      {
+        "group": 0,
+        "binding": 1,
+        "name": "cloudColumnTopRead",
+        "type": "array< vec4<f32> >",
+        "kind": "storage buffer",
+        "access": "read",
+        "resource": "4 x 4"
+      },
+      {
+        "group": 0,
+        "binding": 2,
+        "name": "nodeUniform19",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "(unnamed texture)"
+      },
+      {
+        "group": 0,
+        "binding": 3,
+        "name": "nodeUniform26_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "haze.visibility0"
+      },
+      {
+        "group": 0,
+        "binding": 4,
+        "name": "nodeUniform26",
+        "type": "texture_3d<f32>",
+        "kind": "sampled texture",
+        "resource": "haze.visibility0"
+      },
+      {
+        "group": 0,
+        "binding": 5,
+        "name": "nodeUniform29_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoFogTable"
+      },
+      {
+        "group": 0,
+        "binding": 6,
+        "name": "nodeUniform29",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoFogTable"
+      },
+      {
+        "group": 0,
+        "binding": 7,
+        "name": "nodeUniform30_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoFogTableMie"
+      },
+      {
+        "group": 0,
+        "binding": 8,
+        "name": "nodeUniform30",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoFogTableMie"
+      },
+      {
+        "group": 0,
+        "binding": 9,
+        "name": "nodeUniform48",
+        "type": "texture_storage_3d<rgba16float, write>",
+        "kind": "storage texture",
+        "resource": "haze.light"
+      }
+    ],
+    "dispatch_count": 14400
+  },
+  {
+    "name": "haze-light-b",
+    "fields": [
+      {
+        "name": "nodeUniform0",
+        "source": "haze.gridInverse",
+        "offset": 0,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform1",
+        "source": "haze.cameraWorld",
+        "offset": 64,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform2",
+        "source": "haze.slices",
+        "offset": 128,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          10,
+          0.6,
+          1.15,
+          0.2016338611696504
+        ]
+      },
+      {
+        "name": "nodeUniform3",
+        "source": "clouds.lightDir",
+        "offset": 144,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0.8097822302530893,
+          0.5722461093788498,
+          -0.1295651568404943
+        ]
+      },
+      {
+        "name": "nodeUniform5",
+        "source": "haze.lightSettings",
+        "offset": 160,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          1,
+          0.76,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform6",
+        "source": "clouds.lobe",
+        "offset": 172,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0.8
+        ]
+      },
+      {
+        "name": "nodeUniform7",
+        "source": "haze.deckShare",
+        "offset": 176,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform8",
+        "source": "haze.sigma",
+        "offset": 192,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          1,
+          1,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform9",
+        "source": "haze.origin",
+        "offset": 208,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform10",
+        "source": "haze.layer",
+        "offset": 224,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          1400,
+          1000000000
+        ]
+      },
+      {
+        "name": "nodeUniform11",
+        "source": "haze.ground",
+        "offset": 240,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          14,
+          9.431
+        ]
+      },
+      {
+        "name": "nodeUniform12",
+        "source": "haze.overcastShare",
+        "offset": 252,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform13",
+        "source": "atmosphere.sunDir",
+        "offset": 256,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0.30942637387763805,
+          0.6188527477552761,
+          -0.7219948723811555
+        ]
+      },
+      {
+        "name": "nodeUniform14",
+        "source": "atmosphere.shadowDepth",
+        "offset": 268,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0.55
+        ]
+      },
+      {
+        "name": "nodeUniform15",
+        "source": "atmosphere.shadowSoftness",
+        "offset": 272,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          3.2
+        ]
+      },
+      {
+        "name": "nodeUniform16",
+        "source": "atmosphere.rayleighForward",
+        "offset": 276,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0.32
+        ]
+      },
+      {
+        "name": "nodeUniform17",
+        "source": "atmosphere.moonDir",
+        "offset": 288,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          -1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform18",
+        "source": "haze.moonAnisotropy",
+        "offset": 300,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0.797
+        ]
+      },
+      {
+        "name": "nodeUniform20",
+        "source": null,
+        "offset": 304,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform21",
+        "source": "haze.fogNoise",
+        "offset": 352,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          100,
+          0,
+          1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform22",
+        "source": "haze.fogCover",
+        "offset": 368,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          0,
+          0,
+          1,
+          0.5
+        ]
+      },
+      {
+        "name": "nodeUniform23",
+        "source": "shared.wind.displacement",
+        "offset": 384,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "scalar": "f32",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform24",
+        "source": "shared.wind.gustTime",
+        "offset": 392,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform25",
+        "source": "haze.fogShape",
+        "offset": 400,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          0.6,
+          0.3,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform27",
+        "source": null,
+        "offset": 416,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform28",
+        "source": "atmosphere.fogReach",
+        "offset": 420,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          30
+        ]
+      },
+      {
+        "name": "nodeUniform31",
+        "source": "haze.desaturate",
+        "offset": 424,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0.26
+        ]
+      },
+      {
+        "name": "nodeUniform32",
+        "source": "haze.ambientColour.0",
+        "offset": 432,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform33",
+        "source": "haze.sunRayleighColour.0",
+        "offset": 448,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform34",
+        "source": "haze.weights",
+        "offset": 464,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "scalar": "f32",
+        "default": [
+          1,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform35",
+        "source": "haze.mieColour.0",
+        "offset": 480,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform36",
+        "source": "atmosphere.moonRayleigh",
+        "offset": 492,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0.5492088685277254
+        ]
+      },
+      {
+        "name": "nodeUniform37",
+        "source": "haze.ambientColour.1",
+        "offset": 496,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform38",
+        "source": "haze.moonColourSeen",
+        "offset": 512,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform39",
+        "source": "haze.sunRayleighColour.1",
+        "offset": 528,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform40",
+        "source": "atmosphere.moonMie",
+        "offset": 540,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          4.0798373090631035
+        ]
+      },
+      {
+        "name": "nodeUniform41",
+        "source": "haze.mieColour.1",
+        "offset": 544,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform42",
+        "source": "haze.deckShareSeen",
+        "offset": 556,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform43",
+        "source": "haze.deckAirGrey",
+        "offset": 560,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0.93
+        ]
+      },
+      {
+        "name": "nodeUniform44",
+        "source": "haze.dropletLobes",
+        "offset": 576,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0.8,
+          -0.3,
+          0.3
+        ]
+      },
+      {
+        "name": "nodeUniform45",
+        "source": "haze.dropletOctaves",
+        "offset": 592,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0.3,
+          0.5,
+          0.5
+        ]
+      },
+      {
+        "name": "nodeUniform46",
+        "source": "haze.dropletShare",
+        "offset": 604,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform47",
+        "source": "band.bandPush",
+        "offset": 608,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform49",
+        "source": "haze.switches",
+        "offset": 624,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32",
+        "default": [
+          1,
+          1,
+          1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform50",
+        "source": "haze.keyColor",
+        "offset": 640,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform51",
+        "source": "storePress.store",
+        "offset": 652,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform52",
+        "source": "preExposure.scale",
+        "offset": 656,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform53",
+        "source": null,
+        "offset": 660,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "u32",
+        "default": [
+          14400
+        ]
+      }
+    ],
+    "uniform_size": 672,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform0",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "nodeUniform1",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "nodeUniform2",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform3",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform5",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform6",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform7",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform8",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform9",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform10",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform11",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform12",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform13",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform14",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform15",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform16",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform17",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform18",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform20",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform21",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform22",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform23",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform24",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform25",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform27",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform28",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform31",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform32",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform33",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform34",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform35",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform36",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform37",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform38",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform39",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform40",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform41",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform42",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform43",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform44",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform45",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform46",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform47",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform49",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform50",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform51",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform52",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform53",
+            "type": "u32"
+          }
+        ],
+        "size": 672
+      },
+      {
+        "group": 0,
+        "binding": 1,
+        "name": "cloudColumnTopRead",
+        "type": "array< vec4<f32> >",
+        "kind": "storage buffer",
+        "access": "read",
+        "resource": "4 x 4"
+      },
+      {
+        "group": 0,
+        "binding": 2,
+        "name": "nodeUniform19",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "(unnamed texture)"
+      },
+      {
+        "group": 0,
+        "binding": 3,
+        "name": "nodeUniform26_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "haze.visibility1"
+      },
+      {
+        "group": 0,
+        "binding": 4,
+        "name": "nodeUniform26",
+        "type": "texture_3d<f32>",
+        "kind": "sampled texture",
+        "resource": "haze.visibility1"
+      },
+      {
+        "group": 0,
+        "binding": 5,
+        "name": "nodeUniform29_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoFogTable"
+      },
+      {
+        "group": 0,
+        "binding": 6,
+        "name": "nodeUniform29",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoFogTable"
+      },
+      {
+        "group": 0,
+        "binding": 7,
+        "name": "nodeUniform30_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoFogTableMie"
+      },
+      {
+        "group": 0,
+        "binding": 8,
+        "name": "nodeUniform30",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoFogTableMie"
+      },
+      {
+        "group": 0,
+        "binding": 9,
+        "name": "nodeUniform48",
+        "type": "texture_storage_3d<rgba16float, write>",
+        "kind": "storage texture",
+        "resource": "haze.light"
+      }
+    ],
+    "dispatch_count": 14400
+  }
+]

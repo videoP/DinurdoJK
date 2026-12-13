@@ -482,6 +482,8 @@ pub struct VideoSettings {
     /// geometry), 1 redraw portal depth, 2 reuse the portal pass depth.
     pub cloud_portal_depth: u8,
     pub clouds: bool,
+    /// Preferred enabled cloud model: 1 Blue Water, 2 Ponlai. `clouds` remains the legacy enable gate.
+    pub cloud_backend: u8,
     pub cloud_type: CloudType,
     pub cloud_quality: f32,
     pub cloud_coverage: f32,
@@ -691,6 +693,9 @@ pub struct VideoSettings {
 }
 
 impl VideoSettings {
+    pub fn cloud_model(&self) -> u8 { if !self.clouds { 0 } else if self.cloud_backend == 2 { 2 } else { 1 } }
+    pub fn set_cloud_model(&mut self, model: u8) { self.clouds = model != 0; self.cloud_backend = if model == 2 { 2 } else { 1 }; }
+
     /// `fs_allowAssetOverrides`: 0 off, 1 only for PBR, 2 on.
     pub fn asset_override_mode(&self) -> u8 {
         if self.allow_asset_overrides { 2 } else if self.asset_overrides_pbr_only { 1 } else { 0 }
@@ -1121,6 +1126,7 @@ impl Default for VideoSettings {
             blue_water_environment: crate::blue_water_environment::Settings::default(),
             cloud_portal_depth: 0,
             clouds: true,
+            cloud_backend: 1,
             cloud_type: CloudType::Storm,
             cloud_quality: 1.0,
             cloud_coverage: 0.3,

@@ -1112,6 +1112,9 @@ app_cvars! {
                         .filter(|mode| *mode <= 5)
                         .ok_or_else(|| format!("{name}: expected 0..5"))?;
                     if self.video.fragment_shader_mode != mode {
+                        if mode == 5 && self.startup_first_frame_seen && crate::slang_runtime::gpl_bench_map().is_some() {
+                            eprintln!("[GPL BENCH] event=mode-switch unix_us={} from={} to=5", crate::slang_runtime::gpl_bench_stamp(), self.video.fragment_shader_mode);
+                        }
                         self.video.fragment_shader_mode = mode;
                         self.render_command(RenderCommand::SetFragmentShaderMode(mode));
                         self.mark_config_dirty();

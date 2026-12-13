@@ -1565,6 +1565,22 @@ pub fn ninja_ocean_module(material: &str, slw: &str, steps: u32, ssr: bool) -> R
     ninja_surface_module(material, slw, steps, ssr, include_str!("ninja_ocean_surface.wgsl"), false, CoastVariant::Full)
 }
 
+/// Fluid Ninja whirlpool funnel (`ninja_vortex_vertex` / `ninja_vortex_fragment`) over the
+/// Ocean2 host: the host material plus the private vortex material, the Ocean2 surface
+/// helpers and its Sim1 hooks (`ninja_vortex_ocean2.wgsl`).
+pub fn ninja_ocean_vortex_module(material: &str, vortex: &str, slw: &str, steps: u32, ssr: bool) -> Result<wgpu::naga::Module, String> {
+    let host = format!("{}\n{}\n{}", include_str!("ninja_ocean_surface.wgsl"),
+        include_str!("ninja_vortex_ocean2.wgsl"), include_str!("ninja_vortex_surface.wgsl"));
+    ninja_surface_module(&format!("{material}\n{vortex}"), slw, steps, ssr, &host, false, CoastVariant::Full)
+}
+
+/// The whirlpool funnel over the Coast host (Full variant, no open-sea pass).
+pub fn ninja_coast_vortex_module(material: &str, vortex: &str, slw: &str, steps: u32, ssr: bool) -> Result<wgpu::naga::Module, String> {
+    let host = format!("{}\n{}\n{}", include_str!("ninja_coast_surface.wgsl"),
+        include_str!("ninja_vortex_coast.wgsl"), include_str!("ninja_vortex_surface.wgsl"));
+    ninja_surface_module(&format!("{material}\n{vortex}"), slw, steps, ssr, &host, false, CoastVariant::Full)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CoastVariant { Full, Clipmap, Adaptive, Reduced, LateFft }
 

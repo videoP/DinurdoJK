@@ -78,10 +78,10 @@ impl App {
         ]);
 
         rows.section("Sky");
-        let sky_mode = if v.fast_sky != 0 { 0 } else if v.sky_fractal_override { 3 } else if v.sky_backend == 1 { 2 } else { 1 };
+        let sky_mode = if v.fast_sky != 0 { 0 } else if v.sky_fractal_override { 3 } else if v.sky_backend == 1 { 2 } else if v.sky_backend == 2 { 4 } else { 1 };
         rows.choice(act(|app, value| if let Value::Index(k) = value {
                 app.set_cv("r_fastsky", if k == 0 { "1" } else { "0" });
-                app.video.sky_backend = u8::from(k == 2);
+                app.video.sky_backend = match k { 2 => 1, 4 => 2, _ => 0 };
                 app.video.sky_fractal_override = k == 3;
                 app.sync_post_effects();
                 app.mark_config_dirty();
@@ -89,7 +89,18 @@ impl App {
             }),
             "Sky mode",
             "Which sky is drawn behind the map. Fastsky is the flat r_fastsky colour. Vanilla draws authored BSP sky stages. Realistic draws the cached atmosphere; Space replaces BSP sky faces with the fractal renderer. Clouds are chosen separately; relighting and shadows are preserved when the sky mode changes.",
-            "r_fastsky", &["Fastsky", "Vanilla", "Realistic", "Space"], sky_mode);
+            "r_fastsky", &["Fastsky", "Vanilla", "Blue Water", "Space", "Ponlai (cached)"], sky_mode);
+        if v.sky_backend == 2 && v.fast_sky == 0 {
+            rows.note("Ponlai cached sky supports SDR and HDR. Choose clouds and weather on the Clouds page. SDR caches the original global grade; view-dependent local tone and full-frame effects are not included.", Tone::Dim);
+            let s = &v.blue_water_environment;
+            let e = Sky::default();
+            rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_sky_environment(|s| s.ponlai_day_fog = on) }),
+                "Day fog", "Ponlai's day fog layer under a clear or fair sky (upstream 'day fog'). Recaptures the sky.", "r_ponlaiDayFog", s.ponlai_day_fog);
+            rows.set_default(Some(Value::Bool(e.ponlai_day_fog)));
+            rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_sky_environment(|s| s.ponlai_sea_fog = on) }),
+                "Sea fog", "Ponlai's deep sea fog, whatever the sky (upstream 'sea fog'). Recaptures the sky.", "r_ponlaiSeaFog", s.ponlai_sea_fog);
+            rows.set_default(Some(Value::Bool(e.ponlai_sea_fog)));
+        }
         rows.section("Time of day");
         let matching = v.relight_match_system_time;
         let time = if matching {
@@ -119,13 +130,16 @@ impl App {
                 "Baked: the system clock applies at the next map load; the slider shows the current PC clock."
             }, Tone::Dim);
         }
-        if v.sky_backend != 1 || v.fast_sky != 0 {
+        if v.sky_backend == 0 || v.fast_sky != 0 {
             rows.note("Blue Water Sky gives the clock a matching sunrise, sunset and night sky.", Tone::Dim);
         }
 
         self.sun_rows(rows, &d);
-        if v.sun_override || v.sky_backend == 1 {
+        let ponlai = v.sky_backend == 2 && v.fast_sky == 0 && !v.sky_fractal_override;
+        if v.sun_override || v.sky_backend == 1 || ponlai {
             self.moon_rows(rows);
+        }
+        if v.sun_override || v.sky_backend == 1 {
             self.atmosphere_rows(rows);
         }
         ("Sky".to_owned(), "Sky renderer, sun and moon position, and atmosphere. Map illumination is controlled in Lighting.".to_owned())
@@ -209,7 +223,7 @@ impl App {
         let s = &self.video.blue_water_environment;
         let e = Sky::default();
         rows.section("Moon");
-        rows.note("Relighting uses this moon with every sky mode; Blue Water also draws it. Sky-lightmap diagnostics are under Lighting (developer settings).", Tone::Faint);
+        rows.note("Relighting uses this moon with every sky mode; Blue Water and Ponlai also draw it (Ponlai holds it 15-40 degrees up, its upstream range). Sky-lightmap diagnostics are under Lighting (developer settings).", Tone::Faint);
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_sky_environment(|s| s.moon_phase = n) }),
             "Moon phase", "0 and 1 are new moon; 0.5 is full. The automatic moon light follows phase, independently of its position lock.",
             "", s.moon_phase, 0.0, 1.0, 0.01);

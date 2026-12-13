@@ -157,7 +157,9 @@ pub(in crate::renderer) fn record_compiler(slang: bool, vs: &str, fs: &str, reas
 // Useful when many map surfaces share a shader with a Naga SPIR-V round-trip bug.
 static REJECTED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 // Keep concurrent misses for a shared stage from compiling it multiple times.
-static CACHE_WRITES: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+// Compile and validation can hold a stripe for over a second. Use 12 bits
+// of the existing digest so unrelated vertex/fragment requests rarely queue.
+static CACHE_WRITES: [Mutex<()>; 4096] = [const { Mutex::new(()) }; 4096];
 // Hold only the most recently registered lean layout and its physical bindings.
 static NATIVE_LAYOUT: Mutex<Option<(wgpu::PipelineLayout, Arc<naga::back::spv::BindingMap>)>> =
     Mutex::new(None);
@@ -346,6 +348,7 @@ fn is_native(mode: u8) -> bool { matches!(mode, 2 | 3) }
 fn optimized(mode: u8) -> bool { matches!(mode, 3 | 4) }
 
 fn validate_khronos(words: &[u32]) -> Result<(), String> {
+    let _profile = crate::slang_runtime::ShaderProfile::new("spv.validate_khronos");
     spirv_tools::val::create(Some(TargetEnv::Vulkan_1_1)).validate(words, None)
         .map_err(|error| format!("Khronos spirv-val: {error:?}"))
 }
@@ -361,8 +364,14 @@ fn optimize_words(words: &[u32]) -> Result<Vec<u32>, String> {
     Ok(output.as_words().to_vec())
 }
 
-pub(in crate::renderer) fn install_cache_root(base: &Path) {
-    let _ = CACHE_ROOT.set(jka_assets::pk3::dinurdojk_cache_directory(base).join("world_spirv"));
+pub(in crate::renderer) fn install_cache_root(base: &Path) -> Result<(), String> {
+    let root = crate::pipeline_cache::shader_test_root(base)?
+        .unwrap_or_else(|| jka_assets::pk3::dinurdojk_cache_directory(base)).join("world_spirv");
+    if std::env::var_os("DINURDOJK_VK_CACHE_TEST_ROOT").is_some() {
+        eprintln!("[SHADER PROFILE] isolated world cache={}", root.display());
+    }
+    let _ = CACHE_ROOT.set(root);
+    Ok(())
 }
 
 fn source_for(variant: WorldShaderVariantKey, material: Option<MaterialFragmentKey>) -> String {
@@ -428,7 +437,8 @@ fn hex_id(id: &[u8; 32]) -> String {
 }
 
 fn cache_write_lock(id: &[u8; 32]) -> std::sync::MutexGuard<'static, ()> {
-    CACHE_WRITES[usize::from(id[0]) % CACHE_WRITES.len()]
+    let _profile = crate::slang_runtime::ShaderProfile::new("spv.stripe_lock_wait");
+    CACHE_WRITES[usize::from(u16::from_be_bytes([id[0], id[1]])) % CACHE_WRITES.len()]
         .lock().unwrap_or_else(|p| p.into_inner())
 }
 
@@ -440,23 +450,34 @@ fn cache_checksum(id: &[u8; 32], bytes: &[u8]) -> [u8; 32] {
 }
 
 fn read_cache(path: &Path, id: &[u8; 32]) -> Option<Vec<u8>> {
+    read_stage_cache(path, id, None).map(|(bytes, _)| bytes)
+}
+
+fn read_stage_cache(path: &Path, id: &[u8; 32], linked: Option<&[u8; 32]>) -> Option<(Vec<u8>, bool)> {
+    let _profile = crate::slang_runtime::ShaderProfile::new("spv.read_checksum");
     let mut bytes = std::fs::read(path).ok()?;
     let data_len = bytes.len().checked_sub(32)?;
     let (data, checksum) = bytes.split_at(data_len);
-    if cache_checksum(id, data).as_slice() != checksum { return None; }
+    let is_linked = cache_checksum(id, data).as_slice() != checksum;
+    if is_linked && cache_checksum(linked?, data).as_slice() != checksum { return None; }
     bytes.truncate(data_len);
-    Some(bytes)
+    Some((bytes, is_linked))
 }
 
 fn read_words(path: &Path, id: &[u8; 32]) -> Option<Vec<u32>> {
-    let binary = read_cache(path, id)?;
+    read_stage_words(path, id, None).map(|(words, _)| words)
+}
+
+fn read_stage_words(path: &Path, id: &[u8; 32], linked: Option<&[u8; 32]>) -> Option<(Vec<u32>, bool)> {
+    let (binary, is_linked) = read_stage_cache(path, id, linked)?;
     if binary.len() < 20 || binary.len() % 4 != 0 { return None; }
     let words = binary.chunks_exact(4)
         .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
         .collect::<Vec<_>>();
-    (words.first() == Some(&0x0723_0203)).then_some(words)
+    (words.first() == Some(&0x0723_0203)).then_some((words, is_linked))
 }
 fn persist_cache(path: &Path, id: &[u8; 32], mut bytes: Vec<u8>) -> bool {
+    let _profile = crate::slang_runtime::ShaderProfile::new("spv.persist");
     if let Some(parent) = path.parent() {
         if std::fs::create_dir_all(parent).is_err() { return false; }
     }
@@ -678,7 +699,9 @@ fn stage_words(
         }
         crate::pipeline_jobs::record_spirv_lookup(false, lookup.elapsed(), shader_cache);
         let build = std::time::Instant::now();
+        let compile = crate::slang_runtime::ShaderProfile::new("naga.parse_emit");
         let mut words = compile_words(parse()?, stage, entry, constants, native_map)?;
+        drop(compile);
         validate_khronos(&words)?;
         if optimized(mode) {
             words = optimize_words(&words)?;
@@ -724,6 +747,7 @@ fn word_digest(words: &[u32]) -> String {
 }
 
 fn module(device: &wgpu::Device, words: Vec<u32>, entry: &str, mode: u8) -> Result<wgpu::ShaderModule, String> {
+    let _profile = crate::slang_runtime::ShaderProfile::new("spv.wgpu_module");
     let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = if is_native(mode) {
@@ -831,6 +855,7 @@ pub(in crate::renderer) fn prepare_capsule_stage(
     }
     let digest: [u8; 32] = key.finalize().into();
     let path = CACHE_ROOT.get().map(|root| root.join(format!("{}.spv", hex_id(&digest))));
+    let linked_digest = crate::slang_runtime::module_digest(digest, defines);
     let validate = |mut words: Vec<u32>| -> Result<Vec<u32>, String> {
         slang_world::remap_bindings(&mut words, &map)?;
         if ray_query {
@@ -844,24 +869,28 @@ pub(in crate::renderer) fn prepare_capsule_stage(
     };
     let (words, hit) = {
         let _lock = cache_write_lock(&digest);
-        if let Some(words) = path.as_ref().and_then(|p| read_words(p, &digest))
-            .and_then(|words| validate(words).ok()) {
+        if let Some(words) = path.as_ref().and_then(|p| read_stage_words(p, &digest, linked_digest.as_ref()))
+            .and_then(|(words, _)| validate(words).ok()) {
             (words, true)
         } else {
-            let bytes = crate::slang_runtime::compile_stage(source, entry, stage,
-                defines, flags, profile, VERSION)?;
-            if bytes.len() < 20 || bytes.len() % 4 != 0 {
-                return Err("unaligned capsule Slang SPIR-V".into());
-            }
-            let words = validate(bytes.chunks_exact(4)
-                .map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect())?;
-            if let Some(path) = path.as_ref() { persist_cache(path, &digest, bytes); }
+            let ((bytes, words), linked) = crate::slang_runtime::compile_validated(
+                source, entry, stage, defines, flags, profile, VERSION, linked_digest.is_some(), |bytes| {
+                    if bytes.len() < 20 || bytes.len() % 4 != 0 {
+                        return Err("unaligned capsule Slang SPIR-V".into());
+                    }
+                    let words = validate(bytes.chunks_exact(4)
+                        .map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect())?;
+                    Ok((bytes, words))
+                })?;
+            let key = if linked { linked_digest.unwrap() } else { digest };
+            if let Some(path) = path.as_ref() { persist_cache(path, &key, bytes); }
             (words, false)
         }
     };
     if bridge {
         return dx12_bridge_module(device, words, entry);
     }
+    let _profile = crate::slang_runtime::ShaderProfile::new("spv.capsule_module");
     let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = unsafe { device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {

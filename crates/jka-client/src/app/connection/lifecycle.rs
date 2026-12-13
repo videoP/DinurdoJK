@@ -77,6 +77,9 @@ impl App {
         self.authored_oceans.clear();
         self.authored_ocean_preview = false;
         jka_movement::sailing_reset();
+        self.map_vortices.clear();
+        self.local_vortices.clear();
+        self.send_ocean_vortices();
         self.sailing_ocean_states = Default::default();
         self.sailing_weather_states = Default::default();
         self.render_command(RenderCommand::SetAuthoredOceans(Vec::new()));
@@ -140,6 +143,9 @@ impl App {
         self.authored_oceans.clear();
         self.authored_ocean_preview = false;
         jka_movement::sailing_reset();
+        self.map_vortices.clear();
+        self.local_vortices.clear();
+        self.send_ocean_vortices();
         self.sailing_ocean_states = Default::default();
         self.sailing_weather_states = Default::default();
         self.forget_trace();

@@ -1,0 +1,1329 @@
+[
+  {
+    "name": "display-incident-meter",
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "render",
+        "type": "renderStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "cameraProjectionMatrix",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "cameraViewMatrix",
+            "type": "mat4x4<f32>"
+          }
+        ],
+        "size": 128,
+        "stages": [
+          "vertex"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform1",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform2",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform3",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform4",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform5",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform6",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform7",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform9",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform10",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform11",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform12",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform15",
+            "type": "mat4x4<f32>"
+          }
+        ],
+        "size": 128,
+        "stages": [
+          "vertex",
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform0_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "display.skyIrradiance",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 1,
+        "name": "nodeUniform0",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "display.skyIrradiance",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 3,
+        "name": "nodeUniform8_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "display.priorExposure",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 4,
+        "name": "nodeUniform8",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "display.priorExposure",
+        "stages": [
+          "fragment"
+        ]
+      }
+    ],
+    "fields": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "cameraProjectionMatrix",
+        "source": "",
+        "offset": 0,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "cameraViewMatrix",
+        "source": "",
+        "offset": 64,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform1",
+        "source": "meter.key",
+        "offset": 0,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform2",
+        "source": "meter.highlight",
+        "offset": 4,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform3",
+        "source": "meter.skyShare",
+        "offset": 8,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform4",
+        "source": "meter.offset",
+        "offset": 12,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform5",
+        "source": "meter.skyFill",
+        "offset": 16,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform6",
+        "source": "meter.keyColor",
+        "offset": 32,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform7",
+        "source": "meter.liftedKeyY",
+        "offset": 44,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform9",
+        "source": "meter.dt",
+        "offset": 48,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform10",
+        "source": "meter.up",
+        "offset": 52,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform11",
+        "source": "meter.down",
+        "offset": 56,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform12",
+        "source": "meter.snap",
+        "offset": 60,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform15",
+        "source": "",
+        "offset": 64,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      }
+    ],
+    "outputs": 1
+  },
+  {
+    "name": "display-LocalTone.Luma",
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "render",
+        "type": "renderStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "cameraProjectionMatrix",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "cameraViewMatrix",
+            "type": "mat4x4<f32>"
+          }
+        ],
+        "size": 128,
+        "stages": [
+          "vertex"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform1",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform3",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform6",
+            "type": "mat4x4<f32>"
+          }
+        ],
+        "size": 128,
+        "stages": [
+          "vertex",
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform0_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "display.sharp",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 1,
+        "name": "nodeUniform0",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "display.sharp",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 3,
+        "name": "nodeUniform2_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "display.exposure",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 4,
+        "name": "nodeUniform2",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "display.exposure",
+        "stages": [
+          "fragment"
+        ]
+      }
+    ],
+    "fields": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "cameraProjectionMatrix",
+        "source": "",
+        "offset": 0,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "cameraViewMatrix",
+        "source": "",
+        "offset": 64,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform1",
+        "source": "",
+        "offset": 0,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform3",
+        "source": "meter.preExposure",
+        "offset": 48,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform6",
+        "source": "",
+        "offset": 64,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      }
+    ],
+    "outputs": 1
+  },
+  {
+    "name": "display-LocalTone.Grid",
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "render",
+        "type": "renderStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "cameraProjectionMatrix",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "cameraViewMatrix",
+            "type": "mat4x4<f32>"
+          }
+        ],
+        "size": 128,
+        "stages": [
+          "vertex"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform3",
+            "type": "mat4x4<f32>"
+          }
+        ],
+        "size": 64,
+        "stages": [
+          "vertex"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform0_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "localTone.luma",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 1,
+        "name": "nodeUniform0",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "localTone.luma",
+        "stages": [
+          "fragment"
+        ]
+      }
+    ],
+    "fields": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "cameraProjectionMatrix",
+        "source": "",
+        "offset": 0,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "cameraViewMatrix",
+        "source": "",
+        "offset": 64,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform3",
+        "source": "",
+        "offset": 0,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      }
+    ],
+    "outputs": 1
+  },
+  {
+    "name": "display-LocalTone.GridX",
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "render",
+        "type": "renderStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "cameraProjectionMatrix",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "cameraViewMatrix",
+            "type": "mat4x4<f32>"
+          }
+        ],
+        "size": 128,
+        "stages": [
+          "vertex"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform3",
+            "type": "mat4x4<f32>"
+          }
+        ],
+        "size": 64,
+        "stages": [
+          "vertex"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform0_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "localTone.grid",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 1,
+        "name": "nodeUniform0",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "localTone.grid",
+        "stages": [
+          "fragment"
+        ]
+      }
+    ],
+    "fields": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "cameraProjectionMatrix",
+        "source": "",
+        "offset": 0,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "cameraViewMatrix",
+        "source": "",
+        "offset": 64,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform3",
+        "source": "",
+        "offset": 0,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      }
+    ],
+    "outputs": 1
+  },
+  {
+    "name": "display-LocalTone.GridY",
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "render",
+        "type": "renderStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "cameraProjectionMatrix",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "cameraViewMatrix",
+            "type": "mat4x4<f32>"
+          }
+        ],
+        "size": 128,
+        "stages": [
+          "vertex"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform0",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform4",
+            "type": "mat4x4<f32>"
+          }
+        ],
+        "size": 80,
+        "stages": [
+          "vertex",
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 1,
+        "name": "nodeUniform1_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "localTone.gridX",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform1",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "localTone.gridX",
+        "stages": [
+          "fragment"
+        ]
+      }
+    ],
+    "fields": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "cameraProjectionMatrix",
+        "source": "",
+        "offset": 0,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "cameraViewMatrix",
+        "source": "",
+        "offset": 64,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform0",
+        "source": "render.size",
+        "offset": 0,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform4",
+        "source": "",
+        "offset": 16,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      }
+    ],
+    "outputs": 1
+  },
+  {
+    "name": "display-grade",
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "render",
+        "type": "renderStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "cameraProjectionMatrix",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "cameraViewMatrix",
+            "type": "mat4x4<f32>"
+          }
+        ],
+        "size": 128,
+        "stages": [
+          "vertex"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform1",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform3",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform4",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform5",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform6",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform7",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform8",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform10",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform11",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform12",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform13",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform14",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform15",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform16",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform17",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform18",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform19",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform20",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform21",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform22",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform25",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform26",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform27",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform28",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform29",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform32",
+            "type": "mat4x4<f32>"
+          }
+        ],
+        "size": 368,
+        "stages": [
+          "vertex",
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform0_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "display.sharp",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 1,
+        "name": "nodeUniform0",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "display.sharp",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 3,
+        "name": "nodeUniform2_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "display.exposure",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 4,
+        "name": "nodeUniform2",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "display.exposure",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 5,
+        "name": "nodeUniform9_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "localTone.gridXY",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 6,
+        "name": "nodeUniform9",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "localTone.gridXY",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 7,
+        "name": "nodeUniform23_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "display.grade",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 8,
+        "name": "nodeUniform23",
+        "type": "texture_3d<f32>",
+        "kind": "sampled texture",
+        "resource": "display.grade",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 9,
+        "name": "nodeUniform24_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "display.identity",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 10,
+        "name": "nodeUniform24",
+        "type": "texture_3d<f32>",
+        "kind": "sampled texture",
+        "resource": "display.identity",
+        "stages": [
+          "fragment"
+        ]
+      }
+    ],
+    "fields": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "cameraProjectionMatrix",
+        "source": "",
+        "offset": 0,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "cameraViewMatrix",
+        "source": "",
+        "offset": 64,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform1",
+        "source": "",
+        "offset": 0,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform3",
+        "source": "meter.preExposure",
+        "offset": 48,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform4",
+        "source": "display.desaturate",
+        "offset": 52,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform5",
+        "source": "display.balance",
+        "offset": 64,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform6",
+        "source": "grade.COOL_FROM",
+        "offset": 112,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform7",
+        "source": "grade.COOL_TO",
+        "offset": 116,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform8",
+        "source": "display.desaturateCool",
+        "offset": 120,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform10",
+        "source": "localTone.hinge",
+        "offset": 124,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform11",
+        "source": "localTone.low",
+        "offset": 128,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform12",
+        "source": "localTone.high",
+        "offset": 132,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform13",
+        "source": "localTone.width",
+        "offset": 136,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform14",
+        "source": "display.shadePivot",
+        "offset": 140,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform15",
+        "source": "display.shadeSlope",
+        "offset": 144,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform16",
+        "source": "display.night",
+        "offset": 148,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform17",
+        "source": "display.tone",
+        "offset": 152,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform18",
+        "source": "display.vignette",
+        "offset": 156,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform19",
+        "source": "display.toneIn",
+        "offset": 160,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform20",
+        "source": "display.toneOut",
+        "offset": 208,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform21",
+        "source": "display.toneNum",
+        "offset": 256,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform22",
+        "source": "display.toneDen",
+        "offset": 272,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform25",
+        "source": "display.lut",
+        "offset": 284,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform26",
+        "source": "grade.HIGHLIGHT_GREY.amount",
+        "offset": 288,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform27",
+        "source": "grade.HIGHLIGHT_GREY.from",
+        "offset": 292,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform28",
+        "source": "grade.HIGHLIGHT_GREY.to",
+        "offset": 296,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform29",
+        "source": "display.highlightShare",
+        "offset": 300,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform32",
+        "source": "",
+        "offset": 304,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      }
+    ],
+    "outputs": 1
+  }
+]

@@ -3046,6 +3046,7 @@ impl super::Adapter {
         let mut library_features = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
         let mut library_properties = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
         let graphics_libraries = !shader_stats
+            && !std::env::var_os("DINURDOJK_VK_GPL").is_some_and(|v| v == "0")
             && self.phd_capabilities.device_api_version >= vk::API_VERSION_1_3
             && self.phd_capabilities.supports_extension(ext::graphics_pipeline_library::NAME)
             && self.phd_capabilities.supports_extension(khr::pipeline_library::NAME)
@@ -3084,7 +3085,9 @@ impl super::Adapter {
         // even when the loader/physical device reports 1.4. Promoted core 1.4
         // maintenance5 is not legal on that application API; use its KHR path.
         // Do not infer the core path from instance_api_version (loader version).
-        let binary_prerequisite = if shader_stats {
+        let binary_prerequisite = if std::env::var_os("DINURDOJK_VK_DISK_PERSIST").is_some_and(|v| v == "0") {
+            Err("diagnostic-persistence-disabled")
+        } else if shader_stats {
             Err("shader-statistics-mode")
         } else if self.phd_capabilities.device_api_version < vk::API_VERSION_1_3
             || self.instance.instance_api_version < vk::API_VERSION_1_3 {
@@ -3177,6 +3180,9 @@ impl super::Adapter {
             enabled_extensions.len(),
             from_raw_started.elapsed().as_secs_f64() * 1000.0,
         );
+        if super::pipeline_cache_progress::ShaderProfile::enabled() || std::env::var_os("DINURDOJK_VK_CACHE_TEST_ROOT").is_some() {
+            eprintln!("[SHADER PROFILE CONFIG] GPL={graphics_libraries} native_binary_feature={binary_enabled}");
+        }
         if graphics_libraries {
             let _ = opened.device.shared.graphics_libraries.set(Default::default());
             eprintln!("[VK FAST LINK] enabled for BSP pipelines");

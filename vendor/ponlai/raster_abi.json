@@ -1,0 +1,3576 @@
+[
+  {
+    "name": "sky-upper-layer",
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "render",
+        "type": "renderStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "cameraProjectionMatrix",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "cameraViewMatrix",
+            "type": "mat4x4<f32>"
+          }
+        ],
+        "size": 128,
+        "stages": [
+          "vertex"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform1",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform2",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform3",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform4",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform7",
+            "type": "mat4x4<f32>"
+          }
+        ],
+        "size": 96,
+        "stages": [
+          "vertex",
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform0_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "cloudDome",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 1,
+        "name": "nodeUniform0",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "cloudDome",
+        "stages": [
+          "fragment"
+        ]
+      }
+    ],
+    "fields": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "cameraProjectionMatrix",
+        "source": "",
+        "offset": 0,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "cameraViewMatrix",
+        "source": "",
+        "offset": 64,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform1",
+        "source": "clouds.domeTexel",
+        "offset": 0,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform2",
+        "source": "clouds.domeRead",
+        "offset": 8,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform3",
+        "source": "storePress.read",
+        "offset": 12,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform4",
+        "source": "sky.layerStore",
+        "offset": 16,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform7",
+        "source": "",
+        "offset": 32,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      }
+    ],
+    "outputs": 1
+  },
+  {
+    "name": "sky-deck-irradiance",
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "render",
+        "type": "renderStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "cameraProjectionMatrix",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "cameraViewMatrix",
+            "type": "mat4x4<f32>"
+          }
+        ],
+        "size": 128,
+        "stages": [
+          "vertex"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform1",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform2",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform5",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform6",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform7",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform8",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform9",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform10",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform11",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform12",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform13",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform14",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform15",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform16",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform17",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform18",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform21",
+            "type": "mat4x4<f32>"
+          }
+        ],
+        "size": 192,
+        "stages": [
+          "vertex",
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform0_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "skyCloudLayer",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 1,
+        "name": "nodeUniform0",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "skyCloudLayer",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 3,
+        "name": "nodeUniform3_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoSkyRow",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 4,
+        "name": "nodeUniform3",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoSkyRow",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 5,
+        "name": "nodeUniform4_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoSkyRowMie",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 6,
+        "name": "nodeUniform4",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoSkyRowMie",
+        "stages": [
+          "fragment"
+        ]
+      }
+    ],
+    "fields": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "cameraProjectionMatrix",
+        "source": "",
+        "offset": 0,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "cameraViewMatrix",
+        "source": "",
+        "offset": 64,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform1",
+        "source": "sky.layerRead",
+        "offset": 0,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform2",
+        "source": "atmosphere.viewHeight",
+        "offset": 4,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform5",
+        "source": "atmosphere.sunDir",
+        "offset": 16,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform6",
+        "source": "atmosphere.moonDir",
+        "offset": 32,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform7",
+        "source": "atmosphere.rayleighForward",
+        "offset": 44,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform8",
+        "source": "atmosphere.polarisation",
+        "offset": 48,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform9",
+        "source": "atmosphere.mieG",
+        "offset": 52,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform10",
+        "source": "atmosphere.shadowDepth",
+        "offset": 56,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform11",
+        "source": "atmosphere.shadowSoftness",
+        "offset": 60,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform12",
+        "source": "atmosphere.sunIlluminance",
+        "offset": 64,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform13",
+        "source": "sky.domeGapGain.sun",
+        "offset": 76,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform14",
+        "source": "atmosphere.moonRayleigh",
+        "offset": 80,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform15",
+        "source": "atmosphere.moonMie",
+        "offset": 84,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform16",
+        "source": "atmosphere.moonIlluminance",
+        "offset": 96,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform17",
+        "source": "sky.gapGain.moon",
+        "offset": 108,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform18",
+        "source": "sky.ambientGain",
+        "offset": 112,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform21",
+        "source": "",
+        "offset": 128,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      }
+    ],
+    "outputs": 1
+  },
+  {
+    "name": "sky-probe-irradiance",
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "render",
+        "type": "renderStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "cameraProjectionMatrix",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "cameraViewMatrix",
+            "type": "mat4x4<f32>"
+          }
+        ],
+        "size": 128,
+        "stages": [
+          "vertex"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform1",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform4",
+            "type": "mat4x4<f32>"
+          }
+        ],
+        "size": 112,
+        "stages": [
+          "vertex",
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform0_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "(unnamed texture)",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 1,
+        "name": "nodeUniform0",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "(unnamed texture)",
+        "stages": [
+          "fragment"
+        ]
+      }
+    ],
+    "fields": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "cameraProjectionMatrix",
+        "source": "",
+        "offset": 0,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "cameraViewMatrix",
+        "source": "",
+        "offset": 64,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform1",
+        "source": "",
+        "offset": 0,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform4",
+        "source": "",
+        "offset": 48,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      }
+    ],
+    "outputs": 1
+  },
+  {
+    "name": "sky-panorama-bake",
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "render",
+        "type": "renderStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "cameraProjectionMatrix",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "cameraViewMatrix",
+            "type": "mat4x4<f32>"
+          }
+        ],
+        "size": 128,
+        "stages": [
+          "vertex"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform1",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform2",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform5",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform6",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform7",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform8",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform9",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform10",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform11",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform12",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform13",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform14",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform15",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform16",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform17",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform19",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform20",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform21",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform22",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform24",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform25",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform26",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform27",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform28",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform29",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform30",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform31",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform32",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform33",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform34",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform35",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform36",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform37",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform38",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform39",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform40",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform41",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform42",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform43",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform44",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform45",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform48",
+            "type": "mat4x4<f32>"
+          }
+        ],
+        "size": 416,
+        "stages": [
+          "vertex",
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform0_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "skyCloudLayer",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 1,
+        "name": "nodeUniform0",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "skyCloudLayer",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 3,
+        "name": "nodeUniform3_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoSkyRow",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 4,
+        "name": "nodeUniform3",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoSkyRow",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 5,
+        "name": "nodeUniform4_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoSkyRowMie",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 6,
+        "name": "nodeUniform4",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoSkyRowMie",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 7,
+        "name": "nodeUniform18",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "(unnamed texture)",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 8,
+        "name": "cloudColumnTopRead",
+        "type": "array< vec4<f32> >",
+        "kind": "storage buffer",
+        "access": "read",
+        "resource": "4 x 4",
+        "stages": [
+          "fragment"
+        ]
+      }
+    ],
+    "fields": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "cameraProjectionMatrix",
+        "source": "",
+        "offset": 0,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "cameraViewMatrix",
+        "source": "",
+        "offset": 64,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform1",
+        "source": "sky.layerRead",
+        "offset": 0,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform2",
+        "source": "atmosphere.viewHeight",
+        "offset": 4,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform5",
+        "source": "atmosphere.sunDir",
+        "offset": 16,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform6",
+        "source": "atmosphere.moonDir",
+        "offset": 32,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform7",
+        "source": "atmosphere.rayleighForward",
+        "offset": 44,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform8",
+        "source": "atmosphere.polarisation",
+        "offset": 48,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform9",
+        "source": "atmosphere.mieG",
+        "offset": 52,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform10",
+        "source": "atmosphere.shadowDepth",
+        "offset": 56,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform11",
+        "source": "atmosphere.shadowSoftness",
+        "offset": 60,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform12",
+        "source": "atmosphere.sunIlluminance",
+        "offset": 64,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform13",
+        "source": "sky.domeGapGain.sun",
+        "offset": 76,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform14",
+        "source": "atmosphere.moonRayleigh",
+        "offset": 80,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform15",
+        "source": "atmosphere.moonMie",
+        "offset": 84,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform16",
+        "source": "atmosphere.moonIlluminance",
+        "offset": 96,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform17",
+        "source": "sky.gapGain.moon",
+        "offset": 108,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform19",
+        "source": "",
+        "offset": 112,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform20",
+        "source": "sky.ambientGain",
+        "offset": 160,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform21",
+        "source": "clouds.deckFlat",
+        "offset": 164,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform22",
+        "source": "clouds.lobeTint",
+        "offset": 176,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform24",
+        "source": "clouds.broadShare",
+        "offset": 188,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform25",
+        "source": "clouds.bakeGlowLobe",
+        "offset": 192,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform26",
+        "source": "clouds.bakeGlowGain",
+        "offset": 196,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform27",
+        "source": "sky.deckDay",
+        "offset": 200,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform28",
+        "source": "sky.bakeGlow",
+        "offset": 204,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform29",
+        "source": "clouds.deckGlowTexture",
+        "offset": 208,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform30",
+        "source": "clouds.deckGlowFar",
+        "offset": 212,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform31",
+        "source": "clouds.deckGlowFrom",
+        "offset": 216,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform32",
+        "source": "clouds.deckGlowTo",
+        "offset": 220,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform33",
+        "source": "clouds.overcastShare",
+        "offset": 224,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform34",
+        "source": "clouds.deckGlowLobe",
+        "offset": 228,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform35",
+        "source": "clouds.deckGlow",
+        "offset": 232,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform36",
+        "source": "clouds.deckGlowBroadLobe",
+        "offset": 236,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform37",
+        "source": "clouds.deckGlowBroad",
+        "offset": 240,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform38",
+        "source": "sky.bakeLandTint",
+        "offset": 256,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform39",
+        "source": "sky.bakeLandGain",
+        "offset": 272,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform40",
+        "source": "sky.seaBody",
+        "offset": 288,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform41",
+        "source": "sky.seaSun",
+        "offset": 300,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform42",
+        "source": "sky.seaKnee",
+        "offset": 304,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform43",
+        "source": "sky.seaNight",
+        "offset": 320,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform44",
+        "source": "sky.bakeStore",
+        "offset": 332,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform45",
+        "source": "sky.irradiancePass",
+        "offset": 336,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform48",
+        "source": "",
+        "offset": 352,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      }
+    ],
+    "outputs": 1
+  },
+  {
+    "name": "sky-clear-irradiance",
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "render",
+        "type": "renderStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "cameraProjectionMatrix",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "cameraViewMatrix",
+            "type": "mat4x4<f32>"
+          }
+        ],
+        "size": 128,
+        "stages": [
+          "vertex"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform0",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform3",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform4",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform5",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform6",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform7",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform8",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform9",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform10",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform11",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform12",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform13",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform16",
+            "type": "mat4x4<f32>"
+          }
+        ],
+        "size": 176,
+        "stages": [
+          "vertex",
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 1,
+        "name": "nodeUniform1_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoSkyRow",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform1",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoSkyRow",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 3,
+        "name": "nodeUniform2_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoSkyRowMie",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 4,
+        "name": "nodeUniform2",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoSkyRowMie",
+        "stages": [
+          "fragment"
+        ]
+      }
+    ],
+    "fields": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "cameraProjectionMatrix",
+        "source": "",
+        "offset": 0,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "cameraViewMatrix",
+        "source": "",
+        "offset": 64,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform0",
+        "source": "atmosphere.viewHeight",
+        "offset": 0,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform3",
+        "source": "atmosphere.sunDir",
+        "offset": 16,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform4",
+        "source": "atmosphere.moonDir",
+        "offset": 32,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform5",
+        "source": "atmosphere.rayleighForward",
+        "offset": 44,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform6",
+        "source": "atmosphere.polarisation",
+        "offset": 48,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform7",
+        "source": "atmosphere.mieG",
+        "offset": 52,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform8",
+        "source": "atmosphere.shadowDepth",
+        "offset": 56,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform9",
+        "source": "atmosphere.shadowSoftness",
+        "offset": 60,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform10",
+        "source": "atmosphere.sunIlluminance",
+        "offset": 64,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform11",
+        "source": "atmosphere.moonRayleigh",
+        "offset": 76,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform12",
+        "source": "atmosphere.moonMie",
+        "offset": 80,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform13",
+        "source": "atmosphere.moonIlluminance",
+        "offset": 96,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform16",
+        "source": "",
+        "offset": 112,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      }
+    ],
+    "outputs": 1
+  },
+  {
+    "name": "sky-dome",
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "render",
+        "type": "renderStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform110",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform107",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "cameraProjectionMatrix",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "cameraViewMatrix",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "cameraPosition",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform109",
+            "type": "vec2<f32>"
+          }
+        ],
+        "size": 240,
+        "stages": [
+          "vertex",
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform0",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "nodeUniform2",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform3",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform6",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform7",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform8",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform9",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform10",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform11",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform12",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform13",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform14",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform16",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform18",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform19",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform20",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform21",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform23",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform24",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform25",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform26",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform27",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform28",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform29",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform30",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform31",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform32",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform33",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform34",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform35",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform36",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform37",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform38",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform41",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform42",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform45",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform46",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform47",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform49",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform50",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform51",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform53",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform54",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform55",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform56",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform57",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform58",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform59",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform60",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform61",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform62",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform63",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform64",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform65",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "nodeUniform66",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "nodeUniform67",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform68",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform69",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform70",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform71",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform73",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform74",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform75",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform76",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform77",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform78",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform80",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform81",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform82",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform83",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform84",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform85",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform86",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform87",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform88",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform89",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform90",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform91",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform92",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform93",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform94",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform95",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform96",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform97",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform99",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform101",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform102",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform103",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform104",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform105",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform106",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform108",
+            "type": "mat4x4<f32>"
+          },
+          {
+            "name": "nodeUniform112",
+            "type": "mat3x3<f32>"
+          }
+        ],
+        "size": 1152,
+        "stages": [
+          "vertex",
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 1,
+        "name": "nodeUniform4_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "skyEquirect",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "name": "nodeUniform4",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "skyEquirect",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 3,
+        "name": "nodeUniform5_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "skyEquirect",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 4,
+        "name": "nodeUniform5",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "skyEquirect",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 5,
+        "name": "nodeUniform15_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "cloudViewA",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 6,
+        "name": "nodeUniform15",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "cloudViewA",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 7,
+        "name": "nodeUniform17_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "cloudFlashTrace",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 8,
+        "name": "nodeUniform17",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "cloudFlashTrace",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 9,
+        "name": "nodeUniform22_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "cloudDome",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 10,
+        "name": "nodeUniform22",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "cloudDome",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 11,
+        "name": "nodeUniform39",
+        "type": "array< u32 >",
+        "kind": "storage buffer",
+        "access": "read",
+        "resource": "155648 x 1",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 12,
+        "name": "nodeUniform40",
+        "type": "array< vec4<f32> >",
+        "kind": "storage buffer",
+        "access": "read",
+        "resource": "49152 x 4",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 13,
+        "name": "nodeUniform43_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoSkyRow",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 14,
+        "name": "nodeUniform43",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoSkyRow",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 15,
+        "name": "nodeUniform44_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoSkyRowMie",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 16,
+        "name": "nodeUniform44",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoSkyRowMie",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 17,
+        "name": "nodeUniform48",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "(unnamed texture)",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 18,
+        "name": "cloudColumnTopRead",
+        "type": "array< vec4<f32> >",
+        "kind": "storage buffer",
+        "access": "read",
+        "resource": "4 x 4",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 19,
+        "name": "nodeUniform72_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "haze.light",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 20,
+        "name": "nodeUniform72",
+        "type": "texture_3d<f32>",
+        "kind": "sampled texture",
+        "resource": "haze.light",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 21,
+        "name": "nodeUniform79_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "cloudViewDepthA",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 22,
+        "name": "nodeUniform79",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "cloudViewDepthA",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 23,
+        "name": "nodeUniform98_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "ponlaiMoonHeight",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 24,
+        "name": "nodeUniform98",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "ponlaiMoonHeight",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 25,
+        "name": "nodeUniform100_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "ponlaiMoonColor",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 26,
+        "name": "nodeUniform100",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "ponlaiMoonColor",
+        "stages": [
+          "fragment"
+        ]
+      },
+      {
+        "group": 1,
+        "binding": 27,
+        "name": "nodeUniform111",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "(unnamed texture)",
+        "stages": [
+          "fragment"
+        ]
+      }
+    ],
+    "fields": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "nodeUniform110",
+        "source": "",
+        "offset": 0,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "scalar": "f32"
+      },
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "nodeUniform107",
+        "source": "motionUniforms.previousViewProjection",
+        "offset": 16,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "cameraProjectionMatrix",
+        "source": "",
+        "offset": 80,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "cameraViewMatrix",
+        "source": "",
+        "offset": 144,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "cameraPosition",
+        "source": "",
+        "offset": 208,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "nodeUniform109",
+        "source": "",
+        "offset": 224,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform0",
+        "source": "",
+        "offset": 0,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform2",
+        "source": "sky.displaySunDir",
+        "offset": 64,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform3",
+        "source": "atmosphere.viewHeight",
+        "offset": 76,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform6",
+        "source": "sky.panoramaReadA",
+        "offset": 80,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform7",
+        "source": "sky.panoramaReadB",
+        "offset": 84,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform8",
+        "source": "sky.blend",
+        "offset": 88,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform9",
+        "source": "clouds.viewCam.fwd",
+        "offset": 96,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform10",
+        "source": "clouds.viewCam.right",
+        "offset": 112,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform11",
+        "source": "clouds.viewCam.up",
+        "offset": 128,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform12",
+        "source": "clouds.viewCam.tan",
+        "offset": 144,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform13",
+        "source": "clouds.viewValid",
+        "offset": 152,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform14",
+        "source": "clouds.viewSize",
+        "offset": 160,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform16",
+        "source": "clouds.viewUnscale",
+        "offset": 168,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform18",
+        "source": "clouds.slot",
+        "offset": 176,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform19",
+        "source": "clouds.subPixel",
+        "offset": 184,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform20",
+        "source": "clouds.traceSize",
+        "offset": 192,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform21",
+        "source": "clouds.flashOn",
+        "offset": 200,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform23",
+        "source": "clouds.domeTexel",
+        "offset": 208,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform24",
+        "source": "clouds.domeRead",
+        "offset": 216,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform25",
+        "source": "storePress.read",
+        "offset": 220,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform26",
+        "source": "clouds.camY",
+        "offset": 224,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform27",
+        "source": "clouds.shellBottom",
+        "offset": 228,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform28",
+        "source": "clouds.camXZ",
+        "offset": 232,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform29",
+        "source": "clouds.flash.0.color",
+        "offset": 240,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform30",
+        "source": "clouds.flash.0.source",
+        "offset": 256,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform31",
+        "source": "clouds.flash.1.color",
+        "offset": 272,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform32",
+        "source": "clouds.flash.1.source",
+        "offset": 288,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform33",
+        "source": "clouds.flash.2.color",
+        "offset": 304,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform34",
+        "source": "clouds.flash.2.source",
+        "offset": 320,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform35",
+        "source": "clouds.flash.3.color",
+        "offset": 336,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform36",
+        "source": "clouds.flash.3.source",
+        "offset": 352,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform37",
+        "source": "sky.night.starVisibility",
+        "offset": 368,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform38",
+        "source": "sky.night.frame",
+        "offset": 384,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform41",
+        "source": "sky.night.time",
+        "offset": 432,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform42",
+        "source": "sky.night.moonWash",
+        "offset": 436,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform45",
+        "source": "atmosphere.sunDir",
+        "offset": 448,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform46",
+        "source": "atmosphere.moonDir",
+        "offset": 464,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform47",
+        "source": "sky.displayAmbientGain",
+        "offset": 476,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform49",
+        "source": "",
+        "offset": 480,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform50",
+        "source": "clouds.deckFlat",
+        "offset": 528,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform51",
+        "source": "clouds.lobeTint",
+        "offset": 544,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform53",
+        "source": "clouds.broadShare",
+        "offset": 556,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform54",
+        "source": "clouds.deckGlowTexture",
+        "offset": 560,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform55",
+        "source": "clouds.deckGlowFar",
+        "offset": 564,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform56",
+        "source": "clouds.deckGlowFrom",
+        "offset": 568,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform57",
+        "source": "clouds.deckGlowTo",
+        "offset": 572,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform58",
+        "source": "clouds.overcastShare",
+        "offset": 576,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform59",
+        "source": "sky.deckDay",
+        "offset": 580,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform60",
+        "source": "clouds.deckGlowLobe",
+        "offset": 584,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform61",
+        "source": "clouds.deckGlow",
+        "offset": 588,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform62",
+        "source": "clouds.deckGlowBroadLobe",
+        "offset": 592,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform63",
+        "source": "clouds.deckGlowBroad",
+        "offset": 596,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform64",
+        "source": "sky.seenDeck",
+        "offset": 600,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform65",
+        "source": "haze.cameraInverse",
+        "offset": 608,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform66",
+        "source": "haze.gridProjection",
+        "offset": 672,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform67",
+        "source": "haze.origin",
+        "offset": 736,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform68",
+        "source": "haze.far",
+        "offset": 748,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform69",
+        "source": "haze.slices",
+        "offset": 752,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform70",
+        "source": "haze.gridSize",
+        "offset": 768,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform71",
+        "source": "haze.switches",
+        "offset": 784,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform73",
+        "source": "preExposure.inverse",
+        "offset": 800,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform74",
+        "source": "haze.sigma",
+        "offset": 816,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform75",
+        "source": "haze.layer",
+        "offset": 832,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform76",
+        "source": "haze.ground",
+        "offset": 848,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform77",
+        "source": "band.bandPush",
+        "offset": 860,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform78",
+        "source": "clouds.shellThickness",
+        "offset": 864,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform80",
+        "source": "clouds.lowShare",
+        "offset": 868,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform81",
+        "source": "clouds.streakHeight",
+        "offset": 872,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform82",
+        "source": "atmosphere.rayleighForward",
+        "offset": 876,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform83",
+        "source": "atmosphere.polarisation",
+        "offset": 880,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform84",
+        "source": "atmosphere.mieG",
+        "offset": 884,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform85",
+        "source": "atmosphere.shadowDepth",
+        "offset": 888,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform86",
+        "source": "atmosphere.shadowSoftness",
+        "offset": 892,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform87",
+        "source": "atmosphere.sunIlluminance",
+        "offset": 896,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform88",
+        "source": "sky.domeGapGain.sun",
+        "offset": 908,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform89",
+        "source": "atmosphere.moonRayleigh",
+        "offset": 912,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform90",
+        "source": "atmosphere.moonMie",
+        "offset": 916,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform91",
+        "source": "atmosphere.moonIlluminance",
+        "offset": 928,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform92",
+        "source": "sky.domeGapGain.moon",
+        "offset": 940,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform93",
+        "source": "atmosphere.rayleighScale",
+        "offset": 944,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform94",
+        "source": "atmosphere.mieScale",
+        "offset": 948,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform95",
+        "source": "atmosphere.aerosol",
+        "offset": 952,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform96",
+        "source": "sky.displaySolarIlluminance",
+        "offset": 960,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform97",
+        "source": "sky.night.moonDir",
+        "offset": 976,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform99",
+        "source": "sky.night.relief",
+        "offset": 988,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform101",
+        "source": "sky.night.sunDir",
+        "offset": 992,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform102",
+        "source": "sky.night.moonColor",
+        "offset": 1008,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform103",
+        "source": "sky.night.earthshine",
+        "offset": 1020,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform104",
+        "source": "sky.night.glow",
+        "offset": 1024,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform105",
+        "source": "",
+        "offset": 1028,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform106",
+        "source": "preExposure.scale",
+        "offset": 1032,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform108",
+        "source": "",
+        "offset": 1040,
+        "columns": 4,
+        "rows": 4,
+        "stride": 16,
+        "scalar": "f32"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "name": "nodeUniform112",
+        "source": "",
+        "offset": 1104,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "scalar": "f32"
+      }
+    ],
+    "outputs": 3
+  }
+]

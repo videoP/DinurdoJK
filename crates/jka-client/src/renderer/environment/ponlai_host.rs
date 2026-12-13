@@ -1,0 +1,236 @@
+//! Native cached sky host and explicit experimental HDR settings activation.
+//! SDR and independent sky/cloud selection remain separate work.
+use super::ponlai::{cloud_runtime::ShaderLanguage,generation::Request,host::{FrozenSun,Host}};
+use super::ponlai::{bsp_shadow::{Caster,Pipelines},frozen_shadow::{Fit,Ticket}};
+use crate::pipeline_jobs::PipelineJobKey;
+
+pub(in crate::renderer) struct ShadowPending {
+    pub ticket:Ticket, pub request:Request, pub cache_root:std::path::PathBuf, pub language:ShaderLanguage,
+}
+impl crate::renderer::Renderer {
+    /// Ask the existing pipeline worker for the BSP shadow PSOs. No new PSOs
+    /// are compiled on an ordinary frame or on a time-of-day change.
+    pub(in crate::renderer) fn prepare_ponlai_bsp_shadow(&mut self,language:ShaderLanguage)->Result<bool,String>{
+        if self.ponlai_shadow_pipelines.as_ref().is_some_and(|(l,_)|*l==language){return Ok(true);}
+        let key=PipelineJobKey::new("ponlai-bsp-shadow",0,match language{ShaderLanguage::Wgsl=>0,ShaderLanguage::SlangExperimental=>1});
+        if self.pipeline_jobs.is_failed(key){return Err("Ponlai BSP shadow pipeline worker failed".into());}
+        if let Some(result)=self.pipeline_jobs.take_ready::<Result<Pipelines,String>>(key){
+            self.ponlai_shadow_pipelines=Some((language,result?));return Ok(true);
+        }
+        let device=self.device.clone();let layout=self.shadow_caster_layout.clone();let surface=self.surface_layout.clone();
+        self.pipeline_jobs.request(key,"Ponlai BSP shadow casters",move||Pipelines::new(&device,layout,&surface,language));Ok(false)
+    }
+    /// Call only once pipelines are ready, using the actual classified static
+    /// caster set, frozen material clock and map coordinate transform. No
+    /// guessed closed-solid classification or fabricated shadow texture.
+    pub(in crate::renderer) fn begin_ponlai_bsp_capture(&mut self,cache_root:std::path::PathBuf,request:Request,language:ShaderLanguage,fit:Fit,size:u32,engine_to_metres:glam::Mat4,eye:glam::Vec3,shader_time:f32,casters:&[Caster])->Result<(),String>{
+        let (route,pipelines)=self.ponlai_shadow_pipelines.as_ref().ok_or("Ponlai BSP shadow pipelines not prepared")?;
+        if *route!=language{return Err("Ponlai BSP shadow shader route mismatch".into());}
+        let world=self.world.as_ref().ok_or("Ponlai BSP shadow requires a loaded world")?;
+        let ticket=pipelines.start(&self.device,&self.queue,world,fit,size,engine_to_metres,eye,shader_time,casters)?;
+        // Supersede any older generation without removing its displayed cube.
+        if let Some(host)=self.ponlai_host.as_mut(){host.suspend();}
+        self.ponlai_shadow_pending=Some(ShadowPending{ticket,request,cache_root,language});Ok(())
+    }
+    /// Single frozen capture entry for the future settings owner. Call on a
+    /// settled settings change, not per frame; false means only PSO preparation
+    /// was queued. The caller must supply a classified, current static caster
+    /// set, a frozen material clock and explicit scene light placement.
+    pub(in crate::renderer) fn begin_ponlai_environment_capture(
+        &mut self,cache_root:std::path::PathBuf,language:ShaderLanguage,
+        mut input:super::ponlai::frozen_request::Inputs,weather:&super::ponlai::weather::Weather,
+        engine_eye:glam::Vec3,ground_reference:f32,target_metres:glam::Vec3,
+        light_distance_metres:f32,receiver_floor_metres:f32,key_lift:bool,
+        shadow_size:u32,shader_time:f32,casters:&[Caster],
+    )->Result<bool,String>{
+        if !engine_eye.is_finite()||!light_distance_metres.is_finite()||light_distance_metres<=0.
+            ||!shader_time.is_finite(){return Err("invalid Ponlai environment shadow placement".into());}
+        // Don't repeatedly assemble large state or render depth while a PSO is pending.
+        if !self.prepare_ponlai_bsp_shadow(language)?{return Ok(false);}
+        let transform=super::ponlai::bsp_shadow::engine_metres(ground_reference)?;
+        input.eye=transform.transform_point3(engine_eye);
+        let request=input.assemble(weather,key_lift)?;
+        let (direction,_meter_height)=request.state.lifted_key(key_lift)?;
+        let key=glam::Vec3::from_array(direction.map(|v|v as f32)).normalize();
+        let light=target_metres+key*light_distance_metres;
+        let world=self.world.as_ref().ok_or("Ponlai capture requires a loaded world")?;
+        let fit=super::ponlai::bsp_shadow::fit_casters(world,casters,transform,light,target_metres,key,receiver_floor_metres)?;
+        self.begin_ponlai_bsp_capture(cache_root,request,language,fit,shadow_size,transform,engine_eye,shader_time,casters)?;
+        Ok(true)
+    }
+    pub(in crate::renderer) fn poll_ponlai_bsp_capture(&mut self){
+        let Some(pending)=self.ponlai_shadow_pending.as_mut() else{return;};
+        let _=self.device.poll(wgpu::PollType::Poll);
+        match pending.ticket.try_take(){
+            Ok(None)=>{},
+            Ok(Some(sun))=>{let p=self.ponlai_shadow_pending.take().unwrap();if let Err(e)=self.request_ponlai_cached_sky(p.cache_root,p.request,sun,p.language){eprintln!("[PONLAI] shadow request: {e}");}},
+            Err(e)=>{self.ponlai_shadow_pending=None;eprintln!("[PONLAI] shadow snapshot: {e}");}
+        }
+    }
+    /// Called by a future environment producer with a complete immutable scene
+    /// snapshot. All normal sky settings still follow the existing renderer.
+    pub(in crate::renderer) fn request_ponlai_cached_sky(&mut self,cache_root:std::path::PathBuf,request:Request,sun:FrozenSun,language:ShaderLanguage)->Result<(),String>{
+        if self.ponlai_host.is_none(){self.ponlai_host=Some(Host::new(cache_root));}
+        self.ponlai_host.as_mut().unwrap().desire(request,sun,language)
+    }
+    pub(in crate::renderer) fn clear_ponlai_cached_request(&mut self){self.ponlai_shadow_pending=None;if let Some(host)=self.ponlai_host.as_mut(){host.clear();}self.ponlai_cached_sky=None;}
+    /// Do not carry a prior map's frozen depth texture or old panorama into a new map.
+    pub(in crate::renderer) fn reset_ponlai_cached_world(&mut self){
+        self.ponlai_selection=Selection::default();
+        self.ponlai_shadow_pending=None;
+        self.pipeline_jobs.cancel_slot("ponlai-bsp-shadow",0);
+        if self.ponlai_host.take().is_some(){
+            self.pipeline_jobs.cancel_slot("ponlai-native",0);
+            self.pipeline_jobs.cancel_slot("ponlai-bsp-display",0);
+        }
+        self.ponlai_cached_sky=None;
+    }
+}
+
+/// Settings-owned cached sky. The anchor is frozen at selection; walking never requests
+/// new captures. Like Blue Water's baked sky: while a setting moves, small one-cycle
+/// previews (no disk cache) follow it as fast as they complete; after a short quiet
+/// period the full capture replaces the last preview. The last complete cube stays drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SelectionKey { hour: u32, moon: u32, slang: bool, clouds: bool, stops: i32,
+    /// Weather preset, engine wind (speed, direction bits), cover override, fog switches,
+    /// MOON elevation/turn (centidegrees), full face size.
+    weather: u8, wind: [u32;2], cover: u32, fog: u8, moon_at: [i32;2], size: u32,
+    /// Upstream debug tunables (clouds, decked-sky haze).
+    tune: u64 }
+#[derive(Default)]
+pub(in crate::renderer) struct Selection {
+    observed: Option<(SelectionKey, std::time::Instant)>,
+    submitted: Option<SelectionKey>,
+    previewed: Option<SelectionKey>,
+    anchor: Option<glam::Vec3>,
+    /// The last EV read back from a displayed cube's meter (PreExposure.ts: P follows the
+    /// last reading; a scene cut, here a new map, resets it to the fresh load's).
+    last_ev: Option<f64>,
+}
+impl Selection {
+    pub(in crate::renderer) fn active(&self)->bool { self.observed.is_some() }
+}
+/// Drag preview, like Blue Water's live clear-sky rebake: full face size, no cloud-view
+/// settle (the dome's own cloud panorama), a smaller frozen shadow and one haze subsample.
+const PREVIEW_SHADOW: u32 = 1024;
+const QUIET: std::time::Duration = std::time::Duration::from_millis(350);
+impl crate::renderer::Renderer {
+    pub(in crate::renderer) fn tick_ponlai_selection(&mut self, eye:glam::Vec3, shader_time:f32) {
+        if self.sky_backend != 2 || self.fast_sky != 0 || self.sky_fractal_override || crate::renderer::collision_world_only() {
+            if self.ponlai_selection.active() { self.reset_ponlai_cached_world(); }
+            return;
+        }
+        if self.world.is_none() || !eye.is_finite() { return; }
+        if let Some(sky)=self.ponlai_cached_sky.as_mut() {
+            if let Some((ev,stored))=sky.poll_exposure(&self.device) {
+                let want=super::ponlai::frozen_request::pre_exposure_stops(Some(ev));
+                self.ponlai_selection.last_ev=Some(ev);
+                if want!=stored { eprintln!("[PONLAI] metered EV {ev:.2}: pre-exposure P {stored} -> {want}, recapturing"); }
+            }
+        }
+        let env=self.blue_water_environment;
+        // The Moon editor's position (Blue Water's model), as upstream MOON elevation/turn.
+        let (moon_elevation,moon_azimuth)=self.blue_water_moon_angles();
+        let (moon_up,moon_turn)=super::ponlai::day_cycle::moon_placement(crate::renderer::lighting::sun::moon_vector(moon_elevation,moon_azimuth).to_array().map(f64::from));
+        let wind=self.weather_wind.sanitize();
+        let key=SelectionKey {hour:self.ponlai_hour.to_bits(),moon:env.moon_phase.to_bits(),slang:self.shader_input_mode==5,clouds:self.ponlai_clouds_enabled,
+            stops:super::ponlai::frozen_request::pre_exposure_stops(self.ponlai_selection.last_ev),
+            weather:env.ponlai_weather,wind:[wind.speed.to_bits(),wind.direction.to_bits()],cover:env.ponlai_cloud_cover.to_bits(),
+            fog:u8::from(env.ponlai_day_fog)|u8::from(env.ponlai_sea_fog)<<1,
+            moon_at:[(moon_up*100.).round() as i32,(moon_turn*100.).round() as i32],
+            size:super::blue_water_sky::baked_sky_face_size(self.picmip),
+            tune:ponlai_tune(&env.ponlai_tune).digest()};
+        let now=std::time::Instant::now();
+        if self.ponlai_selection.observed.map(|(k,_)|k)!=Some(key) {
+            // A new P from the meter is not a settings edit: full capture, no quiet period or preview.
+            let p_only=self.ponlai_selection.observed.is_some_and(|(k,_)|SelectionKey{stops:key.stops,..k}==key);
+            let at=if p_only {now.checked_sub(QUIET).unwrap_or(now)} else {now};
+            self.ponlai_selection.observed=Some((key,at));
+            if p_only { self.ponlai_selection.previewed=Some(key); }
+        }
+        if self.ponlai_shadow_pending.is_some(){ self.poll_ponlai_bsp_capture(); }
+        if self.ponlai_selection.submitted==Some(key) { return; }
+        let quiet=now.duration_since(self.ponlai_selection.observed.unwrap().1)>=QUIET;
+        let preview_busy=self.ponlai_shadow_pending.is_some()||self.ponlai_host.as_ref().is_some_and(|h|h.preview_busy());
+        let preview=if quiet { false }
+            else if self.ponlai_selection.previewed!=Some(key) && !preview_busy { true }
+            else { return };
+        let language=if key.slang {ShaderLanguage::SlangExperimental}else{ShaderLanguage::Wgsl};
+        match self.prepare_ponlai_bsp_shadow(language) {
+            Ok(false)=>return,
+            Err(e)=>{self.ponlai_selection.submitted=Some(key);eprintln!("[PONLAI] shadow preparation failed: {e}");return;},
+            Ok(true)=>{},
+        }
+        if preview { self.ponlai_selection.previewed=Some(key); } else { self.ponlai_selection.submitted=Some(key); }
+        self.submit_ponlai_capture(key,eye,shader_time,language,preview);
+    }
+
+    fn submit_ponlai_capture(&mut self,key:SelectionKey,eye:glam::Vec3,shader_time:f32,language:ShaderLanguage,preview:bool) {
+        use super::ponlai::{Medium,View,weather::{Weather,Sky},frozen_request::Inputs,bsp_shadow::{self,Sides}};
+        use crate::materials::CullMode;
+        let eye=*self.ponlai_selection.anchor.get_or_insert(eye);
+        // Static BSP has no island-style object topology classification. Use
+        // its authored face culling; never claim it is closed or apply the
+        // upstream closed-solid push to an unclassified surface.
+        let world=self.world.as_ref().unwrap();
+        let casters:Vec<_>=bsp_shadow::candidates(world).map(|coarse_index| {
+            let sides=match world.coarse_batches[coarse_index].source.pipeline.cull {
+                CullMode::Back=>Sides::AuthoredFront,
+                CullMode::Front=>Sides::OpenBack,
+                CullMode::None=>Sides::TwoSided,
+            };
+            Caster {coarse_index,sides}
+        }).collect();
+        let mut lo=glam::Vec3::splat(f32::INFINITY);
+        let mut hi=glam::Vec3::splat(f32::NEG_INFINITY);
+        for c in &casters {
+            let b=&world.coarse_batches[c.coarse_index];
+            lo=lo.min(glam::Vec3::from_array(b.bounds_min));hi=hi.max(glam::Vec3::from_array(b.bounds_max));
+        }
+        if !lo.is_finite() || !hi.is_finite() || !lo.cmple(hi).all(){eprintln!("[PONLAI] map has no eligible static BSP casters");return;}
+        // Host policy: use the lowest static caster as the ground reference;
+        // retain actual camera location. This is JKA map placement, not a
+        // replacement for any upstream atmospheric or cloud equation.
+        let ground=lo.y.min(eye.y);
+        let transform=match bsp_shadow::engine_metres(ground){Ok(t)=>t,Err(e)=>{eprintln!("[PONLAI] {e}");return;}};
+        let centre=transform.transform_point3((lo+hi)*0.5);
+        let extent=transform.transform_vector3(hi-lo).length().max(1.0);
+        // The engine's wind (Weather page): its velocity in map XY is renderer (x,-y) in Ponlai's
+        // x,z; Ponlai's heading is where the wind comes from (axis = -[cos h, sin h]): h = 180 - d.
+        let [wind_speed,wind_direction]=key.wind.map(f32::from_bits);
+        let heading=f64::from((180.0-wind_direction).rem_euclid(360.0));
+        let sky=[Sky::Clear,Sky::Fair,Sky::Cloudy,Sky::Overcast][usize::from(key.weather.min(3))];
+        let weather=if key.clouds{match Weather::new(sky,None,Some(heading)){Ok(w)=>w,Err(e)=>{eprintln!("[PONLAI] weather: {e}");return;}}}else{Weather::cloudless()};
+        let h=weather.state().wind_direction.to_radians();
+        let cover=f32::from_bits(key.cover);
+        let size=key.size;
+        // Upstream's top cloud quality tier traces the cloud view at 0.6 of the display.
+        let view=((size as f32*0.6).round() as u32).max(8);
+        let input=Inputs {hour:f32::from_bits(key.hour),lunar_phase:f64::from(f32::from_bits(key.moon)),scene_time:0.,
+            wind_axis:[-h.cos(),-h.sin()],displacement:[0.;2],gust_time:0.,
+            eye:glam::Vec3::ZERO,medium:Medium::default(),atmosphere:View::default(),measured_ev:self.ponlai_selection.last_ev,
+            sky_fill:1.,exposure_offset:0.,cube_size:size,cloud_view_size:[view;2],haze_subsamples:if preview{1}else{4},
+            light_taps:6,band_push:0.,day_fog:key.fog&1!=0,sea_fog:key.fog&2!=0,
+            moon:[f64::from(key.moon_at[0])/100.,f64::from(key.moon_at[1])/100.],
+            cloud_cover:(key.clouds&&cover>=0.).then_some(f64::from(cover)),
+            wind_speed:Some(f64::from(wind_speed/crate::ocean::OCEAN_UNITS_PER_METER)),
+            settle_cycles:if preview{0}else{super::ponlai::cloud_schedule::SETTLE_CYCLES},cached:!preview,
+            tune:ponlai_tune(&self.blue_water_environment.ponlai_tune)};
+        match self.begin_ponlai_environment_capture(self.ponlai_cache_root.clone(),language,input,&weather,eye,ground,centre,
+            extent*2.,0.,true,if preview{PREVIEW_SHADOW}else{2048},shader_time,&casters){
+            Ok(true)=>if !preview {eprintln!("[PONLAI] queued frozen sky at {:.2} h, {}x{} faces, clouds={} {:?}, moon {:.1}/{:.1} deg, wind {:.1} m/s, {:?}, {} caster batches",
+                self.ponlai_hour,size,size,key.clouds,sky,f64::from(key.moon_at[0])/100.,f64::from(key.moon_at[1])/100.,wind_speed/crate::ocean::OCEAN_UNITS_PER_METER,language,casters.len())},
+            Ok(false)=>if preview {self.ponlai_selection.previewed=None} else {self.ponlai_selection.submitted=None},
+            Err(e)=>eprintln!("[PONLAI] capture request failed: {e}"),
+        }
+    }
+}
+
+/// The menu's per-weather tunables as the port's upstream Tune (clamped to upstream's ranges).
+fn ponlai_tune(t:&crate::blue_water_environment::PonlaiTune)->super::ponlai::tune::Tune{
+    let f=|v:[f32;4]|v.map(f64::from);
+    super::ponlai::tune::Tune{base:f(t.base),top:f(t.top),kind:f(t.kind),spread:f(t.spread),far_fade:f(t.far_fade),shadow_density:f(t.shadow_density),
+        haze:f(t.haze),sigma_red:f(t.sigma_red),sigma_blue:f(t.sigma_blue),aerosol_scale:f(t.aerosol_scale),aerosol_height:f(t.aerosol_height),
+        top_scale:f(t.top_scale),width_scale:f(t.width_scale)}.sanitized()
+}

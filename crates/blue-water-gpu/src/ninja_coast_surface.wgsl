@@ -149,6 +149,8 @@ fn ninja_coast_behind(screen: vec2<f32>, size: vec2<f32>, pixel_depth: f32, open
     return NinjaCoastBehind(select(open_deep, gathered.scene_depth, received), weights, received);
 }
 fn ninja_coast_contains(grid: vec2<f32>) -> bool {
+    // A whirlpool's funnel (its own pipeline) replaces the sea inside its radius.
+    if jka_vortex_hole(grid) { return false; }
     if jka_water_contains(grid) { return true; }
     let uv = ninja_uv(grid);
     if any(uv <= vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0)) { return false; }

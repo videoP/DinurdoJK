@@ -803,6 +803,8 @@ impl App {
             ocean_settings_open: false,
             authored_oceans: Vec::new(),
             map_authored_oceans: Vec::new(),
+            map_vortices: Vec::new(),
+            local_vortices: Vec::new(),
             sailing_ocean_states: Default::default(),
             sailing_weather_states: Default::default(),
             sailing_sea_published: None,
@@ -980,6 +982,11 @@ impl App {
         // before the renderer exists. +commands run later and so override them.
         app.restore_seta_cvars();
         app.run_startup_autoexec();
+        // Benchmark mode 0 must be selected before the first renderer, not
+        // merely before +devmap; avoid compiling a configured mode 5 at startup.
+        if crate::slang_runtime::gpl_bench_map().is_some() {
+            app.video.fragment_shader_mode = 0;
+        }
         // A direct launch can display the loading HUD before request_map runs.
         // Freeze its row set using the final active settings (including a
         // first-run quality preset), just as later map requests do.

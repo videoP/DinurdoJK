@@ -1113,6 +1113,10 @@ pub struct App {
     ocean_settings_open: bool,
     authored_oceans: Vec<crate::ocean::authoring::AuthoredOcean>,
     map_authored_oceans: Vec<crate::ocean::authoring::AuthoredOcean>,
+    /// The map's jaPRO whirlpools (`misc_sailing_current type vortex`) and the
+    /// client-only ones placed with `spawnvortex`; both drawn as Fluid Ninja funnels.
+    map_vortices: Vec<jka_movement::SailingVortex>,
+    local_vortices: Vec<jka_movement::SailingVortex>,
     /// Last `CS_SAILING_OCEANS + i` pushed into the jaPRO prediction backend.
     sailing_ocean_states: [Option<Vec<u8>>; 8],
     /// Last `CS_DYNAMIC_WEATHER + i` pushed into the jaPRO prediction backend.

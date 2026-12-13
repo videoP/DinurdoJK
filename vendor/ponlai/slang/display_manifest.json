@@ -1,0 +1,134 @@
+[
+  {
+    "group": "native-display",
+    "input": "display-incident-meter.vert.wgsl",
+    "source": "display-incident-meter.vert.wgsl.slang",
+    "stage": "vertex",
+    "entry": "main",
+    "wgsl_sha256": "be425a48feea1a3951231cb4bec0ea474b27b5cb32499dfb5ff62ba0f5ed3717",
+    "validated": false,
+    "status": "source-generated-not-compiled",
+    "sha256": "604959d303a5259997263e7c0246b36f39aa17f57e27d9ce1a8282abe0981dde"
+  },
+  {
+    "group": "native-display",
+    "input": "display-incident-meter.frag.wgsl",
+    "source": "display-incident-meter.frag.wgsl.slang",
+    "stage": "fragment",
+    "entry": "main",
+    "wgsl_sha256": "099b9bd550e84c3a891b7964cecd14b10c4a9dad896ea5c1452a7bf70e000671",
+    "validated": false,
+    "status": "source-generated-not-compiled",
+    "sha256": "582d1f4c29c753c7ab4ba8f420cf1265f83afa189d34226638affc5330ebdf6a"
+  },
+  {
+    "group": "native-display",
+    "input": "display-LocalTone.Luma.vert.wgsl",
+    "source": "display-LocalTone.Luma.vert.wgsl.slang",
+    "stage": "vertex",
+    "entry": "main",
+    "wgsl_sha256": "c2f4ba234a9e3d643a3ad1c0244bf5689f8e5ac2d49f8bfd48d6846dcbae02e1",
+    "validated": false,
+    "status": "source-generated-not-compiled",
+    "sha256": "1418a91f4122b6d4a65ec1235bfde7abd2f652b27e70018db1d5eee80c8f6980"
+  },
+  {
+    "group": "native-display",
+    "input": "display-LocalTone.Luma.frag.wgsl",
+    "source": "display-LocalTone.Luma.frag.wgsl.slang",
+    "stage": "fragment",
+    "entry": "main",
+    "wgsl_sha256": "2fef9959f5fd0300fc0df7cfe93869b41b09bc21f88d8f9255c3763ff9849cec",
+    "validated": false,
+    "status": "source-generated-not-compiled",
+    "sha256": "07e99593ceb9f9fd2f3b171e46797acfd69d156cba86f1e90cf036f819c7e759"
+  },
+  {
+    "group": "native-display",
+    "input": "display-LocalTone.Grid.vert.wgsl",
+    "source": "display-LocalTone.Grid.vert.wgsl.slang",
+    "stage": "vertex",
+    "entry": "main",
+    "wgsl_sha256": "2d7d01a5201f2cc38039108b80e91c5323603a60b59fef5d6d4a6f6110409055",
+    "validated": false,
+    "status": "source-generated-not-compiled",
+    "sha256": "23811b6842efb79a39baf6e83ff6451cbce839802d3b5139767fae6f7f752ebb"
+  },
+  {
+    "group": "native-display",
+    "input": "display-LocalTone.Grid.frag.wgsl",
+    "source": "display-LocalTone.Grid.frag.wgsl.slang",
+    "stage": "fragment",
+    "entry": "main",
+    "wgsl_sha256": "76b078ff5bc83d838290e85cd97f7810dc94d39883f5e18812cbbee9ae5c8b02",
+    "validated": false,
+    "status": "source-generated-not-compiled",
+    "sha256": "68ef6aa9cfc99244de138b37d410cab434d17dfef0cd4afd159798f089f4767f"
+  },
+  {
+    "group": "native-display",
+    "input": "display-LocalTone.GridX.vert.wgsl",
+    "source": "display-LocalTone.GridX.vert.wgsl.slang",
+    "stage": "vertex",
+    "entry": "main",
+    "wgsl_sha256": "8a5f3508b2b2407a44b6182c312cab601d30239a490afb571921d4a88b4612b1",
+    "validated": false,
+    "status": "source-generated-not-compiled",
+    "sha256": "1f42f30a4243753c7524d0e46b78c87d7c619b876cf9759c5e7cf562c181a557"
+  },
+  {
+    "group": "native-display",
+    "input": "display-LocalTone.GridX.frag.wgsl",
+    "source": "display-LocalTone.GridX.frag.wgsl.slang",
+    "stage": "fragment",
+    "entry": "main",
+    "wgsl_sha256": "da34eb4716564ca57077a1fe4d70221c05c67b8661627bd3bb7a049f60fea72e",
+    "validated": false,
+    "status": "source-generated-not-compiled",
+    "sha256": "a8fa62f921dab275937b77c501faea719427ab01c03c5dfc65aa466f03e524b9"
+  },
+  {
+    "group": "native-display",
+    "input": "display-LocalTone.GridY.vert.wgsl",
+    "source": "display-LocalTone.GridY.vert.wgsl.slang",
+    "stage": "vertex",
+    "entry": "main",
+    "wgsl_sha256": "48923211440769bc170d7b63f1e0e53f826e99ba15c92ebbd26dea031cecd849",
+    "validated": false,
+    "status": "source-generated-not-compiled",
+    "sha256": "9848e690e46a2f823108e29ceee0d17b13c969413cd16de29b0ef1b3a7308433"
+  },
+  {
+    "group": "native-display",
+    "input": "display-LocalTone.GridY.frag.wgsl",
+    "source": "display-LocalTone.GridY.frag.wgsl.slang",
+    "stage": "fragment",
+    "entry": "main",
+    "wgsl_sha256": "f90b510f67c1b27f7a2c91b9b86439f2f72f060a13b49509d3d5e2b7b2bb49c9",
+    "validated": false,
+    "status": "source-generated-not-compiled",
+    "sha256": "3a5edad57865508c2a807fd26456cd0099b45e47292eae4c73ad8eacea40998c"
+  },
+  {
+    "group": "native-display",
+    "input": "display-grade.vert.wgsl",
+    "source": "display-grade.vert.wgsl.slang",
+    "stage": "vertex",
+    "entry": "main",
+    "wgsl_sha256": "5abff9be73204562d26ff12af6327c2dea6c3bedc5bdcdf6ec5d8401968e2f96",
+    "validated": false,
+    "status": "source-generated-not-compiled",
+    "sha256": "c83b2f5cdb805fdab012c71b584b144e942bd5fac6ef6a5235014d69d30722e8"
+  },
+  {
+    "group": "native-display",
+    "input": "display-grade.frag.wgsl",
+    "source": "display-grade.frag.wgsl.slang",
+    "stage": "fragment",
+    "entry": "main",
+    "wgsl_sha256": "98a2cbc63acf2bdffccb99382061ec623ac10e01012fb8a3efa80cc6b281b04b",
+    "validated": false,
+    "status": "source-generated-not-compiled",
+    "sha256": "6a4713770c735408cfb458f2092a9a8ed7c06aab28f6fa5dd2f0e319ad026e64"
+  }
+]

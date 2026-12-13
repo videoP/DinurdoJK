@@ -416,6 +416,7 @@ impl Renderer {
         if self.size.width == 0 || self.size.height == 0 {
             return Ok(FrameInfo::default());
         }
+
         // Rendering-only model kill switch. Simulation and network state live
         // upstream and are unaffected by this visual diagnostic.
         let dynamic_models = if frame_probe.skip_dynamic_models {
@@ -762,6 +763,9 @@ impl Renderer {
             };
         let dof_frame_active = dof_frame_active && self.ensure_dof_pipeline();
         let frame_time = fixed_shader_time().unwrap_or_else(|| self.scene_time.unwrap_or_else(||self.started.elapsed().as_secs_f32()));
+        if !preparation_only && (self.sky_backend == 2 || self.ponlai_selection.active()) {
+            self.tick_ponlai_selection(camera.position, frame_time);
+        }
         let frame_delta = if self.previous_frame_time > 0.0 {
             (frame_time - self.previous_frame_time).clamp(0.0, 0.25)
         } else {
@@ -4567,6 +4571,26 @@ impl Renderer {
         } else {
             self.config.format
         };
+        // Only a host-supplied frozen request creates this controller.
+        let ponlai_target = crate::renderer::environment::ponlai::bsp_display::Target {
+            format: flare_scene_format, samples: self.msaa_samples, sdr: !self.hdr_enabled,
+        };
+        if let Some(host) = self.ponlai_host.as_mut().filter(|_| self.sky_backend == 2 && self.fast_sky == 0) {
+            host.tick(&self.device, &self.queue, &mut self.pipeline_jobs, ponlai_target, &mut self.ponlai_cached_sky);
+        }
+        // Ponlai owns the BSP sky only when its published cube and target pipeline
+        // are both compatible. First-generation and resize must not mask vanilla sky.
+        let ponlai_sky_visible = self.sky_backend == 2 && self.fast_sky == 0 && !self.sky_fractal_override
+            && !crate::renderer::collision_world_only()
+            && self.ponlai_cached_sky.as_ref().is_some_and(|sky| sky.ready(ponlai_target, self.clouds_enabled));
+        if ponlai_sky_visible {
+            if let Some(sky) = self.ponlai_cached_sky.as_ref() {
+                sky.update_camera(&self.queue, view_proj, [render_width, render_height], false);
+                if let Some((_, matrix)) = sky_portal_view {
+                    sky.update_camera(&self.queue, matrix, [render_width, render_height], true);
+                }
+            }
+        }
         // Evaluate before SMAA mutably borrows self.smaa_target for the rest of
         // the frame. Calling an &self helper after start_frame() triggers E0502.
         let precipitation_haze_mask_active = plan.use_post
@@ -4812,7 +4836,7 @@ impl Renderer {
                 // r_cloudShadows 0: no ground-map march at all, and no receiver reads the stale map.
                 atmosphere.clouds.set_ground_shadows(self.cloud_shadows_enabled);
                 // Authored JKA sky polygons also receive the cached cloud panorama (clouds only).
-                atmosphere.set_vanilla_sky_surfaces(self.sky_backend == 0 && self.fast_sky == 0
+                atmosphere.set_vanilla_sky_surfaces((self.sky_backend == 0 || self.sky_backend == 2) && self.fast_sky == 0
                     && !(crate::renderer::collision_world_only() && self.world.is_some()));
                 if atmosphere.cached_relight_environment_key != cached_relight_environment_key
                     && cached_relight_environment_key.is_some() {
@@ -4894,7 +4918,9 @@ impl Renderer {
                         Some(self.ocean_optics.submerged_scene()),
                         self.ocean_settings.interaction.then_some(&self.ocean_interaction.render),
                         self.river_ninja_entities.as_deref().map(Vec::as_slice).unwrap_or(&[]),
-                        |coast| super::super::live_river::load_ninja_ocean_assets(&self.device,&self.queue,&self.base,self.detail_texture_game.as_deref(),coast));
+                        |coast| super::super::live_river::load_ninja_ocean_assets(&self.device,&self.queue,&self.base,self.detail_texture_game.as_deref(),coast),
+                        &self.ocean_vortices,
+                        || super::super::live_river::load_ninja_vortex_assets(&self.device, &self.queue, &self.base, self.detail_texture_game.as_deref()));
                     self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::OceanPrepare, true);
                     if let Some(started) = native_prepare_started {
                         info.ocean.native_cpu.prepare_ms += started.elapsed().as_secs_f64() * 1000.0;
@@ -5225,7 +5251,7 @@ impl Renderer {
                     if portal_depth_mode == 1 {
                         portal_depth_candidates.push(batch_index);
                     }
-                    if self.sky_backend == 1 && self.blue_water_sky.is_some() && batch.source.pipeline.class == DrawClass::Sky && !batch.is_inline_entity {
+                    if (ponlai_sky_visible || (self.sky_backend == 1 && self.blue_water_sky.is_some())) && batch.source.pipeline.class == DrawClass::Sky && !batch.is_inline_entity {
                         continue;
                     }
                     if current_pipeline != Some(batch.source.pipeline) {
@@ -5257,8 +5283,13 @@ impl Renderer {
                     if capture_api_calls { info.perf_encode_calls.world_helper_draw_indexed = info.perf_encode_calls.world_helper_draw_indexed.saturating_add(1); }
                     draw_world_batch_secondary(&mut sky_pass, batch, 0..1, None);
                 }
-                if let Some(atmosphere) = self.blue_water_sky.as_ref().filter(|_| self.sky_backend == 1 || (self.clouds_enabled)) {
-                    if atmosphere.bind_portal(&mut sky_pass) {
+                let physical_portal_bound = if ponlai_sky_visible {
+                    self.ponlai_cached_sky.as_ref().is_some_and(|sky| sky.bind(&mut sky_pass, true))
+                } else {
+                    self.blue_water_sky.as_ref().filter(|_| self.sky_backend == 1 || self.clouds_enabled)
+                        .is_some_and(|atmosphere| if self.sky_backend == 2 { atmosphere.bind_clouds_only(&mut sky_pass, true) } else { atmosphere.bind_portal(&mut sky_pass) })
+                };
+                if physical_portal_bound {
                     for &index in indices {
                         let batch = &portal_batches[index];
                         if !batch.is_inline_entity && batch.source.pipeline.class == DrawClass::Sky
@@ -5266,6 +5297,14 @@ impl Renderer {
                             draw_world_batch_secondary(&mut sky_pass, batch, 0..1, None);
                         }
                     }
+                }
+                if ponlai_sky_visible && self.clouds_enabled && self.blue_water_sky.as_ref().is_some_and(|s| s.bind_clouds_only(&mut sky_pass, true)) {
+                    for &index in indices {
+                        let batch = &portal_batches[index];
+                        if !batch.is_inline_entity && batch.source.pipeline.class == DrawClass::Sky
+                            && !(batch.source.force_sight_only && !force_sight_on || hidden_bsp_model_surface(self.draw_bsp_model_surfaces, batch, &world.material_debug)) {
+                            draw_world_batch_secondary(&mut sky_pass, batch, 0..1, None);
+                        }
                     }
                 }
                 drop(sky_pass);
@@ -5664,13 +5703,13 @@ impl Renderer {
             // after the opaque world (see the skybox code in bsp_lean.wgsl).
             // Anything else keeps the per-pixel BSP sky for this frame.
             let mut sky_box_batch: Option<&WorldBatch> = None;
-            let blue_sky_path = native_sky_visible
-                && self.blue_water_sky.is_some() && !sky_portal_drawn;
+            let blue_sky_path = (ponlai_sky_visible || (native_sky_visible
+                && self.blue_water_sky.is_some())) && !sky_portal_drawn;
             let mut sky_cloud_batches: [Option<&WorldBatch>; 4] = [None; 4];
             let mut sky_box_path = false;
             // A sky portal view already filled the background (the BSP sky
             // stages are skipped below as well).
-            if sky_box_allowed && !sky_portal_drawn {
+            if sky_box_allowed && !sky_portal_drawn && !ponlai_sky_visible {
                 let mut eligible = true;
                 let mut clouds = 0usize;
                 let mut any_sky = false;
@@ -6497,9 +6536,14 @@ impl Renderer {
             world_encoding!(false);
             if (blue_sky_path || (self.clouds_enabled && !sky_portal_drawn))
                 && self.blue_sky_diag & 1 == 0 {
-                if let Some(atmosphere) = self.blue_water_sky.as_ref() {
+                if ponlai_sky_visible || self.blue_water_sky.is_some() {
                     self.gpu_profiler.write_render_pass_timestamp(&mut pass, GpuPass::BlueWaterSkyDraw, false);
-                    if atmosphere.bind(&mut pass) {
+                    let bound = if ponlai_sky_visible {
+                        self.ponlai_cached_sky.as_ref().is_some_and(|sky| sky.bind(&mut pass, false))
+                    } else {
+                        self.blue_water_sky.as_ref().is_some_and(|sky| if self.sky_backend == 2 { sky.bind_clouds_only(&mut pass, false) } else { sky.bind(&mut pass) })
+                    };
+                    if bound {
                     for &index in active.indices {
                         let batch = &active.batches[index];
                         if batch.source.pipeline.class != DrawClass::Sky || batch.is_inline_entity
@@ -6510,6 +6554,15 @@ impl Renderer {
                             info.perf_encode_calls.world_helper_draw_indexed = info.perf_encode_calls.world_helper_draw_indexed.saturating_add(1);
                         }
                     }
+                    }
+                    if ponlai_sky_visible && self.clouds_enabled && self.blue_water_sky.as_ref().is_some_and(|s| s.bind_clouds_only(&mut pass, false)) {
+                        for &index in active.indices {
+                            let batch = &active.batches[index];
+                            if batch.source.pipeline.class != DrawClass::Sky || batch.is_inline_entity
+                                || !batch_area_visible(batch, effective_area_mask)
+                                || (batch.source.force_sight_only && !force_sight_on || hidden_bsp_model_surface(self.draw_bsp_model_surfaces, batch, &world.material_debug)) { continue; }
+                            draw_world_batch(&mut pass, batch, 0..1, None);
+                        }
                     }
                     self.gpu_profiler.write_render_pass_timestamp(&mut pass, GpuPass::BlueWaterSkyDraw, true);
                     pass.set_bind_group(0, &self.camera_bind_group, &[]);

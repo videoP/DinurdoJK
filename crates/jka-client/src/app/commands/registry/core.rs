@@ -625,6 +625,9 @@ commands! {
         let words: Vec<_> = command.split_whitespace().collect();
         match words.as_slice() {
             [_verb] => {
+                if crate::slang_runtime::gpl_bench_map().is_some() {
+                    eprintln!("[GPL BENCH] event=script-quit unix_us={}", crate::slang_runtime::gpl_bench_stamp());
+                }
                 self.request_quit();
                 CommandResult::Status
             }

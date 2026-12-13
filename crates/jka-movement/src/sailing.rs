@@ -25,6 +25,46 @@ impl SailingSpawn {
     }
 }
 
+/// A `misc_sailing_current` whirlpool, read as `Sail_misc_sailing_current`
+/// (native/japro_sailing.c) reads it for the BG current: origin = the origin key
+/// plus the brush model's centre, radius = half the smaller XY extent (>= 16),
+/// `type` "vortex" (the default), `direction` sign (+1 counter-clockwise from above).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SailingVortex {
+    pub origin: [f32; 3],
+    pub radius: f32,
+    pub direction: f32,
+}
+
+/// The map's whirlpools, in entity order (the first `MAX_SAILING_CURRENTS` 32 currents,
+/// as the BG table keeps them).
+pub fn sailing_vortices(entities: &[SailingSpawn]) -> Vec<SailingVortex> {
+    const MAX_SAILING_CURRENTS: usize = 32;
+    let value = |entity: &SailingSpawn, key: &str| {
+        entity.pairs.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.clone())
+    };
+    let float = |text: &str| text.trim().split_whitespace().next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+    let mut out = Vec::new();
+    let mut currents = 0usize;
+    for entity in entities {
+        if !value(entity, "classname").is_some_and(|c| c.eq_ignore_ascii_case("misc_sailing_current")) { continue; }
+        if currents >= MAX_SAILING_CURRENTS { break; }
+        let Some((mins, maxs)) = entity.model_bounds else { continue; };
+        let mut origin = [0.0f32; 3];
+        if let Some(text) = value(entity, "origin") {
+            for (slot, part) in origin.iter_mut().zip(text.split_whitespace()) { *slot = part.parse().unwrap_or(0.0); }
+        }
+        let origin = std::array::from_fn(|i| origin[i] + (mins[i] + maxs[i]) * 0.5);
+        let radius = (maxs[0] - mins[0]).min(maxs[1] - mins[1]) * 0.5;
+        if radius < 16.0 { continue; }
+        if !value(entity, "type").is_none_or(|t| t.eq_ignore_ascii_case("vortex")) { continue; }
+        currents += 1;
+        let direction = value(entity, "direction").map_or(1.0, |d| float(&d));
+        out.push(SailingVortex { origin, radius, direction: if direction < 0.0 { -1.0 } else { 1.0 } });
+    }
+    out
+}
+
 /// Drop every ocean, shore and current (map change or disconnect).
 pub fn sailing_reset() {
     let _guard = NativeGuard::new();

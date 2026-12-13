@@ -1,0 +1,680 @@
+{
+  "version": 1,
+  "materials": [
+    {
+      "key": "jka_hmm_corpus/textures/desert/rockwall2",
+      "category": "Rock / cliff",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/desert/rockwall2.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/desert/t_rockwall1",
+      "category": "Rock / cliff",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/desert/t_rockwall1.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/factory/outside_rock1b",
+      "category": "Rock / cliff",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/factory/outside_rock1b.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/h_evil/evil_rock12",
+      "category": "Rock / cliff",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/h_evil/evil_rock12.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/hoth/rock_huge_snow",
+      "category": "Rock / cliff",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/hoth/rock_huge_snow.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/korriban/os_rock",
+      "category": "Rock / cliff",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/korriban/os_rock.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/rift/blackrock2",
+      "category": "Rock / cliff",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/rift/blackrock2.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/taspir/taspir_rock5",
+      "category": "Rock / cliff",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/taspir/taspir_rock5.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/yavin/rockmossy",
+      "category": "Rock / cliff",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/yavin/rockmossy.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/quicktrip/rock_sandstone",
+      "category": "Rock / cliff",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/quicktrip/rock_sandstone.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/bounty/sand",
+      "category": "Sand / dirt / gravel",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/bounty/sand.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/danger/sand_rough",
+      "category": "Sand / dirt / gravel",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/danger/sand_rough.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/danger/sanddunes",
+      "category": "Sand / dirt / gravel",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/danger/sanddunes.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/desert/sandfloor2",
+      "category": "Sand / dirt / gravel",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/desert/sandfloor2.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/desert/sandfloor2_tread",
+      "category": "Sand / dirt / gravel",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/desert/sandfloor2_tread.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/korriban/os_sand",
+      "category": "Sand / dirt / gravel",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/korriban/os_sand.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/quicktrip/dirt_sand",
+      "category": "Sand / dirt / gravel",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/quicktrip/dirt_sand.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/yavin/dugdirt",
+      "category": "Sand / dirt / gravel",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/yavin/dugdirt.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/yavin/s_mud2",
+      "category": "Sand / dirt / gravel",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/yavin/s_mud2.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/yavin/ground",
+      "category": "Sand / dirt / gravel",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/yavin/ground.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/yavin/templewall_1",
+      "category": "Brick / stone blocks",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/yavin/templewall_1.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/yavin/goldblock3",
+      "category": "Brick / stone blocks",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/yavin/goldblock3.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/yavin/tileblock",
+      "category": "Brick / stone blocks",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/yavin/tileblock.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/korriban/k_wall6",
+      "category": "Brick / stone blocks",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/korriban/k_wall6.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/korriban/k_wall7",
+      "category": "Brick / stone blocks",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/korriban/k_wall7.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/yavin/stonewall2",
+      "category": "Brick / stone blocks",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/yavin/stonewall2.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/korriban/k_wall2",
+      "category": "Brick / stone blocks",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/korriban/k_wall2.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/yavin/wblock",
+      "category": "Brick / stone blocks",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/yavin/wblock.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/korriban/k_wall11",
+      "category": "Brick / stone blocks",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/korriban/k_wall11.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/yavin/stonepanel04",
+      "category": "Brick / stone blocks",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/yavin/stonepanel04.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/bespin/wall_panel",
+      "category": "Metal / panels",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/bespin/wall_panel.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/byss/isd_basepanel1",
+      "category": "Metal / panels",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/byss/isd_basepanel1.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/danger/panels_ext",
+      "category": "Metal / panels",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/danger/panels_ext.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/doomgiver/metalpanel1gd",
+      "category": "Metal / panels",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/doomgiver/metalpanel1gd.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/factory/s_panel",
+      "category": "Metal / panels",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/factory/s_panel.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/doomgiver/metalpanel7d",
+      "category": "Metal / panels",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/doomgiver/metalpanel7d.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/imperial/crate_panels",
+      "category": "Metal / panels",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/imperial/crate_panels.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/rail/brasspanel",
+      "category": "Metal / panels",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/rail/brasspanel.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/taspir/panelling1",
+      "category": "Metal / panels",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/taspir/panelling1.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/quicktrip/qt_wall_insets",
+      "category": "Metal / panels",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/quicktrip/qt_wall_insets.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/bounty/hexfloor",
+      "category": "Tiles / paving",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/bounty/hexfloor.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/bounty/new_hexfloor",
+      "category": "Tiles / paving",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/bounty/new_hexfloor.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/korriban/k_basicfloor",
+      "category": "Tiles / paving",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/korriban/k_basicfloor.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/yavin/paved",
+      "category": "Tiles / paving",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/yavin/paved.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/yavin/stone_tile2",
+      "category": "Tiles / paving",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/yavin/stone_tile2.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/yavin/crackfloor",
+      "category": "Tiles / paving",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/yavin/crackfloor.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/yavin/stone_walk",
+      "category": "Tiles / paving",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/yavin/stone_walk.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/rooftop/office_floor1",
+      "category": "Tiles / paving",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/rooftop/office_floor1.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/hoth/h_floor",
+      "category": "Tiles / paving",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/hoth/h_floor.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/byss/floor_byss",
+      "category": "Tiles / paving",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/byss/floor_byss.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/byss/byss_crate_top",
+      "category": "Mechanical / crates",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/byss/byss_crate_top.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/cairn/c_crate",
+      "category": "Mechanical / crates",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/cairn/c_crate.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/desert/crate2_lid",
+      "category": "Mechanical / crates",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/desert/crate2_lid.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/desert/vent_plate",
+      "category": "Mechanical / crates",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/desert/vent_plate.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/factory/newcrate4_side",
+      "category": "Mechanical / crates",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/factory/newcrate4_side.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/factory/outerwall_pipes",
+      "category": "Mechanical / crates",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/factory/outerwall_pipes.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/imperial/wall_vent",
+      "category": "Mechanical / crates",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/imperial/wall_vent.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/rail/rail_crate2_top",
+      "category": "Mechanical / crates",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/rail/rail_crate2_top.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/wedge/w_pipejoint",
+      "category": "Mechanical / crates",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/wedge/w_pipejoint.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/yavin/met_grate01",
+      "category": "Mechanical / crates",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/yavin/met_grate01.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/hoth/snow_01",
+      "category": "Organic / irregular",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/hoth/snow_01.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/hoth/ice",
+      "category": "Organic / irregular",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/hoth/ice.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/hoth/h_outground_2",
+      "category": "Organic / irregular",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/hoth/h_outground_2.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/yavin/treebarkstump",
+      "category": "Organic / irregular",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/yavin/treebarkstump.png"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/imperial/grass_ground",
+      "category": "Organic / irregular",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/imperial/grass_ground.png"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/rooftop/office_floor_carpet",
+      "category": "Organic / irregular",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/rooftop/office_floor_carpet.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/desert/stucco",
+      "category": "Organic / irregular",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/desert/stucco.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/desert/stucco_grime",
+      "category": "Organic / irregular",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/desert/stucco_grime.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/factory/darkmetal",
+      "category": "Organic / irregular",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/factory/darkmetal.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/taspir/rustmetal1",
+      "category": "Organic / irregular",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/taspir/rustmetal1.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/colors/gray",
+      "category": "Flat / control",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/colors/gray.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/colors/black",
+      "category": "Flat / control",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/colors/black.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/kejim/flatwhite",
+      "category": "Flat / control",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/kejim/flatwhite.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/cairn/basicltgray",
+      "category": "Flat / control",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/cairn/basicltgray.jpg"
+      }
+    },
+    {
+      "key": "jka_hmm_corpus/textures/rooftop/office_wall_basic",
+      "category": "Flat / control",
+      "selected": true,
+      "normalConfirmed": false,
+      "inputs": {
+        "diffuse": "JKA_HMM_Corpus/textures/rooftop/office_wall_basic.jpg"
+      }
+    }
+  ]
+}

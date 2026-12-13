@@ -344,6 +344,7 @@ impl Renderer {
         ui_state.chat_emoji_atlas.clone_from(&self.ui_state.chat_emoji_atlas);
         ui_state.shader_compile_hud.clone_from(&self.ui_state.shader_compile_hud);
         ui_state.fluid_spawn_progress = self.ui_state.fluid_spawn_progress;
+        ui_state.ponlai_sky_progress = self.ui_state.ponlai_sky_progress;
         self.ui_state = ui_state;
         if needs_key_atlas {
             self.load_ui_key_atlas_now();
@@ -478,8 +479,13 @@ impl Renderer {
         if self.pipeline_jobs.take_cache_save_request() {
             crate::pipeline_cache::save_in_background();
         }
-        if self.ui_state.shader_compile_hud != status {
+        let sky = if self.ponlai_shadow_pending.is_some(){Some(("Frozen BSP shadow / readback",0,0))}else{self.ponlai_host.as_ref().and_then(|host| host.hud_progress())};
+        let old_sky = self.ui_state.ponlai_sky_progress.map(|p| (p.label,p.completed,p.total));
+        if self.ui_state.shader_compile_hud != status || old_sky != sky {
             self.ui_state.shader_compile_hud = status;
+            self.ui_state.ponlai_sky_progress = sky.map(|(label, completed, total)| crate::ui::MapLoadingBar {
+                phase: crate::ui::MapLoadingPhase::Gpu, label, completed, total, skipped: false, no_work: false,
+            });
             self.rebuild_retained_ui();
         }
     }

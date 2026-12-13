@@ -319,6 +319,10 @@ impl Index {
 // The worker owns this cache; readers in vote() may share it. No solver-frame
 // code uses it. Keep one cell size and cap the retained column/interval data.
 type Interval = (f32, f32, u32);
+// Keep a bounded hot region around the source, rather than filling a cache
+// from a map-wide traversal and then clearing it on the next spawn.
+const CACHE_RADIUS_CELLS: f64 = 256.0;
+const CACHE_RECENTER_CELLS: f64 = 128.0;
 const MAX_CACHED_COLUMNS: usize = 524_288;
 const MAX_CACHED_INTERVALS: usize = 4_194_304;
 
@@ -338,9 +342,11 @@ pub(crate) struct SamplingCache {
     tried_world_index: bool,
     world_index: bool,
     samples: RwLock<ColumnSamples>,
+    sample_center: Option<[f64; 2]>,
     hits: AtomicUsize,
     retained: usize,
     misses: AtomicUsize,
+    bypasses: AtomicUsize,
 }
 
 impl SamplingCache {
@@ -348,7 +354,7 @@ impl SamplingCache {
         Self { local_only: true, ..Self::default() }
     }
 
-    fn prepare(&mut self, geometry: &CaptureGeometry, region: Region) -> Result<(), String> {
+    fn prepare(&mut self, geometry: &CaptureGeometry, region: Region, seed: [f32; 3]) -> Result<(), String> {
         if self.cell != Some(region.cell.to_bits()) {
             *self = Self { local_only: self.local_only, ..Self::default() };
             self.all = items(geometry, region.cell);
@@ -379,13 +385,40 @@ impl SamplingCache {
             self.region = Some(region);
         }
         let samples = self.samples.get_mut().expect("river sampling cache");
-        if samples.values.len() >= MAX_CACHED_COLUMNS || samples.intervals >= MAX_CACHED_INTERVALS {
+        let centre = [f64::from(seed[0]), f64::from(seed[1])];
+        // A full cache is useful, not invalid. Only recenter when moving
+        // outside the hot region's inner half; nearby sources keep samples.
+        if self.sample_center.is_none_or(|old| (0..2).any(|a|
+            (old[a] - centre[a]).abs() > CACHE_RECENTER_CELLS * region.cell)) {
             *samples = ColumnSamples::default();
+            self.sample_center = Some(centre);
         }
         self.retained = samples.values.len();
         self.hits.store(0, Ordering::Relaxed);
         self.misses.store(0, Ordering::Relaxed);
+        self.bypasses.store(0, Ordering::Relaxed);
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SampleResult { Hit, Miss, Bypass }
+
+#[derive(Default)]
+struct SampleCounts { hits: usize, misses: usize, bypasses: usize }
+
+impl SampleCounts {
+    fn add(&mut self, result: SampleResult) {
+        match result {
+            SampleResult::Hit => self.hits += 1,
+            SampleResult::Miss => self.misses += 1,
+            SampleResult::Bypass => self.bypasses += 1,
+        }
+    }
+    fn report(&self, sampling: &SamplingCache) {
+        sampling.hits.fetch_add(self.hits, Ordering::Relaxed);
+        sampling.misses.fetch_add(self.misses, Ordering::Relaxed);
+        sampling.bypasses.fetch_add(self.bypasses, Ordering::Relaxed);
     }
 }
 
@@ -410,10 +443,41 @@ impl<'a> Context<'a> {
     }
 
     fn collect(&self, c: [u32; 2], out: &mut Vec<Interval>) {
+        match self.collect_uncounted(c, out) {
+            SampleResult::Hit => &self.sampling.hits,
+            SampleResult::Miss => &self.sampling.misses,
+            SampleResult::Bypass => &self.sampling.bypasses,
+        }.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn collect_uncounted(&self, c: [u32; 2], out: &mut Vec<Interval>) -> SampleResult {
         out.clear();
         let p = self.region.centre(c);
-        // Use exact f32 sample coordinates, never quantize a point to another
-        // column: the source-specific pass must see the same solid intervals.
+        let index_cell = if self.sampling.world_index {
+            self.sampling.region.expect("prepared region").cell_of(p)
+        } else { Some(c) };
+        let ids = index_cell.map_or(&[][..], |cell|
+            self.sampling.index.as_ref().expect("prepared index").at(cell));
+        let hot = self.sampling.sample_center.is_some_and(|centre| (0..2).all(|a|
+            (f64::from(p[a]) - centre[a]).abs() < CACHE_RADIUS_CELLS * self.region.cell));
+        // Large maps may traverse tens of millions of columns. Outside the
+        // shared hot region, sample only this pass's eligible items directly
+        // into the caller's scratch buffer. No hash, lock, allocation or copy.
+        let direct = |out: &mut Vec<Interval>| {
+            for &id in ids {
+                let local = self.local_ids[id as usize];
+                if local == UNSET { continue; }
+                if let Some((lo, hi)) = sample(&self.sampling.all[id as usize], self.geometry, p) {
+                    out.push((lo, hi, local));
+                }
+            }
+        };
+        if !hot {
+            direct(out);
+            return SampleResult::Bypass;
+        }
+        // Exact world sample coordinates; source height filtering is applied
+        // on read. Preserve the original ordering of geometry IDs.
         let key = p.map(f32::to_bits);
         let append = |raw: &[Interval], out: &mut Vec<Interval>| {
             for &(lo, hi, id) in raw {
@@ -424,21 +488,19 @@ impl<'a> Context<'a> {
         {
             let cache = self.sampling.samples.read().expect("river samples");
             if let Some(raw) = cache.values.get(&key) {
-                self.sampling.hits.fetch_add(1, Ordering::Relaxed);
                 append(raw, out);
-                return;
+                return SampleResult::Hit;
+            }
+            if cache.values.len() >= MAX_CACHED_COLUMNS || cache.intervals >= MAX_CACHED_INTERVALS {
+                drop(cache);
+                direct(out);
+                return SampleResult::Bypass;
             }
         }
-        self.sampling.misses.fetch_add(1, Ordering::Relaxed);
         let mut raw = Vec::new();
-        let index_cell = if self.sampling.world_index {
-            self.sampling.region.expect("prepared region").cell_of(p)
-        } else { Some(c) };
-        if let Some(index_cell) = index_cell {
-            for &id in self.sampling.index.as_ref().expect("prepared index").at(index_cell) {
-                if let Some((lo, hi)) = sample(&self.sampling.all[id as usize], self.geometry, p) {
-                    raw.push((lo, hi, id));
-                }
+        for &id in ids {
+            if let Some((lo, hi)) = sample(&self.sampling.all[id as usize], self.geometry, p) {
+                raw.push((lo, hi, id));
             }
         }
         append(&raw, out);
@@ -448,6 +510,7 @@ impl<'a> Context<'a> {
             cache.intervals += raw.len();
             cache.values.insert(key, raw.into_boxed_slice());
         }
+        SampleResult::Miss
     }
 }
 
@@ -695,8 +758,13 @@ pub struct Stats {
     pub vote_ms: f64,
     pub overhang_ms: f64,
     pub retained_columns: usize,
+    pub cached_columns: usize,
     pub sample_hits: usize,
     pub sample_misses: usize,
+    pub sample_bypasses: usize,
+    pub region_dims: [u32; 2],
+    pub overhang_candidates: usize,
+    pub overhang_cells: usize,
 }
 
 pub struct Classified {
@@ -734,7 +802,7 @@ pub(crate) fn classify_cached(
     let started = std::time::Instant::now();
     let cap = level + LEVEL_MARGIN;
     let climb = (region.cell as f32).max(8.0);
-    sampling.prepare(geometry, region)?;
+    sampling.prepare(geometry, region, seed)?;
     let rect_lo = region.min.map(|v| v as f32);
     let rect_hi: [f32; 2] = std::array::from_fn(|a| (region.min[a] + f64::from(region.dims[a]) * region.cell) as f32);
     let high_ids: Vec<usize> = sampling.all.iter().enumerate().filter_map(|(i, item)|
@@ -936,9 +1004,57 @@ pub(crate) fn classify_cached(
     stats.actor_triangles = actors.len();
     stats.millis = started.elapsed().as_secs_f64() * 1000.0;
     stats.retained_columns = sampling.retained;
+    stats.cached_columns = sampling.samples.read().expect("river samples").values.len();
+    stats.region_dims = region.dims;
+    stats.sample_bypasses = sampling.bypasses.load(Ordering::Relaxed);
     stats.sample_hits = sampling.hits.load(Ordering::Relaxed);
     stats.sample_misses = sampling.misses.load(Ordering::Relaxed);
     Ok(Classified { landscape, actors, references, stats })
+}
+
+// A candidate's state is either absent, unclaimed, or the selected gap.
+// Paged storage replaces millions of hash probes during the overhang flood.
+// Keep the sorted candidate list to preserve the old seed order exactly.
+const PENDING: u32 = u32::MAX - 1;
+struct OverhangCells {
+    chunks_x: u32,
+    chunks: Vec<Vec<u32>>,
+    keys: Vec<[u32; 2]>,
+}
+
+impl OverhangCells {
+    fn new(region: Region) -> Self {
+        let chunks = region.dims.map(|n| n.div_ceil(CHUNK));
+        Self { chunks_x: chunks[0], chunks: vec![Vec::new(); chunks[0] as usize * chunks[1] as usize], keys: Vec::new() }
+    }
+    fn slot(&self, c: [u32; 2]) -> (usize, usize) {
+        (((c[1] / CHUNK) * self.chunks_x + c[0] / CHUNK) as usize,
+         ((c[1] % CHUNK) * CHUNK + c[0] % CHUNK) as usize)
+    }
+    fn get(&self, c: [u32; 2]) -> Option<Option<u32>> {
+        let (chunk, offset) = self.slot(c);
+        match self.chunks[chunk].get(offset).copied().unwrap_or(UNSET) {
+            UNSET => None,
+            PENDING => Some(None),
+            gap => Some(Some(gap)),
+        }
+    }
+    fn add(&mut self, c: [u32; 2]) {
+        let (chunk, offset) = self.slot(c);
+        if self.chunks[chunk].is_empty() {
+            self.chunks[chunk] = vec![UNSET; (CHUNK * CHUNK) as usize];
+        }
+        if self.chunks[chunk][offset] == UNSET {
+            self.chunks[chunk][offset] = PENDING;
+            self.keys.push(c);
+        }
+    }
+    fn claim(&mut self, c: [u32; 2], gap: u32) {
+        let (chunk, offset) = self.slot(c);
+        debug_assert_eq!(self.chunks[chunk][offset], PENDING);
+        debug_assert!(gap < PENDING);
+        self.chunks[chunk][offset] = gap;
+    }
 }
 
 /// Reach covers floors up to the source level + LEVEL_MARGIN, but a discharge
@@ -1010,7 +1126,8 @@ fn open_overhangs(
     }
 
     // 2. Their cells without a reference (unreached and undilated).
-    let mut cells: HashMap<[u32; 2], Option<u32>> = HashMap::new();
+    stats.overhang_candidates = candidates.len();
+    let mut cells = OverhangCells::new(region);
     for &k in &candidates {
         let item = &full.items[k];
         let Some((first, last)) = region.cell_range(item.lo, item.hi) else { continue };
@@ -1018,13 +1135,14 @@ fn open_overhangs(
             if y % 32 == 0 { checkpoint()?; }
             for x in first[0]..=last[0] {
                 let c = [x, y];
-                if references.get(c.map(i64::from)).is_none() && !cells.contains_key(&c) && underside(item, c).is_some() {
-                    cells.entry(c).or_insert(None);
+                if references.get(c.map(i64::from)).is_none() && cells.get(c).is_none() && underside(item, c).is_some() {
+                    cells.add(c);
                 }
             }
         }
     }
-    if cells.is_empty() {
+    stats.overhang_cells = cells.keys.len();
+    if cells.keys.is_empty() {
         return Ok(landscape_floor);
     }
 
@@ -1044,13 +1162,13 @@ fn open_overhangs(
         }
         best.map(|(k, _)| k)
     };
-    let mut keys: Vec<[u32; 2]> = cells.keys().copied().collect();
+    let mut keys = std::mem::take(&mut cells.keys);
     keys.sort_unstable();
     let mut queue = VecDeque::new();
     for (i, &c) in keys.iter().enumerate() {
         if i % 1024 == 0 { checkpoint()?; }
         for n in region.neighbours(c) {
-            if cells.contains_key(&n) {
+            if cells.get(n).is_some() {
                 continue;
             }
             let id = columns.column(n, full, &mut scratch);
@@ -1065,7 +1183,7 @@ fn open_overhangs(
             let id = columns.column(c, full, &mut scratch);
             let (start, _) = columns.spans[id as usize];
             if let Some(k) = level(a, columns.gaps_of(id)) {
-                cells.insert(c, Some(start + k as u32));
+                cells.claim(c, start + k as u32);
                 queue.push_back(c);
                 break;
             }
@@ -1075,25 +1193,25 @@ fn open_overhangs(
     while let Some(c) = queue.pop_front() {
         visited += 1;
         if visited % 1024 == 0 { checkpoint()?; }
-        let Some(Some(g)) = cells.get(&c).copied() else { continue };
+        let Some(Some(g)) = cells.get(c) else { continue };
         let a = columns.gaps[g as usize];
         for n in region.neighbours(c) {
-            if !matches!(cells.get(&n), Some(None)) {
+            if !matches!(cells.get(n), Some(None)) {
                 continue;
             }
             let id = columns.column(n, full, &mut scratch);
             let (start, _) = columns.spans[id as usize];
             if let Some(k) = level(a, columns.gaps_of(id)) {
-                cells.insert(n, Some(start + k as u32));
+                cells.claim(n, start + k as u32);
                 queue.push_back(n);
             }
         }
     }
 
     // 4. Opened floors: the reference, and their floor items stay Landscape.
-    for (i, (&c, &open)) in cells.iter().enumerate() {
+    for (i, &c) in keys.iter().enumerate() {
         if i % 1024 == 0 { checkpoint()?; }
-        let Some(g) = open else { continue };
+        let Some(Some(g)) = cells.get(c) else { continue };
         let floor = columns.gaps[g as usize].floor;
         references.set(c, floor + REFERENCE_LIFT);
         stats.opened += 1;
@@ -1146,14 +1264,16 @@ fn vote(context: &Context<'_>, reached: &[([u32; 2], f32)]) -> (Vec<bool>, Vec<b
         let mut seen = vec![false; count];
         let mut buried = vec![false; count];
         let mut scratch = Vec::new();
+        let mut counts = SampleCounts::default();
         for &(c, floor) in part {
-            context.collect(c, &mut scratch);
+            counts.add(context.collect_uncounted(c, &mut scratch));
             for &(lo, hi, i) in &scratch {
                 seen[i as usize] = true;
                 above[i as usize] |= lo > floor + ABOVE;
                 buried[i as usize] |= hi < floor - ABOVE;
             }
         }
+        counts.report(context.sampling);
         (above, seen, buried)
     };
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);

@@ -1,0 +1,8307 @@
+[
+  {
+    "name": "cloud-init-0-Clouds.SynopticMap",
+    "fields": [
+      {
+        "name": "nodeUniform1",
+        "source": null,
+        "binding": 1,
+        "offset": 0,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "u32",
+        "default": [
+          262144
+        ]
+      }
+    ],
+    "uniform_size": 4,
+    "uniform_binding": 1,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "nodeUniform0",
+        "type": "texture_storage_2d<rgba8unorm, write>",
+        "kind": "storage texture",
+        "resource": "ponlai-synoptic"
+      },
+      {
+        "group": 0,
+        "binding": 1,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform1",
+            "type": "u32"
+          }
+        ],
+        "size": 4
+      }
+    ],
+    "dispatch_count": 262144,
+    "workgroup": [
+      64,
+      1,
+      1
+    ]
+  },
+  {
+    "name": "cloud-init-1-Clouds.FibreFlow",
+    "fields": [
+      {
+        "name": "nodeUniform1",
+        "source": null,
+        "binding": 1,
+        "offset": 0,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "u32",
+        "default": [
+          1048576
+        ]
+      }
+    ],
+    "uniform_size": 4,
+    "uniform_binding": 1,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "nodeUniform0",
+        "type": "texture_storage_2d<rgba16float, write>",
+        "kind": "storage texture",
+        "resource": "(unnamed texture)"
+      },
+      {
+        "group": 0,
+        "binding": 1,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform1",
+            "type": "u32"
+          }
+        ],
+        "size": 4
+      }
+    ],
+    "dispatch_count": 1048576,
+    "workgroup": [
+      64,
+      1,
+      1
+    ]
+  },
+  {
+    "name": "cloud-init-2-Clouds.Weather",
+    "fields": [
+      {
+        "name": "nodeUniform1",
+        "source": null,
+        "binding": 1,
+        "offset": 0,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "u32",
+        "default": [
+          1048576
+        ]
+      }
+    ],
+    "uniform_size": 4,
+    "uniform_binding": 1,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "nodeUniform0",
+        "type": "texture_storage_2d<rgba8unorm, write>",
+        "kind": "storage texture",
+        "resource": "ponlai-weather"
+      },
+      {
+        "group": 0,
+        "binding": 1,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform1",
+            "type": "u32"
+          }
+        ],
+        "size": 4
+      }
+    ],
+    "dispatch_count": 1048576,
+    "workgroup": [
+      64,
+      1,
+      1
+    ]
+  },
+  {
+    "name": "cloud-init-3-Clouds.WeatherBounds",
+    "fields": [
+      {
+        "name": "nodeUniform1",
+        "source": null,
+        "binding": 2,
+        "offset": 0,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "type": "mat3x3<f32>",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform3",
+        "source": null,
+        "binding": 2,
+        "offset": 48,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "u32",
+        "default": [
+          4096
+        ]
+      }
+    ],
+    "uniform_size": 64,
+    "uniform_binding": 2,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "nodeUniform0_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "ponlai-weather"
+      },
+      {
+        "group": 0,
+        "binding": 1,
+        "name": "nodeUniform0",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "ponlai-weather"
+      },
+      {
+        "group": 0,
+        "binding": 2,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform1",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform3",
+            "type": "u32"
+          }
+        ],
+        "size": 64
+      },
+      {
+        "group": 0,
+        "binding": 3,
+        "name": "nodeUniform2",
+        "type": "texture_storage_2d<rgba8unorm, write>",
+        "kind": "storage texture",
+        "resource": "ponlai-bounds"
+      }
+    ],
+    "dispatch_count": 4096,
+    "workgroup": [
+      64,
+      1,
+      1
+    ]
+  },
+  {
+    "name": "cloud-column-top",
+    "fields": [
+      {
+        "name": "nodeUniform0",
+        "source": "atmosphere.sunDir",
+        "binding": 0,
+        "offset": 0,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0.30942637387763805,
+          0.6188527477552761,
+          -0.7219948723811555
+        ]
+      },
+      {
+        "name": "nodeUniform1",
+        "source": "atmosphere.viewHeight",
+        "binding": 0,
+        "offset": 12,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          6360.002
+        ]
+      },
+      {
+        "name": "nodeUniform4",
+        "source": "atmosphere.moonDir",
+        "binding": 0,
+        "offset": 16,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          -1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform5",
+        "source": "atmosphere.rayleighForward",
+        "binding": 0,
+        "offset": 28,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.32
+        ]
+      },
+      {
+        "name": "nodeUniform6",
+        "source": "atmosphere.mieG",
+        "binding": 0,
+        "offset": 32,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.76
+        ]
+      },
+      {
+        "name": "nodeUniform7",
+        "source": "atmosphere.shadowDepth",
+        "binding": 0,
+        "offset": 36,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.55
+        ]
+      },
+      {
+        "name": "nodeUniform8",
+        "source": "atmosphere.shadowSoftness",
+        "binding": 0,
+        "offset": 40,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          3.2
+        ]
+      },
+      {
+        "name": "nodeUniform9",
+        "source": "atmosphere.sunIlluminance",
+        "binding": 0,
+        "offset": 48,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0.6875,
+          0.6875,
+          0.6875
+        ]
+      },
+      {
+        "name": "nodeUniform10",
+        "source": "clouds.openSkyGain.sun",
+        "binding": 0,
+        "offset": 60,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform11",
+        "source": "atmosphere.moonRayleigh",
+        "binding": 0,
+        "offset": 64,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.5492088685277254
+        ]
+      },
+      {
+        "name": "nodeUniform12",
+        "source": "atmosphere.moonMie",
+        "binding": 0,
+        "offset": 68,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          4.0798373090631035
+        ]
+      },
+      {
+        "name": "nodeUniform13",
+        "source": "atmosphere.moonIlluminance",
+        "binding": 0,
+        "offset": 80,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform14",
+        "source": "clouds.openSkyGain.moon",
+        "binding": 0,
+        "offset": 92,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform15",
+        "source": "clouds.columnKey",
+        "binding": 0,
+        "offset": 96,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform16",
+        "source": "clouds.lightDir",
+        "binding": 0,
+        "offset": 112,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0.8097822302530893,
+          0.5722461093788498,
+          -0.1295651568404943
+        ]
+      },
+      {
+        "name": "nodeUniform17",
+        "source": "clouds.weight",
+        "binding": 0,
+        "offset": 124,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.6
+        ]
+      },
+      {
+        "name": "nodeUniform18",
+        "source": "clouds.forwardLevel",
+        "binding": 0,
+        "offset": 128,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1.760311868830005
+        ]
+      },
+      {
+        "name": "nodeUniform19",
+        "source": "clouds.broadShare",
+        "binding": 0,
+        "offset": 132,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform20",
+        "source": "clouds.cloudHeightKm",
+        "binding": 0,
+        "offset": 136,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          6.6
+        ]
+      },
+      {
+        "name": "nodeUniform24",
+        "source": "clouds.narrowLevel",
+        "binding": 0,
+        "offset": 140,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1.760311868830005
+        ]
+      },
+      {
+        "name": "nodeUniform25",
+        "source": null,
+        "binding": 0,
+        "offset": 144,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "u32",
+        "default": [
+          1
+        ]
+      }
+    ],
+    "uniform_size": 160,
+    "uniform_binding": 0,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform0",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform1",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform4",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform5",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform6",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform7",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform8",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform9",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform10",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform11",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform12",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform13",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform14",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform15",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform16",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform17",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform18",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform19",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform20",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform24",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform25",
+            "type": "u32"
+          }
+        ],
+        "size": 160
+      },
+      {
+        "group": 0,
+        "binding": 1,
+        "name": "nodeUniform2_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoSkyRow"
+      },
+      {
+        "group": 0,
+        "binding": 2,
+        "name": "nodeUniform2",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoSkyRow"
+      },
+      {
+        "group": 0,
+        "binding": 3,
+        "name": "nodeUniform3_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoSkyRowMie"
+      },
+      {
+        "group": 0,
+        "binding": 4,
+        "name": "nodeUniform3",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoSkyRowMie"
+      },
+      {
+        "group": 0,
+        "binding": 5,
+        "name": "nodeUniform21_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoInScatter"
+      },
+      {
+        "group": 0,
+        "binding": 6,
+        "name": "nodeUniform21",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoInScatter"
+      },
+      {
+        "group": 0,
+        "binding": 7,
+        "name": "nodeUniform22_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoInScatterMie"
+      },
+      {
+        "group": 0,
+        "binding": 8,
+        "name": "nodeUniform22",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoInScatterMie"
+      },
+      {
+        "group": 0,
+        "binding": 9,
+        "name": "cloudColumnTop",
+        "type": "array< vec4<f32> >",
+        "kind": "storage buffer",
+        "access": "read_write",
+        "resource": "4 x 4"
+      }
+    ],
+    "dispatch_count": 1,
+    "workgroup": [
+      1,
+      1,
+      1
+    ]
+  },
+  {
+    "name": "cloud-panorama",
+    "fields": [
+      {
+        "name": "nodeUniform0",
+        "source": "clouds.phase",
+        "binding": 0,
+        "offset": 0,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform1",
+        "source": "clouds.camY",
+        "binding": 0,
+        "offset": 8,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          15
+        ]
+      },
+      {
+        "name": "nodeUniform2",
+        "source": "clouds.shellBottom",
+        "binding": 0,
+        "offset": 12,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          4000
+        ]
+      },
+      {
+        "name": "nodeUniform3",
+        "source": "clouds.shellThickness",
+        "binding": 0,
+        "offset": 16,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          5200
+        ]
+      },
+      {
+        "name": "nodeUniform4",
+        "source": "clouds.farFade",
+        "binding": 0,
+        "offset": 20,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform5",
+        "source": "clouds.coverage",
+        "binding": 0,
+        "offset": 24,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.28
+        ]
+      },
+      {
+        "name": "nodeUniform6",
+        "source": "clouds.lightDir",
+        "binding": 0,
+        "offset": 32,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0.8097822302530893,
+          0.5722461093788498,
+          -0.1295651568404943
+        ]
+      },
+      {
+        "name": "nodeUniform7",
+        "source": "clouds.cloudType",
+        "binding": 0,
+        "offset": 44,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform8",
+        "source": "clouds.typeSpread",
+        "binding": 0,
+        "offset": 48,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform9",
+        "source": "clouds.density",
+        "binding": 0,
+        "offset": 52,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform10",
+        "source": "clouds.camXZ",
+        "binding": 0,
+        "offset": 56,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform11",
+        "source": "clouds.windOffset",
+        "binding": 0,
+        "offset": 64,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform13",
+        "source": null,
+        "binding": 0,
+        "offset": 80,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "type": "mat3x3<f32>",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform15",
+        "source": "clouds.windN",
+        "binding": 0,
+        "offset": 128,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform16",
+        "source": "clouds.evolve",
+        "binding": 0,
+        "offset": 136,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform18",
+        "source": "clouds.lightTaps.0",
+        "binding": 0,
+        "offset": 144,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "type": "vec4<f32>",
+        "default": [
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform19",
+        "source": "clouds.lightLods.0",
+        "binding": 0,
+        "offset": 160,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform20",
+        "source": "clouds.lightTaps.1",
+        "binding": 0,
+        "offset": 176,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "type": "vec4<f32>",
+        "default": [
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform21",
+        "source": "clouds.lightLods.1",
+        "binding": 0,
+        "offset": 192,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform22",
+        "source": "clouds.lightTaps.2",
+        "binding": 0,
+        "offset": 208,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "type": "vec4<f32>",
+        "default": [
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform23",
+        "source": "clouds.lightLods.2",
+        "binding": 0,
+        "offset": 224,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform24",
+        "source": "clouds.lightTaps.3",
+        "binding": 0,
+        "offset": 240,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "type": "vec4<f32>",
+        "default": [
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform25",
+        "source": "clouds.lightLods.3",
+        "binding": 0,
+        "offset": 256,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform26",
+        "source": "clouds.lightTaps.4",
+        "binding": 0,
+        "offset": 272,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "type": "vec4<f32>",
+        "default": [
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform27",
+        "source": "clouds.lightLods.4",
+        "binding": 0,
+        "offset": 288,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform28",
+        "source": "clouds.lightTaps.5",
+        "binding": 0,
+        "offset": 304,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "type": "vec4<f32>",
+        "default": [
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform29",
+        "source": "clouds.lightLods.5",
+        "binding": 0,
+        "offset": 320,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform30",
+        "source": "clouds.columnSunShare",
+        "binding": 0,
+        "offset": 328,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform31",
+        "source": "clouds.columnLevel",
+        "binding": 0,
+        "offset": 332,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform32",
+        "source": "clouds.lightColor",
+        "binding": 0,
+        "offset": 336,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0.5,
+          0.45,
+          0.38
+        ]
+      },
+      {
+        "name": "nodeUniform33",
+        "source": "clouds.directGain",
+        "binding": 0,
+        "offset": 348,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform35",
+        "source": "clouds.nightAmbient",
+        "binding": 0,
+        "offset": 352,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform36",
+        "source": "clouds.ambientGain",
+        "binding": 0,
+        "offset": 364,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform37",
+        "source": "clouds.deckFlat",
+        "binding": 0,
+        "offset": 368,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform38",
+        "source": "clouds.rain",
+        "binding": 0,
+        "offset": 372,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform39",
+        "source": "clouds.showers",
+        "binding": 0,
+        "offset": 376,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform40",
+        "source": "clouds.heapShowers",
+        "binding": 0,
+        "offset": 380,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform42",
+        "source": "clouds.rainbow",
+        "binding": 0,
+        "offset": 384,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform43",
+        "source": "atmosphere.viewHeight",
+        "binding": 0,
+        "offset": 388,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          6360.002
+        ]
+      },
+      {
+        "name": "nodeUniform46",
+        "source": "atmosphere.sunDir",
+        "binding": 0,
+        "offset": 400,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0.30942637387763805,
+          0.6188527477552761,
+          -0.7219948723811555
+        ]
+      },
+      {
+        "name": "nodeUniform47",
+        "source": "atmosphere.moonDir",
+        "binding": 0,
+        "offset": 416,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          -1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform48",
+        "source": "atmosphere.rayleighForward",
+        "binding": 0,
+        "offset": 428,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.32
+        ]
+      },
+      {
+        "name": "nodeUniform49",
+        "source": "atmosphere.mieG",
+        "binding": 0,
+        "offset": 432,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.76
+        ]
+      },
+      {
+        "name": "nodeUniform50",
+        "source": "atmosphere.shadowDepth",
+        "binding": 0,
+        "offset": 436,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.55
+        ]
+      },
+      {
+        "name": "nodeUniform51",
+        "source": "atmosphere.shadowSoftness",
+        "binding": 0,
+        "offset": 440,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          3.2
+        ]
+      },
+      {
+        "name": "nodeUniform52",
+        "source": "atmosphere.sunIlluminance",
+        "binding": 0,
+        "offset": 448,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0.6875,
+          0.6875,
+          0.6875
+        ]
+      },
+      {
+        "name": "nodeUniform53",
+        "source": "atmosphere.moonRayleigh",
+        "binding": 0,
+        "offset": 460,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.5492088685277254
+        ]
+      },
+      {
+        "name": "nodeUniform54",
+        "source": "atmosphere.moonMie",
+        "binding": 0,
+        "offset": 464,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          4.0798373090631035
+        ]
+      },
+      {
+        "name": "nodeUniform55",
+        "source": "atmosphere.moonIlluminance",
+        "binding": 0,
+        "offset": 480,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform56",
+        "source": "clouds.rainSlant",
+        "binding": 0,
+        "offset": 492,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.4
+        ]
+      },
+      {
+        "name": "nodeUniform57",
+        "source": "clouds.streaks",
+        "binding": 0,
+        "offset": 496,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform58",
+        "source": "clouds.streakHeight",
+        "binding": 0,
+        "offset": 500,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          8500
+        ]
+      },
+      {
+        "name": "nodeUniform59",
+        "source": "clouds.windAxis",
+        "binding": 0,
+        "offset": 504,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform60",
+        "source": "clouds.streakShift.fine",
+        "binding": 0,
+        "offset": 512,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform62",
+        "source": "clouds.streakShift.broad",
+        "binding": 0,
+        "offset": 520,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform63",
+        "source": "clouds.streakPeak",
+        "binding": 0,
+        "offset": 528,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.9
+        ]
+      },
+      {
+        "name": "nodeUniform64",
+        "source": "clouds.streakPatchLow",
+        "binding": 0,
+        "offset": 532,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.2
+        ]
+      },
+      {
+        "name": "nodeUniform65",
+        "source": "clouds.streakPatchHigh",
+        "binding": 0,
+        "offset": 536,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.8
+        ]
+      },
+      {
+        "name": "nodeUniform67",
+        "source": "clouds.streakShift.synoptic",
+        "binding": 0,
+        "offset": 544,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform68",
+        "source": "clouds.streakErode",
+        "binding": 0,
+        "offset": 552,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.5
+        ]
+      },
+      {
+        "name": "nodeUniform69",
+        "source": "clouds.streakFloor",
+        "binding": 0,
+        "offset": 556,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.4
+        ]
+      },
+      {
+        "name": "nodeUniform70",
+        "source": "clouds.streakThin",
+        "binding": 0,
+        "offset": 560,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.5
+        ]
+      },
+      {
+        "name": "nodeUniform71",
+        "source": "clouds.streakFade",
+        "binding": 0,
+        "offset": 564,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1500
+        ]
+      },
+      {
+        "name": "nodeUniform72",
+        "source": "clouds.streakMuFloor",
+        "binding": 0,
+        "offset": 568,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.8
+        ]
+      },
+      {
+        "name": "nodeUniform75",
+        "source": "clouds.streakForwardCap",
+        "binding": 0,
+        "offset": 572,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.99
+        ]
+      },
+      {
+        "name": "nodeUniform76",
+        "source": "clouds.streakLitRadius",
+        "binding": 0,
+        "offset": 576,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          3180000
+        ]
+      },
+      {
+        "name": "nodeUniform78",
+        "source": "clouds.streakSunColour",
+        "binding": 0,
+        "offset": 592,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          1,
+          1,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform79",
+        "source": "clouds.streakLitWidth",
+        "binding": 0,
+        "offset": 604,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          2
+        ]
+      },
+      {
+        "name": "nodeUniform80",
+        "source": "clouds.lightDesaturation",
+        "binding": 0,
+        "offset": 608,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.26
+        ]
+      },
+      {
+        "name": "nodeUniform81",
+        "source": "clouds.moonLight",
+        "binding": 0,
+        "offset": 612,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform82",
+        "source": "clouds.keyDirect",
+        "binding": 0,
+        "offset": 624,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          1,
+          1,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform83",
+        "source": "clouds.ambientDesaturation",
+        "binding": 0,
+        "offset": 636,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.26
+        ]
+      },
+      {
+        "name": "nodeUniform84",
+        "source": "atmosphere.shadowFloor",
+        "binding": 0,
+        "offset": 640,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.15
+        ]
+      },
+      {
+        "name": "nodeUniform86",
+        "source": "atmosphere.fogReach",
+        "binding": 0,
+        "offset": 644,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          30
+        ]
+      },
+      {
+        "name": "nodeUniform87",
+        "source": "clouds.streakAmbient",
+        "binding": 0,
+        "offset": 648,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.9751
+        ]
+      },
+      {
+        "name": "nodeUniform88",
+        "source": "clouds.keyAmbient",
+        "binding": 0,
+        "offset": 656,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          1,
+          1,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform90",
+        "source": "clouds.domeStore",
+        "binding": 0,
+        "offset": 668,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform91",
+        "source": null,
+        "binding": 0,
+        "offset": 672,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform92",
+        "source": null,
+        "binding": 0,
+        "offset": 676,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "u32",
+        "default": [
+          8192
+        ]
+      }
+    ],
+    "uniform_size": 688,
+    "uniform_binding": 0,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform0",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform1",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform2",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform3",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform4",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform5",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform6",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform7",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform8",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform9",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform10",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform11",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform13",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform15",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform16",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform18",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform19",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform20",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform21",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform22",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform23",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform24",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform25",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform26",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform27",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform28",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform29",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform30",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform31",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform32",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform33",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform35",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform36",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform37",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform38",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform39",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform40",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform42",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform43",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform46",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform47",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform48",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform49",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform50",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform51",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform52",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform53",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform54",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform55",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform56",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform57",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform58",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform59",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform60",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform62",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform63",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform64",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform65",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform67",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform68",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform69",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform70",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform71",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform72",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform75",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform76",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform78",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform79",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform80",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform81",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform82",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform83",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform84",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform86",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform87",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform88",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform90",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform91",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform92",
+            "type": "u32"
+          }
+        ],
+        "size": 688
+      },
+      {
+        "group": 0,
+        "binding": 1,
+        "name": "nodeUniform12",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "ponlai-bounds"
+      },
+      {
+        "group": 0,
+        "binding": 2,
+        "name": "nodeUniform14_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "ponlai-weather"
+      },
+      {
+        "group": 0,
+        "binding": 3,
+        "name": "nodeUniform14",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "ponlai-weather"
+      },
+      {
+        "group": 0,
+        "binding": 4,
+        "name": "nodeUniform17_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "ponlaiBaseShape64"
+      },
+      {
+        "group": 0,
+        "binding": 5,
+        "name": "nodeUniform17",
+        "type": "texture_3d<f32>",
+        "kind": "sampled texture",
+        "resource": "ponlaiBaseShape64"
+      },
+      {
+        "group": 0,
+        "binding": 6,
+        "name": "cloudColumnTopRead",
+        "type": "array< vec4<f32> >",
+        "kind": "storage buffer",
+        "access": "read",
+        "resource": "4 x 4"
+      },
+      {
+        "group": 0,
+        "binding": 7,
+        "name": "nodeUniform41_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "rainbowTable"
+      },
+      {
+        "group": 0,
+        "binding": 8,
+        "name": "nodeUniform41",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "rainbowTable"
+      },
+      {
+        "group": 0,
+        "binding": 9,
+        "name": "nodeUniform44_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoSkyRow"
+      },
+      {
+        "group": 0,
+        "binding": 10,
+        "name": "nodeUniform44",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoSkyRow"
+      },
+      {
+        "group": 0,
+        "binding": 11,
+        "name": "nodeUniform45_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoSkyRowMie"
+      },
+      {
+        "group": 0,
+        "binding": 12,
+        "name": "nodeUniform45",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoSkyRowMie"
+      },
+      {
+        "group": 0,
+        "binding": 13,
+        "name": "nodeUniform61_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "streakFibres"
+      },
+      {
+        "group": 0,
+        "binding": 14,
+        "name": "nodeUniform61",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "streakFibres"
+      },
+      {
+        "group": 0,
+        "binding": 15,
+        "name": "nodeUniform66_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "ponlai-synoptic"
+      },
+      {
+        "group": 0,
+        "binding": 16,
+        "name": "nodeUniform66",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "ponlai-synoptic"
+      },
+      {
+        "group": 0,
+        "binding": 17,
+        "name": "nodeUniform73_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoInScatter"
+      },
+      {
+        "group": 0,
+        "binding": 18,
+        "name": "nodeUniform73",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoInScatter"
+      },
+      {
+        "group": 0,
+        "binding": 19,
+        "name": "nodeUniform74_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoInScatterMie"
+      },
+      {
+        "group": 0,
+        "binding": 20,
+        "name": "nodeUniform74",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoInScatterMie"
+      },
+      {
+        "group": 0,
+        "binding": 21,
+        "name": "nodeUniform77_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoTransmittance"
+      },
+      {
+        "group": 0,
+        "binding": 22,
+        "name": "nodeUniform77",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoTransmittance"
+      },
+      {
+        "group": 0,
+        "binding": 23,
+        "name": "nodeUniform85_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoShadowMean"
+      },
+      {
+        "group": 0,
+        "binding": 24,
+        "name": "nodeUniform85",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoShadowMean"
+      },
+      {
+        "group": 0,
+        "binding": 25,
+        "name": "nodeUniform89",
+        "type": "texture_storage_2d<rgba16float, write>",
+        "kind": "storage texture",
+        "resource": "cloudDome"
+      }
+    ],
+    "dispatch_count": 8192,
+    "workgroup": [
+      64,
+      1,
+      1
+    ]
+  },
+  {
+    "name": "cloud-rescale-a",
+    "fields": [
+      {
+        "name": "nodeUniform1",
+        "source": null,
+        "binding": 2,
+        "offset": 0,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "type": "mat3x3<f32>",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform3",
+        "source": "clouds.domeRescale",
+        "binding": 2,
+        "offset": 48,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform4",
+        "source": null,
+        "binding": 2,
+        "offset": 52,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "u32",
+        "default": [
+          262144
+        ]
+      }
+    ],
+    "uniform_size": 64,
+    "uniform_binding": 2,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "nodeUniform0_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "cloudDome"
+      },
+      {
+        "group": 0,
+        "binding": 1,
+        "name": "nodeUniform0",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "cloudDome"
+      },
+      {
+        "group": 0,
+        "binding": 2,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform1",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform3",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform4",
+            "type": "u32"
+          }
+        ],
+        "size": 64
+      },
+      {
+        "group": 0,
+        "binding": 3,
+        "name": "nodeUniform2",
+        "type": "texture_storage_2d<rgba16float, write>",
+        "kind": "storage texture",
+        "resource": "cloudDomeRescale"
+      }
+    ],
+    "dispatch_count": 262144,
+    "workgroup": [
+      64,
+      1,
+      1
+    ]
+  },
+  {
+    "name": "cloud-rescale-b",
+    "fields": [
+      {
+        "name": "nodeUniform2",
+        "source": null,
+        "binding": 3,
+        "offset": 0,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "type": "mat3x3<f32>",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform3",
+        "source": null,
+        "binding": 3,
+        "offset": 48,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "u32",
+        "default": [
+          262144
+        ]
+      }
+    ],
+    "uniform_size": 64,
+    "uniform_binding": 3,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "nodeUniform0",
+        "type": "texture_storage_2d<rgba16float, write>",
+        "kind": "storage texture",
+        "resource": "cloudDome"
+      },
+      {
+        "group": 0,
+        "binding": 1,
+        "name": "nodeUniform1_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "cloudDomeRescale"
+      },
+      {
+        "group": 0,
+        "binding": 2,
+        "name": "nodeUniform1",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "cloudDomeRescale"
+      },
+      {
+        "group": 0,
+        "binding": 3,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform2",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform3",
+            "type": "u32"
+          }
+        ],
+        "size": 64
+      }
+    ],
+    "dispatch_count": 262144,
+    "workgroup": [
+      64,
+      1,
+      1
+    ]
+  },
+  {
+    "name": "cloud-shadow",
+    "fields": [
+      {
+        "name": "nodeUniform0",
+        "source": "clouds.lightDir",
+        "binding": 0,
+        "offset": 0,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0.8097822302530893,
+          0.5722461093788498,
+          -0.1295651568404943
+        ]
+      },
+      {
+        "name": "nodeUniform1",
+        "source": "clouds.shellBottom",
+        "binding": 0,
+        "offset": 12,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          4000
+        ]
+      },
+      {
+        "name": "nodeUniform2",
+        "source": "clouds.shellThickness",
+        "binding": 0,
+        "offset": 16,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          5200
+        ]
+      },
+      {
+        "name": "nodeUniform3",
+        "source": "clouds.coverage",
+        "binding": 0,
+        "offset": 20,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.28
+        ]
+      },
+      {
+        "name": "nodeUniform5",
+        "source": "clouds.camXZ",
+        "binding": 0,
+        "offset": 24,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform6",
+        "source": "clouds.windOffset",
+        "binding": 0,
+        "offset": 32,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform7",
+        "source": "clouds.cloudType",
+        "binding": 0,
+        "offset": 40,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform8",
+        "source": "clouds.typeSpread",
+        "binding": 0,
+        "offset": 44,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform9",
+        "source": "clouds.windN",
+        "binding": 0,
+        "offset": 48,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform10",
+        "source": "clouds.evolve",
+        "binding": 0,
+        "offset": 56,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform12",
+        "source": "clouds.density",
+        "binding": 0,
+        "offset": 60,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform13",
+        "source": "clouds.shadowDensity",
+        "binding": 0,
+        "offset": 64,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform14",
+        "source": "clouds.shadowRow",
+        "binding": 0,
+        "offset": 68,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform15",
+        "source": "clouds.shadowShare",
+        "binding": 0,
+        "offset": 72,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform16",
+        "source": "clouds.shadowRays",
+        "binding": 0,
+        "offset": 76,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "i32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform17",
+        "source": "clouds.shadowDisc",
+        "binding": 0,
+        "offset": 80,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform18",
+        "source": "clouds.shadowAirNarrow",
+        "binding": 0,
+        "offset": 84,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform19",
+        "source": "clouds.deckShadowShare",
+        "binding": 0,
+        "offset": 88,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform22",
+        "source": null,
+        "binding": 0,
+        "offset": 92,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "u32",
+        "default": [
+          8192
+        ]
+      }
+    ],
+    "uniform_size": 96,
+    "uniform_binding": 0,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform0",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform1",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform2",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform3",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform5",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform6",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform7",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform8",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform9",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform10",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform12",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform13",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform14",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform15",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform16",
+            "type": "i32"
+          },
+          {
+            "name": "nodeUniform17",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform18",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform19",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform22",
+            "type": "u32"
+          }
+        ],
+        "size": 96
+      },
+      {
+        "group": 0,
+        "binding": 1,
+        "name": "nodeUniform4_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "ponlai-weather"
+      },
+      {
+        "group": 0,
+        "binding": 2,
+        "name": "nodeUniform4",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "ponlai-weather"
+      },
+      {
+        "group": 0,
+        "binding": 3,
+        "name": "nodeUniform11_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "ponlaiBaseShape64"
+      },
+      {
+        "group": 0,
+        "binding": 4,
+        "name": "nodeUniform11",
+        "type": "texture_3d<f32>",
+        "kind": "sampled texture",
+        "resource": "ponlaiBaseShape64"
+      },
+      {
+        "group": 0,
+        "binding": 5,
+        "name": "cloudDeckMeanRead",
+        "type": "array< vec2<f32> >",
+        "kind": "storage buffer",
+        "access": "read",
+        "resource": "65 x 2"
+      },
+      {
+        "group": 0,
+        "binding": 6,
+        "name": "nodeUniform21",
+        "type": "texture_storage_2d<rgba8unorm, write>",
+        "kind": "storage texture",
+        "resource": "cloudShadow"
+      }
+    ],
+    "dispatch_count": 8192,
+    "workgroup": [
+      64,
+      1,
+      1
+    ]
+  },
+  {
+    "name": "cloud-deck-mean",
+    "fields": [
+      {
+        "name": "nodeUniform0",
+        "source": "clouds.lightDir",
+        "binding": 0,
+        "offset": 0,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0.8097822302530893,
+          0.5722461093788498,
+          -0.1295651568404943
+        ]
+      },
+      {
+        "name": "nodeUniform1",
+        "source": "clouds.shellBottom",
+        "binding": 0,
+        "offset": 12,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          4000
+        ]
+      },
+      {
+        "name": "nodeUniform2",
+        "source": "clouds.shellThickness",
+        "binding": 0,
+        "offset": 16,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          5200
+        ]
+      },
+      {
+        "name": "nodeUniform3",
+        "source": "clouds.coverage",
+        "binding": 0,
+        "offset": 20,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.28
+        ]
+      },
+      {
+        "name": "nodeUniform5",
+        "source": "clouds.camXZ",
+        "binding": 0,
+        "offset": 24,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform6",
+        "source": "clouds.windOffset",
+        "binding": 0,
+        "offset": 32,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform7",
+        "source": "clouds.cloudType",
+        "binding": 0,
+        "offset": 40,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform8",
+        "source": "clouds.typeSpread",
+        "binding": 0,
+        "offset": 44,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform9",
+        "source": "clouds.windN",
+        "binding": 0,
+        "offset": 48,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform10",
+        "source": "clouds.evolve",
+        "binding": 0,
+        "offset": 56,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform12",
+        "source": "clouds.density",
+        "binding": 0,
+        "offset": 60,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform13",
+        "source": "clouds.shadowDensity",
+        "binding": 0,
+        "offset": 64,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform15",
+        "source": null,
+        "binding": 0,
+        "offset": 68,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "u32",
+        "default": [
+          64
+        ]
+      }
+    ],
+    "uniform_size": 80,
+    "uniform_binding": 0,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform0",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform1",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform2",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform3",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform5",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform6",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform7",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform8",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform9",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform10",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform12",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform13",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform15",
+            "type": "u32"
+          }
+        ],
+        "size": 80
+      },
+      {
+        "group": 0,
+        "binding": 1,
+        "name": "nodeUniform4_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "ponlai-weather"
+      },
+      {
+        "group": 0,
+        "binding": 2,
+        "name": "nodeUniform4",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "ponlai-weather"
+      },
+      {
+        "group": 0,
+        "binding": 3,
+        "name": "nodeUniform11_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "ponlaiBaseShape64"
+      },
+      {
+        "group": 0,
+        "binding": 4,
+        "name": "nodeUniform11",
+        "type": "texture_3d<f32>",
+        "kind": "sampled texture",
+        "resource": "ponlaiBaseShape64"
+      },
+      {
+        "group": 0,
+        "binding": 5,
+        "name": "cloudDeckMean",
+        "type": "array< vec2<f32> >",
+        "kind": "storage buffer",
+        "access": "read_write",
+        "resource": "65 x 2"
+      }
+    ],
+    "dispatch_count": 64,
+    "workgroup": [
+      64,
+      1,
+      1
+    ]
+  },
+  {
+    "name": "cloud-deck-mean-sum",
+    "fields": [
+      {
+        "name": "nodeUniform1",
+        "source": null,
+        "binding": 1,
+        "offset": 0,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "u32",
+        "default": [
+          1
+        ]
+      }
+    ],
+    "uniform_size": 4,
+    "uniform_binding": 1,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "cloudDeckMean",
+        "type": "array< vec2<f32> >",
+        "kind": "storage buffer",
+        "access": "read_write",
+        "resource": "65 x 2"
+      },
+      {
+        "group": 0,
+        "binding": 1,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform1",
+            "type": "u32"
+          }
+        ],
+        "size": 4
+      }
+    ],
+    "dispatch_count": 1,
+    "workgroup": [
+      1,
+      1,
+      1
+    ]
+  },
+  {
+    "name": "cloud-view-trace",
+    "fields": [
+      {
+        "name": "nodeUniform0",
+        "source": "clouds.traceWidth",
+        "binding": 0,
+        "offset": 0,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "u32",
+        "default": [
+          640
+        ]
+      },
+      {
+        "name": "nodeUniform1",
+        "source": "clouds.cam.fwd",
+        "binding": 0,
+        "offset": 16,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          0,
+          -1
+        ]
+      },
+      {
+        "name": "nodeUniform2",
+        "source": "clouds.cam.right",
+        "binding": 0,
+        "offset": 32,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          1,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform3",
+        "source": "clouds.slot",
+        "binding": 0,
+        "offset": 48,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform4",
+        "source": "clouds.subPixel",
+        "binding": 0,
+        "offset": 56,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform5",
+        "source": "clouds.viewSize",
+        "binding": 0,
+        "offset": 64,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          2560,
+          1440
+        ]
+      },
+      {
+        "name": "nodeUniform6",
+        "source": "clouds.cam.tan",
+        "binding": 0,
+        "offset": 72,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          1,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform7",
+        "source": "clouds.cam.up",
+        "binding": 0,
+        "offset": 80,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform8",
+        "source": "clouds.camY",
+        "binding": 0,
+        "offset": 92,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          15
+        ]
+      },
+      {
+        "name": "nodeUniform9",
+        "source": "clouds.shellBottom",
+        "binding": 0,
+        "offset": 96,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          4000
+        ]
+      },
+      {
+        "name": "nodeUniform10",
+        "source": "clouds.shellThickness",
+        "binding": 0,
+        "offset": 100,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          5200
+        ]
+      },
+      {
+        "name": "nodeUniform11",
+        "source": "clouds.lowShare",
+        "binding": 0,
+        "offset": 104,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform12",
+        "source": "clouds.haze.layer",
+        "binding": 0,
+        "offset": 112,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          1400,
+          1000000000
+        ]
+      },
+      {
+        "name": "nodeUniform13",
+        "source": "clouds.haze.ground",
+        "binding": 0,
+        "offset": 128,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          14,
+          9.431
+        ]
+      },
+      {
+        "name": "nodeUniform14",
+        "source": "clouds.haze.sigma",
+        "binding": 0,
+        "offset": 140,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform15",
+        "source": "clouds.farFade",
+        "binding": 0,
+        "offset": 144,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform16",
+        "source": "clouds.coverage",
+        "binding": 0,
+        "offset": 148,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.28
+        ]
+      },
+      {
+        "name": "nodeUniform17",
+        "source": "clouds.lightDir",
+        "binding": 0,
+        "offset": 160,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0.8097822302530893,
+          0.5722461093788498,
+          -0.1295651568404943
+        ]
+      },
+      {
+        "name": "nodeUniform18",
+        "source": "clouds.cloudType",
+        "binding": 0,
+        "offset": 172,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform19",
+        "source": "clouds.typeSpread",
+        "binding": 0,
+        "offset": 176,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform20",
+        "source": "clouds.density",
+        "binding": 0,
+        "offset": 180,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform21",
+        "source": "clouds.frameNoise",
+        "binding": 0,
+        "offset": 184,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform22",
+        "source": "clouds.camXZ",
+        "binding": 0,
+        "offset": 192,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform23",
+        "source": "clouds.windOffset",
+        "binding": 0,
+        "offset": 200,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform25",
+        "source": null,
+        "binding": 0,
+        "offset": 208,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "type": "mat3x3<f32>",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform26",
+        "source": "clouds.displayHeight",
+        "binding": 0,
+        "offset": 256,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          4
+        ]
+      },
+      {
+        "name": "nodeUniform28",
+        "source": "clouds.windN",
+        "binding": 0,
+        "offset": 264,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform29",
+        "source": "clouds.evolve",
+        "binding": 0,
+        "offset": 272,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform31",
+        "source": "clouds.lightTaps.0",
+        "binding": 0,
+        "offset": 288,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "type": "vec4<f32>",
+        "default": [
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform32",
+        "source": "clouds.lightLods.0",
+        "binding": 0,
+        "offset": 304,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform33",
+        "source": "clouds.lightTaps.1",
+        "binding": 0,
+        "offset": 320,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "type": "vec4<f32>",
+        "default": [
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform34",
+        "source": "clouds.lightLods.1",
+        "binding": 0,
+        "offset": 336,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform35",
+        "source": "clouds.lightTaps.2",
+        "binding": 0,
+        "offset": 352,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "type": "vec4<f32>",
+        "default": [
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform36",
+        "source": "clouds.lightLods.2",
+        "binding": 0,
+        "offset": 368,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform37",
+        "source": "clouds.lightTaps.3",
+        "binding": 0,
+        "offset": 384,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "type": "vec4<f32>",
+        "default": [
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform38",
+        "source": "clouds.lightLods.3",
+        "binding": 0,
+        "offset": 400,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform39",
+        "source": "clouds.lightTaps.4",
+        "binding": 0,
+        "offset": 416,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "type": "vec4<f32>",
+        "default": [
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform40",
+        "source": "clouds.lightLods.4",
+        "binding": 0,
+        "offset": 432,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform41",
+        "source": "clouds.lightTaps.5",
+        "binding": 0,
+        "offset": 448,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "type": "vec4<f32>",
+        "default": [
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform42",
+        "source": "clouds.lightLods.5",
+        "binding": 0,
+        "offset": 464,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform43",
+        "source": "clouds.columnSunShare",
+        "binding": 0,
+        "offset": 472,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform44",
+        "source": "clouds.columnLevel",
+        "binding": 0,
+        "offset": 476,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform45",
+        "source": "clouds.flashOn",
+        "binding": 0,
+        "offset": 480,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform46",
+        "source": "clouds.flash.0.color",
+        "binding": 0,
+        "offset": 496,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform47",
+        "source": "clouds.flash.0.source",
+        "binding": 0,
+        "offset": 512,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "type": "vec4<f32>",
+        "default": [
+          0,
+          -1000000,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform48",
+        "source": "clouds.flash.1.color",
+        "binding": 0,
+        "offset": 528,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform49",
+        "source": "clouds.flash.1.source",
+        "binding": 0,
+        "offset": 544,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "type": "vec4<f32>",
+        "default": [
+          0,
+          -1000000,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform50",
+        "source": "clouds.flash.2.color",
+        "binding": 0,
+        "offset": 560,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform51",
+        "source": "clouds.flash.2.source",
+        "binding": 0,
+        "offset": 576,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "type": "vec4<f32>",
+        "default": [
+          0,
+          -1000000,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform52",
+        "source": "clouds.flash.3.color",
+        "binding": 0,
+        "offset": 592,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform53",
+        "source": "clouds.flash.3.source",
+        "binding": 0,
+        "offset": 608,
+        "columns": 1,
+        "rows": 4,
+        "stride": 16,
+        "type": "vec4<f32>",
+        "default": [
+          0,
+          -1000000,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform54",
+        "source": "clouds.lightColor",
+        "binding": 0,
+        "offset": 624,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0.5,
+          0.45,
+          0.38
+        ]
+      },
+      {
+        "name": "nodeUniform55",
+        "source": "clouds.directGain",
+        "binding": 0,
+        "offset": 636,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform57",
+        "source": "clouds.nightAmbient",
+        "binding": 0,
+        "offset": 640,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform58",
+        "source": "clouds.ambientGain",
+        "binding": 0,
+        "offset": 652,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform59",
+        "source": "clouds.deckFlat",
+        "binding": 0,
+        "offset": 656,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform60",
+        "source": "clouds.rain",
+        "binding": 0,
+        "offset": 660,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform61",
+        "source": "clouds.showers",
+        "binding": 0,
+        "offset": 664,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform62",
+        "source": "clouds.heapShowers",
+        "binding": 0,
+        "offset": 668,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform64",
+        "source": "clouds.rainbow",
+        "binding": 0,
+        "offset": 672,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform65",
+        "source": "atmosphere.viewHeight",
+        "binding": 0,
+        "offset": 676,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          6360.002
+        ]
+      },
+      {
+        "name": "nodeUniform68",
+        "source": "atmosphere.sunDir",
+        "binding": 0,
+        "offset": 688,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0.30942637387763805,
+          0.6188527477552761,
+          -0.7219948723811555
+        ]
+      },
+      {
+        "name": "nodeUniform69",
+        "source": "atmosphere.moonDir",
+        "binding": 0,
+        "offset": 704,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          -1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform70",
+        "source": "atmosphere.rayleighForward",
+        "binding": 0,
+        "offset": 716,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.32
+        ]
+      },
+      {
+        "name": "nodeUniform71",
+        "source": "atmosphere.mieG",
+        "binding": 0,
+        "offset": 720,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.76
+        ]
+      },
+      {
+        "name": "nodeUniform72",
+        "source": "atmosphere.shadowDepth",
+        "binding": 0,
+        "offset": 724,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.55
+        ]
+      },
+      {
+        "name": "nodeUniform73",
+        "source": "atmosphere.shadowSoftness",
+        "binding": 0,
+        "offset": 728,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          3.2
+        ]
+      },
+      {
+        "name": "nodeUniform74",
+        "source": "atmosphere.sunIlluminance",
+        "binding": 0,
+        "offset": 736,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0.6875,
+          0.6875,
+          0.6875
+        ]
+      },
+      {
+        "name": "nodeUniform75",
+        "source": "atmosphere.moonRayleigh",
+        "binding": 0,
+        "offset": 748,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.5492088685277254
+        ]
+      },
+      {
+        "name": "nodeUniform76",
+        "source": "atmosphere.moonMie",
+        "binding": 0,
+        "offset": 752,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          4.0798373090631035
+        ]
+      },
+      {
+        "name": "nodeUniform77",
+        "source": "atmosphere.moonIlluminance",
+        "binding": 0,
+        "offset": 768,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform78",
+        "source": "clouds.rainSlant",
+        "binding": 0,
+        "offset": 780,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.4
+        ]
+      },
+      {
+        "name": "nodeUniform80",
+        "source": "clouds.writeScale",
+        "binding": 0,
+        "offset": 784,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform83",
+        "source": null,
+        "binding": 0,
+        "offset": 788,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "u32",
+        "default": [
+          230400
+        ]
+      }
+    ],
+    "uniform_size": 800,
+    "uniform_binding": 0,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform0",
+            "type": "u32"
+          },
+          {
+            "name": "nodeUniform1",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform2",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform3",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform4",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform5",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform6",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform7",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform8",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform9",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform10",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform11",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform12",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform13",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform14",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform15",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform16",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform17",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform18",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform19",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform20",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform21",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform22",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform23",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform25",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform26",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform28",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform29",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform31",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform32",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform33",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform34",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform35",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform36",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform37",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform38",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform39",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform40",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform41",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform42",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform43",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform44",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform45",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform46",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform47",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform48",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform49",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform50",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform51",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform52",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform53",
+            "type": "vec4<f32>"
+          },
+          {
+            "name": "nodeUniform54",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform55",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform57",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform58",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform59",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform60",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform61",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform62",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform64",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform65",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform68",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform69",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform70",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform71",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform72",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform73",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform74",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform75",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform76",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform77",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform78",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform80",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform83",
+            "type": "u32"
+          }
+        ],
+        "size": 800
+      },
+      {
+        "group": 0,
+        "binding": 1,
+        "name": "nodeUniform24",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "ponlai-bounds"
+      },
+      {
+        "group": 0,
+        "binding": 2,
+        "name": "nodeUniform27_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "ponlai-weather"
+      },
+      {
+        "group": 0,
+        "binding": 3,
+        "name": "nodeUniform27",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "ponlai-weather"
+      },
+      {
+        "group": 0,
+        "binding": 4,
+        "name": "nodeUniform30_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "ponlaiBaseShape64"
+      },
+      {
+        "group": 0,
+        "binding": 5,
+        "name": "nodeUniform30",
+        "type": "texture_3d<f32>",
+        "kind": "sampled texture",
+        "resource": "ponlaiBaseShape64"
+      },
+      {
+        "group": 0,
+        "binding": 6,
+        "name": "cloudColumnTopRead",
+        "type": "array< vec4<f32> >",
+        "kind": "storage buffer",
+        "access": "read",
+        "resource": "4 x 4"
+      },
+      {
+        "group": 0,
+        "binding": 7,
+        "name": "nodeUniform63_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "rainbowTable"
+      },
+      {
+        "group": 0,
+        "binding": 8,
+        "name": "nodeUniform63",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "rainbowTable"
+      },
+      {
+        "group": 0,
+        "binding": 9,
+        "name": "nodeUniform66_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoSkyRow"
+      },
+      {
+        "group": 0,
+        "binding": 10,
+        "name": "nodeUniform66",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoSkyRow"
+      },
+      {
+        "group": 0,
+        "binding": 11,
+        "name": "nodeUniform67_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoSkyRowMie"
+      },
+      {
+        "group": 0,
+        "binding": 12,
+        "name": "nodeUniform67",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoSkyRowMie"
+      },
+      {
+        "group": 0,
+        "binding": 13,
+        "name": "nodeUniform79",
+        "type": "texture_storage_2d<rgba16float, write>",
+        "kind": "storage texture",
+        "resource": "cloudTrace"
+      },
+      {
+        "group": 0,
+        "binding": 14,
+        "name": "nodeUniform81",
+        "type": "texture_storage_2d<rgba16float, write>",
+        "kind": "storage texture",
+        "resource": "cloudFlashTrace"
+      },
+      {
+        "group": 0,
+        "binding": 15,
+        "name": "nodeUniform82",
+        "type": "texture_storage_2d<rgba16float, write>",
+        "kind": "storage texture",
+        "resource": "cloudTraceDepth"
+      }
+    ],
+    "dispatch_count": 230400,
+    "workgroup": [
+      64,
+      1,
+      1
+    ]
+  },
+  {
+    "name": "cloud-view-high",
+    "fields": [
+      {
+        "name": "nodeUniform0",
+        "source": "clouds.traceWidth",
+        "binding": 0,
+        "offset": 0,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "u32",
+        "default": [
+          640
+        ]
+      },
+      {
+        "name": "nodeUniform1",
+        "source": "clouds.cam.fwd",
+        "binding": 0,
+        "offset": 16,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          0,
+          -1
+        ]
+      },
+      {
+        "name": "nodeUniform2",
+        "source": "clouds.cam.right",
+        "binding": 0,
+        "offset": 32,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          1,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform3",
+        "source": "clouds.slot",
+        "binding": 0,
+        "offset": 48,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform4",
+        "source": "clouds.subPixel",
+        "binding": 0,
+        "offset": 56,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform5",
+        "source": "clouds.viewSize",
+        "binding": 0,
+        "offset": 64,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          2560,
+          1440
+        ]
+      },
+      {
+        "name": "nodeUniform6",
+        "source": "clouds.cam.tan",
+        "binding": 0,
+        "offset": 72,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          1,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform7",
+        "source": "clouds.cam.up",
+        "binding": 0,
+        "offset": 80,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform8",
+        "source": "clouds.streaks",
+        "binding": 0,
+        "offset": 92,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform9",
+        "source": "clouds.camY",
+        "binding": 0,
+        "offset": 96,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          15
+        ]
+      },
+      {
+        "name": "nodeUniform10",
+        "source": "clouds.streakHeight",
+        "binding": 0,
+        "offset": 100,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          8500
+        ]
+      },
+      {
+        "name": "nodeUniform11",
+        "source": "clouds.windAxis",
+        "binding": 0,
+        "offset": 104,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform12",
+        "source": "clouds.camXZ",
+        "binding": 0,
+        "offset": 112,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform13",
+        "source": "clouds.streakShift.fine",
+        "binding": 0,
+        "offset": 120,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform15",
+        "source": "clouds.streakShift.broad",
+        "binding": 0,
+        "offset": 128,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform16",
+        "source": "clouds.streakPeak",
+        "binding": 0,
+        "offset": 136,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.9
+        ]
+      },
+      {
+        "name": "nodeUniform17",
+        "source": "clouds.streakPatchLow",
+        "binding": 0,
+        "offset": 140,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.2
+        ]
+      },
+      {
+        "name": "nodeUniform18",
+        "source": "clouds.streakPatchHigh",
+        "binding": 0,
+        "offset": 144,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.8
+        ]
+      },
+      {
+        "name": "nodeUniform20",
+        "source": "clouds.streakShift.synoptic",
+        "binding": 0,
+        "offset": 152,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform21",
+        "source": "clouds.streakErode",
+        "binding": 0,
+        "offset": 160,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.5
+        ]
+      },
+      {
+        "name": "nodeUniform22",
+        "source": "clouds.streakFloor",
+        "binding": 0,
+        "offset": 164,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.4
+        ]
+      },
+      {
+        "name": "nodeUniform23",
+        "source": "clouds.streakThin",
+        "binding": 0,
+        "offset": 168,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.5
+        ]
+      },
+      {
+        "name": "nodeUniform24",
+        "source": "clouds.streakFade",
+        "binding": 0,
+        "offset": 172,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1500
+        ]
+      },
+      {
+        "name": "nodeUniform25",
+        "source": "clouds.streakMuFloor",
+        "binding": 0,
+        "offset": 176,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.8
+        ]
+      },
+      {
+        "name": "nodeUniform26",
+        "source": "atmosphere.sunDir",
+        "binding": 0,
+        "offset": 192,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0.30942637387763805,
+          0.6188527477552761,
+          -0.7219948723811555
+        ]
+      },
+      {
+        "name": "nodeUniform29",
+        "source": "atmosphere.moonDir",
+        "binding": 0,
+        "offset": 208,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          -1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform30",
+        "source": "clouds.streakForwardCap",
+        "binding": 0,
+        "offset": 220,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.99
+        ]
+      },
+      {
+        "name": "nodeUniform31",
+        "source": "clouds.streakLitRadius",
+        "binding": 0,
+        "offset": 224,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          3180000
+        ]
+      },
+      {
+        "name": "nodeUniform33",
+        "source": "clouds.streakSunColour",
+        "binding": 0,
+        "offset": 240,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          1,
+          1,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform34",
+        "source": "clouds.streakLitWidth",
+        "binding": 0,
+        "offset": 252,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          2
+        ]
+      },
+      {
+        "name": "nodeUniform35",
+        "source": "clouds.lightDesaturation",
+        "binding": 0,
+        "offset": 256,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.26
+        ]
+      },
+      {
+        "name": "nodeUniform36",
+        "source": "atmosphere.moonMie",
+        "binding": 0,
+        "offset": 260,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          4.0798373090631035
+        ]
+      },
+      {
+        "name": "nodeUniform37",
+        "source": "clouds.moonLight",
+        "binding": 0,
+        "offset": 264,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform38",
+        "source": "clouds.keyDirect",
+        "binding": 0,
+        "offset": 272,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          1,
+          1,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform39",
+        "source": "atmosphere.rayleighForward",
+        "binding": 0,
+        "offset": 284,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.32
+        ]
+      },
+      {
+        "name": "nodeUniform40",
+        "source": "clouds.ambientDesaturation",
+        "binding": 0,
+        "offset": 288,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.26
+        ]
+      },
+      {
+        "name": "nodeUniform41",
+        "source": "atmosphere.shadowFloor",
+        "binding": 0,
+        "offset": 292,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.15
+        ]
+      },
+      {
+        "name": "nodeUniform43",
+        "source": "atmosphere.fogReach",
+        "binding": 0,
+        "offset": 296,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          30
+        ]
+      },
+      {
+        "name": "nodeUniform44",
+        "source": "atmosphere.sunIlluminance",
+        "binding": 0,
+        "offset": 304,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0.6875,
+          0.6875,
+          0.6875
+        ]
+      },
+      {
+        "name": "nodeUniform45",
+        "source": "atmosphere.moonRayleigh",
+        "binding": 0,
+        "offset": 316,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.5492088685277254
+        ]
+      },
+      {
+        "name": "nodeUniform46",
+        "source": "atmosphere.moonIlluminance",
+        "binding": 0,
+        "offset": 320,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform47",
+        "source": "clouds.nightAmbient",
+        "binding": 0,
+        "offset": 336,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform48",
+        "source": "clouds.streakAmbient",
+        "binding": 0,
+        "offset": 348,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.9751
+        ]
+      },
+      {
+        "name": "nodeUniform49",
+        "source": "clouds.ambientGain",
+        "binding": 0,
+        "offset": 352,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform50",
+        "source": "clouds.keyAmbient",
+        "binding": 0,
+        "offset": 368,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          1,
+          1,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform52",
+        "source": "clouds.writeScale",
+        "binding": 0,
+        "offset": 380,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform54",
+        "source": null,
+        "binding": 0,
+        "offset": 384,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "type": "mat3x3<f32>",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform55",
+        "source": "clouds.traceSize",
+        "binding": 0,
+        "offset": 432,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          640,
+          360
+        ]
+      },
+      {
+        "name": "nodeUniform57",
+        "source": null,
+        "binding": 0,
+        "offset": 440,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "u32",
+        "default": [
+          230400
+        ]
+      }
+    ],
+    "uniform_size": 448,
+    "uniform_binding": 0,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform0",
+            "type": "u32"
+          },
+          {
+            "name": "nodeUniform1",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform2",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform3",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform4",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform5",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform6",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform7",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform8",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform9",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform10",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform11",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform12",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform13",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform15",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform16",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform17",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform18",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform20",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform21",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform22",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform23",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform24",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform25",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform26",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform29",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform30",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform31",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform33",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform34",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform35",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform36",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform37",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform38",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform39",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform40",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform41",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform43",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform44",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform45",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform46",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform47",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform48",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform49",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform50",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform52",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform54",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform55",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform57",
+            "type": "u32"
+          }
+        ],
+        "size": 448
+      },
+      {
+        "group": 0,
+        "binding": 1,
+        "name": "nodeUniform14_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "streakFibres"
+      },
+      {
+        "group": 0,
+        "binding": 2,
+        "name": "nodeUniform14",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "streakFibres"
+      },
+      {
+        "group": 0,
+        "binding": 3,
+        "name": "nodeUniform19_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "ponlai-synoptic"
+      },
+      {
+        "group": 0,
+        "binding": 4,
+        "name": "nodeUniform19",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "ponlai-synoptic"
+      },
+      {
+        "group": 0,
+        "binding": 5,
+        "name": "nodeUniform27_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoInScatter"
+      },
+      {
+        "group": 0,
+        "binding": 6,
+        "name": "nodeUniform27",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoInScatter"
+      },
+      {
+        "group": 0,
+        "binding": 7,
+        "name": "nodeUniform28_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoInScatterMie"
+      },
+      {
+        "group": 0,
+        "binding": 8,
+        "name": "nodeUniform28",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoInScatterMie"
+      },
+      {
+        "group": 0,
+        "binding": 9,
+        "name": "nodeUniform32_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoTransmittance"
+      },
+      {
+        "group": 0,
+        "binding": 10,
+        "name": "nodeUniform32",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoTransmittance"
+      },
+      {
+        "group": 0,
+        "binding": 11,
+        "name": "nodeUniform42_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoShadowMean"
+      },
+      {
+        "group": 0,
+        "binding": 12,
+        "name": "nodeUniform42",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoShadowMean"
+      },
+      {
+        "group": 0,
+        "binding": 13,
+        "name": "nodeUniform51",
+        "type": "texture_storage_2d<rgba16float, write>",
+        "kind": "storage texture",
+        "resource": "cloudHighTrace"
+      },
+      {
+        "group": 0,
+        "binding": 14,
+        "name": "nodeUniform53_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "cloudTraceDepth"
+      },
+      {
+        "group": 0,
+        "binding": 15,
+        "name": "nodeUniform53",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "cloudTraceDepth"
+      },
+      {
+        "group": 0,
+        "binding": 16,
+        "name": "nodeUniform56",
+        "type": "texture_storage_2d<rgba16float, write>",
+        "kind": "storage texture",
+        "resource": "cloudMotion"
+      }
+    ],
+    "dispatch_count": 230400,
+    "workgroup": [
+      64,
+      1,
+      1
+    ]
+  },
+  {
+    "name": "cloud-view-box",
+    "fields": [
+      {
+        "name": "nodeUniform0",
+        "source": "clouds.traceWidth",
+        "binding": 0,
+        "offset": 0,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "u32",
+        "default": [
+          640
+        ]
+      },
+      {
+        "name": "nodeUniform1",
+        "source": "clouds.cam.fwd",
+        "binding": 0,
+        "offset": 16,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          0,
+          -1
+        ]
+      },
+      {
+        "name": "nodeUniform2",
+        "source": "clouds.cam.right",
+        "binding": 0,
+        "offset": 32,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          1,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform3",
+        "source": "clouds.slot",
+        "binding": 0,
+        "offset": 48,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform4",
+        "source": "clouds.subPixel",
+        "binding": 0,
+        "offset": 56,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform5",
+        "source": "clouds.viewSize",
+        "binding": 0,
+        "offset": 64,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          2560,
+          1440
+        ]
+      },
+      {
+        "name": "nodeUniform6",
+        "source": "clouds.cam.tan",
+        "binding": 0,
+        "offset": 72,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          1,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform7",
+        "source": "clouds.cam.up",
+        "binding": 0,
+        "offset": 80,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform8",
+        "source": "atmosphere.viewHeight",
+        "binding": 0,
+        "offset": 92,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          6360.002
+        ]
+      },
+      {
+        "name": "nodeUniform11",
+        "source": "atmosphere.sunDir",
+        "binding": 0,
+        "offset": 96,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0.30942637387763805,
+          0.6188527477552761,
+          -0.7219948723811555
+        ]
+      },
+      {
+        "name": "nodeUniform12",
+        "source": "atmosphere.moonDir",
+        "binding": 0,
+        "offset": 112,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          -1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform13",
+        "source": "atmosphere.rayleighForward",
+        "binding": 0,
+        "offset": 124,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.32
+        ]
+      },
+      {
+        "name": "nodeUniform14",
+        "source": "atmosphere.polarisation",
+        "binding": 0,
+        "offset": 128,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.26
+        ]
+      },
+      {
+        "name": "nodeUniform15",
+        "source": "atmosphere.mieG",
+        "binding": 0,
+        "offset": 132,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.76
+        ]
+      },
+      {
+        "name": "nodeUniform16",
+        "source": "atmosphere.shadowDepth",
+        "binding": 0,
+        "offset": 136,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.55
+        ]
+      },
+      {
+        "name": "nodeUniform17",
+        "source": "atmosphere.shadowSoftness",
+        "binding": 0,
+        "offset": 140,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          3.2
+        ]
+      },
+      {
+        "name": "nodeUniform18",
+        "source": "atmosphere.sunIlluminance",
+        "binding": 0,
+        "offset": 144,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0.6875,
+          0.6875,
+          0.6875
+        ]
+      },
+      {
+        "name": "nodeUniform19",
+        "source": "atmosphere.moonRayleigh",
+        "binding": 0,
+        "offset": 156,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.5492088685277254
+        ]
+      },
+      {
+        "name": "nodeUniform20",
+        "source": "atmosphere.moonMie",
+        "binding": 0,
+        "offset": 160,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          4.0798373090631035
+        ]
+      },
+      {
+        "name": "nodeUniform21",
+        "source": "atmosphere.moonIlluminance",
+        "binding": 0,
+        "offset": 176,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform22",
+        "source": "clouds.writeScale",
+        "binding": 0,
+        "offset": 188,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform24",
+        "source": null,
+        "binding": 0,
+        "offset": 192,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "type": "mat3x3<f32>",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform25",
+        "source": "clouds.traceSize",
+        "binding": 0,
+        "offset": 240,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          640,
+          360
+        ]
+      },
+      {
+        "name": "nodeUniform27",
+        "source": null,
+        "binding": 0,
+        "offset": 256,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "type": "mat3x3<f32>",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform30",
+        "source": null,
+        "binding": 0,
+        "offset": 304,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "u32",
+        "default": [
+          230400
+        ]
+      }
+    ],
+    "uniform_size": 320,
+    "uniform_binding": 0,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform0",
+            "type": "u32"
+          },
+          {
+            "name": "nodeUniform1",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform2",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform3",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform4",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform5",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform6",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform7",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform8",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform11",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform12",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform13",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform14",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform15",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform16",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform17",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform18",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform19",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform20",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform21",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform22",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform24",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform25",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform27",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform30",
+            "type": "u32"
+          }
+        ],
+        "size": 320
+      },
+      {
+        "group": 0,
+        "binding": 1,
+        "name": "nodeUniform9_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoSkyRow"
+      },
+      {
+        "group": 0,
+        "binding": 2,
+        "name": "nodeUniform9",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoSkyRow"
+      },
+      {
+        "group": 0,
+        "binding": 3,
+        "name": "nodeUniform10_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoSkyRowMie"
+      },
+      {
+        "group": 0,
+        "binding": 4,
+        "name": "nodeUniform10",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoSkyRowMie"
+      },
+      {
+        "group": 0,
+        "binding": 5,
+        "name": "nodeUniform23_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "cloudTrace"
+      },
+      {
+        "group": 0,
+        "binding": 6,
+        "name": "nodeUniform23",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "cloudTrace"
+      },
+      {
+        "group": 0,
+        "binding": 7,
+        "name": "nodeUniform26_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "cloudHighTrace"
+      },
+      {
+        "group": 0,
+        "binding": 8,
+        "name": "nodeUniform26",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "cloudHighTrace"
+      },
+      {
+        "group": 0,
+        "binding": 9,
+        "name": "nodeUniform28",
+        "type": "texture_storage_2d<rgba16float, write>",
+        "kind": "storage texture",
+        "resource": "cloudBoxMin"
+      },
+      {
+        "group": 0,
+        "binding": 10,
+        "name": "nodeUniform29",
+        "type": "texture_storage_2d<rgba16float, write>",
+        "kind": "storage texture",
+        "resource": "cloudBoxMax"
+      }
+    ],
+    "dispatch_count": 230400,
+    "workgroup": [
+      64,
+      1,
+      1
+    ]
+  },
+  {
+    "name": "cloud-view-resolve-a",
+    "fields": [
+      {
+        "name": "nodeUniform0",
+        "source": "clouds.viewWidth",
+        "binding": 0,
+        "offset": 0,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "u32",
+        "default": [
+          2560
+        ]
+      },
+      {
+        "name": "nodeUniform1",
+        "source": "clouds.viewSize",
+        "binding": 0,
+        "offset": 8,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          2560,
+          1440
+        ]
+      },
+      {
+        "name": "nodeUniform2",
+        "source": "clouds.cam.fwd",
+        "binding": 0,
+        "offset": 16,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          0,
+          -1
+        ]
+      },
+      {
+        "name": "nodeUniform3",
+        "source": "clouds.cam.right",
+        "binding": 0,
+        "offset": 32,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          1,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform4",
+        "source": "clouds.cam.tan",
+        "binding": 0,
+        "offset": 48,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          1,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform5",
+        "source": "clouds.cam.up",
+        "binding": 0,
+        "offset": 64,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform7",
+        "source": null,
+        "binding": 0,
+        "offset": 80,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "type": "mat3x3<f32>",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform8",
+        "source": "clouds.camY",
+        "binding": 0,
+        "offset": 128,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          15
+        ]
+      },
+      {
+        "name": "nodeUniform9",
+        "source": "clouds.streaks",
+        "binding": 0,
+        "offset": 132,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform10",
+        "source": "clouds.streakHeight",
+        "binding": 0,
+        "offset": 136,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          8500
+        ]
+      },
+      {
+        "name": "nodeUniform11",
+        "source": "clouds.camDelta",
+        "binding": 0,
+        "offset": 144,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform12",
+        "source": "clouds.prev.right",
+        "binding": 0,
+        "offset": 160,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          1,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform13",
+        "source": "clouds.prev.up",
+        "binding": 0,
+        "offset": 176,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform14",
+        "source": "clouds.prev.tan",
+        "binding": 0,
+        "offset": 192,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          1,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform15",
+        "source": "clouds.prev.fwd",
+        "binding": 0,
+        "offset": 208,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          0,
+          -1
+        ]
+      },
+      {
+        "name": "nodeUniform16",
+        "source": "clouds.historyValid",
+        "binding": 0,
+        "offset": 220,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform17",
+        "source": "clouds.slot",
+        "binding": 0,
+        "offset": 224,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform18",
+        "source": "clouds.traceSize",
+        "binding": 0,
+        "offset": 232,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          640,
+          360
+        ]
+      },
+      {
+        "name": "nodeUniform23",
+        "source": "clouds.historyGain",
+        "binding": 0,
+        "offset": 240,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform24",
+        "source": "atmosphere.viewHeight",
+        "binding": 0,
+        "offset": 244,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          6360.002
+        ]
+      },
+      {
+        "name": "nodeUniform27",
+        "source": "atmosphere.sunDir",
+        "binding": 0,
+        "offset": 256,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0.30942637387763805,
+          0.6188527477552761,
+          -0.7219948723811555
+        ]
+      },
+      {
+        "name": "nodeUniform28",
+        "source": "atmosphere.moonDir",
+        "binding": 0,
+        "offset": 272,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          -1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform29",
+        "source": "atmosphere.rayleighForward",
+        "binding": 0,
+        "offset": 284,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.32
+        ]
+      },
+      {
+        "name": "nodeUniform30",
+        "source": "atmosphere.polarisation",
+        "binding": 0,
+        "offset": 288,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.26
+        ]
+      },
+      {
+        "name": "nodeUniform31",
+        "source": "atmosphere.mieG",
+        "binding": 0,
+        "offset": 292,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.76
+        ]
+      },
+      {
+        "name": "nodeUniform32",
+        "source": "atmosphere.shadowDepth",
+        "binding": 0,
+        "offset": 296,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.55
+        ]
+      },
+      {
+        "name": "nodeUniform33",
+        "source": "atmosphere.shadowSoftness",
+        "binding": 0,
+        "offset": 300,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          3.2
+        ]
+      },
+      {
+        "name": "nodeUniform34",
+        "source": "atmosphere.sunIlluminance",
+        "binding": 0,
+        "offset": 304,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0.6875,
+          0.6875,
+          0.6875
+        ]
+      },
+      {
+        "name": "nodeUniform35",
+        "source": "atmosphere.moonRayleigh",
+        "binding": 0,
+        "offset": 316,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.5492088685277254
+        ]
+      },
+      {
+        "name": "nodeUniform36",
+        "source": "atmosphere.moonMie",
+        "binding": 0,
+        "offset": 320,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          4.0798373090631035
+        ]
+      },
+      {
+        "name": "nodeUniform37",
+        "source": "atmosphere.moonIlluminance",
+        "binding": 0,
+        "offset": 336,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform38",
+        "source": "clouds.writeScale",
+        "binding": 0,
+        "offset": 348,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform40",
+        "source": null,
+        "binding": 0,
+        "offset": 352,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "type": "mat3x3<f32>",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform42",
+        "source": null,
+        "binding": 0,
+        "offset": 400,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "type": "mat3x3<f32>",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform43",
+        "source": "clouds.rebuildK",
+        "binding": 0,
+        "offset": 448,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          -1
+        ]
+      },
+      {
+        "name": "nodeUniform44",
+        "source": "clouds.clampHistory",
+        "binding": 0,
+        "offset": 452,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform46",
+        "source": null,
+        "binding": 0,
+        "offset": 464,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "type": "mat3x3<f32>",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform47",
+        "source": null,
+        "binding": 0,
+        "offset": 512,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "type": "mat3x3<f32>",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform48",
+        "source": "clouds.minAlpha",
+        "binding": 0,
+        "offset": 560,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.12
+        ]
+      },
+      {
+        "name": "nodeUniform49",
+        "source": null,
+        "binding": 0,
+        "offset": 576,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "type": "mat3x3<f32>",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform52",
+        "source": null,
+        "binding": 0,
+        "offset": 624,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "u32",
+        "default": [
+          3686400
+        ]
+      }
+    ],
+    "uniform_size": 640,
+    "uniform_binding": 0,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform0",
+            "type": "u32"
+          },
+          {
+            "name": "nodeUniform1",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform2",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform3",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform4",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform5",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform7",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform8",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform9",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform10",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform11",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform12",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform13",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform14",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform15",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform16",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform17",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform18",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform23",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform24",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform27",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform28",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform29",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform30",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform31",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform32",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform33",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform34",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform35",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform36",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform37",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform38",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform40",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform42",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform43",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform44",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform46",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform47",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform48",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform49",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform52",
+            "type": "u32"
+          }
+        ],
+        "size": 640
+      },
+      {
+        "group": 0,
+        "binding": 1,
+        "name": "nodeUniform6_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "cloudMotion"
+      },
+      {
+        "group": 0,
+        "binding": 2,
+        "name": "nodeUniform6",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "cloudMotion"
+      },
+      {
+        "group": 0,
+        "binding": 3,
+        "name": "nodeUniform19_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "cloudTrace"
+      },
+      {
+        "group": 0,
+        "binding": 4,
+        "name": "nodeUniform19",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "cloudTrace"
+      },
+      {
+        "group": 0,
+        "binding": 5,
+        "name": "nodeUniform20_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "cloudHighTrace"
+      },
+      {
+        "group": 0,
+        "binding": 6,
+        "name": "nodeUniform20",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "cloudHighTrace"
+      },
+      {
+        "group": 0,
+        "binding": 7,
+        "name": "nodeUniform21_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "cloudTraceDepth"
+      },
+      {
+        "group": 0,
+        "binding": 8,
+        "name": "nodeUniform21",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "cloudTraceDepth"
+      },
+      {
+        "group": 0,
+        "binding": 9,
+        "name": "nodeUniform22_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "cloudViewB"
+      },
+      {
+        "group": 0,
+        "binding": 10,
+        "name": "nodeUniform22",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "cloudViewB"
+      },
+      {
+        "group": 0,
+        "binding": 11,
+        "name": "nodeUniform25_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoSkyRow"
+      },
+      {
+        "group": 0,
+        "binding": 12,
+        "name": "nodeUniform25",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoSkyRow"
+      },
+      {
+        "group": 0,
+        "binding": 13,
+        "name": "nodeUniform26_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoSkyRowMie"
+      },
+      {
+        "group": 0,
+        "binding": 14,
+        "name": "nodeUniform26",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoSkyRowMie"
+      },
+      {
+        "group": 0,
+        "binding": 15,
+        "name": "nodeUniform39_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "cloudBoxMin"
+      },
+      {
+        "group": 0,
+        "binding": 16,
+        "name": "nodeUniform39",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "cloudBoxMin"
+      },
+      {
+        "group": 0,
+        "binding": 17,
+        "name": "nodeUniform41_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "cloudBoxMax"
+      },
+      {
+        "group": 0,
+        "binding": 18,
+        "name": "nodeUniform41",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "cloudBoxMax"
+      },
+      {
+        "group": 0,
+        "binding": 19,
+        "name": "nodeUniform45_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "cloudViewDepthB"
+      },
+      {
+        "group": 0,
+        "binding": 20,
+        "name": "nodeUniform45",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "cloudViewDepthB"
+      },
+      {
+        "group": 0,
+        "binding": 21,
+        "name": "nodeUniform50",
+        "type": "texture_storage_2d<rgba16float, write>",
+        "kind": "storage texture",
+        "resource": "cloudViewA"
+      },
+      {
+        "group": 0,
+        "binding": 22,
+        "name": "nodeUniform51",
+        "type": "texture_storage_2d<rgba16float, write>",
+        "kind": "storage texture",
+        "resource": "cloudViewDepthA"
+      }
+    ],
+    "dispatch_count": 3686400,
+    "workgroup": [
+      64,
+      1,
+      1
+    ]
+  },
+  {
+    "name": "cloud-view-resolve-b",
+    "fields": [
+      {
+        "name": "nodeUniform0",
+        "source": "clouds.viewWidth",
+        "binding": 0,
+        "offset": 0,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "u32",
+        "default": [
+          2560
+        ]
+      },
+      {
+        "name": "nodeUniform1",
+        "source": "clouds.viewSize",
+        "binding": 0,
+        "offset": 8,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          2560,
+          1440
+        ]
+      },
+      {
+        "name": "nodeUniform2",
+        "source": "clouds.cam.fwd",
+        "binding": 0,
+        "offset": 16,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          0,
+          -1
+        ]
+      },
+      {
+        "name": "nodeUniform3",
+        "source": "clouds.cam.right",
+        "binding": 0,
+        "offset": 32,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          1,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform4",
+        "source": "clouds.cam.tan",
+        "binding": 0,
+        "offset": 48,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          1,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform5",
+        "source": "clouds.cam.up",
+        "binding": 0,
+        "offset": 64,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform7",
+        "source": null,
+        "binding": 0,
+        "offset": 80,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "type": "mat3x3<f32>",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform8",
+        "source": "clouds.camY",
+        "binding": 0,
+        "offset": 128,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          15
+        ]
+      },
+      {
+        "name": "nodeUniform9",
+        "source": "clouds.streaks",
+        "binding": 0,
+        "offset": 132,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform10",
+        "source": "clouds.streakHeight",
+        "binding": 0,
+        "offset": 136,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          8500
+        ]
+      },
+      {
+        "name": "nodeUniform11",
+        "source": "clouds.camDelta",
+        "binding": 0,
+        "offset": 144,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform12",
+        "source": "clouds.prev.right",
+        "binding": 0,
+        "offset": 160,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          1,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform13",
+        "source": "clouds.prev.up",
+        "binding": 0,
+        "offset": 176,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform14",
+        "source": "clouds.prev.tan",
+        "binding": 0,
+        "offset": 192,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          1,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform15",
+        "source": "clouds.prev.fwd",
+        "binding": 0,
+        "offset": 208,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          0,
+          -1
+        ]
+      },
+      {
+        "name": "nodeUniform16",
+        "source": "clouds.historyValid",
+        "binding": 0,
+        "offset": 220,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform17",
+        "source": "clouds.slot",
+        "binding": 0,
+        "offset": 224,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform18",
+        "source": "clouds.traceSize",
+        "binding": 0,
+        "offset": 232,
+        "columns": 1,
+        "rows": 2,
+        "stride": 8,
+        "type": "vec2<f32>",
+        "default": [
+          640,
+          360
+        ]
+      },
+      {
+        "name": "nodeUniform23",
+        "source": "clouds.historyGain",
+        "binding": 0,
+        "offset": 240,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform24",
+        "source": "atmosphere.viewHeight",
+        "binding": 0,
+        "offset": 244,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          6360.002
+        ]
+      },
+      {
+        "name": "nodeUniform27",
+        "source": "atmosphere.sunDir",
+        "binding": 0,
+        "offset": 256,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0.30942637387763805,
+          0.6188527477552761,
+          -0.7219948723811555
+        ]
+      },
+      {
+        "name": "nodeUniform28",
+        "source": "atmosphere.moonDir",
+        "binding": 0,
+        "offset": 272,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          -1,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform29",
+        "source": "atmosphere.rayleighForward",
+        "binding": 0,
+        "offset": 284,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.32
+        ]
+      },
+      {
+        "name": "nodeUniform30",
+        "source": "atmosphere.polarisation",
+        "binding": 0,
+        "offset": 288,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.26
+        ]
+      },
+      {
+        "name": "nodeUniform31",
+        "source": "atmosphere.mieG",
+        "binding": 0,
+        "offset": 292,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.76
+        ]
+      },
+      {
+        "name": "nodeUniform32",
+        "source": "atmosphere.shadowDepth",
+        "binding": 0,
+        "offset": 296,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.55
+        ]
+      },
+      {
+        "name": "nodeUniform33",
+        "source": "atmosphere.shadowSoftness",
+        "binding": 0,
+        "offset": 300,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          3.2
+        ]
+      },
+      {
+        "name": "nodeUniform34",
+        "source": "atmosphere.sunIlluminance",
+        "binding": 0,
+        "offset": 304,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0.6875,
+          0.6875,
+          0.6875
+        ]
+      },
+      {
+        "name": "nodeUniform35",
+        "source": "atmosphere.moonRayleigh",
+        "binding": 0,
+        "offset": 316,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.5492088685277254
+        ]
+      },
+      {
+        "name": "nodeUniform36",
+        "source": "atmosphere.moonMie",
+        "binding": 0,
+        "offset": 320,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          4.0798373090631035
+        ]
+      },
+      {
+        "name": "nodeUniform37",
+        "source": "atmosphere.moonIlluminance",
+        "binding": 0,
+        "offset": 336,
+        "columns": 1,
+        "rows": 3,
+        "stride": 12,
+        "type": "vec3<f32>",
+        "default": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "name": "nodeUniform38",
+        "source": "clouds.writeScale",
+        "binding": 0,
+        "offset": 348,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform40",
+        "source": null,
+        "binding": 0,
+        "offset": 352,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "type": "mat3x3<f32>",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform42",
+        "source": null,
+        "binding": 0,
+        "offset": 400,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "type": "mat3x3<f32>",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform43",
+        "source": "clouds.rebuildK",
+        "binding": 0,
+        "offset": 448,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          -1
+        ]
+      },
+      {
+        "name": "nodeUniform44",
+        "source": "clouds.clampHistory",
+        "binding": 0,
+        "offset": 452,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform46",
+        "source": null,
+        "binding": 0,
+        "offset": 464,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "type": "mat3x3<f32>",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform47",
+        "source": null,
+        "binding": 0,
+        "offset": 512,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "type": "mat3x3<f32>",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform48",
+        "source": "clouds.minAlpha",
+        "binding": 0,
+        "offset": 560,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0.12
+        ]
+      },
+      {
+        "name": "nodeUniform49",
+        "source": null,
+        "binding": 0,
+        "offset": 576,
+        "columns": 3,
+        "rows": 3,
+        "stride": 16,
+        "type": "mat3x3<f32>",
+        "default": [
+          1,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "name": "nodeUniform52",
+        "source": null,
+        "binding": 0,
+        "offset": 624,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "u32",
+        "default": [
+          3686400
+        ]
+      }
+    ],
+    "uniform_size": 640,
+    "uniform_binding": 0,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "name": "object",
+        "type": "objectStruct",
+        "kind": "uniform buffer",
+        "members": [
+          {
+            "name": "nodeUniform0",
+            "type": "u32"
+          },
+          {
+            "name": "nodeUniform1",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform2",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform3",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform4",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform5",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform7",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform8",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform9",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform10",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform11",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform12",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform13",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform14",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform15",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform16",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform17",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform18",
+            "type": "vec2<f32>"
+          },
+          {
+            "name": "nodeUniform23",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform24",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform27",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform28",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform29",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform30",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform31",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform32",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform33",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform34",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform35",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform36",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform37",
+            "type": "vec3<f32>"
+          },
+          {
+            "name": "nodeUniform38",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform40",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform42",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform43",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform44",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform46",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform47",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform48",
+            "type": "f32"
+          },
+          {
+            "name": "nodeUniform49",
+            "type": "mat3x3<f32>"
+          },
+          {
+            "name": "nodeUniform52",
+            "type": "u32"
+          }
+        ],
+        "size": 640
+      },
+      {
+        "group": 0,
+        "binding": 1,
+        "name": "nodeUniform6_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "cloudMotion"
+      },
+      {
+        "group": 0,
+        "binding": 2,
+        "name": "nodeUniform6",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "cloudMotion"
+      },
+      {
+        "group": 0,
+        "binding": 3,
+        "name": "nodeUniform19_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "cloudTrace"
+      },
+      {
+        "group": 0,
+        "binding": 4,
+        "name": "nodeUniform19",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "cloudTrace"
+      },
+      {
+        "group": 0,
+        "binding": 5,
+        "name": "nodeUniform20_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "cloudHighTrace"
+      },
+      {
+        "group": 0,
+        "binding": 6,
+        "name": "nodeUniform20",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "cloudHighTrace"
+      },
+      {
+        "group": 0,
+        "binding": 7,
+        "name": "nodeUniform21_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "cloudTraceDepth"
+      },
+      {
+        "group": 0,
+        "binding": 8,
+        "name": "nodeUniform21",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "cloudTraceDepth"
+      },
+      {
+        "group": 0,
+        "binding": 9,
+        "name": "nodeUniform22_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "cloudViewA"
+      },
+      {
+        "group": 0,
+        "binding": 10,
+        "name": "nodeUniform22",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "cloudViewA"
+      },
+      {
+        "group": 0,
+        "binding": 11,
+        "name": "nodeUniform25_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoSkyRow"
+      },
+      {
+        "group": 0,
+        "binding": 12,
+        "name": "nodeUniform25",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoSkyRow"
+      },
+      {
+        "group": 0,
+        "binding": 13,
+        "name": "nodeUniform26_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "atmoSkyRowMie"
+      },
+      {
+        "group": 0,
+        "binding": 14,
+        "name": "nodeUniform26",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "atmoSkyRowMie"
+      },
+      {
+        "group": 0,
+        "binding": 15,
+        "name": "nodeUniform39_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "cloudBoxMin"
+      },
+      {
+        "group": 0,
+        "binding": 16,
+        "name": "nodeUniform39",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "cloudBoxMin"
+      },
+      {
+        "group": 0,
+        "binding": 17,
+        "name": "nodeUniform41_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "cloudBoxMax"
+      },
+      {
+        "group": 0,
+        "binding": 18,
+        "name": "nodeUniform41",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "cloudBoxMax"
+      },
+      {
+        "group": 0,
+        "binding": 19,
+        "name": "nodeUniform45_sampler",
+        "type": "sampler",
+        "kind": "sampler",
+        "resource": "cloudViewDepthA"
+      },
+      {
+        "group": 0,
+        "binding": 20,
+        "name": "nodeUniform45",
+        "type": "texture_2d<f32>",
+        "kind": "sampled texture",
+        "resource": "cloudViewDepthA"
+      },
+      {
+        "group": 0,
+        "binding": 21,
+        "name": "nodeUniform50",
+        "type": "texture_storage_2d<rgba16float, write>",
+        "kind": "storage texture",
+        "resource": "cloudViewB"
+      },
+      {
+        "group": 0,
+        "binding": 22,
+        "name": "nodeUniform51",
+        "type": "texture_storage_2d<rgba16float, write>",
+        "kind": "storage texture",
+        "resource": "cloudViewDepthB"
+      }
+    ],
+    "dispatch_count": 3686400,
+    "workgroup": [
+      64,
+      1,
+      1
+    ]
+  }
+]

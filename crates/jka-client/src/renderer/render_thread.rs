@@ -467,6 +467,7 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::OceanWake(..) => "OceanWake",
         RenderCommand::SetPromotedOceanSettings(..) => "SetPromotedOceanSettings",
         RenderCommand::SetAuthoredOceans(..) => "SetAuthoredOceans",
+        RenderCommand::SetOceanVortices(..) => "SetOceanVortices",
         RenderCommand::SetOceanTime(..) => "SetOceanTime",
         RenderCommand::SetPerfTrace(..) => "SetPerfTrace",
         RenderCommand::SetGpuTimings(..) => "SetGpuTimings",
@@ -1016,9 +1017,11 @@ pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, v
         baked_indirect_highlight_preserve: effective_lighting.baked_indirect_highlight_preserve,
         sky_fractal_override: video.sky_fractal_override,
         sky_backend: video.sky_backend,
+        ponlai_hour: video.relight_time,
         blue_water_environment: effective_lighting.blue_water_environment,
         cloud_portal_depth: video.cloud_portal_depth,
-        clouds: video.clouds,
+        clouds: video.cloud_model() == 1,
+        ponlai_clouds: video.cloud_model() == 2,
         cloud_type: video.cloud_type,
         cloud_quality: video.cloud_quality,
         cloud_coverage: video.cloud_coverage,
@@ -2092,6 +2095,9 @@ pub(in crate::renderer) fn render_thread_main(
                     }
                     Ok(RenderCommand::SetAuthoredOceans(oceans)) => {
                         renderer.set_authored_oceans(oceans)
+                    }
+                    Ok(RenderCommand::SetOceanVortices(vortices)) => {
+                        renderer.ocean_vortices = vortices;
                     }
                     Ok(RenderCommand::SetOceanTime(time)) => {
                         if let Some(ocean) = &mut renderer.ocean {

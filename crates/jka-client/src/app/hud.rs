@@ -427,6 +427,7 @@ impl App {
                 phase: crate::ui::MapLoadingPhase::Gpu,label,completed,total:1000,skipped:false,no_work:false,
             }),
             fluid_spawn_progress: None, // render-owned, like shader compile progress
+            ponlai_sky_progress: None, // render-owned cached sky progress
             static_ao_progress: self
                 .static_ao_progress
                 .map(|(completed, total)| MapLoadingBar {

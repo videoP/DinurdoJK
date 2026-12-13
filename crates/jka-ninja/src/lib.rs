@@ -21,6 +21,7 @@ pub mod coast_api;
 pub mod wake_api;
 pub mod lake_api;
 pub mod lava_api;
+pub mod vortex_api;
 pub use blood_api::*;
 pub use flame_api::*;
 pub use fog_api::*;
@@ -32,6 +33,7 @@ pub use coast_api::*;
 pub use wake_api::*;
 pub use lake_api::*;
 pub use lava_api::*;
+pub use vortex_api::*;
 
 #[cfg(djk_ninja_private)]
 #[path = "../../../../DinurdoJK-ninja/src/lib.rs"]

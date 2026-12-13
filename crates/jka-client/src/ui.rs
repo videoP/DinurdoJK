@@ -2091,6 +2091,7 @@ pub struct UiSnapshot {
     /// Signed GitHub release prompt, composed by native Taffy/WGPU only.
     pub(crate) update_notice: Option<update_notice::UpdateNoticeUi>,
     pub fluid_spawn_progress: Option<MapLoadingBar>,
+    pub(crate) ponlai_sky_progress: Option<MapLoadingBar>,
     pub static_ao_progress: Option<MapLoadingBar>,
     pub world_gi_progress: Option<MapLoadingBar>,
     pub sun_bake_progress: Option<MapLoadingBar>,
@@ -2217,6 +2218,7 @@ impl Default for UiSnapshot {
             loading: None,
             update_notice: None,
             fluid_spawn_progress: None,
+            ponlai_sky_progress: None,
             static_ao_progress: None,
             world_gi_progress: None,
             sun_bake_progress: None,

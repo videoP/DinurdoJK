@@ -92,7 +92,7 @@ pub(super) struct Renderer {
     pub pipeline:wgpu::RenderPipeline,
     pub wire:Option<wgpu::RenderPipeline>,
     shader:wgpu::ShaderModule, pipeline_layout:wgpu::PipelineLayout,
-    draw_layout:wgpu::BindGroupLayout,capture_layout:wgpu::BindGroupLayout,
+    pub(super) draw_layout:wgpu::BindGroupLayout,capture_layout:wgpu::BindGroupLayout,
     crest_pipeline:wgpu::ComputePipeline,contacts_pipeline:wgpu::ComputePipeline,empty:wgpu::BindGroup,
     height_layout:wgpu::BindGroupLayout, eye_layout:wgpu::BindGroupLayout, probe_layout:wgpu::BindGroupLayout,
     boundary_layout:wgpu::BindGroupLayout, eye_pipeline:wgpu::ComputePipeline, probe_eye_pipeline:wgpu::ComputePipeline, probe_pipeline:wgpu::ComputePipeline,

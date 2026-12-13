@@ -1250,6 +1250,8 @@ struct Renderer {
     /// re-applied whenever the shared ocean is recreated.
     sailing_sea: Option<std::sync::Arc<jka_movement::SailingSea>>,
     promoted_ocean_overrides: Vec<(usize, crate::ocean::OceanSettings)>,
+    /// The map's jaPRO whirlpools (`misc_sailing_current type vortex`), drawn as Fluid Ninja funnels.
+    ocean_vortices: Vec<jka_movement::SailingVortex>,
     world_pipeline_layout: wgpu::PipelineLayout,
     world_pipeline_layout_lean: wgpu::PipelineLayout,
     fast_world_pipeline_layout: wgpu::PipelineLayout,
@@ -1597,6 +1599,9 @@ struct Renderer {
     baked_indirect_highlight_preserve: f32,
     sky_fractal_override: bool,
     sky_backend: u8,
+    ponlai_hour: f32,
+    ponlai_cache_root: std::path::PathBuf,
+    ponlai_selection: environment::ponlai_host::Selection,
     /// Opt-in Blue Water pass-isolation A/B; zero leaves all rendering unchanged.
     blue_sky_diag: u8,
     blue_water_environment: crate::blue_water_environment::Settings,
@@ -1605,7 +1610,13 @@ struct Renderer {
     /// Portal-camera depth the cloud passes clip against; see `portal_depth.rs`.
     portal_depth: portal_depth::PortalDepth,
     blue_water_sky: Option<environment::blue_water_sky::AtmosphereRenderer>,
+    // Only a completed Ponlai cube may be installed here. No menu option until generation is wired.
+    ponlai_cached_sky: Option<environment::ponlai::bsp_display::Display>,
+    ponlai_host: Option<environment::ponlai::host::Host>,
+    ponlai_shadow_pipelines: Option<(environment::ponlai::cloud_runtime::ShaderLanguage,environment::ponlai::bsp_shadow::Pipelines)>,
+    ponlai_shadow_pending: Option<environment::ponlai_host::ShadowPending>,
     clouds_enabled: bool,
+    ponlai_clouds_enabled: bool,
     cloud_type: CloudType,
     cloud_quality: f32,
     cloud_coverage: f32,

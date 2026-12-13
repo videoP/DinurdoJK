@@ -55,15 +55,11 @@ fn read_blob(path: &Path) -> Option<(Vec<u8>, u64)> {
     (sum == stored && !bytes.is_empty()).then_some((bytes, sum))
 }
 
-/// Create the cache for this device. Call once per device, right after it is
-/// created; a later call (backend restart) replaces the slot.
-pub(crate) fn install(device: &wgpu::Device, info: &wgpu::AdapterInfo, base: &Path) -> Result<(), String> {
-    // Explicit diagnostic-only override; require an existing absolute directory
-    // outside the canonical live game data tree. Never silently fall back to
-    // the production cache when an isolation request fails.
-    let test_root = if let Some(path) = std::env::var_os("DINURDOJK_VK_CACHE_TEST_ROOT") {
+/// Shared strict isolation check for Vulkan and world SPIR-V.
+pub(crate) fn shader_test_root(base: &Path) -> Result<Option<PathBuf>, String> {
+    Ok(if let Some(path) = std::env::var_os("DINURDOJK_VK_CACHE_TEST_ROOT") {
         let path = PathBuf::from(path);
-        if info.backend != wgpu::Backend::Vulkan || !path.is_absolute() || !path.is_dir() {
+        if !path.is_absolute() || !path.is_dir() {
             return Err("DINURDOJK_VK_CACHE_TEST_ROOT requires Vulkan and an existing absolute directory".into());
         }
         let isolated = path.canonicalize().map_err(|e| format!("Vulkan test cache: {e}"))?;
@@ -84,7 +80,28 @@ pub(crate) fn install(device: &wgpu::Device, info: &wgpu::AdapterInfo, base: &Pa
             }
         }
         Some(isolated)
-    } else { None };
+    } else { None })
+}
+
+/// Create the cache for this device. Call once per device, right after it is
+/// created; a later call (backend restart) replaces the slot.
+pub(crate) fn install(device: &wgpu::Device, info: &wgpu::AdapterInfo, base: &Path) -> Result<(), String> {
+    // Explicit diagnostic-only override; require an existing absolute directory
+    // outside the canonical live game data tree. Never silently fall back to
+    // the production cache when an isolation request fails.
+    let test_root = shader_test_root(base)?;
+    if test_root.is_some() && info.backend != wgpu::Backend::Vulkan {
+        return Err("DINURDOJK_VK_CACHE_TEST_ROOT requires Vulkan".into());
+    }
+    if test_root.is_some() && std::env::var_os("JKA_PIPELINE_CACHE_BLOB").is_some_and(|v| v == "1") {
+        return Err("Shader benchmark requires per-pipeline cache mode".into());
+    }
+    if std::env::var_os("DINURDOJK_VK_DISK_PERSIST").is_some_and(|v| v == "0") {
+        *SLOT.write().unwrap_or_else(|e| e.into_inner()) = None;
+        std::env::remove_var("DINURDOJK_VK_PIPELINE_CACHE");
+        eprintln!("[PIPELINE CACHE] diagnostic Vulkan disk persistence disabled");
+        return Ok(());
+    }
     if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
         return if test_root.is_some() { Err("Vulkan test cache unavailable on this device".into()) } else { Ok(()) };
     }

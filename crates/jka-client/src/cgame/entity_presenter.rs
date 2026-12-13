@@ -13,7 +13,7 @@ use turret::TurretState;
 use super::{
     md3_lod,
     item_presenter::{cg_item, item_cone_origin, ItemDraw, ItemInput, IT_WEAPON},
-    weapon_fx::WeaponFx,
+    weapon_fx::{WeaponFx, DEMP2_SHELL_MODEL, DEMP2_SHELL_SHADER},
     sound_tables::{
         WP_CONCUSSION, WP_DISRUPTOR, WP_FLECHETTE, WP_REPEATER, WP_ROCKET_LAUNCHER,
         WP_STUN_BATON,
@@ -817,6 +817,7 @@ impl EntityPresenter {
                 axis,
                 [level, level, level, 1.0],
                 SHIELD_HIT_SHADER,
+                None,
             ) {
                 Ok(mut shell) => draws.append(&mut shell),
                 Err(error) => {
@@ -1467,6 +1468,29 @@ impl EntityPresenter {
             }
         }
 
+        // FX_DEMP2_AltDetonate creates a local refEntity, not an EFX primitive.
+        // Retain its simulation during render-only FX suppression.
+        if crate::fx::render_enabled() {
+            if let Some(view) = self.md3_lod_view {
+                for shell in weapon_fx.fade_scale_models() {
+                    if shell.axis[0][0] <= 0.0 || shell.red == 0 { continue; }
+                    let red = f32::from(shell.red) / 255.0;
+                    match self.present_custom_md3_stages(
+                        ENTITYNUM_NONE as u16, DEMP2_SHELL_MODEL, shell.origin,
+                        shell.axis, [red, red, red, 0.0], DEMP2_SHELL_SHADER,
+                        Some(view.camera_forward()),
+                    ) {
+                        Ok(mut surfaces) => draws.append(&mut surfaces),
+                        Err(error) => {
+                            if self.logged_unsupported.insert("demp2-shell".to_owned()) {
+                                rverbose!(1, "DEMP2 SHELL: {error}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         summary.rendered_surfaces = draws.len();
         (draws, inline_models, summary)
     }
@@ -1602,7 +1626,7 @@ impl EntityPresenter {
             for (shader, scale) in spheres {
                 let scaled_axis = axis.map(|basis| basis.map(|v| v * scale));
                 match self.present_custom_md3_stages(
-                    entity.number, INVULNERABILITY_MODEL, origin, scaled_axis, [1.0; 4], shader,
+                    entity.number, INVULNERABILITY_MODEL, origin, scaled_axis, [1.0; 4], shader, None,
                 ) {
                     Ok(mut sphere) => draws.append(&mut sphere),
                     Err(error) => {
@@ -1629,12 +1653,16 @@ impl EntityPresenter {
         axis: [[f32; 3]; 3],
         rgba: [f32; 4],
         shader_name: &str,
+        // Some(view forward) opts into the legacy RF_VOLUMETRIC override.
+        volumetric_forward: Option<[f32; 3]>,
     ) -> Result<Vec<DynamicModelSurface>, String> {
         let asset = self.load_md3(qpath)?;
         if self.is_noop_shader(shader_name) {
             return Ok(Vec::new());
         }
         let materials = self.fx_material_stages(shader_name);
+        let seconds = self.md3_shader_seconds
+            .unwrap_or_else(|| self.material_clock.elapsed().as_secs_f32());
         // The override shader owns cull state (halfShieldShell is `cull
         // twosided`); the model's own surface shaders do not apply here.
         let effective = self.shader_remaps.effective_name(shader_name);
@@ -1655,23 +1683,56 @@ impl EntityPresenter {
                     if material.rgb_vertex { rgba[2] } else { material.rgb_const[2] },
                     if material.alpha_vertex { rgba[3] } else { material.alpha_const },
                 ];
-                let (vertices, indices) = self.md3_geometry(
-                    &asset, surface_asset, entity_num, stage, 0, axis, origin,
-                    1.0, color, 0.0);
+                let (vertices, indices) = if let Some(forward) = volumetric_forward {
+                    // RF_VOLUMETRIC consumes *unscaled model-space normals*.
+                    // In particular the flattened Z axis must not change the
+                    // dot product. Its legacy implementation is for unrotated
+                    // models, matching LE_FADE_SCALE_MODEL's identity axes.
+                    let stage_time = jka_assets::shader::shader_time(
+                        seconds, material.shader_time_offset, material.shader_clamp_time,
+                    );
+                    let vertices = source_vertices.iter().map(|source| {
+                        let position = transform_model_point(source.position, axis, origin, 1.0);
+                        let mut uv = source.uv;
+                        for modifier in &material.tc_mods {
+                            uv = crate::fx::draw::modified_uv(uv, position, *modifier, stage_time);
+                        }
+                        DynamicModelVertex {
+                            position,
+                            normal: scene::render_position(source.normal),
+                            uv,
+                            color: legacy_volumetric_color(source.normal, forward, rgba[0]),
+                            depth_hack: 0.0,
+                            water_wetness: 0.0,
+                            foliage_wind: 0.0,
+                        }
+                    }).collect::<Vec<_>>();
+                    // Do not cache camera-dependent colors in the ordinary MD3
+                    // pose cache; the geometry is small and only exists briefly.
+                    (Arc::new(vertices), Arc::clone(&surface_asset.cached_indices))
+                } else {
+                    self.md3_geometry(
+                        &asset, surface_asset, entity_num, stage, 0, axis, origin,
+                        1.0, color, 0.0)
+                };
                 let indices = md3_two_sided_indices(&indices, two_sided);
                 draws.push(DynamicModelSurface {
-                    geometry_source: crate::renderer::ModelGeometrySource::Md3,
-                authored_lighting: false,
+                    geometry_source: if volumetric_forward.is_some() {
+                        crate::renderer::ModelGeometrySource::Fx
+                    } else { crate::renderer::ModelGeometrySource::Md3 },
+                    authored_lighting: false,
                     material_trace: Some(Arc::from(format!(
                         "CUSTOM SHADER OVERRIDE: {shader_name}\nCUSTOM STAGE: {stage} / {}\n{}",
                         materials.len(), surface_asset.material_trace,
                     ))),
                     entity_num,
-                    wireframe_class: DynamicWireframeClass::Entity,
+                    wireframe_class: if volumetric_forward.is_some() {
+                        DynamicWireframeClass::Effect
+                    } else { DynamicWireframeClass::Entity },
                     raster_visible: true, portal_only: false,
                     vertices,
                     indices,
-                    lighting_origin: Some(origin),
+                    lighting_origin: if volumetric_forward.is_some() { None } else { Some(origin) },
                     // A translucent presentation shell must never become a
                     // physical RT shadow caster.
                     rt_rigid: None,
@@ -1679,9 +1740,13 @@ impl EntityPresenter {
                     rt_skinned_key: None,
                     ghoul2_gpu: None,
                     cloth_gpu: None, fx_gpu_sprites: None,
-                    texture: material.texture.clone(),
-                    alpha_mode: blend_for_alpha(material.blend.custom_shader_alpha_mode(), color[3]),
-
+                    texture: if volumetric_forward.is_some() {
+                        material.texture_at_time(seconds)
+                    } else { material.texture.clone() },
+                    alpha_mode: if volumetric_forward.is_some() {
+                        // RF_VOLUMETRIC changes RGBA, never the authored blend equation.
+                        material.blend.custom_shader_alpha_mode()
+                    } else { blend_for_alpha(material.blend.custom_shader_alpha_mode(), color[3]) },
                     authored_glow: material.authored_glow,
                 });
             }
@@ -4239,6 +4304,20 @@ fn transform_model_point(
     scene::render_position(world)
 }
 
+/// OpenJK rd-vanilla/tr_shade.cpp ComputeColors, RF_VOLUMETRIC.
+/// Both the normal and forward are expressed in renderer coordinates for the
+/// dot product; the raw MD3 normal is deliberately not scaled by entity axes.
+fn legacy_volumetric_color(normal: [f32; 3], forward: [f32; 3], red: f32) -> [f32; 4] {
+    let normal = scene::render_position(normal);
+    let dot = normal[0] * forward[0] + normal[1] * forward[1] + normal[2] * forward[2];
+    let d = dot * dot * dot * dot;
+    let d = if d < 0.2 { 0.0 } else { d };
+    let intensity = (red * (1.0 - d)).clamp(0.0, 1.0);
+    // Fixed-function vertex color was stored as four equal bytes.
+    let intensity = (intensity * 255.0).round() / 255.0;
+    [intensity; 4]
+}
+
 fn transform_model_normal(normal: [f32; 3], axis: [[f32; 3]; 3]) -> [f32; 3] {
     let jka = [
         axis[0][0] * normal[0] + axis[1][0] * normal[1] + axis[2][0] * normal[2],
@@ -4931,6 +5010,18 @@ models/map_objects/factory/glass_b
         let uv = md3_stage_uv(&vertex, &stage, Some([0.0, 10.0, 0.0]));
         assert!(uv.iter().all(|value| value.is_finite()));
         assert_ne!(uv, vertex.uv);
+    }
+
+    #[test]
+    fn legacy_volumetric_shell_shades_rim_not_center() {
+        let forward = [1.0, 0.0, 0.0];
+        assert_eq!(legacy_volumetric_color([1.0, 0.0, 0.0], forward, 1.0), [0.0; 4]);
+        assert_eq!(legacy_volumetric_color([-1.0, 0.0, 0.0], forward, 1.0), [0.0; 4]);
+        assert_eq!(legacy_volumetric_color([0.0, 0.0, 1.0], forward, 128.0 / 255.0), [128.0 / 255.0; 4]);
+        // dot^4 = 0.0625 < 0.2: reference clamps to full intensity.
+        assert_eq!(legacy_volumetric_color([0.5, 0.8660254, 0.0], forward, 1.0), [1.0; 4]);
+        // Native JKA Y maps to negative renderer Z.
+        assert_eq!(legacy_volumetric_color([0.0, 1.0, 0.0], [0.0, 0.0, -1.0], 1.0), [0.0; 4]);
     }
 
     #[test]

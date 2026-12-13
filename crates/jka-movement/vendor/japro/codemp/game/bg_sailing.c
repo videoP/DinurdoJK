@@ -323,8 +323,6 @@ void BG_SailingCurrentDefaults( sailingCurrent_t *current ) {
 	current->eyeRadius = current->coreRadius * 0.15f;
 	current->spinSpeed = 480.0f;
 	current->pullSpeed = 120.0f;
-	current->sinkDepth = SAILING_CURRENT_DERIVE_SINK;
-	current->waveScale = 0.25f;
 	current->direction = 1.0f;
 }
 
@@ -345,18 +343,6 @@ int BG_SailingAddCurrent( const sailingCurrent_t *current ) {
 		stored->eyeRadius );
 	stored->spinSpeed = Com_Clamp( 0.0f, 4096.0f, fabsf( stored->spinSpeed ) );
 	stored->pullSpeed = Com_Clamp( 0.0f, 4096.0f, fabsf( stored->pullSpeed ) );
-	if ( stored->sinkDepth < 0.0f ) {
-		/* Rankine free surface: a core spinning at spinSpeed depresses the
-		 * center by omega^2 * Rc^2 / g, and omega = spinSpeed / Rc, so the core
-		 * radius cancels out. Deriving the depth stops spin and sink from being
-		 * tuned into visible disagreement. */
-		stored->sinkDepth = stored->spinSpeed * stored->spinSpeed
-			/ SAILING_GRAVITY;
-		stored->sinkDepth = fminf( stored->sinkDepth,
-			stored->radius * SAILING_CURRENT_MAX_SINK_FRACTION );
-	}
-	stored->sinkDepth = Com_Clamp( 0.0f, 16384.0f, stored->sinkDepth );
-	stored->waveScale = Com_Clamp( 0.0f, 1.0f, stored->waveScale );
 	stored->direction = stored->direction < 0.0f ? -1.0f : 1.0f;
 	bgNumSailingCurrents++;
 	BG_SailingRebuildCurrentBounds();
@@ -2259,6 +2245,42 @@ void BG_SailingShoreInfluence( const sailingOcean_t *ocean, float x, float y,
 		beachFoam, cliffFoam );
 }
 
+/*
+ * Radial mean height of the funnel mesh over its radius, band i covering
+ * r / radius in [i, i + 1) / SAILING_CURRENT_FUNNEL_BINS (DinurdoJK-ninja
+ * tools/vortex/build_vortex_mesh.py). The deepest point, -0.665, lies just off
+ * the axis at r / radius 0.08; the band means smooth it to -0.485.
+ */
+static const float bgSailingFunnelProfile[SAILING_CURRENT_FUNNEL_BINS] = {
+	-0.4048f, -0.4558f, -0.4849f, -0.4567f, -0.4288f, -0.4020f, -0.3726f, -0.3364f,
+	-0.2972f, -0.2535f, -0.2107f, -0.1737f, -0.1412f, -0.1139f, -0.0892f, -0.0684f,
+	-0.0513f, -0.0377f, -0.0269f, -0.0189f, -0.0127f, -0.0080f, -0.0048f, -0.0029f,
+	-0.0016f, -0.0006f, -0.0001f, 0.0001f, 0.0f, 0.0f, 0.0f, 0.0f
+};
+
+/* The funnel height over the radius at u = r / radius, linear between band
+ * centres (flat inside the first and outside the last), and its slope d/du. */
+static float BG_SailingFunnelProfile( float u, float *slope ) {
+	float position = u * SAILING_CURRENT_FUNNEL_BINS - 0.5f;
+	int band;
+	float t;
+
+	if ( position <= 0.0f ) {
+		*slope = 0.0f;
+		return bgSailingFunnelProfile[0];
+	}
+	if ( position >= SAILING_CURRENT_FUNNEL_BINS - 1 ) {
+		*slope = 0.0f;
+		return bgSailingFunnelProfile[SAILING_CURRENT_FUNNEL_BINS - 1];
+	}
+	band = (int)position;
+	t = position - (float)band;
+	*slope = ( bgSailingFunnelProfile[band + 1] - bgSailingFunnelProfile[band] )
+		* SAILING_CURRENT_FUNNEL_BINS;
+	return bgSailingFunnelProfile[band]
+		+ ( bgSailingFunnelProfile[band + 1] - bgSailingFunnelProfile[band] ) * t;
+}
+
 void BG_SailingCurrentInfluence( const sailingOcean_t *ocean, float x, float y,
 	float *surfaceOffset, float *waveScale, vec2_t surfaceGradient,
 	vec2_t waveScaleGradient, float *foam ) {
@@ -2299,15 +2321,14 @@ void BG_SailingCurrentInfluence( const sailingOcean_t *ocean, float x, float y,
 		float dy;
 		float radiusSquared;
 		float distance;
-		float coreRatio;
-		float throatRadius;
 		float profile;
-		float profileDerivative;
-		float rimStart;
-		float taper;
-		float taperDerivative;
-		float weight;
-		float weightDerivative;
+		float profileSlope;
+		float waveStart;
+		float waveSpan;
+		float handover;
+		float handoverDerivative;
+		float depression;
+		float depressionDerivative;
 		float localWaveScale;
 		float localWaveDerivative;
 
@@ -2322,68 +2343,42 @@ void BG_SailingCurrentInfluence( const sailingOcean_t *ocean, float x, float y,
 		}
 		distance = sqrtf( radiusSquared );
 		/*
-		 * A plunging throat inside a broad gentle dish:
-		 *
-		 *   r <= Rt:  f = 1 - r^2 / (3 Rt^2)
-		 *   r >  Rt:  f = 2 Rt / (3 r)
-		 *
-		 * Both give 2/3 and a slope of -2/(3 Rt) at r = Rt, so the join is C1,
-		 * and the slope is zero at r = 0, so the throat bottoms out without a
-		 * shading cusp.
-		 *
-		 * The skirt is 1/r, not the ideal free vortex's 1/r^2. A 1/r^2 dish is
-		 * down to an eighth of its depth by twice the throat radius and dead
-		 * flat past that, which puts the entire depression in the middle and
-		 * leaves no visible slope across the footprint. Turbulence, a wandering
-		 * core and the large-scale convergence all broaden a real whirlpool's
-		 * depression well beyond the inviscid steady-state figure.
-		 *
-		 * Rt is the throat, a fraction of the flow's coreRadius, so widening the
-		 * core to spin the outer footprint harder does not also widen the throat
-		 * into a bowl.
+		 * The rendered funnel (SAILING_CURRENT_FUNNEL_BINS): its mean height
+		 * hands over to the open sea between WAVE_START and WAVE_FULL of the
+		 * radius, where the waves come back in; outside WAVE_FULL the water is
+		 * the open sea.
 		 */
-		throatRadius = fmaxf(
-			current->coreRadius * SAILING_CURRENT_THROAT_FRACTION, 1.0f );
-		if ( distance <= throatRadius ) {
-			coreRatio = distance / throatRadius;
-			profile = 1.0f - coreRatio * coreRatio / 3.0f;
-			profileDerivative = -2.0f * distance
-				/ ( 3.0f * throatRadius * throatRadius );
+		profile = BG_SailingFunnelProfile( distance / current->radius,
+			&profileSlope ) * current->radius;
+		waveStart = current->radius * SAILING_CURRENT_WAVE_START;
+		waveSpan = current->radius
+			* ( SAILING_CURRENT_WAVE_FULL - SAILING_CURRENT_WAVE_START );
+		if ( distance <= waveStart ) {
+			handover = 0.0f;
+			handoverDerivative = 0.0f;
+		}
+		else if ( distance >= waveStart + waveSpan ) {
+			handover = 1.0f;
+			handoverDerivative = 0.0f;
 		}
 		else {
-			profile = 2.0f * throatRadius / ( 3.0f * distance );
-			profileDerivative = -2.0f * throatRadius
-				/ ( 3.0f * distance * distance );
+			float t = ( distance - waveStart ) / waveSpan;
+			handover = t * t * ( 3.0f - 2.0f * t );
+			handoverDerivative = 6.0f * t * ( 1.0f - t ) / waveSpan;
 		}
-		/* The skirt is still measurably deep at the outer radius, so land it on
-		 * open water with a zero-slope taper rather than letting it step. */
-		rimStart = current->radius * SAILING_CURRENT_RIM_TAPER;
-		if ( distance <= rimStart ) {
-			taper = 1.0f;
-			taperDerivative = 0.0f;
-		}
-		else {
-			float taperSpan = current->radius - rimStart;
-			float t = ( distance - rimStart ) / taperSpan;
-			taper = 1.0f - t * t * ( 3.0f - 2.0f * t );
-			taperDerivative = -6.0f * t * ( 1.0f - t ) / taperSpan;
-		}
-		weight = profile * taper;
-		weightDerivative = profileDerivative * taper
-			+ profile * taperDerivative;
+		depression = profile * ( 1.0f - handover );
+		depressionDerivative = profileSlope * ( 1.0f - handover )
+			- profile * handoverDerivative;
 
 		if ( surfaceOffset ) {
-			*surfaceOffset -= current->sinkDepth * weight;
+			*surfaceOffset += depression;
 		}
 		if ( surfaceGradient && distance > 0.001f ) {
-			float depressionDerivative = -current->sinkDepth * weightDerivative;
 			surfaceGradient[0] += depressionDerivative * dx / distance;
 			surfaceGradient[1] += depressionDerivative * dy / distance;
 		}
-		localWaveScale = 1.0f
-			- ( 1.0f - current->waveScale ) * weight;
-		localWaveDerivative = -( 1.0f - current->waveScale )
-			* weightDerivative;
+		localWaveScale = handover;
+		localWaveDerivative = handoverDerivative;
 		if ( waveScale ) {
 			float previousScale = *waveScale;
 			if ( waveScaleGradient && distance > 0.001f ) {

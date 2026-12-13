@@ -51,6 +51,12 @@ const WP_DISRUPTOR: i32 = 6;
 const WP_BOWCASTER: i32 = 7;
 const WP_REPEATER: i32 = 8;
 const WP_DEMP2: i32 = 9;
+// effectTypes_t, not the weapon enum (the numeric values happen to coincide).
+const EFFECT_EXPLOSION_DEMP2ALT: i32 = 9;
+pub(super) const DEMP2_SHELL_MODEL: &str = "models/items/sphere.md3";
+pub(super) const DEMP2_SHELL_SHADER: &str = "gfx/effects/demp2shell";
+const DEMP2_SHELL_LIFE_MS: i32 = 800;
+const MAX_FADE_SCALE_MODELS: usize = 2048;
 const WP_FLECHETTE: i32 = 10;
 const WP_ROCKET_LAUNCHER: i32 = 11;
 const WP_THERMAL: i32 = 12;
@@ -1094,7 +1100,7 @@ fn play_effect_type(parm: i32) -> Option<&'static str> {
         6 => "detpack/explosion",
         7 => "flechette/alt_blow",
         8 => "stunBaton/flesh_impact",
-        9 => "demp2/altDetonate",
+        EFFECT_EXPLOSION_DEMP2ALT => "demp2/altDetonate",
         11 => "sparks/spark_exp_nosnd",
         12 => "env/water_impact",
         13 => "env/acid_splash",
@@ -1330,6 +1336,41 @@ pub struct ChunkModel {
     /// Axis rows already multiplied by the fragment's scale (ScaleModelAxis).
     pub axis: [[f32; 3]; 3],
     pub alpha: f32,
+}
+
+/// OpenJK LE_FADE_SCALE_MODEL, independent of the authored EFX scheduler.
+#[derive(Clone, Copy, Debug)]
+struct FadeScaleModel {
+    origin: [f32; 3],
+    size: f32,
+    start_time: i32,
+}
+
+impl FadeScaleModel {
+    /// CG_AddFadeScaleModel: cubic expansion, half-height, and cubic RGB fade.
+    /// The reference stores RGB in shaderRGBA bytes before RF_VOLUMETRIC.
+    fn pose(self, time: i32) -> Option<FadeScaleModelDraw> {
+        let age = time.saturating_sub(self.start_time);
+        if !(0..DEMP2_SHELL_LIFE_MS).contains(&age) || self.size <= 0.0 {
+            return None;
+        }
+        let t = age as f32 / DEMP2_SHELL_LIFE_MS as f32;
+        let frac = t * t * t;
+        let scale = self.size * frac;
+        let red = (255.0 * (1.0 - frac)) as u8;
+        Some(FadeScaleModelDraw {
+            origin: self.origin,
+            axis: [[scale, 0.0, 0.0], [0.0, scale, 0.0], [0.0, 0.0, scale * 0.5]],
+            red,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FadeScaleModelDraw {
+    pub origin: [f32; 3],
+    pub axis: [[f32; 3]; 3],
+    pub red: u8,
 }
 
 const DEFAULT_GRAVITY: f32 = 800.0;
@@ -1579,6 +1620,7 @@ pub struct WeaponFx {
     puffs: Vec<Puff>,
     beams: Vec<Beam>,
     chunks: Vec<Chunk>,
+    fade_scale_models: Vec<FadeScaleModel>,
     /// EV_DEBRIS spawn specifications queued for the shared Rapier world.
     pending_debris: Vec<ChunkSpec>,
     pending_gibs: Vec<ChunkSpec>,
@@ -1720,6 +1762,7 @@ impl WeaponFx {
             puffs: Vec::new(),
             beams: Vec::new(),
             chunks: Vec::new(),
+            fade_scale_models: Vec::new(),
             pending_debris: Vec::new(),
             pending_gibs: Vec::new(),
             dynamic_gib_requests: Vec::new(),
@@ -1816,6 +1859,10 @@ impl WeaponFx {
             }
             let sounds = if self.jk2_assets { super::sound_tables::jk2_weapon_sounds(weapon) } else { super::sound_tables::weapon_sounds(weapon) };
             media.sounds.extend([sounds.select, sounds.flash, sounds.alt_flash, sounds.charge, sounds.alt_charge, sounds.missile, sounds.alt_missile].into_iter().flatten().map(str::to_owned));
+            if weapon == WP_DEMP2 && !self.jk2_assets {
+                media.models.insert(DEMP2_SHELL_MODEL.to_owned());
+                media.shaders.insert(DEMP2_SHELL_SHADER.to_owned());
+            }
             if weapon == WP_DISRUPTOR || weapon == WP_CONCUSSION {
                 media.shaders.extend(["gfx/effects/redLine", "gfx/effects/blueLine", "gfx/misc/whiteline2"].map(str::to_owned));
             }
@@ -2305,6 +2352,7 @@ impl WeaponFx {
         self.puffs.clear();
         self.beams.clear();
         self.chunks.clear();
+        self.fade_scale_models.clear();
         self.pending_debris.clear();
         self.pending_gibs.clear();
         self.dynamic_gib_requests.clear();
@@ -2366,6 +2414,7 @@ impl WeaponFx {
             self.puffs.clear();
             self.beams.clear();
             self.chunks.clear();
+            self.fade_scale_models.clear();
             self.pending_debris.clear();
             self.pending_gibs.clear();
             self.dynamic_gib_requests.clear();
@@ -2390,6 +2439,9 @@ impl WeaponFx {
         });
         self.tripmine_fx.retain(|_, state| {
             time <= state.last_seen_time.saturating_add(CONTINUOUS_FX_BACKFILL_MAX_MS * 4)
+        });
+        self.fade_scale_models.retain(|model| {
+            time.saturating_sub(model.start_time) < DEMP2_SHELL_LIFE_MS
         });
         self.repeated_time = time == self.time && !self.fresh_time;
         self.fresh_time = false;
@@ -2786,6 +2838,11 @@ impl WeaponFx {
             });
         }
         self.collision_world = world;
+    }
+
+    /// Local shell presentation is evaluated at the CGame clock, not FX tick FPS.
+    pub(super) fn fade_scale_models(&self) -> impl Iterator<Item = FadeScaleModelDraw> + '_ {
+        self.fade_scale_models.iter().filter_map(|model| model.pose(self.time))
     }
 
     /// CG_AddLocalEntities for LE_FRAGMENT: advance every live chunk to this
@@ -5187,6 +5244,26 @@ impl WeaponFx {
                 let played = self.play(name, trace.end, [0.0, 0.0, 1.0]);
                 Some(if played { EventDispatchResult::Handled("FX_GROUND_EFFECT") } else { EventDispatchResult::Partial("FX_EFFECT_MISSING") })
             }
+            PreparedFxEvent::Demp2AltDetonate { origin, dir, size } => {
+                // The event has already passed CG_CheckEvents deduplication.
+                // Do not gate on repeated render time: distinct events may share it.
+                if !self.jk2_assets && crate::fx::simulation_enabled() && *size > 0 {
+                    if self.fade_scale_models.len() >= MAX_FADE_SCALE_MODELS {
+                        self.fade_scale_models.remove(0);
+                    }
+                    self.fade_scale_models.push(FadeScaleModel {
+                        origin: *origin,
+                        size: *size as f32,
+                        start_time: self.time,
+                    });
+                }
+                // Keep the independent authored electricity/flash/decal effect.
+                Some(if self.play("demp2/altDetonate", *origin, *dir) {
+                    EventDispatchResult::Handled("FX_PLAY_EFFECT")
+                } else {
+                    EventDispatchResult::Partial("FX_EFFECT_MISSING")
+                })
+            }
             PreparedFxEvent::PlayEffect { name, origin, dir } => {
                 let Some(name) = name else {
                     return Some(EventDispatchResult::Partial("FX_PLAY_EFFECT_TYPE_UNKNOWN"));
@@ -5235,6 +5312,12 @@ pub(crate) enum PreparedFxEvent {
         weapon: i32,
         alt: bool,
         charge: i32,
+    },
+    Demp2AltDetonate {
+        origin: [f32; 3],
+        dir: [f32; 3],
+        /// EV_PLAY_EFFECT overloads entityState.weapon with shell size.
+        size: i32,
     },
     PlayEffect {
         name: Option<&'static str>,
@@ -5585,6 +5668,13 @@ pub(crate) fn prepare_entity_event(
             // event.position already evaluates that trajectory at server_time.
             let mut dir = super::entity_vec3(state, "angles").unwrap_or([0.0; 3]);
             if dir == [0.0; 3] { dir[1] = 1.0; }
+            if event.parm == EFFECT_EXPLOSION_DEMP2ALT {
+                return PreparedFxEvent::Demp2AltDetonate {
+                    origin: event.position,
+                    dir,
+                    size: state.field_i32("weapon").unwrap_or(0),
+                };
+            }
             PreparedFxEvent::PlayEffect {
                 name: play_effect_type(event.parm),
                 origin: event.position,
@@ -7000,6 +7090,28 @@ mod event_beam_tests {
                 "{name}",
             );
         }
+    }
+
+    #[test]
+    fn demp2_alt_detonation_decodes_shell_size_from_weapon_field() {
+        let e = event(EntityEvent::EV_PLAY_EFFECT, 9, &[("weapon", 6)]);
+        let PreparedFxEvent::Demp2AltDetonate { origin, dir, size } = prepare(&e)
+            else { panic!("expected DEMP2 shell and EFX"); };
+        assert_eq!(size, 6);
+        assert_eq!(origin, e.position);
+        assert_eq!(dir, [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn fade_scale_model_uses_reference_cubic_expansion_and_lifetime() {
+        let model = FadeScaleModel { origin: [1.0, 2.0, 3.0], size: 6.0, start_time: 1000 };
+        assert!(model.pose(999).is_none());
+        let half = model.pose(1400).unwrap();
+        assert_eq!(half.origin, model.origin);
+        assert_eq!(half.axis, [[0.75, 0.0, 0.0], [0.0, 0.75, 0.0], [0.0, 0.0, 0.375]]);
+        assert_eq!(half.red, 223);
+        assert!(model.pose(1799).is_some());
+        assert!(model.pose(1800).is_none());
     }
 
     #[test]

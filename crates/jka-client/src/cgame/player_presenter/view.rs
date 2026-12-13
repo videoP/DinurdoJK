@@ -154,6 +154,11 @@ impl Ghoul2PresentationView {
         self.position.to_array()
     }
 
+    /// Renderer-coordinate view direction, used by legacy RF_VOLUMETRIC.
+    pub(crate) fn camera_forward(self) -> [f32; 3] {
+        self.forward.to_array()
+    }
+
     pub fn with_pose(self, position: [f32; 3], forward: [f32; 3]) -> Self {
         let forward = Vec3::from_array(forward).normalize_or_zero();
         let mut right = forward.cross(Vec3::Y).normalize_or_zero();

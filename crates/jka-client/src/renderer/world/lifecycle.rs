@@ -104,6 +104,7 @@ impl Renderer {
     }
 
     fn load_map_internal(&mut self, mut map: PreparedMap, reuse: Option<usize>, resident: Option<StudioCachedWorld>, shared: Option<&crate::renderer::WorldGpu>) -> WorldUploadTimings {
+        self.reset_ponlai_cached_world();
         self.grass_renderer.clear_interactions();
         let load_map_started = Instant::now();
         // Every upload path funnels here. The app restores released restart-
@@ -613,6 +614,7 @@ impl Renderer {
     }
 
     pub(in crate::renderer) fn unload_map(&mut self) {
+        self.reset_ponlai_cached_world();
         self.reset_ninja_blood_media();
         self.grass_renderer.clear_interactions();
         self.collision_world_job = None;

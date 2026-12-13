@@ -69,6 +69,72 @@ pub struct Settings {
     /// Apparent size of the sun's and the moon's discs on the dome (1 upstream). Appearance only.
     pub sun_size: f32,
     pub moon_size: f32,
+    /// Ponlai cached sky (upstream Weather/Settings options): 0 clear, 1 fair, 2 cloudy, 3 overcast.
+    pub ponlai_weather: u8,
+    /// Upstream cloud cover override (render.cloudOverride); negative follows the weather.
+    pub ponlai_cloud_cover: f32,
+    pub ponlai_day_fog: bool,
+    pub ponlai_sea_fog: bool,
+    pub ponlai_tune: PonlaiTune,
+}
+/// Upstream Ponlai debug tunables per weather (clear, fair, cloudy, overcast). Defaults are
+/// the exported look tables (sky-look.json cloudSkies/shadowDensity, haze-look.json skyScale);
+/// the renderer clamps to upstream's tune ranges.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PonlaiTune {
+    pub base: [f32; 4],
+    pub top: [f32; 4],
+    pub kind: [f32; 4],
+    pub spread: [f32; 4],
+    pub far_fade: [f32; 4],
+    pub shadow_density: [f32; 4],
+    pub haze: [f32; 4],
+    pub sigma_red: [f32; 4],
+    pub sigma_blue: [f32; 4],
+    pub aerosol_scale: [f32; 4],
+    pub aerosol_height: [f32; 4],
+    pub top_scale: [f32; 4],
+    pub width_scale: [f32; 4],
+}
+impl Default for PonlaiTune {
+    fn default() -> Self {
+        Self {
+            base: [4000.0, 4000.0, 1500.0, 600.0],
+            top: [9200.0, 9200.0, 4500.0, 3000.0],
+            kind: [1.0, 1.0, 0.9, 0.05],
+            spread: [0.0, 0.0, 0.3, 0.1],
+            far_fade: [1.0, 1.0, 0.0, 0.0],
+            shadow_density: [1.0; 4],
+            haze: [0.003, 0.003, 0.0021, 0.00974],
+            sigma_red: [1.0, 1.0, 1.42, 1.42],
+            sigma_blue: [1.0, 1.0, 0.555, 0.555],
+            aerosol_scale: [1.0, 1.0, 4.6, 0.82],
+            aerosol_height: [1.0, 1.0, 3.09, 3.09],
+            top_scale: [1.0, 1.0, 0.79, 0.66],
+            width_scale: [1.0, 1.0, 0.62, 1.21],
+        }
+    }
+}
+/// Weathers whose shadow density and haze upstream tunes (cloudy, overcast).
+pub const PONLAI_DECKED: [usize; 2] = [2, 3];
+impl PonlaiTune {
+    pub fn sanitize(mut self) -> Self {
+        let d = Self::default();
+        for i in 0..4 { if !self.base[i].is_finite() { self.base[i] = d.base[i]; } }
+        for i in 0..4 { if !self.top[i].is_finite() { self.top[i] = d.top[i]; } }
+        for i in 0..4 { if !self.kind[i].is_finite() { self.kind[i] = d.kind[i]; } }
+        for i in 0..4 { if !self.spread[i].is_finite() { self.spread[i] = d.spread[i]; } }
+        for i in 0..4 { if !self.far_fade[i].is_finite() { self.far_fade[i] = d.far_fade[i]; } }
+        for i in 0..4 { if !self.shadow_density[i].is_finite() { self.shadow_density[i] = d.shadow_density[i]; } }
+        for i in 0..4 { if !self.haze[i].is_finite() { self.haze[i] = d.haze[i]; } }
+        for i in 0..4 { if !self.sigma_red[i].is_finite() { self.sigma_red[i] = d.sigma_red[i]; } }
+        for i in 0..4 { if !self.sigma_blue[i].is_finite() { self.sigma_blue[i] = d.sigma_blue[i]; } }
+        for i in 0..4 { if !self.aerosol_scale[i].is_finite() { self.aerosol_scale[i] = d.aerosol_scale[i]; } }
+        for i in 0..4 { if !self.aerosol_height[i].is_finite() { self.aerosol_height[i] = d.aerosol_height[i]; } }
+        for i in 0..4 { if !self.top_scale[i].is_finite() { self.top_scale[i] = d.top_scale[i]; } }
+        for i in 0..4 { if !self.width_scale[i].is_finite() { self.width_scale[i] = d.width_scale[i]; } }
+        self
+    }
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -121,6 +187,11 @@ impl Default for Settings {
             night_sky: 0.0,
             sun_size: 1.0,
             moon_size: 1.0,
+            ponlai_weather: 1,
+            ponlai_cloud_cover: -1.0,
+            ponlai_day_fog: false,
+            ponlai_sea_fog: false,
+            ponlai_tune: PonlaiTune::default(),
         }
     }
 }
@@ -191,6 +262,9 @@ impl Settings {
         limit!(sun_size, 0.1, 30.0);
         limit!(moon_size, 0.1, 30.0);
         limit!(world_lighting, 0.0, 1.0);
+        self.ponlai_weather = self.ponlai_weather.min(3);
+        self.ponlai_cloud_cover = if self.ponlai_cloud_cover.is_finite() && self.ponlai_cloud_cover >= 0.0 { self.ponlai_cloud_cover.min(1.0) } else { -1.0 };
+        self.ponlai_tune = self.ponlai_tune.sanitize();
         self
     }
     pub fn quality(self) -> SkyQuality {

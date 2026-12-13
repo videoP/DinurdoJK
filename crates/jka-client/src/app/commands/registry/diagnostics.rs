@@ -1176,6 +1176,34 @@ commands! {
         CommandResult::Handled
     }
 
+    cmd_spawnvortex ["spawnvortex", ] ("spawnvortex [radius] [direction]", "Developer test: a client-only Fluid Ninja whirlpool on the water surface at the crosshair (r_hybridMaterial 4 with Ocean2 or Coast, r_ninjaVortex 1). Radius in map units (default 1000 = the Unreal demo's 25 m funnel); direction 1 counter-clockwise from above (default), -1 clockwise. Visual only: movement still follows the server's currents. 'clearvortex' removes them.", CommandScope::Always) |self, command| {
+        let words: Vec<_> = command.split_whitespace().collect();
+        let radius = match words.get(1).map(|w| w.parse::<f32>()) {
+            None => 1000.0,
+            Some(Ok(r)) if (32.0..=32768.0).contains(&r) => r,
+            Some(_) => { self.push_console_line("^1spawnvortex: radius must be 32-32768 map units".to_owned()); return CommandResult::Handled; }
+        };
+        let direction = match words.get(2).map(|w| w.parse::<f32>()) {
+            None => 1.0,
+            Some(Ok(d)) if d.is_finite() && d != 0.0 => d.signum(),
+            Some(_) => { self.push_console_line("^1spawnvortex: direction must be 1 or -1".to_owned()); return CommandResult::Handled; }
+        };
+        let Some(origin) = self.water_crosshair_point("spawnvortex") else { return CommandResult::Handled; };
+        self.local_vortices.push(jka_movement::SailingVortex { origin, radius, direction });
+        self.send_ocean_vortices();
+        self.push_console_line(format!("Whirlpool at ({:.0} {:.0} {:.0}), radius {radius:.0}, {}",
+            origin[0], origin[1], origin[2], if direction < 0.0 { "clockwise" } else { "counter-clockwise" }));
+        CommandResult::Handled
+    }
+
+    cmd_clearvortex ["clearvortex", ] ("clearvortex", "Remove every client-only whirlpool (spawnvortex). The map's own whirlpools stay.", CommandScope::Always) |self, _command| {
+        let count = self.local_vortices.len();
+        self.local_vortices.clear();
+        self.send_ocean_vortices();
+        self.push_console_line(format!("clearvortex: removed {count} whirlpool(s)"));
+        CommandResult::Handled
+    }
+
     cmd_riverdump ["riverdump", ] ("riverdump", "River diagnostics (sparse rivers): read the solver back once (brief GPU stall), print the bed/water of the column at your view position, water volume and void-wall/pit counts, and write top-down PNGs to screenshots/ (river-dump-*: bed grey, water blue, walls red, void walls magenta, unwalled void pits yellow, source green, drains orange, you white). A second dump also writes river-diff-* (red = water left, green = water arrived) and the volume change.", CommandScope::Always) |self, _command| {
         let eye = crate::scene::jka_position(self.camera.position.to_array());
         let directory = self.game_write_path("screenshots");

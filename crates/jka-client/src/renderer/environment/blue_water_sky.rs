@@ -419,6 +419,11 @@ impl AtmosphereRenderer {
     pub fn write_portal_camera(&self, queue: &wgpu::Queue, matrix: glam::Mat4) {
         self.baked.write_portal_camera(queue, matrix, [self.key.0, self.key.1]);
     }
+    /// Only the original premultiplied cloud panorama, never the Blue Water clear sky.
+    pub fn bind_clouds_only<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, portal: bool) -> bool {
+        if !self.baked.active || !self.baked.panorama_clouds_only || !self.clouds.panorama_enabled() { return false; }
+        self.clouds.panorama_display().is_some_and(|(_, group)| self.baked.bind_panorama(pass, group, portal))
+    }
     pub fn bind_portal<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) -> bool {
         if !self.baked.active { return false; }
         if self.clouds.panorama_enabled() {
@@ -1052,7 +1057,7 @@ const BAKED_SKY_DOWN_SIZE: u32 = 2;
 
 // Same dimension-halving policy as map textures: r_picmip=0 preserves 2K,
 // r_picmip=1 yields 1K, etc. Keep 2x2 as the minimum useful sky face.
-fn baked_sky_face_size(picmip: u32) -> u32 {
+pub(in crate::renderer) fn baked_sky_face_size(picmip: u32) -> u32 {
     (BAKED_SKY_FACE_BASE_SIZE >> picmip.min(16)).max(BAKED_SKY_DOWN_SIZE)
 }
 
@@ -1516,7 +1521,14 @@ mod native_tests {
                 .expect("GPU device");
             let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
             for samples in [1, 4] {
-              for (clouds, weather, aerial, format) in [(false, false, true, wgpu::TextureFormat::Rgba16Float), (false, false, true, wgpu::TextureFormat::Bgra8UnormSrgb), (true, false, false, wgpu::TextureFormat::Rgba16Float), (true, true, true, wgpu::TextureFormat::Rgba16Float)] {
+              for (clouds, weather, aerial, format) in [
+                  (false, false, true, wgpu::TextureFormat::Rgba16Float),
+                  (false, false, true, wgpu::TextureFormat::Bgra8UnormSrgb),
+                  (true, false, false, wgpu::TextureFormat::Rgba16Float),
+                  (true, false, false, wgpu::TextureFormat::Bgra8UnormSrgb),
+                  (true, false, true, wgpu::TextureFormat::Bgra8UnormSrgb),
+                  (true, true, true, wgpu::TextureFormat::Rgba16Float),
+              ] {
                 // Odd dimensions catch aspect and rounded-up cloud/depth coordinates.
                 let key = (65, 33, samples, format);
                 let texture = |format, samples| {
@@ -1555,6 +1567,8 @@ mod native_tests {
                 let settings = crate::blue_water_environment::Settings {
                     quality: 0,
                     cloud_quality: 0,
+                    // Exercise the live volumetric composite, not panorama capture.
+                    cloud_impostors: false,
                     weather_backend: u8::from(weather),
                     rain: 1.,
                     rain_speed: 2.,

@@ -61,7 +61,7 @@ fn fragment(input: VertexOut, @builtin(front_facing) front: bool) -> @location(0
     let tangent = normalize(vec3<f32>(1.0, 0.0, 0.0) - up * up.x);
     let bitangent = cross(up, tangent);
     let n = normalize(tangent * attrs.normal.x + bitangent * attrs.normal.y + up * attrs.normal.z);
-    if !jka_water_contains(input.grid) { discard; }
+    if !jka_water_contains(input.grid) || jka_vortex_hole(input.grid) { discard; }
     let rough = max(attrs.roughness, 0.001); // avoid singular GGX at source underside roughness=0
     let coverage = saturate(attrs.opacity);
     let f0 = vec3<f32>(0.08 * attrs.specular);
@@ -104,6 +104,6 @@ fn fragment(input: VertexOut, @builtin(front_facing) front: bool) -> @location(0
 }
 @fragment
 fn ninja_wire(input: VertexOut) -> @location(0) vec4<f32> {
-    if !jka_water_contains(input.grid) { discard; }
+    if !jka_water_contains(input.grid) || jka_vortex_hole(input.grid) { discard; }
     return vec4<f32>(0.0, 0.9, 1.0, 1.0);
 }
